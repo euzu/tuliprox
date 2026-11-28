@@ -80,13 +80,33 @@ impl ConnectionManager {
         capability: SharedCleanupCapability,
         provider_request_id: Option<tuliprox_core::model::PlaybackRequestId>,
     ) -> RegisteredPlaybackRequest {
+        self.update_connection_with_uid_using_shared_cleanup_and_session_registration(
+            update,
+            history_mode,
+            capability,
+            provider_request_id,
+            None,
+        )
+        .await
+    }
+
+    /// Registers a request whose enclosing shared-subscriber body already owns the
+    /// guaranteed terminal cleanup permit for this exact stream UID, fenced by `session_registration`.
+    pub async fn update_connection_with_uid_using_shared_cleanup_and_session_registration(
+        &self,
+        update: ConnectionParams<'_>,
+        history_mode: ConnectionHistoryMode,
+        capability: SharedCleanupCapability,
+        provider_request_id: Option<tuliprox_core::model::PlaybackRequestId>,
+        session_registration: Option<&crate::PlaybackSessionRegistration>,
+    ) -> RegisteredPlaybackRequest {
         self.update_connection_with_uid_impl(
             update,
             history_mode,
             capability.stream_uid(),
             provider_request_id,
             true,
-            None,
+            session_registration,
         )
         .await
     }

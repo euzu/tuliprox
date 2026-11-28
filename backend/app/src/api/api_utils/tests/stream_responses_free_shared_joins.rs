@@ -1060,3 +1060,183 @@ async fn test_departed_free_joiner_before_settlement_not_admitted() {
     // Free join was never admitted, so session lifecycle was not activated by conversion
     assert_eq!(session.lifecycle, PlaybackLifecycle::Prepared);
 }
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn shared_stream_join_handles_bound_unbound_and_stale_member_binding_fences() {
+    let app_state = create_test_provider_app_state();
+    let stream_url = "http://provider-1.example/live/shared_bound_fence.ts";
+    let target = Arc::new(create_test_shared_target());
+
+    let owner_addr: SocketAddr = "127.0.0.1:55160".parse().unwrap_or_else(|_| unreachable!());
+    register_test_shared_stream(&app_state, stream_url, owner_addr, "owner_user", "owner_token").await;
+
+    let mut user = ProxyUserCredentials::default();
+    user.username = "bound_joiner".to_string();
+    user.max_connections = 5;
+
+    // 1. Bound session with current identity must be allowed to join.
+    let bound_addr: SocketAddr = "127.0.0.1:55161".parse().unwrap_or_else(|_| unreachable!());
+    let bound_fp = create_test_fingerprint(bound_addr);
+    let bound_token = "tok-bound-join";
+    app_state.active_users.add_connection(&bound_addr).await;
+    app_state
+        .active_users
+        .ensure_user_session_placeholder_with_identity(
+            crate::api::model::CreateUserSessionParams {
+                user: &user,
+                session_token: bound_token,
+                virtual_id: 99,
+                provider: "provider_1",
+                stream_url,
+                addr: &bound_addr,
+                connection_permission: UserConnectionPermission::Allowed,
+                connection_kind: Some(crate::api::model::ConnectionKind::Normal),
+                socket_bound: false,
+            },
+            None,
+            false,
+        )
+        .await;
+    let binding_a = tuliprox_session::MemberBinding {
+        group_vid: 99,
+        member_vid: 991,
+        member_index: 0,
+        input_name: "provider_1".intern(),
+        member_title: "Member A".intern(),
+        provider: "provider_1".intern(),
+    };
+    app_state.active_users.bind_member(&user.username, bound_token, binding_a.clone()).await;
+    let bound_identity =
+        app_state.active_users.session_identity(&user.username, bound_token).await.expect("bound session identity");
+
+    let bound_resp = super::try_shared_stream_response_if_any(
+        &app_state,
+        stream_url,
+        &bound_fp,
+        &user,
+        UserConnectionPermission::Allowed,
+        crate::api::model::ConnectionKind::Normal,
+        create_test_live_channel(stream_url),
+        bound_token,
+        &HeaderMap::default(),
+        Some(2),
+        Some(bound_identity),
+        None,
+        false,
+    )
+    .await
+    .expect("shared response for bound session")
+    .into_response();
+    assert_eq!(bound_resp.status(), StatusCode::OK, "bound session with matching binding must join shared stream");
+    let bound_session =
+        app_state.active_users.get_user_session(&user.username, bound_token).await.expect("bound session remains");
+    assert_eq!(bound_session.member_binding, Some(binding_a.clone()));
+
+    // 2. Unbound session with current identity keeps None and joins cleanly.
+    let unbound_addr: SocketAddr = "127.0.0.1:55162".parse().unwrap_or_else(|_| unreachable!());
+    let unbound_fp = create_test_fingerprint(unbound_addr);
+    let unbound_token = "tok-unbound-join";
+    app_state.active_users.add_connection(&unbound_addr).await;
+    let (unbound_ver, unbound_identity) = app_state
+        .active_users
+        .ensure_user_session_placeholder_with_identity(
+            crate::api::model::CreateUserSessionParams {
+                user: &user,
+                session_token: unbound_token,
+                virtual_id: 100,
+                provider: "provider_1",
+                stream_url,
+                addr: &unbound_addr,
+                connection_permission: UserConnectionPermission::Allowed,
+                connection_kind: Some(crate::api::model::ConnectionKind::Normal),
+                socket_bound: false,
+            },
+            None,
+            false,
+        )
+        .await;
+    let unbound_resp = super::try_shared_stream_response_if_any(
+        &app_state,
+        stream_url,
+        &unbound_fp,
+        &user,
+        UserConnectionPermission::Allowed,
+        crate::api::model::ConnectionKind::Normal,
+        create_test_live_channel(stream_url),
+        unbound_token,
+        &HeaderMap::default(),
+        Some(unbound_ver),
+        Some(unbound_identity),
+        None,
+        false,
+    )
+    .await
+    .expect("shared response for unbound session")
+    .into_response();
+    assert_eq!(unbound_resp.status(), StatusCode::OK, "unbound session must join shared stream");
+
+    // 3. Stale identity (binding changed after snapshot) must be rejected and leave winning binding intact.
+    let stale_addr: SocketAddr = "127.0.0.1:55163".parse().unwrap_or_else(|_| unreachable!());
+    let stale_fp = create_test_fingerprint(stale_addr);
+    let stale_token = "tok-stale-join";
+    app_state.active_users.add_connection(&stale_addr).await;
+    let (stale_ver, stale_identity) = app_state
+        .active_users
+        .ensure_user_session_placeholder_with_identity(
+            crate::api::model::CreateUserSessionParams {
+                user: &user,
+                session_token: stale_token,
+                virtual_id: 101,
+                provider: "provider_1",
+                stream_url,
+                addr: &stale_addr,
+                connection_permission: UserConnectionPermission::Allowed,
+                connection_kind: Some(crate::api::model::ConnectionKind::Normal),
+                socket_bound: false,
+            },
+            None,
+            false,
+        )
+        .await;
+    let binding_b = tuliprox_session::MemberBinding {
+        group_vid: 101,
+        member_vid: 1012,
+        member_index: 1,
+        input_name: "provider_1".intern(),
+        member_title: "Member B".intern(),
+        provider: "provider_1".intern(),
+    };
+    app_state.active_users.bind_member(&user.username, stale_token, binding_b.clone()).await;
+
+    let stale_resp = super::try_shared_stream_response_if_any(
+        &app_state,
+        stream_url,
+        &stale_fp,
+        &user,
+        UserConnectionPermission::Allowed,
+        crate::api::model::ConnectionKind::Normal,
+        create_test_live_channel(stream_url),
+        stale_token,
+        &HeaderMap::default(),
+        Some(stale_ver),
+        Some(stale_identity),
+        None,
+        false,
+    )
+    .await
+    .expect("shared rejection response for stale binding")
+    .into_response();
+    assert_eq!(stale_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        stale_resp.headers().get(shared::model::HEADER_TULIPROX_REJECTION).and_then(|v| v.to_str().ok()),
+        Some("admission_rejected")
+    );
+    let winning_session = app_state
+        .active_users
+        .get_user_session(&user.username, stale_token)
+        .await
+        .expect("winning session must survive");
+    assert_eq!(winning_session.member_binding, Some(binding_b));
+    let _ = target;
+}

@@ -641,3 +641,80 @@ async fn shutdown_with_all_cleanup_permits_held_completes() {
         .expect("shutdown must not require cleanup queue capacity");
     drop(permits);
 }
+
+#[tokio::test]
+async fn shared_cleanup_registration_with_stale_identity_is_rejected_with_registration_failed() {
+    let manager = create_test_connection_manager();
+    let addr: SocketAddr = "127.0.0.1:56244".parse().expect("addr");
+    let fingerprint = tuliprox_core::model::Fingerprint::new(format!("fp-{addr}"), addr.ip().to_string(), addr);
+    let mut user = ProxyUserCredentials::default();
+    user.username = "shared-cleanup-fence-user".to_string();
+    user.max_connections = 2;
+    let session_token = "tok-shared-cleanup-fence";
+
+    let (_, stale_identity) = manager
+        .user_manager
+        .ensure_user_session_placeholder_with_identity(
+            CreateUserSessionParams {
+                user: &user,
+                session_token,
+                virtual_id: 416,
+                provider: "provider_1",
+                stream_url: "http://provider-1.example/live/416.ts",
+                addr: &addr,
+                connection_permission: UserConnectionPermission::Allowed,
+                connection_kind: Some(crate::ConnectionKind::Normal),
+                socket_bound: false,
+            },
+            None,
+            false,
+        )
+        .await;
+
+    manager
+        .user_manager
+        .update_session_provider_binding(
+            &user.username,
+            session_token,
+            "provider_2".intern(),
+            "http://provider-2.example/live/416.ts".into(),
+        )
+        .await;
+
+    let channel = StreamChannel {
+        virtual_id: 416,
+        title: "channel-416".intern(),
+        shared: true,
+        shared_joined_existing: Some(true),
+        ..make_stream_info("provider_1", "channel-416").channel
+    };
+    manager.add_connection(&addr).await;
+
+    let registration =
+        crate::PlaybackSessionRegistration { identity: stale_identity, enforce_limits: false, grace_admitted: false };
+    let registered = manager
+        .update_connection_with_uid_using_shared_cleanup_and_session_registration(
+            ConnectionParams {
+                meter_uid: 0,
+                username: &user.username,
+                max_connections: user.max_connections,
+                soft_connections: 0,
+                connection_kind: crate::ConnectionKind::Normal,
+                priority: 0,
+                soft_priority: 0,
+                fingerprint: &fingerprint,
+                provider: "provider_1".intern(),
+                stream_channel: &channel,
+                user_agent: std::borrow::Cow::Borrowed("player/1.0"),
+                session_token: Some(session_token),
+            },
+            ConnectionHistoryMode::EmitConnect,
+            SharedCleanupCapability::new(tuliprox_core::model::SharedSubscriberId::from_stream_uid(91)),
+            None,
+            Some(&registration),
+        )
+        .await;
+
+    assert!(registered.display_stream.is_none());
+    assert_eq!(registered.rejection_reason(), Some(ConnectionRejectionReason::RegistrationFailed));
+}

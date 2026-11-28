@@ -20,6 +20,7 @@ impl ActiveUserManager {
         let now = current_time_secs();
         UserSession {
             token: params.session_token.to_string(),
+            playback_id: params.playback_id.map(Arc::from),
             transition_version: 1,
             virtual_id: params.virtual_id,
             provider: params.provider.intern(),
@@ -50,8 +51,16 @@ impl ActiveUserManager {
     }
 
     pub async fn create_user_session(&self, request: CreateUserSessionParams<'_>) -> String {
+        self.create_user_session_with_playback_id(request, None).await
+    }
+
+    pub async fn create_user_session_with_playback_id(
+        &self,
+        request: CreateUserSessionParams<'_>,
+        playback_id: Option<&str>,
+    ) -> String {
         // Without a fence no refresh is ever rejected; the session token is returned either way.
-        self.create_user_session_inner(request, None).await.map_or_else(|token| token, |(token, _)| token)
+        self.create_user_session_inner(request, None, playback_id).await.map_or_else(|token| token, |(token, _)| token)
     }
 
     /// Creates a session, or refreshes the existing one with `session_token`, and returns its token.
@@ -68,7 +77,16 @@ impl ActiveUserManager {
         request: CreateUserSessionParams<'_>,
         fence: Option<(SessionIdentity, Option<&MemberBinding>)>,
     ) -> Option<(String, SessionIdentity)> {
-        self.create_user_session_inner(request, fence).await.ok()
+        self.create_user_session_checked_with_playback_id(request, fence, None).await
+    }
+
+    pub async fn create_user_session_checked_with_playback_id(
+        &self,
+        request: CreateUserSessionParams<'_>,
+        fence: Option<(SessionIdentity, Option<&MemberBinding>)>,
+        playback_id: Option<&str>,
+    ) -> Option<(String, SessionIdentity)> {
+        self.create_user_session_inner(request, fence, playback_id).await.ok()
     }
 
     /// Shared body of the unfenced and fenced session creation. Returns `Err(token)` for a refresh
@@ -81,6 +99,7 @@ impl ActiveUserManager {
         &self,
         request: CreateUserSessionParams<'_>,
         fence: Option<(SessionIdentity, Option<&MemberBinding>)>,
+        playback_id: Option<&str>,
     ) -> Result<(String, SessionIdentity), String> {
         let CreateUserSessionParams {
             user,
@@ -98,6 +117,9 @@ impl ActiveUserManager {
         let stream_log_value = || sanitize_sensitive_info(stream_url);
         let username = user.username.clone();
         let mut user_connections = self.write_connections().await;
+        if fence.is_some() && user_connections.is_token_ended(session_token) {
+            return Err(session_token.to_string());
+        }
         let entry_created = !user_connections.by_key.contains_key(&username);
         let connection_data = user_connections.by_key.entry(username.clone()).or_insert_with(|| {
             debug_if_enabled!("Creating first session for user {username} {}", stream_log_value());
@@ -105,6 +127,7 @@ impl ActiveUserManager {
             let session = Self::new_user_session(&UserSessionParams {
                 change_wakes: &self.deferred_wakes,
                 session_token,
+                playback_id,
                 virtual_id,
                 provider,
                 stream_url,
@@ -138,6 +161,9 @@ impl ActiveUserManager {
                 session.ts = current_time_secs();
                 session.socket_bound = socket_bound;
                 remember_session_addr(session, *addr);
+                if let Some(playback_id) = playback_id {
+                    session.playback_id = Some(Arc::from(playback_id));
+                }
                 Self::bump_session_transition_version(session);
                 session.set_stream_url(stream_url);
                 if &*session.provider != provider {
@@ -205,6 +231,7 @@ impl ActiveUserManager {
         let session = Self::new_user_session(&UserSessionParams {
             change_wakes: &self.deferred_wakes,
             session_token,
+            playback_id,
             virtual_id,
             provider,
             stream_url,
@@ -312,6 +339,22 @@ impl ActiveUserManager {
         users.by_key.get(username)?.sessions.iter().find(|session| session.token == token).map(UserSession::identity)
     }
 
+    /// Member binding of the session stored for `token` when it still has `expected_identity`.
+    /// Returns `None` if the session is ended, gone, or its identity already differs.
+    pub async fn session_member_binding_if_current(
+        &self,
+        username: &str,
+        token: &str,
+        expected_identity: SessionIdentity,
+    ) -> Option<Option<MemberBinding>> {
+        let users = self.connections.read().await;
+        if users.is_token_ended(token) {
+            return None;
+        }
+        let session = users.by_key.get(username)?.sessions.iter().find(|session| session.token == token)?;
+        (session.identity() == expected_identity).then(|| session.member_binding.clone())
+    }
+
     pub async fn media_started_flag(&self, username: &str, token: &str) -> Option<Arc<AtomicBool>> {
         let users = self.connections.read().await;
         users
@@ -366,7 +409,10 @@ impl ActiveUserManager {
 
         if connection_data.max_connections > 0
             && connection_data.sessions[session_index].permission == UserConnectionPermission::GracePeriod
-            && !matches!(connection_data.sessions[session_index].lifecycle, PlaybackLifecycle::PendingProvider { .. })
+            && !matches!(
+                connection_data.sessions[session_index].lifecycle,
+                PlaybackLifecycle::PendingProvider { .. } | PlaybackLifecycle::GraceActive
+            )
         {
             let admission = self.check_connection_admission(username, connection_data);
             connection_data.sessions[session_index].set_permission(admission.permission());
@@ -383,20 +429,49 @@ impl ActiveUserManager {
         self.apply_member_binding(&mut user_connections, username, token, binding);
     }
 
+    /// Atomically binds the failover group member and updates the session's provider + stream URL
+    /// under a single write lock when the session still matches `expected_identity` (both
+    /// `incarnation` and `binding_generation`). Returns the updated identity, or `None` without
+    /// changing any state when the session is ended, missing, or its identity already differs.
+    pub async fn bind_member_and_provider_with_identity(
+        &self,
+        username: &str,
+        token: &str,
+        binding: MemberBinding,
+        provider: Arc<str>,
+        stream_url: Arc<str>,
+        expected_identity: SessionIdentity,
+    ) -> Option<SessionIdentity> {
+        let mut user_connections = self.write_connections().await;
+        if user_connections.is_token_ended(token) {
+            return None;
+        }
+        {
+            let session = user_connections.by_key.get(username)?.sessions.iter().find(|s| s.token == token)?;
+            if session.identity() != expected_identity {
+                return None;
+            }
+        }
+        Self::apply_session_provider_binding(&mut user_connections, username, token, &provider, &stream_url);
+        self.apply_member_binding(&mut user_connections, username, token, binding)
+    }
+
     fn apply_member_binding(
         &self,
         user_connections: &mut super::UserConnectionsWriteGuard<'_>,
         username: &str,
         token: &str,
         binding: MemberBinding,
-    ) {
+    ) -> Option<SessionIdentity> {
         let member_info = binding.to_stream_member_info();
         let mut matched_stream = false;
+        let mut updated_identity = None;
         if let Some(connection_data) = user_connections.by_key.get_mut(username) {
             if let Some(session) = connection_data.sessions.iter_mut().find(|s| s.token == token) {
                 // A member change advances the binding generation, so every fence taken before it
                 // fails; the same binding written again is not a change.
                 session.set_member_binding(binding.clone());
+                updated_identity = Some(session.identity());
             }
             for stream in &mut connection_data.streams {
                 if stream.session_token.as_deref() == Some(token) {
@@ -414,6 +489,7 @@ impl ActiveUserManager {
                 .pending_member_bindings
                 .insert(token.to_string(), (Instant::now() + Duration::from_secs(60), binding));
         }
+        updated_identity
     }
 
     /// Rebinds a legacy HLS group session to a new member and provider in one write, marks a

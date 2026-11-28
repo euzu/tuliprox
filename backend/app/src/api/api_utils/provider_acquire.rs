@@ -1,7 +1,7 @@
 use super::{
-    accepts_requested_stream_url, activate_session_before_stream_open, admission_failure_response, blocks_new_playback,
-    cleanup_failed_detected_catchup_hls, connection_priority_for_kind, create_stream_response_details,
-    detected_catchup_hls_response,
+    accepts_requested_stream_url, activate_session_before_stream_open_with_playback_id, admission_failure_response,
+    blocks_new_playback, cleanup_failed_detected_catchup_hls, connection_priority_for_kind,
+    create_stream_response_details, detected_catchup_hls_response,
     failover_group::{
         acquire_group_member, group_playback_settings, group_representative, group_shared_key, open_failure_class,
         open_group_member, wait_for_user_capacity, GroupOpenRequest, GroupSelectionFailure, GroupSelectionRequest,
@@ -507,9 +507,10 @@ pub(crate) async fn stream_response_with_provider_handle(
     let item_type = stream_channel.item_type;
     let playback_extension = extract_extension_from_url(&initial_stream_url);
     let socket_bound = is_socket_bound_playback_session(item_type, playback_extension);
+    let playback_id = super::effective_playback_id_for_user(&app_state.app_config.config.load(), user, req_headers);
     let mut connection_permission = connection_permission;
     let mut connection_kind = connection_kind;
-    let activation = activate_session_before_stream_open(
+    let activation = activate_session_before_stream_open_with_playback_id(
         app_state,
         SessionActivationRequest {
             fingerprint,
@@ -525,6 +526,7 @@ pub(crate) async fn stream_response_with_provider_handle(
             granted_grace_mode: grace_mode,
             socket_bound,
         },
+        playback_id,
     )
     .await;
     let grace_mode = activation.grace_mode.or(grace_mode);
@@ -559,6 +561,8 @@ pub(crate) async fn stream_response_with_provider_handle(
                 session_token,
                 req_headers,
                 activation.placeholder_transition_version,
+                activation.placeholder_identity,
+                playback_id,
                 is_free_join,
             )
             .await
@@ -582,6 +586,8 @@ pub(crate) async fn stream_response_with_provider_handle(
                 session_token,
                 req_headers,
                 activation.placeholder_transition_version,
+                activation.placeholder_identity,
+                playback_id,
                 is_free_join,
             )
             .await
@@ -727,6 +733,8 @@ pub(crate) async fn stream_response_with_provider_handle(
                 session_token,
                 req_headers,
                 activation.placeholder_transition_version,
+                activation.placeholder_identity,
+                playback_id,
                 false,
             )
             .await
@@ -738,6 +746,9 @@ pub(crate) async fn stream_response_with_provider_handle(
     }
 
     let stream_options = get_stream_options(&app_state.app_config, StreamResponseMode::Stream);
+
+    let mut placeholder_identity = activation.placeholder_identity;
+    let mut bound_member: Option<tuliprox_session::MemberBinding> = None;
 
     // A group started on an MPEG-TS member can fail over at runtime.
     let (mut stream_details, input, stream_url, mut stream_channel, group_runtime) = match &source {
@@ -882,7 +893,7 @@ pub(crate) async fn stream_response_with_provider_handle(
                 }
             }
 
-            let Some(opened) = opened else {
+            let Some(mut opened) = opened else {
                 app_state
                     .active_users
                     .release_unbound_session_reservation(
@@ -940,30 +951,47 @@ pub(crate) async fn stream_response_with_provider_handle(
             // The session plays the member's provider now, not the representative's.
             let member_provider =
                 opened.details.provider_name.clone().unwrap_or_else(|| Arc::clone(&opened.member.input_name));
-            app_state
-                .active_users
-                .bind_member(
-                    &user.username,
-                    session_token,
-                    tuliprox_session::MemberBinding {
-                        group_vid: group.group_vid.get(),
-                        member_vid: opened.member.member_vid.get(),
-                        member_index: opened.index,
-                        input_name: Arc::clone(&opened.member.input_name),
-                        member_title: Arc::clone(&opened.member.title),
-                        provider: Arc::clone(&member_provider),
-                    },
-                )
-                .await;
-            app_state
-                .active_users
-                .update_session_provider_binding(
-                    &user.username,
-                    session_token,
-                    member_provider,
-                    Arc::clone(&opened.url),
-                )
-                .await;
+            let member_binding = tuliprox_session::MemberBinding {
+                group_vid: group.group_vid.get(),
+                member_vid: opened.member.member_vid.get(),
+                member_index: opened.index,
+                input_name: Arc::clone(&opened.member.input_name),
+                member_title: Arc::clone(&opened.member.title),
+                provider: Arc::clone(&member_provider),
+            };
+            if let Some(identity) = placeholder_identity {
+                let Some(updated) = app_state
+                    .active_users
+                    .bind_member_and_provider_with_identity(
+                        &user.username,
+                        session_token,
+                        member_binding.clone(),
+                        member_provider,
+                        Arc::clone(&opened.url),
+                        identity,
+                    )
+                    .await
+                else {
+                    app_state.connection_manager.release_managed_provider_handle(opened.details.provider_handle.take());
+                    return StreamPlaybackOutcome::failure(
+                        stream_admission_rejected_response(StreamAdmissionError::RegistrationRejected, &user.username),
+                        FailureClass::Capacity,
+                    );
+                };
+                placeholder_identity = Some(updated);
+            } else {
+                app_state.active_users.bind_member(&user.username, session_token, member_binding.clone()).await;
+                app_state
+                    .active_users
+                    .update_session_provider_binding(
+                        &user.username,
+                        session_token,
+                        member_provider,
+                        Arc::clone(&opened.url),
+                    )
+                    .await;
+            }
+            bound_member = Some(member_binding);
             let OpenedGroupMember { index, details, input, url, channel, payload, .. } = opened;
             let runtime =
                 (playback.failover.enabled && payload == ProbedPayload::Ts && item_type == PlaylistItemType::Live)
@@ -992,6 +1020,9 @@ pub(crate) async fn stream_response_with_provider_handle(
                             connection_permission,
                             connection_kind,
                             fallback_stream_url: &stream_url,
+                            playback_id,
+                            placeholder_identity,
+                            bound_member: bound_member.as_ref(),
                         })
                         .await,
                     );
@@ -1135,23 +1166,30 @@ pub(crate) async fn stream_response_with_provider_handle(
         let created_media_session = if !is_stream_shared
             && !item_type.is_live()
             && item_type.requires_provider_affinity()
+            && placeholder_identity.is_none()
+            && request_class != Some(PlaybackRequestClass::FollowUp)
             && app_state.active_users.media_started_flag(&user.username, session_token).await.is_none()
         {
             if let Some(provider) = provider_name.as_deref() {
-                app_state
+                let (_, identity) = app_state
                     .active_users
-                    .ensure_user_session_placeholder(crate::api::model::CreateUserSessionParams {
-                        user,
-                        session_token,
-                        virtual_id,
-                        provider,
-                        stream_url: actual_request_url.as_ref(),
-                        addr: &fingerprint.addr,
-                        connection_permission,
-                        connection_kind: Some(connection_kind),
-                        socket_bound,
-                    })
+                    .ensure_user_session_placeholder_with_identity(
+                        crate::api::model::CreateUserSessionParams {
+                            user,
+                            session_token,
+                            virtual_id,
+                            provider,
+                            stream_url: actual_request_url.as_ref(),
+                            addr: &fingerprint.addr,
+                            connection_permission,
+                            connection_kind: Some(connection_kind),
+                            socket_bound,
+                        },
+                        playback_id,
+                        false,
+                    )
                     .await;
+                placeholder_identity = Some(identity);
                 true
             } else {
                 false
@@ -1198,13 +1236,21 @@ pub(crate) async fn stream_response_with_provider_handle(
         let config = app_state.app_config.config.load();
         let burst_secs = config.shared_burst_secs();
 
-        if should_apply_live_edge_trim(item_type, has_custom_video, has_group_runtime, burst_secs) {
+        if should_apply_live_edge_trim(item_type, is_stream_shared, has_custom_video, has_group_runtime, burst_secs) {
             if let Some(stream) = stream_details.stream.take() {
                 stream_details.stream =
                     Some(crate::api::model::LiveEdgeTrimStream::new(stream, Duration::from_secs(burst_secs)).boxed());
             }
         }
         let open_failure = open_failure_class(&stream_details);
+        if let Some(identity) = placeholder_identity {
+            let limits_enabled = config.user_access_control && (user.max_connections > 0 || user.soft_connections > 0);
+            stream_details.session_registration = Some(tuliprox_session::PlaybackSessionRegistration {
+                identity,
+                enforce_limits: limits_enabled && !is_free_join,
+                grace_admitted: connection_permission == UserConnectionPermission::GracePeriod,
+            });
+        }
         let outcome = match create_active_client_stream(crate::api::model::ActiveClientStreamParams {
             stream_details,
             app_state,
@@ -1360,36 +1406,31 @@ pub(crate) async fn stream_response_with_provider_handle(
                         | PlaylistItemType::LocalSeriesInfo
                         | PlaylistItemType::Catchup
                 ) {
-                    let _ = app_state
-                        .active_users
-                        .create_user_session(crate::api::model::CreateUserSessionParams {
-                            user,
-                            session_token,
-                            virtual_id,
-                            provider: &provider,
-                            stream_url: &session_url,
-                            addr: &fingerprint.addr,
-                            connection_permission,
-                            connection_kind: Some(connection_kind),
-                            socket_bound,
-                        })
-                        .await;
-                    if let Some(stream_index) = user_agent_stream_index {
-                        app_state
-                            .active_users
-                            .set_user_agent_stream_index_if_absent(&user.username, session_token, stream_index)
-                            .await;
-                    }
-                    if should_pin_provider {
-                        let reservation_ttl_secs = get_session_reservation_ttl_secs(app_state, item_type);
-                        if reservation_ttl_secs > 0 {
-                            app_state.active_provider.refresh_adaptive_playback_lease(
-                                &provider,
-                                session_token,
-                                PlaybackKind::classify(item_type, playback_extension),
-                                reservation_ttl_secs,
-                            );
-                        }
+                    if let Err(error) = finalize_direct_playback_session(DirectPlaybackSessionCommit {
+                        app_state,
+                        user,
+                        session_token,
+                        virtual_id,
+                        provider: &provider,
+                        session_url: &session_url,
+                        addr: &fingerprint.addr,
+                        connection_permission,
+                        connection_kind,
+                        socket_bound,
+                        placeholder_identity,
+                        bound_member: bound_member.as_ref(),
+                        playback_id,
+                        user_agent_stream_index,
+                        should_pin_provider,
+                        item_type,
+                        playback_extension,
+                    })
+                    .await
+                    {
+                        return StreamPlaybackOutcome::failure(
+                            stream_admission_rejected_response(error, &user.username),
+                            FailureClass::Capacity,
+                        );
                     }
                 }
             }
@@ -1448,6 +1489,86 @@ pub(crate) async fn stream_response_with_provider_handle(
     )
 }
 
+struct DirectPlaybackSessionCommit<'a> {
+    app_state: &'a Arc<AppState>,
+    user: &'a ProxyUserCredentials,
+    session_token: &'a str,
+    virtual_id: u32,
+    provider: &'a Arc<str>,
+    session_url: &'a str,
+    addr: &'a std::net::SocketAddr,
+    connection_permission: UserConnectionPermission,
+    connection_kind: crate::api::model::ConnectionKind,
+    socket_bound: bool,
+    placeholder_identity: Option<tuliprox_session::SessionIdentity>,
+    bound_member: Option<&'a tuliprox_session::MemberBinding>,
+    playback_id: Option<&'a str>,
+    user_agent_stream_index: Option<u64>,
+    should_pin_provider: bool,
+    item_type: PlaylistItemType,
+    playback_extension: Option<&'a str>,
+}
+
+async fn finalize_direct_playback_session(params: DirectPlaybackSessionCommit<'_>) -> Result<(), StreamAdmissionError> {
+    let DirectPlaybackSessionCommit {
+        app_state,
+        user,
+        session_token,
+        virtual_id,
+        provider,
+        session_url,
+        addr,
+        connection_permission,
+        connection_kind,
+        socket_bound,
+        placeholder_identity,
+        bound_member,
+        playback_id,
+        user_agent_stream_index,
+        should_pin_provider,
+        item_type,
+        playback_extension,
+    } = params;
+    let session_params = crate::api::model::CreateUserSessionParams {
+        user,
+        session_token,
+        virtual_id,
+        provider: provider.as_ref(),
+        stream_url: session_url,
+        addr,
+        connection_permission,
+        connection_kind: Some(connection_kind),
+        socket_bound,
+    };
+    if let Some(identity) = placeholder_identity {
+        if app_state
+            .active_users
+            .create_user_session_checked_with_playback_id(session_params, Some((identity, bound_member)), playback_id)
+            .await
+            .is_none()
+        {
+            return Err(StreamAdmissionError::RegistrationRejected);
+        }
+    } else {
+        let _ = app_state.active_users.create_user_session_with_playback_id(session_params, playback_id).await;
+    }
+    if let Some(stream_index) = user_agent_stream_index {
+        app_state.active_users.set_user_agent_stream_index_if_absent(&user.username, session_token, stream_index).await;
+    }
+    if should_pin_provider {
+        let reservation_ttl_secs = get_session_reservation_ttl_secs(app_state, item_type);
+        if reservation_ttl_secs > 0 {
+            app_state.active_provider.refresh_adaptive_playback_lease(
+                provider,
+                session_token,
+                PlaybackKind::classify(item_type, playback_extension),
+                reservation_ttl_secs,
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Releases an unbound session reservation and produces the standard exhausted response,
 /// either suppressing reentry or returning the user connections exhausted custom video.
 pub(crate) async fn release_reservation_and_exhausted_response(
@@ -1486,16 +1607,21 @@ pub(crate) fn stream_details_has_custom_video(details: &crate::api::model::Strea
 
 /// Determines whether a stream qualifies for live edge startup trimming.
 ///
-/// Trimming applies only to raw live streams (not adaptive HLS/DASH, VOD, series or catch-up),
-/// without custom video substitution, without a failover group runtime (group streams are trimmed
-/// by the splice aligner instead), and with a non-zero burst target.
+/// Trimming applies only to shared raw live streams (not direct streams, adaptive HLS/DASH, VOD,
+/// series or catch-up), without custom video substitution, without a failover group runtime (group
+/// streams are trimmed by the splice aligner instead), and with a non-zero burst target.
 pub(crate) fn should_apply_live_edge_trim(
     item_type: PlaylistItemType,
+    is_stream_shared: bool,
     has_custom_video: bool,
     has_group_runtime: bool,
     shared_burst_secs: u64,
 ) -> bool {
-    item_type == PlaylistItemType::Live && !has_custom_video && !has_group_runtime && shared_burst_secs > 0
+    item_type == PlaylistItemType::Live
+        && is_stream_shared
+        && !has_custom_video
+        && !has_group_runtime
+        && shared_burst_secs > 0
 }
 
 #[cfg(test)]
@@ -1505,24 +1631,232 @@ mod tests {
 
     #[test]
     fn test_should_apply_live_edge_trim_matrix() {
-        // Base accepting case: Live, no custom video, no group runtime, burst > 0
-        assert!(should_apply_live_edge_trim(PlaylistItemType::Live, false, false, 3));
+        // Base accepting case: Live, shared, no custom video, no group runtime, burst > 0
+        assert!(should_apply_live_edge_trim(PlaylistItemType::Live, true, false, false, 3));
+
+        // Isolate is_stream_shared == false: direct streams must reject
+        assert!(!should_apply_live_edge_trim(PlaylistItemType::Live, false, false, false, 3));
 
         // Isolate item_type: non-Live variants must reject
-        assert!(!should_apply_live_edge_trim(PlaylistItemType::LiveHls, false, false, 3));
-        assert!(!should_apply_live_edge_trim(PlaylistItemType::LiveDash, false, false, 3));
-        assert!(!should_apply_live_edge_trim(PlaylistItemType::LiveUnknown, false, false, 3));
-        assert!(!should_apply_live_edge_trim(PlaylistItemType::Video, false, false, 3));
-        assert!(!should_apply_live_edge_trim(PlaylistItemType::Series, false, false, 3));
-        assert!(!should_apply_live_edge_trim(PlaylistItemType::Catchup, false, false, 3));
+        assert!(!should_apply_live_edge_trim(PlaylistItemType::LiveHls, true, false, false, 3));
+        assert!(!should_apply_live_edge_trim(PlaylistItemType::LiveDash, true, false, false, 3));
+        assert!(!should_apply_live_edge_trim(PlaylistItemType::LiveUnknown, true, false, false, 3));
+        assert!(!should_apply_live_edge_trim(PlaylistItemType::Video, true, false, false, 3));
+        assert!(!should_apply_live_edge_trim(PlaylistItemType::Series, true, false, false, 3));
+        assert!(!should_apply_live_edge_trim(PlaylistItemType::Catchup, true, false, false, 3));
 
         // Isolate custom video: must reject
-        assert!(!should_apply_live_edge_trim(PlaylistItemType::Live, true, false, 3));
+        assert!(!should_apply_live_edge_trim(PlaylistItemType::Live, true, true, false, 3));
 
         // Isolate group runtime: must reject (group streams trimmed by splice aligner)
-        assert!(!should_apply_live_edge_trim(PlaylistItemType::Live, false, true, 3));
+        assert!(!should_apply_live_edge_trim(PlaylistItemType::Live, true, false, true, 3));
 
         // Isolate burst_secs == 0: must reject
-        assert!(!should_apply_live_edge_trim(PlaylistItemType::Live, false, false, 0));
+        assert!(!should_apply_live_edge_trim(PlaylistItemType::Live, true, false, false, 0));
+    }
+
+    fn pcr_burst(video_pid: u16) -> Vec<u8> {
+        use crate::api::api_utils::tests::group_playback_support::member_pcr_gop;
+
+        let mut burst = Vec::new();
+        for pcr_secs in 0..=5 {
+            burst.extend(member_pcr_gop(video_pid, pcr_secs, 2));
+        }
+        burst
+    }
+
+    async fn open_plain_live_ts_response(
+        env: &crate::api::api_utils::tests::group_playback_support::GroupPlaybackEnv,
+        session_token: &str,
+        port: u16,
+    ) -> axum::response::Response {
+        let origin_url = format!("http://{}/live/viewer/secret/101.ts", env.origins["solis"].addr);
+        let input = env.app_state.app_config.get_input_by_name(&"solis".intern()).expect("solis input");
+        let mut user = ProxyUserCredentials::default();
+        user.username = "viewer".to_string();
+        user.password = "secret".to_string();
+        user.max_connections = 2;
+        user.proxy = shared::model::ProxyType::Reverse(None);
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        let fingerprint = Fingerprint::new(format!("fp-{port}"), "127.0.0.1".to_string(), addr);
+        env.app_state.active_users.add_connection(&addr).await;
+        let stream_channel = StreamChannel {
+            target_id: env.target.id,
+            virtual_id: 9001,
+            group_virtual_id: None,
+            provider_id: 101,
+            input_name: Arc::clone(&input.name),
+            item_type: PlaylistItemType::Live,
+            cluster: shared::model::XtreamCluster::Live,
+            group: "General".intern(),
+            title: "Live TS".intern(),
+            url: origin_url.as_str().intern(),
+            shared: false,
+            shared_joined_existing: None,
+            shared_stream_id: None,
+            technical: None,
+            epg_channel_id: None,
+            epg_reference_ts: None,
+            upstream_user_agent: None,
+        };
+        crate::api::api_utils::streaming::stream_response(
+            &fingerprint,
+            &env.app_state,
+            session_token,
+            None,
+            stream_channel,
+            PlaybackSource::Single { input: &input, stream_url: &origin_url },
+            None,
+            &HeaderMap::new(),
+            &env.target,
+            &user,
+            UserConnectionPermission::Allowed,
+            crate::api::model::ConnectionKind::Normal,
+            false,
+            None,
+            false,
+            false,
+        )
+        .await
+        .into_response()
+    }
+
+    #[tokio::test]
+    async fn test_direct_live_ts_stream_delivers_startup_burst_without_hold() {
+        use crate::api::api_utils::tests::group_playback_support::{
+            first_keyframe_pcr, has_pid, read_body_until, FakeOriginMode, GroupPlaybackEnv,
+        };
+
+        const VIDEO_PID: u16 = 0x200;
+        let env = GroupPlaybackEnv::builder(&["solis"])
+            .origin_mode("solis", FakeOriginMode::TsThenStall(pcr_burst(VIDEO_PID)))
+            .build()
+            .await;
+
+        let started = tokio::time::Instant::now();
+        let response = open_plain_live_ts_response(&env, "direct-live-burst", 55201).await;
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+
+        let (body, ended) = read_body_until(response, Duration::from_secs(2), |read| has_pid(read, VIDEO_PID)).await;
+        let elapsed = started.elapsed();
+
+        assert!(has_pid(&body, VIDEO_PID), "direct live TS stream must deliver the startup burst without holding");
+        assert!(!ended, "origin remains open while stalled after the burst");
+        assert!(
+            elapsed < Duration::from_millis(400),
+            "direct live TS stream must deliver first bytes before the settle window (elapsed: {elapsed:?})"
+        );
+        assert_eq!(
+            first_keyframe_pcr(&body, VIDEO_PID),
+            Some(0),
+            "direct live TS stream must keep the provider burst starting at GOP 0"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_shared_live_ts_stream_holds_startup_burst() {
+        use crate::api::api_utils::tests::group_playback_support::{read_body_until, FakeOriginMode, GroupPlaybackEnv};
+
+        const VIDEO_PID: u16 = 0x200;
+        let env = GroupPlaybackEnv::builder(&["solis"])
+            .share_ts()
+            .origin_mode("solis", FakeOriginMode::TsThenStall(pcr_burst(VIDEO_PID)))
+            .build()
+            .await;
+
+        let response = open_plain_live_ts_response(&env, "shared-live-burst", 55202).await;
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+
+        let (body, ended) = read_body_until(response, Duration::from_millis(500), |read| !read.is_empty()).await;
+        assert!(body.is_empty(), "shared live TS stream must hold stalled startup burst past the settle window");
+        assert!(!ended, "shared live TS stream must stay open while holding the startup burst");
+    }
+
+    #[tokio::test]
+    async fn direct_vod_rejected_fence_skips_side_effects_and_leaves_winner_intact() {
+        let app_state = crate::api::api_utils::tests::create_test_app_state();
+        let provider_name: Arc<str> = "local_media".intern();
+        let mut user = ProxyUserCredentials::default();
+        user.username = "vod-fence-user".to_string();
+        user.max_connections = 2;
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], 55_240));
+        let session_token = "tok-vod-fence";
+        let initial_url = "http://provider-1.example/movie/101.mp4";
+        let winning_url = "http://provider-1.example/movie/winner.mp4";
+
+        let (_, stale_identity) = app_state
+            .active_users
+            .ensure_user_session_placeholder_with_identity(
+                crate::api::model::CreateUserSessionParams {
+                    user: &user,
+                    session_token,
+                    virtual_id: 101,
+                    provider: provider_name.as_ref(),
+                    stream_url: initial_url,
+                    addr: &addr,
+                    connection_permission: UserConnectionPermission::Allowed,
+                    connection_kind: Some(crate::api::model::ConnectionKind::Normal),
+                    socket_bound: false,
+                },
+                Some("pb-vod"),
+                false,
+            )
+            .await;
+
+        app_state
+            .active_users
+            .create_user_session_with_playback_id(
+                crate::api::model::CreateUserSessionParams {
+                    user: &user,
+                    session_token,
+                    virtual_id: 101,
+                    provider: "provider_winner",
+                    stream_url: winning_url,
+                    addr: &addr,
+                    connection_permission: UserConnectionPermission::Allowed,
+                    connection_kind: Some(crate::api::model::ConnectionKind::Normal),
+                    socket_bound: false,
+                },
+                Some("pb-vod"),
+            )
+            .await;
+
+        let result = finalize_direct_playback_session(DirectPlaybackSessionCommit {
+            app_state: &app_state,
+            user: &user,
+            session_token,
+            virtual_id: 101,
+            provider: &provider_name,
+            session_url: initial_url,
+            addr: &addr,
+            connection_permission: UserConnectionPermission::Allowed,
+            connection_kind: crate::api::model::ConnectionKind::Normal,
+            socket_bound: false,
+            placeholder_identity: Some(stale_identity),
+            bound_member: None,
+            playback_id: Some("pb-vod"),
+            user_agent_stream_index: Some(3),
+            should_pin_provider: true,
+            item_type: PlaylistItemType::Video,
+            playback_extension: Some("mp4"),
+        })
+        .await;
+
+        assert!(
+            matches!(result, Err(StreamAdmissionError::RegistrationRejected)),
+            "stale VOD fence must reject with RegistrationRejected"
+        );
+        let winning_session = app_state
+            .active_users
+            .get_user_session(&user.username, session_token)
+            .await
+            .expect("winning session must remain alive");
+        assert_eq!(winning_session.provider.as_ref(), "provider_winner");
+        assert_eq!(winning_session.stream_url.as_ref(), winning_url);
+        assert_eq!(winning_session.user_agent_stream_index, None);
+        assert!(
+            !app_state.active_provider.should_reuse_playback_provider(session_token, &provider_name),
+            "rejected VOD fence must not refresh provider lease"
+        );
     }
 }
