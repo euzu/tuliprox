@@ -1833,6 +1833,26 @@
   (`family's.m3u`) are handled correctly; bulk edits keep committed overrides when the group placement fails and
   offer a retry of the placement only.
 
+- **Channel switch with instant grace answered 503.** With `grace.mode: instant`, a channel switch of a user at the
+  connection limit got `503` instead of replacing the running channel: a refresh of the new session at the limit
+  marked its grace as exhausted, and the stream registration then rejected the session. A grace-active session now
+  keeps its grace permission until the grace window resolves.
+
+- **Playback session fences for concurrent requests.** A request that lost a race against a newer request of the
+  same session (channel or member switch, playback id replacement) no longer overwrites or ends that session: a
+  rejected catch-up refresh keeps the winner's session and provider reservation, a failover group member bind writes
+  member, provider and URL in one fenced step, shared streams and direct VOD answers check the same fence, and a
+  shared join of a session bound to a group member is accepted. The slot that a playback id replacement frees is kept
+  for the reconnect instead of being given to a soft stream first.
+
+- **Explorer group placement keeps stored groups.** The automatic placement of a new group after a bulk edit kept
+  only the groups visible in the catalog and dropped other stored names from `source.yml`; it now keeps every stored
+  group in its order and moves an already stored destination group below the selected group.
+
+- **Container extension ledger survives read errors.** A ledger file that could not be read (for example a
+  permission error) was replaced by an empty ledger in the next sampling run; that run is now skipped and the learned
+  extensions stay. A damaged file still starts a new ledger.
+
 - **Direct live streams start at once again.** Since the live edge trim, every live MPEG-TS stream was held until
   the provider's start-up burst was over (up to 5 seconds), which slowed down channel switching. The start trim now
   applies only to shared live streams and failover groups; a direct stream passes through immediately and keeps the

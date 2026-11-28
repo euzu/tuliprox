@@ -230,6 +230,21 @@ impl ActiveUserManager {
         .await;
     }
 
+    /// `(normal, soft)` counted connections and the per-stream kinds of one user, ordered by
+    /// stream uid. Tests assert the exact accounting a playback-id replacement leaves behind.
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn connection_accounting_for_test(
+        &self,
+        username: &str,
+    ) -> Option<(u32, u16, Vec<(u32, ConnectionKind)>)> {
+        let connections = self.connections.read().await;
+        connections.by_key.get(username).map(|data| {
+            let mut stream_kinds = data.stream_kinds.iter().map(|(uid, kind)| (*uid, *kind)).collect::<Vec<_>>();
+            stream_kinds.sort_unstable_by_key(|(uid, _)| *uid);
+            (data.counts.normal, data.counts.soft, stream_kinds)
+        })
+    }
+
     pub(crate) async fn pending_provider_release(&self, username: &str) -> Option<ProviderReleaseSnapshot> {
         self.pending_provider_releases.lock().await.get(username).cloned()
     }
@@ -412,6 +427,28 @@ impl ActiveUserManager {
                 Self::mark_session_committed(session, ConnectionKind::Normal);
             }
         }
+    }
+
+    /// Counts the admitted reconnect's slot while promotions run and returns the kind to hand
+    /// back afterwards. Without a reservation the promotions would offer the capacity this
+    /// replacement just released to a soft stream before the reconnect can register. An already
+    /// counted session holds its slot inside `counts`, so it is not reserved twice.
+    fn reserve_reconnect_slot(
+        connection_data: &mut UserConnectionData,
+        admission: ConnectionAdmission,
+        use_session_admission: bool,
+        session_token: Option<&str>,
+    ) -> Option<ConnectionKind> {
+        let kind = admission.kind().filter(|_| admission.permission() == UserConnectionPermission::Allowed)?;
+        let session_already_counted = use_session_admission
+            && session_token.is_some_and(|token| {
+                connection_data.sessions.iter().any(|session| session.token == token && session.lifecycle.is_counted())
+            });
+        if session_already_counted {
+            return None;
+        }
+        connection_data.increment_kind(kind);
+        Some(kind)
     }
 
     pub(super) fn collect_promotions_after_capacity_release(
@@ -690,6 +727,7 @@ impl ActiveUserManager {
             let mut promotions = Vec::new();
             let mut divergence_snapshot = None;
             let mut admission = ConnectionAdmission::allowed(Some(ConnectionKind::Normal));
+            let mut released_capacity = false;
 
             if let Some(connection_data) = user_connections.by_key.get_mut(username) {
                 for session in &connection_data.sessions {
@@ -751,12 +789,10 @@ impl ActiveUserManager {
                     touched_addrs.push(stream.addr);
                 }
 
-                if !raw_removed_streams.is_empty() || !matched_session_tokens.is_empty() {
-                    if connection_data.connections == 0 && connection_data.streams.is_empty() {
-                        connection_data.granted_grace = false;
-                        connection_data.grace_ts = 0;
-                    }
-                    promotions = Self::collect_promotions_after_capacity_release(connection_data);
+                released_capacity = !raw_removed_streams.is_empty() || !matched_session_tokens.is_empty();
+                if released_capacity && connection_data.connections == 0 && connection_data.streams.is_empty() {
+                    connection_data.granted_grace = false;
+                    connection_data.grace_ts = 0;
                 }
             }
 
@@ -802,6 +838,16 @@ impl ActiveUserManager {
                                 session.playback_id = Some(Arc::from(playback_id));
                             }
                         }
+                    }
+                }
+                if released_capacity {
+                    // Promotions run after the reconnect's decision and only over the capacity
+                    // the reconnect leaves free; the released slot belongs to the reconnect.
+                    let reserved_kind =
+                        Self::reserve_reconnect_slot(connection_data, admission, use_session_admission, session_token);
+                    promotions = Self::collect_promotions_after_capacity_release(connection_data);
+                    if let Some(kind) = reserved_kind {
+                        connection_data.decrement_kind(kind);
                     }
                 }
             }

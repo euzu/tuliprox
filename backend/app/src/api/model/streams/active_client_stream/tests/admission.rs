@@ -1133,3 +1133,91 @@ async fn test_user_grace_failure_reentry_suppression_terminates_quietly() {
         "session lifecycle should be Expired after reentry-suppressed grace failure"
     );
 }
+
+#[tokio::test]
+async fn shared_cleanup_registration_with_stale_identity_is_rejected() {
+    let app_state = create_test_app_state_with_stream_config(StreamConfig::default());
+    let mut user = create_test_user("shared-stale-user");
+    user.max_connections = 2;
+    let addr: std::net::SocketAddr = "127.0.0.1:55231".parse().unwrap();
+    let fingerprint = create_test_fingerprint(addr);
+    let session_token = "tok-shared-stale";
+    let provider_name = "provider_1".intern();
+    let stream_url = "http://provider-1.example/live/shared_stale.ts";
+
+    app_state.active_users.add_connection(&addr).await;
+    let (_, stale_identity) = app_state
+        .active_users
+        .ensure_user_session_placeholder_with_identity(
+            CreateUserSessionParams {
+                user: &user,
+                session_token,
+                virtual_id: 42,
+                provider: provider_name.as_ref(),
+                stream_url,
+                addr: &addr,
+                connection_permission: UserConnectionPermission::Allowed,
+                connection_kind: Some(crate::api::model::ConnectionKind::Normal),
+                socket_bound: false,
+            },
+            None,
+            false,
+        )
+        .await;
+
+    // Concurrent provider switch advances binding_generation so stale_identity is invalidated.
+    app_state
+        .active_users
+        .update_session_provider_binding(
+            &user.username,
+            session_token,
+            "provider_2".intern(),
+            "http://provider-2.example/live/shared_stale.ts".into(),
+        )
+        .await;
+
+    let subscriber_id =
+        tuliprox_core::model::SharedSubscriberId::from_stream_uid(app_state.connection_manager.next_stream_uid());
+    let pending_cleanup = tuliprox_session::SharedStreamManager::reserve_subscriber_cleanup(
+        &app_state.connection_manager,
+        subscriber_id,
+        addr,
+    )
+    .await
+    .expect("reserve shared cleanup");
+
+    let mut stream_details = StreamDetails::from_stream(
+        futures::stream::pending::<Result<bytes::Bytes, crate::api::model::StreamError>>().boxed(),
+        GracePeriodOptions::default(),
+    );
+    stream_details.provider_name = Some(provider_name);
+    stream_details.shared_subscriber_id = Some(pending_cleanup.capability());
+    stream_details.session_registration = Some(tuliprox_session::PlaybackSessionRegistration {
+        identity: stale_identity,
+        enforce_limits: false,
+        grace_admitted: false,
+    });
+
+    let stream_channel = create_test_shared_stream_channel(42, stream_url);
+    let result = create_active_client_stream(ActiveClientStreamParams {
+        stream_details,
+        app_state: &app_state,
+        user: &user,
+        connection_permission: UserConnectionPermission::Allowed,
+        connection_kind: crate::api::model::ConnectionKind::Normal,
+        fingerprint: &fingerprint,
+        stream_channel,
+        socket_bound: false,
+        session_token: Some(session_token),
+        req_headers: &HeaderMap::new(),
+        meter_uid: 0,
+        meter_stream: false,
+        group_failover: None,
+    })
+    .await;
+
+    assert!(
+        matches!(result, Err(super::super::StreamAdmissionError::RegistrationRejected)),
+        "shared cleanup registration with stale identity must reject with RegistrationRejected"
+    );
+}

@@ -8,8 +8,7 @@ use crate::{
             identity::{item_override_id, CatalogGeneration, GroupOrderUpdate, Id},
             image_preview::ImagePreview,
             sidebar::{
-                handle_group_order_save_result, insert_group_after, merge_group_order, target_group_cluster,
-                GroupOrderSaveOutcome,
+                handle_group_order_save_result, placement_group_order, target_group_cluster, GroupOrderSaveOutcome,
             },
         },
         DropDownOption, DropDownSelection, FieldLabel, IconButton, Select, TextButton,
@@ -471,7 +470,7 @@ pub fn placement_retry_order(
     new_group: &str,
     anchor_group: &str,
 ) -> Vec<String> {
-    insert_group_after(&merge_group_order(stored, current), new_group, anchor_group)
+    placement_group_order(stored, current, new_group, anchor_group)
 }
 
 /// Returns `(new_group, anchor_group)` when a target-scope bulk edit sets `group` to a name that
@@ -759,8 +758,8 @@ pub fn BulkEditPanel(props: &BulkEditPanelProps) -> Html {
                             match services.playlist.get_group_order(&target_name, cluster).await {
                                 Ok(dto_opt) => {
                                     let stored = dto_opt.map(|dto| dto.groups).unwrap_or_default();
-                                    let merged = merge_group_order(&stored, &existing_groups);
-                                    let next_order = insert_group_after(&merged, &new_group, &anchor_group);
+                                    let next_order =
+                                        placement_group_order(&stored, &existing_groups, &new_group, &anchor_group);
                                     let req = TargetGroupOrderSaveRequest {
                                         target: target_name.clone(),
                                         cluster,

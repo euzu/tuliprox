@@ -87,6 +87,66 @@ fn insert_group_after_places_new_group_directly_after_anchor() {
 }
 
 #[test]
+fn placement_group_order_keeps_stored_only_group_in_place() {
+    let stored = vec![s("Sports"), s("Kids"), s("News")];
+    let current = vec![s("Sports"), s("News"), s("Movies")];
+    assert_eq!(
+        placement_group_order(&stored, &current, "Documentaries", "Sports"),
+        vec![s("Sports"), s("Documentaries"), s("Kids"), s("News"), s("Movies")]
+    );
+}
+
+#[test]
+fn placement_group_order_preserves_relative_order_of_stored_entries() {
+    let stored = vec![s("News"), s("Sports"), s("Kids"), s("Series")];
+    let current = vec![s("Series"), s("Kids"), s("Sports"), s("News")];
+    assert_eq!(
+        placement_group_order(&stored, &current, "Documentaries", "News"),
+        vec![s("News"), s("Documentaries"), s("Sports"), s("Kids"), s("Series")]
+    );
+}
+
+#[test]
+fn placement_group_order_moves_destination_already_stored_after_anchor() {
+    let stored = vec![s("Movies"), s("Sports"), s("Kids"), s("News")];
+    let current = vec![s("Movies"), s("Sports"), s("Kids"), s("News")];
+    assert_eq!(
+        placement_group_order(&stored, &current, "Kids", "Movies"),
+        vec![s("Movies"), s("Kids"), s("Sports"), s("News")]
+    );
+}
+
+#[test]
+fn placement_group_order_inserts_absent_destination_after_anchor() {
+    let stored = vec![s("News"), s("Sports")];
+    let current = vec![s("News"), s("Sports"), s("Movies")];
+    assert_eq!(
+        placement_group_order(&stored, &current, "Documentaries", "News"),
+        vec![s("News"), s("Documentaries"), s("Sports"), s("Movies")]
+    );
+}
+
+#[test]
+fn placement_group_order_places_destination_at_end_when_anchor_absent() {
+    let stored = vec![s("News"), s("Sports")];
+    let current = vec![s("News"), s("Sports"), s("Movies")];
+    assert_eq!(
+        placement_group_order(&stored, &current, "Documentaries", "Missing"),
+        vec![s("News"), s("Sports"), s("Movies"), s("Documentaries")]
+    );
+}
+
+#[test]
+fn placement_group_order_removes_duplicates_from_stored_and_appends_remaining_current() {
+    let stored = vec![s("News"), s("Sports"), s("News")];
+    let current = vec![s("Sports"), s("Movies"), s("Movies")];
+    assert_eq!(
+        placement_group_order(&stored, &current, "Documentaries", "Sports"),
+        vec![s("News"), s("Sports"), s("Documentaries"), s("Movies")]
+    );
+}
+
+#[test]
 fn reorder_categories_groups_updates_only_target_cluster_and_preserves_unlisted() {
     let categories = UiPlaylistCategories {
         live: Some(vec![make_group("A", 1), make_group("B", 2), make_group("C", 3)]),

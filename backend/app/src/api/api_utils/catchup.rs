@@ -130,7 +130,9 @@ pub(super) async fn detected_catchup_hls_response(
             .create_user_session_checked_with_playback_id(session_params, Some((identity, bound_member)), playback_id)
             .await
         else {
-            cleanup_failed_detected_catchup_hls(app_state, &mut stream_details, &user.username, session_token).await;
+            // Fence rejected: a concurrent writer already owns this session token, so release
+            // only this request's provider handle and leave the winning session/reservation intact.
+            app_state.connection_manager.release_managed_provider_handle(stream_details.provider_handle.take());
             return super::stream_admission_rejected_response(
                 crate::api::model::StreamAdmissionError::RegistrationRejected,
                 &user.username,

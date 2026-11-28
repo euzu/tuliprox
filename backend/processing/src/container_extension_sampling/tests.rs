@@ -1,6 +1,6 @@
 use super::{
     run_sampling, sample_container_extensions, sampling_candidates, ContainerExtensionLedger, ContainerExtensionPortal,
-    SamplingAnswer, SamplingLimits, CONTAINER_EXTENSION_LEDGER_FILE,
+    LedgerLoadError, SamplingAnswer, SamplingLimits, CONTAINER_EXTENSION_LEDGER_FILE,
 };
 use crate::container_extension_sampling::SamplingReport;
 use arc_swap::{ArcSwap, ArcSwapOption};
@@ -364,7 +364,30 @@ async fn a_missing_ledger_is_empty_and_a_damaged_one_is_reported() {
     assert!(ContainerExtensionLedger::load(&path).await.expect("a missing ledger is empty").is_empty());
 
     std::fs::write(&path, b"{ not json").expect("damaged ledger");
-    assert!(ContainerExtensionLedger::load(&path).await.is_err(), "a damaged ledger is reported, not silently used");
+    let err = ContainerExtensionLedger::load(&path).await.expect_err("a damaged ledger is reported");
+    assert!(
+        matches!(err, LedgerLoadError::Unparsable(..)),
+        "a damaged ledger is reported as Unparsable, not silently used"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn load_distinguishes_unreadable_and_unparsable_ledger_errors() {
+    let dir = scratch_dir("load-distinction");
+    let path = dir.join(CONTAINER_EXTENSION_LEDGER_FILE);
+
+    // Unreadable (directory)
+    std::fs::create_dir(&path).expect("create dir at ledger path");
+    let err = ContainerExtensionLedger::load(&path).await.expect_err("reading directory as file must fail");
+    assert!(matches!(err, LedgerLoadError::Unreadable(..)), "directory path must return Unreadable error");
+    std::fs::remove_dir(&path).expect("remove dir");
+
+    // Unparsable
+    std::fs::write(&path, b"{ invalid json").expect("write invalid json");
+    let err = ContainerExtensionLedger::load(&path).await.expect_err("invalid json must fail");
+    assert!(matches!(err, LedgerLoadError::Unparsable(..)), "corrupted content must return Unparsable error");
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -397,7 +420,10 @@ fn sampling_input(input_type: InputType, enabled: bool, url: &str) -> ConfigInpu
 
 fn test_app_config(config_path: &Path) -> Arc<AppConfig> {
     Arc::new(AppConfig {
-        config: Arc::new(ArcSwap::from_pointee(Config::default())),
+        config: Arc::new(ArcSwap::from_pointee(Config {
+            storage_dir: config_path.display().to_string(),
+            ..Config::default()
+        })),
         sources: Arc::new(ArcSwap::from_pointee(SourcesConfig::default())),
         hdhomerun: Arc::new(ArcSwapOption::default()),
         plugins: Arc::default(),
@@ -501,4 +527,182 @@ async fn the_report_counts_every_answer_exactly_once() {
         SamplingReport { candidates: 3, calls: 3, resolved: 1, refused: 1, failed: 1, ..SamplingReport::default() }
     );
     assert_eq!(ledger.get(1), Some("mkv"));
+}
+
+#[tokio::test]
+async fn an_unreadable_ledger_path_leaves_file_content_and_published_map_unchanged_after_sampling() {
+    use shared::utils::{
+        clear_sampled_container_extensions, publish_sampled_container_extensions, sampled_container_extension,
+    };
+    use std::collections::HashMap;
+    use tuliprox_repository::{
+        stalker_generation_repository::{save_active_manifest, ClusterFiles, StalkerActiveManifest},
+        stalker_repository::{ensure_stalker_storage_path, get_stalker_file_path, persist_stalker_items},
+    };
+
+    let dir = scratch_dir("unreadable-ledger");
+    let app_config = test_app_config(&dir);
+    let http = reqwest::Client::new();
+    let maintenance = MaintenanceRegistry::in_memory();
+    let cancel = CancellationToken::new();
+    let mut input = sampling_input(InputType::Stalker, true, "http://portal.example/stalker_portal/c/");
+    input.name = "unreadable-portal".into();
+
+    let storage = ensure_stalker_storage_path(&app_config, &input.name).await.expect("stalker storage");
+    let item = StalkerPlaylistItem {
+        stream_id: 101,
+        stream_kind: StalkerStreamKind::Movie,
+        cmd: "ffmpeg http://portal/101".into(),
+        container_extension: Some("mkv".into()),
+        ..StalkerPlaylistItem::default()
+    };
+    persist_stalker_items(&app_config, &storage, StalkerStreamKind::Movie, &[item]).await.expect("persist items");
+    let portal_url = input.resolve_url(&input.url).expect("portal url");
+    let fingerprint = input.stalker.as_ref().expect("stalker config").identity_fingerprint(portal_url.as_ref());
+    let mut manifest = StalkerActiveManifest::empty(fingerprint);
+    manifest.vod =
+        Some(ClusterFiles { generation: 1, data: get_stalker_file_path(&storage, StalkerStreamKind::Movie) });
+    save_active_manifest(&storage, &manifest).await.expect("save manifest");
+
+    let ledger_path = storage.join(CONTAINER_EXTENSION_LEDGER_FILE);
+    let mut initial_ledger = ContainerExtensionLedger::default();
+    initial_ledger.insert(101, "mkv");
+    initial_ledger.store(&ledger_path).await.expect("store initial ledger");
+    let initial_content = tokio::fs::read(&ledger_path).await.expect("read initial content");
+
+    publish_sampled_container_extensions(Arc::clone(&input.name), HashMap::from([(101, Arc::from("mkv"))]));
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&ledger_path, std::fs::Permissions::from_mode(0o000)).expect("chmod 000");
+    }
+
+    let report = sample_container_extensions(&app_config, &http, &input, &maintenance, &cancel, None)
+        .await
+        .expect("sampling with unreadable ledger returns Ok(None)");
+    assert_eq!(report, None);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&ledger_path, std::fs::Permissions::from_mode(0o644)).expect("chmod 644");
+    }
+
+    let content_after = tokio::fs::read(&ledger_path).await.expect("read content after");
+    assert_eq!(content_after, initial_content, "file content must remain unchanged");
+    assert_eq!(
+        sampled_container_extension(&input.name, 101),
+        Some(Arc::from("mkv")),
+        "published map must remain unchanged"
+    );
+
+    clear_sampled_container_extensions(&input.name);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn an_unreadable_directory_ledger_path_leaves_published_map_unchanged_after_sampling() {
+    use shared::utils::{
+        clear_sampled_container_extensions, publish_sampled_container_extensions, sampled_container_extension,
+    };
+    use std::collections::HashMap;
+    use tuliprox_repository::{
+        stalker_generation_repository::{save_active_manifest, ClusterFiles, StalkerActiveManifest},
+        stalker_repository::{ensure_stalker_storage_path, get_stalker_file_path, persist_stalker_items},
+    };
+
+    let dir = scratch_dir("directory-ledger");
+    let app_config = test_app_config(&dir);
+    let http = reqwest::Client::new();
+    let maintenance = MaintenanceRegistry::in_memory();
+    let cancel = CancellationToken::new();
+    let mut input = sampling_input(InputType::Stalker, true, "http://portal.example/stalker_portal/c/");
+    input.name = "directory-portal".into();
+
+    let storage = ensure_stalker_storage_path(&app_config, &input.name).await.expect("stalker storage");
+    let item = StalkerPlaylistItem {
+        stream_id: 303,
+        stream_kind: StalkerStreamKind::Movie,
+        cmd: "ffmpeg http://portal/303".into(),
+        container_extension: Some("ts".into()),
+        ..StalkerPlaylistItem::default()
+    };
+    persist_stalker_items(&app_config, &storage, StalkerStreamKind::Movie, &[item]).await.expect("persist items");
+    let portal_url = input.resolve_url(&input.url).expect("portal url");
+    let fingerprint = input.stalker.as_ref().expect("stalker config").identity_fingerprint(portal_url.as_ref());
+    let mut manifest = StalkerActiveManifest::empty(fingerprint);
+    manifest.vod =
+        Some(ClusterFiles { generation: 1, data: get_stalker_file_path(&storage, StalkerStreamKind::Movie) });
+    save_active_manifest(&storage, &manifest).await.expect("save manifest");
+
+    let ledger_path = storage.join(CONTAINER_EXTENSION_LEDGER_FILE);
+    tokio::fs::create_dir(&ledger_path).await.expect("create directory at ledger path");
+
+    publish_sampled_container_extensions(Arc::clone(&input.name), HashMap::from([(303, Arc::from("ts"))]));
+
+    let report = sample_container_extensions(&app_config, &http, &input, &maintenance, &cancel, None)
+        .await
+        .expect("sampling with directory ledger path returns Ok(None)");
+    assert_eq!(report, None);
+
+    assert!(ledger_path.is_dir(), "directory ledger path must remain a directory");
+    assert_eq!(
+        sampled_container_extension(&input.name, 303),
+        Some(Arc::from("ts")),
+        "published map must remain unchanged"
+    );
+
+    clear_sampled_container_extensions(&input.name);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn an_unparsable_ledger_file_recovers_to_an_empty_ledger() {
+    use shared::utils::{clear_sampled_container_extensions, sampled_container_extension};
+    use tuliprox_repository::{
+        stalker_generation_repository::{save_active_manifest, ClusterFiles, StalkerActiveManifest},
+        stalker_repository::{ensure_stalker_storage_path, get_stalker_file_path, persist_stalker_items},
+    };
+
+    let dir = scratch_dir("unparsable-ledger");
+    let app_config = test_app_config(&dir);
+    let http = reqwest::Client::new();
+    let maintenance = MaintenanceRegistry::in_memory();
+    let cancel = CancellationToken::new();
+    let mut input = sampling_input(InputType::Stalker, true, "http://portal.example/stalker_portal/c/");
+    input.name = "unparsable-portal".into();
+
+    let storage = ensure_stalker_storage_path(&app_config, &input.name).await.expect("stalker storage");
+    let item = StalkerPlaylistItem {
+        stream_id: 202,
+        stream_kind: StalkerStreamKind::Movie,
+        cmd: "ffmpeg http://portal/202".into(),
+        container_extension: Some("mp4".into()),
+        ..StalkerPlaylistItem::default()
+    };
+    persist_stalker_items(&app_config, &storage, StalkerStreamKind::Movie, &[item]).await.expect("persist items");
+    let portal_url = input.resolve_url(&input.url).expect("portal url");
+    let fingerprint = input.stalker.as_ref().expect("stalker config").identity_fingerprint(portal_url.as_ref());
+    let mut manifest = StalkerActiveManifest::empty(fingerprint);
+    manifest.vod =
+        Some(ClusterFiles { generation: 1, data: get_stalker_file_path(&storage, StalkerStreamKind::Movie) });
+    save_active_manifest(&storage, &manifest).await.expect("save manifest");
+
+    let ledger_path = storage.join(CONTAINER_EXTENSION_LEDGER_FILE);
+    tokio::fs::write(&ledger_path, b"{ not json content").await.expect("write unparsable content");
+
+    let report = sample_container_extensions(&app_config, &http, &input, &maintenance, &cancel, None)
+        .await
+        .expect("sampling run completes after recovering from unparsable ledger");
+    assert_eq!(report, None);
+
+    let recovered = ContainerExtensionLedger::load(&ledger_path).await.expect("recovered ledger must load");
+    assert!(recovered.is_empty(), "recovered ledger must be empty");
+    let disk_content = tokio::fs::read_to_string(&ledger_path).await.expect("read rewritten ledger");
+    assert_eq!(disk_content, "{}", "unparsable file must be rewritten with empty ledger");
+    assert_eq!(sampled_container_extension(&input.name, 202), None);
+
+    clear_sampled_container_extensions(&input.name);
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -339,6 +339,22 @@ impl ActiveUserManager {
         users.by_key.get(username)?.sessions.iter().find(|session| session.token == token).map(UserSession::identity)
     }
 
+    /// Member binding of the session stored for `token` when it still has `expected_identity`.
+    /// Returns `None` if the session is ended, gone, or its identity already differs.
+    pub async fn session_member_binding_if_current(
+        &self,
+        username: &str,
+        token: &str,
+        expected_identity: SessionIdentity,
+    ) -> Option<Option<MemberBinding>> {
+        let users = self.connections.read().await;
+        if users.is_token_ended(token) {
+            return None;
+        }
+        let session = users.by_key.get(username)?.sessions.iter().find(|session| session.token == token)?;
+        (session.identity() == expected_identity).then(|| session.member_binding.clone())
+    }
+
     pub async fn media_started_flag(&self, username: &str, token: &str) -> Option<Arc<AtomicBool>> {
         let users = self.connections.read().await;
         users
@@ -393,7 +409,10 @@ impl ActiveUserManager {
 
         if connection_data.max_connections > 0
             && connection_data.sessions[session_index].permission == UserConnectionPermission::GracePeriod
-            && !matches!(connection_data.sessions[session_index].lifecycle, PlaybackLifecycle::PendingProvider { .. })
+            && !matches!(
+                connection_data.sessions[session_index].lifecycle,
+                PlaybackLifecycle::PendingProvider { .. } | PlaybackLifecycle::GraceActive
+            )
         {
             let admission = self.check_connection_admission(username, connection_data);
             connection_data.sessions[session_index].set_permission(admission.permission());
@@ -407,18 +426,34 @@ impl ActiveUserManager {
 
     pub async fn bind_member(&self, username: &str, token: &str, binding: MemberBinding) {
         let mut user_connections = self.write_connections().await;
-        self.apply_member_binding(&mut user_connections, username, token, binding, None);
+        self.apply_member_binding(&mut user_connections, username, token, binding);
     }
 
-    pub async fn bind_member_with_identity(
+    /// Atomically binds the failover group member and updates the session's provider + stream URL
+    /// under a single write lock when the session still matches `expected_identity` (both
+    /// `incarnation` and `binding_generation`). Returns the updated identity, or `None` without
+    /// changing any state when the session is ended, missing, or its identity already differs.
+    pub async fn bind_member_and_provider_with_identity(
         &self,
         username: &str,
         token: &str,
         binding: MemberBinding,
-        expected_incarnation: u64,
+        provider: Arc<str>,
+        stream_url: Arc<str>,
+        expected_identity: SessionIdentity,
     ) -> Option<SessionIdentity> {
         let mut user_connections = self.write_connections().await;
-        self.apply_member_binding(&mut user_connections, username, token, binding, Some(expected_incarnation))
+        if user_connections.is_token_ended(token) {
+            return None;
+        }
+        {
+            let session = user_connections.by_key.get(username)?.sessions.iter().find(|s| s.token == token)?;
+            if session.identity() != expected_identity {
+                return None;
+            }
+        }
+        Self::apply_session_provider_binding(&mut user_connections, username, token, &provider, &stream_url);
+        self.apply_member_binding(&mut user_connections, username, token, binding)
     }
 
     fn apply_member_binding(
@@ -427,22 +462,16 @@ impl ActiveUserManager {
         username: &str,
         token: &str,
         binding: MemberBinding,
-        expected_incarnation: Option<u64>,
     ) -> Option<SessionIdentity> {
         let member_info = binding.to_stream_member_info();
         let mut matched_stream = false;
         let mut updated_identity = None;
         if let Some(connection_data) = user_connections.by_key.get_mut(username) {
             if let Some(session) = connection_data.sessions.iter_mut().find(|s| s.token == token) {
-                if expected_incarnation.is_some_and(|inc| session.incarnation != inc) {
-                    return None;
-                }
                 // A member change advances the binding generation, so every fence taken before it
                 // fails; the same binding written again is not a change.
                 session.set_member_binding(binding.clone());
                 updated_identity = Some(session.identity());
-            } else if expected_incarnation.is_some() {
-                return None;
             }
             for stream in &mut connection_data.streams {
                 if stream.session_token.as_deref() == Some(token) {
@@ -452,8 +481,6 @@ impl ActiveUserManager {
                         .send_event(EventMessage::ActiveUser(ActiveUserConnectionChange::Updated(stream.clone())));
                 }
             }
-        } else if expected_incarnation.is_some() {
-            return None;
         }
         if matched_stream {
             user_connections.pending_member_bindings.remove(token);
@@ -499,10 +526,10 @@ impl ActiveUserManager {
             }
         }
         let provider = Arc::clone(&binding.provider);
-        Self::apply_session_provider_binding(&mut user_connections, username, token, &provider, &stream_url, None);
+        Self::apply_session_provider_binding(&mut user_connections, username, token, &provider, &stream_url);
         // The member write runs before the identity is read: it may advance the binding
         // generation, and the caller fences its later plan on the identity this write published.
-        self.apply_member_binding(&mut user_connections, username, token, binding, None);
+        self.apply_member_binding(&mut user_connections, username, token, binding);
         user_connections
             .by_key
             .get_mut(username)

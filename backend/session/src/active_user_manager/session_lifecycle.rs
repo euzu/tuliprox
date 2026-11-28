@@ -429,26 +429,7 @@ impl ActiveUserManager {
         stream_url: Arc<str>,
     ) {
         let mut user_connections = self.write_connections().await;
-        Self::apply_session_provider_binding(&mut user_connections, username, token, &provider, &stream_url, None);
-    }
-
-    pub async fn update_session_provider_binding_with_identity(
-        &self,
-        username: &str,
-        token: &str,
-        provider: Arc<str>,
-        stream_url: Arc<str>,
-        expected_incarnation: u64,
-    ) -> Option<SessionIdentity> {
-        let mut user_connections = self.write_connections().await;
-        Self::apply_session_provider_binding(
-            &mut user_connections,
-            username,
-            token,
-            &provider,
-            &stream_url,
-            Some(expected_incarnation),
-        )
+        Self::apply_session_provider_binding(&mut user_connections, username, token, &provider, &stream_url);
     }
 
     pub(super) fn apply_session_provider_binding(
@@ -457,14 +438,10 @@ impl ActiveUserManager {
         token: &str,
         provider: &Arc<str>,
         stream_url: &Arc<str>,
-        expected_incarnation: Option<u64>,
     ) -> Option<SessionIdentity> {
         let now = current_time_secs();
         let connection_data = user_connections.by_key.get_mut(username)?;
         let session = connection_data.sessions.iter_mut().find(|s| s.token == token)?;
-        if expected_incarnation.is_some_and(|inc| session.incarnation != inc) {
-            return None;
-        }
         let previous_provider = session.provider.clone();
         if session.provider != *provider {
             session.switch_provider(Arc::clone(provider));
@@ -666,6 +643,10 @@ impl ActiveUserManager {
             connection_data.increment_kind(kind);
         }
         connection_data.sessions[session_index].lifecycle = PlaybackLifecycle::GraceActive;
+        // The grace was granted to this playback. A refresh at the limit may have re-evaluated the
+        // session to `Exhausted` while the evicted playback still counted; a grace-active session
+        // carries the grace permission, so it stays live for its stream registration.
+        connection_data.sessions[session_index].set_permission(UserConnectionPermission::GracePeriod);
     }
 
     /// Activates a `GraceActive` session when the grace window resolves successfully.

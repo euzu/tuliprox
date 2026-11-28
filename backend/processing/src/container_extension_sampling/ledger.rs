@@ -1,9 +1,24 @@
 use shared::{error::TuliproxError, utils::normalize_container_extension};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    path::Path,
+    path::{Path, PathBuf},
     sync::Arc,
 };
+
+/// An error encountered while loading a container extension ledger from disk.
+#[derive(Debug, thiserror::Error)]
+pub enum LedgerLoadError {
+    /// The ledger file cannot be read due to an I/O error other than `NotFound`.
+    #[error("failed to read container extension ledger {0}: {1}")]
+    Unreadable(PathBuf, #[source] std::io::Error),
+    /// The ledger file content cannot be parsed as JSON.
+    #[error("failed to parse container extension ledger {0}: {1}")]
+    Unparsable(PathBuf, #[source] serde_json::Error),
+}
+
+impl From<LedgerLoadError> for TuliproxError {
+    fn from(err: LedgerLoadError) -> Self { Self::Io(err.to_string()) }
+}
 
 /// File name of an input's sampling ledger, inside its Stalker storage directory.
 pub const CONTAINER_EXTENSION_LEDGER_FILE: &str = "container_extension_ledger.json";
@@ -58,23 +73,16 @@ impl ContainerExtensionLedger {
         before - self.entries.len()
     }
 
-    /// Read an input's ledger. A missing file is an empty ledger; an unreadable one is an error the
-    /// caller reports and then treats as empty, so a damaged file costs one sampling run instead of
-    /// blocking every future one.
-    pub async fn load(path: &Path) -> Result<Self, TuliproxError> {
+    /// Read an input's ledger. A missing file yields an empty ledger. An unreadable file returns
+    /// `LedgerLoadError::Unreadable`, while malformed content returns `LedgerLoadError::Unparsable`.
+    pub async fn load(path: &Path) -> Result<Self, LedgerLoadError> {
         let content = match tokio::fs::read_to_string(path).await {
             Ok(content) => content,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
-            Err(err) => {
-                return Err(TuliproxError::Io(format!(
-                    "failed to read container extension ledger {}: {err}",
-                    path.display()
-                )));
-            }
+            Err(err) => return Err(LedgerLoadError::Unreadable(path.to_path_buf(), err)),
         };
-        let stored: BTreeMap<u32, String> = serde_json::from_str(&content).map_err(|err| {
-            TuliproxError::Io(format!("failed to parse container extension ledger {}: {err}", path.display()))
-        })?;
+        let stored: BTreeMap<u32, String> =
+            serde_json::from_str(&content).map_err(|err| LedgerLoadError::Unparsable(path.to_path_buf(), err))?;
         let mut ledger = Self::default();
         for (stream_id, extension) in stored {
             ledger.insert(stream_id, &extension);

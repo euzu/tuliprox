@@ -197,11 +197,12 @@ pub(crate) async fn create_active_client_stream(
     let mut registered_request = if let Some(capability) = shared_cleanup_capability.filter(|_| stream_channel.shared) {
         app_state
             .connection_manager
-            .update_connection_with_uid_using_shared_cleanup(
+            .update_connection_with_uid_using_shared_cleanup_and_session_registration(
                 connection,
                 tuliprox_session::ConnectionHistoryMode::EmitConnect,
                 capability,
                 provider_request_id,
+                stream_details.session_registration.as_ref(),
             )
             .await
     } else {

@@ -459,3 +459,143 @@ async fn recording_request_with_preacquired_handle_resolves_to_single_and_opens_
     assert_eq!(env.origin_hits("solis"), 1);
     assert_eq!(env.origin_hits("korath"), 0);
 }
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn group_member_bind_rejects_stale_binding_generation_and_releases_member_handle() {
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+        sync::Notify,
+    };
+
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind gate origin");
+    let origin_addr = listener.local_addr().expect("origin addr");
+    let entered_task = Arc::clone(&entered);
+    let release_task = Arc::clone(&release);
+    tokio::spawn(async move {
+        if let Ok((mut socket, _)) = listener.accept().await {
+            let mut req = Vec::new();
+            while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                let mut buf = [0_u8; 512];
+                let Ok(n) = socket.read(&mut buf).await else { return };
+                if n == 0 {
+                    return;
+                }
+                req.extend_from_slice(&buf[..n]);
+            }
+            entered_task.notify_one();
+            release_task.notified().await;
+            let head = "HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nConnection: close\r\n\r\n";
+            let _ = socket.write_all(head.as_bytes()).await;
+            let _ = socket.write_all(&ts_fixture()).await;
+            let _ = socket.flush().await;
+        }
+    });
+
+    let env = GroupPlaybackEnv::builder(&["solis", "korath"])
+        .with_qos("solis", 1, 95)
+        .with_qos("korath", 2, 10)
+        .build()
+        .await;
+
+    // Point solis input URL to our gated origin so opening the first member pauses mid-open.
+    let mut sources = (**env.app_state.app_config.sources.load()).clone();
+    for input in &mut sources.inputs {
+        if input.name.as_ref() == "solis" {
+            let mut updated = (**input).clone();
+            updated.url = format!("http://{origin_addr}");
+            *input = Arc::new(updated);
+        }
+    }
+    env.app_state.app_config.sources.store(Arc::new(sources));
+
+    let mut group_record_inner = (*env.group_record).clone();
+    for member in &mut group_record_inner.members {
+        if member.input_name.as_ref() == "solis" {
+            member.url = format!("http://{origin_addr}/live/viewer/secret/101.ts").intern();
+        }
+    }
+    let group_record = Arc::new(group_record_inner);
+    let user = env.app_state.app_config.get_user_credentials("viewer").expect("viewer user");
+    let addr: SocketAddr = "127.0.0.1:55340".parse().unwrap();
+    let fp = crate::api::api_utils::tests::support::create_test_fingerprint(addr);
+    let session_token = "group-race-token";
+    let mut channel = crate::api::api_utils::tests::support::create_test_live_channel(&format!(
+        "http://{origin_addr}/live/viewer/secret/101.ts"
+    ));
+    channel.target_id = env.target.id;
+    channel.virtual_id = env.group_vid;
+    channel.group_virtual_id = Some(env.group_vid);
+
+    let app_state = Arc::clone(&env.app_state);
+    let target = Arc::clone(&env.target);
+    let user_req = user.clone();
+    let req_handle = tokio::spawn(async move {
+        crate::api::api_utils::stream_response(
+            &fp,
+            &app_state,
+            session_token,
+            None,
+            channel,
+            crate::api::api_utils::PlaybackSource::Group {
+                group: group_record,
+                mode: tuliprox_session::failover_group::SelectionMode::Live,
+                prefer: None,
+            },
+            None,
+            &HeaderMap::new(),
+            &target,
+            &user_req,
+            shared::model::UserConnectionPermission::Allowed,
+            crate::api::model::ConnectionKind::Normal,
+            false,
+            None,
+            false,
+            false,
+        )
+        .await
+        .into_response()
+    });
+
+    tokio::time::timeout(std::time::Duration::from_secs(2), entered.notified())
+        .await
+        .expect("group open must reach gated origin");
+
+    // Concurrent member switch advances binding_generation while keeping the same incarnation.
+    let winning_binding = tuliprox_session::MemberBinding {
+        group_vid: env.group_vid,
+        member_vid: 9999,
+        member_index: 1,
+        input_name: "korath".intern(),
+        member_title: "Korath Winner".intern(),
+        provider: "korath".intern(),
+    };
+    env.app_state.active_users.bind_member(&user.username, session_token, winning_binding.clone()).await;
+
+    release.notify_one();
+    let resp = tokio::time::timeout(std::time::Duration::from_secs(2), req_handle)
+        .await
+        .expect("group request must finish")
+        .expect("join");
+
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        resp.headers().get(shared::model::HEADER_TULIPROX_REJECTION).and_then(|v| v.to_str().ok()),
+        Some("admission_rejected")
+    );
+    assert_eq!(
+        env.app_state.active_provider.get_provider_connections_count(),
+        0,
+        "rejected group member bind must release its opened provider handle"
+    );
+    let session = env
+        .app_state
+        .active_users
+        .get_user_session(&user.username, session_token)
+        .await
+        .expect("winning session must remain alive");
+    assert_eq!(session.member_binding, Some(winning_binding));
+}

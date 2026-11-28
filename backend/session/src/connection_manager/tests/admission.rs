@@ -217,10 +217,12 @@ fn create_test_connection_manager_with_max_provider(
 }
 
 #[expect(clippy::too_many_arguments, reason = "Test fixture registers active stream row with optional shared cleanup.")]
-async fn register_test_stream(
+async fn register_test_stream_with_kind(
     manager: &ConnectionManager,
     username: &str,
     max_connections: u32,
+    soft_connections: u16,
+    connection_kind: crate::ConnectionKind,
     addr: &SocketAddr,
     channel: &StreamChannel,
     session_token: &str,
@@ -233,8 +235,8 @@ async fn register_test_stream(
         meter_uid: 0,
         username,
         max_connections,
-        soft_connections: 0,
-        connection_kind: crate::ConnectionKind::Normal,
+        soft_connections,
+        connection_kind,
         priority: 0,
         soft_priority: 0,
         fingerprint: &fp,
@@ -260,6 +262,32 @@ async fn register_test_stream(
     };
     assert!(reg.display_stream.is_some());
     reg.commit();
+}
+
+#[expect(clippy::too_many_arguments, reason = "Test fixture registers active stream row with optional shared cleanup.")]
+async fn register_test_stream(
+    manager: &ConnectionManager,
+    username: &str,
+    max_connections: u32,
+    addr: &SocketAddr,
+    channel: &StreamChannel,
+    session_token: &str,
+    shared_cap: Option<SharedCleanupCapability>,
+    explicit_uid: Option<u32>,
+) {
+    register_test_stream_with_kind(
+        manager,
+        username,
+        max_connections,
+        0,
+        crate::ConnectionKind::Normal,
+        addr,
+        channel,
+        session_token,
+        shared_cap,
+        explicit_uid,
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -383,7 +411,7 @@ async fn replace_playback_id_does_not_affect_other_users_and_preserves_shared_pr
         connection_manager: &manager,
     };
     let shared_upstream = futures::stream::pending::<Result<bytes::Bytes, std::io::Error>>();
-    assert!(SharedStreamManager::register_shared_stream(
+    let (alice_body, _alice_provider, alice_cap) = SharedStreamManager::register_shared_stream(
         shared_ctx,
         stream_url,
         shared_upstream,
@@ -399,9 +427,9 @@ async fn replace_playback_id_does_not_affect_other_users_and_preserves_shared_pr
         "tok-a1",
     )
     .await
-    .is_some());
+    .expect("register alice shared stream");
 
-    let peer_join = SharedStreamManager::subscribe_shared_stream(
+    let (bob_body, _bob_provider, bob_cap) = SharedStreamManager::subscribe_shared_stream(
         shared_ctx,
         stream_url,
         &peer_addr,
@@ -415,7 +443,6 @@ async fn replace_playback_id_does_not_affect_other_users_and_preserves_shared_pr
     .await
     .expect("subscribe bob ok")
     .expect("subscribe bob joined");
-    let _peer_cleanup = peer_join.2;
 
     let shared_channel = StreamChannel {
         virtual_id: 502,
@@ -429,10 +456,8 @@ async fn replace_playback_id_does_not_affect_other_users_and_preserves_shared_pr
 
     seed_playback_session(&manager, "alice", 1, "tok-a1", 502, stream_url, &first_addr, true, Some("same-id")).await;
     seed_playback_session(&manager, "bob", 1, "tok-b1", 502, stream_url, &peer_addr, true, Some("same-id")).await;
-    let alice_cap = Some(SharedCleanupCapability::new(alice_sub));
-    let bob_cap = Some(SharedCleanupCapability::new(bob_sub));
-    register_test_stream(&manager, "alice", 1, &first_addr, &shared_channel, "tok-a1", alice_cap, None).await;
-    register_test_stream(&manager, "bob", 1, &peer_addr, &bob_channel, "tok-b1", bob_cap, None).await;
+    register_test_stream(&manager, "alice", 1, &first_addr, &shared_channel, "tok-a1", Some(alice_cap), None).await;
+    register_test_stream(&manager, "bob", 1, &peer_addr, &bob_channel, "tok-b1", Some(bob_cap), None).await;
 
     assert_eq!(manager.provider_manager.get_provider_connections_count(), 1);
     assert!(manager.shared_stream_manager.get_shared_state(stream_url).await.is_some());
@@ -449,6 +474,8 @@ async fn replace_playback_id_does_not_affect_other_users_and_preserves_shared_pr
         "shared producer must remain active while other subscriber is listening"
     );
 
+    drop(alice_body);
+    drop(bob_body);
     manager.shared_stream_manager.release_subscriber(bob_sub).await;
     assert_eq!(manager.provider_manager.get_provider_connections_count(), 0);
 }
@@ -789,4 +816,366 @@ async fn replaced_placeholder_cannot_register_stream_afterwards() {
     assert!(without_reg.display_stream.is_none(), "unfenced registration of ended token must also fail");
     assert_eq!(without_reg.rejection_reason(), Some(ConnectionRejectionReason::RegistrationFailed));
     assert_eq!(manager.user_manager.user_connections(&user.username).await, 0);
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Test helper seeds optional playback-id session and registers stream with kind."
+)]
+async fn seed_and_register_kind_stream(
+    manager: &ConnectionManager,
+    username: &str,
+    max_connections: u32,
+    soft_connections: u16,
+    connection_kind: crate::ConnectionKind,
+    addr: &SocketAddr,
+    vid: u32,
+    item_type: shared::model::PlaylistItemType,
+    session_token: &str,
+    playback_id: Option<&str>,
+    uid: u32,
+) {
+    let url = format!("http://provider-1.example/live/{vid}.ts");
+    seed_playback_session(
+        manager,
+        username,
+        max_connections,
+        session_token,
+        vid,
+        &url,
+        addr,
+        playback_id.is_some(),
+        playback_id,
+    )
+    .await;
+    let title = format!("ch-{vid}");
+    let channel = StreamChannel {
+        virtual_id: vid,
+        title: title.as_str().intern(),
+        item_type,
+        ..make_stream_info("provider_1", &title).channel
+    };
+    register_test_stream_with_kind(
+        manager,
+        username,
+        max_connections,
+        soft_connections,
+        connection_kind,
+        addr,
+        &channel,
+        session_token,
+        None,
+        Some(uid),
+    )
+    .await;
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Scenario setup and the exact accounting assertions stay in one readable test."
+)]
+async fn replace_playback_id_reserves_reconnect_slot_before_promoting_soft_stream() {
+    let manager = create_test_connection_manager();
+    let username = "pb-reserve-user";
+    let addr_a: SocketAddr = "127.0.0.1:56401".parse().expect("addr_a");
+    let addr_s1: SocketAddr = "127.0.0.1:56402".parse().expect("addr_s1");
+    let addr_s2: SocketAddr = "127.0.0.1:56403".parse().expect("addr_s2");
+    let addr_reconnect: SocketAddr = "127.0.0.1:56404".parse().expect("addr_reconnect");
+    let live = shared::model::PlaylistItemType::Live;
+
+    seed_and_register_kind_stream(
+        &manager,
+        username,
+        1,
+        2,
+        crate::ConnectionKind::Normal,
+        &addr_a,
+        801,
+        live,
+        "tok-a",
+        Some("pb-x"),
+        101,
+    )
+    .await;
+    seed_and_register_kind_stream(
+        &manager,
+        username,
+        1,
+        2,
+        crate::ConnectionKind::Soft,
+        &addr_s1,
+        802,
+        live,
+        "tok-s1",
+        None,
+        102,
+    )
+    .await;
+    seed_and_register_kind_stream(
+        &manager,
+        username,
+        1,
+        2,
+        crate::ConnectionKind::Soft,
+        &addr_s2,
+        803,
+        live,
+        "tok-s2",
+        None,
+        103,
+    )
+    .await;
+
+    // Lower soft_connections to 1 so releasing the normal slot would promote an excess soft stream
+    // unless the replacement request reserves its admitted normal slot first.
+    let limit_check = manager.user_manager.connection_admission(username, 1, 1).await;
+    assert_eq!(limit_check.permission(), UserConnectionPermission::Exhausted);
+    assert_eq!(
+        manager.user_manager.connection_accounting_for_test(username).await,
+        Some((
+            1,
+            2,
+            vec![
+                (101, crate::ConnectionKind::Normal),
+                (102, crate::ConnectionKind::Soft),
+                (103, crate::ConnectionKind::Soft)
+            ]
+        ))
+    );
+
+    let admission = manager
+        .replace_playback_id_and_check_admission(
+            username,
+            1,
+            1,
+            &addr_reconnect,
+            "pb-x",
+            true,
+            Some("tok-reconnect"),
+            true,
+        )
+        .await;
+    assert_eq!(admission.permission(), UserConnectionPermission::Allowed);
+    assert_eq!(admission.kind(), Some(crate::ConnectionKind::Normal));
+    assert_eq!(
+        manager.user_manager.connection_accounting_for_test(username).await,
+        Some((0, 2, vec![(102, crate::ConnectionKind::Soft), (103, crate::ConnectionKind::Soft)])),
+        "soft streams must stay soft and counts must remain exact before reconnect registers"
+    );
+
+    seed_and_register_kind_stream(
+        &manager,
+        username,
+        1,
+        1,
+        crate::ConnectionKind::Normal,
+        &addr_reconnect,
+        801,
+        live,
+        "tok-reconnect",
+        Some("pb-x"),
+        104,
+    )
+    .await;
+    assert_eq!(
+        manager.user_manager.connection_accounting_for_test(username).await,
+        Some((
+            1,
+            2,
+            vec![
+                (102, crate::ConnectionKind::Soft),
+                (103, crate::ConnectionKind::Soft),
+                (104, crate::ConnectionKind::Normal)
+            ]
+        ))
+    );
+}
+
+#[tokio::test]
+async fn replace_playback_id_promotes_soft_stream_when_reconnect_is_rejected() {
+    let manager = create_test_connection_manager();
+    let username = "pb-reject-promote-user";
+    let addr_preserved: SocketAddr = "127.0.0.1:56411".parse().expect("addr_preserved");
+    let addr_a: SocketAddr = "127.0.0.1:56412".parse().expect("addr_a");
+    let addr_s1: SocketAddr = "127.0.0.1:56413".parse().expect("addr_s1");
+    let addr_s2: SocketAddr = "127.0.0.1:56414".parse().expect("addr_s2");
+    let addr_reconnect: SocketAddr = "127.0.0.1:56415".parse().expect("addr_reconnect");
+    let live = shared::model::PlaylistItemType::Live;
+
+    seed_and_register_kind_stream(
+        &manager,
+        username,
+        1,
+        2,
+        crate::ConnectionKind::Normal,
+        &addr_preserved,
+        811,
+        shared::model::PlaylistItemType::LiveHls,
+        "tok-preserved",
+        None,
+        201,
+    )
+    .await;
+    // Preserving the adaptive stream removes its slot from `counts.normal`, while
+    // `effective_counts_for_admission` still counts it against the user's hard limit.
+    let released = manager.user_manager.release_connection(&addr_preserved).await;
+    assert!(released.addr_removed);
+
+    seed_and_register_kind_stream(
+        &manager,
+        username,
+        1,
+        2,
+        crate::ConnectionKind::Normal,
+        &addr_a,
+        812,
+        live,
+        "tok-a",
+        Some("pb-x"),
+        202,
+    )
+    .await;
+    seed_and_register_kind_stream(
+        &manager,
+        username,
+        1,
+        2,
+        crate::ConnectionKind::Soft,
+        &addr_s1,
+        813,
+        live,
+        "tok-s1",
+        None,
+        203,
+    )
+    .await;
+    seed_and_register_kind_stream(
+        &manager,
+        username,
+        1,
+        2,
+        crate::ConnectionKind::Soft,
+        &addr_s2,
+        814,
+        live,
+        "tok-s2",
+        None,
+        204,
+    )
+    .await;
+
+    let limit_check = manager.user_manager.connection_admission(username, 1, 1).await;
+    assert_eq!(limit_check.permission(), UserConnectionPermission::Exhausted);
+
+    let admission = manager
+        .replace_playback_id_and_check_admission(
+            username,
+            1,
+            1,
+            &addr_reconnect,
+            "pb-x",
+            true,
+            Some("tok-reconnect"),
+            true,
+        )
+        .await;
+    assert_eq!(admission.permission(), UserConnectionPermission::Exhausted);
+    assert_eq!(admission.kind(), None);
+    assert_eq!(
+        manager.user_manager.connection_accounting_for_test(username).await,
+        Some((1, 1, vec![(203, crate::ConnectionKind::Normal), (204, crate::ConnectionKind::Soft)])),
+        "rejected reconnect must not hold a reservation, so excess soft stream promotes"
+    );
+}
+
+#[tokio::test]
+async fn replace_playback_id_does_not_double_reserve_already_counted_session() {
+    let manager = create_test_connection_manager();
+    let username = "pb-already-counted-user";
+    let addr_a: SocketAddr = "127.0.0.1:56421".parse().expect("addr_a");
+    let addr_b: SocketAddr = "127.0.0.1:56422".parse().expect("addr_b");
+    let addr_s1: SocketAddr = "127.0.0.1:56423".parse().expect("addr_s1");
+    let addr_s2: SocketAddr = "127.0.0.1:56424".parse().expect("addr_s2");
+    let live = shared::model::PlaylistItemType::Live;
+
+    seed_and_register_kind_stream(
+        &manager,
+        username,
+        2,
+        2,
+        crate::ConnectionKind::Normal,
+        &addr_a,
+        821,
+        live,
+        "tok-a",
+        Some("pb-x"),
+        301,
+    )
+    .await;
+    seed_and_register_kind_stream(
+        &manager,
+        username,
+        2,
+        2,
+        crate::ConnectionKind::Normal,
+        &addr_b,
+        822,
+        live,
+        "tok-b",
+        None,
+        302,
+    )
+    .await;
+    seed_and_register_kind_stream(
+        &manager,
+        username,
+        2,
+        2,
+        crate::ConnectionKind::Soft,
+        &addr_s1,
+        823,
+        live,
+        "tok-s1",
+        None,
+        303,
+    )
+    .await;
+    seed_and_register_kind_stream(
+        &manager,
+        username,
+        2,
+        2,
+        crate::ConnectionKind::Soft,
+        &addr_s2,
+        824,
+        live,
+        "tok-s2",
+        None,
+        304,
+    )
+    .await;
+
+    let limit_check = manager.user_manager.connection_admission(username, 2, 1).await;
+    assert_eq!(limit_check.permission(), UserConnectionPermission::Exhausted);
+
+    // Caller `tok-b` is already counted in `counts.normal`, so it must not reserve a second slot.
+    let admission = manager
+        .replace_playback_id_and_check_admission(username, 2, 1, &addr_b, "pb-x", true, Some("tok-b"), true)
+        .await;
+    assert_eq!(admission.permission(), UserConnectionPermission::Allowed);
+    assert_eq!(admission.kind(), Some(crate::ConnectionKind::Normal));
+    assert_eq!(
+        manager.user_manager.connection_accounting_for_test(username).await,
+        Some((
+            2,
+            1,
+            vec![
+                (302, crate::ConnectionKind::Normal),
+                (303, crate::ConnectionKind::Normal),
+                (304, crate::ConnectionKind::Soft)
+            ]
+        )),
+        "already-counted caller must not reserve a second slot and block promotion of S1"
+    );
 }

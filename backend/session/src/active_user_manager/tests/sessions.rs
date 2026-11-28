@@ -1522,3 +1522,202 @@ async fn bind_member_sessionless_stream_reaches_stream_info() {
     assert_eq!(member_info.title.as_ref(), "Member 1");
     assert_eq!(member_info.input_name.as_ref(), "member-input");
 }
+
+#[tokio::test]
+async fn bind_member_and_provider_with_identity_rejects_stale_binding_generation_and_preserves_state() {
+    let manager = provider_header_test_manager();
+    let user = super::test_user_credentials("alice", 2, 0);
+    let addr: SocketAddr = "127.0.0.1:55423".parse().unwrap();
+    let token = "tok-group-bind-stale";
+    let initial_url = "http://provider-rep.example/live/1.ts";
+
+    let (_, snapshot_identity) = manager
+        .ensure_user_session_placeholder_with_identity(
+            CreateUserSessionParams {
+                user: &user,
+                session_token: token,
+                virtual_id: 100,
+                provider: "provider-rep",
+                stream_url: initial_url,
+                addr: &addr,
+                connection_permission: UserConnectionPermission::Allowed,
+                connection_kind: Some(ConnectionKind::Normal),
+                socket_bound: false,
+            },
+            None,
+            false,
+        )
+        .await;
+
+    let winning_binding = crate::MemberBinding {
+        group_vid: 100,
+        member_vid: 201,
+        member_index: 0,
+        input_name: "provider-a".intern(),
+        member_title: "Member A".intern(),
+        provider: "provider-a".intern(),
+    };
+    let winning_url: Arc<str> = "http://provider-a.example/live/201.ts".into();
+    let winning_identity = manager
+        .bind_member_and_provider_with_identity(
+            &user.username,
+            token,
+            winning_binding.clone(),
+            "provider-a".intern(),
+            Arc::clone(&winning_url),
+            snapshot_identity,
+        )
+        .await
+        .expect("current identity must bind both member and provider");
+    assert_eq!(winning_identity.incarnation, snapshot_identity.incarnation);
+    assert!(winning_identity.binding_generation > snapshot_identity.binding_generation);
+
+    // Concurrent request still holds snapshot_identity (same incarnation, older binding_generation).
+    let stale_binding = crate::MemberBinding {
+        group_vid: 100,
+        member_vid: 202,
+        member_index: 1,
+        input_name: "provider-b".intern(),
+        member_title: "Member B".intern(),
+        provider: "provider-b".intern(),
+    };
+    let stale_result = manager
+        .bind_member_and_provider_with_identity(
+            &user.username,
+            token,
+            stale_binding,
+            "provider-b".intern(),
+            "http://provider-b.example/live/202.ts".into(),
+            snapshot_identity,
+        )
+        .await;
+    assert_eq!(stale_result, None, "stale binding_generation must be rejected");
+
+    let session = manager.get_user_session(&user.username, token).await.expect("session must remain");
+    assert_eq!(session.member_binding, Some(winning_binding));
+    assert_eq!(session.provider.as_ref(), "provider-a");
+    assert_eq!(session.stream_url.as_ref(), winning_url.as_ref());
+    assert_eq!(session.identity(), winning_identity);
+}
+
+#[tokio::test]
+async fn bind_member_and_provider_with_identity_updates_both_fields_and_advances_binding_generation() {
+    let manager = provider_header_test_manager();
+    let user = super::test_user_credentials("bob", 2, 0);
+    let addr: SocketAddr = "127.0.0.1:55424".parse().unwrap();
+    let token = "tok-group-bind-ok";
+
+    let (_, snapshot_identity) = manager
+        .ensure_user_session_placeholder_with_identity(
+            CreateUserSessionParams {
+                user: &user,
+                session_token: token,
+                virtual_id: 101,
+                provider: "provider-rep",
+                stream_url: "http://provider-rep.example/live/1.ts",
+                addr: &addr,
+                connection_permission: UserConnectionPermission::Allowed,
+                connection_kind: Some(ConnectionKind::Normal),
+                socket_bound: false,
+            },
+            None,
+            false,
+        )
+        .await;
+
+    let binding = crate::MemberBinding {
+        group_vid: 101,
+        member_vid: 301,
+        member_index: 0,
+        input_name: "provider-x".intern(),
+        member_title: "Member X".intern(),
+        provider: "provider-x".intern(),
+    };
+    let member_url: Arc<str> = "http://provider-x.example/live/301.ts".into();
+
+    let updated_identity = manager
+        .bind_member_and_provider_with_identity(
+            &user.username,
+            token,
+            binding.clone(),
+            "provider-x".intern(),
+            Arc::clone(&member_url),
+            snapshot_identity,
+        )
+        .await
+        .expect("current identity must succeed");
+
+    assert_eq!(updated_identity.incarnation, snapshot_identity.incarnation);
+    assert!(updated_identity.binding_generation > snapshot_identity.binding_generation);
+
+    let session = manager.get_user_session(&user.username, token).await.expect("session exists");
+    assert_eq!(session.member_binding, Some(binding));
+    assert_eq!(session.provider.as_ref(), "provider-x");
+    assert_eq!(session.stream_url.as_ref(), member_url.as_ref());
+    assert_eq!(session.identity(), updated_identity);
+}
+
+#[tokio::test]
+async fn instant_grace_session_stays_registrable_after_refresh_at_the_limit() -> Result<(), Box<dyn std::error::Error>>
+{
+    let manager = provider_header_test_manager();
+    let mut user = ProxyUserCredentials::default();
+    user.username = "instant-grace-registration".to_string();
+    user.max_connections = 1;
+    let addr = SocketAddr::from(([127, 0, 0, 1], 55_480));
+    let session_params = |token: &'static str, permission| CreateUserSessionParams {
+        user: &user,
+        session_token: token,
+        virtual_id: 7010,
+        provider: "provider-a",
+        stream_url: "http://provider.example/live/1.ts",
+        addr: &addr,
+        connection_permission: permission,
+        connection_kind: Some(ConnectionKind::Normal),
+        socket_bound: false,
+    };
+
+    // The running playback holds the only slot.
+    manager.create_user_session(session_params("tok-running", UserConnectionPermission::Allowed)).await;
+    let running = PlaybackSessionRegistration {
+        identity: session_identity(&manager, &user.username, "tok-running").await.ok_or("running session missing")?,
+        enforce_limits: true,
+        grace_admitted: false,
+    };
+    assert!(register_guarded_resource(&manager, &user, "tok-running", 1, &running).await.is_some());
+    assert_eq!(manager.user_connections(&user.username).await, 1);
+
+    // The switch is admitted through an instant grace grant.
+    assert!(manager.grant_grace(&user.username).await);
+    let (_, identity) = manager
+        .ensure_user_session_placeholder_with_identity(
+            session_params("tok-switch", UserConnectionPermission::GracePeriod),
+            None,
+            true,
+        )
+        .await;
+    // Refreshing the grace session while the old playback still counts re-evaluates it at the limit.
+    let refreshed =
+        manager.get_and_update_user_session(&user.username, "tok-switch").await.ok_or("refresh: switch missing")?;
+    assert_eq!(refreshed.permission, UserConnectionPermission::Exhausted);
+    manager.mark_grace_active(&user.username, "tok-switch").await;
+    // A later refresh while the grace window runs must not re-evaluate the grace session either.
+    let refreshed_again = manager
+        .get_and_update_user_session(&user.username, "tok-switch")
+        .await
+        .ok_or("second refresh: switch missing")?;
+    assert_eq!(refreshed_again.permission, UserConnectionPermission::GracePeriod);
+
+    let session = manager
+        .get_user_session(&user.username, "tok-switch")
+        .await
+        .ok_or("the grace-active switch must stay a live session")?;
+    assert_eq!(session.lifecycle, PlaybackLifecycle::GraceActive);
+    assert_eq!(session.permission, UserConnectionPermission::GracePeriod);
+    let switch = PlaybackSessionRegistration { identity, enforce_limits: true, grace_admitted: true };
+    assert!(
+        register_guarded_resource(&manager, &user, "tok-switch", 2, &switch).await.is_some(),
+        "the grace-admitted switch must register its stream"
+    );
+    Ok(())
+}

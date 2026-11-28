@@ -1332,20 +1332,23 @@ pub(super) async fn try_shared_stream_response_if_any(
             socket_bound,
         };
         if let Some(identity) = placeholder_identity {
-            let refreshed = app_state
-                .active_users
-                .create_user_session_checked_with_playback_id(session_params, Some((identity, None)), playback_id)
-                .await;
-            if refreshed.is_none() {
+            let refreshed = if let Some(expected_binding) =
+                app_state.active_users.session_member_binding_if_current(&user.username, session_token, identity).await
+            {
                 app_state
                     .active_users
-                    .release_unbound_session_reservation(
-                        &user.username,
-                        session_token,
-                        placeholder_transition_version,
-                        placeholder_transition_version.is_some(),
+                    .create_user_session_checked_with_playback_id(
+                        session_params,
+                        Some((identity, expected_binding.as_ref())),
+                        playback_id,
                     )
-                    .await;
+                    .await
+            } else {
+                None
+            };
+            if refreshed.is_none() {
+                // Fence rejected: a concurrent writer already owns or ended this session.
+                // Dropping `stream_details` releases this request's shared subscription.
                 return Some(stream_admission_rejected_response(
                     crate::api::model::StreamAdmissionError::RegistrationRejected,
                     &user.username,

@@ -270,3 +270,153 @@ fn catchup_session_key_is_sticky_only_within_the_same_archive_window() {
     assert_ne!(first, seeked, "seeking must identify the new archive window");
     assert_ne!(first, resized, "changing duration must identify the new archive window");
 }
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn detected_catchup_hls_fence_rejection_leaves_winning_session_and_reservation_intact() {
+    use super::{create_test_shared_target, detected_catchup_hls_response, DetectedCatchupHlsResponseParams};
+    use crate::{
+        api::model::{CreateUserSessionParams, ManagedProviderHandle, StreamDetails},
+        model::{ApiProxyConfig, PlaybackKind},
+    };
+    use shared::model::{ApiProxyConfigDto, ApiProxyServerInfoDto, VirtualId};
+
+    let app_config = create_test_provider_app_config();
+    let mut sources = (**app_config.sources.load()).clone();
+    let mut provider_input = (*sources.inputs[0]).clone();
+    provider_input.max_connections = 2;
+    sources.inputs[0] = Arc::new(provider_input);
+    app_config.sources.store(Arc::new(sources));
+    let api_proxy_dto = ApiProxyConfigDto {
+        server: vec![ApiProxyServerInfoDto {
+            name: "default".to_string(),
+            protocol: "http".to_string(),
+            host: "127.0.0.1".to_string(),
+            port: Some("8901".to_string()),
+            timezone: "UTC".to_string(),
+            message: "test".to_string(),
+            path: None,
+        }],
+        user: Vec::new(),
+        ..Default::default()
+    };
+    app_config.api_proxy.store(Some(Arc::new(ApiProxyConfig::from(&api_proxy_dto))));
+    let app_state = create_test_app_state_for_config(Arc::new(app_config));
+
+    let input = Arc::clone(&app_state.app_config.sources.load().inputs[0]);
+    let target = create_test_shared_target();
+    let user = load_test_user("catchup_race_user");
+    let addr = SocketAddr::from(([127, 0, 0, 1], 55_625));
+    let fingerprint = create_test_fingerprint(addr);
+    let session_token = "catchup-race-token";
+    let initial_url = "http://provider-1.example/timeshift/1.ts";
+
+    let (_, stale_identity) = app_state
+        .active_users
+        .ensure_user_session_placeholder_with_identity(
+            CreateUserSessionParams {
+                user: &user,
+                session_token,
+                virtual_id: 41,
+                provider: input.name.as_ref(),
+                stream_url: initial_url,
+                addr: &addr,
+                connection_permission: UserConnectionPermission::Allowed,
+                connection_kind: Some(crate::api::model::ConnectionKind::Normal),
+                socket_bound: false,
+            },
+            Some("pb-catchup"),
+            false,
+        )
+        .await;
+
+    // Concurrent writer takes ownership of the session and refreshes its adaptive lease.
+    let winning_url = "http://provider-1.example/timeshift/winner.m3u8";
+    app_state
+        .active_users
+        .create_user_session_with_playback_id(
+            CreateUserSessionParams {
+                user: &user,
+                session_token,
+                virtual_id: 41,
+                provider: "provider_winner",
+                stream_url: winning_url,
+                addr: &addr,
+                connection_permission: UserConnectionPermission::Allowed,
+                connection_kind: Some(crate::api::model::ConnectionKind::Normal),
+                socket_bound: false,
+            },
+            Some("pb-catchup"),
+        )
+        .await;
+    let winner_handle = app_state
+        .active_provider
+        .acquire_connection_with_grace_for_session(
+            &input.name,
+            &addr,
+            false,
+            0,
+            crate::api::model::ConnectionKind::Normal,
+            Some(session_token),
+        )
+        .expect("winning writer provider handle");
+    app_state.active_provider.confirm_playback_activity(session_token);
+    app_state.active_provider.refresh_adaptive_playback_lease(&input.name, session_token, PlaybackKind::Catchup, 60);
+    app_state.active_provider.release_handle(&winner_handle);
+
+    // Losing request still holds its own provider handle from opening the origin.
+    let losing_handle = app_state
+        .active_provider
+        .acquire_connection(&input.name, &addr, 0, crate::api::model::ConnectionKind::Normal)
+        .expect("losing request provider handle");
+    let mut stream_details = StreamDetails::from_stream(stream::empty().boxed(), app_state.get_grace_options());
+    stream_details.provider_name = Some(Arc::clone(&input.name));
+    stream_details.request_url = Some(initial_url.intern());
+    stream_details.provider_handle =
+        Some(ManagedProviderHandle::new(Arc::clone(&app_state.active_provider), losing_handle));
+
+    let response = detected_catchup_hls_response(DetectedCatchupHlsResponseParams {
+        app_state: &app_state,
+        stream_details,
+        manifest: Bytes::from_static(b"#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4.0,\nseg0.ts\n"),
+        user: &user,
+        target: &target,
+        input: &input,
+        fingerprint: &fingerprint,
+        session_token,
+        virtual_id: VirtualId::new(41),
+        connection_permission: UserConnectionPermission::Allowed,
+        connection_kind: crate::api::model::ConnectionKind::Normal,
+        fallback_stream_url: initial_url,
+        playback_id: Some("pb-catchup"),
+        placeholder_identity: Some(stale_identity),
+        bound_member: None,
+    })
+    .await;
+
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        response.headers().get(shared::model::HEADER_TULIPROX_REJECTION).and_then(|v| v.to_str().ok()),
+        Some("admission_rejected")
+    );
+    assert_eq!(
+        app_state.active_provider.get_provider_connections_count(),
+        0,
+        "losing request must release its own provider handle"
+    );
+    assert!(
+        !app_state.active_users.is_session_ended(session_token).await,
+        "rejected fence must not terminate winning writer's session"
+    );
+    let winning_session = app_state
+        .active_users
+        .get_user_session(&user.username, session_token)
+        .await
+        .expect("winning writer's session must stay alive");
+    assert_eq!(winning_session.provider.as_ref(), "provider_winner");
+    assert_eq!(winning_session.stream_url.as_ref(), winning_url);
+    assert!(
+        app_state.active_provider.should_reuse_playback_provider(session_token, &input.name),
+        "rejected fence must leave winning writer's provider reservation intact"
+    );
+}

@@ -105,6 +105,41 @@ pub fn insert_group_after(order: &[String], new_group: &str, after_group: &str) 
     next
 }
 
+/// Orders groups for automatic placement after a bulk edit.
+///
+/// Preserves all stored groups in their relative order (with duplicates removed), appends any
+/// groups in `current` that were not stored, removes `new_group` if already present, and inserts
+/// `new_group` directly after `anchor_group` (or at the end when `anchor_group` is absent).
+#[must_use]
+pub fn placement_group_order(
+    stored: &[String],
+    current: &[String],
+    new_group: &str,
+    anchor_group: &str,
+) -> Vec<String> {
+    let trimmed_new = new_group.trim();
+    let mut seen: HashSet<&str> = HashSet::with_capacity(stored.len() + current.len());
+    let mut order = Vec::with_capacity(stored.len() + current.len() + 1);
+
+    for group in stored {
+        if seen.insert(group.as_str()) {
+            order.push(group.clone());
+        }
+    }
+
+    for group in current {
+        if seen.insert(group.as_str()) {
+            order.push(group.clone());
+        }
+    }
+
+    if !trimmed_new.is_empty() {
+        order.retain(|group| group != trimmed_new);
+    }
+
+    insert_group_after(&order, trimmed_new, anchor_group)
+}
+
 /// Reorders the groups of `cluster` in `categories` to match `ordered_titles`.
 /// Groups absent from `ordered_titles` keep their relative order at the end.
 #[must_use]

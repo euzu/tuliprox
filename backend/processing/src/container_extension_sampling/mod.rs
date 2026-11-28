@@ -14,7 +14,7 @@ mod ledger;
 mod tests;
 
 use crate::processor::stalker::{playback_candidates, resolve_stalker_link_for_sampling, StalkerLinkFailure};
-pub use ledger::{ContainerExtensionLedger, CONTAINER_EXTENSION_LEDGER_FILE};
+pub use ledger::{ContainerExtensionLedger, LedgerLoadError, CONTAINER_EXTENSION_LEDGER_FILE};
 use log::{debug, info, warn};
 use shared::{
     error::TuliproxError,
@@ -256,10 +256,17 @@ pub async fn sample_container_extensions(
         let Some(vod_files) = manifest.vod.as_ref() else { return Ok(None) };
         let items = load_stalker_items_at(app_config, &vod_files.data).await?;
 
-        let mut ledger = ContainerExtensionLedger::load(&ledger_path).await.unwrap_or_else(|err| {
-            warn!("{err}; sampling starts from an empty container extension ledger");
-            ContainerExtensionLedger::default()
-        });
+        let mut ledger = match ContainerExtensionLedger::load(&ledger_path).await {
+            Ok(ledger) => ledger,
+            Err(err @ LedgerLoadError::Unreadable(..)) => {
+                warn!("{err}; aborting container extension sampling run to preserve persisted ledger");
+                return Ok(None);
+            }
+            Err(err @ LedgerLoadError::Unparsable(..)) => {
+                warn!("{err}; sampling starts from an empty container extension ledger");
+                ContainerExtensionLedger::default()
+            }
+        };
         let existing: HashSet<u32> = items.iter().map(|item| item.stream_id).collect();
         let pruned = ledger.prune_to(&existing);
         let candidates = sampling_candidates(&items, &ledger);

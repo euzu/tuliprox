@@ -446,11 +446,18 @@ fn placement_retry_order_uses_the_latest_stored_order() {
         vec!["Sports".to_string(), "News".to_string(), "Docs".to_string(), "Kids".to_string()]
     );
 
-    // The stored order fetched at retry time wins over the dispatch-time order, and groups that no
-    // longer exist are dropped.
+    // The stored order fetched at retry time wins over the dispatch-time order, and stored-only
+    // groups are preserved in their stored position.
     let latest_stored = vec!["Kids".to_string(), "Removed".to_string()];
     assert_eq!(
         placement_retry_order(&latest_stored, &current, "Docs", "Kids"),
-        vec!["Kids".to_string(), "Docs".to_string(), "News".to_string(), "Sports".to_string()]
+        vec!["Kids".to_string(), "Docs".to_string(), "Removed".to_string(), "News".to_string(), "Sports".to_string()]
+    );
+
+    // When the destination group already exists in the stored order, it is moved after the anchor.
+    let reorder_stored = vec!["Movies".to_string(), "Sports".to_string(), "Kids".to_string()];
+    assert_eq!(
+        placement_retry_order(&reorder_stored, &current, "Kids", "Movies"),
+        vec!["Movies".to_string(), "Kids".to_string(), "Sports".to_string(), "News".to_string()]
     );
 }
