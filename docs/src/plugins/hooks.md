@@ -168,5 +168,6 @@ They use the record `epg-programme-v1-1` from `epg-types-v1-1`, which adds `sub-
 (`system` and `value` of each XMLTV `<episode-num>`). The manifest hook id stays the same; the host calls the v1-1
 export when the component has it. A component that exports both the 1.0 and the v1-1 interface of one hook is
 rejected at load. A 1.0 plugin does not see these fields; the host copies them back onto every returned programme
-whose channel, start and stop match a programme it sent, so programmes a 1.0 plugin adds or moves carry none. A
-v1-1 plugin reads and sets them directly.
+whose channel, start and stop match a programme it sent; when several sent programmes share that slot, `title`
+and `catchup_id` must also match and an ambiguous match restores nothing. Programmes a 1.0 plugin adds or moves
+carry none. A v1-1 plugin reads and sets them directly.

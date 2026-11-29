@@ -14,10 +14,7 @@ use shared::{
     model::{EpgCategory, EpgEpisodeNum, EpgProgramme, PluginEpgChannel},
     utils::Internable,
 };
-use std::{
-    collections::{HashMap, VecDeque},
-    sync::Arc,
-};
+use std::{collections::HashMap, sync::Arc};
 use tuliprox_core::utils::with_folded_epg_id;
 use tuliprox_plugin_api::bindings::tuliprox::plugin::{
     epg_types::{EpgCategory as WitCategory, EpgChannel as WitChannel, EpgProgramme as WitProgramme},
@@ -239,31 +236,52 @@ pub(crate) fn programme_from_wit_v1_1(wit: WitProgrammeV11, ids: &ChannelIds) ->
 /// cannot carry from the programmes `sent` in a call into the programmes the
 /// guest `returned`.
 ///
-/// A returned programme takes the fields of the first unused sent programme
-/// with the same channel, start and stop, so duplicates are matched in order
-/// and a returned programme without a match keeps the empty defaults. The
-/// guest was shown `sent_channel` for every sent programme when it is given
-/// (`enrich-programmes` names the channel per call); otherwise each programme's
-/// own id is the channel of the call.
+/// A returned programme takes the fields of the sent programme with the same
+/// channel, start and stop. When that slot held several sent programmes, the
+/// unused ones whose `title` and `catchup_id` equal the returned programme's
+/// are the candidates; they apply only when they all carry the same fields, so
+/// a guest that drops, reorders or rewrites one of them never gets the fields
+/// of another. A returned programme without a match keeps the empty defaults.
+/// The guest was shown `sent_channel` for every sent programme when it is
+/// given (`enrich-programmes` names the channel per call); otherwise each
+/// programme's own id is the channel of the call.
 pub(crate) fn restore_host_fields(sent: &[EpgProgramme], sent_channel: Option<&str>, returned: &mut [EpgProgramme]) {
     let sent_channel_folded = sent_channel.map(|channel| with_folded_epg_id(channel, str::to_owned));
-    let mut by_key: HashMap<(String, i64, i64), VecDeque<usize>> = HashMap::new();
+    let mut by_key: HashMap<(String, i64, i64), Vec<usize>> = HashMap::new();
     for (index, programme) in sent.iter().enumerate() {
         let channel = match &sent_channel_folded {
             Some(folded) => folded.clone(),
             None => with_folded_epg_id(programme.get_transient_channel_id(), str::to_owned),
         };
-        by_key.entry((channel, programme.start, programme.stop)).or_default().push_back(index);
+        by_key.entry((channel, programme.start, programme.stop)).or_default().push(index);
     }
+    let mut used = vec![false; sent.len()];
     for programme in returned {
         let channel = with_folded_epg_id(programme.get_transient_channel_id(), str::to_owned);
-        let key = (channel, programme.start, programme.stop);
-        let Some(indices) = by_key.get_mut(&key) else { continue };
-        let Some(index) = indices.pop_front() else { continue };
+        let Some(indices) = by_key.get(&(channel, programme.start, programme.stop)) else { continue };
+        let Some(index) = restore_source(sent, indices, &used, programme) else { continue };
+        used[index] = true;
         let source = &sent[index];
         programme.sub_title.clone_from(&source.sub_title);
         programme.episode_nums.clone_from(&source.episode_nums);
     }
+}
+
+/// The sent programme whose host fields `returned` takes, or `None` when the
+/// slot's candidates are ambiguous (see [`restore_host_fields`]).
+fn restore_source(sent: &[EpgProgramme], indices: &[usize], used: &[bool], returned: &EpgProgramme) -> Option<usize> {
+    if let [index] = indices {
+        return (!used[*index]).then_some(*index);
+    }
+    let mut candidates = indices.iter().copied().filter(|&index| {
+        let source = &sent[index];
+        !used[index] && source.title == returned.title && source.catchup_id == returned.catchup_id
+    });
+    let first = candidates.next()?;
+    let same_fields = |index: usize| {
+        sent[index].sub_title == sent[first].sub_title && sent[index].episode_nums == sent[first].episode_nums
+    };
+    candidates.all(same_fields).then_some(first)
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -369,20 +387,63 @@ mod tests {
         assert_eq!(returned[1].episode_nums.len(), 0);
     }
 
+    /// A sent programme in a shared slot, told apart by its title.
+    fn titled_programme(start: i64, title: &str) -> EpgProgramme {
+        let mut programme = episode_programme("ch", start, title);
+        programme.title = Some(title.intern());
+        programme
+    }
+
+    fn returned_titled(start: i64, title: &str) -> EpgProgramme {
+        let mut programme = returned_programme("ch", start, start + 3600);
+        programme.title = Some(title.intern());
+        programme.catchup_id = Some("catchup-1".intern());
+        programme
+    }
+
     #[test]
-    fn duplicate_channel_start_stop_are_matched_in_order() {
+    fn a_shared_slot_is_matched_by_title_and_catchup_id() {
+        let sent = vec![titled_programme(600, "first"), titled_programme(600, "second")];
+        // The guest dropped `first` and kept `second`.
+        let mut returned = vec![returned_titled(600, "second")];
+        restore_host_fields(&sent, None, &mut returned);
+        assert_eq!(returned[0].sub_title, Some("second".intern()));
+        assert_eq!(returned[0].episode_nums, vec![episode_num(Some("xmltv_ns"), "second")]);
+    }
+
+    #[test]
+    fn a_shared_slot_with_ambiguous_candidates_takes_no_fields() {
+        // Same title and catchup id, different host fields.
         let sent = vec![episode_programme("ch", 600, "first"), episode_programme("ch", 600, "second")];
-        let mut returned = vec![
-            returned_programme("ch", 600, 4_200),
-            returned_programme("ch", 600, 4_200),
-            returned_programme("ch", 600, 4_200),
-        ];
+        let mut returned = vec![returned_titled(600, "Title")];
+        restore_host_fields(&sent, None, &mut returned);
+        assert_eq!(returned[0].sub_title, None);
+        assert_eq!(returned[0].episode_nums.len(), 0);
+        // A rewritten title in a shared slot matches no candidate.
+        let sent = vec![titled_programme(600, "first"), titled_programme(600, "second")];
+        let mut returned = vec![returned_titled(600, "renamed")];
+        restore_host_fields(&sent, None, &mut returned);
+        assert_eq!(returned[0].sub_title, None);
+    }
+
+    #[test]
+    fn identical_candidates_in_a_shared_slot_are_used_once_each() {
+        let sent = vec![episode_programme("ch", 600, "same"), episode_programme("ch", 600, "same")];
+        let mut returned =
+            vec![returned_titled(600, "Title"), returned_titled(600, "Title"), returned_titled(600, "Title")];
+        restore_host_fields(&sent, None, &mut returned);
+        assert_eq!(returned[0].sub_title, Some("same".intern()));
+        assert_eq!(returned[1].sub_title, Some("same".intern()));
+        assert_eq!(returned[2].sub_title, None);
+    }
+
+    #[test]
+    fn a_unique_slot_keeps_its_fields_when_the_guest_rewrites_the_title() {
+        let sent = vec![titled_programme(600, "first")];
+        let mut returned = vec![returned_titled(600, "renamed"), returned_titled(600, "renamed")];
         restore_host_fields(&sent, None, &mut returned);
         assert_eq!(returned[0].sub_title, Some("first".intern()));
-        assert_eq!(returned[0].episode_nums, vec![episode_num(Some("xmltv_ns"), "first")]);
-        assert_eq!(returned[1].sub_title, Some("second".intern()));
-        assert_eq!(returned[2].sub_title, None);
-        assert_eq!(returned[2].episode_nums.len(), 0);
+        assert_eq!(returned[1].sub_title, None);
     }
 
     #[test]
