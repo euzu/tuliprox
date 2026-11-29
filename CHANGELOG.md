@@ -247,6 +247,12 @@
   `sort` blocks are edited; other layouts answer `409` and stay unchanged. New endpoints:
   `GET`/`PUT /api/v1/playlist/group_order`.
 
+- **Movie year in `get_vod_streams`.** The Xtream VOD list now carries `year` for a movie when the catalog knows
+  it, so clients can tell an original from a same-title remake without requesting each movie's details. The input's
+  own year wins (Xtream `year` in the list or in `get_vod_info`, media server and NFO `year`); otherwise the year of
+  the release date is used; without either the key is omitted. The release date in `get_vod_info` is unchanged. The
+  `year` filter field and the mapper's `item.year` use the same year.
+
 - **Deduplicate movies and series by TMDB id.** `deduplicate.match_by` accepts `tmdb` and `tmdb_then_caption`.
   `tmdb` collapses movies and series with the same TMDB id inside one group and ignores everything else (live
   channels, episodes, items without an id). `tmdb_then_caption` uses the TMDB id when present and the caption

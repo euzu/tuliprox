@@ -1727,6 +1727,12 @@ Handled `action` values on `player_api.php`: `get_account_info`, `get_live_categ
 `get_series_categories`, `get_live_streams`, `get_vod_streams`, `get_series`, `get_series_info`, `get_vod_info`,
 `get_epg`, `get_short_epg`, and `get_simple_data_table`.
 
+`get_vod_streams` returns `year` (a string such as `"2019"`) for a movie when the catalog knows one: the year the
+input states for the movie (Xtream `year` in the stream list or in `get_vod_info`, media server and NFO `year`),
+otherwise the year of its release date. The key is omitted when neither is known. The release date in
+`get_vod_info` stays as the input stated it, so the two can differ (for example production year 2019 and release
+date 2020-01-10). An item override of the release date replaces the input year for that movie.
+
 ```bash
 curl -s "$BASE_URL/player_api.php?username=alice&password=example-password&action=get_live_categories"
 curl -s "$BASE_URL/live/alice/example-password/1042.ts"

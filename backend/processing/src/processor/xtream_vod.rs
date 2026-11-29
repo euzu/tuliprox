@@ -116,6 +116,9 @@ pub(crate) fn apply_resolved_vod_properties(pli: &mut PlaylistItem, updated_prop
     let mut in_memory_props = updated_props.clone();
     if let Some(StreamProperties::Video(current)) = pli.header.additional_properties.as_ref() {
         in_memory_props.copy_imdb_fields_from(current);
+        if in_memory_props.year.is_none() {
+            in_memory_props.year = current.year;
+        }
     }
     pli.header.additional_properties = Some(StreamProperties::Video(Box::new(in_memory_props)));
 }
@@ -1355,5 +1358,34 @@ mod enrich_metadata_tests {
         assert_eq!(saved.imdb_votes, Some(10_000));
         assert_eq!(saved.effective_rating, Some(8.5));
         assert_eq!(saved.rating, Some(7.2));
+    }
+
+    #[test]
+    fn apply_resolved_vod_properties_preserves_year_when_resolved_lacks_it() {
+        let mut pli = PlaylistItem {
+            header: PlaylistItemHeader {
+                title: "Movie".intern(),
+                xtream_cluster: XtreamCluster::Video,
+                additional_properties: Some(StreamProperties::Video(Box::new(VideoStreamProperties {
+                    year: Some(2019),
+                    ..Default::default()
+                }))),
+                ..Default::default()
+            },
+        };
+
+        let resolved_without_year = VideoStreamProperties { stream_id: 42, year: None, ..Default::default() };
+        apply_resolved_vod_properties(&mut pli, &resolved_without_year);
+        let StreamProperties::Video(saved) = pli.header.additional_properties.as_ref().unwrap() else {
+            panic!("expected video properties");
+        };
+        assert_eq!(saved.year, Some(2019));
+
+        let resolved_with_year = VideoStreamProperties { stream_id: 42, year: Some(2020), ..Default::default() };
+        apply_resolved_vod_properties(&mut pli, &resolved_with_year);
+        let StreamProperties::Video(saved) = pli.header.additional_properties.as_ref().unwrap() else {
+            panic!("expected video properties");
+        };
+        assert_eq!(saved.year, Some(2020));
     }
 }

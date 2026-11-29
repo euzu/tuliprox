@@ -1146,6 +1146,7 @@ async fn test_xtream_live_route_attaches_stream_uid_and_vod_omits_header() {
                 imdb_rating: None,
                 imdb_votes: None,
                 effective_rating: None,
+                year: None,
                 category_id: 2,
                 stream_id: 43,
                 stream_icon: "".intern(),

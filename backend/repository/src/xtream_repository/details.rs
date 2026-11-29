@@ -208,6 +208,11 @@ pub fn merge_preserved_stream_properties(
                 changed = true;
             }
 
+            if v_new.year.is_none() && v_old.year.is_some() {
+                v_new.year = v_old.year;
+                changed = true;
+            }
+
             changed
         }
         (StreamProperties::Series(s_new), StreamProperties::Series(s_old)) => {

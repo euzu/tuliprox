@@ -182,8 +182,9 @@ the `@` prefix.
 map keys, but assignments such as `@Input = "provider"`, `@Type = "vod"`, `@year = "2024"`, `@rating = "8"`, or
 `@votes = "100"` are rejected.
 
-* `@year`: 4-digit release year (`1870` to `2100`) extracted from the stream's release date (VOD details, series, or
-  episodes; empty for live channels or items without a valid date).
+* `@year`: 4-digit release year (`1870` to `2100`): for movies the year the input states when present, otherwise the
+  year of the stream's release date (VOD details, series, or episodes; empty for live channels or items without
+  either).
 * `@rating`: effective rating from `0` to `10` with one fraction digit (same formatting as the `Rating` filter field;
   empty when unrated).
 * `@votes`: IMDb vote count (same formatting as the `Votes` filter field; empty when unknown).

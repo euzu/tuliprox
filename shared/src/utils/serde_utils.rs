@@ -214,6 +214,19 @@ where
     }
 }
 
+/// Validates a catalog release year in the inclusive `1870..=2100` range, the range of `extract_year`.
+#[must_use]
+pub fn validate_year(year: u32) -> Option<u32> { (1870..=2100).contains(&year).then_some(year) }
+
+/// Deserializes a lenient year from a JSON number or string, mapping `""`, `0`,
+/// and values outside `1870..=2100` to `None`.
+pub fn deserialize_opt_year<'de, D>(deserializer: D) -> Result<Option<u32>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(deserialize_number_from_string::<D, u32>(deserializer)?.and_then(validate_year))
+}
+
 #[inline]
 pub fn bin_serialize<T>(value: &T) -> io::Result<Vec<u8>>
 where

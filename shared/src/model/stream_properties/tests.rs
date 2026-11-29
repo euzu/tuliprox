@@ -505,3 +505,125 @@ fn from_series_info_keeps_imdb_fields_of_existing_item() {
     assert_eq!(props.imdb_votes, Some(2_300_000));
     assert_eq!(props.effective_rating, Some(9.5));
 }
+
+#[test]
+fn video_provider_json_year_deserializes_string_number_and_ignores_invalid() {
+    let from_str: VideoStreamProperties =
+        serde_json::from_str(r#"{"name":"M","stream_id":1,"year":"2019"}"#).expect("string year decodes");
+    assert_eq!(from_str.year, Some(2019));
+    let msgpack = rmp_serde::to_vec(&from_str).expect("msgpack encode");
+    let decoded: VideoStreamProperties = rmp_serde::from_slice(&msgpack).expect("msgpack decode");
+    assert_eq!(decoded, from_str);
+
+    let from_num: VideoStreamProperties =
+        serde_json::from_str(r#"{"name":"M","stream_id":1,"year":2019}"#).expect("numeric year decodes");
+    assert_eq!(from_num.year, Some(2019));
+    let msgpack = rmp_serde::to_vec(&from_num).expect("msgpack encode");
+    let decoded: VideoStreamProperties = rmp_serde::from_slice(&msgpack).expect("msgpack decode");
+    assert_eq!(decoded, from_num);
+
+    for raw_json in [
+        r#"{"name":"M","stream_id":1,"year":""}"#,
+        r#"{"name":"M","stream_id":1,"year":"0"}"#,
+        r#"{"name":"M","stream_id":1,"year":0}"#,
+        r#"{"name":"M","stream_id":1,"year":1869}"#,
+        r#"{"name":"M","stream_id":1,"year":"2101"}"#,
+        r#"{"name":"M","stream_id":1,"year":"garbage"}"#,
+        r#"{"name":"M","stream_id":1,"year":null}"#,
+    ] {
+        let props: VideoStreamProperties = serde_json::from_str(raw_json).expect("invalid year decodes to None");
+        assert_eq!(props.year, None, "expected None for {raw_json}");
+    }
+}
+
+#[test]
+fn old_video_stream_properties_without_year_decodes_to_none() -> Result<(), Box<dyn std::error::Error>> {
+    #[derive(serde::Serialize)]
+    struct LegacyVideoStreamProperties {
+        name: Arc<str>,
+        category_id: u32,
+        stream_id: u32,
+        stream_icon: Arc<str>,
+        direct_source: Arc<str>,
+        custom_sid: Option<Arc<str>>,
+        added: Arc<str>,
+        container_extension: Arc<str>,
+        rating: Option<f64>,
+        rating_5based: Option<f64>,
+        stream_type: Option<Arc<str>>,
+        trailer: Option<Arc<str>>,
+        tmdb: Option<u32>,
+        is_adult: i32,
+        details: Option<VideoStreamDetailProperties>,
+        plugin_fingerprint: Option<Arc<str>>,
+        imdb: Option<u32>,
+        imdb_rating: Option<f32>,
+        imdb_votes: Option<u32>,
+        effective_rating: Option<f32>,
+    }
+
+    let legacy = LegacyVideoStreamProperties {
+        name: "Movie".into(),
+        category_id: 1,
+        stream_id: 10,
+        stream_icon: "icon".into(),
+        direct_source: "src".into(),
+        custom_sid: None,
+        added: "2026".into(),
+        container_extension: "mp4".into(),
+        rating: Some(8.0),
+        rating_5based: Some(4.0),
+        stream_type: Some("movie".into()),
+        trailer: None,
+        tmdb: Some(123),
+        is_adult: 0,
+        details: None,
+        plugin_fingerprint: Some("fp".into()),
+        imdb: Some(133_093),
+        imdb_rating: Some(8.7),
+        imdb_votes: Some(2_000_000),
+        effective_rating: Some(8.7),
+    };
+    let encoded = rmp_serde::to_vec(&legacy)?;
+    let decoded: VideoStreamProperties = rmp_serde::from_slice(&encoded)?;
+
+    assert_eq!(decoded.name.as_ref(), "Movie");
+    assert_eq!(decoded.effective_rating, Some(8.7));
+    assert_eq!(decoded.year, None);
+    Ok(())
+}
+
+#[test]
+fn video_from_info_uses_info_year_and_preserves_list_year_when_info_lacks_it() {
+    let info_with_year: XtreamVideoInfo = serde_json::from_value(json!({
+        "info": {
+            "name": "Fetched Movie",
+            "tmdb_id": "12345",
+            "year": "2021"
+        },
+        "movie_data": {
+            "name": "Fetched Movie",
+            "category_id": "99",
+            "stream_id": "4242",
+            "direct_source": "",
+            "added": "1700000000",
+            "container_extension": "mkv"
+        }
+    }))
+    .expect("info with year deserializes");
+
+    let without_existing = VideoStreamProperties::from_info_without_existing(&info_with_year);
+    assert_eq!(without_existing.year, Some(2021));
+
+    let mut existing = existing_video_item();
+    if let Some(StreamProperties::Video(video)) = existing.additional_properties.as_mut() {
+        video.year = Some(2019);
+    }
+
+    let info_without_year = sample_video_info("");
+    let preserved = VideoStreamProperties::from_info(&info_without_year, &existing);
+    assert_eq!(preserved.year, Some(2019));
+
+    let overridden_by_info = VideoStreamProperties::from_info(&info_with_year, &existing);
+    assert_eq!(overridden_by_info.year, Some(2021));
+}

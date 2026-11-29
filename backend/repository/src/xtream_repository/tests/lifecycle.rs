@@ -1,6 +1,6 @@
 use super::{fixed_refresh_paths, merge_preserved_stream_properties, XtreamRefreshLease};
 use crate::{bplustree::sidecar_lock_path, cleanup_orphaned_staging_artifacts, refresh_generation_guard_path};
-use shared::model::{SeriesStreamProperties, StreamProperties};
+use shared::model::{SeriesStreamProperties, StreamProperties, VideoStreamProperties};
 use std::{fs, time::Duration};
 use tempfile::tempdir;
 
@@ -25,6 +25,23 @@ fn merge_preserves_missing_series_tmdb_and_release_date() {
             assert_eq!(series.release_date.as_deref(), Some("2015-01-01"));
         }
         _ => panic!("expected series properties"),
+    }
+}
+
+#[test]
+fn merge_preserves_missing_video_year() {
+    let mut new_props =
+        StreamProperties::Video(Box::new(VideoStreamProperties { year: None, ..VideoStreamProperties::default() }));
+    let old_props = StreamProperties::Video(Box::new(VideoStreamProperties {
+        year: Some(2019),
+        ..VideoStreamProperties::default()
+    }));
+
+    let changed = merge_preserved_stream_properties(&mut new_props, &old_props);
+    assert!(changed);
+    match new_props {
+        StreamProperties::Video(video) => assert_eq!(video.year, Some(2019)),
+        _ => panic!("expected video properties"),
     }
 }
 

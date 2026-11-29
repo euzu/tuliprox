@@ -345,8 +345,16 @@ fn apply_video_properties(video: &mut VideoStreamProperties, ov: &ItemOverride) 
         }
         match &ov.release_date {
             FieldDelta::Keep => {}
-            FieldDelta::Clear => details.release_date = None,
-            FieldDelta::Set(v) => details.release_date = Some(Arc::from(v.as_str())),
+            FieldDelta::Clear => {
+                details.release_date = None;
+                // User override of release_date supersedes any provider list year.
+                video.year = None;
+            }
+            FieldDelta::Set(v) => {
+                details.release_date = Some(Arc::from(v.as_str()));
+                // User override of release_date supersedes any provider list year.
+                video.year = None;
+            }
         }
     }
 }

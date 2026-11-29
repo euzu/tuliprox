@@ -683,3 +683,52 @@ fn test_video_and_series_logo_fallbacks_cleared_and_overridden() {
     assert_eq!(s.cover.as_ref(), "");
     assert_eq!(s.backdrop_path, None);
 }
+
+#[test]
+fn video_release_date_override_updates_effective_year_without_masking() {
+    use shared::model::VideoStreamDetailProperties;
+
+    let make_header = || PlaylistItemHeader {
+        additional_properties: Some(StreamProperties::Video(Box::new(VideoStreamProperties {
+            year: Some(2019),
+            details: Some(VideoStreamDetailProperties {
+                release_date: Some(Arc::from("2020-01-10")),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }))),
+        ..Default::default()
+    };
+
+    // Set release_date override: list year follows overridden date
+    let mut set_header = make_header();
+    let set_ov = ItemOverride { release_date: FieldDelta::Set("2024-05-01".into()), ..Default::default() };
+    apply_override(&mut set_header, &set_ov);
+    let Some(StreamProperties::Video(v_set)) = &set_header.additional_properties else {
+        panic!("expected Video");
+    };
+    assert_eq!(v_set.year, None);
+    assert_eq!(v_set.details.as_ref().and_then(|d| d.release_date.as_deref()), Some("2024-05-01"));
+    assert_eq!(v_set.effective_year(), Some(2024));
+
+    // Clear release_date override: list year is cleared too
+    let mut clear_header = make_header();
+    let clear_ov = ItemOverride { release_date: FieldDelta::Clear, ..Default::default() };
+    apply_override(&mut clear_header, &clear_ov);
+    let Some(StreamProperties::Video(v_clear)) = &clear_header.additional_properties else {
+        panic!("expected Video");
+    };
+    assert_eq!(v_clear.year, None);
+    assert_eq!(v_clear.details.as_ref().and_then(|d| d.release_date.as_deref()), None);
+    assert_eq!(v_clear.effective_year(), None);
+
+    // Unrelated override leaves explicit year intact
+    let mut keep_header = make_header();
+    let keep_ov = ItemOverride { name: FieldDelta::Set("Renamed".into()), ..Default::default() };
+    apply_override(&mut keep_header, &keep_ov);
+    let Some(StreamProperties::Video(v_keep)) = &keep_header.additional_properties else {
+        panic!("expected Video");
+    };
+    assert_eq!(v_keep.year, Some(2019));
+    assert_eq!(v_keep.effective_year(), Some(2019));
+}

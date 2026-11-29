@@ -24,6 +24,7 @@ macro_rules! set_genre {
                             imdb_rating: None,
                             imdb_votes: None,
                             effective_rating: None,
+                            year: None,
                             category_id: $header.category_id,
                             stream_id: $header.virtual_id.get(),
                             stream_icon: $header.logo.clone(),

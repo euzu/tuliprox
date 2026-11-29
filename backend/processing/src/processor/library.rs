@@ -337,6 +337,7 @@ pub fn metadata_cache_entry_to_xtream_movie_info(
         imdb_rating: None,
         imdb_votes: None,
         effective_rating: None,
+        year: movie.year.and_then(shared::utils::validate_year),
         category_id: 0,
         stream_id: 0,
         stream_icon: poster.unwrap_or("").to_owned().into(),
@@ -773,5 +774,25 @@ mod tests {
         assert_eq!(episode.duration_secs, 1_541);
         assert_eq!(episode.duration.as_ref(), "00:25:41");
         assert_eq!(episode.bitrate, 3_100_000);
+    }
+
+    #[test]
+    fn library_movie_maps_year_to_video_stream_properties() {
+        let entry = MetadataCacheEntry::new(
+            "/tmp/movie/matrix.mkv".to_string(),
+            123,
+            456,
+            MediaMetadata::Movie(MovieMetadata {
+                title: "The Matrix".to_string(),
+                year: Some(1999),
+                ..MovieMetadata::default()
+            }),
+        );
+        let Some(StreamProperties::Video(video)) = super::metadata_cache_entry_to_xtream_movie_info(&entry, "/api/v1")
+        else {
+            panic!("expected movie stream properties");
+        };
+        assert_eq!(video.year, Some(1999));
+        assert_eq!(video.effective_year(), Some(1999));
     }
 }
