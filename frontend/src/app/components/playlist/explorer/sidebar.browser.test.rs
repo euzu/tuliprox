@@ -43,9 +43,12 @@ export function sidebarDragFrames() {
 export function sendSidebarKey(node, key) {
   node.dispatchEvent(new KeyboardEvent('keydown', {key, bubbles: true, cancelable: true}));
 }
-export function sendSidebarPointer(node, type, y) {
+export function sendSidebarKeyToActive(key) {
+  (document.activeElement ?? document.body).dispatchEvent(new KeyboardEvent('keydown', {key, bubbles: true, cancelable: true}));
+}
+export function sendSidebarPointer(node, type, y, pointerId = 13) {
   node.dispatchEvent(new PointerEvent(type, {
-    pointerId: 13,
+    pointerId,
     pointerType: 'touch',
     isPrimary: true,
     button: 0,
@@ -62,10 +65,12 @@ extern "C" {
     fn stop_mock();
     #[wasm_bindgen(js_name = sidebarDragFrames)]
     fn frames() -> u32;
-    #[wasm_bindgen(js_name = sendSidebarKey)]
-    fn key(node: &Element, key: &str);
+    #[wasm_bindgen(js_name = sendSidebarKeyToActive)]
+    fn key_to_active(key: &str);
     #[wasm_bindgen(js_name = sendSidebarPointer)]
     fn pointer(node: &Element, kind: &str, y: f64);
+    #[wasm_bindgen(js_name = sendSidebarPointer)]
+    fn pointer_with_id(node: &Element, kind: &str, y: f64, pointer_id: i32);
 }
 
 struct MockGuard;
@@ -228,13 +233,19 @@ async fn explorer_sidebar_pointer_reorder_follows_cursor_and_restores_on_cancel_
     settle().await;
     pointer(&list, "pointermove", below_a_mid);
     assert_eq!(wait_for_reorder(&["B", "C", "A"]).await?, vec!["C", "A", "B"]);
+    // A cancel or lost capture of another pointer must not end this drag.
+    pointer_with_id(&list, "pointercancel", below_a_mid, 99);
+    pointer_with_id(&list, "lostpointercapture", below_a_mid, 99);
+    settle().await;
+    assert_eq!(order()?, vec!["C", "A", "B"]);
+    assert!(row_b.class_list().contains("tp__explorer-reorder-row--moving"));
     pointer(&list, "pointercancel", below_a_mid);
     settle().await;
     assert_eq!(order()?, vec!["B", "C", "A"]);
     assert!(!row_b.class_list().contains("tp__explorer-reorder-row--moving"));
     assert!(row_b.style().get_property_value("transform")?.is_empty());
 
-    // 4. Drag B downward, then Escape on the focused handle restores ["B", "C", "A"].
+    // 4. Drag B downward, then Escape restores ["B", "C", "A"] even after the handle lost focus.
     let start_b = handle_b.get_bounding_client_rect().top();
     let row_a_bounds = find("div[data-group-title='A']")?.get_bounding_client_rect();
     let below_a_mid = row_a_bounds.top() + row_a_bounds.height() / 2.0 + 5.0;
@@ -243,7 +254,12 @@ async fn explorer_sidebar_pointer_reorder_follows_cursor_and_restores_on_cancel_
     settle().await;
     pointer(&list, "pointermove", below_a_mid);
     assert_eq!(wait_for_reorder(&["B", "C", "A"]).await?, vec!["C", "A", "B"]);
-    key(&handle_b, "Escape");
+    if let Some(focused) = handle_b.dyn_ref::<HtmlElement>() {
+        focused.blur()?;
+    }
+    let active = gloo_utils::document().active_element();
+    assert!(active.as_ref() != Some(&handle_b), "the handle must not hold focus for this check");
+    key_to_active("Escape");
     settle().await;
     assert_eq!(order()?, vec!["B", "C", "A"]);
     assert!(!row_b.class_list().contains("tp__explorer-reorder-row--moving"));

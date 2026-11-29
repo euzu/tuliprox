@@ -10,6 +10,7 @@ use crate::{
     i18n::{use_translation, YewI18n},
     services::GroupOrderSaveResult,
 };
+use gloo_events::{EventListener, EventListenerOptions};
 use shared::model::{
     FieldError, TargetGroupCluster, TargetGroupOrderSaveRequest, UiPlaylistCategories, UiPlaylistGroup, XtreamCluster,
 };
@@ -831,8 +832,38 @@ pub fn ExplorerSidebar(props: &ExplorerSidebarProps) -> Html {
 
     let on_pointer_cancel = {
         let cancel_drag = cancel_drag.clone();
-        Callback::from(move |_: PointerEvent| cancel_drag.emit(()))
+        let drag = drag.clone();
+        Callback::from(move |event: PointerEvent| {
+            let owns_drag =
+                drag.borrow().as_ref().is_some_and(|state| state.row_drag.pointer == Some(event.pointer_id()));
+            if owns_drag {
+                cancel_drag.emit(());
+            }
+        })
     };
+
+    {
+        let cancel_drag = cancel_drag.clone();
+        use_effect_with(dragging.is_some(), move |active| {
+            // Reordering moves row nodes, which can take focus away from the grabbed handle, so Escape
+            // is caught on the document for the whole drag.
+            let listener = active.then(|| {
+                EventListener::new_with_options(
+                    &gloo_utils::document(),
+                    "keydown",
+                    EventListenerOptions::enable_prevent_default(),
+                    move |event| {
+                        if event.dyn_ref::<KeyboardEvent>().is_some_and(|event| event.key() == "Escape") {
+                            event.prevent_default();
+                            event.stop_propagation();
+                            cancel_drag.emit(());
+                        }
+                    },
+                )
+            });
+            move || drop(listener)
+        });
+    }
 
     let on_pointer_move = {
         let pointer_drag = pointer_drag.clone();
@@ -1011,17 +1042,6 @@ pub fn ExplorerSidebar(props: &ExplorerSidebarProps) -> Html {
                                 {
                                     draft_order.iter().enumerate().map(|(index, title)| {
                                         let count = reorder_data.counts.get(title).copied().unwrap_or(0);
-                                        let onkeydown = {
-                                            let drag = drag.clone();
-                                            let cancel_drag = cancel_drag.clone();
-                                            Callback::from(move |event: KeyboardEvent| {
-                                                if event.key() == "Escape" && drag.borrow().is_some() {
-                                                    event.prevent_default();
-                                                    event.stop_propagation();
-                                                    cancel_drag.emit(());
-                                                }
-                                            })
-                                        };
                                         let onpointerdown = {
                                             let title = title.clone();
                                             let drag = drag.clone();
@@ -1127,7 +1147,6 @@ pub fn ExplorerSidebar(props: &ExplorerSidebarProps) -> Html {
                                                     tabindex={(!*saving && !*loading).then_some("-1")}
                                                     aria-label={translate.t("LABEL.EXPLORER_DRAG_GROUP")}
                                                     title={translate.t("LABEL.EXPLORER_DRAG_GROUP")}
-                                                    onkeydown={onkeydown}
                                                     onpointerdown={onpointerdown}
                                                 >
                                                     <AppIcon name="DragHandle"/>

@@ -462,7 +462,14 @@ pub fn TableColumnsPanel(props: &TableColumnsPanelProps) -> Html {
     };
     let cancel = {
         let cancel_drag = cancel_drag.clone();
-        Callback::from(move |_: PointerEvent| cancel_drag.emit(()))
+        let drag = drag.clone();
+        Callback::from(move |event: PointerEvent| {
+            let owns_drag =
+                drag.borrow().as_ref().is_some_and(|state| state.row_drag.pointer == Some(event.pointer_id()));
+            if owns_drag {
+                cancel_drag.emit(());
+            }
+        })
     };
     let hint_key = if context.as_ref().is_some_and(|context| context.state.settings.shared) {
         "TABLE_COLUMNS_SHARED"
