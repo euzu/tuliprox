@@ -667,3 +667,46 @@ world host-v1-1-plugin {
   import host-v1-1;
 }
 
+// Additive ABI 1.x EPG types and hooks carrying `sub-title` and `episode-nums`.
+interface epg-types-v1-1 {
+  use epg-types.{epg-category};
+
+  record epg-episode-num {
+    system: option<string>,
+    value: string,
+  }
+
+  record epg-programme-v1-1 {
+    channel: string,               // epg channel id; compared case-insensitively
+    start: s64,                    // unix seconds
+    stop: s64,
+    title: option<string>,
+    description: option<string>,   // EpgProgramme.desc
+    categories: list<epg-category>,
+    catchup-id: option<string>,
+    icon: option<string>,
+    is-live: bool,
+    is-new: bool,
+    previously-shown: bool,
+    extra: list<tuple<string, string>>,  // host->guest only in 1.x; ignored on return
+    sub-title: option<string>,
+    episode-nums: list<epg-episode-num>,
+  }
+}
+
+interface epg-transform-hooks-v1-1 {
+  use epg-types-v1-1.{epg-programme-v1-1};
+  // returns the batch to keep, in order (may drop, rewrite or add)
+  transform-programmes: func(source: string, programmes: list<epg-programme-v1-1>)
+      -> result<list<epg-programme-v1-1>, string>;
+}
+
+interface epg-enrich-hooks-v1-1 {
+  use epg-types-v1-1.{epg-programme-v1-1};
+  enrich-programmes: func(channel-id: string, programmes: list<epg-programme-v1-1>)
+      -> result<list<epg-programme-v1-1>, string>;
+}
+
+world epg-transform-plugin-v1-1 { include base; export epg-transform-hooks-v1-1; }
+world epg-enrich-plugin-v1-1    { include base; export epg-enrich-hooks-v1-1; }
+

@@ -1,0 +1,7 @@
+package tuliprox:epg-probe-v1-1@0.0.0;
+
+world epg-probe-v1-1 {
+  include tuliprox:plugin/base@1.0.0;
+  export tuliprox:plugin/epg-transform-hooks-v1-1@1.0.0;
+  export tuliprox:plugin/epg-enrich-hooks-v1-1@1.0.0;
+}

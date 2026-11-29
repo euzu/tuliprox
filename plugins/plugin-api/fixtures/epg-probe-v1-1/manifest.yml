@@ -1,0 +1,14 @@
+id: epg-probe-v1-1
+name: EPG probe v1-1 (transform and enrich programmes)
+version: 0.1.0
+api_version: 1
+capabilities:
+  epg_write: true
+hooks:
+  - epg.transform-programmes
+  - epg.enrich-programmes
+resources:
+  max_memory_mb: 32
+  max_exec_ms: 5000
+  max_instances: 4
+  fail_mode: continue

@@ -1,0 +1,9 @@
+id: epg-v1-1-macro-fixture
+name: EPG v1-1 macro fixture
+version: 0.1.0
+api_version: 1
+capabilities:
+  epg_write: true
+hooks:
+  - epg.transform-programmes
+  - epg.enrich-programmes

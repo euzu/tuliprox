@@ -205,6 +205,9 @@ fn xmltv_document(channels: &[(PluginEpgChannel, Vec<EpgProgramme>)]) -> IoResul
             if let Some(title) = programme.title.as_deref() {
                 text_element(&mut writer, "title", title)?;
             }
+            if let Some(sub_title) = programme.sub_title.as_deref() {
+                text_element(&mut writer, "sub-title", sub_title)?;
+            }
             if let Some(desc) = programme.desc.as_deref() {
                 text_element(&mut writer, "desc", desc)?;
             }
@@ -221,6 +224,15 @@ fn xmltv_document(channels: &[(PluginEpgChannel, Vec<EpgProgramme>)]) -> IoResul
                 let mut element = BytesStart::new("icon");
                 element.push_attribute(("src", icon));
                 writer.write_event(Event::Empty(element))?;
+            }
+            for episode_num in &programme.episode_nums {
+                let mut element = BytesStart::new("episode-num");
+                if let Some(system) = episode_num.system.as_deref() {
+                    element.push_attribute(("system", system));
+                }
+                writer.write_event(Event::Start(element))?;
+                writer.write_event(Event::Text(BytesText::new(&episode_num.value)))?;
+                writer.write_event(Event::End(BytesEnd::new("episode-num")))?;
             }
             for (flag, tag) in [
                 (programme.is_live, "live"),
@@ -241,7 +253,10 @@ fn xmltv_document(channels: &[(PluginEpgChannel, Vec<EpgProgramme>)]) -> IoResul
 #[cfg(test)]
 mod tests {
     use super::*;
-    use shared::{model::EpgCategory, utils::Internable};
+    use shared::{
+        model::{EpgCategory, EpgEpisodeNum},
+        utils::Internable,
+    };
     use tuliprox_core::model::parse_xmltv_for_web_ui_from_file;
 
     fn channels() -> Vec<(PluginEpgChannel, Vec<EpgProgramme>)> {
@@ -253,7 +268,12 @@ mod tests {
             Some("The day's news".intern()),
             Some("cu-1".intern()),
         );
+        programme.sub_title = Some("Evening Edition & More".intern());
         programme.categories = vec![EpgCategory { value: "News".intern(), lang: Some("en".intern()) }];
+        programme.episode_nums = vec![
+            EpgEpisodeNum { system: Some("xmltv_ns".intern()), value: "1.4.".intern() },
+            EpgEpisodeNum { system: None, value: "S02E05".intern() },
+        ];
         programme.is_live = true;
         vec![
             (
@@ -277,7 +297,9 @@ mod tests {
             Some("The day's news".intern()),
             Some("cu-1".intern()),
         );
+        programme.sub_title = Some("Fresh Subtitle".intern());
         programme.categories = vec![EpgCategory { value: "News".intern(), lang: Some("en".intern()) }];
+        programme.episode_nums = vec![EpgEpisodeNum { system: Some("onscreen".intern()), value: "E10".intern() }];
         programme.is_live = true;
         vec![
             (
@@ -299,9 +321,12 @@ mod tests {
         assert!(xml.contains(r#"<channel id="Chan.One"><display-name>Channel One</display-name><icon src="http://host/one.png"/></channel>"#));
         assert!(xml.contains(r#"<channel id="Chan.Two"></channel>"#));
         assert!(xml.contains("<title>News &amp; &lt;Weather&gt;</title>"), "{xml}");
+        assert!(xml.contains("<sub-title>Evening Edition &amp; More</sub-title>"), "{xml}");
         assert!(xml.contains(r#"start="20231114221320 +0000""#), "{xml}");
         assert!(xml.contains(r#"catchup-id="cu-1""#));
         assert!(xml.contains(r#"<category lang="en">News</category>"#));
+        assert!(xml.contains(r#"<episode-num system="xmltv_ns">1.4.</episode-num>"#), "{xml}");
+        assert!(xml.contains("<episode-num>S02E05</episode-num>"), "{xml}");
         assert!(xml.contains("<live/>"));
         assert!(!xml.contains("<new/>"));
     }
@@ -324,6 +349,10 @@ mod tests {
         let programme = &one.programmes[0];
         assert_eq!((programme.start, programme.stop), (4_102_444_800, 4_102_448_400));
         assert_eq!(programme.title.as_deref(), Some("News"));
+        assert_eq!(programme.sub_title.as_deref(), Some("Fresh Subtitle"));
+        assert_eq!(programme.episode_nums.len(), 1);
+        assert_eq!(programme.episode_nums[0].system.as_deref(), Some("onscreen"));
+        assert_eq!(programme.episode_nums[0].value.as_ref(), "E10");
         assert!(programme.is_live);
     }
 

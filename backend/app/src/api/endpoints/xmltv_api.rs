@@ -11,7 +11,8 @@ use crate::{
     auth::Fingerprint,
     model::{
         ApiProxyServerInfo, Config, ConfigTarget, ProxyUserCredentials, EPG_ATTRIB_ID, EPG_ATTRIB_LANG, EPG_ATTRIB_SRC,
-        EPG_TAG_CATEGORY, EPG_TAG_CHANNEL, EPG_TAG_ICON, EPG_TAG_LIVE, EPG_TAG_NEW,
+        EPG_ATTRIB_SYSTEM, EPG_TAG_CATEGORY, EPG_TAG_CHANNEL, EPG_TAG_EPISODE_NUM, EPG_TAG_ICON, EPG_TAG_LIVE,
+        EPG_TAG_NEW, EPG_TAG_SUB_TITLE,
     },
     repository::{
         epg_query_channels_by_storage_key, get_file_path_for_db_index, get_target_storage_path,
@@ -283,6 +284,16 @@ async fn write_programme_metadata_tags<W: AsyncWrite + Unpin>(
         }
     }
 
+    for episode_num in &programme.episode_nums {
+        let mut elem = BytesStart::new(EPG_TAG_EPISODE_NUM);
+        if let Some(system) = &episode_num.system {
+            elem.push_attribute((EPG_ATTRIB_SYSTEM, system.as_ref()));
+        }
+        writer.write_event_async(Event::Start(elem)).await?;
+        writer.write_event_async(Event::Text(BytesText::new(episode_num.value.as_ref()))).await?;
+        writer.write_event_async(Event::End(BytesEnd::new(EPG_TAG_EPISODE_NUM))).await?;
+    }
+
     if programme.is_live {
         writer.write_event_async(Event::Empty(BytesStart::new(EPG_TAG_LIVE))).await?;
     }
@@ -516,6 +527,13 @@ async fn serve_epg_with_rewrites(
                         continue_on_err!(writer.write_event_async(Event::Start(elem)).await);
                         continue_on_err!(writer.write_event_async(Event::Text(BytesText::new(title))).await);
                         continue_on_err!(writer.write_event_async(Event::End(BytesEnd::new("title"))).await);
+                    }
+
+                    if let Some(sub_title) = &programme.sub_title {
+                        let elem = BytesStart::new(EPG_TAG_SUB_TITLE);
+                        continue_on_err!(writer.write_event_async(Event::Start(elem)).await);
+                        continue_on_err!(writer.write_event_async(Event::Text(BytesText::new(sub_title))).await);
+                        continue_on_err!(writer.write_event_async(Event::End(BytesEnd::new(EPG_TAG_SUB_TITLE))).await);
                     }
 
                     if let Some(desc) = &programme.desc {
@@ -1109,8 +1127,8 @@ mod tests {
     use shared::{
         foundation::Filter,
         model::{
-            ConfigTargetOptions, EpgCategory, EpgChannel, EpgOutputOptions, EpgProgramme, ProcessingOrder,
-            StreamEpgItemRequest, StreamEpgRequest, TargetType,
+            ConfigTargetOptions, EpgCategory, EpgChannel, EpgEpisodeNum, EpgOutputOptions, EpgProgramme,
+            ProcessingOrder, StreamEpgItemRequest, StreamEpgRequest, TargetType,
         },
         utils::{concat_path, seal_web_ui_resource_url, Internable},
     };
@@ -1653,6 +1671,110 @@ mod tests {
         assert!(first_category_pos < second_category_pos);
         assert!(second_category_pos < live_pos);
         assert!(live_pos < new_pos);
+    }
+
+    #[tokio::test]
+    async fn xmltv_output_preserves_sub_title_and_episode_nums_order_and_escaping() {
+        let dir = tempdir().expect("temp dir");
+        let epg_path = dir.path().join("epg.db");
+
+        let mut p1 = EpgProgramme::new_all(
+            100,
+            200,
+            "chan1".intern(),
+            Some("Show & Tell".intern()),
+            Some("A & B description".intern()),
+            None,
+        );
+        p1.sub_title = Some("Part & Parcel".intern());
+        p1.categories = vec![EpgCategory { value: "Drama & Action".intern(), lang: None }];
+        p1.icon = Some("https://8.8.8.8/show.jpg".intern());
+        p1.episode_nums = vec![
+            EpgEpisodeNum { system: Some("xmltv_ns".intern()), value: "1 . 4 .".intern() },
+            EpgEpisodeNum { system: Some("onscreen".intern()), value: "S02 & E05".intern() },
+            EpgEpisodeNum { system: None, value: "ep & 3".intern() },
+        ];
+        p1.is_live = true;
+        p1.is_new = true;
+
+        let p2 = EpgProgramme::new_all(200, 300, "chan1".intern(), Some("Other Show".intern()), None, None);
+
+        let mut p3 = EpgProgramme::new_all(100, 200, "chan2".intern(), Some("Channel 2 Show".intern()), None, None);
+        p3.sub_title = Some("Chan 2 Sub & More".intern());
+        p3.episode_nums = vec![EpgEpisodeNum { system: Some("sys & one".intern()), value: "val & 1".intern() }];
+
+        write_test_epg_channels(
+            &epg_path,
+            [
+                EpgChannel {
+                    id: "chan1".intern(),
+                    title: Some("Channel One".intern()),
+                    icon: None,
+                    programmes: vec![p1, p2],
+                },
+                EpgChannel {
+                    id: "chan2".intern(),
+                    title: Some("Channel Two".intern()),
+                    icon: None,
+                    programmes: vec![p3],
+                },
+            ],
+        );
+
+        let app_state = test_app_state();
+        let target = test_target_with_epg_options(false, false);
+
+        let response = serve_epg(&app_state, &epg_path, &ProxyUserCredentials::default(), &target, None).await;
+        let xml = response_body_text(response).await;
+
+        // Verify Programme 1 contents and escaping
+        assert!(xml.contains("<title>Show &amp; Tell</title>"), "XMLTV output: {xml}");
+        assert!(xml.contains("<sub-title>Part &amp; Parcel</sub-title>"));
+        assert!(xml.contains("<desc>A &amp; B description</desc>"));
+        assert!(xml.contains("<category>Drama &amp; Action</category>"));
+        assert!(xml.contains(r#"<icon src="https://8.8.8.8/show.jpg"/>"#));
+        assert!(xml.contains(r#"<episode-num system="xmltv_ns">1 . 4 .</episode-num>"#));
+        assert!(xml.contains(r#"<episode-num system="onscreen">S02 &amp; E05</episode-num>"#));
+        assert!(xml.contains("<episode-num>ep &amp; 3</episode-num>"));
+        assert!(xml.contains("<live/>"));
+        assert!(xml.contains("<new/>"));
+
+        // Verify Programme 1 DTD child order: title, sub-title, desc, category, icon, episode-num*, live, new
+        let title_pos = xml.find("<title>Show &amp; Tell</title>").expect("title pos");
+        let sub_title_pos = xml.find("<sub-title>Part &amp; Parcel</sub-title>").expect("sub-title pos");
+        let desc_pos = xml.find("<desc>A &amp; B description</desc>").expect("desc pos");
+        let cat_pos = xml.find("<category>Drama &amp; Action</category>").expect("category pos");
+        let icon_pos = xml.find(r#"<icon src="https://8.8.8.8/show.jpg"/>"#).expect("icon pos");
+        let ep1_pos = xml.find(r#"<episode-num system="xmltv_ns">1 . 4 .</episode-num>"#).expect("ep1 pos");
+        let ep2_pos = xml.find(r#"<episode-num system="onscreen">S02 &amp; E05</episode-num>"#).expect("ep2 pos");
+        let ep3_pos = xml.find("<episode-num>ep &amp; 3</episode-num>").expect("ep3 pos");
+        let live_pos = xml.find("<live/>").expect("live pos");
+        let new_pos = xml.find("<new/>").expect("new pos");
+
+        assert!(title_pos < sub_title_pos);
+        assert!(sub_title_pos < desc_pos);
+        assert!(desc_pos < cat_pos);
+        assert!(cat_pos < icon_pos);
+        assert!(icon_pos < ep1_pos);
+        assert!(ep1_pos < ep2_pos);
+        assert!(ep2_pos < ep3_pos);
+        assert!(ep3_pos < live_pos);
+        assert!(live_pos < new_pos);
+
+        // Verify Programme 3 (under Channel 2) has its own elements with attributes escaped
+        let p3_title_pos = xml.find("<title>Channel 2 Show</title>").expect("p3 title pos");
+        let p3_sub_pos = xml.find("<sub-title>Chan 2 Sub &amp; More</sub-title>").expect("p3 sub-title pos");
+        let p3_ep_pos =
+            xml.find(r#"<episode-num system="sys &amp; one">val &amp; 1</episode-num>"#).expect("p3 ep pos");
+        assert!(p3_title_pos < p3_sub_pos);
+        assert!(p3_sub_pos < p3_ep_pos);
+
+        // Verify Programme 2 (without sub-title or episode-num) does not output them
+        let p2_title_pos = xml.find("<title>Other Show</title>").expect("p2 title pos");
+        let p2_end_pos = xml[p2_title_pos..].find("</programme>").expect("p2 end pos") + p2_title_pos;
+        let p2_xml = &xml[p2_title_pos..p2_end_pos];
+        assert!(!p2_xml.contains("sub-title"));
+        assert!(!p2_xml.contains("episode-num"));
     }
 
     /// Icon output for tests. Destination verdicts come from the process-wide memo, so the icons used

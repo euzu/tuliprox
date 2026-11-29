@@ -10,11 +10,14 @@
 
 use crate::{
     convert::item_to_channel,
-    convert_epg::{channel_to_wit, merge_loaded, programme_from_wit, programme_to_wit, ChannelIds},
+    convert_epg::{
+        channel_to_wit, merge_loaded, programme_from_wit, programme_from_wit_v1_1, programme_to_wit,
+        programme_to_wit_v1_1, restore_host_fields, ChannelIds,
+    },
     dispatch::{count, HookDispatcher},
     host_fns,
-    registry::{LoadedPlugin, PluginRecord},
-    runtime::{call_with_deadline, CallError},
+    registry::{EpgEnrichHooksBinding, EpgTransformHooksBinding, LoadedPlugin, PluginRecord},
+    runtime::{call_with_deadline, CallError, LiveInstance},
 };
 use shared::model::{
     EpgProgramme, HookCtx, PlaylistItem, PluginChannelProgrammes, PluginEpgChannel, PluginHook, PluginHookStats,
@@ -22,7 +25,11 @@ use shared::model::{
 };
 use std::time::Instant;
 use tuliprox_plugin_api::bindings::{
-    exports::tuliprox::plugin::epg_match_hooks::MatchRequest, tuliprox::plugin::epg_types::EpgProgramme as WitProgramme,
+    exports::tuliprox::plugin::{
+        epg_enrich_hooks, epg_enrich_hooks_v1_1, epg_match_hooks::MatchRequest, epg_transform_hooks,
+        epg_transform_hooks_v1_1,
+    },
+    tuliprox::plugin::{epg_types::EpgProgramme as WitProgramme, epg_types_v1_1::EpgProgrammeV11 as WitProgrammeV11},
 };
 
 /// A guest call may return at most this many times the programmes it was sent,
@@ -159,6 +166,32 @@ pub(crate) async fn transform_programmes(
     }
 }
 
+enum TransformGuest {
+    V1(epg_transform_hooks::Guest),
+    V1_1(epg_transform_hooks_v1_1::Guest),
+}
+
+enum EnrichGuest {
+    V1(epg_enrich_hooks::Guest),
+    V1_1(epg_enrich_hooks_v1_1::Guest),
+}
+
+async fn finish_programme_call<W>(
+    what: &str,
+    live: &mut LiveInstance,
+    sent_len: usize,
+    result: Result<Result<Vec<W>, String>, CallError>,
+    from_wit: impl FnMut(W) -> Option<EpgProgramme>,
+) -> Result<(Vec<EpgProgramme>, usize), CallError> {
+    host_fns::end_call(live.store_mut().data_mut()).await;
+    let returned = result?.map_err(hook_err)?;
+    check_returned(what, sent_len, returned.len())?;
+    let returned_len = returned.len();
+    let programmes: Vec<EpgProgramme> = returned.into_iter().filter_map(from_wit).collect();
+    let ignored = returned_len - programmes.len();
+    Ok((programmes, ignored))
+}
+
 /// One plugin over the whole batch; returns the programmes to keep and how many
 /// returned ones named a channel the batch did not carry (dropped).
 async fn transform_one(
@@ -168,27 +201,48 @@ async fn transform_one(
     programmes: &[EpgProgramme],
     batch_size: usize,
 ) -> Result<(Vec<EpgProgramme>, usize), CallError> {
-    let indices = loaded.epg_transform_hooks.as_ref().ok_or_else(|| missing("epg-transform-hooks"))?;
+    let binding = loaded.epg_transform_hooks.as_ref().ok_or_else(|| missing("epg-transform-hooks"))?;
     let mut live = dispatcher.open(loaded).await?;
     let instance = live.instance();
-    let guest = indices.load(live.store_mut(), &instance).map_err(bind)?;
+    let guest = match binding {
+        EpgTransformHooksBinding::V1(indices) => {
+            TransformGuest::V1(indices.load(live.store_mut(), &instance).map_err(bind)?)
+        }
+        EpgTransformHooksBinding::V1_1(indices) => {
+            TransformGuest::V1_1(indices.load(live.store_mut(), &instance).map_err(bind)?)
+        }
+    };
     let source = ctx.input.unwrap_or_default();
     let ids = ChannelIds::of(programmes);
     let mut kept = Vec::with_capacity(programmes.len());
     let mut ignored = 0usize;
     for chunk in programmes.chunks(batch_size) {
-        let wit: Vec<WitProgramme> = chunk.iter().map(programme_to_wit).collect();
         let limits = live.limits();
-        let result = call_with_deadline(limits, guest.call_transform_programmes(live.armed(), source, &wit)).await;
-        host_fns::end_call(live.store_mut().data_mut()).await;
-        let returned = result?.map_err(hook_err)?;
-        check_returned("transform-programmes", chunk.len(), returned.len())?;
-        for programme in returned {
-            match programme_from_wit(programme, &ids) {
-                Some(programme) => kept.push(programme),
-                None => ignored += 1,
+        let (programmes, batch_ignored) = match &guest {
+            TransformGuest::V1(guest) => {
+                let wit: Vec<WitProgramme> = chunk.iter().map(programme_to_wit).collect();
+                let result =
+                    call_with_deadline(limits, guest.call_transform_programmes(live.armed(), source, &wit)).await;
+                let (mut programmes, batch_ignored) =
+                    finish_programme_call("transform-programmes", &mut live, wit.len(), result, |programme| {
+                        programme_from_wit(programme, &ids)
+                    })
+                    .await?;
+                restore_host_fields(chunk, None, &mut programmes);
+                (programmes, batch_ignored)
             }
-        }
+            TransformGuest::V1_1(guest) => {
+                let wit: Vec<WitProgrammeV11> = chunk.iter().map(programme_to_wit_v1_1).collect();
+                let result =
+                    call_with_deadline(limits, guest.call_transform_programmes(live.armed(), source, &wit)).await;
+                finish_programme_call("transform-programmes", &mut live, wit.len(), result, |programme| {
+                    programme_from_wit_v1_1(programme, &ids)
+                })
+                .await?
+            }
+        };
+        ignored += batch_ignored;
+        kept.extend(programmes);
     }
     Ok((kept, ignored))
 }
@@ -236,34 +290,64 @@ async fn enrich_one(
     loaded: &LoadedPlugin,
     channels: &[PluginChannelProgrammes],
 ) -> Result<(Vec<Vec<EpgProgramme>>, usize), CallError> {
-    let indices = loaded.epg_enrich_hooks.as_ref().ok_or_else(|| missing("epg-enrich-hooks"))?;
+    let binding = loaded.epg_enrich_hooks.as_ref().ok_or_else(|| missing("epg-enrich-hooks"))?;
     let mut live = dispatcher.open(loaded).await?;
     let instance = live.instance();
-    let guest = indices.load(live.store_mut(), &instance).map_err(bind)?;
+    let guest = match binding {
+        EpgEnrichHooksBinding::V1(indices) => EnrichGuest::V1(indices.load(live.store_mut(), &instance).map_err(bind)?),
+        EpgEnrichHooksBinding::V1_1(indices) => {
+            EnrichGuest::V1_1(indices.load(live.store_mut(), &instance).map_err(bind)?)
+        }
+    };
     let mut results = Vec::with_capacity(channels.len());
     let mut ignored = 0usize;
     for channel in channels {
         let ids = ChannelIds::single(&channel.channel_id);
-        let wit: Vec<WitProgramme> = channel
-            .programmes
-            .iter()
-            .map(|programme| {
-                let mut wit = programme_to_wit(programme);
-                // The channel is the call's argument; a programme injected earlier carries it too.
-                wit.channel = channel.channel_id.to_string();
-                wit
-            })
-            .collect();
         let limits = live.limits();
-        let result =
-            call_with_deadline(limits, guest.call_enrich_programmes(live.armed(), &channel.channel_id, &wit)).await;
-        host_fns::end_call(live.store_mut().data_mut()).await;
-        let returned = result?.map_err(hook_err)?;
-        check_returned("enrich-programmes", wit.len(), returned.len())?;
-        let returned_len = returned.len();
-        let programmes: Vec<EpgProgramme> =
-            returned.into_iter().filter_map(|programme| programme_from_wit(programme, &ids)).collect();
-        ignored += returned_len - programmes.len();
+        let (programmes, channel_ignored) = match &guest {
+            EnrichGuest::V1(guest) => {
+                let wit: Vec<WitProgramme> = channel
+                    .programmes
+                    .iter()
+                    .map(|programme| {
+                        let mut wit = programme_to_wit(programme);
+                        // The channel is the call's argument; a programme injected earlier carries it too.
+                        wit.channel = channel.channel_id.to_string();
+                        wit
+                    })
+                    .collect();
+                let result =
+                    call_with_deadline(limits, guest.call_enrich_programmes(live.armed(), &channel.channel_id, &wit))
+                        .await;
+                let (mut programmes, channel_ignored) =
+                    finish_programme_call("enrich-programmes", &mut live, wit.len(), result, |programme| {
+                        programme_from_wit(programme, &ids)
+                    })
+                    .await?;
+                restore_host_fields(&channel.programmes, Some(channel.channel_id.as_ref()), &mut programmes);
+                (programmes, channel_ignored)
+            }
+            EnrichGuest::V1_1(guest) => {
+                let wit: Vec<WitProgrammeV11> = channel
+                    .programmes
+                    .iter()
+                    .map(|programme| {
+                        let mut wit = programme_to_wit_v1_1(programme);
+                        // The channel is the call's argument; a programme injected earlier carries it too.
+                        wit.channel = channel.channel_id.to_string();
+                        wit
+                    })
+                    .collect();
+                let result =
+                    call_with_deadline(limits, guest.call_enrich_programmes(live.armed(), &channel.channel_id, &wit))
+                        .await;
+                finish_programme_call("enrich-programmes", &mut live, wit.len(), result, |programme| {
+                    programme_from_wit_v1_1(programme, &ids)
+                })
+                .await?
+            }
+        };
+        ignored += channel_ignored;
         results.push(programmes);
     }
     Ok((results, ignored))

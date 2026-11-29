@@ -494,6 +494,12 @@ The `epg.sources` list supports the following source types:
 
 Tuliprox aggregates all configured EPG sources and assigns EPG data based on priority and matching rules.
 
+From each XMLTV `<programme>`, Tuliprox keeps `title`, the first `sub-title`, `desc`, `category` (with `lang`),
+`icon`, every `episode-num` and the `live`, `new` and `previously-shown` flags. The `xmltv.php` output writes them
+back under the same programme. `episode-num` elements keep their `system` attribute and text unchanged and in source
+order (for example `xmltv_ns`, `onscreen` or `themoviedb.org`); Tuliprox does not interpret them. Other programme
+elements are not passed through.
+
 #### Example Configuration
 
 ```yaml

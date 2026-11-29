@@ -96,31 +96,51 @@ fn check_against_manifest(
     };
     let shown = manifest_path.display();
 
-    let mut wanted: BTreeMap<&'static str, Vec<&str>> = BTreeMap::new();
+    let mut wanted: BTreeMap<&'static str, (Vec<&'static Hook>, Vec<&str>)> = BTreeMap::new();
     for id in manifest_hooks {
-        match hooks::hook_for_id(id) {
-            Some(hook) => wanted.entry(hook.interface).or_default().push(id),
-            None => push(syn::Error::new(
+        let candidates = hooks::hooks_for_id(id);
+        if candidates.is_empty() {
+            push(syn::Error::new(
                 module.span(),
                 format!("{shown} lists the unknown hook `{id}`; the ids are the `hooks:` table of the plugin plan"),
-            )),
+            ));
+        } else {
+            let key = candidates[0].interface;
+            wanted.entry(key).or_insert_with(|| (candidates, Vec::new())).1.push(id);
         }
     }
-    for (interface, ids) in &wanted {
-        if !found.hooks.contains_key(interface) {
-            let hook = hooks::HOOKS.iter().find(|hook| hook.interface == *interface).expect("table row");
+    let mut by_id: BTreeMap<&'static str, (&'static Hook, Span)> = BTreeMap::new();
+    for (hook, _, span) in found.hooks.values() {
+        for &id in hook.ids {
+            if let Some((prev, _)) = by_id.insert(id, (*hook, *span)) {
+                push(syn::Error::new(
+                    *span,
+                    format!(
+                        "module `{module}` implements both `{}` and `{}` for `{id}`; implement at most one",
+                        prev.trait_name, hook.trait_name
+                    ),
+                ));
+            }
+        }
+    }
+    for (candidates, ids) in wanted.values() {
+        if !candidates.iter().any(|hook| found.hooks.contains_key(hook.interface)) {
+            let traits = candidates
+                .iter()
+                .map(|hook| format!("`impl {} for ...`", hook.trait_name))
+                .collect::<Vec<_>>()
+                .join(" or ");
             push(syn::Error::new(
                 module.span(),
                 format!(
-                    "{shown} lists `{}` but module `{module}` has no `impl {} for ...`; add the impl or remove the hook",
+                    "{shown} lists `{}` but module `{module}` has no {traits}; add the impl or remove the hook",
                     ids.join("`, `"),
-                    hook.trait_name
                 ),
             ));
         }
     }
-    for (interface, (hook, _, span)) in &found.hooks {
-        if !wanted.contains_key(interface) {
+    for (hook, _, span) in found.hooks.values() {
+        if !hook.ids.iter().any(|id| manifest_hooks.iter().any(|listed| listed == id)) {
             push(syn::Error::new(
                 *span,
                 format!(
@@ -383,5 +403,27 @@ mod tests {
         let found = scan(&module.content.as_ref().expect("inline").1).unwrap();
         assert!(found.lifecycle.is_some() && found.hooks.is_empty());
         assert_eq!(found.settings.map(|ident| ident.to_string()).as_deref(), Some("S"));
+    }
+
+    #[test]
+    fn epg_v1_1_hooks_match_existing_manifest_ids_and_conflict_with_v1_0() {
+        let v1_1 = "mod plugin { impl EpgTransformHooksV1_1 for P {} impl EpgEnrichHooksV1_1 for P {} }";
+        assert_eq!(check(v1_1, &["epg.transform-programmes", "epg.enrich-programmes"]), Ok(()));
+
+        let missing = check("mod plugin {}", &["epg.transform-programmes"]).unwrap_err();
+        assert!(
+            missing.contains("impl EpgTransformHooks for ...")
+                && missing.contains("impl EpgTransformHooksV1_1 for ..."),
+            "{missing}"
+        );
+
+        let both = "mod plugin { impl EpgTransformHooks for P {} impl EpgTransformHooksV1_1 for P {} }";
+        let err = check(both, &["epg.transform-programmes"]).unwrap_err();
+        assert!(
+            err.contains(
+                "implements both `EpgTransformHooks` and `EpgTransformHooksV1_1` for `epg.transform-programmes`"
+            ),
+            "{err}"
+        );
     }
 }

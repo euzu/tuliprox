@@ -1177,6 +1177,74 @@ mod tests {
         assert!(decoded.is_live);
         assert!(decoded.is_new);
         assert!(decoded.previously_shown);
+        assert_eq!(decoded.sub_title, None);
+        assert_eq!(decoded.episode_nums, Vec::<shared::model::EpgEpisodeNum>::new());
+    }
+
+    #[derive(Serialize)]
+    struct LegacyEpgProgrammeWithIcon {
+        start: i64,
+        stop: i64,
+        title: Option<String>,
+        desc: Option<String>,
+        catchup_id: Option<String>,
+        categories: Vec<EpgCategory>,
+        is_live: bool,
+        is_new: bool,
+        previously_shown: bool,
+        icon: Option<String>,
+    }
+
+    #[test]
+    fn epg_programme_accepts_legacy_messagepack_without_sub_title_and_episode_nums() {
+        use shared::model::EpgEpisodeNum;
+
+        let encoded = to_vec(&LegacyEpgProgrammeWithIcon {
+            start: 100,
+            stop: 200,
+            title: Some("Programme".to_string()),
+            desc: Some("Description".to_string()),
+            catchup_id: Some("catchup-42".to_string()),
+            categories: vec![EpgCategory { value: "Sports".into(), lang: Some("en".into()) }],
+            is_live: true,
+            is_new: true,
+            previously_shown: true,
+            icon: Some("https://example.com/icon.png".to_string()),
+        })
+        .expect("legacy programme should encode");
+
+        let decoded: EpgProgramme = from_slice(&encoded).expect("legacy programme should decode");
+        assert_eq!(decoded.start, 100);
+        assert_eq!(decoded.stop, 200);
+        assert_eq!(decoded.title.as_deref(), Some("Programme"));
+        assert_eq!(decoded.desc.as_deref(), Some("Description"));
+        assert_eq!(decoded.icon.as_deref(), Some("https://example.com/icon.png"));
+        assert_eq!(decoded.catchup_id.as_deref(), Some("catchup-42"));
+        assert_eq!(decoded.categories, vec![EpgCategory { value: "Sports".into(), lang: Some("en".into()) }]);
+        assert!(decoded.is_live);
+        assert!(decoded.is_new);
+        assert!(decoded.previously_shown);
+        assert_eq!(decoded.sub_title, None);
+        assert_eq!(decoded.episode_nums, Vec::<EpgEpisodeNum>::new());
+
+        // Round trip with fields keeps them
+        let mut original = decoded;
+        original.sub_title = Some("Episode Subtitle".into());
+        original.episode_nums = vec![
+            EpgEpisodeNum { system: Some("xmltv_ns".into()), value: "1.4.".into() },
+            EpgEpisodeNum { system: None, value: "S02E05".into() },
+        ];
+
+        let round_trip_encoded = to_vec(&original).expect("programme with new fields should encode");
+        let round_trip_decoded: EpgProgramme =
+            from_slice(&round_trip_encoded).expect("programme with new fields should decode");
+        assert_eq!(round_trip_decoded.sub_title, original.sub_title);
+        assert_eq!(round_trip_decoded.episode_nums, original.episode_nums);
+        assert_eq!(round_trip_decoded.start, original.start);
+        assert_eq!(round_trip_decoded.stop, original.stop);
+        assert_eq!(round_trip_decoded.title, original.title);
+        assert_eq!(round_trip_decoded.desc, original.desc);
+        assert_eq!(round_trip_decoded.icon, original.icon);
     }
 
     fn test_roots_fingerprint(roots: &[PathBuf]) -> String {
