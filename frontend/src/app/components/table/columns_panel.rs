@@ -1,13 +1,17 @@
 use super::{column_order, visible_columns, TableColumn, TablePanelSpec};
 use crate::{
-    app::components::{AppIcon, CustomDialog, FieldLabel, TextButton, ToggleSwitch},
+    app::components::{
+        pointer_reorder::{
+            auto_scroll_step, exceeds_drag_threshold, pointer_drop_position, schedule_drag_frame, PointerRowDrag,
+        },
+        AppIcon, CustomDialog, FieldLabel, TextButton, ToggleSwitch,
+    },
     error::Error,
     hooks::use_service_context,
     i18n::use_translation,
     provider::{use_user_settings, UserSettingsAction},
 };
 use gloo_events::{EventListener, EventListenerOptions};
-use gloo_render::{request_animation_frame, AnimationFrame};
 use shared::model::TableLayoutPreferencesDto;
 use std::{cell::RefCell, rc::Rc};
 use wasm_bindgen::{closure::Closure, JsCast};
@@ -17,37 +21,8 @@ use yew::prelude::*;
 struct DragState {
     id: String,
     original: TableLayoutPreferencesDto,
-    pointer: Option<i32>,
-    start_y: f64,
-    current_y: f64,
     reset_before: bool,
-    active: bool,
-    dirty: bool,
-    scroll: i32,
-    row: Option<HtmlElement>,
-    grab_offset: f64,
-    translation: f64,
-}
-
-impl DragState {
-    fn follow_pointer(&mut self, list: &HtmlElement) {
-        let Some(row) = self.row.as_ref().filter(|_| self.active) else {
-            return;
-        };
-        let bounds = row.get_bounding_client_rect();
-        let list_bounds = list.get_bounding_client_rect();
-        let top = (self.current_y - self.grab_offset)
-            .clamp(list_bounds.top(), (list_bounds.bottom() - bounds.height()).max(list_bounds.top()));
-        let translation = top - (bounds.top() - self.translation);
-        let _ = row.style().set_property("transform", &format!("translateY({translation}px)"));
-        self.translation = translation;
-    }
-
-    fn clear_visual(&self) {
-        if let Some(row) = self.row.as_ref() {
-            let _ = row.style().remove_property("transform");
-        }
-    }
+    row_drag: PointerRowDrag,
 }
 
 fn full_draft(layout: &TableLayoutPreferencesDto, columns: &[TableColumn]) -> TableLayoutPreferencesDto {
@@ -84,36 +59,7 @@ fn pointer_layout(
     list: &Element,
     y: f64,
 ) -> Option<TableLayoutPreferencesDto> {
-    let nodes = list.query_selector_all("[data-column-id]").ok()?;
-    let mut before = None;
-    let mut last = None;
-    for i in 0..nodes.length() {
-        let row = nodes.item(i)?.dyn_into::<Element>().ok()?;
-        let candidate = row.get_attribute("data-column-id")?;
-        if candidate == id {
-            continue;
-        }
-        let rect = row.get_bounding_client_rect();
-        if y <= rect.top() + rect.height() / 2.0 {
-            before = Some(candidate);
-            break;
-        }
-        last = Some(candidate);
-    }
-    let position = if let Some(before) = before {
-        layout
-            .column_order
-            .iter()
-            .filter(|candidate| candidate.as_str() != id)
-            .position(|candidate| candidate == &before)?
-    } else {
-        layout
-            .column_order
-            .iter()
-            .filter(|candidate| candidate.as_str() != id)
-            .position(|candidate| Some(candidate) == last.as_ref())?
-            + 1
-    };
+    let position = pointer_drop_position(list, "data-column-id", &layout.column_order, id, y)?;
     reordered_layout(layout, id, position)
 }
 
@@ -130,16 +76,6 @@ fn reordered_layout(
     let value = result.column_order.remove(from);
     result.column_order.insert(position, value);
     Some(result)
-}
-
-fn schedule_drag_frame(frame: &Rc<RefCell<Option<AnimationFrame>>>, tick: Rc<dyn Fn()>) {
-    let next_frame = Rc::downgrade(frame);
-    *frame.borrow_mut() = Some(request_animation_frame(move |_| {
-        if let Some(frame) = next_frame.upgrade() {
-            tick();
-            schedule_drag_frame(&frame, tick);
-        }
-    }));
 }
 
 const PANEL_GUTTER: f64 = 8.0;
@@ -356,21 +292,31 @@ pub fn TableColumnsPanel(props: &TableColumnsPanelProps) -> Html {
             let frame = active.then(|| {
                 let frame = Rc::new(RefCell::new(None));
                 let tick = Rc::new(move || {
-                    if let Some(state) =
-                        drag.borrow_mut().as_mut().filter(|state| state.active && state.pointer.is_some())
-                    {
+                    let step = {
+                        let mut slot = drag.borrow_mut();
+                        if let Some(state) =
+                            slot.as_mut().filter(|state| state.row_drag.active && state.row_drag.pointer.is_some())
+                        {
+                            let scroll = state.row_drag.scroll;
+                            let should_update = state.row_drag.dirty || scroll != 0;
+                            state.row_drag.dirty = false;
+                            should_update.then(|| (state.id.clone(), state.row_drag.current_y, scroll))
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some((id, current_y, scroll)) = step {
                         if let Some(list) = list.cast::<HtmlElement>() {
-                            if state.scroll != 0 {
-                                list.set_scroll_top(list.scroll_top() + state.scroll);
+                            if scroll != 0 {
+                                list.set_scroll_top(list.scroll_top() + scroll);
                             }
-                            if state.dirty || state.scroll != 0 {
-                                state.dirty = false;
-                                let next = pointer_layout(&draft_ref.borrow(), &state.id, &list, state.current_y);
-                                if let Some(next) = next {
-                                    apply.emit(next);
-                                    reset.set(false);
-                                }
-                                state.follow_pointer(&list);
+                            let next = pointer_layout(&draft_ref.borrow(), &id, &list, current_y);
+                            if let Some(next) = next {
+                                apply.emit(next);
+                                reset.set(false);
+                            }
+                            if let Some(state) = drag.borrow_mut().as_mut().filter(|state| state.row_drag.active) {
+                                state.row_drag.follow_pointer(&list);
                             }
                         }
                     }
@@ -385,9 +331,9 @@ pub fn TableColumnsPanel(props: &TableColumnsPanelProps) -> Html {
         let drag = drag.clone();
         let list = list.clone();
         use_effect(move || {
-            if let Some(state) = drag.borrow_mut().as_mut().filter(|state| state.pointer.is_some()) {
+            if let Some(state) = drag.borrow_mut().as_mut().filter(|state| state.row_drag.pointer.is_some()) {
                 if let Some(list) = list.cast::<HtmlElement>() {
-                    state.follow_pointer(&list);
+                    state.row_drag.follow_pointer(&list);
                 }
             }
             || ()
@@ -491,8 +437,9 @@ pub fn TableColumnsPanel(props: &TableColumnsPanelProps) -> Html {
         let apply = apply.clone();
         let reset = reset.clone();
         Callback::from(move |()| {
-            if let Some(state) = drag.borrow_mut().take() {
-                state.clear_visual();
+            let taken = drag.borrow_mut().take();
+            if let Some(state) = taken {
+                state.row_drag.clear_visual();
                 pointer_drag.set(false);
                 apply.emit(state.original);
                 reset.set(state.reset_before);
@@ -533,29 +480,31 @@ pub fn TableColumnsPanel(props: &TableColumnsPanelProps) -> Html {
             let Some(list) = list.cast::<Element>() else {
                 return;
             };
-            let mut state = drag.borrow_mut();
-            let Some(state) = state.as_mut().filter(|state| state.pointer == Some(event.pointer_id())) else {
-                return;
+            let started_id = {
+                let mut state = drag.borrow_mut();
+                let Some(state) = state.as_mut().filter(|state| state.row_drag.pointer == Some(event.pointer_id()))
+                else {
+                    return;
+                };
+                let y = f64::from(event.client_y());
+                if !state.row_drag.active && !exceeds_drag_threshold(state.row_drag.start_y, y) {
+                    return;
+                }
+                state.row_drag.current_y = y;
+                state.row_drag.dirty = true;
+                let bounds = list.get_bounding_client_rect();
+                state.row_drag.scroll = auto_scroll_step(y, bounds.top(), bounds.bottom());
+                if state.row_drag.active {
+                    None
+                } else {
+                    state.row_drag.active = true;
+                    Some(state.id.clone())
+                }
             };
-            let y = f64::from(event.client_y());
-            if !state.active && (y - state.start_y).abs() < 5.0 {
-                return;
-            }
-            state.current_y = y;
-            state.dirty = true;
-            if !state.active {
-                state.active = true;
+            if let Some(id) = started_id {
                 pointer_drag.set(true);
-                dragging.set(Some(state.id.clone()));
+                dragging.set(Some(id));
             }
-            let bounds = list.get_bounding_client_rect();
-            state.scroll = if y < bounds.top() + 32.0 {
-                -8
-            } else if y > bounds.bottom() - 32.0 {
-                8
-            } else {
-                0
-            };
         })
     };
     let pointerup = {
@@ -567,20 +516,25 @@ pub fn TableColumnsPanel(props: &TableColumnsPanelProps) -> Html {
         let dragging = dragging.clone();
         let list = list.clone();
         Callback::from(move |event: PointerEvent| {
-            if drag.borrow().as_ref().is_some_and(|state| state.pointer == Some(event.pointer_id())) {
-                if let Some(state) = drag.borrow_mut().take() {
-                    if state.active {
-                        if let Some(list) = list.cast::<Element>() {
-                            let next =
-                                pointer_layout(&draft_ref.borrow(), &state.id, &list, f64::from(event.client_y()));
-                            if let Some(next) = next {
-                                apply.emit(next);
-                                reset.set(false);
-                            }
+            let taken = {
+                let mut slot = drag.borrow_mut();
+                if slot.as_ref().is_some_and(|state| state.row_drag.pointer == Some(event.pointer_id())) {
+                    slot.take()
+                } else {
+                    None
+                }
+            };
+            if let Some(state) = taken {
+                if state.row_drag.active {
+                    if let Some(list) = list.cast::<Element>() {
+                        let next = pointer_layout(&draft_ref.borrow(), &state.id, &list, f64::from(event.client_y()));
+                        if let Some(next) = next {
+                            apply.emit(next);
+                            reset.set(false);
                         }
                     }
-                    state.clear_visual();
                 }
+                state.row_drag.clear_visual();
                 pointer_drag.set(false);
                 dragging.set(None);
             }
@@ -612,11 +566,12 @@ pub fn TableColumnsPanel(props: &TableColumnsPanelProps) -> Html {
                 if key == "Escape" && drag.borrow().is_some() { event.prevent_default(); event.stop_propagation(); cancel_drag.emit(()); return; }
                 if key == " " || key == "Enter" {
                     event.prevent_default(); event.stop_propagation();
-                    if drag.borrow().is_some() { if let Some(state) = drag.borrow_mut().take() { state.clear_visual(); } pointer_drag.set(false); dragging.set(None); }
-                    else { *drag.borrow_mut() = Some(DragState { id: id.clone(), original: draft_ref.borrow().clone(), pointer: None, start_y: 0.0, current_y: 0.0, reset_before: *reset, active: true, dirty: false, scroll: 0, row: None, grab_offset: 0.0, translation: 0.0 }); dragging.set(Some(id.clone())); }
+                    let taken = drag.borrow_mut().take();
+                    if let Some(state) = taken { state.row_drag.clear_visual(); pointer_drag.set(false); dragging.set(None); }
+                    else { *drag.borrow_mut() = Some(DragState { id: id.clone(), original: draft_ref.borrow().clone(), reset_before: *reset, row_drag: PointerRowDrag { active: true, ..Default::default() } }); dragging.set(Some(id.clone())); }
                     return;
                 }
-                if matches!(key.as_str(), "ArrowUp" | "ArrowDown") && drag.borrow().as_ref().is_some_and(|state| state.id == id && state.pointer.is_none()) {
+                if matches!(key.as_str(), "ArrowUp" | "ArrowDown") && drag.borrow().as_ref().is_some_and(|state| state.id == id && state.row_drag.pointer.is_none()) {
                     event.prevent_default(); event.stop_propagation();
                     let current = draft_ref.borrow().clone(); let order = column_order(&columns, &current);
                     if let Some(position) = order.iter().position(|index| columns[*index].id.as_str() == id) {
@@ -644,8 +599,7 @@ pub fn TableColumnsPanel(props: &TableColumnsPanelProps) -> Html {
                 let row = event.target().and_then(|target| target.dyn_into::<Element>().ok())
                     .and_then(|target| target.closest("[data-column-id]").ok().flatten())
                     .and_then(|row| row.dyn_into::<HtmlElement>().ok());
-                let grab_offset = row.as_ref().map_or(0.0, |row| f64::from(event.client_y()) - row.get_bounding_client_rect().top());
-                *drag.borrow_mut() = Some(DragState { id: id.clone(), original: draft_ref.borrow().clone(), pointer: Some(event.pointer_id()), start_y: f64::from(event.client_y()), current_y: f64::from(event.client_y()), reset_before: *reset, active: false, dirty: false, scroll: 0, row, grab_offset, translation: 0.0 });
+                *drag.borrow_mut() = Some(DragState { id: id.clone(), original: draft_ref.borrow().clone(), reset_before: *reset, row_drag: PointerRowDrag::start(event.pointer_id(), f64::from(event.client_y()), row) });
                 dragging.set(Some(id.clone()));
             })
         };

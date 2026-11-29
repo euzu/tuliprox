@@ -210,26 +210,6 @@ fn reorder_move_disabled_respects_bounds_and_busy_states() {
 }
 
 #[test]
-fn should_accept_reorder_drag_requires_internal_source_and_idle_state() {
-    assert!(!should_accept_reorder_drag(None, false, false));
-    assert!(should_accept_reorder_drag(Some(0), false, false));
-    assert!(should_accept_reorder_drag(Some(2), false, false));
-    assert!(!should_accept_reorder_drag(Some(0), true, false));
-    assert!(!should_accept_reorder_drag(Some(0), false, true));
-}
-
-#[test]
-fn drag_leave_clears_highlight_only_when_leaving_the_row() {
-    // Moving between children of the row keeps the highlight.
-    assert!(!clears_reorder_drag_over(true, Some(2), 2));
-    // Leaving the row clears the highlight of that row.
-    assert!(clears_reorder_drag_over(false, Some(2), 2));
-    // Events of other rows and an already cleared highlight leave the state alone.
-    assert!(!clears_reorder_drag_over(false, Some(1), 2));
-    assert!(!clears_reorder_drag_over(false, None, 2));
-}
-
-#[test]
 fn is_sidebar_request_current_rejects_unmounted_or_stale_generations() {
     let base = CatalogGeneration {
         source_revision: 1,

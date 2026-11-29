@@ -241,7 +241,9 @@
   connection at once, so a reconnect after an abrupt drop no longer runs into the connection limit.
 
 - **Reorder groups in the Playlist Explorer.** In a target view, users with `source.write` can drag groups into a new
-  order (or use move up and move down) and save it. The order is stored in `source.yml` as the first group sort rule
+  order (or use move up and move down) and save it. While dragging, the grabbed group follows the cursor, the other
+  groups make room live, and the list scrolls at its edges; Escape restores the order. The order is stored in
+  `source.yml` as the first group sort rule
   of the target cluster (`sequence` of the group names), so it stays config-first and takes effect with the next
   playlist update. A new group created by a target-scope bulk edit is placed below the selected group. Only block-style
   `sort` blocks are edited; other layouts answer `409` and stay unchanged. New endpoints:

@@ -207,6 +207,12 @@
       display: flex;
       flex-direction: column;
       flex: 1 0 auto;
+      touch-action: pan-y;
+
+      &--dragging,
+      &--dragging * {
+        cursor: grabbing;
+      }
     }
 
     .tp__explorer-reorder-row {
@@ -218,9 +224,12 @@
       font-size: var(--font-size-sm);
       color: var(--theme-brand-text);
 
-      &.drag-over {
-        background: var(--theme-brand-explorer-selected);
-        outline: 1px dashed var(--theme-brand-primary-border);
+      &--moving {
+        position: relative;
+        z-index: 1;
+        border-bottom-color: var(--input-focus-border-color);
+        background: var(--card-background-color);
+        box-shadow: var(--popup-shadow);
       }
 
       .tp__explorer-drag-handle {
@@ -230,12 +239,17 @@
         width: 1.15rem;
         height: 1.15rem;
         flex-shrink: 0;
+        touch-action: none;
         cursor: grab;
         color: var(--theme-brand-explorer-text-secondary);
         fill: currentColor;
 
         &:active {
           cursor: grabbing;
+        }
+
+        * {
+          cursor: inherit;
         }
       }
 

@@ -40,6 +40,7 @@ mod number_input;
 mod panel;
 mod playlist;
 mod plugins;
+pub(crate) mod pointer_reorder;
 mod popup_menu;
 mod radio_button_group;
 mod range_slider;

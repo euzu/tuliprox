@@ -1,6 +1,9 @@
 use crate::{
     app::components::{
         playlist::explorer::identity::{CatalogGeneration, GroupOrderUpdate, Id},
+        pointer_reorder::{
+            auto_scroll_step, exceeds_drag_threshold, pointer_drop_position, schedule_drag_frame, PointerRowDrag,
+        },
         AppIcon, IconButton, TextButton,
     },
     hooks::{use_service_context, Services},
@@ -17,6 +20,7 @@ use std::{
     sync::Arc,
 };
 use wasm_bindgen::JsCast;
+use web_sys::{Element, HtmlElement};
 use yew::{platform::spawn_local, prelude::*};
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -216,21 +220,6 @@ pub const fn reorder_move_disabled(index: usize, len: usize, saving: bool, loadi
     (index == 0, index + 1 >= len)
 }
 
-/// Returns `true` when a drag-over event on a reorder row belongs to an active internal drag.
-#[must_use]
-pub const fn should_accept_reorder_drag(drag_source_index: Option<usize>, saving: bool, loading: bool) -> bool {
-    drag_source_index.is_some() && !saving && !loading
-}
-
-/// Returns `true` when a drag-leave event on reorder row `index` must clear the drop highlight.
-///
-/// A related target inside the row (a child element such as the handle or a button) keeps the
-/// highlight; leaving the row clears it.
-#[must_use]
-pub fn clears_reorder_drag_over(related_inside_row: bool, drag_over_index: Option<usize>, index: usize) -> bool {
-    !related_inside_row && drag_over_index == Some(index)
-}
-
 /// Returns `true` when an async sidebar group-order operation still matches the mounted
 /// component, active request generation, and current catalog generation.
 #[must_use]
@@ -399,7 +388,28 @@ fn extract_group_titles(groups: Option<&Vec<Rc<UiPlaylistGroup>>>) -> Vec<String
     groups.map(|list| list.iter().map(|group| group.title.to_string()).collect()).unwrap_or_default()
 }
 
-type DragState = Rc<RefCell<Option<usize>>>;
+struct ReorderDragState {
+    title: String,
+    original: Vec<String>,
+    row_drag: PointerRowDrag,
+}
+
+fn reorder_by_pointer(list: &Element, current: &[String], title: &str, y: f64) -> Option<Vec<String>> {
+    let pos = pointer_drop_position(list, "data-group-title", current, title, y)?;
+    let from = current.iter().position(|candidate| candidate == title)?;
+    move_group_to(current, from, pos)
+}
+
+fn take_and_clear_drag(drag: &Rc<RefCell<Option<ReorderDragState>>>, list_ref: &NodeRef) -> Option<ReorderDragState> {
+    let state = drag.borrow_mut().take()?;
+    state.row_drag.clear_visual();
+    if let Some(pid) = state.row_drag.pointer {
+        if let Some(list) = list_ref.cast::<Element>() {
+            let _ = list.release_pointer_capture(pid);
+        }
+    }
+    Some(state)
+}
 
 #[derive(Properties, PartialEq, Clone)]
 pub struct ExplorerSidebarProps {
@@ -435,27 +445,53 @@ pub fn ExplorerSidebar(props: &ExplorerSidebarProps) -> Html {
 
     let reorder_mode = use_state(|| false);
     let draft_order = use_state(Vec::<String>::new);
+    let draft_ref = use_mut_ref(Vec::<String>::new);
     let loading = use_state(|| false);
     let load_failed = use_state(|| false);
     let saving = use_state(|| false);
     let reorder_error = use_state(|| None::<String>);
-    let drag_over_index = use_state(|| None::<usize>);
-    let drag: DragState = use_mut_ref(|| None);
-    // One ref per reorder row: the containment check of a drag-leave event needs the row node, and
-    // `current_target()` is already the row itself by then.
-    let row_refs = use_mut_ref(HashMap::<String, NodeRef>::new);
+    let drag = use_mut_ref(|| None::<ReorderDragState>);
+    let dragging = use_state_eq(|| None::<String>);
+    let pointer_drag = use_state_eq(|| false);
+    let side_ref = use_node_ref();
+    let list_ref = use_node_ref();
     let request_gen = use_mut_ref(|| 0u64);
     let is_mounted = use_mut_ref(|| true);
     let latest_generation = use_mut_ref(|| props.generation.clone());
     *latest_generation.borrow_mut() = props.generation.clone();
 
+    let apply_draft = {
+        let draft_order = draft_order.clone();
+        let draft_ref = draft_ref.clone();
+        Callback::from(move |next: Vec<String>| {
+            *draft_ref.borrow_mut() = next.clone();
+            draft_order.set(next);
+        })
+    };
+
+    let clear_drag = {
+        let drag = drag.clone();
+        let pointer_drag = pointer_drag.clone();
+        let dragging = dragging.clone();
+        let list_ref = list_ref.clone();
+        Callback::from(move |()| {
+            let _ = take_and_clear_drag(&drag, &list_ref);
+            pointer_drag.set(false);
+            dragging.set(None);
+        })
+    };
+
     {
         let is_mounted = is_mounted.clone();
         let request_gen = request_gen.clone();
+        let drag = drag.clone();
         use_effect_with((), move |()| {
             move || {
                 *is_mounted.borrow_mut() = false;
                 *request_gen.borrow_mut() += 1;
+                if let Some(state) = drag.borrow_mut().take() {
+                    state.row_drag.clear_visual();
+                }
             }
         });
     }
@@ -468,25 +504,83 @@ pub fn ExplorerSidebar(props: &ExplorerSidebarProps) -> Html {
 
     {
         let reorder_mode = reorder_mode.clone();
-        let draft_order = draft_order.clone();
+        let apply_draft = apply_draft.clone();
         let loading = loading.clone();
         let load_failed = load_failed.clone();
         let saving = saving.clone();
         let reorder_error = reorder_error.clone();
-        let drag_over_index = drag_over_index.clone();
-        let drag = drag.clone();
+        let clear_drag = clear_drag.clone();
         let request_gen = request_gen.clone();
         use_effect_with((props.generation.clone(), props.can_reorder, too_many_groups), move |_| {
             *request_gen.borrow_mut() += 1;
-            *drag.borrow_mut() = None;
+            clear_drag.emit(());
             reorder_mode.set(false);
-            draft_order.set(Vec::new());
+            apply_draft.emit(Vec::new());
             loading.set(false);
             load_failed.set(false);
             saving.set(false);
             reorder_error.set(None);
-            drag_over_index.set(None);
             || {}
+        });
+    }
+
+    {
+        let side_ref = side_ref.clone();
+        let list_ref = list_ref.clone();
+        let drag = drag.clone();
+        let draft_ref = draft_ref.clone();
+        let apply_draft = apply_draft.clone();
+        use_effect_with(*pointer_drag, move |active| {
+            let frame = active.then(|| {
+                let frame = Rc::new(RefCell::new(None));
+                let tick = Rc::new(move || {
+                    let step = {
+                        let mut slot = drag.borrow_mut();
+                        if let Some(state) =
+                            slot.as_mut().filter(|state| state.row_drag.active && state.row_drag.pointer.is_some())
+                        {
+                            let scroll = state.row_drag.scroll;
+                            let should_update = state.row_drag.dirty || scroll != 0;
+                            state.row_drag.dirty = false;
+                            should_update.then(|| (state.title.clone(), state.row_drag.current_y, scroll))
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some((title, current_y, scroll)) = step {
+                        if scroll != 0 {
+                            if let Some(side) = side_ref.cast::<HtmlElement>() {
+                                side.set_scroll_top(side.scroll_top() + scroll);
+                            }
+                        }
+                        if let Some(list) = list_ref.cast::<HtmlElement>() {
+                            let next = reorder_by_pointer(&list, &draft_ref.borrow(), &title, current_y);
+                            if let Some(next) = next {
+                                apply_draft.emit(next);
+                            }
+                            if let Some(state) = drag.borrow_mut().as_mut().filter(|state| state.row_drag.active) {
+                                state.row_drag.follow_pointer(&list);
+                            }
+                        }
+                    }
+                });
+                schedule_drag_frame(&frame, tick);
+                frame
+            });
+            move || drop(frame)
+        });
+    }
+
+    {
+        let drag = drag.clone();
+        let list_ref = list_ref.clone();
+        use_effect(move || {
+            if let Some(state) = drag.borrow_mut().as_mut().filter(|state| state.row_drag.pointer.is_some()) {
+                if let Some(list) = list_ref.cast::<HtmlElement>() {
+                    state.row_drag.follow_pointer(&list);
+                }
+            }
+            || ()
         });
     }
 
@@ -502,28 +596,26 @@ pub fn ExplorerSidebar(props: &ExplorerSidebarProps) -> Html {
 
     let exit_reorder_mode = {
         let reorder_mode = reorder_mode.clone();
-        let draft_order = draft_order.clone();
+        let apply_draft = apply_draft.clone();
         let loading = loading.clone();
         let load_failed = load_failed.clone();
         let reorder_error = reorder_error.clone();
-        let drag_over_index = drag_over_index.clone();
-        let drag = drag.clone();
+        let clear_drag = clear_drag.clone();
         let request_gen = request_gen.clone();
         Callback::from(move |()| {
             *request_gen.borrow_mut() += 1;
-            *drag.borrow_mut() = None;
+            clear_drag.emit(());
             reorder_mode.set(false);
-            draft_order.set(Vec::new());
+            apply_draft.emit(Vec::new());
             loading.set(false);
             load_failed.set(false);
             reorder_error.set(None);
-            drag_over_index.set(None);
         })
     };
 
     let on_toggle_reorder = {
         let reorder_mode = reorder_mode.clone();
-        let draft_order = draft_order.clone();
+        let apply_draft = apply_draft.clone();
         let loading = loading.clone();
         let load_failed = load_failed.clone();
         let saving = saving.clone();
@@ -564,12 +656,12 @@ pub fn ExplorerSidebar(props: &ExplorerSidebarProps) -> Html {
             loading.set(true);
             load_failed.set(false);
             reorder_error.set(None);
-            draft_order.set(current_titles.clone());
+            apply_draft.emit(current_titles.clone());
 
             let services = services.clone();
             let translate = translate.clone();
             let target = target.clone();
-            let draft_order = draft_order.clone();
+            let apply_draft = apply_draft.clone();
             let loading = loading.clone();
             let load_failed = load_failed.clone();
             let reorder_error = reorder_error.clone();
@@ -592,7 +684,7 @@ pub fn ExplorerSidebar(props: &ExplorerSidebarProps) -> Html {
                 match res {
                     Ok(dto_opt) => {
                         let stored = dto_opt.map(|dto| dto.groups).unwrap_or_default();
-                        draft_order.set(merge_group_order(&stored, &current_titles));
+                        apply_draft.emit(merge_group_order(&stored, &current_titles));
                         load_failed.set(false);
                     }
                     Err(err) => {
@@ -623,7 +715,9 @@ pub fn ExplorerSidebar(props: &ExplorerSidebarProps) -> Html {
         let can_reorder = props.can_reorder;
         let target_name = props.target_name.clone();
         let cluster = props.cluster;
-        let draft_order = draft_order.clone();
+        let draft_ref = draft_ref.clone();
+        let apply_draft = apply_draft.clone();
+        let clear_drag = clear_drag.clone();
         let reorder_data = Rc::clone(&reorder_data);
         let loading = loading.clone();
         let load_failed = load_failed.clone();
@@ -639,12 +733,13 @@ pub fn ExplorerSidebar(props: &ExplorerSidebarProps) -> Html {
         let latest_generation = latest_generation.clone();
 
         Callback::from(move |_: String| {
-            if is_reorder_save_disabled(can_reorder, *saving, *loading, *load_failed, draft_order.len()) {
+            if is_reorder_save_disabled(can_reorder, *saving, *loading, *load_failed, draft_ref.borrow().len()) {
                 return;
             }
             let Some(ref target) = target_name else {
                 return;
             };
+            clear_drag.emit(());
             let gen = *request_gen.borrow();
             saving.set(true);
             reorder_error.set(None);
@@ -652,9 +747,10 @@ pub fn ExplorerSidebar(props: &ExplorerSidebarProps) -> Html {
             let services = services.clone();
             let translate = translate.clone();
             let target = target.clone();
-            let groups = (*draft_order).clone();
+            let groups = draft_ref.borrow().clone();
             let reorder_data = Rc::clone(&reorder_data);
-            let draft_order = draft_order.clone();
+            let apply_draft = apply_draft.clone();
+            let clear_drag = clear_drag.clone();
             let saving = saving.clone();
             let reorder_mode = reorder_mode.clone();
             let reorder_error = reorder_error.clone();
@@ -696,6 +792,7 @@ pub fn ExplorerSidebar(props: &ExplorerSidebarProps) -> Html {
                 {
                     GroupOrderSaveOutcome::Stale => {}
                     GroupOrderSaveOutcome::Saved { groups, pending } => {
+                        clear_drag.emit(());
                         saving.set(false);
                         reorder_mode.set(false);
                         reorder_error.set(None);
@@ -704,7 +801,7 @@ pub fn ExplorerSidebar(props: &ExplorerSidebarProps) -> Html {
                         }
                     }
                     GroupOrderSaveOutcome::ConflictReloaded { merged_groups, error } => {
-                        draft_order.set(merged_groups);
+                        apply_draft.emit(merged_groups);
                         reorder_error.set(Some(error));
                         saving.set(false);
                     }
@@ -717,16 +814,103 @@ pub fn ExplorerSidebar(props: &ExplorerSidebarProps) -> Html {
         })
     };
 
-    let on_move_to = {
-        let draft_order = draft_order.clone();
-        let saving = saving.clone();
-        let loading = loading.clone();
-        Callback::from(move |(from, to): (usize, usize)| {
-            if *saving || *loading {
-                return;
+    let cancel_drag = {
+        let drag = drag.clone();
+        let pointer_drag = pointer_drag.clone();
+        let dragging = dragging.clone();
+        let apply_draft = apply_draft.clone();
+        let list_ref = list_ref.clone();
+        Callback::from(move |()| {
+            if let Some(state) = take_and_clear_drag(&drag, &list_ref) {
+                pointer_drag.set(false);
+                apply_draft.emit(state.original);
+                dragging.set(None);
             }
-            if let Some(next) = move_group_to(&draft_order, from, to) {
-                draft_order.set(next);
+        })
+    };
+
+    let on_pointer_cancel = {
+        let cancel_drag = cancel_drag.clone();
+        Callback::from(move |_: PointerEvent| cancel_drag.emit(()))
+    };
+
+    let on_pointer_move = {
+        let pointer_drag = pointer_drag.clone();
+        let drag = drag.clone();
+        let side_ref = side_ref.clone();
+        let list_ref = list_ref.clone();
+        let dragging = dragging.clone();
+        Callback::from(move |event: PointerEvent| {
+            let Some(scroll_el) = side_ref.cast::<Element>().or_else(|| list_ref.cast::<Element>()) else {
+                return;
+            };
+            let started_title = {
+                let mut slot = drag.borrow_mut();
+                let Some(state) = slot.as_mut().filter(|state| state.row_drag.pointer == Some(event.pointer_id()))
+                else {
+                    return;
+                };
+                let y = f64::from(event.client_y());
+                if !state.row_drag.active && !exceeds_drag_threshold(state.row_drag.start_y, y) {
+                    return;
+                }
+                state.row_drag.current_y = y;
+                state.row_drag.dirty = true;
+                let bounds = scroll_el.get_bounding_client_rect();
+                // The sticky save toolbar covers the bottom of the scroll container, so the visible
+                // list ends at the toolbar's top edge.
+                let bottom = scroll_el
+                    .query_selector(".tp__explorer-reorder-toolbar")
+                    .ok()
+                    .flatten()
+                    .map_or(bounds.bottom(), |toolbar| toolbar.get_bounding_client_rect().top());
+                state.row_drag.scroll = auto_scroll_step(y, bounds.top(), bottom);
+                if state.row_drag.active {
+                    None
+                } else {
+                    state.row_drag.active = true;
+                    Some(state.title.clone())
+                }
+            };
+            if let Some(title) = started_title {
+                pointer_drag.set(true);
+                dragging.set(Some(title));
+            }
+        })
+    };
+
+    let on_pointer_up = {
+        let pointer_drag = pointer_drag.clone();
+        let draft_ref = draft_ref.clone();
+        let apply_draft = apply_draft.clone();
+        let drag = drag.clone();
+        let dragging = dragging.clone();
+        let list_ref = list_ref.clone();
+        Callback::from(move |event: PointerEvent| {
+            let taken = {
+                let mut slot = drag.borrow_mut();
+                if slot.as_ref().is_some_and(|state| state.row_drag.pointer == Some(event.pointer_id())) {
+                    slot.take()
+                } else {
+                    None
+                }
+            };
+            if let Some(state) = taken {
+                if state.row_drag.active {
+                    if let Some(list) = list_ref.cast::<Element>() {
+                        let next =
+                            reorder_by_pointer(&list, &draft_ref.borrow(), &state.title, f64::from(event.client_y()));
+                        if let Some(next) = next {
+                            apply_draft.emit(next);
+                        }
+                    }
+                }
+                state.row_drag.clear_visual();
+                pointer_drag.set(false);
+                dragging.set(None);
+            }
+            if let Some(list) = list_ref.cast::<Element>() {
+                let _ = list.release_pointer_capture(event.pointer_id());
             }
         })
     };
@@ -747,7 +931,7 @@ pub fn ExplorerSidebar(props: &ExplorerSidebarProps) -> Html {
     };
 
     html! {
-        <div class="side">
+        <div ref={side_ref} class="side">
             {
                 if props.can_reorder {
                     html! {
@@ -813,101 +997,117 @@ pub fn ExplorerSidebar(props: &ExplorerSidebarProps) -> Html {
                                     html! {}
                                 }
                             }
-                            <div class="tp__explorer-reorder-list">
+                            <div
+                                ref={list_ref.clone()}
+                                class={classes!(
+                                    "tp__explorer-reorder-list",
+                                    dragging.is_some().then_some("tp__explorer-reorder-list--dragging"),
+                                )}
+                                onpointermove={on_pointer_move}
+                                onpointerup={on_pointer_up}
+                                onpointercancel={on_pointer_cancel.clone()}
+                                onlostpointercapture={on_pointer_cancel}
+                            >
                                 {
                                     draft_order.iter().enumerate().map(|(index, title)| {
                                         let count = reorder_data.counts.get(title).copied().unwrap_or(0);
-                                        let row_ref =
-                                            row_refs.borrow_mut().entry(title.clone()).or_default().clone();
-                                        let ondragstart = {
+                                        let onkeydown = {
                                             let drag = drag.clone();
-                                            Callback::from(move |event: DragEvent| {
-                                                *drag.borrow_mut() = Some(index);
-                                                if let Some(transfer) = event.data_transfer() {
-                                                    transfer.set_effect_allowed("move");
-                                                    let _ = transfer.set_data("text/plain", &index.to_string());
+                                            let cancel_drag = cancel_drag.clone();
+                                            Callback::from(move |event: KeyboardEvent| {
+                                                if event.key() == "Escape" && drag.borrow().is_some() {
+                                                    event.prevent_default();
+                                                    event.stop_propagation();
+                                                    cancel_drag.emit(());
                                                 }
                                             })
                                         };
-                                        let ondragend = {
+                                        let onpointerdown = {
+                                            let title = title.clone();
                                             let drag = drag.clone();
-                                            let drag_over_index = drag_over_index.clone();
-                                            Callback::from(move |_: DragEvent| {
-                                                *drag.borrow_mut() = None;
-                                                drag_over_index.set(None);
-                                            })
-                                        };
-                                        let ondragover = {
-                                            let drag = drag.clone();
-                                            let drag_over_index = drag_over_index.clone();
+                                            let draft_ref = draft_ref.clone();
+                                            let list_ref = list_ref.clone();
+                                            let dragging = dragging.clone();
                                             let is_saving = *saving;
                                             let is_loading = *loading;
-                                            Callback::from(move |event: DragEvent| {
-                                                if !should_accept_reorder_drag(*drag.borrow(), is_saving, is_loading) {
+                                            Callback::from(move |event: PointerEvent| {
+                                                if is_saving
+                                                    || is_loading
+                                                    || event.button() != 0
+                                                    || !event.is_primary()
+                                                    || drag.borrow().is_some()
+                                                {
                                                     return;
                                                 }
                                                 event.prevent_default();
-                                                if *drag_over_index != Some(index) {
-                                                    drag_over_index.set(Some(index));
+                                                if let Some(list) = list_ref.cast::<Element>() {
+                                                    let _ = list.set_pointer_capture(event.pointer_id());
                                                 }
-                                            })
-                                        };
-                                        let ondragleave = {
-                                            let row_ref = row_ref.clone();
-                                            let drag_over_index = drag_over_index.clone();
-                                            Callback::from(move |event: DragEvent| {
-                                                let related_inside_row = event
-                                                    .related_target()
-                                                    .and_then(|target| target.dyn_into::<web_sys::Node>().ok())
-                                                    .is_some_and(|related| {
-                                                        row_ref
-                                                            .cast::<web_sys::Node>()
-                                                            .is_some_and(|row| row.contains(Some(&related)))
-                                                    });
-                                                if clears_reorder_drag_over(
-                                                    related_inside_row,
-                                                    *drag_over_index,
-                                                    index,
-                                                ) {
-                                                    drag_over_index.set(None);
+                                                if let Some(handle) = event
+                                                    .target()
+                                                    .and_then(|target| target.dyn_into::<Element>().ok())
+                                                    .and_then(|target| target.closest(".tp__explorer-drag-handle").ok().flatten())
+                                                {
+                                                    if let Some(element) = handle.dyn_ref::<HtmlElement>() {
+                                                        let _ = element.focus();
+                                                    }
                                                 }
-                                            })
-                                        };
-                                        let ondrop = {
-                                            let drag = drag.clone();
-                                            let drag_over_index = drag_over_index.clone();
-                                            let on_move_to = on_move_to.clone();
-                                            let is_saving = *saving;
-                                            let is_loading = *loading;
-                                            Callback::from(move |event: DragEvent| {
-                                                event.prevent_default();
-                                                drag_over_index.set(None);
-                                                if !should_accept_reorder_drag(*drag.borrow(), is_saving, is_loading) {
-                                                    return;
-                                                }
-                                                if let Some(from) = drag.borrow_mut().take() {
-                                                    on_move_to.emit((from, index));
-                                                }
+                                                let row = event
+                                                    .target()
+                                                    .and_then(|target| target.dyn_into::<Element>().ok())
+                                                    .and_then(|target| target.closest("[data-group-title]").ok().flatten())
+                                                    .and_then(|row| row.dyn_into::<HtmlElement>().ok());
+                                                let original = draft_ref.borrow().clone();
+                                                *drag.borrow_mut() = Some(ReorderDragState {
+                                                    title: title.clone(),
+                                                    original,
+                                                    row_drag: PointerRowDrag::start(
+                                                        event.pointer_id(),
+                                                        f64::from(event.client_y()),
+                                                        row,
+                                                    ),
+                                                });
+                                                dragging.set(Some(title.clone()));
                                             })
                                         };
                                         let (up_disabled, down_disabled) =
                                             reorder_move_disabled(index, draft_len, *saving, *loading);
                                         let on_move_up = {
-                                            let draft_order = draft_order.clone();
+                                            let title = title.clone();
+                                            let draft_ref = draft_ref.clone();
+                                            let apply_draft = apply_draft.clone();
                                             Callback::from(move |_: (String, MouseEvent)| {
                                                 if !up_disabled {
-                                                    if let Some(next) = move_group_up(&draft_order, index) {
-                                                        draft_order.set(next);
+                                                    // The live draft can be ahead of this render, so resolve the
+                                                    // row's current position by title.
+                                                    let current = draft_ref.borrow();
+                                                    let next = current
+                                                        .iter()
+                                                        .position(|candidate| candidate == &title)
+                                                        .and_then(|position| move_group_up(&current, position));
+                                                    drop(current);
+                                                    if let Some(next) = next {
+                                                        apply_draft.emit(next);
                                                     }
                                                 }
                                             })
                                         };
                                         let on_move_down = {
-                                            let draft_order = draft_order.clone();
+                                            let title = title.clone();
+                                            let draft_ref = draft_ref.clone();
+                                            let apply_draft = apply_draft.clone();
                                             Callback::from(move |_: (String, MouseEvent)| {
                                                 if !down_disabled {
-                                                    if let Some(next) = move_group_down(&draft_order, index) {
-                                                        draft_order.set(next);
+                                                    // The live draft can be ahead of this render, so resolve the
+                                                    // row's current position by title.
+                                                    let current = draft_ref.borrow();
+                                                    let next = current
+                                                        .iter()
+                                                        .position(|candidate| candidate == &title)
+                                                        .and_then(|position| move_group_down(&current, position));
+                                                    drop(current);
+                                                    if let Some(next) = next {
+                                                        apply_draft.emit(next);
                                                     }
                                                 }
                                             })
@@ -915,21 +1115,20 @@ pub fn ExplorerSidebar(props: &ExplorerSidebarProps) -> Html {
                                         html! {
                                             <div
                                                 key={format!("reorder-{title}")}
-                                                ref={row_ref}
+                                                data-group-title={title.clone()}
                                                 class={classes!(
                                                     "tp__explorer-reorder-row",
-                                                    (*drag_over_index == Some(index)).then_some("drag-over"),
+                                                    ((*dragging).as_deref() == Some(title.as_str()))
+                                                        .then_some("tp__explorer-reorder-row--moving"),
                                                 )}
-                                                ondragover={ondragover}
-                                                ondragleave={ondragleave}
-                                                ondrop={ondrop}
                                             >
                                                 <span
                                                     class="tp__explorer-drag-handle"
-                                                    draggable={(!*saving && !*loading).to_string()}
+                                                    tabindex={(!*saving && !*loading).then_some("-1")}
+                                                    aria-label={translate.t("LABEL.EXPLORER_DRAG_GROUP")}
                                                     title={translate.t("LABEL.EXPLORER_DRAG_GROUP")}
-                                                    ondragstart={ondragstart}
-                                                    ondragend={ondragend}
+                                                    onkeydown={onkeydown}
+                                                    onpointerdown={onpointerdown}
                                                 >
                                                     <AppIcon name="DragHandle"/>
                                                 </span>
@@ -1064,3 +1263,7 @@ pub fn ExplorerSidebar(props: &ExplorerSidebarProps) -> Html {
 #[cfg(test)]
 #[path = "sidebar.test.rs"]
 mod tests;
+
+#[cfg(all(test, target_arch = "wasm32"))]
+#[path = "sidebar.browser.test.rs"]
+mod browser_tests;
