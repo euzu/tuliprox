@@ -50,6 +50,7 @@ build rename-group
 build host-probe
 build filter-probe
 build epg-probe
+build epg-probe-v1-1
 build pipeline-probe
 build event-probe
 build notify-probe
@@ -99,6 +100,9 @@ install_plugin provider-probe \
 install_plugin media-probe \
     "$out/build/$target/release/plugin_fixture_media_probe.wasm" \
     "$fixtures/media-probe/manifest.yml"
+install_plugin epg-probe-v1-1 \
+    "$out/build/$target/release/plugin_fixture_epg_probe_v1_1.wasm" \
+    "$fixtures/epg-probe-v1-1/manifest.yml"
 install_plugin settings-migrate-probe \
     "$out/build/$target/release/plugin_fixture_settings_migrate_probe.wasm" \
     "$fixtures/settings-migrate-probe/manifest.yml"

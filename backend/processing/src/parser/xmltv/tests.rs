@@ -1,9 +1,10 @@
 use super::TVGuide;
 use crate::parser::xmltv::{
-    flatten_tvguide, merge_epg_channels_by_priority, merge_epg_channels_by_priority_with_dummy_policies,
-    normalize_channel_name, EpgDummyPolicySource, EpgMergeAccumulator,
+    backfill_programme_metadata, flatten_tvguide, merge_epg_channels_by_priority,
+    merge_epg_channels_by_priority_with_dummy_policies, normalize_channel_name, EpgDummyPolicySource,
+    EpgMergeAccumulator,
 };
-use shared::model::{EpgCategory, EpgChannel, EpgProgramme};
+use shared::model::{EpgCategory, EpgChannel, EpgEpisodeNum, EpgProgramme};
 use std::{collections::HashSet, fs, path::PathBuf, sync::Arc};
 use tempfile::tempdir;
 use tuliprox_core::{

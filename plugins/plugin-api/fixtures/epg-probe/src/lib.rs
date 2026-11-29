@@ -9,10 +9,12 @@
 //!   `load_bomb` (a number) returns that many channels instead, whatever it was
 //!   sent, to exercise the host's cap on a sparse result.
 //! * `transform-programmes`: `transform_category` replaces every programme's
-//!   categories with that one value. `transform_bomb` (a number) returns that
+//!   categories with that one value. `shift_start` (signed seconds) shifts every
+//!   programme's `start` and `stop`. `transform_bomb` (a number) returns that
 //!   many copies of the first programme instead.
-//! * `enrich-programmes`: `inject_title` / `inject_start` (unix seconds, 600 s
-//!   long) add one synthetic programme; `inject_channel` limits it to one channel.
+//! * `enrich-programmes`: `shift_start` shifts existing programmes' `start` and
+//!   `stop`. `inject_title` / `inject_start` (unix seconds, 600 s long) add one
+//!   synthetic programme; `inject_channel` limits it to one channel.
 //! * `match-channels`: `match_map`, an object of playlist channel name -> guide
 //!   id, answers a request whose channel `name` is a key (ASCII case-insensitive).
 //!   The id is returned as given, even when it is not in the shortlist, so the
@@ -91,13 +93,19 @@ impl epg_transform_hooks::Guest for EpgProbe {
         if let (Some(count), Some(first)) = (settings.get("transform_bomb").and_then(Value::as_u64), programmes.first()) {
             return Ok((0..count).map(|_| first.clone()).collect());
         }
-        let Some(category) = text(&settings, "transform_category") else {
+        let category = text(&settings, "transform_category");
+        let shift = settings.get("shift_start").and_then(Value::as_i64).unwrap_or(0);
+        if category.is_none() && shift == 0 {
             return Ok(programmes);
-        };
+        }
         Ok(programmes
             .into_iter()
             .map(|mut programme| {
-                programme.categories = vec![EpgCategory { value: category.clone(), lang: None }];
+                if let Some(category) = &category {
+                    programme.categories = vec![EpgCategory { value: category.clone(), lang: None }];
+                }
+                programme.start += shift;
+                programme.stop += shift;
                 programme
             })
             .collect())
@@ -107,6 +115,13 @@ impl epg_transform_hooks::Guest for EpgProbe {
 impl epg_enrich_hooks::Guest for EpgProbe {
     fn enrich_programmes(channel_id: String, mut programmes: Vec<EpgProgramme>) -> Result<Vec<EpgProgramme>, String> {
         let settings = settings();
+        let shift = settings.get("shift_start").and_then(Value::as_i64).unwrap_or(0);
+        if shift != 0 {
+            for programme in &mut programmes {
+                programme.start += shift;
+                programme.stop += shift;
+            }
+        }
         let Some(start) = settings.get("inject_start").and_then(Value::as_i64) else {
             return Ok(programmes);
         };

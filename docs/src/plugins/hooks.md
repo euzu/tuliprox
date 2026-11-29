@@ -161,3 +161,13 @@ The request and the EPG types are `match-request`, `epg-channel` and `epg-progra
 
 `epg.transform-programmes` and `epg.enrich-programmes` need capability `epg_write`. `epg.transform-programmes` returns
 the batch to keep, in order, and may drop, rewrite or add programmes.
+
+Both hooks have an additive 1.x variant: `epg-transform-hooks-v1-1` and `epg-enrich-hooks-v1-1` (worlds
+`epg-transform-plugin-v1-1`, `epg-enrich-plugin-v1-1`; SDK traits `EpgTransformHooksV1_1`, `EpgEnrichHooksV1_1`).
+They use the record `epg-programme-v1-1` from `epg-types-v1-1`, which adds `sub-title` and `episode-nums`
+(`system` and `value` of each XMLTV `<episode-num>`). The manifest hook id stays the same; the host calls the v1-1
+export when the component has it. A component that exports both the 1.0 and the v1-1 interface of one hook is
+rejected at load. A 1.0 plugin does not see these fields; the host copies them back onto every returned programme
+whose channel, start and stop match a programme it sent; when several sent programmes share that slot, `title`
+and `catchup_id` must also match and an ambiguous match restores nothing. Programmes a 1.0 plugin adds or moves
+carry none. A v1-1 plugin reads and sets them directly.

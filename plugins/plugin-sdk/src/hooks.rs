@@ -17,6 +17,7 @@ use crate::{
         epg_conflict_hooks::EpgConflict,
         epg_match_hooks::MatchRequest,
         epg_types::{EpgChannel, EpgProgramme},
+        epg_types_v1_1::EpgProgrammeV11,
         event_hooks::Event,
         http_routes::{Request as HttpRouteRequest, Response as HttpRouteResponse},
         input_provider::InputRequest,
@@ -104,9 +105,22 @@ pub trait EpgTransformHooks {
     fn transform_programmes(source: &str, programmes: Vec<EpgProgramme>) -> Res<Vec<EpgProgramme>>;
 }
 
+/// `epg-transform-hooks-v1-1`: manifest `epg.transform-programmes` (capability
+/// `epg_write`). Returns the batch to keep, in order, carrying `sub_title` and
+/// `episode_nums`.
+pub trait EpgTransformHooksV1_1 {
+    fn transform_programmes(source: &str, programmes: Vec<EpgProgrammeV11>) -> Res<Vec<EpgProgrammeV11>>;
+}
+
 /// `epg-enrich-hooks`: manifest `epg.enrich-programmes` (capability `epg_write`).
 pub trait EpgEnrichHooks {
     fn enrich_programmes(channel_id: &str, programmes: Vec<EpgProgramme>) -> Res<Vec<EpgProgramme>>;
+}
+
+/// `epg-enrich-hooks-v1-1`: manifest `epg.enrich-programmes` (capability
+/// `epg_write`). Carries `sub_title` and `episode_nums`.
+pub trait EpgEnrichHooksV1_1 {
+    fn enrich_programmes(channel_id: &str, programmes: Vec<EpgProgrammeV11>) -> Res<Vec<EpgProgrammeV11>>;
 }
 
 /// `epg-match-hooks`: manifest `epg.match-channel`. Index-aligned: the winning
@@ -272,8 +286,20 @@ impl<T: EpgTransformHooks> exports::epg_transform_hooks::Guest for Adapter<T> {
     }
 }
 
+impl<T: EpgTransformHooksV1_1> exports::epg_transform_hooks_v1_1::Guest for Adapter<T> {
+    fn transform_programmes(source: String, programmes: Vec<EpgProgrammeV11>) -> Res<Vec<EpgProgrammeV11>> {
+        T::transform_programmes(&source, programmes)
+    }
+}
+
 impl<T: EpgEnrichHooks> exports::epg_enrich_hooks::Guest for Adapter<T> {
     fn enrich_programmes(channel_id: String, programmes: Vec<EpgProgramme>) -> Res<Vec<EpgProgramme>> {
+        T::enrich_programmes(&channel_id, programmes)
+    }
+}
+
+impl<T: EpgEnrichHooksV1_1> exports::epg_enrich_hooks_v1_1::Guest for Adapter<T> {
+    fn enrich_programmes(channel_id: String, programmes: Vec<EpgProgrammeV11>) -> Res<Vec<EpgProgrammeV11>> {
         T::enrich_programmes(&channel_id, programmes)
     }
 }

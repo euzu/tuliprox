@@ -72,6 +72,8 @@ pub mod bindings {
                 include tuliprox:plugin/http-plugin@1.0.0;
                 include tuliprox:plugin/managed-channel-plugin@1.0.0;
                 include tuliprox:plugin/media-input-plugin@1.0.0;
+                include tuliprox:plugin/epg-transform-plugin-v1-1@1.0.0;
+                include tuliprox:plugin/epg-enrich-plugin-v1-1@1.0.0;
             }
         ",
         world: "tuliprox:sdk/union",
@@ -103,10 +105,10 @@ mod sys;
 pub mod tasks;
 
 pub use hooks::{
-    ChnoHooks, DedupeHooks, EpgConflictHooks, EpgEnrichHooks, EpgLoadHooks, EpgMatchHooks, EpgTransformHooks,
-    EventHooks, FilterHooks, GroupMergeHooks, HttpRoutes, InputProvider, Lifecycle, ManagedChannelHooks, MediaProvider,
-    MetadataHooks, MetricsHooks, NotificationHooks, OutputGenerator, PlaylistHooks, Rpc, SettingsMigration, SortHooks,
-    SortKeyHooks, SourceHooks, StreamHooks, Tasks,
+    ChnoHooks, DedupeHooks, EpgConflictHooks, EpgEnrichHooks, EpgEnrichHooksV1_1, EpgLoadHooks, EpgMatchHooks,
+    EpgTransformHooks, EpgTransformHooksV1_1, EventHooks, FilterHooks, GroupMergeHooks, HttpRoutes, InputProvider,
+    Lifecycle, ManagedChannelHooks, MediaProvider, MetadataHooks, MetricsHooks, NotificationHooks, OutputGenerator,
+    PlaylistHooks, Rpc, SettingsMigration, SortHooks, SortKeyHooks, SourceHooks, StreamHooks, Tasks,
 };
 pub use settings::{Migrations, PluginSettings, Secret};
 /// The contract version the SDK is generated against.
@@ -117,13 +119,13 @@ pub use tuliprox_plugin_sdk_macros::{tuliprox_plugin, tuliprox_plugin_settings};
 pub mod wit {
     pub use crate::bindings::{
         exports::tuliprox::plugin::{
-            chno_hooks, dedupe_hooks, epg_conflict_hooks, epg_enrich_hooks, epg_load_hooks, epg_match_hooks,
-            epg_transform_hooks, event_hooks, filter_hooks, group_merge_hooks, http_routes, input_provider, lifecycle,
-            managed_channel_hooks, media_provider_v1_1, metadata_hooks, metrics_hooks, notification_hooks,
-            output_generator, playlist_hooks, rpc, settings_migration, sort_hooks, sort_key_hooks, source_hooks,
-            stream_hooks, tasks,
+            chno_hooks, dedupe_hooks, epg_conflict_hooks, epg_enrich_hooks, epg_enrich_hooks_v1_1, epg_load_hooks,
+            epg_match_hooks, epg_transform_hooks, epg_transform_hooks_v1_1, event_hooks, filter_hooks,
+            group_merge_hooks, http_routes, input_provider, lifecycle, managed_channel_hooks, media_provider_v1_1,
+            metadata_hooks, metrics_hooks, notification_hooks, output_generator, playlist_hooks, rpc,
+            settings_migration, sort_hooks, sort_key_hooks, source_hooks, stream_hooks, tasks,
         },
-        tuliprox::plugin::{epg_types, host, media_types_v1_1, status, types},
+        tuliprox::plugin::{epg_types, epg_types_v1_1, host, media_types_v1_1, status, types},
     };
 }
 
@@ -144,6 +146,7 @@ pub mod prelude {
             epg_conflict_hooks::{ConflictKind, EpgConflict},
             epg_match_hooks::MatchRequest,
             epg_types::{EpgCategory, EpgChannel, EpgProgramme},
+            epg_types_v1_1::{EpgEpisodeNum, EpgProgrammeV11},
             event_hooks::Event,
             http_routes::{Request as HttpRouteRequest, Response as HttpRouteResponse},
             input_provider::InputRequest,

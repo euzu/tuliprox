@@ -534,3 +534,25 @@ fn parse_tvguide_handles_giant_programme_description() {
         );
     });
 }
+
+#[test]
+fn backfill_programme_metadata_preserves_or_takes_sub_title_and_episode_nums() {
+    let incoming_ep = vec![EpgEpisodeNum { system: Some("xmltv_ns".intern()), value: "1.4.".intern() }];
+    let mut existing_empty = epg_programme("ch", 10, 20, Some("Title"), None);
+    let mut incoming = epg_programme("ch", 10, 20, None, None);
+    incoming.sub_title = Some("Incoming Subtitle".intern());
+    incoming.episode_nums = incoming_ep.clone();
+
+    backfill_programme_metadata(&mut existing_empty, incoming.clone());
+    assert_eq!(existing_empty.sub_title.as_deref(), Some("Incoming Subtitle"));
+    assert_eq!(existing_empty.episode_nums, incoming_ep);
+
+    let existing_ep = vec![EpgEpisodeNum { system: Some("onscreen".intern()), value: "S01E01".intern() }];
+    let mut existing_with_values = epg_programme("ch", 10, 20, Some("Title"), None);
+    existing_with_values.sub_title = Some("Existing Subtitle".intern());
+    existing_with_values.episode_nums = existing_ep.clone();
+
+    backfill_programme_metadata(&mut existing_with_values, incoming);
+    assert_eq!(existing_with_values.sub_title.as_deref(), Some("Existing Subtitle"));
+    assert_eq!(existing_with_values.episode_nums, existing_ep);
+}

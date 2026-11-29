@@ -31,8 +31,9 @@ use isolation_support::{
 use serde_json::{json, Value};
 use shared::{
     model::{
-        EpgProgramme, EventKind, HookCtx, PluginBreakerStateDto, PluginEpgChannel, PluginHeaderInjector, PluginHost,
-        PluginInputRequest, PluginLogQueryDto, PluginOutputRequest, PluginRunReport, PluginUpstreamRequest,
+        EpgEpisodeNum, EpgProgramme, EventKind, HookCtx, PluginBreakerStateDto, PluginChannelProgrammes,
+        PluginEpgChannel, PluginHeaderInjector, PluginHost, PluginInputRequest, PluginLogQueryDto, PluginOutputRequest,
+        PluginRunReport, PluginUpstreamRequest,
     },
     utils::Internable,
 };
@@ -191,6 +192,133 @@ async fn programmes_call(system: PluginSystem) -> bool {
         .await;
     programmes.iter().map(|p| (p.start, p.stop, p.title.clone())).collect::<Vec<_>>() == before
 }
+
+isolation_test!(a_pass_through_transform_keeps_the_host_episode_numbers, async {
+    let Some(probe) = load(vec![probe_entry("epg-probe-transform", json!({}))]) else { return };
+    let episode_nums = vec![EpgEpisodeNum { system: Some("xmltv_ns".intern()), value: "0.1.0/1".intern() }];
+    let mut programmes = vec![EpgProgramme::new_all(600, 1_200, "ch1".intern(), Some("show".intern()), None, None)];
+    programmes[0].episode_nums.clone_from(&episode_nums);
+    programmes[0].sub_title = Some("pilot".intern());
+    probe
+        .system
+        .transform_programmes(&HookCtx::new("").with_input("source"), &mut programmes, &mut PluginRunReport::default())
+        .await;
+    assert_eq!(programmes.len(), 1);
+    assert_eq!(programmes[0].episode_nums, episode_nums);
+    assert_eq!(programmes[0].sub_title.as_deref(), Some("pilot"));
+});
+
+isolation_test!(v1_1_pass_through_transform_keeps_sub_title_and_episode_numbers, async {
+    let Some(probe) = load(vec![probe_entry("epg-probe-v1-1", json!({}))]) else { return };
+    let episode_nums = vec![
+        EpgEpisodeNum { system: Some("xmltv_ns".intern()), value: "0.1.0/1".intern() },
+        EpgEpisodeNum { system: None, value: "S01E02".intern() },
+    ];
+    let mut programmes = vec![EpgProgramme::new_all(600, 1_200, "ch1".intern(), Some("show".intern()), None, None)];
+    programmes[0].episode_nums.clone_from(&episode_nums);
+    programmes[0].sub_title = Some("pilot".intern());
+    probe
+        .system
+        .transform_programmes(&HookCtx::new("").with_input("source"), &mut programmes, &mut PluginRunReport::default())
+        .await;
+    assert_eq!(programmes.len(), 1);
+    assert_eq!(programmes[0].start, 600);
+    assert_eq!(programmes[0].stop, 1_200);
+    assert_eq!(programmes[0].sub_title, Some("pilot".intern()));
+    assert_eq!(programmes[0].episode_nums, episode_nums);
+});
+
+isolation_test!(v1_1_transform_that_shifts_start_keeps_episode_numbers_while_1_0_loses_them, async {
+    let episode_nums = vec![EpgEpisodeNum { system: Some("xmltv_ns".intern()), value: "0.1.0/1".intern() }];
+    let mut base = EpgProgramme::new_all(600, 1_200, "ch1".intern(), Some("show".intern()), None, None);
+    base.episode_nums.clone_from(&episode_nums);
+    base.sub_title = Some("pilot".intern());
+
+    let Some(v1_1) = load(vec![probe_entry("epg-probe-v1-1", json!({ "shift_start": 60 }))]) else { return };
+    let mut v1_1_programmes = vec![base.clone()];
+    v1_1.system
+        .transform_programmes(
+            &HookCtx::new("").with_input("source"),
+            &mut v1_1_programmes,
+            &mut PluginRunReport::default(),
+        )
+        .await;
+    assert_eq!(v1_1_programmes.len(), 1);
+    assert_eq!((v1_1_programmes[0].start, v1_1_programmes[0].stop), (660, 1_260));
+    assert_eq!(v1_1_programmes[0].sub_title, Some("pilot".intern()));
+    assert_eq!(v1_1_programmes[0].episode_nums, episode_nums);
+
+    let Some(v1_0) = load(vec![probe_entry("epg-probe-transform", json!({ "shift_start": 60 }))]) else { return };
+    let mut v1_0_programmes = vec![base];
+    v1_0.system
+        .transform_programmes(
+            &HookCtx::new("").with_input("source"),
+            &mut v1_0_programmes,
+            &mut PluginRunReport::default(),
+        )
+        .await;
+    assert_eq!(v1_0_programmes.len(), 1);
+    assert_eq!((v1_0_programmes[0].start, v1_0_programmes[0].stop), (660, 1_260));
+    assert_eq!(v1_0_programmes[0].sub_title, None);
+    assert_eq!(v1_0_programmes[0].episode_nums, Vec::<EpgEpisodeNum>::new());
+});
+
+isolation_test!(v1_1_enrich_programmes_keeps_shifted_and_carries_injected_episode_numbers, async {
+    let episode_nums = vec![EpgEpisodeNum { system: Some("xmltv_ns".intern()), value: "0.1.0/1".intern() }];
+    let mut base = EpgProgramme::new_all(600, 1_200, "ch1".intern(), Some("show".intern()), None, None);
+    base.episode_nums.clone_from(&episode_nums);
+    base.sub_title = Some("pilot".intern());
+
+    let settings = json!({
+        "shift_start": 60,
+        "inject_start": 2_000,
+        "inject_title": "Bonus",
+        "inject_sub_title": "Special",
+        "inject_episode_system": "onscreen",
+        "inject_episode_value": "S01E99",
+    });
+    let Some(v1_1) = load(vec![probe_entry("epg-probe-v1-1", settings.clone())]) else { return };
+    let mut v1_1_channels =
+        vec![PluginChannelProgrammes { channel_id: "ch1".intern(), programmes: vec![base.clone()] }];
+    v1_1.system
+        .enrich_programmes(&HookCtx::new("").with_input("source"), &mut v1_1_channels, &mut PluginRunReport::default())
+        .await;
+    assert_eq!(v1_1_channels[0].programmes.len(), 2);
+    assert_eq!((v1_1_channels[0].programmes[0].start, v1_1_channels[0].programmes[0].stop), (660, 1_260));
+    assert_eq!(v1_1_channels[0].programmes[0].sub_title, Some("pilot".intern()));
+    assert_eq!(v1_1_channels[0].programmes[0].episode_nums, episode_nums);
+    assert_eq!((v1_1_channels[0].programmes[1].start, v1_1_channels[0].programmes[1].stop), (2_000, 2_600));
+    assert_eq!(v1_1_channels[0].programmes[1].title, Some("Bonus".intern()));
+    assert_eq!(v1_1_channels[0].programmes[1].sub_title, Some("Special".intern()));
+    assert_eq!(
+        v1_1_channels[0].programmes[1].episode_nums,
+        vec![EpgEpisodeNum { system: Some("onscreen".intern()), value: "S01E99".intern() }]
+    );
+
+    let Some(v1_0) = load(vec![probe_entry("epg-probe-enrich", settings)]) else { return };
+    let mut v1_0_channels = vec![PluginChannelProgrammes { channel_id: "ch1".intern(), programmes: vec![base] }];
+    v1_0.system
+        .enrich_programmes(&HookCtx::new("").with_input("source"), &mut v1_0_channels, &mut PluginRunReport::default())
+        .await;
+    assert_eq!(v1_0_channels[0].programmes.len(), 2);
+    assert_eq!((v1_0_channels[0].programmes[0].start, v1_0_channels[0].programmes[0].stop), (660, 1_260));
+    assert_eq!(v1_0_channels[0].programmes[0].sub_title, None);
+    assert_eq!(v1_0_channels[0].programmes[0].episode_nums, Vec::<EpgEpisodeNum>::new());
+});
+
+isolation_test!(a_flood_of_programmes_in_v1_1_transform_hits_the_host_cap_not_host_memory, async {
+    let settings = json!({ "transform_bomb": 20_000 });
+    let Some(probe) = load(vec![probe_entry("epg-probe-v1-1", settings)]) else { return };
+    let before = rss_kib();
+    let expect = Expect {
+        plugin: "epg-probe-v1-1",
+        error: Some("returned 20000 programmes for 5 sent (cap 10000)"),
+        breaker_opens: true,
+        max_call: CALL_BOUND,
+    };
+    prove(&probe.system, &expect, |_| programmes_call(probe.system.clone()), |unchanged| assert!(*unchanged)).await;
+    assert_rss_growth_below(before, RSS_BOUND_MIB);
+});
 
 isolation_test!(a_flood_of_programmes_hits_the_host_cap_not_host_memory, async {
     let settings = json!({ "transform_bomb": 20_000 });

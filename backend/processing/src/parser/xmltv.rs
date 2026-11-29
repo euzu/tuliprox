@@ -99,6 +99,8 @@ mod xml;
 
 pub use disk::{DiskEpgSource, EpgDiskChannelKey};
 #[cfg(test)]
+pub(crate) use merge::backfill_programme_metadata;
+#[cfg(test)]
 pub use merge::merge_epg_channels_by_priority;
 #[allow(unused_imports, reason = "Retains the existing module interface in production and test builds.")]
 pub use merge::{

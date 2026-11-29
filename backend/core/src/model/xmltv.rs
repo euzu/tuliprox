@@ -4,11 +4,11 @@ use crate::{
 };
 use chrono::{Datelike, TimeZone, Utc};
 use futures::TryFutureExt;
-use quick_xml::events::Event;
+use quick_xml::{escape::resolve_xml_entity, events::Event};
 use shared::{
     concat_string,
     error::TuliproxError,
-    model::{EpgCategory, EpgChannel, EpgProgramme, InputFetchMethod},
+    model::{EpgCategory, EpgChannel, EpgEpisodeNum, EpgProgramme, InputFetchMethod},
     utils::{sanitize_sensitive_info, Internable},
 };
 use std::{
@@ -32,8 +32,10 @@ pub const EPG_TAG_DISPLAY_NAME: &str = "display-name";
 pub const EPG_TAG_LCN: &str = "lcn";
 pub const EPG_TAG_ICON: &str = "icon";
 pub const EPG_TAG_TITLE: &str = "title";
+pub const EPG_TAG_SUB_TITLE: &str = "sub-title";
 pub const EPG_TAG_DESC: &str = "desc";
 pub const EPG_TAG_CATEGORY: &str = "category";
+pub const EPG_TAG_EPISODE_NUM: &str = "episode-num";
 pub const EPG_TAG_LIVE: &str = "live";
 pub const EPG_TAG_NEW: &str = "new";
 /// XMLTV `<previously-shown>` flag. Required for the tri-state
@@ -46,6 +48,7 @@ pub const EPG_ATTRIB_STOP: &str = "stop";
 pub const EPG_ATTRIB_CATCHUP_ID: &str = "catchup-id";
 pub const EPG_ATTRIB_SRC: &str = "src";
 pub const EPG_ATTRIB_LANG: &str = "lang";
+pub const EPG_ATTRIB_SYSTEM: &str = "system";
 
 // https://github.com/XMLTV/xmltv/blob/master/xmltv.dtd
 
@@ -197,19 +200,138 @@ pub fn get_attr_value(attr: &quick_xml::events::attributes::Attribute) -> Option
 }
 
 // This function filters a timeslot starting from yesterday.
+#[derive(Clone, Copy, PartialEq)]
+enum TextTag {
+    DisplayName,
+    Title,
+    SubTitle,
+    Desc,
+    Category,
+    EpisodeNum,
+    Other,
+}
+
+#[allow(clippy::too_many_lines)]
+fn handle_tag_start(
+    e: &quick_xml::events::BytesStart,
+    current_tag: &mut TextTag,
+    current_category_lang: &mut Option<Arc<str>>,
+    current_episode_system: &mut Option<Arc<str>>,
+    current_channel: &mut Option<EpgChannel>,
+    current_programme: &mut Option<EpgProgramme>,
+    threshold_ts: i64,
+) {
+    let name = e.name();
+    let tag = name.as_ref();
+    *current_tag = match tag {
+        EPG_TAG_DISPLAY_NAME => TextTag::DisplayName,
+        EPG_TAG_TITLE => TextTag::Title,
+        EPG_TAG_SUB_TITLE => TextTag::SubTitle,
+        EPG_TAG_DESC => TextTag::Desc,
+        EPG_TAG_CATEGORY => TextTag::Category,
+        EPG_TAG_EPISODE_NUM => TextTag::EpisodeNum,
+        _ => TextTag::Other,
+    };
+    *current_category_lang = None;
+    *current_episode_system = None;
+
+    match tag {
+        EPG_TAG_CHANNEL => {
+            let mut id = None;
+            for attr in e.attributes().flatten() {
+                if attr.key.as_ref() == EPG_ATTRIB_ID {
+                    if let Some(value) = get_attr_value(&attr) {
+                        id = Some(value);
+                        break;
+                    }
+                }
+            }
+            if let Some(cid) = id {
+                *current_channel = Some(EpgChannel::new(cid));
+            } else {
+                *current_channel = None;
+            }
+        }
+        EPG_TAG_PROGRAMME => {
+            let mut start = None;
+            let mut stop = None;
+            let mut channel = None;
+            let mut catchup_id = None;
+            *current_programme = None;
+            for attr in e.attributes().flatten() {
+                let key = attr.key.as_ref();
+                if key == EPG_ATTRIB_START {
+                    start = get_attr_value(&attr);
+                } else if key == EPG_ATTRIB_STOP {
+                    stop = get_attr_value(&attr);
+                } else if key == EPG_ATTRIB_CHANNEL {
+                    channel = get_attr_value(&attr);
+                } else if key == EPG_ATTRIB_CATCHUP_ID {
+                    catchup_id = get_attr_value(&attr);
+                }
+            }
+            if let (Some(pstart), Some(pstop), Some(pchannel)) = (start, stop, channel) {
+                if let (Some(start_time), Some(stop_time)) = (parse_xmltv_time(&pstart), parse_xmltv_time(&pstop)) {
+                    if stop_time >= threshold_ts {
+                        let mut epg_programme = EpgProgramme::new(start_time, stop_time, pchannel);
+                        epg_programme.catchup_id = catchup_id;
+                        *current_programme = Some(epg_programme);
+                    }
+                }
+            }
+        }
+        EPG_TAG_ICON => {
+            for attr in e.attributes().flatten() {
+                if attr.key.as_ref() == EPG_ATTRIB_SRC {
+                    if let Some(icon) = get_attr_value(&attr) {
+                        if !icon.is_empty() {
+                            if let Some(programme) = current_programme.as_mut() {
+                                programme.icon = Some(icon);
+                            } else if let Some(channel) = current_channel.as_mut() {
+                                channel.icon = Some(icon);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        EPG_TAG_CATEGORY => {
+            *current_category_lang = e
+                .attributes()
+                .flatten()
+                .find(|attr| attr.key.as_ref() == EPG_ATTRIB_LANG)
+                .and_then(|attr| get_attr_value(&attr));
+        }
+        EPG_TAG_EPISODE_NUM => {
+            *current_episode_system = e
+                .attributes()
+                .flatten()
+                .find(|attr| attr.key.as_ref() == EPG_ATTRIB_SYSTEM)
+                .and_then(|attr| get_attr_value(&attr))
+                .filter(|system| !system.is_empty());
+        }
+        EPG_TAG_LIVE => {
+            if let Some(programme) = current_programme.as_mut() {
+                programme.is_live = true;
+            }
+        }
+        EPG_TAG_NEW => {
+            if let Some(programme) = current_programme.as_mut() {
+                programme.is_new = true;
+            }
+        }
+        EPG_TAG_PREVIOUSLY_SHOWN => {
+            if let Some(programme) = current_programme.as_mut() {
+                programme.is_new = false;
+            }
+        }
+        _ => {}
+    }
+}
+
+// This function filters a timeslot starting from yesterday.
 #[allow(clippy::too_many_lines)]
 async fn parse_xmltv_for_web_ui<R: AsyncRead + Send + Unpin>(reader: R) -> Result<Vec<EpgChannel>, TuliproxError> {
-    // Tracks which text-bearing element we are currently inside, without allocating
-    // a String per XML event just to compare against a few known tag names.
-    #[derive(Clone, Copy, PartialEq)]
-    enum TextTag {
-        DisplayName,
-        Title,
-        Desc,
-        Category,
-        Other,
-    }
-
     let mut reader = quick_xml::reader::Reader::from_reader(async_file_reader(reader));
     let mut buf = Vec::new();
 
@@ -221,6 +343,8 @@ async fn parse_xmltv_for_web_ui<R: AsyncRead + Send + Unpin>(reader: R) -> Resul
 
     let mut current_tag = TextTag::Other;
     let mut current_category_lang = None;
+    let mut current_episode_system = None;
+    let mut text_buffer = String::new();
 
     // only 1 day old epg
     let now = Utc::now();
@@ -233,131 +357,99 @@ async fn parse_xmltv_for_web_ui<R: AsyncRead + Send + Unpin>(reader: R) -> Resul
 
     loop {
         match reader.read_event_into_async(&mut buf).await {
-            Ok(Event::Empty(e) | Event::Start(e)) => {
-                let name = e.name();
-                let tag = name.as_ref();
-                current_tag = match tag {
-                    EPG_TAG_DISPLAY_NAME => TextTag::DisplayName,
-                    EPG_TAG_TITLE => TextTag::Title,
-                    EPG_TAG_DESC => TextTag::Desc,
-                    EPG_TAG_CATEGORY => TextTag::Category,
-                    _ => TextTag::Other,
-                };
+            Ok(Event::Start(e)) => {
+                text_buffer.clear();
+                handle_tag_start(
+                    &e,
+                    &mut current_tag,
+                    &mut current_category_lang,
+                    &mut current_episode_system,
+                    &mut current_channel,
+                    &mut current_programme,
+                    threshold_ts,
+                );
+            }
+            Ok(Event::Empty(e)) => {
+                text_buffer.clear();
+                handle_tag_start(
+                    &e,
+                    &mut current_tag,
+                    &mut current_category_lang,
+                    &mut current_episode_system,
+                    &mut current_channel,
+                    &mut current_programme,
+                    threshold_ts,
+                );
+                current_tag = TextTag::Other;
                 current_category_lang = None;
-
-                match tag {
-                    EPG_TAG_CHANNEL => {
-                        let mut id = None;
-                        for attr in e.attributes().flatten() {
-                            if attr.key.as_ref() == EPG_ATTRIB_ID {
-                                if let Some(value) = get_attr_value(&attr) {
-                                    id = Some(value);
-                                    break;
-                                }
-                            }
-                        }
-                        if let Some(cid) = id {
-                            current_channel = Some(EpgChannel::new(cid));
-                        } else {
-                            current_channel = None;
-                        }
-                    }
-                    EPG_TAG_PROGRAMME => {
-                        let mut start = None;
-                        let mut stop = None;
-                        let mut channel = None;
-                        let mut catchup_id = None;
-                        current_programme = None;
-                        for attr in e.attributes().flatten() {
-                            let key = attr.key.as_ref();
-                            if key == EPG_ATTRIB_START {
-                                start = get_attr_value(&attr);
-                            } else if key == EPG_ATTRIB_STOP {
-                                stop = get_attr_value(&attr);
-                            } else if key == EPG_ATTRIB_CHANNEL {
-                                channel = get_attr_value(&attr);
-                            } else if key == EPG_ATTRIB_CATCHUP_ID {
-                                catchup_id = get_attr_value(&attr);
-                            }
-                        }
-                        if let (Some(pstart), Some(pstop), Some(pchannel)) = (start, stop, channel) {
-                            if let (Some(start_time), Some(stop_time)) =
-                                (parse_xmltv_time(&pstart), parse_xmltv_time(&pstop))
-                            {
-                                if stop_time >= threshold_ts {
-                                    let mut epg_programme = EpgProgramme::new(start_time, stop_time, pchannel);
-                                    epg_programme.catchup_id = catchup_id;
-                                    current_programme = Some(epg_programme);
-                                }
-                            }
-                        }
-                    }
-                    EPG_TAG_ICON => {
-                        for attr in e.attributes().flatten() {
-                            if attr.key.as_ref() == EPG_ATTRIB_SRC {
-                                if let Some(icon) = get_attr_value(&attr) {
-                                    if !icon.is_empty() {
-                                        if let Some(programme) = &mut current_programme {
-                                            programme.icon = Some(icon);
-                                        } else if let Some(channel) = &mut current_channel {
-                                            channel.icon = Some(icon);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    EPG_TAG_CATEGORY => {
-                        current_category_lang = e
-                            .attributes()
-                            .flatten()
-                            .find(|attr| attr.key.as_ref() == EPG_ATTRIB_LANG)
-                            .and_then(|attr| get_attr_value(&attr));
-                    }
-                    EPG_TAG_LIVE => {
-                        if let Some(programme) = &mut current_programme {
-                            programme.is_live = true;
-                        }
-                    }
-                    EPG_TAG_NEW => {
-                        if let Some(programme) = &mut current_programme {
-                            programme.is_new = true;
-                        }
-                    }
-                    EPG_TAG_PREVIOUSLY_SHOWN => {
-                        if let Some(programme) = &mut current_programme {
-                            programme.is_new = false;
-                        }
-                    }
-                    _ => {}
-                }
+                current_episode_system = None;
+                text_buffer.clear();
             }
             Ok(Event::Text(e)) => {
-                let decoded = e.xml10_content();
-                let text = decoded.trim();
-                if !text.is_empty() {
-                    if let Some(channel) = &mut current_channel {
-                        if current_tag == TextTag::DisplayName {
-                            channel.title = Some(concat_text(channel.title.as_ref(), text));
+                if matches!(current_tag, TextTag::SubTitle | TextTag::EpisodeNum) {
+                    text_buffer.push_str(&e.xml10_content());
+                } else {
+                    let decoded = e.xml10_content();
+                    let text = decoded.trim();
+                    if !text.is_empty() {
+                        if let Some(channel) = &mut current_channel {
+                            if current_tag == TextTag::DisplayName {
+                                channel.title = Some(concat_text(channel.title.as_ref(), text));
+                            }
+                        }
+
+                        if let Some(program) = &mut current_programme {
+                            if current_tag == TextTag::Title {
+                                program.title = Some(concat_text(program.title.as_ref(), text));
+                            } else if current_tag == TextTag::Desc {
+                                program.desc = Some(concat_text(program.desc.as_ref(), text));
+                            } else if current_tag == TextTag::Category {
+                                program
+                                    .categories
+                                    .push(EpgCategory { value: text.intern(), lang: current_category_lang.take() });
+                            }
                         }
                     }
-
-                    if let Some(program) = &mut current_programme {
-                        if current_tag == TextTag::Title {
-                            program.title = Some(concat_text(program.title.as_ref(), text));
-                        } else if current_tag == TextTag::Desc {
-                            program.desc = Some(concat_text(program.desc.as_ref(), text));
-                        } else if current_tag == TextTag::Category {
-                            program
-                                .categories
-                                .push(EpgCategory { value: text.intern(), lang: current_category_lang.take() });
-                        }
+                }
+            }
+            Ok(Event::CData(e)) => {
+                if matches!(current_tag, TextTag::SubTitle | TextTag::EpisodeNum) {
+                    text_buffer.push_str(&e.xml10_content());
+                }
+            }
+            Ok(Event::GeneralRef(e)) => {
+                if matches!(current_tag, TextTag::SubTitle | TextTag::EpisodeNum) {
+                    if let Some(value) = resolve_xml_entity(&e) {
+                        text_buffer.push_str(value);
+                    } else if let Ok(Some(ch)) = e.resolve_char_ref() {
+                        text_buffer.push(ch);
                     }
                 }
             }
             Ok(Event::End(e)) => {
                 let name = e.name();
                 match name.as_ref() {
+                    EPG_TAG_SUB_TITLE => {
+                        let text = text_buffer.trim();
+                        if !text.is_empty() {
+                            if let Some(programme) = &mut current_programme {
+                                if programme.sub_title.is_none() {
+                                    programme.sub_title = Some(text.intern());
+                                }
+                            }
+                        }
+                    }
+                    EPG_TAG_EPISODE_NUM => {
+                        let text = text_buffer.trim();
+                        if !text.is_empty() {
+                            if let Some(programme) = &mut current_programme {
+                                programme.episode_nums.push(EpgEpisodeNum {
+                                    system: current_episode_system.take(),
+                                    value: text.intern(),
+                                });
+                            }
+                        }
+                    }
                     EPG_TAG_CHANNEL => {
                         if let Some(channel) = current_channel.take() {
                             channels.push(channel);
@@ -372,6 +464,8 @@ async fn parse_xmltv_for_web_ui<R: AsyncRead + Send + Unpin>(reader: R) -> Resul
                 }
                 current_tag = TextTag::Other;
                 current_category_lang = None;
+                current_episode_system = None;
+                text_buffer.clear();
             }
             Ok(Event::Eof) => break,
             Err(err) => return Err(TuliproxError::Parse(err.to_string())),
@@ -418,5 +512,72 @@ mod tests {
         assert_eq!(programme.icon.as_deref(), Some("https://example.com/softball.jpg"));
         assert!(programme.is_live);
         assert!(programme.is_new);
+    }
+
+    #[tokio::test]
+    async fn web_ui_parser_preserves_sub_title_and_episode_nums() {
+        let channels = parse_xmltv_for_web_ui(
+            br#"<tv>
+  <channel id="ESPN.us"><display-name>ESPN</display-name></channel>
+  <programme start="20990718180000 +0000" stop="20990718200000 +0000" channel="ESPN.us">
+    <title>Championship Game</title>
+    <sub-title>Finals Part 1</sub-title>
+    <sub-title>Finals Part 2 - Ignored</sub-title>
+    <episode-num system="xmltv_ns">1.4.</episode-num>
+    <episode-num system="onscreen">S02E05</episode-num>
+    <episode-num system="themoviedb.org">tv/1396</episode-num>
+    <episode-num>plain_ep</episode-num>
+    <episode-num system="empty_sys">   </episode-num>
+    <episode-num></episode-num>
+    <episode-num system="self_closing"/>
+  </programme>
+</tv>"#
+                .as_slice(),
+        )
+        .await
+        .expect("parse XMLTV");
+
+        assert_eq!(channels.len(), 1);
+        let programme = &channels[0].programmes[0];
+        assert_eq!(programme.sub_title.as_deref(), Some("Finals Part 1"));
+        assert_eq!(programme.episode_nums.len(), 4);
+        assert_eq!(programme.episode_nums[0].system.as_deref(), Some("xmltv_ns"));
+        assert_eq!(programme.episode_nums[0].value.as_ref(), "1.4.");
+        assert_eq!(programme.episode_nums[1].system.as_deref(), Some("onscreen"));
+        assert_eq!(programme.episode_nums[1].value.as_ref(), "S02E05");
+        assert_eq!(programme.episode_nums[2].system.as_deref(), Some("themoviedb.org"));
+        assert_eq!(programme.episode_nums[2].value.as_ref(), "tv/1396");
+        assert_eq!(programme.episode_nums[3].system, None);
+        assert_eq!(programme.episode_nums[3].value.as_ref(), "plain_ep");
+    }
+
+    #[tokio::test]
+    async fn web_ui_parser_handles_entities_cdata_empty_system_and_empty_tag() {
+        let channels = parse_xmltv_for_web_ui(
+            br#"<tv>
+  <channel id="c1"><display-name>Channel 1</display-name></channel>
+  <programme start="20990718180000 +0000" stop="20990718200000 +0000" channel="c1">
+    <sub-title>A &amp; B</sub-title>
+    <episode-num system="onscreen">S02 &amp; E05</episode-num>
+    <episode-num><![CDATA[1.4.]]></episode-num>
+    <episode-num system="">x</episode-num>
+    <episode-num system="s"/>stray text
+  </programme>
+</tv>"#
+                .as_slice(),
+        )
+        .await
+        .expect("parse XMLTV");
+
+        assert_eq!(channels.len(), 1);
+        let programme = &channels[0].programmes[0];
+        assert_eq!(programme.sub_title.as_deref(), Some("A & B"));
+        assert_eq!(programme.episode_nums.len(), 3);
+        assert_eq!(programme.episode_nums[0].system.as_deref(), Some("onscreen"));
+        assert_eq!(programme.episode_nums[0].value.as_ref(), "S02 & E05");
+        assert_eq!(programme.episode_nums[1].system, None);
+        assert_eq!(programme.episode_nums[1].value.as_ref(), "1.4.");
+        assert_eq!(programme.episode_nums[2].system, None);
+        assert_eq!(programme.episode_nums[2].value.as_ref(), "x");
     }
 }

@@ -11,8 +11,8 @@ use quick_xml::{
 use shared::{
     concat_string,
     model::{
-        EpgCategory, EpgChannel, EpgProgramme, HookCtx, PlaylistItem, PluginEpgChannel, PluginHook, PluginHost,
-        PluginMatchRequest, PluginRunReport,
+        EpgCategory, EpgChannel, EpgEpisodeNum, EpgProgramme, HookCtx, PlaylistItem, PluginEpgChannel, PluginHook,
+        PluginHost, PluginMatchRequest, PluginRunReport,
     },
     utils::Internable,
 };
@@ -23,9 +23,10 @@ use std::{
 use tokio::io::AsyncRead;
 use tuliprox_core::{
     model::{
-        PersistedEpgSource, XmlTag, XmlTagIcon, EPG_ATTRIB_CHANNEL, EPG_ATTRIB_ID, EPG_ATTRIB_LANG, EPG_TAG_CATEGORY,
-        EPG_TAG_CHANNEL, EPG_TAG_DESC, EPG_TAG_DISPLAY_NAME, EPG_TAG_ICON, EPG_TAG_LCN, EPG_TAG_LIVE, EPG_TAG_NEW,
-        EPG_TAG_PREVIOUSLY_SHOWN, EPG_TAG_PROGRAMME, EPG_TAG_TITLE, EPG_TAG_TV,
+        PersistedEpgSource, XmlTag, XmlTagIcon, EPG_ATTRIB_CHANNEL, EPG_ATTRIB_ID, EPG_ATTRIB_LANG, EPG_ATTRIB_SYSTEM,
+        EPG_TAG_CATEGORY, EPG_TAG_CHANNEL, EPG_TAG_DESC, EPG_TAG_DISPLAY_NAME, EPG_TAG_EPISODE_NUM, EPG_TAG_ICON,
+        EPG_TAG_LCN, EPG_TAG_LIVE, EPG_TAG_NEW, EPG_TAG_PREVIOUSLY_SHOWN, EPG_TAG_PROGRAMME, EPG_TAG_SUB_TITLE,
+        EPG_TAG_TITLE, EPG_TAG_TV,
     },
     utils::{
         async_file_reader, compressed_file_reader_async::CompressedFileReaderAsync, parse_xmltv_time,
@@ -106,9 +107,11 @@ impl TVGuide {
         };
 
         let mut title = None;
+        let mut sub_title = None;
         let mut desc = None;
         let mut icon = None;
         let mut categories = Vec::new();
+        let mut episode_nums = Vec::new();
         let mut is_live = false;
         let mut is_new = false;
         let mut previously_shown = false;
@@ -116,6 +119,16 @@ impl TVGuide {
             for child in children {
                 match child.name.as_ref() {
                     EPG_TAG_TITLE => title.clone_from(&child.value),
+                    EPG_TAG_SUB_TITLE => {
+                        if sub_title.is_none() {
+                            if let Some(value) = child.value.as_ref() {
+                                let trimmed = value.trim();
+                                if !trimmed.is_empty() {
+                                    sub_title = Some(trimmed.intern());
+                                }
+                            }
+                        }
+                    }
                     EPG_TAG_DESC => desc.clone_from(&child.value),
                     EPG_TAG_ICON => {
                         if let Some(src) = child
@@ -139,6 +152,21 @@ impl TVGuide {
                             });
                         }
                     }
+                    EPG_TAG_EPISODE_NUM => {
+                        if let Some(value) = child.value.as_ref() {
+                            let trimmed = value.trim();
+                            if !trimmed.is_empty() {
+                                episode_nums.push(EpgEpisodeNum {
+                                    system: child
+                                        .attributes
+                                        .as_ref()
+                                        .and_then(|attributes| attributes.get(EPG_ATTRIB_SYSTEM))
+                                        .cloned(),
+                                    value: trimmed.intern(),
+                                });
+                            }
+                        }
+                    }
                     EPG_TAG_LIVE => is_live = true,
                     EPG_TAG_NEW => is_new = true,
                     EPG_TAG_PREVIOUSLY_SHOWN => previously_shown = true,
@@ -151,7 +179,9 @@ impl TVGuide {
 
         let mut programme = EpgProgramme::new_all(start_time, stop_time, Arc::clone(epg_id), title, desc, catchup_id);
         programme.icon = icon;
+        programme.sub_title = sub_title;
         programme.categories = categories;
+        programme.episode_nums = episode_nums;
         programme.is_live = is_live;
         programme.is_new = is_new;
         programme.previously_shown = previously_shown;
@@ -977,6 +1007,43 @@ mod tests {
             assert_eq!(children[0].value.as_deref(), Some("End&apos; "));
             assert_eq!(children[1].value.as_deref(), Some("First&apos; second"));
         }
+    }
+
+    #[tokio::test]
+    async fn tag_parser_preserves_sub_title_and_episode_nums() {
+        let xml = r#"<tv><channel id="c1"><display-name>Demo</display-name></channel>
+        <programme start="20300101090000 +0000" stop="20300101100000 +0000" channel="c1">
+            <title>Championship Game</title>
+            <sub-title>Finals Part 1</sub-title>
+            <sub-title>Finals Part 2 - Ignored</sub-title>
+            <episode-num system="xmltv_ns">1.4.</episode-num>
+            <episode-num system="onscreen">S02E05</episode-num>
+            <episode-num system="themoviedb.org">tv/1396</episode-num>
+            <episode-num>plain_ep</episode-num>
+            <episode-num system="empty_sys">   </episode-num>
+            <episode-num></episode-num>
+            <episode-num system="self_closing"/>
+        </programme></tv>"#;
+        let mut parsed = Vec::new();
+        parse_tvguide(xml.as_bytes(), &mut |tag| parsed.push(tag)).await;
+        let prog_tag = parsed.into_iter().find(|tag| tag.name.as_ref() == EPG_TAG_PROGRAMME).expect("programme tag");
+        let channel_id = "c1".intern();
+        let start_attr = "start".intern();
+        let stop_attr = "stop".intern();
+        let catchup_attr = "catchup-id".intern();
+        let programme = TVGuide::extract_programme(&prog_tag, &channel_id, &start_attr, &stop_attr, &catchup_attr)
+            .expect("extract programme");
+
+        assert_eq!(programme.sub_title.as_deref(), Some("Finals Part 1"));
+        assert_eq!(programme.episode_nums.len(), 4);
+        assert_eq!(programme.episode_nums[0].system.as_deref(), Some("xmltv_ns"));
+        assert_eq!(programme.episode_nums[0].value.as_ref(), "1.4.");
+        assert_eq!(programme.episode_nums[1].system.as_deref(), Some("onscreen"));
+        assert_eq!(programme.episode_nums[1].value.as_ref(), "S02E05");
+        assert_eq!(programme.episode_nums[2].system.as_deref(), Some("themoviedb.org"));
+        assert_eq!(programme.episode_nums[2].value.as_ref(), "tv/1396");
+        assert_eq!(programme.episode_nums[3].system, None);
+        assert_eq!(programme.episode_nums[3].value.as_ref(), "plain_ep");
     }
 
     struct StepReader {

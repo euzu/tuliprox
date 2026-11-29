@@ -321,9 +321,12 @@ fn apply_dummy_policies(channels: &mut [ChannelMergeAcc], dummy_policies: &HashM
     }
 }
 
-fn backfill_programme_metadata(existing: &mut EpgProgramme, incoming: EpgProgramme) {
+pub(crate) fn backfill_programme_metadata(existing: &mut EpgProgramme, incoming: EpgProgramme) {
     if existing.title.is_none() {
         existing.title = incoming.title;
+    }
+    if existing.sub_title.is_none() {
+        existing.sub_title = incoming.sub_title;
     }
     if existing.desc.is_none() {
         existing.desc = incoming.desc;
@@ -336,6 +339,9 @@ fn backfill_programme_metadata(existing: &mut EpgProgramme, incoming: EpgProgram
     }
     if existing.categories.is_empty() {
         existing.categories = incoming.categories;
+    }
+    if existing.episode_nums.is_empty() {
+        existing.episode_nums = incoming.episode_nums;
     }
     existing.is_live |= incoming.is_live;
     existing.is_new |= incoming.is_new;

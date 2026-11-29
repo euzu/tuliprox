@@ -38,6 +38,7 @@ pub(crate) fn type_interfaces(interface: &str) -> &'static [&'static str] {
         | "epg-match-hooks"
         | "epg-conflict-hooks"
         | "input-provider" => &["epg-types"],
+        "epg-transform-hooks-v1-1" | "epg-enrich-hooks-v1-1" => &["epg-types", "epg-types-v1-1"],
         "media-provider-v1-1" => &["media-types-v1-1"],
         "metrics-hooks" | "notification-hooks" => &["status"],
         _ => &[],
@@ -73,7 +74,9 @@ hook_table! {
     "FilterHooks", "filter-hooks", ["filter.eval-fn"];
     "EpgLoadHooks", "epg-load-hooks", ["epg.loaded"];
     "EpgTransformHooks", "epg-transform-hooks", ["epg.transform-programmes"];
+    "EpgTransformHooksV1_1", "epg-transform-hooks-v1-1", ["epg.transform-programmes"];
     "EpgEnrichHooks", "epg-enrich-hooks", ["epg.enrich-programmes"];
+    "EpgEnrichHooksV1_1", "epg-enrich-hooks-v1-1", ["epg.enrich-programmes"];
     "EpgMatchHooks", "epg-match-hooks", ["epg.match-channel"];
     "EpgConflictHooks", "epg-conflict-hooks", ["epg.resolve-conflict"];
     "StreamHooks", "stream-hooks", ["stream.inject-headers"];
@@ -90,15 +93,24 @@ hook_table! {
     "ManagedChannelHooks", "managed-channel-hooks", ["playlist.managed-channels"];
 }
 
-/// The family that serves a manifest hook id.
+/// The primary family that serves a manifest hook id.
+#[cfg(test)]
 pub(crate) fn hook_for_id(id: &str) -> Option<&'static Hook> { HOOKS.iter().find(|hook| hook.ids.contains(&id)) }
+
+/// Every family that can serve a manifest hook id (1.0 and any 1.x variant).
+pub(crate) fn hooks_for_id(id: &str) -> Vec<&'static Hook> {
+    HOOKS.iter().filter(|hook| hook.ids.contains(&id)).collect()
+}
 
 /// The family an SDK trait belongs to (`None` for `Lifecycle` and unrelated traits).
 pub(crate) fn hook_for_trait(name: &str) -> Option<&'static Hook> { HOOKS.iter().find(|hook| hook.trait_name == name) }
 
-/// Every manifest id, in table order.
+/// Every unique manifest id, in table order.
 #[cfg(test)]
-pub(crate) fn all_ids() -> Vec<&'static str> { HOOKS.iter().flat_map(|hook| hook.ids.iter().copied()).collect() }
+pub(crate) fn all_ids() -> Vec<&'static str> {
+    let mut seen = std::collections::BTreeSet::new();
+    HOOKS.iter().flat_map(|hook| hook.ids.iter().copied()).filter(|id| seen.insert(*id)).collect()
+}
 
 #[cfg(test)]
 mod tests {
@@ -117,8 +129,15 @@ mod tests {
 
     #[test]
     fn ids_and_traits_are_unique() {
-        let ids = all_ids();
-        assert_eq!(ids.iter().collect::<BTreeSet<_>>().len(), ids.len());
+        for id in all_ids() {
+            let matching = hooks_for_id(id);
+            assert!(!matching.is_empty());
+            if matching.len() > 1 {
+                assert_eq!(matching.len(), 2, "at most 1.0 and v1-1 share `{id}`");
+                assert!(!matching[0].interface.ends_with("-v1-1"));
+                assert_eq!(matching[1].interface, format!("{}-v1-1", matching[0].interface));
+            }
+        }
         let traits: BTreeSet<_> = HOOKS.iter().map(|hook| hook.trait_name).collect();
         assert_eq!(traits.len(), HOOKS.len());
         assert!(!traits.contains(LIFECYCLE_TRAIT));

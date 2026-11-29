@@ -1,0 +1,22 @@
+[package]
+name = "plugin-fixture-epg-probe-v1-1"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "Fixture plugin: v1-1 EPG transform and enrich hooks carrying sub-title and episode-nums"
+
+# Not a member of the tuliprox workspace: it targets wasm32-wasip2 and is built
+# by bin/build_plugin_fixture.sh, never committed as a binary.
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+serde_json = "1"
+wit-bindgen = "0.63.0"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true

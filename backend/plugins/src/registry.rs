@@ -56,10 +56,11 @@ use tuliprox_core::{
 };
 use tuliprox_plugin_api::{
     bindings::exports::tuliprox::plugin::{
-        chno_hooks, dedupe_hooks, epg_enrich_hooks, epg_load_hooks, epg_match_hooks, epg_transform_hooks, event_hooks,
-        filter_hooks, group_merge_hooks, http_routes, input_provider, lifecycle, managed_channel_hooks,
-        media_provider_v1_1, metadata_hooks, metrics_hooks, notification_hooks, output_generator, playlist_hooks, rpc,
-        settings_migration, sort_hooks, sort_key_hooks, source_hooks, stream_hooks, tasks,
+        chno_hooks, dedupe_hooks, epg_enrich_hooks, epg_enrich_hooks_v1_1, epg_load_hooks, epg_match_hooks,
+        epg_transform_hooks, epg_transform_hooks_v1_1, event_hooks, filter_hooks, group_merge_hooks, http_routes,
+        input_provider, lifecycle, managed_channel_hooks, media_provider_v1_1, metadata_hooks, metrics_hooks,
+        notification_hooks, output_generator, playlist_hooks, rpc, settings_migration, sort_hooks, sort_key_hooks,
+        source_hooks, stream_hooks, tasks,
     },
     ABI_VERSION, EXPORT_INTERFACES,
 };
@@ -154,6 +155,18 @@ impl PluginFingerprint {
     }
 }
 
+/// Bound `epg.transform-programmes` export: v1-1 when present, else 1.0.
+pub(crate) enum EpgTransformHooksBinding {
+    V1(epg_transform_hooks::GuestIndices),
+    V1_1(epg_transform_hooks_v1_1::GuestIndices),
+}
+
+/// Bound `epg.enrich-programmes` export: v1-1 when present, else 1.0.
+pub(crate) enum EpgEnrichHooksBinding {
+    V1(epg_enrich_hooks::GuestIndices),
+    V1_1(epg_enrich_hooks_v1_1::GuestIndices),
+}
+
 /// A plugin that compiled, linked and passed the export check.
 pub(crate) struct LoadedPlugin {
     pub(crate) prepared: PreparedPlugin,
@@ -171,8 +184,8 @@ pub(crate) struct LoadedPlugin {
     pub(crate) group_merge_hooks: Option<group_merge_hooks::GuestIndices>,
     pub(crate) filter_hooks: Option<filter_hooks::GuestIndices>,
     pub(crate) epg_load_hooks: Option<epg_load_hooks::GuestIndices>,
-    pub(crate) epg_transform_hooks: Option<epg_transform_hooks::GuestIndices>,
-    pub(crate) epg_enrich_hooks: Option<epg_enrich_hooks::GuestIndices>,
+    pub(crate) epg_transform_hooks: Option<EpgTransformHooksBinding>,
+    pub(crate) epg_enrich_hooks: Option<EpgEnrichHooksBinding>,
     pub(crate) epg_match_hooks: Option<epg_match_hooks::GuestIndices>,
     pub(crate) metadata_hooks: Option<metadata_hooks::GuestIndices>,
     /// The interfaces of hooks outside the per-target pipeline,
@@ -593,25 +606,28 @@ fn split_exports<'a>(names: impl IntoIterator<Item = &'a str>) -> (Vec<String>, 
     (known, unknown)
 }
 
-/// `lifecycle` is mandatory, every listed hook needs its interface, and every
+/// Conflicting exports are refused first (see [`check_conflicting_exports`]).
+/// Then `lifecycle` is mandatory, every listed hook needs its interface, and every
 /// exported hook interface needs a hook that uses it. Reports every problem at once.
 pub(crate) fn check_hooks(hooks: &[HookId], exports: &[String]) -> Result<(), String> {
+    check_conflicting_exports(exports)?;
     let lifecycle = interface_name("lifecycle");
     let mut problems = Vec::new();
     if !exports.contains(&lifecycle) {
         problems.push(format!("the component does not export the mandatory `{lifecycle}`"));
     }
     for hook in hooks {
-        let wanted = interface_name(hook.wit_interface());
-        if !exports.contains(&wanted) {
+        let allowed: Vec<String> = hook.wit_interfaces().iter().map(|iface| interface_name(iface)).collect();
+        if !allowed.iter().any(|wanted| exports.contains(wanted)) {
+            let wanted = allowed.iter().map(|name| format!("`{name}`")).collect::<Vec<_>>().join(" or ");
             problems.push(format!(
-                "hook `{}` is listed in {MANIFEST_FILE} but the component does not export `{wanted}`",
+                "hook `{}` is listed in {MANIFEST_FILE} but the component does not export {wanted}",
                 hook.as_str()
             ));
         }
     }
     for export in exports.iter().filter(|export| **export != lifecycle) {
-        if !hooks.iter().any(|hook| interface_name(hook.wit_interface()) == *export) {
+        if !hooks.iter().any(|hook| hook.wit_interfaces().iter().any(|iface| interface_name(iface) == *export)) {
             problems.push(format!("the component exports `{export}` but no hook in {MANIFEST_FILE} uses it"));
         }
     }
@@ -622,13 +638,20 @@ pub(crate) fn check_hooks(hooks: &[HookId], exports: &[String]) -> Result<(), St
     }
 }
 
-/// An input provider plugin may implement the traditional M3U playlist provider (`input-provider`)
-/// or the structured media catalog provider (`media-provider-v1-1`), but never both.
+const CONFLICTING_EXPORTS: [(&str, &str, &str); 3] = [
+    ("input-provider", "media-provider-v1-1", "input provider"),
+    ("epg-transform-hooks", "epg-transform-hooks-v1-1", "epg-transform-hooks"),
+    ("epg-enrich-hooks", "epg-enrich-hooks-v1-1", "epg-enrich-hooks"),
+];
+
+/// At most one interface per versioned hook family may be exported (1.0 or v1-1, never both).
 pub fn check_conflicting_exports(exports: &[String]) -> Result<(), String> {
-    if exports.contains(&interface_name("input-provider")) && exports.contains(&interface_name("media-provider-v1-1")) {
-        return Err(
-            "component exports both `input-provider` and `media-provider-v1-1`; at most one input provider interface is allowed".into(),
-        );
+    for (v1, v1_1, label) in CONFLICTING_EXPORTS {
+        if exports.contains(&interface_name(v1)) && exports.contains(&interface_name(v1_1)) {
+            return Err(format!(
+                "component exports both `{v1}` and `{v1_1}`; at most one {label} interface is allowed"
+            ));
+        }
     }
     Ok(())
 }
@@ -787,52 +810,11 @@ fn load(
         log::warn!("plugin `{}` exports `{name}`, which this host does not know; ignored", record.id);
     }
     record.exports = exports;
-    check_conflicting_exports(&record.exports).map_err(Rejection::invalid)?;
     check_hooks(&manifest.hooks, &record.exports).map_err(Rejection::invalid)?;
     if manifest.hooks.is_empty() {
         log::warn!("plugin `{}` lists no hooks and will never be called", record.id);
     }
 
-    let lifecycle = lifecycle::GuestIndices::new(prepared.pre())
-        .map_err(|err| Rejection::invalid(format!("cannot bind the lifecycle exports: {err:#}")))?;
-    // Binds one export interface when the component has it.
-    macro_rules! bind {
-        ($module:ident, $name:literal) => {
-            if record.exports.contains(&interface_name($name)) {
-                Some(
-                    $module::GuestIndices::new(prepared.pre())
-                        .map_err(|err| Rejection::invalid(format!("cannot bind the {} exports: {err:#}", $name)))?,
-                )
-            } else {
-                None
-            }
-        };
-    }
-    let playlist_hooks = bind!(playlist_hooks, "playlist-hooks");
-    let source_hooks = bind!(source_hooks, "source-hooks");
-    let sort_hooks = bind!(sort_hooks, "sort-hooks");
-    let sort_key_hooks = bind!(sort_key_hooks, "sort-key-hooks");
-    let chno_hooks = bind!(chno_hooks, "chno-hooks");
-    let dedupe_hooks = bind!(dedupe_hooks, "dedupe-hooks");
-    let group_merge_hooks = bind!(group_merge_hooks, "group-merge-hooks");
-    let filter_hooks = bind!(filter_hooks, "filter-hooks");
-    let epg_load_hooks = bind!(epg_load_hooks, "epg-load-hooks");
-    let epg_transform_hooks = bind!(epg_transform_hooks, "epg-transform-hooks");
-    let epg_enrich_hooks = bind!(epg_enrich_hooks, "epg-enrich-hooks");
-    let epg_match_hooks = bind!(epg_match_hooks, "epg-match-hooks");
-    let metadata_hooks = bind!(metadata_hooks, "metadata-hooks");
-    let event_hooks = bind!(event_hooks, "event-hooks");
-    let metrics_hooks = bind!(metrics_hooks, "metrics-hooks");
-    let notification_hooks = bind!(notification_hooks, "notification-hooks");
-    let input_provider = bind!(input_provider, "input-provider");
-    let media_provider = bind!(media_provider_v1_1, "media-provider-v1-1");
-    let output_generator = bind!(output_generator, "output-generator");
-    let stream_hooks = bind!(stream_hooks, "stream-hooks");
-    let tasks = bind!(tasks, "tasks");
-    let rpc = bind!(rpc, "rpc");
-    let http_routes = bind!(http_routes, "http-routes");
-    let managed_channels = bind!(managed_channel_hooks, "managed-channel-hooks");
-    let settings_migration = bind!(settings_migration, "settings-migration");
     let scope = PluginScope::new(&manifest.scope.groups, &manifest.scope.item_types)
         .map_err(|err| Rejection::invalid(format!("scope.groups: {err}")))?;
 
@@ -846,42 +828,78 @@ fn load(
 
     let fingerprint =
         PluginFingerprint::new(&record.id, manifest.version.to_string(), wasm_sha256.to_string(), &settings_json);
-    record.loaded = Some(LoadedPlugin {
+    record.loaded = Some(bind_loaded_plugin(prepared, &record.exports, manifest, scope, env, fingerprint)?);
+    record.state = state_for_entry(entry);
+    Ok(())
+}
+
+fn bind_loaded_plugin(
+    prepared: PreparedPlugin,
+    exports: &[String],
+    manifest: &Manifest,
+    scope: PluginScope,
+    env: Arc<PluginEnv>,
+    fingerprint: PluginFingerprint,
+) -> Result<LoadedPlugin, Rejection> {
+    let lifecycle = lifecycle::GuestIndices::new(prepared.pre())
+        .map_err(|err| Rejection::invalid(format!("cannot bind the lifecycle exports: {err:#}")))?;
+    // Binds one export interface when the component has it.
+    macro_rules! bind {
+        ($module:ident, $name:literal) => {
+            if exports.contains(&interface_name($name)) {
+                Some(
+                    $module::GuestIndices::new(prepared.pre())
+                        .map_err(|err| Rejection::invalid(format!("cannot bind the {} exports: {err:#}", $name)))?,
+                )
+            } else {
+                None
+            }
+        };
+    }
+    let epg_transform_hooks = if let Some(v1_1) = bind!(epg_transform_hooks_v1_1, "epg-transform-hooks-v1-1") {
+        Some(EpgTransformHooksBinding::V1_1(v1_1))
+    } else {
+        bind!(epg_transform_hooks, "epg-transform-hooks").map(EpgTransformHooksBinding::V1)
+    };
+    let epg_enrich_hooks = if let Some(v1_1) = bind!(epg_enrich_hooks_v1_1, "epg-enrich-hooks-v1-1") {
+        Some(EpgEnrichHooksBinding::V1_1(v1_1))
+    } else {
+        bind!(epg_enrich_hooks, "epg-enrich-hooks").map(EpgEnrichHooksBinding::V1)
+    };
+    Ok(LoadedPlugin {
+        playlist_hooks: bind!(playlist_hooks, "playlist-hooks"),
+        source_hooks: bind!(source_hooks, "source-hooks"),
+        sort_hooks: bind!(sort_hooks, "sort-hooks"),
+        sort_key_hooks: bind!(sort_key_hooks, "sort-key-hooks"),
+        chno_hooks: bind!(chno_hooks, "chno-hooks"),
+        dedupe_hooks: bind!(dedupe_hooks, "dedupe-hooks"),
+        group_merge_hooks: bind!(group_merge_hooks, "group-merge-hooks"),
+        filter_hooks: bind!(filter_hooks, "filter-hooks"),
+        epg_load_hooks: bind!(epg_load_hooks, "epg-load-hooks"),
+        epg_transform_hooks,
+        epg_enrich_hooks,
+        epg_match_hooks: bind!(epg_match_hooks, "epg-match-hooks"),
+        metadata_hooks: bind!(metadata_hooks, "metadata-hooks"),
+        event_hooks: bind!(event_hooks, "event-hooks"),
+        metrics_hooks: bind!(metrics_hooks, "metrics-hooks"),
+        notification_hooks: bind!(notification_hooks, "notification-hooks"),
+        input_provider: bind!(input_provider, "input-provider"),
+        media_provider: bind!(media_provider_v1_1, "media-provider-v1-1"),
+        output_generator: bind!(output_generator, "output-generator"),
+        stream_hooks: bind!(stream_hooks, "stream-hooks"),
+        tasks: bind!(tasks, "tasks"),
+        rpc: bind!(rpc, "rpc"),
+        http_routes: bind!(http_routes, "http-routes"),
+        managed_channels: bind!(managed_channel_hooks, "managed-channel-hooks"),
+        settings_migration: bind!(settings_migration, "settings-migration"),
         prepared,
         env,
         lifecycle,
-        playlist_hooks,
-        source_hooks,
-        sort_hooks,
-        sort_key_hooks,
-        chno_hooks,
-        dedupe_hooks,
-        group_merge_hooks,
-        filter_hooks,
-        epg_load_hooks,
-        epg_transform_hooks,
-        epg_enrich_hooks,
-        epg_match_hooks,
-        metadata_hooks,
-        event_hooks,
-        metrics_hooks,
-        notification_hooks,
-        input_provider,
-        media_provider,
-        output_generator,
-        stream_hooks,
-        tasks,
-        rpc,
-        http_routes,
-        managed_channels,
-        settings_migration,
         hooks: manifest.pipeline_hooks(),
         scope: Arc::new(scope),
         fail_mode: manifest.resources.fail_mode,
         fingerprint,
-    });
-    record.state = state_for_entry(entry);
-    Ok(())
+    })
 }
 
 /// Parse, check, approve and load one plugin directory into `record`. Returns
@@ -1828,7 +1846,9 @@ mod tests {
         assert_eq!(interface_name("lifecycle"), EXPORT_INTERFACES[0]);
         assert_eq!(interface_name(HookId::PlaylistAfterFilter.wit_interface()), EXPORT_INTERFACES[1]);
         for hook in HookId::ALL {
-            assert!(EXPORT_INTERFACES.contains(&interface_name(hook.wit_interface()).as_str()), "{}", hook.as_str());
+            for iface in hook.wit_interfaces() {
+                assert!(EXPORT_INTERFACES.contains(&interface_name(iface).as_str()), "{}", hook.as_str());
+            }
         }
     }
 
@@ -1855,6 +1875,15 @@ mod tests {
         let missing = check_hooks(&stage, &exports(&["lifecycle"])).unwrap_err();
         assert!(missing.contains("`playlist.after-filter`") && missing.contains("playlist-hooks@1.0.0"), "{missing}");
         // an exported hook interface nothing lists
+        let both = check_hooks(
+            &[HookId::EpgTransformProgrammes],
+            &exports(&["lifecycle", "epg-transform-hooks", "epg-transform-hooks-v1-1"]),
+        )
+        .unwrap_err();
+        assert_eq!(
+            both,
+            check_conflicting_exports(&exports(&["epg-transform-hooks", "epg-transform-hooks-v1-1"])).unwrap_err()
+        );
         let unused = check_hooks(&[], &exports(&["lifecycle", "sort-hooks"])).unwrap_err();
         assert!(unused.contains("sort-hooks@1.0.0") && unused.contains("no hook"), "{unused}");
         // lifecycle is mandatory
@@ -1875,6 +1904,38 @@ mod tests {
         assert_eq!(
             err,
             "component exports both `input-provider` and `media-provider-v1-1`; at most one input provider interface is allowed"
+        );
+    }
+
+    #[test]
+    fn v1_1_epg_hooks_pass_check_hooks_and_conflict_with_1_0_exports() {
+        let epg_hooks = [HookId::EpgTransformProgrammes, HookId::EpgEnrichProgrammes];
+        assert_eq!(
+            check_hooks(&epg_hooks, &exports(&["lifecycle", "epg-transform-hooks-v1-1", "epg-enrich-hooks-v1-1"])),
+            Ok(())
+        );
+        let missing = check_hooks(&[HookId::EpgTransformProgrammes], &exports(&["lifecycle"])).unwrap_err();
+        assert!(
+            missing.contains("epg-transform-hooks@1.0.0") && missing.contains("epg-transform-hooks-v1-1@1.0.0"),
+            "{missing}"
+        );
+
+        let tx_v1 = interface_name("epg-transform-hooks");
+        let tx_v1_1 = interface_name("epg-transform-hooks-v1-1");
+        assert!(check_conflicting_exports(std::slice::from_ref(&tx_v1)).is_ok());
+        assert!(check_conflicting_exports(std::slice::from_ref(&tx_v1_1)).is_ok());
+        assert_eq!(
+            check_conflicting_exports(&[tx_v1, tx_v1_1]).unwrap_err(),
+            "component exports both `epg-transform-hooks` and `epg-transform-hooks-v1-1`; at most one epg-transform-hooks interface is allowed"
+        );
+
+        let en_v1 = interface_name("epg-enrich-hooks");
+        let en_v1_1 = interface_name("epg-enrich-hooks-v1-1");
+        assert!(check_conflicting_exports(std::slice::from_ref(&en_v1)).is_ok());
+        assert!(check_conflicting_exports(std::slice::from_ref(&en_v1_1)).is_ok());
+        assert_eq!(
+            check_conflicting_exports(&[en_v1, en_v1_1]).unwrap_err(),
+            "component exports both `epg-enrich-hooks` and `epg-enrich-hooks-v1-1`; at most one epg-enrich-hooks interface is allowed"
         );
     }
 

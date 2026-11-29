@@ -45,6 +45,18 @@ macro_rules! hook_ids {
                 match self { $(Self::$variant => $wit,)+ }
             }
 
+            /// Every WIT interface that may satisfy this hook id (1.0 and any
+            /// additive 1.x variant). A component exports at most one of them.
+            pub(crate) const fn wit_interfaces(self) -> &'static [&'static str] {
+                match self {
+                    Self::EpgTransformProgrammes => &["epg-transform-hooks", "epg-transform-hooks-v1-1"],
+                    Self::EpgEnrichProgrammes => &["epg-enrich-hooks", "epg-enrich-hooks-v1-1"],
+                    other => match other {
+                        $(Self::$variant => &[$wit],)+
+                    },
+                }
+            }
+
             /// What else the manifest must declare.
             pub(crate) const fn requirement(self) -> Requirement {
                 match self { $(Self::$variant => $requires,)+ }
@@ -176,6 +188,11 @@ mod tests {
         assert_eq!(HookId::InputFetch.wit_interface(), "input-provider");
         assert_eq!(HookId::MediaFetch.wit_interface(), "media-provider-v1-1");
         assert_eq!(HookId::RpcCall.wit_interface(), "rpc");
+        assert_eq!(
+            HookId::EpgTransformProgrammes.wit_interfaces(),
+            ["epg-transform-hooks", "epg-transform-hooks-v1-1"]
+        );
+        assert_eq!(HookId::EpgEnrichProgrammes.wit_interfaces(), ["epg-enrich-hooks", "epg-enrich-hooks-v1-1"]);
     }
 
     #[test]

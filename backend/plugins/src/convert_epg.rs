@@ -11,13 +11,14 @@
 //! ignored on return.
 
 use shared::{
-    model::{EpgCategory, EpgProgramme, PluginEpgChannel},
+    model::{EpgCategory, EpgEpisodeNum, EpgProgramme, PluginEpgChannel},
     utils::Internable,
 };
 use std::{collections::HashMap, sync::Arc};
 use tuliprox_core::utils::with_folded_epg_id;
-use tuliprox_plugin_api::bindings::tuliprox::plugin::epg_types::{
-    EpgCategory as WitCategory, EpgChannel as WitChannel, EpgProgramme as WitProgramme,
+use tuliprox_plugin_api::bindings::tuliprox::plugin::{
+    epg_types::{EpgCategory as WitCategory, EpgChannel as WitChannel, EpgProgramme as WitProgramme},
+    epg_types_v1_1::{EpgEpisodeNum as WitEpisodeNum, EpgProgrammeV11 as WitProgrammeV11},
 };
 
 pub(crate) fn channel_to_wit(channel: &PluginEpgChannel) -> WitChannel {
@@ -29,9 +30,23 @@ pub(crate) fn channel_from_wit(channel: WitChannel) -> PluginEpgChannel {
     PluginEpgChannel { id: channel.id, names: channel.names, icon: channel.icon }
 }
 
-/// The guest-facing view of `programme`.
-pub(crate) fn programme_to_wit(programme: &EpgProgramme) -> WitProgramme {
-    WitProgramme {
+struct CommonProgrammeFields {
+    channel: String,
+    start: i64,
+    stop: i64,
+    title: Option<String>,
+    description: Option<String>,
+    categories: Vec<WitCategory>,
+    catchup_id: Option<String>,
+    icon: Option<String>,
+    is_live: bool,
+    is_new: bool,
+    previously_shown: bool,
+    extra: Vec<(String, String)>,
+}
+
+fn common_programme_to_wit(programme: &EpgProgramme) -> CommonProgrammeFields {
+    CommonProgrammeFields {
         channel: programme.get_transient_channel_id().to_string(),
         start: programme.start,
         stop: programme.stop,
@@ -51,6 +66,53 @@ pub(crate) fn programme_to_wit(programme: &EpgProgramme) -> WitProgramme {
         is_new: programme.is_new,
         previously_shown: programme.previously_shown,
         extra: Vec::new(),
+    }
+}
+
+/// The guest-facing 1.0 view of `programme`.
+pub(crate) fn programme_to_wit(programme: &EpgProgramme) -> WitProgramme {
+    let common = common_programme_to_wit(programme);
+    WitProgramme {
+        channel: common.channel,
+        start: common.start,
+        stop: common.stop,
+        title: common.title,
+        description: common.description,
+        categories: common.categories,
+        catchup_id: common.catchup_id,
+        icon: common.icon,
+        is_live: common.is_live,
+        is_new: common.is_new,
+        previously_shown: common.previously_shown,
+        extra: common.extra,
+    }
+}
+
+/// The guest-facing v1-1 view of `programme`, carrying `sub_title` and `episode_nums`.
+pub(crate) fn programme_to_wit_v1_1(programme: &EpgProgramme) -> WitProgrammeV11 {
+    let common = common_programme_to_wit(programme);
+    WitProgrammeV11 {
+        channel: common.channel,
+        start: common.start,
+        stop: common.stop,
+        title: common.title,
+        description: common.description,
+        categories: common.categories,
+        catchup_id: common.catchup_id,
+        icon: common.icon,
+        is_live: common.is_live,
+        is_new: common.is_new,
+        previously_shown: common.previously_shown,
+        extra: common.extra,
+        sub_title: programme.sub_title.as_ref().map(ToString::to_string),
+        episode_nums: programme
+            .episode_nums
+            .iter()
+            .map(|episode_num| WitEpisodeNum {
+                system: episode_num.system.as_ref().map(ToString::to_string),
+                value: episode_num.value.to_string(),
+            })
+            .collect(),
     }
 }
 
@@ -96,27 +158,130 @@ impl ChannelIds {
     }
 }
 
-/// The host programme for `wit`, or `None` when its channel is not one of `ids`.
-pub(crate) fn programme_from_wit(wit: WitProgramme, ids: &ChannelIds) -> Option<EpgProgramme> {
-    let channel = Arc::clone(ids.resolve(&wit.channel)?);
+fn common_programme_from_wit(fields: CommonProgrammeFields, ids: &ChannelIds) -> Option<EpgProgramme> {
+    let channel = Arc::clone(ids.resolve(&fields.channel)?);
     let mut programme = EpgProgramme::new_all(
-        wit.start,
-        wit.stop,
+        fields.start,
+        fields.stop,
         channel,
-        wit.title.map(Internable::intern),
-        wit.description.map(Internable::intern),
-        wit.catchup_id.map(Internable::intern),
+        fields.title.map(Internable::intern),
+        fields.description.map(Internable::intern),
+        fields.catchup_id.map(Internable::intern),
     );
-    programme.categories = wit
+    programme.categories = fields
         .categories
         .into_iter()
         .map(|category| EpgCategory { value: category.value.intern(), lang: category.lang.map(Internable::intern) })
         .collect();
-    programme.icon = wit.icon.map(Internable::intern);
-    programme.is_live = wit.is_live;
-    programme.is_new = wit.is_new;
-    programme.previously_shown = wit.previously_shown;
+    programme.icon = fields.icon.map(Internable::intern);
+    programme.is_live = fields.is_live;
+    programme.is_new = fields.is_new;
+    programme.previously_shown = fields.previously_shown;
     Some(programme)
+}
+
+/// The host programme for 1.0 `wit`, or `None` when its channel is not one of `ids`.
+pub(crate) fn programme_from_wit(wit: WitProgramme, ids: &ChannelIds) -> Option<EpgProgramme> {
+    common_programme_from_wit(
+        CommonProgrammeFields {
+            channel: wit.channel,
+            start: wit.start,
+            stop: wit.stop,
+            title: wit.title,
+            description: wit.description,
+            categories: wit.categories,
+            catchup_id: wit.catchup_id,
+            icon: wit.icon,
+            is_live: wit.is_live,
+            is_new: wit.is_new,
+            previously_shown: wit.previously_shown,
+            extra: wit.extra,
+        },
+        ids,
+    )
+}
+
+/// The host programme for v1-1 `wit`, or `None` when its channel is not one of `ids`.
+pub(crate) fn programme_from_wit_v1_1(wit: WitProgrammeV11, ids: &ChannelIds) -> Option<EpgProgramme> {
+    let mut programme = common_programme_from_wit(
+        CommonProgrammeFields {
+            channel: wit.channel,
+            start: wit.start,
+            stop: wit.stop,
+            title: wit.title,
+            description: wit.description,
+            categories: wit.categories,
+            catchup_id: wit.catchup_id,
+            icon: wit.icon,
+            is_live: wit.is_live,
+            is_new: wit.is_new,
+            previously_shown: wit.previously_shown,
+            extra: wit.extra,
+        },
+        ids,
+    )?;
+    programme.sub_title = wit.sub_title.map(Internable::intern);
+    programme.episode_nums = wit
+        .episode_nums
+        .into_iter()
+        .map(|episode_num| EpgEpisodeNum {
+            system: episode_num.system.map(Internable::intern),
+            value: episode_num.value.intern(),
+        })
+        .collect();
+    Some(programme)
+}
+
+/// Copy the host-only fields (`sub_title`, `episode_nums`) that the guest ABI
+/// cannot carry from the programmes `sent` in a call into the programmes the
+/// guest `returned`.
+///
+/// A returned programme takes the fields of the sent programme with the same
+/// channel, start and stop. When that slot held several sent programmes, the
+/// unused ones whose `title` and `catchup_id` equal the returned programme's
+/// are the candidates; they apply only when they all carry the same fields, so
+/// a guest that drops, reorders or rewrites one of them never gets the fields
+/// of another. A returned programme without a match keeps the empty defaults.
+/// The guest was shown `sent_channel` for every sent programme when it is
+/// given (`enrich-programmes` names the channel per call); otherwise each
+/// programme's own id is the channel of the call.
+pub(crate) fn restore_host_fields(sent: &[EpgProgramme], sent_channel: Option<&str>, returned: &mut [EpgProgramme]) {
+    let sent_channel_folded = sent_channel.map(|channel| with_folded_epg_id(channel, str::to_owned));
+    let mut by_key: HashMap<(String, i64, i64), Vec<usize>> = HashMap::new();
+    for (index, programme) in sent.iter().enumerate() {
+        let channel = match &sent_channel_folded {
+            Some(folded) => folded.clone(),
+            None => with_folded_epg_id(programme.get_transient_channel_id(), str::to_owned),
+        };
+        by_key.entry((channel, programme.start, programme.stop)).or_default().push(index);
+    }
+    let mut used = vec![false; sent.len()];
+    for programme in returned {
+        let channel = with_folded_epg_id(programme.get_transient_channel_id(), str::to_owned);
+        let Some(indices) = by_key.get(&(channel, programme.start, programme.stop)) else { continue };
+        let Some(index) = restore_source(sent, indices, &used, programme) else { continue };
+        used[index] = true;
+        let source = &sent[index];
+        programme.sub_title.clone_from(&source.sub_title);
+        programme.episode_nums.clone_from(&source.episode_nums);
+    }
+}
+
+/// The sent programme whose host fields `returned` takes, or `None` when the
+/// slot's candidates are ambiguous (see [`restore_host_fields`]).
+fn restore_source(sent: &[EpgProgramme], indices: &[usize], used: &[bool], returned: &EpgProgramme) -> Option<usize> {
+    if let [index] = indices {
+        return (!used[*index]).then_some(*index);
+    }
+    let mut candidates = indices.iter().copied().filter(|&index| {
+        let source = &sent[index];
+        !used[index] && source.title == returned.title && source.catchup_id == returned.catchup_id
+    });
+    let first = candidates.next()?;
+    let same_fields = |index: usize| {
+        sent[index].sub_title == sent[first].sub_title && sent[index].episode_nums == sent[first].episode_nums
+    };
+    candidates.all(same_fields).then_some(first)
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -187,6 +352,130 @@ mod tests {
         programme
     }
 
+    fn episode_num(system: Option<&str>, value: &str) -> EpgEpisodeNum {
+        EpgEpisodeNum { system: system.map(Internable::intern), value: value.intern() }
+    }
+
+    /// A sent programme with the host-only fields the guest ABI cannot carry.
+    fn episode_programme(channel: &str, start: i64, value: &str) -> EpgProgramme {
+        let mut programme = programme(channel, start);
+        programme.sub_title = Some(value.intern());
+        programme.episode_nums = vec![episode_num(Some("xmltv_ns"), value)];
+        programme
+    }
+
+    /// A programme as a guest returns it, without the host-only fields.
+    fn returned_programme(channel: &str, start: i64, stop: i64) -> EpgProgramme {
+        EpgProgramme::new(start, stop, channel.intern())
+    }
+
+    #[test]
+    fn a_matching_returned_programme_takes_the_host_fields() {
+        let sent = vec![episode_programme("ch", 600, "0.1.0/1")];
+        let mut returned = vec![returned_programme("ch", 600, 4_200)];
+        restore_host_fields(&sent, None, &mut returned);
+        assert_eq!(returned[0].sub_title, Some("0.1.0/1".intern()));
+        assert_eq!(returned[0].episode_nums, vec![episode_num(Some("xmltv_ns"), "0.1.0/1")]);
+    }
+
+    #[test]
+    fn a_returned_programme_without_a_match_keeps_the_empty_defaults() {
+        let sent = vec![episode_programme("ch", 600, "0.1.0/1")];
+        let mut returned = vec![returned_programme("ch", 600, 4_200), returned_programme("other", 600, 4_200)];
+        restore_host_fields(&sent, None, &mut returned);
+        assert_eq!(returned[1].sub_title, None);
+        assert_eq!(returned[1].episode_nums.len(), 0);
+    }
+
+    /// A sent programme in a shared slot, told apart by its title.
+    fn titled_programme(start: i64, title: &str) -> EpgProgramme {
+        let mut programme = episode_programme("ch", start, title);
+        programme.title = Some(title.intern());
+        programme
+    }
+
+    fn returned_titled(start: i64, title: &str) -> EpgProgramme {
+        let mut programme = returned_programme("ch", start, start + 3600);
+        programme.title = Some(title.intern());
+        programme.catchup_id = Some("catchup-1".intern());
+        programme
+    }
+
+    #[test]
+    fn a_shared_slot_is_matched_by_title_and_catchup_id() {
+        let sent = vec![titled_programme(600, "first"), titled_programme(600, "second")];
+        // The guest dropped `first` and kept `second`.
+        let mut returned = vec![returned_titled(600, "second")];
+        restore_host_fields(&sent, None, &mut returned);
+        assert_eq!(returned[0].sub_title, Some("second".intern()));
+        assert_eq!(returned[0].episode_nums, vec![episode_num(Some("xmltv_ns"), "second")]);
+    }
+
+    #[test]
+    fn a_shared_slot_with_ambiguous_candidates_takes_no_fields() {
+        // Same title and catchup id, different host fields.
+        let sent = vec![episode_programme("ch", 600, "first"), episode_programme("ch", 600, "second")];
+        let mut returned = vec![returned_titled(600, "Title")];
+        restore_host_fields(&sent, None, &mut returned);
+        assert_eq!(returned[0].sub_title, None);
+        assert_eq!(returned[0].episode_nums.len(), 0);
+        // A rewritten title in a shared slot matches no candidate.
+        let sent = vec![titled_programme(600, "first"), titled_programme(600, "second")];
+        let mut returned = vec![returned_titled(600, "renamed")];
+        restore_host_fields(&sent, None, &mut returned);
+        assert_eq!(returned[0].sub_title, None);
+    }
+
+    #[test]
+    fn identical_candidates_in_a_shared_slot_are_used_once_each() {
+        let sent = vec![episode_programme("ch", 600, "same"), episode_programme("ch", 600, "same")];
+        let mut returned =
+            vec![returned_titled(600, "Title"), returned_titled(600, "Title"), returned_titled(600, "Title")];
+        restore_host_fields(&sent, None, &mut returned);
+        assert_eq!(returned[0].sub_title, Some("same".intern()));
+        assert_eq!(returned[1].sub_title, Some("same".intern()));
+        assert_eq!(returned[2].sub_title, None);
+    }
+
+    #[test]
+    fn a_unique_slot_keeps_its_fields_when_the_guest_rewrites_the_title() {
+        let sent = vec![titled_programme(600, "first")];
+        let mut returned = vec![returned_titled(600, "renamed"), returned_titled(600, "renamed")];
+        restore_host_fields(&sent, None, &mut returned);
+        assert_eq!(returned[0].sub_title, Some("first".intern()));
+        assert_eq!(returned[1].sub_title, None);
+    }
+
+    #[test]
+    fn a_returned_programme_with_a_changed_start_takes_no_fields() {
+        let sent = vec![episode_programme("ch", 600, "0.1.0/1")];
+        let mut returned = vec![returned_programme("ch", 601, 4_201)];
+        restore_host_fields(&sent, None, &mut returned);
+        assert_eq!(returned[0].sub_title, None);
+        assert_eq!(returned[0].episode_nums.len(), 0);
+    }
+
+    #[test]
+    fn the_channel_of_the_call_matches_a_sent_programme_that_carries_none() {
+        let sent = vec![episode_programme("", 600, "0.1.0/1")];
+        let mut returned = vec![returned_programme("ch", 600, 4_200)];
+        restore_host_fields(&sent, Some("ch"), &mut returned);
+        assert_eq!(returned[0].sub_title, Some("0.1.0/1".intern()));
+        assert_eq!(returned[0].episode_nums, vec![episode_num(Some("xmltv_ns"), "0.1.0/1")]);
+    }
+
+    #[test]
+    fn restore_host_fields_matches_channel_case_insensitively() {
+        let sent = vec![episode_programme("Mixed.Case", 600, "first"), episode_programme("mixed.case", 700, "second")];
+        let mut returned =
+            vec![returned_programme("Mixed.Case", 600, 4_200), returned_programme("Mixed.Case", 700, 4_300)];
+        restore_host_fields(&sent, None, &mut returned);
+        assert_eq!(returned[0].sub_title, Some("first".intern()));
+        assert_eq!(returned[0].episode_nums, vec![episode_num(Some("xmltv_ns"), "first")]);
+        assert_eq!(returned[1].sub_title, Some("second".intern()));
+        assert_eq!(returned[1].episode_nums, vec![episode_num(Some("xmltv_ns"), "second")]);
+    }
+
     fn assert_same(left: &EpgProgramme, right: &EpgProgramme) {
         assert_eq!(left.get_transient_channel_id(), right.get_transient_channel_id());
         assert_eq!((left.start, left.stop), (right.start, right.stop));
@@ -231,6 +520,70 @@ mod tests {
         assert_eq!(wit.categories[1].lang, None);
         assert!(wit.is_live && wit.is_new && wit.previously_shown);
         assert_eq!(wit.extra.len(), 0);
+    }
+
+    fn rich_programme_v1_1() -> EpgProgramme {
+        let mut programme = rich_programme();
+        programme.sub_title = Some("Pilot".intern());
+        programme.episode_nums = vec![episode_num(Some("xmltv_ns"), "0.0.0/1"), episode_num(None, "S01E01")];
+        programme
+    }
+
+    #[test]
+    fn programmes_v1_1_round_trip_field_for_field() {
+        let cases = [
+            ("bare", EpgProgramme::new(10, 20, "ch".intern())),
+            ("titled", programme("ch", 100)),
+            ("rich_v1_1", rich_programme_v1_1()),
+            ("negative times", EpgProgramme::new(-5, -1, "ch".intern())),
+        ];
+        for (name, original) in cases {
+            let ids = ChannelIds::of(std::slice::from_ref(&original));
+            let back = programme_from_wit_v1_1(programme_to_wit_v1_1(&original), &ids)
+                .unwrap_or_else(|| panic!("{name}: dropped"));
+            assert_same(&original, &back);
+            assert_eq!(original.sub_title, back.sub_title, "{name}: sub_title");
+            assert_eq!(original.episode_nums, back.episode_nums, "{name}: episode_nums");
+        }
+    }
+
+    #[test]
+    fn wit_programme_v1_1_carries_every_field_and_an_empty_extra() {
+        let wit = programme_to_wit_v1_1(&rich_programme_v1_1());
+        assert_eq!(wit.channel, "BBC.One");
+        assert_eq!((wit.start, wit.stop), (1_700_000_000, 1_700_003_600));
+        assert_eq!(wit.title.as_deref(), Some("Title"));
+        assert_eq!(wit.description.as_deref(), Some("Description"));
+        assert_eq!(wit.catchup_id.as_deref(), Some("catchup-1"));
+        assert_eq!(wit.icon.as_deref(), Some("http://img/p.png"));
+        assert_eq!(wit.categories.len(), 2);
+        assert_eq!(wit.categories[0].lang.as_deref(), Some("en"));
+        assert_eq!(wit.categories[1].lang, None);
+        assert!(wit.is_live && wit.is_new && wit.previously_shown);
+        assert_eq!(wit.extra.len(), 0);
+        assert_eq!(wit.sub_title.as_deref(), Some("Pilot"));
+        assert_eq!(wit.episode_nums.len(), 2);
+        assert_eq!(wit.episode_nums[0].system.as_deref(), Some("xmltv_ns"));
+        assert_eq!(wit.episode_nums[0].value, "0.0.0/1");
+        assert_eq!(wit.episode_nums[1].system, None);
+        assert_eq!(wit.episode_nums[1].value, "S01E01");
+    }
+
+    #[test]
+    fn v1_1_unknown_channel_is_dropped_and_host_spelling_wins() {
+        let original = rich_programme_v1_1();
+        let ids = ChannelIds::of(std::slice::from_ref(&original));
+
+        let mut folded = programme_to_wit_v1_1(&original);
+        folded.channel = "bbc.one".to_string();
+        let back = programme_from_wit_v1_1(folded, &ids).expect("case-insensitive channel");
+        assert_eq!(back.get_transient_channel_id().as_ref(), "BBC.One");
+        assert_eq!(back.sub_title, original.sub_title);
+        assert_eq!(back.episode_nums, original.episode_nums);
+
+        let mut unknown = programme_to_wit_v1_1(&original);
+        unknown.channel = "bbc.two".to_string();
+        assert!(programme_from_wit_v1_1(unknown, &ids).is_none());
     }
 
     #[test]

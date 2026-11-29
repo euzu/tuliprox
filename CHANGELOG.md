@@ -228,6 +228,15 @@
 
 ## 🌟 New Features
 
+- **XMLTV `episode-num` and `sub-title` pass through.** The XMLTV importer keeps every `<episode-num>` of a programme
+  with its original `system` attribute and text, in source order, and the first `<sub-title>`. `xmltv.php` writes
+  them back under the same programme, so clients can show season and episode numbers or use identifiers such as
+  `themoviedb.org` `tv/1396`. Tuliprox does not interpret the numbering. EPG plugins get the fields through the new
+  additive ABI 1.x interfaces `epg-transform-hooks-v1-1` and `epg-enrich-hooks-v1-1` (record `epg-programme-v1-1`,
+  SDK traits `EpgTransformHooksV1_1` and `EpgEnrichHooksV1_1`) and can read, set or add them. Existing 1.0 plugins
+  keep working unchanged; for them the host keeps the values on programmes whose channel, start and stop are
+  unchanged. EPG data stored before the update loads unchanged and gets the fields with the next refresh.
+
 - **Stalker VOD container extension sampling (opt-in).** A Stalker input can learn the real container of movies
   whose portal entry has none: with `options.container_extension_sampling.enabled: true`, a background run after a
   successful playlist update asks the portal's `create_link` for at most `max_calls_per_update` items (default 20,

@@ -80,6 +80,13 @@ pub struct EpgCategory {
     pub lang: Option<Arc<str>>,
 }
 
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+pub struct EpgEpisodeNum {
+    #[serde(default)]
+    pub system: Option<Arc<str>>,
+    pub value: Arc<str>,
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct EpgProgramme {
     pub start: i64,
@@ -103,6 +110,10 @@ pub struct EpgProgramme {
     pub previously_shown: bool,
     #[serde(default)]
     pub icon: Option<Arc<str>>,
+    #[serde(default)]
+    pub sub_title: Option<Arc<str>>,
+    #[serde(default)]
+    pub episode_nums: Vec<EpgEpisodeNum>,
     #[serde(skip)]
     channel: Arc<str>,
 }
@@ -136,6 +147,8 @@ impl EpgProgramme {
             is_new: false,
             previously_shown: false,
             icon: None,
+            sub_title: None,
+            episode_nums: Vec::new(),
         }
     }
 

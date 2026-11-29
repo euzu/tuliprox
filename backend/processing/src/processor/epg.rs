@@ -1696,7 +1696,19 @@ fn with_channel_id(programme: EpgProgramme, channel_id: &Arc<str>) -> EpgProgram
         return programme;
     }
     let EpgProgramme {
-        start, stop, title, desc, catchup_id, categories, is_live, is_new, previously_shown, icon, ..
+        start,
+        stop,
+        title,
+        desc,
+        catchup_id,
+        categories,
+        is_live,
+        is_new,
+        previously_shown,
+        icon,
+        sub_title,
+        episode_nums,
+        ..
     } = programme;
     let mut rebuilt = EpgProgramme::new_all(start, stop, Arc::clone(channel_id), title, desc, catchup_id);
     rebuilt.categories = categories;
@@ -1704,6 +1716,8 @@ fn with_channel_id(programme: EpgProgramme, channel_id: &Arc<str>) -> EpgProgram
     rebuilt.is_new = is_new;
     rebuilt.previously_shown = previously_shown;
     rebuilt.icon = icon;
+    rebuilt.sub_title = sub_title;
+    rebuilt.episode_nums = episode_nums;
     rebuilt
 }
 
@@ -3298,5 +3312,30 @@ mod tests {
 
         let elapsed = now.elapsed();
         println!("Elapsed time: {}.{:03} secs", elapsed.as_secs(), elapsed.subsec_millis());
+    }
+
+    #[test]
+    fn with_channel_id_preserves_sub_title_and_episode_nums() {
+        use shared::model::EpgEpisodeNum;
+
+        let mut programme = EpgProgramme::new(100, 200, "source.channel".intern());
+        programme.sub_title = Some("Episode Subtitle".intern());
+        programme.episode_nums = vec![
+            EpgEpisodeNum { system: Some("xmltv_ns".intern()), value: "1.4.".intern() },
+            EpgEpisodeNum { system: None, value: "S02E05".intern() },
+        ];
+
+        let target_channel = "target.channel".intern();
+        let rebuilt = super::with_channel_id(programme, &target_channel);
+
+        assert_eq!(rebuilt.get_transient_channel_id(), &target_channel);
+        assert_eq!(rebuilt.sub_title, Some("Episode Subtitle".intern()));
+        assert_eq!(
+            rebuilt.episode_nums,
+            vec![
+                EpgEpisodeNum { system: Some("xmltv_ns".intern()), value: "1.4.".intern() },
+                EpgEpisodeNum { system: None, value: "S02E05".intern() },
+            ]
+        );
     }
 }
