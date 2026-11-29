@@ -553,6 +553,15 @@ async fn apple_fallback_and_case_insensitive_header_and_boundary_lengths_work() 
     let r3 = env.send(&uri, 41303, &[("x-tuliprox-playback-id", "Z")]).await;
     assert_ne!(r3.status(), StatusCode::OK, "different 1-char id must hit max_connections=1");
     drop(s2);
+    // Dropping the body only queues the stream release on the cleanup worker; wait for it so the
+    // next request does not race the release against max_connections=1.
+    let released = tokio::time::timeout(Duration::from_secs(2), async {
+        while env.app_state.active_users.user_connections("alice").await != 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    assert!(released.is_ok(), "dropped stream must release alice's connection");
     // Re-test 1-char replacement cleanly.
     let r4 = env.send(&uri, 41304, &[("x-tuliprox-playback-id", "Z")]).await;
     assert_eq!(r4.status(), StatusCode::OK);

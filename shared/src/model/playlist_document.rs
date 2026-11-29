@@ -6,8 +6,8 @@ use crate::{
         XtreamVideoInfoDoc, XtreamVideoMovieData,
     },
     utils::{
-        arc_str_null_is_none_serde, arc_str_option_null_if_empty_serde, arc_str_serde, arc_str_vec_serde,
-        resolve_container_extension_with_ledger, Internable,
+        arc_str_null_is_none_serde, arc_str_option_null_if_empty_serde, arc_str_option_serde, arc_str_serde,
+        arc_str_vec_serde, resolve_container_extension_with_ledger, Internable,
     },
 };
 use indexmap::IndexMap;
@@ -74,6 +74,8 @@ pub struct XtreamVideoDoc {
     pub custom_sid: Option<Arc<str>>,
     #[serde(with = "arc_str_serde")]
     pub direct_source: Arc<str>,
+    #[serde(default, with = "arc_str_option_serde", skip_serializing_if = "Option::is_none")]
+    pub year: Option<Arc<str>>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -360,6 +362,7 @@ impl XtreamPlaylistItem {
             } else {
                 video.direct_source.clone()
             },
+            year: video.effective_year().map(|y| y.intern()),
         })
     }
 
@@ -426,6 +429,7 @@ impl XtreamPlaylistItem {
                 container_extension: self.container_extension_or_url_fallback(&empty_str, options),
                 custom_sid: None,
                 direct_source: Arc::clone(&empty_str),
+                year: None,
             }),
             XtreamCluster::Series => XtreamDocument::Series(XtreamSeriesDoc {
                 num: self.channel_no,
@@ -982,5 +986,80 @@ mod tests {
         assert!(doc.stream_icon.starts_with("http://proxy.example/"), "{}", doc.stream_icon);
         assert!(doc.stream_icon.ends_with("/logo"), "{}", doc.stream_icon);
         assert!(!doc.stream_icon.contains("media-server"), "{}", doc.stream_icon);
+    }
+
+    #[test]
+    fn vod_list_document_year_matches_acceptance_table() {
+        let options = sample_options();
+        let make_video = |year: Option<u32>, release_date: Option<&str>| {
+            let details = release_date.map(|d| VideoStreamDetailProperties {
+                release_date: Some(d.intern()),
+                ..VideoStreamDetailProperties::default()
+            });
+            let props = StreamProperties::Video(Box::new(VideoStreamProperties {
+                name: "Test".intern(),
+                stream_id: 813_563,
+                container_extension: "mp4".intern(),
+                year,
+                details,
+                ..VideoStreamProperties::default()
+            }));
+            video_item("http://provider.example/movie/u/p/813563.mp4", Some(props))
+        };
+
+        // Row 1: provider year 2019, release_date 2020-01-10 -> list "2019", detail "2020-01-10"
+        let row1 = make_video(Some(2019), Some("2020-01-10"));
+        let doc1: Value = serde_json::to_value(row1.to_document(&options)).expect("doc1 json");
+        assert_eq!(doc1.get("year"), Some(&serde_json::json!("2019")));
+        let info1: Value = serde_json::to_value(row1.to_info_document(&options)).expect("info1 json");
+        assert_eq!(info1["info"]["releasedate"], serde_json::json!("2020-01-10"));
+
+        // Row 2: provider year 2019, release_date absent -> list "2019", detail absent ("")
+        let row2_no_details = make_video(Some(2019), None);
+        let doc2: Value = serde_json::to_value(row2_no_details.to_document(&options)).expect("doc2 json");
+        assert_eq!(doc2.get("year"), Some(&serde_json::json!("2019")));
+        let info2: Value = serde_json::to_value(row2_no_details.to_info_document(&options)).expect("info2 json");
+        assert_eq!(info2["info"]["releasedate"], serde_json::json!(""));
+
+        // Row 3: provider year absent, release_date 2020-01-10 -> list "2020", detail "2020-01-10"
+        let row3 = make_video(None, Some("2020-01-10"));
+        let doc3: Value = serde_json::to_value(row3.to_document(&options)).expect("doc3 json");
+        assert_eq!(doc3.get("year"), Some(&serde_json::json!("2020")));
+        let info3: Value = serde_json::to_value(row3.to_info_document(&options)).expect("info3 json");
+        assert_eq!(info3["info"]["releasedate"], serde_json::json!("2020-01-10"));
+
+        // Row 4: provider year absent, release_date absent -> list key omitted, detail absent ("")
+        let row4 = make_video(None, None);
+        let doc4: Value = serde_json::to_value(row4.to_document(&options)).expect("doc4 json");
+        assert_eq!(doc4.get("year"), None);
+        let info4: Value = serde_json::to_value(row4.to_info_document(&options)).expect("info4 json");
+        assert_eq!(info4["info"]["releasedate"], serde_json::json!(""));
+    }
+
+    #[test]
+    fn vod_list_document_no_props_and_other_date_formats() {
+        let options = sample_options();
+
+        let no_props = video_item("http://provider.example/movie/u/p/813563.mp4", None);
+        let doc_no_props: Value = serde_json::to_value(no_props.to_document(&options)).expect("no props json");
+        assert_eq!(doc_no_props.get("year"), None);
+
+        let euro_date = video_item(
+            "http://provider.example/movie/u/p/813563.mp4",
+            Some(StreamProperties::Video(Box::new(VideoStreamProperties {
+                name: "Test".intern(),
+                details: Some(VideoStreamDetailProperties {
+                    release_date: Some("01.05.2024".intern()),
+                    ..VideoStreamDetailProperties::default()
+                }),
+                ..VideoStreamProperties::default()
+            }))),
+        );
+        let doc_euro: Value = serde_json::to_value(euro_date.to_document(&options)).expect("euro date json");
+        assert_eq!(doc_euro.get("year"), Some(&serde_json::json!("2024")));
+
+        let series = series_item(series_properties(7.5, 3.75));
+        let doc_series: Value = serde_json::to_value(series.to_document(&options)).expect("series json");
+        assert_eq!(doc_series.get("year"), None);
     }
 }

@@ -3,7 +3,7 @@ use crate::{
     utils::{
         arc_str_null_is_none_serde, arc_str_option_null_if_empty_serde, arc_str_option_serde, arc_str_serde,
         deserialize_as_string_array, deserialize_json_as_opt_string, deserialize_number_from_string,
-        deserialize_number_from_string_or_zero, serialize_json_as_opt_string,
+        deserialize_number_from_string_or_zero, deserialize_opt_year, serialize_json_as_opt_string,
     },
 };
 use serde::{ser::SerializeMap, Deserialize, Deserializer, Serialize, Serializer};
@@ -117,6 +117,8 @@ pub struct XtreamVideoInfoInfo {
     pub runtime: Option<Arc<str>>,
     #[serde(default, with = "arc_str_option_serde")]
     pub status: Option<Arc<str>>,
+    #[serde(default, deserialize_with = "deserialize_opt_year")]
+    pub year: Option<u32>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]

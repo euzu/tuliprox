@@ -919,3 +919,29 @@ fn filter_pest_matches_inline_grammar() {
         "filter.pest",
     );
 }
+
+#[test]
+fn test_filter_year_uses_explicit_video_year_before_release_date() {
+    let item = PlaylistItem {
+        header: PlaylistItemHeader {
+            name: "Movie".into(),
+            group: "Movies".intern(),
+            item_type: PlaylistItemType::Video,
+            additional_properties: Some(StreamProperties::Video(Box::new(VideoStreamProperties {
+                year: Some(2019),
+                details: Some(VideoStreamDetailProperties {
+                    release_date: Some("2020-01-10".intern()),
+                    ..VideoStreamDetailProperties::default()
+                }),
+                ..VideoStreamProperties::default()
+            }))),
+            ..Default::default()
+        },
+    };
+    let f_2019 = get_filter("Year = 2019", None).expect("filter parses");
+    let f_2020 = get_filter("Year = 2020", None).expect("filter parses");
+    let vp = ValueProvider { pli: &item, match_as_ascii: false };
+    assert!(f_2019.filter(&vp));
+    assert!(!f_2020.filter(&vp));
+    assert_eq!(vp.get_typed(ItemField::Year).as_deref(), Some("2019"));
+}

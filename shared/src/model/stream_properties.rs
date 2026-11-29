@@ -229,7 +229,10 @@ impl StreamProperties {
 
     #[must_use]
     pub fn get_release_year(&self) -> Option<u32> {
-        self.get_release_date().as_deref().and_then(crate::utils::extract_year)
+        match self {
+            StreamProperties::Video(video) => video.effective_year(),
+            _ => self.get_release_date().as_deref().and_then(crate::utils::extract_year),
+        }
     }
 
     pub fn get_added(&self) -> Option<Arc<str>> {

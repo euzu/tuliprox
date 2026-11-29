@@ -197,6 +197,7 @@ fn media_server_movie_to_playlist_item(movie: &MediaServerMovie) -> PlaylistItem
                 imdb_rating: None,
                 imdb_votes: None,
                 effective_rating: None,
+                year: movie.year.and_then(shared::utils::validate_year),
                 stream_id: 0,
                 stream_icon: logo,
                 direct_source: "".intern(),
@@ -1102,5 +1103,24 @@ mod tests {
     fn json_field(json: Option<&str>, field: &str) -> Option<Value> {
         let value = serde_json::from_str::<Value>(json?).ok()?;
         value.get(field).cloned()
+    }
+
+    #[test]
+    fn maps_media_server_movie_year_without_changing_release_date() {
+        let mut movie = movie();
+        movie.year = Some(2019);
+        movie.release_date = Some("2020-01-10".into());
+
+        let groups = media_server_catalog_snapshot_to_playlist(&MediaServerCatalogSnapshot {
+            movies: vec![movie],
+            ..MediaServerCatalogSnapshot::default()
+        });
+
+        let Some(StreamProperties::Video(video)) = &groups[0].channels[0].header.additional_properties else {
+            panic!("expected video properties");
+        };
+        assert_eq!(video.year, Some(2019));
+        assert_eq!(video.effective_year(), Some(2019));
+        assert_eq!(video.details.as_ref().and_then(|d| d.release_date.as_deref()), Some("2020-01-10"));
     }
 }

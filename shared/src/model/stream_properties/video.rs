@@ -5,7 +5,7 @@ use crate::{
         arc_str_none_default_on_null, arc_str_null_is_none_serde, arc_str_option_null_if_empty_serde,
         arc_str_option_serde, deserialize_as_option_arc_str, deserialize_as_string_array,
         deserialize_json_as_opt_string, deserialize_number_from_string, deserialize_number_from_string_or_zero,
-        serialize_json_as_opt_string, Internable,
+        deserialize_opt_year, serialize_json_as_opt_string, validate_year, Internable,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -122,9 +122,20 @@ pub struct VideoStreamProperties {
     /// Rating after the configured rating source and minimum votes, set by processing, read by the `Rating` filter.
     #[serde(default, deserialize_with = "deserialize_number_from_string")]
     pub effective_rating: Option<f32>,
+    /// Release year from the catalog. Kept last: stored positionally, older records decode to `None`.
+    #[serde(default, deserialize_with = "deserialize_opt_year")]
+    pub year: Option<u32>,
 }
 
 impl VideoStreamProperties {
+    /// Returns the explicit catalog year when present, otherwise the year extracted from `details.release_date`.
+    #[must_use]
+    pub fn effective_year(&self) -> Option<u32> {
+        self.year.and_then(validate_year).or_else(|| {
+            self.details.as_ref().and_then(|d| d.release_date.as_deref()).and_then(crate::utils::extract_year)
+        })
+    }
+
     /// Copies the per-update `IMDb` values from `other`. Processing derives them
     /// before the target filter; a resolve that replaces the properties afterwards
     /// keeps them with this.
@@ -143,6 +154,7 @@ impl VideoStreamProperties {
             imdb_rating: None,
             imdb_votes: None,
             effective_rating: None,
+            year: info.info.year.and_then(validate_year),
             category_id: info.movie_data.category_id,
             stream_id: info.movie_data.stream_id,
             stream_icon: info.info.movie_image.as_ref().map_or_else(|| "".intern(), Clone::clone),
@@ -201,6 +213,9 @@ impl VideoStreamProperties {
             }
             if props.trailer.is_none() {
                 props.trailer = video.trailer.clone();
+            }
+            if props.year.is_none() {
+                props.year = video.year.and_then(validate_year);
             }
             props.is_adult = video.is_adult;
             // IMDb values are derived per update before the target filter; the info
