@@ -771,7 +771,8 @@
       "PLAYER_FREE_SHARED_JOINS": "Allows joining a running shared stream even when all own connections are in use. The join uses no extra provider connection.\n\nInherit = take the value from the plan; without a plan, the built-in default applies.",
       "PLAYER_MAX_FREE_SHARED_JOINS": "Maximum number of free shared joins at the same time. Default: 1. `0` is not allowed.\n\nInherit = take the value from the plan; without a plan, the built-in default applies.",
       "PLAYER_WATCH_PROGRESS": "Allows the player to store and resume the playback position of movies and episodes.\n\nInherit = take the value from the plan; without a plan, the built-in default applies.",
-      "PLAYER_EVENT_STREAM": "Allows the personal event stream (WebSocket) that reports stream, failover and recording changes to the player.\n\nInherit = take the value from the plan; without a plan, the built-in default applies."
+      "PLAYER_EVENT_STREAM": "Allows the personal event stream (WebSocket) that reports stream, failover and recording changes to the player.\n\nInherit = take the value from the plan; without a plan, the built-in default applies.",
+      "PLAYER_PLUGIN_RPC": "Allows the player to call the plugin functions offered to players (for example sports events with their channels).\n\nInherit = take the value from the plan; without a plan, the built-in default applies."
     },
     "USER_PLAN": {
       "NAME": "Unique plan name. Users reference it via their Plan field to inherit these settings.",
@@ -791,7 +792,8 @@
       "FREE_SHARED_JOINS": "Allows joining a running shared stream even when all own connections are in use. The join uses no extra provider connection.\n\nUsers of this plan without an own value inherit this setting.",
       "MAX_FREE_SHARED_JOINS": "Maximum number of free shared joins at the same time. Default: 1. `0` is not allowed.\n\nUsers of this plan without an own value inherit this setting.",
       "WATCH_PROGRESS": "Allows the player to store and resume the playback position of movies and episodes.\n\nUsers of this plan without an own value inherit this setting.",
-      "EVENT_STREAM": "Allows the personal event stream (WebSocket) that reports stream, failover and recording changes to the player.\n\nUsers of this plan without an own value inherit this setting."
+      "EVENT_STREAM": "Allows the personal event stream (WebSocket) that reports stream, failover and recording changes to the player.\n\nUsers of this plan without an own value inherit this setting.",
+      "PLUGIN_RPC": "Allows the player to call plugin functions that are offered to players of this plan.\n\nUsers of this plan without an own value inherit this setting."
     },
     "RATE_LIMIT_CONFIG": {
       "BURST_SIZE": "Defines the initial number of available connections before throttling applies (e.g. 10).",
@@ -1938,6 +1940,7 @@
     "MAX_RECORDING_RULES": "Max recording rules",
     "WATCH_PROGRESS": "Watch progress",
     "EVENT_STREAM": "Event stream",
+    "PLUGIN_RPC": "Plugin functions",
     "PLAYER_RECORDING_QUOTA": "Recording quota",
     "INHERIT": "Inherit from plan",
     "PLAYER_RECORDING_NONE": "None",
@@ -2621,6 +2624,7 @@
     "PLUGIN_RPC_EXPORTS": "Callable functions",
     "PLUGIN_RPC_READ": "Read",
     "PLUGIN_RPC_WRITE": "Write",
+    "PLUGIN_RPC_AUDIENCE_PLAYER": "player method",
     "PLUGIN_SECRETS": "Secret settings",
     "PLUGIN_REPLACES": "Replaces installed version",
     "PLUGIN_AUTHOR": "Author",

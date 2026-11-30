@@ -102,6 +102,10 @@ const fn is_false(value: &bool) -> bool { !*value }
 pub struct StreamMatchCache {
     #[serde(default)]
     entries: BTreeMap<String, StreamCacheEntry>,
+    /// The invalidation epoch the cache was loaded under; the store compares it
+    /// on save. Never persisted with the value.
+    #[serde(skip)]
+    epoch: u64,
 }
 
 impl StreamMatchCache {
@@ -117,6 +121,13 @@ impl StreamMatchCache {
     pub fn is_user_skipped(&self, fingerprint: &str) -> bool {
         self.get(fingerprint).is_some_and(|entry| entry.user_corrected && entry.event_id == USER_SKIPPED_EVENT_ID)
     }
+
+    /// The invalidation epoch the cache was loaded under.
+    #[must_use]
+    pub const fn epoch(&self) -> u64 { self.epoch }
+
+    /// Records the invalidation epoch the cache belongs to.
+    pub const fn set_epoch(&mut self, epoch: u64) { self.epoch = epoch; }
 
     /// The number of remembered verdicts.
     #[must_use]

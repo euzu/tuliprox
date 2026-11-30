@@ -15,8 +15,8 @@ use crate::{
     },
     matching::classifier::CustomRegexConfig,
     numbering::{
-        validate_pin, ChannelKind, ChannelOrderMode, NumberingPin, NumberingSettings, PinScope, PriorityScope,
-        PriorityTeam, StabilityMode, MAX_CHANNEL,
+        normalize_keyword, normalize_segments, validate_pin, ChannelKind, ChannelOrderMode, NumberingPin,
+        NumberingSettings, PinScope, PriorityScope, PriorityTeam, StabilityMode, MAX_CHANNEL,
     },
     team::{
         channel_id,
@@ -96,14 +96,31 @@ pub fn lenient_u32<'de, D>(deserializer: D) -> Result<u32, D::Error>
 where
     D: Deserializer<'de>,
 {
-    let Ok(value) = Value::deserialize(deserializer) else { return Ok(DEFAULT_DAYS_AHEAD) };
+    lenient_u32_or(deserializer, DEFAULT_DAYS_AHEAD)
+}
+
+/// A `u32` that falls back to [`DEFAULT_TEAM_SCHEDULE_DAYS_AHEAD`] when the value
+/// is not a number.
+pub fn lenient_team_schedule_days_ahead<'de, D>(deserializer: D) -> Result<u32, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    lenient_u32_or(deserializer, DEFAULT_TEAM_SCHEDULE_DAYS_AHEAD)
+}
+
+/// A `u32` that falls back to `fallback` when the value is not a number. Every
+/// numeric field carries its own default: one shared fallback would silently
+/// narrow or widen a field that the schema default sets otherwise.
+fn lenient_u32_or<'de, D>(deserializer: D, fallback: u32) -> Result<u32, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let Ok(value) = Value::deserialize(deserializer) else { return Ok(fallback) };
     Ok(integer(&value).and_then(|number| u32::try_from(number).ok()).unwrap_or_else(|| {
-        if value.is_null() {
-            DEFAULT_DAYS_AHEAD
-        } else {
+        if !value.is_null() {
             warn!("a settings number reads `{value}`, using the default");
-            DEFAULT_DAYS_AHEAD
         }
+        fallback
     }))
 }
 
@@ -719,8 +736,20 @@ fn parse_pin(section: &Section<'_>) -> Option<NumberingPin> {
         sort_order: section.i64("sort_order", 0),
         enabled: section.bool("enabled", true),
         season_type: section.opt_string("season_type").map(|season| season.trim().to_ascii_lowercase()),
-        segments: section.strings("segments"),
-        keyword: section.opt_string("keyword"),
+        // The lane resolver compares the stored form, so a segment code and a
+        // condition keep the case and spacing they are compared in. A segment
+        // list that normalizes to nothing stays raw: it names no segment, and it
+        // must not turn into "every segment".
+        segments: {
+            let raw = section.strings("segments");
+            let segments = normalize_segments(&raw);
+            if segments.is_empty() {
+                raw
+            } else {
+                segments
+            }
+        },
+        keyword: section.opt_string("keyword").map(|keyword| normalize_keyword(&keyword).unwrap_or(keyword)),
         channel_kind: section.opt_string("channel_kind").and_then(|kind| parse_channel_kind(&kind)),
         channel_group_mode: section.opt_string("channel_group_mode"),
         channel_group_static: section.opt_string("channel_group_static"),
@@ -1568,6 +1597,21 @@ mod tests {
     }
 
     #[test]
+    fn every_numeric_setting_falls_back_to_its_own_default() {
+        assert_eq!(parse("{}").team_schedule_days_ahead(), DEFAULT_TEAM_SCHEDULE_DAYS_AHEAD);
+        for json in [r#"{"team_schedule_days_ahead":null}"#, r#"{"team_schedule_days_ahead":"nope"}"#] {
+            assert_eq!(
+                parse(json).team_schedule_days_ahead(),
+                DEFAULT_TEAM_SCHEDULE_DAYS_AHEAD,
+                "the team schedule lookahead reads 30 days, not the 3 days of the other field: {json}"
+            );
+        }
+        for json in [r#"{"days_ahead":null}"#, r#"{"days_ahead":"nope"}"#] {
+            assert_eq!(parse(json).days_ahead(), DEFAULT_DAYS_AHEAD, "{json}");
+        }
+    }
+
+    #[test]
     fn the_timezone_and_the_base_url_are_read_leniently() {
         assert_eq!(
             parse(r#"{"timezone":"Europe/Berlin"}"#).timezone().expect("Berlin resolves"),
@@ -1728,6 +1772,33 @@ mod tests {
         assert_eq!(numbering.pins[0].start, MAX_CHANNEL, "an oversized start is clamped");
         assert_eq!(numbering.pins[1].label.as_deref(), Some("NBA"));
         assert_eq!(numbering.pins[1].start, 1700);
+    }
+
+    #[test]
+    fn a_pin_stores_its_segment_and_keyword_conditions_normalized() {
+        let settings = parse(
+            r#"{
+                "numbering": {
+                    "pins": [
+                        {"scope": "league", "sport": "racing", "league_code": "f1", "start": 500,
+                         "segments": [" Race, Qualifying ", "race"], "keyword": " FEED:Driver:Charles-Leclerc "},
+                        {"scope": "league", "sport": "racing", "league_code": "f1", "start": 600,
+                         "segments": ["  "]},
+                        {"scope": "league", "sport": "racing", "league_code": "f1", "start": 700,
+                         "keyword": "   "}
+                    ]
+                }
+            }"#,
+        );
+        let numbering = settings.numbering();
+        assert_eq!(numbering.pins.len(), 2, "a blank keyword still refuses its pin: {:?}", numbering.pins);
+        assert_eq!(numbering.pins[0].segments, ["race", "qualifying"], "the codes are stored as they are compared");
+        assert_eq!(numbering.pins[0].keyword.as_deref(), Some("feed:driver:charles-leclerc"));
+        assert_eq!(
+            numbering.pins[1].segments,
+            ["  "],
+            "a segment list that names no segment does not turn into every segment"
+        );
     }
 
     #[test]

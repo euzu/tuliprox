@@ -158,6 +158,7 @@ pub(super) struct RawContribution {
 pub(super) struct RawRpcExport {
     pub name: Option<String>,
     pub kind: Option<String>,
+    pub audience: Option<String>,
     #[serde(default, deserialize_with = "null_default")]
     pub mcp: bool,
     pub description: Option<String>,

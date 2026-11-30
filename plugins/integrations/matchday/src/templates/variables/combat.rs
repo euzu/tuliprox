@@ -96,9 +96,9 @@ pub fn event_number(_: &TemplateContext, game: Option<&GameContext>, _: &RenderS
 }
 
 fn ufc_number(text: &str) -> Option<String> {
-    let lower = text.to_lowercase();
+    let lower = text.to_ascii_lowercase();
     let index = lower.find("ufc")?;
-    let rest = &text[index + 3..];
+    let rest = text.get(index + 3..)?;
     let number: String = rest.chars().skip_while(|ch| *ch == ' ').take_while(char::is_ascii_digit).collect();
     (!number.is_empty()).then_some(number)
 }
@@ -254,8 +254,8 @@ pub fn judge_scores(_: &TemplateContext, game: Option<&GameContext>, _: &RenderS
     if event.fighter1_scores.is_empty() || event.fighter2_scores.is_empty() {
         return String::new();
     }
-    if event.fighter1_scores.len() == 1 && event.fighter2_scores.len() == 1 {
-        return format!("{}-{}", event.fighter1_scores[0], event.fighter2_scores[0]);
+    if let ([first], [second]) = (event.fighter1_scores.as_slice(), event.fighter2_scores.as_slice()) {
+        return format!("{first}-{second}");
     }
     event
         .fighter1_scores
@@ -419,5 +419,20 @@ mod tests {
         let game = Some(GameContext::event(ev));
         assert_eq!(fighter1(&TemplateContext::empty(), game.as_ref(), &s), "");
         assert_eq!(event_title(&TemplateContext::empty(), game.as_ref(), &s), "");
+    }
+
+    #[test]
+    fn event_number_handles_case_changing_non_ascii_text() {
+        let s = RenderSettings::default();
+        let ctx = TemplateContext::empty();
+        for (name, expected) in
+            [("İUFCİ 325", ""), ("İstanbul UFC 325: Main Card", "325"), ("GROẞ UFC 325", "325"), ("ẞUFC", "")]
+        {
+            let mut ev = mma_event();
+            ev.name = name.into();
+            ev.short_name = String::new();
+            let game = Some(GameContext::event(ev));
+            assert_eq!(event_number(&ctx, game.as_ref(), &s), expected, "{name}");
+        }
     }
 }

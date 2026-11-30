@@ -39,10 +39,12 @@ pub fn series_game(_: &TemplateContext, game: Option<&GameContext>, _: &RenderSe
     }
     let tokens: Vec<&str> = note.split_whitespace().collect();
     for pair in tokens.windows(2) {
-        if pair[0].eq_ignore_ascii_case("game") {
-            let number: String = pair[1].chars().take_while(char::is_ascii_digit).collect();
-            if !number.is_empty() {
-                return format!("Game {number}");
+        if let [first, second] = pair {
+            if first.eq_ignore_ascii_case("game") {
+                let number: String = second.chars().take_while(char::is_ascii_digit).collect();
+                if !number.is_empty() {
+                    return format!("Game {number}");
+                }
             }
         }
     }
@@ -51,12 +53,12 @@ pub fn series_game(_: &TemplateContext, game: Option<&GameContext>, _: &RenderSe
 
 fn parse_two_numbers(text: &str) -> Option<(i64, i64)> {
     let start = text.find(|ch: char| ch.is_ascii_digit())?;
-    let rest = &text[start..];
+    let rest = text.get(start..)?;
     let digits_first: String = rest.chars().take_while(char::is_ascii_digit).collect();
     if digits_first.is_empty() {
         return None;
     }
-    let after_first = &rest[digits_first.len()..];
+    let after_first = rest.get(digits_first.len()..)?;
     let mut chars = after_first.chars();
     let separator = chars.next()?;
     if separator != '-' && separator != '\u{2013}' {
@@ -85,17 +87,18 @@ fn parse_series_state(event: &Event) -> Option<(i64, i64)> {
     if summary.is_empty() {
         return None;
     }
-    let lower = summary.to_lowercase();
+    let lower = summary.to_ascii_lowercase();
     if let Some(index) = lower.find("tied") {
-        if let Some((first, second)) = parse_two_numbers(&summary[index + 4..]) {
+        if let Some((first, second)) = summary.get(index + 4..).and_then(parse_two_numbers) {
             return Some((first, second));
         }
     }
     let keywords = [" leads ", " lead ", " wins ", " win ", " won "];
     for keyword in keywords {
         if let Some(index) = lower.find(keyword) {
-            let leader_text = summary[..index].trim().to_lowercase();
-            let remainder = &summary[index + keyword.len()..];
+            let Some(leader_raw) = summary.get(..index) else { continue };
+            let Some(remainder) = summary.get(index + keyword.len()..) else { continue };
+            let leader_text = leader_raw.trim().to_lowercase();
             let (Some(high), Some(low)) = (
                 parse_two_numbers(remainder).map(|(first, _)| first),
                 parse_two_numbers(remainder).map(|(_, second)| second),
@@ -203,7 +206,7 @@ pub fn last_five_summary(_: &TemplateContext, game: Option<&GameContext>, _: &Re
     let text = format!("{}.", parts.join("; "));
     text.chars()
         .next()
-        .map(|first| first.to_uppercase().collect::<String>() + &text[first.len_utf8()..])
+        .map(|first| first.to_uppercase().collect::<String>() + text.get(first.len_utf8()..).unwrap_or_default())
         .unwrap_or_default()
 }
 
@@ -319,5 +322,31 @@ mod tests {
             last_five_summary(&TemplateContext::empty(), game.as_ref(), &s),
             "The Boston Red Sox have won 4 of their last five; the Tampa Bay Rays have won 2 of their last five."
         );
+    }
+
+    #[test]
+    fn series_state_handles_case_changing_non_ascii_text() {
+        let s = RenderSettings::default();
+        let ctx = TemplateContext::empty();
+        let mut ev = event(
+            team("1", "İstanbul İdman", "İdman", "İST", "mlb", "baseball"),
+            team("2", "Großaspach ẞ", "Großaspach", "GRO", "mlb", "baseball"),
+            "mlb",
+            "baseball",
+            1_800_000_000,
+        );
+        ev.season_type = Some(SeasonType::Postseason);
+
+        ev.series_summary = "İstanbul İdman leads 2-1".into();
+        assert_eq!(series_score(&ctx, Some(GameContext::event(ev.clone())).as_ref(), &s), "1-2");
+
+        ev.series_summary = "Großaspach ẞ leads 3-1".into();
+        assert_eq!(series_score(&ctx, Some(GameContext::event(ev.clone())).as_ref(), &s), "3-1");
+
+        ev.series_summary = "İstanbul tied 2-2".into();
+        assert_eq!(series_score(&ctx, Some(GameContext::event(ev.clone())).as_ref(), &s), "2-2");
+
+        ev.series_summary = "ẞtied".into();
+        assert_eq!(series_score(&ctx, Some(GameContext::event(ev)).as_ref(), &s), "");
     }
 }

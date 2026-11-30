@@ -59,18 +59,16 @@ fn destination(req: &ManagedChannelRequest) -> (&'static str, &str) {
     }
 }
 
-/// The live entry for `stream_key`: under the named input first, else under any
-/// current inventory (a stream can move between inputs, and a planned member
-/// may carry no input name).
+/// The live entry for `stream_key` under its own input.
+///
+/// A stream key is unique only within its input; the same key in another input
+/// is a different stream, so it never stands in for this one.
 fn lookup_stream<'a>(
     inventories: &'a BTreeMap<String, BTreeMap<String, InventoryStream>>,
     input_name: &str,
     stream_key: &str,
 ) -> Option<&'a InventoryStream> {
-    inventories
-        .get(input_name)
-        .and_then(|inventory| inventory.get(stream_key))
-        .or_else(|| inventories.values().find_map(|inventory| inventory.get(stream_key)))
+    inventories.get(input_name).and_then(|inventory| inventory.get(stream_key))
 }
 
 fn resolve_members(
@@ -80,9 +78,9 @@ fn resolve_members(
 ) -> Vec<StoredMember> {
     let previous_channel = previous.and_then(|state| state.channel(&channel.id));
     let mut members = Vec::new();
-    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
     for member in &channel.members {
-        if !seen.insert(member.stream_key.clone()) {
+        if !seen.insert((member.input_name.clone(), member.stream_key.clone())) {
             continue;
         }
         // Prefer the live entry over the stored member, whose URL may be stale.
@@ -98,7 +96,9 @@ fn resolve_members(
             .or_else(|| {
                 previous_channel
                     .and_then(|stored| {
-                        stored.members.iter().find(|candidate| candidate.stream_key == member.stream_key)
+                        stored.members.iter().find(|candidate| {
+                            candidate.input == member.input_name && candidate.stream_key == member.stream_key
+                        })
                     })
                     .cloned()
             });
@@ -274,9 +274,16 @@ pub fn reconcile(settings: &Settings, req: &ManagedChannelRequest) -> Result<Man
 
     let mut inventories: BTreeMap<String, BTreeMap<String, InventoryStream>> = BTreeMap::new();
     let mut streams: Vec<MatchedStream> = Vec::new();
+    let seen = registry::seen_entries();
     for raw_input in &req.inputs {
-        let input = raw_input.trim();
-        if input.is_empty() {
+        if raw_input.trim().is_empty() {
+            continue;
+        }
+        // The hooks keyed their data by the spelling the host gave them; a request
+        // that spells the input differently reads the same data.
+        let input = registry::resolve_input_name(&seen, raw_input);
+        let input = input.as_str();
+        if inventories.keys().any(|resolved| resolved.eq_ignore_ascii_case(input)) {
             continue;
         }
         let inventory: BTreeMap<String, InventoryStream> = inventory::load(input)?
@@ -286,13 +293,27 @@ pub fn reconcile(settings: &Settings, req: &ManagedChannelRequest) -> Result<Man
             .collect();
         let report = matches::load(input)?.unwrap_or_default();
         for record in &report.streams {
+            // A correction outlives the report that recorded it. Once the user
+            // deletes it, the stored row describes a match nobody asked for any
+            // more; it stays out until the next match pass rewrites the report.
+            if record.match_method.as_deref() == Some(crate::matching::result::MatchMethod::UserCorrected.as_str())
+                && !corrections.contains(input, &record.stream_key)
+            {
+                debug!(
+                    "`{input}`: stream `{}` carries a correction that no longer exists; skipping it until the next pass",
+                    record.stream_key
+                );
+                continue;
+            }
             let mut event_id = record.event_id.clone();
             let mut matched = record.category == MatchCategory::Matched && event_id.is_some();
-            if let Some(target) = corrections.get(&record.stream_key) {
+            // A correction added since the last pass applies at once to every stream
+            // the report still lists; a stream it does not list waits for its row.
+            if let Some(target) = corrections.get(input, &record.stream_key) {
                 if target == user::IGNORE {
                     continue;
                 }
-                event_id = Some(target.clone());
+                event_id = Some(target.to_string());
                 matched = true;
             }
             let Some(event_id) = event_id.filter(|_| matched) else { continue };
@@ -544,32 +565,74 @@ mod tests {
     }
 
     #[test]
-    fn a_member_missing_under_its_input_is_found_in_any_current_inventory() {
+    fn a_member_missing_under_its_input_keeps_its_stored_previous_member() {
+        let stream_for = |input: &str, key: &str| InventoryStream {
+            stream_key: key.to_string(),
+            name: format!("stream {key}"),
+            group: "Sports".to_string(),
+            url: format!("https://{}.example/{key}.ts", input.replace(' ', "-").to_ascii_lowercase()),
+            provider_stream_id: key.to_string(),
+            input: input.to_string(),
+            last_pass: 1,
+        };
         let mut inventories: BTreeMap<String, BTreeMap<String, InventoryStream>> = BTreeMap::new();
-        inventories
-            .entry("Provider A".to_string())
-            .or_default()
-            .insert("10".to_string(), inventory_stream("10", "Provider A"));
+        inventories.entry("Provider A".to_string()).or_default().extend([
+            ("10".to_string(), stream_for("Provider A", "10")),
+            ("11".to_string(), stream_for("Provider A", "11")),
+        ]);
         inventories
             .entry("Provider B".to_string())
             .or_default()
-            .insert("11".to_string(), inventory_stream("11", "Provider B"));
+            .insert("10".to_string(), stream_for("Provider B", "10"));
 
+        let mut channel = planned("channel-1", "10", "Provider A");
+        for (input, key) in [("Provider B", "10"), ("Provider B", "11")] {
+            channel.members.push(ChannelMember {
+                stream_key: key.to_string(),
+                stream_name: format!("stream {key}"),
+                input_name: input.to_string(),
+                priority: 1,
+                live_pinned: false,
+            });
+        }
+        let previous = PlanState {
+            channels: vec![StoredChannel {
+                id: "channel-1".to_string(),
+                members: vec![
+                    StoredMember {
+                        stream_key: "10".to_string(),
+                        input: "Provider A".to_string(),
+                        url: "https://provider-a.example/10.ts".to_string(),
+                        provider_stream_id: "10".to_string(),
+                        ..StoredMember::default()
+                    },
+                    StoredMember {
+                        stream_key: "11".to_string(),
+                        input: "Provider B".to_string(),
+                        url: "https://provider-b.example/11.ts".to_string(),
+                        provider_stream_id: "11".to_string(),
+                        ..StoredMember::default()
+                    },
+                ],
+                ..StoredChannel::default()
+            }],
+            ..PlanState::default()
+        };
+
+        let members = resolve_members(&channel, &inventories, Some(&previous));
+        let got: Vec<(&str, &str, &str)> = members
+            .iter()
+            .map(|member| (member.input.as_str(), member.stream_key.as_str(), member.url.as_str()))
+            .collect();
         assert_eq!(
-            lookup_stream(&inventories, "Provider A", "10").map(|item| item.url.as_str()),
-            Some("https://provider.example/10.ts")
+            got,
+            vec![
+                ("Provider A", "10", "https://provider-a.example/10.ts"),
+                ("Provider B", "10", "https://provider-b.example/10.ts"),
+                ("Provider B", "11", "https://provider-b.example/11.ts"),
+            ],
+            "a member keeps its own input, and a same-key stream of another input never replaces it"
         );
-        assert_eq!(
-            lookup_stream(&inventories, "Provider A", "11").map(|item| item.input.as_str()),
-            Some("Provider B"),
-            "a stream that moved to another input is found"
-        );
-        assert_eq!(
-            lookup_stream(&inventories, "", "11").map(|item| item.input.as_str()),
-            Some("Provider B"),
-            "an empty input name falls back to every inventory"
-        );
-        assert!(lookup_stream(&inventories, "Provider A", "99").is_none());
     }
 
     #[test]

@@ -29,7 +29,7 @@
 //! [`sweep`]. The matcher cache ages per input now: a cache entry's generation
 //! changes once per pass of its input, not once per batch.
 
-use super::{chunk, plans};
+use super::{chunk, inventory, matches, plans};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use tuliprox_plugin_sdk::prelude::*;
@@ -95,6 +95,33 @@ pub fn touch(key: &str, owner: &str) -> Result<(), String> {
     }
     map.insert(key.to_string(), entry);
     write(&map)
+}
+
+/// The registry rows, by base key.
+#[must_use]
+pub fn seen_entries() -> BTreeMap<String, SeenEntry> { entries() }
+
+/// Resolves `input` case-insensitively against the inputs the hooks registered
+/// in `seen`: the spelling the hooks wrote its keys under, else `input` trimmed.
+#[must_use]
+pub fn resolve_input_name(seen: &BTreeMap<String, SeenEntry>, input: &str) -> String {
+    let wanted = input.trim();
+    if seen.keys().any(|key| key == &matches::key(wanted) || key == &inventory::key(wanted)) {
+        return wanted.to_string();
+    }
+    seen.iter()
+        .filter(|(key, entry)| {
+            (key.starts_with("inv:") || key.starts_with("match:") || key.starts_with("matchcache:"))
+                && entry.owner.trim().eq_ignore_ascii_case(wanted)
+        })
+        .max_by_key(|(key, entry)| (key.starts_with("match:"), entry.generation))
+        .map_or_else(|| wanted.to_string(), |(_, entry)| entry.owner.trim().to_string())
+}
+
+/// The registered keys that start with `prefix`.
+#[must_use]
+pub fn keys_with_prefix(prefix: &str) -> Vec<String> {
+    entries().into_keys().filter(|key| key.starts_with(prefix)).collect()
 }
 
 /// Forgets the marker of a key that was deleted.

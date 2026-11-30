@@ -83,3 +83,27 @@ async fn a_rejected_request_does_not_consume_the_slot() {
     *harness.outcome.lock().expect("outcome") = Ok("run-2".to_string());
     assert_eq!(request(&harness.probe, "update-probe", &["TV"]).await["run"], "run-2");
 }
+
+#[tokio::test]
+async fn duplicate_and_over_limit_targets_are_normalized_and_bounded_through_the_component() {
+    let Some(harness) = load("update-probe", Ok("run-7".to_string())) else { return };
+
+    let over_count: Vec<String> = (0..65).map(|i| format!("Target-{i}")).collect();
+    let over_refs: Vec<&str> = over_count.iter().map(String::as_str).collect();
+    assert_eq!(request(&harness.probe, "update-probe", &over_refs).await["error"], "unknown-target:Target-64");
+    assert!(harness.seen.lock().expect("seen requests").is_empty());
+
+    let over_len = "z".repeat(257);
+    assert_eq!(
+        request(&harness.probe, "update-probe", &[over_len.as_str()]).await["error"],
+        format!("unknown-target:{}", "z".repeat(256))
+    );
+    assert!(harness.seen.lock().expect("seen requests").is_empty());
+
+    // Neither rejected call consumed the limiter slot, and duplicates collapse case-insensitively.
+    assert_eq!(request(&harness.probe, "update-probe", &["TV", "tv", "Radio", "RADIO"]).await["run"], "run-7");
+    assert_eq!(
+        *harness.seen.lock().expect("seen requests"),
+        [PlaylistUpdateRequest { plugin_id: Arc::from("update-probe"), targets: vec!["TV".into(), "Radio".into()] }]
+    );
+}

@@ -72,10 +72,17 @@ request-playlist-update: func(targets: list<string>) -> result<string, string>;
 
 The result is the run id. `targets` holds target names; an empty list resolves to every target that
 has a managed-channel binding of this plugin (target binding), or that consumes an input with such a
-binding. When the empty list resolves to none, the call returns `err` and no update runs.
+binding. When the empty list resolves to none, the call returns `err` and no update runs. Disabled
+targets and inputs are not resolved.
+
+Names are compared case-insensitively. A request carries at most 64 distinct names of at most 256
+bytes each; a longer name or a name beyond that count is refused as `unknown-target:<name>` (the name
+is truncated to 256 bytes in the error) and consumes no rate-limit slot.
 
 Permission: the plugin must hold capability `playlist_write` and hook `playlist.managed-channels`;
 otherwise the call fails with `forbidden`. This is the same pair a managed-channel binding requires.
+Only the plugin's live-hook environment may call this: the throwaway environment of a candidate
+`init` and the settings-migration environment answer `forbidden`, even when the manifest has the hook.
 
 Errors:
 
@@ -83,7 +90,7 @@ Errors:
   non-blocking (`try_reserve`); a request during a running update is accepted and runs after it.
 - `rate-limited`: the plugin already had an accepted request in the last 60 seconds.
 - `forbidden`: the capability or hook is missing, or an empty target list resolved to no binding.
-- `unknown-target:<name>`: a named target does not exist.
+- `unknown-target:<name>`: a named target does not exist or is disabled.
 - `unavailable`: the host has no update queue (CLI mode, or no handler installed).
 
 The rate limit is at most one **accepted** request per plugin id per 60 seconds. Requests the host or

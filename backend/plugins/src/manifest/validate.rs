@@ -7,7 +7,7 @@ use super::{
         RawSourceTile, RawTask, RawUi,
     },
     Concurrency, ConfigExtension, ConfigSection, ConfigTab, ConfigTabSource, Contribution, FailMode, FormAction,
-    FormSection, Manifest, Provides, Resources, RpcExport, RpcKind, Scope, Slot, SourceTile, Task, Ui,
+    FormSection, Manifest, Provides, Resources, RpcAudience, RpcExport, RpcKind, Scope, Slot, SourceTile, Task, Ui,
     HOST_API_VERSION,
 };
 use regex::Regex;
@@ -572,12 +572,33 @@ fn check_rpc_exports(raw: Vec<RawRpcExport>, errors: &mut Errors) -> Vec<RpcExpo
                 None
             }
         };
+        let audience = match export.audience.as_deref() {
+            None | Some("admin") => Some(RpcAudience::Admin),
+            Some("player") => Some(RpcAudience::Player),
+            Some(other) => {
+                errors.push(format!("{label}: audience `{other}` is not one of admin, player"));
+                None
+            }
+        };
+        let is_player = audience == Some(RpcAudience::Player);
+        if is_player && kind == Some(RpcKind::Write) {
+            errors.push(format!("{label}: `audience: player` requires `kind: read`"));
+        }
+        if is_player && export.mcp {
+            errors.push(format!("{label}: `audience: player` requires `mcp: false`"));
+        }
+        if is_player && export.input_scoped {
+            errors.push(format!("{label}: `audience: player` is not allowed together with `input_scoped`"));
+        }
         let input_schema = non_blank(export.input_schema);
         match input_schema.as_deref() {
             Some(path) => {
                 check_path(&format!("{label}: input_schema"), path, errors);
             }
             None if export.mcp => errors.push(format!("{label}: `input_schema` is required when `mcp: true`")),
+            None if is_player => {
+                errors.push(format!("{label}: `input_schema` is required for `audience: player`"));
+            }
             None => {}
         }
         let output_schema = non_blank(export.output_schema);
@@ -591,6 +612,7 @@ fn check_rpc_exports(raw: Vec<RawRpcExport>, errors: &mut Errors) -> Vec<RpcExpo
             exports.push(RpcExport {
                 name,
                 kind,
+                audience: audience.unwrap_or(RpcAudience::Admin),
                 mcp: export.mcp,
                 description: non_blank(export.description),
                 input_schema,

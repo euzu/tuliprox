@@ -59,6 +59,7 @@ pub use api::{is_env_reference, mask_settings};
 pub use boot_update::{boot_report_path, read_boot_report, record_recovered, run_boot_update};
 pub use http_routes::{HostAuthorization, HttpRouteRequest, HttpRouteResponse};
 pub use install::{ActivatedUpdate, InstallGuard, InstallRejection, MarketplaceExpect};
+pub use managed_channels::managed_item_id;
 pub use manifest::secrets::secret_property_paths;
 pub use marketplace::{
     browse, fetch_package, has_catalog, probe_source_name, remove_cache, resolve_release, source_info, source_warnings,

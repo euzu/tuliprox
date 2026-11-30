@@ -228,6 +228,15 @@
 
 ## 🌟 New Features
 
+- **Player plugin functions and sports events for players.** A plugin can export an rpc function with
+  `audience: player`; players call it with their own token at `POST /api/v1/me/plugins/{id}/rpc/{method}` when their
+  plan has the new player feature `plugin_rpc` (30 calls per minute per user and plugin). `GET /api/v1/me/capabilities`
+  lists the callable functions in `plugin_rpc`. A function answers with managed channel references; the host replaces
+  each one with the `virtual_id`, name and logo of that channel in the caller's own playlist (the group channel for a
+  failover group) and removes the channels the caller's playlist does not carry. Input names and provider URLs never
+  reach the player. Matchday uses it for `get-player-events`: cached events with status, score and the event, segment
+  and team channels that show them, so a player app shows the right channel without its own matching.
+
 - **Managed channels return failover keys, programmes and guide channels.** The additive `managed-channel-hooks-v1-1`
   contract (world `managed-channel-plugin-v1-1`, SDK trait `ManagedChannelHooksV1_1`) lets a plugin return a
   `failover-group` key per channel, EPG programmes and EPG-only guide channels. Channels with the same trimmed,
@@ -1888,6 +1897,23 @@
   metadata alone: it takes no scan slot and no file lock and does not open the database.
 
 ## 🐛 Fixes
+
+- **Matchday pauses ESPN requests when ESPN asks for it.** An HTTP 429 was retried at once up to three times per URL,
+  for every URL of a refresh run. Now a 429, or 403 answers from three different leagues in a row, starts one
+  plugin-wide wait (the `Retry-After` value, or 5 minutes doubling up to 6 hours); one league that answers 403 no
+  longer holds back the others. The wait is kept across runs and restarts, the run keeps the cached days and reports
+  `espn backoff until <time>`.
+
+- **Xtream VOD keeps the provider release date.** A provider `get_vod_info` that sent `info.releasedate` returned an
+  empty `releasedate` from tuliprox, and `get_vod_streams` then had no `year` when the provider sent none. The release
+  date is now read from `releasedate`, `release_date` or `releaseDate` (the first non-empty one), so an empty key no
+  longer hides a filled one. This also applies to series info.
+
+- **Bundled plugins keep their approval after an update.** Plugins shipped in `/app/plugins` are rebuilt on every
+  release, which changed their `plugin.wasm` hash and put them back to `pending_approval`. Once approved, a bundled
+  plugin now re-pins automatically when an update only replaces `plugin.wasm` or removes capabilities, keeping its
+  recorded MCP and origin settings. A new capability still waits for approval. Plugins from other directories, uploads
+  and marketplace installs keep their existing pin checks.
 
 - **Xtream timeshift error responses for M3U HLS archives.** An expired user or a denied request on an M3U HLS
   archive received the MPEG-TS style error answer, because the HLS decision used the client's `.ts` extension before

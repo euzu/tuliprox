@@ -127,6 +127,43 @@ fn a_second_game_the_same_day_is_the_next_game() {
 }
 
 #[test]
+fn a_capped_pregame_and_postgame_leave_the_rest_of_the_day_idle() {
+    // Kickoff 2026-02-15 18:00 EST; a football game runs 3 h, ending at 21:00.
+    let kickoff = 1_771_196_400;
+    let idle = |start: i64, stop: i64| (start, stop, "Detroit Lions — No Game Today");
+    let packers = team("34", "Green Bay Packers", "Packers", "GB", "nfl", "football");
+    let programmes = FillerGenerator::new(
+        FillerOptions {
+            output_days_ahead: 0,
+            lookback_hours: 6,
+            now_unix: NOON,
+            pregame_buffer_minutes: 60,
+            postgame_buffer_minutes: 30,
+            sport_durations: BTreeMap::from([("football".to_string(), 3.0)]),
+            ..FillerOptions::default()
+        },
+        config(),
+    )
+    .generate(&[game(kickoff, &packers)], "ch1", &channel(), Some(&team_stats()));
+
+    let rendered: Vec<(i64, i64, &str)> =
+        programmes.iter().map(|programme| (programme.start, programme.stop, programme.title.as_str())).collect();
+    assert_eq!(
+        rendered,
+        vec![
+            // 05:00–17:00 is the hours the one-hour pregame block does not reach.
+            idle(1_771_149_600, 1_771_153_200),
+            idle(1_771_153_200, 1_771_174_800),
+            idle(1_771_174_800, 1_771_192_800),
+            (1_771_192_800, kickoff, "Detroit Lions Pregame"),
+            // 21:00–21:30 is the capped postgame, 21:30–24:00 idle again.
+            (1_771_207_200, 1_771_209_000, "Detroit Lions Postgame"),
+            idle(1_771_209_000, 1_771_218_000),
+        ]
+    );
+}
+
+#[test]
 fn pregame_and_postgame_descriptions_walk_the_fallback_chain() {
     let packers = team("34", "Green Bay Packers", "Packers", "GB", "nfl", "football");
     let upcoming = game(NOON + 2 * 3600, &packers);
@@ -163,6 +200,31 @@ fn a_game_across_midnight_hands_the_next_day_its_postgame() {
     assert!(!postgame.is_empty(), "the crossing game's postgame lands on the next day");
     assert!(postgame.iter().all(|programme| programme.channel_id == "ch1"));
     assert!(postgame.iter().all(|programme| programme.start < programme.stop));
+}
+
+#[test]
+fn a_crossing_game_leaves_the_new_day_to_its_game_programme() {
+    // Kickoff 2026-02-15 22:00 EST; a football game ends 01:30 EST on the 16th.
+    let kickoff = 1_771_207_200;
+    let game_end = kickoff + 3 * 3600 + 1800;
+    let day_start = 1_771_214_400;
+    let packers = team("34", "Green Bay Packers", "Packers", "GB", "nfl", "football");
+    let programmes = FillerGenerator::new(
+        FillerOptions { midnight_crossover_mode: MidnightCrossover::Postgame, ..options(kickoff - 3600) },
+        config(),
+    )
+    .generate(&[game(kickoff, &packers)], "ch1", &channel(), Some(&team_stats()));
+
+    assert!(
+        programmes.iter().all(|programme| programme.start < day_start || programme.start >= game_end),
+        "no filler starts inside the game's midnight crossover"
+    );
+    let crossover: Vec<&Programme> = programmes
+        .iter()
+        .filter(|programme| programme.start >= day_start && programme.title.ends_with("Postgame"))
+        .collect();
+    assert!(!crossover.is_empty(), "the game's postgame lands on the next day");
+    assert_eq!(crossover[0].start, game_end, "postgame follows the game programme that spans midnight");
 }
 
 #[test]

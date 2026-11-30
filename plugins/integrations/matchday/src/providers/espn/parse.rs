@@ -285,7 +285,7 @@ fn team_list(payload: &Value) -> Option<&Vec<Value>> {
 }
 
 /// The state of an event, from the provider's status block.
-fn status(status: Option<&Value>) -> Status {
+pub(super) fn status(status: Option<&Value>) -> Status {
     let Some(status) = status else {
         return Status { state: StatusState::Scheduled, detail: None, period: None, clock: None };
     };
@@ -348,7 +348,7 @@ fn state_without_name(type_data: Option<&Value>, status: &Value) -> StatusState 
 }
 
 /// The venue of a competition. An object with no name and no address is no venue.
-fn venue(venue: Option<&Value>) -> Option<Venue> {
+pub(super) fn venue(venue: Option<&Value>) -> Option<Venue> {
     let venue = venue?;
     let address = venue.get("address");
     let city = address.and_then(|address| non_empty(address, "city"));
@@ -365,7 +365,7 @@ fn venue(venue: Option<&Value>) -> Option<Venue> {
 ///
 /// The scoreboard lists `names` per broadcast with a market; the summary lists
 /// `media.shortName`, which carries no market.
-fn broadcasts(broadcasts: Option<&Value>) -> Vec<Broadcast> {
+pub(super) fn broadcasts(broadcasts: Option<&Value>) -> Vec<Broadcast> {
     let Some(list) = broadcasts.and_then(Value::as_array) else {
         return Vec::new();
     };
@@ -440,35 +440,45 @@ fn short_name_of(competition: &Value) -> String {
 }
 
 /// A trimmed string field, empty when absent.
-fn text(value: &Value, key: &str) -> String {
+pub(super) fn text(value: &Value, key: &str) -> String {
     value.get(key).and_then(Value::as_str).unwrap_or_default().trim().to_string()
 }
 
 /// A string field, `None` when absent or blank.
-fn non_empty(value: &Value, key: &str) -> Option<String> {
+pub(super) fn non_empty(value: &Value, key: &str) -> Option<String> {
     let value = text(value, key);
     (!value.is_empty()).then_some(value)
 }
 
-/// A number that ESPN writes as an integer, a float or a numeric string.
-fn number(value: Option<&Value>) -> Option<i64> {
+/// A number that ESPN writes as an integer, a float, a numeric string, or an
+/// object with a `value` and a `displayValue` (a team-schedule score).
+pub(super) fn number(value: Option<&Value>) -> Option<i64> {
     let value = value?;
     if let Some(number) = value.as_i64() {
         return Some(number);
     }
-    if let Some(number) = value.as_f64() {
-        return Some(number as i64);
-    }
-    value.as_str()?.trim().parse::<f64>().ok().map(|number| number as i64)
+    finite_number(value).map(|number| number as i64)
 }
 
-/// A decimal that ESPN writes as a number or a numeric string.
-fn decimal(value: Option<&Value>) -> Option<f64> {
-    let value = value?;
-    if let Some(number) = value.as_f64() {
-        return Some(number);
+/// A decimal that ESPN writes as a number, a numeric string, or a score object.
+pub(super) fn decimal(value: Option<&Value>) -> Option<f64> { finite_number(value?) }
+
+/// A finite number. An object is read through `value`, then `displayValue`, so a
+/// score whose `value` is null still reads its text. A non-finite parse (`NaN`,
+/// `Infinity`) names no number and is rejected.
+fn finite_number(value: &Value) -> Option<f64> {
+    if let Some(fields) = value.as_object() {
+        return fields
+            .get("value")
+            .and_then(finite_number)
+            .or_else(|| fields.get("displayValue").and_then(finite_number));
     }
-    value.as_str()?.trim().parse::<f64>().ok()
+    let parsed = match value {
+        Value::Number(number) => number.as_f64()?,
+        Value::String(raw) => raw.trim().parse::<f64>().ok()?,
+        _ => return None,
+    };
+    parsed.is_finite().then_some(parsed)
 }
 
 /// The named stats of one record row. A stat without a value carries no number
@@ -562,7 +572,7 @@ fn standing_group_name(summary: &str) -> Option<String> {
 }
 
 /// A team id written as a string or a number.
-fn id_text(value: &Value) -> Option<String> {
+pub(super) fn id_text(value: &Value) -> Option<String> {
     if let Some(text) = value.as_str() {
         let text = text.trim();
         return (!text.is_empty()).then(|| text.to_string());
@@ -1046,5 +1056,41 @@ mod tests {
             {"current": 5, "team": {"id": "9"}, "date": "2026-11-20T00:00:00Z"}
         ]}]});
         assert_eq!(rankings(&payload, NOW), BTreeMap::from([("9".to_string(), 5)]));
+    }
+
+    #[test]
+    fn object_scores_and_non_finite_numbers_are_handled() {
+        assert_eq!(number(Some(&json!({"value": 27.0, "displayValue": "27"}))), Some(27));
+        assert_eq!(number(Some(&json!({"displayValue": "14"}))), Some(14));
+        assert_eq!(number(Some(&json!({"value": null, "displayValue": "9"}))), Some(9));
+        assert_eq!(number(Some(&json!({"value": 0.0, "displayValue": "0"}))), Some(0));
+        assert_eq!(decimal(Some(&json!({"value": 27.5, "displayValue": "27.5"}))), Some(27.5));
+        assert_eq!(decimal(Some(&json!({"displayValue": "3.25"}))), Some(3.25));
+
+        for bad in [json!("NaN"), json!("inf"), json!("-inf"), json!("Infinity"), json!("-Infinity")] {
+            assert_eq!(number(Some(&bad)), None, "number must reject {bad}");
+            assert_eq!(decimal(Some(&bad)), None, "decimal must reject {bad}");
+        }
+        assert_eq!(number(Some(&json!({"value": "NaN", "displayValue": "12"}))), Some(12));
+        assert_eq!(decimal(Some(&json!({"value": "Infinity", "displayValue": "4.5"}))), Some(4.5));
+
+        let payload = json!({
+            "events": [{
+                "id": "401700999",
+                "date": "2026-11-22T18:00Z",
+                "name": "Detroit Lions at Kansas City Chiefs",
+                "shortName": "DET @ KC",
+                "competitions": [{
+                    "competitors": [
+                        {"homeAway": "home", "score": {"value": 27.0, "displayValue": "27"}, "team": {"id": "12", "displayName": "Kansas City Chiefs"}},
+                        {"homeAway": "away", "score": {"value": 24.0, "displayValue": "24"}, "team": {"id": "8", "displayName": "Detroit Lions"}},
+                    ]
+                }]
+            }]
+        });
+        let parsed = events(&payload, "nfl", "football", &tz("UTC"));
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].home_score, Some(27));
+        assert_eq!(parsed[0].away_score, Some(24));
     }
 }

@@ -20,11 +20,19 @@ update through `host-v1-2` when a lifecycle window opens or closes (see
   When the set of events whose create window opened or whose delete time passed — or a configured team's game window —
   changed since the last run, the task asks the host for a playlist update. `busy` and `rate-limited` are normal
   answers and never fail the run.
+- **ESPN backoff**: an HTTP 429 or 403 from ESPN is not retried. A 429, or 403 answers from three different leagues
+  in a row, starts one wait for every ESPN request of the plugin (the limit is per IP); a single league that answers
+  403 is only a failed day of that league. The wait is the `Retry-After` value, kept between 60 s and 6 h, or without that header 300 s,
+  doubled for each repeat up to 6 h. The wait is stored in the KV key `espn:backoff`, so it outlasts the run and a
+  restart. While it runs, the task fetches nothing from ESPN, keeps the cached days and reports
+  `espn backoff until <time>`; a successful answer resets the doubling. Timeouts and 5xx answers are still tried up to
+  three times.
 - **`playlist.loaded` hook** (`source-hooks-v1-1`): for the inputs named in `sources`, snapshots the live channels of
   the configured groups, matches them against the cached events, and stores the inventory and the match results in
   KV. The host calls the hook once per batch of `plugins.batch_size` channels; the plugin merges the batches of one
   load into one inventory (at most 20,000 streams) and removes the streams the load no longer contains when its
-  last batch is done. Matching is bounded to 4,000 streams and 4 s per call. It never changes the playlist.
+  last batch is done. Inventory scanning is bounded to 1 s of whole host-clock seconds (up to one second more) and
+  matching to 4,000 streams and 3 s from hook entry, leaving the rest of the 5 s hook deadline for KV writes. It never changes the playlist.
 - **`playlist.managed-channels` hook** (`managed-channel-hooks-v1-1`): plans the channels with the lifecycle rules at
   the host clock, assigns numbers, renders names, groups and logos through the templates, renders the event programme
   and the pregame/postgame filler, and returns the channels and programmes. The plan is stored per binding, which is
@@ -350,8 +358,111 @@ admin approved the plugin with MCP exposure and `mcp.plugin_tools` is enabled; t
 | `list-aliases` | read | `plugin_matchday_list_aliases` | The stored team aliases. |
 | `set-alias` | write | — | Add or replace a team alias (`alias`, `team_name`, optional `league`). |
 | `delete-alias` | write | — | Remove a team alias. |
-| `set-correction` | write | — | Pin a stream key to an event id, or to `ignore`. |
-| `delete-correction` | write | — | Remove a stream correction. |
+| `set-correction` | write | — | Pin the stream `stream_key` of `input` to an event id, or to `ignore` (both fields required; `input` is matched case-insensitively). |
+| `delete-correction` | write | — | Remove the correction of `stream_key` of `input`. |
+
+`get-player-events` is not on this route and not an MCP tool: it is the player-audience method, see
+[Player API](#player-api-get-player-events) below.
+
+## Player API (`get-player-events`)
+
+`get-player-events` is the plugin's player-audience read. It returns the cached events of a date range and, per event,
+the channels of the **caller's own playlist** that show it. A player client calls it with a player token and plays the
+channels it gets back through its normal stream URL, with no channel matching of its own and without ever seeing a
+virtual id from the plugin.
+
+`POST /api/v1/me/plugins/matchday/rpc/get-player-events`
+
+The host serves the method because `manifest.yml` declares it with `kind: read`, `audience: player`, `mcp: false` and an
+input schema. It is not reachable through the admin route (`/api/v1/plugins/matchday/rpc/...`) and it is not an MCP
+tool. The caller needs the `player_features.plugin_rpc` plan feature (default `false`) and a target that allows the Live
+cluster; only then does `GET /api/v1/me/capabilities` list it under `plugin_rpc`. The route allows 30 calls per minute
+per user and plugin.
+
+The request reads the cache only — a player call never triggers an ESPN request. Every field is optional:
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `from` | `YYYY-MM-DD` | First local day in the plugin timezone. Defaults to today. |
+| `to` | `YYYY-MM-DD` | Last local day in the plugin timezone. Defaults to tomorrow. The span is at most 7 days. |
+| `league` | string | One ESPN league code. Absent reads every configured league and the league of every configured team. |
+| `live_only` | boolean | Keep only the events whose status is `live`. |
+| `limit` | integer 1..500 | At most this many events, earliest first. Defaults to 200. |
+
+The plugin answers with one object per event:
+
+```json
+{
+  "now": 1795953600,
+  "timezone": "UTC",
+  "from": "2026-11-29",
+  "to": "2026-11-30",
+  "events": [
+    {
+      "id": "401547417",
+      "league": "nfl",
+      "sport": "football",
+      "name": "Detroit Lions at Kansas City Chiefs",
+      "start": 1795953600,
+      "end": 1795966200,
+      "status": "live",
+      "period": 2,
+      "clock": "03:12",
+      "home": {"name": "Kansas City Chiefs", "abbreviation": "KC", "logo": "https://…", "score": 14},
+      "away": {"name": "Detroit Lions", "abbreviation": "DET", "score": 7},
+      "updated": 1795953000,
+      "channels": [
+        {"kind": "event", "managed_channel_ref": {"destination": "target", "name": "Main TV", "id": "matchday-event-401547417"}},
+        {"kind": "team", "team": "DET", "managed_channel_ref": {"destination": "input", "name": "Provider A", "id": "DetroitLions.nfl"}}
+      ]
+    }
+  ],
+  "truncated": false
+}
+```
+
+- `id`, `league`, `sport`, `name`, `start` and `end` come from the cached ESPN event; `end` is the estimated end from
+  the sport's usual length, the same figure `get-events` reports as `stop_unix`.
+- `status` is one of `scheduled`, `live`, `final`, `postponed` and `cancelled`; `live` is the value `live_only` keeps.
+  `period` is the numeric period and `clock` the provider's clock text.
+- `home` and `away` carry `name`, `abbreviation`, `logo` and `score`, each omitted when the provider has none. They are
+  absent for a single-entry event (a race weekend, a tournament day), where the two sides are the event itself.
+- Racing events add `circuit` and `sessions` (the weekend's session names); tennis events add `tournament` and `round`;
+  combat-sport cards add `weight_class`. All of them are the stored model fields, never re-derived.
+- `updated` is the host clock the event's day was cached at. Its age is the refresh interval of the `refresh-schedules`
+  task, so scores and statuses are as fresh as the last run.
+- `truncated: true` means the list hit `limit`, the answer's byte budget or the host's cap of 2000 channel references
+  per answer; an event that would pass the cap is left for a later call. An event whose own channel list was dropped or
+  cut to stay inside the budget or the cap also carries `channels_truncated: true`.
+
+### Channel references
+
+A player call never returns a virtual id. Each channel is a reference the host resolves against the caller's target:
+
+```json
+{"kind": "event", "segment": "race", "managed_channel_ref": {"destination": "target", "name": "Main TV", "id": "matchday-event-401547417-race"}}
+```
+
+- `destination` is `target` or `input`, `name` the binding the channels were reconciled for, and `id` the managed
+  channel id Matchday returned from that reconcile (the first member's id, `…#0`, when `fallback_streams` is
+  `failover`, because the playlist carries the members under it).
+- A channel belongs to an event when its stored `event_id` is the event's id or the event's id plus the card segment
+  (`<event>-race`); `segment` names that part for a racing or combat-sport channel.
+- A team channel is listed as `{"kind": "team", "team": "DET", ...}` for a configured `mode: managed` team whose game
+  is inside its lifecycle window and is this event. Its `id` is the team's guide id. A team channel is referenced for
+  every binding the plugin has planned, because a stored plan lists only the event channels.
+- Only channels whose stored window has not ended are referenced; one past its delete or end instant is gone from the
+  playlist anyway.
+
+The host replaces each `managed_channel_ref` with `channel: {"virtual_id": …, "name": …, "logo": …}` of the caller's
+playlist and removes the whole element when the caller's playlist does not carry that channel. So the client sees:
+
+```json
+{"kind": "event", "channel": {"virtual_id": 120345, "name": "NFL: Lions @ Chiefs", "logo": "https://…"}}
+```
+
+`"channels": []` means the caller's playlist carries none of the event's channels; it is not an error. An input name
+appears only inside `managed_channel_ref.name`, which the host drops with the reference.
 
 ## Limits
 
@@ -367,7 +478,7 @@ admin approved the plugin with MCP exposure and `mcp.plugin_tools` is enabled; t
 | Snapshot size per binding | 64 MiB serialized (host limit) |
 | Teams | at most 200 configured teams |
 | Team guide programmes | at most 5,000 per team guide; a cut is logged |
-| Match work per `playlist.loaded` call | at most 4,000 streams and 4 s of matching |
+| Work per `playlist.loaded` call | 1 s inventory scan budget; at most 4,000 streams and 3 s from hook entry for matching |
 | Logos | through the host image cache: 2 MiB per image, 64 MiB per plugin |
 | ESPN requests | host outbound HTTP limits: 30 s per attempt, 8 concurrent, 20 per second (burst 40), circuit breaker after 5 failures for 30 s |
 
@@ -379,9 +490,12 @@ plan stays inside the host limits.
 
 ### A stream does not become a channel
 
-Open **Match report** (or call `get-match-report`) and read the stream's category and reason. The categories are
-`matched`, `failed` (the matcher ran and found no event), `filtered` (the stream is not an event stream or was excluded
-by the source filters) and `excluded` (the event was matched but is outside the lifecycle window).
+Open **Match report** (or call `get-match-report`) and read the stream's category and reason. Channels rejected by the
+source's `groups`, `include` or `exclude` regexes are skipped during inventory collection and never enter the report.
+For scanned streams, the report categories are `matched`, `failed` (the matcher ran and found no event) and `filtered`
+(the stream is not an event stream, names an unconfigured league or was skipped by a user correction). Lifecycle
+windows (`create`/`delete`, `include_final_events`, `create_postponed` and exception-keyword `ignore`) are evaluated
+later in `playlist.managed-channels`, so a `matched` stream outside its window has no channel in `get-channels` yet.
 
 | Reason | Meaning and fix |
 | --- | --- |
@@ -391,10 +505,13 @@ by the source filters) and `excluded` (the event was matched but is outside the 
 | `no_event_found` | The league is known and no game is scheduled in the cached window. Check `leagues`, `days_ahead` and the task schedule. |
 | `event_beyond_window` | The stream's date lies beyond the fetched days; the stream matches once the event enters the window. |
 | `date_mismatch` | The stream's date does not match any candidate. Check the source's `date`/`time` patterns. |
-| `not_event`, `include_regex`, `exclude_regex`, `league_not_included` | Filtered before matching. Check `groups`, `include`, `exclude` and `sources[].leagues`. |
-| `before_window`, `event_final`, `event_past`, `event_postponed`, `no_event_template` | Matched but excluded by the lifecycle rules. Check `create`/`delete`, `include_final_events`, `create_postponed` and the templates. |
+| `correction_removed` | The correction that pinned this stream was deleted. The stream stays out of the guide until the next match pass rematches it. |
+| `not_event`, `league_not_included`, `user_skipped` | Filtered before matching (non-event placeholder, league outside `sources[].leagues` / `leagues`, or `set-correction` to `ignore`). |
 
-A correction (`set-correction`) pins one stream key to an event id or hides it from every plan.
+A correction (`set-correction`) pins one stream of one input to an event id or hides it from every plan. Provider stream ids
+are per provider, so a correction names the input as well as the stream key: pinning stream `10` of `Provider A` leaves
+stream `10` of `Provider B` alone. A correction that was removed after it built a stored row shows that row as `failed`
+with the reason `correction_removed` until the next match pass matches the stream again.
 
 ### Channels appear only shortly before the game
 
@@ -430,8 +547,10 @@ separate channels. The plugin cannot detect the target's setting; it always retu
 ### A team channel is missing
 
 The guide channel exists only while it is referenced (see above), and a `mode: managed` channel only inside a game
-window with a matched stream. `get-teams` shows the reason per team: `no game in its lifecycle window`,
-`in season, but no game window is open`, `off-season` or `the game has no matched stream`.
+window with a matched stream. `get-teams` reports each resolved team's `schedule_cached` flag, `games` count and
+`next_game`, and lists unresolved team entries in `omitted` (unknown team name or unusable `channel_id`); the reconcile
+run logs why a resolved team has no managed channel (`no game in its lifecycle window`, `in season, but no game window
+is open`, `off-season` or `the game has no matched stream`).
 
 ### The plugin is invalid or never loads
 

@@ -653,6 +653,25 @@ fn check_needs_probe(pli: &PlaylistItem, reasons: &mut ResolveReasonSet) {
         reasons.set(ResolveReason::Probe);
     }
 }
+
+/// Parses a provider `get_series_info` answer into series properties.
+///
+/// Providers spell the release date `release_date`, `releaseDate` or `releasedate`;
+/// `normalize_release_date` folds all three onto `release_date`, the key [`XtreamSeriesInfo`] reads.
+fn series_properties_from_provider_info(
+    content: &str,
+    canonical_series_id: u32,
+) -> Result<SeriesStreamProperties, String> {
+    let mut document = serde_json::from_str::<Value>(content)
+        .map_err(|e| format!("failed to parse provider response as JSON: {e}. Raw response: {content}"))?;
+    if let Some(info) = document.get_mut("info").and_then(Value::as_object_mut) {
+        tuliprox_core::model::normalize_release_date(info, "release_date");
+    }
+    let info = serde_json::from_value::<XtreamSeriesInfo>(document)
+        .map_err(|e| format!("failed to parse XtreamSeriesInfo: {e}. Raw response: {content}"))?;
+    Ok(SeriesStreamProperties::from_info_without_existing(&info, canonical_series_id))
+}
+
 /// Updates metadata for a single Series (Info + Episodes Probe) and persists it.
 ///
 /// # Arguments
@@ -783,33 +802,15 @@ pub async fn update_series_metadata<P: PluginHost>(
                 debug!("Series {display_id}: provider returned empty content for info fetch");
             } else {
                 let canonical_series_id = existing_item.as_ref().map_or(series_id, |item| item.get_virtual_id().get());
-                match serde_json::from_str::<Value>(&content) {
-                    Ok(mut json_value) => {
-                        if let Some(info) = json_value.get_mut("info").and_then(|v| v.as_object_mut()) {
-                            tuliprox_core::model::normalize_release_date(info);
-                        }
-
-                        match serde_json::from_value::<XtreamSeriesInfo>(json_value) {
-                            Ok(info) => {
-                                debug!("Series {display_id}: building props from info using canonical series id {canonical_series_id}");
-                                props = Some(SeriesStreamProperties::from_info_without_existing(
-                                    &info,
-                                    canonical_series_id,
-                                ));
-                                fetched_new = true;
-                                properties_updated = true;
-                            }
-                            Err(e) => {
-                                return Err(shared::error::TuliproxError::Config(format!(
-                                    "Series {display_id}: failed to parse XtreamSeriesInfo: {e}. Raw response: {content}"
-                                )));
-                            }
-                        }
+                match series_properties_from_provider_info(&content, canonical_series_id) {
+                    Ok(series_properties) => {
+                        debug!("Series {display_id}: building props from info using canonical series id {canonical_series_id}");
+                        props = Some(series_properties);
+                        fetched_new = true;
+                        properties_updated = true;
                     }
-                    Err(e) => {
-                        return Err(shared::error::TuliproxError::Config(format!(
-                            "Series {display_id}: failed to parse provider response as JSON: {e}. Raw response: {content}"
-                        )));
+                    Err(message) => {
+                        return Err(shared::error::TuliproxError::Config(format!("Series {display_id}: {message}")));
                     }
                 }
             }
@@ -1156,6 +1157,60 @@ mod tests {
         model::{PlaylistItemHeader, XtreamCluster},
         utils::Internable,
     };
+
+    /// A provider `get_series_info` answer that carries the release date under `key`.
+    fn provider_series_info(key: Option<&str>) -> String {
+        let mut info = serde_json::json!({ "name": "The Show" });
+        if let Some(key) = key {
+            info[key] = serde_json::json!("2020-01-10");
+        }
+        serde_json::json!({ "seasons": [], "info": info, "episodes": [] }).to_string()
+    }
+
+    #[test]
+    fn a_provider_release_date_reaches_the_series_properties() {
+        for key in ["release_date", "releaseDate", "releasedate"] {
+            let properties = series_properties_from_provider_info(&provider_series_info(Some(key)), 77)
+                .expect("provider answer parses into series properties");
+            assert_eq!(properties.release_date.as_deref(), Some("2020-01-10"), "{key}");
+        }
+    }
+
+    #[test]
+    fn a_series_without_a_provider_release_date_still_parses() {
+        let properties = series_properties_from_provider_info(&provider_series_info(None), 77)
+            .expect("provider answer parses into series properties");
+
+        assert_eq!(properties.release_date.as_deref(), Some(""));
+    }
+
+    #[test]
+    fn a_numeric_provider_release_date_reaches_the_series_properties() {
+        let content = serde_json::json!({
+            "seasons": [],
+            "info": { "name": "The Show", "release_date": 2020 },
+            "episodes": [],
+        })
+        .to_string();
+
+        let properties = series_properties_from_provider_info(&content, 77).expect("provider answer parses");
+
+        assert_eq!(properties.release_date.as_deref(), Some("2020"));
+    }
+
+    #[test]
+    fn an_empty_release_date_does_not_hide_a_filled_provider_releasedate() {
+        let content = serde_json::json!({
+            "seasons": [],
+            "info": { "name": "The Show", "release_date": "", "releasedate": "2020-01-10" },
+            "episodes": [],
+        })
+        .to_string();
+
+        let properties = series_properties_from_provider_info(&content, 77).expect("provider answer parses");
+
+        assert_eq!(properties.release_date.as_deref(), Some("2020-01-10"));
+    }
 
     #[test]
     fn apply_resolved_series_properties_preserves_in_memory_imdb_fields() {

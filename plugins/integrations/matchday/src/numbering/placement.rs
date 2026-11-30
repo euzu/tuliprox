@@ -587,7 +587,11 @@ pub fn assign_numbers(
             for (position, entry) in lane_entries.iter().enumerate() {
                 if is_anchor(entry, start, end, occupied) {
                     if let (Some(original), Some(number)) = (indices.get(position), entry.old_number) {
-                        placed_by_index.insert(*original, number);
+                        // A number this lane's placement already handed out stays with
+                        // that channel; two channels never share a number.
+                        if !placed_by_index.values().any(|held| *held == number) {
+                            placed_by_index.insert(*original, number);
+                        }
                     }
                 }
             }
@@ -602,6 +606,22 @@ pub fn assign_numbers(
             continue;
         }
         if !lane.is_default() && lane.end.is_some() {
+            // An overflowed channel keeps its old number when it is still a valid
+            // anchor for the default lane. Reserve that number before the default
+            // lane places anyone, so a new channel cannot take it.
+            if sticky {
+                let default = resolver.default_lane();
+                let default_end = lane_end(settings, default);
+                for index in &leftover {
+                    if let Some(entry) = entries.get(*index) {
+                        if is_anchor(entry, default.start, default_end, occupied) {
+                            if let Some(number) = entry.old_number {
+                                used.insert(number);
+                            }
+                        }
+                    }
+                }
+            }
             by_lane.entry(None).or_default().extend(leftover);
         } else {
             unplaced_indices.extend(leftover);
@@ -1082,6 +1102,69 @@ mod tests {
         other.sort_unstable();
         assert_eq!(other.first(), Some(&5000));
         assert_eq!(got.get("4").copied(), got.get("3").map(|number| *number + 1));
+    }
+
+    fn plain(id: &str, start: i64, sport: &str, league: &str) -> NumberingChannel {
+        NumberingChannel {
+            id: id.to_string(),
+            event_id: id.to_string(),
+            event_start_unix: Some(start),
+            sport: sport.to_string(),
+            league: league.to_string(),
+            home_team: format!("Home {id}"),
+            away_team: format!("Away {id}"),
+            ..NumberingChannel::default()
+        }
+    }
+
+    #[test]
+    fn an_overflowed_anchor_keeps_its_number_across_runs() {
+        let mut settings = NumberingSettings {
+            stability: StabilityMode::Gap,
+            gap_size: 3,
+            range_start: 101,
+            ..NumberingSettings::default()
+        };
+        let mut nfl = league_pin("nfl", "football", 200);
+        nfl.end = Some(200);
+        settings.pins = vec![nfl];
+
+        let base = ts("2026-09-13T15:00:00Z").expect("the base time parses");
+        let mut previous: BTreeMap<String, PreviousNumber> = BTreeMap::new();
+        for (id, number) in [("d0", 101), ("n2", 104), ("d2", 107), ("n1", 200)] {
+            previous.insert(id.to_string(), PreviousNumber { number: Some(number), locked: true });
+        }
+        let mut added: Vec<NumberingChannel> = Vec::new();
+
+        for run in 0..4 {
+            let mut channels = vec![
+                plain("d0", base, "basketball", "nba"),
+                plain("n1", base + 600, "football", "nfl"),
+                plain("n2", base + 1200, "football", "nfl"),
+                plain("d2", base + 3600, "basketball", "nba"),
+            ];
+            channels.extend(added.iter().cloned());
+
+            let outcome = assign_numbers(&settings, &channels, &previous, &BTreeSet::new(), false);
+            let numbers: BTreeMap<&str, i64> =
+                outcome.assignments.iter().map(|assignment| (assignment.id.as_str(), assignment.number)).collect();
+            let distinct: BTreeSet<i64> = numbers.values().copied().collect();
+            assert_eq!(numbers.len(), channels.len(), "every channel is numbered in run {run}");
+            assert_eq!(distinct.len(), numbers.len(), "no two channels share a number in run {run}");
+            assert_eq!(numbers.get("n1"), Some(&200), "the pinned channel keeps its number in run {run}");
+            assert_eq!(numbers.get("n2"), Some(&104), "the overflowed channel keeps its number in run {run}");
+            assert_ne!(numbers.get("d1-0"), Some(&104), "a new default channel never takes the overflowed number");
+
+            previous = outcome
+                .assignments
+                .iter()
+                .map(|assignment| {
+                    (assignment.id.clone(), PreviousNumber { number: Some(assignment.number), locked: true })
+                })
+                .collect();
+            let start = base + 1800 + i64::from(run) * 60;
+            added.push(plain(&format!("d1-{run}"), start, "basketball", "nba"));
+        }
     }
 
     #[test]

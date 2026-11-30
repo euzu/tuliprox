@@ -15,9 +15,7 @@ pub mod update;
 use crate::{
     cache,
     filler::event::{EventFillerConfig, EventFillerGenerator, EventFillerInput, EventFillerOptions},
-    lifecycle::{
-        assignment::template_duration_override, identity::FeedSide, timing::segment_start_unix, PlannedChannel,
-    },
+    lifecycle::{identity::FeedSide, timing::segment_start_unix, PlannedChannel},
     model::{Event, StatusState},
     settings::PluginTemplates,
     templates::{
@@ -37,11 +35,15 @@ pub const MAX_INVENTORY_STREAMS: usize = 20_000;
 /// The most streams one `playlist.loaded` call matches; the rest wait for the
 /// next pass, so a huge playlist cannot overrun the hook deadline.
 pub const MAX_MATCH_STREAMS: usize = 4_000;
-/// Seconds of matching one `playlist.loaded` call may spend. The scan gets one
-/// second and the KV writes the rest of the host's five-second hook deadline.
+/// Seconds of matching one `playlist.loaded` call may spend. The inventory scan
+/// gets [`INVENTORY_BUDGET_SECS`] — up to one second more on the host clock, which
+/// counts whole seconds and stops the scan only after the budget is exceeded —
+/// and the KV writes get the rest of the host's five-second hook deadline.
 pub const MATCH_BUDGET_SECS: i64 = 3;
-/// Seconds the inventory scan of one `playlist.loaded` call may spend; the rest
-/// of the deadline belongs to matching and the KV writes.
+/// Seconds of whole host clock the inventory scan of one `playlist.loaded` call
+/// may spend. The scan stops once more than this many seconds have passed, so it
+/// can use up to one second more; the rest of the deadline belongs to matching
+/// and the KV writes.
 pub const INVENTORY_BUDGET_SECS: i64 = 1;
 /// The host caps one binding at 10,000 managed channels.
 pub const MAX_CHANNELS: usize = 10_000;
@@ -82,7 +84,7 @@ pub fn window_days(settings: &Settings, tz: &Tz, now: i64) -> Vec<i64> {
 #[must_use]
 pub fn cached_pool(settings: &Settings, leagues: &[String], tz: &Tz, now: i64) -> (BTreeMap<String, Event>, bool) {
     let days = window_days(settings, tz, now);
-    let mut freshest: BTreeMap<String, (Event, i64, usize)> = BTreeMap::new();
+    let mut freshest: Freshest<Event> = BTreeMap::new();
     let mut complete = true;
     for league in leagues {
         for (offset, day) in days.iter().enumerate() {
@@ -90,19 +92,28 @@ pub fn cached_pool(settings: &Settings, leagues: &[String], tz: &Tz, now: i64) -
                 complete = false;
                 continue;
             };
-            let fetched_at = meta.fetched_at.unwrap_or(i64::MIN);
+            let rank = (meta.fetched_at.unwrap_or(i64::MIN), offset);
             for event in cached {
-                let rank = (fetched_at, offset);
-                match freshest.get(&event.id) {
-                    Some((_, best_fetch, best_offset)) if (*best_fetch, *best_offset) >= rank => {}
-                    _ => {
-                        freshest.insert(event.id.clone(), (event, fetched_at, offset));
-                    }
-                }
+                keep_freshest(&mut freshest, event.id.clone(), rank, event);
             }
         }
     }
-    (freshest.into_iter().map(|(id, (event, _, _))| (id, event)).collect(), complete)
+    (freshest.into_iter().map(|(id, (event, _))| (id, event)).collect(), complete)
+}
+
+/// Kept copies by event id, each with the `(fetched_at, day offset)` rank it won with.
+pub type Freshest<V> = BTreeMap<String, (V, (i64, usize))>;
+
+/// Keeps `value` for `id` when its `(fetched_at, day offset)` rank beats the copy
+/// already kept: the newest fetch wins, then the later day. The one rule every
+/// reader of several cached days applies to an event listed on more than one.
+pub fn keep_freshest<V>(kept: &mut Freshest<V>, id: String, rank: (i64, usize), value: V) {
+    match kept.get(&id) {
+        Some((_, best)) if *best >= rank => {}
+        _ => {
+            kept.insert(id, (value, rank));
+        }
+    }
 }
 
 /// Every cached event of `leagues` inside the window, by event id. See
@@ -362,44 +373,40 @@ impl Renderer {
                 .cloned()
                 .unwrap_or_else(|| fallback.to_string())
         };
-        let mut programmes = Vec::new();
-
         let start = segment_start_unix(&channel.event, channel.segment.as_deref()).unwrap_or(channel.event.start_unix);
-        let duration = channel
-            .template
-            .as_ref()
-            .and_then(|template| template.duration_override)
-            .or_else(|| template_duration_override(template))
-            .unwrap_or_else(|| self.timing.duration(&channel.event.sport));
-        let stop = crate::filler::event_end_unix(&channel.event, duration, &self.tz);
-
-        if stop > start {
-            let title = resolver.resolve(&pick("title", &template.title_format), &context);
-            let subtitle = resolver.resolve(&pick("subtitle", &template.subtitle_template), &context);
-            let description =
-                selection.fields.get("description").map(|text| resolver.resolve(text, &context)).unwrap_or_default();
-            let art =
-                selection.fields.get("program_art_url").map_or_else(|| template.art().to_string(), |text| text.clone());
-            let icon =
-                (!art.trim().is_empty()).then(|| resolver.resolve_art(&art, &context)).filter(|icon| !icon.is_empty());
-            let categories = self.categories(template, &resolver, &context);
-            programmes.push(EpgProgrammeV11 {
-                channel: channel_id.to_string(),
-                start,
-                stop,
-                title: (!title.trim().is_empty()).then_some(title),
-                description: (!description.trim().is_empty()).then_some(description),
-                categories,
-                catchup_id: None,
-                icon,
-                is_live: template.xmltv_flags.live && channel.event.status.state == StatusState::Live,
-                is_new: template.xmltv_flags.new,
-                previously_shown: false,
-                extra: Vec::new(),
-                sub_title: (!subtitle.trim().is_empty()).then_some(subtitle),
-                episode_nums: Vec::new(),
-            });
+        let stop = channel.end_at_unix;
+        // A channel with no room has no programme at all: filler without the event
+        // it surrounds would leave a pregame and a postgame around nothing.
+        if stop <= start {
+            return Vec::new();
         }
+
+        let mut programmes = Vec::new();
+        let title = resolver.resolve(&pick("title", &template.title_format), &context);
+        let subtitle = resolver.resolve(&pick("subtitle", &template.subtitle_template), &context);
+        let description =
+            selection.fields.get("description").map(|text| resolver.resolve(text, &context)).unwrap_or_default();
+        let art =
+            selection.fields.get("program_art_url").map_or_else(|| template.art().to_string(), |text| text.clone());
+        let icon =
+            (!art.trim().is_empty()).then(|| resolver.resolve_art(&art, &context)).filter(|icon| !icon.is_empty());
+        let categories = self.categories(template, &resolver, &context);
+        programmes.push(EpgProgrammeV11 {
+            channel: channel_id.to_string(),
+            start,
+            stop,
+            title: (!title.trim().is_empty()).then_some(title),
+            description: (!description.trim().is_empty()).then_some(description),
+            categories,
+            catchup_id: None,
+            icon,
+            is_live: template.xmltv_flags.live && channel.event.status.state == StatusState::Live,
+            is_new: template.xmltv_flags.new,
+            previously_shown: false,
+            extra: Vec::new(),
+            sub_title: (!subtitle.trim().is_empty()).then_some(subtitle),
+            episode_nums: Vec::new(),
+        });
 
         programmes.extend(self.filler(channel, template, channel_id, start, stop));
         programmes
@@ -471,8 +478,12 @@ impl Renderer {
             card_segment: channel.segment.as_deref(),
             exception_keyword: Some(channel.name_inputs.keyword_display.as_str()),
         };
+        // A segment channel anchors its filler to the segment's start, as its
+        // event context does: the event's own start can be days earlier.
+        let mut anchored = channel.event.clone();
+        anchored.start_unix = event_start;
         EventFillerGenerator::new(config, options)
-            .generate(&channel.event, channel_id, input)
+            .generate(&anchored, channel_id, input)
             .into_iter()
             .map(|programme| EpgProgrammeV11 {
                 channel: programme.channel_id,

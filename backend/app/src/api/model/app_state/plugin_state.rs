@@ -212,6 +212,8 @@ fn enqueue_plugin_playlist_update(
 
 /// Named targets go through the manual-update resolver; an empty list resolves
 /// to the targets bound to this plugin, directly or through an input binding.
+/// Disabled targets and inputs are skipped: a name that resolves only to a
+/// disabled target is reported as unknown.
 #[cfg(feature = "plugins")]
 fn resolve_plugin_update_targets(
     sources: &SourcesConfig,
@@ -224,14 +226,24 @@ fn resolve_plugin_update_targets(
     let mut resolved = if targets.is_empty() {
         managed_binding_targets(sources, plugin_id)?
     } else {
+        // A disabled target is not updated through a plugin request. The
+        // manual-update resolver accepts it by name, so refuse it here and
+        // report it like a name the config does not know.
+        if let Some(unknown) = targets.iter().find(|name| !has_enabled_target_named(sources, name)) {
+            return Err(tuliprox_plugins::PlaylistUpdateRequestError::UnknownTarget(unknown.clone()));
+        }
         let request = PlaylistUpdateRequestDto { targets: targets.to_vec(), ..PlaylistUpdateRequestDto::default() };
-        resolve_manual_playlist_update_targets(sources, &request).map_err(|_| {
+        let mut resolved = resolve_manual_playlist_update_targets(sources, &request).map_err(|_| {
             let unknown = targets.iter().find(|name| !has_target_named(sources, name)).cloned();
             unknown.map_or(
                 tuliprox_plugins::PlaylistUpdateRequestError::Forbidden,
                 tuliprox_plugins::PlaylistUpdateRequestError::UnknownTarget,
             )
-        })?
+        })?;
+        // A name can match an enabled and a disabled target; keep only the enabled ones.
+        resolved.targets.retain(|id| is_enabled_target(sources, *id));
+        resolved.target_names = resolved.targets.iter().filter_map(|id| target_name(sources, *id)).collect();
+        resolved
     };
     // Both resolvers list every configured input; a plugin request refreshes only what its targets read.
     resolved.inputs = inputs_read_by(sources, &resolved.targets);
@@ -247,7 +259,7 @@ fn inputs_read_by(sources: &SourcesConfig, target_ids: &[u16]) -> Vec<u16> {
             continue;
         }
         for name in &source.inputs {
-            if let Some(input) = sources.inputs.iter().find(|input| &input.name == name) {
+            if let Some(input) = sources.inputs.iter().find(|input| input.enabled && &input.name == name) {
                 if !ids.contains(&input.id) {
                     ids.push(input.id);
                 }
@@ -263,6 +275,30 @@ fn has_target_named(sources: &SourcesConfig, name: &str) -> bool {
 }
 
 #[cfg(feature = "plugins")]
+fn has_enabled_target_named(sources: &SourcesConfig, name: &str) -> bool {
+    sources
+        .sources
+        .iter()
+        .flat_map(|source| &source.targets)
+        .any(|target| target.enabled && target.name.eq_ignore_ascii_case(name))
+}
+
+#[cfg(feature = "plugins")]
+fn is_enabled_target(sources: &SourcesConfig, id: u16) -> bool {
+    sources.sources.iter().flat_map(|source| &source.targets).any(|target| target.enabled && target.id == id)
+}
+
+#[cfg(feature = "plugins")]
+fn target_name(sources: &SourcesConfig, id: u16) -> Option<String> {
+    sources
+        .sources
+        .iter()
+        .flat_map(|source| &source.targets)
+        .find(|target| target.id == id)
+        .map(|target| target.name.clone())
+}
+
+#[cfg(feature = "plugins")]
 fn managed_binding_targets(
     sources: &SourcesConfig,
     plugin_id: &str,
@@ -271,6 +307,7 @@ fn managed_binding_targets(
     let bound_inputs: HashSet<&str> = sources
         .inputs
         .iter()
+        .filter(|input| input.enabled)
         .filter(|input| input.managed_channels.iter().any(|reference| reference.id() == plugin_id))
         .map(|input| input.name.as_ref())
         .collect();
@@ -279,6 +316,9 @@ fn managed_binding_targets(
     for source in &sources.sources {
         let consumes_bound_input = source.inputs.iter().any(|name| bound_inputs.contains(name.as_ref()));
         for target in &source.targets {
+            if !target.enabled {
+                continue;
+            }
             let bound = target.managed_channels.iter().any(|binding| binding.plugin.id() == plugin_id);
             if (bound || consumes_bound_input) && !target_ids.contains(&target.id) {
                 target_ids.push(target.id);
@@ -686,6 +726,7 @@ mod tests {
         let bound_input = std::sync::Arc::new(tuliprox_core::model::ConfigInput {
             id: 7,
             name: "provider".into(),
+            enabled: true,
             managed_channels: vec![reference.clone()],
             ..Default::default()
         });
@@ -737,6 +778,7 @@ mod tests {
         let bound_input = std::sync::Arc::new(tuliprox_core::model::ConfigInput {
             id: 7,
             name: "provider".into(),
+            enabled: true,
             managed_channels: vec![reference.clone()],
             ..Default::default()
         });
@@ -788,6 +830,106 @@ mod tests {
         assert_eq!(named.targets, [1]);
         assert_eq!(named.inputs, [7]);
         assert_eq!(resolve_plugin_update_targets(&sources, "sports", &[]).expect("bindings").inputs, [7]);
+    }
+
+    #[cfg(feature = "plugins")]
+    #[test]
+    fn plugin_update_targets_skip_disabled_inputs_and_targets_and_reject_named_disabled_targets() {
+        use shared::model::{ManagedChannelBinding, ManagedChannelStage, PluginRef};
+
+        let sports = PluginRef::new("sports").expect("plugin id");
+        let only_disabled = PluginRef::new("only-disabled").expect("plugin id");
+
+        let enabled_bound_input = std::sync::Arc::new(tuliprox_core::model::ConfigInput {
+            id: 7,
+            name: "enabled-provider".into(),
+            enabled: true,
+            managed_channels: vec![sports.clone()],
+            ..Default::default()
+        });
+        let disabled_bound_input = std::sync::Arc::new(tuliprox_core::model::ConfigInput {
+            id: 8,
+            name: "disabled-provider".into(),
+            enabled: false,
+            managed_channels: vec![sports.clone(), only_disabled.clone()],
+            ..Default::default()
+        });
+        let disabled_extra_input = std::sync::Arc::new(tuliprox_core::model::ConfigInput {
+            id: 9,
+            name: "disabled-extra".into(),
+            enabled: false,
+            ..Default::default()
+        });
+
+        let mut enabled_direct = ConfigTarget::from(&shared::model::ConfigTargetDto::default());
+        enabled_direct.id = 1;
+        enabled_direct.name = "Enabled Direct".into();
+        enabled_direct.enabled = true;
+        enabled_direct.managed_channels =
+            vec![ManagedChannelBinding { plugin: sports.clone(), stage: ManagedChannelStage::default() }];
+
+        let mut disabled_direct = ConfigTarget::from(&shared::model::ConfigTargetDto::default());
+        disabled_direct.id = 2;
+        disabled_direct.name = "Disabled Direct".into();
+        disabled_direct.enabled = false;
+        disabled_direct.managed_channels = vec![
+            ManagedChannelBinding { plugin: sports, stage: ManagedChannelStage::default() },
+            ManagedChannelBinding { plugin: only_disabled, stage: ManagedChannelStage::default() },
+        ];
+
+        let mut enabled_via_disabled_input = ConfigTarget::from(&shared::model::ConfigTargetDto::default());
+        enabled_via_disabled_input.id = 3;
+        enabled_via_disabled_input.name = "Enabled Via Disabled Input".into();
+        enabled_via_disabled_input.enabled = true;
+
+        let mut disabled_via_enabled_input = ConfigTarget::from(&shared::model::ConfigTargetDto::default());
+        disabled_via_enabled_input.id = 4;
+        disabled_via_enabled_input.name = "Disabled Via Enabled Input".into();
+        disabled_via_enabled_input.enabled = false;
+
+        let sources = SourcesConfig {
+            inputs: vec![enabled_bound_input, disabled_bound_input, disabled_extra_input],
+            sources: vec![
+                ConfigSource {
+                    inputs: vec!["enabled-provider".into(), "disabled-extra".into()],
+                    targets: vec![enabled_direct.into(), disabled_direct.into(), disabled_via_enabled_input.into()],
+                },
+                ConfigSource {
+                    inputs: vec!["disabled-provider".into()],
+                    targets: vec![enabled_via_disabled_input.into()],
+                },
+            ],
+            ..Default::default()
+        };
+
+        let bound = resolve_plugin_update_targets(&sources, "sports", &[]).expect("enabled binding resolves");
+        assert_eq!(bound.targets, [1]);
+        assert_eq!(bound.target_names, ["Enabled Direct"]);
+        assert_eq!(bound.inputs, [7]);
+
+        assert_eq!(
+            resolve_plugin_update_targets(&sources, "only-disabled", &[]).unwrap_err(),
+            tuliprox_plugins::PlaylistUpdateRequestError::Forbidden,
+        );
+
+        assert_eq!(
+            resolve_plugin_update_targets(&sources, "sports", &["Disabled Direct".to_string()]).unwrap_err(),
+            tuliprox_plugins::PlaylistUpdateRequestError::UnknownTarget("Disabled Direct".to_string()),
+        );
+        assert_eq!(
+            resolve_plugin_update_targets(
+                &sources,
+                "sports",
+                &["Enabled Direct".to_string(), "disabled direct".to_string()],
+            )
+            .unwrap_err(),
+            tuliprox_plugins::PlaylistUpdateRequestError::UnknownTarget("disabled direct".to_string()),
+        );
+
+        let named = resolve_plugin_update_targets(&sources, "sports", &["Enabled Direct".to_string()])
+            .expect("enabled named target resolves");
+        assert_eq!(named.targets, [1]);
+        assert_eq!(named.inputs, [7]);
     }
 
     #[derive(Clone)]

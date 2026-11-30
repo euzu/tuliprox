@@ -133,10 +133,33 @@ pub struct TargetPlaylistStorage {
 
 pub type TargetPlaylistStorageMap = HashMap<String, TargetPlaylistStorage>;
 
+/// Published live items of one playlist item id, ordered by the virtual id a player sees.
+pub type ItemCopies = Vec<PlaylistItem>;
+
+/// Item id -> the published copies of that item. The player channel-reference resolver builds it
+/// from a target playlist; the repository only stores it.
+pub type TargetItemIndex = HashMap<String, ItemCopies>;
+
+/// What a [`TargetItemIndex`] was built from: it describes one published state of a target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ItemIndexKey {
+    /// Playlist publication generation of the target.
+    pub generation: u64,
+    /// Whether failover groups were resolved while building the index.
+    pub failover_groups: bool,
+}
+
+struct ItemIndexEntry {
+    key: ItemIndexKey,
+    index: Arc<TargetItemIndex>,
+}
+
 pub struct PlaylistStorageState {
     pub data: Arc<RwLock<TargetPlaylistStorageMap>>,
     /// Generation of the persisted failover groups per target name; a missing entry is generation 0.
     failover_group_generations: Mutex<HashMap<String, u64>>,
+    /// Derived per-target indexes, each valid only for the playlist state it was built from.
+    item_indexes: Mutex<HashMap<String, ItemIndexEntry>>,
     pub failover_groups: crate::FailoverGroupCache,
 }
 
@@ -149,6 +172,7 @@ impl PlaylistStorageState {
         Self {
             data: Arc::new(RwLock::new(HashMap::new())),
             failover_group_generations: Mutex::new(HashMap::new()),
+            item_indexes: Mutex::new(HashMap::new()),
             failover_groups: crate::FailoverGroupCache::new(),
         }
     }
@@ -169,6 +193,40 @@ impl PlaylistStorageState {
     /// Replaces one target only after its complete persisted state has been loaded.
     pub(crate) async fn replace_target(&self, target_name: &str, storage: TargetPlaylistStorage) {
         self.data.write().await.insert(target_name.to_string(), storage);
+    }
+
+    /// The cached index of `target_name`, when it was built for exactly `key`.
+    #[must_use]
+    pub fn item_index(&self, target_name: &str, key: ItemIndexKey) -> Option<Arc<TargetItemIndex>> {
+        let indexes = self.item_indexes.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        indexes.get(target_name).filter(|entry| entry.key == key).map(|entry| Arc::clone(&entry.index))
+    }
+
+    /// Publishes an index built for `key`. An index of an older generation never replaces a newer
+    /// one, so a builder that started before the last publication cannot bring its stale index back.
+    pub fn cache_item_index(&self, target_name: &str, key: ItemIndexKey, index: Arc<TargetItemIndex>) {
+        let mut indexes = self.item_indexes.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if indexes.get(target_name).is_some_and(|entry| entry.key.generation > key.generation) {
+            return;
+        }
+        indexes.insert(target_name.to_string(), ItemIndexEntry { key, index });
+    }
+
+    /// Drops every cached artefact of one target, for a target that is deleted or no longer cached.
+    pub async fn remove_target(&self, target_name: &str) {
+        self.data.write().await.remove(target_name);
+        self.item_indexes.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(target_name);
+    }
+
+    /// Drops the cached index of one target, for a playlist that changed without a new publication
+    /// generation (a run that wrote its playlist and then failed); the next reader rebuilds it.
+    pub fn drop_item_index(&self, target_name: &str) {
+        self.item_indexes.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(target_name);
+    }
+
+    /// Drops every cached index, for a state whose playlist files moved under it.
+    pub fn clear_item_indexes(&self) {
+        self.item_indexes.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
     }
 
     pub async fn update_target_id_mapping(&self, target: &ConfigTarget, mapping: Vec<VirtualIdRecord>) {
@@ -422,5 +480,67 @@ mod tests {
             Some(StreamProperties::Series(props)) => assert_eq!(props.details, None),
             other => panic!("unexpected properties: {other:?}"),
         }
+    }
+
+    /// An index of one managed channel, so two indexes can be told apart by pointer.
+    fn item_index_of(item_id: &str, virtual_id: u32) -> Arc<TargetItemIndex> {
+        let item = PlaylistItem {
+            header: PlaylistItemHeader {
+                input_stream_id: item_id.intern(),
+                virtual_id: VirtualId::new(virtual_id),
+                ..Default::default()
+            },
+        };
+        Arc::new(TargetItemIndex::from_iter([(item_id.to_string(), vec![item])]))
+    }
+
+    #[test]
+    fn an_item_index_is_served_only_for_the_playlist_state_it_was_built_from() {
+        let playlists = PlaylistStorageState::new();
+        let key = ItemIndexKey { generation: 1, failover_groups: false };
+        let index = item_index_of("plugin:x", 7);
+
+        playlists.cache_item_index("main", key, Arc::clone(&index));
+
+        assert!(Arc::ptr_eq(&playlists.item_index("main", key).expect("same key"), &index));
+        assert!(playlists.item_index("main", ItemIndexKey { generation: 2, ..key }).is_none());
+        assert!(
+            playlists.item_index("main", ItemIndexKey { failover_groups: true, ..key }).is_none(),
+            "a changed failover group setting rebuilds the index"
+        );
+        assert!(playlists.item_index("other", key).is_none(), "the index belongs to one target");
+    }
+
+    #[test]
+    fn an_index_of_an_older_generation_never_replaces_a_newer_one() {
+        let playlists = PlaylistStorageState::new();
+        let newer_key = ItemIndexKey { generation: 5, failover_groups: false };
+        let older_key = ItemIndexKey { generation: 4, ..newer_key };
+        let newer = item_index_of("plugin:new", 20);
+
+        playlists.cache_item_index("main", newer_key, Arc::clone(&newer));
+        // A builder that started before the last publication finishes late.
+        playlists.cache_item_index("main", older_key, item_index_of("plugin:old", 10));
+
+        let served = playlists.item_index("main", newer_key).expect("the newer index stays");
+        assert!(Arc::ptr_eq(&served, &newer));
+        assert!(playlists.item_index("main", older_key).is_none());
+    }
+
+    #[tokio::test]
+    async fn removing_a_target_drops_its_playlist_and_index() {
+        let playlists = PlaylistStorageState::new();
+        let key = ItemIndexKey { generation: 0, failover_groups: false };
+        playlists.cache_playlist("main", PlaylistStorage::XtreamPlaylist(Box::default())).await;
+        playlists.cache_item_index("main", key, item_index_of("plugin:x", 7));
+        playlists.cache_playlist("kept", PlaylistStorage::XtreamPlaylist(Box::default())).await;
+        playlists.cache_item_index("kept", key, item_index_of("plugin:y", 8));
+
+        playlists.remove_target("main").await;
+
+        assert!(playlists.item_index("main", key).is_none());
+        assert!(playlists.data.read().await.get("main").is_none());
+        assert!(playlists.item_index("kept", key).is_some(), "another target keeps its index");
+        assert!(playlists.data.read().await.get("kept").is_some());
     }
 }

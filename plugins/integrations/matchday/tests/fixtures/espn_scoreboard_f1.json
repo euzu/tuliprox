@@ -1,0 +1,146 @@
+{
+  "events": [
+    {
+      "id": "600041201",
+      "name": "Abu Dhabi Grand Prix",
+      "shortName": "Abu Dhabi GP",
+      "date": "2024-12-08T13:00Z",
+      "status": {
+        "type": {
+          "state": "post",
+          "detail": "Final",
+          "description": "Final"
+        }
+      },
+      "circuit": {
+        "fullName": "Yas Marina Circuit",
+        "address": {
+          "city": "Abu Dhabi",
+          "country": "United Arab Emirates"
+        }
+      },
+      "competitions": [
+        {
+          "date": "2024-12-07T14:00Z",
+          "type": {
+            "abbreviation": "Qual"
+          },
+          "status": {
+            "type": {
+              "state": "post",
+              "detail": "Final",
+              "description": "Final"
+            }
+          },
+          "competitors": [
+            {
+              "order": 1,
+              "athlete": {
+                "fullName": "Lando Norris"
+              },
+              "statistics": []
+            },
+            {
+              "order": 2,
+              "athlete": {
+                "fullName": "Oscar Piastri"
+              },
+              "statistics": []
+            },
+            {
+              "order": 3,
+              "athlete": {
+                "fullName": "Carlos Sainz"
+              },
+              "statistics": []
+            }
+          ]
+        },
+        {
+          "date": "2024-12-06T09:30Z",
+          "type": {
+            "abbreviation": "FP1"
+          },
+          "status": {
+            "type": {
+              "state": "post",
+              "detail": "Final",
+              "description": "Final"
+            }
+          },
+          "competitors": [
+            {
+              "order": 1,
+              "athlete": {
+                "fullName": "Charles Leclerc"
+              },
+              "statistics": []
+            },
+            {
+              "order": 2,
+              "athlete": {
+                "fullName": "Lando Norris"
+              },
+              "statistics": []
+            }
+          ]
+        },
+        {
+          "date": "2024-12-08T13:00Z",
+          "type": {
+            "abbreviation": "Race"
+          },
+          "status": {
+            "type": {
+              "state": "post",
+              "detail": "Final",
+              "description": "Final"
+            }
+          },
+          "competitors": [
+            {
+              "order": 1,
+              "athlete": {
+                "fullName": "Lando Norris"
+              },
+              "statistics": [
+                {
+                  "name": "points",
+                  "value": 25
+                }
+              ]
+            },
+            {
+              "order": 2,
+              "athlete": {
+                "fullName": "Carlos Sainz"
+              },
+              "statistics": [
+                {
+                  "name": "points",
+                  "value": 18
+                }
+              ]
+            },
+            {
+              "order": 3,
+              "athlete": {
+                "fullName": "Charles Leclerc"
+              },
+              "statistics": [
+                {
+                  "name": "points",
+                  "value": 15
+                },
+                {
+                  "name": "fastestLap",
+                  "value": true
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

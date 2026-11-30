@@ -640,3 +640,185 @@ fn the_team_guide_renders_both_sides_cached_records() {
         "both sides carry their cached record"
     );
 }
+
+#[test]
+fn pregame_minutes_limits_the_filler_not_the_game_programme() {
+    mock::reset();
+    mock::set_now(NOW);
+    seed_team(&[game("evt-1", KICKOFF)]);
+    let settings = Settings::parse(
+        r#"{
+            "leagues":["nfl"],
+            "timezone":"UTC",
+            "days_ahead":3,
+            "sources":[{"input":"Provider A","groups":["^Sports$"]}],
+            "teams":[{"league":"nfl","team":"Detroit Lions"}],
+            "filler":{"pregame_minutes":60}
+        }"#,
+    )
+    .expect("the settings parse");
+
+    let result = reconcile(&settings, &request()).expect("the reconcile succeeds");
+    let game_programme = result
+        .programmes
+        .iter()
+        .find(|programme| programme.title.as_deref() == Some("NFL Football"))
+        .expect("the game programme exists");
+    assert_eq!(game_programme.start, KICKOFF, "the game programme starts at the event start");
+
+    let pregame: Vec<&EpgProgrammeV11> = result
+        .programmes
+        .iter()
+        .filter(|programme| programme.title.as_deref().is_some_and(|title| title.starts_with("Coming up: ")))
+        .collect();
+    assert!(!pregame.is_empty(), "pregame filler exists");
+    assert_eq!(pregame[0].start, KICKOFF - 3600, "pregame filler starts an hour before the game");
+    assert_eq!(pregame[pregame.len() - 1].stop, KICKOFF, "pregame filler ends at the game start");
+}
+
+#[test]
+fn a_capped_pregame_and_postgame_leave_no_gap_in_the_team_guide() {
+    mock::reset();
+    mock::set_now(NOW);
+    seed_team(&[game("evt-1", KICKOFF)]);
+    let settings = Settings::parse(
+        r#"{
+            "leagues":["nfl"],
+            "timezone":"UTC",
+            "days_ahead":3,
+            "sources":[{"input":"Provider A","groups":["^Sports$"]}],
+            "teams":[{"league":"nfl","team":"Detroit Lions"}],
+            "filler":{"pregame_minutes":60,"postgame_minutes":30}
+        }"#,
+    )
+    .expect("the settings parse");
+
+    let result = reconcile(&settings, &request()).expect("the reconcile succeeds");
+    let mut spans: Vec<(i64, i64)> =
+        result.programmes.iter().map(|programme| (programme.start, programme.stop)).collect();
+    spans.sort_unstable();
+    assert!(spans.first().is_some_and(|first| first.0 < KICKOFF - 3600), "the guide starts before the pregame block");
+    assert!(spans.last().is_some_and(|last| last.1 > KICKOFF + 4 * 3600), "the guide runs past the postgame block");
+    let gaps: Vec<(i64, i64)> =
+        spans.windows(2).filter(|pair| pair[0].1 < pair[1].0).map(|pair| (pair[0].1, pair[1].0)).collect();
+    assert_eq!(gaps, Vec::<(i64, i64)>::new(), "idle filler closes the span before the pregame and after the postgame");
+}
+
+#[test]
+fn current_game_skips_finished_cancelled_and_postponed_games() {
+    let template =
+        crate::templates::model::Template::default_named("Default Team (Starter)").expect("the starter exists").clone();
+    let live = game("evt-live", NOW - 1800);
+    let first = final_game("evt-first", NOW - 3 * 3600);
+    let doubleheader = [first, live.clone()];
+    let current =
+        managed::current_game(&doubleheader, "8", &template, &crate::lifecycle::TimingSettings::default(), NOW);
+    assert_eq!(
+        current.map(|event| event.id.as_str()),
+        Some("evt-live"),
+        "the final game of a doubleheader does not hide the live one"
+    );
+
+    let mut cancelled = game("evt-cancelled", NOW - 2400);
+    cancelled.status = Status { state: StatusState::Cancelled, ..Status::default() };
+    let with_cancelled = [cancelled, live.clone()];
+    let current =
+        managed::current_game(&with_cancelled, "8", &template, &crate::lifecycle::TimingSettings::default(), NOW);
+    assert_eq!(current.map(|event| event.id.as_str()), Some("evt-live"), "a cancelled game is skipped");
+
+    let mut postponed = game("evt-postponed", NOW - 2400);
+    postponed.status = Status { state: StatusState::Postponed, ..Status::default() };
+    let timing =
+        crate::lifecycle::TimingSettings { create_postponed: false, ..crate::lifecycle::TimingSettings::default() };
+    let with_postponed = [postponed, live.clone()];
+    let current = managed::current_game(&with_postponed, "8", &template, &timing, NOW);
+    assert_eq!(current.map(|event| event.id.as_str()), Some("evt-live"), "a postponed game is skipped");
+}
+
+#[test]
+fn a_disambiguated_channel_id_stays_inside_the_host_limit() {
+    mock::reset();
+    mock::set_now(NOW);
+    seed_team(&[]);
+    let long = "x".repeat(MAX_CHANNEL_ID_BYTES);
+    let settings = Settings::parse(&format!(
+        r#"{{
+            "leagues":["nfl"],
+            "timezone":"UTC",
+            "days_ahead":3,
+            "sources":[{{"input":"Provider A","groups":["^Sports$"]}}],
+            "teams":[
+                {{"league":"nfl","team":"Detroit Lions","channel_id":"{long}"}},
+                {{"league":"nfl","team":"Kansas City Chiefs","channel_id":"{long}"}}
+            ]
+        }}"#
+    ))
+    .expect("the settings parse");
+    let result = reconcile(&settings, &request()).expect("the reconcile succeeds");
+
+    assert_eq!(result.guide_channels.len(), 2);
+    assert_eq!(result.guide_channels[0].id, long);
+    let disambiguated = result.guide_channels[1].id.as_str();
+    assert_eq!(disambiguated.len(), MAX_CHANNEL_ID_BYTES, "the disambiguated id fits the host limit");
+    assert!(valid_channel_id(disambiguated));
+    let suffix = ".12";
+    assert_eq!(disambiguated, format!("{}{suffix}", &long[..MAX_CHANNEL_ID_BYTES - suffix.len()]));
+}
+
+#[test]
+fn a_disambiguated_id_with_an_invalid_team_id_leaves_the_team_out() {
+    mock::reset();
+    mock::set_now(NOW);
+    let mut odd = chiefs();
+    odd.id = "1 2".to_string();
+    odd.name = "Odd Team".to_string();
+    cache::store_teams("nfl", &[lions(), odd], cache::TTL_TEAM_INFO_SECS).expect("the team list is cached");
+    let long = "x".repeat(MAX_CHANNEL_ID_BYTES);
+    let settings = Settings::parse(&format!(
+        r#"{{
+            "leagues":["nfl"],
+            "timezone":"UTC",
+            "days_ahead":3,
+            "sources":[{{"input":"Provider A","groups":["^Sports$"]}}],
+            "teams":[
+                {{"league":"nfl","team":"Detroit Lions","channel_id":"{long}"}},
+                {{"league":"nfl","team":"Odd Team","channel_id":"{long}"}}
+            ]
+        }}"#
+    ))
+    .expect("the settings parse");
+    let result = reconcile(&settings, &request()).expect("the reconcile succeeds");
+
+    assert_eq!(result.guide_channels.len(), 1, "the team whose disambiguated id is invalid is left out");
+    assert_eq!(result.guide_channels[0].id, long);
+    assert!(mock::logs().iter().any(|line| line.message.contains("no usable channel id")));
+}
+
+#[test]
+fn postgame_minutes_limits_the_postgame_filler() {
+    mock::reset();
+    mock::set_now(NOW);
+    seed_team(&[game("evt-1", KICKOFF)]);
+    let settings = Settings::parse(
+        r#"{
+            "leagues":["nfl"],
+            "timezone":"UTC",
+            "days_ahead":3,
+            "sources":[{"input":"Provider A","groups":["^Sports$"]}],
+            "teams":[{"league":"nfl","team":"Detroit Lions"}],
+            "filler":{"postgame_minutes":60}
+        }"#,
+    )
+    .expect("the settings parse");
+
+    let result = reconcile(&settings, &request()).expect("the reconcile succeeds");
+    let game_end = KICKOFF + 3 * 3600 + 1800;
+    let postgame: Vec<&EpgProgrammeV11> = result
+        .programmes
+        .iter()
+        .filter(|programme| programme.title.as_deref().is_some_and(|title| title.ends_with(": Final")))
+        .collect();
+    assert!(!postgame.is_empty(), "postgame filler exists");
+    assert_eq!(postgame[postgame.len() - 1].stop, game_end + 3600, "postgame filler stops an hour after the game");
+    assert!(postgame.iter().all(|programme| programme.stop <= game_end + 3600));
+}

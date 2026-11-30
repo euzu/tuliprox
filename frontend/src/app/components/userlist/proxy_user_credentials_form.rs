@@ -757,6 +757,14 @@ pub fn ProxyUserCredentialsForm(props: &ProxyUserCredentialsFormProps) -> Html {
         });
     });
 
+    let form_state_plugin_rpc = form_state.clone();
+    let on_select_plugin_rpc = Callback::from(move |(_, selections): (String, DropDownSelection)| {
+        let val = parse_tri_state_selection(&selections);
+        update_user_player_features(&form_state_plugin_rpc, move |f| {
+            f.plugin_rpc = val;
+        });
+    });
+
     let form_state_event_stream = form_state.clone();
     let on_select_event_stream = Callback::from(move |(_, selections): (String, DropDownSelection)| {
         let val = parse_tri_state_selection(&selections);
@@ -792,6 +800,11 @@ pub fn ProxyUserCredentialsForm(props: &ProxyUserCredentialsFormProps) -> Html {
 
     let event_stream_options = use_memo(
         (form_state.data().player_features.as_ref().and_then(|f| f.event_stream), translate.clone()),
+        |(val, t)| build_tri_state_options(*val, &t.t("LABEL.INHERIT"), &t.t("LABEL.ENABLED"), &t.t("LABEL.DISABLED")),
+    );
+
+    let plugin_rpc_options = use_memo(
+        (form_state.data().player_features.as_ref().and_then(|f| f.plugin_rpc), translate.clone()),
         |(val, t)| build_tri_state_options(*val, &t.t("LABEL.INHERIT"), &t.t("LABEL.ENABLED"), &t.t("LABEL.DISABLED")),
     );
 
@@ -1232,6 +1245,19 @@ pub fn ProxyUserCredentialsForm(props: &ProxyUserCredentialsFormProps) -> Html {
                     name: "player_event_stream",
                     options: event_stream_options.clone(),
                     on_select: on_select_event_stream.clone(),
+                },
+                &|k| translate.t(k),
+            ) }
+            { render_player_feature_field(
+                translate.t("LABEL.PLUGIN_RPC"),
+                plan_feature_hint(plan_features.and_then(|f| f.plugin_rpc), user_features.and_then(|f| f.plugin_rpc), |v| {
+                    translate.t(if v { "LABEL.ENABLED" } else { "LABEL.DISABLED" })
+                }),
+                PlayerFeatureControl::Select {
+                    field_id: "PROXY_USER_CREDENTIALS.PLAYER_PLUGIN_RPC",
+                    name: "player_plugin_rpc",
+                    options: plugin_rpc_options.clone(),
+                    on_select: on_select_plugin_rpc.clone(),
                 },
                 &|k| translate.t(k),
             ) }

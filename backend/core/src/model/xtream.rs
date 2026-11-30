@@ -138,25 +138,28 @@ fn default_container_extensions(app_config: &AppConfig) -> Arc<HashMap<Arc<str>,
     Arc::new(configured)
 }
 
-pub fn normalize_release_date(document: &mut serde_json::Map<String, Value>) {
-    // Find the first non-empty release date key
-    let date_value = document
-        .get("release_date")
-        .or_else(|| document.get("releaseDate"))
-        .or_else(|| document.get("releasedate"))
-        .filter(|v| v.as_str().is_some_and(|s| !s.is_empty()))
-        .cloned();
+/// The release-date keys a provider may send, in conflict order: `release_date` first, then
+/// `releaseDate` and `releasedate`.
+const RELEASE_DATE_KEYS: [&str; 3] = ["release_date", "releaseDate", "releasedate"];
 
-    // Remove unused keys (optional)
-    document.remove("releaseDate");
-    document.remove("releasedate");
+/// Folds every release-date spelling of a provider info object onto `target_key`.
+///
+/// The first non-empty value among [`RELEASE_DATE_KEYS`] wins: an empty value on an earlier key
+/// never hides a filled later one. Providers send the date as text or as a bare number; a number is
+/// kept as its string form, because the typed models read the key as text. All three keys are
+/// removed and `target_key` receives the value, or [`Value::Null`] when the provider sent none.
+pub fn normalize_release_date(document: &mut serde_json::Map<String, Value>, target_key: &str) {
+    let date_value = RELEASE_DATE_KEYS.iter().find_map(|key| match document.get(*key) {
+        Some(Value::String(text)) => (!text.is_empty()).then(|| Value::String(text.clone())),
+        Some(Value::Number(number)) => Some(Value::String(number.to_string())),
+        _ => None,
+    });
 
-    // Insert the normalized release date or null if not found
-    if let Some(date) = date_value {
-        document.insert("release_date".to_string(), date);
-    } else {
-        document.insert("release_date".to_string(), Value::Null);
+    for key in RELEASE_DATE_KEYS {
+        document.remove(key);
     }
+
+    document.insert(target_key.to_string(), date_value.unwrap_or(Value::Null));
 }
 
 #[derive(Deserialize, Serialize, Clone)]
@@ -178,6 +181,7 @@ mod tests {
         utils::FileLockManager,
     };
     use arc_swap::{ArcSwap, ArcSwapOption};
+    use serde_json::Value;
     use shared::{
         model::{ConfigPaths, InputFetchMethod, InputType, PlaylistItemType, ProcessingOrder},
         utils::Internable,
@@ -372,6 +376,119 @@ mod tests {
         // must still resolve for it.
         assert_eq!(options.default_container_extension(&"portal-alias".intern()).map(AsRef::as_ref), Some("mp4"));
         assert_eq!(options.default_container_extension(&"portal".intern()).map(AsRef::as_ref), Some("mp4"));
+    }
+
+    const VOD_TARGET: &str = "releasedate";
+    const SERIES_TARGET: &str = "release_date";
+
+    fn document(entries: &[(&str, &str)]) -> serde_json::Map<String, Value> {
+        entries.iter().map(|(key, value)| ((*key).to_string(), Value::String((*value).to_string()))).collect()
+    }
+
+    fn date_text<'a>(document: &'a serde_json::Map<String, Value>, key: &str) -> Option<&'a str> {
+        document.get(key).and_then(Value::as_str)
+    }
+
+    #[test]
+    fn each_release_date_spelling_alone_reaches_the_target_key() {
+        for key in ["release_date", "releaseDate", "releasedate"] {
+            for target in [VOD_TARGET, SERIES_TARGET] {
+                let mut document = document(&[(key, "2020-01-10")]);
+
+                super::normalize_release_date(&mut document, target);
+
+                assert_eq!(date_text(&document, target), Some("2020-01-10"), "{key} -> {target}");
+                assert_eq!(document.len(), 1, "{key} -> {target}: only the target key remains");
+            }
+        }
+    }
+
+    #[test]
+    fn the_first_non_empty_spelling_wins_a_conflict() {
+        let cases: [(&[(&str, &str)], &str); 4] = [
+            (&[("release_date", "2019-05-01"), ("releaseDate", "2020-01-10")], "2019-05-01"),
+            (&[("releaseDate", "2020-01-10"), ("releasedate", "2021-03-04")], "2020-01-10"),
+            (
+                &[("release_date", "2019-05-01"), ("releaseDate", "2020-01-10"), ("releasedate", "2021-03-04")],
+                "2019-05-01",
+            ),
+            (&[("releasedate", "2021-03-04"), ("releaseDate", "2020-01-10")], "2020-01-10"),
+        ];
+
+        for (entries, expected) in cases {
+            for target in [VOD_TARGET, SERIES_TARGET] {
+                let mut document = document(entries);
+
+                super::normalize_release_date(&mut document, target);
+
+                assert_eq!(date_text(&document, target), Some(expected), "{entries:?} -> {target}");
+                assert_eq!(document.len(), 1, "{entries:?} -> {target}: only the target key remains");
+            }
+        }
+    }
+
+    #[test]
+    fn an_empty_release_date_does_not_hide_a_filled_releasedate() {
+        for target in [VOD_TARGET, SERIES_TARGET] {
+            let mut document = document(&[("release_date", ""), ("releasedate", "2020-01-10")]);
+
+            super::normalize_release_date(&mut document, target);
+
+            assert_eq!(date_text(&document, target), Some("2020-01-10"), "{target}");
+        }
+    }
+
+    #[test]
+    fn a_numeric_release_date_reaches_the_target_key_as_its_string_form() {
+        for key in ["release_date", "releaseDate", "releasedate"] {
+            for target in [VOD_TARGET, SERIES_TARGET] {
+                let mut document = serde_json::Map::from_iter([(key.to_string(), Value::from(2020))]);
+
+                super::normalize_release_date(&mut document, target);
+
+                assert_eq!(date_text(&document, target), Some("2020"), "{key} -> {target}");
+                assert_eq!(document.len(), 1, "{key} -> {target}: only the target key remains");
+            }
+        }
+    }
+
+    #[test]
+    fn an_empty_spelling_does_not_hide_a_numeric_release_date() {
+        for target in [VOD_TARGET, SERIES_TARGET] {
+            let mut document = serde_json::Map::from_iter([
+                ("release_date".to_string(), Value::String(String::new())),
+                ("releasedate".to_string(), Value::from(2021)),
+            ]);
+
+            super::normalize_release_date(&mut document, target);
+
+            assert_eq!(date_text(&document, target), Some("2021"), "{target}");
+        }
+    }
+
+    #[test]
+    fn no_release_date_spelling_inserts_null_under_the_target_key() {
+        for target in [VOD_TARGET, SERIES_TARGET] {
+            let mut document = document(&[("name", "The Movie")]);
+
+            super::normalize_release_date(&mut document, target);
+
+            assert_eq!(document.get(target), Some(&Value::Null), "{target}");
+            assert_eq!(document.len(), 2, "{target}: the other keys stay untouched");
+        }
+    }
+
+    #[test]
+    fn only_the_target_key_carries_the_release_date() {
+        let mut vod = document(&[("release_date", "2020-01-10")]);
+        super::normalize_release_date(&mut vod, VOD_TARGET);
+        assert_eq!(vod.get("release_date"), None);
+        assert_eq!(vod.get("releaseDate"), None);
+
+        let mut series = document(&[("releasedate", "2020-01-10")]);
+        super::normalize_release_date(&mut series, SERIES_TARGET);
+        assert_eq!(series.get(VOD_TARGET), None);
+        assert_eq!(series.get("releaseDate"), None);
     }
 
     #[test]

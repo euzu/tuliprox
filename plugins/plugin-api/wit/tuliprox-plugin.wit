@@ -759,9 +759,12 @@ world source-plugin-v1-1 { include base; export source-hooks-v1-1; }
 // Additive ABI 1.x host interface. Existing interfaces and worlds remain frozen.
 interface host-v1-2 {
   // Requests a playlist update for the named targets (empty list = every target that has a managed-channel
-  // binding of this plugin, or whose inputs have one). Returns the run id.
+  // binding of this plugin, or whose inputs have one). Returns the run id. Targets are matched
+  // case-insensitively, deduplicated, capped at 64 names of 256 bytes each, and disabled targets are not
+  // updated. A missing, disabled, over-long or over-count target name is reported as "unknown-target:<name>".
   // Errors: "busy" (an update request is already queued; the queue has one slot), "rate-limited",
   // "forbidden", "unknown-target:<name>", "unavailable".
+  // Only a live-hook environment may call this: a candidate init or a settings migration answers "forbidden".
   // A request during a running update is accepted and runs after it.
   // Never call this unconditionally from a hook that runs inside an update (reconcile, an epg hook, or
   // events.on-event with playlist.update): every finished update would queue the next one.

@@ -1,6 +1,14 @@
 use crate::model::PlayerRecordingLevel;
 use serde::{Deserialize, Serialize};
 
+/// One player-audience plugin function (`POST /api/v1/me/plugins/{id}/rpc/{method}`)
+/// the caller may call right now.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginRpcCapabilityDto {
+    pub plugin: String,
+    pub method: String,
+}
+
 /// Effective capabilities and limits of a playlist proxy user.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlayerCapabilitiesDto {
@@ -26,6 +34,10 @@ pub struct PlayerCapabilitiesDto {
     pub share_live_streams: bool,
     pub source_switch_protocols: Vec<String>,
     pub recording_enabled: bool,
+    /// Every callable player plugin method; empty when the `plugin_rpc` feature is
+    /// off, no plugin is loaded or the plugins host is disabled.
+    #[serde(default)]
+    pub plugin_rpc: Vec<PluginRpcCapabilityDto>,
 }
 
 #[cfg(test)]
@@ -54,12 +66,17 @@ mod tests {
             share_live_streams: true,
             source_switch_protocols: vec!["ts".to_string(), "hls".to_string()],
             recording_enabled: true,
+            plugin_rpc: vec![PluginRpcCapabilityDto {
+                plugin: "matchday".to_string(),
+                method: "get-player-events".to_string(),
+            }],
         };
         let json = serde_json::to_string(&dto).expect("serialize should succeed");
         assert!(json.contains("\"stream_split\":true"));
         assert!(json.contains("\"max_recording_rules\":10"));
         assert!(json.contains("\"watch_progress\":true"));
         assert!(json.contains("\"event_stream\":false"));
+        assert!(json.contains("\"plugin_rpc\":[{\"plugin\":\"matchday\",\"method\":\"get-player-events\"}]"));
         let deserialized: PlayerCapabilitiesDto = serde_json::from_str(&json).expect("deserialize should succeed");
         assert_eq!(dto, deserialized);
     }

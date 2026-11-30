@@ -1,0 +1,206 @@
+{
+  "events": [
+    {
+      "id": "352-2024",
+      "name": "2024 Rolex Paris Masters",
+      "shortName": "Paris Masters",
+      "date": "2024-10-28T10:00Z",
+      "endDate": "2024-11-03T22:00Z",
+      "major": false,
+      "venue": {
+        "displayName": "Paris, France"
+      },
+      "groupings": [
+        {
+          "grouping": {
+            "displayName": "Men's Singles",
+            "slug": "mens-singles"
+          },
+          "competitions": [
+            {
+              "id": "201001",
+              "date": "2024-11-03T14:00Z",
+              "status": {
+                "type": {
+                  "state": "post",
+                  "detail": "Final",
+                  "description": "Final"
+                }
+              },
+              "venue": {
+                "fullName": "Paris, France",
+                "court": "Court Central"
+              },
+              "round": {
+                "displayName": "Final"
+              },
+              "broadcasts": [
+                {
+                  "market": "national",
+                  "names": [
+                    "Tennis Channel"
+                  ]
+                }
+              ],
+              "notes": [
+                {
+                  "text": "Sinner (ITA) bt Zverev (GER) 6-4 7-5",
+                  "type": "event"
+                }
+              ],
+              "competitors": [
+                {
+                  "homeAway": "away",
+                  "order": 1,
+                  "type": "athlete",
+                  "athlete": {
+                    "displayName": "Jannik Sinner",
+                    "shortName": "J. Sinner"
+                  }
+                },
+                {
+                  "homeAway": "home",
+                  "order": 2,
+                  "type": "athlete",
+                  "athlete": {
+                    "displayName": "Alexander Zverev",
+                    "shortName": "A. Zverev"
+                  }
+                }
+              ]
+            },
+            {
+              "id": "201002",
+              "date": "2024-11-02T16:00Z",
+              "status": {
+                "type": {
+                  "state": "post",
+                  "detail": "Final",
+                  "description": "Final"
+                }
+              },
+              "venue": {
+                "fullName": "Paris, France",
+                "court": "Court Central"
+              },
+              "round": {
+                "displayName": "Semifinals"
+              },
+              "competitors": [
+                {
+                  "homeAway": "away",
+                  "order": 1,
+                  "type": "athlete",
+                  "athlete": {
+                    "displayName": "Alex de Minaur",
+                    "shortName": "A. de Minaur"
+                  }
+                },
+                {
+                  "homeAway": "home",
+                  "order": 2,
+                  "type": "athlete",
+                  "athlete": {
+                    "displayName": "Carlos Alcaraz",
+                    "shortName": "C. Alcaraz"
+                  }
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "grouping": {
+            "displayName": "Men's Doubles",
+            "slug": "mens-doubles"
+          },
+          "competitions": [
+            {
+              "id": "201003",
+              "date": "2024-11-03T11:30Z",
+              "status": {
+                "type": {
+                  "state": "pre",
+                  "detail": "Scheduled",
+                  "description": "Scheduled"
+                }
+              },
+              "venue": {
+                "court": "Court 1"
+              },
+              "round": {
+                "displayName": "Final"
+              },
+              "competitors": [
+                {
+                  "homeAway": "away",
+                  "order": 1,
+                  "type": "athlete",
+                  "athlete": {},
+                  "roster": {
+                    "displayName": "Hugo Nys / Edouard Roger-Vasselin"
+                  }
+                },
+                {
+                  "homeAway": "home",
+                  "order": 2,
+                  "type": "athlete",
+                  "athlete": {},
+                  "roster": {
+                    "displayName": "Wesley Koolhof / Nikola Mektic"
+                  }
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "grouping": {
+            "displayName": "Women's Singles",
+            "slug": "womens-singles"
+          },
+          "competitions": [
+            {
+              "id": "201004",
+              "date": "2024-11-03T13:00Z",
+              "status": {
+                "type": {
+                  "state": "pre",
+                  "detail": "Scheduled",
+                  "description": "Scheduled"
+                }
+              },
+              "venue": {
+                "fullName": "Paris, France",
+                "court": "Court 2"
+              },
+              "round": {
+                "displayName": "Final"
+              },
+              "competitors": [
+                {
+                  "homeAway": "away",
+                  "order": 1,
+                  "type": "athlete",
+                  "athlete": {
+                    "displayName": "Iga Swiatek",
+                    "shortName": "I. Swiatek"
+                  }
+                },
+                {
+                  "homeAway": "home",
+                  "order": 2,
+                  "type": "athlete",
+                  "athlete": {
+                    "displayName": "Coco Gauff",
+                    "shortName": "C. Gauff"
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

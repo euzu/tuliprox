@@ -16,7 +16,7 @@
 //! keeps its entry until the next swap; the rpc route refuses its calls (`409`).
 
 use crate::{
-    manifest::{Manifest, RpcExport, RpcKind},
+    manifest::{Manifest, RpcAudience, RpcExport, RpcKind},
     registry::{approvals_path, read_approvals, Approvals, PluginState, RegistrySnapshot},
     settings::unsupported_constructs,
     system::PluginSystem,
@@ -176,7 +176,13 @@ pub(crate) fn derive_tools<'a>(
         if candidate.state != PluginState::Enabled || !candidate.mcp_approved {
             continue;
         }
-        for export in candidate.manifest.ui.rpc_exports.iter().filter(|export| export.mcp) {
+        for export in candidate
+            .manifest
+            .ui
+            .rpc_exports
+            .iter()
+            .filter(|export| export.mcp && export.audience == RpcAudience::Admin)
+        {
             match build_tool(&candidate, export) {
                 Ok(tool) => tools.push(tool),
                 Err(reason) => {
@@ -357,6 +363,16 @@ mod tests {
     fn the_approval_switch_off_means_no_tool() {
         let staged = staged("demo", PING, Some(OBJECT_SCHEMA));
         assert_eq!(one(&staged, PluginState::Enabled, false).len(), 0);
+    }
+
+    #[test]
+    fn a_player_export_is_never_a_tool() {
+        // The manifest parser refuses `mcp: true` on a player export; this pins the
+        // snapshot even for a manifest that reached the registry some other way.
+        let mut player = staged("demo", PING, Some(OBJECT_SCHEMA));
+        player.manifest.ui.rpc_exports[0].audience = RpcAudience::Player;
+        assert!(player.manifest.ui.rpc_exports[0].mcp);
+        assert_eq!(one(&player, PluginState::Enabled, true).len(), 0);
     }
 
     #[test]

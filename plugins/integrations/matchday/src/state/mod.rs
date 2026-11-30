@@ -4,7 +4,7 @@
 //! | --- | --- |
 //! | `inv:<input>` | the live streams of the configured groups |
 //! | `match:<input>` | the last match result of the streams a `playlist.loaded` pass examined; rows of earlier passes survive until a complete pass prunes them |
-//! | `match:cursor:<input>` | where the next `playlist.loaded` call resumes matching |
+//! | `match:cursor:<input>:<batch>` | where the next `playlist.loaded` call resumes matching in that batch |
 //! | `match:pass:<input>` | the batch progress of one `playlist.loaded` pass |
 //! | `plan:<binding>` | the previous plan of one destination, for sticky numbers and keep-alive |
 //! | `matchcache:<input>` | the positive and negative cache of the stream matcher |
@@ -12,7 +12,7 @@
 //! | `state:generation` | the registry's run counter for the age of a sweepable key |
 //! | `state:seen` | the last-seen generation of every `inv:`/`match:`/`plan:`/`numbering:` key |
 //! | `aliases` | user team aliases |
-//! | `corrections` | streams pinned to an event, or to "ignore" |
+//! | `corrections` | the streams of an input pinned to an event, or to "ignore" |
 //! | `update:fingerprint` | the lifecycle-window signature of the last task run |
 //! | `numbering:<kind>:<binding>` | the numbering layout signature of one destination |
 //!

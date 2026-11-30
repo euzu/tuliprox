@@ -131,6 +131,12 @@ export interface PluginRpcExportDto {
   kind: "read" | "write";
   /** The manifest offers this export as an MCP tool. */
   mcp: boolean;
+  /**
+   * Who may call it (`ui.rpc_exports[].audience`). A `player` export is served
+   * only to playlist users on `POST /api/v1/me/plugins/{id}/rpc/{method}`; it is
+   * never an MCP tool and never callable on the admin rpc route.
+   */
+  audience: "admin" | "player";
   /** Sanitized: control characters stripped, at most 512 characters. */
   description?: string;
 }

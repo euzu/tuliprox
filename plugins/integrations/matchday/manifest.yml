@@ -51,6 +51,12 @@ ui:
       mcp: true
       description: Cached ESPN events for a league and date range.
       input_schema: rpc/get-events.schema.json
+    - name: get-player-events
+      kind: read
+      audience: player
+      mcp: false
+      description: Sports events with the channels of the caller's playlist that show them.
+      input_schema: rpc/get-player-events.schema.json
     - name: get-match-report
       kind: read
       mcp: true
@@ -81,11 +87,11 @@ ui:
       input_schema: rpc/delete-alias.schema.json
     - name: set-correction
       kind: write
-      description: Pin a stream key to an event id, or to "ignore".
+      description: Pin the stream of an input to an event id, or to "ignore".
       input_schema: rpc/set-correction.schema.json
     - name: delete-correction
       kind: write
-      description: Remove a stream correction.
+      description: Remove the correction of the stream of an input.
       input_schema: rpc/delete-correction.schema.json
 
 # A hook call runs under `plugins.max_exec` (default 5 s); asking for the

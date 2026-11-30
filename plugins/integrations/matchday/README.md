@@ -23,6 +23,16 @@ managed channel per event with a pregame, event and postgame guide.
   have queued the update. The same run sweeps cache entries the read window no
   longer covers and the `inv:`/`match:`/`plan:` keys of inputs and bindings no
   run has used for a few generations.
+- **ESPN backoff**: an HTTP 429 or 403 from ESPN is not retried. A 429, or 403
+  answers from three different leagues in a row, starts one wait for every ESPN
+  request of the plugin (the limit is per IP); a single league that answers 403
+  is only a failed day of that league. The wait is the
+  `Retry-After` value, kept between 1 minute and 6 hours, or without that header
+  5 minutes, doubled for each repeat up to 6 hours. The wait is stored in the
+  KV store, so it outlasts the run and a restart. While it runs, the task
+  fetches nothing from ESPN, keeps the cached days and reports
+  `espn backoff until <time>`; a successful answer resets the doubling.
+  Timeouts and 5xx answers are still tried up to three times.
 - **`playlist.loaded` hook**: for the inputs named in `sources`, merges the
   live channels of the configured groups into a per-input inventory. The host
   calls the hook once per batch of `plugins.batch_size` channels and commits KV
@@ -34,7 +44,7 @@ managed channel per event with a pregame, event and postgame guide.
   prunes nothing and the next complete load replaces its rows. Bounds: up to
   20,000 merged streams, at most 4,000 matched per call, and a time budget
   counted from hook entry (a 1 s scan and 3 s of matching). Matching starts at a
-  per-input rotation cursor and wraps around, so a batch larger than the bound is
+  rotation cursor of the input and batch index and wraps around, so a batch larger than the bound is
   covered over consecutive calls. The matcher cache generation advances once per
   load, not per batch, so cached failures and matches age by loads. It never
   changes the playlist.
@@ -51,6 +61,11 @@ managed channel per event with a pregame, event and postgame guide.
 - **RPC exports**: `get-events`, `get-match-report`, `get-channels`,
   `get-teams`, `list-aliases`, `set-alias`, `delete-alias`,
   `set-correction`, `delete-correction`.
+- **Player API**: `get-player-events` is the one export with `audience: player`.
+  A player client calls
+  `POST /api/v1/me/plugins/matchday/rpc/get-player-events` and gets the cached
+  events with a managed channel reference per channel of its own playlist that
+  shows them; the host resolves and drops the references. See the plugin docs.
 
 Every stream of an event can either fold into one channel (`best_only`, the
 default) or become a failover group member (`failover`).
@@ -198,7 +213,13 @@ each binding's channels, `get-match-report` pages the streams).
 | `get-teams` | read | the configured teams with their guide id, template, cached schedule and next game |
 | `list-aliases` | read | the stored team aliases |
 | `set-alias` / `delete-alias` | write | add or remove a team alias |
-| `set-correction` / `delete-correction` | write | pin a stream key to an event id or to `ignore` |
+| `set-correction` / `delete-correction` | write | pin the stream of an `input` (by `stream_key`) to an event id or to `ignore`, or remove the pin |
+
+`get-player-events` is not on this route: it is the player-audience method at
+`POST /api/v1/me/plugins/matchday/rpc/get-player-events`, reachable with a player
+token whose plan allows `plugin_rpc` (`player_features.plugin_rpc`), and it answers cached events with managed
+channel references of the caller's playlist (see `docs/src/plugins/matchday.md`,
+"Player API").
 
 ## UI
 
@@ -211,7 +232,7 @@ each `title` and `description` in `config-schema.json` is a locale key.
 
 `events:<league>:<day>` and `team:<league>:<team id>` (schedules),
 `teams:<league>` (team lists), `inv:<input>` (stream inventory),
-`match:<input>` (match results), `match:cursor:<input>` (match rotation),
+`match:<input>` (match results), `match:cursor:<input>:<batch>` (match rotation per batch),
 `match:pass:<input>` (batch progress of the running load), `plan:<binding>`
 (previous plan), `matchcache:<input>` (matcher cache, one per input),
 `match:generation:<input>` (the input's load counter the matcher cache ages by),

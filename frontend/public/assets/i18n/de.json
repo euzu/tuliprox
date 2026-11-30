@@ -764,7 +764,8 @@
       "PLAYER_FREE_SHARED_JOINS": "Erlaubt den Beitritt zu einem laufenden geteilten Stream, auch wenn alle eigenen Verbindungen belegt sind. Der Beitritt belegt keine zusätzliche Provider-Verbindung.\n\nErben = Wert aus dem Plan übernehmen; ohne Plan gilt der eingebaute Standard.",
       "PLAYER_MAX_FREE_SHARED_JOINS": "Maximale Anzahl gleichzeitiger freier Beitritte. Standard: 1. `0` ist nicht erlaubt.\n\nErben = Wert aus dem Plan übernehmen; ohne Plan gilt der eingebaute Standard.",
       "PLAYER_WATCH_PROGRESS": "Erlaubt dem Player, die Wiedergabeposition von Filmen und Episoden zu speichern und dort fortzusetzen.\n\nErben = Wert aus dem Plan übernehmen; ohne Plan gilt der eingebaute Standard.",
-      "PLAYER_EVENT_STREAM": "Erlaubt den persönlichen Event-Stream (WebSocket), der dem Player Änderungen an Streams, Failover und Aufnahmen meldet.\n\nErben = Wert aus dem Plan übernehmen; ohne Plan gilt der eingebaute Standard."
+      "PLAYER_EVENT_STREAM": "Erlaubt den persönlichen Event-Stream (WebSocket), der dem Player Änderungen an Streams, Failover und Aufnahmen meldet.\n\nErben = Wert aus dem Plan übernehmen; ohne Plan gilt der eingebaute Standard.",
+      "PLAYER_PLUGIN_RPC": "Erlaubt dem Player, die für Player angebotenen Plugin-Funktionen aufzurufen (zum Beispiel Sportereignisse mit ihren Kanälen).\n\nErben = Wert aus dem Plan übernehmen; ohne Plan gilt der eingebaute Standard."
     },
     "USER_PLAN": {
       "NAME": "Unique plan name. Users reference it via their Plan field to inherit these settings.",
@@ -784,7 +785,8 @@
       "FREE_SHARED_JOINS": "Erlaubt den Beitritt zu einem laufenden geteilten Stream, auch wenn alle eigenen Verbindungen belegt sind. Der Beitritt belegt keine zusätzliche Provider-Verbindung.\n\nBenutzer dieses Plans ohne eigenen Wert erben diese Einstellung.",
       "MAX_FREE_SHARED_JOINS": "Maximale Anzahl gleichzeitiger freier Beitritte. Standard: 1. `0` ist nicht erlaubt.\n\nBenutzer dieses Plans ohne eigenen Wert erben diese Einstellung.",
       "WATCH_PROGRESS": "Erlaubt dem Player, die Wiedergabeposition von Filmen und Episoden zu speichern und dort fortzusetzen.\n\nBenutzer dieses Plans ohne eigenen Wert erben diese Einstellung.",
-      "EVENT_STREAM": "Erlaubt den persönlichen Event-Stream (WebSocket), der dem Player Änderungen an Streams, Failover und Aufnahmen meldet.\n\nBenutzer dieses Plans ohne eigenen Wert erben diese Einstellung."
+      "EVENT_STREAM": "Erlaubt den persönlichen Event-Stream (WebSocket), der dem Player Änderungen an Streams, Failover und Aufnahmen meldet.\n\nBenutzer dieses Plans ohne eigenen Wert erben diese Einstellung.",
+      "PLUGIN_RPC": "Erlaubt dem Player, Plugin-Funktionen aufzurufen, die Playern dieses Plans angeboten werden.\n\nBenutzer dieses Plans ohne eigenen Wert erben diese Einstellung."
     },
     "RATE_LIMIT_CONFIG": {
       "BURST_SIZE": "Defines the initial number of available connections before throttling applies (e.g. 10).",
@@ -1931,6 +1933,7 @@
     "MAX_RECORDING_RULES": "Max. Aufnahme-Regeln",
     "WATCH_PROGRESS": "Wiedergabefortschritt",
     "EVENT_STREAM": "Event-Stream",
+    "PLUGIN_RPC": "Plugin-Funktionen",
     "PLAYER_RECORDING_QUOTA": "Aufnahme-Quota",
     "INHERIT": "Vom Plan erben",
     "PLAYER_RECORDING_NONE": "Keine",
@@ -2621,6 +2624,7 @@
     "PLUGIN_RPC_EXPORTS": "Aufrufbare Funktionen",
     "PLUGIN_RPC_READ": "Lesen",
     "PLUGIN_RPC_WRITE": "Schreiben",
+    "PLUGIN_RPC_AUDIENCE_PLAYER": "Player-Methode",
     "PLUGIN_SECRETS": "Geheime Einstellungen",
     "PLUGIN_REPLACES": "Ersetzt die installierte Version",
     "PLUGIN_AUTHOR": "Autor",

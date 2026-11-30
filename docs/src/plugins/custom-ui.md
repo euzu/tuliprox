@@ -173,8 +173,13 @@ ui:
 This example is from `plugins/examples/sports-enricher/manifest.yml`.
 
 - A `write` method needs the `SystemWrite` permission on the calling request.
-- `input_schema` is required when `mcp: true`. Its file is validated with the same schema subset as settings, and the
-  payload is checked against it before the plugin is called.
+- `input_schema` is required when `mcp: true`.
+- `audience` is `admin` (the default) or `player`. An `admin` method is served to the plugin UI frames, the MCP tools and
+  `POST /api/v1/plugins/{id}/rpc/{method}`. A `player` method is served only to playlist users on
+  `POST /api/v1/me/plugins/{id}/rpc/{method}`; it is never an MCP tool and the admin route answers `404` for it.
+  `audience: player` requires `kind: read`, an `input_schema` and `mcp: false`, and it cannot be combined with
+  `input_scoped`; the manifest parser rejects every other combination at install and at load. Its file is validated
+  with the same schema subset as settings, and the payload is checked against it before the plugin is called.
 - Three optional fields shape the MCP side: `destructive` (only with `kind: write`), `output_schema` (a package-relative
   schema the result is checked against) and `input_scoped` (the method works per configured input and gets it as
   `{"args": …, "input": …}`). See
@@ -188,6 +193,49 @@ This example is from `plugins/examples/sports-enricher/manifest.yml`.
   `Retry-After` (10 per second, burst 20, per plugin), payload not JSON `400`, payload fails `input_schema` `422`
   (`backend/plugins/src/rpc.rs`).
 - A call never counts against the plugin's circuit breaker, so a UI cannot disable a plugin by clicking.
+
+### Player methods and managed channel references
+
+A `player` method never learns who called and never handles virtual ids. Where a player cannot be handed an id, the
+plugin answers with a **managed channel reference**:
+
+```yaml
+ui:
+  rpc_exports:
+    - name: get-player-events
+      kind: read
+      audience: player
+      mcp: false
+      description: Sports events with the channels of the caller's playlist.
+      input_schema: rpc/get-player-events.schema.json
+```
+
+```json
+{"managed_channel_ref": {"destination": "target", "name": "Main TV", "id": "matchday-event-401547417"}}
+```
+
+`destination` is `target` or `input`, `name` is the binding the plugin reconciled under (its
+`managed_channel_hooks` request `name`) and `id` is the managed channel id it returned from `reconcile`. The host walks
+the answer once (at most 32 levels deep and 2000 references in all) and replaces each reference in place with
+
+```json
+{"channel": {"virtual_id": 120345, "name": "NFL: Lions @ Bears", "logo": "https://…"}}
+```
+
+of the caller's own target playlist. `logo` is omitted when empty. The host resolves a reference only when
+
+- `destination`/`name` is the caller's target or an input that target consumes,
+- the item id (`MANAGED_CHANNEL_ID_PREFIX` plus the sha256 of the plugin id and the binding, the same formula
+  `managed_channel_hooks` creates managed channels with) is a live item of the caller's playlist,
+- the caller's content filter allows the channel.
+
+A reference the caller cannot play is **removed**: the whole element when it sits in an array, otherwise `"channel": null`
+with the reference member gone. A managed channel inside a failover group resolves to the group's virtual id, the id
+players actually see. Input names, provider ids and upstream URLs never appear in the answer; an answer with more than
+2000 references, or a reference nested deeper than 32 levels, fails the call with `502 too_many_channel_refs`.
+
+Every player method the caller may call is listed under `plugin_rpc` in `GET /api/v1/me/capabilities`. See
+[Player & Integration API](../player-api.md#414-plugin-functions) for the route, its gates and the client contract.
 
 See [Events, Notifications and Providers](./events-notifications-inputs.md#mcp-tools) for the MCP side.
 

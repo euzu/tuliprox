@@ -367,8 +367,10 @@ fn session_duration_hours(code: &str, settings: &TimingSettings, league: &str, e
 ///
 /// A session event anchors to its own session: the segment's sessions when it
 /// names any, otherwise the weekend's last. The template's custom duration
-/// replaces the derived one for the race (or a Test day) only. Without
-/// sessions, an unannounced start time runs to the next local midnight.
+/// replaces the derived one for the race (or a Test day) only. A card segment
+/// ends where the next segment starts, and the last segment a duration after its
+/// own start. Without sessions or segment times, an unannounced start time runs
+/// to the next local midnight.
 #[must_use]
 pub fn event_end_at(
     event: &Event,
@@ -390,8 +392,38 @@ pub fn event_end_at(
             return session.start_unix.saturating_add((hours * 3600.0) as i64);
         }
     }
+    let code = segment.map(str::trim).filter(|code| !code.is_empty());
+    if let Some(end) = code.and_then(|code| card_segment_end_at(event, code, duration_override, settings)) {
+        return end;
+    }
     let hours = duration_override.unwrap_or_else(|| settings.duration(&event.sport));
     event_end_unix(event, hours, &settings.timezone())
+}
+
+/// The end of one card segment: the start of the next segment in time, or a
+/// duration after its own start when it is the last one. A segment never ends
+/// before its own start.
+fn card_segment_end_at(
+    event: &Event,
+    code: &str,
+    duration_override: Option<f64>,
+    settings: &TimingSettings,
+) -> Option<i64> {
+    let start = event.segment_times.get(code).copied()?;
+    let next = event
+        .segment_times
+        .iter()
+        .filter(|(other, unix)| other.as_str() != code && **unix > start)
+        .map(|(_, unix)| *unix)
+        .min();
+    let end = match next {
+        Some(next) => next,
+        None => {
+            let hours = duration_override.unwrap_or_else(|| settings.duration(&event.sport));
+            start.saturating_add((hours * 3600.0) as i64)
+        }
+    };
+    Some(end.max(start))
 }
 
 /// Whether an event's start and end fall on different local days.
@@ -891,6 +923,62 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(delete_threshold_unix(&event, None, Some("fp3"), &settings), Some(unix("2026-08-23T01:30:00Z")));
+    }
+
+    // --- Card segments --------------------------------------------------
+
+    /// A card of three segments: early prelims, prelims and the main card.
+    fn three_segment_card() -> Event {
+        let mut card = game("ufc", "mma", unix("2026-11-29T01:00:00Z"));
+        card.segment_times = BTreeMap::from([
+            ("early_prelims".to_string(), unix("2026-11-29T01:00:00Z")),
+            ("prelims".to_string(), unix("2026-11-29T03:00:00Z")),
+            ("main_card".to_string(), unix("2026-11-29T05:00:00Z")),
+        ]);
+        card
+    }
+
+    #[test]
+    fn a_card_segment_ends_at_the_next_segment_start() {
+        let settings = utc_settings();
+        let card = three_segment_card();
+        assert_eq!(event_end_at(&card, None, Some("early_prelims"), &settings), unix("2026-11-29T03:00:00Z"));
+        assert_eq!(event_end_at(&card, None, Some("prelims"), &settings), unix("2026-11-29T05:00:00Z"));
+        assert_eq!(
+            event_end_at(&card, None, Some("main_card"), &settings),
+            unix("2026-11-29T05:00:00Z") + 5 * 3600,
+            "the last segment ends a sport duration after its own start"
+        );
+        assert_eq!(
+            event_end_at(&card, Some(2.0), Some("main_card"), &settings),
+            unix("2026-11-29T05:00:00Z") + 2 * 3600,
+            "a duration override describes the last segment"
+        );
+        assert_eq!(
+            event_end_at(&card, Some(2.0), None, &settings),
+            unix("2026-11-29T01:00:00Z") + 2 * 3600,
+            "without a segment the card runs from its own start"
+        );
+    }
+
+    #[test]
+    fn a_card_segment_ends_at_the_next_segment_across_a_gap() {
+        let settings = utc_settings();
+        let mut card = game("ufc", "mma", unix("2026-11-29T01:00:00Z"));
+        card.segment_times = BTreeMap::from([
+            ("early_prelims".to_string(), unix("2026-11-29T01:00:00Z")),
+            ("main_card".to_string(), unix("2026-11-29T05:00:00Z")),
+        ]);
+        assert_eq!(
+            event_end_at(&card, None, Some("early_prelims"), &settings),
+            unix("2026-11-29T05:00:00Z"),
+            "a card without prelims hands the early prelims the main-card start"
+        );
+        assert_eq!(
+            event_end_at(&card, Some(0.0), Some("main_card"), &settings),
+            unix("2026-11-29T05:00:00Z"),
+            "a zero duration never ends a segment before its own start"
+        );
     }
 
     #[test]

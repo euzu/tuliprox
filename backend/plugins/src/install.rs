@@ -30,7 +30,7 @@
 
 use crate::{
     activation::{journal_pending, remove_path, ActivationKind, ActivationStage, Journal, SwapPaths},
-    manifest::{package::check_package, Capability, Contribution, Manifest, RpcExport, RpcKind, Slot},
+    manifest::{package::check_package, Capability, Contribution, Manifest, RpcAudience, RpcExport, RpcKind, Slot},
     registry::{
         approvals_path, capability_names, check_hooks, export_names, host_version_problem, read_approvals, sha256_hex,
         ApprovalPin, PluginState, MANIFEST_FILE, WASM_FILE,
@@ -43,8 +43,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use shared::model::{
     is_valid_plugin_id, MarketplaceInstalledDto, PluginApproveDto, PluginCapabilityDiffDto, PluginCapabilityReviewDto,
-    PluginContributionDto, PluginOriginDto, PluginRollbackDto, PluginRpcExportDto, PluginRpcKindDto, PluginSlotDto,
-    PluginSummaryDto, PluginUpdateDto, PluginUploadErrorDto, PluginUploadReviewDto,
+    PluginContributionDto, PluginOriginDto, PluginRollbackDto, PluginRpcAudienceDto, PluginRpcExportDto,
+    PluginRpcKindDto, PluginSlotDto, PluginSummaryDto, PluginUpdateDto, PluginUploadErrorDto, PluginUploadReviewDto,
 };
 use std::{
     collections::HashMap,
@@ -799,6 +799,10 @@ fn rpc_export_dto(export: &RpcExport) -> PluginRpcExportDto {
             RpcKind::Write => PluginRpcKindDto::Write,
         },
         mcp: export.mcp,
+        audience: match export.audience {
+            RpcAudience::Admin => PluginRpcAudienceDto::Admin,
+            RpcAudience::Player => PluginRpcAudienceDto::Player,
+        },
         description: export.description.as_deref().map(|text| sanitize_text(text, 512)),
     }
 }

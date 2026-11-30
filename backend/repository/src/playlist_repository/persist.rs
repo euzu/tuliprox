@@ -512,6 +512,8 @@ async fn persist_locked_playlist_views(
         warn!("Outdated HDHomeRun guide index of target {} not removed: {err}", target.name);
     }
 
+    // Whether the playlist db a reader loads was replaced by this run.
+    let mut playlist_written = false;
     for (output, prepared_output) in target.output.iter().zip(&mut prepared_outputs) {
         let output_publication_plan = options.publication_plan.with_output_filter(output.filter().is_some());
         let source_playlist = match output {
@@ -606,6 +608,8 @@ async fn persist_locked_playlist_views(
 
         match result {
             Ok(()) => {
+                // The playlist a reader loads is new from here on, whatever a later step reports.
+                playlist_written |= matches!(output, TargetOutput::Xtream(_) | TargetOutput::M3u(_));
                 if let Some((view, path, GuideIndexAction::Rebuild(carry_over))) = &mut guide_index {
                     if let Err(err) = lineup_guide_index_write_tracked(
                         &app_config.file_locks,
@@ -666,8 +670,6 @@ async fn persist_locked_playlist_views(
                 "Failed to publish failover groups for target '{}': {err}",
                 target.name
             )));
-        } else if let Some(playlist_storage) = playlist_state {
-            playlist_storage.bump_failover_group_generation(&target.name);
         }
     } else {
         staged_groups.discard();
@@ -688,6 +690,18 @@ async fn persist_locked_playlist_views(
                 "Target '{}' was persisted but its configured memory cache is unavailable",
                 target.name
             ))),
+        }
+    }
+    // The generation is the invalidation signal of every index derived from this playlist and of
+    // the failover store, so it moves only once the new playlist and its groups are what a reader
+    // gets. A run that wrote a live playlist and then failed discarded its groups: the generation
+    // stays with the published groups, and only the derived item index is dropped, so the next
+    // reader rebuilds it from the playlist that is on disk now.
+    if let Some(playlist_storage) = playlist_state {
+        if errors.is_empty() {
+            playlist_storage.bump_failover_group_generation(&target.name);
+        } else if playlist_written {
+            playlist_storage.drop_item_index(&target.name);
         }
     }
     drop(file_lock);

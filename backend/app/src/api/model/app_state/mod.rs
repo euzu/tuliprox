@@ -23,6 +23,7 @@ mod hls_state;
 mod http_clients;
 mod network_access;
 mod override_state;
+mod player_rpc_windows;
 mod playlist_update_control;
 mod plugin_state;
 mod recording_state;
@@ -42,8 +43,8 @@ pub use self::test_support::{
     create_test_app_state_with_plugins, create_test_maintenance, lock_sanitize_flag,
 };
 pub use self::{
-    auth_state::*, cancel_tokens::*, hls_state::*, http_clients::*, override_state::*, playlist_update_control::*,
-    plugin_state::*, recording_state::*, reload::*, resource_cache::*, view::*,
+    auth_state::*, cancel_tokens::*, hls_state::*, http_clients::*, override_state::*, player_rpc_windows::*,
+    playlist_update_control::*, plugin_state::*, recording_state::*, reload::*, resource_cache::*, view::*,
 };
 
 /// Root server state. It always lives behind one `Arc<AppState>` and is never

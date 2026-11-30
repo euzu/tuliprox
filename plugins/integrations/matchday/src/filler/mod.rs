@@ -140,7 +140,12 @@ pub struct FillerOptions {
     /// Season statistics per provider team id, for the opponent variables.
     pub stats_by_team: BTreeMap<String, crate::model::TeamStats>,
     pub default_duration: f64,
+    /// Minutes before an event the pregame filler reaches back; `0` fills the
+    /// whole create-to-start window.
     pub pregame_buffer_minutes: i64,
+    /// Minutes after an event the postgame filler reaches forward; `0` fills the
+    /// whole end-to-delete window.
+    pub postgame_buffer_minutes: i64,
     pub prepend_postponed_label: bool,
     /// UTC unix seconds of the run's "now".
     pub now_unix: i64,
@@ -159,6 +164,7 @@ impl Default for FillerOptions {
             stats_by_team: BTreeMap::new(),
             default_duration: crate::model::DEFAULT_DURATION_HOURS,
             pregame_buffer_minutes: 0,
+            postgame_buffer_minutes: 0,
             prepend_postponed_label: true,
             now_unix: 0,
             art_base_url: String::new(),
@@ -226,15 +232,6 @@ pub fn event_end_unix(event: &Event, duration_hours: f64, tz: &chrono_tz::Tz) ->
     event.start_unix.saturating_add((duration_hours * 3600.0) as i64)
 }
 
-/// When an event's own programme starts: its start less the pregame lead-in.
-#[must_use]
-pub fn event_programme_start(event: &Event, pregame_minutes: i64) -> i64 {
-    if event.time_tbd {
-        return event.start_unix;
-    }
-    event.start_unix.saturating_sub(pregame_minutes.saturating_mul(60))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -264,7 +261,6 @@ mod tests {
         let utc = chrono_tz::Tz::UTC;
         let end = event_end_unix(&ev, 3.0, &utc);
         assert_eq!(end, 1_800_057_600);
-        assert_eq!(event_programme_start(&ev, 30), 1_800_000_000);
     }
 
     #[test]

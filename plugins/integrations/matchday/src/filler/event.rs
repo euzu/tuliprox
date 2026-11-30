@@ -1,9 +1,8 @@
 //! Event-channel filler: pregame and postgame around one event.
 
 use super::{
-    event_end_unix, is_event_postponed, sport_duration,
-    time_blocks::{create_filler_chunks, local_naive, unix_from_local_after},
-    FillerType, Programme, POSTPONED_LABEL,
+    event_end_unix, is_event_postponed, sport_duration, time_blocks::filler_chunks_unix, FillerType, Programme,
+    POSTPONED_LABEL,
 };
 use crate::{
     model::{Event, Odds, TeamStats},
@@ -275,10 +274,7 @@ impl EventFillerGenerator {
     ) -> Vec<Programme> {
         // The blocks align to the guide's local clock, not UTC: a 12:00 local
         // pregame run splits at 18:00 local whatever the zone offset.
-        let (Some(start), Some(end)) = (local_naive(tz, start_unix), local_naive(tz, end_unix)) else {
-            return Vec::new();
-        };
-        let chunks = create_filler_chunks(start, end);
+        let chunks = filler_chunks_unix(tz, start_unix, end_unix);
         if chunks.is_empty() {
             return Vec::new();
         }
@@ -287,20 +283,7 @@ impl EventFillerGenerator {
         let prepend_label = self.options.prepend_postponed_label && is_event_postponed(event);
 
         let mut programmes = Vec::new();
-        let mut previous_unix = start_unix;
-        for (chunk_start, chunk_end) in chunks {
-            // A wall time repeated by a fall-back resolves to its later mapping when
-            // the earlier one would start the block before the range it follows.
-            let Some(start) = unix_from_local_after(tz, chunk_start, previous_unix) else {
-                continue;
-            };
-            let Some(stop) = unix_from_local_after(tz, chunk_end, start) else {
-                continue;
-            };
-            if stop <= start {
-                continue;
-            }
-            previous_unix = stop;
+        for (start, stop) in chunks {
             let mut title = resolver.resolve(&template.title, context);
             let mut description = String::new();
             for candidate in template.description.iter().chain(template.description_fallbacks.iter()) {
@@ -422,6 +405,39 @@ mod tests {
         assert_eq!(local_hms(pregame[0].1, ET), "18:00", "the first pregame block ends at 18:00 local");
         assert_eq!(pregame[1].0, pregame[0].1);
         assert_eq!(pregame[1].1, kickoff, "the second block runs to kickoff");
+    }
+
+    #[test]
+    fn a_pregame_span_inside_the_fall_back_hour_keeps_its_bounds() {
+        // 2026-11-01 is the US fall-back day. 05:30Z is 01:30 EDT, 06:15Z is
+        // 01:15 EST: the local wall clock runs backwards inside the span.
+        let start: i64 = 1_793_511_000;
+        let end: i64 = 1_793_513_700;
+        let generator = EventFillerGenerator::new(EventFillerConfig::default(), options(ET, start, start));
+        let result = generator.generate_with_counts(&game(end), "ch1", EventFillerInput::default());
+        let pregame: Vec<(i64, i64)> = result
+            .programmes
+            .iter()
+            .take(result.pregame_count)
+            .map(|programme| (programme.start, programme.stop))
+            .collect();
+        assert_eq!(pregame, vec![(start, end)], "the span keeps its length and its bounds");
+    }
+
+    #[test]
+    fn a_pregame_span_across_the_fall_back_hour_ends_at_the_kickoff() {
+        // 04:00Z is midnight EDT, 06:30Z is 01:30 EST on the fall-back day.
+        let start: i64 = 1_793_505_600;
+        let kickoff: i64 = 1_793_514_600;
+        let generator = EventFillerGenerator::new(EventFillerConfig::default(), options(ET, start, start));
+        let result = generator.generate_with_counts(&game(kickoff), "ch1", EventFillerInput::default());
+        let pregame: Vec<(i64, i64)> = result
+            .programmes
+            .iter()
+            .take(result.pregame_count)
+            .map(|programme| (programme.start, programme.stop))
+            .collect();
+        assert_eq!(pregame, vec![(start, kickoff)], "the block ends at the kickoff, not an hour early");
     }
 
     #[test]

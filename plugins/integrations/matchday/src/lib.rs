@@ -61,7 +61,7 @@ mod plugin {
         /// Days of team schedules to keep after today.
         #[serde(
             default = "crate::settings::default_team_schedule_days_ahead",
-            deserialize_with = "crate::settings::lenient_u32"
+            deserialize_with = "crate::settings::lenient_team_schedule_days_ahead"
         )]
         pub team_schedule_days_ahead: u32,
         /// The channel id of a team channel (`{team_name|pascal}.{league_id}`).

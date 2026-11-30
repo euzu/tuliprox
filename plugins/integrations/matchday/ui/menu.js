@@ -26,12 +26,20 @@
     tab: 'report',
     report: null,
     reportError: null,
+    reportLoadingMore: false,
+    reportSeq: 0,
     channels: null,
     channelsError: null,
+    channelsLoadingMore: false,
+    channelsSeq: 0,
     events: null,
     eventsError: null,
+    eventsLoadingMore: false,
+    eventsSeq: 0,
     aliases: null,
     aliasesError: null,
+    aliasesLoadingMore: false,
+    aliasesSeq: 0,
     filter: '',
     eventLeague: '',
     correctionInput: '',
@@ -86,6 +94,16 @@
     return c.el('span', { class: 'pill ' + category, text: label });
   }
 
+  function loadMoreRow(busy, onClick) {
+    var button = c.el('button', {
+      type: 'button',
+      text: busy ? t('paging.loading') : t('paging.load_more')
+    });
+    button.disabled = Boolean(busy);
+    button.addEventListener('click', onClick);
+    return c.el('div', { class: 'row' }, [button]);
+  }
+
   function matchup(event) {
     var away = event.away && event.away.name ? event.away.name : '';
     var home = event.home && event.home.name ? event.home.name : '';
@@ -117,14 +135,18 @@
   // ---------------------------------------------------------------------------
 
   function loadReport() {
+    var seq = ++state.reportSeq;
     state.reportError = null;
+    state.reportLoadingMore = false;
     return tuliprox.rpc('get-match-report', {}).then(function (view) {
+      if (seq !== state.reportSeq) return;
       state.report = view;
       applyCorrectionDefaults();
       renderReport();
       renderAliases();
       tuliprox.resize();
     }, function (error) {
+      if (seq !== state.reportSeq) return;
       state.reportError = c.describeError(error);
       renderReport();
       renderAliases();
@@ -132,27 +154,107 @@
     });
   }
 
+  function loadMoreReport() {
+    if (!state.report || state.reportLoadingMore || typeof state.report.next_offset !== 'number') return;
+    var seq = state.reportSeq;
+    state.reportLoadingMore = true;
+    renderReport();
+    return tuliprox.rpc('get-match-report', { offset: state.report.next_offset }).then(function (view) {
+      if (seq !== state.reportSeq) return;
+      state.reportLoadingMore = false;
+      var current = state.report.inputs || [];
+      (view.inputs || []).forEach(function (incoming) {
+        var existing = current.filter(function (item) { return item.input === incoming.input; })[0];
+        if (existing) {
+          existing.streams = (existing.streams || []).concat(incoming.streams || []);
+          existing.generated_at = incoming.generated_at;
+          existing.counts = incoming.counts;
+        } else {
+          current.push(incoming);
+        }
+      });
+      state.report.inputs = current;
+      state.report.now = view.now;
+      state.report.truncated = Boolean(view.truncated);
+      state.report.next_offset = view.next_offset;
+      applyCorrectionDefaults();
+      renderReport();
+      renderAliases();
+      tuliprox.resize();
+    }, function (error) {
+      if (seq !== state.reportSeq) return;
+      state.reportLoadingMore = false;
+      tuliprox.toast('error', t('report.error', { error: c.describeError(error) }));
+      renderReport();
+      tuliprox.resize();
+    });
+  }
+
   function loadChannels() {
+    var seq = ++state.channelsSeq;
     state.channelsError = null;
+    state.channelsLoadingMore = false;
     return tuliprox.rpc('get-channels', {}).then(function (view) {
+      if (seq !== state.channelsSeq) return;
       state.channels = view;
       renderChannels();
       tuliprox.resize();
     }, function (error) {
+      if (seq !== state.channelsSeq) return;
       state.channelsError = c.describeError(error);
       renderChannels();
       tuliprox.resize();
     });
   }
 
+  function loadMoreChannels() {
+    if (!state.channels || state.channelsLoadingMore || typeof state.channels.next_offset !== 'number') return;
+    var seq = state.channelsSeq;
+    state.channelsLoadingMore = true;
+    renderChannels();
+    return tuliprox.rpc('get-channels', { offset: state.channels.next_offset }).then(function (view) {
+      if (seq !== state.channelsSeq) return;
+      state.channelsLoadingMore = false;
+      var current = state.channels.bindings || [];
+      (view.bindings || []).forEach(function (incoming) {
+        var existing = current.filter(function (item) {
+          return item.kind === incoming.kind && item.name === incoming.name;
+        })[0];
+        if (existing) {
+          existing.channels = (existing.channels || []).concat(incoming.channels || []);
+          existing.updated_at = incoming.updated_at;
+          existing.total = incoming.total;
+        } else {
+          current.push(incoming);
+        }
+      });
+      state.channels.bindings = current;
+      state.channels.now = view.now;
+      state.channels.truncated = Boolean(view.truncated);
+      state.channels.next_offset = view.next_offset;
+      renderChannels();
+      tuliprox.resize();
+    }, function (error) {
+      if (seq !== state.channelsSeq) return;
+      state.channelsLoadingMore = false;
+      tuliprox.toast('error', t('channels.error', { error: c.describeError(error) }));
+      renderChannels();
+      tuliprox.resize();
+    });
+  }
+
   function loadEvents() {
+    var seq = ++state.eventsSeq;
     state.eventsError = null;
+    state.eventsLoadingMore = false;
     return tuliprox.rpc('get-events', { limit: EVENT_LIMIT }).then(function (view) {
+      if (seq !== state.eventsSeq) return;
       state.events = view;
       renderEvents();
       renderAliases();
       tuliprox.resize();
     }, function (error) {
+      if (seq !== state.eventsSeq) return;
       state.eventsError = c.describeError(error);
       renderEvents();
       renderAliases();
@@ -160,14 +262,64 @@
     });
   }
 
+  function loadMoreEvents() {
+    if (!state.events || state.eventsLoadingMore || typeof state.events.next_offset !== 'number') return;
+    var seq = state.eventsSeq;
+    state.eventsLoadingMore = true;
+    renderEvents();
+    return tuliprox.rpc('get-events', { limit: EVENT_LIMIT, offset: state.events.next_offset }).then(function (view) {
+      if (seq !== state.eventsSeq) return;
+      state.eventsLoadingMore = false;
+      state.events.events = (state.events.events || []).concat(view.events || []);
+      state.events.truncated = Boolean(view.truncated);
+      state.events.next_offset = view.next_offset;
+      renderEvents();
+      renderAliases();
+      tuliprox.resize();
+    }, function (error) {
+      if (seq !== state.eventsSeq) return;
+      state.eventsLoadingMore = false;
+      tuliprox.toast('error', t('events.error', { error: c.describeError(error) }));
+      renderEvents();
+      tuliprox.resize();
+    });
+  }
+
   function loadAliases() {
+    var seq = ++state.aliasesSeq;
     state.aliasesError = null;
+    state.aliasesLoadingMore = false;
     return tuliprox.rpc('list-aliases', {}).then(function (view) {
+      if (seq !== state.aliasesSeq) return;
       state.aliases = view;
       renderAliases();
       tuliprox.resize();
     }, function (error) {
+      if (seq !== state.aliasesSeq) return;
       state.aliasesError = c.describeError(error);
+      renderAliases();
+      tuliprox.resize();
+    });
+  }
+
+  function loadMoreAliases() {
+    if (!state.aliases || state.aliasesLoadingMore || typeof state.aliases.next_offset !== 'number') return;
+    var seq = state.aliasesSeq;
+    state.aliasesLoadingMore = true;
+    renderAliases();
+    return tuliprox.rpc('list-aliases', { offset: state.aliases.next_offset }).then(function (view) {
+      if (seq !== state.aliasesSeq) return;
+      state.aliasesLoadingMore = false;
+      state.aliases.aliases = (state.aliases.aliases || []).concat(view.aliases || []);
+      state.aliases.count = view.count;
+      state.aliases.truncated = Boolean(view.truncated);
+      state.aliases.next_offset = view.next_offset;
+      renderAliases();
+      tuliprox.resize();
+    }, function (error) {
+      if (seq !== state.aliasesSeq) return;
+      state.aliasesLoadingMore = false;
+      tuliprox.toast('error', t('aliases.error', { error: c.describeError(error) }));
       renderAliases();
       tuliprox.resize();
     });
@@ -247,6 +399,24 @@
     $('channels-refresh').textContent = t('channels.refresh');
     $('events-league-label').textContent = t('events.league');
     $('events-refresh').textContent = t('events.refresh');
+    var footer = $('footer');
+    if (footer) {
+      c.clear(footer);
+      footer.appendChild(c.text(t('footer.license') + ' · '));
+      footer.appendChild(c.el('a', {
+        href: 'https://github.com/euzu/tuliprox/tree/develop/plugins/integrations/matchday',
+        target: '_blank',
+        rel: 'noopener noreferrer',
+        text: t('footer.source')
+      }));
+      footer.appendChild(c.text(' · '));
+      footer.appendChild(c.el('a', {
+        href: 'https://github.com/Pharaoh-Labs/teamarr',
+        target: '_blank',
+        rel: 'noopener noreferrer',
+        text: t('footer.teamarr')
+      }));
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -340,6 +510,9 @@
       }
       body.appendChild(section);
     });
+    if (report.truncated && typeof report.next_offset === 'number') {
+      body.appendChild(loadMoreRow(state.reportLoadingMore, loadMoreReport));
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -386,9 +559,15 @@
       body.appendChild(paragraph(t('channels.loading'), 'muted'));
       return;
     }
+    if (state.channels.truncated) {
+      body.appendChild(notice(t('channels.truncated'), 'warn'));
+    }
     var bindings = state.channels.bindings || [];
     if (bindings.length === 0) {
       body.appendChild(paragraph(t('channels.empty'), 'muted'));
+      if (state.channels.truncated && typeof state.channels.next_offset === 'number') {
+        body.appendChild(loadMoreRow(state.channelsLoadingMore, loadMoreChannels));
+      }
       return;
     }
     bindings.forEach(function (binding) {
@@ -418,6 +597,9 @@
       }
       body.appendChild(section);
     });
+    if (state.channels.truncated && typeof state.channels.next_offset === 'number') {
+      body.appendChild(loadMoreRow(state.channelsLoadingMore, loadMoreChannels));
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -493,6 +675,9 @@
     });
     if (shown.length === 0) {
       body.appendChild(paragraph(t('events.empty'), 'muted'));
+      if (view.truncated && typeof view.next_offset === 'number') {
+        body.appendChild(loadMoreRow(state.eventsLoadingMore, loadMoreEvents));
+      }
       return;
     }
     var order = [];
@@ -517,6 +702,9 @@
       ], groups[key].map(eventRow), null));
       body.appendChild(section);
     });
+    if (view.truncated && typeof view.next_offset === 'number') {
+      body.appendChild(loadMoreRow(state.eventsLoadingMore, loadMoreEvents));
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -580,8 +768,14 @@
 
   function renderAliasList(body) {
     var aliases = state.aliases.aliases || [];
+    if (state.aliases.truncated) {
+      body.appendChild(notice(t('aliases.truncated'), 'warn'));
+    }
     if (aliases.length === 0) {
       body.appendChild(paragraph(t('aliases.empty'), 'muted'));
+      if (state.aliases.truncated && typeof state.aliases.next_offset === 'number') {
+        body.appendChild(loadMoreRow(state.aliasesLoadingMore, loadMoreAliases));
+      }
       return;
     }
     body.appendChild(paragraph(t('aliases.count', { count: state.aliases.count || aliases.length }), 'muted small'));
@@ -596,6 +790,9 @@
       t('aliases.league'),
       t('aliases.action')
     ], rows, null));
+    if (state.aliases.truncated && typeof state.aliases.next_offset === 'number') {
+      body.appendChild(loadMoreRow(state.aliasesLoadingMore, loadMoreAliases));
+    }
   }
 
   function selectedInputStreams() {
@@ -628,6 +825,7 @@
       return;
     }
     tuliprox.rpc('set-correction', {
+      input: state.correctionInput,
       stream_key: key,
       event_id: state.correctionTarget || 'ignore'
     }).then(function () {
@@ -644,7 +842,7 @@
       tuliprox.toast('warning', t('corrections.no_stream'));
       return;
     }
-    tuliprox.rpc('delete-correction', { stream_key: key }).then(function () {
+    tuliprox.rpc('delete-correction', { input: state.correctionInput, stream_key: key }).then(function () {
       tuliprox.toast('success', t('corrections.removed'));
       loadReport();
     }, function (error) {

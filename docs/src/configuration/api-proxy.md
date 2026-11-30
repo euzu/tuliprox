@@ -693,6 +693,7 @@ api_proxy:
         max_free_shared_joins: 1       # Max free shared connections (optional, > 0)
         watch_progress: true           # Track and persist playback progress
         event_stream: true             # Real-time user event stream WebSocket
+        plugin_rpc: true               # Call plugin functions offered to players
   user:
     - target: main
       credentials:
@@ -717,6 +718,7 @@ api_proxy:
 | `max_free_shared_joins`     | Int      | `1`     | Concurrent free shared stream connection limit when `free_shared_joins` is enabled. Must be `> 0`.                                                                                                                |
 | `watch_progress`            | Bool     | `false` | When `true`, enables `GET`/`PUT`/`DELETE /api/v1/me/progress` to store and read playback positions per item. Progress is kept per user in the configuration directory.                                            |
 | `event_stream`              | Bool     | `false` | When `true`, enables the personal JSON event WebSocket at `GET /api/v1/me/events` (stream, failover, and recording events; at most four sockets per user).                                                        |
+| `plugin_rpc`                | Bool     | `false` | When `true`, enables `POST /api/v1/me/plugins/{id}/rpc/{method}` for `audience: player` plugin methods (listed under `plugin_rpc` in `/api/v1/me/capabilities`); needs the Live cluster.                          |
 
 Permissions for API users (`api:<username>`) are computed dynamically from `player_features` on every request. Updating `player_features`
 in the configuration takes effect immediately upon hot reload without reissuing JWT tokens.

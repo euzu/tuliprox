@@ -182,6 +182,10 @@ reconcile: func(req: request) -> result<reconcile-result, string>;
     are pruned.
   - Smart matching and `clear_invalid_epg_ids` preserve managed EPG IDs that have plugin
     programmes, even on inputs without an `epg:` configuration.
+  - On a target binding, EPG-only guide channels attach to one input slice of the target (the
+    first target input carrying managed data, or the target's first input otherwise), so a
+    provider channel of another input that references a guide channel ID is not kept by
+    `clear_invalid_epg_ids` or matched by smart matching.
 - **Validation and limits**: every programme requires `stop > start`, a non-empty `channel`,
   and a `channel` matching either a returned channel's `epg-id` or a `guide-channels` entry
   (case-insensitively). Managed channel `epg-id`s and guide channel IDs must be non-blank, at most

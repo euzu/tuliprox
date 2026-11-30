@@ -22,7 +22,7 @@ use shared::{
     model::{
         ClusterFlags, EventMessage, EventSink, HookCtx, InputRefreshPolicy, InputType, PlaylistItem,
         PlaylistUpdateDataSource, PlaylistUpdateProgressEvent, PluginAbort, PluginHook, PluginHost, PluginInputRequest,
-        PluginRunReport, ProviderFetchFailure, VirtualId,
+        PluginRunReport, ProviderFetchFailure, VirtualId, XtreamCluster,
     },
     utils::sanitize_sensitive_info,
 };
@@ -609,14 +609,21 @@ async fn download_input_with_policy<E: EventSink + Clone + 'static, M: MetadataU
     // cached inputs too, after inventory hooks, so providers never ingest their own output.
     let mut managed_epg = None;
     if error.is_none() && input.staged.is_none() {
-        match apply_managed_channels(&ctx.plugins, &input.name, &input.managed_channels, playlist, &mut plugins).await {
-            Ok((overlaid, epg)) => {
-                playlist = overlaid;
-                managed_epg = epg;
-            }
-            Err((original, abort)) => {
-                playlist = original;
-                error = Some(TuliproxError::Plugin(abort.to_string()));
+        // An input that skips the Live cluster gets no managed channels either:
+        // their live items and guide data would be filtered out below while
+        // their EPG, and the hook call itself, would still cost the provider run.
+        if !collect_effective_skip_clusters(input).contains(&XtreamCluster::Live) {
+            match apply_managed_channels(&ctx.plugins, &input.name, &input.managed_channels, playlist, &mut plugins)
+                .await
+            {
+                Ok((overlaid, epg)) => {
+                    playlist = overlaid;
+                    managed_epg = epg;
+                }
+                Err((original, abort)) => {
+                    playlist = original;
+                    error = Some(TuliproxError::Plugin(abort.to_string()));
+                }
             }
         }
         playlist = filter_skipped_clusters_from_source(playlist, input);
@@ -1132,5 +1139,129 @@ mod tests {
 
         let result = load_stored_input_playlist(&app_config, &NoPlugins, &input).await;
         assert!(result.is_ok(), "failed to load media server layout from disk: {:?}", result.as_ref().err());
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn download_input_skips_managed_channels_and_epg_when_live_cluster_is_skipped() {
+        use shared::model::{PlaylistItemType, XtreamCluster};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tuliprox_core::model::{ConfigInputFlags, ConfigInputOptions};
+
+        #[derive(Clone)]
+        struct CountingManagedOverlay {
+            calls: Arc<AtomicUsize>,
+        }
+        impl PluginHost for CountingManagedOverlay {
+            #[allow(clippy::unused_async_trait_impl, reason = "scripted test host")]
+            async fn managed_channels(
+                &self,
+                plugin: &str,
+                request: &shared::model::ManagedChannelRequest<'_>,
+                report: &mut PluginRunReport,
+            ) -> Result<shared::model::ManagedChannelsOutput, PluginAbort> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                ManagedOverlay.managed_channels(plugin, request, report).await
+            }
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let app_config = test_app_config(temp.path());
+
+        let base_input = |skip_live: bool| {
+            let options = skip_live.then(|| ConfigInputOptions {
+                flags: ConfigInputFlags::SkipLive.into(),
+                ..ConfigInputOptions::defaults().clone()
+            });
+            Arc::new(ConfigInput {
+                id: 1,
+                name: Arc::from("provider"),
+                input_type: InputType::M3u,
+                enabled: true,
+                cache_duration_seconds: 3600,
+                options,
+                managed_channels: vec![shared::model::PluginRef::new("bridge").unwrap()],
+                ..ConfigInput::default()
+            })
+        };
+
+        let vod_item = PlaylistItem {
+            header: shared::model::PlaylistItemHeader {
+                id: "vod-1".into(),
+                input_stream_id: "vod-1".into(),
+                input_name: "provider".into(),
+                name: "Movie".into(),
+                title: "Movie".into(),
+                group: "Movies".into(),
+                url: "https://stream.test/movie.mp4".into(),
+                xtream_cluster: XtreamCluster::Video,
+                item_type: PlaylistItemType::Video,
+                ..Default::default()
+            },
+        };
+        let skip_input = base_input(true);
+        let (_, persist_err) = persist_input_playlist_with_options(
+            &app_config,
+            &skip_input,
+            group_mapped_items(vec![vod_item]),
+            InputPlaylistPersistOptions::default(),
+        )
+        .await;
+        assert!(persist_err.is_none(), "persisting baseline playlist failed: {persist_err:?}");
+
+        let storage_path =
+            input_cache::resolve_input_storage_path(&temp.path().to_string_lossy(), &skip_input.name).await;
+        let mut status = input_cache::InputStatus::default();
+        input_cache::update_cluster_status(&mut status, "default", input_cache::ClusterState::Ok);
+        input_cache::save_input_status(&storage_path, &status);
+
+        let build_ctx = |calls: Arc<AtomicUsize>| {
+            let base = PlaylistProcessingContext::for_epg_test(Arc::clone(&app_config), reqwest::Client::new());
+            PlaylistProcessingContext {
+                client: base.client,
+                run_id: base.run_id,
+                execution_order: base.execution_order,
+                config: base.config,
+                user_targets: base.user_targets,
+                events: base.events,
+                playlist_state: base.playlist_state,
+                disabled_headers: base.disabled_headers,
+                processed_inputs: base.processed_inputs,
+                input_completions: base.input_completions,
+                input_locks: base.input_locks,
+                epg_downloads: base.epg_downloads,
+                provider_manager: base.provider_manager,
+                metadata_manager: base.metadata_manager,
+                pre_processed_inputs: base.pre_processed_inputs,
+                stalker_refresh_mode: base.stalker_refresh_mode,
+                partial_refresh: base.partial_refresh,
+                had_quality_rejections: base.had_quality_rejections,
+                replace_target_contents: base.replace_target_contents,
+                imdb: base.imdb,
+                publication_deadline: base.publication_deadline,
+                input_refresh: base.input_refresh,
+                library_update_mode: base.library_update_mode,
+                maintenance: base.maintenance,
+                plugins: CountingManagedOverlay { calls },
+                override_status: base.override_status,
+            }
+        };
+
+        let skipped_calls = Arc::new(AtomicUsize::new(0));
+        let skipped_ctx = build_ctx(Arc::clone(&skipped_calls));
+        let mut skipped = download_input(&skipped_ctx, &skip_input, false).await;
+        assert!(skipped.storage_error.is_none(), "unexpected error: {:?}", skipped.storage_error);
+        assert_eq!(skipped_calls.load(Ordering::SeqCst), 0);
+        assert!(skipped.managed_epg.is_none());
+        assert_eq!(skipped.source.get_channel_count(), 1);
+
+        let live_calls = Arc::new(AtomicUsize::new(0));
+        let live_ctx = build_ctx(Arc::clone(&live_calls));
+        let live_input = base_input(false);
+        let mut live = download_input(&live_ctx, &live_input, false).await;
+        assert!(live.storage_error.is_none(), "unexpected error: {:?}", live.storage_error);
+        assert_eq!(live_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(live.managed_epg.as_deref().map(<[_]>::len), Some(1));
+        assert_eq!(live.source.get_channel_count(), 2);
     }
 }

@@ -137,6 +137,9 @@ pub enum FailedReason {
     EpgUnavailable,
     /// The stream's date does not match any candidate's date.
     DateMismatch,
+    /// The user's correction that pinned the stream was removed; the next pass
+    /// matches it again. Never produced by the matcher.
+    CorrectionRemoved,
 }
 
 impl FailedReason {
@@ -165,6 +168,7 @@ impl FailedReason {
             FailedReason::NoEpgChannel => "no_epg_channel",
             FailedReason::EpgUnavailable => "epg_unavailable",
             FailedReason::DateMismatch => "date_mismatch",
+            FailedReason::CorrectionRemoved => "correction_removed",
         }
     }
 
@@ -193,6 +197,7 @@ impl FailedReason {
             FailedReason::NoEpgChannel => "No guide found for this stream",
             FailedReason::EpgUnavailable => "Guide could not be read",
             FailedReason::DateMismatch => "Stream date doesn't match event",
+            FailedReason::CorrectionRemoved => "The correction was removed",
         }
     }
 }

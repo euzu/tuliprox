@@ -143,18 +143,28 @@ pub fn has_generated_preview_enrichment(event: Option<&Event>) -> bool {
 
 fn clean_number(value: &str) -> &str { value.strip_suffix(".0").unwrap_or(value) }
 
+/// Strips `" <short>"` from the end of `full` using Unicode case folding while
+/// slicing `full` only on its own space boundary.
+fn strip_short_suffix<'a>(full: &'a str, short: &str) -> Option<&'a str> {
+    if short.is_empty() {
+        return None;
+    }
+    let short_lower = short.to_lowercase();
+    full.rmatch_indices(' ').find_map(|(space, _)| {
+        let tail = full.get(space + 1..)?;
+        (tail.to_lowercase() == short_lower).then(|| full.get(..space)).flatten()
+    })
+}
+
 fn team_subject(team: &Team) -> String {
     let short = team.short_name.trim();
     let full = team.name.trim();
-    if !short.is_empty() && full.to_lowercase().ends_with(&format!(" {}", short.to_lowercase())) {
-        return full[..full.len() - short.len() - 1].to_string();
-    }
-    full.to_string()
+    strip_short_suffix(full, short).unwrap_or(full).to_string()
 }
 
 fn mascot(team: &Team) -> String {
     let short = team.short_name.trim();
-    if !short.is_empty() && team.name.trim().to_lowercase().ends_with(&format!(" {}", short.to_lowercase())) {
+    if strip_short_suffix(team.name.trim(), short).is_some() {
         short.to_string()
     } else {
         String::new()
@@ -208,11 +218,11 @@ fn leader_clause(value: &str) -> String {
 }
 
 fn join_phrases(values: &[String]) -> String {
-    match values.len() {
-        0 => String::new(),
-        1 => values.first().cloned().unwrap_or_default(),
-        2 => values.join(" and "),
-        _ => format!("{}, and {}", values[..values.len() - 1].join(", "), values[values.len() - 1]),
+    match values {
+        [] => String::new(),
+        [only] => only.clone(),
+        [first, second] => format!("{first} and {second}"),
+        [head @ .., last] => format!("{}, and {last}", head.join(", ")),
     }
 }
 
@@ -223,15 +233,13 @@ fn leaders_sentence(values: &[String]) -> String {
             continue;
         }
         let (name, detail) = value.split_once(" — ").map_or((value.as_str(), ""), |(n, d)| (n, d));
-        let entry = match grouped.iter_mut().find(|(key, _)| key == name) {
-            Some(entry) => entry,
-            None => {
-                grouped.push((name.to_string(), Vec::new()));
-                grouped.last_mut().expect("just pushed")
+        if let Some((_, details)) = grouped.iter_mut().find(|(key, _)| key == name) {
+            if !detail.is_empty() && !details.iter().any(|existing| existing == detail) {
+                details.push(detail.to_string());
             }
-        };
-        if !detail.is_empty() && !entry.1.iter().any(|existing| existing == detail) {
-            entry.1.push(detail.to_string());
+        } else {
+            let details = if detail.is_empty() { Vec::new() } else { vec![detail.to_string()] };
+            grouped.push((name.to_string(), details));
         }
     }
     if grouped.is_empty() {
@@ -249,8 +257,7 @@ fn leaders_sentence(values: &[String]) -> String {
             },
         )
         .collect();
-    if grouped.len() == 1 {
-        let (name, details) = &grouped[0];
+    if let [(name, details)] = grouped.as_slice() {
         let suffix = if details.is_empty() { String::new() } else { format!(" with {}", join_phrases(details)) };
         return format!("{name} leads the team{suffix}.");
     }
@@ -303,22 +310,23 @@ fn football_leader_prose(value: &str, role: &str) -> String {
             expanded.push(part.to_string());
         }
     }
-    let detail = if expanded.len() >= 2
-        && (expanded[0].ends_with(" completion")
-            || expanded[0].ends_with(" completions")
-            || expanded[0].ends_with(" carry")
-            || expanded[0].ends_with(" carries")
-            || expanded[0].ends_with(" reception")
-            || expanded[0].ends_with(" receptions"))
-        && expanded[1].ends_with(&format!("{role} yards"))
-    {
-        let mut joined = format!("{} for {}", expanded[0], expanded[1]);
-        if expanded.len() > 2 {
-            joined.push_str(&format!(" and {}", join_phrases(&expanded[2..])));
+    let detail = match expanded.as_slice() {
+        [first, second, tail @ ..]
+            if (first.ends_with(" completion")
+                || first.ends_with(" completions")
+                || first.ends_with(" carry")
+                || first.ends_with(" carries")
+                || first.ends_with(" reception")
+                || first.ends_with(" receptions"))
+                && second.ends_with(&format!("{role} yards")) =>
+        {
+            let mut joined = format!("{first} for {second}");
+            if !tail.is_empty() {
+                joined.push_str(&format!(" and {}", join_phrases(tail)));
+            }
+            joined
         }
-        joined
-    } else {
-        join_phrases(&expanded)
+        _ => join_phrases(&expanded),
     };
     if detail.is_empty() {
         name.to_string()
@@ -338,43 +346,48 @@ fn expand_team_abbreviations(summary: &str, event: &Event) -> String {
     }
     replacements.sort_by_key(|(code, _)| std::cmp::Reverse(code.len()));
     let chars: Vec<char> = summary.chars().collect();
-    let lower: Vec<char> = summary.to_lowercase().chars().collect();
     let mut out = String::new();
     let mut index = 0;
-    'outer: while index < chars.len() {
-        if index == 0 || !is_word_char(chars[index - 1]) {
+    'outer: while let Some(&current) = chars.get(index) {
+        if index == 0 || chars.get(index - 1).is_none_or(|ch| !is_word_char(*ch)) {
             for (code, name) in &replacements {
-                let length = code.chars().count();
-                if lower.len() >= index + length
-                    && lower[index..index + length].iter().collect::<String>() == *code
-                    && (index + length == chars.len() || !is_word_char(chars[index + length]))
-                {
+                let mut folded = String::new();
+                let mut end = index;
+                while folded.len() < code.len() {
+                    let Some(&ch) = chars.get(end) else { break };
+                    folded.extend(ch.to_lowercase());
+                    end += 1;
+                }
+                if folded == *code && chars.get(end).is_none_or(|ch| !is_word_char(*ch)) {
                     out.push_str(name);
-                    index += length;
+                    index = end;
                     continue 'outer;
                 }
             }
         }
-        out.push(chars[index]);
+        out.push(current);
         index += 1;
     }
     out
 }
 
+fn strip_ascii_prefix_ci<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = text.get(..prefix.len())?;
+    head.eq_ignore_ascii_case(prefix).then(|| text.get(prefix.len()..)).flatten()
+}
+
 fn series_clause(value: &str) -> String {
     let summary = value.trim().trim_end_matches('.').to_string();
-    let lower = summary.to_lowercase();
+    let lower = summary.to_ascii_lowercase();
     for keyword in [" leads ", " lead "] {
         if let Some(index) = lower.find(keyword) {
-            let team = summary[..index].trim();
-            let mut remainder = summary[index + keyword.len()..].trim().to_string();
-            if let Some(rest) = remainder.to_lowercase().strip_prefix("the ") {
-                remainder = rest.to_string();
-            }
+            let Some(team) = summary.get(..index).map(str::trim) else { continue };
+            let Some(rest_raw) = summary.get(index + keyword.len()..).map(str::trim) else { continue };
+            let remainder = strip_ascii_prefix_ci(rest_raw, "the ").unwrap_or(rest_raw);
             return format!("the {team} leading the {remainder}");
         }
     }
-    if let Some(rest) = summary.to_lowercase().strip_prefix("series ") {
+    if let Some(rest) = strip_ascii_prefix_ci(&summary, "series ") {
         return format!("the series {rest}");
     }
     summary
@@ -383,17 +396,14 @@ fn series_clause(value: &str) -> String {
 fn probable_starter_sentence(value: &str) -> String {
     let probable = value.trim();
     if let Some(open) = probable.rfind(" (") {
-        if probable.ends_with(')') {
-            let inside = &probable[open + 2..probable.len() - 1];
+        if let Some(inside) = probable.get(open + 2..).and_then(|tail| tail.strip_suffix(')')) {
             if let Some((record, era_part)) = inside.split_once(',') {
                 let era = era_part.trim();
                 if let Some(era) = era.strip_suffix(" ERA") {
                     if era.chars().all(|ch| ch.is_ascii_digit() || ch == '.') {
-                        return format!(
-                            "Probable starter {} is {} with a {era} ERA.",
-                            &probable[..open],
-                            record.trim()
-                        );
+                        if let Some(head) = probable.get(..open) {
+                            return format!("Probable starter {head} is {} with a {era} ERA.", record.trim());
+                        }
                     }
                 }
             }
@@ -637,6 +647,31 @@ mod tests {
         assert_eq!(
             leaders_sentence(&["Jared Goff — 3,500 PASS YDS".into()]),
             "Jared Goff leads the team with 3,500 PASS YDS."
+        );
+    }
+
+    #[test]
+    fn generated_preview_handles_case_changing_non_ascii_text() {
+        assert_eq!(team_subject(&team("1", "X ßß", "ẞẞ", "X", "mlb", "baseball")), "X");
+        assert_eq!(team_subject(&team("2", "İstanbul İdman", "İdman", "İST", "mlb", "baseball")), "İstanbul");
+
+        let mut ev = event(
+            team("1", "İstanbul Tigers", "Tigers", "İST", "mlb", "baseball"),
+            team("2", "Großaspach Bears", "Bears", "GROẞ", "mlb", "baseball"),
+            "mlb",
+            "baseball",
+            1_800_000_000,
+        );
+        ev.series_summary = "İST leads the series 2-1".into();
+        assert_eq!(
+            build_generated_preview(Some(&ev)),
+            "The Bears visit the Tigers, with the İstanbul Tigers leading the series 2-1. Großaspach. İstanbul."
+        );
+
+        ev.series_summary = "GROẞ leads 3-0".into();
+        assert_eq!(
+            build_generated_preview(Some(&ev)),
+            "The Bears visit the Tigers, with the Großaspach Bears leading the 3-0. Großaspach. İstanbul."
         );
     }
 }

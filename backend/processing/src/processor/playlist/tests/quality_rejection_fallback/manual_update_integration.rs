@@ -234,7 +234,9 @@ async fn ordinary_update_timeout_drains_the_m3u_cache_publication() {
     .with_update_guard(guard.clone());
     let mut worker = tokio::spawn(exec_processing(run));
     let started = std::time::Instant::now();
-    while state.failover_group_generation(&target.name) == 0 {
+    // A read queues behind a waiting writer (the map lock is fair) and this test holds it for reading,
+    // so a read that does not complete means the writer reached its cache swap.
+    while tokio::time::timeout(Duration::from_millis(1), state.data.read()).await.is_ok() {
         assert!(
             !worker.is_finished() && started.elapsed() < Duration::from_secs(20),
             "ordinary writer must reach cache publication"

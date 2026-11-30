@@ -379,14 +379,14 @@ fn a_correction_pins_a_stream_to_an_event_or_keeps_it_out() {
     channels.push(channel(2, "20", "Random Sports Feed", "Sports", ItemType::Live));
     on_playlist_loaded(&settings, "Provider A", &channels).expect("the hook succeeds");
 
-    crate::state::user::set_correction("20", Some("evt-1")).expect("the correction is stored");
+    crate::state::user::set_correction("Provider A", "20", Some("evt-1")).expect("the correction is stored");
     let result = reconcile(&settings, &request("Main TV")).expect("the reconcile succeeds");
     assert_eq!(result.channels.len(), 1, "the pinned stream folds into the same event channel");
     assert_eq!(result.channels[0].value.url, "https://provider.example/10.ts");
 
-    crate::state::user::set_correction("10", Some("ignore")).expect("the correction is stored");
-    crate::state::user::set_correction("11", Some("ignore")).expect("the correction is stored");
-    crate::state::user::delete_correction("20").expect("the correction is deleted");
+    crate::state::user::set_correction("Provider A", "10", Some("ignore")).expect("the correction is stored");
+    crate::state::user::set_correction("Provider A", "11", Some("ignore")).expect("the correction is stored");
+    crate::state::user::delete_correction("Provider A", "20").expect("the correction is deleted");
     // A fresh binding has no previous plan whose keep-alive would retain the channel.
     let ignored = reconcile(&settings, &request("Ignored TV")).expect("the reconcile succeeds");
     assert!(ignored.channels.is_empty(), "every stream of the event is ignored");
@@ -493,14 +493,34 @@ fn a_batch_whose_scan_stopped_at_its_budget_completes_no_pass() {
     let all: Vec<Channel> = (0..5).map(feed).collect();
     on_playlist_loaded_batch(&settings, "Provider A", batch(1, 0, 1), &all).expect("the first pass succeeds");
 
-    // A zero scan budget stops the scan before its first channel, so the pass
-    // cannot claim it saw its streams.
-    on_playlist_loaded_batch_with_limits(&settings, "Provider A", batch(2, 0, 1), &[all[0].clone()], 4, 4, 0)
+    // A scan budget below one whole second allows no scan at all: the scan stops
+    // before its first channel, so the pass cannot claim it saw its streams.
+    on_playlist_loaded_batch_with_limits(&settings, "Provider A", batch(2, 0, 1), &[all[0].clone()], 4, 4, -1)
         .expect("the hook succeeds");
 
     assert_eq!(inventory_keys("Provider A"), ["10", "11", "12", "13", "14"], "an aborted scan prunes nothing");
     let report = matches::load("Provider A").expect("the report reads").expect("the report exists");
     assert_eq!(report_keys(&report), ["10", "11", "12", "13", "14"]);
+}
+
+#[test]
+fn a_zero_scan_budget_still_gives_the_scan_its_first_second() {
+    mock::reset();
+    mock::set_now(NOW);
+    seed_event(NOW + 1800);
+    let settings = base_settings("");
+    let all: Vec<Channel> = (0..5).map(feed).collect();
+    on_playlist_loaded_batch(&settings, "Provider A", batch(1, 0, 1), &all).expect("the first pass succeeds");
+
+    // Stream "14" left the source. The scan budget of a whole-second clock is
+    // exclusive, so a budget of 0 still scans the batch it was given.
+    let kept: Vec<Channel> = (0..4).map(feed).collect();
+    on_playlist_loaded_batch_with_limits(&settings, "Provider A", batch(2, 0, 1), &kept, 4, 4, 0)
+        .expect("the hook succeeds");
+
+    assert_eq!(inventory_keys("Provider A"), ["10", "11", "12", "13"], "a scanned batch completes the pass");
+    let report = matches::load("Provider A").expect("the report reads").expect("the report exists");
+    assert_eq!(report_keys(&report), ["10", "11", "12", "13"]);
 }
 
 #[test]
@@ -645,9 +665,9 @@ fn the_match_rotation_continues_where_it_stopped_and_a_complete_pass_prunes() {
     .expect("the hook succeeds");
     let first = matches::load("Provider A").expect("the report reads").expect("the report exists");
     assert_eq!(report_keys(&first), ["10", "11"], "the first call examines index 0 and 1");
-    assert!(mock::kv_snapshot().contains_key(&cursor_key("Provider A")));
+    assert!(mock::kv_snapshot().contains_key(&cursor_key("Provider A", 0)));
     assert_eq!(
-        serde_json::from_slice::<usize>(&mock::kv_snapshot()[&cursor_key("Provider A")]).expect("the cursor reads"),
+        serde_json::from_slice::<usize>(&mock::kv_snapshot()[&cursor_key("Provider A", 0)]).expect("the cursor reads"),
         2
     );
 
@@ -687,6 +707,67 @@ fn the_match_rotation_continues_where_it_stopped_and_a_complete_pass_prunes() {
     let third = matches::load("Provider A").expect("the report reads").expect("the report exists");
     assert_eq!(report_keys(&third), ["10"], "the record of a stream that left the inventory is dropped");
     assert_eq!(inventory_keys("Provider A"), ["10"]);
+}
+
+#[test]
+fn a_small_later_batch_keeps_the_rotation_of_an_earlier_one() {
+    use crate::pipeline::loaded::cursor_key;
+
+    mock::reset();
+    mock::set_now(NOW);
+    seed_event(NOW + 1800);
+    let settings = base_settings("");
+    let wide: Vec<Channel> = (0..5).map(feed).collect();
+    let narrow: Vec<Channel> = vec![feed(5)];
+
+    // Pass 1 has two batches: the first is cut after two of its five streams, the
+    // second holds a single stream and examines it whole.
+    on_playlist_loaded_batch_with_limits(&settings, "Provider A", batch(1, 0, 2), &wide, 2, 4, INVENTORY_BUDGET_SECS)
+        .expect("batch 0 succeeds");
+    on_playlist_loaded_batch_with_limits(&settings, "Provider A", batch(1, 1, 2), &narrow, 2, 4, INVENTORY_BUDGET_SECS)
+        .expect("batch 1 succeeds");
+    assert_eq!(
+        serde_json::from_slice::<usize>(&mock::kv_snapshot()[&cursor_key("Provider A", 0)]).expect("the cursor reads"),
+        2,
+        "the small batch leaves the cut batch's cursor alone"
+    );
+    assert!(
+        !mock::kv_snapshot().contains_key(&cursor_key("Provider A", 1)),
+        "a batch that examined its whole inventory keeps no cursor"
+    );
+
+    // Pass 2's first batch resumes at that cursor instead of starting over.
+    on_playlist_loaded_batch_with_limits(&settings, "Provider A", batch(2, 0, 2), &wide, 2, 4, INVENTORY_BUDGET_SECS)
+        .expect("batch 0 succeeds");
+    let report = matches::load("Provider A").expect("the report reads").expect("the report exists");
+    let rows: Vec<(&str, u64)> =
+        report.streams.iter().map(|record| (record.stream_key.as_str(), record.last_pass)).collect();
+    assert_eq!(
+        rows,
+        [("10", 1), ("11", 1), ("12", 2), ("13", 2), ("15", 1)],
+        "the second pass examines the streams its first pass left out"
+    );
+}
+
+#[test]
+fn an_empty_non_final_batch_leaves_the_report_alone() {
+    mock::reset();
+    mock::set_now(NOW);
+    seed_event(NOW + 1800);
+    let settings = base_settings("");
+    let all: Vec<Channel> = (0..3).map(feed).collect();
+    on_playlist_loaded_batch(&settings, "Provider A", batch(1, 0, 1), &all).expect("the first pass succeeds");
+    let before = matches::load("Provider A").expect("the report reads").expect("the report exists");
+    mock::advance(600);
+
+    // Pass 2 has two batches; the first holds a channel of another group.
+    let news = channel(9, "99", "News at noon", "News", ItemType::Live);
+    on_playlist_loaded_batch(&settings, "Provider A", batch(2, 0, 2), &[news]).expect("the empty batch succeeds");
+
+    let after = matches::load("Provider A").expect("the report reads").expect("the report exists");
+    assert_eq!(after.generated_at, before.generated_at, "an empty batch rewrites no report");
+    assert_eq!(report_keys(&after), report_keys(&before));
+    assert_eq!(inventory_keys("Provider A"), ["10", "11", "12"], "and prunes nothing");
 }
 
 #[test]
@@ -787,4 +868,309 @@ fn the_freshest_day_bucket_wins_for_an_event_listed_twice() {
 
     let events = super::cached_events(&settings, &["nfl".to_string()], &chrono_tz::UTC, NOW + 60);
     assert_eq!(events.get("evt-1").map(|event| event.name.as_str()), Some("new copy"));
+}
+
+/// A racing weekend that starts on Friday and holds its race on Sunday.
+fn race_weekend(friday: i64, race_start: i64) -> Event {
+    let mut racing = event("evt-raceday", friday);
+    racing.league = "f1".to_string();
+    racing.sport = "motorsports".to_string();
+    racing.name = "Monaco Grand Prix".to_string();
+    racing.sessions = vec![RacingSession {
+        code: "race".to_string(),
+        name: "Grand Prix".to_string(),
+        start_unix: race_start,
+        ..RacingSession::default()
+    }];
+    racing
+}
+
+#[test]
+fn a_segment_channel_spans_its_own_session_window() {
+    let session_start = NOW + 7 * 3600;
+    let racing = race_weekend(NOW - 2 * 86_400, session_start);
+    let settings = base_settings("");
+    let lifecycle = settings.lifecycle();
+    let renderer = super::Renderer::new(&settings, &lifecycle, chrono_tz::Tz::UTC, NOW);
+    let channel = crate::lifecycle::PlannedChannel {
+        id: "matchday-event-evt-raceday-race".to_string(),
+        event_id: "evt-raceday-race".to_string(),
+        segment: Some("race".to_string()),
+        keyword: None,
+        feed_side: None,
+        feed_team_id: None,
+        template: None,
+        name_inputs: crate::lifecycle::ChannelNameInputs {
+            league: "f1".to_string(),
+            sport: "motorsports".to_string(),
+            ..crate::lifecycle::ChannelNameInputs::default()
+        },
+        group: "Motorsports | F1".to_string(),
+        number: Some(101),
+        members: Vec::new(),
+        event: racing,
+        create_at_unix: NOW,
+        end_at_unix: session_start + 3 * 3600,
+        delete_at_unix: Some(session_start + 4 * 3600),
+        live: false,
+        live_pinned: None,
+    };
+
+    let programmes = renderer.programmes(&channel, "matchday-event-evt-raceday-race");
+    let game = programmes
+        .iter()
+        .find(|programme| programme.start == session_start)
+        .expect("the session programme starts at the session, not at the weekend start");
+    assert_eq!(game.stop, session_start + 3 * 3600, "the programme stops at the session's window end");
+
+    let pregame: Vec<&EpgProgrammeV11> =
+        programmes.iter().filter(|programme| programme.start < session_start).collect();
+    assert!(!pregame.is_empty(), "pregame filler fills the create-to-session window");
+    assert_eq!(pregame[0].start, NOW);
+    assert_eq!(pregame.last().map(|programme| programme.stop), Some(session_start));
+}
+
+/// A planned channel of one fight-card segment.
+fn card_channel(
+    card: &Event,
+    segment: &str,
+    create_at_unix: i64,
+    end_at_unix: i64,
+) -> crate::lifecycle::PlannedChannel {
+    crate::lifecycle::PlannedChannel {
+        id: format!("matchday-event-{}-{segment}", card.id),
+        event_id: format!("{}-{segment}", card.id),
+        segment: Some(segment.to_string()),
+        keyword: None,
+        feed_side: None,
+        feed_team_id: None,
+        template: None,
+        name_inputs: crate::lifecycle::ChannelNameInputs {
+            league: card.league.clone(),
+            sport: card.sport.clone(),
+            ..crate::lifecycle::ChannelNameInputs::default()
+        },
+        group: "MMA | UFC".to_string(),
+        number: Some(101),
+        members: Vec::new(),
+        event: card.clone(),
+        create_at_unix,
+        end_at_unix,
+        delete_at_unix: Some(end_at_unix + 3600),
+        live: false,
+        live_pinned: None,
+    }
+}
+
+/// A card of three segments: early prelims, prelims and the main card.
+fn three_segment_card() -> Event {
+    let mut card = event("evt-card", NOW + 3600);
+    card.league = "ufc".to_string();
+    card.sport = "mma".to_string();
+    card.segment_times = std::collections::BTreeMap::from([
+        ("early_prelims".to_string(), NOW + 3600),
+        ("prelims".to_string(), NOW + 3 * 3600),
+        ("main_card".to_string(), NOW + 5 * 3600),
+    ]);
+    card
+}
+
+#[test]
+fn a_card_segment_channel_spans_from_its_segment_to_the_next() {
+    let card = three_segment_card();
+    let settings = base_settings("");
+    let lifecycle = settings.lifecycle();
+    let renderer = super::Renderer::new(&settings, &lifecycle, chrono_tz::Tz::UTC, NOW);
+    for (segment, start, stop) in [
+        ("early_prelims", NOW + 3600, NOW + 3 * 3600),
+        ("prelims", NOW + 3 * 3600, NOW + 5 * 3600),
+        ("main_card", NOW + 5 * 3600, NOW + 7 * 3600),
+    ] {
+        let end = crate::lifecycle::timing::event_end_at(&card, Some(2.0), Some(segment), &lifecycle.timing);
+        assert_eq!(end, stop, "the lifecycle window of {segment}");
+        let channel = card_channel(&card, segment, NOW, end);
+        let channel_id = channel.id.clone();
+        let programmes = renderer.programmes(&channel, &channel_id);
+        let game: Vec<&EpgProgrammeV11> = programmes.iter().filter(|programme| programme.start == start).collect();
+        assert_eq!(game.len(), 1, "{segment} has its event programme");
+        assert_eq!(game[0].stop, stop, "the event programme of {segment}");
+    }
+}
+
+#[test]
+fn a_segment_without_room_gets_no_programme_and_no_filler() {
+    let card = three_segment_card();
+    let settings = base_settings("");
+    let lifecycle = settings.lifecycle();
+    let renderer = super::Renderer::new(&settings, &lifecycle, chrono_tz::Tz::UTC, NOW);
+    let start = NOW + 5 * 3600;
+    // A template duration of zero leaves the main-card channel no room at all.
+    let end = crate::lifecycle::timing::event_end_at(&card, Some(0.0), Some("main_card"), &lifecycle.timing);
+    assert_eq!(end, start);
+    let channel = card_channel(&card, "main_card", NOW, end);
+
+    assert!(
+        renderer.programmes(&channel, &channel.id).is_empty(),
+        "no pregame or postgame filler without the game programme"
+    );
+}
+
+#[test]
+fn a_deleted_correction_stops_publishing_its_event_before_the_next_match_pass() {
+    mock::reset();
+    mock::set_now(NOW);
+    let start = NOW + 1800;
+    let mut other = event("evt-2", start + 1800);
+    other.league = "mlb".to_string();
+    other.sport = "baseball".to_string();
+    other.name = "New York Yankees at Boston Red Sox".to_string();
+    other.home = team("2", "Boston Red Sox", "BOS");
+    other.away = team("10", "New York Yankees", "NYY");
+    cache::store("nfl", DAY, &[event("evt-1", start)], cache::TTL_TODAY_SECS).expect("the day is cached");
+    cache::store("mlb", DAY, &[other], cache::TTL_TODAY_SECS).expect("the day is cached");
+    let settings = settings(
+        r#"{
+            "leagues":["nfl","mlb"],
+            "timezone":"UTC",
+            "days_ahead":3,
+            "sources":[{"input":"Provider A","groups":["^Sports$"]}],
+            "lifecycle":{"create":"before_event","pre_buffer_minutes":60,"delete":"after_event","post_buffer_minutes":60}
+        }"#,
+    );
+
+    on_playlist_loaded(&settings, "Provider A", &two_streams()).expect("the hook succeeds");
+    crate::state::user::set_correction("Provider A", "10", Some("evt-2")).expect("the correction is stored");
+    on_playlist_loaded(&settings, "Provider A", &two_streams()).expect("the hook succeeds");
+    let report = matches::load("Provider A").expect("the report reads").expect("the report exists");
+    let corrected = report.streams.iter().find(|record| record.stream_key == "10").expect("the corrected row");
+    assert_eq!(corrected.match_method.as_deref(), Some("user_corrected"));
+    assert_eq!(corrected.event_id.as_deref(), Some("evt-2"));
+
+    crate::state::user::delete_correction("Provider A", "10").expect("the correction is deleted");
+    let result = reconcile(&settings, &request("Stale TV")).expect("the reconcile succeeds");
+    assert_eq!(result.channels.len(), 1, "only the stream that still matches its event publishes");
+    assert_eq!(result.channels[0].value.epg_id.as_deref(), Some("matchday-event-evt-1"));
+}
+
+fn two_input_settings() -> Settings {
+    settings(
+        r#"{
+            "leagues":["nfl"],
+            "timezone":"UTC",
+            "days_ahead":3,
+            "sources":[{"input":"Provider A","groups":["^Sports$"]},{"input":"Provider B","groups":["^Sports$"]}],
+            "lifecycle":{"create":"before_event","pre_buffer_minutes":60,"delete":"after_event","post_buffer_minutes":60}
+        }"#,
+    )
+}
+
+fn stream_of(input: &str, url: &str) -> Vec<Channel> {
+    let mut stream = channel(0, "10", &format!("{AWAY} at {HOME}"), "Sports", ItemType::Live);
+    stream.input_name = input.to_string();
+    stream.url = url.to_string();
+    vec![stream]
+}
+
+fn both_inputs_request() -> ManagedChannelRequest {
+    ManagedChannelRequest {
+        kind: DestinationKind::Target,
+        name: "Main TV".to_string(),
+        point: InsertionPoint::AfterFilter,
+        inputs: vec!["Provider A".to_string(), "Provider B".to_string()],
+    }
+}
+
+#[test]
+fn a_correction_of_one_inputs_stream_leaves_the_same_stream_key_of_another_input_alone() {
+    mock::reset();
+    mock::set_now(NOW);
+    seed_event(NOW + 1800);
+    let settings = two_input_settings();
+    on_playlist_loaded(&settings, "Provider A", &stream_of("Provider A", "https://a.example/10.ts"))
+        .expect("the hook succeeds");
+    on_playlist_loaded(&settings, "Provider B", &stream_of("Provider B", "https://b.example/10.ts"))
+        .expect("the hook succeeds");
+
+    // Both inputs publish the event while no correction exists.
+    let before = reconcile(&settings, &both_inputs_request()).expect("the reconcile succeeds");
+    assert_eq!(before.channels.len(), 1);
+
+    // The correction applies at once in reconcile, to input A's stream only.
+    crate::state::user::set_correction("Provider A", "10", Some("ignore")).expect("the correction is stored");
+    let result = reconcile(&settings, &both_inputs_request()).expect("the reconcile succeeds");
+    assert_eq!(result.channels.len(), 1, "input B's stream `10` still publishes the event");
+    assert_eq!(result.channels[0].value.url, "https://b.example/10.ts");
+
+    // The next pass writes the rows: A's is pinned, B's keeps its own verdict.
+    let stream_a = stream_of("Provider A", "https://a.example/10.ts");
+    let stream_b = stream_of("Provider B", "https://b.example/10.ts");
+    on_playlist_loaded_batch(&settings, "Provider A", batch(2, 0, 1), &stream_a).expect("the hook succeeds");
+    on_playlist_loaded_batch(&settings, "Provider B", batch(2, 0, 1), &stream_b).expect("the hook succeeds");
+    let report_a = matches::load("Provider A").expect("the report reads").expect("the report exists");
+    assert_eq!(report_a.streams[0].match_method.as_deref(), Some("user_corrected"));
+    assert_eq!(report_a.streams[0].category, MatchCategory::Filtered);
+    let report_b = matches::load("Provider B").expect("the report reads").expect("the report exists");
+    assert_ne!(report_b.streams[0].match_method.as_deref(), Some("user_corrected"));
+    assert_eq!(report_b.streams[0].category, MatchCategory::Matched);
+    assert_eq!(report_b.streams[0].event_id.as_deref(), Some("evt-1"));
+}
+
+#[test]
+fn the_reconcile_reads_the_data_of_an_input_requested_in_another_spelling() {
+    mock::reset();
+    mock::set_now(NOW);
+    seed_event(NOW + 1800);
+    let settings = base_settings("");
+    on_playlist_loaded(&settings, "Provider A", &two_streams()).expect("the hook succeeds");
+
+    let mut lower = request("Main TV");
+    lower.inputs = vec!["provider a".to_string()];
+    let result = reconcile(&settings, &lower).expect("the reconcile succeeds");
+    assert_eq!(result.channels.len(), 1, "the inventory and the report of `Provider A` are found");
+    assert_eq!(result.channels[0].value.url, "https://provider.example/10.ts");
+}
+
+#[test]
+fn a_new_pass_removes_the_cursors_of_batch_indexes_it_no_longer_has() {
+    use crate::pipeline::loaded::cursor_key;
+
+    mock::reset();
+    mock::set_now(NOW);
+    let settings = base_settings("");
+    let channels: Vec<Channel> = (0..3).map(feed).collect();
+    for index in 0..3 {
+        on_playlist_loaded_batch_with_limits(
+            &settings,
+            "Provider A",
+            batch(1, index, 3),
+            &channels,
+            1,
+            4,
+            INVENTORY_BUDGET_SECS,
+        )
+        .expect("the hook succeeds");
+    }
+    for index in 0..3 {
+        assert!(mock::kv_snapshot().contains_key(&cursor_key("Provider A", index)), "cursor {index} exists");
+    }
+
+    // The next pass has two calls: the cursor of batch 2 is gone, the others stay.
+    on_playlist_loaded_batch_with_limits(
+        &settings,
+        "Provider A",
+        batch(2, 0, 2),
+        &channels,
+        1,
+        4,
+        INVENTORY_BUDGET_SECS,
+    )
+    .expect("the hook succeeds");
+    let keys = mock::kv_snapshot();
+    assert!(keys.contains_key(&cursor_key("Provider A", 0)));
+    assert!(keys.contains_key(&cursor_key("Provider A", 1)));
+    assert!(!keys.contains_key(&cursor_key("Provider A", 2)), "the surplus cursor is removed");
+    assert!(
+        crate::state::registry::keys_with_prefix(&cursor_key("Provider A", 2)).is_empty(),
+        "its registry row is forgotten too"
+    );
 }

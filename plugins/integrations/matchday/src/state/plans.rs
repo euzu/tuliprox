@@ -6,7 +6,7 @@
 //! event is live keeps them from here until the event ends.
 
 use super::{chunk, key_part};
-use crate::lifecycle::{identity::FeedSide, PreviousChannel};
+use crate::lifecycle::{identity::FeedSide, PreviousChannel, PreviousMember};
 use serde::{Deserialize, Serialize};
 use tuliprox_plugin_sdk::prelude::*;
 
@@ -66,7 +66,11 @@ impl StoredChannel {
             feed_team_id: self.feed_team_id.clone(),
             number: self.number,
             locked: self.locked,
-            members: self.members.iter().map(|member| member.stream_key.clone()).collect(),
+            members: self
+                .members
+                .iter()
+                .map(|member| PreviousMember { input: member.input.clone(), stream_key: member.stream_key.clone() })
+                .collect(),
             create_at_unix: self.create_at_unix,
             end_at_unix: self.end_at_unix,
             delete_at_unix: self.delete_at_unix,
@@ -257,7 +261,10 @@ mod tests {
         );
         let previous = loaded.previous();
         assert_eq!(previous.len(), 1);
-        assert_eq!(previous[0].members, ["10"]);
+        assert_eq!(
+            previous[0].members,
+            [PreviousMember { input: "Provider A".to_string(), stream_key: "10".to_string() }]
+        );
         assert_eq!(previous[0].number, Some(101));
         assert_eq!(loaded.channel("matchday-event-1").map(|channel| channel.event_id.as_str()), Some("evt-1"));
     }

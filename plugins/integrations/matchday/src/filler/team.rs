@@ -1,8 +1,8 @@
 //! Team-channel filler: pregame, postgame and idle around a schedule.
 
 use super::{
-    event_end_unix, event_programme_start, is_event_postponed,
-    time_blocks::{create_filler_chunks, crosses_midnight, day_start, local_naive, shift, unix_from_local_after},
+    event_end_unix, is_event_postponed,
+    time_blocks::{crosses_midnight, day_start, filler_chunks_unix, shift},
     FillerConfig, FillerOptions, FillerType, Programme, POSTPONED_LABEL,
 };
 use crate::{
@@ -158,12 +158,39 @@ impl FillerGenerator {
             }
         }
 
+        let first_game = day_events.first().copied();
+        let last_game = day_events.last().copied();
+
+        // The hours a capped pregame block leaves empty stay in the guide: the game
+        // programme starts at its kickoff, so nothing else covers them.
+        if self.config.idle_enabled && self.config.pregame_enabled {
+            if let Some(first) = first_game {
+                let pregame_start = self.pregame_start(skip_pregame_until, first.start_unix);
+                if skip_pregame_until < pregame_start {
+                    let context = self.build_context(team_config, team_stats, Some(first), last_past, None);
+                    programmes.extend(self.create_programmes(
+                        tz,
+                        skip_pregame_until,
+                        pregame_start,
+                        FillerType::Idle,
+                        &context,
+                        channel_id,
+                        false,
+                        last_past,
+                        Some(first),
+                    ));
+                }
+            }
+        }
+
         if self.config.pregame_enabled {
-            let Some(first) = day_events.first().copied() else {
+            let Some(first) = first_game else {
                 return programmes;
             };
-            let pregame_start = skip_pregame_until;
-            let pregame_end = event_programme_start(first, self.options.pregame_buffer_minutes);
+            // The game programme starts at the event; the setting only caps how far
+            // back the pregame filler reaches.
+            let pregame_end = first.start_unix;
+            let pregame_start = self.pregame_start(skip_pregame_until, pregame_end);
             if pregame_start < pregame_end {
                 let context = self.build_context(team_config, team_stats, Some(first), last_past, Some(first));
                 programmes.extend(self.create_programmes(
@@ -181,18 +208,18 @@ impl FillerGenerator {
         }
 
         if self.config.postgame_enabled {
-            let Some(last) = day_events.last().copied() else {
+            let Some(last) = last_game else {
                 return programmes;
             };
             let postgame_start = self.estimate_end(last, tz);
-            if !crosses_midnight(last.start_unix, postgame_start, tz) && postgame_start < day_end_unix {
-                let next_game =
-                    day_events.iter().find(|event| event.start_unix > last.start_unix).copied().or(next_future);
+            let postgame_end = self.postgame_end(postgame_start, day_end_unix);
+            let next_game = day_events.iter().find(|event| event.start_unix > last.start_unix).copied().or(next_future);
+            if !crosses_midnight(last.start_unix, postgame_start, tz) && postgame_start < postgame_end {
                 let context = self.build_context(team_config, team_stats, next_game, Some(last), Some(last));
                 programmes.extend(self.create_programmes(
                     tz,
                     postgame_start,
-                    day_end_unix,
+                    postgame_end,
                     FillerType::Postgame,
                     &context,
                     channel_id,
@@ -200,9 +227,44 @@ impl FillerGenerator {
                     Some(last),
                     next_game,
                 ));
+                // The hours a capped postgame block leaves empty stay in the guide.
+                if self.config.idle_enabled && postgame_end < day_end_unix {
+                    let context = self.build_context(team_config, team_stats, next_game, Some(last), None);
+                    programmes.extend(self.create_programmes(
+                        tz,
+                        postgame_end,
+                        day_end_unix,
+                        FillerType::Idle,
+                        &context,
+                        channel_id,
+                        false,
+                        Some(last),
+                        next_game,
+                    ));
+                }
             }
         }
         programmes
+    }
+
+    /// The instant a pregame block starts: the window it may use, capped to the
+    /// configured minutes before the kickoff.
+    fn pregame_start(&self, from_unix: i64, kickoff: i64) -> i64 {
+        if self.options.pregame_buffer_minutes > 0 {
+            from_unix.max(kickoff.saturating_sub(self.options.pregame_buffer_minutes.saturating_mul(60)))
+        } else {
+            from_unix
+        }
+    }
+
+    /// The instant a postgame block ends: the window it may use, capped to the
+    /// configured minutes after the game's end.
+    fn postgame_end(&self, game_end: i64, day_end: i64) -> i64 {
+        if self.options.postgame_buffer_minutes > 0 {
+            day_end.min(game_end.saturating_add(self.options.postgame_buffer_minutes.saturating_mul(60)))
+        } else {
+            day_end
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -224,24 +286,30 @@ impl FillerGenerator {
         if let Some(previous) = prev_day_last {
             let previous_end = self.estimate_end(previous, tz);
             if previous_end > day_start_unix {
+                // The game programme of the previous day spans the hours up to the
+                // game's end, so this day's postgame starts after it.
+                filler_start = previous_end;
                 if self.options.midnight_crossover_mode == super::MidnightCrossover::Postgame
                     && self.config.postgame_enabled
                 {
-                    let context =
-                        self.build_context(team_config, team_stats, next_future, Some(previous), Some(previous));
-                    programmes.extend(self.create_programmes(
-                        tz,
-                        day_start_unix,
-                        previous_end.min(day_end_unix),
-                        FillerType::Postgame,
-                        &context,
-                        channel_id,
-                        false,
-                        Some(previous),
-                        next_future,
-                    ));
+                    let postgame_end = self.postgame_end(previous_end, day_end_unix);
+                    if previous_end < postgame_end {
+                        let context =
+                            self.build_context(team_config, team_stats, next_future, Some(previous), Some(previous));
+                        programmes.extend(self.create_programmes(
+                            tz,
+                            previous_end,
+                            postgame_end,
+                            FillerType::Postgame,
+                            &context,
+                            channel_id,
+                            false,
+                            Some(previous),
+                            next_future,
+                        ));
+                        filler_start = postgame_end;
+                    }
                 }
-                filler_start = previous_end;
             }
         }
 
@@ -277,10 +345,7 @@ impl FillerGenerator {
         last_event: Option<&Event>,
         next_event: Option<&Event>,
     ) -> Vec<Programme> {
-        let (Some(start), Some(end)) = (local_naive(tz, start_unix), local_naive(tz, end_unix)) else {
-            return Vec::new();
-        };
-        let chunks = create_filler_chunks(start, end);
+        let chunks = filler_chunks_unix(tz, start_unix, end_unix);
         if chunks.is_empty() {
             return Vec::new();
         }
@@ -295,18 +360,7 @@ impl FillerGenerator {
             };
 
         let mut programmes = Vec::new();
-        let mut previous_unix = start_unix;
-        for (chunk_start, chunk_end) in chunks {
-            let Some(start) = unix_from_local_after(tz, chunk_start, previous_unix) else {
-                continue;
-            };
-            let Some(stop) = unix_from_local_after(tz, chunk_end, start) else {
-                continue;
-            };
-            if stop <= start {
-                continue;
-            }
-            previous_unix = stop;
+        for (start, stop) in chunks {
             let mut title = resolver.resolve(&template.title, context);
             let mut description = String::new();
             for candidate in template.description.iter().chain(template.description_fallbacks.iter()) {

@@ -59,17 +59,24 @@ pub const TTL_RANKINGS_SECS: u32 = 6 * 3600;
 #[must_use]
 pub fn key(league: &str, day: i64) -> String { format!("events:{}:{day}", league.trim()) }
 
-/// The cache key of one team's schedule.
+/// The cache key of one team's schedule. The id is a provider id, so it goes
+/// through [`crate::state::key_part`]: a value with a `:` or a control character
+/// cannot name another key.
 #[must_use]
-pub fn team_key(league: &str, team_id: &str) -> String { format!("team:{}:{}", league.trim(), team_id.trim()) }
+pub fn team_key(league: &str, team_id: &str) -> String {
+    format!("team:{}:{}", league.trim(), crate::state::key_part(team_id))
+}
 
 /// The cache key of one league's team list.
 #[must_use]
 pub fn team_list_key(league: &str) -> String { format!("teams:{}", league.trim()) }
 
-/// The cache key of one team's season statistics.
+/// The cache key of one team's season statistics. The id is a provider id, so it
+/// goes through [`crate::state::key_part`].
 #[must_use]
-pub fn stats_key(league: &str, team_id: &str) -> String { format!("stats:{}:{}", league.trim(), team_id.trim()) }
+pub fn stats_key(league: &str, team_id: &str) -> String {
+    format!("stats:{}:{}", league.trim(), crate::state::key_part(team_id))
+}
 
 /// The cache key of one league's poll rankings.
 #[must_use]
@@ -337,13 +344,37 @@ fn configured_leagues(leagues: &[String], league: &str) -> bool {
     leagues.iter().any(|code| code.eq_ignore_ascii_case(league))
 }
 
+/// The widest day window a run reads. A window beyond it comes from a failed
+/// date shift, not from a configuration.
+const MAX_WINDOW_DAYS: i64 = 400;
+
+/// The calendar day keys from `from_day` to `to_day`, inclusive.
+///
+/// A `YYYYMMDD` key is a date, not a count: `20261231 + 1` is no date at all and
+/// the difference of two keys is not a number of days. Walking the keys as
+/// integers skips every month boundary and yields the whole year boundary
+/// window empty, so the days are stepped through the calendar instead. A bound
+/// that names no date, or a window wider than [`MAX_WINDOW_DAYS`], yields no
+/// day.
+fn day_keys(from_day: i64, to_day: i64) -> Vec<i64> {
+    let (Some(from), Some(to)) = (time::date_of_key(from_day), time::date_of_key(to_day)) else {
+        return Vec::new();
+    };
+    let span = (to - from).num_days();
+    if !(0..=MAX_WINDOW_DAYS).contains(&span) {
+        return Vec::new();
+    }
+    (0..=span).filter_map(|offset| time::shift(from, offset).map(time::key_of)).collect()
+}
+
 /// The teams whose statistics a run refreshes: the teams of the cached events
 /// of `leagues` in the day window, the configured teams, and the opponents named
 /// in the configured teams' cached schedules. The refresh fills exactly these
 /// and the sweep keeps exactly these relevant.
 ///
-/// A window that is not a plausible number of days reaches only the configured
-/// teams: a failed date shift makes the bounds meaningless.
+/// A window that names no calendar day, or spans more than [`MAX_WINDOW_DAYS`],
+/// reaches only the configured teams: a failed date shift makes the bounds
+/// meaningless.
 #[must_use]
 pub fn stats_teams(
     leagues: &[String],
@@ -352,12 +383,11 @@ pub fn stats_teams(
     teams: &[(String, String)],
 ) -> BTreeSet<crate::stats::TeamRef> {
     let mut relevant = BTreeSet::new();
-    if to_day.saturating_sub(from_day) <= 400 {
-        for league in leagues {
-            for day in from_day..=to_day {
-                let Some(events) = load(league, day) else { continue };
-                relevant.extend(crate::stats::teams_in_events(&events));
-            }
+    let days = day_keys(from_day, to_day);
+    for league in leagues {
+        for day in &days {
+            let Some(events) = load(league, *day) else { continue };
+            relevant.extend(crate::stats::teams_in_events(&events));
         }
     }
     for (league, team_id) in teams {
@@ -375,8 +405,15 @@ pub fn stats_teams(
 /// that is expired and outside `from_day ..= to_day` or of a league that is no
 /// longer configured, a team schedule or team list that is expired and no
 /// longer configured, and team statistics whose team no longer appears in the
-/// configured events or team channels. `Ok` is the number of keys removed.
+/// configured events or team channels. A league that only a configured team
+/// names is configured: its team list, statistics and poll belong to that team
+/// channel. `Ok` is the number of keys removed.
 pub fn sweep(from_day: i64, to_day: i64, leagues: &[String], teams: &[(String, String)]) -> Result<usize, String> {
+    // A `teams[]` entry names a league the global list need not repeat.
+    let configured = |league: &str| {
+        configured_leagues(leagues, league)
+            || teams.iter().any(|(code, _)| code.trim().eq_ignore_ascii_case(league.trim()))
+    };
     let entries = registry();
     let relevant_teams: BTreeSet<(String, String)> =
         if entries.iter().any(|entry| matches!(entry, CacheRef::Stats { .. })) {
@@ -391,28 +428,21 @@ pub fn sweep(from_day: i64, to_day: i64, leagues: &[String], teams: &[(String, S
     let mut removed = 0usize;
     for entry in entries {
         let (key, within, present) = match &entry {
-            CacheRef::Day { league, day } => (
-                key(league, *day),
-                configured_leagues(leagues, league) && *day >= from_day && *day <= to_day,
-                is_present(league, *day),
-            ),
+            CacheRef::Day { league, day } => {
+                (key(league, *day), configured(league) && *day >= from_day && *day <= to_day, is_present(league, *day))
+            }
             CacheRef::TeamSchedule { league, team } => (
                 team_key(league, team),
                 teams.iter().any(|(code, id)| code.eq_ignore_ascii_case(league) && id.eq_ignore_ascii_case(team)),
                 is_team_schedule_present(league, team),
             ),
-            CacheRef::Teams { league } => {
-                (team_list_key(league), configured_leagues(leagues, league), is_teams_present(league))
-            }
+            CacheRef::Teams { league } => (team_list_key(league), configured(league), is_teams_present(league)),
             CacheRef::Stats { league, team } => (
                 stats_key(league, team),
-                configured_leagues(leagues, league)
-                    && relevant_teams.contains(&(league.to_ascii_lowercase(), team.clone())),
+                configured(league) && relevant_teams.contains(&(league.to_ascii_lowercase(), team.clone())),
                 is_team_stats_present(league, team),
             ),
-            CacheRef::Rankings { league } => {
-                (rankings_key(league), configured_leagues(leagues, league), is_rankings_present(league))
-            }
+            CacheRef::Rankings { league } => (rankings_key(league), configured(league), is_rankings_present(league)),
         };
         let expired = header(&key).is_none_or(|header| expired(&header.meta));
         let drop = !present || (expired && !within);
@@ -821,5 +851,62 @@ mod tests {
         assert_eq!(sweep(20261128, 20261130, &["college-football".to_string()], &[]).expect("the sweep runs"), 1);
         assert!(is_rankings_present("college-football"), "the configured league's poll stays");
         assert!(!is_rankings_present("nba"), "the unconfigured league's poll is gone");
+    }
+
+    #[test]
+    fn a_day_window_is_walked_through_the_calendar() {
+        assert_eq!(day_keys(20261130, 20261202), [20261130, 20261201, 20261202], "20261132 does not exist");
+        assert_eq!(
+            day_keys(20261228, 20270103),
+            [20261228, 20261229, 20261230, 20261231, 20270101, 20270102, 20270103],
+            "a year boundary is a week, not 875 keys"
+        );
+        assert!(day_keys(20270103, 20261228).is_empty(), "a reversed window holds no day");
+        assert!(day_keys(i64::MIN, 20270103).is_empty(), "a bound that is no date holds no day");
+        assert!(day_keys(20261228, 20361228).is_empty(), "a window beyond the bound is no window");
+    }
+
+    #[test]
+    fn the_statistics_of_a_window_across_a_year_boundary_are_read() {
+        mock::reset();
+        mock::set_now(8_800_000);
+        let mut first = event("a", 1, StatusState::Scheduled);
+        first.home.id = "12".to_string();
+        first.away.id = "8".to_string();
+        store("nfl", 20261231, &[first], TTL_SCHEDULE_SECS).expect("the day is cached");
+        let mut second = event("b", 2, StatusState::Scheduled);
+        second.home.id = "61".to_string();
+        second.away.id = "99".to_string();
+        store("nfl", 20270101, &[second], TTL_SCHEDULE_SECS).expect("the day is cached");
+
+        let teams = stats_teams(&["nfl".to_string()], 20261228, 20270103, &[]);
+        let ids: Vec<&str> = teams.iter().map(|reference| reference.team_id.as_str()).collect();
+        assert_eq!(ids, ["12", "61", "8", "99"], "both sides of the year boundary name their teams");
+    }
+
+    #[test]
+    fn the_sweep_keeps_the_keys_of_a_league_a_configured_team_names() {
+        mock::reset();
+        mock::set_now(8_900_000);
+        let stats = TeamStats { record: "10-7".to_string(), ..TeamStats::default() };
+        store_teams("nfl", &[team("8", "Detroit Lions")], TTL_TEAM_INFO_SECS).expect("the list is cached");
+        store_rankings("nfl", &BTreeMap::new(), TTL_RANKINGS_SECS).expect("the poll is cached");
+        store_team_stats("nfl", "8", Some(&stats), TTL_TEAM_STATS_SECS).expect("the record is cached");
+        mock::advance(i64::from(TTL_TEAM_INFO_SECS));
+
+        // No league is in `leagues`; the configured team is the only reference.
+        let configured = vec![("nfl".to_string(), "8".to_string())];
+        assert_eq!(sweep(20261128, 20261130, &[], &configured).expect("the sweep runs"), 0);
+        assert!(is_teams_present("nfl"), "the team list of the team's league stays");
+        assert!(is_rankings_present("nfl"), "its poll stays");
+        assert!(is_team_stats_present("nfl", "8"), "its record stays");
+    }
+
+    #[test]
+    fn a_provider_id_with_a_key_separator_cannot_name_another_key() {
+        assert_eq!(team_key("nfl", "8"), "team:nfl:8", "a provider id is unchanged");
+        assert_eq!(stats_key(" nfl ", " 8 "), "stats:nfl:8");
+        assert_eq!(team_key("nfl", "8:12"), "team:nfl:8_12");
+        assert_eq!(stats_key("nfl", "8:12"), "stats:nfl:8_12", "the separator of the key is out of reach");
     }
 }

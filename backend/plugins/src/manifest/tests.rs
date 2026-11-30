@@ -183,6 +183,7 @@ fn the_full_example_parses_into_typed_fields() {
         [RpcExport {
             name: "get-fixtures".to_string(),
             kind: RpcKind::Read,
+            audience: RpcAudience::Admin,
             mcp: true,
             description: Some("Upcoming fixtures for the tracked leagues".to_string()),
             input_schema: Some("rpc/get-fixtures.schema.json".to_string()),
@@ -500,6 +501,46 @@ fn destructive_is_only_allowed_on_a_write_export() {
     );
     // A read export that says `destructive: false` is fine.
     assert!(parse(&with(&format!("{hook}    - {{ name: ping, kind: read, destructive: false }}\n"))).is_ok());
+}
+
+#[test]
+fn a_player_export_is_read_only_schema_checked_and_never_an_mcp_tool() {
+    let hook = "hooks: [rpc.call]\nui:\n  rpc_exports:\n";
+    // Without `audience` an export stays the admin's.
+    let manifest = parse(&with(&format!("{hook}    - {{ name: ping, kind: read }}\n"))).unwrap();
+    assert_eq!(manifest.ui.rpc_exports[0].audience, RpcAudience::Admin);
+
+    // A complete player export is accepted.
+    let manifest = parse(&with(&format!(
+        "{hook}    - {{ name: get-player-events, kind: read, audience: player, mcp: false, input_schema: rpc/in.json }}\n"
+    )))
+    .unwrap();
+    assert_eq!(manifest.ui.rpc_exports[0].audience, RpcAudience::Player);
+
+    assert_problem(
+        &with(&format!("{hook}    - {{ name: bump, kind: write, audience: player, input_schema: rpc/in.json }}\n")),
+        "`audience: player` requires `kind: read`",
+    );
+    assert_problem(
+        &with(&format!("{hook}    - {{ name: ping, kind: read, audience: player }}\n")),
+        "`input_schema` is required for `audience: player`",
+    );
+    assert_problem(
+        &with(&format!(
+            "{hook}    - {{ name: ping, kind: read, audience: player, mcp: true, input_schema: rpc/in.json }}\n"
+        )),
+        "`audience: player` requires `mcp: false`",
+    );
+    assert_problem(
+        &with(&format!(
+            "{hook}    - {{ name: ping, kind: read, audience: player, input_scoped: true, input_schema: rpc/in.json }}\n"
+        )),
+        "`audience: player` is not allowed together with `input_scoped`",
+    );
+    assert_problem(
+        &with(&format!("{hook}    - {{ name: ping, kind: read, audience: everyone }}\n")),
+        "audience `everyone` is not one of admin, player",
+    );
 }
 
 #[test]

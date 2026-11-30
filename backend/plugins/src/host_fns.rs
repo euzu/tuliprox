@@ -155,6 +155,62 @@ impl host_v1_1::Host for HostState {
     }
 }
 
+/// At most this many distinct target names one request may carry.
+const MAX_REQUEST_TARGETS: usize = 64;
+/// The longest target name, in bytes, one request may carry.
+const MAX_TARGET_NAME_BYTES: usize = 256;
+/// The longest target list, in characters, written to the log line.
+const MAX_LOGGED_TARGET_CHARS: usize = 512;
+
+/// Reject a target name longer than [`MAX_TARGET_NAME_BYTES`] and keep at most
+/// [`MAX_REQUEST_TARGETS`] distinct names, compared case-insensitively.
+fn normalize_update_targets(targets: Vec<String>) -> Result<Vec<String>, String> {
+    let mut normalized: Vec<String> = Vec::with_capacity(targets.len().min(MAX_REQUEST_TARGETS));
+    let mut seen = std::collections::HashSet::new();
+    for target in targets {
+        if target.len() > MAX_TARGET_NAME_BYTES {
+            return Err(unknown_target(&target));
+        }
+        if !seen.insert(target.to_lowercase()) {
+            continue;
+        }
+        if normalized.len() >= MAX_REQUEST_TARGETS {
+            return Err(unknown_target(&target));
+        }
+        normalized.push(target);
+    }
+    Ok(normalized)
+}
+
+/// `unknown-target:<name>`, with the echoed name cut to [`MAX_TARGET_NAME_BYTES`].
+fn unknown_target(name: &str) -> String {
+    let mut truncated = String::new();
+    let mut bytes = 0_usize;
+    for ch in name.chars() {
+        let width = ch.len_utf8();
+        if bytes.saturating_add(width) > MAX_TARGET_NAME_BYTES {
+            break;
+        }
+        truncated.push(ch);
+        bytes += width;
+    }
+    format!("unknown-target:{truncated}")
+}
+
+/// The accepted targets for the log line, cut to [`MAX_LOGGED_TARGET_CHARS`].
+fn logged_update_targets(targets: &[String]) -> String {
+    if targets.is_empty() {
+        return "*".to_string();
+    }
+    let joined = targets.join(", ");
+    let mut chars = joined.chars();
+    let mut capped: String = chars.by_ref().take(MAX_LOGGED_TARGET_CHARS).collect();
+    if chars.next().is_some() {
+        capped.push('…');
+    }
+    capped
+}
+
 #[allow(clippy::unused_async_trait_impl)]
 impl host_v1_2::Host for HostState {
     async fn request_playlist_update(&mut self, targets: Vec<String>) -> Result<String, String> {
@@ -165,10 +221,11 @@ impl host_v1_2::Host for HostState {
         let Some(handler) = env.host.request_playlist_update.clone() else {
             return Err("unavailable".to_string());
         };
+        let targets = normalize_update_targets(targets)?;
         let Some(reservation) = env.host.playlist_updates.try_reserve(&env.id) else {
             return Err("rate-limited".to_string());
         };
-        let logged = if targets.is_empty() { "*".to_string() } else { targets.join(", ") };
+        let logged = logged_update_targets(&targets);
         let request = PlaylistUpdateRequest { plugin_id: Arc::clone(&env.id), targets };
         match handler(request) {
             Ok(run_id) => {
@@ -332,6 +389,46 @@ mod tests {
         assert_eq!(first.request_playlist_update(vec![]).await, Err("busy".to_string()));
         let mut second = HostState::new(rejected, 1 << 20);
         assert_eq!(second.request_playlist_update(vec![]).await, Err("busy".to_string()), "a rejection frees the slot");
+    }
+
+    #[tokio::test]
+    async fn request_playlist_update_deduplicates_and_caps_targets_without_consuming_the_slot() {
+        use std::sync::Mutex;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let capability = Capabilities { playlist_write: true, ..Capabilities::default() };
+        let seen: Arc<Mutex<Vec<Vec<String>>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_handler = Arc::clone(&seen);
+        let handler: RequestPlaylistUpdate = Arc::new(move |request| {
+            seen_handler.lock().expect("seen").push(request.targets);
+            Ok("run-ok".to_string())
+        });
+        let env = update_env(dir.path(), capability, vec![PluginHook::ManagedChannels], Some(handler));
+
+        // More than 64 targets is refused before the handler or limiter runs.
+        let too_many: Vec<String> = (0..65).map(|i| format!("Target-{i}")).collect();
+        let mut state = HostState::new(Arc::clone(&env), 1 << 20);
+        assert_eq!(state.request_playlist_update(too_many).await, Err("unknown-target:Target-64".to_string()));
+        assert_eq!(seen.lock().expect("seen").len(), 0);
+
+        // A name over 256 bytes is refused without echoing the full name or consuming the slot.
+        let too_long = "x".repeat(257);
+        let err = state.request_playlist_update(vec![too_long]).await.unwrap_err();
+        assert_eq!(err, format!("unknown-target:{}", "x".repeat(256)));
+        assert_eq!(seen.lock().expect("seen").len(), 0);
+
+        // Exactly 64 targets with a 256-byte name and case-insensitive duplicates succeeds and deduplicates.
+        let max_name = "a".repeat(256);
+        let mut mixed =
+            vec!["TV".to_string(), "tv".to_string(), "Radio".to_string(), "RADIO".to_string(), max_name.clone()];
+        mixed.extend((0..59).map(|i| format!("T-{i}")));
+        assert_eq!(mixed.len(), 64);
+        assert_eq!(state.request_playlist_update(mixed).await, Ok("run-ok".to_string()));
+
+        let recorded = seen.lock().expect("seen");
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].len(), 62);
+        assert_eq!(&recorded[0][..3], ["TV", "Radio", max_name.as_str()]);
     }
 
     #[tokio::test]

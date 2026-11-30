@@ -109,6 +109,10 @@ pub fn store_meta<T: Serialize + ?Sized>(base: &str, value: &T, meta: Meta) -> R
     let generation = generation_of(&bytes);
     let parts = parts_of(&bytes);
     let previous = read_index(base)?;
+    // The generation the committed index names. Its parts are the live value: an
+    // attempt that stores the same content again writes over byte-identical
+    // slices, so a write of this store that fails must never drop them.
+    let committed = previous.as_ref().map(|index| index.generation.as_str());
     // A marker left by a store that never reached its index. It is read before this
     // store names its own generation; the sweep waits for the index write below.
     let abandoned = read_pending(base);
@@ -120,30 +124,39 @@ pub fn store_meta<T: Serialize + ?Sized>(base: &str, value: &T, meta: Meta) -> R
         let end = start.saturating_add(CHUNK_BUDGET).min(bytes.len());
         let slice = bytes.get(start..end).unwrap_or_default();
         if let Err(err) = kv::set(&chunk_key(base, &generation, part), slice) {
-            // The index still names the previous generation; this attempt's parts
-            // would only count against the quota.
-            drop_parts(base, &generation, part);
+            drop_attempt(base, &generation, part, committed);
             return Err(err.to_string());
         }
     }
     let index = Index { generation: generation.clone(), parts, bytes: bytes.len() as u64, meta };
     if let Err(err) = kv::set_json(base, &index) {
-        drop_parts(base, &generation, parts);
+        // The index still names the previous generation, so this attempt's parts
+        // only count against the quota.
+        drop_attempt(base, &generation, parts, committed);
         return Err(err.to_string());
     }
     if let Some(previous) = previous.as_ref().filter(|previous| previous.generation != generation) {
         drop_chunks(base, previous);
     }
-    // The parts the abandoned marker names are garbage unless a concurrent store
-    // committed that generation; the index is read again here to tell the two apart.
+    // The parts the abandoned marker names are garbage unless the store that named
+    // them committed; the index read before this store's writes tells the two apart.
     if let Some(abandoned) = abandoned.filter(|pending| pending.generation != generation) {
-        let committed = read_index(base)?.is_some_and(|index| index.generation == abandoned.generation);
-        if !committed {
+        if committed != Some(abandoned.generation.as_str()) {
             drop_parts(base, &abandoned.generation, abandoned.parts);
         }
     }
     clear_pending(base, &generation);
     Ok(())
+}
+
+/// Drops the parts a failed attempt wrote, unless they are the generation the
+/// committed index names: that generation is the live value, and an attempt that
+/// stored the same content wrote over its slices.
+fn drop_attempt(base: &str, generation: &str, written: u32, committed: Option<&str>) {
+    if committed == Some(generation) {
+        return;
+    }
+    drop_parts(base, generation, written);
 }
 
 fn read_pending(base: &str) -> Option<Pending> {
@@ -421,5 +434,32 @@ mod tests {
         store("wide", &vec![2u8; 16]).expect("the retry fits");
         assert!(!mock::kv_snapshot().contains_key(&pending_key("wide")));
         assert_eq!(load::<Vec<u8>>("wide").expect("the value reads"), Some(vec![2u8; 16]));
+    }
+
+    #[test]
+    fn a_failed_write_of_the_committed_generation_keeps_its_parts() {
+        mock::reset();
+        mock::set_now(7_500);
+        let value = vec![1u8; MAX_VALUE_BYTES + 64];
+        store("key", &value).expect("the split value is stored");
+        let index = header("key").expect("the index reads").expect("the index exists");
+
+        // A store of the same content writes byte-identical slices over the live
+        // parts; a write that fails must leave them alone.
+        drop_attempt("key", &index.generation, index.parts, Some(&index.generation));
+        assert_eq!(part_keys("key").len() as u32, index.parts, "every committed part survives");
+        assert_eq!(load::<Vec<u8>>("key").expect("the value reads"), Some(value));
+
+        // The parts of another generation are this attempt's garbage and go.
+        for part in 0..index.parts {
+            kv::set(&chunk_key("key", "deadbeefdeadbeef", part), b"[]").expect("the part is written");
+        }
+        drop_attempt("key", "deadbeefdeadbeef", index.parts, Some(&index.generation));
+        assert!(
+            !part_keys("key").iter().any(|key| key.contains("deadbeefdeadbeef")),
+            "an uncommitted generation is dropped: {:?}",
+            part_keys("key")
+        );
+        assert_eq!(part_keys("key").len() as u32, index.parts, "the committed parts stay");
     }
 }

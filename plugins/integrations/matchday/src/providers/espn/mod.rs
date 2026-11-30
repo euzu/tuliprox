@@ -6,14 +6,18 @@
 //! any request is made, so an unknown code fails fast instead of 404ing later.
 
 pub mod client;
+pub mod mma;
 pub mod parse;
+pub mod tennis;
+pub mod tournament;
 
 use crate::{
     leagues,
-    model::{Event, Team, TeamStats},
+    model::{Event, EventType, Team, TeamStats},
 };
 use chrono_tz::Tz;
 pub use client::Client;
+use serde_json::Value;
 
 /// The provider id stored on every entity this module produces.
 pub const PROVIDER: &str = "espn";
@@ -40,6 +44,21 @@ impl std::fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+impl Error {
+    /// The instant the plugin-wide wait ends, when ESPN asked to slow down.
+    ///
+    /// A backoff is no failure of the call: the league and the request are fine,
+    /// and a later run fetches what this one skipped.
+    #[must_use]
+    pub fn backoff_until(&self) -> Option<i64> {
+        if let Self::Http(client::Error::Backoff { until }) = self {
+            Some(*until)
+        } else {
+            None
+        }
+    }
+}
+
 impl From<client::Error> for Error {
     fn from(err: client::Error) -> Self { Self::Http(err) }
 }
@@ -65,24 +84,32 @@ impl Provider {
     pub fn scoreboard(&self, league: &str, day: i64, tz: &Tz) -> Result<Vec<Event>, Error> {
         let route = self.route(league)?;
         let payload = self.client.scoreboard(&route.sport, &route.league, day)?;
-        Ok(parse::events(&payload, league, &route.sport, tz))
+        Ok(parse_scoreboard(&payload, league, &route.sport, day, tz))
     }
 
-    /// Every team of a league.
+    /// Every team of a league. A league without team endpoints answers an empty
+    /// list without a request.
     pub fn teams(&self, league: &str) -> Result<Vec<Team>, Error> {
         let route = self.route(league)?;
+        if team_endpoints_absent(&route) {
+            return Ok(Vec::new());
+        }
         let payload = self.client.teams(&route.sport, &route.league)?;
         Ok(parse::teams(&payload, league, &route.sport))
     }
 
-    /// A team's own schedule (past and future games).
+    /// A team's own schedule (past and future games). A league without team
+    /// endpoints answers an empty schedule.
     pub fn team_schedule(&self, league: &str, team_id: &str, tz: &Tz) -> Result<Vec<Event>, Error> {
         let route = self.route(league)?;
+        if team_endpoints_absent(&route) {
+            return Ok(Vec::new());
+        }
         let payload = self.client.team_schedule(&route.sport, &route.league, team_id)?;
         Ok(parse::events(&payload, league, &route.sport, tz))
     }
 
-    /// One event by id, or `None` when the provider has no summary for it.
+    /// One event by id, or `None` when the provider answers no event for it.
     pub fn summary(&self, league: &str, event_id: &str, tz: &Tz) -> Result<Option<Event>, Error> {
         let route = self.route(league)?;
         let payload = self.client.summary(&route.sport, &route.league, event_id)?;
@@ -93,8 +120,9 @@ impl Provider {
     /// team payload has no overall record row.
     pub fn team_stats(&self, league: &str, team_id: &str) -> Result<Option<TeamStats>, Error> {
         let route = self.route(league)?;
-        // A cricket team payload carries no record; the request would be wasted.
-        if route.sport == "cricket" {
+        // A card, racing, tennis or cricket league has no per-team payload, so the
+        // request would only be refused.
+        if team_endpoints_absent(&route) {
             return Ok(None);
         }
         let payload = self.client.team(&route.sport, &route.league, team_id)?;
@@ -115,6 +143,46 @@ impl Provider {
     fn route(&self, league: &str) -> Result<leagues::Route, Error> {
         leagues::route(league).ok_or_else(|| Error::UnknownLeague(league.trim().to_string()))
     }
+}
+
+/// One scoreboard payload parsed with the parser the league's event type and
+/// sport select.
+///
+/// A fight card reads its bouts from every competition, a racing weekend its
+/// sessions, tennis expands to one event per match on `day`, and every other
+/// event-typed league is a tournament with a placeholder competitor. A
+/// team-vs-team league keeps the scoreboard parser.
+#[must_use]
+pub fn parse_scoreboard(payload: &Value, league: &str, sport: &str, day: i64, tz: &Tz) -> Vec<Event> {
+    let event_type = leagues::get(league).map_or(EventType::TeamVsTeam, |row| row.event_type);
+    match event_type {
+        EventType::EventCard => mma::events(payload, league, sport),
+        EventType::Event => match sport {
+            "racing" => tournament::racing_events(payload, league, sport),
+            "tennis" => tennis::events(payload, league, sport, day),
+            _ => tournament::tournament_events(payload, league, sport),
+        },
+        EventType::TeamVsTeam => parse::events(payload, league, sport, tz),
+    }
+}
+
+/// Whether a league has no per-team endpoints: `/teams/{id}` and
+/// `/teams/{id}/schedule` answer 400 or 404 there. A card, racing or tennis event
+/// carries synthetic competitor ids and a cricket panel carries no record, so
+/// the requests are never spent. The answer comes from the built-in league
+/// table's sport and event type. `/summary` is no team endpoint: it takes an
+/// event id and answers for those leagues too.
+#[must_use]
+pub fn team_endpoints_absent(route: &leagues::Route) -> bool {
+    if matches!(route.sport.as_str(), "mma" | "racing" | "tennis" | "cricket") {
+        return true;
+    }
+    leagues::all().iter().any(|league| {
+        league.event_type != crate::model::EventType::TeamVsTeam
+            && league.provider_league_id.split_once('/').is_some_and(|(sport, slug)| {
+                sport.eq_ignore_ascii_case(&route.sport) && slug.eq_ignore_ascii_case(&route.league)
+            })
+    })
 }
 
 #[cfg(test)]
@@ -200,6 +268,19 @@ mod tests {
     }
 
     #[test]
+    fn a_backoff_reaches_the_caller_unchanged() {
+        mock::reset();
+        mock::set_now(1_795_953_600);
+        mock::http_respond(http::Method::Get, &format!("{BASE}/football/nfl/teams?limit=1000"), 429, "");
+        let provider = Provider::new(BASE);
+
+        let err = provider.teams("nfl").expect_err("the fake espn answers a 429");
+        assert_eq!(err, Error::Http(client::Error::Backoff { until: 1_795_953_900 }));
+        assert_eq!(err.backoff_until(), Some(1_795_953_900));
+        assert_eq!(err.to_string(), "espn asked to slow down; next request after 1795953900");
+    }
+
+    #[test]
     fn a_team_record_is_fetched_from_the_team_path() {
         mock::reset();
         mock::http_respond(
@@ -257,6 +338,30 @@ mod tests {
     }
 
     #[test]
+    fn a_card_racing_or_tennis_league_skips_its_team_endpoints() {
+        mock::reset();
+        let provider = Provider::new(BASE);
+        for league in ["ufc", "pfl", "f1", "indycar", "atp", "wta"] {
+            assert_eq!(provider.team_stats(league, "1"), Ok(None), "{league}");
+            assert_eq!(provider.team_schedule(league, "1", &utc()), Ok(Vec::new()), "{league}");
+            assert_eq!(provider.teams(league), Ok(Vec::new()), "{league}");
+        }
+        assert!(mock::http_requests().is_empty(), "a synthetic id is never put in a URL");
+    }
+
+    #[test]
+    fn a_card_league_summary_is_requested_by_its_event_id() {
+        mock::reset();
+        let url = format!("{BASE}/mma/ufc/summary?event=600049178");
+        mock::http_respond(http::Method::Get, &url, 200, r#"{"header": {"competitions": []}}"#);
+        let provider = Provider::new(BASE);
+
+        assert_eq!(provider.summary("ufc", "600049178", &utc()), Ok(None));
+        let urls: Vec<String> = mock::http_requests().iter().map(|request| request.url().to_string()).collect();
+        assert_eq!(urls, [url], "a summary takes an event id, so it is asked for a card league too");
+    }
+
+    #[test]
     fn the_team_schedule_and_summary_are_parsed_from_their_endpoints() {
         mock::reset();
         mock::http_respond(http::Method::Get, &format!("{BASE}/football/nfl/teams/12/schedule"), 200, SCOREBOARD_NFL);
@@ -280,5 +385,45 @@ mod tests {
             json!({"header": {"competitions": []}}).to_string(),
         );
         assert_eq!(provider.summary("nfl", "1", &utc()).expect("the fake espn answers"), None);
+    }
+
+    #[test]
+    fn scoreboard_dispatches_event_card_racing_and_tennis_leagues() {
+        const SCOREBOARD_UFC: &str = include_str!("../../../tests/fixtures/espn_scoreboard_ufc.json");
+        const SCOREBOARD_F1: &str = include_str!("../../../tests/fixtures/espn_scoreboard_f1.json");
+        const SCOREBOARD_ATP: &str = include_str!("../../../tests/fixtures/espn_scoreboard_atp.json");
+
+        mock::reset();
+        mock::http_respond(
+            http::Method::Get,
+            &format!("{BASE}/mma/ufc/scoreboard?dates=20241208"),
+            200,
+            SCOREBOARD_UFC,
+        );
+        mock::http_respond(
+            http::Method::Get,
+            &format!("{BASE}/racing/f1/scoreboard?dates=20241208"),
+            200,
+            SCOREBOARD_F1,
+        );
+        mock::http_respond(
+            http::Method::Get,
+            &format!("{BASE}/tennis/atp/scoreboard?dates=20241103"),
+            200,
+            SCOREBOARD_ATP,
+        );
+        let provider = Provider::new(BASE);
+
+        let ufc = provider.scoreboard("ufc", 20241208, &utc()).expect("the fake espn answers");
+        assert_eq!(ufc.len(), 1);
+        assert_eq!(ufc[0].id, "600049178");
+
+        let f1 = provider.scoreboard("f1", 20241208, &utc()).expect("the fake espn answers");
+        assert_eq!(f1.len(), 1);
+        assert_eq!(f1[0].id, "600041201");
+
+        let atp = provider.scoreboard("atp", 20241103, &utc()).expect("the fake espn answers");
+        assert_eq!(atp.len(), 2);
+        assert_eq!(atp[0].name, "Paris Masters: Jannik Sinner vs Alexander Zverev");
     }
 }

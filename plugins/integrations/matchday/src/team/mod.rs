@@ -127,19 +127,35 @@ impl<'a> TeamCatalog<'a> {
         }
         // Two entries that render the same id (the same team twice, or a
         // hand-set collision) stay distinct: the provider id, then a counter.
+        // The suffix must not push the id past the host limit, and a provider id
+        // that is not usable inside an id leaves the team out.
         let mut candidate = base.clone();
         if used.contains(&candidate.to_ascii_lowercase()) {
             warn!("team channel id `{base}` is taken, disambiguating it with the provider id");
-            candidate = format!("{base}.{}", team.id);
+            candidate = disambiguated_channel_id(&base, &format!(".{}", team.id))?;
         }
         let mut counter = 2u32;
         while used.contains(&candidate.to_ascii_lowercase()) {
-            candidate = format!("{base}.{}.{counter}", team.id);
+            candidate = disambiguated_channel_id(&base, &format!(".{}.{counter}", team.id))?;
             counter = counter.saturating_add(1);
         }
         used.insert(candidate.to_ascii_lowercase());
         Some(candidate)
     }
+}
+
+/// `base` with `suffix` appended inside the host's id limit.
+///
+/// The base is cut on a character boundary when the suffix would overflow the
+/// limit, and the result must still be an id the host accepts.
+fn disambiguated_channel_id(base: &str, suffix: &str) -> Option<String> {
+    let room = MAX_CHANNEL_ID_BYTES.checked_sub(suffix.len())?.min(base.len());
+    let mut end = room;
+    while !base.is_char_boundary(end) {
+        end = end.checked_sub(1)?;
+    }
+    let candidate = format!("{}{suffix}", base.get(..end)?);
+    valid_channel_id(&candidate).then_some(candidate)
 }
 
 /// Whether a team channel id is one the host accepts: non-blank, at most 256
@@ -292,6 +308,7 @@ pub fn plan(input: &TeamPlanInput<'_>) -> TeamPlan {
                 now: input.now,
                 tz: input.tz,
                 pregame_minutes: filler.pregame_minutes,
+                postgame_minutes: filler.postgame_minutes,
             });
             let room = input.programme_budget.saturating_sub(plan.programmes.len()).min(MAX_TEAM_PROGRAMMES);
             if rendered.len() > room {
@@ -404,6 +421,7 @@ pub fn logo_urls(settings: &Settings, tz: Tz, now: i64, entries: &[TeamEntry]) -
             now,
             tz,
             pregame_minutes: filler.pregame_minutes,
+            postgame_minutes: filler.postgame_minutes,
         });
         urls.extend(rendered.into_iter().filter_map(|programme| programme.icon));
     }

@@ -6,33 +6,18 @@ use chrono_tz::Tz;
 /// Filler programmes align to these local hours.
 pub const TIME_BLOCK_HOURS: [u32; 4] = [0, 6, 12, 18];
 
-fn next_time_block(value: NaiveDateTime) -> Option<NaiveDateTime> {
-    for hour in TIME_BLOCK_HOURS {
-        if value.hour() < hour {
-            return value
-                .with_hour(hour)
-                .and_then(|value| value.with_minute(0))
-                .and_then(|value| value.with_second(0))
-                .and_then(|value| value.with_nanosecond(0));
-        }
-    }
-    let next_day = value.date().checked_add_days(chrono::Days::new(1))?;
-    next_day.and_hms_opt(0, 0, 0)
-}
-
-/// Splits a local time range into block-aligned chunks.
+/// Splits a UTC range into block-aligned chunks without a local wall-time round trip.
+///
+/// The range bounds stay instants. On a fall-back day a span inside the repeated
+/// hour keeps its length instead of collapsing into an inverted local range, and
+/// a block ends at the same instant its local 00/06/12/18 boundary names.
 #[must_use]
-pub fn create_filler_chunks(start: NaiveDateTime, end: NaiveDateTime) -> Vec<(NaiveDateTime, NaiveDateTime)> {
-    if start >= end {
-        return Vec::new();
-    }
+pub fn filler_chunks_unix(tz: &Tz, start_unix: i64, end_unix: i64) -> Vec<(i64, i64)> {
     let mut chunks = Vec::new();
-    let mut current = start;
-    while current < end {
-        let Some(block) = next_time_block(current) else {
-            break;
-        };
-        let chunk_end = block.min(end);
+    let mut current = start_unix;
+    while current < end_unix {
+        let Some(boundary) = next_block_boundary(tz, current) else { break };
+        let chunk_end = boundary.min(end_unix);
         if chunk_end <= current {
             break;
         }
@@ -42,15 +27,17 @@ pub fn create_filler_chunks(start: NaiveDateTime, end: NaiveDateTime) -> Vec<(Na
     chunks
 }
 
-/// The local wall time of `unix` in `tz`.
-#[must_use]
-pub fn local_naive(tz: &Tz, unix: i64) -> Option<NaiveDateTime> {
-    DateTime::from_timestamp(unix, 0).map(|instant| instant.with_timezone(tz).naive_local())
+/// The first instant after `unix` at which the guide's local clock reaches
+/// 00:00, 06:00, 12:00 or 18:00.
+fn next_block_boundary(tz: &Tz, unix: i64) -> Option<i64> {
+    let local = DateTime::from_timestamp(unix, 0)?.with_timezone(tz);
+    let (date, hour) = match TIME_BLOCK_HOURS.iter().copied().find(|hour| *hour > local.hour()) {
+        Some(hour) => (local.date_naive(), hour),
+        None => (local.date_naive().checked_add_days(chrono::Days::new(1))?, 0),
+    };
+    let naive = date.and_hms_opt(hour, 0, 0)?;
+    unix_from_local_after(tz, naive, unix.saturating_add(1))
 }
-
-/// The UTC unix seconds of a local wall time, resolving a skipped hour forward.
-#[must_use]
-pub fn unix_from_local(tz: &Tz, naive: NaiveDateTime) -> Option<i64> { unix_from_local_after(tz, naive, i64::MIN) }
 
 /// The UTC unix seconds of a local wall time in `tz`, resolving a skipped hour
 /// forward and a repeated hour to the first mapping at or after `not_before`.
@@ -102,35 +89,31 @@ mod tests {
 
     fn tz(name: &str) -> Tz { name.parse().expect("tz") }
 
-    fn naive(hour: u32, minute: u32) -> NaiveDateTime {
-        NaiveDate::from_ymd_opt(2026, 2, 15).expect("date").and_hms_opt(hour, minute, 0).expect("time")
-    }
-
     #[test]
     fn chunks_align_to_six_hour_blocks() {
-        let chunks = create_filler_chunks(naive(14, 0), naive(22, 0));
-        assert_eq!(chunks.len(), 2);
-        assert_eq!(chunks[0], (naive(14, 0), naive(18, 0)));
-        assert_eq!(chunks[1], (naive(18, 0), naive(22, 0)));
+        let utc = tz("UTC");
+        // 2026-02-15 14:00Z -> 22:00Z splits at 18:00Z.
+        assert_eq!(
+            filler_chunks_unix(&utc, 1_771_164_000, 1_771_192_800),
+            vec![(1_771_164_000, 1_771_178_400), (1_771_178_400, 1_771_192_800)]
+        );
     }
 
     #[test]
     fn a_late_start_rolls_to_the_next_midnight() {
-        let chunks = create_filler_chunks(
-            naive(19, 0),
-            NaiveDate::from_ymd_opt(2026, 2, 16).unwrap().and_hms_opt(1, 0, 0).unwrap(),
-        );
+        let utc = tz("UTC");
+        // 2026-02-15 19:00Z -> 2026-02-16 01:00Z splits at midnight.
         assert_eq!(
-            chunks[0],
-            (naive(19, 0), NaiveDate::from_ymd_opt(2026, 2, 16).unwrap().and_hms_opt(0, 0, 0).unwrap())
+            filler_chunks_unix(&utc, 1_771_182_000, 1_771_203_600),
+            vec![(1_771_182_000, 1_771_200_000), (1_771_200_000, 1_771_203_600)]
         );
-        assert_eq!(chunks[1].1, NaiveDate::from_ymd_opt(2026, 2, 16).unwrap().and_hms_opt(1, 0, 0).unwrap());
     }
 
     #[test]
     fn an_empty_or_inverted_range_has_no_chunks() {
-        assert!(create_filler_chunks(naive(12, 0), naive(12, 0)).is_empty());
-        assert!(create_filler_chunks(naive(13, 0), naive(12, 0)).is_empty());
+        let utc = tz("UTC");
+        assert!(filler_chunks_unix(&utc, 1_771_164_000, 1_771_164_000).is_empty());
+        assert!(filler_chunks_unix(&utc, 1_771_167_600, 1_771_164_000).is_empty());
     }
 
     #[test]
@@ -148,7 +131,11 @@ mod tests {
         let et = tz("America/New_York");
         // 2026-11-01 01:30 happens twice in New York: 05:30Z (EDT) and 06:30Z (EST).
         let repeated = NaiveDate::from_ymd_opt(2026, 11, 1).unwrap().and_hms_opt(1, 30, 0).unwrap();
-        assert_eq!(unix_from_local(&et, repeated), Some(1_793_511_000), "the earlier mapping is 05:30Z");
+        assert_eq!(
+            unix_from_local_after(&et, repeated, i64::MIN),
+            Some(1_793_511_000),
+            "the earlier mapping is 05:30Z"
+        );
         assert_eq!(
             unix_from_local_after(&et, repeated, 1_793_511_000),
             Some(1_793_511_000),
@@ -162,15 +149,34 @@ mod tests {
     }
 
     #[test]
+    fn unix_chunks_keep_a_fall_back_span_whole() {
+        let et = tz("America/New_York");
+        // 2026-11-01 05:30Z (01:30 EDT) to 06:15Z (01:15 EST): no boundary inside.
+        assert_eq!(filler_chunks_unix(&et, 1_793_511_000, 1_793_513_700), vec![(1_793_511_000, 1_793_513_700)]);
+        // 04:00Z (00:00 EDT) to 06:30Z (01:30 EST): the next boundary is 06:00 EST.
+        assert_eq!(filler_chunks_unix(&et, 1_793_505_600, 1_793_514_600), vec![(1_793_505_600, 1_793_514_600)]);
+    }
+
+    #[test]
+    fn unix_chunks_split_on_local_boundaries_across_a_fall_back() {
+        let et = tz("America/New_York");
+        // 2026-11-01: 00:00 EDT (04:00Z) to 12:00 EST (17:00Z) splits at 06:00 EST.
+        assert_eq!(
+            filler_chunks_unix(&et, 1_793_505_600, 1_793_552_400),
+            vec![(1_793_505_600, 1_793_530_800), (1_793_530_800, 1_793_552_400)]
+        );
+    }
+
+    #[test]
     fn filler_after_a_game_ending_in_the_fall_back_hour_starts_at_the_game_end() {
         let et = tz("America/New_York");
         // The game ends at 01:30 EST (06:30Z); filler runs to 06:00 EST (11:00Z).
         let game_end = 1_793_514_600;
-        let start = local_naive(&et, game_end).expect("the local start");
-        let end = local_naive(&et, 1_793_530_800).expect("the local end");
-        assert_eq!(create_filler_chunks(start, end), vec![(start, end)]);
-        assert_eq!(unix_from_local_after(&et, start, game_end), Some(game_end), "filler starts at the game end");
-        assert_eq!(unix_from_local_after(&et, end, game_end), Some(1_793_530_800));
+        assert_eq!(
+            filler_chunks_unix(&et, game_end, 1_793_530_800),
+            vec![(game_end, 1_793_530_800)],
+            "the span stays one block and starts at the game end"
+        );
     }
 
     #[test]

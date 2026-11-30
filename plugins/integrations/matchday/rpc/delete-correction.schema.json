@@ -1,10 +1,11 @@
 {
   "type": "object",
   "title": "delete-correction",
-  "description": "Remove a stream correction.",
+  "description": "Remove the correction of the stream of an input.",
   "properties": {
+    "input": { "type": "string", "minLength": 1, "description": "The input the stream belongs to, matched case-insensitively." },
     "stream_key": { "type": "string", "minLength": 1 }
   },
-  "required": ["stream_key"],
+  "required": ["input", "stream_key"],
   "additionalProperties": false
 }

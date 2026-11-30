@@ -279,7 +279,7 @@ fn a_postponed_event_is_dropped_and_its_channel_removed() {
         event_id: "e1".to_string(),
         number: Some(101),
         locked: true,
-        members: vec!["m3u:9".to_string()],
+        members: vec![PreviousMember { input: String::new(), stream_key: "m3u:9".to_string() }],
         ..PreviousChannel::default()
     }];
     let plan = plan_channels(plan_input);
@@ -362,7 +362,7 @@ fn the_live_pin_keeps_the_watched_stream_first_and_retains_known_streams() {
         event_id: "e1".to_string(),
         number: Some(101),
         locked: true,
-        members: vec!["m3u:old".to_string()],
+        members: vec![PreviousMember { input: String::new(), stream_key: "m3u:old".to_string() }],
         ..PreviousChannel::default()
     }];
     let plan = plan_channels(plan_input);
@@ -391,7 +391,7 @@ fn a_finished_event_releases_the_streams() {
         event_id: "e1".to_string(),
         number: Some(101),
         locked: true,
-        members: vec!["m3u:old".to_string()],
+        members: vec![PreviousMember { input: String::new(), stream_key: "m3u:old".to_string() }],
         ..PreviousChannel::default()
     }];
     let plan = plan_channels(plan_input);
@@ -417,7 +417,7 @@ fn a_sticky_number_is_kept_for_a_surviving_channel() {
         event_id: "e1".to_string(),
         number: Some(500),
         locked: true,
-        members: vec!["m3u:1".to_string()],
+        members: vec![PreviousMember { input: String::new(), stream_key: "m3u:1".to_string() }],
         ..PreviousChannel::default()
     }];
     plan_input.last_reset_unix = Some(NOW);
@@ -527,7 +527,7 @@ fn a_previous_channel_inside_its_window_is_carried() {
         event_id: "e1".to_string(),
         number: Some(105),
         locked: true,
-        members: vec!["m3u:old".to_string()],
+        members: vec![PreviousMember { input: String::new(), stream_key: "m3u:old".to_string() }],
         ..PreviousChannel::default()
     }];
     let plan = plan_channels(plan_input);

@@ -43,6 +43,36 @@ fn playback_kind_protocol(kind: PlaybackKind) -> &'static str {
     }
 }
 
+/// Every player-audience plugin method the caller may call right now. The plan
+/// flag, the plugins host and the Live cluster gate the route, so all three gate
+/// the list; an empty list means a client shows no plugin integration.
+#[cfg(feature = "plugins")]
+fn plugin_rpc_capabilities(
+    app_state: &AppState,
+    api_user: &ApiUserContext,
+) -> Vec<shared::model::PluginRpcCapabilityDto> {
+    if !api_user.user.player_features.plugin_rpc || !api_user.user.allows_cluster(shared::model::XtreamCluster::Live) {
+        return Vec::new();
+    }
+    app_state
+        .plugins
+        .as_ref()
+        .map(tuliprox_plugins::PluginSystem::player_rpc_methods)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(plugin, method)| shared::model::PluginRpcCapabilityDto { plugin, method })
+        .collect()
+}
+
+/// Built without the `plugins` feature: there is no plugin function to offer.
+#[cfg(not(feature = "plugins"))]
+fn plugin_rpc_capabilities(
+    _app_state: &AppState,
+    _api_user: &ApiUserContext,
+) -> Vec<shared::model::PluginRpcCapabilityDto> {
+    Vec::new()
+}
+
 /// Discovers the effective capabilities and limits of the authenticated playlist user.
 pub async fn get_me_capabilities(
     State(app_state): State<Arc<AppState>>,
@@ -69,6 +99,8 @@ pub async fn get_me_capabilities(
         matches!(features.recording, PlayerRecordingLevel::Private | PlayerRecordingLevel::Shared)
             .then_some(features.max_recording_rules);
 
+    let plugin_rpc = plugin_rpc_capabilities(&app_state, &api_user);
+
     let dto = shared::model::PlayerCapabilitiesDto {
         source_switch: features.source_switch,
         joinable_streams: features.joinable_streams,
@@ -89,6 +121,7 @@ pub async fn get_me_capabilities(
         share_live_streams,
         source_switch_protocols: vec!["ts".to_string(), "hls".to_string()],
         recording_enabled,
+        plugin_rpc,
     };
     Json(dto)
 }
@@ -816,6 +849,7 @@ pub fn me_player_api_register(web_ui_path: &str) -> axum::Router<Arc<AppState>> 
             .route("/streams/{uid}/split", axum::routing::post(post_me_stream_split))
             .route("/channels/{vid}/failover-members", axum::routing::get(get_me_channel_failover_members))
             .route("/events", axum::routing::get(super::me_events_api::get_me_events))
+            .route("/plugins/{id}/rpc/{method}", super::me_plugins_rpc_api::player_plugin_rpc_route())
             .merge(super::me_progress_api::me_progress_api_router()),
     )
 }

@@ -15,7 +15,7 @@
 use super::config::TeamParams;
 use crate::{
     filler::{
-        event_end_unix, event_programme_start,
+        event_end_unix,
         team::{channel_context, FillerGenerator},
         FillerConfig, FillerOptions, MidnightCrossover, POSTPONED_LABEL,
     },
@@ -200,7 +200,6 @@ struct ProgrammeRender<'a> {
     resolver: &'a TemplateResolver,
     channel_id: &'a str,
     identity: &'a ChannelIdentity,
-    pregame_minutes: i64,
     tz: Tz,
 }
 
@@ -212,8 +211,8 @@ fn event_programme(
     duration: f64,
     render: &ProgrammeRender<'_>,
 ) -> Option<EpgProgrammeV11> {
-    let ProgrammeRender { template, resolver, channel_id, identity, pregame_minutes, tz } = *render;
-    let start = event_programme_start(event, pregame_minutes);
+    let ProgrammeRender { template, resolver, channel_id, identity, tz } = *render;
+    let start = event.start_unix;
     let stop = event_end_unix(event, duration, &tz);
     if stop <= start {
         return None;
@@ -290,6 +289,7 @@ pub fn guide(request: &GuideRequest<'_>) -> Vec<EpgProgrammeV11> {
     let now = request.now;
     let tz = request.tz;
     let pregame_minutes = request.pregame_minutes;
+    let postgame_minutes = request.postgame_minutes;
     let schedule = sorted_schedule(events, &team.id);
     let stats_by_team = crate::stats::stats_map(events);
     let team_stats = crate::stats::team_stats(config_league, &team.id);
@@ -319,7 +319,7 @@ pub fn guide(request: &GuideRequest<'_>) -> Vec<EpgProgrammeV11> {
             &context,
             &game,
             duration,
-            &ProgrammeRender { template, resolver: &resolver, channel_id, identity, pregame_minutes, tz },
+            &ProgrammeRender { template, resolver: &resolver, channel_id, identity, tz },
         ) {
             programmes.push(programme);
         }
@@ -343,6 +343,7 @@ pub fn guide(request: &GuideRequest<'_>) -> Vec<EpgProgrammeV11> {
             stats_by_team,
             default_duration: timing.default_duration_hours,
             pregame_buffer_minutes: pregame_minutes,
+            postgame_buffer_minutes: postgame_minutes,
             prepend_postponed_label: true,
             now_unix: now,
             art_base_url: render.art_base_url.clone(),
@@ -392,6 +393,8 @@ pub struct GuideRequest<'a> {
     pub events: &'a [Event],
     pub now: i64,
     pub tz: Tz,
-    /// The lead-in before a game starts.
+    /// How far before a game the pregame filler reaches.
     pub pregame_minutes: i64,
+    /// How far after a game the postgame filler reaches.
+    pub postgame_minutes: i64,
 }

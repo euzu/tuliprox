@@ -172,9 +172,22 @@ fn normalize_failover_group(raw: Option<String>) -> Result<Option<Arc<str>>, Str
     Ok(Some(trimmed.intern()))
 }
 
+/// The id a managed channel carries in the playlist: `plugin:` plus the sha256 of the JSON
+/// `(owner, (destination, name), managed id)`. [`normalize_channels`] mints it and the
+/// player rpc resolver recomputes it, so creation and lookup use one formula.
+///
+/// `None` when the identity cannot be serialized, which no string input can cause.
+#[must_use]
+pub fn managed_item_id(owner: &str, destination: &str, name: &str, managed_id: &str) -> Option<String> {
+    let scope = serde_json::to_string(&(destination, name)).ok()?;
+    let identity = serde_json::to_vec(&(owner, scope, managed_id)).ok()?;
+    Some(format!("{MANAGED_CHANNEL_ID_PREFIX}{}", sha256_hex(&identity)))
+}
+
 fn normalize_channels(
     owner: &str,
-    scope: &str,
+    destination: &str,
+    name: &str,
     inputs: &[String],
     channels: Vec<ManagedChannelInput>,
 ) -> Result<Vec<PlaylistItem>, String> {
@@ -206,9 +219,8 @@ fn normalize_channels(
         if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
             return Err("managed channel URL must be HTTP(S)".into());
         }
-        let identity =
-            serde_json::to_vec(&(owner, scope, &managed.id)).map_err(|_| "managed identity serialization failed")?;
-        let id = format!("{MANAGED_CHANNEL_ID_PREFIX}{}", sha256_hex(&identity));
+        let id =
+            managed_item_id(owner, destination, name, &managed.id).ok_or("managed identity serialization failed")?;
         let name = if channel.name.trim().is_empty() { channel.title.clone() } else { channel.name };
         if name.trim().is_empty() {
             return Err("managed channel name is required".into());
@@ -292,11 +304,13 @@ fn normalize_programmes(
 
 fn normalize_v1(
     owner: &str,
-    scope: &str,
+    destination: &str,
+    name: &str,
     inputs: &[String],
     channels: Vec<ManagedChannel>,
 ) -> Result<ManagedChannelsOutput, String> {
-    let mut items = normalize_channels(owner, scope, inputs, channels.into_iter().map(Into::into).collect())?;
+    let mut items =
+        normalize_channels(owner, destination, name, inputs, channels.into_iter().map(Into::into).collect())?;
     // v1 predates epg-id validation and its snapshots must stay compatible. An invalid id would break
     // the guide, but rejecting the whole snapshot would drop every channel, so only the id is dropped.
     for item in &mut items {
@@ -314,11 +328,13 @@ fn normalize_v1(
 
 fn normalize_v1_1(
     owner: &str,
-    scope: &str,
+    destination: &str,
+    name: &str,
     inputs: &[String],
     result: ReconcileResult,
 ) -> Result<ManagedChannelsOutput, String> {
-    let items = normalize_channels(owner, scope, inputs, result.channels.into_iter().map(Into::into).collect())?;
+    let items =
+        normalize_channels(owner, destination, name, inputs, result.channels.into_iter().map(Into::into).collect())?;
     // A v1-1 channel's EPG id selects the programmes the plugin owns. A malformed id would survive into the
     // guide and every XMLTV reference, so it rejects the whole result like the other v1-1 fields.
     for item in &items {
@@ -436,7 +452,8 @@ async fn execute_reconcile(
     loaded: &crate::registry::LoadedPlugin,
     plugin: &str,
     key: &str,
-    identity_scope: &str,
+    destination: &str,
+    name: &str,
     req: &wit_v1::Request,
     inputs: &[String],
     path: &Path,
@@ -456,7 +473,7 @@ async fn execute_reconcile(
             if channels.len() > MAX_CHANNELS {
                 return Err(CallError::Trap("managed channel limit is 10000 per binding".into()));
             }
-            let output = normalize_v1(plugin, identity_scope, inputs, channels).map_err(CallError::Trap)?;
+            let output = normalize_v1(plugin, destination, name, inputs, channels).map_err(CallError::Trap)?;
             let bytes = serialize_v1_snapshot(plugin, key, &output.items)?;
             (output, bytes)
         }
@@ -465,7 +482,7 @@ async fn execute_reconcile(
             let result = call_with_deadline(live.limits(), guest.call_reconcile(live.armed(), req)).await;
             host_fns::end_call(live.store_mut().data_mut()).await;
             let result = result?.map_err(CallError::Trap)?;
-            let output = normalize_v1_1(plugin, identity_scope, inputs, result).map_err(CallError::Trap)?;
+            let output = normalize_v1_1(plugin, destination, name, inputs, result).map_err(CallError::Trap)?;
             let bytes = serialize_v2_snapshot(plugin, key, &output)?;
             (output, bytes)
         }
@@ -533,16 +550,15 @@ impl ManagedSnapshots {
             ManagedDestination::Input => HookCtx::new("").with_input(request.name),
             ManagedDestination::Target => HookCtx::new(request.name),
         };
-        let identity_scope = serde_json::to_string(&(dest_str, request.name))
-            .map_err(|_| abort("invalid managed identity scope".into()))?;
         let req = wit_v1::Request { kind, name: request.name.into(), point, inputs: request.inputs.to_vec() };
-        let outcome = execute_reconcile(dispatcher, loaded, plugin, &key, &identity_scope, &req, request.inputs, &path)
-            .await
-            .map_err(|err| match err {
-                CallError::Trap(text) => CallError::Trap(redact(&text, &loaded.env.secrets)),
-                CallError::Instantiate(text) => CallError::Instantiate(redact(&text, &loaded.env.secrets)),
-                other => other,
-            });
+        let outcome =
+            execute_reconcile(dispatcher, loaded, plugin, &key, dest_str, request.name, &req, request.inputs, &path)
+                .await
+                .map_err(|err| match err {
+                    CallError::Trap(text) => CallError::Trap(redact(&text, &loaded.env.secrets)),
+                    CallError::Instantiate(text) => CallError::Instantiate(redact(&text, &loaded.env.secrets)),
+                    other => other,
+                });
         let mut stats = PluginHookStats::new(plugin, HOOK);
         stats.kept = count(outcome.as_ref().map_or(0, |out| out.items.len()));
         let _ =
@@ -624,21 +640,57 @@ mod tests {
     #[test]
     fn identity_is_scoped_and_source_cannot_be_spoofed() {
         let allowed = vec!["provider".to_string()];
-        let first = normalize_v1("owner", "target-a", &allowed, vec![channel("team", "provider", "https://host/1")])
-            .unwrap()
-            .items;
-        let changed = normalize_v1("owner", "target-a", &allowed, vec![channel("team", "provider", "https://host/2")])
-            .unwrap()
-            .items;
+        let first =
+            normalize_v1("owner", "target", "target-a", &allowed, vec![channel("team", "provider", "https://host/1")])
+                .unwrap()
+                .items;
+        let changed =
+            normalize_v1("owner", "target", "target-a", &allowed, vec![channel("team", "provider", "https://host/2")])
+                .unwrap()
+                .items;
         assert_eq!(first[0].get_uuid(), changed[0].get_uuid());
         let elsewhere =
-            normalize_v1("owner", "target-b", &allowed, vec![channel("team", "provider", "https://host/1")])
+            normalize_v1("owner", "target", "target-b", &allowed, vec![channel("team", "provider", "https://host/1")])
                 .unwrap()
                 .items;
         assert_ne!(first[0].get_uuid(), elsewhere[0].get_uuid());
         assert_eq!(&*first[0].header.input_name, "provider");
-        assert!(
-            normalize_v1("owner", "target-a", &allowed, vec![channel("team", "outside", "https://host/1")]).is_err()
+        assert!(normalize_v1(
+            "owner",
+            "target",
+            "target-a",
+            &allowed,
+            vec![channel("team", "outside", "https://host/1")]
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn the_managed_item_id_matches_the_published_formula() {
+        // Pinned with the pre-refactor `normalize_channels` expression: the id a managed
+        // channel is created with and the id the player rpc resolver recomputes agree.
+        let allowed = vec!["provider".to_string()];
+        assert_eq!(
+            managed_item_id("matchday", "target", "Main TV", "matchday-event-401547417").as_deref(),
+            Some("plugin:66d4cb09bf0d973ff47ef4e536081527aa9666ce1c435fb25b5b29b1aead7cbe")
+        );
+        assert_eq!(
+            managed_item_id("matchday", "input", "Provider A", "matchday-team-DET").as_deref(),
+            Some("plugin:16caa980e6c91ee06b4a949e28cd5ecce96daef3127260747f098a71f574923d")
+        );
+
+        let items = normalize_v1(
+            "matchday",
+            "target",
+            "Main TV",
+            &allowed,
+            vec![channel("matchday-event-401547417", "provider", "https://host/1")],
+        )
+        .unwrap()
+        .items;
+        assert_eq!(
+            items[0].header.id.as_ref(),
+            "plugin:66d4cb09bf0d973ff47ef4e536081527aa9666ce1c435fb25b5b29b1aead7cbe"
         );
     }
 
@@ -646,13 +698,23 @@ mod tests {
     fn invalid_snapshots_are_rejected_in_full() {
         let allowed = vec!["provider".to_string()];
         for id in ["", " ", " team", "team\n"] {
-            assert!(normalize_v1("owner", "target", &allowed, vec![channel(id, "provider", "https://host/1")]).is_err());
+            assert!(normalize_v1(
+                "owner",
+                "target",
+                "target",
+                &allowed,
+                vec![channel(id, "provider", "https://host/1")]
+            )
+            .is_err());
         }
         for url in ["file:///etc/passwd", "relative", "provider://example"] {
-            assert!(normalize_v1("owner", "target", &allowed, vec![channel("team", "provider", url)]).is_err());
+            assert!(
+                normalize_v1("owner", "target", "target", &allowed, vec![channel("team", "provider", url)]).is_err()
+            );
         }
         assert!(normalize_v1(
             "owner",
+            "target",
             "target",
             &allowed,
             vec![channel("team", "provider", "https://host/1"), channel("team", "provider", "https://host/2")]
@@ -673,7 +735,7 @@ mod tests {
         let mut long = channel("long", "provider", "https://host/4");
         long.value.epg_id = Some(too_long);
 
-        let out = normalize_v1("owner", "target", &allowed, vec![valid, control, spaced, long]).unwrap();
+        let out = normalize_v1("owner", "target", "target", &allowed, vec![valid, control, spaced, long]).unwrap();
 
         assert_eq!(out.items.len(), 4, "an invalid epg id must not reject the v1 snapshot");
         assert_eq!(out.items[0].header.epg_channel_id.as_deref(), Some("Team.One"));
@@ -691,6 +753,7 @@ mod tests {
                 normalize_v1_1(
                     "owner",
                     "target",
+                    "target",
                     &allowed,
                     ReconcileResult {
                         channels: vec![channel_v1_1("c1", "provider", "https://host/1", Some(bad), None)],
@@ -706,6 +769,7 @@ mod tests {
         let longest = "e".repeat(256);
         let out = normalize_v1_1(
             "owner",
+            "target",
             "target",
             &allowed,
             ReconcileResult {
@@ -723,6 +787,7 @@ mod tests {
         let allowed = vec!["provider".to_string()];
         let out = normalize_v1_1(
             "owner",
+            "target",
             "target",
             &allowed,
             ReconcileResult {
@@ -745,6 +810,7 @@ mod tests {
             assert!(normalize_v1_1(
                 "owner",
                 "target",
+                "target",
                 &allowed,
                 ReconcileResult {
                     channels: vec![channel_v1_1("c1", "provider", "https://host/1", None, Some(bad))],
@@ -761,6 +827,7 @@ mod tests {
         let allowed = vec!["provider".to_string()];
         let out = normalize_v1_1(
             "owner",
+            "target",
             "target",
             &allowed,
             ReconcileResult {
@@ -782,6 +849,7 @@ mod tests {
             assert!(normalize_v1_1(
                 "owner",
                 "target",
+                "target",
                 &allowed,
                 ReconcileResult {
                     channels: vec![channel_v1_1("c1", "provider", "https://host/1", Some("Team.One"), None)],
@@ -796,6 +864,7 @@ mod tests {
         assert!(normalize_v1_1(
             "owner",
             "target",
+            "target",
             &allowed,
             ReconcileResult {
                 channels: vec![channel_v1_1("c1", "provider", "https://host/1", Some("Team.One"), None)],
@@ -809,6 +878,7 @@ mod tests {
         assert!(normalize_v1_1(
             "owner",
             "target",
+            "target",
             &allowed,
             ReconcileResult {
                 channels: vec![channel_v1_1("c1", "provider", "https://host/1", Some("Team.One"), None)],
@@ -821,6 +891,7 @@ mod tests {
         // Duplicate guide channel id (case-insensitive) rejected
         assert!(normalize_v1_1(
             "owner",
+            "target",
             "target",
             &allowed,
             ReconcileResult {
@@ -836,6 +907,7 @@ mod tests {
         for bad in ["", " ", " guide", "g\n", too_long.as_str()] {
             assert!(normalize_v1_1(
                 "owner",
+                "target",
                 "target",
                 &allowed,
                 ReconcileResult { channels: vec![], programmes: vec![], guide_channels: vec![guide_channel(bad)] },
@@ -891,6 +963,7 @@ mod tests {
         let allowed = vec!["provider".to_string()];
         let output = normalize_v1_1(
             "owner",
+            "target",
             "scope",
             &allowed,
             ReconcileResult {

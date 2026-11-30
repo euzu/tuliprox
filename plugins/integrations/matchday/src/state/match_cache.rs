@@ -13,14 +13,28 @@
 //! | key | content |
 //! | --- | --- |
 //! | `matchcache:<input>` | the matcher cache of one input |
-//! | `matchcache:inputs` | the inputs that hold a cache, for a sweep |
-//! | `matchcache:settings` | the settings fingerprint the caches were written under |
+//! | `matchcache:meta:inputs` | the inputs that hold a cache, for a sweep |
+//! | `matchcache:meta:settings` | the settings fingerprint the caches were written under |
+//! | `matchcache:meta:epoch` | the invalidation epoch, advanced when matches and failures are dropped |
+//!
+//! A `playlist.loaded` batch loads its input's cache, matches and saves it, so
+//! an invalidation that runs in between would be written over. A loaded cache
+//! carries the epoch it was read under; [`save`] drops the unpinned entries of a
+//! cache whose epoch is older than the stored one, and keeps user pins.
+//!
+//! The metadata keys live in a namespace of their own: [`key_part`] replaces the
+//! key separator, so no input name — not even `inputs` or `settings` — can reach
+//! a key below `matchcache:meta:`. The earlier layout (`matchcache:inputs`,
+//! `matchcache:settings`) is not read back: the plugin has no released version,
+//! and a lost list is rebuilt by the next save while a lost fingerprint only
+//! clears the remembered failures once.
 
 use super::{chunk, key_part};
 use crate::matching::matcher::StreamMatchCache;
 
-const INPUTS_KEY: &str = "matchcache:inputs";
-const SETTINGS_KEY: &str = "matchcache:settings";
+const INPUTS_KEY: &str = "matchcache:meta:inputs";
+const SETTINGS_KEY: &str = "matchcache:meta:settings";
+const EPOCH_KEY: &str = "matchcache:meta:epoch";
 
 /// The KV key of an input's matcher cache.
 #[must_use]
@@ -38,11 +52,49 @@ fn register(input: &str) -> Result<(), String> {
     chunk::store(INPUTS_KEY, &stored)
 }
 
-/// The stored matcher cache of `input`; an absent entry reads as empty.
-pub fn load(input: &str) -> Result<StreamMatchCache, String> { Ok(chunk::load(&key(input))?.unwrap_or_default()) }
+fn epoch() -> Result<u64, String> { Ok(chunk::load::<u64>(EPOCH_KEY)?.unwrap_or(0)) }
 
-/// Replaces the stored matcher cache of `input`.
+/// Starts a new epoch: every cache loaded before this call loses its unpinned
+/// entries when it is saved.
+fn advance_epoch() -> Result<(), String> { chunk::store(EPOCH_KEY, &epoch()?.saturating_add(1)) }
+
+/// Removes every non-pinned entry of `cache`; the number removed.
+fn drop_unpinned(cache: &mut StreamMatchCache) -> usize {
+    let doomed: Vec<String> = cache
+        .entries()
+        .iter()
+        .filter(|(_, entry)| !entry.user_corrected)
+        .map(|(fingerprint, _)| fingerprint.clone())
+        .collect();
+    for fingerprint in &doomed {
+        cache.delete(fingerprint);
+    }
+    doomed.len()
+}
+
+/// The stored matcher cache of `input`, stamped with the current epoch; an
+/// absent entry reads as empty.
+pub fn load(input: &str) -> Result<StreamMatchCache, String> {
+    let mut cache: StreamMatchCache = chunk::load(&key(input))?.unwrap_or_default();
+    cache.set_epoch(epoch()?);
+    Ok(cache)
+}
+
+/// Replaces the stored matcher cache of `input`. A cache loaded under an older
+/// epoch than the stored one was invalidated while it was in use: its unpinned
+/// entries are dropped and only the user pins are written.
 pub fn save(input: &str, cache: &StreamMatchCache) -> Result<(), String> {
+    let current = epoch()?;
+    if cache.epoch() < current {
+        let mut kept = cache.clone();
+        drop_unpinned(&mut kept);
+        kept.set_epoch(current);
+        return store(input, &kept);
+    }
+    store(input, cache)
+}
+
+fn store(input: &str, cache: &StreamMatchCache) -> Result<(), String> {
     chunk::store(&key(input), cache)?;
     super::registry::touch(&key(input), input)?;
     register(input)
@@ -81,10 +133,36 @@ pub fn clear_failed(input: &str) -> Result<usize, String> {
 }
 
 /// Drops every cached failure of every input, leaving matches and user pins.
+/// The epoch advances as well, so a batch that loaded its cache before this call
+/// cannot save the cleared failures back.
 pub fn clear_all_failed() -> Result<usize, String> {
+    advance_epoch()?;
     let mut cleared = 0usize;
     for input in inputs() {
         cleared += clear_failed(&input)?;
+    }
+    Ok(cleared)
+}
+
+/// Drops every non-pinned entry (matches and failures) of `input`, leaving user
+/// corrections.
+pub fn clear_unpinned(input: &str) -> Result<usize, String> {
+    let mut cache = load(input)?;
+    let dropped = drop_unpinned(&mut cache);
+    if dropped > 0 {
+        save(input, &cache)?;
+    }
+    Ok(dropped)
+}
+
+/// Drops every non-pinned entry (matches and failures) of every input, leaving
+/// user corrections. A batch that loaded its cache before this call loses its
+/// unpinned entries when it saves.
+pub fn clear_all_unpinned() -> Result<usize, String> {
+    advance_epoch()?;
+    let mut cleared = 0usize;
+    for input in inputs() {
+        cleared += clear_unpinned(&input)?;
     }
     Ok(cleared)
 }
@@ -225,6 +303,37 @@ mod tests {
     }
 
     #[test]
+    fn an_input_named_inputs_or_settings_keeps_its_own_cache() {
+        mock::reset();
+        mock::set_now(6_000);
+        let mut other = StreamMatchCache::new();
+        other.set_failed("fp-fail", crate::matching::result::FailedReason::NoEventFound, None, 1, "schedule-1");
+        save("Provider A", &other).expect("the mock store accepts it");
+
+        let mut cache = StreamMatchCache::new();
+        cache.set_match("fp", &event(), "nfl", MatchMethod::Fuzzy, 7);
+        save("inputs", &cache).expect("the mock store accepts it");
+        save("settings", &cache).expect("the mock store accepts it");
+
+        assert_eq!(inputs(), ["Provider A", "inputs", "settings"], "the registry row is not the cache of `inputs`");
+        for input in ["inputs", "settings"] {
+            assert_eq!(
+                load(input).expect("the cache reads").get("fp").map(|entry| entry.event_id.as_str()),
+                Some("evt-1"),
+                "`{input}` keeps its own cache"
+            );
+        }
+        // The settings fingerprint is stored and read on its own too.
+        assert!(invalidate_on_settings_change("settings-1").expect("the first run invalidates"));
+        assert_eq!(chunk::load::<String>(SETTINGS_KEY).expect("the fingerprint reads"), Some("settings-1".to_string()));
+        assert_eq!(
+            load("settings").expect("the cache reads").get("fp").map(|entry| entry.event_id.as_str()),
+            Some("evt-1"),
+            "writing the fingerprint leaves the cache of a `settings` input alone"
+        );
+    }
+
+    #[test]
     fn a_settings_change_clears_the_failures_of_every_input_once() {
         mock::reset();
         mock::set_now(3_000);
@@ -240,5 +349,68 @@ mod tests {
         for input in ["Provider A", "Provider B"] {
             assert!(load(input).expect("the cache reads").is_empty(), "the failure of `{input}` is gone");
         }
+    }
+
+    #[test]
+    fn clear_all_unpinned_drops_matches_and_failures_and_keeps_user_pins() {
+        mock::reset();
+        mock::set_now(7_000);
+        let ev = event();
+        let mut cache = StreamMatchCache::new();
+        cache.set_match("fp-match", &ev, "nfl", MatchMethod::Alias, 1);
+        cache.set_failed("fp-fail", crate::matching::result::FailedReason::Team1NotFound, None, 1, "schedule-1");
+        cache.set_user_correction("fp-pin", Some(&ev), Some("nfl"));
+        save("Provider A", &cache).expect("the mock store accepts it");
+
+        assert_eq!(clear_all_unpinned().expect("unpinned entries clear"), 2);
+        let loaded = load("Provider A").expect("the cache reads");
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded.get("fp-match"), None);
+        assert_eq!(loaded.get("fp-fail"), None);
+        assert_eq!(loaded.get("fp-pin").map(|entry| entry.event_id.as_str()), Some("evt-1"));
+    }
+
+    #[test]
+    fn a_batch_that_loaded_before_a_correction_cannot_write_the_cleared_failure_back() {
+        mock::reset();
+        mock::set_now(8_000);
+        let mut stored = StreamMatchCache::new();
+        stored.set_failed("fp-fail", crate::matching::result::FailedReason::NoEventFound, None, 1, "schedule-1");
+        save("Provider A", &stored).expect("the mock store accepts it");
+
+        // A batch loads, a correction clears the failures, the batch saves.
+        let batch = load("Provider A").expect("the batch loads its cache");
+        assert_eq!(clear_all_failed().expect("the failures clear"), 1);
+        save("Provider A", &batch).expect("the batch saves");
+
+        assert_eq!(load("Provider A").expect("the cache reads").get("fp-fail"), None, "the cleared failure stays gone");
+    }
+
+    #[test]
+    fn a_batch_that_loaded_before_an_invalidation_cannot_write_the_old_matches_back() {
+        mock::reset();
+        mock::set_now(8_000);
+        let ev = event();
+        let mut stored = StreamMatchCache::new();
+        stored.set_match("fp-old", &ev, "nfl", MatchMethod::Alias, 1);
+        stored.set_user_correction("fp-pin", Some(&ev), Some("nfl"));
+        save("Provider A", &stored).expect("the mock store accepts it");
+
+        // A batch loads, an alias changes, the batch saves what it matched.
+        let mut batch = load("Provider A").expect("the batch loads its cache");
+        batch.set_match("fp-new", &ev, "nfl", MatchMethod::Fuzzy, 2);
+        assert_eq!(clear_all_unpinned().expect("the invalidation runs"), 1);
+        save("Provider A", &batch).expect("the batch saves");
+
+        let loaded = load("Provider A").expect("the cache reads");
+        assert_eq!(loaded.get("fp-old"), None, "the invalidated match stays gone");
+        assert_eq!(loaded.get("fp-new"), None, "a match made against the old data is not kept");
+        assert_eq!(loaded.get("fp-pin").map(|entry| entry.event_id.as_str()), Some("evt-1"), "the pin stays");
+
+        // A batch that loads after the invalidation saves normally.
+        let mut later = load("Provider A").expect("the cache reads");
+        later.set_match("fp-later", &ev, "nfl", MatchMethod::Fuzzy, 3);
+        save("Provider A", &later).expect("the batch saves");
+        assert!(load("Provider A").expect("the cache reads").get("fp-later").is_some());
     }
 }

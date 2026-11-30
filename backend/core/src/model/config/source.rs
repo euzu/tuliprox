@@ -606,7 +606,7 @@ impl SourcesConfig {
                             targets.push(target.id);
                             target_names.push(target.name.clone());
                             if let Some(value) = check_targets.get(key.as_str()) {
-                                check_targets.insert(key, value + 1);
+                                check_targets.insert(key, value.saturating_add(1));
                             }
                         }
                     }
@@ -878,5 +878,21 @@ mod tests {
 
         // 6. Garbage
         assert!(!sources.target_ref_is(target_d, "not-a-valid-target-id-or-name"));
+    }
+
+    #[test]
+    fn validate_targets_saturates_duplicate_match_counts() {
+        let mut dto = sources_dto();
+        dto.sources = vec![ConfigSourceDto {
+            inputs: vec!["first-input".into()],
+            targets: vec![ConfigTargetDto { id: 1, name: "Main TV".to_string(), ..ConfigTargetDto::default() }],
+        }];
+        let sources = SourcesConfig::try_from(&dto).expect("sources load");
+        let count = usize::from(u16::MAX) + 1;
+        let requested = vec!["Main TV".to_string(); count];
+
+        let resolved = sources.validate_targets(Some(&requested)).expect("duplicate target count must not overflow");
+        assert_eq!(resolved.targets.len(), count);
+        assert_eq!(resolved.target_names.len(), count);
     }
 }

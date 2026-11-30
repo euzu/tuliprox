@@ -14,10 +14,10 @@
 //! completes.
 //!
 //! Work is bounded by a stream count and a time budget counted from hook entry,
-//! so a large batch cannot overrun the hook deadline. Matching starts at a
-//! per-input rotation cursor and wraps, so a batch larger than the bound is
-//! covered over consecutive calls. The match generation advances once per pass,
-//! not per call, so the matcher cache ages by passes.
+//! so a large batch cannot overrun the hook deadline. Matching starts at the
+//! rotation cursor of the batch it belongs to and wraps, so a batch larger than
+//! the bound is covered over consecutive calls. The match generation advances
+//! once per pass, not per call, so the matcher cache ages by passes.
 
 use super::{
     by_league, cached_pool, settings_fingerprint, window_days, INVENTORY_BUDGET_SECS, MATCH_BUDGET_SECS,
@@ -53,6 +53,13 @@ fn is_live(item_type: ItemType) -> bool {
     matches!(item_type, ItemType::Live | ItemType::LiveUnknown | ItemType::LiveHls | ItemType::LiveDash)
 }
 
+/// Whether a step that started at `started` has spent more than `budget_secs`.
+///
+/// The clock counts whole seconds and the step starts at an arbitrary moment
+/// inside one, so `elapsed >= budget` can end the step at its first millisecond.
+/// The comparison is exclusive: a step always gets its whole seconds.
+fn budget_spent(now: i64, started: i64, budget_secs: i64) -> bool { now.saturating_sub(started) > budget_secs }
+
 /// The live channels of the configured groups in one batch, within the scan
 /// budget. The cheap checks run first: the item type, then the group regex, then
 /// the stream-name regex.
@@ -69,7 +76,7 @@ fn collect_inventory(
     let mut truncated = false;
     let mut stopped = false;
     for (index, channel) in channels.iter().enumerate() {
-        if index % 64 == 0 && clock::now_unix().saturating_sub(started) >= scan_budget_secs {
+        if index % 64 == 0 && budget_spent(clock::now_unix(), started, scan_budget_secs) {
             warn!("`{input}`: scanned {index} of {} channels of this batch", channels.len());
             stopped = true;
             break;
@@ -182,7 +189,7 @@ fn build_record(
     outcomes: &[MatchOutcome],
     classified: &ClassifiedStream,
     keywords: &KeywordSet,
-    corrections: &BTreeMap<String, String>,
+    corrections: &user::Corrections,
 ) -> StreamMatch {
     let outcome = best(outcomes);
     let mut record = match outcome {
@@ -229,30 +236,51 @@ fn build_record(
             ..StreamMatch::default()
         },
     };
-    if let Some(target) = corrections.get(&stream.stream_key) {
+    if let Some(target) = corrections.get(input, &stream.stream_key) {
         record.match_method = Some("user_corrected".to_string());
         record.detail = Some("user correction".to_string());
+        record.confidence = 0.0;
         if target == user::IGNORE {
             record.category = MatchCategory::Filtered;
             record.event_id = None;
             record.reason = Some("user_skipped".to_string());
         } else {
             record.category = MatchCategory::Matched;
-            record.event_id = Some(target.clone());
+            record.event_id = Some(target.to_string());
             record.reason = None;
         }
     }
     record
 }
 
-/// The KV key of an input's rotation cursor.
+/// The KV key of the rotation cursor of one batch of an input's pass.
 #[must_use]
-pub fn cursor_key(input: &str) -> String { format!("match:cursor:{}", state::key_part(input)) }
+pub fn cursor_key(input: &str, batch_index: u32) -> String {
+    format!("match:cursor:{}:{batch_index}", state::key_part(input))
+}
 
-fn load_cursor(input: &str) -> usize { kv::get_json::<usize>(&cursor_key(input)).ok().flatten().unwrap_or(0) }
+/// Removes the rotation cursors of batch indexes a pass of `count` calls no
+/// longer has. A pass that splits into fewer calls than an earlier one leaves
+/// those keys behind otherwise.
+fn drop_surplus_cursors(input: &str, count: u32) {
+    let prefix = format!("match:cursor:{}:", state::key_part(input));
+    for key in registry::keys_with_prefix(&prefix) {
+        let index = key.strip_prefix(&prefix).and_then(|rest| rest.parse::<u32>().ok());
+        if !index.is_some_and(|index| index >= count) {
+            continue;
+        }
+        if let Err(err) = state::chunk::delete(&key).and_then(|()| registry::forget(&key)) {
+            warn!("`{input}`: the stale cursor `{key}` could not be removed: {err}");
+        }
+    }
+}
 
-fn store_cursor(input: &str, cursor: usize) -> Result<(), String> {
-    let key = cursor_key(input);
+fn load_cursor(input: &str, batch_index: u32) -> usize {
+    kv::get_json::<usize>(&cursor_key(input, batch_index)).ok().flatten().unwrap_or(0)
+}
+
+fn store_cursor(input: &str, batch_index: u32, cursor: usize) -> Result<(), String> {
+    let key = cursor_key(input, batch_index);
     kv::set_json(&key, &cursor)?;
     registry::touch(&key, input)
 }
@@ -263,6 +291,8 @@ struct BatchRun {
     generation: u64,
     /// The id of the running pass.
     pass: u64,
+    /// The position of this call in the pass, which names its rotation cursor.
+    batch_index: u32,
     /// Whether this call completes the pass.
     complete: bool,
     /// Hook entry: the time budget runs from here.
@@ -271,7 +301,7 @@ struct BatchRun {
     budget_secs: i64,
 }
 
-/// Matches the streams of one batch starting at the input's rotation cursor and
+/// Matches the streams of one batch starting at the batch's rotation cursor and
 /// returns the merged report.
 ///
 /// At most `max_streams` streams and `budget_secs` seconds counted from hook
@@ -329,10 +359,12 @@ fn match_batch(
     let corrections = user::corrections()?;
 
     let total = inventory.len();
-    let start = if total == 0 { 0 } else { load_cursor(input) % total };
+    let start = if total == 0 { 0 } else { load_cursor(input, run.batch_index) % total };
     let mut records = Vec::new();
     let mut examined = 0usize;
     for step in 0..total {
+        // A 3 s match budget with a whole-second clock still gives at least two
+        // seconds of matching, so the inclusive comparison is safe here.
         if examined >= run.max_streams || clock::now_unix().saturating_sub(run.started) >= run.budget_secs {
             warn!(
                 "`{input}`: matched {examined} of {total} streams of this batch from index {start}; the rest waits \
@@ -350,7 +382,13 @@ fn match_batch(
     let mut cache = matcher.cache().clone();
     cache.purge_stale(run.generation);
     match_cache::save(input, &cache)?;
-    store_cursor(input, if total == 0 { 0 } else { (start + examined) % total })?;
+    // Only a batch that stopped early needs a cursor. A batch that examined its
+    // whole inventory wraps to the first stream on its next call, and leaving the
+    // key alone keeps the rotation of an earlier batch of the pass: the batches
+    // are different slices of the input, so one cursor cannot serve them all.
+    if examined < total {
+        store_cursor(input, run.batch_index, (start + examined) % total)?;
+    }
 
     let previous = matches::load(input)?.unwrap_or_default();
     let mut merged: BTreeMap<String, StreamMatch> =
@@ -426,6 +464,7 @@ pub fn on_playlist_loaded_batch_with_limits(
         Some(state) if state.pass == batch.pass => state,
         _ => {
             let generation = registry::next_generation(input)?;
+            drop_surplus_cursors(input, batch.count);
             PassState::started(batch.pass, batch.count, generation)
         }
     };
@@ -445,11 +484,26 @@ pub fn on_playlist_loaded_batch_with_limits(
     // The inventory is stored before matching: a cut match still leaves the
     // merged snapshot the reconciler reads.
     inventory::store(input, &merged)?;
+    // An empty batch of a pass that a later call completes has nothing to match:
+    // no pool is loaded, no matcher is built and the stored report is left as it
+    // is.
+    if batch_inventory.is_empty() && !complete {
+        passes::store(input, &state)?;
+        return Ok(Vec::new());
+    }
     // The streams this pass's inventory holds, which decide the report prune.
     let pass_keys: BTreeSet<String> =
         merged.iter().filter(|stream| stream.last_pass == batch.pass).map(|stream| stream.stream_key.clone()).collect();
     let now = clock::now_unix();
-    let run = BatchRun { generation: state.generation, pass: batch.pass, complete, started, max_streams, budget_secs };
+    let run = BatchRun {
+        generation: state.generation,
+        pass: batch.pass,
+        batch_index: batch.index,
+        complete,
+        started,
+        max_streams,
+        budget_secs,
+    };
     let report = match_batch(settings, &source, input, &run, &batch_inventory, &pass_keys, now)?;
     matches::store(&report)?;
     if complete {
@@ -486,6 +540,17 @@ pub fn inventory_len(input: &str) -> usize { inventory::load(input).ok().flatten
 mod inventory_tests {
     use super::*;
     use tuliprox_plugin_sdk::mock;
+
+    #[test]
+    fn a_one_second_budget_needs_two_whole_seconds_on_the_clock() {
+        assert!(
+            !budget_spent(1_001, 1_000, 1),
+            "one tick past the second boundary is a millisecond, not a spent second"
+        );
+        assert!(budget_spent(1_002, 1_000, 1));
+        assert!(!budget_spent(1_000, 1_000, 0), "a zero budget still allows the whole batch");
+        assert!(budget_spent(1_000, 1_000, -1), "a negative budget allows nothing");
+    }
 
     #[test]
     fn the_merged_inventory_cap_keeps_the_current_pass_first() {

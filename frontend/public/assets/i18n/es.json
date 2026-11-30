@@ -763,7 +763,8 @@
       "PLAYER_FREE_SHARED_JOINS": "Permite unirse a un stream compartido en curso aunque todas las conexiones propias estén ocupadas. La unión no usa una conexión adicional del proveedor.\n\nHeredar = usar el valor del plan; sin plan se aplica el valor predeterminado integrado.",
       "PLAYER_MAX_FREE_SHARED_JOINS": "Número máximo de uniones libres simultáneas. Predeterminado: 1. `0` no está permitido.\n\nHeredar = usar el valor del plan; sin plan se aplica el valor predeterminado integrado.",
       "PLAYER_WATCH_PROGRESS": "Permite al reproductor guardar y reanudar la posición de reproducción de películas y episodios.\n\nHeredar = usar el valor del plan; sin plan se aplica el valor predeterminado integrado.",
-      "PLAYER_EVENT_STREAM": "Permite el flujo de eventos personal (WebSocket) que informa al reproductor de cambios en streams, failover y grabaciones.\n\nHeredar = usar el valor del plan; sin plan se aplica el valor predeterminado integrado."
+      "PLAYER_EVENT_STREAM": "Permite el flujo de eventos personal (WebSocket) que informa al reproductor de cambios en streams, failover y grabaciones.\n\nHeredar = usar el valor del plan; sin plan se aplica el valor predeterminado integrado.",
+      "PLAYER_PLUGIN_RPC": "Permite al reproductor llamar a las funciones de plugin ofrecidas a los reproductores (por ejemplo, eventos deportivos con sus canales).\n\nHeredar = usar el valor del plan; sin plan se aplica el valor predeterminado integrado."
     },
     "USER_PLAN": {
       "NAME": "Nombre de plan único. Los usuarios lo referencian mediante su campo Plan para heredar esta configuración.",
@@ -783,7 +784,8 @@
       "FREE_SHARED_JOINS": "Permite unirse a un stream compartido en curso aunque todas las conexiones propias estén ocupadas. La unión no usa una conexión adicional del proveedor.\n\nLos usuarios de este plan sin valor propio heredan este ajuste.",
       "MAX_FREE_SHARED_JOINS": "Número máximo de uniones libres simultáneas. Predeterminado: 1. `0` no está permitido.\n\nLos usuarios de este plan sin valor propio heredan este ajuste.",
       "WATCH_PROGRESS": "Permite al reproductor guardar y reanudar la posición de reproducción de películas y episodios.\n\nLos usuarios de este plan sin valor propio heredan este ajuste.",
-      "EVENT_STREAM": "Permite el flujo de eventos personal (WebSocket) que informa al reproductor de cambios en streams, failover y grabaciones.\n\nLos usuarios de este plan sin valor propio heredan este ajuste."
+      "EVENT_STREAM": "Permite el flujo de eventos personal (WebSocket) que informa al reproductor de cambios en streams, failover y grabaciones.\n\nLos usuarios de este plan sin valor propio heredan este ajuste.",
+      "PLUGIN_RPC": "Permite al reproductor llamar a funciones de plugins ofrecidas a los reproductores de este plan.\n\nLos usuarios de este plan sin valor propio heredan este ajuste."
     },
     "RATE_LIMIT_CONFIG": {
       "BURST_SIZE": "Define el número inicial de conexiones disponibles antes de que se aplique la limitación (p. ej. 10).",
@@ -1927,6 +1929,7 @@
     "MAX_RECORDING_RULES": "Máx. reglas de grabación",
     "WATCH_PROGRESS": "Progreso de reproducción",
     "EVENT_STREAM": "Flujo de eventos",
+    "PLUGIN_RPC": "Funciones de plugins",
     "PLAYER_RECORDING_QUOTA": "Cuota de grabación",
     "INHERIT": "Heredar del plan",
     "PLAYER_RECORDING_NONE": "Ninguno",
@@ -2610,6 +2613,7 @@
     "PLUGIN_RPC_EXPORTS": "Funciones invocables",
     "PLUGIN_RPC_READ": "Lectura",
     "PLUGIN_RPC_WRITE": "Escritura",
+    "PLUGIN_RPC_AUDIENCE_PLAYER": "método de reproductor",
     "PLUGIN_SECRETS": "Ajustes secretos",
     "PLUGIN_REPLACES": "Sustituye a la versión instalada",
     "PLUGIN_AUTHOR": "Autor",

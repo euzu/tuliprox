@@ -96,6 +96,16 @@ impl MatchedStream {
     }
 }
 
+/// A stream the previous run held, with the input that carried it.
+///
+/// A stream key is unique only within its input, so the pair is the member's
+/// identity: the same key in another input is a different stream.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PreviousMember {
+    pub input: String,
+    pub stream_key: String,
+}
+
 /// A channel the previous run created.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PreviousChannel {
@@ -110,8 +120,8 @@ pub struct PreviousChannel {
     pub number: Option<i64>,
     /// Whether the number is held across sticky runs.
     pub locked: bool,
-    /// The member stream keys, in their previous order.
-    pub members: Vec<String>,
+    /// The members, in their previous order.
+    pub members: Vec<PreviousMember>,
     pub create_at_unix: Option<i64>,
     pub end_at_unix: Option<i64>,
     pub delete_at_unix: Option<i64>,
@@ -412,7 +422,10 @@ fn merge_duplicate_ids(planned: Vec<PlannedChannel>) -> Vec<PlannedChannel> {
             Some(index) if merged.get(index).is_some_and(|kept| kept.event_id == channel.event_id) => {
                 if let Some(kept) = merged.get_mut(index) {
                     for member in channel.members.drain(..) {
-                        if !kept.members.iter().any(|existing| existing.stream_key == member.stream_key) {
+                        let duplicate = kept.members.iter().any(|existing| {
+                            existing.input_name == member.input_name && existing.stream_key == member.stream_key
+                        });
+                        if !duplicate {
                             kept.members.push(member);
                         }
                     }
@@ -793,14 +806,17 @@ pub fn plan_channels(input: LifecycleInput) -> LifecyclePlan {
             .collect();
         if in_progress {
             if let Some(previous_channel) = previous_channel {
-                for key in &previous_channel.members {
-                    if members.iter().any(|member| &member.stream_key == key) {
+                for previous in &previous_channel.members {
+                    let kept = members
+                        .iter()
+                        .any(|member| member.input_name == previous.input && member.stream_key == previous.stream_key);
+                    if kept {
                         continue;
                     }
                     members.push(ChannelMember {
-                        stream_key: key.clone(),
+                        stream_key: previous.stream_key.clone(),
                         stream_name: String::new(),
-                        input_name: String::new(),
+                        input_name: previous.input.clone(),
                         priority: NO_MATCH_PRIORITY,
                         live_pinned: false,
                     });
@@ -810,7 +826,10 @@ pub fn plan_channels(input: LifecycleInput) -> LifecyclePlan {
         let mut live_pinned: Option<String> = None;
         if live {
             if let Some(first) = previous_channel.and_then(|channel| channel.members.first()) {
-                if let Some(position) = members.iter().position(|member| &member.stream_key == first) {
+                if let Some(position) = members
+                    .iter()
+                    .position(|member| member.input_name == first.input && member.stream_key == first.stream_key)
+                {
                     let mut member = members.remove(position);
                     member.live_pinned = true;
                     live_pinned = Some(member.stream_key.clone());
@@ -924,10 +943,10 @@ pub fn plan_channels(input: LifecycleInput) -> LifecyclePlan {
             members: channel
                 .members
                 .iter()
-                .map(|key| ChannelMember {
-                    stream_key: key.clone(),
+                .map(|previous| ChannelMember {
+                    stream_key: previous.stream_key.clone(),
                     stream_name: String::new(),
-                    input_name: String::new(),
+                    input_name: previous.input.clone(),
                     priority: NO_MATCH_PRIORITY,
                     live_pinned: false,
                 })

@@ -193,7 +193,7 @@ fn token_at(text: &str, start: usize) -> Option<Token<'_>> {
     if bytes.get(index) != Some(&b'}') {
         return None;
     }
-    Some(Token { raw: &text[name_start..name_end], whole: &text[start..=index], next: index + 1 })
+    Some(Token { raw: text.get(name_start..name_end)?, whole: text.get(start..=index)?, next: index + 1 })
 }
 
 fn substitute<F>(template: &str, variables: &BTreeMap<String, String>, contextless: F) -> String
@@ -203,7 +203,7 @@ where
     let mut out = String::with_capacity(template.len());
     let mut index = 0;
     while index < template.len() {
-        if template.as_bytes()[index] == b'{' {
+        if template.as_bytes().get(index) == Some(&b'{') {
             if let Some(token) = token_at(template, index) {
                 if let Some(value) = resolve_token(token.raw, token.whole, variables, &contextless) {
                     out.push_str(&value);
@@ -212,7 +212,7 @@ where
                 }
             }
         }
-        let ch = template[index..].chars().next().unwrap_or('\u{fffd}');
+        let ch = template.get(index..).and_then(|rest| rest.chars().next()).unwrap_or('\u{fffd}');
         out.push(ch);
         index += ch.len_utf8();
     }
@@ -271,7 +271,7 @@ pub fn rewrite_legacy_tokens(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut index = 0;
     while index < text.len() {
-        if text.as_bytes()[index] == b'{' {
+        if text.as_bytes().get(index) == Some(&b'{') {
             if let Some(token) = token_at(text, index) {
                 if let Some(rewritten) = rewrite_token(token.raw) {
                     out.push('{');
@@ -282,7 +282,7 @@ pub fn rewrite_legacy_tokens(text: &str) -> String {
                 }
             }
         }
-        let ch = text[index..].chars().next().unwrap_or('\u{fffd}');
+        let ch = text.get(index..).and_then(|rest| rest.chars().next()).unwrap_or('\u{fffd}');
         out.push(ch);
         index += ch.len_utf8();
     }
@@ -317,20 +317,24 @@ pub fn cleanup(text: &str) -> String {
     text = collapse_spaces(&text);
 
     // A variable closing a sentence and resolving empty strands its full stop.
-    while let Some(index) = text.find(". .") {
-        let after = text[index + 3..].chars().next();
+    let mut from = 0;
+    while let Some(offset) = text.get(from..).and_then(|rest| rest.find(". .")) {
+        let index = from + offset;
+        let after = text.get(index + 3..).and_then(|rest| rest.chars().next());
         if after.is_none() || after == Some(' ') {
             text.replace_range(index..index + 3, ".");
         } else {
-            break;
+            from = index + 2;
         }
     }
-    while let Some(index) = text.find(" .") {
-        let after = text[index + 2..].chars().next();
+    let mut from = 0;
+    while let Some(offset) = text.get(from..).and_then(|rest| rest.find(" .")) {
+        let index = from + offset;
+        let after = text.get(index + 2..).and_then(|rest| rest.chars().next());
         if after.is_none() || after == Some(' ') {
             text.replace_range(index..index + 2, ".");
         } else {
-            break;
+            from = index + 2;
         }
     }
 
@@ -342,7 +346,7 @@ pub fn cleanup(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut index = 0;
     while index < text.len() {
-        if text[index..].starts_with(". the ") {
+        if text.get(index..).is_some_and(|rest| rest.starts_with(". the ")) {
             let previous: String = out.chars().rev().take(2).collect::<Vec<_>>().into_iter().rev().collect();
             if previous != "vs" {
                 out.push_str(". The ");
@@ -350,7 +354,7 @@ pub fn cleanup(text: &str) -> String {
                 continue;
             }
         }
-        let ch = text[index..].chars().next().unwrap_or('\u{fffd}');
+        let ch = text.get(index..).and_then(|rest| rest.chars().next()).unwrap_or('\u{fffd}');
         out.push(ch);
         index += ch.len_utf8();
     }
@@ -516,5 +520,12 @@ mod tests {
         assert!(known("team_name"));
         assert!(known("TEAM_NAME"));
         assert!(!known("nope"));
+    }
+
+    #[test]
+    fn cleanup_removes_stranded_full_stops_after_a_decimal_point() {
+        assert_eq!(cleanup("spread of .5 points ."), "spread of .5 points.");
+        assert_eq!(cleanup("spread of .5 points. ."), "spread of .5 points.");
+        assert_eq!(cleanup("at 3. .5 points. ."), "at 3. .5 points.");
     }
 }

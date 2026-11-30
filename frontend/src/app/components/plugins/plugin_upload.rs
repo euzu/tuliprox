@@ -11,7 +11,7 @@ use crate::{
     model::{DialogAction, DialogActions, DialogResult},
     services::PluginActionError,
 };
-use shared::model::{PluginApproveDto, PluginRpcKindDto, PluginSlotDto, PluginUploadReviewDto};
+use shared::model::{PluginApproveDto, PluginRpcAudienceDto, PluginRpcKindDto, PluginSlotDto, PluginUploadReviewDto};
 use web_sys::{File, HtmlInputElement};
 use yew::{classes, component, html, platform::spawn_local, use_state, Callback, Event, Html, Properties, TargetCast};
 
@@ -176,6 +176,9 @@ fn render_rpc_exports(translate: &YewI18n, review: &PluginUploadReviewDto) -> Ht
                     <li key={export.name.clone()}>
                         <code>{ export.name.clone() }</code>{ " " }
                         { translate.t(rpc_kind_label_key(export.kind)) }
+                        if export.audience == PluginRpcAudienceDto::Player {
+                            { " " }<em>{ translate.t("LABEL.PLUGIN_RPC_AUDIENCE_PLAYER") }</em>
+                        }
                         if let Some(description) = export.description.as_ref() {
                             { ": " }{ description.clone() }
                         }

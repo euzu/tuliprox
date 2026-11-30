@@ -12,15 +12,20 @@ use super::{config::TeamLifecycle, epg::sorted_schedule};
 use crate::{
     lifecycle::{
         assignment::template_duration_override,
-        timing::{lifecycle_window, TimingSettings},
+        timing::{categorize_event_timing, event_in_progress, lifecycle_window, TimingSettings},
     },
-    model::Event,
+    model::{Event, StatusState},
     state::plans::StoredMember,
     templates::model::Template,
 };
 use tuliprox_plugin_sdk::prelude::*;
 
 /// The team's game inside its lifecycle window right now.
+///
+/// A cancelled game and a game the lifecycle timing excludes (final, postponed,
+/// past or not yet open) is no candidate: a doubleheader whose first game is
+/// final still manages the live second game. Among the candidates the game in
+/// progress wins, else the next one to start.
 #[must_use]
 pub fn current_game<'a>(
     events: &'a [Event],
@@ -30,10 +35,26 @@ pub fn current_game<'a>(
     now: i64,
 ) -> Option<&'a Event> {
     let duration = template_duration_override(template);
-    sorted_schedule(events, team_id).into_iter().find(|event| {
-        let window = lifecycle_window(event, duration, None, timing);
-        now >= window.create_at_unix && window.delete_at_unix.is_none_or(|delete| now < delete)
-    })
+    let games: Vec<&Event> = sorted_schedule(events, team_id)
+        .into_iter()
+        .filter(|event| event.status.state != StatusState::Cancelled)
+        .filter(|event| categorize_event_timing(event, duration, None, timing, now).is_none())
+        .collect();
+    games
+        .iter()
+        .copied()
+        .find(|event| {
+            let window = lifecycle_window(event, duration, None, timing);
+            event_in_progress(
+                Some(event.start_unix),
+                Some(window.end_at_unix),
+                Some(event.status.state),
+                &event.sport,
+                timing,
+                now,
+            )
+        })
+        .or_else(|| games.first().copied())
 }
 
 /// The next game that starts after `now`.
