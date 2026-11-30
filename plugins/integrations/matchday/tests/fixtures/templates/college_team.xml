@@ -1,0 +1,117 @@
+<tv generator-info-name="Teamarr">
+  <channel id="teamarr-team-1">
+    <display-name>Arkansas Razorbacks</display-name>
+  </channel>
+  <programme start="20260710090000 +0000" stop="20260710100000 +0000" channel="teamarr-team-1">
+    <title lang="en">Coming up: College Basketball at 3:00 PM EDT</title>
+    <sub-title lang="en">Texas A&amp;M Aggies at Arkansas Razorbacks</sub-title>
+    <desc lang="en">No. 20 Arkansas Razorbacks (20-7) host No. 15 Texas A&amp;M Aggies (19-8) today at 3:00 PM EDT.</desc>
+    <icon src="ncaam/TexasAMAggies/ArkansasRazorbacks/cover.png?style=1&amp;logo=true&amp;fallback=true" />
+  </programme>
+  <programme start="20260710100000 +0000" stop="20260710160000 +0000" channel="teamarr-team-1">
+    <title lang="en">Coming up: College Basketball at 3:00 PM EDT</title>
+    <sub-title lang="en">Texas A&amp;M Aggies at Arkansas Razorbacks</sub-title>
+    <desc lang="en">No. 20 Arkansas Razorbacks (20-7) host No. 15 Texas A&amp;M Aggies (19-8) today at 3:00 PM EDT.</desc>
+    <icon src="ncaam/TexasAMAggies/ArkansasRazorbacks/cover.png?style=1&amp;logo=true&amp;fallback=true" />
+  </programme>
+  <programme start="20260710160000 +0000" stop="20260710190000 +0000" channel="teamarr-team-1">
+    <title lang="en">Coming up: College Basketball at 3:00 PM EDT</title>
+    <sub-title lang="en">Texas A&amp;M Aggies at Arkansas Razorbacks</sub-title>
+    <desc lang="en">No. 20 Arkansas Razorbacks (20-7) host No. 15 Texas A&amp;M Aggies (19-8) today at 3:00 PM EDT.</desc>
+    <icon src="ncaam/TexasAMAggies/ArkansasRazorbacks/cover.png?style=1&amp;logo=true&amp;fallback=true" />
+  </programme>
+  <programme start="20260710190000 +0000" stop="20260710220000 +0000" channel="teamarr-team-1">
+    <title lang="en">College Basketball</title>
+    <sub-title lang="en">Texas A&amp;M Aggies at Arkansas Razorbacks</sub-title>
+    <desc lang="en">No. 20 Arkansas Razorbacks (20-7) host No. 15 Texas A&amp;M Aggies (19-8) in SEC conference play at Bud Walton Arena. The Arkansas Razorbacks have won 4 of their last five; the Texas A&amp;M Aggies have won 3 of their last five.</desc>
+    <date>20260710</date>
+    <category lang="en">Sports</category>
+    <category lang="en">Basketball</category>
+    <category lang="en">Sports event</category>
+    <icon src="ncaam/TexasAMAggies/ArkansasRazorbacks/cover.png?style=1&amp;logo=true&amp;fallback=true" />
+    <new />
+    <live />
+  </programme>
+  <programme start="20260710220000 +0000" stop="20260711040000 +0000" channel="teamarr-team-1">
+    <title lang="en">College Basketball: Final</title>
+    <sub-title lang="en">Texas A&amp;M Aggies at Arkansas Razorbacks</sub-title>
+    <desc lang="en">The game between the Arkansas Razorbacks and the Texas A&amp;M Aggies has not yet ended as of the last update.</desc>
+    <icon src="ncaam/TexasAMAggies/ArkansasRazorbacks/cover.png?style=1&amp;logo=true&amp;fallback=true" />
+  </programme>
+  <programme start="20260711040000 +0000" stop="20260711100000 +0000" channel="teamarr-team-1">
+    <title lang="en">No Arkansas Razorbacks Game Today</title>
+    <sub-title lang="en">Next: vs the Kentucky Wildcats, Sun Jul 12, 3:00 PM EDT</sub-title>
+    <desc lang="en">Last game: vs the Texas A&amp;M Aggies, Jul 10. Next game: vs the Kentucky Wildcats, Sunday, Jul 12 at 3:00 PM EDT.</desc>
+  </programme>
+  <programme start="20260711100000 +0000" stop="20260711160000 +0000" channel="teamarr-team-1">
+    <title lang="en">No Arkansas Razorbacks Game Today</title>
+    <sub-title lang="en">Next: vs the Kentucky Wildcats, Sun Jul 12, 3:00 PM EDT</sub-title>
+    <desc lang="en">Last game: vs the Texas A&amp;M Aggies, Jul 10. Next game: vs the Kentucky Wildcats, Sunday, Jul 12 at 3:00 PM EDT.</desc>
+  </programme>
+  <programme start="20260711160000 +0000" stop="20260711220000 +0000" channel="teamarr-team-1">
+    <title lang="en">No Arkansas Razorbacks Game Today</title>
+    <sub-title lang="en">Next: vs the Kentucky Wildcats, Sun Jul 12, 3:00 PM EDT</sub-title>
+    <desc lang="en">Last game: vs the Texas A&amp;M Aggies, Jul 10. Next game: vs the Kentucky Wildcats, Sunday, Jul 12 at 3:00 PM EDT.</desc>
+  </programme>
+  <programme start="20260711220000 +0000" stop="20260712040000 +0000" channel="teamarr-team-1">
+    <title lang="en">No Arkansas Razorbacks Game Today</title>
+    <sub-title lang="en">Next: vs the Kentucky Wildcats, Sun Jul 12, 3:00 PM EDT</sub-title>
+    <desc lang="en">Last game: vs the Texas A&amp;M Aggies, Jul 10. Next game: vs the Kentucky Wildcats, Sunday, Jul 12 at 3:00 PM EDT.</desc>
+  </programme>
+  <programme start="20260712040000 +0000" stop="20260712100000 +0000" channel="teamarr-team-1">
+    <title lang="en">Coming up: College Basketball at 3:00 PM EDT</title>
+    <sub-title lang="en">Kentucky Wildcats at Arkansas Razorbacks</sub-title>
+    <desc lang="en">No. 20 Arkansas Razorbacks (20-7) host No. 8 Kentucky Wildcats (21-6) Sunday at 3:00 PM EDT.</desc>
+    <icon src="ncaam/KentuckyWildcats/ArkansasRazorbacks/cover.png?style=1&amp;logo=true&amp;fallback=true" />
+  </programme>
+  <programme start="20260712100000 +0000" stop="20260712160000 +0000" channel="teamarr-team-1">
+    <title lang="en">Coming up: College Basketball at 3:00 PM EDT</title>
+    <sub-title lang="en">Kentucky Wildcats at Arkansas Razorbacks</sub-title>
+    <desc lang="en">No. 20 Arkansas Razorbacks (20-7) host No. 8 Kentucky Wildcats (21-6) Sunday at 3:00 PM EDT.</desc>
+    <icon src="ncaam/KentuckyWildcats/ArkansasRazorbacks/cover.png?style=1&amp;logo=true&amp;fallback=true" />
+  </programme>
+  <programme start="20260712160000 +0000" stop="20260712190000 +0000" channel="teamarr-team-1">
+    <title lang="en">Coming up: College Basketball at 3:00 PM EDT</title>
+    <sub-title lang="en">Kentucky Wildcats at Arkansas Razorbacks</sub-title>
+    <desc lang="en">No. 20 Arkansas Razorbacks (20-7) host No. 8 Kentucky Wildcats (21-6) Sunday at 3:00 PM EDT.</desc>
+    <icon src="ncaam/KentuckyWildcats/ArkansasRazorbacks/cover.png?style=1&amp;logo=true&amp;fallback=true" />
+  </programme>
+  <programme start="20260712190000 +0000" stop="20260712220000 +0000" channel="teamarr-team-1">
+    <title lang="en">College Basketball</title>
+    <sub-title lang="en">Kentucky Wildcats at Arkansas Razorbacks</sub-title>
+    <desc lang="en">No. 20 Arkansas Razorbacks (20-7) host No. 8 Kentucky Wildcats (21-6) in SEC conference play at The Palace.</desc>
+    <date>20260712</date>
+    <category lang="en">Sports</category>
+    <category lang="en">Basketball</category>
+    <category lang="en">Sports event</category>
+    <icon src="ncaam/KentuckyWildcats/ArkansasRazorbacks/cover.png?style=1&amp;logo=true&amp;fallback=true" />
+    <new />
+    <live />
+  </programme>
+  <programme start="20260712220000 +0000" stop="20260713040000 +0000" channel="teamarr-team-1">
+    <title lang="en">College Basketball: Final</title>
+    <sub-title lang="en">Kentucky Wildcats at Arkansas Razorbacks</sub-title>
+    <desc lang="en">The game between the Arkansas Razorbacks and the Kentucky Wildcats has not yet ended as of the last update.</desc>
+    <icon src="ncaam/KentuckyWildcats/ArkansasRazorbacks/cover.png?style=1&amp;logo=true&amp;fallback=true" />
+  </programme>
+  <programme start="20260713040000 +0000" stop="20260713100000 +0000" channel="teamarr-team-1">
+    <title lang="en">No Arkansas Razorbacks Game Today</title>
+    <sub-title lang="en">No upcoming games scheduled</sub-title>
+    <desc lang="en">No upcoming Arkansas Razorbacks games are scheduled.</desc>
+  </programme>
+  <programme start="20260713100000 +0000" stop="20260713160000 +0000" channel="teamarr-team-1">
+    <title lang="en">No Arkansas Razorbacks Game Today</title>
+    <sub-title lang="en">No upcoming games scheduled</sub-title>
+    <desc lang="en">No upcoming Arkansas Razorbacks games are scheduled.</desc>
+  </programme>
+  <programme start="20260713160000 +0000" stop="20260713220000 +0000" channel="teamarr-team-1">
+    <title lang="en">No Arkansas Razorbacks Game Today</title>
+    <sub-title lang="en">No upcoming games scheduled</sub-title>
+    <desc lang="en">No upcoming Arkansas Razorbacks games are scheduled.</desc>
+  </programme>
+  <programme start="20260713220000 +0000" stop="20260714040000 +0000" channel="teamarr-team-1">
+    <title lang="en">No Arkansas Razorbacks Game Today</title>
+    <sub-title lang="en">No upcoming games scheduled</sub-title>
+    <desc lang="en">No upcoming Arkansas Razorbacks games are scheduled.</desc>
+  </programme>
+</tv>

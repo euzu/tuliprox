@@ -361,8 +361,10 @@ impl Fixture {
             "users": {"viewer": {"max_connections": 64}, "other": {"max_connections": 64}, "holder": {"max_connections": 4}, "join": {"max_connections": 4}},
             "admission_strategies": [], "provider_max_connections": limit
         })).unwrap();
-        let channels =
-            HashMap::from([("subject".to_owned(), Channel { origin_marker: SUBJECT, protocol: "hls".to_owned() })]);
+        let channels = HashMap::from([(
+            "subject".to_owned(),
+            Channel { origin_marker: SUBJECT, protocol: "hls".to_owned(), name: None, group: None, tvg_id: None },
+        )]);
         let paths = FixturePaths::create(
             &run.0,
             address,
@@ -380,7 +382,11 @@ impl Fixture {
                 stalker: &FixtureStalker::default(),
                 failover_inputs: &[],
                 failover_runtime: None,
+                managed_channels: &[],
             },
+            None,
+            None,
+            true,
         )?;
         let original = std::fs::read_to_string(&paths.config_file)?;
         let custom_response = custom_response_config(case, &paths)?;

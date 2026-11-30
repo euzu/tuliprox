@@ -51,6 +51,8 @@ macro_rules! hook_ids {
                 match self {
                     Self::EpgTransformProgrammes => &["epg-transform-hooks", "epg-transform-hooks-v1-1"],
                     Self::EpgEnrichProgrammes => &["epg-enrich-hooks", "epg-enrich-hooks-v1-1"],
+                    Self::PlaylistManagedChannels => &["managed-channel-hooks", "managed-channel-hooks-v1-1"],
+                    Self::PlaylistLoaded => &["source-hooks", "source-hooks-v1-1"],
                     other => match other {
                         $(Self::$variant => &[$wit],)+
                     },
@@ -185,6 +187,7 @@ mod tests {
             HookId::ALL.iter().map(|hook| hook.wit_interface()).filter(|wit| *wit != "playlist-hooks").collect();
         assert_eq!(others.len(), 25, "25 other ids, 25 distinct interfaces");
         assert_eq!(HookId::PlaylistLoaded.wit_interface(), "source-hooks");
+        assert_eq!(HookId::PlaylistLoaded.wit_interfaces(), ["source-hooks", "source-hooks-v1-1"]);
         assert_eq!(HookId::InputFetch.wit_interface(), "input-provider");
         assert_eq!(HookId::MediaFetch.wit_interface(), "media-provider-v1-1");
         assert_eq!(HookId::RpcCall.wit_interface(), "rpc");
@@ -193,6 +196,10 @@ mod tests {
             ["epg-transform-hooks", "epg-transform-hooks-v1-1"]
         );
         assert_eq!(HookId::EpgEnrichProgrammes.wit_interfaces(), ["epg-enrich-hooks", "epg-enrich-hooks-v1-1"]);
+        assert_eq!(
+            HookId::PlaylistManagedChannels.wit_interfaces(),
+            ["managed-channel-hooks", "managed-channel-hooks-v1-1"]
+        );
     }
 
     #[test]

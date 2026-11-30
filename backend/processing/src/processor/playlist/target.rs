@@ -696,6 +696,7 @@ pub(crate) async fn prepare_playlist_for_target<
         };
         let epg_report = process_playlist_epg(&ctx.plugins, &mut processed_fpl, &mut new_epg, epg_assign_options).await;
         aggregate_outcome.plugins.merge(epg_report);
+        inject_managed_epg_for_slice(&mut processed_fpl, &mut new_epg, input_epg_start);
         if epg_assign_options.plugin_hooks {
             enrich_playlist_programmes(
                 &ctx.plugins,
@@ -727,7 +728,7 @@ pub(crate) async fn prepare_playlist_for_target<
             }
             processed_fpl.source = MemoryPlaylistSource::new(groups).into_source();
         }
-        if epg_assign_options.adopt_guide_id_case && processed_fpl.epg.is_some() {
+        if epg_assign_options.adopt_guide_id_case && (processed_fpl.epg.is_some() || new_epg.len() > input_epg_start) {
             adopt_guide_live_epg_id_case(&mut processed_fpl, &new_epg[input_epg_start..]);
             let locked = target_overrides.target_locked();
             if !locked.is_empty() {
@@ -2180,7 +2181,18 @@ pub(crate) async fn run_finalize_until_persist_with_locked(
     (finalized, pending)
 }
 
+/// One binding's reconciled contribution, grouped by the input that owns each item.
+struct ManagedContribution {
+    stage: shared::model::ManagedChannelStage,
+    items: HashMap<Arc<str>, Vec<PlaylistItem>>,
+    programmes: Vec<shared::model::EpgProgramme>,
+    guide_channels: Vec<shared::model::PluginEpgChannel>,
+}
+
 /// Reconcile each binding once for the entire target, then preserve its per-input playback origin.
+///
+/// A binding's guide channels belong to the input that receives managed data: one of its own item
+/// inputs, else an input another binding feeds (EPG-only managed data counts), else the first input.
 pub(crate) async fn reconcile_target_managed<P: PluginHost>(
     plugins: &P,
     target: &ConfigTarget,
@@ -2188,12 +2200,15 @@ pub(crate) async fn reconcile_target_managed<P: PluginHost>(
     bouquet_filter: Option<&tuliprox_core::model::TargetBouquetFilter>,
     report: &mut PluginRunReport,
 ) -> Result<HashMap<Arc<str>, ManagedStageItems>, PluginAbort> {
+    if target.managed_channels.is_empty() {
+        return Ok(HashMap::new());
+    }
     let allowed_inputs: Vec<String> = inputs
         .iter()
         .filter(|input| !super::ingest::collect_effective_skip_clusters(input).contains(&XtreamCluster::Live))
         .map(|input| input.name.to_string())
         .collect();
-    let mut managed: HashMap<Arc<str>, ManagedStageItems> = HashMap::new();
+    let mut contributions = Vec::with_capacity(target.managed_channels.len());
     for binding in &target.managed_channels {
         let request = shared::model::ManagedChannelRequest {
             destination: shared::model::ManagedDestination::Target,
@@ -2202,7 +2217,8 @@ pub(crate) async fn reconcile_target_managed<P: PluginHost>(
             inputs: &allowed_inputs,
         };
         let contribution = plugins.managed_channels(binding.plugin.id(), &request, report).await?;
-        for mut item in contribution {
+        let mut binding_items: HashMap<Arc<str>, Vec<PlaylistItem>> = HashMap::new();
+        for mut item in contribution.items {
             if !allowed_inputs.iter().any(|input| input.as_str() == &*item.header.input_name) {
                 return Err(PluginAbort {
                     plugin: binding.plugin.id().intern(),
@@ -2217,10 +2233,76 @@ pub(crate) async fn reconcile_target_managed<P: PluginHost>(
                 continue;
             }
             item.header.source_ordinal = u32::MAX;
-            let stages = managed.entry(Arc::clone(&item.header.input_name)).or_default();
-            match binding.stage {
-                shared::model::ManagedChannelStage::BeforeFilter => stages.before.push(item),
-                shared::model::ManagedChannelStage::AfterFilter => stages.after.push(item),
+            binding_items.entry(Arc::clone(&item.header.input_name)).or_default().push(item);
+        }
+        contributions.push(ManagedContribution {
+            stage: binding.stage,
+            items: binding_items,
+            programmes: contribution.programmes,
+            guide_channels: contribution.guide_channels,
+        });
+    }
+
+    // Every input that receives managed items, from any binding: the guide owner must not depend on
+    // the order the bindings are listed in.
+    let item_inputs: HashSet<Arc<str>> =
+        contributions.iter().flat_map(|contribution| contribution.items.keys().cloned()).collect();
+
+    let mut managed: HashMap<Arc<str>, ManagedStageItems> = HashMap::new();
+    for contribution in &mut contributions {
+        if contribution.programmes.is_empty() {
+            continue;
+        }
+        let programmes = std::mem::take(&mut contribution.programmes);
+        // Items enter the stages after this pass, so `managed` holds EPG-only data here; an input that
+        // carries any managed data accepts the guide, items from later bindings included.
+        let guide_owner_input = inputs
+            .iter()
+            .find(|input| contribution.items.contains_key(&input.name))
+            .or_else(|| {
+                inputs.iter().find(|input| {
+                    item_inputs.contains(input.name.as_ref())
+                        || managed.get(&input.name).is_some_and(|stages| !stages.is_empty() || !stages.epg.is_empty())
+                })
+            })
+            .or_else(|| inputs.first())
+            .map(|input| &input.name);
+
+        let mut item_refs: Vec<Vec<&PlaylistItem>> = Vec::with_capacity(inputs.len());
+        let mut guide_sets: Vec<&[shared::model::PluginEpgChannel]> = Vec::with_capacity(inputs.len());
+        let mut owners: Vec<&Arc<str>> = Vec::with_capacity(inputs.len());
+        for input in inputs {
+            let slice_items = contribution.items.get(&input.name).map_or(&[][..], Vec::as_slice);
+            let slice_guides =
+                if guide_owner_input == Some(&input.name) { contribution.guide_channels.as_slice() } else { &[] };
+            if slice_items.is_empty() && slice_guides.is_empty() {
+                continue;
+            }
+            owners.push(&input.name);
+            item_refs.push(slice_items.iter().collect());
+            guide_sets.push(slice_guides);
+        }
+        let slices: Vec<crate::processor::epg::ManagedEpgSlice<'_>> = item_refs
+            .iter()
+            .zip(guide_sets)
+            .map(|(items, guide_channels)| crate::processor::epg::ManagedEpgSlice { items, guide_channels })
+            .collect();
+        let built = crate::processor::epg::build_managed_epg_channels(&slices, programmes);
+        for (owner, mut slice_epg) in owners.into_iter().zip(built) {
+            if !slice_epg.is_empty() {
+                managed.entry(Arc::clone(owner)).or_default().epg.append(&mut slice_epg);
+            }
+        }
+    }
+
+    // Items enter their stage after the guide placement, so a later binding's data cannot hide them.
+    for contribution in &mut contributions {
+        let stage = contribution.stage;
+        for (input_name, items) in std::mem::take(&mut contribution.items) {
+            let stages = managed.entry(input_name).or_default();
+            match stage {
+                shared::model::ManagedChannelStage::BeforeFilter => stages.before.extend(items),
+                shared::model::ManagedChannelStage::AfterFilter => stages.after.extend(items),
             }
         }
     }

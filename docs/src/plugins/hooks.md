@@ -34,7 +34,7 @@ relative to `backend/plugins/src/`, `backend/processing/src/` or `backend/app/sr
 | `playlist.after-rename` | `playlist-hooks` | same | none | After the rename stage |
 | `playlist.before-map` | `playlist-hooks` | same | none | Before the map stage |
 | `playlist.after-map` | `playlist-hooks` | same | none | After the map stage |
-| `playlist.loaded` | `source-hooks` | `on_playlist_loaded(input_name, channels)` -> sparse change list | none | After an input's playlist is read, before target processing (`processor/playlist/ingest/acquisition.rs`) |
+| `playlist.loaded` | `source-hooks`; `source-hooks-v1-1` adds the batch position | `on_playlist_loaded(input_name, channels)`; v1-1 `on_playlist_loaded_batch(input_name, batch, channels)` -> sparse change list ([details](./host-api.md#playlist-loaded-batches-source-hooks-v1-1)) | none | After an input's playlist is read, before target processing (`processor/playlist/ingest/acquisition.rs`) |
 | `playlist.after-sort` | `sort-hooks` | `after_sort(target, channels)` -> handles in the new order | none | After a target is sorted (`processor/playlist/target.rs`) |
 | `playlist.enrich-metadata` | `metadata-hooks` | `enrich_metadata(item, metadata_json)` -> amended JSON or `None` | none | While VOD or series metadata is updated, before it is saved (`processor/xtream_vod.rs`) |
 | `playlist.sort-key` | `sort-key-hooks` | `sort_key(target, channels)` -> one key per channel | none | Only for a target with `sort.strategy: plugin:<id>` |

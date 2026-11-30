@@ -1,0 +1,16 @@
+{
+  "type": "object",
+  "title": "list-aliases",
+  "description": "The stored team aliases.",
+  "properties": {
+    "offset": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "minimum": 0,
+      "description": "Skip this many entries; the next page of a truncated answer."
+    }
+  },
+  "additionalProperties": false
+}

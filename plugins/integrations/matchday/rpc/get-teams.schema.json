@@ -1,0 +1,23 @@
+{
+  "type": "object",
+  "title": "get-teams",
+  "description": "The configured team channels with their guide id, template, cached schedule and next game.",
+  "properties": {
+    "league": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "A league code (`nfl`, `eng.1`); null or empty reads every configured team."
+    },
+    "offset": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "minimum": 0,
+      "description": "Skip this many entries; the next page of a truncated answer."
+    }
+  },
+  "additionalProperties": false
+}

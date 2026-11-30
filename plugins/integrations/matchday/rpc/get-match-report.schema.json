@@ -1,0 +1,23 @@
+{
+  "type": "object",
+  "title": "get-match-report",
+  "description": "The last match result of every scanned stream, per configured input, with counts.",
+  "properties": {
+    "input": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "One configured input name. Null or absent reads every configured source."
+    },
+    "offset": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "minimum": 0,
+      "description": "Skip this many entries (the streams of the answer); the next page of a truncated answer."
+    }
+  },
+  "additionalProperties": false
+}

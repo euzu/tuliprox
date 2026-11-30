@@ -24,7 +24,7 @@ use crate::{
         canonicalize_output_epg_id, canonicalize_untrusted_epg_id, deobscure_authenticated_bytes, file_exists_async,
         format_xmltv_time_utc, get_epg_processing_options, lowercase_xmltv_text, obscure_authenticated_bytes,
         request::{classify_resource_destination, ResourceDestination},
-        EpgIdOutputCase, EpgProcessingOptions, EpgTimeShift,
+        sanitize_xmltv_text, EpgIdOutputCase, EpgProcessingOptions, EpgTimeShift,
     },
 };
 use axum::response::IntoResponse;
@@ -269,17 +269,17 @@ async fn write_programme_metadata_tags<W: AsyncWrite + Unpin>(
     for category in &programme.categories {
         let mut elem = BytesStart::new(EPG_TAG_CATEGORY);
         if let Some(lang) = &category.lang {
-            elem.push_attribute((EPG_ATTRIB_LANG, lang.as_ref()));
+            elem.push_attribute((EPG_ATTRIB_LANG, sanitize_xmltv_text(lang.as_ref())));
         }
         writer.write_event_async(Event::Start(elem)).await?;
-        writer.write_event_async(Event::Text(BytesText::new(category.value.as_ref()))).await?;
+        writer.write_event_async(Event::Text(BytesText::new(&sanitize_xmltv_text(category.value.as_ref())))).await?;
         writer.write_event_async(Event::End(BytesEnd::new(EPG_TAG_CATEGORY))).await?;
     }
 
     if let Some(icon_url) = programme.icon.as_deref() {
         if let Some(icon) = icons.url(icon_url).await {
             let mut elem = BytesStart::new(EPG_TAG_ICON);
-            elem.push_attribute((EPG_ATTRIB_SRC, icon.as_ref()));
+            elem.push_attribute((EPG_ATTRIB_SRC, sanitize_xmltv_text(icon.as_ref())));
             writer.write_event_async(Event::Empty(elem)).await?;
         }
     }
@@ -287,10 +287,10 @@ async fn write_programme_metadata_tags<W: AsyncWrite + Unpin>(
     for episode_num in &programme.episode_nums {
         let mut elem = BytesStart::new(EPG_TAG_EPISODE_NUM);
         if let Some(system) = &episode_num.system {
-            elem.push_attribute((EPG_ATTRIB_SYSTEM, system.as_ref()));
+            elem.push_attribute((EPG_ATTRIB_SYSTEM, sanitize_xmltv_text(system.as_ref())));
         }
         writer.write_event_async(Event::Start(elem)).await?;
-        writer.write_event_async(Event::Text(BytesText::new(episode_num.value.as_ref()))).await?;
+        writer.write_event_async(Event::Text(BytesText::new(&sanitize_xmltv_text(episode_num.value.as_ref())))).await?;
         writer.write_event_async(Event::End(BytesEnd::new(EPG_TAG_EPISODE_NUM))).await?;
     }
 
@@ -480,13 +480,14 @@ async fn serve_epg_with_rewrites(
 
             if !programmes.is_empty() {
                 let mut elem = BytesStart::new(EPG_TAG_CHANNEL);
-                elem.push_attribute((EPG_ATTRIB_ID, channel.id.as_ref()));
+                elem.push_attribute((EPG_ATTRIB_ID, sanitize_xmltv_text(channel.id.as_ref())));
                 continue_on_err!(writer.write_event_async(Event::Start(elem)).await);
 
                 let elem = BytesStart::new("display-name");
                 continue_on_err!(writer.write_event_async(Event::Start(elem)).await);
                 let title: &str = channel.title.as_deref().unwrap_or("");
-                let display_name = lowercase_xmltv_text(title, lowercase_display_names);
+                let lowercased = lowercase_xmltv_text(title, lowercase_display_names);
+                let display_name = sanitize_xmltv_text(lowercased.as_ref());
                 continue_on_err!(writer.write_event_async(Event::Text(BytesText::new(display_name.as_ref()))).await);
 
                 let elem = BytesEnd::new("display-name");
@@ -495,7 +496,7 @@ async fn serve_epg_with_rewrites(
                 if let Some(icon_url) = &channel.icon {
                     if let Some(icon) = icons.url(icon_url.as_ref()).await {
                         let mut elem = BytesStart::new("icon");
-                        elem.push_attribute(("src", icon.as_ref()));
+                        elem.push_attribute(("src", sanitize_xmltv_text(icon.as_ref())));
                         if (writer.write_event_async(Event::Empty(elem)).await).is_err() {
                             // ignore
                         }
@@ -516,30 +517,38 @@ async fn serve_epg_with_rewrites(
                         "stop",
                         format_xmltv_time_utc(user_stop, &epg_processing_options.time_shift).as_str(),
                     ));
-                    elem.push_attribute(("channel", channel.id.as_ref()));
+                    elem.push_attribute(("channel", sanitize_xmltv_text(channel.id.as_ref())));
                     if let Some(catchup_id) = programme.catchup_id.as_ref() {
-                        elem.push_attribute(("catchup-id", catchup_id.as_ref()));
+                        elem.push_attribute(("catchup-id", sanitize_xmltv_text(catchup_id.as_ref())));
                     }
                     continue_on_err!(writer.write_event_async(Event::Start(elem)).await);
 
                     if let Some(title) = &programme.title {
                         let elem = BytesStart::new("title");
                         continue_on_err!(writer.write_event_async(Event::Start(elem)).await);
-                        continue_on_err!(writer.write_event_async(Event::Text(BytesText::new(title))).await);
+                        continue_on_err!(
+                            writer.write_event_async(Event::Text(BytesText::new(&sanitize_xmltv_text(title)))).await
+                        );
                         continue_on_err!(writer.write_event_async(Event::End(BytesEnd::new("title"))).await);
                     }
 
                     if let Some(sub_title) = &programme.sub_title {
                         let elem = BytesStart::new(EPG_TAG_SUB_TITLE);
                         continue_on_err!(writer.write_event_async(Event::Start(elem)).await);
-                        continue_on_err!(writer.write_event_async(Event::Text(BytesText::new(sub_title))).await);
+                        continue_on_err!(
+                            writer
+                                .write_event_async(Event::Text(BytesText::new(&sanitize_xmltv_text(sub_title))))
+                                .await
+                        );
                         continue_on_err!(writer.write_event_async(Event::End(BytesEnd::new(EPG_TAG_SUB_TITLE))).await);
                     }
 
                     if let Some(desc) = &programme.desc {
                         let elem = BytesStart::new("desc");
                         continue_on_err!(writer.write_event_async(Event::Start(elem)).await);
-                        continue_on_err!(writer.write_event_async(Event::Text(BytesText::new(desc))).await);
+                        continue_on_err!(
+                            writer.write_event_async(Event::Text(BytesText::new(&sanitize_xmltv_text(desc)))).await
+                        );
                         continue_on_err!(writer.write_event_async(Event::End(BytesEnd::new("desc"))).await);
                     }
 
@@ -1671,6 +1680,60 @@ mod tests {
         assert!(first_category_pos < second_category_pos);
         assert!(second_category_pos < live_pos);
         assert!(live_pos < new_pos);
+    }
+
+    #[tokio::test]
+    async fn xmltv_output_strips_xml_illegal_control_characters() {
+        let dir = tempdir().expect("temp dir");
+        let epg_path = dir.path().join("epg.db");
+        let mut programme = EpgProgramme::new_all(
+            100,
+            200,
+            "chan.one".intern(),
+            Some("A\u{1}B".intern()),
+            Some("D\u{0}esc".intern()),
+            None,
+        );
+        programme.sub_title = Some("S\u{8}ub".intern());
+        programme.categories = vec![EpgCategory { value: "C\u{b}at".intern(), lang: Some("e\u{1}n".intern()) }];
+        programme.episode_nums =
+            vec![EpgEpisodeNum { system: Some("sys\u{1}tem".intern()), value: "1\u{1f}.0".intern() }];
+        programme.icon = Some("https://8.8.8.8/i\u{1}con.png".intern());
+        write_test_epg_db(
+            &epg_path,
+            EpgChannel {
+                id: "chan.one".intern(),
+                title: Some("N\u{1}ame".intern()),
+                icon: None,
+                programmes: vec![programme],
+            },
+        );
+        let app_state = test_app_state();
+        let target = test_target_with_epg_options(false, false);
+
+        let response = serve_epg(&app_state, &epg_path, &ProxyUserCredentials::default(), &target, None).await;
+        let xml = response_body_text(response).await;
+
+        assert!(xml.contains("<title>AB</title>"), "XMLTV output: {xml}");
+        assert!(xml.contains("<desc>Desc</desc>"), "XMLTV output: {xml}");
+        assert!(xml.contains("<sub-title>Sub</sub-title>"), "XMLTV output: {xml}");
+        assert!(xml.contains("<category lang=\"en\">Cat</category>"), "XMLTV output: {xml}");
+        assert!(xml.contains("<episode-num system=\"system\">1.0</episode-num>"), "XMLTV output: {xml}");
+        assert!(xml.contains("<display-name>Name</display-name>"), "XMLTV output: {xml}");
+        assert!(xml.contains(r#"<icon src="https://8.8.8.8/icon.png"/>"#), "XMLTV output: {xml}");
+        assert!(
+            !xml.chars().any(|ch| matches!(ch, '\u{0}'..='\u{8}' | '\u{b}'..='\u{c}' | '\u{e}'..='\u{1f}')),
+            "no XML 1.0-illegal character remains: {xml}"
+        );
+
+        let mut reader = quick_xml::Reader::from_str(&xml);
+        loop {
+            match reader.read_event() {
+                Ok(quick_xml::events::Event::Eof) => break,
+                Ok(_) => {}
+                Err(err) => panic!("sanitized guide must parse: {err}"),
+            }
+        }
     }
 
     #[tokio::test]

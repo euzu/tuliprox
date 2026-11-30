@@ -394,6 +394,7 @@ pub(crate) enum GroupingPolicy {
 pub(crate) struct ManagedStageItems {
     pub(crate) before: Vec<PlaylistItem>,
     pub(crate) after: Vec<PlaylistItem>,
+    pub(crate) epg: Vec<shared::model::EpgChannel>,
 }
 impl ManagedStageItems {
     pub(crate) fn is_empty(&self) -> bool { self.before.is_empty() && self.after.is_empty() }
@@ -751,9 +752,10 @@ pub(crate) async fn execute_pipe_with_insertions<'a, P: PluginHost>(
     bouquet_filter: Option<&tuliprox_core::model::TargetBouquetFilter>,
     plugins: &P,
     overrides: Option<&TargetOverrideSet>,
-    managed: ManagedStageItems,
+    mut managed: ManagedStageItems,
     imdb: &ImdbRatingRuntime,
 ) -> Result<(FetchedPlaylist<'a>, PipelineOutcome), TuliproxError> {
+    let target_managed_epg = std::mem::take(&mut managed.epg);
     let mut source = if consume_source {
         if fpl.is_memory() {
             MemoryPlaylistSource::new(fpl.source.take_groups()).into_source()
@@ -850,6 +852,11 @@ pub(crate) async fn execute_pipe_with_insertions<'a, P: PluginHost>(
         input: fpl.input,
         source: MemoryPlaylistSource::new(groups).into_source(),
         epg: fpl.epg.clone(),
+        // The input-level list stays shared; the target-level list moves into this run's slice.
+        managed_epg: crate::fetched_playlist::ManagedEpg {
+            input: fpl.managed_epg.input.clone(),
+            target: target_managed_epg,
+        },
     };
     Ok((new_fpl, outcome))
 }

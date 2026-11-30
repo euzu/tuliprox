@@ -1,0 +1,72 @@
+<tv generator-info-name="Teamarr">
+  <channel id="teamarr-event-e1-main_card">
+    <display-name>UFC 325 Main Card</display-name>
+    <icon src="ufc/DiegoLopes/AlexanderVolkanovski/logo.png?style=1&amp;logo=true&amp;fallback=true&amp;badge=%20" />
+  </channel>
+  <programme start="20260710090000 +0000" stop="20260710120000 +0000" channel="teamarr-event-e1-main_card">
+    <title lang="en">Coming up: UFC 325 at 9:00 PM EDT</title>
+    <sub-title lang="en">Diego Lopes vs. Alexander Volkanovski</sub-title>
+    <desc lang="en">Diego Lopes takes on Alexander Volkanovski at T-Mobile Arena tonight at 9:00 PM EDT.</desc>
+    <icon src="ufc/DiegoLopes/AlexanderVolkanovski/cover.png?style=6&amp;logo=true&amp;fallback=true" />
+  </programme>
+  <programme start="20260710120000 +0000" stop="20260710180000 +0000" channel="teamarr-event-e1-main_card">
+    <title lang="en">Coming up: UFC 325 at 9:00 PM EDT</title>
+    <sub-title lang="en">Diego Lopes vs. Alexander Volkanovski</sub-title>
+    <desc lang="en">Diego Lopes takes on Alexander Volkanovski at T-Mobile Arena tonight at 9:00 PM EDT.</desc>
+    <icon src="ufc/DiegoLopes/AlexanderVolkanovski/cover.png?style=6&amp;logo=true&amp;fallback=true" />
+  </programme>
+  <programme start="20260710180000 +0000" stop="20260711000000 +0000" channel="teamarr-event-e1-main_card">
+    <title lang="en">Coming up: UFC 325 at 9:00 PM EDT</title>
+    <sub-title lang="en">Diego Lopes vs. Alexander Volkanovski</sub-title>
+    <desc lang="en">Diego Lopes takes on Alexander Volkanovski at T-Mobile Arena tonight at 9:00 PM EDT.</desc>
+    <icon src="ufc/DiegoLopes/AlexanderVolkanovski/cover.png?style=6&amp;logo=true&amp;fallback=true" />
+  </programme>
+  <programme start="20260711000000 +0000" stop="20260711010000 +0000" channel="teamarr-event-e1-main_card">
+    <title lang="en">Coming up: UFC 325 at 9:00 PM EDT</title>
+    <sub-title lang="en">Diego Lopes vs. Alexander Volkanovski</sub-title>
+    <desc lang="en">Diego Lopes takes on Alexander Volkanovski at T-Mobile Arena tonight at 9:00 PM EDT.</desc>
+    <icon src="ufc/DiegoLopes/AlexanderVolkanovski/cover.png?style=6&amp;logo=true&amp;fallback=true" />
+  </programme>
+  <programme start="20260711010000 +0000" stop="20260711040000 +0000" channel="teamarr-event-e1-main_card">
+    <title lang="en">UFC 325: Main Card</title>
+    <sub-title lang="en">Diego Lopes vs. Alexander Volkanovski</sub-title>
+    <desc lang="en">Diego Lopes takes on Alexander Volkanovski at T-Mobile Arena.</desc>
+    <date>20260710</date>
+    <category lang="en">Sports</category>
+    <category lang="en">MMA</category>
+    <category lang="en">Sports event</category>
+    <icon src="ufc/DiegoLopes/AlexanderVolkanovski/cover.png?style=6&amp;logo=true&amp;fallback=true" />
+    <new />
+    <live />
+  </programme>
+  <programme start="20260711040000 +0000" stop="20260711060000 +0000" channel="teamarr-event-e1-main_card">
+    <title lang="en">UFC 325: Event Complete</title>
+    <sub-title lang="en">Diego Lopes vs. Alexander Volkanovski</sub-title>
+    <desc lang="en">The bout between Diego Lopes and Alexander Volkanovski has not yet ended as of the last update.</desc>
+    <icon src="ufc/DiegoLopes/AlexanderVolkanovski/cover.png?style=6&amp;logo=true&amp;fallback=true" />
+  </programme>
+  <programme start="20260711060000 +0000" stop="20260711120000 +0000" channel="teamarr-event-e1-main_card">
+    <title lang="en">UFC 325: Event Complete</title>
+    <sub-title lang="en">Diego Lopes vs. Alexander Volkanovski</sub-title>
+    <desc lang="en">The bout between Diego Lopes and Alexander Volkanovski has not yet ended as of the last update.</desc>
+    <icon src="ufc/DiegoLopes/AlexanderVolkanovski/cover.png?style=6&amp;logo=true&amp;fallback=true" />
+  </programme>
+  <programme start="20260711120000 +0000" stop="20260711180000 +0000" channel="teamarr-event-e1-main_card">
+    <title lang="en">UFC 325: Event Complete</title>
+    <sub-title lang="en">Diego Lopes vs. Alexander Volkanovski</sub-title>
+    <desc lang="en">The bout between Diego Lopes and Alexander Volkanovski has not yet ended as of the last update.</desc>
+    <icon src="ufc/DiegoLopes/AlexanderVolkanovski/cover.png?style=6&amp;logo=true&amp;fallback=true" />
+  </programme>
+  <programme start="20260711180000 +0000" stop="20260712000000 +0000" channel="teamarr-event-e1-main_card">
+    <title lang="en">UFC 325: Event Complete</title>
+    <sub-title lang="en">Diego Lopes vs. Alexander Volkanovski</sub-title>
+    <desc lang="en">The bout between Diego Lopes and Alexander Volkanovski has not yet ended as of the last update.</desc>
+    <icon src="ufc/DiegoLopes/AlexanderVolkanovski/cover.png?style=6&amp;logo=true&amp;fallback=true" />
+  </programme>
+  <programme start="20260712000000 +0000" stop="20260712040000 +0000" channel="teamarr-event-e1-main_card">
+    <title lang="en">UFC 325: Event Complete</title>
+    <sub-title lang="en">Diego Lopes vs. Alexander Volkanovski</sub-title>
+    <desc lang="en">The bout between Diego Lopes and Alexander Volkanovski has not yet ended as of the last update.</desc>
+    <icon src="ufc/DiegoLopes/AlexanderVolkanovski/cover.png?style=6&amp;logo=true&amp;fallback=true" />
+  </programme>
+</tv>

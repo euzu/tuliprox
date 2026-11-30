@@ -26,7 +26,7 @@ use crate::{
     system::PluginSystem,
 };
 use serde_json::{Map, Value};
-use shared::model::{PluginUpdatePolicy, DEFAULT_PLUGIN_SETTINGS_VERSION};
+use shared::model::{PluginHook, PluginUpdatePolicy, DEFAULT_PLUGIN_SETTINGS_VERSION};
 use std::{collections::HashMap, path::PathBuf, sync::Arc};
 use tuliprox_core::model::{PluginEntry, PluginsConfig};
 use tuliprox_plugin_api::bindings::exports::tuliprox::plugin::settings_migration;
@@ -191,6 +191,7 @@ impl PluginSystem {
             .call_migration(
                 &record.id,
                 loaded.env.capabilities,
+                &loaded.env.hooks,
                 &loaded.prepared,
                 guest_indices,
                 entry,
@@ -211,6 +212,7 @@ impl PluginSystem {
         &self,
         id: &Arc<str>,
         capabilities: Capabilities,
+        hooks: &[PluginHook],
         prepared: &PreparedPlugin,
         guest_indices: &settings_migration::GuestIndices,
         entry: &PluginEntry,
@@ -225,7 +227,7 @@ impl PluginSystem {
         let settings_json = resolved.to_string();
         let env = self
             .shared()
-            .env_for(id, capabilities, Arc::from(settings_json.as_str()), Arc::from(secrets.clone()))
+            .env_for(id, capabilities, Arc::from(hooks), Arc::from(settings_json.as_str()), Arc::from(secrets.clone()))
             .map_err(|err| redact(err.message(), &secrets))?;
 
         let mut live =
@@ -299,6 +301,7 @@ impl PluginSystem {
             .call_migration(
                 &staged.record.id,
                 staged.capabilities,
+                &staged.hooks,
                 &staged.prepared,
                 &staged.guest,
                 entry,
@@ -352,7 +355,14 @@ impl PluginSystem {
         let guest = settings_migration::GuestIndices::new(prepared.pre())
             .map_err(|err| failed(format!("cannot bind the settings-migration export: {err:#}")))?;
         let secret_paths = secret_paths_of(&record);
-        Ok(StagedMigration { record, capabilities: manifest.capabilities, prepared, guest, secret_paths })
+        Ok(StagedMigration {
+            record,
+            capabilities: manifest.capabilities,
+            hooks: manifest.pipeline_hooks(),
+            prepared,
+            guest,
+            secret_paths,
+        })
     }
 }
 
@@ -362,6 +372,7 @@ struct StagedMigration {
     /// validation; never registered anywhere.
     record: PluginRecord,
     capabilities: Capabilities,
+    hooks: Vec<PluginHook>,
     prepared: PreparedPlugin,
     guest: settings_migration::GuestIndices,
     secret_paths: Vec<String>,

@@ -1,0 +1,883 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "title": "settings.title",
+  "properties": {
+    "leagues": {
+      "type": "array",
+      "title": "settings.leagues.title",
+      "description": "settings.leagues.description",
+      "items": {
+        "type": "string",
+        "pattern": "^[a-z0-9][a-z0-9.-]*$"
+      },
+      "default": [],
+      "maxItems": 40,
+      "uniqueItems": true
+    },
+    "days_ahead": {
+      "type": "integer",
+      "title": "settings.days_ahead.title",
+      "description": "settings.days_ahead.description",
+      "default": 3,
+      "minimum": 1,
+      "maximum": 14
+    },
+    "teams": {
+      "type": "array",
+      "title": "settings.teams.title",
+      "description": "settings.teams.description",
+      "default": [],
+      "maxItems": 200,
+      "items": {
+        "type": "object",
+        "required": [
+          "league",
+          "team"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "league": {
+            "type": "string",
+            "description": "settings.teams.items.league.description",
+            "pattern": "^[a-z0-9][a-z0-9.-]*$"
+          },
+          "team": {
+            "type": "string",
+            "minLength": 1,
+            "description": "settings.teams.items.team.description"
+          },
+          "channel_id": {
+            "type": "string",
+            "minLength": 1,
+            "description": "settings.teams.items.channel_id.description"
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "guide",
+              "managed"
+            ],
+            "default": "guide",
+            "description": "settings.teams.items.mode.description"
+          },
+          "lifecycle": {
+            "type": "string",
+            "enum": [
+              "persistent",
+              "in_season",
+              "game_days"
+            ],
+            "default": "persistent",
+            "description": "settings.teams.items.lifecycle.description"
+          },
+          "template": {
+            "type": "string",
+            "minLength": 1,
+            "description": "settings.teams.items.template.description"
+          }
+        }
+      }
+    },
+    "team_schedule_days_ahead": {
+      "type": "integer",
+      "title": "settings.team_schedule_days_ahead.title",
+      "description": "settings.team_schedule_days_ahead.description",
+      "default": 30,
+      "minimum": 1,
+      "maximum": 365
+    },
+    "channel_id_format": {
+      "type": "string",
+      "title": "settings.channel_id_format.title",
+      "description": "settings.channel_id_format.description",
+      "default": "{team_name|pascal}.{league_id}",
+      "minLength": 1
+    },
+    "cache_logos": {
+      "type": "boolean",
+      "title": "settings.cache_logos.title",
+      "description": "settings.cache_logos.description",
+      "default": true
+    },
+    "timezone": {
+      "type": "string",
+      "title": "settings.timezone.title",
+      "description": "settings.timezone.description",
+      "default": "UTC"
+    },
+    "espn_base_url": {
+      "type": "string",
+      "title": "settings.espn_base_url.title",
+      "description": "settings.espn_base_url.description",
+      "default": "https://site.api.espn.com/apis/site/v2/sports",
+      "format": "uri"
+    },
+    "sources": {
+      "type": "array",
+      "title": "settings.sources.title",
+      "description": "settings.sources.description",
+      "default": [],
+      "items": {
+        "type": "object",
+        "properties": {
+          "input": {
+            "type": "string",
+            "title": "settings.sources.items.input.title",
+            "description": "settings.sources.items.input.description"
+          },
+          "groups": {
+            "type": "array",
+            "title": "settings.sources.items.groups.title",
+            "description": "settings.sources.items.groups.description",
+            "items": {
+              "type": "string"
+            },
+            "default": []
+          },
+          "include": {
+            "type": "array",
+            "title": "settings.sources.items.include.title",
+            "description": "settings.sources.items.include.description",
+            "items": {
+              "type": "string"
+            },
+            "default": []
+          },
+          "exclude": {
+            "type": "array",
+            "title": "settings.sources.items.exclude.title",
+            "description": "settings.sources.items.exclude.description",
+            "items": {
+              "type": "string"
+            },
+            "default": []
+          },
+          "leagues": {
+            "type": "array",
+            "title": "settings.sources.items.leagues.title",
+            "description": "settings.sources.items.leagues.description",
+            "items": {
+              "type": "string"
+            },
+            "default": []
+          },
+          "teams": {
+            "type": "string",
+            "title": "settings.sources.items.teams.title",
+            "description": "settings.sources.items.teams.description",
+            "default": ""
+          },
+          "date": {
+            "type": "string",
+            "title": "settings.sources.items.date.title",
+            "description": "settings.sources.items.date.description",
+            "default": ""
+          },
+          "month": {
+            "type": "string",
+            "title": "settings.sources.items.month.title",
+            "default": ""
+          },
+          "day": {
+            "type": "string",
+            "title": "settings.sources.items.day.title",
+            "default": ""
+          },
+          "time": {
+            "type": "string",
+            "title": "settings.sources.items.time.title",
+            "default": ""
+          },
+          "league": {
+            "type": "string",
+            "title": "settings.sources.items.league.title",
+            "default": ""
+          },
+          "fighters": {
+            "type": "string",
+            "title": "settings.sources.items.fighters.title",
+            "default": ""
+          },
+          "event_name": {
+            "type": "string",
+            "title": "settings.sources.items.event_name.title",
+            "default": ""
+          }
+        },
+        "required": [
+          "input"
+        ],
+        "additionalProperties": true
+      }
+    },
+    "lifecycle": {
+      "type": "object",
+      "title": "settings.lifecycle.title",
+      "description": "settings.lifecycle.description",
+      "default": {
+        "create": "same_day",
+        "delete": "same_day",
+        "pre_buffer_minutes": 60,
+        "post_buffer_minutes": 60,
+        "default_duration_hours": 3.0,
+        "sport_durations": {},
+        "include_final_events": false,
+        "create_postponed": true,
+        "league_overrides": {},
+        "duplicate_mode": "consolidate",
+        "keywords": [],
+        "race_feed_keywords": {},
+        "feed_separation": {
+          "enabled": false,
+          "sports": [],
+          "label_style": "team_name",
+          "unlabeled": "separate"
+        },
+        "ordering": {
+          "rules": [],
+          "pin_top_stream_while_live": true
+        },
+        "untagged_keyword_label": null,
+        "timezone": ""
+      },
+      "properties": {
+        "create": {
+          "type": "string",
+          "title": "settings.lifecycle.create.title",
+          "description": "settings.lifecycle.create.description",
+          "enum": [
+            "same_day",
+            "before_event"
+          ],
+          "default": "same_day"
+        },
+        "delete": {
+          "type": "string",
+          "title": "settings.lifecycle.delete.title",
+          "description": "settings.lifecycle.delete.description",
+          "enum": [
+            "same_day",
+            "after_event"
+          ],
+          "default": "same_day"
+        },
+        "pre_buffer_minutes": {
+          "type": "integer",
+          "title": "settings.lifecycle.pre_buffer_minutes.title",
+          "description": "settings.lifecycle.pre_buffer_minutes.description",
+          "default": 60,
+          "minimum": 0,
+          "maximum": 20160
+        },
+        "post_buffer_minutes": {
+          "type": "integer",
+          "title": "settings.lifecycle.post_buffer_minutes.title",
+          "description": "settings.lifecycle.post_buffer_minutes.description",
+          "default": 60,
+          "minimum": 0,
+          "maximum": 20160
+        },
+        "default_duration_hours": {
+          "type": "number",
+          "title": "settings.lifecycle.default_duration_hours.title",
+          "description": "settings.lifecycle.default_duration_hours.description",
+          "default": 3.0,
+          "exclusiveMinimum": 0
+        },
+        "sport_durations": {
+          "type": "object",
+          "title": "settings.lifecycle.sport_durations.title",
+          "description": "settings.lifecycle.sport_durations.description",
+          "default": {}
+        },
+        "include_final_events": {
+          "type": "boolean",
+          "title": "settings.lifecycle.include_final_events.title",
+          "description": "settings.lifecycle.include_final_events.description",
+          "default": false
+        },
+        "create_postponed": {
+          "type": "boolean",
+          "title": "settings.lifecycle.create_postponed.title",
+          "description": "settings.lifecycle.create_postponed.description",
+          "default": true
+        },
+        "league_overrides": {
+          "type": "object",
+          "title": "settings.lifecycle.league_overrides.title",
+          "description": "settings.lifecycle.league_overrides.description",
+          "default": {}
+        },
+        "duplicate_mode": {
+          "type": "string",
+          "title": "settings.lifecycle.duplicate_mode.title",
+          "description": "settings.lifecycle.duplicate_mode.description",
+          "enum": [
+            "consolidate",
+            "separate",
+            "ignore"
+          ],
+          "default": "consolidate"
+        },
+        "keywords": {
+          "type": "array",
+          "title": "settings.lifecycle.keywords.title",
+          "description": "settings.lifecycle.keywords.description",
+          "default": [],
+          "items": {
+            "type": "object",
+            "properties": {
+              "label": {
+                "type": "string"
+              },
+              "terms": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "default": []
+              },
+              "stream_pattern": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "default": null
+              },
+              "group_pattern": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "default": null
+              },
+              "group_names": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "default": []
+              },
+              "stream_keys": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "default": []
+              },
+              "behavior": {
+                "enum": [
+                  "consolidate",
+                  "separate",
+                  "ignore"
+                ],
+                "default": "consolidate"
+              },
+              "sort_order": {
+                "type": "integer",
+                "default": 0
+              },
+              "enabled": {
+                "type": "boolean",
+                "default": true
+              }
+            },
+            "required": [
+              "label"
+            ]
+          }
+        },
+        "race_feed_keywords": {
+          "type": "object",
+          "title": "settings.lifecycle.race_feed_keywords.title",
+          "description": "settings.lifecycle.race_feed_keywords.description",
+          "default": {}
+        },
+        "feed_separation": {
+          "type": "object",
+          "title": "settings.lifecycle.feed_separation.title",
+          "description": "settings.lifecycle.feed_separation.description",
+          "default": {
+            "enabled": false,
+            "sports": [],
+            "label_style": "team_name",
+            "unlabeled": "separate"
+          },
+          "properties": {
+            "enabled": {
+              "type": "boolean",
+              "default": false
+            },
+            "sports": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "default": []
+            },
+            "label_style": {
+              "enum": [
+                "team_name",
+                "short_name",
+                "home_away"
+              ],
+              "default": "team_name"
+            },
+            "unlabeled": {
+              "enum": [
+                "separate",
+                "ignore"
+              ],
+              "default": "separate"
+            }
+          }
+        },
+        "ordering": {
+          "type": "object",
+          "title": "settings.lifecycle.ordering.title",
+          "description": "settings.lifecycle.ordering.description",
+          "default": {
+            "rules": [],
+            "pin_top_stream_while_live": true
+          },
+          "properties": {
+            "rules": {
+              "type": "array",
+              "items": {
+                "type": "object"
+              },
+              "default": []
+            },
+            "pin_top_stream_while_live": {
+              "type": "boolean",
+              "default": true
+            }
+          }
+        },
+        "untagged_keyword_label": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "title": "settings.lifecycle.untagged_keyword_label.title",
+          "description": "settings.lifecycle.untagged_keyword_label.description",
+          "default": null
+        },
+        "timezone": {
+          "type": "string",
+          "title": "settings.lifecycle.timezone.title",
+          "description": "settings.lifecycle.timezone.description",
+          "default": ""
+        }
+      },
+      "additionalProperties": true
+    },
+    "numbering": {
+      "type": "object",
+      "title": "settings.numbering.title",
+      "description": "settings.numbering.description",
+      "default": {
+        "range_start": 101,
+        "range_end": null,
+        "stability": "compact",
+        "gap_size": 3,
+        "order": "sport_league",
+        "sport_order": {},
+        "league_order": {},
+        "priority_teams": [],
+        "pins": [],
+        "reset_enabled": true,
+        "reset_time_minutes": 240,
+        "timezone": ""
+      },
+      "properties": {
+        "range_start": {
+          "type": "integer",
+          "title": "settings.numbering.range_start.title",
+          "description": "settings.numbering.range_start.description",
+          "default": 101,
+          "minimum": 1
+        },
+        "range_end": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "title": "settings.numbering.range_end.title",
+          "description": "settings.numbering.range_end.description",
+          "default": null
+        },
+        "stability": {
+          "type": "string",
+          "title": "settings.numbering.stability.title",
+          "description": "settings.numbering.stability.description",
+          "enum": [
+            "compact",
+            "gap",
+            "strict"
+          ],
+          "default": "compact"
+        },
+        "gap_size": {
+          "type": "integer",
+          "title": "settings.numbering.gap_size.title",
+          "description": "settings.numbering.gap_size.description",
+          "default": 3,
+          "minimum": 1
+        },
+        "order": {
+          "type": "string",
+          "title": "settings.numbering.order.title",
+          "description": "settings.numbering.order.description",
+          "enum": [
+            "sport_league",
+            "start_time"
+          ],
+          "default": "sport_league"
+        },
+        "sport_order": {
+          "type": "object",
+          "title": "settings.numbering.sport_order.title",
+          "description": "settings.numbering.sport_order.description",
+          "default": {}
+        },
+        "league_order": {
+          "type": "object",
+          "title": "settings.numbering.league_order.title",
+          "description": "settings.numbering.league_order.description",
+          "default": {}
+        },
+        "priority_teams": {
+          "type": "array",
+          "title": "settings.numbering.priority_teams.title",
+          "description": "settings.numbering.priority_teams.description",
+          "default": [],
+          "items": {
+            "type": "object",
+            "properties": {
+              "sport": {
+                "type": "string"
+              },
+              "team_name": {
+                "type": "string"
+              },
+              "scope": {
+                "enum": [
+                  "all",
+                  "sport",
+                  "league"
+                ],
+                "default": "league"
+              }
+            },
+            "required": [
+              "sport",
+              "team_name"
+            ]
+          }
+        },
+        "pins": {
+          "type": "array",
+          "title": "settings.numbering.pins.title",
+          "description": "settings.numbering.pins.description",
+          "default": [],
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "integer",
+                "default": 0
+              },
+              "scope": {
+                "enum": [
+                  "team",
+                  "league",
+                  "sport"
+                ],
+                "default": "league"
+              },
+              "sport": {
+                "type": "string"
+              },
+              "league_code": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "default": null
+              },
+              "team_name": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "default": null
+              },
+              "start": {
+                "type": "integer"
+              },
+              "end": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "default": null
+              },
+              "label": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "default": null
+              },
+              "sort_order": {
+                "type": "integer",
+                "default": 0
+              },
+              "enabled": {
+                "type": "boolean",
+                "default": true
+              },
+              "season_type": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "default": null
+              },
+              "segments": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "default": []
+              },
+              "keyword": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "default": null
+              },
+              "channel_kind": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "enum": [
+                  "team",
+                  "event",
+                  null
+                ],
+                "default": null
+              },
+              "channel_group_mode": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "default": null
+              },
+              "channel_group_static": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "default": null
+              }
+            },
+            "required": [
+              "sport",
+              "start"
+            ]
+          }
+        },
+        "reset_enabled": {
+          "type": "boolean",
+          "title": "settings.numbering.reset_enabled.title",
+          "description": "settings.numbering.reset_enabled.description",
+          "default": true
+        },
+        "reset_time_minutes": {
+          "type": "integer",
+          "title": "settings.numbering.reset_time_minutes.title",
+          "description": "settings.numbering.reset_time_minutes.description",
+          "default": 240,
+          "minimum": 0,
+          "maximum": 1439
+        },
+        "timezone": {
+          "type": "string",
+          "title": "settings.numbering.timezone.title",
+          "description": "settings.numbering.timezone.description",
+          "default": ""
+        }
+      },
+      "additionalProperties": true
+    },
+    "channel_group": {
+      "type": "string",
+      "title": "settings.channel_group.title",
+      "description": "settings.channel_group.description",
+      "default": "{sport} | {league}"
+    },
+    "fallback_streams": {
+      "type": "string",
+      "title": "settings.fallback_streams.title",
+      "description": "settings.fallback_streams.description",
+      "enum": [
+        "best_only",
+        "failover"
+      ],
+      "default": "best_only"
+    },
+    "templates": {
+      "type": "object",
+      "title": "settings.templates.title",
+      "description": "settings.templates.description",
+      "default": {
+        "items": [],
+        "assignments": [],
+        "fallback": "Default Event (Starter)",
+        "time_format_24h": false,
+        "show_timezone": true,
+        "matchup_order": "auto",
+        "art_base_url": ""
+      },
+      "properties": {
+        "items": {
+          "type": "array",
+          "title": "settings.templates.items.title",
+          "description": "settings.templates.items.description",
+          "default": [],
+          "items": {
+            "type": "object"
+          }
+        },
+        "assignments": {
+          "type": "array",
+          "title": "settings.templates.assignments.title",
+          "description": "settings.templates.assignments.description",
+          "default": [],
+          "items": {
+            "type": "object",
+            "properties": {
+              "template": {
+                "type": "string"
+              },
+              "sports": {
+                "type": [
+                  "array",
+                  "null"
+                ],
+                "items": {
+                  "type": "string"
+                },
+                "default": null
+              },
+              "leagues": {
+                "type": [
+                  "array",
+                  "null"
+                ],
+                "items": {
+                  "type": "string"
+                },
+                "default": null
+              }
+            },
+            "required": [
+              "template"
+            ]
+          }
+        },
+        "fallback": {
+          "type": "string",
+          "title": "settings.templates.fallback.title",
+          "description": "settings.templates.fallback.description",
+          "default": "Default Event (Starter)"
+        },
+        "time_format_24h": {
+          "type": "boolean",
+          "title": "settings.templates.time_format_24h.title",
+          "default": false
+        },
+        "show_timezone": {
+          "type": "boolean",
+          "title": "settings.templates.show_timezone.title",
+          "default": true
+        },
+        "matchup_order": {
+          "enum": [
+            "auto",
+            "home_first",
+            "away_first"
+          ],
+          "title": "settings.templates.matchup_order.title",
+          "default": "auto"
+        },
+        "art_base_url": {
+          "type": "string",
+          "title": "settings.templates.art_base_url.title",
+          "description": "settings.templates.art_base_url.description",
+          "default": ""
+        }
+      },
+      "additionalProperties": true
+    },
+    "filler": {
+      "type": "object",
+      "title": "settings.filler.title",
+      "description": "settings.filler.description",
+      "default": {
+        "pregame": true,
+        "postgame": true,
+        "idle": true,
+        "pregame_minutes": 0,
+        "postgame_minutes": 0
+      },
+      "properties": {
+        "pregame": {
+          "type": "boolean",
+          "title": "settings.filler.pregame.title",
+          "default": true
+        },
+        "postgame": {
+          "type": "boolean",
+          "title": "settings.filler.postgame.title",
+          "default": true
+        },
+        "idle": {
+          "type": "boolean",
+          "title": "settings.filler.idle.title",
+          "description": "settings.filler.idle.description",
+          "default": true
+        },
+        "pregame_minutes": {
+          "type": "integer",
+          "title": "settings.filler.pregame_minutes.title",
+          "description": "settings.filler.pregame_minutes.description",
+          "default": 0,
+          "minimum": 0,
+          "maximum": 20160
+        },
+        "postgame_minutes": {
+          "type": "integer",
+          "title": "settings.filler.postgame_minutes.title",
+          "description": "settings.filler.postgame_minutes.description",
+          "default": 0,
+          "minimum": 0,
+          "maximum": 20160
+        }
+      },
+      "additionalProperties": true
+    },
+    "auto_update": {
+      "type": "boolean",
+      "title": "settings.auto_update.title",
+      "description": "settings.auto_update.description",
+      "default": true
+    }
+  }
+}

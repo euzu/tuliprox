@@ -78,6 +78,7 @@ async fn run_pipeline(
         input: &input,
         source: MemoryPlaylistSource::new(groups).into_source(),
         epg: None,
+        managed_epg: crate::fetched_playlist::ManagedEpg::default(),
     };
     let (mut result, _) = execute_pipe_with_insertions(
         target,

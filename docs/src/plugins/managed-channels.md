@@ -127,9 +127,67 @@ next processing run. Snapshots remain for re-enabling; uninstall with `purge_kv=
 the owner's snapshots. Raw provider caches are never rewritten with managed channels, and
 input overlays preserve lazy disk-backed processing.
 
-Limits: 10,000 channels and 16 MiB serialized snapshot per binding. Existing hook memory,
-instance and execution limits apply. Concurrent calls for one binding are serialized.
+Limits: 10,000 channels and 16 MiB serialized snapshot per binding (`managed-channel-hooks`
+v1.0; see below for v1.1). Existing hook memory, instance and execution limits apply.
+Concurrent calls for one binding are serialized.
 
-A playlist refresh is required to publish changes. The hook does not trigger refreshes,
-implement Teamarr's Dispatcharr API, retrieve XMLTV, or provide ordered stream fallback.
-Those belong to the integration plugin.
+A playlist refresh is required to publish changes. The hook itself does not trigger a refresh;
+a plugin with `playlist_write` and `playlist.managed-channels` can ask the host to run one with
+[`request-playlist-update`](./host-api.md#requesting-a-playlist-update-host-v1-2) (an empty target
+list resolves to its own bindings). Dispatcharr and similar integration APIs belong to the
+integration plugin.
+
+## Contract v1.1 (`managed-channel-hooks-v1-1`)
+
+Plugins that also provide failover keys and XMLTV guide data export
+`managed-channel-hooks-v1-1` (world `managed-channel-plugin-v1-1`, SDK trait
+`ManagedChannelHooksV1_1`) instead of `managed-channel-hooks` (a component cannot export
+both):
+
+```wit
+record managed-channel-v1-1 {
+  id: string,
+  source-input: string,
+  value: channel,
+  failover-group: option<string>,
+}
+
+record reconcile-result {
+  channels: list<managed-channel-v1-1>,
+  programmes: list<epg-programme-v1-1>,
+  guide-channels: list<epg-channel>,
+}
+
+reconcile: func(req: request) -> result<reconcile-result, string>;
+```
+
+- **Failover groups (`failover-group`)**: trimmed non-empty keys (at most 256 bytes, no
+  control characters) map to `failover_group`. When the target enables
+  `failover_groups.enabled`, channels sharing the same key form one failover group whose
+  member priority is the final playlist order: managed channels follow the provider channels
+  of the same group, and among managed channels the returned order applies. Keys are opaque:
+  the host only trims them and folds ASCII case, so a key keeps quality words and is never
+  rewritten by alias or ignore rules the plugin does not know.
+- **Programmes and guide channels**: `programmes` attach EPG entries by `channel` ID
+  (case-insensitive) to returned managed channels or to `guide-channels`.
+  - Managed channels use their channel name as display name and `logo` as icon; guide
+    channels use their own `names` and `icon`.
+  - Real XMLTV/ICS sources take precedence inside the input whose guide provides the ID: when
+    that input's real guide already provides programmes for a channel ID (case-insensitively),
+    plugin data for that ID is skipped there. Across inputs the target guide merges by
+    programme window: on an exact start/stop collision the real programme stays, and plugin
+    programmes at other windows are kept.
+  - Guide channels are EPG-only and appear in the target XMLTV only when at least one
+    channel in the final target playlist references their ID; unreferenced guide channels
+    are pruned.
+  - Smart matching and `clear_invalid_epg_ids` preserve managed EPG IDs that have plugin
+    programmes, even on inputs without an `epg:` configuration.
+- **Validation and limits**: every programme requires `stop > start`, a non-empty `channel`,
+  and a `channel` matching either a returned channel's `epg-id` or a `guide-channels` entry
+  (case-insensitively). Managed channel `epg-id`s and guide channel IDs must be non-blank, at most
+  256 bytes with no control characters, and guide channel IDs must be case-insensitively unique.
+  Any validation failure rejects the
+  entire snapshot and retains the previous last-good snapshot (v1 and v2 snapshots are both
+  supported on read).
+  Limits per binding: 10,000 channels, 200,000 programmes, 10,000 guide channels, and 64 MiB
+  serialized snapshot.

@@ -1,15 +1,23 @@
 use crate::{
     config::{
         is_confined_relative_path, BootstrapConfig, Channel, ExtraConfigFile, FixtureFailoverGroupsRuntime,
-        FixtureInputType, FixtureStalker, PolicyContract,
+        FixtureInputType, FixtureMockHttp, FixturePlugins, FixtureStalker, PolicyContract,
     },
     TestkitError,
+};
+use axum::{
+    body::Body,
+    extract::State,
+    http::{header, StatusCode, Uri},
+    response::{IntoResponse, Response},
+    Router,
 };
 use std::{
     collections::HashMap,
     fmt::Write,
     net::SocketAddr,
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 use tempfile::TempDir;
@@ -26,6 +34,8 @@ pub struct FixtureInputPlan<'a> {
     /// generated input.
     pub failover_inputs: &'a [String],
     pub failover_runtime: Option<FixtureFailoverGroupsRuntime>,
+    /// Managed-channel plugin references rendered on the generated input.
+    pub managed_channels: &'a [String],
 }
 
 impl FixtureInputPlan<'_> {
@@ -54,6 +64,9 @@ impl FixturePaths {
         fixture_stream: &crate::config::FixtureStreamOptions,
         add_xtream_output: bool,
         input: &FixtureInputPlan<'_>,
+        plugins: Option<&FixturePlugins>,
+        mock_http_url: Option<&str>,
+        update_on_boot: bool,
     ) -> Result<Self, TestkitError> {
         let directory = tempfile::Builder::new().prefix("tuliprox-testkit-").tempdir()?;
         let root = directory.path().to_path_buf();
@@ -69,8 +82,18 @@ impl FixturePaths {
         let config_file = root.join("config.yml");
         let source_file = root.join("source.yml");
         let api_proxy_file = root.join("api-proxy.yml");
-        let mut config =
-            render_config(tuliprox_address, &web_root, &storage_dir, &backup_dir, &history_dir, &root, policy)?;
+        let mut config = render_config(
+            tuliprox_address,
+            &web_root,
+            &storage_dir,
+            &backup_dir,
+            &history_dir,
+            &root,
+            policy,
+            plugins,
+            mock_http_url,
+            update_on_boot,
+        )?;
         if let Some(mode) = fixture_stream.hls_startup_mode {
             let _ = writeln!(config,
                 "  hls_cache:\n    cache_path: {}\n    max_concurrent_segment_fetches_per_session: 3\n    startup:\n      mode: {mode}",
@@ -146,6 +169,7 @@ impl FixturePaths {
 #[must_use]
 pub const fn fixture_password() -> &'static str { FIXTURE_PASSWORD }
 
+#[allow(clippy::too_many_arguments)]
 fn render_config(
     tuliprox_address: SocketAddr,
     web_root: &Path,
@@ -154,6 +178,9 @@ fn render_config(
     history_dir: &Path,
     root: &Path,
     policy: Option<&PolicyContract>,
+    plugins: Option<&FixturePlugins>,
+    mock_http_url: Option<&str>,
+    update_on_boot: bool,
 ) -> Result<String, TestkitError> {
     let user_access_control = policy.is_some_and(|contract| contract.user_access_control);
     let grace = policy.and_then(|contract| contract.grace.as_ref());
@@ -174,7 +201,7 @@ fn render_config(
         let _ = writeln!(web_ui_block, "  player_api_enabled: {player_api_enabled}");
     }
     let mut config = format!(
-        "api:\n  host: 127.0.0.1\n  port: {}\n  web_root: {}\nworking_dir: {}\nbackup_dir: {}\nuser_access_control: {user_access_control}\nupdate_on_boot: true\nlog:\n  log_level: debug\n{web_ui_block}{web_auth_block}reverse_proxy:\n  stream:\n    grace_period_millis: {grace_millis}\n    grace_period_hold_stream: {grace_hold}\n    shared_subscriber_idle_timeout_secs: 1\n",
+        "api:\n  host: 127.0.0.1\n  port: {}\n  web_root: {}\nworking_dir: {}\nbackup_dir: {}\nuser_access_control: {user_access_control}\nupdate_on_boot: {update_on_boot}\nlog:\n  log_level: debug\n{web_ui_block}{web_auth_block}reverse_proxy:\n  stream:\n    grace_period_millis: {grace_millis}\n    grace_period_hold_stream: {grace_hold}\n    shared_subscriber_idle_timeout_secs: 1\n",
         tuliprox_address.port(),
         yaml_scalar(web_root),
         yaml_scalar(storage_dir),
@@ -212,7 +239,83 @@ fn render_config(
         "  stream_history:\n    stream_history_enabled: true\n    stream_history_directory: {}\n  rewrite_secret: 0123456789abcdef0123456789abcdef",
         yaml_scalar(history_dir)
     );
+    if let Some(plugins) = plugins {
+        config.push_str(&render_plugins(plugins, mock_http_url)?);
+    }
     Ok(config)
+}
+
+/// The `plugins:` block of an isolated fixture. A config entry enabled here is also a
+/// trust-on-first-use approval in the host; the controller never bypasses the review.
+fn render_plugins(plugins: &FixturePlugins, mock_http_url: Option<&str>) -> Result<String, TestkitError> {
+    let directory = if Path::new(&plugins.directory).is_absolute() {
+        PathBuf::from(&plugins.directory)
+    } else {
+        std::env::current_dir()?.join(&plugins.directory)
+    };
+    let directory = directory.canonicalize().map_err(|error| {
+        TestkitError::Configuration(format!(
+            "plugin directory {} is not readable ({error}); build the bundled plugins first (`make plugins`)",
+            directory.display()
+        ))
+    })?;
+    for entry in &plugins.entries {
+        let wasm = directory.join(&entry.id).join("plugin.wasm");
+        if !wasm.is_file() {
+            return Err(TestkitError::Configuration(format!(
+                "plugin `{}` is not staged at {}; build the bundled plugins first (`make plugins`)",
+                entry.id,
+                wasm.display()
+            )));
+        }
+    }
+    let batch_size = plugins.batch_size.map(|size| format!("  batch_size: {size}\n")).unwrap_or_default();
+    let mut block = format!(
+        "plugins:\n  enabled: true\n  directory: {}\n  directories:\n    - {}\n{batch_size}  plugins:\n",
+        yaml_scalar(&directory),
+        yaml_scalar(&directory)
+    );
+    for entry in &plugins.entries {
+        let settings = render_plugin_settings(&entry.settings, mock_http_url);
+        let _ = writeln!(
+            block,
+            "    - id: {}\n      enabled: {}\n      settings: {}",
+            yaml_string(&entry.id),
+            entry.enabled,
+            settings
+        );
+    }
+    Ok(block)
+}
+
+/// Plugin settings as a compact JSON object (a YAML flow mapping). The only template
+/// substitution is the scenario's mock HTTP base URL, so a plugin can be pointed at a
+/// deterministic local server.
+fn render_plugin_settings(settings: &serde_json::Value, mock_http_url: Option<&str>) -> String {
+    let rendered = match (settings, mock_http_url) {
+        (serde_json::Value::Object(map), Some(url)) => {
+            let replaced = map
+                .iter()
+                .map(|(key, value)| (key.clone(), replace_mock_url(value, url)))
+                .collect::<serde_json::Map<_, _>>();
+            serde_json::Value::Object(replaced)
+        }
+        _ => settings.clone(),
+    };
+    serde_json::to_string(&rendered).unwrap_or_else(|_| "{}".to_owned())
+}
+
+fn replace_mock_url(value: &serde_json::Value, url: &str) -> serde_json::Value {
+    match value {
+        serde_json::Value::String(text) => serde_json::Value::String(text.replace("{mock_http_url}", url)),
+        serde_json::Value::Array(items) => {
+            serde_json::Value::Array(items.iter().map(|item| replace_mock_url(item, url)).collect())
+        }
+        serde_json::Value::Object(map) => serde_json::Value::Object(
+            map.iter().map(|(key, item)| (key.clone(), replace_mock_url(item, url))).collect(),
+        ),
+        other => other.clone(),
+    }
 }
 
 fn render_sources(
@@ -260,12 +363,24 @@ fn render_provider_input(
     input: &FixtureInputPlan<'_>,
 ) -> String {
     if input.is_stalker() {
-        return render_stalker_input(origin_address, input.stalker);
+        return render_stalker_input(origin_address, input);
     }
     if !input.failover_inputs.is_empty() {
-        return render_failover_inputs(run_id, origin_address, input.failover_inputs);
+        return render_failover_inputs(run_id, origin_address, input);
     }
-    render_provider_pool(run_id, origin_address, policy)
+    render_provider_pool(run_id, origin_address, policy, input.managed_channels)
+}
+
+/// The `managed_channels` list of one input, indented for that input's block.
+fn render_managed_channels(indent: &str, channels: &[String]) -> String {
+    if channels.is_empty() {
+        return String::new();
+    }
+    let mut rendered = format!("{indent}managed_channels:\n");
+    for channel in channels {
+        let _ = writeln!(rendered, "{indent}  - {}", yaml_string(channel));
+    }
+    rendered
 }
 
 /// The fixture input for the emulated Stalker portal.
@@ -273,9 +388,11 @@ fn render_provider_input(
 /// The portal URL keeps the `/stalker_portal/c/` web-UI path a real Ministra install uses;
 /// the SUT derives its load endpoints from it. `endpoint_preference: server_load` pins the
 /// endpoint the fixture answers on, so a scenario never depends on the fallback order.
-fn render_stalker_input(origin_address: SocketAddr, stalker: &FixtureStalker) -> String {
+fn render_stalker_input(origin_address: SocketAddr, input: &FixtureInputPlan<'_>) -> String {
+    let stalker = input.stalker;
     format!(
-        "  - name: testkit-origin\n    type: stalker\n    url: 'http://{origin_address}/stalker_portal/c/'\n    stalker:\n      auth_mode: mac_only\n      mag_preset: {}\n      endpoint_preference: server_load\n      device:\n        mac_address: {}\n",
+        "  - name: testkit-origin\n    type: stalker\n    url: 'http://{origin_address}/stalker_portal/c/'\n{}    stalker:\n      auth_mode: mac_only\n      mag_preset: {}\n      endpoint_preference: server_load\n      device:\n        mac_address: {}\n",
+        render_managed_channels("    ", input.managed_channels),
         yaml_string(&stalker.mag_preset),
         yaml_string(&stalker.mac_address)
     )
@@ -283,24 +400,32 @@ fn render_stalker_input(origin_address: SocketAddr, stalker: &FixtureStalker) ->
 
 /// One m3u input per failover member. Each input is served as its own origin account with
 /// the member-shaped catalog (live channels only, stable stream ids).
-fn render_failover_inputs(run_id: &str, origin_address: SocketAddr, names: &[String]) -> String {
-    names.iter().enumerate().fold(String::new(), |mut rendered, (idx, name)| {
+fn render_failover_inputs(run_id: &str, origin_address: SocketAddr, input: &FixtureInputPlan<'_>) -> String {
+    input.failover_inputs.iter().enumerate().fold(String::new(), |mut rendered, (idx, name)| {
         let group_title_param = if idx == 0 { "&group_title=General" } else { "" };
         let _ = writeln!(
             rendered,
-            "  - name: {}\n    type: m3u\n    url: http://{origin_address}/catalog/input.m3u?run={run_id}&account={name}&failover_member=true{group_title_param}",
-            yaml_string(name)
+            "  - name: {}\n    type: m3u\n    url: http://{origin_address}/catalog/input.m3u?run={run_id}&account={name}&failover_member=true{group_title_param}\n{}",
+            yaml_string(name),
+            render_managed_channels("    ", input.managed_channels)
         );
         rendered
     })
 }
 
-fn render_provider_pool(run_id: &str, origin_address: SocketAddr, policy: Option<&PolicyContract>) -> String {
+fn render_provider_pool(
+    run_id: &str,
+    origin_address: SocketAddr,
+    policy: Option<&PolicyContract>,
+    managed_channels: &[String],
+) -> String {
     let accounts = policy.map(|contract| contract.provider_pool.as_slice()).unwrap_or_default();
     if let Some((root, aliases)) = accounts.split_first() {
         let mut rendered = format!(
-            "  - name: testkit-origin\n    type: m3u\n    url: http://{origin_address}/catalog/input.m3u?run={run_id}&account={}\n    max_connections: {}\n",
-            root.name, root.max_connections
+            "  - name: testkit-origin\n    type: m3u\n    url: http://{origin_address}/catalog/input.m3u?run={run_id}&account={}\n    max_connections: {}\n{}",
+            root.name,
+            root.max_connections,
+            render_managed_channels("    ", managed_channels)
         );
         if let Some(priority) = root.priority {
             let _ = writeln!(rendered, "    priority: {priority}");
@@ -326,7 +451,8 @@ fn render_provider_pool(run_id: &str, origin_address: SocketAddr, policy: Option
             .and_then(|contract| contract.provider_max_connections)
             .map_or_else(String::new, |limit| format!("    max_connections: {limit}\n"));
         format!(
-            "  - name: testkit-origin\n    type: m3u\n    url: http://{origin_address}/catalog/input.m3u?run={run_id}\n{provider_limit}"
+            "  - name: testkit-origin\n    type: m3u\n    url: http://{origin_address}/catalog/input.m3u?run={run_id}\n{provider_limit}{}",
+            render_managed_channels("    ", managed_channels)
         )
     }
 }
@@ -402,6 +528,106 @@ pub struct IsolatedFixture {
     pub origin_control_url: String,
     origin: Child,
     sut: IsolatedSut,
+    /// Controller-owned static HTTP endpoints (a mock ESPN API); aborted on drop.
+    _mock_http: Option<MockHttpFixture>,
+}
+
+/// Static loopback HTTP responses for a plugin or other fixture client. Served from the
+/// controller process, so no extra binary or port allocation is visible to the scenario.
+struct MockHttpFixture {
+    task: tokio::task::JoinHandle<()>,
+    base_url: String,
+}
+
+impl MockHttpFixture {
+    async fn start(config: &FixtureMockHttp, scenario_directory: &Path) -> Result<Self, TestkitError> {
+        let mut routes: HashMap<String, Vec<u8>> = HashMap::new();
+        for route in &config.routes {
+            let fixture = scenario_directory.join(&route.fixture);
+            let body = std::fs::read_to_string(&fixture).map_err(|error| {
+                TestkitError::Configuration(format!("cannot read mock HTTP fixture {}: {error}", fixture.display()))
+            })?;
+            let body = render_mock_template(&body, config.now_unix)?;
+            routes.insert(route.path.clone(), body.into_bytes());
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let state = Arc::new(routes);
+        let task = tokio::spawn(async move {
+            let app = Router::new().fallback(mock_http_response).with_state(state);
+            let _ = axum::serve(listener, app).await;
+        });
+        Ok(Self { task, base_url: format!("http://{address}") })
+    }
+}
+
+impl Drop for MockHttpFixture {
+    fn drop(&mut self) { self.task.abort(); }
+}
+
+/// Renders the `{{now_*}}` tokens of a mock body from the scenario clock, so a payload can
+/// name an event time relative to the frozen plugin clock instead of a fixed date.
+fn render_mock_template(body: &str, now_unix: Option<i64>) -> Result<String, TestkitError> {
+    if !body.contains("{{") {
+        return Ok(body.to_owned());
+    }
+    let Some(now) = now_unix else {
+        return Err(TestkitError::Configuration(
+            "a mock_http body uses a {{now_*}} token but mock_http.now_unix is not set".to_owned(),
+        ));
+    };
+    let mut rendered = String::with_capacity(body.len());
+    let mut rest = body;
+    while let Some(open) = rest.find("{{") {
+        rendered.push_str(&rest[..open]);
+        let after = &rest[open + 2..];
+        let Some(close) = after.find("}}") else {
+            return Err(TestkitError::Configuration("unterminated {{ token in a mock_http body".to_owned()));
+        };
+        let token = after[..close].trim();
+        let value = mock_token_value(token, now)?;
+        rendered.push_str(&value);
+        rest = &after[close + 2..];
+    }
+    rendered.push_str(rest);
+    Ok(rendered)
+}
+
+fn mock_token_value(token: &str, now: i64) -> Result<String, TestkitError> {
+    let (name, argument) =
+        token.split_once(':').map_or((token, None), |(name, value)| (name.trim(), Some(value.trim())));
+    let offset: i64 = match argument {
+        Some(value) => value.parse::<i64>().map_err(|_| {
+            TestkitError::Configuration(format!("mock_http token '{{{{{token}}}}}' needs an integer argument"))
+        })?,
+        None => 0,
+    };
+    match name {
+        "now_plus_seconds" => Ok(rfc3339_utc(now.saturating_add(offset))),
+        "now_plus_hours" => Ok(rfc3339_utc(now.saturating_add(offset.saturating_mul(3600)))),
+        "now_date" => Ok(date_utc(now)),
+        "now_date_plus_days" => Ok(date_utc(now.saturating_add(offset.saturating_mul(86_400)))),
+        other => Err(TestkitError::Configuration(format!("unknown mock_http token '{{{{{other}}}}}'"))),
+    }
+}
+
+/// `2026-11-29T20:00:00Z`.
+fn rfc3339_utc(unix: i64) -> String {
+    chrono::DateTime::from_timestamp(unix, 0)
+        .map(|instant| instant.format("%Y-%m-%dT%H:%M:%SZ").to_string())
+        .unwrap_or_default()
+}
+
+/// `20261129`, the ESPN scoreboard `dates` key.
+fn date_utc(unix: i64) -> String {
+    chrono::DateTime::from_timestamp(unix, 0).map(|instant| instant.format("%Y%m%d").to_string()).unwrap_or_default()
+}
+
+async fn mock_http_response(State(routes): State<Arc<HashMap<String, Vec<u8>>>>, uri: Uri) -> Response {
+    match routes.get(uri.path()) {
+        Some(body) => ([(header::CONTENT_TYPE, "application/json")], Body::from(body.clone())).into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
 }
 
 impl IsolatedFixture {
@@ -417,6 +643,9 @@ impl IsolatedFixture {
         fixture_stream: &crate::config::FixtureStreamOptions,
         add_xtream_output: bool,
         input: &FixtureInputPlan<'_>,
+        mock_http: Option<&FixtureMockHttp>,
+        plugins: Option<&FixturePlugins>,
+        update_on_boot: bool,
     ) -> Result<Self, TestkitError> {
         const MAX_START_ATTEMPTS: usize = 5;
         let mut last_error = None;
@@ -435,6 +664,9 @@ impl IsolatedFixture {
                 fixture_stream,
                 add_xtream_output,
                 input,
+                mock_http,
+                plugins,
+                update_on_boot,
             )
             .await
             {
@@ -467,7 +699,15 @@ impl IsolatedFixture {
         fixture_stream: &crate::config::FixtureStreamOptions,
         add_xtream_output: bool,
         input: &FixtureInputPlan<'_>,
+        mock_http: Option<&FixtureMockHttp>,
+        plugins: Option<&FixturePlugins>,
+        update_on_boot: bool,
     ) -> Result<Self, TestkitError> {
+        let mock_http_fixture = match mock_http {
+            Some(config) => Some(MockHttpFixture::start(config, working_directory).await?),
+            None => None,
+        };
+        let mock_http_url = mock_http_fixture.as_ref().map(|fixture| fixture.base_url.clone());
         let origin_address = reserve_loopback_address()?;
         let origin_control_address = reserve_loopback_address()?;
         let tuliprox_address = reserve_loopback_address()?;
@@ -480,10 +720,14 @@ impl IsolatedFixture {
             fixture_stream,
             add_xtream_output,
             input,
+            plugins,
+            mock_http_url.as_deref(),
+            update_on_boot,
         )?;
         paths.copy_extra_config_files(&bootstrap.extra_config_files, working_directory)?;
         let markers = fixture_markers(channels);
         let mut origin_cmd = Command::new(testkit_binary);
+        let catalog = catalog_entries(channels);
         origin_cmd
             .arg("origin")
             .arg("--listen")
@@ -493,7 +737,9 @@ impl IsolatedFixture {
             .arg("--run-id")
             .arg(run_id)
             .arg("--markers")
-            .arg(markers);
+            .arg(markers)
+            .arg("--catalog")
+            .arg(serde_json::to_string(&catalog).map_err(|error| TestkitError::Configuration(error.to_string()))?);
         let mut hls_markers = channels
             .values()
             .filter(|channel| channel.protocol == "hls")
@@ -552,7 +798,7 @@ impl IsolatedFixture {
             }
         };
         let origin_control_url = format!("http://{origin_control_address}");
-        Ok(Self { paths, base_url, origin_control_url, origin, sut })
+        Ok(Self { paths, base_url, origin_control_url, origin, sut, _mock_http: mock_http_fixture })
     }
 
     pub async fn stop(mut self) -> Result<(), TestkitError> {
@@ -573,6 +819,30 @@ fn reserve_loopback_address() -> Result<SocketAddr, TestkitError> {
     let address = listener.local_addr()?;
     drop(listener);
     Ok(address)
+}
+
+/// The origin catalog the provider M3U advertises, one entry per marker. A scenario may
+/// give a channel a realistic name, group and tvg-id (for example a sports event stream).
+fn catalog_entries(channels: &HashMap<String, Channel>) -> Vec<serde_json::Value> {
+    let mut markers = channels.values().map(|channel| channel.origin_marker).collect::<Vec<_>>();
+    markers.sort_unstable();
+    markers.dedup();
+    markers
+        .into_iter()
+        .map(|marker| {
+            let channel = channels.values().find(|channel| channel.origin_marker == marker);
+            serde_json::json!({
+                "marker": marker,
+                "name": channel
+                    .and_then(|channel| channel.name.clone())
+                    .unwrap_or_else(|| format!("Test channel {marker}")),
+                "group": channel.and_then(|channel| channel.group.clone()).unwrap_or_default(),
+                "tvg_id": channel
+                    .and_then(|channel| channel.tvg_id.clone())
+                    .unwrap_or_else(|| format!("test-{marker}")),
+            })
+        })
+        .collect()
 }
 
 fn fixture_markers(channels: &HashMap<String, Channel>) -> String {
@@ -605,6 +875,7 @@ fn render_bootstrap(
         readiness_url: render(&bootstrap.readiness_url),
         readiness_timeout_millis: bootstrap.readiness_timeout_millis,
         extra_config_files: bootstrap.extra_config_files.clone(),
+        env: bootstrap.env.clone(),
     })
 }
 
@@ -652,6 +923,7 @@ impl IsolatedSut {
         }
         let mut command = Command::new(&config.command);
         command.args(&config.arguments).current_dir(working_directory);
+        command.envs(&config.env);
         Self::start_command(
             command,
             &config.readiness_url,
@@ -716,6 +988,7 @@ mod tests {
     #[tokio::test]
     async fn early_process_exit_does_not_wait_for_the_readiness_deadline() {
         let config = BootstrapConfig {
+            env: std::collections::BTreeMap::new(),
             command: "false".to_owned(),
             arguments: Vec::new(),
             readiness_url: "http://127.0.0.1:1/ready".to_owned(),
@@ -750,7 +1023,7 @@ mod tests {
         };
         let channels = HashMap::from([(
             "fixture-channel".to_owned(),
-            Channel { origin_marker: 17, protocol: "xtream_ts".to_owned() },
+            Channel { origin_marker: 17, protocol: "xtream_ts".to_owned(), name: None, group: None, tvg_id: None },
         )]);
         let fixture = FixturePaths::create(
             "fixture-run",
@@ -765,7 +1038,11 @@ mod tests {
                 stalker: &crate::config::FixtureStalker::default(),
                 failover_inputs: &[],
                 failover_runtime: None,
+                managed_channels: &[],
             },
+            None,
+            None,
+            true,
         )?;
         let config = std::fs::read_to_string(&fixture.config_file)?;
         let source = std::fs::read_to_string(&fixture.source_file)?;
@@ -805,6 +1082,7 @@ mod tests {
             stalker: Box::leak(Box::new(crate::config::FixtureStalker::default())),
             failover_inputs: &[],
             failover_runtime: None,
+            managed_channels: &[],
         }
     }
 
@@ -822,6 +1100,7 @@ mod tests {
             stalker: &stalker,
             failover_inputs: &[],
             failover_runtime: None,
+            managed_channels: &[],
         };
         let source = render_sources(
             "run",
@@ -855,6 +1134,113 @@ mod tests {
     }
 
     #[test]
+    fn managed_channel_references_render_on_the_generated_input() {
+        let references = vec!["plugin:matchday".to_owned()];
+        let plan = FixtureInputPlan {
+            input_type: crate::config::FixtureInputType::M3u,
+            stalker: &crate::config::FixtureStalker::default(),
+            failover_inputs: &[],
+            failover_runtime: None,
+            managed_channels: &references,
+        };
+        let source = render_sources(
+            "run",
+            "127.0.0.1:9910".parse().unwrap(),
+            &HashMap::new(),
+            None,
+            &crate::config::FixtureStreamOptions::default(),
+            false,
+            &plan,
+        );
+        assert!(source.contains("    managed_channels:\n      - 'plugin:matchday'\n"), "{source}");
+    }
+
+    #[test]
+    fn a_channel_carries_its_catalog_name_group_and_tvg_id() {
+        let channels = HashMap::from([(
+            "nfl".to_owned(),
+            Channel {
+                origin_marker: 21,
+                protocol: "mpeg_ts".to_owned(),
+                name: Some("NFL 01: Detroit Lions vs Kansas City Chiefs".to_owned()),
+                group: Some("Sports".to_owned()),
+                tvg_id: Some("nfl-01".to_owned()),
+            },
+        )]);
+        let entries = catalog_entries(&channels);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0]["marker"], 21);
+        assert_eq!(entries[0]["name"], "NFL 01: Detroit Lions vs Kansas City Chiefs");
+        assert_eq!(entries[0]["group"], "Sports");
+        assert_eq!(entries[0]["tvg_id"], "nfl-01");
+    }
+
+    #[test]
+    fn a_channel_without_metadata_keeps_the_legacy_catalog_entry() {
+        let channels = HashMap::from([(
+            "plain".to_owned(),
+            Channel { origin_marker: 17, protocol: "mpeg_ts".to_owned(), name: None, group: None, tvg_id: None },
+        )]);
+        let entries = catalog_entries(&channels);
+        assert_eq!(entries[0]["name"], "Test channel 17");
+        assert_eq!(entries[0]["group"], "");
+        assert_eq!(entries[0]["tvg_id"], "test-17");
+    }
+
+    #[test]
+    fn mock_bodies_render_their_tokens_from_the_scenario_clock() {
+        let body = r#"{"date":"{{now_plus_hours:8}}","day":"{{now_date}}","later":"{{now_date_plus_days:2}}"}"#;
+        let rendered = render_mock_template(body, Some(1_795_953_600)).expect("the tokens render");
+        assert!(rendered.contains(r#""date":"2026-11-29T20:00:00Z""#), "{rendered}");
+        assert!(rendered.contains(r#""day":"20261129""#), "{rendered}");
+        assert!(rendered.contains(r#""later":"20261201""#), "{rendered}");
+    }
+
+    #[test]
+    fn a_mock_body_with_a_token_and_no_clock_is_a_configuration_error() {
+        let error = render_mock_template("{{now_date}}", None).expect_err("a clock is required");
+        assert!(matches!(&error, TestkitError::Configuration(message) if message.contains("now_unix")), "{error}");
+    }
+
+    #[test]
+    fn the_plugin_block_names_the_directory_and_every_entry() -> Result<(), TestkitError> {
+        let directory = tempfile::tempdir()?;
+        std::fs::create_dir_all(directory.path().join("demo"))?;
+        std::fs::write(directory.path().join("demo/plugin.wasm"), b"\0asm")?;
+        let plugins = FixturePlugins {
+            directory: directory.path().to_string_lossy().into_owned(),
+            batch_size: Some(2),
+            entries: vec![crate::config::FixturePluginEntry {
+                id: "demo".to_owned(),
+                enabled: true,
+                settings: serde_json::json!({"espn_base_url": "{mock_http_url}", "leagues": ["nfl"]}),
+            }],
+        };
+        let block = render_plugins(&plugins, Some("http://127.0.0.1:5555"))?;
+        assert!(block.starts_with("plugins:\n  enabled: true\n"), "{block}");
+        assert!(block.contains("\n  batch_size: 2\n  plugins:\n"), "{block}");
+        assert!(block.contains("    - id: 'demo'\n      enabled: true\n"), "{block}");
+        assert!(block.contains(r#"{"espn_base_url":"http://127.0.0.1:5555","leagues":["nfl"]}"#), "{block}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_plugin_that_is_not_staged_is_a_configuration_error() {
+        let directory = tempfile::tempdir().unwrap();
+        let plugins = FixturePlugins {
+            directory: directory.path().to_string_lossy().into_owned(),
+            batch_size: None,
+            entries: vec![crate::config::FixturePluginEntry {
+                id: "missing".to_owned(),
+                enabled: true,
+                settings: serde_json::json!({}),
+            }],
+        };
+        let error = render_plugins(&plugins, None).expect_err("an unstaged plugin is refused");
+        assert!(matches!(&error, TestkitError::Configuration(message) if message.contains("make plugins")), "{error}");
+    }
+
+    #[test]
     fn render_sources_includes_xtream_output_when_requested() {
         let opts = crate::config::FixtureStreamOptions::default();
         let source =
@@ -881,6 +1267,9 @@ mod tests {
             &crate::config::FixtureStreamOptions::default(),
             false,
             &m3u_input(),
+            None,
+            None,
+            true,
         )
     }
 
@@ -912,6 +1301,7 @@ mod tests {
                 stable_after_secs: Some(3),
                 same_source_retries: Some(1),
             }),
+            managed_channels: &[],
         };
         let paths = FixturePaths::create(
             "failover-runtime-run",
@@ -922,6 +1312,9 @@ mod tests {
             &crate::config::FixtureStreamOptions::default(),
             false,
             &plan,
+            None,
+            None,
+            true,
         )?;
         let content = std::fs::read_to_string(&paths.config_file)?;
         assert!(content.contains("failover_groups:\n  failover:\n    stable_after_secs: 3\n    same_source_retries: 1"));
@@ -977,6 +1370,7 @@ mod tests {
             stalker: &crate::config::FixtureStalker::default(),
             failover_inputs: &names,
             failover_runtime: None,
+            managed_channels: &[],
         };
         let source = render_sources(
             "run",
@@ -1017,16 +1411,16 @@ mod tests {
         let path = Path::new("/tmp");
 
         let mut policy = PolicyContract { player_api: Some(true), ..Default::default() };
-        let cfg = render_config(dummy_addr, path, path, path, path, path, Some(&policy))?;
+        let cfg = render_config(dummy_addr, path, path, path, path, path, Some(&policy), None, None, true)?;
         assert!(cfg.contains("web_ui:\n  enabled: true\n  user_ui_enabled: true\n"));
 
         policy.user_ui_enabled = Some(false);
-        let cfg = render_config(dummy_addr, path, path, path, path, path, Some(&policy))?;
+        let cfg = render_config(dummy_addr, path, path, path, path, path, Some(&policy), None, None, true)?;
         assert!(cfg.contains("web_ui:\n  enabled: true\n  user_ui_enabled: false\n"));
 
         policy.player_api = None;
         policy.user_ui_enabled = Some(true);
-        let cfg = render_config(dummy_addr, path, path, path, path, path, Some(&policy))?;
+        let cfg = render_config(dummy_addr, path, path, path, path, path, Some(&policy), None, None, true)?;
         assert!(cfg.contains("web_ui:\n  enabled: true\n  user_ui_enabled: true\n"));
         Ok(())
     }
@@ -1037,15 +1431,15 @@ mod tests {
         let path = Path::new("/tmp");
 
         let mut policy = PolicyContract { player_api: Some(true), ..Default::default() };
-        let cfg = render_config(dummy_addr, path, path, path, path, path, Some(&policy))?;
+        let cfg = render_config(dummy_addr, path, path, path, path, path, Some(&policy), None, None, true)?;
         assert!(!cfg.contains("player_api_enabled"));
 
         policy.player_api_enabled = Some(true);
-        let cfg = render_config(dummy_addr, path, path, path, path, path, Some(&policy))?;
+        let cfg = render_config(dummy_addr, path, path, path, path, path, Some(&policy), None, None, true)?;
         assert!(cfg.contains("web_ui:\n  enabled: true\n  user_ui_enabled: true\n  player_api_enabled: true\n"));
 
         policy.player_api_enabled = Some(false);
-        let cfg = render_config(dummy_addr, path, path, path, path, path, Some(&policy))?;
+        let cfg = render_config(dummy_addr, path, path, path, path, path, Some(&policy), None, None, true)?;
         assert!(cfg.contains("web_ui:\n  enabled: true\n  user_ui_enabled: true\n  player_api_enabled: false\n"));
         Ok(())
     }

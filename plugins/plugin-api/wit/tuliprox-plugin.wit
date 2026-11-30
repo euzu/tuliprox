@@ -138,6 +138,26 @@ interface source-hooks {
       -> result<list<channel-change>, string>;
 }
 
+// Additive ABI 1.x source hook carrying the position of this call in one input
+// pass. A pass is all calls the host makes for one input load; its id is the
+// same for every call of the pass and differs for the next pass. The calls of a
+// pass are sequential, and a call's KV writes commit when the call returns.
+interface source-hooks-v1-1 {
+  use types.{channel, channel-change};
+
+  record loaded-batch {
+    // host-minted id of this input pass, identical for every call of the pass,
+    // different for the next pass
+    pass: u64,
+    // 0-based index of this call, and the number of calls of the pass (>= 1)
+    index: u32,
+    count: u32,
+  }
+
+  on-playlist-loaded-batch: func(input-name: string, batch: loaded-batch, channels: list<channel>)
+      -> result<list<channel-change>, string>;
+}
+
 // manifest: playlist.after-sort — once per finalized view (base, and Xtream when curated)
 interface sort-hooks {
   use types.{channel};
@@ -710,3 +730,45 @@ interface epg-enrich-hooks-v1-1 {
 world epg-transform-plugin-v1-1 { include base; export epg-transform-hooks-v1-1; }
 world epg-enrich-plugin-v1-1    { include base; export epg-enrich-hooks-v1-1; }
 
+interface managed-channel-hooks-v1-1 {
+  use types.{channel};
+  use epg-types.{epg-channel};
+  use epg-types-v1-1.{epg-programme-v1-1};
+  use managed-channel-hooks.{request};
+
+  record managed-channel-v1-1 {
+    id: string,
+    source-input: string,
+    value: channel,
+    failover-group: option<string>,
+  }
+
+  record reconcile-result {
+    channels: list<managed-channel-v1-1>,
+    programmes: list<epg-programme-v1-1>,
+    guide-channels: list<epg-channel>,
+  }
+
+  reconcile: func(req: request) -> result<reconcile-result, string>;
+}
+
+world managed-channel-plugin-v1-1 { include base; export managed-channel-hooks-v1-1; }
+
+world source-plugin-v1-1 { include base; export source-hooks-v1-1; }
+
+// Additive ABI 1.x host interface. Existing interfaces and worlds remain frozen.
+interface host-v1-2 {
+  // Requests a playlist update for the named targets (empty list = every target that has a managed-channel
+  // binding of this plugin, or whose inputs have one). Returns the run id.
+  // Errors: "busy" (an update request is already queued; the queue has one slot), "rate-limited",
+  // "forbidden", "unknown-target:<name>", "unavailable".
+  // A request during a running update is accepted and runs after it.
+  // Never call this unconditionally from a hook that runs inside an update (reconcile, an epg hook, or
+  // events.on-event with playlist.update): every finished update would queue the next one.
+  request-playlist-update: func(targets: list<string>) -> result<string, string>;
+}
+
+world host-v1-2-plugin {
+  include base;
+  import host-v1-2;
+}

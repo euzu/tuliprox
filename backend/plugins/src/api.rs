@@ -273,7 +273,13 @@ impl PluginSystem {
         let settings_json = resolved.to_string();
         let env = self
             .shared()
-            .env_for(&record.id, loaded.env.capabilities, Arc::from(settings_json.as_str()), Arc::from(secrets.clone()))
+            .env_for(
+                &record.id,
+                loaded.env.capabilities,
+                Arc::clone(&loaded.env.hooks),
+                Arc::from(settings_json.as_str()),
+                Arc::from(secrets.clone()),
+            )
             .map_err(|err| rejection(StatusCode::INTERNAL_SERVER_ERROR, redact(err.message(), &secrets)))?;
 
         let failed = |err: &CallError| match err {

@@ -3,7 +3,7 @@ use super::{
     complete_catalog_evaluation, execute_pipe, execute_pipeline_on_groups, filter_skipped_clusters_from_source,
     retain_playlist_items, target, test_group, InputDownloadResult, InputJobState, PlaylistRunSignals, RenameOutcome,
 };
-use crate::fetched_playlist::FetchedPlaylist;
+use crate::fetched_playlist::{FetchedPlaylist, ManagedEpg};
 use shared::{
     foundation::{get_filter, ValueProvider},
     model::{
@@ -43,7 +43,7 @@ async fn execute_pipe_applies_target_bouquet_prefilter() {
         PlaylistGroup { id: 2, title: "Adults".intern(), channels: vec![item2], xtream_cluster: XtreamCluster::Live },
     ])
     .into_source();
-    let mut fetched = FetchedPlaylist { input: &input, source, epg: None };
+    let mut fetched = FetchedPlaylist { input: &input, source, epg: None, managed_epg: ManagedEpg::default() };
     let mut duplicates = HashSet::new();
     let target = ConfigTarget::from(&ConfigTargetDto::default());
 
@@ -102,7 +102,7 @@ async fn execute_pipe_prefilter_does_not_suppress_allowed_duplicate() {
         },
     ])
     .into_source();
-    let mut fetched = FetchedPlaylist { input: &input, source, epg: None };
+    let mut fetched = FetchedPlaylist { input: &input, source, epg: None, managed_epg: ManagedEpg::default() };
     let mut duplicates = HashSet::new();
     let target = ConfigTarget::from(&ConfigTargetDto {
         options: Some(ConfigTargetOptions { remove_duplicates: true, ..Default::default() }),
@@ -179,6 +179,7 @@ fn quality_rejection_keeps_a_usable_input_ready() {
         accepted_empty_clusters: ClusterFlags::empty(),
         input_telemetry: None,
         plugins: shared::model::PluginRunReport::default(),
+        managed_epg: None,
     };
 
     assert_eq!(result.job_state(), InputJobState::Ready);

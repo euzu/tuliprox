@@ -7,7 +7,7 @@ use shared::{
     model::{
         archive_info, CatchupProperties, ChannelMemberRefDto, FailoverGroupsConfig, FailoverOverrideDiagnosticsDto,
         LiveStreamProperties, PlaylistGroup, PlaylistItem, PlaylistItemHeader, StreamProperties,
-        TargetFailoverOverridesDto, UUIDType, XtreamCluster,
+        TargetFailoverOverridesDto, UUIDType, XtreamCluster, MANAGED_CHANNEL_ID_PREFIX,
     },
     utils::{create_alias_uuid, deunicode_string, token_quality, Internable},
 };
@@ -85,8 +85,20 @@ struct GroupSlot {
     channels: Vec<Option<PlaylistItem>>,
 }
 
+/// Whether `id` has the host-minted managed-channel shape: `plugin:` plus 64 lowercase hex chars.
+/// A provider item whose id merely starts with the prefix is not a managed channel.
+fn is_host_minted_managed_id(id: &str) -> bool {
+    id.strip_prefix(MANAGED_CHANNEL_ID_PREFIX).is_some_and(|hash| {
+        hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+    })
+}
+
 /// Natural auto key of a channel and whether the DSL forced it (`channel.header.failover_group`).
 /// `None` means the channel opted out (`""`) or has no usable key.
+///
+/// A forced key of a managed channel is a plugin-owned key. It is opaque, so it is only trimmed and
+/// ASCII-lowercased; the DSL normalizer would strip quality tokens and apply user ignore tokens and
+/// aliases that the plugin never agreed to.
 pub(in crate::processor) fn natural_key_for(
     header: &PlaylistItemHeader,
     config: &FailoverGroupsConfig,
@@ -94,6 +106,7 @@ pub(in crate::processor) fn natural_key_for(
 ) -> (Option<String>, bool) {
     let (key, dsl_forced) = match header.failover_group.as_deref() {
         Some("") => return (None, false),
+        Some(forced) if is_host_minted_managed_id(header.id.as_ref()) => (forced.trim().to_ascii_lowercase(), true),
         Some(forced) => (normalizer.key(forced), true),
         None => (extract_normalized_match_key(header, config.match_by, config.match_as_ascii, Some(normalizer)), false),
     };

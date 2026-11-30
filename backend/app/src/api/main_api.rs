@@ -443,7 +443,8 @@ async fn create_shared_data(
     event_manager.bind_member_health(&member_health);
     member_health.set_event_sink(Arc::clone(&event_manager) as Arc<dyn shared::model::EventSink>);
     populate_initial_member_health(std::path::Path::new(&config.storage_dir), &member_health);
-    let plugins = crate::api::model::load_validated_plugins(app_config, Some(&cache)).await;
+    let plugins =
+        crate::api::model::load_validated_plugins(app_config, Some(&cache), Some(manual_update_sender.clone())).await;
 
     let playlists = Arc::new(PlaylistStorageState::new());
     let app_state = AppState {

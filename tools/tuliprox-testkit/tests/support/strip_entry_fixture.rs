@@ -130,7 +130,10 @@ impl Fixture {
             address,
             sut_address,
             None,
-            &HashMap::from([("strip".into(), Channel { origin_marker: 17, protocol: "hls".into() })]),
+            &HashMap::from([(
+                "strip".into(),
+                Channel { origin_marker: 17, protocol: "hls".into(), name: None, group: None, tvg_id: None },
+            )]),
             &FixtureStreamOptions {
                 hls_startup_mode: Some(mode),
                 hls_startup_strip_segments: Some(strip),
@@ -142,7 +145,11 @@ impl Fixture {
                 stalker: &FixtureStalker::default(),
                 failover_inputs: &[],
                 failover_runtime: None,
+                managed_channels: &[],
             },
+            None,
+            None,
+            true,
         )?;
         let config = std::fs::read_to_string(&paths.config_file)?;
         std::fs::write(&paths.config_file, format!("config_hot_reload: true\n{config}    origin_manifest_timeout_ms: 1000\n    initial_manifest_wait_timeout_secs: 8\n    max_segments_prefetch: {prefetch}\n    segment_repair:\n      max_level: off\n"))?;

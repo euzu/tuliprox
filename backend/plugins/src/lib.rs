@@ -39,6 +39,7 @@ mod metrics;
 mod migration;
 mod notify;
 mod output_provider;
+mod playlist_updates;
 mod process;
 mod registry;
 mod rpc;
@@ -66,6 +67,7 @@ pub use marketplace::{
 };
 pub use mcp_tools::{validate_output, PluginMcpTool, PluginMcpToolKind};
 pub use migration::MigratedSettings;
+pub use playlist_updates::{PlaylistUpdateRequest, PlaylistUpdateRequestError, RequestPlaylistUpdate};
 pub use registry::check_conflicting_exports;
 pub use rpc::RpcInput;
 pub use settings::{literal_secret_warning, merge_secrets, redact, secret_values};

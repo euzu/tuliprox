@@ -262,6 +262,18 @@ plugin-inputs: ## Build + package every input plugin (wasm32-wasip2) into target
 	done
 	@echo "✅ Input plugins written to target/plugin-<id>/<id>.tlpx"
 
+# The integration plugins that live in this repository, under plugins/integrations/<id>.
+INTEGRATION_PLUGINS := matchday
+
+.PHONY: plugin-integrations
+plugin-integrations: ## Build + package every integration plugin (wasm32-wasip2) into target/plugin-<id>/<id>.tlpx
+	@echo "==> Building the integration plugins (wasm32-wasip2): $(INTEGRATION_PLUGINS)"
+	@for id in $(INTEGRATION_PLUGINS); do \
+		mkdir -p target/plugin-$$id; \
+		./bin/package-plugin.sh plugins/integrations/$$id --out target/plugin-$$id/$$id.tlpx || exit 1; \
+	done
+	@echo "✅ Integration plugins written to target/plugin-<id>/<id>.tlpx"
+
 .PHONY: plugin-youtube-input
 plugin-youtube-input: ## Build + package the youtube-input plugin (wasm32-wasip2) into target/plugin-youtube-input
 	@echo "==> Building youtube-input (wasm32-wasip2)"
@@ -270,11 +282,11 @@ plugin-youtube-input: ## Build + package the youtube-input plugin (wasm32-wasip2
 	@echo "✅ youtube-input written to target/plugin-youtube-input/youtube-input.tlpx"
 
 .PHONY: plugins
-plugins: plugin-inputs ## Build + stage every bundled plugin into target/staged-plugins/<id>/
+plugins: plugin-inputs plugin-integrations ## Build + stage every bundled plugin into target/staged-plugins/<id>/
 	@echo "==> Staging bundled plugins into target/staged-plugins"
 	@rm -rf target/staged-plugins
 	@mkdir -p target/staged-plugins
-	@for id in $(INPUT_PLUGINS); do \
+	@for id in $(INPUT_PLUGINS) $(INTEGRATION_PLUGINS); do \
 		mkdir -p target/staged-plugins/$$id; \
 		unzip -qo target/plugin-$$id/$$id.tlpx -d target/staged-plugins/$$id || exit 1; \
 	done
@@ -345,7 +357,7 @@ fmt: ## Format all code using nightly rules (Compact)
 
 .PHONY: plugin-fmt
 plugin-fmt: ## Format all plugin crates using nightly rules
-	@for d in plugins/inputs/* plugins/examples/*-notifier; do \
+	@for d in plugins/inputs/* plugins/integrations/* plugins/examples/*-notifier; do \
 		if [ -d "$$d" ] && [ -f "$$d/Cargo.toml" ]; then \
 			$(CARGO_NIGHTLY) fmt --manifest-path "$$d/Cargo.toml"; \
 		fi; \
@@ -361,7 +373,7 @@ fmt-check: ## Check if code follows formatting rules (Nightly)
 
 .PHONY: plugin-fmt-check
 plugin-fmt-check: ## Check formatting on all plugin crates
-	@for d in plugins/inputs/* plugins/examples/*-notifier; do \
+	@for d in plugins/inputs/* plugins/integrations/* plugins/examples/*-notifier; do \
 		if [ -d "$$d" ] && [ -f "$$d/Cargo.toml" ]; then \
 			$(CARGO_NIGHTLY) fmt --manifest-path "$$d/Cargo.toml" -- --check || exit 1; \
 		fi; \

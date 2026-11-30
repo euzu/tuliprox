@@ -367,6 +367,7 @@ impl Fixture {
         Self::start_with_replay(StartupMode::Conservative, false, false, None, RestartScenario::RedirectRollover).await
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn start_with_replay(
         mode: StartupMode,
         unchanged_first: bool,
@@ -405,7 +406,10 @@ impl Fixture {
             address,
             sut_address,
             None,
-            &HashMap::from([("restart".into(), Channel { origin_marker: 17, protocol: "hls".into() })]),
+            &HashMap::from([(
+                "restart".into(),
+                Channel { origin_marker: 17, protocol: "hls".into(), name: None, group: None, tvg_id: None },
+            )]),
             &FixtureStreamOptions {
                 hls_startup_mode: Some(mode),
                 hls_startup_strip_segments: Some(0),
@@ -417,7 +421,11 @@ impl Fixture {
                 stalker: &FixtureStalker::default(),
                 failover_inputs: &[],
                 failover_runtime: None,
+                managed_channels: &[],
             },
+            None,
+            None,
+            true,
         )?;
         let responses = paths.root.join("responses");
         std::fs::create_dir(&responses)?;

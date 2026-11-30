@@ -172,6 +172,8 @@ pub struct EpgIdCache {
     /// Names already asked in the early pass (once per input, over all sources).
     early_asked: HashSet<Arc<str>>,
     pub processed: HashSet<Arc<str>>,
+    /// Folded EPG IDs supplied by managed-channel plugins with programmes for this slice.
+    plugin_epg_ids: HashSet<Arc<str>>,
     pub smart_match_config: EpgSmartMatchConfig,
     pub metaphone: DoubleMetaphone,
     pub smart_match_enabled: bool, // smart match is enabled, normalizing names
@@ -212,6 +214,7 @@ impl EpgIdCache {
             plugin_picks: HashMap::new(),
             early_asked: HashSet::new(),
             processed: HashSet::new(),
+            plugin_epg_ids: HashSet::new(),
             metaphone: DoubleMetaphone::default(),
             smart_match_enabled: normalize_config.enabled,
             fuzzy_match_enabled: normalize_config.enabled && normalize_config.fuzzy_matching,
@@ -247,7 +250,21 @@ impl EpgIdCache {
     }
 
     pub fn contains_processed_epg_id(&self, id: &str) -> bool {
-        with_folded_epg_id(id, |folded| self.processed.contains(folded))
+        with_folded_epg_id(id, |folded| {
+            self.processed.contains(folded) || (!self.plugin_epg_ids.is_empty() && self.plugin_epg_ids.contains(folded))
+        })
+    }
+
+    pub(crate) fn collect_managed_epg_ids(&mut self, fp: &FetchedPlaylist<'_>) {
+        for channel in fp.managed_epg.channels() {
+            if !channel.programmes.is_empty() {
+                with_folded_epg_id(&channel.id, |folded| self.plugin_epg_ids.insert(folded.intern()));
+            }
+        }
+    }
+
+    pub(crate) fn contains_plugin_epg_id(&self, id: &str) -> bool {
+        !self.plugin_epg_ids.is_empty() && with_folded_epg_id(id, |folded| self.plugin_epg_ids.contains(folded))
     }
 
     pub fn selected_epg_ids(&self, available_epg_ids: &HashSet<Arc<str>>) -> HashSet<Arc<str>> {
@@ -471,8 +488,11 @@ impl EpgIdCache {
 
         // for fuzzy_matching we need to put the normalized name even if there is an epg_id, because the epg_id
         // could not match to the epg file. And then we try to guess it based on normalized name
-        let needs_normalization =
-            smart_match_enabled && (fuzzy_matching || missing_epg_id) && !is_decorative_channel_name(&header.name);
+        let has_plugin_epg = header.epg_channel_id.as_deref().is_some_and(|id| self.contains_plugin_epg_id(id));
+        let needs_normalization = smart_match_enabled
+            && !has_plugin_epg
+            && (fuzzy_matching || missing_epg_id)
+            && !is_decorative_channel_name(&header.name);
 
         if needs_normalization {
             self.normalize_and_store(&header.name, header.epg_channel_id.as_ref());
@@ -1202,6 +1222,9 @@ impl EpgAssignmentStats {
 }
 
 fn assign_smart_epg_id(chan: &mut PlaylistItem, id_cache: &EpgIdCache) -> ChannelEpgAssignment {
+    if chan.header.epg_channel_id.as_deref().is_some_and(|epg_id| id_cache.contains_plugin_epg_id(epg_id)) {
+        return ChannelEpgAssignment::Existing;
+    }
     let current_id_is_valid =
         chan.header.epg_channel_id.as_deref().is_some_and(|epg_id| id_cache.contains_processed_epg_id(epg_id));
     let current_id_is_incompatible = current_id_is_valid
@@ -1733,6 +1756,7 @@ async fn assign_playlist_epg<P: PluginHost>(
     }
     // collect all epg_channel ids
     let mut id_cache = EpgIdCache::new(fp.input.epg.as_ref());
+    id_cache.collect_managed_epg_ids(fp);
     id_cache.collect_epg_id(fp);
     id_cache.hooks.enabled = options.plugin_hooks;
     id_cache.hooks.input = fp.input.name.to_string();
@@ -1745,10 +1769,215 @@ async fn assign_playlist_epg<P: PluginHost>(
     report.merge(std::mem::take(&mut id_cache.hooks.report));
 }
 
+/// Items and guide channels of one input slice that a managed-channel binding feeds.
+pub(crate) struct ManagedEpgSlice<'a> {
+    pub items: &'a [&'a PlaylistItem],
+    pub guide_channels: &'a [PluginEpgChannel],
+}
+
+/// Converts one managed-channel binding's contribution into per-slice `EpgChannel`s with programmes.
+///
+/// Returns one list per slice, in slice order. Channels without programmes are omitted. Managed items
+/// provide display name and logo; guide channels provide their first non-empty name and icon. A folded
+/// channel id declared by several slices becomes one channel in each of them, so a real guide channel
+/// that shadows it in one slice does not take the programmes away from another slice. The programmes
+/// are moved into the single owner and cloned only for the additional ones.
+pub(crate) fn build_managed_epg_channels(
+    slices: &[ManagedEpgSlice<'_>],
+    programmes: Vec<EpgProgramme>,
+) -> Vec<Vec<EpgChannel>> {
+    if programmes.is_empty() {
+        return vec![Vec::new(); slices.len()];
+    }
+
+    let mut per_slice: Vec<Vec<EpgChannel>> = Vec::with_capacity(slices.len());
+    // Folded channel id -> every (slice index, channel index) that declares it.
+    let mut by_folded: HashMap<Arc<str>, Vec<(usize, usize)>> = HashMap::new();
+
+    for (slice_idx, slice) in slices.iter().enumerate() {
+        let mut channels: Vec<EpgChannel> = Vec::new();
+        let mut declared: HashSet<Arc<str>> = HashSet::new();
+        for item in slice.items {
+            let Some(epg_id) = item.header.epg_channel_id.as_ref().filter(|id| !id.trim().is_empty()) else {
+                continue;
+            };
+            let folded = with_folded_epg_id(epg_id, |folded| folded.intern());
+            if !declared.insert(Arc::clone(&folded)) {
+                continue;
+            }
+            channels.push(EpgChannel {
+                id: Arc::clone(epg_id),
+                title: (!item.header.name.is_empty()).then(|| Arc::clone(&item.header.name)),
+                icon: (!item.header.logo.is_empty()).then(|| Arc::clone(&item.header.logo)),
+                programmes: Vec::new(),
+            });
+            by_folded.entry(folded).or_default().push((slice_idx, channels.len() - 1));
+        }
+        for guide in slice.guide_channels {
+            if guide.id.trim().is_empty() {
+                continue;
+            }
+            let folded = with_folded_epg_id(&guide.id, |folded| folded.intern());
+            if !declared.insert(Arc::clone(&folded)) {
+                continue;
+            }
+            channels.push(EpgChannel {
+                id: guide.id.as_str().intern(),
+                title: guide.names.iter().find(|name| !name.trim().is_empty()).map(|name| name.as_str().intern()),
+                icon: guide.icon.as_deref().filter(|icon| !icon.trim().is_empty()).map(Internable::intern),
+                programmes: Vec::new(),
+            });
+            by_folded.entry(folded).or_default().push((slice_idx, channels.len() - 1));
+        }
+        per_slice.push(channels);
+    }
+
+    for programme in programmes {
+        let owners = with_folded_epg_id(programme.get_transient_channel_id(), |folded| by_folded.get(folded).cloned());
+        let Some(owners) = owners else {
+            continue;
+        };
+        let mut programme = Some(programme);
+        for (position, &(slice_idx, channel_idx)) in owners.iter().enumerate() {
+            let channel_id = Arc::clone(&per_slice[slice_idx][channel_idx].id);
+            let entry = if position + 1 == owners.len() {
+                with_channel_id(programme.take().expect("the last owner moves the programme"), &channel_id)
+            } else {
+                with_channel_id(
+                    programme.as_ref().expect("the programme is present before the last owner").clone(),
+                    &channel_id,
+                )
+            };
+            per_slice[slice_idx][channel_idx].programmes.push(entry);
+        }
+    }
+
+    for channels in &mut per_slice {
+        channels.retain(|channel| !channel.programmes.is_empty());
+        for channel in &mut *channels {
+            channel.programmes.sort_by_key(|programme| (programme.start, programme.stop));
+        }
+    }
+    per_slice
+}
+
+/// A managed EPG channel is either shared with a cached input binding or owned by this target run.
+enum ManagedEpgEntry<'a> {
+    Shared(&'a EpgChannel),
+    Owned(EpgChannel),
+}
+
+impl ManagedEpgEntry<'_> {
+    fn channel(&self) -> &EpgChannel {
+        match self {
+            Self::Shared(channel) => channel,
+            Self::Owned(channel) => channel,
+        }
+    }
+
+    fn into_channel(self) -> EpgChannel {
+        match self {
+            Self::Shared(channel) => channel.clone(),
+            Self::Owned(channel) => channel,
+        }
+    }
+}
+
+fn extend_merged_programmes(entry: ManagedEpgEntry<'_>, existing: &mut EpgChannel) {
+    let target_id = Arc::clone(&existing.id);
+    match entry {
+        ManagedEpgEntry::Shared(channel) => {
+            existing.programmes.extend(channel.programmes.iter().cloned().map(|p| with_channel_id(p, &target_id)));
+        }
+        ManagedEpgEntry::Owned(channel) => {
+            existing.programmes.extend(channel.programmes.into_iter().map(|p| with_channel_id(p, &target_id)));
+        }
+    }
+}
+
+/// Builds an in-memory `Epg` from `fp.managed_epg` for one input slice and pushes it into `new_epg`.
+///
+/// Input-level channels are shared with the cached input, so their programmes are cloned once here.
+/// Target-level channels belong to this run and are moved in. One folded channel id from both lists
+/// becomes one guide channel with the union of its windows.
+/// Real guide channels already present in `new_epg[slice_epg_start..]` win (case-insensitively).
+pub(crate) fn inject_managed_epg_for_slice(
+    fp: &mut FetchedPlaylist<'_>,
+    new_epg: &mut Vec<Epg>,
+    slice_epg_start: usize,
+) {
+    let managed = &mut fp.managed_epg;
+    if managed.is_empty() {
+        return;
+    }
+    let owned_channels = std::mem::take(&mut managed.target);
+    let shared_channels: &[EpgChannel] = managed.input.as_deref().unwrap_or_default();
+
+    let real_epg_ids: HashSet<Arc<str>> = new_epg[slice_epg_start..]
+        .iter()
+        .flat_map(|epg| &epg.children)
+        .filter(|channel| !channel.programmes.is_empty())
+        .map(|channel| with_folded_epg_id(&channel.id, |folded| folded.intern()))
+        .collect();
+
+    let mut children: Vec<EpgChannel> = Vec::new();
+    let mut by_folded: HashMap<Arc<str>, usize> = HashMap::new();
+
+    let entries = shared_channels
+        .iter()
+        .map(ManagedEpgEntry::Shared)
+        .chain(owned_channels.into_iter().map(ManagedEpgEntry::Owned));
+    for entry in entries {
+        let channel = entry.channel();
+        if channel.programmes.is_empty() {
+            continue;
+        }
+        let folded = with_folded_epg_id(&channel.id, |folded| folded.intern());
+        if real_epg_ids.contains(&folded) {
+            continue;
+        }
+        if let Some(&idx) = by_folded.get(&folded) {
+            let existing = &mut children[idx];
+            if existing.title.is_none() {
+                existing.title.clone_from(&channel.title);
+            }
+            if existing.icon.is_none() {
+                existing.icon.clone_from(&channel.icon);
+            }
+            extend_merged_programmes(entry, existing);
+            existing.programmes.sort_by_key(|programme| (programme.start, programme.stop));
+            existing.programmes.dedup_by(|left, right| left.start == right.start && left.stop == right.stop);
+        } else {
+            by_folded.insert(folded, children.len());
+            children.push(entry.into_channel());
+        }
+    }
+
+    if children.is_empty() {
+        return;
+    }
+
+    let channel_sources = Some(vec![u16::MAX; children.len()]);
+    new_epg.push(Epg {
+        priority: i16::MAX,
+        logo_override: false,
+        attributes: None,
+        children: children.into_iter().map(Arc::new).collect(),
+        channel_sources,
+        input_name: Some(Arc::clone(&fp.input.name)),
+    });
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{EpgChannel, EpgProgramme, HookCtx, PluginChannelProgrammes, PluginEpgChannel, PluginHook, PluginHost};
-    use crate::{fetched_playlist::FetchedPlaylist, parser::xmltv::TVGuide};
+    use super::{
+        build_managed_epg_channels, EpgChannel, EpgProgramme, HookCtx, ManagedEpgSlice, PluginChannelProgrammes,
+        PluginEpgChannel, PluginHook, PluginHost,
+    };
+    use crate::{
+        fetched_playlist::{FetchedPlaylist, ManagedEpg},
+        parser::xmltv::TVGuide,
+    };
     use rand::{distr::Alphanumeric, RngExt};
     use rphonetic::{DoubleMetaphone, Encoder};
     use shared::{
@@ -1923,6 +2152,7 @@ mod tests {
             input: &input,
             source: MemoryPlaylistSource::new(groups).into_source(),
             epg: Some(tv_guide),
+            managed_epg: ManagedEpg::default(),
         };
         let mut epg = Vec::new();
 
@@ -2050,6 +2280,7 @@ mod tests {
             input: &input,
             source: MemoryPlaylistSource::new(groups).into_source(),
             epg: Some(tv_guide),
+            managed_epg: ManagedEpg::default(),
         };
         let mut epg = Vec::new();
         super::process_playlist_epg(&NoPlugins, &mut playlist, &mut epg, super::EpgAssignOptions::default()).await;
@@ -2154,6 +2385,7 @@ mod tests {
             input: &input,
             source: MemoryPlaylistSource::new(groups).into_source(),
             epg: Some(tv_guide),
+            managed_epg: ManagedEpg::default(),
         };
         let mut epg = Vec::new();
         super::process_playlist_epg(&NoPlugins, &mut playlist, &mut epg, super::EpgAssignOptions::default()).await;
@@ -2377,8 +2609,12 @@ mod tests {
             channels: vec![live_playlist_item("▬▬ Manga ▬▬", None)],
             xtream_cluster: super::XtreamCluster::Live,
         }];
-        let mut playlist =
-            FetchedPlaylist { input: &input, source: MemoryPlaylistSource::new(groups).into_source(), epg: None };
+        let mut playlist = FetchedPlaylist {
+            input: &input,
+            source: MemoryPlaylistSource::new(groups).into_source(),
+            epg: None,
+            managed_epg: ManagedEpg::default(),
+        };
 
         cache.collect_epg_id(&mut playlist);
 
@@ -2457,6 +2693,7 @@ mod tests {
                 input: &input,
                 source: MemoryPlaylistSource::new(groups).into_source(),
                 epg: Some(tv_guide),
+                managed_epg: ManagedEpg::default(),
             };
             let mut epg = Vec::new();
 
@@ -2517,8 +2754,12 @@ mod tests {
             ],
             xtream_cluster: super::XtreamCluster::Live,
         }];
-        let mut playlist =
-            FetchedPlaylist { input: &input, source: MemoryPlaylistSource::new(groups).into_source(), epg: None };
+        let mut playlist = FetchedPlaylist {
+            input: &input,
+            source: MemoryPlaylistSource::new(groups).into_source(),
+            epg: None,
+            managed_epg: ManagedEpg::default(),
+        };
         let epg = vec![super::Epg {
             priority: 0,
             logo_override: false,
@@ -2568,6 +2809,7 @@ mod tests {
                     kind: PersistedEpgSourceKind::Xmltv,
                     source_idx: 0,
                 }])),
+                managed_epg: ManagedEpg::default(),
             };
             let mut epg = Vec::new();
             let options = super::EpgAssignOptions { adopt_guide_id_case: false, ..super::EpgAssignOptions::default() };
@@ -2641,6 +2883,7 @@ mod tests {
                 input: &input,
                 source: MemoryPlaylistSource::new(groups).into_source(),
                 epg: Some(tv_guide),
+                managed_epg: ManagedEpg::default(),
             };
             let mut epg = Vec::new();
 
@@ -2698,8 +2941,12 @@ mod tests {
                 channels: vec![live_playlist_item("Unmatched Live", Some("missing.live"))],
                 xtream_cluster: super::XtreamCluster::Live,
             }];
-            let mut playlist =
-                FetchedPlaylist { input: &input, source: MemoryPlaylistSource::new(groups).into_source(), epg: None };
+            let mut playlist = FetchedPlaylist {
+                input: &input,
+                source: MemoryPlaylistSource::new(groups).into_source(),
+                epg: None,
+                managed_epg: ManagedEpg::default(),
+            };
 
             super::process_playlist_epg(
                 &NoPlugins,
@@ -2761,6 +3008,7 @@ mod tests {
                 input: &input,
                 source: MemoryPlaylistSource::new(groups).into_source(),
                 epg: Some(tv_guide),
+                managed_epg: ManagedEpg::default(),
             };
 
             super::process_playlist_epg(
@@ -2802,6 +3050,7 @@ mod tests {
                 input: &input,
                 source: MemoryPlaylistSource::new(groups).into_source(),
                 epg: Some(tv_guide),
+                managed_epg: ManagedEpg::default(),
             };
 
             super::process_playlist_epg(
@@ -2950,6 +3199,7 @@ mod tests {
                 input: &input,
                 source: MemoryPlaylistSource::new(groups).into_source(),
                 epg: Some(ics_tv_guide(ics_path, Vec::new())),
+                managed_epg: ManagedEpg::default(),
             };
             let mut epg = Vec::new();
 
@@ -2998,6 +3248,7 @@ mod tests {
                 input: &input,
                 source: MemoryPlaylistSource::new(groups).into_source(),
                 epg: Some(ics_tv_guide(ics_path, vec!["F1".intern()])),
+                managed_epg: ManagedEpg::default(),
             };
             let mut epg = Vec::new();
 
@@ -3189,8 +3440,12 @@ mod tests {
                 channels: vec![live_playlist_item("FR|TF1", None)],
                 xtream_cluster: super::XtreamCluster::Live,
             }];
-            let mut playlist =
-                FetchedPlaylist { input: &input, source: MemoryPlaylistSource::new(groups).into_source(), epg: None };
+            let mut playlist = FetchedPlaylist {
+                input: &input,
+                source: MemoryPlaylistSource::new(groups).into_source(),
+                epg: None,
+                managed_epg: ManagedEpg::default(),
+            };
             let mut stats = super::EpgAssignmentStats::default();
             let mut report = shared::model::PluginRunReport::default();
 
@@ -3336,6 +3591,89 @@ mod tests {
                 EpgEpisodeNum { system: Some("xmltv_ns".intern()), value: "1.4.".intern() },
                 EpgEpisodeNum { system: None, value: "S02E05".intern() },
             ]
+        );
+    }
+
+    #[test]
+    fn managed_epg_channel_reaches_every_declaring_slice() {
+        // Input A has the real guide channel X (so it shadows the managed copy) and input B has none.
+        // The plugin programmes of X must still reach B, which only happens when the channel is built
+        // for every slice that declares the id.
+        let a = live_playlist_item("A", Some("X"));
+        let b = live_playlist_item("B", Some("X"));
+        let items_a = [&a];
+        let items_b = [&b];
+        let slices = [
+            ManagedEpgSlice { items: &items_a, guide_channels: &[] },
+            ManagedEpgSlice { items: &items_b, guide_channels: &[] },
+        ];
+        let programmes = vec![EpgProgramme::new_all(100, 200, "X".intern(), Some("Plugin".intern()), None, None)];
+
+        let built = build_managed_epg_channels(&slices, programmes);
+
+        assert_eq!(built.len(), 2);
+        for (idx, slice) in built.iter().enumerate() {
+            assert_eq!(slice.len(), 1, "slice {idx} keeps the managed channel");
+            assert_eq!(slice[0].id.as_ref(), "X");
+            assert_eq!(slice[0].programmes.len(), 1, "slice {idx} keeps the plugin programme");
+            assert_eq!(slice[0].programmes[0].title.as_deref(), Some("Plugin"));
+        }
+    }
+
+    #[test]
+    fn managed_epg_merges_two_contributions_of_one_folded_id() {
+        fn managed_channel(id: &str, title: Option<&str>, programmes: Vec<EpgProgramme>) -> EpgChannel {
+            EpgChannel { id: id.intern(), title: title.map(Internable::intern), icon: None, programmes }
+        }
+
+        let input = ConfigInput::default();
+        let mut fpl = FetchedPlaylist {
+            input: &input,
+            source: MemoryPlaylistSource::default().into_source(),
+            epg: None,
+            managed_epg: ManagedEpg {
+                input: None,
+                target: vec![
+                    managed_channel(
+                        "Team.One",
+                        Some("Team One"),
+                        vec![EpgProgramme::new_all(100, 200, "Team.One".intern(), Some("Early".intern()), None, None)],
+                    ),
+                    managed_channel(
+                        "team.one",
+                        None,
+                        vec![
+                            EpgProgramme::new_all(100, 200, "team.one".intern(), Some("Copy".intern()), None, None),
+                            EpgProgramme::new_all(300, 400, "team.one".intern(), Some("Late".intern()), None, None),
+                        ],
+                    ),
+                ],
+            },
+        };
+
+        let mut epg = Vec::new();
+        super::inject_managed_epg_for_slice(&mut fpl, &mut epg, 0);
+
+        assert_eq!(epg.len(), 1);
+        assert_eq!(epg[0].children.len(), 1, "one folded id yields one guide channel");
+        let channel = &epg[0].children[0];
+        assert_eq!(channel.id.as_ref(), "Team.One");
+        let windows: Vec<_> = channel
+            .programmes
+            .iter()
+            .map(|programme| {
+                (
+                    programme.start,
+                    programme.stop,
+                    programme.title.as_deref(),
+                    programme.get_transient_channel_id().as_ref(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            windows,
+            vec![(100, 200, Some("Early"), "Team.One"), (300, 400, Some("Late"), "Team.One")],
+            "the duplicate window is dropped and the surviving windows use the host's id spelling"
         );
     }
 }

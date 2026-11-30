@@ -1,0 +1,7 @@
+id: source-probe-v1-1
+name: Source v1-1 batch probe
+version: 0.1.0
+api_version: 1
+hooks: [playlist.loaded]
+resources:
+  max_exec_ms: 2000

@@ -1,0 +1,14 @@
+{
+  "type": "object",
+  "title": "set-correction",
+  "description": "Pin a stream key to an event id, or to \"ignore\" to keep it out of every plan.",
+  "properties": {
+    "stream_key": { "type": "string", "minLength": 1, "description": "The stream key from the match report or the inventory." },
+    "event_id": {
+      "type": ["string", "null"],
+      "description": "The event id to pin the stream to, or \"ignore\". Null or absent means ignore."
+    }
+  },
+  "required": ["stream_key"],
+  "additionalProperties": false
+}

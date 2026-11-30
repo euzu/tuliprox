@@ -1,0 +1,19 @@
+{
+  "rankings": [
+    {
+      "name": "AFCA Coaches Poll",
+      "type": "usa",
+      "ranks": [
+        { "current": 4, "team": { "id": "61" }, "lastUpdated": "2026-11-24T08:00Z" }
+      ]
+    },
+    {
+      "name": "AP Top 25",
+      "type": "ap",
+      "ranks": [
+        { "current": 1, "team": { "id": "194" }, "lastUpdated": "2026-11-24T08:00Z" },
+        { "current": 3, "team": { "id": "61" }, "lastUpdated": "2026-11-24T08:00Z" }
+      ]
+    }
+  ]
+}

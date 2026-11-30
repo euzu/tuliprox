@@ -61,6 +61,11 @@ build task-probe
 build ui-demo
 build http-probe
 build managed-probe
+build managed-probe-v1-1
+build source-probe-v1-1
+build source-probe-both
+build update-probe
+build update-probe-forbidden
 build media-probe
 
 # Install one component once per manifest in <fixture>/manifests; each
@@ -83,6 +88,26 @@ rm -rf "$out/plugins"
 install_plugin managed-probe \
     "$out/build/$target/release/plugin_fixture_managed_probe.wasm" \
     "$fixtures/managed-probe/manifest.yml"
+
+install_plugin managed-probe-v1-1 \
+    "$out/build/$target/release/plugin_fixture_managed_probe_v1_1.wasm" \
+    "$fixtures/managed-probe-v1-1/manifest.yml"
+
+install_plugin source-probe-v1-1 \
+    "$out/build/$target/release/plugin_fixture_source_probe_v1_1.wasm" \
+    "$fixtures/source-probe-v1-1/manifest.yml"
+
+install_plugin source-probe-both \
+    "$out/build/$target/release/plugin_fixture_source_probe_both.wasm" \
+    "$fixtures/source-probe-both/manifest.yml"
+
+install_plugin update-probe \
+    "$out/build/$target/release/plugin_fixture_update_probe.wasm" \
+    "$fixtures/update-probe/manifest.yml"
+
+install_plugin update-probe-forbidden \
+    "$out/build/$target/release/plugin_fixture_update_probe_forbidden.wasm" \
+    "$fixtures/update-probe-forbidden/manifest.yml"
 
 install_plugin http-probe \
     "$out/build/$target/release/plugin_fixture_http_probe.wasm" \

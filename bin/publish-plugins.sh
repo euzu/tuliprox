@@ -12,8 +12,8 @@
 #                            <id>-<version>.release.json (the catalog entry of exactly this version)
 #   plugin-marketplace       fixed release whose marketplace.json asset is the catalog
 #
-# Plugin metadata comes from plugins/inputs/<id>/manifest.yml. Older versions keep their own entry, so an older Tuliprox
-# still finds the plugin versions it is compatible with.
+# Plugin metadata comes from plugins/inputs/<id>/manifest.yml and plugins/integrations/<id>/manifest.yml. Older versions
+# keep their own entry, so an older Tuliprox still finds the plugin versions it is compatible with.
 #
 # Needs: gh (authenticated, GH_TOKEN), yq (mikefarah v4), jq, and what bin/package-plugin.sh needs.
 # Environment: GITHUB_REPOSITORY (owner/repo), optional GITHUB_SHA (release target commit).
@@ -22,7 +22,7 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-PLUGIN_GLOB="plugins/inputs/*/manifest.yml"
+PLUGIN_ROOTS="plugins/inputs plugins/integrations"
 CATALOG_TAG="plugin-marketplace"
 DIST_DIR="target/plugin-release"
 REPO="${GITHUB_REPOSITORY:?GITHUB_REPOSITORY (owner/repo) is required}"
@@ -41,6 +41,18 @@ require() {
 require yq jq
 
 release_exists() { gh release view "$1" --repo "$REPO" >/dev/null 2>&1; }
+
+# The manifests of every publishable plugin, one path per line. A root without
+# plugins contributes nothing.
+plugin_manifests() {
+    local root manifest
+    for root in $PLUGIN_ROOTS; do
+        for manifest in "$root"/*/manifest.yml; do
+            [ -f "$manifest" ] || continue
+            printf '%s\n' "$manifest"
+        done
+    done
+}
 
 asset_url() { echo "https://github.com/${REPO}/releases/download/$1/$2"; }
 
@@ -70,7 +82,7 @@ release_json() {
 publish() {
     mkdir -p "$DIST_DIR"
     local manifest id version tag package dir
-    for manifest in $PLUGIN_GLOB; do
+    while IFS= read -r manifest; do
         dir="$(dirname "$manifest")"
         id="$(yq '.id' "$manifest")"
         version="$(yq '.version' "$manifest")"
@@ -95,7 +107,7 @@ publish() {
             --title "Plugin ${id} ${version}" \
             --notes "Plugin package ${package}. Install it from the Tuliprox marketplace or upload the .tlpx."
         echo "✅ Released ${tag}"
-    done
+    done < <(plugin_manifests)
 }
 
 # Builds marketplace.json from release.json files in $1 (one per plugin version).

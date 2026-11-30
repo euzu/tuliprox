@@ -58,9 +58,9 @@ use tuliprox_plugin_api::{
     bindings::exports::tuliprox::plugin::{
         chno_hooks, dedupe_hooks, epg_enrich_hooks, epg_enrich_hooks_v1_1, epg_load_hooks, epg_match_hooks,
         epg_transform_hooks, epg_transform_hooks_v1_1, event_hooks, filter_hooks, group_merge_hooks, http_routes,
-        input_provider, lifecycle, managed_channel_hooks, media_provider_v1_1, metadata_hooks, metrics_hooks,
-        notification_hooks, output_generator, playlist_hooks, rpc, settings_migration, sort_hooks, sort_key_hooks,
-        source_hooks, stream_hooks, tasks,
+        input_provider, lifecycle, managed_channel_hooks, managed_channel_hooks_v1_1, media_provider_v1_1,
+        metadata_hooks, metrics_hooks, notification_hooks, output_generator, playlist_hooks, rpc, settings_migration,
+        sort_hooks, sort_key_hooks, source_hooks, source_hooks_v1_1, stream_hooks, tasks,
     },
     ABI_VERSION, EXPORT_INTERFACES,
 };
@@ -167,6 +167,18 @@ pub(crate) enum EpgEnrichHooksBinding {
     V1_1(epg_enrich_hooks_v1_1::GuestIndices),
 }
 
+/// Bound `playlist.managed-channels` export: v1-1 when present, else 1.0.
+pub(crate) enum ManagedChannelHooksBinding {
+    V1(managed_channel_hooks::GuestIndices),
+    V1_1(managed_channel_hooks_v1_1::GuestIndices),
+}
+
+/// Bound `playlist.loaded` export: v1-1 when present, else 1.0.
+pub(crate) enum SourceHooksBinding {
+    V1(source_hooks::GuestIndices),
+    V1_1(source_hooks_v1_1::GuestIndices),
+}
+
 /// A plugin that compiled, linked and passed the export check.
 pub(crate) struct LoadedPlugin {
     pub(crate) prepared: PreparedPlugin,
@@ -174,8 +186,8 @@ pub(crate) struct LoadedPlugin {
     pub(crate) lifecycle: lifecycle::GuestIndices,
     /// `Some` when the component exports `playlist-hooks`.
     pub(crate) playlist_hooks: Option<playlist_hooks::GuestIndices>,
-    /// `Some` when the component exports `source-hooks`.
-    pub(crate) source_hooks: Option<source_hooks::GuestIndices>,
+    /// `Some` when the component exports `source-hooks` or `source-hooks-v1-1`.
+    pub(crate) source_hooks: Option<SourceHooksBinding>,
     /// The interfaces, each `Some` when the component exports it.
     pub(crate) sort_hooks: Option<sort_hooks::GuestIndices>,
     pub(crate) sort_key_hooks: Option<sort_key_hooks::GuestIndices>,
@@ -201,7 +213,7 @@ pub(crate) struct LoadedPlugin {
     /// `Some` when the component exports `rpc` (`ui.rpc_exports`).
     pub(crate) rpc: Option<rpc::GuestIndices>,
     pub(crate) http_routes: Option<http_routes::GuestIndices>,
-    pub(crate) managed_channels: Option<managed_channel_hooks::GuestIndices>,
+    pub(crate) managed_channels: Option<ManagedChannelHooksBinding>,
     /// `Some` when the component exports `settings-migration`
     /// (`settings.migrate`); called by the migration step, never by a hook site.
     pub(crate) settings_migration: Option<settings_migration::GuestIndices>,
@@ -638,10 +650,12 @@ pub(crate) fn check_hooks(hooks: &[HookId], exports: &[String]) -> Result<(), St
     }
 }
 
-const CONFLICTING_EXPORTS: [(&str, &str, &str); 3] = [
+const CONFLICTING_EXPORTS: [(&str, &str, &str); 5] = [
     ("input-provider", "media-provider-v1-1", "input provider"),
     ("epg-transform-hooks", "epg-transform-hooks-v1-1", "epg-transform-hooks"),
     ("epg-enrich-hooks", "epg-enrich-hooks-v1-1", "epg-enrich-hooks"),
+    ("managed-channel-hooks", "managed-channel-hooks-v1-1", "managed-channel-hooks"),
+    ("source-hooks", "source-hooks-v1-1", "source-hooks"),
 ];
 
 /// At most one interface per versioned hook family may be exported (1.0 or v1-1, never both).
@@ -823,7 +837,13 @@ fn load(
     let secrets = secret_values(&settings, secret_paths);
     let env = ctx
         .shared
-        .env_for(&record.id, manifest.capabilities, Arc::from(settings_json.as_str()), Arc::from(secrets))
+        .env_for(
+            &record.id,
+            manifest.capabilities,
+            Arc::from(manifest.pipeline_hooks()),
+            Arc::from(settings_json.as_str()),
+            Arc::from(secrets),
+        )
         .map_err(|err| Rejection::invalid(err.message()))?;
 
     let fingerprint =
@@ -866,9 +886,19 @@ fn bind_loaded_plugin(
     } else {
         bind!(epg_enrich_hooks, "epg-enrich-hooks").map(EpgEnrichHooksBinding::V1)
     };
+    let managed_channels = if let Some(v1_1) = bind!(managed_channel_hooks_v1_1, "managed-channel-hooks-v1-1") {
+        Some(ManagedChannelHooksBinding::V1_1(v1_1))
+    } else {
+        bind!(managed_channel_hooks, "managed-channel-hooks").map(ManagedChannelHooksBinding::V1)
+    };
+    let source_hooks = if let Some(v1_1) = bind!(source_hooks_v1_1, "source-hooks-v1-1") {
+        Some(SourceHooksBinding::V1_1(v1_1))
+    } else {
+        bind!(source_hooks, "source-hooks").map(SourceHooksBinding::V1)
+    };
     Ok(LoadedPlugin {
         playlist_hooks: bind!(playlist_hooks, "playlist-hooks"),
-        source_hooks: bind!(source_hooks, "source-hooks"),
+        source_hooks,
         sort_hooks: bind!(sort_hooks, "sort-hooks"),
         sort_key_hooks: bind!(sort_key_hooks, "sort-key-hooks"),
         chno_hooks: bind!(chno_hooks, "chno-hooks"),
@@ -890,7 +920,7 @@ fn bind_loaded_plugin(
         tasks: bind!(tasks, "tasks"),
         rpc: bind!(rpc, "rpc"),
         http_routes: bind!(http_routes, "http-routes"),
-        managed_channels: bind!(managed_channel_hooks, "managed-channel-hooks"),
+        managed_channels,
         settings_migration: bind!(settings_migration, "settings-migration"),
         prepared,
         env,
@@ -1936,6 +1966,29 @@ mod tests {
         assert_eq!(
             check_conflicting_exports(&[en_v1, en_v1_1]).unwrap_err(),
             "component exports both `epg-enrich-hooks` and `epg-enrich-hooks-v1-1`; at most one epg-enrich-hooks interface is allowed"
+        );
+
+        assert_eq!(
+            check_hooks(&[HookId::PlaylistManagedChannels], &exports(&["lifecycle", "managed-channel-hooks-v1-1"])),
+            Ok(())
+        );
+        let mc_v1 = interface_name("managed-channel-hooks");
+        let mc_v1_1 = interface_name("managed-channel-hooks-v1-1");
+        assert!(check_conflicting_exports(std::slice::from_ref(&mc_v1)).is_ok());
+        assert!(check_conflicting_exports(std::slice::from_ref(&mc_v1_1)).is_ok());
+        assert_eq!(
+            check_conflicting_exports(&[mc_v1, mc_v1_1]).unwrap_err(),
+            "component exports both `managed-channel-hooks` and `managed-channel-hooks-v1-1`; at most one managed-channel-hooks interface is allowed"
+        );
+
+        assert_eq!(check_hooks(&[HookId::PlaylistLoaded], &exports(&["lifecycle", "source-hooks-v1-1"])), Ok(()));
+        let src_v1 = interface_name("source-hooks");
+        let src_v1_1 = interface_name("source-hooks-v1-1");
+        assert!(check_conflicting_exports(std::slice::from_ref(&src_v1)).is_ok());
+        assert!(check_conflicting_exports(std::slice::from_ref(&src_v1_1)).is_ok());
+        assert_eq!(
+            check_conflicting_exports(&[src_v1, src_v1_1]).unwrap_err(),
+            "component exports both `source-hooks` and `source-hooks-v1-1`; at most one source-hooks interface is allowed"
         );
     }
 

@@ -1,0 +1,995 @@
+{
+ "city_translations": [
+  [
+   "munchen",
+   "munich"
+  ],
+  [
+   "koln",
+   "cologne"
+  ],
+  [
+   "nurnberg",
+   "nuremberg"
+  ],
+  [
+   "dusseldorf",
+   "dusseldorf"
+  ],
+  [
+   "frankfurt",
+   "frankfurt"
+  ],
+  [
+   "hannover",
+   "hanover"
+  ],
+  [
+   "braunschweig",
+   "brunswick"
+  ],
+  [
+   "milano",
+   "milan"
+  ],
+  [
+   "firenze",
+   "florence"
+  ],
+  [
+   "venezia",
+   "venice"
+  ],
+  [
+   "genova",
+   "genoa"
+  ],
+  [
+   "sevilla",
+   "seville"
+  ],
+  [
+   "sao paulo",
+   "sao paulo"
+  ],
+  [
+   "moskva",
+   "moscow"
+  ],
+  [
+   "sankt peterburg",
+   "st petersburg"
+  ],
+  [
+   "wien",
+   "vienna"
+  ],
+  [
+   "praha",
+   "prague"
+  ],
+  [
+   "warszawa",
+   "warsaw"
+  ],
+  [
+   "kobenhavn",
+   "copenhagen"
+  ],
+  [
+   "goteborg",
+   "gothenburg"
+  ]
+ ],
+ "team_aliases": [
+  [
+   "man u",
+   "manchester united"
+  ],
+  [
+   "man utd",
+   "manchester united"
+  ],
+  [
+   "man united",
+   "manchester united"
+  ],
+  [
+   "man city",
+   "manchester city"
+  ],
+  [
+   "spurs",
+   "tottenham hotspur"
+  ],
+  [
+   "tottenham",
+   "tottenham hotspur"
+  ],
+  [
+   "wolves",
+   "wolverhampton wanderers"
+  ],
+  [
+   "west ham",
+   "west ham united"
+  ],
+  [
+   "brighton",
+   "brighton and hove albion"
+  ],
+  [
+   "newcastle",
+   "newcastle united"
+  ],
+  [
+   "nottm forest",
+   "nottingham forest"
+  ],
+  [
+   "nott forest",
+   "nottingham forest"
+  ],
+  [
+   "nottingham",
+   "nottingham forest"
+  ],
+  [
+   "bayern",
+   "bayern munich"
+  ],
+  [
+   "bayern munchen",
+   "bayern munich"
+  ],
+  [
+   "fc bayern",
+   "bayern munich"
+  ],
+  [
+   "dortmund",
+   "borussia dortmund"
+  ],
+  [
+   "bvb",
+   "borussia dortmund"
+  ],
+  [
+   "gladbach",
+   "borussia monchengladbach"
+  ],
+  [
+   "monchengladbach",
+   "borussia monchengladbach"
+  ],
+  [
+   "leverkusen",
+   "bayer leverkusen"
+  ],
+  [
+   "bayer 04",
+   "bayer leverkusen"
+  ],
+  [
+   "leipzig",
+   "rb leipzig"
+  ],
+  [
+   "rb leipzig",
+   "rb leipzig"
+  ],
+  [
+   "frankfurt",
+   "eintracht frankfurt"
+  ],
+  [
+   "wolfsburg",
+   "vfl wolfsburg"
+  ],
+  [
+   "barca",
+   "barcelona"
+  ],
+  [
+   "real",
+   "real madrid"
+  ],
+  [
+   "atletico",
+   "atletico madrid"
+  ],
+  [
+   "atleti",
+   "atletico madrid"
+  ],
+  [
+   "athletic",
+   "athletic bilbao"
+  ],
+  [
+   "athletic club",
+   "athletic bilbao"
+  ],
+  [
+   "sevilla fc",
+   "sevilla"
+  ],
+  [
+   "real sociedad",
+   "real sociedad"
+  ],
+  [
+   "villarreal cf",
+   "villarreal"
+  ],
+  [
+   "inter",
+   "inter milan"
+  ],
+  [
+   "inter milan",
+   "internazionale"
+  ],
+  [
+   "ac milan",
+   "milan"
+  ],
+  [
+   "juve",
+   "juventus"
+  ],
+  [
+   "napoli",
+   "ssc napoli"
+  ],
+  [
+   "lazio",
+   "ss lazio"
+  ],
+  [
+   "roma",
+   "as roma"
+  ],
+  [
+   "atalanta",
+   "atalanta bc"
+  ],
+  [
+   "fiorentina",
+   "acf fiorentina"
+  ],
+  [
+   "psg",
+   "paris saint germain"
+  ],
+  [
+   "paris sg",
+   "paris saint germain"
+  ],
+  [
+   "paris",
+   "paris saint germain"
+  ],
+  [
+   "marseille",
+   "olympique marseille"
+  ],
+  [
+   "om",
+   "olympique marseille"
+  ],
+  [
+   "lyon",
+   "olympique lyonnais"
+  ],
+  [
+   "ol",
+   "olympique lyonnais"
+  ],
+  [
+   "monaco",
+   "as monaco"
+  ],
+  [
+   "lille",
+   "lille osc"
+  ],
+  [
+   "olympiakos",
+   "olympiacos"
+  ],
+  [
+   "olympiakos piraeus",
+   "olympiacos"
+  ],
+  [
+   "la galaxy",
+   "los angeles galaxy"
+  ],
+  [
+   "galaxy",
+   "los angeles galaxy"
+  ],
+  [
+   "lafc",
+   "los angeles fc"
+  ],
+  [
+   "nycfc",
+   "new york city fc"
+  ],
+  [
+   "nyc fc",
+   "new york city fc"
+  ],
+  [
+   "nyrb",
+   "new york red bulls"
+  ],
+  [
+   "ny red bulls",
+   "new york red bulls"
+  ],
+  [
+   "atlanta",
+   "atlanta united"
+  ],
+  [
+   "inter miami",
+   "inter miami cf"
+  ],
+  [
+   "miami",
+   "inter miami cf"
+  ],
+  [
+   "seattle",
+   "seattle sounders"
+  ],
+  [
+   "sounders",
+   "seattle sounders"
+  ],
+  [
+   "portland",
+   "portland timbers"
+  ],
+  [
+   "timbers",
+   "portland timbers"
+  ],
+  [
+   "pats",
+   "new england patriots"
+  ],
+  [
+   "niners",
+   "san francisco 49ers"
+  ],
+  [
+   "9ers",
+   "san francisco 49ers"
+  ],
+  [
+   "philly",
+   "philadelphia eagles"
+  ],
+  [
+   "big d",
+   "dallas cowboys"
+  ],
+  [
+   "lakers",
+   "los angeles lakers"
+  ],
+  [
+   "clippers",
+   "la clippers"
+  ],
+  [
+   "knicks",
+   "new york knicks"
+  ],
+  [
+   "nets",
+   "brooklyn nets"
+  ],
+  [
+   "sixers",
+   "philadelphia 76ers"
+  ],
+  [
+   "celts",
+   "boston celtics"
+  ],
+  [
+   "dubs",
+   "golden state warriors"
+  ],
+  [
+   "heat",
+   "miami heat"
+  ],
+  [
+   "habs",
+   "montreal canadiens"
+  ],
+  [
+   "leafs",
+   "toronto maple leafs"
+  ],
+  [
+   "bruins",
+   "boston bruins"
+  ],
+  [
+   "wings",
+   "detroit red wings"
+  ],
+  [
+   "hawks",
+   "chicago blackhawks"
+  ],
+  [
+   "pens",
+   "pittsburgh penguins"
+  ],
+  [
+   "caps",
+   "washington capitals"
+  ],
+  [
+   "bolts",
+   "tampa bay lightning"
+  ],
+  [
+   "avs",
+   "colorado avalanche"
+  ],
+  [
+   "canucks",
+   "vancouver canucks"
+  ],
+  [
+   "oilers",
+   "edmonton oilers"
+  ],
+  [
+   "flames",
+   "calgary flames"
+  ],
+  [
+   "sens",
+   "ottawa senators"
+  ],
+  [
+   "jets",
+   "winnipeg jets"
+  ],
+  [
+   "d-backs",
+   "arizona diamondbacks"
+  ],
+  [
+   "dbacks",
+   "arizona diamondbacks"
+  ],
+  [
+   "yanks",
+   "new york yankees"
+  ],
+  [
+   "bosox",
+   "boston red sox"
+  ],
+  [
+   "redsox",
+   "boston red sox"
+  ],
+  [
+   "whitesox",
+   "chicago white sox"
+  ],
+  [
+   "dodgers",
+   "los angeles dodgers"
+  ],
+  [
+   "cards",
+   "st louis cardinals"
+  ],
+  [
+   "jays",
+   "toronto blue jays"
+  ],
+  [
+   "appalachian state",
+   "app state"
+  ],
+  [
+   "miami-oh",
+   "miami oh"
+  ],
+  [
+   "miami (oh)",
+   "miami oh"
+  ],
+  [
+   "utrgv",
+   "ut rio grande valley"
+  ],
+  [
+   "ut rio grande",
+   "ut rio grande valley"
+  ],
+  [
+   "tamu-cc",
+   "texas a m corpus christi"
+  ],
+  [
+   "tamu cc",
+   "texas a m corpus christi"
+  ],
+  [
+   "texas a&m-cc",
+   "texas a m corpus christi"
+  ],
+  [
+   "texas a&m-corpus christi",
+   "texas a m corpus christi"
+  ],
+  [
+   "northwestern college",
+   "northwestern ia"
+  ],
+  [
+   "south dakota school of mines",
+   "south dakota mines"
+  ],
+  [
+   "ireland",
+   "republic of ireland"
+  ],
+  [
+   "holland",
+   "netherlands"
+  ],
+  [
+   "kidderminster",
+   "kidderminster harriers"
+  ]
+ ],
+ "provider_prefixes": [
+  "espn+ ",
+  "espn plus ",
+  "espn+ - ",
+  "espn +",
+  "espn:",
+  "espn -",
+  "espn",
+  "paramount+ ",
+  "paramount+: ",
+  "paramount plus ",
+  "peacock ",
+  "peacock: ",
+  "max ",
+  "max: ",
+  "apple tv+ ",
+  "apple tv ",
+  "amazon prime ",
+  "prime video ",
+  "dazn ",
+  "dazn: ",
+  "fubo ",
+  "fubotv ",
+  "directv ",
+  "directv stream ",
+  "fox sports ",
+  "fs1 ",
+  "fs2 ",
+  "fsn ",
+  "nbc sports ",
+  "nbcsn ",
+  "cbs sports ",
+  "tnt ",
+  "tbs ",
+  "usa network ",
+  "nfl network ",
+  "nba tv ",
+  "nhl network ",
+  "mlb network ",
+  "bein sports ",
+  "bein ",
+  "sky sports ",
+  "bt sport ",
+  "tsn ",
+  "sportsnet ",
+  "nesn ",
+  "msg ",
+  "yes network ",
+  "masn ",
+  "root sports ",
+  "bally sports ",
+  "at&t sportsnet ",
+  "altitude "
+ ],
+ "live_status_prefixes": [
+  "en directo",
+  "en vivo",
+  "ao vivo",
+  "directo",
+  "diretta",
+  "direkt"
+ ],
+ "broadcast_networks": [
+  "ESPN",
+  "ESPN2",
+  "ESPNU",
+  "ESPN+",
+  "ABC",
+  "CBS",
+  "NBC",
+  "FOX",
+  "TNT",
+  "TBS",
+  "USA",
+  "FS1",
+  "FS2",
+  "NBCSN",
+  "CBSSN",
+  "NFLN",
+  "MLBN",
+  "NHLN",
+  "SECN",
+  "BTN",
+  "ACCN",
+  "PAC12",
+  "LHN",
+  "PEACOCK",
+  "PARAMOUNT",
+  "AMAZON",
+  "PRIME",
+  "APPLE",
+  "DAZN",
+  "FUBO",
+  "SKY",
+  "BT",
+  "BEIN",
+  "TSN",
+  "SPORTSNET",
+  "FEED",
+  "STREAM"
+ ],
+ "timezone_abbreviations": [
+  [
+   "ET",
+   "America/New_York"
+  ],
+  [
+   "EST",
+   "America/New_York"
+  ],
+  [
+   "EDT",
+   "America/New_York"
+  ],
+  [
+   "CT",
+   "America/Chicago"
+  ],
+  [
+   "CST",
+   "America/Chicago"
+  ],
+  [
+   "CDT",
+   "America/Chicago"
+  ],
+  [
+   "MT",
+   "America/Denver"
+  ],
+  [
+   "MST",
+   "America/Denver"
+  ],
+  [
+   "MDT",
+   "America/Denver"
+  ],
+  [
+   "PT",
+   "America/Los_Angeles"
+  ],
+  [
+   "PST",
+   "America/Los_Angeles"
+  ],
+  [
+   "PDT",
+   "America/Los_Angeles"
+  ],
+  [
+   "AKT",
+   "America/Anchorage"
+  ],
+  [
+   "AKST",
+   "America/Anchorage"
+  ],
+  [
+   "AKDT",
+   "America/Anchorage"
+  ],
+  [
+   "HST",
+   "Pacific/Honolulu"
+  ],
+  [
+   "HAT",
+   "Pacific/Honolulu"
+  ],
+  [
+   "AT",
+   "America/Halifax"
+  ],
+  [
+   "AST",
+   "America/Halifax"
+  ],
+  [
+   "ADT",
+   "America/Halifax"
+  ],
+  [
+   "NT",
+   "America/St_Johns"
+  ],
+  [
+   "NST",
+   "America/St_Johns"
+  ],
+  [
+   "NDT",
+   "America/St_Johns"
+  ],
+  [
+   "UTC",
+   "UTC"
+  ],
+  [
+   "GMT",
+   "UTC"
+  ],
+  [
+   "Z",
+   "UTC"
+  ],
+  [
+   "BST",
+   "Europe/London"
+  ],
+  [
+   "WET",
+   "Europe/London"
+  ],
+  [
+   "WEST",
+   "Europe/London"
+  ],
+  [
+   "IST",
+   "Europe/Dublin"
+  ],
+  [
+   "CET",
+   "Europe/Paris"
+  ],
+  [
+   "CEST",
+   "Europe/Paris"
+  ],
+  [
+   "MET",
+   "Europe/Paris"
+  ],
+  [
+   "MEST",
+   "Europe/Paris"
+  ],
+  [
+   "EET",
+   "Europe/Athens"
+  ],
+  [
+   "EEST",
+   "Europe/Athens"
+  ],
+  [
+   "MSK",
+   "Europe/Moscow"
+  ],
+  [
+   "AET",
+   "Australia/Sydney"
+  ],
+  [
+   "AEST",
+   "Australia/Sydney"
+  ],
+  [
+   "AEDT",
+   "Australia/Sydney"
+  ],
+  [
+   "ACT",
+   "Australia/Adelaide"
+  ],
+  [
+   "ACST",
+   "Australia/Adelaide"
+  ],
+  [
+   "ACDT",
+   "Australia/Adelaide"
+  ],
+  [
+   "AWT",
+   "Australia/Perth"
+  ],
+  [
+   "AWST",
+   "Australia/Perth"
+  ],
+  [
+   "JST",
+   "Asia/Tokyo"
+  ],
+  [
+   "KST",
+   "Asia/Seoul"
+  ],
+  [
+   "CST_CN",
+   "Asia/Shanghai"
+  ],
+  [
+   "HKT",
+   "Asia/Hong_Kong"
+  ],
+  [
+   "SGT",
+   "Asia/Singapore"
+  ],
+  [
+   "MYT",
+   "Asia/Kuala_Lumpur"
+  ],
+  [
+   "IST_IN",
+   "Asia/Kolkata"
+  ],
+  [
+   "GST",
+   "Asia/Dubai"
+  ],
+  [
+   "BRT",
+   "America/Sao_Paulo"
+  ],
+  [
+   "BRST",
+   "America/Sao_Paulo"
+  ],
+  [
+   "ART",
+   "America/Buenos_Aires"
+  ],
+  [
+   "NZT",
+   "Pacific/Auckland"
+  ],
+  [
+   "NZST",
+   "Pacific/Auckland"
+  ],
+  [
+   "NZDT",
+   "Pacific/Auckland"
+  ],
+  [
+   "SAST",
+   "Africa/Johannesburg"
+  ]
+ ],
+ "mojibake_patterns": [
+  [
+   "Ã¼",
+   "ü"
+  ],
+  [
+   "Ã¶",
+   "ö"
+  ],
+  [
+   "Ã¤",
+   "ä"
+  ],
+  [
+   "Ãœ",
+   "Ü"
+  ],
+  [
+   "Ã–",
+   "Ö"
+  ],
+  [
+   "Ã„",
+   "Ä"
+  ],
+  [
+   "ÃŸ",
+   "ß"
+  ],
+  [
+   "Ã±",
+   "ñ"
+  ],
+  [
+   "Ã©",
+   "é"
+  ],
+  [
+   "Ã¡",
+   "á"
+  ],
+  [
+   "Ã­",
+   "í"
+  ],
+  [
+   "Ã³",
+   "ó"
+  ],
+  [
+   "Ãº",
+   "ú"
+  ],
+  [
+   "Ã§",
+   "ç"
+  ],
+  [
+   "Ã¨",
+   "è"
+  ],
+  [
+   "Ãª",
+   "ê"
+  ],
+  [
+   "Ã«",
+   "ë"
+  ],
+  [
+   "Ã®",
+   "î"
+  ],
+  [
+   "Ã¯",
+   "i"
+  ],
+  [
+   "Ã´",
+   "o"
+  ],
+  [
+   "Ã¹",
+   "u"
+  ],
+  [
+   "Ã»",
+   "u"
+  ]
+ ]
+}

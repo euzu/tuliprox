@@ -22,6 +22,7 @@ use crate::{
         http_routes::{Request as HttpRouteRequest, Response as HttpRouteResponse},
         input_provider::InputRequest,
         managed_channel_hooks::{ManagedChannel, Request as ManagedChannelRequest},
+        managed_channel_hooks_v1_1::ReconcileResult as ManagedChannelResult,
         metrics_hooks::Metric,
         notification_hooks::{DeliveryError, Notification},
         output_generator::OutputRequest,
@@ -54,6 +55,28 @@ pub trait PlaylistHooks {
 /// `source-hooks`: manifest `playlist.loaded`.
 pub trait SourceHooks {
     fn on_playlist_loaded(input_name: &str, channels: Vec<Channel>) -> Res<Vec<ChannelChange>>;
+}
+
+/// Position of one `playlist.loaded` call in its input pass. A pass covers all
+/// calls the host makes for one input load; its id differs from the next pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LoadedBatch {
+    /// Host-minted id of this input pass, the same for every call of the pass.
+    pub pass: u64,
+    /// 0-based index of this call.
+    pub index: u32,
+    /// Number of calls in this pass (at least 1).
+    pub count: u32,
+}
+
+/// `source-hooks-v1-1`: manifest `playlist.loaded`. Like [`SourceHooks`], plus
+/// the position of this call in the input pass.
+pub trait SourceHooksV1_1 {
+    fn on_playlist_loaded_batch(
+        input_name: &str,
+        batch: LoadedBatch,
+        channels: Vec<Channel>,
+    ) -> Res<Vec<ChannelChange>>;
 }
 
 /// `sort-hooks`: manifest `playlist.after-sort`. Handles in the new order.
@@ -236,6 +259,17 @@ impl<T: SourceHooks> exports::source_hooks::Guest for Adapter<T> {
     }
 }
 
+impl<T: SourceHooksV1_1> exports::source_hooks_v1_1::Guest for Adapter<T> {
+    fn on_playlist_loaded_batch(
+        input_name: String,
+        batch: exports::source_hooks_v1_1::LoadedBatch,
+        channels: Vec<Channel>,
+    ) -> Res<Vec<ChannelChange>> {
+        let batch = LoadedBatch { pass: batch.pass, index: batch.index, count: batch.count };
+        T::on_playlist_loaded_batch(&input_name, batch, channels)
+    }
+}
+
 impl<T: SortHooks> exports::sort_hooks::Guest for Adapter<T> {
     fn after_sort(target: String, channels: Vec<Channel>) -> Res<Vec<u32>> { T::after_sort(&target, channels) }
 }
@@ -371,6 +405,16 @@ pub trait ManagedChannelHooks {
 
 impl<T: ManagedChannelHooks> exports::managed_channel_hooks::Guest for Adapter<T> {
     fn reconcile(req: ManagedChannelRequest) -> Res<Vec<ManagedChannel>> { T::reconcile(&req) }
+}
+
+/// `managed-channel-hooks-v1-1`: manifest `playlist.managed-channels` (capability
+/// `playlist_write`). Carries optional failover group keys, programmes and guide channels.
+pub trait ManagedChannelHooksV1_1 {
+    fn reconcile(req: &ManagedChannelRequest) -> Res<ManagedChannelResult>;
+}
+
+impl<T: ManagedChannelHooksV1_1> exports::managed_channel_hooks_v1_1::Guest for Adapter<T> {
+    fn reconcile(req: ManagedChannelRequest) -> Res<ManagedChannelResult> { T::reconcile(&req) }
 }
 
 impl<T: MediaProvider> exports::media_provider_v1_1::Guest for Adapter<T> {

@@ -9,8 +9,8 @@ use crate::{
     processor::{
         deduplicate::{group_duplicates, plugin_duplicate_groups},
         epg::{
-            adopt_guide_live_epg_id_case, clear_invalid_live_epg_ids, enrich_playlist_programmes, process_playlist_epg,
-            retain_epg_referenced_by_groups, EpgAssignOptions,
+            adopt_guide_live_epg_id_case, clear_invalid_live_epg_ids, enrich_playlist_programmes,
+            inject_managed_epg_for_slice, process_playlist_epg, retain_epg_referenced_by_groups, EpgAssignOptions,
         },
         sort::sort_playlist,
         xtream_series::playlist_resolve_series,

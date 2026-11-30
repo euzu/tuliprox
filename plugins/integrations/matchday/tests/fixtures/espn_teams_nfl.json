@@ -1,0 +1,60 @@
+{
+  "sports": [
+    {
+      "id": "20",
+      "uid": "s:20",
+      "name": "Football",
+      "slug": "football",
+      "leagues": [
+        {
+          "id": "28",
+          "name": "National Football League",
+          "abbreviation": "NFL",
+          "slug": "nfl",
+          "teams": [
+            {
+              "team": {
+                "id": "12",
+                "uid": "s:20~l:28~t:12",
+                "location": "Kansas City",
+                "name": "Chiefs",
+                "abbreviation": "KC",
+                "displayName": "Kansas City Chiefs",
+                "shortDisplayName": "Chiefs",
+                "color": "e31837",
+                "logos": [
+                  {
+                    "href": "https://a.espncdn.com/i/teamlogos/nfl/500/kc.png",
+                    "rel": ["full", "default"],
+                    "width": 500,
+                    "height": 500
+                  }
+                ]
+              }
+            },
+            {
+              "team": {
+                "id": "8",
+                "uid": "s:20~l:28~t:8",
+                "location": "Detroit",
+                "name": "Lions",
+                "abbreviation": "DET",
+                "displayName": "Detroit Lions",
+                "shortDisplayName": "Lions",
+                "color": "0076b6",
+                "logos": [
+                  {
+                    "href": "https://a.espncdn.com/i/teamlogos/nfl/500/det.png",
+                    "rel": ["full", "default"],
+                    "width": 500,
+                    "height": 500
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

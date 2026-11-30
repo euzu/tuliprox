@@ -4,12 +4,16 @@
 use crate::{
     kv::{KvHandle, KvWrites},
     logs::PluginLog,
+    playlist_updates::{
+        PlaylistUpdateLimiter, PlaylistUpdateRequest, PlaylistUpdateRequestError, RequestPlaylistUpdate,
+    },
     process,
     state::HostState,
 };
+use shared::model::PluginHook;
 use std::sync::Arc;
 use tuliprox_core::utils::Clock;
-use tuliprox_plugin_api::bindings::tuliprox::plugin::{host, host_v1_1, types};
+use tuliprox_plugin_api::bindings::tuliprox::plugin::{host, host_v1_1, host_v1_2, types};
 
 /// The host-fn side of a [`crate::state::PluginEnv`]: what all instances of one
 /// plugin share.
@@ -17,10 +21,21 @@ pub(crate) struct PluginHostEnv {
     pub(crate) log: Arc<PluginLog>,
     /// `None` without the `storage` capability.
     pub(crate) kv: Option<KvHandle>,
+    /// The app's `request-playlist-update`; `None` -> `unavailable`.
+    pub(crate) request_playlist_update: Option<RequestPlaylistUpdate>,
+    /// The plugin system's per-plugin request slots.
+    pub(crate) playlist_updates: Arc<PlaylistUpdateLimiter>,
 }
 
 impl PluginHostEnv {
-    pub(crate) fn new(log: Arc<PluginLog>, kv: Option<KvHandle>) -> Self { Self { log, kv } }
+    pub(crate) fn new(
+        log: Arc<PluginLog>,
+        kv: Option<KvHandle>,
+        request_playlist_update: Option<RequestPlaylistUpdate>,
+        playlist_updates: Arc<PlaylistUpdateLimiter>,
+    ) -> Self {
+        Self { log, kv, request_playlist_update, playlist_updates }
+    }
 }
 
 /// The host-fn side of one `Store`: the KV writes of the call in flight, which
@@ -140,6 +155,38 @@ impl host_v1_1::Host for HostState {
     }
 }
 
+#[allow(clippy::unused_async_trait_impl)]
+impl host_v1_2::Host for HostState {
+    async fn request_playlist_update(&mut self, targets: Vec<String>) -> Result<String, String> {
+        let env = &self.env;
+        if !env.capabilities.playlist_write || !env.hooks.contains(&PluginHook::ManagedChannels) {
+            return Err("forbidden".to_string());
+        }
+        let Some(handler) = env.host.request_playlist_update.clone() else {
+            return Err("unavailable".to_string());
+        };
+        let Some(reservation) = env.host.playlist_updates.try_reserve(&env.id) else {
+            return Err("rate-limited".to_string());
+        };
+        let logged = if targets.is_empty() { "*".to_string() } else { targets.join(", ") };
+        let request = PlaylistUpdateRequest { plugin_id: Arc::clone(&env.id), targets };
+        match handler(request) {
+            Ok(run_id) => {
+                reservation.commit();
+                log::info!("plugin `{}` requested a playlist update for {logged}", env.id);
+                Ok(run_id)
+            }
+            Err(error) => Err(match error {
+                PlaylistUpdateRequestError::Busy => "busy".to_string(),
+                PlaylistUpdateRequestError::RateLimited => "rate-limited".to_string(),
+                PlaylistUpdateRequestError::Forbidden => "forbidden".to_string(),
+                PlaylistUpdateRequestError::UnknownTarget(name) => format!("unknown-target:{name}"),
+                PlaylistUpdateRequestError::Unavailable => "unavailable".to_string(),
+            }),
+        }
+    }
+}
+
 fn kv_unavailable() -> host::KvError {
     host::KvError::Unavailable("the plugin has no storage capability, so it has no KV store".to_string())
 }
@@ -162,12 +209,129 @@ mod tests {
         state::{PluginEnv, PluginServices, Shared},
     };
     use host::Host;
+    use host_v1_2::Host as _;
     use std::path::Path;
 
     fn env(dir: &Path) -> Arc<PluginEnv> {
         let shared = Shared::new(PluginServices::new(reqwest::Client::new(), dir.to_path_buf()));
         let capabilities = Capabilities { storage: true, ..Capabilities::default() };
-        shared.env_for(&Arc::from("p"), capabilities, Arc::from("{}"), Arc::from([])).expect("env")
+        shared.env_for(&Arc::from("p"), capabilities, Arc::default(), Arc::from("{}"), Arc::from([])).expect("env")
+    }
+
+    fn updater(result: Result<&str, PlaylistUpdateRequestError>) -> RequestPlaylistUpdate {
+        let result = result.map(str::to_string);
+        Arc::new(move |_request| result.clone())
+    }
+
+    fn update_env(
+        dir: &Path,
+        capabilities: Capabilities,
+        hooks: Vec<PluginHook>,
+        handler: Option<RequestPlaylistUpdate>,
+    ) -> Arc<PluginEnv> {
+        let mut services = PluginServices::new(reqwest::Client::new(), dir.to_path_buf());
+        if let Some(handler) = handler {
+            services = services.with_request_playlist_update(handler);
+        }
+        let shared = Shared::new(services);
+        shared
+            .env_for(&Arc::from("sports"), capabilities, Arc::from(hooks), Arc::from("{}"), Arc::from([]))
+            .expect("env")
+    }
+
+    #[tokio::test]
+    async fn request_playlist_update_needs_the_capability_and_the_hook() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let capability = Capabilities { playlist_write: true, ..Capabilities::default() };
+        let mut allowed = HostState::new(
+            update_env(dir.path(), capability, vec![PluginHook::ManagedChannels], Some(updater(Ok("run-1")))),
+            1 << 20,
+        );
+        assert_eq!(allowed.request_playlist_update(vec!["TV".to_string()]).await, Ok("run-1".to_string()));
+
+        let mut no_hook =
+            HostState::new(update_env(dir.path(), capability, Vec::new(), Some(updater(Ok("run-2")))), 1 << 20);
+        assert_eq!(no_hook.request_playlist_update(vec![]).await, Err("forbidden".to_string()));
+
+        let mut no_capability = HostState::new(
+            update_env(
+                dir.path(),
+                Capabilities::default(),
+                vec![PluginHook::ManagedChannels],
+                Some(updater(Ok("run-3"))),
+            ),
+            1 << 20,
+        );
+        assert_eq!(no_capability.request_playlist_update(vec![]).await, Err("forbidden".to_string()));
+    }
+
+    #[tokio::test]
+    async fn request_playlist_update_is_unavailable_without_a_handler() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut state = HostState::new(
+            update_env(
+                dir.path(),
+                Capabilities { playlist_write: true, ..Capabilities::default() },
+                vec![PluginHook::ManagedChannels],
+                None,
+            ),
+            1 << 20,
+        );
+        assert_eq!(state.request_playlist_update(vec![]).await, Err("unavailable".to_string()));
+    }
+
+    #[tokio::test]
+    async fn request_playlist_update_maps_app_errors_and_logs_the_accepted_targets() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let capability = Capabilities { playlist_write: true, ..Capabilities::default() };
+        for (error, wire) in [
+            (PlaylistUpdateRequestError::Busy, "busy"),
+            (PlaylistUpdateRequestError::RateLimited, "rate-limited"),
+            (PlaylistUpdateRequestError::Forbidden, "forbidden"),
+            (PlaylistUpdateRequestError::Unavailable, "unavailable"),
+        ] {
+            let mut state = HostState::new(
+                update_env(dir.path(), capability, vec![PluginHook::ManagedChannels], Some(updater(Err(error)))),
+                1 << 20,
+            );
+            assert_eq!(state.request_playlist_update(vec!["TV".to_string()]).await, Err(wire.to_string()));
+        }
+        let mut state = HostState::new(
+            update_env(
+                dir.path(),
+                capability,
+                vec![PluginHook::ManagedChannels],
+                Some(updater(Err(PlaylistUpdateRequestError::UnknownTarget("Nope".to_string())))),
+            ),
+            1 << 20,
+        );
+        assert_eq!(
+            state.request_playlist_update(vec!["Nope".to_string()]).await,
+            Err("unknown-target:Nope".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn request_playlist_update_is_rate_limited_per_plugin_and_a_rejection_frees_the_slot() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let capability = Capabilities { playlist_write: true, ..Capabilities::default() };
+        let accepted =
+            update_env(dir.path(), capability, vec![PluginHook::ManagedChannels], Some(updater(Ok("run-1"))));
+        let mut first = HostState::new(Arc::clone(&accepted), 1 << 20);
+        assert_eq!(first.request_playlist_update(vec![]).await, Ok("run-1".to_string()));
+        let mut second = HostState::new(accepted, 1 << 20);
+        assert_eq!(second.request_playlist_update(vec![]).await, Err("rate-limited".to_string()));
+
+        let rejected = update_env(
+            dir.path(),
+            capability,
+            vec![PluginHook::ManagedChannels],
+            Some(updater(Err(PlaylistUpdateRequestError::Busy))),
+        );
+        let mut first = HostState::new(Arc::clone(&rejected), 1 << 20);
+        assert_eq!(first.request_playlist_update(vec![]).await, Err("busy".to_string()));
+        let mut second = HostState::new(rejected, 1 << 20);
+        assert_eq!(second.request_playlist_update(vec![]).await, Err("busy".to_string()), "a rejection frees the slot");
     }
 
     #[tokio::test]

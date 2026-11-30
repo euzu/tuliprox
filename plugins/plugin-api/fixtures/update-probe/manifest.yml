@@ -1,0 +1,13 @@
+id: update-probe
+name: Playlist update host function probe
+version: 0.1.0
+api_version: 1
+capabilities:
+  playlist_write: true
+hooks: [playlist.managed-channels, rpc.call]
+resources:
+  max_exec_ms: 2000
+ui:
+  rpc_exports:
+    - name: request
+      kind: write

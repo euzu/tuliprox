@@ -10,7 +10,7 @@ use shared::{
     concat_string,
     error::TuliproxError,
     model::{
-        ClusterFlags, EventMessage, EventSink, InputRefreshPolicy, InputStats, InputType, PlaylistStats,
+        ClusterFlags, EpgChannel, EventMessage, EventSink, InputRefreshPolicy, InputStats, InputType, PlaylistStats,
         PlaylistUpdateInputTelemetry, PlaylistUpdateProgressEvent, PlaylistUpdateRunId, PlaylistUpdateRunOrder,
         PlaylistUpdateState, PluginHost, PluginRunReport, SourceStats, TargetStats,
     },
@@ -53,6 +53,7 @@ pub(crate) struct InputDownloadResult {
     /// What the `on-playlist-loaded` hook did to this input. Each target that
     /// consumes the input adds it to its own report once.
     pub(crate) plugins: PluginRunReport,
+    pub(crate) managed_epg: Option<Arc<[EpgChannel]>>,
 }
 
 impl InputDownloadResult {
@@ -69,6 +70,7 @@ impl InputDownloadResult {
             accepted_empty_clusters: ClusterFlags::empty(),
             input_telemetry: None,
             plugins: PluginRunReport::default(),
+            managed_epg: None,
         }
     }
 
@@ -107,6 +109,7 @@ pub(crate) struct InputJobResult {
     pub(crate) had_quality_rejections: bool,
     pub(crate) input_telemetry: Option<PlaylistUpdateInputTelemetry>,
     pub(crate) plugins: PluginRunReport,
+    pub(crate) managed_epg: Option<Arc<[EpgChannel]>>,
 }
 
 impl InputJobResult {
@@ -202,6 +205,7 @@ pub(crate) async fn process_input_job_inner<E: EventSink + Clone + 'static, M: M
         had_quality_rejections,
         input_telemetry: download.input_telemetry,
         plugins: download.plugins,
+        managed_epg: (state == InputJobState::Ready).then_some(download.managed_epg).flatten(),
     }
 }
 
@@ -220,6 +224,7 @@ pub(crate) fn panicked_input_job(index: usize, input: &ConfigInput) -> InputJobR
         had_quality_rejections: false,
         input_telemetry: None,
         plugins: PluginRunReport::default(),
+        managed_epg: None,
     }
 }
 
@@ -364,7 +369,15 @@ pub(crate) async fn process_source<E: EventSink + Clone + 'static, M: MetadataUp
                 if let (Some(input), Some(source)) =
                     (sources.get_input_by_name(&result.input_name), result.source.take())
                 {
-                    source_playlists.push(FetchedPlaylist { input, source, epg: result.epg });
+                    source_playlists.push(FetchedPlaylist {
+                        input,
+                        source,
+                        epg: result.epg,
+                        managed_epg: crate::fetched_playlist::ManagedEpg {
+                            input: result.managed_epg,
+                            ..crate::fetched_playlist::ManagedEpg::default()
+                        },
+                    });
                     if !result.plugins.is_empty() {
                         input_plugins.insert(Arc::clone(&result.input_name), std::mem::take(&mut result.plugins));
                     }

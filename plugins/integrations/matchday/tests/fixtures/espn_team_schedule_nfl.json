@@ -1,0 +1,124 @@
+{
+  "events": [
+    {
+      "id": "401700001",
+      "date": "2026-11-22T18:00Z",
+      "name": "Detroit Lions at Kansas City Chiefs",
+      "shortName": "DET @ KC",
+      "season": { "year": 2026, "type": 2, "slug": "regular-season" },
+      "competitions": [
+        {
+          "id": "401700001",
+          "date": "2026-11-22T18:00Z",
+          "neutralSite": false,
+          "timeValid": true,
+          "competitors": [
+            {
+              "id": "12",
+              "homeAway": "home",
+              "winner": true,
+              "score": "27",
+              "team": {
+                "id": "12",
+                "location": "Kansas City",
+                "name": "Chiefs",
+                "abbreviation": "KC",
+                "displayName": "Kansas City Chiefs",
+                "shortDisplayName": "Chiefs",
+                "logo": "https://a.espncdn.com/i/teamlogos/nfl/500/kc.png"
+              }
+            },
+            {
+              "id": "8",
+              "homeAway": "away",
+              "winner": false,
+              "score": "24",
+              "team": {
+                "id": "8",
+                "location": "Detroit",
+                "name": "Lions",
+                "abbreviation": "DET",
+                "displayName": "Detroit Lions",
+                "shortDisplayName": "Lions",
+                "logo": "https://a.espncdn.com/i/teamlogos/nfl/500/det.png"
+              }
+            }
+          ],
+          "status": {
+            "clock": 0.0,
+            "displayClock": "0:00",
+            "period": 4,
+            "type": {
+              "id": "3",
+              "name": "STATUS_FINAL",
+              "state": "post",
+              "completed": true,
+              "description": "Final",
+              "detail": "Final",
+              "shortDetail": "Final"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "401700002",
+      "date": "2026-11-29T18:00Z",
+      "name": "Green Bay Packers at Detroit Lions",
+      "shortName": "GB @ DET",
+      "season": { "year": 2026, "type": 2, "slug": "regular-season" },
+      "competitions": [
+        {
+          "id": "401700002",
+          "date": "2026-11-29T18:00Z",
+          "neutralSite": false,
+          "timeValid": true,
+          "competitors": [
+            {
+              "id": "8",
+              "homeAway": "home",
+              "winner": false,
+              "team": {
+                "id": "8",
+                "location": "Detroit",
+                "name": "Lions",
+                "abbreviation": "DET",
+                "displayName": "Detroit Lions",
+                "shortDisplayName": "Lions",
+                "logo": "https://a.espncdn.com/i/teamlogos/nfl/500/det.png"
+              }
+            },
+            {
+              "id": "9",
+              "homeAway": "away",
+              "winner": false,
+              "team": {
+                "id": "9",
+                "location": "Green Bay",
+                "name": "Packers",
+                "abbreviation": "GB",
+                "displayName": "Green Bay Packers",
+                "shortDisplayName": "Packers",
+                "logo": "https://a.espncdn.com/i/teamlogos/nfl/500/gb.png"
+              }
+            }
+          ],
+          "status": {
+            "clock": 0.0,
+            "displayClock": "0:00",
+            "period": 0,
+            "type": {
+              "id": "1",
+              "name": "STATUS_SCHEDULED",
+              "state": "pre",
+              "completed": false,
+              "description": "Scheduled",
+              "detail": "Sun, November 29th at 6:00 PM UTC",
+              "shortDetail": "11/29 - 6:00 PM UTC"
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

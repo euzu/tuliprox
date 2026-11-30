@@ -1029,7 +1029,12 @@ async fn manual_update_library_empty_does_not_authorize_foreign_forced_empty_tar
     let mut playlists = sources
         .inputs
         .iter()
-        .map(|input| FetchedPlaylist { input, source: MemoryPlaylistSource::default().into_source(), epg: None })
+        .map(|input| FetchedPlaylist {
+            input,
+            source: MemoryPlaylistSource::default().into_source(),
+            epg: None,
+            managed_epg: crate::fetched_playlist::ManagedEpg::default(),
+        })
         .collect::<Vec<_>>();
     let prepared = prepare_playlist_for_target(
         &ctx,

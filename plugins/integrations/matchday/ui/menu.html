@@ -1,0 +1,49 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Matchday</title>
+<link rel="stylesheet" href="common.css">
+</head>
+<body>
+<h1 id="heading"></h1>
+
+<div class="tabs" id="tabs" role="tablist"></div>
+
+<section id="panel-report" class="panel" role="tabpanel" aria-labelledby="tab-report">
+  <div class="row">
+    <label for="report-filter" id="report-filter-label"></label>
+    <input id="report-filter" type="search" autocomplete="off">
+    <button id="report-refresh" type="button" class="primary"></button>
+    <span id="report-updated" class="muted small"></span>
+  </div>
+  <div id="report-body"></div>
+</section>
+
+<section id="panel-channels" class="panel" role="tabpanel" aria-labelledby="tab-channels" hidden>
+  <div class="row">
+    <button id="channels-refresh" type="button" class="primary"></button>
+  </div>
+  <div id="channels-body"></div>
+</section>
+
+<section id="panel-events" class="panel" role="tabpanel" aria-labelledby="tab-events" hidden>
+  <div class="row">
+    <label for="events-league" id="events-league-label"></label>
+    <select id="events-league"></select>
+    <button id="events-refresh" type="button" class="primary"></button>
+    <span id="events-range" class="muted small"></span>
+  </div>
+  <div id="events-body"></div>
+</section>
+
+<section id="panel-aliases" class="panel" role="tabpanel" aria-labelledby="tab-aliases" hidden>
+  <div id="aliases-body"></div>
+</section>
+
+<script src="_sdk/bridge.js"></script>
+<script src="common.js"></script>
+<script src="menu.js"></script>
+</body>
+</html>

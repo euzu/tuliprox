@@ -1,0 +1,23 @@
+{
+  "type": "object",
+  "title": "get-channels",
+  "description": "The current managed-channel plan of one or every known binding.",
+  "properties": {
+    "binding": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "`kind:name` (`input:Provider A`, `target:Main TV`). A bare name reads every plan with that name; null reads every known binding."
+    },
+    "offset": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "minimum": 0,
+      "description": "Skip this many entries (each binding's channels); the next page of a truncated answer."
+    }
+  },
+  "additionalProperties": false
+}

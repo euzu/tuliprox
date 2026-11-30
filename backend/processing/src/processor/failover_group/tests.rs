@@ -99,6 +99,50 @@ fn dsl_opt_out_and_forced_key() {
     assert_eq!(inputs, vec!["korath", "veyra"]);
 }
 
+/// A managed channel: host-assigned `plugin:` + 64 lowercase hex id, failover key owned by the plugin.
+fn managed(input: &str, stream_id: &str, title: &str, key: &str) -> PlaylistItem {
+    let mut item = live(input, stream_id, title);
+    item.header.id = format!("plugin:{stream_id:0>64}").intern();
+    item.header.failover_group = Some(key.intern());
+    item
+}
+
+#[test]
+fn managed_failover_keys_are_opaque() {
+    // Quality words are not stripped from a plugin key: these are two groups of one member each.
+    let mut playlist = vec![group(
+        "Sports",
+        vec![managed("solis", "1", "Arsenal HD", "Arsenal HD"), managed("solis", "2", "Arsenal", "Arsenal")],
+    )];
+    assert!(group_playlist(&cfg(), None, "T", &mut playlist).groups.is_empty());
+
+    // Case folding still applies, so the two spellings land in one group.
+    let mut playlist =
+        vec![group("Sports", vec![managed("solis", "1", "First", "HD"), managed("solis", "2", "Second", "hd")])];
+    let pending = group_playlist(&cfg(), None, "T", &mut playlist).groups;
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].members.len(), 2);
+}
+
+#[test]
+fn provider_item_with_plugin_prefixed_id_keeps_dsl_normalization() {
+    // Only the host-minted shape (`plugin:` + 64 lowercase hex) is a managed channel. A provider
+    // item that merely starts with the prefix uses the normal DSL forced-key normalization, which
+    // strips the quality token and groups both channels.
+    let mut a = live("solis", "1", "Arsenal HD");
+    a.header.id = "plugin:123".intern();
+    a.header.failover_group = Some("Arsenal HD".intern());
+    let mut b = live("korath", "2", "Arsenal");
+    b.header.id = "plugin:123".intern();
+    b.header.failover_group = Some("Arsenal".intern());
+    let mut playlist = vec![group("Sports", vec![a, b])];
+
+    let pending = group_playlist(&cfg(), None, "T", &mut playlist).groups;
+
+    assert_eq!(pending.len(), 1, "the DSL normalizer strips the quality token for a provider id");
+    assert_eq!(pending[0].members.len(), 2);
+}
+
 #[test]
 fn manual_group_wins_over_auto_and_keeps_order() {
     let overrides = overrides_with_manual("zdf", &[("korath", "7"), ("solis", "1")]);

@@ -1,0 +1,299 @@
+/* Shared by the Matchday frames. The frame CSP allows 'self' styles and images from 'self' or
+   data: only, so there are no web fonts and no remote assets. Colours come from the host theme
+   custom properties, with a light-theme fallback for every one of them. */
+:root {
+  --md-text: var(--theme-brand-text, #1f2933);
+  --md-muted: var(--theme-brand-text-muted, #637381);
+  --md-soft: var(--theme-brand-text-soft, #8a94a6);
+  --md-border: var(--theme-brand-border, #d5dbe1);
+  --md-border-soft: var(--theme-brand-border-soft, #e3e7eb);
+  --md-surface: var(--theme-brand-surface, transparent);
+  --md-surface-soft: var(--theme-brand-surface-soft, rgba(127, 127, 127, 0.1));
+  --md-input: var(--theme-brand-surface-input, rgba(127, 127, 127, 0.08));
+  --md-accent: var(--theme-brand-primary, #2a6fdb);
+  --md-accent-hover: var(--theme-brand-primary-hover, #1d5bb8);
+  --md-positive: var(--theme-brand-positive, #1c8a4d);
+  --md-warning: var(--theme-brand-warning, #b7791f);
+  --md-danger: var(--theme-brand-danger, #c0392b);
+  --md-info: var(--theme-brand-info, #2a6fdb);
+  --md-fs: var(--font-size-base, 14px);
+  --md-fs-sm: var(--font-size-sm, 12px);
+  --md-radius: var(--border-radius, 6px);
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  background: transparent;
+}
+
+body {
+  padding: 10px 12px;
+  color: var(--md-text);
+  font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+  font-size: var(--md-fs);
+  line-height: 1.45;
+}
+
+h1 {
+  margin: 0 0 8px;
+  font-size: 1.25em;
+}
+
+h2 {
+  margin: 16px 0 4px;
+  font-size: 1em;
+}
+
+h2 .counts {
+  font-weight: 400;
+  margin-inline-start: 6px;
+}
+
+p {
+  margin: 4px 0;
+}
+
+a {
+  color: var(--md-accent);
+}
+
+.muted {
+  color: var(--md-muted);
+}
+
+.small {
+  font-size: var(--md-fs-sm);
+}
+
+.row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  margin: 6px 0;
+}
+
+.tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px;
+  margin: 0 0 10px;
+  border-bottom: 1px solid var(--md-border);
+}
+
+.tabs [role="tab"] {
+  font: inherit;
+  color: var(--md-muted);
+  background: transparent;
+  border: 1px solid transparent;
+  border-bottom: none;
+  border-radius: var(--md-radius) var(--md-radius) 0 0;
+  padding: 6px 12px;
+  cursor: pointer;
+}
+
+.tabs [role="tab"][aria-selected="true"] {
+  color: var(--md-text);
+  border-color: var(--md-border);
+  background: var(--md-surface-soft);
+}
+
+.tabs [role="tab"]:hover {
+  color: var(--md-text);
+}
+
+.notice {
+  padding: 8px 10px;
+  margin: 6px 0;
+  border: 1px solid var(--md-border);
+  border-radius: var(--md-radius);
+  background: var(--md-surface-soft);
+}
+
+.notice.warn {
+  border-color: var(--md-warning);
+}
+
+.notice.error {
+  border-color: var(--md-danger);
+}
+
+select,
+input,
+button {
+  font: inherit;
+  color: inherit;
+  padding: 4px 10px;
+  border: 1px solid var(--md-border);
+  border-radius: var(--md-radius);
+  background: var(--md-input);
+}
+
+input[type="search"] {
+  min-width: 12em;
+}
+
+button {
+  background: transparent;
+  cursor: pointer;
+}
+
+button:hover {
+  border-color: var(--md-accent);
+}
+
+button.primary {
+  border-color: var(--md-accent);
+  color: var(--md-accent);
+}
+
+button.danger {
+  border-color: var(--md-danger);
+  color: var(--md-danger);
+}
+
+:focus-visible {
+  outline: 2px solid var(--md-accent);
+  outline-offset: 1px;
+}
+
+.form-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: flex-end;
+  margin: 6px 0;
+}
+
+.corrections {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: 8px;
+  align-items: end;
+  margin: 6px 0;
+}
+
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.field > label {
+  color: var(--md-muted);
+  font-size: var(--md-fs-sm);
+}
+
+.field-wide {
+  grid-column: 1 / -1;
+}
+
+.field-action {
+  flex-direction: row;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.field select,
+.field input {
+  width: 100%;
+  box-sizing: border-box;
+}
+
+.table-wrap {
+  width: 100%;
+  overflow-x: auto;
+  margin: 6px 0;
+}
+
+table {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+caption {
+  text-align: start;
+  color: var(--md-muted);
+  padding: 2px 0;
+}
+
+th,
+td {
+  padding: 6px 8px;
+  text-align: start;
+  vertical-align: top;
+  border-bottom: 1px solid var(--md-border-soft);
+}
+
+th {
+  color: var(--md-muted);
+  font-weight: 600;
+  font-size: 0.85em;
+  white-space: nowrap;
+}
+
+tbody tr:hover {
+  background: var(--md-surface-soft);
+}
+
+.pill {
+  display: inline-block;
+  padding: 1px 8px;
+  border: 1px solid var(--md-border);
+  border-radius: 999px;
+  font-size: 0.8em;
+  white-space: nowrap;
+}
+
+.pill.matched,
+.pill.live {
+  border-color: var(--md-positive);
+  color: var(--md-positive);
+}
+
+.pill.failed {
+  border-color: var(--md-danger);
+  color: var(--md-danger);
+}
+
+.pill.filtered,
+.pill.excluded,
+.pill.postponed {
+  border-color: var(--md-warning);
+  color: var(--md-warning);
+}
+
+.pill.cancelled {
+  border-color: var(--md-danger);
+  color: var(--md-danger);
+}
+
+.members {
+  margin: 0;
+  padding-inline-start: 1em;
+}
+
+.group + .group {
+  margin-top: 12px;
+}
+
+.button-link {
+  display: inline-block;
+  padding: 5px 12px;
+  border: 1px solid var(--md-accent);
+  border-radius: var(--md-radius);
+  color: var(--md-accent);
+  text-decoration: none;
+}
+
+.button-link:hover {
+  border-color: var(--md-accent-hover);
+  color: var(--md-accent-hover);
+}
+
+body.tile p {
+  margin: 4px 0 8px;
+}

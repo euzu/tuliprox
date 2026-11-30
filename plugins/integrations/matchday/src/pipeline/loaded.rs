@@ -1,0 +1,510 @@
+//! `playlist.loaded`: merge one batch of an input into its inventory and match it.
+//!
+//! The host splits one input load into calls of `plugins.batch_size` channels
+//! and commits KV writes at the end of every call. The hook never changes the
+//! playlist. It merges the live channels of the batch into a per-input
+//! inventory, matches the batch's streams against the cached events, and
+//! stores the results for the next reconcile.
+//!
+//! The inventory and the report are built across the batches of one pass: every
+//! record carries the pass that last saw it, rows of a batch are updated without
+//! dropping the rows another batch wrote, and the call that completes the pass
+//! prunes what the pass no longer sees. An incomplete pass (the host aborted, a
+//! call failed) prunes nothing; its records are replaced by the next pass that
+//! completes.
+//!
+//! Work is bounded by a stream count and a time budget counted from hook entry,
+//! so a large batch cannot overrun the hook deadline. Matching starts at a
+//! per-input rotation cursor and wraps, so a batch larger than the bound is
+//! covered over consecutive calls. The match generation advances once per pass,
+//! not per call, so the matcher cache ages by passes.
+
+use super::{
+    by_league, cached_pool, settings_fingerprint, window_days, INVENTORY_BUDGET_SECS, MATCH_BUDGET_SECS,
+    MAX_INVENTORY_STREAMS, MAX_MATCH_STREAMS,
+};
+use crate::{
+    cache,
+    lifecycle::{
+        identity::{event_identity_text, FeedSide as LifecycleFeedSide},
+        KeywordSet,
+    },
+    matching::{
+        classifier::{ClassifiedStream, FeedSide as ClassifierFeedSide},
+        detection::DetectionKeywords,
+        matcher::{MatcherConfig, StreamMatcher},
+        result::{MatchOutcome, ResultCategory},
+    },
+    settings::SourceSettings,
+    state::{
+        self,
+        inventory::{self, InventoryStream},
+        match_cache,
+        matches::{self, MatchCategory, MatchReport, StreamMatch},
+        passes::{self, PassState},
+        registry, user,
+    },
+    time, Settings,
+};
+use std::collections::{BTreeMap, BTreeSet};
+use tuliprox_plugin_sdk::prelude::*;
+
+fn is_live(item_type: ItemType) -> bool {
+    matches!(item_type, ItemType::Live | ItemType::LiveUnknown | ItemType::LiveHls | ItemType::LiveDash)
+}
+
+/// The live channels of the configured groups in one batch, within the scan
+/// budget. The cheap checks run first: the item type, then the group regex, then
+/// the stream-name regex.
+fn collect_inventory(
+    source: &SourceSettings,
+    input: &str,
+    channels: &[Channel],
+    started: i64,
+    pass: u64,
+    scan_budget_secs: i64,
+) -> (Vec<InventoryStream>, bool, bool) {
+    let mut streams = Vec::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut truncated = false;
+    let mut stopped = false;
+    for (index, channel) in channels.iter().enumerate() {
+        if index % 64 == 0 && clock::now_unix().saturating_sub(started) >= scan_budget_secs {
+            warn!("`{input}`: scanned {index} of {} channels of this batch", channels.len());
+            stopped = true;
+            break;
+        }
+        if !is_live(channel.item_type) {
+            continue;
+        }
+        if !source.allows_group(&channel.group) || !source.allows_name(&channel.name) {
+            continue;
+        }
+        let provider_stream_id = channel.input_stream_id.trim().to_string();
+        let stream_key = if provider_stream_id.is_empty() {
+            format!("name:{}", channel.name.trim())
+        } else {
+            provider_stream_id.clone()
+        };
+        if !seen.insert(stream_key.clone()) {
+            continue;
+        }
+        streams.push(InventoryStream {
+            stream_key,
+            name: channel.name.trim().to_string(),
+            group: channel.group.trim().to_string(),
+            url: channel.url.trim().to_string(),
+            provider_stream_id,
+            input: input.to_string(),
+            last_pass: pass,
+        });
+        if streams.len() >= MAX_INVENTORY_STREAMS {
+            truncated = true;
+            break;
+        }
+    }
+    (streams, truncated, stopped)
+}
+
+/// Merges one batch into the stored inventory, keyed by stream key, and keeps
+/// the merged total within [`MAX_INVENTORY_STREAMS`]. The cap keeps the records
+/// of the running pass first, then the most recently seen: a stream of this
+/// batch can never be pushed out by an older record. The number of records the
+/// cap dropped is returned too, so the hook can report it.
+fn merge_inventory(input: &str, batch: &[InventoryStream], pass: u64) -> Result<(Vec<InventoryStream>, usize), String> {
+    let mut merged: BTreeMap<String, InventoryStream> = inventory::load(input)?
+        .unwrap_or_default()
+        .into_iter()
+        .map(|stream| (stream.stream_key.clone(), stream))
+        .collect();
+    for stream in batch {
+        let mut record = stream.clone();
+        record.last_pass = pass;
+        merged.insert(record.stream_key.clone(), record);
+    }
+    if merged.len() <= MAX_INVENTORY_STREAMS {
+        return Ok((merged.into_values().collect(), 0));
+    }
+    let mut kept: Vec<InventoryStream> = merged.into_values().collect();
+    kept.sort_by(|left, right| {
+        right.last_pass.cmp(&left.last_pass).then_with(|| left.stream_key.cmp(&right.stream_key))
+    });
+    let dropped = kept.len().saturating_sub(MAX_INVENTORY_STREAMS);
+    kept.truncate(MAX_INVENTORY_STREAMS);
+    kept.sort_by(|left, right| left.stream_key.cmp(&right.stream_key));
+    Ok((kept, dropped))
+}
+
+fn rank(category: ResultCategory) -> u8 {
+    match category {
+        ResultCategory::Matched => 3,
+        ResultCategory::Excluded => 2,
+        ResultCategory::Failed => 1,
+        ResultCategory::Filtered => 0,
+    }
+}
+
+fn best(outcomes: &[MatchOutcome]) -> Option<&MatchOutcome> {
+    outcomes.iter().fold(None, |best: Option<&MatchOutcome>, outcome| match best {
+        Some(current) if rank(current.category) >= rank(outcome.category) => Some(current),
+        _ => Some(outcome),
+    })
+}
+
+fn category_of(category: ResultCategory) -> MatchCategory {
+    match category {
+        ResultCategory::Matched => MatchCategory::Matched,
+        ResultCategory::Excluded => MatchCategory::Excluded,
+        ResultCategory::Failed => MatchCategory::Failed,
+        ResultCategory::Filtered => MatchCategory::Filtered,
+    }
+}
+
+fn reason_of(outcome: &MatchOutcome) -> Option<String> {
+    outcome
+        .filtered_reason
+        .map(|reason| reason.as_str().to_string())
+        .or_else(|| outcome.failed_reason.map(|reason| reason.as_str().to_string()))
+        .or_else(|| outcome.excluded_reason.map(|reason| reason.as_str().to_string()))
+}
+
+fn feed_side_of(classified: &ClassifiedStream) -> Option<LifecycleFeedSide> {
+    classified.feed_hint.map(|side| match side {
+        ClassifierFeedSide::Home => LifecycleFeedSide::Home,
+        ClassifierFeedSide::Away => LifecycleFeedSide::Away,
+    })
+}
+
+fn build_record(
+    stream: &InventoryStream,
+    input: &str,
+    pass: u64,
+    outcomes: &[MatchOutcome],
+    classified: &ClassifiedStream,
+    keywords: &KeywordSet,
+    corrections: &BTreeMap<String, String>,
+) -> StreamMatch {
+    let outcome = best(outcomes);
+    let mut record = match outcome {
+        Some(outcome) => StreamMatch {
+            stream_key: stream.stream_key.clone(),
+            stream_name: stream.name.clone(),
+            group: stream.group.clone(),
+            provider_stream_id: stream.provider_stream_id.clone(),
+            input: input.to_string(),
+            category: category_of(outcome.category),
+            event_id: outcome.event.as_ref().map(|event| event.id.clone()),
+            league: outcome
+                .detected_league
+                .clone()
+                .or_else(|| outcome.event.as_ref().map(|event| event.league.clone())),
+            match_method: outcome.match_method.map(|method| method.as_str().to_string()),
+            segment: classified.card_segment.clone(),
+            feed_side: feed_side_of(classified),
+            keyword: outcome.event.as_ref().and_then(|event| {
+                keywords
+                    .match_stream(
+                        Some(&stream.stream_key),
+                        &stream.name,
+                        &event_identity_text(event),
+                        None,
+                        Some(&stream.group),
+                    )
+                    .map(|keyword| keyword.label)
+            }),
+            reason: reason_of(outcome),
+            detail: outcome.detail.clone(),
+            confidence: outcome.confidence,
+            last_pass: pass,
+        },
+        None => StreamMatch {
+            stream_key: stream.stream_key.clone(),
+            stream_name: stream.name.clone(),
+            group: stream.group.clone(),
+            provider_stream_id: stream.provider_stream_id.clone(),
+            input: input.to_string(),
+            category: MatchCategory::Filtered,
+            reason: Some("no_outcome".to_string()),
+            last_pass: pass,
+            ..StreamMatch::default()
+        },
+    };
+    if let Some(target) = corrections.get(&stream.stream_key) {
+        record.match_method = Some("user_corrected".to_string());
+        record.detail = Some("user correction".to_string());
+        if target == user::IGNORE {
+            record.category = MatchCategory::Filtered;
+            record.event_id = None;
+            record.reason = Some("user_skipped".to_string());
+        } else {
+            record.category = MatchCategory::Matched;
+            record.event_id = Some(target.clone());
+            record.reason = None;
+        }
+    }
+    record
+}
+
+/// The KV key of an input's rotation cursor.
+#[must_use]
+pub fn cursor_key(input: &str) -> String { format!("match:cursor:{}", state::key_part(input)) }
+
+fn load_cursor(input: &str) -> usize { kv::get_json::<usize>(&cursor_key(input)).ok().flatten().unwrap_or(0) }
+
+fn store_cursor(input: &str, cursor: usize) -> Result<(), String> {
+    let key = cursor_key(input);
+    kv::set_json(&key, &cursor)?;
+    registry::touch(&key, input)
+}
+
+/// The pass and limits one `playlist.loaded` call matches under.
+struct BatchRun {
+    /// The input's match generation, advanced once per pass.
+    generation: u64,
+    /// The id of the running pass.
+    pass: u64,
+    /// Whether this call completes the pass.
+    complete: bool,
+    /// Hook entry: the time budget runs from here.
+    started: i64,
+    max_streams: usize,
+    budget_secs: i64,
+}
+
+/// Matches the streams of one batch starting at the input's rotation cursor and
+/// returns the merged report.
+///
+/// At most `max_streams` streams and `budget_secs` seconds counted from hook
+/// entry are examined; the cursor then continues where this call stopped and
+/// wraps. Rows this call did not examine are kept from the stored report; when
+/// this call completes the pass, a row is kept only while its stream belongs to
+/// the pass's inventory (`pass_keys`), so a stream the pass did not examine and
+/// whose row is older still keeps it, while a stream that left the inventory
+/// loses its row.
+fn match_batch(
+    settings: &Settings,
+    source: &SourceSettings,
+    input: &str,
+    run: &BatchRun,
+    inventory: &[InventoryStream],
+    pass_keys: &BTreeSet<String>,
+    now: i64,
+) -> Result<MatchReport, String> {
+    let tz = settings.timezone_or_utc();
+    let Some(today) = time::local_date(&tz, now) else {
+        warn!("`{input}`: the host clock reading {now} is outside the calendar, nothing is matched");
+        return Ok(MatchReport { input: input.to_string(), generated_at: now, streams: Vec::new() });
+    };
+    let leagues = if source.leagues.is_empty() { settings.league_codes() } else { source.leagues.clone() };
+    let lifecycle = settings.lifecycle();
+    let days = window_days(settings, &tz, now);
+    let (events, complete_schedule) = cached_pool(settings, &leagues, &tz, now);
+    let pool = by_league(&events);
+    let aliases = user::matcher_aliases()?;
+    match_cache::invalidate_on_settings_change(&settings_fingerprint(settings))?;
+    let stored_cache = match_cache::load(input)?;
+    let keywords = DetectionKeywords::builtin();
+    let config = MatcherConfig {
+        group_id: state::stable_id(input),
+        generation: run.generation,
+        search_leagues: leagues,
+        user_tz: tz,
+        sport_durations: lifecycle.timing.sport_durations.clone(),
+        data_fingerprint: cache::data_fingerprint(&config_leagues(source, settings), &days),
+        // A failure produced against a pool with missing days is not evidence
+        // about the schedules: it must not be remembered.
+        negative_cache_enabled: complete_schedule,
+        ..MatcherConfig::default()
+    };
+    let identity = super::team_index(&events, &config.search_leagues);
+    // The custom date pattern says where the date lives; the source's own
+    // stream names say how it is written. Learning the format once, over the
+    // whole batch, makes a declared date trusted instead of guessed.
+    let mut custom_regex = source.custom_regex.clone();
+    let stream_names: Vec<String> = inventory.iter().map(|stream| stream.name.clone()).collect();
+    custom_regex.learn_date_format(&stream_names, today);
+    let mut matcher = StreamMatcher::new(config, Some(identity), &aliases, keywords, pool, stored_cache)
+        .with_custom_regex(custom_regex);
+    let keyword_set = KeywordSet::new(&lifecycle.keywords);
+    let corrections = user::corrections()?;
+
+    let total = inventory.len();
+    let start = if total == 0 { 0 } else { load_cursor(input) % total };
+    let mut records = Vec::new();
+    let mut examined = 0usize;
+    for step in 0..total {
+        if examined >= run.max_streams || clock::now_unix().saturating_sub(run.started) >= run.budget_secs {
+            warn!(
+                "`{input}`: matched {examined} of {total} streams of this batch from index {start}; the rest waits \
+                 for the next pass"
+            );
+            break;
+        }
+        let stream = &inventory[(start + step) % total];
+        let (outcomes, classified) =
+            matcher.match_stream_classified(state::stream_id(&stream.stream_key), &stream.name, today);
+        records.push(build_record(stream, input, run.pass, &outcomes, &classified, &keyword_set, &corrections));
+        examined += 1;
+    }
+
+    let mut cache = matcher.cache().clone();
+    cache.purge_stale(run.generation);
+    match_cache::save(input, &cache)?;
+    store_cursor(input, if total == 0 { 0 } else { (start + examined) % total })?;
+
+    let previous = matches::load(input)?.unwrap_or_default();
+    let mut merged: BTreeMap<String, StreamMatch> =
+        previous.streams.into_iter().map(|record| (record.stream_key.clone(), record)).collect();
+    for record in records {
+        merged.insert(record.stream_key.clone(), record);
+    }
+    if run.complete {
+        // Membership, not the row's pass: a stream of this pass's inventory whose
+        // matching was cut keeps the row an earlier pass wrote for it.
+        merged.retain(|key, _| pass_keys.contains(key));
+    }
+    Ok(MatchReport { input: input.to_string(), generated_at: now, streams: merged.into_values().collect() })
+}
+
+/// The leagues a source searches: its own list, else the configured leagues.
+fn config_leagues(source: &SourceSettings, settings: &Settings) -> Vec<String> {
+    if source.leagues.is_empty() {
+        settings.league_codes()
+    } else {
+        source.leagues.clone()
+    }
+}
+
+/// The `playlist.loaded` body with the production limits. The channels are
+/// returned unchanged.
+pub fn on_playlist_loaded_batch(
+    settings: &Settings,
+    input_name: &str,
+    batch: LoadedBatch,
+    channels: &[Channel],
+) -> Result<Vec<ChannelChange>, String> {
+    on_playlist_loaded_batch_with_limits(
+        settings,
+        input_name,
+        batch,
+        channels,
+        MAX_MATCH_STREAMS,
+        MATCH_BUDGET_SECS,
+        INVENTORY_BUDGET_SECS,
+    )
+}
+
+/// [`on_playlist_loaded_batch`] with explicit limits, for the tests that exercise
+/// a cut call. The batch is merged into the inventory before matching in either
+/// form.
+pub fn on_playlist_loaded_batch_with_limits(
+    settings: &Settings,
+    input_name: &str,
+    batch: LoadedBatch,
+    channels: &[Channel],
+    max_streams: usize,
+    budget_secs: i64,
+    scan_budget_secs: i64,
+) -> Result<Vec<ChannelChange>, String> {
+    let Some(source) = settings.source_for(input_name) else { return Ok(Vec::new()) };
+    let input = input_name.trim();
+    // The budget covers pool assembly, the scan and matching.
+    let started = clock::now_unix();
+    if batch.count == 0 {
+        warn!("`{input}`: the host reported a pass without calls; nothing is loaded");
+        return Ok(Vec::new());
+    }
+    let (batch_inventory, truncated, stopped) =
+        collect_inventory(&source, input, channels, started, batch.pass, scan_budget_secs);
+    if truncated {
+        warn!("`{input}`: more than {MAX_INVENTORY_STREAMS} live streams match the source; the batch is cut");
+    }
+    if stopped {
+        warn!("`{input}`: the inventory scan of this batch stopped at its time budget");
+    }
+    let mut state = match passes::load(input)? {
+        Some(state) if state.pass == batch.pass => state,
+        _ => {
+            let generation = registry::next_generation(input)?;
+            PassState::started(batch.pass, batch.count, generation)
+        }
+    };
+    state.count = batch.count;
+    // A batch whose scan stopped at the time budget, or was cut at the inventory
+    // cap, did not see all its streams: it does not count towards a complete pass,
+    // so the pass never prunes on its account.
+    let saw_whole_batch = !stopped && !truncated;
+    let complete = saw_whole_batch && state.record(batch.index);
+    let (mut merged, dropped) = merge_inventory(input, &batch_inventory, batch.pass)?;
+    if dropped > 0 {
+        warn!(
+            "`{input}`: the merged inventory holds {MAX_INVENTORY_STREAMS} streams at most; {dropped} stream(s) of \
+             earlier batches were dropped"
+        );
+    }
+    // The inventory is stored before matching: a cut match still leaves the
+    // merged snapshot the reconciler reads.
+    inventory::store(input, &merged)?;
+    // The streams this pass's inventory holds, which decide the report prune.
+    let pass_keys: BTreeSet<String> =
+        merged.iter().filter(|stream| stream.last_pass == batch.pass).map(|stream| stream.stream_key.clone()).collect();
+    let now = clock::now_unix();
+    let run = BatchRun { generation: state.generation, pass: batch.pass, complete, started, max_streams, budget_secs };
+    let report = match_batch(settings, &source, input, &run, &batch_inventory, &pass_keys, now)?;
+    matches::store(&report)?;
+    if complete {
+        // Only a pass that completed all its calls and stored its report prunes:
+        // the records of earlier passes are gone. The prune is stored only when
+        // it removed something.
+        let before = merged.len();
+        merged.retain(|stream| stream.last_pass == batch.pass);
+        if merged.len() != before {
+            inventory::store(input, &merged)?;
+        }
+    }
+    passes::store(input, &state)?;
+    Ok(Vec::new())
+}
+
+/// One complete `playlist.loaded` pass over `channels`, for the tests and code
+/// that already hold the whole input. Repeated loads of one input need distinct
+/// `LoadedBatch` values; the host mints them.
+#[cfg(test)]
+pub fn on_playlist_loaded(
+    settings: &Settings,
+    input_name: &str,
+    channels: &[Channel],
+) -> Result<Vec<ChannelChange>, String> {
+    on_playlist_loaded_batch(settings, input_name, LoadedBatch { pass: 1, index: 0, count: 1 }, channels)
+}
+
+/// The number of streams a source's inventory holds.
+#[must_use]
+pub fn inventory_len(input: &str) -> usize { inventory::load(input).ok().flatten().map_or(0, |streams| streams.len()) }
+
+#[cfg(test)]
+mod inventory_tests {
+    use super::*;
+    use tuliprox_plugin_sdk::mock;
+
+    #[test]
+    fn the_merged_inventory_cap_keeps_the_current_pass_first() {
+        mock::reset();
+        mock::set_now(1_000);
+        let stored: Vec<InventoryStream> = (0..MAX_INVENTORY_STREAMS)
+            .map(|index| InventoryStream { stream_key: format!("{index:05}"), ..InventoryStream::default() })
+            .collect();
+        inventory::store("Provider A", &stored).expect("the mock store accepts the inventory");
+        let batch = [
+            InventoryStream { stream_key: "99998".to_string(), last_pass: 2, ..InventoryStream::default() },
+            InventoryStream { stream_key: "99999".to_string(), last_pass: 2, ..InventoryStream::default() },
+        ];
+
+        let (merged, dropped) = merge_inventory("Provider A", &batch, 2).expect("the merge reads the inventory");
+        assert_eq!(dropped, 2, "two older records are dropped");
+        assert_eq!(merged.len(), MAX_INVENTORY_STREAMS);
+        assert!(merged.iter().any(|stream| stream.stream_key == "99998" && stream.last_pass == 2));
+        assert!(merged.iter().any(|stream| stream.stream_key == "99999" && stream.last_pass == 2));
+        assert!(merged.iter().filter(|stream| stream.last_pass == 2).count() == 2, "the batch survives the cap");
+    }
+}

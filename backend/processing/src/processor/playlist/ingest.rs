@@ -205,7 +205,8 @@ mod status;
 mod telemetry;
 #[allow(unused_imports, reason = "Retains the existing module interface in production and test builds.")]
 pub(crate) use acquisition::{
-    apply_playlist_loaded_hook, download_input, invalidate_input_cache_status, load_cached_input_playlist,
+    apply_managed_channels, apply_playlist_loaded_hook, download_input, invalidate_input_cache_status,
+    load_cached_input_playlist,
 };
 pub(super) use jobs::report_input_completion;
 #[allow(unused_imports, reason = "Retains the existing module interface in production and test builds.")]

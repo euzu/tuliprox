@@ -1,0 +1,21 @@
+[package]
+name = "plugin-fixture-source-probe-both"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# Not a member of the tuliprox workspace: it targets wasm32-wasip2 and is built
+# by bin/build_plugin_fixture.sh. It exports both source hook interfaces so the
+# registry rejects it.
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+wit-bindgen = "0.63.0"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true

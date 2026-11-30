@@ -607,9 +607,13 @@ async fn download_input_with_policy<E: EventSink + Clone + 'static, M: MetadataU
 
     // Managed contributions are processing overlays, not provider-cache writes. Run on
     // cached inputs too, after inventory hooks, so providers never ingest their own output.
+    let mut managed_epg = None;
     if error.is_none() && input.staged.is_none() {
         match apply_managed_channels(&ctx.plugins, &input.name, &input.managed_channels, playlist, &mut plugins).await {
-            Ok(overlaid) => playlist = overlaid,
+            Ok((overlaid, epg)) => {
+                playlist = overlaid;
+                managed_epg = epg;
+            }
             Err((original, abort)) => {
                 playlist = original;
                 error = Some(TuliproxError::Plugin(abort.to_string()));
@@ -696,6 +700,7 @@ async fn download_input_with_policy<E: EventSink + Clone + 'static, M: MetadataU
         accepted_empty_clusters,
         input_telemetry: playlist_download_result.input_telemetry,
         plugins,
+        managed_epg,
     }
 }
 
@@ -706,7 +711,10 @@ pub(crate) async fn apply_managed_channels<P: PluginHost>(
     bindings: &[shared::model::PluginRef],
     playlist: PlaylistSource,
     report: &mut PluginRunReport,
-) -> Result<PlaylistSource, (PlaylistSource, PluginAbort)> {
+) -> Result<(PlaylistSource, Option<Arc<[shared::model::EpgChannel]>>), (PlaylistSource, PluginAbort)> {
+    if bindings.is_empty() {
+        return Ok((playlist, None));
+    }
     let inputs = vec![input_name.to_string()];
     let request = shared::model::ManagedChannelRequest {
         destination: shared::model::ManagedDestination::Input,
@@ -715,16 +723,32 @@ pub(crate) async fn apply_managed_channels<P: PluginHost>(
         inputs: &inputs,
     };
     let mut items = Vec::new();
+    let mut epg_channels = Vec::new();
     for binding in bindings {
         match plugins.managed_channels(binding.id(), &request, report).await {
-            Ok(mut contribution) => items.append(&mut contribution),
+            Ok(mut contribution) => {
+                if !contribution.programmes.is_empty() {
+                    let item_refs: Vec<&PlaylistItem> = contribution.items.iter().collect();
+                    let slices = [crate::processor::epg::ManagedEpgSlice {
+                        items: &item_refs,
+                        guide_channels: &contribution.guide_channels,
+                    }];
+                    let mut binding_epg =
+                        crate::processor::epg::build_managed_epg_channels(&slices, contribution.programmes)
+                            .pop()
+                            .unwrap_or_default();
+                    epg_channels.append(&mut binding_epg);
+                }
+                items.append(&mut contribution.items);
+            }
             Err(abort) => return Err((playlist, abort)),
         }
     }
     for item in &mut items {
         item.header.source_ordinal = u32::MAX;
     }
-    Ok(playlist.append_groups(group_mapped_items(items)))
+    let managed_epg = (!epg_channels.is_empty()).then(|| Arc::from(epg_channels));
+    Ok((playlist.append_groups(group_mapped_items(items)), managed_epg))
 }
 
 /// Run `on-playlist-loaded` over the items of `playlist` that a plugin's scope
@@ -901,22 +925,38 @@ mod tests {
             _plugin: &str,
             request: &shared::model::ManagedChannelRequest<'_>,
             _report: &mut PluginRunReport,
-        ) -> Result<Vec<PlaylistItem>, PluginAbort> {
+        ) -> Result<shared::model::ManagedChannelsOutput, PluginAbort> {
             if request.name != "provider" {
-                return Ok(vec![]);
+                return Ok(shared::model::ManagedChannelsOutput::default());
             }
-            Ok(vec![PlaylistItem {
-                header: shared::model::PlaylistItemHeader {
-                    id: "plugin:managed".into(),
-                    input_stream_id: "plugin:managed".into(),
-                    input_name: "provider".into(),
-                    name: "Team channel".into(),
-                    title: "Team channel".into(),
-                    group: "Sports".into(),
-                    url: "https://stream.test/team.ts".into(),
-                    ..Default::default()
-                },
-            }])
+            Ok(shared::model::ManagedChannelsOutput {
+                items: vec![PlaylistItem {
+                    header: shared::model::PlaylistItemHeader {
+                        id: "plugin:managed".into(),
+                        input_stream_id: "plugin:managed".into(),
+                        input_name: "provider".into(),
+                        name: "Team channel".into(),
+                        title: "Team channel".into(),
+                        group: "Sports".into(),
+                        url: "https://stream.test/team.ts".into(),
+                        epg_channel_id: Some("team.epg".into()),
+                        ..Default::default()
+                    },
+                }],
+                programmes: vec![shared::model::EpgProgramme::new_all(
+                    100,
+                    200,
+                    "team.epg".into(),
+                    Some("Live Match".into()),
+                    None,
+                    None,
+                )],
+                guide_channels: vec![shared::model::PluginEpgChannel {
+                    id: "guide.only".into(),
+                    names: vec!["Guide Only".into()],
+                    icon: None,
+                }],
+            })
         }
     }
 
@@ -937,7 +977,7 @@ mod tests {
         let mut cached = MemoryPlaylistSource::new(group_mapped_items(vec![provider])).into_source();
         for _ in 0..2 {
             let source = cached.clone_source().unwrap();
-            let mut result = apply_managed_channels(
+            let (mut result, managed_epg) = apply_managed_channels(
                 &ManagedOverlay,
                 "provider",
                 &[shared::model::PluginRef::new("bridge").unwrap()],
@@ -949,6 +989,10 @@ mod tests {
             .unwrap();
             assert_eq!(result.get_channel_count(), 2);
             assert_eq!(result.get_group_count(), 2);
+            let managed_epg = managed_epg.expect("managed epg present");
+            assert_eq!(managed_epg.len(), 1);
+            assert_eq!(managed_epg[0].id.as_ref(), "team.epg");
+            assert_eq!(managed_epg[0].programmes.len(), 1);
             let originals: Vec<_> =
                 result.items().filter(|item| &*item.header.id == "1").map(std::borrow::Cow::into_owned).collect();
             assert_eq!(originals.len(), 1);
@@ -956,7 +1000,7 @@ mod tests {
             assert_eq!(&*originals[0].header.url, "https://stream.test/provider.ts");
         }
         assert_eq!(cached.get_channel_count(), 1, "cached provider source must remain unchanged");
-        let mut other = apply_managed_channels(
+        let (mut other, other_epg) = apply_managed_channels(
             &ManagedOverlay,
             "other",
             &[shared::model::PluginRef::new("bridge").unwrap()],
@@ -967,7 +1011,8 @@ mod tests {
         .ok()
         .unwrap();
         assert_eq!(other.get_channel_count(), 1);
-        let mut empty = apply_managed_channels(
+        assert!(other_epg.is_none());
+        let (mut empty, _) = apply_managed_channels(
             &ManagedOverlay,
             "provider",
             &[shared::model::PluginRef::new("bridge").unwrap()],

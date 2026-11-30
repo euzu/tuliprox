@@ -219,7 +219,7 @@ impl PluginHost for PluginSystem {
         plugin: &str,
         request: &shared::model::ManagedChannelRequest<'_>,
         report: &mut PluginRunReport,
-    ) -> Result<Vec<PlaylistItem>, PluginAbort> {
+    ) -> Result<shared::model::ManagedChannelsOutput, PluginAbort> {
         self.inner.managed.reconcile(&self.dispatcher(), plugin, request, report).await
     }
 

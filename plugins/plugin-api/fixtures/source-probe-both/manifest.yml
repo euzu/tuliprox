@@ -1,0 +1,7 @@
+id: source-probe-both
+name: Source probe exporting both hook versions
+version: 0.1.0
+api_version: 1
+hooks: [playlist.loaded]
+resources:
+  max_exec_ms: 2000

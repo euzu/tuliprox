@@ -29,6 +29,36 @@ pub struct Scenario {
     pub policy_contract: Option<PolicyContract>,
     #[serde(default)]
     pub steps: Vec<Step>,
+    /// Static HTTP endpoints served by the controller for a plugin or other fixture client
+    /// (for example a mock ESPN API). Bodies are scenario-relative files.
+    #[serde(default)]
+    pub mock_http: Option<FixtureMockHttp>,
+}
+
+/// A small read-only HTTP fixture served by the controller on a loopback port. The
+/// scenario can point a plugin setting at `{mock_http_url}`.
+///
+/// A body may carry `{{now_plus_seconds:<n>}}`, `{{now_plus_hours:<n>}}`, `{{now_date}}` and
+/// `{{now_date_plus_days:<n>}}`; they render from `now_unix`, so a payload can place its
+/// event relative to the scenario's frozen plugin clock instead of a fixed date.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FixtureMockHttp {
+    /// Reference instant for the body templates, normally the frozen plugin clock.
+    #[serde(default)]
+    pub now_unix: Option<i64>,
+    #[serde(default)]
+    pub routes: Vec<FixtureMockRoute>,
+}
+
+/// One mock route. The query string is ignored.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FixtureMockRoute {
+    /// Absolute request path, for example `/apis/site/v2/sports/football/nfl/scoreboard`.
+    pub path: String,
+    /// Response body file, relative to the scenario file's directory.
+    pub fixture: String,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -237,7 +267,48 @@ pub struct TuliproxConfig {
     pub playback_endpoint: PlaybackEndpoint,
     #[serde(default)]
     pub fixture_stream: FixtureStreamOptions,
+    /// Startup playlist update. `false` publishes no playlist until a task or an API call
+    /// asks for one, which lets a scenario fill a plugin's cache before the first match run.
+    #[serde(default = "default_true")]
+    pub update_on_boot: bool,
+    /// Bundled wasm plugins to load for this fixture. Relative directories resolve against
+    /// the controller's working directory.
+    #[serde(default)]
+    pub plugins: Option<FixturePlugins>,
+    /// Managed-channel plugin references bound to the generated provider input
+    /// (`managed-channels-v1.1`). Each entry is `plugin:<id>`.
+    #[serde(default)]
+    pub input_managed_channels: Vec<String>,
 }
+
+/// Plugin host settings for an isolated fixture.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FixturePlugins {
+    /// Directory holding one `<id>/` folder per plugin (`target/staged-plugins` after
+    /// `make plugins`).
+    pub directory: String,
+    /// `plugins.batch_size`: items per hook call; the host default when absent.
+    #[serde(default)]
+    pub batch_size: Option<usize>,
+    pub entries: Vec<FixturePluginEntry>,
+}
+
+/// One `plugins.plugins[]` entry written to the generated `config.yml`. A config entry
+/// is a trust-on-first-use approval in the host.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FixturePluginEntry {
+    pub id: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Settings exactly as the plugin's `config-schema.json` expects. `{mock_http_url}`
+    /// is replaced with the address of this scenario's mock HTTP server.
+    #[serde(default)]
+    pub settings: serde_json::Value,
+}
+
+const fn default_true() -> bool { true }
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -267,6 +338,10 @@ pub struct BootstrapConfig {
     /// `failover.d/` override file.
     #[serde(default)]
     pub extra_config_files: Vec<ExtraConfigFile>,
+    /// Environment variables for the SUT process, for example the plugin deterministic
+    /// clock (`TULIPROX_PLUGIN_FROZEN_CLOCK`).
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
 }
 
 /// One fixture file placed next to the generated `config.yml`.
@@ -352,6 +427,15 @@ pub struct ClientIp {
 pub struct Channel {
     pub origin_marker: u32,
     pub protocol: String,
+    /// Catalog display name. Defaults to `Test channel <marker>`.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Catalog `group-title`. Omitted keeps the generated playlist's group-less entry.
+    #[serde(default)]
+    pub group: Option<String>,
+    /// Catalog `tvg-id`. Defaults to `test-<marker>`.
+    #[serde(default)]
+    pub tvg_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -575,8 +659,25 @@ pub struct ApiRequestStep {
     pub member_index: Option<usize>,
     #[serde(default)]
     pub expect_status: Option<u16>,
+    /// Statuses that are all acceptable, for a request where more than one answer means the
+    /// same thing (a queued update and a busy one both publish). Takes precedence over
+    /// `expect_status`.
+    #[serde(default)]
+    pub expect_status_any: Vec<u16>,
     #[serde(default)]
     pub assert_body_contains: Option<String>,
+    /// Every string must appear in the body.
+    #[serde(default)]
+    pub assert_body_contains_all: Vec<String>,
+    /// No string may appear in the body.
+    #[serde(default)]
+    pub assert_body_not_contains: Vec<String>,
+    /// Poll the request until its body assertions hold, or this many milliseconds pass.
+    /// Zero or absent performs one request.
+    #[serde(default)]
+    pub timeout_millis: Option<u64>,
+    #[serde(default)]
+    pub poll_interval_millis: Option<u64>,
     #[serde(default)]
     pub assert_headers: Option<BTreeMap<String, String>>,
     #[serde(default)]
@@ -846,6 +947,8 @@ impl Scenario {
         self.validate_stalker_fixture()?;
         self.validate_failover_groups_fixture()?;
         self.validate_extra_config_files()?;
+        self.validate_plugins_fixture()?;
+        self.validate_mock_http()?;
         Ok(())
     }
 
@@ -944,6 +1047,63 @@ impl Scenario {
                 "failover_groups cannot be combined with provider_pool, provider_max_connections or input_type: stalker"
                     .to_owned(),
             ));
+        }
+        Ok(())
+    }
+
+    fn validate_plugins_fixture(&self) -> Result<(), TestkitError> {
+        if let Some(plugins) = &self.tuliprox.plugins {
+            if plugins.directory.trim().is_empty() {
+                return Err(TestkitError::Configuration("plugins.directory cannot be empty".to_owned()));
+            }
+            if plugins.entries.is_empty() {
+                return Err(TestkitError::Configuration("plugins.entries cannot be empty".to_owned()));
+            }
+            let mut ids = HashSet::new();
+            for entry in &plugins.entries {
+                if entry.id.trim().is_empty() || !ids.insert(entry.id.as_str()) {
+                    return Err(TestkitError::Configuration("plugins.entries require unique non-empty ids".to_owned()));
+                }
+                if !entry.settings.is_object() {
+                    return Err(TestkitError::Configuration(format!(
+                        "plugins.entries[{}].settings must be a mapping",
+                        entry.id
+                    )));
+                }
+            }
+        }
+        if let Some(reference) = self.tuliprox.input_managed_channels.iter().find(|r| r.trim().is_empty()) {
+            return Err(TestkitError::Configuration(format!(
+                "input_managed_channels has an empty reference: {reference:?}"
+            )));
+        }
+        Ok(())
+    }
+
+    fn validate_mock_http(&self) -> Result<(), TestkitError> {
+        let Some(mock_http) = &self.mock_http else {
+            return Ok(());
+        };
+        if mock_http.routes.is_empty() {
+            return Err(TestkitError::Configuration("mock_http.routes cannot be empty".to_owned()));
+        }
+        let mut paths = HashSet::new();
+        for route in &mock_http.routes {
+            if !route.path.starts_with('/') || route.path.contains(['?', '#']) {
+                return Err(TestkitError::Configuration(format!(
+                    "mock_http route '{}' must be an absolute path without query or fragment",
+                    route.path
+                )));
+            }
+            if !is_confined_relative_path(&route.fixture) {
+                return Err(TestkitError::Configuration(format!(
+                    "mock_http fixture '{}' must stay inside the scenario directory",
+                    route.fixture
+                )));
+            }
+            if !paths.insert(route.path.as_str()) {
+                return Err(TestkitError::Configuration(format!("mock_http route '{}' is declared twice", route.path)));
+            }
         }
         Ok(())
     }
@@ -1188,9 +1348,13 @@ steps:
     #[test]
     fn duplicate_playbacks_are_rejected() {
         let scenario = Scenario {
+            mock_http: None,
             schema_version: 1,
             name: "test".to_owned(),
             tuliprox: TuliproxConfig {
+                plugins: None,
+                update_on_boot: true,
+                input_managed_channels: Vec::new(),
                 base_url: "http://example.invalid".to_owned(),
                 api_base_url: None,
                 admin_username: None,
@@ -1270,6 +1434,63 @@ steps:
         ] {
             assert!(Scenario::from_path(&root.join(filename)).is_ok(), "{filename}");
         }
+    }
+
+    #[test]
+    fn the_matchday_scenario_parses_with_its_plugin_and_mock_http_fixture() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test/fixtures/testkit/scenarios");
+        let scenario = Scenario::from_path(&root.join("matchday-managed-channels.yml")).expect("the scenario parses");
+        let plugins = scenario.tuliprox.plugins.as_ref().expect("the plugin fixture is configured");
+        assert_eq!(plugins.entries.len(), 1);
+        assert_eq!(plugins.entries[0].id, "matchday");
+        assert_eq!(plugins.entries[0].settings["espn_base_url"], "{mock_http_url}");
+        assert_eq!(scenario.tuliprox.input_managed_channels, ["plugin:matchday"]);
+        assert!(!scenario.tuliprox.update_on_boot, "the schedules are cached before the first playlist update");
+        let mock_http = scenario.mock_http.as_ref().expect("the mock ESPN server is configured");
+        assert_eq!(mock_http.now_unix, Some(1_795_953_600));
+        assert_eq!(mock_http.routes[0].path, "/football/nfl/scoreboard");
+        let channel = &scenario.channels["nfl-lions-chiefs"];
+        assert_eq!(channel.group.as_deref(), Some("Sports"));
+        assert_eq!(channel.name.as_deref(), Some("NFL 01: Detroit Lions vs Kansas City Chiefs"));
+    }
+
+    #[test]
+    fn a_plugin_fixture_without_entries_is_refused() {
+        let scenario: Scenario = serde_saphyr::from_str(
+            r"
+schema_version: 1
+name: plugin-validation
+tuliprox:
+  base_url: http://example.invalid
+  execution_mode: existing_instance
+  plugins: { directory: target/staged-plugins, entries: [] }
+",
+        )
+        .unwrap();
+        let error = scenario.validate().expect_err("an empty plugin entry list is refused");
+        assert!(matches!(&error, TestkitError::Configuration(message) if message.contains("entries")), "{error}");
+    }
+
+    #[test]
+    fn a_mock_http_route_outside_the_scenario_directory_is_refused() {
+        let scenario: Scenario = serde_saphyr::from_str(
+            r"
+schema_version: 1
+name: mock-validation
+tuliprox: { base_url: http://example.invalid, execution_mode: existing_instance }
+mock_http:
+  now_unix: 1795953600
+  routes:
+    - path: /scoreboard
+      fixture: ../outside.json
+",
+        )
+        .unwrap();
+        let error = scenario.validate().expect_err("a fixture outside the scenario dir is refused");
+        assert!(
+            matches!(&error, TestkitError::Configuration(message) if message.contains("inside the scenario")),
+            "{error}"
+        );
     }
 
     #[test]
@@ -1488,15 +1709,20 @@ steps:
     #[test]
     fn stalker_fixture_validation_rejects_unknown_presets_and_markers() {
         let mut scenario = Scenario {
+            mock_http: None,
             schema_version: 1,
             name: "stalker".to_owned(),
             tuliprox: TuliproxConfig {
+                plugins: None,
+                update_on_boot: true,
+                input_managed_channels: Vec::new(),
                 base_url: "http://example.invalid".to_owned(),
                 api_base_url: None,
                 admin_username: None,
                 admin_password_env: None,
                 playlist_url: None,
                 bootstrap: Some(BootstrapConfig {
+                    env: BTreeMap::new(),
                     command: "true".to_owned(),
                     arguments: Vec::new(),
                     readiness_url: "http://example.invalid/healthcheck".to_owned(),
@@ -1514,7 +1740,7 @@ steps:
             actors: Vec::new(),
             channels: HashMap::from([(
                 "live-17".to_owned(),
-                Channel { origin_marker: 17, protocol: "xtream_ts".to_owned() },
+                Channel { origin_marker: 17, protocol: "xtream_ts".to_owned(), name: None, group: None, tvg_id: None },
             )]),
             agents: AgentsConfig::default(),
             policy_contract: None,

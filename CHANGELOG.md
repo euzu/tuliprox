@@ -228,6 +228,55 @@
 
 ## 🌟 New Features
 
+- **Managed channels return failover keys, programmes and guide channels.** The additive `managed-channel-hooks-v1-1`
+  contract (world `managed-channel-plugin-v1-1`, SDK trait `ManagedChannelHooksV1_1`) lets a plugin return a
+  `failover-group` key per channel, EPG programmes and EPG-only guide channels. Channels with the same trimmed,
+  ASCII-case-folded key form one failover group when the target enables `options.failover_groups.enabled`; the key is
+  opaque, so alias and quality-word rules never rewrite it. Programmes attach by channel id (case-insensitive) to
+  managed channels or to guide channels, and a guide channel appears in the target XMLTV only when a channel of the
+  final playlist references its id. Real XMLTV/ICS data keeps precedence per input, and smart matching and
+  `clear_invalid_epg_ids` keep managed ids that have plugin programmes. Snapshots are versioned (v1 still loads; v2
+  carries programmes and guide channels), the limits are 10,000 channels, 200,000 programmes, 10,000 guide channels
+  and 64 MiB per binding, and any validation failure keeps the previous last-good snapshot. A component exports v1 or
+  v1.1, not both. With the additive `host-v1-2` import, such a plugin can also ask the host for a playlist update:
+  `request-playlist-update(targets)` needs `playlist_write` and the managed-channels hook, accepts at most one request
+  per plugin per 60 seconds (`rate-limited`), answers `busy` when a request is already queued and
+  `unknown-target:<name>` for a target that does not exist, and returns the run id; an empty target list resolves to the
+  plugin's own bindings. The SDK is 1.1.0 (`tuliprox-plugin-api`, `tuliprox-plugin-sdk`, `tuliprox-plugin-sdk-macros`),
+  and existing 1.0 plugins keep loading. See
+  [Managed Channels](docs/src/plugins/managed-channels.md#contract-v11-managed-channel-hooks-v1-1) and
+  [Host API](docs/src/plugins/host-api.md#requesting-a-playlist-update-host-v1-2).
+
+- **`playlist.loaded` batches carry their position in the input pass.** The additive
+  `source-hooks-v1-1` contract (world `source-plugin-v1-1`, SDK trait `SourceHooksV1_1`) passes a
+  `loaded-batch` record with a host-minted `pass` id, a 0-based `index` and the total `count` of
+  calls for one input load. A pass is every call of one input load, its calls are sequential, and
+  a call's KV writes commit at its end, so a plugin can replace a per-input inventory exactly once
+  per pass. A component exports `source-hooks` or `source-hooks-v1-1`, not both; existing 1.0
+  plugins keep receiving `on-playlist-loaded`. See
+  [Host API](docs/src/plugins/host-api.md#playlist-loaded-batches-source-hooks-v1-1).
+
+- **Bundled `matchday` plugin: sports event channels from provider streams.** The new integration plugin
+  `plugins/integrations/matchday` keeps ESPN league schedules in its KV store, matches the live streams of the
+  configured provider groups to those events, and returns one numbered channel per event with pregame, event and
+  postgame guide programmes. Team mode publishes an EPG-only guide channel per configured team (e.g.
+  `DetroitLions.nfl`) with its schedule and filler, optionally with a managed channel that carries the team's matched
+  game streams inside the game window; a provider channel references the guide by its EPG id. The streams of an event
+  fold into one channel (`fallback_streams: best_only`) or become failover-group members (`failover`, needs
+  `failover_groups.enabled` on the target). A `refresh-schedules` task fetches yesterday, today and the next
+  `days_ahead` days and asks the host for a playlist update when a lifecycle window opens or closes; the plugin covers
+  leagues, sources, lifecycle, numbering, templates, filler and logos through the host image cache, and ships RPC
+  exports (`get-events`, `get-match-report`, `get-channels`, `get-teams`, `list-aliases`, `set-alias`, `delete-alias`,
+  `set-correction`, `delete-correction`), a Web-UI page and a source-editor tile. It needs tuliprox 3.3.214 or newer
+  and is a port of [Teamarr](https://github.com/Pharaoh-Labs/teamarr) v2.27.0 (commit `5bf63b4`), Copyright (C)
+  2025-2026 Pharaoh Labs and Teamarr contributors, licensed AGPL-3.0-only. See
+  [Matchday](docs/src/plugins/matchday.md).
+
+- **Plugin packages carry their license and notice files.** `bin/package-plugin.sh` adds `LICENSE`, `LICENSE.*`,
+  `NOTICE`, `NOTICE.*` and `COPYING` from the plugin root to the `.tlpx`, and the host keeps every regular file of an
+  installed package, so an AGPL plugin such as the bundled `matchday` integration ships its license text beside the
+  binary. `bin/publish-plugins.sh` now publishes `plugins/integrations/*` beside `plugins/inputs/*`.
+
 - **XMLTV `episode-num` and `sub-title` pass through.** The XMLTV importer keeps every `<episode-num>` of a programme
   with its original `system` attribute and text, in source order, and the first `<sub-title>`. `xmltv.php` writes
   them back under the same programme, so clients can show season and episode numbers or use identifiers such as

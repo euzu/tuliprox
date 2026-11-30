@@ -51,6 +51,7 @@ async fn run(mode: StartupMode, missing: u32, abort: bool, unknown_length: bool)
         hls_profile: Some(profile),
     };
     let bootstrap = BootstrapConfig {
+        env: std::collections::BTreeMap::new(),
         command: sut,
         arguments: ["-s", "-c", "{config_file}", "-i", "{source_file}", "-a", "{api_proxy_file}"]
             .map(str::to_owned)
@@ -59,7 +60,10 @@ async fn run(mode: StartupMode, missing: u32, abort: bool, unknown_length: bool)
         readiness_timeout_millis: 30_000,
         extra_config_files: Vec::new(),
     };
-    let channels = HashMap::from([("channel".to_owned(), Channel { origin_marker: 17, protocol: "hls".to_owned() })]);
+    let channels = HashMap::from([(
+        "channel".to_owned(),
+        Channel { origin_marker: 17, protocol: "hls".to_owned(), name: None, group: None, tvg_id: None },
+    )]);
     let options = FixtureStreamOptions {
         hls_startup_mode: Some(mode),
         hls_startup_strip_segments: (missing > 0 || abort).then_some(3),
@@ -80,7 +84,11 @@ async fn run(mode: StartupMode, missing: u32, abort: bool, unknown_length: bool)
             stalker: &FixtureStalker::default(),
             failover_inputs: &[],
             failover_runtime: None,
+            managed_channels: &[],
         },
+        None,
+        None,
+        true,
     )
     .await?;
     let result = async {

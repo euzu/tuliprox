@@ -16,6 +16,7 @@ the SDK offers is built on those imports. The component has no file system or so
 | `now-unix` | `now-unix() -> s64` | Unix seconds from the host clock. See [Determinism](#determinism-contract) |
 | `cache-image` | `cache-image(url) -> result<string, string>` | Needs capabilities `image_cache` and `network`. Returns a URL served by this server |
 | `cache-image-with-headers` | `cache-image-with-headers(url, headers) -> result<string, string>` | In `host-v1-1`. Needs `image_cache` and `network`. Returns a URL served by this server |
+| `request-playlist-update` | `request-playlist-update(targets) -> result<string, string>` | In `host-v1-2`. Needs capabilities `playlist_write` and hook `playlist.managed-channels`. See [Requesting a playlist update](#requesting-a-playlist-update-host-v1-2) |
 | `run-process` | `run-process(program, args, env, stdin, timeout-secs) -> result<process-output, string>` | Needs capability `process`. Starts a local program and waits. See [Running programs](./security.md#running-programs) |
 
 The `kv-error` cases are `quota-exceeded`, `key-too-large`, `value-too-large`, and `unavailable(string)`.
@@ -59,6 +60,74 @@ The SDK wraps these functions. The names below are those of `plugins/plugin-sdk/
 
 The `kv` TTL helpers store an expiry in front of the value, using `now-unix`. Read a value written with `set_ttl`
 with `get_fresh` (or the JSON twin), not with `get`.
+
+## Requesting a playlist update (`host-v1-2`)
+
+A managed-channel plugin can ask the host to run a playlist update, so a scheduled task that learns
+about new event channels can publish them without waiting for the next scheduled refresh:
+
+```wit
+request-playlist-update: func(targets: list<string>) -> result<string, string>;
+```
+
+The result is the run id. `targets` holds target names; an empty list resolves to every target that
+has a managed-channel binding of this plugin (target binding), or that consumes an input with such a
+binding. When the empty list resolves to none, the call returns `err` and no update runs.
+
+Permission: the plugin must hold capability `playlist_write` and hook `playlist.managed-channels`;
+otherwise the call fails with `forbidden`. This is the same pair a managed-channel binding requires.
+
+Errors:
+
+- `busy`: an update request is already queued. The queue has one slot and the enqueue is
+  non-blocking (`try_reserve`); a request during a running update is accepted and runs after it.
+- `rate-limited`: the plugin already had an accepted request in the last 60 seconds.
+- `forbidden`: the capability or hook is missing, or an empty target list resolved to no binding.
+- `unknown-target:<name>`: a named target does not exist.
+- `unavailable`: the host has no update queue (CLI mode, or no handler installed).
+
+The rate limit is at most one **accepted** request per plugin id per 60 seconds. Requests the host or
+the app rejects (`busy`, `unknown-target:<name>`, `unavailable`) do not consume the slot. The slot map
+lives in the plugin system, keyed by plugin id, so it survives a plugin reload.
+
+The host logs every accepted request at info level with the plugin id and targets.
+
+**Loop warning:** never call `request-playlist-update` unconditionally from a hook that runs inside an
+update: the managed-channel reconcile, an EPG hook, or `events.on-event` with `playlist.update` (that
+event arrives after an update finishes). Each call queues the next update, so the server updates back
+to back forever. If you react to update events, compare the event's run id (or a time stamp/state you
+keep in KV) and skip the request for your own run.
+
+The SDK wraps it as `playlist::request_update(&targets)`.
+
+## Playlist loaded batches (`source-hooks-v1-1`)
+
+`playlist.loaded` runs once per batch of `plugins.batch_size` items (default 500) for one input load.
+A plugin that keeps a per-input inventory cannot tell one call from the next, so the additive
+`source-hooks-v1-1` interface passes the position of the call in the input pass:
+
+```wit
+record loaded-batch {
+  pass: u64,    // host-minted id of the input pass
+  index: u32,   // 0-based index of this call
+  count: u32,   // number of calls in the pass (>= 1)
+}
+
+on-playlist-loaded-batch: func(input-name: string, batch: loaded-batch, channels: list<channel>)
+    -> result<list<channel-change>, string>;
+```
+
+A **pass** is every call the host makes to one plugin for one input load. `pass` is the same for
+every call of the pass and differs for the next pass, including across process restarts. The calls of a pass are
+sequential, and the KV writes a call makes commit when that call returns, so `index == 0` can
+clear the inventory and each call adds its batch; `index + 1 == count` closes it.
+
+A component exports either `source-hooks` or `source-hooks-v1-1`, never both; exporting both is
+rejected at load. The manifest hook id stays `playlist.loaded` for both. A 1.0 component keeps
+receiving `on-playlist-loaded` with just the channels.
+
+The SDK exposes it as trait `SourceHooksV1_1` with the public struct
+`LoadedBatch { pass, index, count }` (`plugins/plugin-sdk/src/hooks.rs`).
 
 ## Storage limits
 
