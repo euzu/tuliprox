@@ -196,7 +196,7 @@ testkit-test: ## Run unit tests in tuliprox-testkit
 	@$(CARGO_STABLE) test --package tuliprox-testkit
 
 .PHONY: testkit-e2e
-testkit-e2e: ## Run testkit E2E scenario suite against freshly built SUT
+testkit-e2e: plugins ## Run testkit E2E scenario suite against freshly built SUT (stages the bundled plugins first)
 	@echo "==> Building tuliprox and tuliprox-testkit"
 	@$(CARGO_STABLE) build --package tuliprox --package tuliprox-testkit
 	@echo "==> Executing testkit scenario suite"
