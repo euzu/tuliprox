@@ -1733,18 +1733,19 @@ A plugin function is reachable only when all of these hold:
 `GET /api/v1/me/capabilities` lists every callable method under `plugin_rpc`. Show a plugin integration only when its
 entry is present; do not hard-code a plugin id.
 
-| Status | Body                 | Meaning                                                                         |
-|:-------|:---------------------|:--------------------------------------------------------------------------------|
-| `200`  | JSON                 | The plugin's answer, with channel references resolved                           |
-| `400`  | JSON error           | The payload is not JSON                                                         |
-| `403`  | `feature_disabled`   | The plan does not allow `plugin_rpc`                                            |
-| `403`  | `cluster_disabled`   | The caller's target does not allow the Live cluster                             |
-| `404`  | `not_found`          | Unknown plugin, unknown method or a method not written for players              |
-| `413`  | JSON error           | The payload exceeds 64 KiB                                                      |
-| `422`  | JSON error, `fields` | The payload does not match the method's input schema, or the plugin rejected it |
-| `429`  | JSON error           | More than 30 calls per 60 s for this user and plugin; `Retry-After` in seconds  |
-| `502`  | JSON error           | Plugin failed or timed out, bad or > 256 KiB answer, too many channel refs      |
-| `503`  | JSON error           | No plugin memory or instance slot is free right now                             |
+| Status | Body                 | Meaning                                                                                                                                                            |
+|:-------|:---------------------|:-------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `200`  | JSON                 | The plugin's answer, with channel references resolved                                                                                                              |
+| `400`  | JSON error           | The payload is not JSON                                                                                                                                            |
+| `403`  | `feature_disabled`   | The plan does not allow `plugin_rpc`                                                                                                                               |
+| `403`  | `cluster_disabled`   | The caller's target does not allow the Live cluster                                                                                                                |
+| `404`  | `not_found`          | Unknown plugin, unknown method or a method not written for players                                                                                                 |
+| `413`  | JSON error           | The payload exceeds 64 KiB                                                                                                                                         |
+| `422`  | JSON error, `fields` | The payload does not match the method's input schema, or the plugin rejected it                                                                                    |
+| `429`  | JSON error           | More than 30 calls per 60 s for this user and plugin, or more than 10 per second for the plugin (burst 20, shared by every caller of it); `Retry-After` in seconds |
+| `500`  | JSON error           | `failed_reading_channels`: the caller's playlist could not be read                                                                                                 |
+| `502`  | JSON error           | Plugin failed or timed out, bad or > 256 KiB answer, too many channel refs                                                                                         |
+| `503`  | JSON error           | No plugin memory or instance slot is free right now                                                                                                                |
 
 The caller's own gates answer first: a caller without `plugin_rpc` or without the Live cluster gets `403` for every
 plugin and method, so the route never tells it which plugins a server offers. Only a caller that passes both gates
@@ -1770,9 +1771,10 @@ the channel of the **caller's own playlist**:
 {"channel": {"virtual_id": 120345, "name": "NFL: Lions @ Bears", "logo": "https://…"}}
 ```
 
-`logo` is omitted when the channel has none. The virtual id is the one the caller's Xtream or M3U playlist uses, so the
-client opens the channel with its normal stream URL. A managed channel that sits in a failover group resolves to the
-group's virtual id: the id players actually see.
+`logo` is the image URL the target's own output publishes for the channel: a public destination as it is, a private
+one as a link on this server, and none when the output policy blocks it or the channel has no logo. The virtual id is
+the one the caller's Xtream or M3U playlist uses, so the client opens the channel with its normal stream URL. A
+managed channel that sits in a failover group resolves to the group's virtual id: the id players actually see.
 
 A reference resolves only when its binding is the caller's own target or an input that target consumes, the computed
 item id is a live channel of the caller's playlist, and the caller's content filter allows it. Otherwise:

@@ -147,6 +147,8 @@ pub struct ItemIndexKey {
     pub generation: u64,
     /// Whether failover groups were resolved while building the index.
     pub failover_groups: bool,
+    /// Item index epoch of the target, read before the playlist scan.
+    pub epoch: u64,
 }
 
 struct ItemIndexEntry {
@@ -154,12 +156,45 @@ struct ItemIndexEntry {
     index: Arc<TargetItemIndex>,
 }
 
+/// The derived per-target indexes and the epochs that tell a stale build from a current one.
+#[derive(Default)]
+struct ItemIndexCache {
+    /// Monotonic; every invalidation takes the next value.
+    counter: u64,
+    /// The last invalidation that lapsed every target at once.
+    lapsed: u64,
+    /// Per target: the last invalidation, when it is newer than `lapsed`.
+    epochs: HashMap<String, u64>,
+    /// Derived per-target indexes, each valid only for the playlist state it was built from.
+    indexes: HashMap<String, ItemIndexEntry>,
+}
+
+impl ItemIndexCache {
+    /// The epoch of one target; a target without an invalidation of its own is at `lapsed`.
+    fn epoch(&self, target_name: &str) -> u64 { self.epochs.get(target_name).copied().unwrap_or(self.lapsed) }
+
+    /// Lapses every index built for `target_name` before now.
+    fn invalidate(&mut self, target_name: &str) {
+        self.counter += 1;
+        self.epochs.insert(target_name.to_string(), self.counter);
+        self.indexes.remove(target_name);
+    }
+
+    /// Lapses every index of every target, for a state that moved under all of them.
+    fn invalidate_all(&mut self) {
+        self.counter += 1;
+        self.lapsed = self.counter;
+        self.epochs.clear();
+        self.indexes.clear();
+    }
+}
+
 pub struct PlaylistStorageState {
     pub data: Arc<RwLock<TargetPlaylistStorageMap>>,
     /// Generation of the persisted failover groups per target name; a missing entry is generation 0.
     failover_group_generations: Mutex<HashMap<String, u64>>,
-    /// Derived per-target indexes, each valid only for the playlist state it was built from.
-    item_indexes: Mutex<HashMap<String, ItemIndexEntry>>,
+    /// The derived per-target indexes, with the epochs of the states they describe.
+    item_indexes: Mutex<ItemIndexCache>,
     pub failover_groups: crate::FailoverGroupCache,
 }
 
@@ -172,16 +207,23 @@ impl PlaylistStorageState {
         Self {
             data: Arc::new(RwLock::new(HashMap::new())),
             failover_group_generations: Mutex::new(HashMap::new()),
-            item_indexes: Mutex::new(HashMap::new()),
+            item_indexes: Mutex::new(ItemIndexCache::default()),
             failover_groups: crate::FailoverGroupCache::new(),
         }
     }
 
+    /// Publishes a new failover group generation of `target_name` and lapses every index built
+    /// before it.
     pub fn bump_failover_group_generation(&self, target_name: &str) -> u64 {
-        let mut generations = self.failover_group_generations.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let generation = generations.entry(target_name.to_string()).or_insert(0);
-        *generation += 1;
-        *generation
+        let generation = {
+            let mut generations =
+                self.failover_group_generations.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let generation = generations.entry(target_name.to_string()).or_insert(0);
+            *generation += 1;
+            *generation
+        };
+        self.invalidate_item_index(target_name);
+        generation
     }
 
     #[must_use]
@@ -195,38 +237,52 @@ impl PlaylistStorageState {
         self.data.write().await.insert(target_name.to_string(), storage);
     }
 
+    /// The epoch of `target_name`'s playlist state. A builder reads it before it scans, and
+    /// [`Self::cache_item_index`] refuses a build of an older epoch.
+    #[must_use]
+    pub fn item_index_epoch(&self, target_name: &str) -> u64 {
+        self.item_indexes.lock().unwrap_or_else(std::sync::PoisonError::into_inner).epoch(target_name)
+    }
+
     /// The cached index of `target_name`, when it was built for exactly `key`.
     #[must_use]
     pub fn item_index(&self, target_name: &str, key: ItemIndexKey) -> Option<Arc<TargetItemIndex>> {
-        let indexes = self.item_indexes.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        indexes.get(target_name).filter(|entry| entry.key == key).map(|entry| Arc::clone(&entry.index))
+        let cache = self.item_indexes.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.indexes.get(target_name).filter(|entry| entry.key == key).map(|entry| Arc::clone(&entry.index))
     }
 
-    /// Publishes an index built for `key`. An index of an older generation never replaces a newer
-    /// one, so a builder that started before the last publication cannot bring its stale index back.
+    /// Publishes an index built for `key`. A build of an older epoch describes a playlist state that
+    /// is gone, and an index of an older generation never replaces a newer one, so a builder that
+    /// started before the last invalidation cannot bring its stale index back.
     pub fn cache_item_index(&self, target_name: &str, key: ItemIndexKey, index: Arc<TargetItemIndex>) {
-        let mut indexes = self.item_indexes.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if indexes.get(target_name).is_some_and(|entry| entry.key.generation > key.generation) {
+        let mut cache = self.item_indexes.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if key.epoch != cache.epoch(target_name) {
             return;
         }
-        indexes.insert(target_name.to_string(), ItemIndexEntry { key, index });
+        if cache.indexes.get(target_name).is_some_and(|entry| entry.key.generation > key.generation) {
+            return;
+        }
+        cache.indexes.insert(target_name.to_string(), ItemIndexEntry { key, index });
     }
 
     /// Drops every cached artefact of one target, for a target that is deleted or no longer cached.
     pub async fn remove_target(&self, target_name: &str) {
         self.data.write().await.remove(target_name);
-        self.item_indexes.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(target_name);
+        self.invalidate_item_index(target_name);
     }
 
     /// Drops the cached index of one target, for a playlist that changed without a new publication
     /// generation (a run that wrote its playlist and then failed); the next reader rebuilds it.
-    pub fn drop_item_index(&self, target_name: &str) {
-        self.item_indexes.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(target_name);
-    }
+    pub fn drop_item_index(&self, target_name: &str) { self.invalidate_item_index(target_name); }
 
     /// Drops every cached index, for a state whose playlist files moved under it.
     pub fn clear_item_indexes(&self) {
-        self.item_indexes.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+        self.item_indexes.lock().unwrap_or_else(std::sync::PoisonError::into_inner).invalidate_all();
+    }
+
+    /// Lapses the index of one target, so a builder that started before this cannot publish it.
+    fn invalidate_item_index(&self, target_name: &str) {
+        self.item_indexes.lock().unwrap_or_else(std::sync::PoisonError::into_inner).invalidate(target_name);
     }
 
     pub async fn update_target_id_mapping(&self, target: &ConfigTarget, mapping: Vec<VirtualIdRecord>) {
@@ -497,7 +553,7 @@ mod tests {
     #[test]
     fn an_item_index_is_served_only_for_the_playlist_state_it_was_built_from() {
         let playlists = PlaylistStorageState::new();
-        let key = ItemIndexKey { generation: 1, failover_groups: false };
+        let key = ItemIndexKey { generation: 1, failover_groups: false, epoch: playlists.item_index_epoch("main") };
         let index = item_index_of("plugin:x", 7);
 
         playlists.cache_item_index("main", key, Arc::clone(&index));
@@ -514,7 +570,8 @@ mod tests {
     #[test]
     fn an_index_of_an_older_generation_never_replaces_a_newer_one() {
         let playlists = PlaylistStorageState::new();
-        let newer_key = ItemIndexKey { generation: 5, failover_groups: false };
+        let newer_key =
+            ItemIndexKey { generation: 5, failover_groups: false, epoch: playlists.item_index_epoch("main") };
         let older_key = ItemIndexKey { generation: 4, ..newer_key };
         let newer = item_index_of("plugin:new", 20);
 
@@ -527,10 +584,50 @@ mod tests {
         assert!(playlists.item_index("main", older_key).is_none());
     }
 
+    #[test]
+    fn an_index_built_before_the_index_was_dropped_is_refused() {
+        let playlists = PlaylistStorageState::new();
+        let key = ItemIndexKey { generation: 0, failover_groups: false, epoch: playlists.item_index_epoch("main") };
+        // A run wrote the live playlist and then failed: the index is dropped, the generation stays.
+        playlists.drop_item_index("main");
+        let stale = item_index_of("plugin:stale", 7);
+        playlists.cache_item_index("main", key, Arc::clone(&stale));
+
+        assert!(playlists.item_index("main", key).is_none(), "a build from before the drop is not served");
+        assert_ne!(playlists.item_index_epoch("main"), key.epoch, "the drop lapsed the epoch");
+
+        // The next reader builds under the current epoch and is served.
+        let fresh_key = ItemIndexKey { epoch: playlists.item_index_epoch("main"), ..key };
+        let fresh = item_index_of("plugin:fresh", 8);
+        playlists.cache_item_index("main", fresh_key, Arc::clone(&fresh));
+        let served = playlists.item_index("main", fresh_key).expect("the fresh index is served");
+        assert!(Arc::ptr_eq(&served, &fresh));
+    }
+
+    #[tokio::test]
+    async fn every_invalidation_lapses_the_epoch_of_its_target() {
+        for invalidation in ["bump", "drop", "clear", "remove"] {
+            let playlists = PlaylistStorageState::new();
+            let key = ItemIndexKey { generation: 0, failover_groups: false, epoch: playlists.item_index_epoch("main") };
+            match invalidation {
+                "bump" => {
+                    playlists.bump_failover_group_generation("main");
+                }
+                "drop" => playlists.drop_item_index("main"),
+                "clear" => playlists.clear_item_indexes(),
+                "remove" => playlists.remove_target("main").await,
+                other => panic!("unknown invalidation {other}"),
+            }
+            assert!(playlists.item_index_epoch("main") > key.epoch, "{invalidation} lapses the epoch");
+            playlists.cache_item_index("main", key, item_index_of("plugin:stale", 7));
+            assert!(playlists.item_index("main", key).is_none(), "{invalidation} refuses the stale build");
+        }
+    }
+
     #[tokio::test]
     async fn removing_a_target_drops_its_playlist_and_index() {
         let playlists = PlaylistStorageState::new();
-        let key = ItemIndexKey { generation: 0, failover_groups: false };
+        let key = ItemIndexKey { generation: 0, failover_groups: false, epoch: playlists.item_index_epoch("main") };
         playlists.cache_playlist("main", PlaylistStorage::XtreamPlaylist(Box::default())).await;
         playlists.cache_item_index("main", key, item_index_of("plugin:x", 7));
         playlists.cache_playlist("kept", PlaylistStorage::XtreamPlaylist(Box::default())).await;
@@ -541,6 +638,8 @@ mod tests {
         assert!(playlists.item_index("main", key).is_none());
         assert!(playlists.data.read().await.get("main").is_none());
         assert!(playlists.item_index("kept", key).is_some(), "another target keeps its index");
+        assert_eq!(playlists.item_index_epoch("kept"), key.epoch, "another target keeps its epoch");
+        assert_ne!(playlists.item_index_epoch("main"), key.epoch, "the removed target lapsed its epoch");
         assert!(playlists.data.read().await.get("kept").is_some());
     }
 }

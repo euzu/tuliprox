@@ -16,7 +16,7 @@
         "null"
       ],
       "minimum": 0,
-      "description": "Skip this many entries (each binding's channels); the next page of a truncated answer."
+      "description": "Skip this many channels across all bindings, in binding order; the next page of a truncated answer."
     }
   },
   "additionalProperties": false

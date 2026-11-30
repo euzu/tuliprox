@@ -182,15 +182,22 @@ fn feed_side_of(classified: &ClassifiedStream) -> Option<LifecycleFeedSide> {
     })
 }
 
+/// What `build_record` reads besides the stream and its outcomes.
+struct RecordContext<'a> {
+    keywords: &'a KeywordSet,
+    corrections: &'a user::Corrections,
+    events: &'a BTreeMap<String, crate::model::Event>,
+}
+
 fn build_record(
     stream: &InventoryStream,
     input: &str,
     pass: u64,
     outcomes: &[MatchOutcome],
     classified: &ClassifiedStream,
-    keywords: &KeywordSet,
-    corrections: &user::Corrections,
+    context: &RecordContext<'_>,
 ) -> StreamMatch {
+    let RecordContext { keywords, corrections, events } = *context;
     let outcome = best(outcomes);
     let mut record = match outcome {
         Some(outcome) => StreamMatch {
@@ -243,11 +250,27 @@ fn build_record(
         if target == user::IGNORE {
             record.category = MatchCategory::Filtered;
             record.event_id = None;
+            record.league = None;
+            record.keyword = None;
             record.reason = Some("user_skipped".to_string());
         } else {
             record.category = MatchCategory::Matched;
             record.event_id = Some(target.to_string());
             record.reason = None;
+            // League and keyword follow the pinned event, not the matcher's guess.
+            let pinned = events.get(target);
+            record.league = pinned.map(|event| event.league.clone());
+            record.keyword = pinned.and_then(|event| {
+                keywords
+                    .match_stream(
+                        Some(&stream.stream_key),
+                        &stream.name,
+                        &event_identity_text(event),
+                        None,
+                        Some(&stream.group),
+                    )
+                    .map(|keyword| keyword.label)
+            });
         }
     }
     record
@@ -375,7 +398,8 @@ fn match_batch(
         let stream = &inventory[(start + step) % total];
         let (outcomes, classified) =
             matcher.match_stream_classified(state::stream_id(&stream.stream_key), &stream.name, today);
-        records.push(build_record(stream, input, run.pass, &outcomes, &classified, &keyword_set, &corrections));
+        let context = RecordContext { keywords: &keyword_set, corrections: &corrections, events: &events };
+        records.push(build_record(stream, input, run.pass, &outcomes, &classified, &context));
         examined += 1;
     }
 
@@ -571,5 +595,95 @@ mod inventory_tests {
         assert!(merged.iter().any(|stream| stream.stream_key == "99998" && stream.last_pass == 2));
         assert!(merged.iter().any(|stream| stream.stream_key == "99999" && stream.last_pass == 2));
         assert!(merged.iter().filter(|stream| stream.last_pass == 2).count() == 2, "the batch survives the cap");
+    }
+}
+
+#[cfg(test)]
+mod record_tests {
+    use super::*;
+    use crate::{
+        lifecycle::ExceptionKeyword,
+        matching::{classifier::ClassifyOptions, result::MatchMethod},
+        model::Event as MatchEvent,
+    };
+    use tuliprox_plugin_sdk::mock;
+
+    fn stream(name: &str) -> InventoryStream {
+        InventoryStream {
+            stream_key: "10".to_string(),
+            name: name.to_string(),
+            group: "Sports".to_string(),
+            ..InventoryStream::default()
+        }
+    }
+
+    fn event(id: &str, league: &str) -> MatchEvent {
+        MatchEvent { id: id.to_string(), league: league.to_string(), name: id.to_string(), ..MatchEvent::default() }
+    }
+
+    fn four_k() -> KeywordSet {
+        KeywordSet::new(&[ExceptionKeyword {
+            label: "4K".to_string(),
+            terms: vec!["4k".to_string()],
+            enabled: true,
+            ..ExceptionKeyword::default()
+        }])
+    }
+
+    fn record(
+        stream: &InventoryStream,
+        outcomes: &[MatchOutcome],
+        keywords: &KeywordSet,
+        events: &BTreeMap<String, MatchEvent>,
+    ) -> StreamMatch {
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 11, 29).expect("the date is valid");
+        let classified = crate::matching::classifier::classify_stream(&stream.name, &ClassifyOptions::new(today));
+        let corrections = user::corrections().expect("the corrections read");
+        build_record(
+            stream,
+            "Provider A",
+            1,
+            outcomes,
+            &classified,
+            &RecordContext { keywords, corrections: &corrections, events },
+        )
+    }
+
+    #[test]
+    fn a_pin_takes_league_and_keyword_from_the_pinned_event() {
+        mock::reset();
+        let stream = stream("Special 4K Feed");
+        let events: BTreeMap<String, MatchEvent> = [("evt-1".to_string(), event("evt-1", "nba"))].into();
+        user::set_correction("Provider A", "10", Some("evt-1")).expect("the correction is stored");
+
+        let pinned = record(&stream, &[], &four_k(), &events);
+        assert_eq!(pinned.event_id.as_deref(), Some("evt-1"));
+        assert_eq!(pinned.league.as_deref(), Some("nba"));
+        assert_eq!(pinned.keyword.as_deref(), Some("4K"));
+
+        let unknown = record(&stream, &[], &four_k(), &BTreeMap::new());
+        assert_eq!(unknown.event_id.as_deref(), Some("evt-1"));
+        assert_eq!(unknown.league, None, "an event outside the pool has no league to claim");
+        assert_eq!(unknown.keyword, None);
+    }
+
+    #[test]
+    fn an_ignore_correction_clears_the_league_and_keyword_of_the_matcher() {
+        mock::reset();
+        let stream = stream("Special 4K Feed");
+        let wrong = event("evt-9", "nfl");
+        let outcomes = [MatchOutcome::matched(MatchMethod::Cache, wrong)];
+        let events: BTreeMap<String, MatchEvent> = BTreeMap::new();
+
+        let before = record(&stream, &outcomes, &four_k(), &events);
+        assert_eq!(before.league.as_deref(), Some("nfl"));
+        assert_eq!(before.keyword.as_deref(), Some("4K"));
+
+        user::set_correction("Provider A", "10", Some("ignore")).expect("the correction is stored");
+        let ignored = record(&stream, &outcomes, &four_k(), &events);
+        assert_eq!(ignored.event_id, None);
+        assert_eq!(ignored.category, MatchCategory::Filtered);
+        assert_eq!(ignored.league, None);
+        assert_eq!(ignored.keyword, None);
     }
 }

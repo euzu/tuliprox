@@ -297,9 +297,10 @@ paths:
 
         The body is the function's JSON payload; the host validates it against the function's `input_schema`
         (64 KiB maximum). The answer is the function's JSON. Every `managed_channel_ref` object in it is
-        replaced by `"channel": {"virtual_id", "name", "logo"}` of the caller's own playlist. A reference
-        that does not resolve for the caller removes its whole array element; outside an array it becomes
-        `"channel": null`. Input names, provider ids and upstream URLs never appear.
+        replaced by `"channel": {"virtual_id", "name", "logo"}` of the caller's own playlist, with the logo the
+        target's own output publishes for it. A reference that does not resolve for the caller removes its whole
+        array element; outside an array it becomes `"channel": null`. Input names, provider ids and playback URLs
+        never appear.
 
         **Requirements**: `player_features.plugin_rpc: true` and access to the Live cluster.
       security:
@@ -337,6 +338,8 @@ paths:
               schema:
                 type: object
                 additionalProperties: true
+        '400':
+          description: The payload is not JSON.
         '401':
           $ref: '#/components/responses/UnauthorizedError'
         '403':
@@ -348,9 +351,15 @@ paths:
         '422':
           description: The payload does not match the function input schema.
         '429':
-          description: More than 30 calls in 60 seconds for this user and plugin; see `Retry-After`.
+          description: >-
+            More than 30 calls in 60 seconds for this user and plugin, or more than 10 calls per second for the
+            plugin in total (burst 20, shared by every caller of the plugin); see `Retry-After`.
+        '500':
+          description: "`failed_reading_channels`: the caller's playlist could not be read."
         '502':
           description: The plugin failed, answered invalid JSON, or carried too many or too deeply nested channel references.
+        '503':
+          description: No plugin memory or instance slot is free right now.
 
   /api/v1/me/channels:
     get:

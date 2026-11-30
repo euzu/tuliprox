@@ -499,7 +499,23 @@ pub fn get_player_events(settings: &Settings, request: &GetPlayerEvents) -> Resu
         None => player_league_codes(settings),
     };
 
-    let mut found = cached_range(&codes, from, to, |_, _| {});
+    // ESPN buckets a scoreboard day in US Eastern, so a game of the local range can sit
+    // in a neighbouring bucket: read one day beyond each end and filter by local date.
+    let read_from = time::shift(from, -1).unwrap_or(from);
+    let read_to = time::shift(to, 1).unwrap_or(to);
+    let mut found = cached_range(&codes, read_from, read_to, |_, _| {});
+    for (game, fetched_at) in team_schedule_games(settings, &codes) {
+        match found.iter_mut().find(|(event, _)| event.id == game.id) {
+            Some(held) if held.1.unwrap_or(i64::MIN) >= fetched_at.unwrap_or(i64::MIN) => {}
+            Some(held) => *held = (game, fetched_at),
+            None => found.push((game, fetched_at)),
+        }
+    }
+    let live_allowed = request.live_only.unwrap_or(false) || (from <= today && today <= to);
+    found.retain(|(event, _)| {
+        time::local_date(&tz, event.start_unix).is_some_and(|day| from <= day && day <= to)
+            || (live_allowed && event.status.state == StatusState::Live)
+    });
     found.sort_by(|left, right| (left.0.start_unix, &left.0.id).cmp(&(right.0.start_unix, &right.0.id)));
     let mut seen = HashSet::new();
     found.retain(|(event, _)| seen.insert(event.id.clone()));
@@ -557,7 +573,7 @@ pub fn get_player_events(settings: &Settings, request: &GetPlayerEvents) -> Resu
 impl PlayerEventView {
     /// The player view of one cached event, without its channels.
     fn of(event: &Event, fetched_at: Option<i64>) -> Self {
-        let two_sided = event.home.id != event.away.id;
+        let two_sided = event.home != event.away;
         Self {
             id: event.id.clone(),
             league: event.league.clone(),
@@ -1117,8 +1133,8 @@ pub fn get_match_report(settings: &Settings, request: &GetMatchReport) -> Result
 pub struct GetChannels {
     #[serde(default)]
     pub binding: Option<String>,
-    /// Skip this many channels of each binding; the next page of a truncated
-    /// answer.
+    /// Skip this many channels across all bindings, in binding order; the next
+    /// page of a truncated answer.
     #[serde(default)]
     pub offset: Option<usize>,
 }
@@ -1524,6 +1540,34 @@ fn cached_range(
                 }
                 _ => break,
             }
+        }
+    }
+    freshest.into_values().map(|(copy, _)| copy).collect()
+}
+
+/// The cached schedule games of the configured teams whose league is in `codes`,
+/// each with the time its schedule was fetched. A league configured only through
+/// `teams[]` has no scoreboard days, so its games come from here. An event listed
+/// by two schedules keeps the freshest copy.
+fn team_schedule_games(settings: &Settings, codes: &[String]) -> Vec<(Event, Option<i64>)> {
+    let mut lists: std::collections::BTreeMap<String, Vec<crate::model::Team>> = std::collections::BTreeMap::new();
+    for config in settings.teams() {
+        if codes.contains(&config.league) {
+            lists.entry(config.league.clone()).or_insert_with(|| cache::load_teams(&config.league).unwrap_or_default());
+        }
+    }
+    let (entries, _) = TeamCatalog::new(settings, lists).entries();
+    let mut freshest: crate::pipeline::Freshest<(Event, Option<i64>)> = std::collections::BTreeMap::new();
+    for entry in entries {
+        if !codes.contains(&entry.config.league) {
+            continue;
+        }
+        let Ok(Some((events, meta))) = crate::state::chunk::load_meta::<Vec<Event>>(&entry.schedule_key()) else {
+            continue;
+        };
+        let rank = (meta.fetched_at.unwrap_or(i64::MIN), 0);
+        for event in events {
+            crate::pipeline::keep_freshest(&mut freshest, event.id.clone(), rank, (event, meta.fetched_at));
         }
     }
     freshest.into_values().map(|(copy, _)| copy).collect()
@@ -3019,7 +3063,10 @@ mod tests {
         let mut nba_event = player_event("nba-1", NOW + 600);
         nba_event.league = "nba".to_string();
         nba_event.sport = "basketball".to_string();
-        cache::store("nba", 20261129, &[nba_event], cache::TTL_TODAY_SECS).expect("the day is cached");
+        let mut lakers = team("1", "Los Angeles Lakers");
+        lakers.league = "nba".to_string();
+        cache::store_teams("nba", &[lakers], cache::TTL_TEAM_INFO_SECS).expect("the team list is cached");
+        cache::store_team_schedule("nba", "1", &[nba_event], cache::TTL_SCHEDULE_SECS).expect("the schedule is cached");
         let settings = configured(r#"{"leagues":["nfl"],"teams":[{"league":"nba","team":"1"}]}"#);
 
         let all = player_query(&settings, r#"{"from":"2026-11-29","to":"2026-11-29"}"#);
@@ -3036,6 +3083,80 @@ mod tests {
             get_player_events(&settings, &refused).expect_err("a league code with a space is refused"),
             "`no pe` is not a league code"
         );
+    }
+
+    /// 2026-11-29T00:00:00Z, 01:00 in Berlin and 19:00 on the 28th in US Eastern.
+    const BERLIN_MIDNIGHT: i64 = 1_795_910_400;
+
+    fn nba_game(id: &str, start_unix: i64, state: StatusState) -> Event {
+        let mut game = event(id, start_unix, "nba");
+        game.sport = "basketball".to_string();
+        game.status.state = state;
+        game
+    }
+
+    fn event_ids(answer: &serde_json::Value) -> Vec<&str> {
+        answer["events"].as_array().expect("events").iter().filter_map(|event| event["id"].as_str()).collect()
+    }
+
+    #[test]
+    fn a_us_game_after_the_local_midnight_is_found_in_the_neighbouring_bucket() {
+        mock::reset();
+        mock::set_now(BERLIN_MIDNIGHT + 1800);
+        // ESPN files the game under the 28th (US Eastern); Berlin sees it on the 29th.
+        cache::store("nba", 20261128, &[nba_game("live-1", BERLIN_MIDNIGHT, StatusState::Live)], cache::TTL_TODAY_SECS)
+            .expect("the day is cached");
+        // Starts 2026-12-01 01:00 in Berlin, filed under the 30th: outside 29th..=30th.
+        cache::store(
+            "nba",
+            20261130,
+            &[nba_game("later-1", BERLIN_MIDNIGHT + 2 * 86_400, StatusState::Scheduled)],
+            cache::TTL_TODAY_SECS,
+        )
+        .expect("the day is cached");
+        let settings = configured(r#"{"leagues":["nba"],"timezone":"Europe/Berlin"}"#);
+
+        let answer = player_query(&settings, "{}");
+        assert_eq!(answer["from"], "2026-11-29");
+        assert_eq!(answer["to"], "2026-11-30");
+        assert_eq!(event_ids(&answer), ["live-1"]);
+
+        let live = player_query(&settings, r#"{"live_only":true}"#);
+        assert_eq!(event_ids(&live), ["live-1"]);
+    }
+
+    #[test]
+    fn a_team_only_league_is_answered_from_the_cached_team_schedule() {
+        mock::reset();
+        mock::set_now(NOW);
+        let mut lakers = team("13", "Los Angeles Lakers");
+        lakers.league = "nba".to_string();
+        cache::store_teams("nba", &[lakers], cache::TTL_TEAM_INFO_SECS).expect("the team list is cached");
+        let inside = nba_game("nba-in", NOW + 3600, StatusState::Scheduled);
+        let outside = nba_game("nba-out", NOW + 10 * 86_400, StatusState::Scheduled);
+        cache::store_team_schedule("nba", "13", &[inside, outside], cache::TTL_SCHEDULE_SECS)
+            .expect("the schedule is cached");
+        let settings = configured(r#"{"leagues":["nfl"],"teams":[{"league":"nba","team":"13"}]}"#);
+
+        assert_eq!(event_ids(&player_query(&settings, "{}")), ["nba-in"]);
+        assert_eq!(event_ids(&player_query(&settings, r#"{"league":"nba"}"#)), ["nba-in"]);
+        assert!(event_ids(&player_query(&settings, r#"{"league":"nfl"}"#)).is_empty());
+    }
+
+    #[test]
+    fn an_event_without_competitor_ids_keeps_both_sides() {
+        let mut fight = event("fight-1", NOW, "ufc");
+        fight.home = Team { name: "Mario Bautista".to_string(), ..Team::default() };
+        fight.away = Team { name: "Vinicius Oliveira".to_string(), ..Team::default() };
+        let view = serde_json::to_value(PlayerEventView::of(&fight, None)).expect("the view is json");
+        assert_eq!(view["home"]["name"], "Mario Bautista");
+        assert_eq!(view["away"]["name"], "Vinicius Oliveira");
+
+        let mut race = event("race-1", NOW, "f1");
+        race.home = Team { id: "event_9".to_string(), name: "Grand Prix".to_string(), ..Team::default() };
+        race.away = race.home.clone();
+        let view = serde_json::to_value(PlayerEventView::of(&race, None)).expect("the view is json");
+        assert!(view.get("home").is_none() && view.get("away").is_none(), "a single entry has no sides");
     }
 
     #[test]

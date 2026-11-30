@@ -430,16 +430,21 @@ fn check_form_actions(raw: Vec<RawFormAction>, field: &str, errors: &mut Errors)
     actions
 }
 
-/// Every form action names an entry of `ui.rpc_exports`.
+/// Every form action names an admin entry of `ui.rpc_exports`.
 fn check_form_action_rpcs(ui: &Ui, errors: &mut Errors) {
     for (field, sections) in [("ui.input_form", &ui.input_form), ("ui.output_form", &ui.output_form)] {
         for section in sections {
             for action in &section.actions {
-                if !ui.rpc_exports.iter().any(|export| export.name == action.rpc) {
-                    errors.push(format!(
+                match ui.rpc_exports.iter().find(|export| export.name == action.rpc) {
+                    Some(export) if export.audience == RpcAudience::Admin => {}
+                    Some(_) => errors.push(format!(
+                        "{field} `{}` action `{}`: rpc `{}` is exported to players, not to the admin UI",
+                        section.id, action.id, action.rpc
+                    )),
+                    None => errors.push(format!(
                         "{field} `{}` action `{}`: rpc `{}` is not declared in ui.rpc_exports",
                         section.id, action.id, action.rpc
-                    ));
+                    )),
                 }
             }
         }

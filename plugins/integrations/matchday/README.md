@@ -202,8 +202,8 @@ until the next task run caches it.
 
 `POST /api/v1/plugins/matchday/rpc/<method>`; the read methods are also MCP
 tools. Every read answer carries a `truncated` flag and, when it was cut, a
-`next_offset`; pass it back as `offset` for the next page (`get-channels` pages
-each binding's channels, `get-match-report` pages the streams).
+`next_offset`; pass it back as `offset` for the next page (`get-channels` pages one
+channel list across all bindings in order, `get-match-report` pages the streams).
 
 | Method | Kind | Answer |
 | --- | --- | --- |

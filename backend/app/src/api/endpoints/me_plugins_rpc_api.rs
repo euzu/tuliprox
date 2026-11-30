@@ -229,6 +229,7 @@ ui:
         bob: String,
         carol: String,
         rater: String,
+        filtered: String,
         _dir: TempDir,
         _plugins: TempDir,
         _data: TempDir,
@@ -292,10 +293,22 @@ ui:
         }
     }
 
+    /// A playlist user whose content filter hides the playlist group `Sports`.
+    fn filtered_credential() -> ProxyUserCredentialsDto {
+        ProxyUserCredentialsDto {
+            filter: Some(r#"Group != "Sports""#.to_string()),
+            ..credential("filtered", Some(true), None)
+        }
+    }
+
     /// A server state with the staged player plugin, one target `main` that
     /// consumes the enabled input `provider-a`, and users that differ only in the
     /// gates the route checks.
-    fn env(with_plugins: bool) -> Option<Env> {
+    fn env(with_plugins: bool) -> Option<Env> { env_with(with_plugins, true) }
+
+    /// The same state, with resource rewriting either left to the per-host output policy
+    /// (`resource_rewrite_disabled`) or applied to every resource URL.
+    fn env_with(with_plugins: bool, resource_rewrite_disabled: bool) -> Option<Env> {
         let wasm = fixture_wasm()?;
         let dir = TempDir::new().expect("storage dir");
         let plugins = TempDir::new().expect("plugins dir");
@@ -333,9 +346,15 @@ ui:
         };
         let web_ui =
             WebUiConfigDto { enabled: true, auth: Some(web_auth.clone()), user_ui_enabled: true, ..Default::default() };
+        let reverse_proxy = shared::model::ReverseProxyConfigDto {
+            resource_rewrite_disabled,
+            rewrite_secret: "test-secret".to_string(),
+            ..Default::default()
+        };
         let config = Config {
             storage_dir: dir.path().to_string_lossy().to_string(),
             web_ui: Some((&web_ui).into()),
+            reverse_proxy: Some((&reverse_proxy).into()),
             ..Default::default()
         };
         let state = create_test_app_state_with_plugins(config, system);
@@ -352,6 +371,16 @@ ui:
         }));
 
         let api_proxy_dto = ApiProxyConfigDto {
+            // The base URL the resource links of a rewritten logo are built on.
+            server: vec![shared::model::ApiProxyServerInfoDto {
+                name: "default".to_string(),
+                protocol: "http".to_string(),
+                host: "server.example".to_string(),
+                port: Some("8090".to_string()),
+                timezone: "UTC".to_string(),
+                message: String::new(),
+                path: None,
+            }],
             user: vec![TargetUserDto {
                 target: "main".to_string(),
                 credentials: vec![
@@ -359,6 +388,7 @@ ui:
                     credential("bob", None, None),
                     credential("carol", Some(true), Some(ClusterFlags::Vod)),
                     credential("rater", Some(true), None),
+                    filtered_credential(),
                 ],
             }],
             ..Default::default()
@@ -380,6 +410,7 @@ ui:
             bob: token("bob"),
             carol: token("carol"),
             rater: token("rater"),
+            filtered: token("filtered"),
             state,
             _dir: dir,
             _plugins: plugins,
@@ -392,6 +423,7 @@ ui:
         item_id: &'a str,
         virtual_id: u32,
         name: &'a str,
+        group: &'a str,
         logo: &'a str,
     }
 
@@ -418,6 +450,7 @@ ui:
         let mut tree = BPlusTree::new();
         for channel in channels {
             let mut item = live_item(channel.item_id, channel.virtual_id, channel.name);
+            item.header.group = channel.group.into();
             item.header.logo = channel.logo.into();
             let record: M3uPlaylistItem = (&item).into();
             tree.insert(channel.virtual_id, record);
@@ -516,7 +549,9 @@ ui:
                 item_id: &id,
                 virtual_id: 120_345,
                 name: "NFL: Lions @ Bears",
-                logo: "https://logo.invalid/nfl.png",
+                group: "Sports",
+                // A public destination is published as it is.
+                logo: "http://8.8.8.8/nfl.png",
             }],
         )
         .await;
@@ -540,7 +575,7 @@ ui:
                 "channel": {
                     "virtual_id": 120_345,
                     "name": "NFL: Lions @ Bears",
-                    "logo": "https://logo.invalid/nfl.png"
+                    "logo": "http://8.8.8.8/nfl.png"
                 }
             }])
         );
@@ -553,7 +588,7 @@ ui:
         let input_id = item_id("input", "provider-a", "team-DET");
         seed_playlist(
             &env.state,
-            &[ManagedChannel { item_id: &input_id, virtual_id: 7001, name: "DET Team TV", logo: "" }],
+            &[ManagedChannel { item_id: &input_id, virtual_id: 7001, name: "DET Team TV", group: "Sports", logo: "" }],
         )
         .await;
         let body = serde_json::json!({
@@ -607,7 +642,12 @@ ui:
 
     /// Writes one failover group with `members` as `(input name, input stream id)`, as the failover
     /// group assembly leaves it: the published playlist holds only the group channel.
-    fn write_failover_group(state: &AppState, group_vid: u32, members: &[(&str, &str)]) {
+    fn write_failover_group(
+        state: &AppState,
+        group_vid: u32,
+        members: &[(&str, &str)],
+        aliases: &[(VirtualId, VirtualId)],
+    ) {
         use shared::model::{FailoverGroupOrigin, FailoverGroupPolicy, VirtualId};
         use tuliprox_repository::{
             failover_group_repository::{FailoverGroupRecord, FailoverGroupStore, GroupMember},
@@ -643,7 +683,7 @@ ui:
         };
         let storage = get_target_storage_path(&state.app_config.config.load(), "main").expect("storage path");
         std::fs::create_dir_all(&storage).expect("storage dir");
-        FailoverGroupStore::write(&storage, std::slice::from_ref(&record), &[], None).expect("group store");
+        FailoverGroupStore::write(&storage, std::slice::from_ref(&record), aliases, None).expect("group store");
         state.playlists.bump_failover_group_generation("main");
     }
 
@@ -673,11 +713,12 @@ ui:
                 item_id: &representative,
                 virtual_id: 555,
                 name: "Group",
-                logo: "https://logo.invalid/group.png",
+                group: "Sports",
+                logo: "http://8.8.8.8/group.png",
             }],
         )
         .await;
-        write_failover_group(&env.state, 555, &[("provider-a", &representative), ("provider-a", &backup)]);
+        write_failover_group(&env.state, 555, &[("provider-a", &representative), ("provider-a", &backup)], &[]);
 
         let body = serde_json::json!({ "channels": [
             reference("target", "main", "event-1"),
@@ -686,7 +727,9 @@ ui:
         let (status, answer) = call_player_route(&env, &env.alice, &body).await;
 
         assert_eq!(status, StatusCode::OK);
-        let group_channel = serde_json::json!({ "channel": { "virtual_id": 555, "name": "Group", "logo": "https://logo.invalid/group.png" } });
+        let group_channel = serde_json::json!({
+            "channel": { "virtual_id": 555, "name": "Group", "logo": "http://8.8.8.8/group.png" }
+        });
         assert_eq!(answer["echo"]["channels"], serde_json::json!([group_channel, group_channel]));
     }
 
@@ -699,10 +742,10 @@ ui:
         // The representative is a provider channel, so the published group channel is not managed.
         seed_playlist(
             &env.state,
-            &[ManagedChannel { item_id: provider_item, virtual_id: 555, name: "Group", logo: "" }],
+            &[ManagedChannel { item_id: provider_item, virtual_id: 555, name: "Group", group: "Sports", logo: "" }],
         )
         .await;
-        write_failover_group(&env.state, 555, &[("provider-a", provider_item), ("provider-a", &managed)]);
+        write_failover_group(&env.state, 555, &[("provider-a", provider_item), ("provider-a", &managed)], &[]);
 
         let body = serde_json::json!({ "channels": [reference("target", "main", "event-1")] });
         let (status, answer) = call_player_route(&env, &env.alice, &body).await;
@@ -715,13 +758,160 @@ ui:
     }
 
     #[tokio::test]
+    async fn a_group_copy_under_an_alias_virtual_id_resolves_for_a_caller_who_cannot_see_the_primary_copy() {
+        let Some(env) = env(true) else { return };
+        enable_failover_groups(&env.state);
+        let managed = item_id("target", "main", "event-1");
+        // The group channel is published twice: in "Sports" and as a copy in "Featured".
+        seed_playlist(
+            &env.state,
+            &[
+                ManagedChannel { item_id: &managed, virtual_id: 555, name: "Group", group: "Sports", logo: "" },
+                ManagedChannel { item_id: &managed, virtual_id: 888, name: "Group", group: "Featured", logo: "" },
+            ],
+        )
+        .await;
+        write_failover_group(
+            &env.state,
+            555,
+            &[("provider-a", &managed)],
+            &[(VirtualId::new(888), VirtualId::new(555))],
+        );
+
+        let body = serde_json::json!({ "channels": [reference("target", "main", "event-1")] });
+        // A caller who sees both copies resolves the primary one.
+        let (status, answer) = call_player_route(&env, &env.alice, &body).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            answer["echo"]["channels"],
+            serde_json::json!([{ "channel": { "virtual_id": 555, "name": "Group" } }])
+        );
+
+        // The filtered caller sees only the alias copy, and that copy is what they play.
+        let (status, answer) = call_player_route(&env, &env.filtered, &body).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            answer["echo"]["channels"],
+            serde_json::json!([{ "channel": { "virtual_id": 888, "name": "Group" } }])
+        );
+    }
+
+    #[tokio::test]
+    async fn a_private_logo_is_published_through_this_instance() {
+        let Some(env) = env(true) else { return };
+        let id = item_id("target", "main", "event-1");
+        seed_playlist(
+            &env.state,
+            &[ManagedChannel {
+                item_id: &id,
+                virtual_id: 4242,
+                name: "Late",
+                group: "Sports",
+                logo: "http://192.168.1.20/icons/42.png",
+            }],
+        )
+        .await;
+
+        let body = serde_json::json!({ "channels": [reference("target", "main", "event-1")] });
+        let (status, answer) = call_player_route(&env, &env.alice, &body).await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            answer["echo"]["channels"],
+            serde_json::json!([{ "channel": {
+                "virtual_id": 4242,
+                "name": "Late",
+                "logo": "http://server.example:8090/resource/live/alice/pass/4242/logo"
+            } }])
+        );
+    }
+
+    #[tokio::test]
+    async fn resource_rewriting_publishes_every_logo_through_this_instance() {
+        let Some(env) = env_with(true, false) else { return };
+        let id = item_id("target", "main", "event-1");
+        seed_playlist(
+            &env.state,
+            &[ManagedChannel {
+                item_id: &id,
+                virtual_id: 4242,
+                name: "Public",
+                group: "Sports",
+                // A public destination is rewritten too while resource rewriting is enabled.
+                logo: "http://8.8.8.8/icon.png",
+            }],
+        )
+        .await;
+
+        let body = serde_json::json!({ "channels": [reference("target", "main", "event-1")] });
+        let (status, answer) = call_player_route(&env, &env.alice, &body).await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            answer["echo"]["channels"],
+            serde_json::json!([{ "channel": {
+                "virtual_id": 4242,
+                "name": "Public",
+                "logo": "http://server.example:8090/resource/live/alice/pass/4242/logo"
+            } }])
+        );
+    }
+
+    #[tokio::test]
+    async fn a_logo_the_player_must_not_fetch_is_omitted() {
+        let Some(env) = env(true) else { return };
+        let blocked = item_id("target", "main", "event-1");
+        let internal = item_id("target", "main", "event-2");
+        seed_playlist(
+            &env.state,
+            &[
+                ManagedChannel {
+                    item_id: &blocked,
+                    virtual_id: 4242,
+                    name: "Blocked",
+                    group: "Sports",
+                    // A loopback destination is blocked by the output policy.
+                    logo: "http://127.0.0.1/icons/42.png",
+                },
+                ManagedChannel {
+                    item_id: &internal,
+                    virtual_id: 4343,
+                    name: "Internal",
+                    group: "Sports",
+                    // A media-server image reference is internal.
+                    logo: "media-server://image/plex/server/42",
+                },
+            ],
+        )
+        .await;
+
+        let body = serde_json::json!({ "channels": [
+            reference("target", "main", "event-1"),
+            reference("target", "main", "event-2"),
+        ] });
+        let (status, answer) = call_player_route(&env, &env.alice, &body).await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            answer["echo"]["channels"],
+            serde_json::json!([
+                { "channel": { "virtual_id": 4242, "name": "Blocked" } },
+                { "channel": { "virtual_id": 4343, "name": "Internal" } },
+            ])
+        );
+    }
+
+    #[tokio::test]
     async fn enabling_failover_groups_rebuilds_the_channel_index() {
         let Some(env) = env(true) else { return };
         let managed = item_id("target", "main", "event-1");
         // The channel is published under its own virtual id, and the store already knows its group.
-        seed_playlist(&env.state, &[ManagedChannel { item_id: &managed, virtual_id: 777, name: "Member", logo: "" }])
-            .await;
-        write_failover_group(&env.state, 555, &[("provider-a", &managed)]);
+        seed_playlist(
+            &env.state,
+            &[ManagedChannel { item_id: &managed, virtual_id: 777, name: "Member", group: "Sports", logo: "" }],
+        )
+        .await;
+        write_failover_group(&env.state, 555, &[("provider-a", &managed)], &[]);
         let body = serde_json::json!({ "channels": [reference("target", "main", "event-1")] });
 
         // Failover groups are off: the channel keeps its own virtual id.
@@ -779,8 +969,11 @@ ui:
             }));
         }
         let id = item_id("input", "main", "team-DET");
-        seed_playlist(&env.state, &[ManagedChannel { item_id: &id, virtual_id: 7001, name: "DET Team TV", logo: "" }])
-            .await;
+        seed_playlist(
+            &env.state,
+            &[ManagedChannel { item_id: &id, virtual_id: 7001, name: "DET Team TV", group: "Sports", logo: "" }],
+        )
+        .await;
 
         let body = serde_json::json!({ "channels": [reference("input", "main", "team-DET")] });
         let (status, answer) = call_player_route(&env, &env.alice, &body).await;
@@ -805,7 +998,11 @@ ui:
         let answer: serde_json::Value = serde_json::from_slice(&answer).expect("json");
         assert_eq!(answer["echo"]["channels"], serde_json::json!([]));
 
-        seed_playlist(&env.state, &[ManagedChannel { item_id: &id, virtual_id: 4242, name: "Late", logo: "" }]).await;
+        seed_playlist(
+            &env.state,
+            &[ManagedChannel { item_id: &id, virtual_id: 4242, name: "Late", group: "Sports", logo: "" }],
+        )
+        .await;
         let (status, _, answer) =
             send(player_router(&env.state), "POST", "/api/v1/me/plugins/ui-demo/rpc/echo", Some(&env.alice), &body)
                 .await;

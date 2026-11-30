@@ -558,6 +558,9 @@ pub fn assign_numbers(
     }
 
     let mut placed_by_index: BTreeMap<usize, i64> = BTreeMap::new();
+    // External numbers plus every number an earlier lane placed or committed as an
+    // anchor; an anchor whose old number is in here is no longer an anchor.
+    let mut taken: BTreeSet<i64> = occupied.clone();
     let mut unplaced_indices: Vec<usize> = Vec::new();
     let lanes: Vec<Lane> = resolver.lanes().to_vec();
     for lane in &lanes {
@@ -578,19 +581,20 @@ pub fn assign_numbers(
                 start,
                 end,
                 &mut used,
-                occupied,
+                &taken,
             )
         } else {
             place_compact(&lane_entries, start, end, &mut used)
         };
         if sticky {
             for (position, entry) in lane_entries.iter().enumerate() {
-                if is_anchor(entry, start, end, occupied) {
+                if is_anchor(entry, start, end, &taken) {
                     if let (Some(original), Some(number)) = (indices.get(position), entry.old_number) {
                         // A number this lane's placement already handed out stays with
                         // that channel; two channels never share a number.
                         if !placed_by_index.values().any(|held| *held == number) {
                             placed_by_index.insert(*original, number);
+                            taken.insert(number);
                         }
                     }
                 }
@@ -599,6 +603,7 @@ pub fn assign_numbers(
         for entry_placed in placed {
             if let Some(original) = indices.get(entry_placed.index) {
                 placed_by_index.insert(*original, entry_placed.number);
+                taken.insert(entry_placed.number);
             }
         }
         let leftover: Vec<usize> = leftover_indices.iter().filter_map(|index| indices.get(*index).copied()).collect();
@@ -614,7 +619,7 @@ pub fn assign_numbers(
                 let default_end = lane_end(settings, default);
                 for index in &leftover {
                     if let Some(entry) = entries.get(*index) {
-                        if is_anchor(entry, default.start, default_end, occupied) {
+                        if is_anchor(entry, default.start, default_end, &taken) {
                             if let Some(number) = entry.old_number {
                                 used.insert(number);
                             }
@@ -1115,6 +1120,40 @@ mod tests {
             away_team: format!("Away {id}"),
             ..NumberingChannel::default()
         }
+    }
+
+    #[test]
+    fn an_overflowed_anchor_whose_number_an_earlier_lane_took_is_placed_on_a_free_number() {
+        let mut settings = NumberingSettings {
+            stability: StabilityMode::Gap,
+            gap_size: 3,
+            range_start: 101,
+            ..NumberingSettings::default()
+        };
+        let mut nba = league_pin("nba", "basketball", 104);
+        nba.end = Some(106);
+        let mut nfl = league_pin("nfl", "football", 200);
+        nfl.end = Some(200);
+        settings.pins = vec![nba, nfl];
+
+        let base = ts("2026-09-13T15:00:00Z").expect("the base time parses");
+        let mut previous: BTreeMap<String, PreviousNumber> = BTreeMap::new();
+        for (id, number) in [("n1", 200), ("n2", 104)] {
+            previous.insert(id.to_string(), PreviousNumber { number: Some(number), locked: true });
+        }
+        let channels = vec![
+            plain("n1", base, "football", "nfl"),
+            plain("n2", base + 600, "football", "nfl"),
+            plain("a1", base + 1200, "basketball", "nba"),
+        ];
+
+        let outcome = assign_numbers(&settings, &channels, &previous, &BTreeSet::new(), false);
+        let numbers: BTreeMap<&str, i64> =
+            outcome.assignments.iter().map(|assignment| (assignment.id.as_str(), assignment.number)).collect();
+        assert!(outcome.unplaced.is_empty(), "nobody is left unnumbered: {:?}", outcome.unplaced);
+        assert_eq!(numbers.get("a1"), Some(&104));
+        assert_eq!(numbers.get("n1"), Some(&200));
+        assert_eq!(numbers.get("n2"), Some(&101));
     }
 
     #[test]

@@ -208,19 +208,19 @@ impl CatalogEntry {
 }
 
 /// The catalog the origin advertises. An explicit JSON catalog declares the markers; otherwise
-/// every `--markers` entry gets the legacy `Test channel <marker>` shape.
+/// every `--markers` entry gets the legacy `Test channel <marker>` shape. An empty catalog is a
+/// valid origin without live channels (a VOD-only scenario declares `channels: {}`).
 fn parse_catalog(json: Option<&str>, markers: &mut Vec<u32>) -> Result<Vec<CatalogEntry>, TestkitError> {
-    let catalog: Vec<CatalogEntry> = match json {
-        Some(json) => serde_json::from_str(json)
-            .map_err(|error| TestkitError::Configuration(format!("origin catalog is not valid JSON: {error}")))?,
-        None => markers.iter().copied().map(CatalogEntry::default_for).collect(),
+    let Some(json) = json else {
+        markers.sort_unstable();
+        markers.dedup();
+        return Ok(markers.iter().copied().map(CatalogEntry::default_for).collect());
     };
+    let catalog: Vec<CatalogEntry> = serde_json::from_str(json)
+        .map_err(|error| TestkitError::Configuration(format!("origin catalog is not valid JSON: {error}")))?;
     let mut declared: Vec<u32> = catalog.iter().map(|entry| entry.marker).collect();
     declared.sort_unstable();
     declared.dedup();
-    if declared.is_empty() {
-        return Err(TestkitError::Configuration("origin catalog requires at least one entry".to_owned()));
-    }
     markers.clone_from(&declared);
     Ok(catalog)
 }
@@ -4959,6 +4959,20 @@ mod tests {
         state.origin_started = started_ago(9_000);
         assert_eq!(manifest_media_sequence(&state, "acc-a").await, 2, "a frozen account keeps its sequence");
         assert_eq!(manifest_media_sequence(&state, "acc-b").await, 4, "other accounts keep advancing");
+    }
+
+    #[test]
+    fn an_origin_without_markers_or_catalog_has_no_live_channels() {
+        let mut markers = Vec::new();
+        assert_eq!(parse_catalog(None, &mut markers).map(|catalog| catalog.len()).ok(), Some(0));
+        assert_eq!(markers, Vec::<u32>::new());
+        let mut markers = vec![5];
+        assert_eq!(parse_catalog(Some("[]"), &mut markers).map(|catalog| catalog.len()).ok(), Some(0));
+        assert_eq!(markers, Vec::<u32>::new(), "an empty catalog declares no markers");
+        let mut markers = vec![5, 3, 5];
+        let catalog = parse_catalog(None, &mut markers).expect("the legacy markers build a catalog");
+        assert_eq!(catalog.iter().map(|entry| entry.marker).collect::<Vec<_>>(), [3, 5]);
+        assert_eq!(markers, [3, 5]);
     }
 
     #[tokio::test]

@@ -1071,7 +1071,9 @@ fn scan(config: &PluginsConfig, runtime: &Runtime, shared: &Shared, bundled_dir:
         return Some(Scan { plugins: Vec::new(), kept: HashSet::new() });
     }
     let search_dirs = config.search_directories();
-    let bundled_dir = bundled_dir.filter(|bundled| search_dirs.iter().any(|dir| Path::new(dir) == *bundled));
+    // The bundled directory counts only while it is not the mutable directory installs and uploads go
+    // to: a plugin found there changed like any other installed plugin and needs approval again.
+    let bundled_dir = bundled_dir.filter(|bundled| *bundled != Path::new(&config.directory));
     let mut candidates_map = std::collections::BTreeMap::new();
     for dir_str in search_dirs {
         let directory = Path::new(dir_str);
@@ -1881,6 +1883,40 @@ mod tests {
         assert_eq!(updated["bundled-demo"], expected_bundled_pin);
         assert_eq!(updated["user-demo"], user_pin);
         assert_eq!(updated["override-demo"], override_pin);
+    }
+
+    #[test]
+    fn a_changed_wasm_in_the_mutable_bundled_directory_goes_pending() {
+        let fixture = Fixture::new();
+        // The operator configured the image's bundled directory as the mutable plugins directory, so
+        // installs and uploads land in it. What is found there changed like any installed plugin.
+        let directory = tempfile::tempdir().unwrap();
+        let component_v1 = minimal_lifecycle_component();
+        let mut component_v2 = component_v1.clone();
+        component_v2.extend_from_slice(&[0x00, 0x03, 0x01, b'x', 0x00]);
+        let text =
+            concat!("id: installed\nname: Demo\nversion: 0.1.0\napi_version: 1\n", "capabilities:\n  storage: true\n");
+        plugin_dir(directory.path(), "installed", text, Some(component_v1.as_slice()));
+        let mut pins = Approvals::new();
+        pins.insert("installed".into(), pin(component_v1.as_slice(), &["storage"]));
+        write_approvals(&fixture.approvals_file(), &pins).unwrap();
+
+        let cfg = PluginsConfig {
+            enabled: true,
+            directory: directory.path().to_string_lossy().to_string(),
+            directories: vec![directory.path().to_string_lossy().to_string()],
+            plugins: vec![entry("installed", true, 100)],
+            ..PluginsConfig::default()
+        };
+
+        let registry = fixture.registry_with_bundled_dir(&cfg, directory.path());
+        assert_eq!(record_of(&registry, "installed").state(), PluginState::Enabled);
+
+        fs::write(directory.path().join("installed").join(WASM_FILE), &component_v2).unwrap();
+        registry.reload(&cfg);
+
+        assert_eq!(record_of(&registry, "installed").state(), PluginState::PendingApproval);
+        assert_eq!(read_approvals(&fixture.approvals_file())["installed"], pin(component_v1.as_slice(), &["storage"]));
     }
 
     #[test]

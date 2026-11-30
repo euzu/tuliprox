@@ -24,11 +24,15 @@
 //!
 //! The lookup index (`managed item id -> the published copies of that channel`) is
 //! built on first use and cached on a `PlaylistStorageState` per target. An entry
-//! is valid only for the playlist generation and the failover-group setting it was
-//! built from, so a rewritten playlist never serves a stale index, and a target
-//! that is deleted or dropped from the memory cache loses its index with its
-//! playlist. A builder that started before a publication cannot replace the index
-//! of the newer generation.
+//! is valid only for the playlist generation, the failover-group setting and the
+//! item index epoch it was built from, so a rewritten playlist never serves a stale
+//! index, and a target that is deleted or dropped from the memory cache loses its
+//! index with its playlist. A builder that started before an invalidation cannot
+//! publish its stale index: the epoch it read is no longer the current one.
+//!
+//! A resolved channel carries the logo the target's own output publishes for it:
+//! the target's Xtream mapping decides whether the URL reaches the player as it is,
+//! through this instance, or not at all.
 //!
 //! The index reads one view of the target: the Xtream view when the target has
 //! one, else its M3U view, from the memory cache and from disk alike. A target
@@ -53,10 +57,13 @@ use crate::{
     repository::{iter_raw_m3u_target_playlist, iter_raw_xtream_target_playlist, ItemIndexKey, TargetItemIndex},
 };
 use axum::http::StatusCode;
-use shared::model::{PlaylistItem, TargetType, VirtualId, XtreamCluster, MANAGED_CHANNEL_ID_PREFIX};
+use shared::model::{
+    PlaylistItem, PlaylistItemType, TargetType, VirtualId, XtreamCluster, XtreamMappingOptions, XtreamPlaylistItem,
+    MANAGED_CHANNEL_ID_PREFIX,
+};
 use std::{collections::HashMap, sync::Arc};
 use tokio_stream::StreamExt;
-use tuliprox_core::model::ProxyUserCredentials;
+use tuliprox_core::{model::ProxyUserCredentials, utils::prepare_xtream_resource_hosts};
 
 /// Longest JSON nesting a reference is resolved at; a reference deeper than this
 /// fails the call instead of leaking an unresolved object.
@@ -64,6 +71,10 @@ const MAX_REF_DEPTH: usize = 32;
 
 /// Most references one answer may carry.
 const MAX_CHANNEL_REFS: usize = 2000;
+
+/// Scheme of an image reference a media-server input owns. A player never fetches one itself, so
+/// the answer carries no logo for it.
+const MEDIA_SERVER_URI_PREFIX: &str = "media-server://";
 
 const REF_KEY: &str = "managed_channel_ref";
 const CHANNEL_KEY: &str = "channel";
@@ -105,8 +116,10 @@ pub(in crate::api) async fn resolve_channel_refs(
     }
     let index = managed_index(app_state, &api_user.target).await?;
     let allowed = allowed_bindings(app_state, &api_user.target);
-    let mut ctx = WalkCtx { plugin_id, index: &index, allowed: &allowed, user: &api_user.user, refs: 0 };
-    let resolved = resolve_value(value, 0, false, &mut ctx)?;
+    let output = LogoOutput::for_target(app_state, &api_user.user, &api_user.target);
+    let mut ctx =
+        WalkCtx { plugin_id, index: &index, allowed: &allowed, user: &api_user.user, output: output.as_ref(), refs: 0 };
+    let resolved = resolve_value(value, 0, false, &mut ctx).await?;
     match resolved {
         Some(value) => Ok(value.to_string()),
         // The root itself is never an array element, so this cannot happen.
@@ -180,9 +193,13 @@ fn is_managed_id(id: &str) -> bool {
 /// The caller's target index, from the cache when it was built for the playlist a
 /// reader loads now.
 async fn managed_index(app_state: &AppState, target: &ConfigTarget) -> Result<Arc<TargetItemIndex>, RefFailure> {
+    // The epoch is read first: a build that started before an invalidation must not publish, and
+    // the epoch that belongs to the generation read right after it is the one this build records.
+    let epoch = app_state.playlists.item_index_epoch(&target.name);
     let key = ItemIndexKey {
         generation: app_state.playlists.failover_group_generation(&target.name),
         failover_groups: tuliprox_repository::target_stream_item::failover_groups_enabled(target),
+        epoch,
     };
     if let Some(index) = app_state.playlists.item_index(&target.name, key) {
         return Ok(index);
@@ -286,6 +303,14 @@ async fn failover_groups(app_state: &AppState, target: &ConfigTarget, enabled: b
             groups.group_members.insert(group_vid, managed_members);
         }
     }
+    // A copy of the group channel in another playlist group is published under an alias virtual id
+    // and stands in for the same members, so a caller whose filter hides the primary copy still
+    // resolves the channel it can see.
+    for (alias_vid, group_vid) in &data.aliases {
+        if let Some(managed_members) = groups.group_members.get(&group_vid.get()).cloned() {
+            groups.group_members.insert(alias_vid.get(), managed_members);
+        }
+    }
     groups
 }
 
@@ -335,18 +360,64 @@ fn push_copy(index: &mut TargetItemIndex, id: &str, item: PlaylistItem) {
     copies.insert(position, item);
 }
 
+/// How a logo of the caller's target reaches a player: the target's own Xtream output mapping.
+///
+/// The mapping decides what a client may fetch. A provably public destination is published as it
+/// is, a private one through this instance, and a blocked one not at all. A target without Xtream
+/// output publishes no logo, because no mapping can prove a destination is safe to hand out.
+struct LogoOutput {
+    options: XtreamMappingOptions,
+}
+
+impl LogoOutput {
+    /// The output mapping of `target` for `user`, `None` when the target has no Xtream output or the
+    /// mapping has no server base URL to build a resource link from.
+    fn for_target(app_state: &AppState, user: &ProxyUserCredentials, target: &ConfigTarget) -> Option<Self> {
+        let output = target.get_xtream_output()?;
+        let options = crate::model::xtream_mapping_option_from_target_options(
+            target,
+            output,
+            &app_state.app_config,
+            user,
+            app_state.get_encrypt_secret(),
+        )
+        .ok()?;
+        Some(Self { options })
+    }
+
+    /// The logo to publish for one resolved channel, `None` when there is none to publish.
+    async fn logo(&self, item: &PlaylistItem) -> Option<String> {
+        let logo = item.header.logo.as_ref();
+        if logo.is_empty() || logo.starts_with(MEDIA_SERVER_URI_PREFIX) {
+            return None;
+        }
+        // Classifies the destinations of the item once, so the mapping below needs no name lookup.
+        prepare_xtream_resource_hosts(&XtreamPlaylistItem::from(item), &self.options).await;
+        let url = self.options.get_resource_url(
+            XtreamCluster::Live,
+            PlaylistItemType::Live,
+            item.header.virtual_id,
+            logo,
+            "logo",
+        );
+        (!url.is_empty()).then_some(url)
+    }
+}
+
 struct WalkCtx<'a> {
     plugin_id: &'a str,
     index: &'a TargetItemIndex,
     allowed: &'a [(&'static str, String)],
     user: &'a ProxyUserCredentials,
+    /// The output that publishes the logo of a resolved channel, absent when no output can.
+    output: Option<&'a LogoOutput>,
     refs: usize,
 }
 
 impl WalkCtx<'_> {
     /// The `channel` object for one reference, `None` when it does not resolve
     /// for this caller.
-    fn resolve(&self, reference: &serde_json::Value) -> Option<serde_json::Value> {
+    async fn resolve(&self, reference: &serde_json::Value) -> Option<serde_json::Value> {
         let reference = reference.as_object()?;
         let destination = reference.get("destination")?.as_str()?;
         let name = reference.get("name")?.as_str()?;
@@ -363,17 +434,22 @@ impl WalkCtx<'_> {
         let mut resolved = serde_json::Map::with_capacity(3);
         resolved.insert("virtual_id".to_string(), serde_json::Value::from(item.header.virtual_id.get()));
         resolved.insert("name".to_string(), serde_json::Value::String(item.header.get_name().to_string()));
-        let logo = item.header.logo.as_ref();
-        if !logo.is_empty() {
-            resolved.insert("logo".to_string(), serde_json::Value::String(logo.to_string()));
+        if let Some(logo) = self.logo(item).await {
+            resolved.insert("logo".to_string(), serde_json::Value::String(logo));
         }
         Some(serde_json::Value::Object(resolved))
+    }
+
+    /// The logo of `item` as the caller's own output publishes it, `None` when there is none.
+    async fn logo(&self, item: &PlaylistItem) -> Option<String> {
+        let output = self.output.as_ref()?;
+        output.logo(item).await
     }
 }
 
 /// Rebuilds `value` with every reference replaced. `None` means the value is an
 /// array element whose reference did not resolve and must be dropped.
-fn resolve_value(
+async fn resolve_value(
     value: serde_json::Value,
     depth: usize,
     in_array: bool,
@@ -383,7 +459,7 @@ fn resolve_value(
         serde_json::Value::Array(items) => {
             let mut kept = Vec::with_capacity(items.len());
             for item in items {
-                if let Some(item) = resolve_value(item, depth + 1, true, ctx)? {
+                if let Some(item) = Box::pin(resolve_value(item, depth + 1, true, ctx)).await? {
                     kept.push(item);
                 }
             }
@@ -395,7 +471,7 @@ fn resolve_value(
                 if ctx.refs > MAX_CHANNEL_REFS || depth > MAX_REF_DEPTH {
                     return Err((StatusCode::BAD_GATEWAY, "too_many_channel_refs"));
                 }
-                match ctx.resolve(&reference) {
+                match ctx.resolve(&reference).await {
                     Some(channel) => {
                         map.insert(CHANNEL_KEY.to_string(), channel);
                     }
@@ -407,7 +483,7 @@ fn resolve_value(
             }
             let mut out = serde_json::Map::with_capacity(map.len());
             for (key, member) in map {
-                if let Some(member) = resolve_value(member, depth + 1, false, ctx)? {
+                if let Some(member) = Box::pin(resolve_value(member, depth + 1, false, ctx)).await? {
                     out.insert(key, member);
                 }
             }
@@ -435,20 +511,20 @@ mod tests {
     }
 
     /// A walk over `value` with one allowed target binding and one indexed item.
-    fn walk(value: serde_json::Value, indexed: Vec<PlaylistItem>) -> Result<serde_json::Value, RefFailure> {
-        walk_as(value, indexed, &ProxyUserCredentials::default())
+    async fn walk(value: serde_json::Value, indexed: Vec<PlaylistItem>) -> Result<serde_json::Value, RefFailure> {
+        walk_as(value, indexed, &ProxyUserCredentials::default()).await
     }
 
     /// A walk over `value` for `user`.
-    fn walk_as(
+    async fn walk_as(
         value: serde_json::Value,
         indexed: Vec<PlaylistItem>,
         user: &ProxyUserCredentials,
     ) -> Result<serde_json::Value, RefFailure> {
         let allowed = vec![("target", "main".to_string())];
         let index = index_items(indexed, &FailoverGroups::default());
-        let mut ctx = WalkCtx { plugin_id: "demo", index: &index, allowed: &allowed, user, refs: 0 };
-        Ok(resolve_value(value, 0, false, &mut ctx)?.unwrap_or(serde_json::Value::Null))
+        let mut ctx = WalkCtx { plugin_id: "demo", index: &index, allowed: &allowed, user, output: None, refs: 0 };
+        Ok(resolve_value(value, 0, false, &mut ctx).await?.unwrap_or(serde_json::Value::Null))
     }
 
     fn reference(id: &str) -> serde_json::Value {
@@ -470,12 +546,13 @@ mod tests {
         assert!(!is_managed_id("provider:1"));
     }
 
-    #[test]
-    fn a_resolved_reference_replaces_the_member_and_an_unresolved_one_is_removed() {
+    #[tokio::test]
+    async fn a_resolved_reference_replaces_the_member_and_an_unresolved_one_is_removed() {
         let resolved = walk(
             serde_json::json!([{ "a": 1, "managed_channel_ref": reference("known")["managed_channel_ref"].clone() }]),
             vec![managed_item("known", 77)],
         )
+        .await
         .unwrap();
         assert_eq!(resolved, serde_json::json!([{ "a": 1, "channel": { "virtual_id": 77, "name": "Channel" } }]));
 
@@ -488,32 +565,33 @@ mod tests {
             ]),
             vec![managed_item("known", 77)],
         )
+        .await
         .unwrap();
         assert_eq!(dropped, serde_json::json!([{ "a": 2 }]));
-        let nulled = walk(reference("unknown"), vec![managed_item("known", 77)]).unwrap();
+        let nulled = walk(reference("unknown"), vec![managed_item("known", 77)]).await.unwrap();
         assert_eq!(nulled, serde_json::json!({ "channel": null }));
     }
 
-    #[test]
-    fn a_failed_walk_keeps_the_count_and_depth_caps() {
+    #[tokio::test]
+    async fn a_failed_walk_keeps_the_count_and_depth_caps() {
         let too_many: Vec<serde_json::Value> =
             (0..=MAX_CHANNEL_REFS).map(|_| reference("known")["managed_channel_ref"].clone()).collect();
         // Each element is the bare reference object, the shape a plugin writes.
         let too_many: Vec<serde_json::Value> =
             too_many.into_iter().map(|inner| serde_json::json!({ "managed_channel_ref": inner })).collect();
-        let refused = walk(serde_json::Value::Array(too_many), vec![managed_item("known", 7)]).unwrap_err();
+        let refused = walk(serde_json::Value::Array(too_many), vec![managed_item("known", 7)]).await.unwrap_err();
         assert_eq!(refused, (StatusCode::BAD_GATEWAY, "too_many_channel_refs"));
 
         let mut deep = reference("known");
         for _ in 0..=MAX_REF_DEPTH {
             deep = serde_json::json!([deep]);
         }
-        let refused = walk(deep, vec![managed_item("known", 7)]).unwrap_err();
+        let refused = walk(deep, vec![managed_item("known", 7)]).await.unwrap_err();
         assert_eq!(refused, (StatusCode::BAD_GATEWAY, "too_many_channel_refs"));
 
         // Exactly at the caps is fine: MAX_CHANNEL_REFS references at MAX_REF_DEPTH - 1.
         let at_cap: Vec<serde_json::Value> = (0..MAX_CHANNEL_REFS).map(|_| reference("known")).collect();
-        let resolved = walk(serde_json::Value::Array(at_cap), vec![managed_item("known", 7)]).unwrap();
+        let resolved = walk(serde_json::Value::Array(at_cap), vec![managed_item("known", 7)]).await.unwrap();
         assert_eq!(resolved.as_array().map(Vec::len), Some(MAX_CHANNEL_REFS));
     }
 
@@ -534,8 +612,8 @@ mod tests {
         assert_eq!(copies[0].header.get_name().as_ref(), "Group");
     }
 
-    #[test]
-    fn a_copy_the_filter_denies_does_not_hide_a_visible_copy() {
+    #[tokio::test]
+    async fn a_copy_the_filter_denies_does_not_hide_a_visible_copy() {
         let id = tuliprox_plugins::managed_item_id("demo", "target", "main", "any").expect("id");
         let mut denied = item(&id, 100, "Sports", "");
         denied.header.group = "Sports".into();
@@ -546,7 +624,7 @@ mod tests {
         user.t_filter =
             Some(Arc::new(shared::foundation::get_filter(r#"Group != "Sports""#, None).expect("filter parses")));
 
-        let resolved = walk_as(reference("any"), vec![denied, allowed], &user).expect("walk");
+        let resolved = walk_as(reference("any"), vec![denied, allowed], &user).await.expect("walk");
 
         assert_eq!(resolved["channel"]["virtual_id"], serde_json::json!(200), "the visible copy is used");
         assert_eq!(resolved["channel"]["name"], serde_json::json!("Featured"));

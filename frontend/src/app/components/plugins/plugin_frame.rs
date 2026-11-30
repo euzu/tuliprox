@@ -19,7 +19,7 @@ use crate::{
     services::{plugin_slot_id, PluginUiService, ToastType, ToastrService, TokenBucket},
 };
 use serde_json::{json, Map, Value};
-use shared::model::{PluginSlotDto, PluginUiDto};
+use shared::model::{PluginRpcAudienceDto, PluginSlotDto, PluginUiDto};
 use std::{
     cell::RefCell,
     collections::{BTreeMap, HashSet},
@@ -356,6 +356,17 @@ fn message_data(event: &MessageEvent) -> Option<Value> {
     serde_json::from_str(&text).ok()
 }
 
+/// The rpc methods a plugin UI frame may call. A frame runs in the admin UI, so only the admin
+/// exports are callable; a player export is answered by the player route alone.
+fn frame_rpc_exports(plugin: &PluginUiDto) -> Vec<&str> {
+    plugin
+        .rpc_exports
+        .iter()
+        .filter(|export| export.audience == PluginRpcAudienceDto::Admin)
+        .map(|export| export.name.as_str())
+        .collect()
+}
+
 /// The handler of the window `message` listener: source check, shape check,
 /// then dispatch over the closed set of frame messages.
 fn on_frame_message(ctx: &FrameCtx, event: &MessageEvent) {
@@ -376,7 +387,7 @@ fn on_frame_message(ctx: &FrameCtx, event: &MessageEvent) {
             let payload_bytes = serde_json::to_string(&payload).map_or(usize::MAX, |text| text.len());
             let (plugin, admission) = {
                 let plugin = Rc::clone(&ctx.inputs.borrow().plugin);
-                let exports: Vec<&str> = plugin.rpc_exports.iter().map(|export| export.name.as_str()).collect();
+                let exports = frame_rpc_exports(&plugin);
                 let admission =
                     ctx.runtime.borrow_mut().admit_rpc(&exports, id, &method, payload_bytes, js_sys::Date::now());
                 (plugin, admission)
@@ -872,5 +883,45 @@ mod tests {
     fn the_iframe_is_sandboxed_without_same_origin() {
         assert_eq!(FRAME_SANDBOX, "allow-scripts");
         assert!(!FRAME_SANDBOX.contains("same-origin"));
+    }
+
+    #[test]
+    fn a_frame_admits_admin_exports_only() {
+        let export = |name: &str, audience: PluginRpcAudienceDto| shared::model::PluginRpcExportDto {
+            name: name.to_string(),
+            kind: shared::model::PluginRpcKindDto::Read,
+            mcp: false,
+            audience,
+            description: None,
+        };
+        let plugin = PluginUiDto {
+            id: "demo".to_string(),
+            name: "Demo".to_string(),
+            version: "1.0.0".to_string(),
+            state: shared::model::PluginStateDto::Enabled,
+            failure: None,
+            locales: vec!["en".to_string()],
+            config_section: false,
+            config_extensions: Vec::new(),
+            config_tab: None,
+            input_form: Vec::new(),
+            output_form: Vec::new(),
+            input_tile: None,
+            output_tile: None,
+            contributions: Vec::new(),
+            rpc_exports: vec![
+                export("counter", PluginRpcAudienceDto::Admin),
+                export("events", PluginRpcAudienceDto::Player),
+            ],
+        };
+
+        let exports = frame_rpc_exports(&plugin);
+
+        assert_eq!(exports, ["counter"], "a player export is not callable from an admin frame");
+        let mut runtime = FrameRuntime::new(0.0);
+        assert_eq!(
+            runtime.admit_rpc(&exports, 1, "events", 1, 0.0),
+            RpcAdmission::Reject { status: 404, error: "unknown rpc method" }
+        );
     }
 }

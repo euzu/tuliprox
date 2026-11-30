@@ -691,6 +691,22 @@ fn form_actions_need_an_id_a_title_and_a_declared_rpc() {
     assert!(parse(&section("{ id: check, title: Check, rpc: check-channel }")).is_ok());
 }
 
+#[test]
+fn a_form_action_cannot_name_a_player_export() {
+    let section = |field: &str, audience: &str| {
+        with(&format!(
+            "hooks: [rpc.call]\nui:\n  rpc_exports: [{{ name: check-channel, kind: read{audience} }}]\n  {field}:\n    - {{ id: main, schema: forms/a.json, actions: [{{ id: check, title: Check, rpc: check-channel }}] }}\n"
+        ))
+    };
+    for field in ["input_form", "output_form"] {
+        assert_problem(
+            &section(field, ", audience: player, input_schema: rpc/in.json"),
+            "rpc `check-channel` is exported to players, not to the admin UI",
+        );
+        assert!(parse(&section(field, "")).is_ok(), "an admin export stays usable: {field}");
+    }
+}
+
 /// `MINIMAL` as an input provider and an output renderer.
 const PROVIDER: &str = "hooks: [input.fetch, output.render]\nprovides: { input_type: true, output_format: demo-out }\n";
 

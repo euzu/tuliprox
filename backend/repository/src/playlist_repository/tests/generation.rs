@@ -97,7 +97,7 @@ async fn a_written_playlist_drops_the_item_index_when_a_later_step_fails() {
     std::fs::write(&xtream_path, b"not a directory").expect("blocking file");
 
     let state = Arc::new(PlaylistStorageState::new());
-    let key = ItemIndexKey { generation: 0, failover_groups: false };
+    let key = ItemIndexKey { generation: 0, failover_groups: false, epoch: state.item_index_epoch(&target.name) };
     state.cache_item_index(&target.name, key, Arc::new(TargetItemIndex::new()));
     let mut playlist = vec![target_group(XtreamCluster::Live, 101, "written-live")];
     let result = persist_playlist_with_mode(
