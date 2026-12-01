@@ -285,6 +285,7 @@ pub async fn try_hot_apply(app_state: &AppState, target: &str, next: &TargetOver
             overrides_error: data.meta.overrides_error,
             applied_overrides: Some(section),
             display_stale_groups,
+            xtream_live_guides: data.meta.xtream_live_guides,
         };
         FailoverGroupStore::apply_hot_change(&target_path, &plan.changes, &meta)?;
         Ok(Outcome::Written)

@@ -423,9 +423,9 @@ async fn xtream_player_api_stream_with_query(
             app_state,
             &target,
             &user,
-            &pli,
+            published_live.then_some(&pli),
             &resolved_target,
-            published_live,
+            VirtualId::new(req_virtual_id),
             stream_req.action_path,
         )
         .await

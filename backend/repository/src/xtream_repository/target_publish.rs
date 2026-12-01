@@ -19,7 +19,7 @@ use crate::{
     playlist_backend::PlaylistKey,
     playlist_repository::OrdinaryPublication,
     storage::FileIdentity,
-    storage_const,
+    storage_const, FailoverGroupStore,
 };
 use indexmap::IndexMap;
 use log::warn;
@@ -54,11 +54,12 @@ use uuid::Uuid;
 /// path -- the same file layout and value type, two different id spaces -- and a
 /// `StorageKey` enum matched per item used to be the only thing recording which.
 /// Both keys are `#[serde(transparent)]` over `u32`, so the on-disk encoding is
-/// unchanged either way (see the codec test in `backend/btree`).
+/// unchanged either way (see the codec test in `backend/btree`). When `target_path`
+/// is present, the caller holds the target publication lock and writes a sorted index.
 pub(super) async fn write_playlists_to_file<K, F>(
     app_config: &Arc<AppConfig>,
     storage_path: &Path,
-    with_index: bool,
+    target_path: Option<&Path>,
     key_of: F,
     collections: Vec<(XtreamCluster, Vec<XtreamPlaylistItem>)>,
     replace_empty_clusters: ClusterFlags,
@@ -81,6 +82,7 @@ where
         // Move all B+Tree building and I/O to spawn_blocking
         // We take ownership of `playlist` here (no cloning needed)
         let path_clone = xtream_path.clone();
+        let target_path = target_path.map(Path::to_path_buf);
         tokio::task::spawn_blocking(move || -> Result<(), std::io::Error> {
             let _guard = file_lock;
             let mut tree = BPlusTree::<K, XtreamPlaylistItem>::new();
@@ -88,7 +90,10 @@ where
                 let key = key_of(&item);
                 tree.insert(key, item);
             }
-            if with_index {
+            if let Some(target_path) = target_path {
+                if cluster == XtreamCluster::Live {
+                    FailoverGroupStore::invalidate_xtream_live_guides(&target_path)?;
+                }
                 tree.store_with_index(&path_clone, |pli| pli.source_ordinal)?;
             } else {
                 tree.store(&path_clone)?;
@@ -911,6 +916,7 @@ pub(crate) async fn stage_complete_xtream_playlist(
 async fn replace_target_xtream_cluster_with_empty(
     app_config: &Arc<AppConfig>,
     storage_path: &Path,
+    target_path: &Path,
     cluster: XtreamCluster,
     mode: TargetEmptyReplacementMode,
     publication: Option<&OrdinaryPublication>,
@@ -983,7 +989,11 @@ async fn replace_target_xtream_cluster_with_empty(
             staging_categories: paths.staging_categories.clone(),
         };
         let publication_mode = mode.clone();
+        let target_path = target_path.to_path_buf();
         tokio::task::spawn_blocking(move || {
+            if cluster == XtreamCluster::Live {
+                FailoverGroupStore::invalidate_xtream_live_guides(&target_path)?;
+            }
             let token = Uuid::new_v4().simple();
             let result = publish_target_file_replacements(
                 &mut cluster_replacements(&publication_paths, token),
@@ -1231,6 +1241,9 @@ pub(crate) async fn xtream_write_playlist_with_mode(
     }
 
     let root_path = path.clone();
+    let target_path = root_path.parent().ok_or_else(|| {
+        TuliproxError::RepositoryXtream(format!("Missing target directory for {}", root_path.display()))
+    })?;
     let app_config = app_cfg.clone();
     for (cluster, col_path, data) in [
         (XtreamCluster::Live, get_live_cat_collection_path(&root_path), &cat_live_col),
@@ -1266,6 +1279,7 @@ pub(crate) async fn xtream_write_playlist_with_mode(
             if let Err(error) = replace_target_xtream_cluster_with_empty(
                 app_cfg,
                 &path,
+                target_path,
                 cluster,
                 empty_replacement_mode.clone(),
                 publication,
@@ -1280,7 +1294,7 @@ pub(crate) async fn xtream_write_playlist_with_mode(
         if let Err(err) = write_playlists_to_file(
             app_cfg,
             &path,
-            true,
+            Some(target_path),
             |item| item.virtual_id,
             vec![(cluster, data)],
             replace_empty_clusters,

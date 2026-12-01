@@ -14,6 +14,7 @@ use shared::model::{
 use std::{net::SocketAddr, sync::Arc};
 use tower::ServiceExt;
 
+mod failover_fallback;
 mod guide_identity;
 mod regressions;
 

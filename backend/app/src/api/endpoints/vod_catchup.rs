@@ -5,13 +5,14 @@ use crate::{
     iptv::m3u::parse_xtream_start_minute,
     model::{vod_replay::ReplayStart, ConfigTarget, ProxyUserCredentials},
     repository::{
-        epg_query_channel_by_storage_key, xtream_get_item_for_stream_id, ChannelReplay, ResolvedStreamTarget,
+        epg_query_channel_by_storage_key, xtream_get_item_for_stream_id, ChannelReplay, PublishedXtreamLiveGuide,
+        ResolvedStreamTarget,
     },
     utils::{parse_timeshift, EpgTimeShift},
 };
 use axum::http::StatusCode;
 use chrono::{DateTime, NaiveDateTime, TimeZone};
-use shared::model::{TargetType, XtreamCluster, XtreamPlaylistItem};
+use shared::model::{TargetType, VirtualId, XtreamCluster, XtreamPlaylistItem};
 use std::sync::Arc;
 
 fn parse_replay_start(start: &str, display_shift: &EpgTimeShift) -> Option<ReplayStart> {
@@ -38,9 +39,9 @@ pub(super) async fn resolve_timeshift_movie(
     app: &Arc<AppState>,
     target: &ConfigTarget,
     user: &ProxyUserCredentials,
-    requested: &XtreamPlaylistItem,
+    published_live: Option<&XtreamPlaylistItem>,
     resolved: &ResolvedStreamTarget,
-    published_live: bool,
+    requested_vid: VirtualId,
     action_path: &str,
 ) -> Result<Option<XtreamPlaylistItem>, StatusCode> {
     if target.vod_catchup_channels().is_none() {
@@ -49,13 +50,13 @@ pub(super) async fn resolve_timeshift_movie(
     // A published favourite has its own bouquet identity. A member or an alias
     // without a playlist row borrows the group's published live entry instead.
     let parent = match resolved {
-        ResolvedStreamTarget::Member { group, .. } => Some(group),
-        ResolvedStreamTarget::Group(group) if !published_live => Some(group),
+        ResolvedStreamTarget::Member { group, .. } => Some((group, group.group_vid)),
+        ResolvedStreamTarget::Group(group) if published_live.is_none() => Some((group, requested_vid)),
         _ => None,
     };
     let published;
-    let live = if let Some(group) = parent {
-        published = xtream_get_item_for_stream_id(
+    let live = if let Some((group, entry_vid)) = parent {
+        published = match xtream_get_item_for_stream_id(
             group.group_vid.get(),
             &app.app_config,
             &app.playlists,
@@ -63,10 +64,29 @@ pub(super) async fn resolve_timeshift_movie(
             Some(XtreamCluster::Live),
         )
         .await
-        .map_err(|_| StatusCode::NOT_FOUND)?;
+        {
+            Ok(row) => row,
+            // Guide identity can establish the archive mode, but cannot stand in for the row
+            // needed to evaluate a user's content filter.
+            Err(_) if user.t_filter.is_none() => {
+                let guide = app
+                    .playlists
+                    .failover_groups
+                    .published_xtream_live_guide(&app.app_config, &app.playlists, &target.name, group, entry_vid)
+                    .await;
+                return match guide {
+                    Some(PublishedXtreamLiveGuide::WithoutId) => Ok(None),
+                    Some(PublishedXtreamLiveGuide::Id(id)) if target.vod_catchup_channel(&id).is_none() => Ok(None),
+                    _ => Err(StatusCode::NOT_FOUND),
+                };
+            }
+            Err(_) => return Err(StatusCode::NOT_FOUND),
+        };
         &published
+    } else if let Some(live) = published_live {
+        live
     } else {
-        requested
+        return Ok(None);
     };
     let Some(channel) =
         live.epg_channel_id.as_ref().filter(|_| live.item_type.is_live()).and_then(|id| target.vod_catchup_channel(id))

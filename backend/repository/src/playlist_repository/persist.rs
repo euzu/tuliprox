@@ -21,7 +21,7 @@ use crate::{
     xtream_get_file_path, xtream_get_storage_path, xtream_lineup_guide_index_path,
     xtream_repository::target_publish::TargetEmptyReplacementMode,
     FailoverGroupBatch, FailoverGroupRecord, FailoverGroupStore, GroupMember, LineupGuideCarryOver, LineupGuideView,
-    MemberArchive, PendingFailoverGroup, TargetIdMapping,
+    MemberArchive, PendingFailoverGroup, PublishedXtreamLiveGuide, TargetIdMapping,
 };
 use log::warn;
 use shared::{
@@ -29,7 +29,7 @@ use shared::{
     model::{archive_info, ClusterFlags, PlaylistGroup, UUIDType, VirtualId, XtreamCluster},
 };
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -312,6 +312,38 @@ fn build_failover_group_records(
         .collect()
 }
 
+fn published_xtream_live_guides(
+    playlist: &[PlaylistGroup],
+    groups: &[FailoverGroupRecord],
+    aliases: &[(VirtualId, VirtualId)],
+) -> BTreeMap<VirtualId, PublishedXtreamLiveGuide> {
+    let group_vids: HashSet<_> = groups.iter().map(|group| group.group_vid).collect();
+    let mut guides = BTreeMap::new();
+    if group_vids.is_empty() {
+        return guides;
+    }
+    let alias_vids: HashSet<_> =
+        aliases.iter().filter_map(|(alias, group)| group_vids.contains(group).then_some(*alias)).collect();
+    for row in playlist.iter().flat_map(|group| &group.channels).map(|item| &item.header) {
+        if row.xtream_cluster != XtreamCluster::Live
+            || (!group_vids.contains(&row.virtual_id) && !alias_vids.contains(&row.virtual_id))
+        {
+            continue;
+        }
+        // Match the Xtream writer: the last Live row for a VID owns the published metadata.
+        if row.failover_group_uuid.is_some() && row.item_type.is_live() {
+            let guide = row
+                .epg_channel_id
+                .as_ref()
+                .map_or(PublishedXtreamLiveGuide::WithoutId, |id| PublishedXtreamLiveGuide::Id(Arc::clone(id)));
+            guides.insert(row.virtual_id, guide);
+        } else {
+            guides.remove(&row.virtual_id);
+        }
+    }
+    guides
+}
+
 struct LockedTargetPublication {
     config: Arc<Config>,
     path: PathBuf,
@@ -442,6 +474,17 @@ async fn persist_locked_playlist_views(
     if let Some(xtream_view) = xtream_playlist.as_deref() {
         collect_failover_group_aliases(xtream_view, &target_id_mapping, &published_group_uuids, &mut aliases);
     }
+    // Only the final Xtream Live view can establish an entry's guide identity. A favourite can
+    // carry an override of its own; its guide ID must not be inferred from its parent or members.
+    failover_groups.meta.xtream_live_guides = target
+        .output
+        .iter()
+        .zip(&prepared_outputs)
+        .find(|(output, _)| matches!(output, TargetOutput::Xtream(_)))
+        .map_or_else(BTreeMap::new, |(_, prepared)| {
+            let view = prepared.as_deref().or(xtream_playlist.as_deref()).unwrap_or(base_playlist);
+            published_xtream_live_guides(view, &records, &aliases)
+        });
 
     let staged_groups =
         match FailoverGroupStore::write_staged(&target_path, &records, &aliases, failover_groups.side_files()) {

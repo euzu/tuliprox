@@ -4,6 +4,7 @@ use crate::{
         FILE_FAILOVER_GROUPS, FILE_FAILOVER_GROUPS_ALIAS, FILE_FAILOVER_GROUPS_CATALOG, FILE_FAILOVER_GROUPS_MEMBER,
         FILE_FAILOVER_GROUPS_META,
     },
+    PlaylistStorageState,
 };
 pub use shared::model::FailoverGroupOrigin;
 use shared::{
@@ -14,7 +15,7 @@ use shared::{
     utils::{arc_str_option_serde, arc_str_serde},
 };
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -154,7 +155,15 @@ pub struct CatalogRecord {
     pub has_archive: bool,
 }
 
-/// What the run that published the failover groups applied from the failover files.
+/// Guide identity of a group or favourite row in the published Xtream Live view.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PublishedXtreamLiveGuide {
+    WithoutId,
+    Id(Arc<str>),
+}
+
+/// Publication metadata for the failover group store.
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct FailoverGroupMeta {
     /// Etag of the override section used by the run.
@@ -170,6 +179,10 @@ pub struct FailoverGroupMeta {
     /// still shows the old one. A playlist update writes a fresh meta, which clears the list.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub display_stale_groups: Vec<String>,
+    /// Keyed by the published entry VID, including favourites with their own guide ID.
+    /// A missing entry is unknown, not a row that was published without an EPG ID.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub xtream_live_guides: BTreeMap<VirtualId, PublishedXtreamLiveGuide>,
 }
 
 /// New member order and policy of one persisted group, applied without a playlist update.
@@ -397,11 +410,27 @@ impl FailoverGroupStore {
                 overrides_error: meta.overrides_error.clone(),
                 applied_overrides: None,
                 display_stale_groups: meta.display_stale_groups.clone(),
+                // Only member order or policy changes. The published Live rows stay the same.
+                xtream_live_guides: meta.xtream_live_guides.clone(),
             };
             Self::write_meta(target_path, &invalidated)?;
             Self::update_order_and_policy(target_path, changes)?;
         }
         write_final_meta(target_path, meta)
+    }
+
+    /// Retire the hint before an ordinary Live write, which need not finish the whole target
+    /// publication. A successful target commit installs the new hint along with its group store.
+    pub(crate) fn invalidate_xtream_live_guides(target_path: &Path) -> std::io::Result<()> {
+        let mut meta = match Self::read_meta(target_path) {
+            Ok(meta) if !meta.xtream_live_guides.is_empty() => meta,
+            Ok(_) => return Ok(()),
+            // Corrupt metadata already cannot authorize fallback. Let a refresh repair it.
+            Err(err) if err.kind() == std::io::ErrorKind::InvalidData => return Ok(()),
+            Err(err) => return Err(err),
+        };
+        meta.xtream_live_guides.clear();
+        Self::write_meta(target_path, &meta)
     }
 
     /// Replaces the publication metadata. The caller holds the target lock.
@@ -537,7 +566,9 @@ impl FailoverGroupStore {
     /// Publication metadata; default when the target has none.
     pub fn read_meta(target_path: &Path) -> std::io::Result<FailoverGroupMeta> {
         match std::fs::read(target_path.join(FILE_FAILOVER_GROUPS_META)) {
-            Ok(bytes) => serde_json::from_slice(&bytes).map_err(std::io::Error::other),
+            Ok(bytes) => {
+                serde_json::from_slice(&bytes).map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))
+            }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(FailoverGroupMeta::default()),
             Err(err) => Err(err),
         }
@@ -642,6 +673,33 @@ impl FailoverGroupCache {
     async fn cached(&self, target_name: &str, generation: u64) -> Option<Arc<FailoverGroupTargetData>> {
         let guard = self.targets.read().await;
         guard.get(target_name).filter(|cached| cached.generation == generation).map(Arc::clone)
+    }
+
+    /// On a failed Live lookup, use the guide identity only if the resolved group still belongs
+    /// to the current snapshot. Read the metadata under the publication lock: an ordinary update
+    /// can invalidate that identity without publishing a new group generation.
+    pub async fn published_xtream_live_guide(
+        &self,
+        app_config: &AppConfig,
+        playlists: &PlaylistStorageState,
+        target_name: &str,
+        group: &Arc<FailoverGroupRecord>,
+        entry_vid: VirtualId,
+    ) -> Option<PublishedXtreamLiveGuide> {
+        let path = crate::get_target_storage_path(&app_config.config.load(), target_name)?;
+        let lock = app_config.file_locks.read_lock(&crate::get_target_id_mapping_file(&path)).await;
+        let snapshot = self.cached(target_name, playlists.failover_group_generation(target_name)).await?;
+        if !Arc::ptr_eq(snapshot.groups.get(&group.group_vid)?, group)
+            || (entry_vid != group.group_vid && snapshot.aliases.get(&entry_vid) != Some(&group.group_vid))
+        {
+            return None;
+        }
+        tokio::task::spawn_blocking(move || {
+            let _guard = lock;
+            FailoverGroupStore::read_meta(&path).ok()?.xtream_live_guides.remove(&entry_vid)
+        })
+        .await
+        .ok()?
     }
 
     pub async fn get_or_load(

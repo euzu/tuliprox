@@ -1279,8 +1279,8 @@ pub(super) fn process_target_failover_groups(
         overrides_etag: overrides.map(|entry| Arc::clone(&entry.etag)),
         overrides_error: failover.error.clone(),
         applied_overrides: overrides.map(|entry| entry.overrides.clone()),
-        // A publication shows the current representatives, so nothing is stale after it.
-        display_stale_groups: Vec::new(),
+        // The repository records the guide IDs once the actual Xtream view is known.
+        ..FailoverGroupMeta::default()
     };
     step.tick("failover grouping");
     log_memory_snapshot(format!("target '{}' after_failover_grouping", target.name).as_str());
