@@ -1,0 +1,1540 @@
+use crate::{
+    api::{auth_middleware::ApiUserContext, model::AppState},
+    model::AppConfig,
+};
+use axum::{
+    body::Bytes,
+    extract::{DefaultBodyLimit, FromRequest, Path, Request, State},
+    http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode},
+    response::{IntoResponse, Response},
+    Extension, Json, Router,
+};
+use chrono::Utc;
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::{Arc, Mutex, PoisonError},
+    time::Duration,
+};
+use tokio_util::sync::CancellationToken;
+use tuliprox_repository::vesper_sync_repository::{
+    self, VesperGetOutcome, VesperPutOutcome, VesperPutRequest, VesperSyncError, MAX_BLOB_BYTES,
+};
+
+pub const DEFAULT_VESPER_SYNC_HOURLY_LIMIT: u32 = 1200;
+
+const HOUR_BUCKET_SECS: i64 = 3600;
+const SWEEP_INTERVAL: Duration = Duration::from_hours(24);
+const VESPER_SYNC_DIR_NAME: &str = "sync";
+
+const HEADER_VAULT_TOKEN: &str = "x-vault-token";
+const HEADER_SYNC_DEVICE: &str = "x-sync-device";
+const HEADER_SYNC_LABEL: &str = "x-sync-label";
+const HEADER_SYNC_REVOKE: &str = "x-sync-revoke";
+const HEADER_VESPERTV_APP: &str = "x-vespertv-app";
+
+const HEADER_SYNC_ERROR: HeaderName = HeaderName::from_static("x-sync-error");
+const HEADER_SYNC_MAX_DEVICES: HeaderName = HeaderName::from_static("x-sync-max-devices");
+
+#[derive(Debug, Default)]
+struct RateLimitState {
+    active_bucket: i64,
+    counts: HashMap<String, (i64, u32)>,
+}
+
+/// Fixed-window per-username hourly request limiter shared across all Vesper sync routes.
+///
+/// Entries belonging to older hour buckets are dropped whenever the active bucket advances,
+/// keeping memory bounded by the number of users active in the current hour.
+#[derive(Debug)]
+pub struct VesperSyncRateLimiter {
+    limit_per_hour: u32,
+    state: Mutex<RateLimitState>,
+}
+
+impl VesperSyncRateLimiter {
+    #[must_use]
+    pub fn new(limit_per_hour: u32) -> Self { Self { limit_per_hour, state: Mutex::new(RateLimitState::default()) } }
+
+    /// Records one request for `username` at unix timestamp `now` and returns whether it is permitted.
+    pub fn allow(&self, username: &str, now: i64) -> bool {
+        if self.limit_per_hour == 0 {
+            return false;
+        }
+        let bucket = now.div_euclid(HOUR_BUCKET_SECS);
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.active_bucket != bucket {
+            guard.active_bucket = bucket;
+            guard.counts.retain(|_, (entry_bucket, _)| *entry_bucket == bucket);
+        }
+        if let Some((entry_bucket, count)) = guard.counts.get_mut(username) {
+            if *entry_bucket != bucket {
+                *entry_bucket = bucket;
+                *count = 1;
+                return true;
+            }
+            if *count >= self.limit_per_hour {
+                return false;
+            }
+            *count += 1;
+            return true;
+        }
+        guard.counts.insert(username.to_owned(), (bucket, 1));
+        true
+    }
+}
+
+fn sync_storage_root(app_config: &AppConfig) -> PathBuf { app_config.resolve_storage_dir().join(VESPER_SYNC_DIR_NAME) }
+
+/// Reads an optional header, distinguishing absent/empty (`Ok(None)`) from non-UTF-8/non-visible-ASCII (`Err(400)`).
+fn strict_optional_header<'a>(headers: &'a HeaderMap, name: &str) -> Result<Option<&'a str>, StatusCode> {
+    let Some(value) = headers.get(name) else {
+        return Ok(None);
+    };
+    let Ok(text) = value.to_str() else {
+        return Err(StatusCode::BAD_REQUEST);
+    };
+    Ok((!text.is_empty()).then_some(text))
+}
+
+fn optional_header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    strict_optional_header(headers, name).ok().flatten()
+}
+
+fn etag_header_value(version: u64) -> HeaderValue {
+    HeaderValue::from_str(&vesper_sync_repository::format_etag(version))
+        .unwrap_or_else(|_| HeaderValue::from_static("\"0\""))
+}
+
+fn insert_no_store(headers: &mut HeaderMap) {
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+}
+
+/// Enforces `player_features.vesper_sync` and the per-user hourly rate limit, returning the sync storage root.
+#[allow(clippy::result_large_err)]
+fn authorize_vesper_sync(
+    app_state: &AppState,
+    api_user: &ApiUserContext,
+    limiter: &VesperSyncRateLimiter,
+    headers: &HeaderMap,
+    now: i64,
+) -> Result<PathBuf, Response> {
+    if !api_user.user.player_features.vesper_sync {
+        return Err((StatusCode::FORBIDDEN, "feature_disabled").into_response());
+    }
+    if !limiter.allow(&api_user.user.username, now) {
+        return Err(StatusCode::TOO_MANY_REQUESTS.into_response());
+    }
+    if let Some(app_version) = optional_header(headers, HEADER_VESPERTV_APP) {
+        log::debug!("Vesper sync request from '{}' (X-VesperTV-App: {app_version})", api_user.user.username);
+    }
+    Ok(sync_storage_root(&app_state.app_config))
+}
+
+fn map_vesper_error(sync_id: &str, err: VesperSyncError) -> Response {
+    match err {
+        VesperSyncError::InvalidInput("slot") | VesperSyncError::NotFound => StatusCode::NOT_FOUND.into_response(),
+        VesperSyncError::InvalidInput(_) => StatusCode::BAD_REQUEST.into_response(),
+        VesperSyncError::PayloadTooLarge => StatusCode::PAYLOAD_TOO_LARGE.into_response(),
+        VesperSyncError::WrongToken => StatusCode::FORBIDDEN.into_response(),
+        VesperSyncError::DeviceRemoved => {
+            let mut resp = StatusCode::FORBIDDEN.into_response();
+            resp.headers_mut().insert(HEADER_SYNC_ERROR, HeaderValue::from_static("device-removed"));
+            resp
+        }
+        VesperSyncError::DeviceLimit { max } => {
+            let mut resp = StatusCode::FORBIDDEN.into_response();
+            resp.headers_mut().insert(HEADER_SYNC_ERROR, HeaderValue::from_static("device-limit"));
+            resp.headers_mut().insert(HEADER_SYNC_MAX_DEVICES, HeaderValue::from(max));
+            resp
+        }
+        VesperSyncError::Revoked => StatusCode::GONE.into_response(),
+        VesperSyncError::VersionMismatch { current_version } => {
+            let mut resp = StatusCode::PRECONDITION_FAILED.into_response();
+            resp.headers_mut().insert(header::ETAG, etag_header_value(current_version));
+            resp
+        }
+        VesperSyncError::StorageFull => StatusCode::INSUFFICIENT_STORAGE.into_response(),
+        VesperSyncError::Io(io_err) => {
+            log::warn!("Vesper sync I/O error for sync '{sync_id}': {io_err}");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
+async fn get_vesper_sync(
+    State(app_state): State<Arc<AppState>>,
+    Extension(limiter): Extension<Arc<VesperSyncRateLimiter>>,
+    api_user: ApiUserContext,
+    Path(sync_id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let now = Utc::now().timestamp();
+    let sync_root = match authorize_vesper_sync(&app_state, &api_user, &limiter, &headers, now) {
+        Ok(root) => root,
+        Err(resp) => return resp,
+    };
+    let device_id = match strict_optional_header(&headers, HEADER_SYNC_DEVICE) {
+        Ok(device_id) => device_id,
+        Err(status) => return status.into_response(),
+    };
+    let label = optional_header(&headers, HEADER_SYNC_LABEL);
+    let if_none_match =
+        optional_header(&headers, header::IF_NONE_MATCH.as_str()).and_then(vesper_sync_repository::parse_etag);
+
+    match vesper_sync_repository::get(
+        &sync_root,
+        &sync_id,
+        device_id,
+        label,
+        if_none_match,
+        now,
+        &app_state.app_config.file_locks,
+    )
+    .await
+    {
+        Ok(VesperGetOutcome::Found { version, blob }) => {
+            let mut resp = (StatusCode::OK, blob).into_response();
+            let resp_headers = resp.headers_mut();
+            resp_headers.insert(header::ETAG, etag_header_value(version));
+            resp_headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"));
+            insert_no_store(resp_headers);
+            resp
+        }
+        Ok(VesperGetOutcome::NotModified { version }) => {
+            let mut resp = StatusCode::NOT_MODIFIED.into_response();
+            let resp_headers = resp.headers_mut();
+            resp_headers.insert(header::ETAG, etag_header_value(version));
+            insert_no_store(resp_headers);
+            resp
+        }
+        Err(err) => map_vesper_error(&sync_id, err),
+    }
+}
+
+async fn put_vesper_sync(
+    State(app_state): State<Arc<AppState>>,
+    Extension(limiter): Extension<Arc<VesperSyncRateLimiter>>,
+    api_user: ApiUserContext,
+    Path(sync_id): Path<String>,
+    request: Request,
+) -> Response {
+    let now = Utc::now().timestamp();
+    let headers = request.headers().clone();
+    let sync_root = match authorize_vesper_sync(&app_state, &api_user, &limiter, &headers, now) {
+        Ok(root) => root,
+        Err(resp) => return resp,
+    };
+    if let Err(err) = vesper_sync_repository::validate_sync_id(&sync_id) {
+        return map_vesper_error(&sync_id, err);
+    }
+    let Some(token) = optional_header(&headers, HEADER_VAULT_TOKEN) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    if let Err(err) = vesper_sync_repository::validate_token(token) {
+        return map_vesper_error(&sync_id, err);
+    }
+    let Some(expected_version) =
+        optional_header(&headers, header::IF_MATCH.as_str()).and_then(vesper_sync_repository::parse_etag)
+    else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let body = match Bytes::from_request(request, &app_state).await {
+        Ok(bytes) => bytes,
+        Err(rejection) => {
+            return if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
+                StatusCode::PAYLOAD_TOO_LARGE.into_response()
+            } else {
+                StatusCode::BAD_REQUEST.into_response()
+            };
+        }
+    };
+    let revoke = optional_header(&headers, HEADER_SYNC_REVOKE) == Some("1");
+    // An unreadable device header becomes an invalid id, so the repository rejects it with 400 only after the
+    // token, revoked and version checks, the same order as a malformed ASCII device id.
+    let device_id =
+        if revoke { None } else { strict_optional_header(&headers, HEADER_SYNC_DEVICE).unwrap_or(Some("")) };
+    let label = optional_header(&headers, HEADER_SYNC_LABEL);
+
+    match vesper_sync_repository::put(
+        &sync_root,
+        &sync_id,
+        VesperPutRequest {
+            token,
+            device_id,
+            label,
+            expected_version,
+            revoke,
+            created_by: &api_user.user.username,
+            blob: &body,
+        },
+        now,
+        &app_state.app_config.file_locks,
+    )
+    .await
+    {
+        Ok(VesperPutOutcome { version, .. }) => {
+            let mut resp = StatusCode::NO_CONTENT.into_response();
+            let resp_headers = resp.headers_mut();
+            resp_headers.insert(header::ETAG, etag_header_value(version));
+            insert_no_store(resp_headers);
+            resp
+        }
+        Err(err) => map_vesper_error(&sync_id, err),
+    }
+}
+
+async fn delete_vesper_sync(
+    State(app_state): State<Arc<AppState>>,
+    Extension(limiter): Extension<Arc<VesperSyncRateLimiter>>,
+    api_user: ApiUserContext,
+    Path(sync_id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let now = Utc::now().timestamp();
+    let sync_root = match authorize_vesper_sync(&app_state, &api_user, &limiter, &headers, now) {
+        Ok(root) => root,
+        Err(resp) => return resp,
+    };
+    let Some(token) = optional_header(&headers, HEADER_VAULT_TOKEN) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+
+    match vesper_sync_repository::delete_sync(&sync_root, &sync_id, token, now, &app_state.app_config.file_locks).await
+    {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(err) => map_vesper_error(&sync_id, err),
+    }
+}
+
+async fn delete_vesper_sync_own_device(
+    State(app_state): State<Arc<AppState>>,
+    Extension(limiter): Extension<Arc<VesperSyncRateLimiter>>,
+    api_user: ApiUserContext,
+    Path(sync_id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let now = Utc::now().timestamp();
+    let sync_root = match authorize_vesper_sync(&app_state, &api_user, &limiter, &headers, now) {
+        Ok(root) => root,
+        Err(resp) => return resp,
+    };
+    let Some(token) = optional_header(&headers, HEADER_VAULT_TOKEN) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let Ok(Some(device_id)) = strict_optional_header(&headers, HEADER_SYNC_DEVICE) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+
+    match vesper_sync_repository::free_device(
+        &sync_root,
+        &sync_id,
+        token,
+        device_id,
+        now,
+        &app_state.app_config.file_locks,
+    )
+    .await
+    {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(err) => map_vesper_error(&sync_id, err),
+    }
+}
+
+async fn get_vesper_sync_devices(
+    State(app_state): State<Arc<AppState>>,
+    Extension(limiter): Extension<Arc<VesperSyncRateLimiter>>,
+    api_user: ApiUserContext,
+    Path(sync_id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let now = Utc::now().timestamp();
+    let sync_root = match authorize_vesper_sync(&app_state, &api_user, &limiter, &headers, now) {
+        Ok(root) => root,
+        Err(resp) => return resp,
+    };
+    let Some(token) = optional_header(&headers, HEADER_VAULT_TOKEN) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let device_id = optional_header(&headers, HEADER_SYNC_DEVICE);
+
+    match vesper_sync_repository::list_devices(
+        &sync_root,
+        &sync_id,
+        token,
+        device_id,
+        now,
+        &app_state.app_config.file_locks,
+    )
+    .await
+    {
+        Ok(device_list) => {
+            let mut resp = Json(device_list).into_response();
+            insert_no_store(resp.headers_mut());
+            resp
+        }
+        Err(err) => map_vesper_error(&sync_id, err),
+    }
+}
+
+async fn delete_vesper_sync_device_slot(
+    State(app_state): State<Arc<AppState>>,
+    Extension(limiter): Extension<Arc<VesperSyncRateLimiter>>,
+    api_user: ApiUserContext,
+    Path((sync_id, slot)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Response {
+    let now = Utc::now().timestamp();
+    let sync_root = match authorize_vesper_sync(&app_state, &api_user, &limiter, &headers, now) {
+        Ok(root) => root,
+        Err(resp) => return resp,
+    };
+    if let Err(err) = vesper_sync_repository::validate_sync_id(&sync_id) {
+        return map_vesper_error(&sync_id, err);
+    }
+    if let Err(err) = vesper_sync_repository::validate_device_slot(&slot) {
+        return map_vesper_error(&sync_id, err);
+    }
+    let Some(token) = optional_header(&headers, HEADER_VAULT_TOKEN) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+
+    match vesper_sync_repository::remove_device(
+        &sync_root,
+        &sync_id,
+        token,
+        &slot,
+        now,
+        &app_state.app_config.file_locks,
+    )
+    .await
+    {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(err) => map_vesper_error(&sync_id, err),
+    }
+}
+
+/// Builds the `/me/vesper-sync` sub-router with the default hourly rate limit and `MAX_BLOB_BYTES` body limit.
+pub fn me_vesper_sync_api_router() -> Router<Arc<AppState>> {
+    me_vesper_sync_api_router_with_limit(DEFAULT_VESPER_SYNC_HOURLY_LIMIT)
+}
+
+/// Builds the `/me/vesper-sync` sub-router with an explicit per-user hourly rate limit.
+pub fn me_vesper_sync_api_router_with_limit(limit_per_hour: u32) -> Router<Arc<AppState>> {
+    let limiter = Arc::new(VesperSyncRateLimiter::new(limit_per_hour));
+    Router::new()
+        .route("/{id}", axum::routing::get(get_vesper_sync).put(put_vesper_sync).delete(delete_vesper_sync))
+        .route("/{id}/device", axum::routing::delete(delete_vesper_sync_own_device))
+        .route("/{id}/devices", axum::routing::get(get_vesper_sync_devices))
+        .route("/{id}/devices/{slot}", axum::routing::delete(delete_vesper_sync_device_slot))
+        .layer(DefaultBodyLimit::max(MAX_BLOB_BYTES))
+        .layer(Extension(limiter))
+}
+
+/// Executes one Vesper sync sweep cycle at unix timestamp `now` and prunes unused file locks.
+pub(crate) async fn run_vesper_sync_sweep_once(app_config: &AppConfig, now: i64) {
+    let root = sync_storage_root(app_config);
+    match vesper_sync_repository::sweep_expired(&root, now, &app_config.file_locks).await {
+        Ok(stats) => {
+            log::debug!(
+                "Vesper sync sweep completed: scanned={}, removed_expired={}, removed_orphan_blobs={}",
+                stats.scanned,
+                stats.removed_expired,
+                stats.removed_orphan_blobs,
+            );
+        }
+        Err(err) => {
+            log::warn!("Vesper sync sweep failed for {}: {err}", root.display());
+        }
+    }
+    app_config.file_locks.prune_unused_locks().await;
+}
+
+/// Spawns the daily background sweep of expired Vesper sync directories and orphan files.
+pub(in crate::api) fn exec_vesper_sync_sweep(app_config: &Arc<AppConfig>, cancel: &CancellationToken) {
+    let app_config = Arc::clone(app_config);
+    let cancel = cancel.clone();
+    tokio::spawn(async move {
+        loop {
+            run_vesper_sync_sweep_once(&app_config, Utc::now().timestamp()).await;
+            tokio::select! {
+                () = cancel.cancelled() => break,
+                () = tokio::time::sleep(SWEEP_INTERVAL) => {}
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+#[allow(clippy::similar_names, clippy::too_many_lines)]
+mod tests {
+    use super::*;
+    use crate::{
+        api::{endpoints::v1_api::v1_api_register as real_v1_api_register, model::create_test_app_state},
+        auth::create_jwt_api_user,
+        model::{ApiProxyConfig, Config, ConfigSource, ConfigTarget, SourcesConfig},
+    };
+    use axum::{
+        body::{to_bytes, Body},
+        http::{Request, StatusCode},
+    };
+    use shared::model::{
+        ApiProxyConfigDto, PlayerFeaturesDto, ProxyUserCredentialsDto, TargetUserDto, UserId, WebAuthConfigDto,
+        WebUiConfigDto,
+    };
+    use std::net::SocketAddr;
+    use tempfile::TempDir;
+    use tower::ServiceExt;
+    use tuliprox_repository::vesper_sync_repository::{
+        device_hash_hex, VesperDeviceList, DEVICE_IDLE_SECS, MIN_BLOB_BYTES, SYNC_RETENTION_SECS,
+    };
+
+    const VALID_SYNC_ID: &str = "sync_0123456789abcdef012345";
+    const UNKNOWN_SYNC_ID: &str = "unknown_0123456789abcdef0123";
+    const VALID_TOKEN: &str = "vault_token_0123456789abcdef0123456789";
+    const WRONG_TOKEN: &str = "wrong_token_0123456789abcdef0123456789";
+    const DEVICE_A: &str = "device_alpha_0123456789";
+    const DEVICE_B: &str = "device_bravo_0123456789";
+    const LABEL_A: &str = "sealed_device_label_alpha_0123456789abcdef012345";
+
+    struct TestEnv {
+        _dir: TempDir,
+        app_state: Arc<AppState>,
+        alice_token: String, // vesper_sync: true
+        bob_token: String,   // vesper_sync: true
+        carol_token: String, // vesper_sync: false
+    }
+
+    fn mock_peer() -> axum::extract::connect_info::MockConnectInfo<SocketAddr> {
+        axum::extract::connect_info::MockConnectInfo(SocketAddr::from(([127, 0, 0, 1], 12345)))
+    }
+
+    fn v1_api_register(
+        web_auth_enabled: bool,
+        app_state: &Arc<AppState>,
+        web_ui_path: &str,
+    ) -> axum::Router<Arc<AppState>> {
+        real_v1_api_register(web_auth_enabled, app_state, web_ui_path).layer(mock_peer())
+    }
+
+    fn setup_test_env() -> TestEnv {
+        let dir = TempDir::new().unwrap();
+        let web_auth_dto = WebAuthConfigDto {
+            enabled: true,
+            issuer: "test".to_string(),
+            secret: "test-secret".to_string(),
+            ..Default::default()
+        };
+        let web_ui_dto =
+            WebUiConfigDto { enabled: true, auth: Some(web_auth_dto), user_ui_enabled: true, ..Default::default() };
+        let config = Config {
+            storage_dir: dir.path().to_string_lossy().to_string(),
+            web_ui: Some((&web_ui_dto).into()),
+            ..Default::default()
+        };
+        let app_state = create_test_app_state(config);
+        {
+            let mut paths = (**app_state.app_config.paths.load()).clone();
+            paths.config_path = dir.path().to_string_lossy().into_owned();
+            paths.storage_path = dir.path().to_string_lossy().into_owned();
+            app_state.app_config.paths.store(Arc::new(paths));
+        }
+
+        let target = Arc::new(ConfigTarget {
+            managed_channels: Vec::new(),
+            curation: None,
+            id: 1,
+            enabled: true,
+            name: "main".into(),
+            options: None,
+            sort: None,
+            filter: tuliprox_core::model::StagedFilter::default(),
+            output: Vec::new(),
+            rename: None,
+            mapping_ids: None,
+            mapping: Arc::default(),
+            favourites: None,
+            processing_order: shared::model::ProcessingOrder::default(),
+            execution_plan: tuliprox_core::model::TargetExecutionPlan::default(),
+            watch: None,
+            use_memory_cache: false,
+        });
+        let sources = SourcesConfig {
+            inputs: Vec::new(),
+            sources: vec![ConfigSource { inputs: Vec::new(), targets: vec![Arc::clone(&target)] }],
+            ..Default::default()
+        };
+        app_state.app_config.sources.store(Arc::new(sources));
+
+        let api_proxy_dto = ApiProxyConfigDto {
+            user: vec![TargetUserDto {
+                target: "main".to_string(),
+                credentials: vec![
+                    ProxyUserCredentialsDto {
+                        username: "alice".to_string(),
+                        password: "pass".to_string(),
+                        ui_enabled: true,
+                        max_connections: 5,
+                        player_features: Some(PlayerFeaturesDto { vesper_sync: Some(true), ..Default::default() }),
+                        ..Default::default()
+                    },
+                    ProxyUserCredentialsDto {
+                        username: "bob".to_string(),
+                        password: "pass".to_string(),
+                        ui_enabled: true,
+                        max_connections: 2,
+                        player_features: Some(PlayerFeaturesDto { vesper_sync: Some(true), ..Default::default() }),
+                        ..Default::default()
+                    },
+                    ProxyUserCredentialsDto {
+                        username: "carol".to_string(),
+                        password: "pass".to_string(),
+                        ui_enabled: true,
+                        max_connections: 2,
+                        player_features: Some(PlayerFeaturesDto { vesper_sync: Some(false), ..Default::default() }),
+                        ..Default::default()
+                    },
+                ],
+            }],
+            ..Default::default()
+        };
+        let mut api_proxy = ApiProxyConfig::from(&api_proxy_dto);
+        for tu in &mut api_proxy.user {
+            for cred in &mut tu.credentials {
+                Arc::make_mut(cred).resolve_plan(&std::collections::HashMap::new());
+            }
+        }
+        app_state.app_config.set_api_proxy(api_proxy).unwrap();
+
+        let web_auth = app_state.app_config.config.load().web_ui.as_ref().unwrap().auth.as_ref().unwrap().clone();
+        let alice_token = create_jwt_api_user(&web_auth, "alice", UserId::api("alice")).unwrap();
+        let bob_token = create_jwt_api_user(&web_auth, "bob", UserId::api("bob")).unwrap();
+        let carol_token = create_jwt_api_user(&web_auth, "carol", UserId::api("carol")).unwrap();
+
+        TestEnv { _dir: dir, app_state, alice_token, bob_token, carol_token }
+    }
+
+    fn make_blob(fill: u8, len: usize) -> Vec<u8> { vec![fill; len] }
+
+    #[tokio::test]
+    async fn auth_missing_returns_401_and_feature_disabled_returns_403_on_all_routes() {
+        let env = setup_test_env();
+        let app = v1_api_register(true, &env.app_state, "").with_state(Arc::clone(&env.app_state));
+        let slot = "0123456789abcdef0123456789abcdef";
+
+        let routes = [
+            ("GET", format!("/api/v1/me/vesper-sync/{VALID_SYNC_ID}")),
+            ("PUT", format!("/api/v1/me/vesper-sync/{VALID_SYNC_ID}")),
+            ("DELETE", format!("/api/v1/me/vesper-sync/{VALID_SYNC_ID}")),
+            ("DELETE", format!("/api/v1/me/vesper-sync/{VALID_SYNC_ID}/device")),
+            ("GET", format!("/api/v1/me/vesper-sync/{VALID_SYNC_ID}/devices")),
+            ("DELETE", format!("/api/v1/me/vesper-sync/{VALID_SYNC_ID}/devices/{slot}")),
+        ];
+
+        for (method, uri) in &routes {
+            let unauth_req = Request::builder().method(*method).uri(uri).body(Body::empty()).unwrap();
+            let unauth_res = app.clone().oneshot(unauth_req).await.unwrap();
+            assert_eq!(unauth_res.status(), StatusCode::UNAUTHORIZED, "unauthenticated {method} {uri}");
+
+            let disabled_req = Request::builder()
+                .method(*method)
+                .uri(uri)
+                .header("Authorization", format!("Bearer {}", env.carol_token))
+                .body(Body::empty())
+                .unwrap();
+            let disabled_res = app.clone().oneshot(disabled_req).await.unwrap();
+            assert_eq!(disabled_res.status(), StatusCode::FORBIDDEN, "feature disabled {method} {uri}");
+            let body = to_bytes(disabled_res.into_body(), 1024).await.unwrap();
+            assert_eq!(&body[..], b"feature_disabled", "feature disabled body for {method} {uri}");
+        }
+    }
+
+    #[tokio::test]
+    async fn full_sync_lifecycle_flow() {
+        let env = setup_test_env();
+        let app = v1_api_register(true, &env.app_state, "").with_state(Arc::clone(&env.app_state));
+
+        let blob_v1 = make_blob(0xA1, 64);
+        let blob_v2 = make_blob(0xB2, 96);
+        let blob_revoke = make_blob(0xC3, 48);
+
+        // 1. PUT If-Match "0" -> 204 ETag "1" + Cache-Control: no-store
+        let create_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/api/v1/me/vesper-sync/{VALID_SYNC_ID}"))
+                    .header("Authorization", format!("Bearer {}", env.alice_token))
+                    .header("X-Vault-Token", VALID_TOKEN)
+                    .header("If-Match", "\"0\"")
+                    .header("X-Sync-Device", DEVICE_A)
+                    .header("X-Sync-Label", LABEL_A)
+                    .header("X-VesperTV-App", "1.2.3")
+                    .body(Body::from(blob_v1.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_res.status(), StatusCode::NO_CONTENT);
+        assert_eq!(create_res.headers().get(header::ETAG).unwrap(), "\"1\"");
+        assert_eq!(create_res.headers().get(header::CACHE_CONTROL).unwrap(), "no-store");
+
+        // 2. GET (from DEVICE_B) -> 200 blob + ETag "1" + octet-stream + no-store
+        let get_v1_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/api/v1/me/vesper-sync/{VALID_SYNC_ID}"))
+                    .header("Authorization", format!("Bearer {}", env.bob_token))
+                    .header("X-Sync-Device", DEVICE_B)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(get_v1_res.status(), StatusCode::OK);
+        assert_eq!(get_v1_res.headers().get(header::ETAG).unwrap(), "\"1\"");
+        assert_eq!(get_v1_res.headers().get(header::CONTENT_TYPE).unwrap(), "application/octet-stream");
+        assert_eq!(get_v1_res.headers().get(header::CACHE_CONTROL).unwrap(), "no-store");
+        let get_v1_body = to_bytes(get_v1_res.into_body(), MAX_BLOB_BYTES).await.unwrap();
+        assert_eq!(&get_v1_body[..], blob_v1.as_slice());
+
+        // 3. GET If-None-Match "1" -> 304 + ETag "1" + no-store
+        let get_304_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/api/v1/me/vesper-sync/{VALID_SYNC_ID}"))
+                    .header("Authorization", format!("Bearer {}", env.alice_token))
+                    .header("X-Sync-Device", DEVICE_A)
+                    .header("If-None-Match", "\"1\"")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(get_304_res.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(get_304_res.headers().get(header::ETAG).unwrap(), "\"1\"");
+        assert_eq!(get_304_res.headers().get(header::CACHE_CONTROL).unwrap(), "no-store");
+        let get_304_body = to_bytes(get_304_res.into_body(), 1024).await.unwrap();
+        assert_eq!(&get_304_body[..], b"");
+
+        // 4. PUT If-Match "1" -> 204 ETag "2"
+        let update_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/api/v1/me/vesper-sync/{VALID_SYNC_ID}"))
+                    .header("Authorization", format!("Bearer {}", env.alice_token))
+                    .header("X-Vault-Token", VALID_TOKEN)
+                    .header("If-Match", "\"1\"")
+                    .header("X-Sync-Device", DEVICE_A)
+                    .body(Body::from(blob_v2.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(update_res.status(), StatusCode::NO_CONTENT);
+        assert_eq!(update_res.headers().get(header::ETAG).unwrap(), "\"2\"");
+        assert_eq!(update_res.headers().get(header::CACHE_CONTROL).unwrap(), "no-store");
+
+        // 5. Stale PUT If-Match "1" -> 412 ETag "2"
+        let stale_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/api/v1/me/vesper-sync/{VALID_SYNC_ID}"))
+                    .header("Authorization", format!("Bearer {}", env.alice_token))
+                    .header("X-Vault-Token", VALID_TOKEN)
+                    .header("If-Match", "\"1\"")
+                    .body(Body::from(blob_v2.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stale_res.status(), StatusCode::PRECONDITION_FAILED);
+        assert_eq!(stale_res.headers().get(header::ETAG).unwrap(), "\"2\"");
+
+        // 6. PUT on unknown id with If-Match "3" -> 412 ETag "0"
+        let unknown_cas_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/api/v1/me/vesper-sync/{UNKNOWN_SYNC_ID}"))
+                    .header("Authorization", format!("Bearer {}", env.alice_token))
+                    .header("X-Vault-Token", VALID_TOKEN)
+                    .header("If-Match", "\"3\"")
+                    .body(Body::from(blob_v2.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unknown_cas_res.status(), StatusCode::PRECONDITION_FAILED);
+        assert_eq!(unknown_cas_res.headers().get(header::ETAG).unwrap(), "\"0\"");
+
+        // 7. Wrong token -> 403 without X-Sync-Error
+        let wrong_token_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/api/v1/me/vesper-sync/{VALID_SYNC_ID}"))
+                    .header("Authorization", format!("Bearer {}", env.alice_token))
+                    .header("X-Vault-Token", WRONG_TOKEN)
+                    .header("If-Match", "\"2\"")
+                    .body(Body::from(blob_v2))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(wrong_token_res.status(), StatusCode::FORBIDDEN);
+        assert_eq!(wrong_token_res.headers().get(HEADER_SYNC_ERROR), None);
+
+        // 8. GET devices -> 200 JSON with you=true for caller (DEVICE_A), you=false for DEVICE_B
+        let devices_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/api/v1/me/vesper-sync/{VALID_SYNC_ID}/devices"))
+                    .header("Authorization", format!("Bearer {}", env.alice_token))
+                    .header("X-Vault-Token", VALID_TOKEN)
+                    .header("X-Sync-Device", DEVICE_A)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(devices_res.status(), StatusCode::OK);
+        assert_eq!(devices_res.headers().get(header::CACHE_CONTROL).unwrap(), "no-store");
+        let devices_body = to_bytes(devices_res.into_body(), 64 * 1024).await.unwrap();
+        let list: VesperDeviceList = serde_json::from_slice(&devices_body).unwrap();
+        assert_eq!(list.max, 0);
+        assert_eq!(list.idle, DEVICE_IDLE_SECS);
+        assert_eq!(list.devices.len(), 2);
+
+        let hash_a = device_hash_hex(DEVICE_A);
+        let hash_b = device_hash_hex(DEVICE_B);
+        let entry_a = list.devices.iter().find(|d| d.id == hash_a).unwrap();
+        let entry_b = list.devices.iter().find(|d| d.id == hash_b).unwrap();
+        assert!(entry_a.you);
+        assert_eq!(entry_a.label.as_deref(), Some(LABEL_A));
+        assert!(!entry_b.you);
+        assert_eq!(entry_b.label, None);
+
+        // 9. DELETE devices/<hash_b> -> 204
+        let remove_b_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/api/v1/me/vesper-sync/{VALID_SYNC_ID}/devices/{hash_b}"))
+                    .header("Authorization", format!("Bearer {}", env.alice_token))
+                    .header("X-Vault-Token", VALID_TOKEN)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(remove_b_res.status(), StatusCode::NO_CONTENT);
+
+        // 10. Removed device's GET -> 403 + X-Sync-Error: device-removed
+        let removed_get_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/api/v1/me/vesper-sync/{VALID_SYNC_ID}"))
+                    .header("Authorization", format!("Bearer {}", env.bob_token))
+                    .header("X-Sync-Device", DEVICE_B)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(removed_get_res.status(), StatusCode::FORBIDDEN);
+        assert_eq!(removed_get_res.headers().get(HEADER_SYNC_ERROR).unwrap(), "device-removed");
+
+        // 11. DELETE devices/not-hex -> 404
+        let invalid_slot_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/api/v1/me/vesper-sync/{VALID_SYNC_ID}/devices/not-hex"))
+                    .header("Authorization", format!("Bearer {}", env.alice_token))
+                    .header("X-Vault-Token", VALID_TOKEN)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(invalid_slot_res.status(), StatusCode::NOT_FOUND);
+
+        // 12. Revoke PUT (X-Sync-Revoke: 1) -> 204 ETag "3"
+        let revoke_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/api/v1/me/vesper-sync/{VALID_SYNC_ID}"))
+                    .header("Authorization", format!("Bearer {}", env.alice_token))
+                    .header("X-Vault-Token", VALID_TOKEN)
+                    .header("If-Match", "\"2\"")
+                    .header("X-Sync-Device", DEVICE_A)
+                    .header("X-Sync-Revoke", "1")
+                    .body(Body::from(blob_revoke.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(revoke_res.status(), StatusCode::NO_CONTENT);
+        assert_eq!(revoke_res.headers().get(header::ETAG).unwrap(), "\"3\"");
+
+        // 13. Later PUT -> 410 Gone
+        let put_after_revoke_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/api/v1/me/vesper-sync/{VALID_SYNC_ID}"))
+                    .header("Authorization", format!("Bearer {}", env.alice_token))
+                    .header("X-Vault-Token", VALID_TOKEN)
+                    .header("If-Match", "\"3\"")
+                    .body(Body::from(blob_revoke))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(put_after_revoke_res.status(), StatusCode::GONE);
+
+        // 14. GET devices after revoke -> 410 Gone
+        let devices_after_revoke_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/api/v1/me/vesper-sync/{VALID_SYNC_ID}/devices"))
+                    .header("Authorization", format!("Bearer {}", env.alice_token))
+                    .header("X-Vault-Token", VALID_TOKEN)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(devices_after_revoke_res.status(), StatusCode::GONE);
+
+        // 15. DELETE /{id} -> 204
+        let delete_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/api/v1/me/vesper-sync/{VALID_SYNC_ID}"))
+                    .header("Authorization", format!("Bearer {}", env.alice_token))
+                    .header("X-Vault-Token", VALID_TOKEN)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(delete_res.status(), StatusCode::NO_CONTENT);
+
+        // 16. GET after DELETE -> 404
+        let get_deleted_res = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/api/v1/me/vesper-sync/{VALID_SYNC_ID}"))
+                    .header("Authorization", format!("Bearer {}", env.alice_token))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(get_deleted_res.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn body_bounds_invalid_sync_id_and_header_edge_cases() {
+        let env = setup_test_env();
+        let app = v1_api_register(true, &env.app_state, "").with_state(Arc::clone(&env.app_state));
+
+        // Body over MAX_BLOB_BYTES -> 413
+        let oversized = make_blob(0x11, MAX_BLOB_BYTES + 1);
+        let res_413 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/api/v1/me/vesper-sync/{VALID_SYNC_ID}"))
+                    .header("Authorization", format!("Bearer {}", env.alice_token))
+                    .header("X-Vault-Token", VALID_TOKEN)
+                    .header("If-Match", "\"0\"")
+                    .body(Body::from(oversized))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_413.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        // Body of 28 bytes (MIN_BLOB_BYTES - 1) -> 400
+        let too_small = make_blob(0x22, MIN_BLOB_BYTES - 1);
+        let res_28 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/api/v1/me/vesper-sync/{VALID_SYNC_ID}"))
+                    .header("Authorization", format!("Bearer {}", env.alice_token))
+                    .header("X-Vault-Token", VALID_TOKEN)
+                    .header("If-Match", "\"0\"")
+                    .body(Body::from(too_small))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_28.status(), StatusCode::BAD_REQUEST);
+
+        // Invalid sync id -> 400
+        let res_bad_id = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/v1/me/vesper-sync/short_id")
+                    .header("Authorization", format!("Bearer {}", env.alice_token))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_bad_id.status(), StatusCode::BAD_REQUEST);
+
+        // Missing If-Match -> 400; missing token -> 400
+        let min_blob = make_blob(0x33, MIN_BLOB_BYTES);
+        let res_no_if_match = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/api/v1/me/vesper-sync/{VALID_SYNC_ID}"))
+                    .header("Authorization", format!("Bearer {}", env.alice_token))
+                    .header("X-Vault-Token", VALID_TOKEN)
+                    .body(Body::from(min_blob.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_no_if_match.status(), StatusCode::BAD_REQUEST);
+
+        let res_no_token = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/api/v1/me/vesper-sync/{VALID_SYNC_ID}"))
+                    .header("Authorization", format!("Bearer {}", env.alice_token))
+                    .header("If-Match", "\"0\"")
+                    .body(Body::from(min_blob))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_no_token.status(), StatusCode::BAD_REQUEST);
+
+        // Exact MAX_BLOB_BYTES succeeds (204), proving DefaultBodyLimit is raised above Axum's 2 MiB default
+        let max_blob = make_blob(0x44, MAX_BLOB_BYTES);
+        let res_max = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/api/v1/me/vesper-sync/{VALID_SYNC_ID}"))
+                    .header("Authorization", format!("Bearer {}", env.alice_token))
+                    .header("X-Vault-Token", VALID_TOKEN)
+                    .header("If-Match", "\"0\"")
+                    .header("X-Sync-Device", DEVICE_A)
+                    .body(Body::from(max_blob))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_max.status(), StatusCode::NO_CONTENT);
+        assert_eq!(res_max.headers().get(header::ETAG).unwrap(), "\"1\"");
+
+        // Unparsable If-None-Match is treated as absent -> 200 OK
+        let req_bad_inm = Request::builder()
+            .method("GET")
+            .uri(format!("/api/v1/me/vesper-sync/{VALID_SYNC_ID}"))
+            .header("Authorization", format!("Bearer {}", env.alice_token))
+            .header("If-None-Match", "\"not-a-number\"")
+            .body(Body::empty())
+            .unwrap();
+        let res_bad_inm = app.clone().oneshot(req_bad_inm).await.unwrap();
+        assert_eq!(res_bad_inm.status(), StatusCode::OK);
+
+        // DELETE /{id}/device frees own slot without blocking future GETs
+        let free_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/api/v1/me/vesper-sync/{VALID_SYNC_ID}/device"))
+                    .header("Authorization", format!("Bearer {}", env.alice_token))
+                    .header("X-Vault-Token", VALID_TOKEN)
+                    .header("X-Sync-Device", DEVICE_A)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(free_res.status(), StatusCode::NO_CONTENT);
+
+        let devices_after_free = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/api/v1/me/vesper-sync/{VALID_SYNC_ID}/devices"))
+                    .header("Authorization", format!("Bearer {}", env.alice_token))
+                    .header("X-Vault-Token", VALID_TOKEN)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(devices_after_free.status(), StatusCode::OK);
+        let list_bytes = to_bytes(devices_after_free.into_body(), 4096).await.unwrap();
+        let list: VesperDeviceList = serde_json::from_slice(&list_bytes).unwrap();
+        assert_eq!(list.devices, Vec::new());
+    }
+
+    #[tokio::test]
+    async fn rate_limit_enforces_injected_limit_per_username_and_rolls_over_buckets() {
+        let env = setup_test_env();
+        let app = Router::new()
+            .nest("/api/v1/me/vesper-sync", me_vesper_sync_api_router_with_limit(2))
+            .layer(mock_peer())
+            .with_state(Arc::clone(&env.app_state));
+
+        for attempt in 1..=2 {
+            let res = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("GET")
+                        .uri(format!("/api/v1/me/vesper-sync/{VALID_SYNC_ID}"))
+                        .header("Authorization", format!("Bearer {}", env.alice_token))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::NOT_FOUND, "attempt {attempt} should reach repository");
+        }
+
+        // Third request for alice -> 429
+        let third_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/api/v1/me/vesper-sync/{VALID_SYNC_ID}"))
+                    .header("Authorization", format!("Bearer {}", env.alice_token))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(third_res.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        // Bob has an independent bucket -> still allowed
+        let bob_res = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/api/v1/me/vesper-sync/{VALID_SYNC_ID}"))
+                    .header("Authorization", format!("Bearer {}", env.bob_token))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bob_res.status(), StatusCode::NOT_FOUND);
+
+        // Direct bucket rollover check with explicit `now` (no sleep)
+        let limiter = VesperSyncRateLimiter::new(2);
+        assert!(limiter.allow("alice", 100));
+        assert!(limiter.allow("alice", 3599));
+        assert!(!limiter.allow("alice", 3599));
+        assert!(limiter.allow("bob", 3599));
+        // Next hour bucket drops stale entries and resets alice's counter
+        assert!(limiter.allow("alice", 3600));
+        assert_eq!(limiter.state.lock().unwrap().counts.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn sweep_once_removes_expired_sync_and_keeps_active_sync() {
+        let env = setup_test_env();
+        let root = sync_storage_root(&env.app_state.app_config);
+        let locks = &env.app_state.app_config.file_locks;
+        let blob = make_blob(0x55, MIN_BLOB_BYTES);
+
+        vesper_sync_repository::put(
+            &root,
+            VALID_SYNC_ID,
+            VesperPutRequest {
+                token: VALID_TOKEN,
+                device_id: None,
+                label: None,
+                expected_version: 0,
+                revoke: false,
+                created_by: "alice",
+                blob: &blob,
+            },
+            1_000,
+            locks,
+        )
+        .await
+        .unwrap();
+
+        vesper_sync_repository::put(
+            &root,
+            UNKNOWN_SYNC_ID,
+            VesperPutRequest {
+                token: VALID_TOKEN,
+                device_id: None,
+                label: None,
+                expected_version: 0,
+                revoke: false,
+                created_by: "alice",
+                blob: &blob,
+            },
+            5_000,
+            locks,
+        )
+        .await
+        .unwrap();
+
+        let sweep_time = 1_000 + SYNC_RETENTION_SECS;
+        run_vesper_sync_sweep_once(&env.app_state.app_config, sweep_time).await;
+
+        assert!(!root.join(VALID_SYNC_ID).exists());
+        assert!(root.join(UNKNOWN_SYNC_ID).exists());
+    }
+
+    #[test]
+    fn error_mapping_covers_device_limit_storage_full_and_io() {
+        let limit_res = map_vesper_error(VALID_SYNC_ID, VesperSyncError::DeviceLimit { max: 5 });
+        assert_eq!(limit_res.status(), StatusCode::FORBIDDEN);
+        assert_eq!(limit_res.headers().get(HEADER_SYNC_ERROR).unwrap(), "device-limit");
+        assert_eq!(limit_res.headers().get(HEADER_SYNC_MAX_DEVICES).unwrap(), "5");
+
+        let full_res = map_vesper_error(VALID_SYNC_ID, VesperSyncError::StorageFull);
+        assert_eq!(full_res.status(), StatusCode::INSUFFICIENT_STORAGE);
+
+        let io_res = map_vesper_error(VALID_SYNC_ID, VesperSyncError::Io(std::io::Error::other("disk error")));
+        assert_eq!(io_res.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[tokio::test]
+    async fn put_missing_token_with_oversized_body_returns_400() {
+        let env = setup_test_env();
+        let app = v1_api_register(true, &env.app_state, "").with_state(Arc::clone(&env.app_state));
+        let oversized = make_blob(0x11, MAX_BLOB_BYTES + 1);
+
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/api/v1/me/vesper-sync/{VALID_SYNC_ID}"))
+                    .header("Authorization", format!("Bearer {}", env.alice_token))
+                    .header("If-Match", "\"0\"")
+                    .body(Body::from(oversized))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn put_valid_headers_with_oversized_body_returns_empty_413() {
+        let env = setup_test_env();
+        let app = v1_api_register(true, &env.app_state, "").with_state(Arc::clone(&env.app_state));
+        let oversized = make_blob(0x11, MAX_BLOB_BYTES + 1);
+
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/api/v1/me/vesper-sync/{VALID_SYNC_ID}"))
+                    .header("Authorization", format!("Bearer {}", env.alice_token))
+                    .header("X-Vault-Token", VALID_TOKEN)
+                    .header("If-Match", "\"0\"")
+                    .body(Body::from(oversized))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let body = to_bytes(res.into_body(), 1024).await.unwrap();
+        assert!(body.is_empty(), "413 body must be empty, got {body:?}");
+    }
+
+    #[tokio::test]
+    async fn non_utf8_sync_device_header_returns_400_on_get_and_put() {
+        let env = setup_test_env();
+        let app = v1_api_register(true, &env.app_state, "").with_state(Arc::clone(&env.app_state));
+        let blob = make_blob(0x61, MIN_BLOB_BYTES);
+
+        let create_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/api/v1/me/vesper-sync/{VALID_SYNC_ID}"))
+                    .header("Authorization", format!("Bearer {}", env.alice_token))
+                    .header("X-Vault-Token", VALID_TOKEN)
+                    .header("If-Match", "\"0\"")
+                    .body(Body::from(blob.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_res.status(), StatusCode::NO_CONTENT);
+
+        // Non-UTF-8 X-Sync-Device on GET -> 400
+        let mut get_bad = Request::builder()
+            .method("GET")
+            .uri(format!("/api/v1/me/vesper-sync/{VALID_SYNC_ID}"))
+            .header("Authorization", format!("Bearer {}", env.alice_token))
+            .body(Body::empty())
+            .unwrap();
+        get_bad.headers_mut().insert(HEADER_SYNC_DEVICE, HeaderValue::from_bytes(&[0xff, 0xfe]).unwrap());
+        let get_bad_res = app.clone().oneshot(get_bad).await.unwrap();
+        assert_eq!(get_bad_res.status(), StatusCode::BAD_REQUEST);
+
+        // Non-UTF-8 X-Sync-Device on PUT -> 400
+        let mut put_bad = Request::builder()
+            .method("PUT")
+            .uri(format!("/api/v1/me/vesper-sync/{VALID_SYNC_ID}"))
+            .header("Authorization", format!("Bearer {}", env.alice_token))
+            .header("X-Vault-Token", VALID_TOKEN)
+            .header("If-Match", "\"1\"")
+            .body(Body::from(blob.clone()))
+            .unwrap();
+        put_bad.headers_mut().insert(HEADER_SYNC_DEVICE, HeaderValue::from_bytes(&[0xff, 0xfe]).unwrap());
+        let put_bad_res = app.clone().oneshot(put_bad).await.unwrap();
+        assert_eq!(put_bad_res.status(), StatusCode::BAD_REQUEST);
+
+        // The token is checked before the device header, so a wrong token wins over a non-UTF-8 device.
+        let mut put_wrong_token = Request::builder()
+            .method("PUT")
+            .uri(format!("/api/v1/me/vesper-sync/{VALID_SYNC_ID}"))
+            .header("Authorization", format!("Bearer {}", env.alice_token))
+            .header("X-Vault-Token", "wrong_token_0123456789_abcdefghijkl")
+            .header("If-Match", "\"1\"")
+            .body(Body::from(blob.clone()))
+            .unwrap();
+        put_wrong_token.headers_mut().insert(HEADER_SYNC_DEVICE, HeaderValue::from_bytes(&[0xff, 0xfe]).unwrap());
+        let put_wrong_token_res = app.clone().oneshot(put_wrong_token).await.unwrap();
+        assert_eq!(put_wrong_token_res.status(), StatusCode::FORBIDDEN);
+        assert_eq!(put_wrong_token_res.headers().get(HEADER_SYNC_ERROR), None);
+
+        // Non-UTF-8 X-Sync-Device on DELETE /{id}/device -> 400
+        let mut del_bad = Request::builder()
+            .method("DELETE")
+            .uri(format!("/api/v1/me/vesper-sync/{VALID_SYNC_ID}/device"))
+            .header("Authorization", format!("Bearer {}", env.alice_token))
+            .header("X-Vault-Token", VALID_TOKEN)
+            .body(Body::empty())
+            .unwrap();
+        del_bad.headers_mut().insert(HEADER_SYNC_DEVICE, HeaderValue::from_bytes(&[0xff, 0xfe]).unwrap());
+        let del_bad_res = app.clone().oneshot(del_bad).await.unwrap();
+        assert_eq!(del_bad_res.status(), StatusCode::BAD_REQUEST);
+
+        // Non-UTF-8 X-Sync-Device stays ignored on GET /{id}/devices -> 200
+        let mut list_bad = Request::builder()
+            .method("GET")
+            .uri(format!("/api/v1/me/vesper-sync/{VALID_SYNC_ID}/devices"))
+            .header("Authorization", format!("Bearer {}", env.alice_token))
+            .header("X-Vault-Token", VALID_TOKEN)
+            .body(Body::empty())
+            .unwrap();
+        list_bad.headers_mut().insert(HEADER_SYNC_DEVICE, HeaderValue::from_bytes(&[0xff, 0xfe]).unwrap());
+        let list_bad_res = app.clone().oneshot(list_bad).await.unwrap();
+        assert_eq!(list_bad_res.status(), StatusCode::OK);
+
+        // Empty X-Sync-Device counts as absent -> 200 on GET, 204 on PUT
+        let get_empty_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/api/v1/me/vesper-sync/{VALID_SYNC_ID}"))
+                    .header("Authorization", format!("Bearer {}", env.alice_token))
+                    .header(HEADER_SYNC_DEVICE, "")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(get_empty_res.status(), StatusCode::OK);
+
+        let put_empty_res = app
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/api/v1/me/vesper-sync/{VALID_SYNC_ID}"))
+                    .header("Authorization", format!("Bearer {}", env.alice_token))
+                    .header("X-Vault-Token", VALID_TOKEN)
+                    .header("If-Match", "\"1\"")
+                    .header(HEADER_SYNC_DEVICE, "")
+                    .body(Body::from(blob))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(put_empty_res.status(), StatusCode::NO_CONTENT);
+    }
+
+    #[tokio::test]
+    async fn put_revoke_and_non_revoke_device_validation_precedence() {
+        let env = setup_test_env();
+        let app = v1_api_register(true, &env.app_state, "").with_state(Arc::clone(&env.app_state));
+        let blob = make_blob(0x62, MIN_BLOB_BYTES);
+
+        let create_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/api/v1/me/vesper-sync/{VALID_SYNC_ID}"))
+                    .header("Authorization", format!("Bearer {}", env.alice_token))
+                    .header("X-Vault-Token", VALID_TOKEN)
+                    .header("If-Match", "\"0\"")
+                    .body(Body::from(blob.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_res.status(), StatusCode::NO_CONTENT);
+
+        // Non-revoke PUT with wrong token and malformed device -> 403 (token checked first)
+        let wrong_tok_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/api/v1/me/vesper-sync/{VALID_SYNC_ID}"))
+                    .header("Authorization", format!("Bearer {}", env.alice_token))
+                    .header("X-Vault-Token", WRONG_TOKEN)
+                    .header("If-Match", "\"1\"")
+                    .header(HEADER_SYNC_DEVICE, "bad!")
+                    .body(Body::from(blob.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(wrong_tok_res.status(), StatusCode::FORBIDDEN);
+
+        // Non-revoke PUT with right token, right version and malformed device -> 400
+        let bad_dev_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/api/v1/me/vesper-sync/{VALID_SYNC_ID}"))
+                    .header("Authorization", format!("Bearer {}", env.alice_token))
+                    .header("X-Vault-Token", VALID_TOKEN)
+                    .header("If-Match", "\"1\"")
+                    .header(HEADER_SYNC_DEVICE, "bad!")
+                    .body(Body::from(blob.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_dev_res.status(), StatusCode::BAD_REQUEST);
+
+        // Revoke PUT with malformed device -> 204
+        let revoke_res = app
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/api/v1/me/vesper-sync/{VALID_SYNC_ID}"))
+                    .header("Authorization", format!("Bearer {}", env.alice_token))
+                    .header("X-Vault-Token", VALID_TOKEN)
+                    .header("If-Match", "\"1\"")
+                    .header(HEADER_SYNC_REVOKE, "1")
+                    .header(HEADER_SYNC_DEVICE, "bad!")
+                    .body(Body::from(blob))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(revoke_res.status(), StatusCode::NO_CONTENT);
+    }
+
+    #[tokio::test]
+    async fn delete_device_slot_on_revoked_sync_returns_410() {
+        let env = setup_test_env();
+        let app = v1_api_register(true, &env.app_state, "").with_state(Arc::clone(&env.app_state));
+        let blob = make_blob(0x63, MIN_BLOB_BYTES);
+
+        let create_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/api/v1/me/vesper-sync/{VALID_SYNC_ID}"))
+                    .header("Authorization", format!("Bearer {}", env.alice_token))
+                    .header("X-Vault-Token", VALID_TOKEN)
+                    .header("If-Match", "\"0\"")
+                    .header(HEADER_SYNC_DEVICE, DEVICE_A)
+                    .body(Body::from(blob.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_res.status(), StatusCode::NO_CONTENT);
+
+        let revoke_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/api/v1/me/vesper-sync/{VALID_SYNC_ID}"))
+                    .header("Authorization", format!("Bearer {}", env.alice_token))
+                    .header("X-Vault-Token", VALID_TOKEN)
+                    .header("If-Match", "\"1\"")
+                    .header(HEADER_SYNC_REVOKE, "1")
+                    .body(Body::from(blob))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(revoke_res.status(), StatusCode::NO_CONTENT);
+
+        let slot_a = device_hash_hex(DEVICE_A);
+        let del_slot_res = app
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/api/v1/me/vesper-sync/{VALID_SYNC_ID}/devices/{slot_a}"))
+                    .header("Authorization", format!("Bearer {}", env.alice_token))
+                    .header("X-Vault-Token", VALID_TOKEN)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_slot_res.status(), StatusCode::GONE);
+    }
+}

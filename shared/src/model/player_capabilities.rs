@@ -17,6 +17,9 @@ pub struct PlayerCapabilitiesDto {
     pub max_free_shared_joins: u32,
     pub watch_progress: bool,
     pub event_stream: bool,
+    pub vesper_sync: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vesper_sync_path: Option<String>,
     pub stream_split: bool,
     pub effective_permissions: Vec<String>,
     pub max_connections: u32,
@@ -45,6 +48,8 @@ mod tests {
             max_free_shared_joins: 3,
             watch_progress: true,
             event_stream: false,
+            vesper_sync: true,
+            vesper_sync_path: Some("/api/v1/me/vesper-sync".to_string()),
             stream_split: true,
             effective_permissions: vec!["recording.read".to_string()],
             max_connections: 2,
@@ -60,7 +65,17 @@ mod tests {
         assert!(json.contains("\"max_recording_rules\":10"));
         assert!(json.contains("\"watch_progress\":true"));
         assert!(json.contains("\"event_stream\":false"));
+        assert!(json.contains("\"vesper_sync\":true"));
+        assert!(json.contains("\"vesper_sync_path\":\"/api/v1/me/vesper-sync\""));
         let deserialized: PlayerCapabilitiesDto = serde_json::from_str(&json).expect("deserialize should succeed");
         assert_eq!(dto, deserialized);
+
+        let disabled_dto = PlayerCapabilitiesDto { vesper_sync: false, vesper_sync_path: None, ..dto };
+        let disabled_json = serde_json::to_string(&disabled_dto).expect("serialize disabled should succeed");
+        assert!(disabled_json.contains("\"vesper_sync\":false"));
+        assert!(!disabled_json.contains("vesper_sync_path"));
+        let deserialized_disabled: PlayerCapabilitiesDto =
+            serde_json::from_str(&disabled_json).expect("deserialize disabled should succeed");
+        assert_eq!(disabled_dto, deserialized_disabled);
     }
 }

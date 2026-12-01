@@ -24,8 +24,8 @@ info:
     2. **Player API (`/api/v1/me/*`)**: User capability discovery, stream inspection, stream
        termination, failover group source member discovery, manual source switching, split of shared
        streams into dedicated connections, joinable shared streams (including compatible streams of
-       other targets), personal watch progress, the JSON event WebSocket, and filtered live channel/EPG
-       queries. All `/api/v1/me/*` routes require the effective Player API switches
+       other targets), personal watch progress, Vesper sync blob storage, the JSON event WebSocket, and filtered live
+       channel/EPG queries. All `/api/v1/me/*` routes require the effective Player API switches
        (`web_ui.player_api_enabled`, unset follows `user_ui_enabled`; `player_features.api_enabled`, unset
        follows `ui_enabled`); otherwise the server returns `403 Forbidden`.
     3. **User Playlist / Bouquet API (`/api/v1/user/playlist/*`)**: Personalized cluster
@@ -262,6 +262,8 @@ paths:
                 max_free_shared_joins: 1
                 watch_progress: true
                 event_stream: true
+                vesper_sync: true
+                vesper_sync_path: /api/v1/me/vesper-sync
                 stream_split: true
                 effective_permissions:
                   - recording.read
@@ -1060,6 +1062,486 @@ paths:
           $ref: '#/components/responses/UnauthorizedError'
         '403':
           $ref: '#/components/responses/ForbiddenError'
+
+  /api/v1/me/vesper-sync/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: Sync identifier (`[A-Za-z0-9_-]`, 22-64 bytes).
+        schema:
+          type: string
+          minLength: 22
+          maxLength: 64
+          pattern: '^[A-Za-z0-9_-]{22,64}$'
+        example: sync_0123456789abcdef012345
+    get:
+      tags:
+        - Player API
+      operationId: getMeVesperSync
+      summary: Read the current encrypted Vesper sync blob
+      description: |
+        Returns the current encrypted sync blob for `id`, or `304 Not Modified` when `If-None-Match` matches the
+        stored version. Records the caller device (unless the sync is revoked) and refreshes access retention at most daily.
+        Shared across tuliprox accounts that know `id`.
+
+        **Requirements**:
+        - Requires `player_features.vesper_sync: true`. If disabled, returns `403 Forbidden` (`feature_disabled`).
+        - Subject to the per-user rate limit of 1200 requests per hour across all Vesper sync routes.
+      security:
+        - bearerAuth: []
+      x-required-feature: vesper_sync
+      parameters:
+        - name: X-Sync-Device
+          in: header
+          required: false
+          description: Optional caller device identifier (`[A-Za-z0-9_-]`, 16-64 bytes).
+          schema:
+            type: string
+            minLength: 16
+            maxLength: 64
+            pattern: '^[A-Za-z0-9_-]{16,64}$'
+        - name: X-Sync-Label
+          in: header
+          required: false
+          description: Optional sealed device label (`[A-Za-z0-9_-]`, 40-600 bytes); malformed values are ignored.
+          schema:
+            type: string
+            minLength: 40
+            maxLength: 600
+        - name: If-None-Match
+          in: header
+          required: false
+          description: Version ETag (`^(?:W/)?"?(\d{1,12})"?$`); unparsable values are ignored.
+          schema:
+            type: string
+          example: '"1"'
+        - name: X-VesperTV-App
+          in: header
+          required: false
+          description: Optional client app version logged at debug level.
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Encrypted sync blob.
+          headers:
+            ETag:
+              schema:
+                type: string
+              example: '"1"'
+            Cache-Control:
+              schema:
+                type: string
+              example: no-store
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        '304':
+          description: Sync version matches `If-None-Match`.
+          headers:
+            ETag:
+              schema:
+                type: string
+              example: '"1"'
+            Cache-Control:
+              schema:
+                type: string
+              example: no-store
+        '400':
+          description: Invalid `id` or malformed `X-Sync-Device`.
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          description: "Feature disabled (`feature_disabled`) or device removed for 30 days (`X-Sync-Error: device-removed`)."
+          headers:
+            X-Sync-Error:
+              schema:
+                type: string
+                enum:
+                  - device-removed
+        '404':
+          description: Sync not found or expired.
+        '429':
+          description: Per-user rate limit exceeded (1200 requests/hour).
+        '500':
+          description: Server I/O error.
+    put:
+      tags:
+        - Player API
+      operationId: putMeVesperSync
+      summary: Create, update, or revoke a Vesper sync blob
+      description: |
+        Creates (`If-Match: "0"`) or updates a Vesper sync blob with optimistic concurrency control (`If-Match`).
+        Sending `X-Sync-Revoke: 1` writes the final blob, clears all device records/labels/blocks, marks the sync
+        revoked (shortening retention to 30 days), and causes later `PUT`, device list, and slot removal calls to return `410`.
+
+        **Requirements**:
+        - Requires `player_features.vesper_sync: true`. If disabled, returns `403 Forbidden` (`feature_disabled`).
+        - Subject to the per-user rate limit of 1200 requests per hour across all Vesper sync routes.
+      security:
+        - bearerAuth: []
+      x-required-feature: vesper_sync
+      parameters:
+        - name: X-Vault-Token
+          in: header
+          required: true
+          description: Write authorization token (`[A-Za-z0-9_-]`, 32-128 bytes); stored only as SHA-256 hex.
+          schema:
+            type: string
+            minLength: 32
+            maxLength: 128
+            pattern: '^[A-Za-z0-9_-]{32,128}$'
+        - name: If-Match
+          in: header
+          required: true
+          description: Expected version (`"0"` to create, or current quoted/unquoted decimal version).
+          schema:
+            type: string
+          example: '"0"'
+        - name: X-Sync-Device
+          in: header
+          required: false
+          description: Optional caller device identifier (`[A-Za-z0-9_-]`, 16-64 bytes).
+          schema:
+            type: string
+            minLength: 16
+            maxLength: 64
+            pattern: '^[A-Za-z0-9_-]{16,64}$'
+        - name: X-Sync-Label
+          in: header
+          required: false
+          description: Optional sealed device label (`[A-Za-z0-9_-]`, 40-600 bytes); malformed values are ignored.
+          schema:
+            type: string
+            minLength: 40
+            maxLength: 600
+        - name: X-Sync-Revoke
+          in: header
+          required: false
+          description: Set to `1` to revoke the sync while writing the final blob (skips `X-Sync-Device` checks).
+          schema:
+            type: string
+            enum:
+              - '1'
+        - name: X-VesperTV-App
+          in: header
+          required: false
+          description: Optional client app version logged at debug level.
+          schema:
+            type: string
+      requestBody:
+        required: true
+        description: Encrypted sync blob (29 bytes to 4 MiB).
+        content:
+          application/octet-stream:
+            schema:
+              type: string
+              format: binary
+              minLength: 29
+              maxLength: 4194304
+      responses:
+        '204':
+          description: Sync created or updated.
+          headers:
+            ETag:
+              schema:
+                type: string
+              example: '"1"'
+            Cache-Control:
+              schema:
+                type: string
+              example: no-store
+        '400':
+          description: Invalid `id`, `X-Vault-Token`, `If-Match`, `X-Sync-Device` (non-revoke `PUT`), or blob smaller than 29 bytes.
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          description: |
+            Feature disabled (`feature_disabled`), wrong `X-Vault-Token` (no `X-Sync-Error`), or blocked/limited device
+            (`X-Sync-Error: device-removed` or `device-limit` with `X-Sync-Max-Devices`).
+          headers:
+            X-Sync-Error:
+              schema:
+                type: string
+                enum:
+                  - device-removed
+                  - device-limit
+            X-Sync-Max-Devices:
+              schema:
+                type: integer
+        '410':
+          description: Sync has already been revoked.
+        '412':
+          description: Version mismatch (`ETag` contains the current version, or `"0"` if unknown).
+          headers:
+            ETag:
+              schema:
+                type: string
+              example: '"2"'
+        '413':
+          description: Blob exceeds 4 MiB (empty body).
+        '429':
+          description: Per-user rate limit exceeded (1200 requests/hour).
+        '500':
+          description: Server I/O error.
+        '507':
+          description: Insufficient storage (`ENOSPC`).
+    delete:
+      tags:
+        - Player API
+      operationId: deleteMeVesperSync
+      summary: Delete a Vesper sync and all stored data
+      description: |
+        Deletes the entire sync directory (`<storage_dir>/sync/<id>/`), including revoked syncs.
+
+        **Requirements**:
+        - Requires `player_features.vesper_sync: true`. If disabled, returns `403 Forbidden` (`feature_disabled`).
+      security:
+        - bearerAuth: []
+      x-required-feature: vesper_sync
+      parameters:
+        - name: X-Vault-Token
+          in: header
+          required: true
+          description: Write authorization token (`[A-Za-z0-9_-]`, 32-128 bytes).
+          schema:
+            type: string
+            minLength: 32
+            maxLength: 128
+            pattern: '^[A-Za-z0-9_-]{32,128}$'
+        - name: X-VesperTV-App
+          in: header
+          required: false
+          description: Optional client app version logged at debug level.
+          schema:
+            type: string
+      responses:
+        '204':
+          description: Sync deleted.
+        '400':
+          description: Invalid `id` or missing/invalid `X-Vault-Token`.
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          description: Feature disabled (`feature_disabled`) or wrong `X-Vault-Token`.
+        '404':
+          description: Sync not found or expired.
+        '429':
+          description: Per-user rate limit exceeded (1200 requests/hour).
+        '500':
+          description: Server I/O error.
+
+  /api/v1/me/vesper-sync/{id}/device:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: Sync identifier (`[A-Za-z0-9_-]`, 22-64 bytes).
+        schema:
+          type: string
+          minLength: 22
+          maxLength: 64
+          pattern: '^[A-Za-z0-9_-]{22,64}$'
+    delete:
+      tags:
+        - Player API
+      operationId: deleteMeVesperSyncOwnDevice
+      summary: Free the caller device slot from a Vesper sync
+      description: |
+        Removes the caller's device slot without adding it to the 30-day removed-device blocklist.
+        Succeeds even if the device is not listed or the sync is revoked.
+
+        **Requirements**:
+        - Requires `player_features.vesper_sync: true`. If disabled, returns `403 Forbidden` (`feature_disabled`).
+      security:
+        - bearerAuth: []
+      x-required-feature: vesper_sync
+      parameters:
+        - name: X-Vault-Token
+          in: header
+          required: true
+          description: Write authorization token (`[A-Za-z0-9_-]`, 32-128 bytes).
+          schema:
+            type: string
+            minLength: 32
+            maxLength: 128
+            pattern: '^[A-Za-z0-9_-]{32,128}$'
+        - name: X-Sync-Device
+          in: header
+          required: true
+          description: Caller device identifier (`[A-Za-z0-9_-]`, 16-64 bytes).
+          schema:
+            type: string
+            minLength: 16
+            maxLength: 64
+            pattern: '^[A-Za-z0-9_-]{16,64}$'
+        - name: X-VesperTV-App
+          in: header
+          required: false
+          description: Optional client app version logged at debug level.
+          schema:
+            type: string
+      responses:
+        '204':
+          description: Device slot freed.
+        '400':
+          description: Invalid `id`, or missing/invalid `X-Vault-Token` or `X-Sync-Device`.
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          description: Feature disabled (`feature_disabled`) or wrong `X-Vault-Token`.
+        '404':
+          description: Sync not found or expired.
+        '429':
+          description: Per-user rate limit exceeded (1200 requests/hour).
+        '500':
+          description: Server I/O error.
+
+  /api/v1/me/vesper-sync/{id}/devices:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: Sync identifier (`[A-Za-z0-9_-]`, 22-64 bytes).
+        schema:
+          type: string
+          minLength: 22
+          maxLength: 64
+          pattern: '^[A-Za-z0-9_-]{22,64}$'
+    get:
+      tags:
+        - Player API
+      operationId: getMeVesperSyncDevices
+      summary: List active devices for a Vesper sync
+      description: |
+        Returns active devices sorted by `seen` descending without recording the caller.
+        An absent or malformed `X-Sync-Device` sets `you: false` on all entries.
+
+        **Requirements**:
+        - Requires `player_features.vesper_sync: true`. If disabled, returns `403 Forbidden` (`feature_disabled`).
+      security:
+        - bearerAuth: []
+      x-required-feature: vesper_sync
+      parameters:
+        - name: X-Vault-Token
+          in: header
+          required: true
+          description: Write authorization token (`[A-Za-z0-9_-]`, 32-128 bytes).
+          schema:
+            type: string
+            minLength: 32
+            maxLength: 128
+            pattern: '^[A-Za-z0-9_-]{32,128}$'
+        - name: X-Sync-Device
+          in: header
+          required: false
+          description: Optional caller device identifier (`[A-Za-z0-9_-]`, 16-64 bytes) used to mark `you`.
+          schema:
+            type: string
+        - name: X-VesperTV-App
+          in: header
+          required: false
+          description: Optional client app version logged at debug level.
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Active devices for the sync.
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+              example: no-store
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/VesperDeviceList'
+        '400':
+          description: Invalid `id` or missing/invalid `X-Vault-Token`.
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          description: Feature disabled (`feature_disabled`) or wrong `X-Vault-Token`.
+        '404':
+          description: Sync not found or expired.
+        '410':
+          description: Sync has been revoked.
+        '429':
+          description: Per-user rate limit exceeded (1200 requests/hour).
+        '500':
+          description: Server I/O error.
+
+  /api/v1/me/vesper-sync/{id}/devices/{slot}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: Sync identifier (`[A-Za-z0-9_-]`, 22-64 bytes).
+        schema:
+          type: string
+          minLength: 22
+          maxLength: 64
+          pattern: '^[A-Za-z0-9_-]{22,64}$'
+      - name: slot
+        in: path
+        required: true
+        description: Truncated SHA-256 device slot identifier (`[0-9a-f]{32}`).
+        schema:
+          type: string
+          minLength: 32
+          maxLength: 32
+          pattern: '^[0-9a-f]{32}$'
+        example: 0123456789abcdef0123456789abcdef
+    delete:
+      tags:
+        - Player API
+      operationId: deleteMeVesperSyncDeviceSlot
+      summary: Remove and block a device slot for 30 days
+      description: |
+        Removes `{slot}` and its label (if present) and blocks that device hash for 30 days (even if not currently
+        listed). Blocked devices receive `403` with `X-Sync-Error: device-removed` on `GET` and non-revoke `PUT`.
+
+        **Requirements**:
+        - Requires `player_features.vesper_sync: true`. If disabled, returns `403 Forbidden` (`feature_disabled`).
+      security:
+        - bearerAuth: []
+      x-required-feature: vesper_sync
+      parameters:
+        - name: X-Vault-Token
+          in: header
+          required: true
+          description: Write authorization token (`[A-Za-z0-9_-]`, 32-128 bytes).
+          schema:
+            type: string
+            minLength: 32
+            maxLength: 128
+            pattern: '^[A-Za-z0-9_-]{32,128}$'
+        - name: X-VesperTV-App
+          in: header
+          required: false
+          description: Optional client app version logged at debug level.
+          schema:
+            type: string
+      responses:
+        '204':
+          description: Device slot removed and blocked for 30 days.
+        '400':
+          description: Invalid `id` or missing/invalid `X-Vault-Token`.
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          description: Feature disabled (`feature_disabled`) or wrong `X-Vault-Token`.
+        '404':
+          description: Invalid `slot`, or sync not found or expired.
+        '410':
+          description: Sync has been revoked.
+        '429':
+          description: Per-user rate limit exceeded (1200 requests/hour).
+        '500':
+          description: Server I/O error.
 
   /api/v1/user/playlist/categories:
     get:
@@ -2699,6 +3181,7 @@ components:
         - max_free_shared_joins
         - watch_progress
         - event_stream
+        - vesper_sync
         - stream_split
         - effective_permissions
         - max_connections
@@ -2748,6 +3231,14 @@ components:
           type: boolean
           description: Whether real-time user event stream WebSocket is permitted.
           example: true
+        vesper_sync:
+          type: boolean
+          description: Whether end-to-end encrypted Vesper sync blob storage under `/api/v1/me/vesper-sync` is permitted.
+          example: true
+        vesper_sync_path:
+          type: string
+          description: Base path for Vesper sync routes (`{web_ui_path}/api/v1/me/vesper-sync`), omitted when `vesper_sync` is `false`.
+          example: /api/v1/me/vesper-sync
         stream_split:
           type: boolean
           description: Whether stream splitting is permitted (mirrors source_switch).
@@ -2890,6 +3381,61 @@ components:
           format: int64
           description: Server timestamp of the last write in Unix seconds.
           example: 1763678400
+
+    VesperDeviceInfo:
+      type: object
+      description: Active device entry returned by `GET /api/v1/me/vesper-sync/{id}/devices`.
+      required:
+        - id
+        - seen
+        - you
+      properties:
+        id:
+          type: string
+          description: Truncated 32-character lowercase hex SHA-256 device slot identifier.
+          example: 0123456789abcdef0123456789abcdef
+        seen:
+          type: integer
+          format: int64
+          description: Last-seen timestamp in Unix seconds.
+          example: 1764589900
+        you:
+          type: boolean
+          description: Whether this entry matches the caller's `X-Sync-Device` header.
+          example: true
+        label:
+          type: string
+          description: Sealed client device label (omitted when unset).
+          example: sealed_device_label_0123456789abcdef0123456789abcdef
+
+    VesperDeviceList:
+      type: object
+      description: Device list response returned by `GET /api/v1/me/vesper-sync/{id}/devices`.
+      required:
+        - max
+        - idle
+        - now
+        - devices
+      properties:
+        max:
+          type: integer
+          description: Maximum number of devices allowed (`0` means unlimited).
+          example: 0
+        idle:
+          type: integer
+          format: int64
+          description: Idle device expiration threshold in seconds (`2592000`, 30 days).
+          example: 2592000
+        now:
+          type: integer
+          format: int64
+          description: Current server timestamp in Unix seconds.
+          example: 1764590000
+        devices:
+          type: array
+          description: Active devices sorted by `seen` descending.
+          items:
+            $ref: '#/components/schemas/VesperDeviceInfo'
 
     PlayerEvent:
       type: object

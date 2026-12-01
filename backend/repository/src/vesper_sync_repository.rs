@@ -1,0 +1,1703 @@
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    fmt::Write as _,
+    io,
+    path::{Path, PathBuf},
+};
+use tuliprox_core::utils::{
+    atomic_json_store::{write_file_atomic_with_ops, write_json_atomic_with_ops, AtomicWriteOps, RealAtomicWriteOps},
+    constant_time_eq, FileLockManager,
+};
+
+pub const SYNC_ID_MIN_LEN: usize = 22;
+pub const SYNC_ID_MAX_LEN: usize = 64;
+pub const TOKEN_MIN_LEN: usize = 32;
+pub const TOKEN_MAX_LEN: usize = 128;
+pub const DEVICE_ID_MIN_LEN: usize = 16;
+pub const DEVICE_ID_MAX_LEN: usize = 64;
+pub const DEVICE_LABEL_MIN_LEN: usize = 40;
+pub const DEVICE_LABEL_MAX_LEN: usize = 600;
+pub const DEVICE_SLOT_HEX_LEN: usize = 32;
+pub const MIN_BLOB_BYTES: usize = 29;
+pub const MAX_BLOB_BYTES: usize = 4 * 1024 * 1024;
+pub const SYNC_RETENTION_SECS: i64 = 90 * 24 * 60 * 60;
+pub const SYNC_REVOKED_RETENTION_SECS: i64 = 30 * 24 * 60 * 60;
+pub const SYNC_TOUCH_SECS: i64 = 24 * 60 * 60;
+pub const SYNC_DEVICE_TOUCH_SECS: i64 = 60 * 60;
+pub const DEVICE_IDLE_SECS: i64 = 30 * 24 * 60 * 60;
+pub const REMOVED_DEVICE_BLOCK_SECS: i64 = 30 * 24 * 60 * 60;
+pub const MAX_DEVICES: u32 = 0;
+
+const META_FILE_NAME: &str = "meta.json";
+const VERSION_MAX_DIGITS: usize = 12;
+
+#[derive(Debug, thiserror::Error)]
+pub enum VesperSyncError {
+    #[error("invalid {0}")]
+    InvalidInput(&'static str),
+    #[error("blob exceeds maximum size")]
+    PayloadTooLarge,
+    #[error("wrong vault token")]
+    WrongToken,
+    #[error("device removed")]
+    DeviceRemoved,
+    #[error("device limit reached (max: {max})")]
+    DeviceLimit { max: u32 },
+    #[error("sync not found")]
+    NotFound,
+    #[error("sync revoked")]
+    Revoked,
+    #[error("version mismatch (current: {current_version})")]
+    VersionMismatch { current_version: u64 },
+    #[error("storage full")]
+    StorageFull,
+    #[error("io: {0}")]
+    Io(io::Error),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VesperGetOutcome {
+    Found { version: u64, blob: Vec<u8> },
+    NotModified { version: u64 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VesperPutOutcome {
+    pub version: u64,
+    pub created: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct VesperPutRequest<'a> {
+    pub token: &'a str,
+    pub device_id: Option<&'a str>,
+    pub label: Option<&'a str>,
+    pub expected_version: u64,
+    pub revoke: bool,
+    pub created_by: &'a str,
+    pub blob: &'a [u8],
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VesperDeviceInfo {
+    pub id: String,
+    pub seen: i64,
+    pub you: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VesperDeviceList {
+    pub max: u32,
+    pub idle: i64,
+    pub now: i64,
+    pub devices: Vec<VesperDeviceInfo>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VesperSweepStats {
+    pub scanned: usize,
+    pub removed_expired: usize,
+    pub removed_orphan_blobs: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct VesperDeviceRecord {
+    hash: String,
+    seen: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    label: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct VesperRemovedDeviceRecord {
+    hash: String,
+    until: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct VesperSyncMeta {
+    version: u64,
+    token_sha256: String,
+    revoked: bool,
+    created_by: String,
+    created: i64,
+    last_access: i64,
+    #[serde(default)]
+    devices: Vec<VesperDeviceRecord>,
+    #[serde(default)]
+    removed: Vec<VesperRemovedDeviceRecord>,
+}
+
+fn is_base64url(value: &str) -> bool { value.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') }
+
+fn validate_base64url_range(
+    value: &str,
+    min_len: usize,
+    max_len: usize,
+    field: &'static str,
+) -> Result<(), VesperSyncError> {
+    if !(min_len..=max_len).contains(&value.len()) || !is_base64url(value) {
+        return Err(VesperSyncError::InvalidInput(field));
+    }
+    Ok(())
+}
+
+/// Validates a sync identifier (`[A-Za-z0-9_-]`, 22..=64 bytes).
+pub fn validate_sync_id(sync_id: &str) -> Result<(), VesperSyncError> {
+    validate_base64url_range(sync_id, SYNC_ID_MIN_LEN, SYNC_ID_MAX_LEN, "sync_id")
+}
+
+/// Validates a vault write token (`[A-Za-z0-9_-]`, 32..=128 bytes).
+pub fn validate_token(token: &str) -> Result<(), VesperSyncError> {
+    validate_base64url_range(token, TOKEN_MIN_LEN, TOKEN_MAX_LEN, "token")
+}
+
+/// Validates a device identifier (`[A-Za-z0-9_-]`, 16..=64 bytes).
+pub fn validate_device_id(device_id: &str) -> Result<(), VesperSyncError> {
+    validate_base64url_range(device_id, DEVICE_ID_MIN_LEN, DEVICE_ID_MAX_LEN, "device_id")
+}
+
+/// Validates a sealed device label (`[A-Za-z0-9_-]`, 40..=600 bytes).
+pub fn validate_device_label(label: &str) -> Result<(), VesperSyncError> {
+    validate_base64url_range(label, DEVICE_LABEL_MIN_LEN, DEVICE_LABEL_MAX_LEN, "device_label")
+}
+
+/// Validates a device slot identifier (`[0-9a-f]{32}`).
+pub fn validate_device_slot(slot: &str) -> Result<(), VesperSyncError> {
+    if slot.len() != DEVICE_SLOT_HEX_LEN || !slot.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return Err(VesperSyncError::InvalidInput("slot"));
+    }
+    Ok(())
+}
+
+/// Validates the encrypted blob size (`29..=4_194_304` bytes).
+pub fn validate_blob_size(len: usize) -> Result<(), VesperSyncError> {
+    if len < MIN_BLOB_BYTES {
+        return Err(VesperSyncError::InvalidInput("blob"));
+    }
+    if len > MAX_BLOB_BYTES {
+        return Err(VesperSyncError::PayloadTooLarge);
+    }
+    Ok(())
+}
+
+/// Formats a numeric sync version as a strong HTTP `ETag` (`"<version>"`).
+pub fn format_etag(version: u64) -> String { format!("\"{version}\"") }
+
+/// Parses an `If-Match` / `If-None-Match` version header matching `^(?:W/)?"?(\d{1,12})"?$`.
+pub fn parse_etag(raw: &str) -> Option<u64> {
+    let mut s = raw.trim();
+    if let Some(rest) = s.strip_prefix("W/") {
+        s = rest;
+    }
+    s = s.strip_prefix('"').unwrap_or(s);
+    s = s.strip_suffix('"').unwrap_or(s);
+    if !(1..=VERSION_MAX_DIGITS).contains(&s.len()) || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse::<u64>().ok()
+}
+
+/// Computes the lowercase hex SHA-256 digest of `bytes`.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+/// Computes the truncated 32-character lowercase hex SHA-256 digest used as a device slot identifier.
+pub fn device_hash_hex(device_id: &str) -> String {
+    let mut hash = sha256_hex(device_id.as_bytes());
+    hash.truncate(DEVICE_SLOT_HEX_LEN);
+    hash
+}
+
+fn map_io_error(err: io::Error) -> VesperSyncError {
+    if err.kind() == io::ErrorKind::StorageFull {
+        VesperSyncError::StorageFull
+    } else {
+        VesperSyncError::Io(err)
+    }
+}
+
+fn sync_paths(root_dir: &Path, sync_id: &str) -> (PathBuf, PathBuf) {
+    let sync_dir = root_dir.join(sync_id);
+    let meta_path = sync_dir.join(META_FILE_NAME);
+    (sync_dir, meta_path)
+}
+
+fn blob_file_name(version: u64) -> String { format!("blob-{version}.bin") }
+
+fn blob_path(sync_dir: &Path, version: u64) -> PathBuf { sync_dir.join(blob_file_name(version)) }
+
+const fn retention_secs(meta: &VesperSyncMeta) -> i64 {
+    if meta.revoked {
+        SYNC_REVOKED_RETENTION_SECS
+    } else {
+        SYNC_RETENTION_SECS
+    }
+}
+
+const fn is_sync_expired(meta: &VesperSyncMeta, now: i64) -> bool {
+    meta.last_access.saturating_add(retention_secs(meta)) <= now
+}
+
+const fn is_device_idle(device: &VesperDeviceRecord, now: i64) -> bool {
+    device.seen.saturating_add(DEVICE_IDLE_SECS) <= now
+}
+
+const fn is_removed_expired(removed: &VesperRemovedDeviceRecord, now: i64) -> bool { removed.until <= now }
+
+fn prune_meta(meta: &mut VesperSyncMeta, now: i64) -> bool {
+    let dev_before = meta.devices.len();
+    let rem_before = meta.removed.len();
+    meta.devices.retain(|device| !is_device_idle(device, now));
+    meta.removed.retain(|entry| !is_removed_expired(entry, now));
+    meta.devices.len() != dev_before || meta.removed.len() != rem_before
+}
+
+fn is_device_removed(meta: &VesperSyncMeta, device_hash: &str) -> bool {
+    meta.removed.iter().any(|entry| entry.hash == device_hash)
+}
+
+fn verify_token(meta: &VesperSyncMeta, token: &str) -> Result<(), VesperSyncError> {
+    let token_hash = sha256_hex(token.as_bytes());
+    if !constant_time_eq(meta.token_sha256.as_bytes(), token_hash.as_bytes()) {
+        return Err(VesperSyncError::WrongToken);
+    }
+    Ok(())
+}
+
+fn validate_optional_device_id(device_id: Option<&str>) -> Result<Option<String>, VesperSyncError> {
+    let Some(id) = device_id else {
+        return Ok(None);
+    };
+    validate_device_id(id)?;
+    Ok(Some(device_hash_hex(id)))
+}
+
+fn filter_valid_label(label: Option<&str>) -> Option<&str> { label.filter(|l| validate_device_label(l).is_ok()) }
+
+fn device_limit_reached(meta: &VesperSyncMeta, device_hash: &str) -> bool {
+    let max = MAX_DEVICES as usize;
+    max > 0 && !meta.devices.iter().any(|d| d.hash == device_hash) && meta.devices.len() >= max
+}
+
+/// Checks device blocklist/limit and records `seen` + optional `label`.
+/// Returns `true` if `meta.devices` changed in a way that should be persisted.
+fn check_and_record_device(
+    meta: &mut VesperSyncMeta,
+    device_hash: &str,
+    label: Option<&str>,
+    now: i64,
+) -> Result<bool, VesperSyncError> {
+    if is_device_removed(meta, device_hash) {
+        return Err(VesperSyncError::DeviceRemoved);
+    }
+    if device_limit_reached(meta, device_hash) {
+        return Err(VesperSyncError::DeviceLimit { max: MAX_DEVICES });
+    }
+    if let Some(existing) = meta.devices.iter_mut().find(|device| device.hash == device_hash) {
+        let relabel = label.is_some_and(|new_label| existing.label.as_deref() != Some(new_label));
+        if relabel {
+            existing.label = label.map(str::to_owned);
+        }
+        if !relabel && now.saturating_sub(existing.seen) < SYNC_DEVICE_TOUCH_SECS {
+            return Ok(false);
+        }
+        existing.seen = now;
+        return Ok(true);
+    }
+    meta.devices.push(VesperDeviceRecord { hash: device_hash.to_owned(), seen: now, label: label.map(str::to_owned) });
+    Ok(true)
+}
+
+async fn reject_if_symlink(path: &Path, expect_file: bool) -> Result<bool, VesperSyncError> {
+    match tokio::fs::symlink_metadata(path).await {
+        Ok(meta) => {
+            let valid_kind = if expect_file { meta.is_file() } else { meta.is_dir() };
+            if meta.file_type().is_symlink() || !valid_kind {
+                return Err(VesperSyncError::Io(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("unsafe vesper sync path: {}", path.display()),
+                )));
+            }
+            Ok(true)
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(map_io_error(err)),
+    }
+}
+
+async fn remove_sync_dir_if_present(sync_dir: &Path) -> Result<bool, VesperSyncError> {
+    match tokio::fs::remove_dir_all(sync_dir).await {
+        Ok(()) => Ok(true),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(map_io_error(err)),
+    }
+}
+
+async fn remove_sync_dir(sync_dir: &Path) -> Result<(), VesperSyncError> {
+    remove_sync_dir_if_present(sync_dir).await.map(|_| ())
+}
+
+async fn try_remove_sync_dir_in_sweep(sync_dir: &Path) -> bool {
+    match remove_sync_dir_if_present(sync_dir).await {
+        Ok(removed) => removed,
+        Err(err) => {
+            log::warn!("Failed to remove vesper sync directory {}: {err}", sync_dir.display());
+            false
+        }
+    }
+}
+
+/// Loads `meta.json` under the caller's write lock, removes expired sync dirs,
+/// and prunes expired device and removal entries.
+async fn load_active_meta(
+    sync_dir: &Path,
+    meta_path: &Path,
+    now: i64,
+) -> Result<Option<(VesperSyncMeta, bool)>, VesperSyncError> {
+    if !reject_if_symlink(sync_dir, false).await? {
+        return Ok(None);
+    }
+    if !reject_if_symlink(meta_path, true).await? {
+        return Ok(None);
+    }
+    let bytes = match tokio::fs::read(meta_path).await {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(map_io_error(err)),
+    };
+    let mut meta: VesperSyncMeta = serde_json::from_slice(&bytes).map_err(|err| {
+        log::warn!("Corrupt vesper sync metadata {}: {err}", meta_path.display());
+        VesperSyncError::Io(io::Error::other(err))
+    })?;
+    if is_sync_expired(&meta, now) {
+        remove_sync_dir(sync_dir).await?;
+        return Ok(None);
+    }
+    let pruned = prune_meta(&mut meta, now);
+    Ok(Some((meta, pruned)))
+}
+
+async fn require_active_meta(
+    sync_dir: &Path,
+    meta_path: &Path,
+    now: i64,
+) -> Result<(VesperSyncMeta, bool), VesperSyncError> {
+    load_active_meta(sync_dir, meta_path, now).await?.ok_or(VesperSyncError::NotFound)
+}
+
+async fn write_meta_with_ops<O: AtomicWriteOps>(
+    meta_path: &Path,
+    meta: &VesperSyncMeta,
+    ops: &O,
+) -> Result<(), VesperSyncError> {
+    let bytes = serde_json::to_vec(meta).map_err(|err| VesperSyncError::Io(io::Error::other(err)))?;
+    write_json_atomic_with_ops(meta_path, &bytes, ops).await.map_err(|err| map_io_error(io::Error::from(err)))
+}
+
+async fn cleanup_failed_put(sync_dir: &Path, new_blob: &Path, created_dir: bool) {
+    let _ = tokio::fs::remove_file(new_blob).await;
+    if created_dir {
+        let _ = tokio::fs::remove_dir(sync_dir).await;
+    }
+}
+
+/// Fetches the current encrypted blob (or `NotModified`) and records an optional caller device.
+pub async fn get(
+    root_dir: &Path,
+    sync_id: &str,
+    device_id: Option<&str>,
+    label: Option<&str>,
+    if_none_match: Option<u64>,
+    now: i64,
+    locks: &FileLockManager,
+) -> Result<VesperGetOutcome, VesperSyncError> {
+    let params = GetParams { device_id, label, if_none_match };
+    get_with_ops(root_dir, sync_id, params, now, locks, &RealAtomicWriteOps).await
+}
+
+struct GetParams<'a> {
+    device_id: Option<&'a str>,
+    label: Option<&'a str>,
+    if_none_match: Option<u64>,
+}
+
+async fn get_with_ops<O: AtomicWriteOps>(
+    root_dir: &Path,
+    sync_id: &str,
+    params: GetParams<'_>,
+    now: i64,
+    locks: &FileLockManager,
+    ops: &O,
+) -> Result<VesperGetOutcome, VesperSyncError> {
+    validate_sync_id(sync_id)?;
+    let device_hash = validate_optional_device_id(params.device_id)?;
+    let valid_label = filter_valid_label(params.label);
+
+    let (sync_dir, meta_path) = sync_paths(root_dir, sync_id);
+    let _guard = locks.write_lock(&meta_path).await;
+
+    let (mut meta, pruned) = require_active_meta(&sync_dir, &meta_path, now).await?;
+
+    // Revoked syncs skip device checks and expiry renewal so offline devices still learn of the reset.
+    let mut dirty = pruned;
+    if !meta.revoked {
+        if let Some(ref hash) = device_hash {
+            if check_and_record_device(&mut meta, hash, valid_label, now)? {
+                dirty = true;
+            }
+        }
+        if now.saturating_sub(meta.last_access) > SYNC_TOUCH_SECS {
+            meta.last_access = now;
+            dirty = true;
+        }
+    }
+
+    let outcome = if params.if_none_match == Some(meta.version) {
+        VesperGetOutcome::NotModified { version: meta.version }
+    } else {
+        let blob_file = blob_path(&sync_dir, meta.version);
+        if !reject_if_symlink(&blob_file, true).await? {
+            return Err(VesperSyncError::Io(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("missing vesper sync blob: {}", blob_file.display()),
+            )));
+        }
+        let blob = tokio::fs::read(&blob_file).await.map_err(map_io_error)?;
+        VesperGetOutcome::Found { version: meta.version, blob }
+    };
+
+    if dirty {
+        if let Err(err) = write_meta_with_ops(&meta_path, &meta, ops).await {
+            log::warn!("Failed to update vesper sync metadata for '{sync_id}': {err}");
+        }
+    }
+    Ok(outcome)
+}
+
+/// Creates (`expected_version == 0`) or updates a sync blob with CAS version checking.
+pub async fn put(
+    root_dir: &Path,
+    sync_id: &str,
+    request: VesperPutRequest<'_>,
+    now: i64,
+    locks: &FileLockManager,
+) -> Result<VesperPutOutcome, VesperSyncError> {
+    put_with_ops(root_dir, sync_id, request, now, locks, &RealAtomicWriteOps).await
+}
+
+async fn put_with_ops<O: AtomicWriteOps>(
+    root_dir: &Path,
+    sync_id: &str,
+    request: VesperPutRequest<'_>,
+    now: i64,
+    locks: &FileLockManager,
+    ops: &O,
+) -> Result<VesperPutOutcome, VesperSyncError> {
+    validate_sync_id(sync_id)?;
+    validate_token(request.token)?;
+    let valid_label = filter_valid_label(request.label);
+    validate_blob_size(request.blob.len())?;
+
+    let (sync_dir, meta_path) = sync_paths(root_dir, sync_id);
+    let _guard = locks.write_lock(&meta_path).await;
+
+    let existing = load_active_meta(&sync_dir, &meta_path, now).await?;
+    let (created, old_version, meta) = match existing {
+        None => {
+            if request.expected_version != 0 {
+                return Err(VesperSyncError::VersionMismatch { current_version: 0 });
+            }
+            let devices = if request.revoke {
+                Vec::new()
+            } else if let Some(hash) = validate_optional_device_id(request.device_id)? {
+                vec![VesperDeviceRecord { hash, seen: now, label: valid_label.map(str::to_owned) }]
+            } else {
+                Vec::new()
+            };
+            let meta = VesperSyncMeta {
+                version: 1,
+                token_sha256: sha256_hex(request.token.as_bytes()),
+                revoked: request.revoke,
+                created_by: request.created_by.to_owned(),
+                created: now,
+                last_access: now,
+                devices,
+                removed: Vec::new(),
+            };
+            (true, 0, meta)
+        }
+        Some((mut meta, _pruned)) => {
+            verify_token(&meta, request.token)?;
+            if meta.revoked {
+                return Err(VesperSyncError::Revoked);
+            }
+            if request.expected_version != meta.version {
+                return Err(VesperSyncError::VersionMismatch { current_version: meta.version });
+            }
+            if request.revoke {
+                meta.revoked = true;
+                meta.devices.clear();
+                meta.removed.clear();
+            } else if let Some(hash) = validate_optional_device_id(request.device_id)? {
+                check_and_record_device(&mut meta, &hash, valid_label, now)?;
+            }
+            let old_version = meta.version;
+            let new_version = old_version.checked_add(1).ok_or_else(|| {
+                VesperSyncError::Io(io::Error::new(io::ErrorKind::InvalidData, "sync version overflow"))
+            })?;
+            meta.version = new_version;
+            meta.last_access = now;
+            (false, old_version, meta)
+        }
+    };
+
+    // Crash-safe commit order: write new blob atomically, commit meta.json atomically, then delete old blob.
+    let new_blob = blob_path(&sync_dir, meta.version);
+    if let Err(err) = write_file_atomic_with_ops(&new_blob, request.blob, ops).await {
+        cleanup_failed_put(&sync_dir, &new_blob, created).await;
+        return Err(map_io_error(io::Error::from(err)));
+    }
+    if let Err(err) = write_meta_with_ops(&meta_path, &meta, ops).await {
+        cleanup_failed_put(&sync_dir, &new_blob, created).await;
+        return Err(err);
+    }
+    if old_version > 0 {
+        let old_blob = blob_path(&sync_dir, old_version);
+        if let Err(err) = tokio::fs::remove_file(&old_blob).await {
+            if err.kind() != io::ErrorKind::NotFound {
+                log::warn!("Failed to remove old vesper sync blob {}: {err}", old_blob.display());
+            }
+        }
+    }
+
+    Ok(VesperPutOutcome { version: meta.version, created })
+}
+
+/// Deletes an entire sync directory after verifying the vault token. Works on revoked syncs.
+pub async fn delete_sync(
+    root_dir: &Path,
+    sync_id: &str,
+    token: &str,
+    now: i64,
+    locks: &FileLockManager,
+) -> Result<(), VesperSyncError> {
+    validate_sync_id(sync_id)?;
+    validate_token(token)?;
+
+    let (sync_dir, meta_path) = sync_paths(root_dir, sync_id);
+    let _guard = locks.write_lock(&meta_path).await;
+
+    let (meta, _) = require_active_meta(&sync_dir, &meta_path, now).await?;
+    verify_token(&meta, token)?;
+    remove_sync_dir(&sync_dir).await
+}
+
+/// Frees the caller device's slot without adding it to the removed-device blocklist.
+/// Succeeds even if the device is not listed or the sync is revoked.
+pub async fn free_device(
+    root_dir: &Path,
+    sync_id: &str,
+    token: &str,
+    device_id: &str,
+    now: i64,
+    locks: &FileLockManager,
+) -> Result<(), VesperSyncError> {
+    validate_sync_id(sync_id)?;
+    validate_token(token)?;
+    validate_device_id(device_id)?;
+
+    let device_hash = device_hash_hex(device_id);
+    let (sync_dir, meta_path) = sync_paths(root_dir, sync_id);
+    let _guard = locks.write_lock(&meta_path).await;
+
+    let (mut meta, _) = require_active_meta(&sync_dir, &meta_path, now).await?;
+    verify_token(&meta, token)?;
+
+    let prev_len = meta.devices.len();
+    meta.devices.retain(|device| device.hash != device_hash);
+    if meta.devices.len() != prev_len {
+        write_meta_with_ops(&meta_path, &meta, &RealAtomicWriteOps).await?;
+    }
+    Ok(())
+}
+
+/// Returns the active device list sorted by `seen` descending without recording the caller.
+/// Absent or malformed `device_id` sets `you` to `false` for all entries.
+pub async fn list_devices(
+    root_dir: &Path,
+    sync_id: &str,
+    token: &str,
+    device_id: Option<&str>,
+    now: i64,
+    locks: &FileLockManager,
+) -> Result<VesperDeviceList, VesperSyncError> {
+    validate_sync_id(sync_id)?;
+    validate_token(token)?;
+
+    let caller_hash = device_id.filter(|id| validate_device_id(id).is_ok()).map(device_hash_hex);
+    let (sync_dir, meta_path) = sync_paths(root_dir, sync_id);
+    let _guard = locks.write_lock(&meta_path).await;
+
+    let (mut meta, _) = require_active_meta(&sync_dir, &meta_path, now).await?;
+    verify_token(&meta, token)?;
+    if meta.revoked {
+        return Err(VesperSyncError::Revoked);
+    }
+
+    meta.devices.sort_by(|a, b| b.seen.cmp(&a.seen).then_with(|| a.hash.cmp(&b.hash)));
+    let devices = meta
+        .devices
+        .into_iter()
+        .map(|device| VesperDeviceInfo {
+            you: caller_hash.as_deref() == Some(device.hash.as_str()),
+            id: device.hash,
+            seen: device.seen,
+            label: device.label,
+        })
+        .collect();
+
+    Ok(VesperDeviceList { max: MAX_DEVICES, idle: DEVICE_IDLE_SECS, now, devices })
+}
+
+/// Removes a device slot by its hash (if present) and blocks it for 30 days.
+pub async fn remove_device(
+    root_dir: &Path,
+    sync_id: &str,
+    token: &str,
+    slot: &str,
+    now: i64,
+    locks: &FileLockManager,
+) -> Result<(), VesperSyncError> {
+    validate_sync_id(sync_id)?;
+    validate_token(token)?;
+    validate_device_slot(slot)?;
+
+    let (sync_dir, meta_path) = sync_paths(root_dir, sync_id);
+    let _guard = locks.write_lock(&meta_path).await;
+
+    let (mut meta, _) = require_active_meta(&sync_dir, &meta_path, now).await?;
+    verify_token(&meta, token)?;
+    if meta.revoked {
+        return Err(VesperSyncError::Revoked);
+    }
+
+    meta.devices.retain(|device| device.hash != slot);
+    let until = now.saturating_add(REMOVED_DEVICE_BLOCK_SECS);
+    if let Some(existing) = meta.removed.iter_mut().find(|entry| entry.hash == slot) {
+        existing.until = until;
+    } else {
+        meta.removed.push(VesperRemovedDeviceRecord { hash: slot.to_owned(), until });
+    }
+
+    write_meta_with_ops(&meta_path, &meta, &RealAtomicWriteOps).await
+}
+
+fn is_orphan_blob_or_temp(file_name: &str, active_blob_name: &str) -> (bool, bool) {
+    if file_name == active_blob_name {
+        return (false, false);
+    }
+    if let Some(version_str) = file_name.strip_prefix("blob-").and_then(|s| s.strip_suffix(".bin")) {
+        if !version_str.is_empty() && version_str.bytes().all(|b| b.is_ascii_digit()) {
+            return (true, true);
+        }
+    }
+    if file_name.starts_with('.') && file_name.contains(".tmp-") {
+        return (true, false);
+    }
+    (false, false)
+}
+
+async fn clean_orphan_files(sync_dir: &Path, active_version: u64) -> Result<usize, VesperSyncError> {
+    let active_blob_name = blob_file_name(active_version);
+    let mut entries = match tokio::fs::read_dir(sync_dir).await {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(err) => return Err(map_io_error(err)),
+    };
+    let mut removed_blobs = 0usize;
+    while let Some(entry) = entries.next_entry().await.map_err(map_io_error)? {
+        let Ok(file_type) = entry.file_type().await else {
+            continue;
+        };
+        if !file_type.is_file() {
+            continue;
+        }
+        let Some(name) = entry.file_name().into_string().ok() else {
+            continue;
+        };
+        let (should_delete, is_blob) = is_orphan_blob_or_temp(&name, &active_blob_name);
+        if !should_delete {
+            continue;
+        }
+        match tokio::fs::remove_file(entry.path()).await {
+            Ok(()) => {
+                if is_blob {
+                    removed_blobs += 1;
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(map_io_error(err)),
+        }
+    }
+    Ok(removed_blobs)
+}
+
+/// Sweeps expired sync directories and orphan blob/temp files under `root_dir`.
+pub async fn sweep_expired(
+    root_dir: &Path,
+    now: i64,
+    locks: &FileLockManager,
+) -> Result<VesperSweepStats, VesperSyncError> {
+    let mut entries = match tokio::fs::read_dir(root_dir).await {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(VesperSweepStats::default()),
+        Err(err) => return Err(map_io_error(err)),
+    };
+
+    let mut stats = VesperSweepStats::default();
+    while let Some(entry) = entries.next_entry().await.map_err(map_io_error)? {
+        let Ok(file_type) = entry.file_type().await else {
+            continue;
+        };
+        if !file_type.is_dir() {
+            continue;
+        }
+
+        let sync_dir = entry.path();
+        let meta_path = sync_dir.join(META_FILE_NAME);
+        let _guard = locks.write_lock(&meta_path).await;
+
+        match reject_if_symlink(&sync_dir, false).await {
+            Ok(false) => continue,
+            Ok(true) => {}
+            Err(err) => {
+                log::warn!("Skipping unsafe vesper sync directory {}: {err}", sync_dir.display());
+                continue;
+            }
+        }
+        stats.scanned += 1;
+
+        match reject_if_symlink(&meta_path, true).await {
+            Ok(false) => {
+                if try_remove_sync_dir_in_sweep(&sync_dir).await {
+                    stats.removed_expired += 1;
+                }
+                continue;
+            }
+            Ok(true) => {}
+            Err(err) => {
+                log::warn!("Skipping unsafe vesper sync metadata {}: {err}", meta_path.display());
+                continue;
+            }
+        }
+
+        let bytes = match tokio::fs::read(&meta_path).await {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                log::warn!("Failed to read vesper sync metadata {}: {err}", meta_path.display());
+                continue;
+            }
+        };
+        let meta: VesperSyncMeta = match serde_json::from_slice(&bytes) {
+            Ok(meta) => meta,
+            Err(err) => {
+                log::warn!("Skipping corrupt vesper sync metadata {}: {err}", meta_path.display());
+                continue;
+            }
+        };
+
+        if is_sync_expired(&meta, now) {
+            if try_remove_sync_dir_in_sweep(&sync_dir).await {
+                stats.removed_expired += 1;
+            }
+        } else {
+            match clean_orphan_files(&sync_dir, meta.version).await {
+                Ok(removed) => stats.removed_orphan_blobs += removed,
+                Err(err) => {
+                    log::warn!("Failed to clean orphan vesper sync files in {}: {err}", sync_dir.display());
+                }
+            }
+        }
+    }
+
+    Ok(stats)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    use tempfile::TempDir;
+    use tuliprox_core::utils::atomic_json_store::{AtomicWriteError, AtomicWriteStage};
+
+    const SYNC_ID: &str = "sync_id_0123456789_abcde";
+    const TOKEN: &str = "vault_token_0123456789_abcdefghij";
+    const OTHER_TOKEN: &str = "other_token_0123456789_abcdefghij";
+    const DEVICE_A: &str = "device_a_0123456789";
+    const DEVICE_B: &str = "device_b_0123456789";
+    const DEVICE_C: &str = "device_c_0123456789";
+    const LABEL_A: &str = "sealed_label_a_0123456789_0123456789_0123456789";
+    const LABEL_B: &str = "sealed_label_b_0123456789_0123456789_0123456789";
+    const NOW: i64 = 1_800_000_000;
+
+    fn sample_blob(tag: u8, len: usize) -> Vec<u8> { vec![tag; len] }
+
+    fn put_req<'a>(
+        token: &'a str,
+        device_id: Option<&'a str>,
+        label: Option<&'a str>,
+        expected_version: u64,
+        blob: &'a [u8],
+    ) -> VesperPutRequest<'a> {
+        VesperPutRequest { token, device_id, label, expected_version, revoke: false, created_by: "alice", blob }
+    }
+
+    #[test]
+    fn validation_accepts_bounds_and_rejects_invalid_inputs() {
+        // Sync id: 22..=64 base64url
+        assert_eq!(validate_sync_id(&"a".repeat(22)).ok(), Some(()));
+        assert_eq!(validate_sync_id(&"a".repeat(64)).ok(), Some(()));
+        assert_eq!(validate_sync_id("A-z_09_123456789012345").ok(), Some(()));
+        assert!(matches!(validate_sync_id(&"a".repeat(21)), Err(VesperSyncError::InvalidInput("sync_id"))));
+        assert!(matches!(validate_sync_id(&"a".repeat(65)), Err(VesperSyncError::InvalidInput("sync_id"))));
+        for bad in [
+            "../evil_sync_id_0123456789",
+            "bad/sync_id_0123456789012",
+            "bad=sync_id_0123456789012",
+            "bad+sync_id_0123456789012",
+        ] {
+            assert!(matches!(validate_sync_id(bad), Err(VesperSyncError::InvalidInput("sync_id"))));
+        }
+
+        // Token: 32..=128 base64url
+        assert_eq!(validate_token(&"t".repeat(32)).ok(), Some(()));
+        assert_eq!(validate_token(&"t".repeat(128)).ok(), Some(()));
+        assert!(matches!(validate_token(&"t".repeat(31)), Err(VesperSyncError::InvalidInput("token"))));
+        assert!(matches!(validate_token(&"t".repeat(129)), Err(VesperSyncError::InvalidInput("token"))));
+        assert!(matches!(
+            validate_token("token_with_invalid_char=_0123456789"),
+            Err(VesperSyncError::InvalidInput("token"))
+        ));
+
+        // Device id: 16..=64 base64url
+        assert_eq!(validate_device_id(&"d".repeat(16)).ok(), Some(()));
+        assert_eq!(validate_device_id(&"d".repeat(64)).ok(), Some(()));
+        assert!(matches!(validate_device_id(&"d".repeat(15)), Err(VesperSyncError::InvalidInput("device_id"))));
+        assert!(matches!(validate_device_id(&"d".repeat(65)), Err(VesperSyncError::InvalidInput("device_id"))));
+        assert!(matches!(validate_device_id("device_id_bad/01"), Err(VesperSyncError::InvalidInput("device_id"))));
+
+        // Device slot: 32 lowercase hex chars
+        let valid_slot = device_hash_hex(DEVICE_A);
+        assert_eq!(valid_slot.len(), 32);
+        assert_eq!(validate_device_slot(&valid_slot).ok(), Some(()));
+        assert!(matches!(validate_device_slot("XYZ"), Err(VesperSyncError::InvalidInput("slot"))));
+        assert!(matches!(validate_device_slot(&valid_slot.to_uppercase()), Err(VesperSyncError::InvalidInput("slot"))));
+        assert!(matches!(validate_device_slot(&"0".repeat(31)), Err(VesperSyncError::InvalidInput("slot"))));
+        assert!(matches!(validate_device_slot(&"0".repeat(33)), Err(VesperSyncError::InvalidInput("slot"))));
+
+        // Device label: 40..=600 base64url
+        assert_eq!(validate_device_label(&"l".repeat(40)).ok(), Some(()));
+        assert_eq!(validate_device_label(&"l".repeat(600)).ok(), Some(()));
+        assert!(matches!(validate_device_label(&"l".repeat(39)), Err(VesperSyncError::InvalidInput("device_label"))));
+        assert!(matches!(validate_device_label(&"l".repeat(601)), Err(VesperSyncError::InvalidInput("device_label"))));
+        assert!(matches!(
+            validate_device_label("label_bad_char!_0123456789_0123456789_0123456"),
+            Err(VesperSyncError::InvalidInput("device_label"))
+        ));
+
+        // Blob size: 29..=4 MiB
+        assert_eq!(validate_blob_size(MIN_BLOB_BYTES).ok(), Some(()));
+        assert_eq!(validate_blob_size(MAX_BLOB_BYTES).ok(), Some(()));
+        assert!(matches!(validate_blob_size(MIN_BLOB_BYTES - 1), Err(VesperSyncError::InvalidInput("blob"))));
+        assert!(matches!(validate_blob_size(MAX_BLOB_BYTES + 1), Err(VesperSyncError::PayloadTooLarge)));
+
+        // ETag helpers (strong, weak, unquoted, up to 12 digits)
+        assert_eq!(format_etag(7), "\"7\"");
+        assert_eq!(parse_etag("\"0\""), Some(0));
+        assert_eq!(parse_etag("0"), Some(0));
+        assert_eq!(parse_etag(" \"42\" "), Some(42));
+        assert_eq!(parse_etag("42"), Some(42));
+        assert_eq!(parse_etag("W/\"42\""), Some(42));
+        assert_eq!(parse_etag("W/42"), Some(42));
+        assert_eq!(parse_etag("123456789012"), Some(123_456_789_012));
+        assert_eq!(parse_etag("1234567890123"), None);
+        assert_eq!(parse_etag("w/\"42\""), None);
+        assert_eq!(parse_etag("\"\""), None);
+        assert_eq!(parse_etag("\"-1\""), None);
+        assert_eq!(parse_etag("garbage"), None);
+    }
+
+    #[tokio::test]
+    async fn put_create_get_conditional_and_update_lifecycle() {
+        let dir = TempDir::new().unwrap();
+        let locks = FileLockManager::new();
+
+        // Unknown sync -> 404 on get, delete, free_device, list_devices, remove_device
+        assert!(matches!(
+            get(dir.path(), SYNC_ID, Some(DEVICE_A), None, None, NOW, &locks).await,
+            Err(VesperSyncError::NotFound)
+        ));
+        let blob1 = sample_blob(1, MIN_BLOB_BYTES);
+        // PUT on unknown sync with non-zero If-Match -> 412 with current version 0 (never 404)
+        assert!(matches!(
+            put(dir.path(), SYNC_ID, put_req(TOKEN, Some(DEVICE_A), None, 3, &blob1), NOW, &locks).await,
+            Err(VesperSyncError::VersionMismatch { current_version: 0 })
+        ));
+        assert!(matches!(delete_sync(dir.path(), SYNC_ID, TOKEN, NOW, &locks).await, Err(VesperSyncError::NotFound)));
+        assert!(matches!(
+            free_device(dir.path(), SYNC_ID, TOKEN, DEVICE_A, NOW, &locks).await,
+            Err(VesperSyncError::NotFound)
+        ));
+        assert!(matches!(
+            list_devices(dir.path(), SYNC_ID, TOKEN, Some(DEVICE_A), NOW, &locks).await,
+            Err(VesperSyncError::NotFound)
+        ));
+        assert!(matches!(
+            remove_device(dir.path(), SYNC_ID, TOKEN, &device_hash_hex(DEVICE_A), NOW, &locks).await,
+            Err(VesperSyncError::NotFound)
+        ));
+
+        // Create (If-Match: 0) without device header is allowed and records no device
+        let created_no_dev =
+            put(dir.path(), SYNC_ID, put_req(TOKEN, None, None, 0, &blob1), NOW, &locks).await.unwrap();
+        assert_eq!(created_no_dev, VesperPutOutcome { version: 1, created: true });
+        let initial_list = list_devices(dir.path(), SYNC_ID, TOKEN, None, NOW, &locks).await.unwrap();
+        assert_eq!(initial_list.devices, Vec::new());
+
+        // Duplicate create with right token -> 412 with current version 1
+        assert!(matches!(
+            put(dir.path(), SYNC_ID, put_req(TOKEN, Some(DEVICE_B), None, 0, &blob1), NOW + 1, &locks).await,
+            Err(VesperSyncError::VersionMismatch { current_version: 1 })
+        ));
+        // Duplicate create with wrong token -> 403 WrongToken
+        assert!(matches!(
+            put(dir.path(), SYNC_ID, put_req(OTHER_TOKEN, Some(DEVICE_B), None, 0, &blob1), NOW + 1, &locks).await,
+            Err(VesperSyncError::WrongToken)
+        ));
+
+        // GET -> 200 with blob and version 1; malformed label is ignored, never 400
+        let fetched =
+            get(dir.path(), SYNC_ID, Some(DEVICE_A), Some("bad label!"), None, NOW + 2, &locks).await.unwrap();
+        assert_eq!(fetched, VesperGetOutcome::Found { version: 1, blob: blob1.clone() });
+        let fetched_b = get(dir.path(), SYNC_ID, Some(DEVICE_B), Some(LABEL_B), None, NOW + 3, &locks).await.unwrap();
+        assert_eq!(fetched_b, VesperGetOutcome::Found { version: 1, blob: blob1.clone() });
+
+        // GET with matching If-None-Match -> 304; omits label so LABEL_B is kept
+        let not_mod = get(dir.path(), SYNC_ID, Some(DEVICE_B), None, Some(1), NOW + 4, &locks).await.unwrap();
+        assert_eq!(not_mod, VesperGetOutcome::NotModified { version: 1 });
+
+        // list_devices does not record caller, sorts by seen descending, and handles missing/malformed device_id
+        let list_no_dev = list_devices(dir.path(), SYNC_ID, TOKEN, None, NOW + 5, &locks).await.unwrap();
+        assert!(list_no_dev.devices.iter().all(|d| !d.you));
+        let list_malformed_dev =
+            list_devices(dir.path(), SYNC_ID, TOKEN, Some("invalid!"), NOW + 5, &locks).await.unwrap();
+        assert!(list_malformed_dev.devices.iter().all(|d| !d.you));
+
+        let list = list_devices(dir.path(), SYNC_ID, TOKEN, Some(DEVICE_A), NOW + 5, &locks).await.unwrap();
+        assert_eq!(list.max, 0);
+        assert_eq!(list.idle, DEVICE_IDLE_SECS);
+        assert_eq!(list.now, NOW + 5);
+        assert_eq!(list.devices.len(), 2);
+        // DEVICE_B was seen at NOW + 3, DEVICE_A at NOW + 2
+        assert_eq!(list.devices[0].id, device_hash_hex(DEVICE_B));
+        assert_eq!(list.devices[0].label.as_deref(), Some(LABEL_B));
+        assert!(!list.devices[0].you);
+        assert_eq!(list.devices[0].seen, NOW + 3);
+        assert_eq!(list.devices[1].id, device_hash_hex(DEVICE_A));
+        assert_eq!(list.devices[1].label, None);
+        assert!(list.devices[1].you);
+        assert_eq!(list.devices[1].seen, NOW + 2);
+
+        // Metadata never stores plaintext token or device id
+        let meta_text = tokio::fs::read_to_string(dir.path().join(SYNC_ID).join(META_FILE_NAME)).await.unwrap();
+        assert!(!meta_text.contains(TOKEN));
+        assert!(!meta_text.contains(DEVICE_A));
+        assert!(!meta_text.contains(DEVICE_B));
+
+        // Update at 4 MiB limit
+        let blob2 = sample_blob(2, MAX_BLOB_BYTES);
+        let updated =
+            put(dir.path(), SYNC_ID, put_req(TOKEN, Some(DEVICE_A), Some(LABEL_A), 1, &blob2), NOW + 6, &locks)
+                .await
+                .unwrap();
+        assert_eq!(updated, VesperPutOutcome { version: 2, created: false });
+        assert!(!dir.path().join(SYNC_ID).join("blob-1.bin").exists());
+        assert!(dir.path().join(SYNC_ID).join("blob-2.bin").exists());
+
+        // Stale update -> 412 with current version 2
+        assert!(matches!(
+            put(dir.path(), SYNC_ID, put_req(TOKEN, Some(DEVICE_A), None, 1, &blob1), NOW + 7, &locks).await,
+            Err(VesperSyncError::VersionMismatch { current_version: 2 })
+        ));
+    }
+
+    #[tokio::test]
+    async fn wrong_token_is_checked_before_version_and_blocks_mutations() {
+        let dir = TempDir::new().unwrap();
+        let locks = FileLockManager::new();
+        let blob = sample_blob(9, 32);
+        put(dir.path(), SYNC_ID, put_req(TOKEN, Some(DEVICE_A), None, 0, &blob), NOW, &locks).await.unwrap();
+
+        // Wrong token with stale version must return WrongToken (403), not VersionMismatch (412)
+        assert!(matches!(
+            put(dir.path(), SYNC_ID, put_req(OTHER_TOKEN, Some(DEVICE_A), None, 99, &blob), NOW + 1, &locks).await,
+            Err(VesperSyncError::WrongToken)
+        ));
+        assert!(matches!(
+            list_devices(dir.path(), SYNC_ID, OTHER_TOKEN, Some(DEVICE_A), NOW + 1, &locks).await,
+            Err(VesperSyncError::WrongToken)
+        ));
+        assert!(matches!(
+            free_device(dir.path(), SYNC_ID, OTHER_TOKEN, DEVICE_A, NOW + 1, &locks).await,
+            Err(VesperSyncError::WrongToken)
+        ));
+        assert!(matches!(
+            remove_device(dir.path(), SYNC_ID, OTHER_TOKEN, &device_hash_hex(DEVICE_A), NOW + 1, &locks).await,
+            Err(VesperSyncError::WrongToken)
+        ));
+        assert!(matches!(
+            delete_sync(dir.path(), SYNC_ID, OTHER_TOKEN, NOW + 1, &locks).await,
+            Err(VesperSyncError::WrongToken)
+        ));
+    }
+
+    struct CountingOps {
+        writes: AtomicUsize,
+    }
+
+    impl CountingOps {
+        fn new() -> Self { Self { writes: AtomicUsize::new(0) } }
+        fn write_count(&self) -> usize { self.writes.load(Ordering::SeqCst) }
+    }
+
+    impl AtomicWriteOps for CountingOps {
+        async fn write_temp(&self, tmp: &Path, content: &[u8]) -> Result<(), AtomicWriteError> {
+            self.writes.fetch_add(1, Ordering::SeqCst);
+            tokio::fs::write(tmp, content).await.map_err(|e| AtomicWriteError::new(AtomicWriteStage::WriteTemp, e))
+        }
+
+        async fn rename(&self, tmp: &Path, final_path: &Path) -> Result<(), AtomicWriteError> {
+            tokio::fs::rename(tmp, final_path).await.map_err(|e| AtomicWriteError::new(AtomicWriteStage::Rename, e))
+        }
+    }
+
+    #[tokio::test]
+    async fn get_touches_expiry_daily_and_device_seen_hourly_and_relabels_at_once() {
+        let dir = TempDir::new().unwrap();
+        let locks = FileLockManager::new();
+        let blob = sample_blob(5, 32);
+
+        put(dir.path(), SYNC_ID, put_req(TOKEN, Some(DEVICE_A), Some(LABEL_A), 0, &blob), NOW, &locks).await.unwrap();
+
+        // Within 1 day and without device header: 304 does not rewrite meta.json
+        let ops = CountingOps::new();
+        for elapsed in [1, 3600, SYNC_TOUCH_SECS] {
+            let res = get_with_ops(
+                dir.path(),
+                SYNC_ID,
+                GetParams { device_id: None, label: None, if_none_match: Some(1) },
+                NOW + elapsed,
+                &locks,
+                &ops,
+            )
+            .await
+            .unwrap();
+            assert_eq!(res, VesperGetOutcome::NotModified { version: 1 });
+        }
+        assert_eq!(ops.write_count(), 0);
+
+        // At 1 day + 1s: 304 renews last_access once; subsequent GET within an hour does not write again
+        let res = get_with_ops(
+            dir.path(),
+            SYNC_ID,
+            GetParams { device_id: None, label: None, if_none_match: Some(1) },
+            NOW + SYNC_TOUCH_SECS + 1,
+            &locks,
+            &ops,
+        )
+        .await
+        .unwrap();
+        assert_eq!(res, VesperGetOutcome::NotModified { version: 1 });
+        assert_eq!(ops.write_count(), 1);
+
+        let res = get_with_ops(
+            dir.path(),
+            SYNC_ID,
+            GetParams { device_id: None, label: None, if_none_match: None },
+            NOW + SYNC_TOUCH_SECS + 1 + 3600,
+            &locks,
+            &ops,
+        )
+        .await
+        .unwrap();
+        assert_eq!(res, VesperGetOutcome::Found { version: 1, blob });
+        assert_eq!(ops.write_count(), 1);
+
+        // Device seen is not rewritten before 1h unless relabeling, and updates at 1h
+        let dev_ops = CountingOps::new();
+        get_with_ops(
+            dir.path(),
+            SYNC_ID,
+            GetParams { device_id: Some(DEVICE_A), label: Some(LABEL_A), if_none_match: Some(1) },
+            NOW + 1800,
+            &locks,
+            &dev_ops,
+        )
+        .await
+        .unwrap();
+        assert_eq!(dev_ops.write_count(), 0);
+
+        // Changing label writes immediately even under 1h
+        get_with_ops(
+            dir.path(),
+            SYNC_ID,
+            GetParams { device_id: Some(DEVICE_A), label: Some(LABEL_B), if_none_match: Some(1) },
+            NOW + 1801,
+            &locks,
+            &dev_ops,
+        )
+        .await
+        .unwrap();
+        assert_eq!(dev_ops.write_count(), 1);
+        let list = list_devices(dir.path(), SYNC_ID, TOKEN, None, NOW + 1802, &locks).await.unwrap();
+        assert_eq!(list.devices[0].label.as_deref(), Some(LABEL_B));
+
+        // After another hour with same label, seen is updated
+        get_with_ops(
+            dir.path(),
+            SYNC_ID,
+            GetParams { device_id: Some(DEVICE_A), label: Some(LABEL_B), if_none_match: Some(1) },
+            NOW + 1801 + SYNC_DEVICE_TOUCH_SECS,
+            &locks,
+            &dev_ops,
+        )
+        .await
+        .unwrap();
+        assert_eq!(dev_ops.write_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn free_device_remove_device_and_30_day_boundaries() {
+        let dir = TempDir::new().unwrap();
+        let locks = FileLockManager::new();
+        let blob = sample_blob(3, 40);
+        put(dir.path(), SYNC_ID, put_req(TOKEN, Some(DEVICE_A), Some(LABEL_A), 0, &blob), NOW, &locks).await.unwrap();
+        get(dir.path(), SYNC_ID, Some(DEVICE_B), Some(LABEL_B), None, NOW + 10, &locks).await.unwrap();
+
+        // Free device B: removes slot and label without adding to removed blocklist
+        free_device(dir.path(), SYNC_ID, TOKEN, DEVICE_B, NOW + 20, &locks).await.unwrap();
+        // Repeating free_device when device is not listed still succeeds (204)
+        free_device(dir.path(), SYNC_ID, TOKEN, DEVICE_B, NOW + 21, &locks).await.unwrap();
+        // Device B is not blocked and can GET again
+        assert!(get(dir.path(), SYNC_ID, Some(DEVICE_B), None, None, NOW + 22, &locks).await.is_ok());
+
+        // Remove device B: moves to removed blocklist for 30 days
+        let slot_b = device_hash_hex(DEVICE_B);
+        remove_device(dir.path(), SYNC_ID, TOKEN, &slot_b, NOW + 30, &locks).await.unwrap();
+        // Removing an unlisted slot also succeeds and marks it gone
+        let slot_c = device_hash_hex(DEVICE_C);
+        remove_device(dir.path(), SYNC_ID, TOKEN, &slot_c, NOW + 30, &locks).await.unwrap();
+
+        // Just before 30d boundary: still blocked at removed_at + 30d - 1s
+        let still_blocked = NOW + 30 + REMOVED_DEVICE_BLOCK_SECS - 1;
+        assert!(matches!(
+            get(dir.path(), SYNC_ID, Some(DEVICE_B), None, None, still_blocked, &locks).await,
+            Err(VesperSyncError::DeviceRemoved)
+        ));
+        assert!(matches!(
+            put(dir.path(), SYNC_ID, put_req(TOKEN, Some(DEVICE_B), None, 1, &blob), still_blocked, &locks).await,
+            Err(VesperSyncError::DeviceRemoved)
+        ));
+        assert!(matches!(
+            get(dir.path(), SYNC_ID, Some(DEVICE_C), None, None, still_blocked, &locks).await,
+            Err(VesperSyncError::DeviceRemoved)
+        ));
+        // list_devices is still allowed for a removed device (does not check gone or record caller)
+        assert!(list_devices(dir.path(), SYNC_ID, TOKEN, Some(DEVICE_B), still_blocked, &locks).await.is_ok());
+
+        // At exact 30d boundary (removed_at + 30d): block expires
+        let block_expired = NOW + 30 + REMOVED_DEVICE_BLOCK_SECS;
+        assert!(get(dir.path(), SYNC_ID, Some(DEVICE_B), None, None, block_expired, &locks).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn device_idle_30_day_boundary_prunes_slot() {
+        let dir = TempDir::new().unwrap();
+        let locks = FileLockManager::new();
+        let blob = sample_blob(4, 32);
+
+        put(dir.path(), SYNC_ID, put_req(TOKEN, Some(DEVICE_A), None, 0, &blob), NOW, &locks).await.unwrap();
+        get(dir.path(), SYNC_ID, Some(DEVICE_B), Some(LABEL_B), None, NOW, &locks).await.unwrap();
+
+        // At NOW + 30d - 1s: DEVICE_B is still present
+        let list_before =
+            list_devices(dir.path(), SYNC_ID, TOKEN, Some(DEVICE_A), NOW + DEVICE_IDLE_SECS - 1, &locks).await.unwrap();
+        assert_eq!(list_before.devices.len(), 2);
+
+        // Refresh DEVICE_A only, then check at NOW + 30d exact: DEVICE_B is pruned
+        get(dir.path(), SYNC_ID, Some(DEVICE_A), None, None, NOW + DEVICE_IDLE_SECS - 1, &locks).await.unwrap();
+        let list_at_edge =
+            list_devices(dir.path(), SYNC_ID, TOKEN, Some(DEVICE_A), NOW + DEVICE_IDLE_SECS, &locks).await.unwrap();
+        assert_eq!(list_at_edge.devices.len(), 1);
+        assert_eq!(list_at_edge.devices[0].id, device_hash_hex(DEVICE_A));
+    }
+
+    #[tokio::test]
+    async fn sync_expiry_90_day_boundary_and_recreate() {
+        let dir = TempDir::new().unwrap();
+        let locks = FileLockManager::new();
+        let blob1 = sample_blob(5, 32);
+        let blob2 = sample_blob(6, 32);
+
+        put(dir.path(), SYNC_ID, put_req(TOKEN, Some(DEVICE_A), None, 0, &blob1), NOW, &locks).await.unwrap();
+
+        // At NOW + 90d - 1s: still alive and daily touch updates last_access
+        let last_alive_at = NOW + SYNC_RETENTION_SECS - 1;
+        let res = get(dir.path(), SYNC_ID, Some(DEVICE_A), None, None, last_alive_at, &locks).await;
+        assert!(matches!(res, Ok(VesperGetOutcome::Found { version: 1, .. })));
+
+        // At last_access + 90d exact: expired -> 404 and directory deleted
+        let expired_at = last_alive_at + SYNC_RETENTION_SECS;
+        assert!(matches!(
+            get(dir.path(), SYNC_ID, Some(DEVICE_A), None, None, expired_at, &locks).await,
+            Err(VesperSyncError::NotFound)
+        ));
+        assert!(!dir.path().join(SYNC_ID).exists());
+
+        // Recreate on an expired sync (without prior GET) replaces it cleanly
+        put(dir.path(), SYNC_ID, put_req(TOKEN, Some(DEVICE_A), None, 0, &blob1), NOW, &locks).await.unwrap();
+        let recreated = put(
+            dir.path(),
+            SYNC_ID,
+            put_req(OTHER_TOKEN, Some(DEVICE_B), None, 0, &blob2),
+            NOW + SYNC_RETENTION_SECS,
+            &locks,
+        )
+        .await
+        .unwrap();
+        assert_eq!(recreated, VesperPutOutcome { version: 1, created: true });
+        let fetched =
+            get(dir.path(), SYNC_ID, Some(DEVICE_B), None, None, NOW + SYNC_RETENTION_SECS + 1, &locks).await.unwrap();
+        assert_eq!(fetched, VesperGetOutcome::Found { version: 1, blob: blob2 });
+    }
+
+    #[tokio::test]
+    async fn revoke_clears_devices_and_removed_expires_in_30_days_and_keeps_get_working() {
+        let dir = TempDir::new().unwrap();
+        let locks = FileLockManager::new();
+        let blob1 = sample_blob(7, 32);
+        let revoke_blob = sample_blob(8, 64);
+
+        put(dir.path(), SYNC_ID, put_req(TOKEN, Some(DEVICE_A), Some(LABEL_A), 0, &blob1), NOW, &locks).await.unwrap();
+        get(dir.path(), SYNC_ID, Some(DEVICE_B), Some(LABEL_B), None, NOW + 1, &locks).await.unwrap();
+        remove_device(dir.path(), SYNC_ID, TOKEN, &device_hash_hex(DEVICE_C), NOW + 1, &locks).await.unwrap();
+
+        // Even a removed device can trigger revoke PUT (device check is skipped on revoke)
+        let revoke_at = NOW + 2;
+        let revoked = put(
+            dir.path(),
+            SYNC_ID,
+            VesperPutRequest {
+                token: TOKEN,
+                device_id: Some(DEVICE_C),
+                label: Some(LABEL_A),
+                expected_version: 1,
+                revoke: true,
+                created_by: "alice",
+                blob: &revoke_blob,
+            },
+            revoke_at,
+            &locks,
+        )
+        .await
+        .unwrap();
+        assert_eq!(revoked, VesperPutOutcome { version: 2, created: false });
+
+        // Meta has empty devices and removed, and revoked = true
+        let meta_bytes = tokio::fs::read(dir.path().join(SYNC_ID).join(META_FILE_NAME)).await.unwrap();
+        let meta: VesperSyncMeta = serde_json::from_slice(&meta_bytes).unwrap();
+        assert!(meta.revoked);
+        assert_eq!(meta.devices, Vec::new());
+        assert_eq!(meta.removed, Vec::new());
+
+        // Subsequent PUT (both update and create with right token), list_devices, and remove_device return Revoked (410)
+        assert!(matches!(
+            put(dir.path(), SYNC_ID, put_req(TOKEN, Some(DEVICE_A), None, 2, &blob1), revoke_at + 1, &locks).await,
+            Err(VesperSyncError::Revoked)
+        ));
+        assert!(matches!(
+            put(dir.path(), SYNC_ID, put_req(TOKEN, Some(DEVICE_B), None, 0, &blob1), revoke_at + 1, &locks).await,
+            Err(VesperSyncError::Revoked)
+        ));
+        assert!(matches!(
+            list_devices(dir.path(), SYNC_ID, TOKEN, Some(DEVICE_A), revoke_at + 1, &locks).await,
+            Err(VesperSyncError::Revoked)
+        ));
+        assert!(matches!(
+            remove_device(dir.path(), SYNC_ID, TOKEN, &device_hash_hex(DEVICE_A), revoke_at + 1, &locks).await,
+            Err(VesperSyncError::Revoked)
+        ));
+
+        // free_device returns Ok(()) (no revoked check)
+        free_device(dir.path(), SYNC_ID, TOKEN, DEVICE_A, revoke_at + 1, &locks).await.unwrap();
+
+        // GET still returns the revoke blob even for previously removed DEVICE_C and does not renew expiry
+        let almost_expired = revoke_at + SYNC_REVOKED_RETENTION_SECS - 1;
+        let fetched = get(dir.path(), SYNC_ID, Some(DEVICE_C), None, None, almost_expired, &locks).await.unwrap();
+        assert_eq!(fetched, VesperGetOutcome::Found { version: 2, blob: revoke_blob.clone() });
+        let not_mod = get(dir.path(), SYNC_ID, Some(DEVICE_B), None, Some(2), almost_expired, &locks).await.unwrap();
+        assert_eq!(not_mod, VesperGetOutcome::NotModified { version: 2 });
+
+        // Revoked marker expires exactly after 30 days (not 90 days)
+        assert!(matches!(
+            get(dir.path(), SYNC_ID, Some(DEVICE_B), None, None, revoke_at + SYNC_REVOKED_RETENTION_SECS, &locks).await,
+            Err(VesperSyncError::NotFound)
+        ));
+        assert!(!dir.path().join(SYNC_ID).exists());
+
+        // DELETE /<id> works on an active revoked sync
+        put(dir.path(), SYNC_ID, put_req(TOKEN, Some(DEVICE_A), None, 0, &blob1), NOW, &locks).await.unwrap();
+        put(
+            dir.path(),
+            SYNC_ID,
+            VesperPutRequest {
+                token: TOKEN,
+                device_id: Some(DEVICE_A),
+                label: None,
+                expected_version: 1,
+                revoke: true,
+                created_by: "alice",
+                blob: &revoke_blob,
+            },
+            NOW + 1,
+            &locks,
+        )
+        .await
+        .unwrap();
+        delete_sync(dir.path(), SYNC_ID, TOKEN, NOW + 2, &locks).await.unwrap();
+        assert!(!dir.path().join(SYNC_ID).exists());
+        assert!(matches!(
+            get(dir.path(), SYNC_ID, Some(DEVICE_A), None, None, NOW + 3, &locks).await,
+            Err(VesperSyncError::NotFound)
+        ));
+    }
+
+    struct FailRenameByFileNameOps {
+        fail_file_name: &'static str,
+        error_kind: io::ErrorKind,
+    }
+
+    impl AtomicWriteOps for FailRenameByFileNameOps {
+        async fn write_temp(&self, tmp: &Path, content: &[u8]) -> Result<(), AtomicWriteError> {
+            tokio::fs::write(tmp, content).await.map_err(|e| AtomicWriteError::new(AtomicWriteStage::WriteTemp, e))
+        }
+
+        async fn rename(&self, tmp: &Path, final_path: &Path) -> Result<(), AtomicWriteError> {
+            if final_path.file_name().and_then(|n| n.to_str()) == Some(self.fail_file_name) {
+                return Err(AtomicWriteError::new(
+                    AtomicWriteStage::Rename,
+                    io::Error::new(self.error_kind, "injected rename failure"),
+                ));
+            }
+            tokio::fs::rename(tmp, final_path).await.map_err(|e| AtomicWriteError::new(AtomicWriteStage::Rename, e))
+        }
+    }
+
+    #[tokio::test]
+    async fn crash_safe_write_leaves_old_version_readable_and_maps_storage_full() {
+        let dir = TempDir::new().unwrap();
+        let locks = FileLockManager::new();
+        let blob1 = sample_blob(10, 48);
+        let blob2 = sample_blob(11, 48);
+
+        put(dir.path(), SYNC_ID, put_req(TOKEN, Some(DEVICE_A), None, 0, &blob1), NOW, &locks).await.unwrap();
+
+        // Inject StorageFull on meta.json commit after blob-2.bin is written
+        let ops = FailRenameByFileNameOps { fail_file_name: META_FILE_NAME, error_kind: io::ErrorKind::StorageFull };
+        let res =
+            put_with_ops(dir.path(), SYNC_ID, put_req(TOKEN, Some(DEVICE_A), None, 1, &blob2), NOW + 1, &locks, &ops)
+                .await;
+        assert!(matches!(res, Err(VesperSyncError::StorageFull)));
+
+        // Version 1 remains readable and uncorrupted
+        let fetched = get(dir.path(), SYNC_ID, Some(DEVICE_A), None, None, NOW + 2, &locks).await.unwrap();
+        assert_eq!(fetched, VesperGetOutcome::Found { version: 1, blob: blob1.clone() });
+
+        // Simulate a hard crash leaving an orphan blob-2.bin on disk before meta.json commit
+        let orphan_blob = dir.path().join(SYNC_ID).join("blob-2.bin");
+        tokio::fs::write(&orphan_blob, &blob2).await.unwrap();
+        let fetched_before_recovery =
+            get(dir.path(), SYNC_ID, Some(DEVICE_A), None, None, NOW + 3, &locks).await.unwrap();
+        assert_eq!(fetched_before_recovery, VesperGetOutcome::Found { version: 1, blob: blob1 });
+
+        // Sweep cleans orphan blob without disturbing active version 1
+        let stats = sweep_expired(dir.path(), NOW + 4, &locks).await.unwrap();
+        assert_eq!(stats, VesperSweepStats { scanned: 1, removed_expired: 0, removed_orphan_blobs: 1 });
+        assert!(!orphan_blob.exists());
+        assert!(dir.path().join(SYNC_ID).join("blob-1.bin").exists());
+    }
+
+    #[tokio::test]
+    async fn concurrent_put_cas_allows_exactly_one_winner() {
+        let dir = TempDir::new().unwrap();
+        let locks = Arc::new(FileLockManager::new());
+        let blob1 = sample_blob(1, 32);
+        put(dir.path(), SYNC_ID, put_req(TOKEN, Some(DEVICE_A), None, 0, &blob1), NOW, &locks).await.unwrap();
+
+        let blob_a = Arc::new(sample_blob(20, 64));
+        let blob_b = Arc::new(sample_blob(21, 64));
+
+        let root_a = dir.path().to_path_buf();
+        let locks_a = Arc::clone(&locks);
+        let data_a = Arc::clone(&blob_a);
+        let task_a = tokio::spawn(async move {
+            put(&root_a, SYNC_ID, put_req(TOKEN, Some(DEVICE_A), None, 1, &data_a), NOW + 1, &locks_a).await
+        });
+
+        let root_b = dir.path().to_path_buf();
+        let locks_b = Arc::clone(&locks);
+        let data_b = Arc::clone(&blob_b);
+        let task_b = tokio::spawn(async move {
+            put(&root_b, SYNC_ID, put_req(TOKEN, Some(DEVICE_B), None, 1, &data_b), NOW + 2, &locks_b).await
+        });
+
+        let (res_a, res_b) = tokio::join!(task_a, task_b);
+        let res_a = res_a.unwrap();
+        let res_b = res_b.unwrap();
+
+        let expected_winner_blob = match (&res_a, &res_b) {
+            (
+                Ok(VesperPutOutcome { version: 2, created: false }),
+                Err(VesperSyncError::VersionMismatch { current_version: 2 }),
+            ) => blob_a.as_slice(),
+            (
+                Err(VesperSyncError::VersionMismatch { current_version: 2 }),
+                Ok(VesperPutOutcome { version: 2, created: false }),
+            ) => blob_b.as_slice(),
+            other => panic!("expected exactly one CAS winner and one 412 mismatch, got {other:?}"),
+        };
+
+        let stored = get(dir.path(), SYNC_ID, Some(DEVICE_A), None, None, NOW + 3, &locks).await.unwrap();
+        assert_eq!(stored, VesperGetOutcome::Found { version: 2, blob: expected_winner_blob.to_vec() });
+    }
+
+    #[tokio::test]
+    async fn sweep_removes_expired_active_and_revoked_and_keeps_live_syncs() {
+        let dir = TempDir::new().unwrap();
+        let locks = FileLockManager::new();
+        let expired_id = "expired_sync_id_0123456789";
+        let active_id = "active__sync_id_0123456789";
+        let revoked_id = "revoked_sync_id_0123456789";
+        let blob = sample_blob(12, 32);
+
+        put(dir.path(), expired_id, put_req(TOKEN, Some(DEVICE_A), None, 0, &blob), NOW, &locks).await.unwrap();
+        put(dir.path(), active_id, put_req(TOKEN, Some(DEVICE_A), None, 0, &blob), NOW + 100, &locks).await.unwrap();
+        put(
+            dir.path(),
+            revoked_id,
+            VesperPutRequest {
+                token: TOKEN,
+                device_id: Some(DEVICE_A),
+                label: None,
+                expected_version: 0,
+                revoke: true,
+                created_by: "alice",
+                blob: &blob,
+            },
+            NOW,
+            &locks,
+        )
+        .await
+        .unwrap();
+
+        // At 30 days: revoked sync is swept, active syncs remain
+        let stats_30d = sweep_expired(dir.path(), NOW + SYNC_REVOKED_RETENTION_SECS, &locks).await.unwrap();
+        assert_eq!(stats_30d, VesperSweepStats { scanned: 3, removed_expired: 1, removed_orphan_blobs: 0 });
+        assert!(!dir.path().join(revoked_id).exists());
+        assert!(dir.path().join(expired_id).exists());
+        assert!(dir.path().join(active_id).exists());
+
+        // At 90 days: expired_id is swept, active_id (at NOW + 100) remains
+        let stats_90d = sweep_expired(dir.path(), NOW + SYNC_RETENTION_SECS, &locks).await.unwrap();
+        assert_eq!(stats_90d, VesperSweepStats { scanned: 2, removed_expired: 1, removed_orphan_blobs: 0 });
+        assert!(!dir.path().join(expired_id).exists());
+        assert!(dir.path().join(active_id).exists());
+    }
+
+    #[tokio::test]
+    async fn get_with_failing_meta_write_still_returns_found_and_not_modified() {
+        let dir = TempDir::new().unwrap();
+        let locks = FileLockManager::new();
+        let blob = sample_blob(13, 40);
+
+        put(dir.path(), SYNC_ID, put_req(TOKEN, Some(DEVICE_A), Some(LABEL_A), 0, &blob), NOW, &locks).await.unwrap();
+
+        let failing_ops =
+            FailRenameByFileNameOps { fail_file_name: META_FILE_NAME, error_kind: io::ErrorKind::PermissionDenied };
+        let touch_at = NOW + SYNC_TOUCH_SECS + 1;
+
+        // Meta write fails on both device registration and last_access touch, yet Found and NotModified still succeed.
+        let found = get_with_ops(
+            dir.path(),
+            SYNC_ID,
+            GetParams { device_id: Some(DEVICE_B), label: Some(LABEL_B), if_none_match: None },
+            touch_at,
+            &locks,
+            &failing_ops,
+        )
+        .await
+        .unwrap();
+        assert_eq!(found, VesperGetOutcome::Found { version: 1, blob });
+
+        let not_mod = get_with_ops(
+            dir.path(),
+            SYNC_ID,
+            GetParams { device_id: Some(DEVICE_B), label: Some(LABEL_B), if_none_match: Some(1) },
+            touch_at,
+            &locks,
+            &failing_ops,
+        )
+        .await
+        .unwrap();
+        assert_eq!(not_mod, VesperGetOutcome::NotModified { version: 1 });
+
+        // Device-removed refusals still return errors even when meta writes fail.
+        remove_device(dir.path(), SYNC_ID, TOKEN, &device_hash_hex(DEVICE_B), touch_at + 1, &locks).await.unwrap();
+        assert!(matches!(
+            get_with_ops(
+                dir.path(),
+                SYNC_ID,
+                GetParams { device_id: Some(DEVICE_B), label: None, if_none_match: None },
+                touch_at + 2,
+                &locks,
+                &failing_ops,
+            )
+            .await,
+            Err(VesperSyncError::DeviceRemoved)
+        ));
+    }
+
+    #[tokio::test]
+    async fn sweep_continues_past_broken_sync_dir_and_removes_other_expired_sync() {
+        let dir = TempDir::new().unwrap();
+        let locks = FileLockManager::new();
+        let expired_id = "expired_sync_id_0123456789";
+        let broken_dir_meta_id = "broken_dir_meta_0123456789";
+        let unreadable_meta_id = "unreadable_meta_0123456789";
+        let blob = sample_blob(14, 32);
+
+        put(dir.path(), expired_id, put_req(TOKEN, Some(DEVICE_A), None, 0, &blob), NOW, &locks).await.unwrap();
+
+        // Broken dir 1: meta.json is a directory instead of a file.
+        let broken_dir = dir.path().join(broken_dir_meta_id);
+        tokio::fs::create_dir_all(broken_dir.join(META_FILE_NAME)).await.unwrap();
+
+        // Broken dir 2: live sync whose meta.json cannot be read (permission 000 on unix).
+        put(
+            dir.path(),
+            unreadable_meta_id,
+            put_req(TOKEN, Some(DEVICE_A), None, 0, &blob),
+            NOW + SYNC_RETENTION_SECS,
+            &locks,
+        )
+        .await
+        .unwrap();
+        let unreadable_meta_path = dir.path().join(unreadable_meta_id).join(META_FILE_NAME);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            tokio::fs::set_permissions(&unreadable_meta_path, std::fs::Permissions::from_mode(0o000)).await.unwrap();
+        }
+
+        let stats = sweep_expired(dir.path(), NOW + SYNC_RETENTION_SECS, &locks).await.unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = tokio::fs::set_permissions(&unreadable_meta_path, std::fs::Permissions::from_mode(0o644)).await;
+        }
+
+        assert_eq!(stats.removed_expired, 1);
+        assert!(!dir.path().join(expired_id).exists());
+        assert!(broken_dir.exists());
+        assert!(dir.path().join(unreadable_meta_id).exists());
+    }
+
+    #[tokio::test]
+    async fn put_revoke_skips_device_validation_and_non_revoke_checks_token_before_device() {
+        let dir = TempDir::new().unwrap();
+        let locks = FileLockManager::new();
+        let blob1 = sample_blob(15, 32);
+        let blob2 = sample_blob(16, 32);
+
+        put(dir.path(), SYNC_ID, put_req(TOKEN, Some(DEVICE_A), None, 0, &blob1), NOW, &locks).await.unwrap();
+
+        // Non-revoke PUT: token (403) -> version (412) -> device (400).
+        assert!(matches!(
+            put(dir.path(), SYNC_ID, put_req(OTHER_TOKEN, Some("bad!"), None, 1, &blob2), NOW + 1, &locks).await,
+            Err(VesperSyncError::WrongToken)
+        ));
+        assert!(matches!(
+            put(dir.path(), SYNC_ID, put_req(TOKEN, Some("bad!"), None, 99, &blob2), NOW + 1, &locks).await,
+            Err(VesperSyncError::VersionMismatch { current_version: 1 })
+        ));
+        assert!(matches!(
+            put(dir.path(), SYNC_ID, put_req(TOKEN, Some("bad!"), None, 1, &blob2), NOW + 1, &locks).await,
+            Err(VesperSyncError::InvalidInput("device_id"))
+        ));
+
+        // Revoke PUT ignores malformed device_id on update and on create.
+        let revoked_update = put(
+            dir.path(),
+            SYNC_ID,
+            VesperPutRequest {
+                token: TOKEN,
+                device_id: Some("bad!"),
+                label: None,
+                expected_version: 1,
+                revoke: true,
+                created_by: "alice",
+                blob: &blob2,
+            },
+            NOW + 2,
+            &locks,
+        )
+        .await
+        .unwrap();
+        assert_eq!(revoked_update, VesperPutOutcome { version: 2, created: false });
+
+        let other_sync_id = "other_sync_id_0123456789ab";
+        let revoked_create = put(
+            dir.path(),
+            other_sync_id,
+            VesperPutRequest {
+                token: TOKEN,
+                device_id: Some("bad!"),
+                label: None,
+                expected_version: 0,
+                revoke: true,
+                created_by: "alice",
+                blob: &blob2,
+            },
+            NOW + 3,
+            &locks,
+        )
+        .await
+        .unwrap();
+        assert_eq!(revoked_create, VesperPutOutcome { version: 1, created: true });
+    }
+}

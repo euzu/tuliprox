@@ -764,7 +764,8 @@
       "PLAYER_FREE_SHARED_JOINS": "Tüm kendi bağlantıları dolu olsa bile çalışan paylaşımlı bir yayına katılmaya izin verir. Katılım ek bir sağlayıcı bağlantısı kullanmaz.\n\nDevral = değeri plandan al; plan yoksa yerleşik varsayılan geçerlidir.",
       "PLAYER_MAX_FREE_SHARED_JOINS": "Aynı anda en fazla ücretsiz paylaşımlı katılım sayısı. Varsayılan: 1. `0` kullanılamaz.\n\nDevral = değeri plandan al; plan yoksa yerleşik varsayılan geçerlidir.",
       "PLAYER_WATCH_PROGRESS": "Oynatıcının film ve bölümlerin oynatma konumunu kaydetmesine ve oradan devam etmesine izin verir.\n\nDevral = değeri plandan al; plan yoksa yerleşik varsayılan geçerlidir.",
-      "PLAYER_EVENT_STREAM": "Oynatıcıya yayın, failover ve kayıt değişikliklerini bildiren kişisel olay akışına (WebSocket) izin verir.\n\nDevral = değeri plandan al; plan yoksa yerleşik varsayılan geçerlidir."
+      "PLAYER_EVENT_STREAM": "Oynatıcıya yayın, failover ve kayıt değişikliklerini bildiren kişisel olay akışına (WebSocket) izin verir.\n\nDevral = değeri plandan al; plan yoksa yerleşik varsayılan geçerlidir.",
+      "PLAYER_VESPER_SYNC": "Oynatıcının uçtan uca şifrelenmiş VesperTV eşitleme verilerini cihazlar arasında depolamasına ve eşitlemesine izin verir.\n\nDevral = değeri plandan al; plan yoksa yerleşik varsayılan geçerlidir."
     },
     "USER_PLAN": {
       "NAME": "Unique plan name. Users reference it via their Plan field to inherit these settings.",
@@ -784,7 +785,8 @@
       "FREE_SHARED_JOINS": "Tüm kendi bağlantıları dolu olsa bile çalışan paylaşımlı bir yayına katılmaya izin verir. Katılım ek bir sağlayıcı bağlantısı kullanmaz.\n\nBu plandaki kendi değeri olmayan kullanıcılar bu ayarı devralır.",
       "MAX_FREE_SHARED_JOINS": "Aynı anda en fazla ücretsiz paylaşımlı katılım sayısı. Varsayılan: 1. `0` kullanılamaz.\n\nBu plandaki kendi değeri olmayan kullanıcılar bu ayarı devralır.",
       "WATCH_PROGRESS": "Oynatıcının film ve bölümlerin oynatma konumunu kaydetmesine ve oradan devam etmesine izin verir.\n\nBu plandaki kendi değeri olmayan kullanıcılar bu ayarı devralır.",
-      "EVENT_STREAM": "Oynatıcıya yayın, failover ve kayıt değişikliklerini bildiren kişisel olay akışına (WebSocket) izin verir.\n\nBu plandaki kendi değeri olmayan kullanıcılar bu ayarı devralır."
+      "EVENT_STREAM": "Oynatıcıya yayın, failover ve kayıt değişikliklerini bildiren kişisel olay akışına (WebSocket) izin verir.\n\nBu plandaki kendi değeri olmayan kullanıcılar bu ayarı devralır.",
+      "VESPER_SYNC": "Oynatıcının uçtan uca şifrelenmiş VesperTV eşitleme verilerini cihazlar arasında depolamasına ve eşitlemesine izin verir.\n\nBu plandaki kendi değeri olmayan kullanıcılar bu ayarı devralır."
     },
     "RATE_LIMIT_CONFIG": {
       "BURST_SIZE": "Defines the initial number of available connections before throttling applies (e.g. 10).",
@@ -1931,6 +1933,7 @@
     "MAX_RECORDING_RULES": "Maksimum kayıt kuralı",
     "WATCH_PROGRESS": "İzleme ilerlemesi",
     "EVENT_STREAM": "Olay akışı",
+    "VESPER_SYNC": "Vesper eşitleme",
     "PLAYER_RECORDING_QUOTA": "Kayıt kotası",
     "INHERIT": "Plandan devral",
     "PLAYER_RECORDING_NONE": "Yok",

@@ -106,6 +106,7 @@ pub struct PlayerFeatures {
     pub max_free_shared_joins: u32,
     pub watch_progress: bool,
     pub event_stream: bool,
+    pub vesper_sync: bool,
     pub api_enabled: Option<bool>,
 }
 
@@ -122,6 +123,7 @@ impl Default for PlayerFeatures {
             max_free_shared_joins: 1,
             watch_progress: false,
             event_stream: false,
+            vesper_sync: false,
             api_enabled: None,
         }
     }
@@ -290,6 +292,53 @@ impl From<&ProxyUserCredentials> for ProxyUserCredentialsDto {
 /// identity, so follow-up requests stay on the local listener.
 pub const RECORDING_PROXY_USERNAME: &str = "recording_user";
 
+fn resolve_player_features(
+    user_features: Option<&PlayerFeaturesDto>,
+    plan_features: Option<&PlayerFeaturesDto>,
+) -> PlayerFeatures {
+    // A user value wins field by field; an unset field inherits the plan value.
+    macro_rules! pick {
+        ($field:ident) => {
+            user_features.and_then(|f| f.$field).or_else(|| plan_features.and_then(|f| f.$field))
+        };
+    }
+    let default = PlayerFeatures::default();
+    let recording = pick!(recording).unwrap_or(default.recording);
+    let source_switch = pick!(source_switch).unwrap_or(default.source_switch);
+    let joinable_streams = pick!(joinable_streams).unwrap_or(default.joinable_streams);
+    let free_shared_joins = pick!(free_shared_joins).unwrap_or(default.free_shared_joins);
+    let recording_quota_bytes = user_features
+        .and_then(|f| f.recording_quota.as_ref())
+        .or_else(|| plan_features.and_then(|f| f.recording_quota.as_ref()))
+        .and_then(|quota| shared::model::parse_positive_size(quota.as_str()));
+    let max_concurrent_recordings = pick!(max_concurrent_recordings).or(matches!(
+        recording,
+        PlayerRecordingLevel::Private | PlayerRecordingLevel::Shared
+    )
+    .then_some(1));
+    let max_free_shared_joins = pick!(max_free_shared_joins).unwrap_or(default.max_free_shared_joins);
+    let max_recording_rules = pick!(max_recording_rules).unwrap_or(default.max_recording_rules);
+    let watch_progress = pick!(watch_progress).unwrap_or(default.watch_progress);
+    let event_stream = pick!(event_stream).unwrap_or(default.event_stream);
+    let vesper_sync = pick!(vesper_sync).unwrap_or(default.vesper_sync);
+    let api_enabled = pick!(api_enabled);
+
+    PlayerFeatures {
+        source_switch,
+        joinable_streams,
+        recording,
+        recording_quota_bytes,
+        max_concurrent_recordings,
+        max_recording_rules,
+        free_shared_joins,
+        max_free_shared_joins,
+        watch_progress,
+        event_stream,
+        vesper_sync,
+        api_enabled,
+    }
+}
+
 impl ProxyUserCredentials {
     pub fn is_recording_proxy_user(&self) -> bool { self.t_is_api_user && self.username == RECORDING_PROXY_USERNAME }
 
@@ -327,47 +376,8 @@ impl ProxyUserCredentials {
             plan.map_or(0, |p| p.soft_connections)
         };
 
-        let user_features = self.raw_player_features.as_ref();
-        let plan_features = plan.and_then(|p| p.player_features.as_ref());
-        // A user value wins field by field; an unset field inherits the plan value.
-        macro_rules! pick {
-            ($field:ident) => {
-                user_features.and_then(|f| f.$field).or_else(|| plan_features.and_then(|f| f.$field))
-            };
-        }
-        let default = PlayerFeatures::default();
-        let recording = pick!(recording).unwrap_or(default.recording);
-        let source_switch = pick!(source_switch).unwrap_or(default.source_switch);
-        let joinable_streams = pick!(joinable_streams).unwrap_or(default.joinable_streams);
-        let free_shared_joins = pick!(free_shared_joins).unwrap_or(default.free_shared_joins);
-        let recording_quota_bytes = user_features
-            .and_then(|f| f.recording_quota.as_ref())
-            .or_else(|| plan_features.and_then(|f| f.recording_quota.as_ref()))
-            .and_then(|quota| shared::model::parse_positive_size(quota.as_str()));
-        let max_concurrent_recordings = pick!(max_concurrent_recordings).or(matches!(
-            recording,
-            PlayerRecordingLevel::Private | PlayerRecordingLevel::Shared
-        )
-        .then_some(1));
-        let max_free_shared_joins = pick!(max_free_shared_joins).unwrap_or(default.max_free_shared_joins);
-        let max_recording_rules = pick!(max_recording_rules).unwrap_or(default.max_recording_rules);
-        let watch_progress = pick!(watch_progress).unwrap_or(default.watch_progress);
-        let event_stream = pick!(event_stream).unwrap_or(default.event_stream);
-        let api_enabled = pick!(api_enabled);
-
-        self.player_features = PlayerFeatures {
-            source_switch,
-            joinable_streams,
-            recording,
-            recording_quota_bytes,
-            max_concurrent_recordings,
-            max_recording_rules,
-            free_shared_joins,
-            max_free_shared_joins,
-            watch_progress,
-            event_stream,
-            api_enabled,
-        };
+        self.player_features =
+            resolve_player_features(self.raw_player_features.as_ref(), plan.and_then(|p| p.player_features.as_ref()));
 
         let plan_filter = plan.and_then(|p| p.t_filter.as_ref().map(Arc::clone));
         self.t_has_invalid_filter = false;
@@ -626,6 +636,7 @@ mod tests {
                 max_free_shared_joins: Some(3),
                 watch_progress: Some(false),
                 event_stream: Some(false),
+                vesper_sync: Some(false),
                 api_enabled: None,
             }),
             ..Default::default()
@@ -648,6 +659,7 @@ mod tests {
                 max_free_shared_joins: Some(10),
                 watch_progress: Some(true),
                 event_stream: Some(true),
+                vesper_sync: Some(true),
                 api_enabled: None,
             }),
             ..Default::default()
@@ -667,6 +679,7 @@ mod tests {
                 max_free_shared_joins: 10,
                 watch_progress: true,
                 event_stream: true,
+                vesper_sync: true,
                 api_enabled: None,
             }
         );
@@ -687,6 +700,7 @@ mod tests {
                 max_free_shared_joins: Some(8),
                 watch_progress: Some(true),
                 event_stream: Some(true),
+                vesper_sync: Some(true),
                 api_enabled: None,
             }),
             ..Default::default()
@@ -716,6 +730,7 @@ mod tests {
                 max_free_shared_joins: 8,
                 watch_progress: true,
                 event_stream: true,
+                vesper_sync: true,
                 api_enabled: None,
             }
         );
@@ -749,6 +764,7 @@ mod tests {
                 max_free_shared_joins: 1,
                 watch_progress: false,
                 event_stream: false,
+                vesper_sync: false,
                 api_enabled: None,
             }
         );
@@ -786,6 +802,7 @@ mod tests {
                 max_recording_rules: Some(25),
                 watch_progress: Some(true),
                 event_stream: Some(true),
+                vesper_sync: Some(true),
                 ..Default::default()
             }),
             ..Default::default()
@@ -806,6 +823,22 @@ mod tests {
         assert_eq!(user.player_features.max_recording_rules, 25);
         assert!(!user.player_features.watch_progress);
         assert!(user.player_features.event_stream);
+        assert!(user.player_features.vesper_sync);
+
+        // User overrides only vesper_sync
+        let user_vesper_dto = ProxyUserCredentialsDto {
+            username: "u_override_vesper".to_string(),
+            password: "p".to_string(),
+            plan: Some("plan_test".to_string()),
+            player_features: Some(PlayerFeaturesDto { vesper_sync: Some(false), ..Default::default() }),
+            ..Default::default()
+        };
+        let mut user_vesper = ProxyUserCredentials::from(&user_vesper_dto);
+        user_vesper.resolve_plan(&plans);
+        assert_eq!(user_vesper.player_features.max_recording_rules, 25);
+        assert!(user_vesper.player_features.watch_progress);
+        assert!(user_vesper.player_features.event_stream);
+        assert!(!user_vesper.player_features.vesper_sync);
 
         // User overrides only max_recording_rules with no plan
         let user_dto2 = ProxyUserCredentialsDto {
@@ -819,6 +852,7 @@ mod tests {
         assert_eq!(user2.player_features.max_recording_rules, 5);
         assert!(!user2.player_features.watch_progress);
         assert!(!user2.player_features.event_stream);
+        assert!(!user2.player_features.vesper_sync);
     }
 
     #[test]

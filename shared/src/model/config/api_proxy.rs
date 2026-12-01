@@ -97,6 +97,8 @@ pub struct PlayerFeaturesDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub event_stream: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vesper_sync: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_enabled: Option<bool>,
 }
 
@@ -679,12 +681,19 @@ mod tests {
             max_free_shared_joins: Some(3),
             watch_progress: Some(true),
             event_stream: Some(false),
+            vesper_sync: Some(true),
             api_enabled: Some(true),
         };
         let json = serde_json::to_string(&dto).expect("serialize should succeed");
         assert!(json.contains("\"recording\":\"private\""));
+        assert!(json.contains("\"vesper_sync\":true"));
         let deserialized: PlayerFeaturesDto = serde_json::from_str(&json).expect("deserialize should succeed");
         assert_eq!(dto, deserialized);
+
+        let default_json = serde_json::to_string(&PlayerFeaturesDto::default()).expect("serialize default");
+        assert_eq!(default_json, "{}");
+        let parsed_default: PlayerFeaturesDto = serde_json::from_str("{}").expect("deserialize empty");
+        assert_eq!(parsed_default.vesper_sync, None);
 
         for (level, expected_name) in [
             (PlayerRecordingLevel::None, "none"),
