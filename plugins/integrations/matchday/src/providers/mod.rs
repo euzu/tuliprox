@@ -1,4 +1,193 @@
-//! Data providers. ESPN is the only one today; TheSportsDB, MLB Stats and the
-//! other providers of the original are not ported yet.
+//! Data providers and per-provider backoff state.
+//!
+//! Each row of the built-in league table names the provider that serves it
+//! (`espn` by default); unknown dotted league codes route to ESPN soccer.
 
+pub mod backoff;
 pub mod espn;
+pub mod openligadb;
+
+use crate::{leagues, model::League};
+use backoff::Gate;
+use serde_json::Value;
+use std::time::Duration;
+use tuliprox_plugin_sdk::prelude::*;
+
+/// Timeout of one upstream HTTP request.
+pub(crate) const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
+/// Total attempts for one URL, not retries on top of the first try.
+pub(crate) const HTTP_MAX_ATTEMPTS: u32 = 3;
+/// Longest provider id accepted as a URL path segment.
+pub(crate) const MAX_ID_BYTES: usize = 64;
+
+/// Failure returned by the shared provider HTTP helper.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum HttpError {
+    Transport(String),
+    Status(u16),
+    Backoff { until: i64 },
+    Decode(String),
+}
+
+/// `GET url`, parsed as JSON, with bounded retry on transient failures and
+/// per-provider backoff via `gate`.
+pub(crate) fn http_get_json(gate: Gate, url: &str, route: &str, user_agent: Option<&str>) -> Result<Value, HttpError> {
+    if let Some(until) = gate.active(clock::now_unix()) {
+        return Err(HttpError::Backoff { until });
+    }
+    let label = gate.label();
+    let mut last = HttpError::Transport("no attempt was made".to_string());
+    for _ in 0..HTTP_MAX_ATTEMPTS {
+        let request = http::Client::new().timeout(HTTP_TIMEOUT).get(url).header("accept", "application/json");
+        let request = match user_agent {
+            Some(agent) => request.header("user-agent", agent),
+            None => request,
+        };
+        match request.send() {
+            Ok(response) if response.is_success() => {
+                gate.reset();
+                return response.json::<Value>().map_err(|err| HttpError::Decode(err.to_string()));
+            }
+            Ok(response) => {
+                let status = response.status();
+                // A 429 asks for a pause; a 5xx asks for a retry.
+                if status == 429 {
+                    let until = gate.start(clock::now_unix(), response.header("retry-after"));
+                    info!("{label} {url} answered {status}, no request before {until}");
+                    return Err(HttpError::Backoff { until });
+                }
+                if status == 403 {
+                    return match gate.record_forbidden(route, clock::now_unix(), response.header("retry-after")) {
+                        Some(until) => {
+                            let limit = gate.forbidden_limit();
+                            info!("{label} {url} answered {status} {limit} times in a row, no request before {until}");
+                            Err(HttpError::Backoff { until })
+                        }
+                        None => {
+                            debug!("{label} {url} answered {status}, the answer is not retried");
+                            Err(HttpError::Status(status))
+                        }
+                    };
+                }
+                if status < 500 {
+                    return Err(HttpError::Status(status));
+                }
+                last = HttpError::Status(status);
+                debug!("{label} {url} answered {status}, retrying");
+            }
+            Err(err) => {
+                debug!("{label} {url} failed: {err}");
+                last = HttpError::Transport(err.to_string());
+            }
+        }
+    }
+    Err(last)
+}
+
+/// Validates a provider id as a URL path segment: `[A-Za-z0-9_-]`, at most
+/// [`MAX_ID_BYTES`] characters.
+pub(crate) fn validate_path_id(id: &str) -> Result<&str, String> {
+    let id = id.trim();
+    let valid = !id.is_empty()
+        && id.len() <= MAX_ID_BYTES
+        && id.chars().all(|character| character.is_ascii_alphanumeric() || character == '_' || character == '-');
+    if valid {
+        Ok(id)
+    } else {
+        Err(id.to_string())
+    }
+}
+
+/// A trimmed string field, empty when absent.
+pub(crate) fn text(value: &Value, key: &str) -> String {
+    value.get(key).and_then(Value::as_str).unwrap_or_default().trim().to_string()
+}
+
+/// A string field, `None` when absent or blank.
+pub(crate) fn non_empty(value: &Value, key: &str) -> Option<String> {
+    let value = text(value, key);
+    (!value.is_empty()).then_some(value)
+}
+
+/// An identifier field read from either a string or an integer JSON value.
+pub(crate) fn id_text(value: &Value) -> Option<String> {
+    if let Some(text) = value.as_str() {
+        let text = text.trim();
+        return (!text.is_empty()).then(|| text.to_string());
+    }
+    value.as_i64().map(|id| id.to_string())
+}
+
+/// Which upstream API serves a league.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProviderKind {
+    /// ESPN site API.
+    Espn,
+    /// OpenLigaDB REST API.
+    OpenLigaDb,
+}
+
+impl ProviderKind {
+    /// Resolves the provider for `league_code` from the built-in league table.
+    ///
+    /// A known row uses its `provider` field; an unrecognized provider value is
+    /// logged and returns `None`. A code absent from the table resolves to
+    /// [`Self::Espn`] only when it is a dotted soccer slug (`eng.2`).
+    #[must_use]
+    pub fn of(league_code: &str) -> Option<Self> { Self::of_in(leagues::all(), league_code) }
+
+    pub(crate) fn of_in(table: &[League], league_code: &str) -> Option<Self> {
+        let code = league_code.trim();
+        if code.is_empty() {
+            return None;
+        }
+        if let Some(row) = table.iter().find(|league| league.league_code.eq_ignore_ascii_case(code)) {
+            if row.is_espn() {
+                return Some(Self::Espn);
+            }
+            let provider = row.provider.trim();
+            if provider.eq_ignore_ascii_case(openligadb::PROVIDER) {
+                return Some(Self::OpenLigaDb);
+            }
+            warn!("league `{code}` names unknown provider `{provider}`, skipping it");
+            return None;
+        }
+        code.contains('.').then_some(Self::Espn)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tuliprox_plugin_sdk::mock;
+
+    #[test]
+    fn resolves_espn_rows_and_unknown_dotted_codes() {
+        assert_eq!(ProviderKind::of("nfl"), Some(ProviderKind::Espn));
+        assert_eq!(ProviderKind::of(" NFL "), Some(ProviderKind::Espn));
+        assert_eq!(ProviderKind::of("eng.2"), Some(ProviderKind::Espn));
+        assert_eq!(ProviderKind::of("epl"), None);
+        assert_eq!(ProviderKind::of(""), None);
+    }
+
+    #[test]
+    fn resolves_openligadb_and_warns_on_unknown_provider_strings() {
+        mock::reset();
+        let rows: Vec<League> = serde_json::from_str(
+            r#"[
+                {"league_code": "ger.3", "provider": "openligadb", "provider_league_id": "bl3"},
+                {"league_code": "ger.w.1", "provider": "OpenLigaDB", "provider_league_id": "ffb1"},
+                {"league_code": "bad.1", "provider": "thesportsdb", "provider_league_id": "4328"}
+            ]"#,
+        )
+        .expect("rows parse");
+
+        assert_eq!(ProviderKind::of_in(&rows, "ger.3"), Some(ProviderKind::OpenLigaDb));
+        assert_eq!(ProviderKind::of_in(&rows, "GER.W.1"), Some(ProviderKind::OpenLigaDb));
+        assert_eq!(ProviderKind::of_in(&rows, "bad.1"), None);
+        assert!(
+            mock::logs().iter().any(|entry| entry.message.contains("unknown provider `thesportsdb`")),
+            "an unrecognized provider string is logged"
+        );
+    }
+}

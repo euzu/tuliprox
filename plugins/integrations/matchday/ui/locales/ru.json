@@ -129,6 +129,8 @@
   "settings.timezone.description": "Имя часового пояса IANA (например, Europe/Berlin), определяющее календарный день события.",
   "settings.espn_base_url.title": "Базовый URL ESPN",
   "settings.espn_base_url.description": "Базовый URL API сайта ESPN. Измените его, чтобы идти через прокси или тестовый сервер.",
+  "settings.openligadb_base_url.title": "Базовый URL OpenLigaDB",
+  "settings.openligadb_base_url.description": "Базовый URL REST API OpenLigaDB. Измените его, чтобы идти через прокси или тестовый сервер.",
   "settings.sources.title": "Источники",
   "settings.sources.description": "Входы tuliprox, которые просматриваются в поисках стримов событий. Источник задаёт вход и группы провайдера для чтения; фильтры сужают поиск.",
   "settings.sources.items.input.title": "Вход",

@@ -351,6 +351,28 @@
   "gracenote_category": "2. Bundesliga Soccer"
  },
  {
+  "league_code": "ger.3",
+  "provider": "openligadb",
+  "provider_league_id": "bl3",
+  "display_name": "3. Liga",
+  "sport": "soccer",
+  "league_alias": "3. Liga",
+  "league_id": "3-liga",
+  "event_type": "team_vs_team",
+  "gracenote_category": "German 3. Liga Soccer"
+ },
+ {
+  "league_code": "ger.w.1",
+  "provider": "openligadb",
+  "provider_league_id": "ffb1",
+  "display_name": "Frauen-Bundesliga",
+  "sport": "soccer",
+  "league_alias": "Frauen-BL",
+  "league_id": "frauen-bundesliga",
+  "event_type": "team_vs_team",
+  "gracenote_category": "German Women's Bundesliga Soccer"
+ },
+ {
   "league_code": "ger.dfb_pokal",
   "provider_league_id": "soccer/ger.dfb_pokal",
   "display_name": "DFB-Pokal",

@@ -15,33 +15,13 @@
 //! plugin restart. While the wait runs, [`Client::get_json`] answers
 //! [`Error::Backoff`] without sending a request.
 
-use serde::{Deserialize, Serialize};
+use crate::providers::{self, backoff::Gate, HttpError};
 use serde_json::Value;
-use std::time::Duration;
-use tuliprox_plugin_sdk::prelude::*;
 
-/// The timeout of one ESPN call.
-const TIMEOUT: Duration = Duration::from_secs(10);
-/// Total attempts for one URL, not retries on top of the first try.
-const MAX_ATTEMPTS: u32 = 3;
 /// ESPN answers its site API to curl, so that is the agent it is asked with.
 const USER_AGENT: &str = "curl/8.7.1";
 /// The teams endpoint caps its list; ask for every team of a league.
 const TEAMS_LIMIT: u32 = 1000;
-/// The longest provider id the client accepts.
-const MAX_ID_BYTES: usize = 64;
-/// The KV key of the wait: `{ "until": unix secs, "strikes": count, "forbidden_routes": [route] }`.
-const BACKOFF_KEY: &str = "espn:backoff";
-/// The shortest wait a `Retry-After` answer may name.
-const MIN_WAIT_SECS: i64 = 60;
-/// The longest wait, however often ESPN repeats the answer.
-const MAX_WAIT_SECS: i64 = 6 * 3600;
-/// The first wait without a usable `Retry-After`; each repeat strike doubles it.
-const FIRST_WAIT_SECS: i64 = 300;
-/// The distinct `sport/league` routes that must answer 403 in a row before the
-/// plugin-wide wait starts. Repeated 403s of one route count once: a league ESPN
-/// refuses on every day must not hold back every other league.
-const FORBIDDEN_STREAK_LIMIT: usize = 3;
 
 /// Why a request produced no usable JSON.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,113 +53,19 @@ impl std::fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+impl From<HttpError> for Error {
+    fn from(err: HttpError) -> Self {
+        match err {
+            HttpError::Transport(message) => Self::Transport(message),
+            HttpError::Status(status) => Self::Status(status),
+            HttpError::Backoff { until } => Self::Backoff { until },
+            HttpError::Decode(message) => Self::Decode(message),
+        }
+    }
+}
+
 impl From<Error> for String {
     fn from(err: Error) -> Self { err.to_string() }
-}
-
-/// The plugin-wide pause after a 429 or a run of 403 answers.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-struct Backoff {
-    /// Unix seconds after which requests may be sent again.
-    #[serde(default)]
-    until: i64,
-    /// How often ESPN asked for a pause since the last successful answer.
-    #[serde(default)]
-    strikes: u32,
-    /// The distinct `sport/league` routes that answered 403 in a row since the
-    /// last 2xx answer. One route that is refused on every day counts once, so a
-    /// league ESPN does not serve here never pauses the other leagues.
-    #[serde(default)]
-    forbidden_routes: Vec<String>,
-}
-
-impl Backoff {
-    /// The instant the wait ends, or `None` when it is over or never started.
-    fn running(&self, now: i64) -> Option<i64> { (self.until > now).then_some(self.until) }
-}
-
-/// The stored wait. A KV read error reads as no wait: a store that cannot answer
-/// must not stop the plugin from fetching.
-fn load_backoff() -> Backoff {
-    match kv::get_json::<Backoff>(BACKOFF_KEY) {
-        Ok(Some(state)) => state,
-        Ok(None) => Backoff::default(),
-        Err(err) => {
-            debug!("the espn backoff is unreadable, assuming no wait: {err}");
-            Backoff::default()
-        }
-    }
-}
-
-/// Stores the wait. A failed write is logged and ignored: the next 429 or 403
-/// run starts the wait again.
-fn store_backoff(state: &Backoff) {
-    if let Err(err) = kv::set_json(BACKOFF_KEY, state) {
-        warn!("could not store the espn backoff: {err}");
-    }
-}
-
-/// The instant the running wait ends, if one runs at `now`.
-fn active_backoff(now: i64) -> Option<i64> { load_backoff().running(now) }
-
-/// The wait of the `strikes`-th pause in a row: [`FIRST_WAIT_SECS`], doubled per
-/// repeat strike and capped at [`MAX_WAIT_SECS`].
-fn strike_wait(strikes: u32) -> i64 {
-    let mut wait = FIRST_WAIT_SECS;
-    for _ in 1..strikes {
-        wait = wait.saturating_mul(2);
-        if wait >= MAX_WAIT_SECS {
-            return MAX_WAIT_SECS;
-        }
-    }
-    wait
-}
-
-/// The seconds a `Retry-After` value names: delay-seconds, or an HTTP-date in the
-/// IMF-fixdate form (RFC 9110 10.2.3) counted from `now`.
-fn retry_after_secs(value: &str, now: i64) -> Option<i64> {
-    let value = value.trim();
-    if let Ok(secs) = value.parse::<i64>() {
-        return Some(secs);
-    }
-    let at = chrono::DateTime::parse_from_rfc2822(value).ok()?.timestamp();
-    Some(at.saturating_sub(now))
-}
-
-/// Records one strike and returns the instant the wait ends. A strike counts only
-/// while no wait runs: several answers of one pause count once, and a wait
-/// another instance recorded is never shortened.
-fn start_backoff(now: i64, retry_after: Option<&str>) -> i64 { start_backoff_from(load_backoff(), now, retry_after) }
-
-/// [`start_backoff`] on a state the caller already read, so one call writes the
-/// state once. A wait start clears the forbidden streak, which it replaces.
-fn start_backoff_from(state: Backoff, now: i64, retry_after: Option<&str>) -> i64 {
-    let strikes = if state.until > now { state.strikes } else { state.strikes.saturating_add(1) };
-    let wait = match retry_after.and_then(|value| retry_after_secs(value, now)) {
-        Some(secs) => secs.clamp(MIN_WAIT_SECS, MAX_WAIT_SECS),
-        None => strike_wait(strikes),
-    };
-    let until = now.saturating_add(wait).max(state.until);
-    store_backoff(&Backoff { until, strikes, forbidden_routes: Vec::new() });
-    until
-}
-
-/// Records one 403 answer of `route` and returns the instant of the wait it
-/// starts, which is `None` while fewer than [`FORBIDDEN_STREAK_LIMIT`] distinct
-/// routes are refused in a row. A route already in the run adds nothing. The
-/// answer that reaches the limit starts the wait like a 429 does and clears the
-/// run.
-fn record_forbidden(route: &str, now: i64, retry_after: Option<&str>) -> Option<i64> {
-    let mut state = load_backoff();
-    if state.forbidden_routes.iter().any(|known| known == route) {
-        return None;
-    }
-    state.forbidden_routes.push(route.to_string());
-    if state.forbidden_routes.len() < FORBIDDEN_STREAK_LIMIT {
-        store_backoff(&state);
-        return None;
-    }
-    Some(start_backoff_from(state, now, retry_after))
 }
 
 /// The `sport/league` part of an ESPN URL below `base_url`, the unit a 403 run
@@ -188,21 +74,6 @@ fn route_of<'a>(base_url: &str, url: &'a str) -> &'a str {
     let rest = url.strip_prefix(base_url).unwrap_or(url).trim_start_matches('/');
     let end = rest.match_indices('/').nth(1).map_or(rest.len(), |(index, _)| index);
     rest.get(..end).unwrap_or(rest)
-}
-
-/// Clears the strike count and the forbidden run after a successful answer: a
-/// wait another instance recorded stays, the counters of earlier answers do not.
-fn reset_backoff() {
-    let now = clock::now_unix();
-    let state = load_backoff();
-    let cleared = if state.running(now).is_some() {
-        Backoff { forbidden_routes: Vec::new(), ..state.clone() }
-    } else {
-        Backoff::default()
-    };
-    if state != cleared {
-        store_backoff(&cleared);
-    }
 }
 
 /// Requests to the ESPN site API below one base URL.
@@ -261,88 +132,33 @@ impl Client {
 
     /// `GET url`, parsed as JSON, with the bounded retry of a transient failure.
     ///
-    /// A 429, and a 403 that reaches [`FORBIDDEN_STREAK_LIMIT`] answers in a row,
-    /// sends nothing and returns [`Error::Backoff`] while the plugin-wide wait
-    /// runs; the answer that starts the wait returns it too. A 403 below the
-    /// limit is a plain [`Error::Status`]: the URL and not the provider refused
-    /// this answer.
+    /// A 429, and a 403 that reaches [`crate::providers::backoff::FORBIDDEN_STREAK_LIMIT`]
+    /// answers in a row, sends nothing and returns [`Error::Backoff`] while the
+    /// plugin-wide wait runs; the answer that starts the wait returns it too. A
+    /// 403 below the limit is a plain [`Error::Status`]: the URL and not the
+    /// provider refused this answer.
     pub fn get_json(&self, url: &str) -> Result<Value, Error> {
-        if let Some(until) = active_backoff(clock::now_unix()) {
-            return Err(Error::Backoff { until });
-        }
-        let mut last = Error::Transport("no attempt was made".to_string());
-        for _ in 0..MAX_ATTEMPTS {
-            match http::Client::new()
-                .timeout(TIMEOUT)
-                .get(url)
-                .header("accept", "application/json")
-                .header("user-agent", USER_AGENT)
-                .send()
-            {
-                Ok(response) if response.is_success() => {
-                    reset_backoff();
-                    return response.json::<Value>().map_err(|err| Error::Decode(err.to_string()));
-                }
-                Ok(response) => {
-                    let status = response.status();
-                    // A 429 is the provider asking for a pause, not for another
-                    // attempt; a 5xx is the provider asking for a retry.
-                    if status == 429 {
-                        let until = start_backoff(clock::now_unix(), response.header("retry-after"));
-                        info!("espn {url} answered {status}, no request before {until}");
-                        return Err(Error::Backoff { until });
-                    }
-                    if status == 403 {
-                        let route = route_of(&self.base_url, url);
-                        return match record_forbidden(route, clock::now_unix(), response.header("retry-after")) {
-                            Some(until) => {
-                                let limit = FORBIDDEN_STREAK_LIMIT;
-                                info!("espn {url} answered {status} {limit} times in a row, no request before {until}");
-                                Err(Error::Backoff { until })
-                            }
-                            None => {
-                                debug!("espn {url} answered {status}, the answer is not retried");
-                                Err(Error::Status(status))
-                            }
-                        };
-                    }
-                    if status < 500 {
-                        return Err(Error::Status(status));
-                    }
-                    last = Error::Status(status);
-                    debug!("espn {url} answered {status}, retrying");
-                }
-                Err(err) => {
-                    debug!("espn {url} failed: {err}");
-                    last = Error::Transport(err.to_string());
-                }
-            }
-        }
-        Err(last)
+        let route = route_of(&self.base_url, url);
+        Ok(providers::http_get_json(Gate::ESPN, url, route, Some(USER_AGENT))?)
     }
 }
 
 /// A provider id, as a path segment and as a KV key part: `[A-Za-z0-9_-]`, at
-/// most [`MAX_ID_BYTES`] characters. Any other id is refused before it reaches a
-/// URL: the id comes from a provider payload, and a `/` or a `:` in it would name
-/// another resource.
-fn path_id(id: &str) -> Result<&str, Error> {
-    let id = id.trim();
-    let valid = !id.is_empty()
-        && id.len() <= MAX_ID_BYTES
-        && id.chars().all(|character| character.is_ascii_alphanumeric() || character == '_' || character == '-');
-    if valid {
-        Ok(id)
-    } else {
-        Err(Error::InvalidId(id.to_string()))
-    }
-}
+/// most [`providers::MAX_ID_BYTES`] characters. Any other id is refused before
+/// it reaches a URL: the id comes from a provider payload, and a `/` or a `:` in
+/// it would name another resource.
+fn path_id(id: &str) -> Result<&str, Error> { providers::validate_path_id(id).map_err(Error::InvalidId) }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tuliprox_plugin_sdk::mock;
+    use crate::providers::{
+        backoff::{Backoff, FIRST_WAIT_SECS, MAX_WAIT_SECS, MIN_WAIT_SECS},
+        HTTP_MAX_ATTEMPTS as MAX_ATTEMPTS, HTTP_TIMEOUT as TIMEOUT, MAX_ID_BYTES,
+    };
+    use tuliprox_plugin_sdk::{mock, prelude::*};
 
+    const BACKOFF_KEY: &str = Gate::ESPN.key();
     const BASE: &str = "http://127.0.0.1:18980/apis/site/v2/sports";
     /// 2026-11-29T12:00Z.
     const NOW: i64 = 1_795_953_600;
@@ -547,11 +363,11 @@ mod tests {
         mock::http_respond(http::Method::Get, &url, 403, "");
         assert_eq!(client.scoreboard("football", "nfl", 20261129), Err(Error::Status(403)));
         assert_eq!(mock::http_requests().len(), 1, "a 403 is not retried");
-        assert_eq!(active_backoff(NOW), None, "one 403 starts no wait");
+        assert_eq!(Gate::ESPN.active(NOW), None, "one 403 starts no wait");
 
         mock::http_respond(http::Method::Get, &url, 403, "");
         assert_eq!(client.scoreboard("football", "nfl", 20261129), Err(Error::Status(403)));
-        assert_eq!(active_backoff(NOW), None, "a second 403 is below the streak");
+        assert_eq!(Gate::ESPN.active(NOW), None, "a second 403 is below the streak");
     }
 
     #[test]
@@ -571,14 +387,14 @@ mod tests {
             Err(Error::Backoff { until: NOW + FIRST_WAIT_SECS }),
             "the third consecutive 403 starts the wait"
         );
-        assert_eq!(active_backoff(NOW), Some(NOW + FIRST_WAIT_SECS));
+        assert_eq!(Gate::ESPN.active(NOW), Some(NOW + FIRST_WAIT_SECS));
         assert_eq!(mock::http_requests().len(), 3);
 
         // The streak starts over, so one further 403 is no wait again.
         mock::advance(FIRST_WAIT_SECS);
         mock::http_respond(http::Method::Get, &urls[0], 403, "");
         assert_eq!(client.scoreboard("football", "nfl", 20261129), Err(Error::Status(403)));
-        assert_eq!(active_backoff(NOW + FIRST_WAIT_SECS), None);
+        assert_eq!(Gate::ESPN.active(NOW + FIRST_WAIT_SECS), None);
     }
 
     #[test]
@@ -589,8 +405,8 @@ mod tests {
             mock::http_respond(http::Method::Get, &url, 403, "");
             assert_eq!(client.scoreboard("soccer", "uefa.champions", day), Err(Error::Status(403)), "{day}");
         }
-        assert_eq!(active_backoff(NOW), None, "six refused days of one league are one route");
-        assert_eq!(load_backoff().forbidden_routes, ["soccer/uefa.champions"]);
+        assert_eq!(Gate::ESPN.active(NOW), None, "six refused days of one league are one route");
+        assert_eq!(Gate::ESPN.load().forbidden_routes, ["soccer/uefa.champions"]);
     }
 
     #[test]
@@ -615,7 +431,7 @@ mod tests {
 
         mock::http_respond(http::Method::Get, &first, 403, "");
         assert_eq!(client.scoreboard("football", "nfl", 20261129), Err(Error::Status(403)));
-        assert_eq!(active_backoff(NOW), None, "the 2xx cleared the streak, so this is the first 403 again");
+        assert_eq!(Gate::ESPN.active(NOW), None, "the 2xx cleared the streak, so this is the first 403 again");
         assert_eq!(mock::http_requests().len(), 4);
     }
 
@@ -703,19 +519,6 @@ mod tests {
     }
 
     #[test]
-    fn the_strike_wait_doubles_and_stops_at_the_cap() {
-        assert_eq!(strike_wait(1), FIRST_WAIT_SECS);
-        assert_eq!(strike_wait(2), 600);
-        assert_eq!(strike_wait(3), 1200);
-        assert_eq!(strike_wait(4), 2400);
-        assert_eq!(strike_wait(5), 4800);
-        assert_eq!(strike_wait(6), 9600);
-        assert_eq!(strike_wait(7), 19_200);
-        assert_eq!(strike_wait(8), MAX_WAIT_SECS);
-        assert_eq!(strike_wait(u32::MAX), MAX_WAIT_SECS, "a large strike count neither overflows nor loops");
-    }
-
-    #[test]
     fn a_large_strike_count_waits_six_hours() {
         let client = client_at(NOW);
         tuliprox_plugin_sdk::kv::set_json(
@@ -725,23 +528,6 @@ mod tests {
         .expect("the state stores");
         mock::http_respond(http::Method::Get, &scoreboard_url(), 429, "");
         assert_eq!(client.scoreboard("football", "nfl", 20261129), Err(Error::Backoff { until: NOW + MAX_WAIT_SECS }));
-    }
-
-    #[test]
-    fn a_running_wait_is_never_shortened_or_cleared() {
-        let _client = client_at(NOW);
-        let stored = Backoff { until: NOW + 900, strikes: 2, forbidden_routes: Vec::new() };
-        tuliprox_plugin_sdk::kv::set_json(BACKOFF_KEY, &stored).expect("the state stores");
-
-        assert_eq!(start_backoff(NOW, Some("60")), NOW + 900, "a shorter retry-after does not cut a running wait");
-        assert_eq!(start_backoff(NOW, None), NOW + 900);
-
-        reset_backoff();
-        assert_eq!(active_backoff(NOW), Some(NOW + 900), "a success elsewhere keeps a running wait");
-
-        mock::advance(900);
-        reset_backoff();
-        assert_eq!(active_backoff(NOW + 900), None, "an expired wait is cleared");
     }
 
     #[test]

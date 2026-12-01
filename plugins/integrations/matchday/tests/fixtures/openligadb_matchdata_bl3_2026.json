@@ -1,0 +1,415 @@
+[
+ {
+  "matchID": 84745,
+  "matchDateTime": "2026-08-07T19:00:00",
+  "timeZoneID": null,
+  "leagueId": 4939,
+  "leagueName": "3. Liga 2026/2027",
+  "leagueSeason": 2026,
+  "leagueShortcut": "bl3",
+  "matchDateTimeUTC": "2026-08-07T17:00:00Z",
+  "group": {
+   "groupName": "1. Spieltag",
+   "groupOrderID": 1,
+   "groupID": 50701
+  },
+  "team1": {
+   "teamId": 553,
+   "teamName": "SV Waldhof Mannheim",
+   "shortName": "Mannheim",
+   "teamIconUrl": "https://upload.wikimedia.org/wikipedia/commons/thumb/1/17/Svwaldhof.svg/960px-Svwaldhof.svg.png",
+   "teamGroupName": null,
+   "tla": null,
+   "wikidataId": "Q170134"
+  },
+  "team2": {
+   "teamId": 185,
+   "teamName": "Fortuna Düsseldorf",
+   "shortName": "Düsseldorf",
+   "teamIconUrl": "https://upload.wikimedia.org/wikipedia/commons/thumb/9/94/Fortuna_D%C3%BCsseldorf.svg/960px-Fortuna_D%C3%BCsseldorf.svg.png",
+   "teamGroupName": null,
+   "tla": null,
+   "wikidataId": "Q151747"
+  },
+  "lastUpdateDateTime": "2026-08-09T17:14:25.4",
+  "matchIsFinished": true,
+  "matchResults": [
+   {
+    "resultID": 127031,
+    "resultName": "Halbzeit",
+    "pointsTeam1": 1,
+    "pointsTeam2": 0,
+    "resultOrderID": 1,
+    "resultTypeID": 1,
+    "resultTypeKind": "HalfTime",
+    "resultDescription": "Ergebnis nach Ende der ersten Halbzeit"
+   },
+   {
+    "resultID": 127032,
+    "resultName": "Endergebnis",
+    "pointsTeam1": 2,
+    "pointsTeam2": 1,
+    "resultOrderID": 2,
+    "resultTypeID": 2,
+    "resultTypeKind": "After90Minutes",
+    "resultDescription": "Ergebnis nach Ende der offiziellen Spielzeit"
+   }
+  ],
+  "location": null,
+  "numberOfViewers": null
+ },
+ {
+  "matchID": 84746,
+  "matchDateTime": "2026-08-08T14:00:00",
+  "timeZoneID": null,
+  "leagueId": 4939,
+  "leagueName": "3. Liga 2026/2027",
+  "leagueSeason": 2026,
+  "leagueShortcut": "bl3",
+  "matchDateTimeUTC": "2026-08-08T12:00:00Z",
+  "group": {
+   "groupName": "1. Spieltag",
+   "groupOrderID": 1,
+   "groupID": 50701
+  },
+  "team1": {
+   "teamId": 171,
+   "teamName": "FC Ingolstadt 04",
+   "shortName": "Ingolstadt",
+   "teamIconUrl": "https://upload.wikimedia.org/wikipedia/de/thumb/5/55/FC-Ingolstadt_logo.svg/960px-FC-Ingolstadt_logo.svg.png",
+   "teamGroupName": null,
+   "tla": null,
+   "wikidataId": "Q170117"
+  },
+  "team2": {
+   "teamId": 398,
+   "teamName": "Würzburger Kickers",
+   "shortName": "Würzburg",
+   "teamIconUrl": "https://upload.wikimedia.org/wikipedia/commons/thumb/0/0c/Würzburger_Kickers_Logo.svg/250px-Würzburger_Kickers_Logo.svg.png",
+   "teamGroupName": null,
+   "tla": null,
+   "wikidataId": "Q535785"
+  },
+  "lastUpdateDateTime": "2026-08-09T17:17:28.717",
+  "matchIsFinished": true,
+  "matchResults": [
+   {
+    "resultID": 127045,
+    "resultName": "Halbzeit",
+    "pointsTeam1": 2,
+    "pointsTeam2": 2,
+    "resultOrderID": 1,
+    "resultTypeID": 1,
+    "resultTypeKind": "HalfTime",
+    "resultDescription": "Ergebnis nach Ende der ersten Halbzeit"
+   },
+   {
+    "resultID": 127046,
+    "resultName": "Endergebnis",
+    "pointsTeam1": 2,
+    "pointsTeam2": 2,
+    "resultOrderID": 2,
+    "resultTypeID": 2,
+    "resultTypeKind": "After90Minutes",
+    "resultDescription": "Ergebnis nach Ende der offiziellen Spielzeit"
+   }
+  ],
+  "location": null,
+  "numberOfViewers": null
+ },
+ {
+  "matchID": 84892,
+  "matchDateTime": "2026-11-29T19:30:00",
+  "timeZoneID": "W. Europe Standard Time",
+  "leagueId": 4939,
+  "leagueName": "3. Liga 2026/2027",
+  "leagueSeason": 2026,
+  "leagueShortcut": "bl3",
+  "matchDateTimeUTC": "2026-11-29T18:30:00Z",
+  "group": {
+   "groupName": "15. Spieltag",
+   "groupOrderID": 15,
+   "groupID": 50715
+  },
+  "team1": {
+   "teamId": 171,
+   "teamName": "FC Ingolstadt 04",
+   "shortName": "Ingolstadt",
+   "teamIconUrl": "https://upload.wikimedia.org/wikipedia/de/thumb/5/55/FC-Ingolstadt_logo.svg/960px-FC-Ingolstadt_logo.svg.png",
+   "teamGroupName": null,
+   "tla": null,
+   "wikidataId": "Q170117"
+  },
+  "team2": {
+   "teamId": 181,
+   "teamName": "Jahn Regensburg",
+   "shortName": "Regensburg",
+   "teamIconUrl": "https://upload.wikimedia.org/wikipedia/commons/thumb/3/3d/Jahn_Regensburg_logo2014.svg/960px-Jahn_Regensburg_logo2014.svg.png",
+   "teamGroupName": null,
+   "tla": null,
+   "wikidataId": null
+  },
+  "lastUpdateDateTime": "2026-11-29T21:27:16.113",
+  "matchIsFinished": true,
+  "matchResults": [
+   {
+    "resultID": 131988,
+    "resultName": "Halbzeit",
+    "pointsTeam1": 0,
+    "pointsTeam2": 0,
+    "resultOrderID": 1,
+    "resultTypeID": 1,
+    "resultTypeKind": "HalfTime",
+    "resultDescription": "Ergebnis nach Ende der ersten Halbzeit"
+   },
+   {
+    "resultID": 131989,
+    "resultName": "Endergebnis",
+    "pointsTeam1": 1,
+    "pointsTeam2": 1,
+    "resultOrderID": 2,
+    "resultTypeID": 2,
+    "resultTypeKind": "After90Minutes",
+    "resultDescription": "Ergebnis nach Ende der offiziellen Spielzeit"
+   }
+  ],
+  "location": null,
+  "numberOfViewers": null
+ },
+ {
+  "matchID": 84895,
+  "matchDateTime": "2026-12-04T19:00:00",
+  "timeZoneID": "W. Europe Standard Time",
+  "leagueId": 4939,
+  "leagueName": "3. Liga 2026/2027",
+  "leagueSeason": 2026,
+  "leagueShortcut": "bl3",
+  "matchDateTimeUTC": "2026-12-04T18:00:00Z",
+  "group": {
+   "groupName": "16. Spieltag",
+   "groupOrderID": 16,
+   "groupID": 50716
+  },
+  "team1": {
+   "teamId": 107,
+   "teamName": "MSV Duisburg",
+   "shortName": "Duisburg",
+   "teamIconUrl": "https://upload.wikimedia.org/wikipedia/en/c/c8/Msv_duisburg%28new%29.svg",
+   "teamGroupName": null,
+   "tla": null,
+   "wikidataId": "Q154293"
+  },
+  "team2": {
+   "teamId": 553,
+   "teamName": "SV Waldhof Mannheim",
+   "shortName": "Mannheim",
+   "teamIconUrl": "https://upload.wikimedia.org/wikipedia/commons/thumb/1/17/Svwaldhof.svg/960px-Svwaldhof.svg.png",
+   "teamGroupName": null,
+   "tla": null,
+   "wikidataId": "Q170134"
+  },
+  "lastUpdateDateTime": "2026-11-13T07:04:42.36",
+  "matchIsFinished": false,
+  "matchResults": [],
+  "location": null,
+  "numberOfViewers": null
+ },
+ {
+  "matchID": 84897,
+  "matchDateTime": "2026-12-05T14:00:00",
+  "timeZoneID": "W. Europe Standard Time",
+  "leagueId": 4939,
+  "leagueName": "3. Liga 2026/2027",
+  "leagueSeason": 2026,
+  "leagueShortcut": "bl3",
+  "matchDateTimeUTC": "2026-12-05T13:00:00Z",
+  "group": {
+   "groupName": "16. Spieltag",
+   "groupOrderID": 16,
+   "groupID": 50716
+  },
+  "team1": {
+   "teamId": 114,
+   "teamName": "SC Verl",
+   "shortName": "Verl",
+   "teamIconUrl": "https://upload.wikimedia.org/wikipedia/commons/thumb/c/ce/SC_Verl_Logo.svg/960px-SC_Verl_Logo.svg.png",
+   "teamGroupName": null,
+   "tla": null,
+   "wikidataId": "Q666010"
+  },
+  "team2": {
+   "teamId": 171,
+   "teamName": "FC Ingolstadt 04",
+   "shortName": "Ingolstadt",
+   "teamIconUrl": "https://upload.wikimedia.org/wikipedia/de/thumb/5/55/FC-Ingolstadt_logo.svg/960px-FC-Ingolstadt_logo.svg.png",
+   "teamGroupName": null,
+   "tla": null,
+   "wikidataId": "Q170117"
+  },
+  "lastUpdateDateTime": "2026-07-09T08:47:56.28",
+  "matchIsFinished": false,
+  "matchResults": [],
+  "location": null,
+  "numberOfViewers": null
+ },
+ {
+  "matchID": 85126,
+  "matchDateTime": "2027-05-22T13:30:00",
+  "timeZoneID": "W. Europe Standard Time",
+  "leagueId": 4939,
+  "leagueName": "3. Liga 2026/2027",
+  "leagueSeason": 2026,
+  "leagueShortcut": "bl3",
+  "matchDateTimeUTC": "2027-05-22T11:30:00Z",
+  "group": {
+   "groupName": "38. Spieltag",
+   "groupOrderID": 38,
+   "groupID": 52436
+  },
+  "team1": {
+   "teamId": 398,
+   "teamName": "Würzburger Kickers",
+   "shortName": "Würzburg",
+   "teamIconUrl": "https://upload.wikimedia.org/wikipedia/commons/thumb/0/0c/Würzburger_Kickers_Logo.svg/250px-Würzburger_Kickers_Logo.svg.png",
+   "teamGroupName": null,
+   "tla": null,
+   "wikidataId": "Q535785"
+  },
+  "team2": {
+   "teamId": 188,
+   "teamName": "Preußen Münster",
+   "shortName": "Münster",
+   "teamIconUrl": "https://upload.wikimedia.org/wikipedia/de/7/7e/SC_Preussen_Muenster_Logo_2018.svg",
+   "teamGroupName": null,
+   "tla": null,
+   "wikidataId": "Q316865"
+  },
+  "lastUpdateDateTime": "2026-07-09T12:31:21.987",
+  "matchIsFinished": false,
+  "matchResults": [],
+  "location": null,
+  "numberOfViewers": null
+ },
+ {
+  "matchID": 84874,
+  "matchDateTime": "2026-11-08T19:30:00",
+  "timeZoneID": "W. Europe Standard Time",
+  "leagueId": 4939,
+  "leagueName": "3. Liga 2026/2027",
+  "leagueSeason": 2026,
+  "leagueShortcut": "bl3",
+  "matchDateTimeUTC": "2026-11-08T18:30:00Z",
+  "group": {
+   "groupName": "13. Spieltag",
+   "groupOrderID": 13,
+   "groupID": 50713
+  },
+  "team1": {
+   "teamId": 398,
+   "teamName": "Würzburger Kickers",
+   "shortName": "Würzburg",
+   "teamIconUrl": "https://upload.wikimedia.org/wikipedia/commons/thumb/0/0c/Würzburger_Kickers_Logo.svg/250px-Würzburger_Kickers_Logo.svg.png",
+   "teamGroupName": null,
+   "tla": null,
+   "wikidataId": "Q535785"
+  },
+  "team2": {
+   "teamId": 2396,
+   "teamName": "TSG 1899 Hoffenheim II",
+   "shortName": "TSG 1899 Hoffenheim II",
+   "teamIconUrl": "https://upload.wikimedia.org/wikipedia/commons/thumb/e/e7/Logo_TSG_Hoffenheim.svg/960px-Logo_TSG_Hoffenheim.svg.png",
+   "teamGroupName": null,
+   "tla": null,
+   "wikidataId": null
+  },
+  "lastUpdateDateTime": "2026-11-08T21:22:20.293",
+  "matchIsFinished": true,
+  "matchResults": [
+   {
+    "resultID": 130995,
+    "resultName": "Halbzeit",
+    "pointsTeam1": 0,
+    "pointsTeam2": 0,
+    "resultOrderID": 1,
+    "resultTypeID": 1,
+    "resultTypeKind": "HalfTime",
+    "resultDescription": "Ergebnis nach Ende der ersten Halbzeit"
+   },
+   {
+    "resultID": 130996,
+    "resultName": "Endergebnis",
+    "pointsTeam1": 0,
+    "pointsTeam2": 1,
+    "resultOrderID": 2,
+    "resultTypeID": 2,
+    "resultTypeKind": "After90Minutes",
+    "resultDescription": "Ergebnis nach Ende der offiziellen Spielzeit"
+   }
+  ],
+  "location": {
+   "locationID": 1910,
+   "locationCity": "Würzburg",
+   "locationStadium": "AKON Arena"
+  },
+  "numberOfViewers": null
+ },
+ {
+  "matchID": 84752,
+  "matchDateTime": "2026-08-08T14:00:00",
+  "timeZoneID": null,
+  "leagueId": 4939,
+  "leagueName": "3. Liga 2026/2027",
+  "leagueSeason": 2026,
+  "leagueShortcut": "bl3",
+  "matchDateTimeUTC": "2026-08-08T12:00:00Z",
+  "group": {
+   "groupName": "1. Spieltag",
+   "groupOrderID": 1,
+   "groupID": 50701
+  },
+  "team1": {
+   "teamId": 126,
+   "teamName": "TSV Havelse",
+   "shortName": "",
+   "teamIconUrl": "https://upload.wikimedia.org/wikipedia/commons/thumb/8/89/TSV_Havelse_logo.svg/120px-TSV_Havelse_logo.svg.png",
+   "teamGroupName": null,
+   "tla": null,
+   "wikidataId": "Q537301"
+  },
+  "team2": {
+   "teamId": 184,
+   "teamName": "VfB Stuttgart II",
+   "shortName": "Stuttgart II",
+   "teamIconUrl": "https://upload.wikimedia.org/wikipedia/commons/thumb/e/eb/VfB_Stuttgart_1893_Logo.svg/960px-VfB_Stuttgart_1893_Logo.svg.png",
+   "teamGroupName": null,
+   "tla": null,
+   "wikidataId": null
+  },
+  "lastUpdateDateTime": "2026-08-09T17:39:59.853",
+  "matchIsFinished": true,
+  "matchResults": [
+   {
+    "resultID": 127053,
+    "resultName": "Halbzeit",
+    "pointsTeam1": 1,
+    "pointsTeam2": 1,
+    "resultOrderID": 1,
+    "resultTypeID": 1,
+    "resultTypeKind": "HalfTime",
+    "resultDescription": "Ergebnis nach Ende der ersten Halbzeit"
+   },
+   {
+    "resultID": 127054,
+    "resultName": "Endergebnis",
+    "pointsTeam1": 2,
+    "pointsTeam2": 3,
+    "resultOrderID": 2,
+    "resultTypeID": 2,
+    "resultTypeKind": "After90Minutes",
+    "resultDescription": "Ergebnis nach Ende der offiziellen Spielzeit"
+   }
+  ],
+  "location": null,
+  "numberOfViewers": null
+ }
+]

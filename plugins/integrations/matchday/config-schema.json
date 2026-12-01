@@ -113,6 +113,13 @@
       "default": "https://site.api.espn.com/apis/site/v2/sports",
       "format": "uri"
     },
+    "openligadb_base_url": {
+      "type": "string",
+      "title": "settings.openligadb_base_url.title",
+      "description": "settings.openligadb_base_url.description",
+      "default": "https://api.openligadb.de",
+      "format": "uri"
+    },
     "sources": {
       "type": "array",
       "title": "settings.sources.title",

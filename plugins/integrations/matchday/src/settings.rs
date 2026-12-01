@@ -34,6 +34,8 @@ use tuliprox_plugin_sdk::prelude::*;
 
 /// Where the ESPN site API lives.
 pub const DEFAULT_ESPN_BASE_URL: &str = "https://site.api.espn.com/apis/site/v2/sports";
+/// Where the OpenLigaDB REST API lives.
+pub const DEFAULT_OPENLIGADB_BASE_URL: &str = "https://api.openligadb.de";
 pub const DEFAULT_DAYS_AHEAD: u32 = 3;
 /// The narrowest and widest lookahead: a run fetches at most `days_ahead + 2` days
 /// per league.
@@ -59,6 +61,8 @@ pub fn default_days_ahead() -> u32 { DEFAULT_DAYS_AHEAD }
 pub fn default_timezone() -> String { time::DEFAULT_TZ.to_string() }
 
 pub fn default_espn_base_url() -> String { DEFAULT_ESPN_BASE_URL.to_string() }
+
+pub fn default_openligadb_base_url() -> String { DEFAULT_OPENLIGADB_BASE_URL.to_string() }
 
 pub fn default_team_schedule_days_ahead() -> u32 { DEFAULT_TEAM_SCHEDULE_DAYS_AHEAD }
 
@@ -1190,6 +1194,7 @@ pub fn defaults_json() -> Value {
         "days_ahead": DEFAULT_DAYS_AHEAD,
         "timezone": time::DEFAULT_TZ,
         "espn_base_url": DEFAULT_ESPN_BASE_URL,
+        "openligadb_base_url": DEFAULT_OPENLIGADB_BASE_URL,
         "teams": [],
         "team_schedule_days_ahead": DEFAULT_TEAM_SCHEDULE_DAYS_AHEAD,
         "channel_id_format": channel_id::DEFAULT_FORMAT,
@@ -1351,15 +1356,24 @@ impl Settings {
         })
     }
 
-    /// The ESPN base URL without a trailing slash.
-    #[must_use]
-    pub fn base_url(&self) -> &str {
-        let base = self.espn_base_url.trim().trim_end_matches('/');
+    /// Trims `raw`, strips trailing slashes, and falls back to `default` when blank.
+    fn trimmed_url<'a>(raw: &'a str, default: &'a str) -> &'a str {
+        let base = raw.trim().trim_end_matches('/');
         if base.is_empty() {
-            DEFAULT_ESPN_BASE_URL
+            default
         } else {
             base
         }
+    }
+
+    /// The ESPN base URL without a trailing slash.
+    #[must_use]
+    pub fn base_url(&self) -> &str { Self::trimmed_url(&self.espn_base_url, DEFAULT_ESPN_BASE_URL) }
+
+    /// The OpenLigaDB base URL without a trailing slash.
+    #[must_use]
+    pub fn openligadb_base_url(&self) -> &str {
+        Self::trimmed_url(&self.openligadb_base_url, DEFAULT_OPENLIGADB_BASE_URL)
     }
 
     /// The configured sources.
@@ -1481,6 +1495,7 @@ mod tests {
         assert_eq!(settings.days_ahead(), 3);
         assert_eq!(settings.timezone().expect("UTC resolves"), Tz::UTC);
         assert_eq!(settings.base_url(), DEFAULT_ESPN_BASE_URL);
+        assert_eq!(settings.openligadb_base_url(), DEFAULT_OPENLIGADB_BASE_URL);
         assert!(settings.sources().is_empty());
         assert_eq!(settings.channel_group().mode, DEFAULT_CHANNEL_GROUP);
         assert_eq!(settings.fallback_streams(), FallbackStreams::BestOnly);
@@ -1623,6 +1638,11 @@ mod tests {
 
         assert_eq!(parse(r#"{"espn_base_url":" http://127.0.0.1:1/ "}"#).base_url(), "http://127.0.0.1:1");
         assert_eq!(parse(r#"{"espn_base_url":"  "}"#).base_url(), DEFAULT_ESPN_BASE_URL);
+        assert_eq!(
+            parse(r#"{"openligadb_base_url":" http://127.0.0.1:2/ "}"#).openligadb_base_url(),
+            "http://127.0.0.1:2"
+        );
+        assert_eq!(parse(r#"{"openligadb_base_url":"  "}"#).openligadb_base_url(), DEFAULT_OPENLIGADB_BASE_URL);
     }
 
     #[test]
@@ -1849,11 +1869,13 @@ mod tests {
 
     #[test]
     fn a_mistyped_top_level_value_reads_its_default_instead_of_failing() {
-        let settings = parse(r#"{"leagues":5,"days_ahead":"many","timezone":5,"espn_base_url":[1]}"#);
+        let settings =
+            parse(r#"{"leagues":5,"days_ahead":"many","timezone":5,"espn_base_url":[1],"openligadb_base_url":[1]}"#);
         assert!(settings.league_codes().is_empty());
         assert_eq!(settings.days_ahead(), DEFAULT_DAYS_AHEAD);
         assert_eq!(settings.timezone_or_utc(), Tz::UTC);
         assert_eq!(settings.base_url(), DEFAULT_ESPN_BASE_URL);
+        assert_eq!(settings.openligadb_base_url(), DEFAULT_OPENLIGADB_BASE_URL);
         // A single string is a one-element league list.
         assert_eq!(parse(r#"{"leagues":"nfl"}"#).league_codes(), ["nfl"], "a bare string is a one-element list");
         assert_eq!(parse(r#"{"leagues":5}"#).league_codes(), Vec::<String>::new(), "a number is not a list");

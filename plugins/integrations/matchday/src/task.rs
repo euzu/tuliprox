@@ -16,7 +16,7 @@ use crate::{
     cache, leagues, logos,
     model::{Event, Team},
     pipeline::update,
-    providers::espn,
+    providers::{espn, openligadb, ProviderKind},
     state::registry,
     stats::{self, StatsConfig, TeamRef},
     team::{self, TeamCatalog},
@@ -185,12 +185,15 @@ fn fetch_event_card(
 }
 
 /// What one team refresh did.
+#[derive(Default)]
 struct TeamRefresh {
     schedules: u32,
     lists: u32,
     stopped: bool,
     /// The end of the wait ESPN answered, when the step met one.
-    backoff: Option<i64>,
+    espn_backoff: Option<i64>,
+    /// The end of the wait OpenLigaDB answered, when the step met one.
+    openligadb_backoff: Option<i64>,
 }
 
 /// Fetches and caches every missing league day and every configured team's
@@ -216,6 +219,7 @@ pub fn refresh_run(settings: &Settings, started: i64) -> Result<String, String> 
         time::local_date(&tz, now).ok_or_else(|| format!("the host clock reading {now} is outside the calendar"))?;
     let provider = espn::Provider::new(settings.base_url());
     let client = espn::Client::new(settings.base_url());
+    let openligadb = openligadb::Provider::new(settings.openligadb_base_url());
     let days_ahead = i64::from(settings.days_ahead());
     let deadline = run_deadline(started);
 
@@ -224,9 +228,26 @@ pub fn refresh_run(settings: &Settings, started: i64) -> Result<String, String> 
     let mut stored_events = 0usize;
     let mut failures: Vec<String> = Vec::new();
     let mut stopped_early = false;
-    let mut backoff_until: Option<i64> = None;
+    let mut espn_backoff_until: Option<i64> = None;
+    let mut openligadb_backoff_until: Option<i64> = None;
+    let mut in_run_seasons: BTreeMap<(String, i32), Option<Vec<Event>>> = BTreeMap::new();
 
     'leagues: for code in &codes {
+        match ProviderKind::of(code) {
+            Some(ProviderKind::Espn) => {}
+            Some(ProviderKind::OpenLigaDb) => {
+                // Leagues of other providers are refreshed by their own path.
+                debug!("skipping `{code}` in the ESPN refresh path");
+                continue;
+            }
+            None => {
+                if leagues::get(code).is_none() {
+                    warn!("league `{code}` has no ESPN path in the built-in league table, skipping it");
+                }
+                failures.push(format!("{code}: unknown league"));
+                continue;
+            }
+        }
         let Some(route) = leagues::route(code) else {
             warn!("league `{code}` has no ESPN path in the built-in league table, skipping it");
             failures.push(format!("{code}: unknown league"));
@@ -267,7 +288,7 @@ pub fn refresh_run(settings: &Settings, started: i64) -> Result<String, String> 
                 Err(err) => {
                     if let Some(until) = err.backoff_until() {
                         info!("espn asked to slow down; the run fetches nothing before {until}");
-                        backoff_until = Some(until);
+                        espn_backoff_until = Some(until);
                         break 'leagues;
                     }
                     warn!("could not fetch {code} {day}: {err}");
@@ -277,22 +298,113 @@ pub fn refresh_run(settings: &Settings, started: i64) -> Result<String, String> 
         }
     }
 
-    // A wait stops every ESPN fetch of the run: the cached days stay, and the
-    // steps that need no provider still run in `refresh_task`.
-    let teams = if team_configs.is_empty() || backoff_until.is_some() {
-        TeamRefresh { schedules: 0, lists: 0, stopped: false, backoff: None }
-    } else {
-        refresh_teams(&provider, &tz, &team_configs, deadline, &mut failures)
-    };
-    stopped_early |= teams.stopped;
+    'openligadb: for code in &codes {
+        if ProviderKind::of(code) != Some(ProviderKind::OpenLigaDb) {
+            continue;
+        }
+        let mut stale_days: Vec<(i64, i64, chrono::NaiveDate)> = Vec::new();
+        for offset in fetch_offsets(days_ahead) {
+            let Some(date) = time::shift(today, offset) else {
+                continue;
+            };
+            let day = time::key_of(date);
+            if cache::is_fresh(code, day) {
+                skipped += 1;
+                continue;
+            }
+            stale_days.push((offset, day, date));
+        }
+        if stale_days.is_empty() {
+            continue;
+        }
+        let mut needed_seasons: Vec<i32> = Vec::new();
+        for &(_, _, date) in &stale_days {
+            let season = openligadb::season_for_date(date);
+            if !needed_seasons.contains(&season) {
+                needed_seasons.push(season);
+            }
+        }
+        let mut succeeded_seasons: Vec<i32> = Vec::new();
+        let mut buckets: BTreeMap<i64, Vec<Event>> = BTreeMap::new();
+        for season in needed_seasons {
+            if clock::now_unix() >= deadline {
+                stopped_early = true;
+                break;
+            }
+            let events = match openligadb.season(code, season, clock::now_unix()) {
+                Ok(events) => events,
+                Err(err) => {
+                    if let Some(until) = err.backoff_until() {
+                        info!("openligadb asked to slow down; the run fetches nothing before {until}");
+                        openligadb_backoff_until = Some(until);
+                        break;
+                    }
+                    warn!("could not fetch {code} season {season}: {err}");
+                    in_run_seasons.insert((code.clone(), season), None);
+                    failures.push(format!("{code} {season}"));
+                    continue;
+                }
+            };
+            for event in &events {
+                if let Some(local_date) = time::local_date(&tz, event.start_unix) {
+                    buckets.entry(time::key_of(local_date)).or_default().push(event.clone());
+                }
+            }
+            in_run_seasons.insert((code.clone(), season), Some(events));
+            succeeded_seasons.push(season);
+        }
+        for (offset, day, date) in stale_days {
+            let season = openligadb::season_for_date(date);
+            if !succeeded_seasons.contains(&season) {
+                continue;
+            }
+            let day_events = buckets.remove(&day).unwrap_or_default();
+            let ttl = cache::ttl_for(offset, cache::all_final(&day_events));
+            match cache::store(code, day, &day_events, ttl) {
+                Ok(()) => {
+                    refreshed += 1;
+                    stored_events += day_events.len();
+                }
+                Err(err) => {
+                    warn!("could not cache {code} {day}: {err}");
+                    failures.push(format!("{code} {day}"));
+                }
+            }
+        }
+        if stopped_early || openligadb_backoff_until.is_some() {
+            break 'openligadb;
+        }
+    }
 
-    let records = if backoff_until.is_none() && teams.backoff.is_none() {
+    // A wait stops only the provider that asked for it: ESPN and OpenLigaDB
+    // keep independent gates, and steps that need no provider still run.
+    let mut teams = TeamRefresh::default();
+    if !team_configs.is_empty() {
+        if espn_backoff_until.is_none() {
+            refresh_espn_teams(&provider, &tz, &team_configs, deadline, &mut failures, &mut teams);
+        }
+        if !teams.stopped && openligadb_backoff_until.is_none() {
+            refresh_openligadb_teams(
+                &openligadb,
+                today,
+                &team_configs,
+                deadline,
+                &mut in_run_seasons,
+                &mut failures,
+                &mut teams,
+            );
+        }
+    }
+    stopped_early |= teams.stopped;
+    espn_backoff_until = espn_backoff_until.or(teams.espn_backoff);
+    openligadb_backoff_until = openligadb_backoff_until.or(teams.openligadb_backoff);
+
+    let records = if espn_backoff_until.is_none() {
         refresh_stats(&provider, &codes, &team_configs, today, days_ahead, started, &StatsConfig::default())
     } else {
         StatsRefresh { teams: 0, missing: 0, rankings: 0, backoff: None }
     };
-    // One wait covers every endpoint: the first one the run met is the one it reports.
-    backoff_until = backoff_until.or(teams.backoff).or(records.backoff);
+    espn_backoff_until = espn_backoff_until.or(records.backoff);
 
     let mut report = if codes.is_empty() {
         "no league is configured".to_string()
@@ -321,25 +433,28 @@ pub fn refresh_run(settings: &Settings, started: i64) -> Result<String, String> 
     if stopped_early {
         report.push_str(", stopped at the run budget");
     }
-    if let Some(until) = backoff_until {
-        let at = time::iso8601(until).unwrap_or_else(|| until.to_string());
-        report.push_str(&format!(", espn backoff until {at}"));
+    for (label, until) in [("espn", espn_backoff_until), ("openligadb", openligadb_backoff_until)] {
+        if let Some(until) = until {
+            let at = time::iso8601(until).unwrap_or_else(|| until.to_string());
+            report.push_str(&format!(", {label} backoff until {at}"));
+        }
     }
 
     // A wait is no failure: it keeps the cache as it was, and the days it skipped
     // are fetched by a later run. Only the days that answered count here.
-    if backoff_until.is_none() && refreshed == 0 && teams.schedules == 0 && teams.lists == 0 && !failures.is_empty() {
+    let any_backoff = espn_backoff_until.is_some() || openligadb_backoff_until.is_some();
+    if !any_backoff && refreshed == 0 && teams.schedules == 0 && teams.lists == 0 && !failures.is_empty() {
         return Err(report);
     }
     Ok(report)
 }
 
-/// Ends a step at the wait ESPN answered, recording its end. Returns whether the
-/// error was the wait, so the caller can leave the step.
-fn stop_at_backoff(err: &espn::Error, step: &str, until: &mut Option<i64>) -> bool {
-    match err.backoff_until() {
+/// Ends a step at the wait a provider answered, recording its end. Returns
+/// whether the error was the wait, so the caller can leave the step.
+fn stop_at_backoff(provider: &str, backoff_until: Option<i64>, step: &str, until: &mut Option<i64>) -> bool {
+    match backoff_until {
         Some(end) => {
-            info!("espn asked to slow down; {step} stops before {end}");
+            info!("{provider} asked to slow down; {step} stops before {end}");
             *until = Some(end);
             true
         }
@@ -376,12 +491,12 @@ fn refresh_stats(
     let configured = configured_team_ids(team_configs);
     let from_day = cache::day_key_offset(today, -2).unwrap_or(i64::MIN);
     let to_day = cache::day_key_offset(today, days_ahead.saturating_add(1)).unwrap_or(i64::MAX);
-    // The same team set the sweep keeps relevant; an unknown league code has no
-    // provider path, and a card, racing or tennis league has no per-team
-    // endpoint, so neither has anything to fetch.
+    // The same team set the sweep keeps relevant; a non-ESPN or unknown league has
+    // no ESPN path, and a card, racing or tennis league has no per-team endpoint,
+    // so neither has anything to fetch.
     let candidates: Vec<TeamRef> = cache::stats_teams(leagues, from_day, to_day, &configured)
         .into_iter()
-        .filter(|reference| leagues::route(&reference.league).is_some_and(|route| !espn::team_endpoints_absent(&route)))
+        .filter(|reference| has_espn_team_endpoints(&reference.league))
         .collect();
     if candidates.is_empty() {
         return out;
@@ -415,7 +530,7 @@ fn refresh_stats(
                 rankings.insert(league, map);
             }
             Err(err) => {
-                if stop_at_backoff(&err, "the statistics step", &mut out.backoff) {
+                if stop_at_backoff("espn", err.backoff_until(), "the statistics step", &mut out.backoff) {
                     return out;
                 }
                 warn!("could not fetch the rankings of `{league}`: {err}");
@@ -457,7 +572,7 @@ fn refresh_stats(
                 }
             }
             Err(err) => {
-                if stop_at_backoff(&err, "the statistics step", &mut out.backoff) {
+                if stop_at_backoff("espn", err.backoff_until(), "the statistics step", &mut out.backoff) {
                     return out;
                 }
                 warn!("could not fetch the record of `{}` team `{}`: {err}", reference.league, reference.team_id);
@@ -482,131 +597,270 @@ fn configured_team_ids(configs: &[crate::team::TeamSettings]) -> Vec<(String, St
         .collect()
 }
 
-/// Fetches the team lists of every configured league and the schedule of every
-/// configured team. A team named by something other than its provider id is
-/// resolved against the league's team list.
-fn refresh_teams(
+enum TeamListStep {
+    Ready,
+    Stopped,
+    Backoff(i64),
+}
+
+fn ensure_team_list<E: std::fmt::Display>(
+    league: &str,
+    lists: &mut BTreeMap<String, Vec<Team>>,
+    deadline: i64,
+    failures: &mut Vec<String>,
+    out: &mut TeamRefresh,
+    fetch: impl FnOnce() -> Result<Vec<Team>, (Option<i64>, E)>,
+) -> TeamListStep {
+    if lists.contains_key(league) {
+        return TeamListStep::Ready;
+    }
+    if cache::is_teams_fresh(league) {
+        if let Some(cached) = cache::load_teams(league) {
+            lists.insert(league.to_string(), cached);
+            return TeamListStep::Ready;
+        }
+    }
+    if clock::now_unix() >= deadline {
+        out.stopped = true;
+        return TeamListStep::Stopped;
+    }
+    match fetch() {
+        Ok(teams) => {
+            match cache::store_teams(league, &teams, cache::TTL_TEAM_INFO_SECS) {
+                Ok(()) => out.lists += 1,
+                Err(err) => {
+                    warn!("could not cache the team list of `{league}`: {err}");
+                    failures.push(format!("{league} teams"));
+                }
+            }
+            lists.insert(league.to_string(), teams);
+        }
+        Err((Some(until), _)) => return TeamListStep::Backoff(until),
+        Err((None, err)) => {
+            warn!("could not fetch the team list of `{league}`: {err}");
+            failures.push(format!("{league} teams"));
+            // A stale list still resolves the configured team names; an empty
+            // placeholder remembers the failure so the run fetches it once.
+            lists.insert(league.to_string(), cache::load_teams(league).unwrap_or_default());
+        }
+    }
+    TeamListStep::Ready
+}
+
+fn resolve_configured_team_id(
+    config: &crate::team::TeamSettings,
+    list: &[Team],
+    failures: &mut Vec<String>,
+) -> Option<String> {
+    let league = config.league.as_str();
+    match crate::team::config::resolve_team(&config.team, list) {
+        Some(team) => Some(team.id.clone()),
+        None if is_provider_id(&config.team) => Some(config.team.clone()),
+        None => {
+            warn!("team `{}` of `{league}` is not in the cached team list", config.team);
+            failures.push(format!("{league} {}: unknown team", config.team));
+            None
+        }
+    }
+}
+
+fn store_team_schedule_cached(
+    league: &str,
+    provider_id: &str,
+    events: &[Event],
+    failures: &mut Vec<String>,
+    out: &mut TeamRefresh,
+) {
+    match cache::store_team_schedule(league, provider_id, events, cache::TTL_SCHEDULE_SECS) {
+        Ok(()) => out.schedules += 1,
+        Err(err) => {
+            warn!("could not cache the schedule of `{league}` team `{provider_id}`: {err}");
+            failures.push(format!("{league} {provider_id}"));
+        }
+    }
+}
+
+fn refresh_espn_teams(
     provider: &espn::Provider,
     tz: &chrono_tz::Tz,
     configs: &[crate::team::TeamSettings],
     deadline: i64,
     failures: &mut Vec<String>,
-) -> TeamRefresh {
-    let mut out = TeamRefresh { schedules: 0, lists: 0, stopped: false, backoff: None };
+    out: &mut TeamRefresh,
+) {
     let mut lists: BTreeMap<String, Vec<Team>> = BTreeMap::new();
     for config in configs {
-        let league = config.league.clone();
-        match team_endpoints(&league) {
+        let league = config.league.as_str();
+        match team_endpoints(league) {
             TeamEndpoints::Present => {}
             TeamEndpoints::Absent => {
                 debug!("`{league}` has no per-team endpoints, its team config is skipped");
                 continue;
             }
+            TeamEndpoints::OtherProvider => {
+                debug!("skipping `{league}` in the ESPN team refresh");
+                continue;
+            }
             TeamEndpoints::Unknown => {
-                warn!("league `{league}` has no ESPN path in the built-in league table, skipping it");
+                if leagues::get(league).is_none() {
+                    warn!("league `{league}` has no ESPN path in the built-in league table, skipping it");
+                }
                 failures.push(format!("{league} teams"));
                 continue;
             }
         }
-        if lists.contains_key(&league) {
-            continue;
-        }
-        if cache::is_teams_fresh(&league) {
-            if let Some(cached) = cache::load_teams(&league) {
-                lists.insert(league, cached);
-                continue;
-            }
-        }
-        if clock::now_unix() >= deadline {
-            out.stopped = true;
-            return out;
-        }
-        match provider.teams(&league) {
-            Ok(teams) => {
-                match cache::store_teams(&league, &teams, cache::TTL_TEAM_INFO_SECS) {
-                    Ok(()) => out.lists += 1,
-                    Err(err) => {
-                        warn!("could not cache the team list of `{league}`: {err}");
-                        failures.push(format!("{league} teams"));
-                    }
-                }
-                lists.insert(league, teams);
-            }
-            Err(err) => {
-                if stop_at_backoff(&err, "the team refresh", &mut out.backoff) {
-                    return out;
-                }
-                warn!("could not fetch the team list of `{league}`: {err}");
-                failures.push(format!("{league} teams"));
-                // A stale list still resolves the configured team names.
-                if let Some(stale) = cache::load_teams(&league) {
-                    lists.insert(league, stale);
-                }
+        match ensure_team_list(league, &mut lists, deadline, failures, out, || {
+            provider.teams(league).map_err(|err| (err.backoff_until(), err))
+        }) {
+            TeamListStep::Ready => {}
+            TeamListStep::Stopped => return,
+            TeamListStep::Backoff(until) => {
+                stop_at_backoff("espn", Some(until), "the team refresh", &mut out.espn_backoff);
+                return;
             }
         }
     }
 
     for config in configs {
         let league = config.league.as_str();
-        if team_endpoints(league) != TeamEndpoints::Present {
+        if !has_espn_team_endpoints(league) {
             continue;
         }
         let list = lists.get(league).map_or(&[][..], Vec::as_slice);
-        let provider_id = match crate::team::config::resolve_team(&config.team, list) {
-            Some(team) => team.id.clone(),
-            None if is_provider_id(&config.team) => config.team.clone(),
-            None => {
-                warn!("team `{}` of `{league}` is not in the cached team list", config.team);
-                failures.push(format!("{league} {}: unknown team", config.team));
-                continue;
-            }
+        let Some(provider_id) = resolve_configured_team_id(config, list, failures) else {
+            continue;
         };
         if cache::is_team_schedule_fresh(league, &provider_id) {
             continue;
         }
         if clock::now_unix() >= deadline {
             out.stopped = true;
-            return out;
+            return;
         }
         match provider.team_schedule(league, &provider_id, tz) {
-            Ok(events) => match cache::store_team_schedule(league, &provider_id, &events, cache::TTL_SCHEDULE_SECS) {
-                Ok(()) => out.schedules += 1,
-                Err(err) => {
-                    warn!("could not cache the schedule of `{league}` team `{provider_id}`: {err}");
-                    failures.push(format!("{league} {provider_id}"));
-                }
-            },
+            Ok(events) => store_team_schedule_cached(league, &provider_id, &events, failures, out),
             Err(err) => {
-                if stop_at_backoff(&err, "the team refresh", &mut out.backoff) {
-                    return out;
+                if stop_at_backoff("espn", err.backoff_until(), "the team refresh", &mut out.espn_backoff) {
+                    return;
                 }
                 warn!("could not fetch the schedule of `{league}` team `{provider_id}`: {err}");
                 failures.push(format!("{league} {provider_id}"));
             }
         }
     }
-    out
 }
 
-/// What a league offers a configured team channel.
+fn refresh_openligadb_teams(
+    openligadb: &openligadb::Provider,
+    today: chrono::NaiveDate,
+    configs: &[crate::team::TeamSettings],
+    deadline: i64,
+    in_run_seasons: &mut BTreeMap<(String, i32), Option<Vec<Event>>>,
+    failures: &mut Vec<String>,
+    out: &mut TeamRefresh,
+) {
+    let season = openligadb::season_for_date(today);
+    let mut lists: BTreeMap<String, Vec<Team>> = BTreeMap::new();
+    for config in configs {
+        let league = config.league.as_str();
+        if ProviderKind::of(league) != Some(ProviderKind::OpenLigaDb) {
+            continue;
+        }
+        match ensure_team_list(league, &mut lists, deadline, failures, out, || {
+            openligadb.teams(league, season).map_err(|err| (err.backoff_until(), err))
+        }) {
+            TeamListStep::Ready => {}
+            TeamListStep::Stopped => return,
+            TeamListStep::Backoff(until) => {
+                stop_at_backoff("openligadb", Some(until), "the team refresh", &mut out.openligadb_backoff);
+                return;
+            }
+        }
+    }
+
+    for config in configs {
+        let league = config.league.as_str();
+        if ProviderKind::of(league) != Some(ProviderKind::OpenLigaDb) {
+            continue;
+        }
+        let list = lists.get(league).map_or(&[][..], Vec::as_slice);
+        let Some(provider_id) = resolve_configured_team_id(config, list, failures) else {
+            continue;
+        };
+        if cache::is_team_schedule_fresh(league, &provider_id) {
+            continue;
+        }
+        let key = (league.to_string(), season);
+        if !in_run_seasons.contains_key(&key) {
+            if clock::now_unix() >= deadline {
+                out.stopped = true;
+                return;
+            }
+            match openligadb.season(league, season, clock::now_unix()) {
+                Ok(events) => {
+                    in_run_seasons.insert(key.clone(), Some(events));
+                }
+                Err(err) => {
+                    if stop_at_backoff(
+                        "openligadb",
+                        err.backoff_until(),
+                        "the team refresh",
+                        &mut out.openligadb_backoff,
+                    ) {
+                        return;
+                    }
+                    warn!("could not fetch `{league}` season {season} for team `{provider_id}`: {err}");
+                    in_run_seasons.insert(key, None);
+                    failures.push(format!("{league} {provider_id}"));
+                    continue;
+                }
+            }
+        }
+        let Some(Some(season_events)) = in_run_seasons.get(&key) else {
+            failures.push(format!("{league} {provider_id}"));
+            continue;
+        };
+        let team_events: Vec<Event> = season_events
+            .iter()
+            .filter(|event| event.home.id == provider_id || event.away.id == provider_id)
+            .cloned()
+            .collect();
+        store_team_schedule_cached(league, &provider_id, &team_events, failures, out);
+    }
+}
+
+/// What a league offers a configured team channel on ESPN.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TeamEndpoints {
     /// `/teams` and `/teams/{id}/schedule` answer for it.
     Present,
-    /// The league resolves but serves no per-team endpoint.
+    /// The league resolves on ESPN but serves no per-team endpoint.
     Absent,
-    /// The league code has no ESPN path at all.
+    /// Another provider serves the league.
+    OtherProvider,
+    /// The league code resolves to no known provider or ESPN path.
     Unknown,
 }
 
-/// Whether a league has per-team endpoints to spend a request on. A team config
-/// of a card, racing or tennis league has nothing to fetch: its schedule endpoint
-/// answers nothing, and caching that as an empty schedule would hide the
-/// difference between "no games" and "no such endpoint".
-fn team_endpoints(league: &str) -> TeamEndpoints {
-    match leagues::route(league) {
-        Some(route) if espn::team_endpoints_absent(&route) => TeamEndpoints::Absent,
-        Some(_) => TeamEndpoints::Present,
+/// Whether an ESPN league serves `/teams/{id}` and `/teams/{id}/schedule`.
+fn has_espn_team_endpoints(league: &str) -> bool {
+    leagues::route(league).is_some_and(|route| !espn::team_endpoints_absent(&route))
+}
+
+/// Whether a league has per-team endpoints to spend an ESPN request on. A team
+/// config of a card, racing or tennis league has nothing to fetch: its schedule
+/// endpoint answers nothing, and caching that as an empty schedule would hide
+/// the difference between "no games" and "no such endpoint".
+fn team_endpoints(league: &str) -> TeamEndpoints { team_endpoints_in(leagues::all(), league) }
+
+fn team_endpoints_in(table: &[crate::model::League], league: &str) -> TeamEndpoints {
+    match ProviderKind::of_in(table, league) {
+        Some(ProviderKind::OpenLigaDb) => TeamEndpoints::OtherProvider,
+        Some(ProviderKind::Espn) => match leagues::route_in(table, league) {
+            Some(route) if espn::team_endpoints_absent(&route) => TeamEndpoints::Absent,
+            Some(_) => TeamEndpoints::Present,
+            None => TeamEndpoints::Unknown,
+        },
         None => TeamEndpoints::Unknown,
     }
 }
@@ -1537,6 +1791,333 @@ mod tests {
         assert_eq!(records.teams, 0);
         assert_eq!(records.missing, 0, "a bout's competitor ids are not team ids");
         assert!(mock::http_requests().is_empty(), "a card league has no per-team endpoint");
+    }
+
+    #[test]
+    fn non_espn_leagues_are_classified_outside_espn_team_endpoints() {
+        let rows: Vec<crate::model::League> = serde_json::from_str(
+            r#"[
+                {"league_code": "ger.3", "provider": "openligadb", "provider_league_id": "bl3"},
+                {"league_code": "nfl", "provider_league_id": "football/nfl"},
+                {"league_code": "ufc", "provider_league_id": "mma/ufc", "event_type": "event_card"},
+                {"league_code": "bad.1", "provider": "thesportsdb", "provider_league_id": "4328"}
+            ]"#,
+        )
+        .expect("rows parse");
+
+        assert_eq!(team_endpoints_in(&rows, "ger.3"), TeamEndpoints::OtherProvider);
+        assert_eq!(team_endpoints_in(&rows, "nfl"), TeamEndpoints::Present);
+        assert_eq!(team_endpoints_in(&rows, "ufc"), TeamEndpoints::Absent);
+        assert_eq!(team_endpoints_in(&rows, "bad.1"), TeamEndpoints::Unknown);
+        assert_eq!(team_endpoints_in(&rows, "epl"), TeamEndpoints::Unknown);
+    }
+
+    #[test]
+    fn openligadb_refresh_stores_stale_window_days_and_skips_when_fresh() {
+        const OLDB_BASE: &str = "http://127.0.0.1:18981";
+        const MATCHDATA_BL3: &str = include_str!("../tests/fixtures/openligadb_matchdata_bl3_2026.json");
+
+        mock::reset();
+        mock::set_now(NOW);
+        let settings = configured(&format!(
+            r#"{{"leagues":["ger.3"],"days_ahead":1,"timezone":"UTC","openligadb_base_url":"{OLDB_BASE}"}}"#
+        ));
+        let season_url = format!("{OLDB_BASE}/getmatchdata/bl3/2026");
+        mock::http_respond(http::Method::Get, &season_url, 200, MATCHDATA_BL3);
+
+        let report = refresh(&settings).expect("openligadb refresh succeeds");
+        // Only match 84892 (2026-11-29T18:30Z) falls inside 20261127..=20261201.
+        assert_eq!(report, "refreshed 5 day(s) of 1 league(s), 1 events");
+        assert_eq!(
+            mock::http_requests().iter().map(|request| request.url().to_string()).collect::<Vec<_>>(),
+            [season_url]
+        );
+        for day in FETCHED_DAYS {
+            assert!(cache::is_fresh("ger.3", day), "{day} is stored");
+        }
+        assert_eq!(cache::load("ger.3", 20261129).map(|events| events.len()), Some(1));
+        assert_eq!(cache::load("ger.3", 20261129).unwrap()[0].id, "oldb-84892");
+        assert_eq!(cache::load("ger.3", 20261128), Some(Vec::new()));
+
+        // A second run with all window days fresh sends 0 requests.
+        let again = refresh(&settings).expect("fresh window costs no request");
+        assert_eq!(again, "refreshed 0 day(s) of 1 league(s), 0 events, 5 already fresh");
+        assert_eq!(mock::http_requests().len(), 1);
+    }
+
+    #[test]
+    fn openligadb_refresh_fetches_two_seasons_when_window_crosses_july_first() {
+        const OLDB_BASE: &str = "http://127.0.0.1:18981";
+        // 2026-06-30T12:00Z -> window 20260628..=20260702 crosses July 1.
+        const JUNE_30: i64 = 1_782_820_800;
+
+        mock::reset();
+        mock::set_now(JUNE_30);
+        let settings = configured(&format!(
+            r#"{{"leagues":["ger.3"],"days_ahead":1,"timezone":"UTC","openligadb_base_url":"{OLDB_BASE}"}}"#
+        ));
+        let url_2025 = format!("{OLDB_BASE}/getmatchdata/bl3/2025");
+        let url_2026 = format!("{OLDB_BASE}/getmatchdata/bl3/2026");
+        mock::http_respond(http::Method::Get, &url_2025, 200, "[]");
+        mock::http_respond(http::Method::Get, &url_2026, 200, "[]");
+
+        let report = refresh(&settings).expect("boundary refresh succeeds");
+        assert_eq!(report, "refreshed 5 day(s) of 1 league(s), 0 events");
+        assert_eq!(
+            mock::http_requests().iter().map(|request| request.url().to_string()).collect::<Vec<_>>(),
+            [url_2025, url_2026]
+        );
+        for day in [20260628, 20260629, 20260630, 20260701, 20260702] {
+            assert!(cache::is_fresh("ger.3", day), "{day} is stored");
+        }
+    }
+
+    #[test]
+    fn espn_and_openligadb_backoffs_never_stop_each_other() {
+        const OLDB_BASE: &str = "http://127.0.0.1:18981";
+
+        // (d) ESPN 429 in the same run -> OpenLigaDB still fetches.
+        mock::reset();
+        mock::set_now(NOW);
+        let settings = configured(&format!(
+            r#"{{"leagues":["nfl","ger.3"],"days_ahead":1,"timezone":"UTC","espn_base_url":"{BASE}","openligadb_base_url":"{OLDB_BASE}"}}"#
+        ));
+        mock::http_respond(http::Method::Get, &url(20261127), 429, "");
+        let oldb_url = format!("{OLDB_BASE}/getmatchdata/bl3/2026");
+        mock::http_respond(http::Method::Get, &oldb_url, 200, "[]");
+
+        let report = refresh(&settings).expect("espn wait does not fail or block openligadb");
+        assert_eq!(
+            report,
+            format!(
+                "refreshed 5 day(s) of 2 league(s), 0 events, espn backoff until {}",
+                time::iso8601(NOW + 300).unwrap()
+            )
+        );
+        assert_eq!(
+            mock::http_requests().iter().map(|request| request.url().to_string()).collect::<Vec<_>>(),
+            [url(20261127), oldb_url.clone()]
+        );
+        assert!(cache::is_fresh("ger.3", 20261129));
+
+        // (e) OpenLigaDB 429 -> ESPN leagues of the same run still fetch, OpenLigaDB wait is reported.
+        mock::reset();
+        mock::set_now(NOW);
+        for day in FETCHED_DAYS {
+            mock::http_respond(http::Method::Get, &url(day), 200, "{}");
+        }
+        mock::http_respond(http::Method::Get, &oldb_url, 429, "");
+
+        let report = refresh(&settings).expect("openligadb wait is reported without failing espn");
+        assert_eq!(
+            report,
+            format!(
+                "refreshed 5 day(s) of 2 league(s), 0 events, openligadb backoff until {}",
+                time::iso8601(NOW + 300).unwrap()
+            )
+        );
+        assert_eq!(mock::http_requests().len(), 6);
+        assert!(cache::is_fresh("nfl", 20261129));
+        assert!(!cache::is_present("ger.3", 20261129));
+    }
+
+    #[test]
+    fn openligadb_teams_use_getavailableteams_and_reuse_in_run_season() {
+        const OLDB_BASE: &str = "http://127.0.0.1:18981";
+        const MATCHDATA_BL3: &str = include_str!("../tests/fixtures/openligadb_matchdata_bl3_2026.json");
+        const TEAMS_BL3: &str = include_str!("../tests/fixtures/openligadb_teams_bl3_2026.json");
+
+        mock::reset();
+        mock::set_now(NOW);
+        let settings = configured(&format!(
+            r#"{{
+                "leagues":["ger.3"],
+                "days_ahead":1,
+                "timezone":"UTC",
+                "openligadb_base_url":"{OLDB_BASE}",
+                "teams":[{{"league":"ger.3","team":"Fortuna Düsseldorf"}}]
+            }}"#
+        ));
+        let season_url = format!("{OLDB_BASE}/getmatchdata/bl3/2026");
+        let teams_url = format!("{OLDB_BASE}/getavailableteams/bl3/2026");
+        mock::http_respond(http::Method::Get, &season_url, 200, MATCHDATA_BL3);
+        mock::http_respond(http::Method::Get, &teams_url, 200, TEAMS_BL3);
+
+        let report = refresh(&settings).expect("team list and schedule succeed");
+        assert_eq!(report, "refreshed 5 day(s) of 1 league(s), 1 events, 1 team schedule(s), 1 team list(s) refreshed");
+        assert_eq!(
+            mock::http_requests().iter().map(|request| request.url().to_string()).collect::<Vec<_>>(),
+            [season_url.clone(), teams_url.clone()],
+            "the schedule reuses the in-run season with no extra request"
+        );
+        assert_eq!(cache::load_teams("ger.3").map(|teams| teams.len()), Some(7));
+        let schedule = cache::load_team_schedule("ger.3", "185").expect("Fortuna schedule cached");
+        assert_eq!(schedule.len(), 1);
+        assert_eq!(schedule[0].id, "oldb-84745");
+
+        // When only teams are configured (no league in `leagues`), the season is
+        // fetched once and shared across all teams of that league.
+        mock::reset();
+        mock::set_now(NOW);
+        let teams_only = configured(&format!(
+            r#"{{
+                "openligadb_base_url":"{OLDB_BASE}",
+                "teams":[
+                    {{"league":"ger.3","team":"Fortuna Düsseldorf"}},
+                    {{"league":"ger.3","team":"FC Ingolstadt 04"}}
+                ]
+            }}"#
+        ));
+        mock::http_respond(http::Method::Get, &teams_url, 200, TEAMS_BL3);
+        mock::http_respond(http::Method::Get, &season_url, 200, MATCHDATA_BL3);
+        let report = refresh(&teams_only).expect("teams-only refresh succeeds");
+        assert_eq!(report, "no league is configured, 2 team schedule(s), 1 team list(s) refreshed");
+        assert_eq!(
+            mock::http_requests().iter().map(|request| request.url().to_string()).collect::<Vec<_>>(),
+            [teams_url, season_url]
+        );
+        assert_eq!(cache::load_team_schedule("ger.3", "171").map(|events| events.len()), Some(3));
+
+        // Local-timezone bucketing: 2026-11-29T18:30Z is 2026-11-30 in Asia/Tokyo.
+        mock::reset();
+        mock::set_now(NOW);
+        let tokyo = configured(&format!(
+            r#"{{"leagues":["ger.3"],"days_ahead":1,"timezone":"Asia/Tokyo","openligadb_base_url":"{OLDB_BASE}"}}"#
+        ));
+        mock::http_respond(http::Method::Get, &format!("{OLDB_BASE}/getmatchdata/bl3/2026"), 200, MATCHDATA_BL3);
+        refresh(&tokyo).expect("tokyo refresh succeeds");
+        assert_eq!(cache::load("ger.3", 20261129), Some(Vec::new()));
+        assert_eq!(cache::load("ger.3", 20261130).map(|events| events.len()), Some(1));
+    }
+
+    #[test]
+    fn openligadb_second_run_with_fresh_days_and_team_schedules_sends_zero_requests() {
+        const OLDB_BASE: &str = "http://127.0.0.1:18981";
+        const MATCHDATA_BL3: &str = include_str!("../tests/fixtures/openligadb_matchdata_bl3_2026.json");
+        const TEAMS_BL3: &str = include_str!("../tests/fixtures/openligadb_teams_bl3_2026.json");
+
+        mock::reset();
+        mock::set_now(NOW);
+        let settings = configured(&format!(
+            r#"{{
+                "leagues":["ger.3"],
+                "days_ahead":1,
+                "timezone":"UTC",
+                "openligadb_base_url":"{OLDB_BASE}",
+                "teams":[{{"league":"ger.3","team":"Fortuna Düsseldorf"}}]
+            }}"#
+        ));
+        let season_url = format!("{OLDB_BASE}/getmatchdata/bl3/2026");
+        let teams_url = format!("{OLDB_BASE}/getavailableteams/bl3/2026");
+        mock::http_respond(http::Method::Get, &season_url, 200, MATCHDATA_BL3);
+        mock::http_respond(http::Method::Get, &teams_url, 200, TEAMS_BL3);
+
+        let first = refresh(&settings).expect("first refresh succeeds");
+        assert_eq!(first, "refreshed 5 day(s) of 1 league(s), 1 events, 1 team schedule(s), 1 team list(s) refreshed");
+        assert_eq!(
+            mock::http_requests().iter().map(|request| request.url().to_string()).collect::<Vec<_>>(),
+            [season_url, teams_url]
+        );
+
+        let second = refresh(&settings).expect("fresh second refresh succeeds");
+        assert_eq!(
+            second,
+            "refreshed 0 day(s) of 1 league(s), 0 events, 0 team schedule(s), 0 team list(s) refreshed, 5 already fresh"
+        );
+        assert_eq!(
+            mock::http_requests().iter().skip(2).map(|request| request.url().to_string()).collect::<Vec<_>>(),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn openligadb_team_season_failure_is_reported_and_memoized_across_teams() {
+        const OLDB_BASE: &str = "http://127.0.0.1:18981";
+        const TEAMS_BL3: &str = include_str!("../tests/fixtures/openligadb_teams_bl3_2026.json");
+
+        mock::reset();
+        mock::set_now(NOW);
+        let settings = configured(&format!(
+            r#"{{
+                "openligadb_base_url":"{OLDB_BASE}",
+                "teams":[
+                    {{"league":"ger.3","team":"Fortuna Düsseldorf"}},
+                    {{"league":"ger.3","team":"FC Ingolstadt 04"}}
+                ]
+            }}"#
+        ));
+        let teams_url = format!("{OLDB_BASE}/getavailableteams/bl3/2026");
+        let season_url = format!("{OLDB_BASE}/getmatchdata/bl3/2026");
+        mock::http_respond(http::Method::Get, &teams_url, 200, TEAMS_BL3);
+        for _ in 0..3 {
+            mock::http_respond(http::Method::Get, &season_url, 500, "");
+        }
+
+        let report = refresh(&settings).expect("team list was cached so run is Ok with failures");
+        assert_eq!(
+            report,
+            "no league is configured, 0 team schedule(s), 1 team list(s) refreshed, failed: ger.3 185, ger.3 171"
+        );
+        assert_eq!(
+            mock::http_requests().iter().map(|request| request.url().to_string()).collect::<Vec<_>>(),
+            [teams_url, season_url.clone(), season_url.clone(), season_url]
+        );
+        assert!(!cache::is_team_schedule_present("ger.3", "185"));
+        assert!(!cache::is_team_schedule_present("ger.3", "171"));
+    }
+
+    #[test]
+    fn failed_team_list_is_fetched_and_reported_once_per_league() {
+        mock::reset();
+        mock::set_now(NOW);
+        let settings = configured(&format!(
+            r#"{{
+                "espn_base_url":"{BASE}",
+                "teams":[
+                    {{"league":"nfl","team":"Detroit Lions"}},
+                    {{"league":"nfl","team":"Chicago Bears"}}
+                ]
+            }}"#
+        ));
+        let teams_url = format!("{BASE}/football/nfl/teams?limit=1000");
+        for _ in 0..3 {
+            mock::http_respond(http::Method::Get, &teams_url, 500, "");
+        }
+
+        let report = refresh(&settings).unwrap_err();
+        assert_eq!(
+            mock::http_requests().iter().map(|request| request.url().to_string()).collect::<Vec<_>>(),
+            [teams_url.clone(), teams_url.clone(), teams_url]
+        );
+        assert_eq!(
+            report,
+            "no league is configured, 0 team schedule(s), 0 team list(s) refreshed, \
+             failed: nfl teams, nfl Detroit Lions: unknown team, nfl Chicago Bears: unknown team"
+        );
+        assert_eq!(report.matches("nfl teams").count(), 1);
+    }
+
+    #[test]
+    fn openligadb_403_starts_wait_and_reports_backoff() {
+        const OLDB_BASE: &str = "http://127.0.0.1:18981";
+
+        mock::reset();
+        mock::set_now(NOW);
+        let settings = configured(&format!(
+            r#"{{"leagues":["ger.3"],"days_ahead":1,"timezone":"UTC","openligadb_base_url":"{OLDB_BASE}"}}"#
+        ));
+        let oldb_url = format!("{OLDB_BASE}/getmatchdata/bl3/2026");
+        mock::http_respond(http::Method::Get, &oldb_url, 403, "");
+
+        let report = refresh(&settings).expect("a 403 wait keeps the cache and is no failure");
+        assert_eq!(
+            report,
+            format!(
+                "refreshed 0 day(s) of 1 league(s), 0 events, openligadb backoff until {}",
+                time::iso8601(NOW + 300).unwrap()
+            )
+        );
+        assert_eq!(mock::http_requests().len(), 1);
     }
 
     #[test]

@@ -83,6 +83,12 @@ mod plugin {
             deserialize_with = "crate::settings::lenient_string"
         )]
         pub espn_base_url: String,
+        /// The OpenLigaDB REST API base URL.
+        #[serde(
+            default = "crate::settings::default_openligadb_base_url",
+            deserialize_with = "crate::settings::lenient_string"
+        )]
+        pub openligadb_base_url: String,
         /// Inputs to scan for event streams, with group and name filters.
         #[serde(default)]
         pub sources: serde_json::Value,

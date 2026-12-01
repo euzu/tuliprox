@@ -618,4 +618,36 @@ mod window_tests {
         }
         assert!(!cached_pool(&settings, &leagues, &tz, NOW).1, "the trailing border bucket is missing");
     }
+
+    #[test]
+    fn cached_pool_keeps_espn_and_openligadb_events_with_matching_numeric_ids() {
+        mock::reset();
+        mock::set_now(NOW);
+        let settings = settings(r#"{"leagues":["nfl","ger.3"],"days_ahead":1,"timezone":"UTC"}"#);
+        let tz = settings.timezone_or_utc();
+        let days = window_days(&settings, &tz, NOW);
+        for league in ["nfl", "ger.3"] {
+            for day in &days {
+                cache::store(league, *day, &[], cache::TTL_SCHEDULE_SECS).expect("day caches");
+            }
+        }
+        let espn_event = event("84745", NOW + 3600);
+        let oldb_payload = serde_json::json!([{
+            "matchID": 84745,
+            "matchDateTimeUTC": "2026-11-29T18:30:00Z",
+            "matchIsFinished": false,
+            "team1": { "teamId": 553, "teamName": "SV Waldhof Mannheim", "shortName": "Mannheim" },
+            "team2": { "teamId": 185, "teamName": "Fortuna Düsseldorf", "shortName": "Düsseldorf" },
+            "matchResults": []
+        }]);
+        let oldb_events = crate::providers::openligadb::parse::events(&oldb_payload, "ger.3", "soccer", NOW);
+        cache::store("nfl", 20261129, &[espn_event], cache::TTL_SCHEDULE_SECS).expect("espn day caches");
+        cache::store("ger.3", 20261129, &oldb_events, cache::TTL_SCHEDULE_SECS).expect("oldb day caches");
+
+        let leagues = ["nfl".to_string(), "ger.3".to_string()];
+        let (pool, complete) = cached_pool(&settings, &leagues, &tz, NOW);
+        assert!(complete);
+        let ids: Vec<&str> = pool.keys().map(String::as_str).collect();
+        assert_eq!(ids, ["84745", "oldb-84745"]);
+    }
 }

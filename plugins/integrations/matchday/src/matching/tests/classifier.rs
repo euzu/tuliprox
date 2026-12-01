@@ -208,6 +208,22 @@ fn the_womens_champions_league_outranks_the_mens_hint() {
 }
 
 #[test]
+fn frauen_bundesliga_streams_detect_ger_w_1_without_breaking_bundesliga() {
+    for stream in [
+        "DE: Frauen-Bundesliga: Bayern vs Wolfsburg",
+        "Google Pixel Frauen-Bundesliga | Eintracht Frankfurt vs SGS Essen",
+        "Frauen Bundesliga - Werder Bremen vs RB Leipzig",
+        "Women's Bundesliga: Hoffenheim vs Leverkusen",
+    ] {
+        assert_eq!(detect_league_hint(stream, keywords()), Some(Hint::One("ger.w.1".to_string())), "{stream}");
+    }
+    assert_eq!(
+        detect_league_hint("Bundesliga: Bayern vs Dortmund", keywords()),
+        Some(Hint::Many(vec!["ger.1".to_string(), "ger.2".to_string()]))
+    );
+}
+
+#[test]
 fn rugby_names_the_sport_and_urc_hints_the_league() {
     let stream = "URC Rugby - Sharks @ Cardiff Blues";
     assert_eq!(detect_sport_hint(stream, keywords()), Some(Hint::One("Rugby".to_string())));

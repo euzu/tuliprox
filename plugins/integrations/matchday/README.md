@@ -1,37 +1,52 @@
 # Matchday
 
 Sports channel management for tuliprox. Matchday keeps the schedules of the
-configured ESPN leagues in its KV store, scans the live streams of the
-configured inputs, matches them to the cached events, and returns one numbered
-managed channel per event with a pregame, event and postgame guide.
+configured leagues in its KV store, scans the live streams of the configured
+inputs, matches them to the cached events, and returns one numbered managed
+channel per event with a pregame, event and postgame guide.
 
 ## What it does
 
 - **`refresh-schedules` task** (suggested schedule: every 30 minutes): fetches
-  the ESPN scoreboard of every configured league for yesterday, today and the
-  next `days_ahead` days, and caches each day separately. The task runs only
-  when an administrator adds a `schedules:` entry of type `plugin_task` for it
-  in `config.yml`; the `default_schedule` in `manifest.yml` is a suggestion the
-  host does not apply by itself. A day that is cached and still inside its TTL
-  is skipped, so a run costs only the requests for days that moved. The same run caches the team list of every league named by a
-  `teams` entry (24 hours) and the schedule of every configured team
-  (`team_schedule_days_ahead`, 8-hour TTL). When the set of events whose create
-  window opened, or whose delete time passed — or a configured team's game
-  window — changed since the last run, the task asks the host for a playlist
-  update; `busy` and `rate-limited` are normal and never fail the run. A
-  `rate-limited` request is retried by the next run; a `busy` host is taken to
-  have queued the update. The same run sweeps cache entries the read window no
-  longer covers and the `inv:`/`match:`/`plan:` keys of inputs and bindings no
-  run has used for a few generations.
-- **ESPN backoff**: an HTTP 429 or 403 from ESPN is not retried. A 429, or 403
-  answers from three different leagues in a row, starts one wait for every ESPN
-  request of the plugin (the limit is per IP); a single league that answers 403
-  is only a failed day of that league. The wait is the
-  `Retry-After` value, kept between 1 minute and 6 hours, or without that header
-  5 minutes, doubled for each repeat up to 6 hours. The wait is stored in the
-  KV store, so it outlasts the run and a restart. While it runs, the task
-  fetches nothing from ESPN, keeps the cached days and reports
-  `espn backoff until <time>`; a successful answer resets the doubling.
+  the schedule of every configured league for yesterday, today and the next
+  `days_ahead` days, and caches each day separately. Each row in
+  `data/leagues.json` names its provider (ESPN by default; unknown dotted codes
+  route to ESPN soccer). For ESPN leagues, it fetches the scoreboard per day.
+  For OpenLigaDB leagues (`https://api.openligadb.de`, no API key), it sends one
+  season request (`getmatchdata/<shortcut>/<season>`) per league per run, only
+  when a window day or a configured team's schedule is stale (season = start
+  year, July or later -> that year; up to two requests when the window crosses
+  July 1). The task runs only when an administrator adds a `schedules:` entry of
+  type `plugin_task` for it in `config.yml`; the `default_schedule` in
+  `manifest.yml` is a suggestion the host does not apply by itself. A day that
+  is cached and still inside its TTL is skipped, so a run costs only the
+  requests for stale days. The same run caches the team list of every league
+  named by a `teams` entry (24 hours; from `getavailableteams` for OpenLigaDB)
+  and the schedule of every configured team (`team_schedule_days_ahead`, 8-hour
+  TTL; OpenLigaDB team schedules come from the season payload, with no extra
+  request, and an unfinished match 3 hours past kickoff counts as final). Team
+  stats and records are not available for OpenLigaDB leagues (the stats step is
+  ESPN only). When the set of events whose create window opened, or whose
+  delete time passed — or a configured team's game window — changed since the
+  last run, the task asks the host for a playlist update; `busy` and
+  `rate-limited` are normal and never fail the run. A `rate-limited` request is
+  retried by the next run; a `busy` host is taken to have queued the update. The
+  same run sweeps cache entries the read window no longer covers and the
+  `inv:`/`match:`/`plan:` keys of inputs and bindings no run has used for a few
+  generations.
+- **Provider backoff**: an HTTP 429 or 403 from a provider is not retried. A
+  429 on either provider, 403 answers from three different leagues in a row on
+  ESPN, or a single 403 on OpenLigaDB starts one wait for every request to that
+  provider (on ESPN the limit is per IP, where a single league that answers 403
+  is only a failed day; OpenLigaDB shares one host without per-league access
+  rules). The wait is
+  the `Retry-After` value, kept between 1 minute and 6 hours, or without that
+  header 5 minutes, doubled for each repeat up to 6 hours. ESPN stores its wait
+  in KV key `espn:backoff` and OpenLigaDB in `openligadb:backoff`, so a wait
+  outlasts the run and a restart, and a wait of one provider never stops the
+  other. While a wait runs, the task fetches nothing from that provider, keeps
+  the cached days and reports `espn backoff until <time>` or
+  `openligadb backoff until <time>`; a successful answer resets the doubling.
   Timeouts and 5xx answers are still tried up to three times.
 - **`playlist.loaded` hook**: for the inputs named in `sources`, merges the
   live channels of the configured groups into a per-input inventory. The host
@@ -121,10 +136,10 @@ default) or become a failover group member (`failover`).
 
 ## Team channels
 
-A `teams` entry names a league and a team. The team may be the ESPN team id or
-any name the cached team list resolves (display name, short name, abbreviation
-or location). Matchday then publishes an EPG-only guide channel with a stable
-id, `DetroitLions.nfl` by default:
+A `teams` entry names a league and a team. The team may be the provider team id
+or any name the cached team list resolves (display name, short name,
+abbreviation or location). Matchday then publishes an EPG-only guide channel
+with a stable id, `DetroitLions.nfl` by default:
 
 ```json
 {
@@ -165,10 +180,11 @@ id, `DetroitLions.nfl` by default:
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `leagues` | empty | ESPN league codes to track (`nfl`, `nba`, `eng.1`). Empty tracks nothing. |
+| `leagues` | empty | League codes to track (`nfl`, `nba`, `eng.1`, `ger.3`, `ger.w.1`) from `data/leagues.json`, or dotted ESPN soccer slugs. Empty tracks nothing. |
 | `days_ahead` | `3` | Days of schedules after today, 1 to 14. |
 | `timezone` | `UTC` | IANA timezone name. It decides which calendar day an event belongs to. |
 | `espn_base_url` | `https://site.api.espn.com/apis/site/v2/sports` | ESPN site API base URL, for a proxy or a test server. |
+| `openligadb_base_url` | `https://api.openligadb.de` | OpenLigaDB REST API base URL, for a proxy or a test server. |
 | `teams` | empty | Team channels: `league`, `team`, optional `channel_id`, `mode` (`guide`/`managed`), `lifecycle` (`persistent`/`in_season`/`game_days`) and `template`. |
 | `team_schedule_days_ahead` | `30` | Days of team schedules to fetch, 1 to 365. |
 | `channel_id_format` | `{team_name\|pascal}.{league_id}` | The id template of a team channel. Tokens: `{team_name\|pascal}`, `{team_name_pascal}`, `{team_name}`, `{team_abbrev}`, `{provider_team_id}`, `{league_id}`, `{league}`, `{sport}`. |
@@ -197,6 +213,22 @@ publishes the cached URLs. A URL that is not in the mapping — an unfetched
 logo, a failed fetch, or `cache_logos: false` — keeps its upstream URL. The
 first reconcile after a new logo appears therefore publishes the upstream URL
 until the next task run caches it.
+
+## Providers
+
+Each row in `data/leagues.json` names its provider; ESPN (`espn`) stays the
+default, and unknown dotted codes route to ESPN soccer. OpenLigaDB
+(`openligadb`, `https://api.openligadb.de`, no API key) serves two leagues:
+
+| League code | League | OpenLigaDB shortcut |
+| --- | --- | --- |
+| `ger.3` | 3. Liga | `bl3` |
+| `ger.w.1` | Frauen-Bundesliga | `ffb1` |
+
+Team stats and records are not available for OpenLigaDB leagues (the stats step
+is ESPN only). OpenLigaDB is community-maintained, and a league shortcut can
+change between seasons (Frauen-Bundesliga was `fbl1` in 2025 and is `ffb1` in
+2026), so the row is updated when OpenLigaDB renames it.
 
 ## RPC
 
@@ -237,11 +269,12 @@ each `title` and `description` in `config-schema.json` is a locale key.
 (previous plan), `matchcache:<input>` (matcher cache, one per input),
 `match:generation:<input>` (the input's load counter the matcher cache ages by),
 `state:generation` (the registry's run counter for the age of a sweepable key),
-`state:seen` (the last-seen generation of the sweepable keys), `aliases`,
-`corrections`, `logos/map` (upstream logo URL to cached URL). Values over 1 MiB
-are split over numbered keys with an index. Reading a cache entry never deletes
-it: an expired day stays readable ("stale but present") and only the refresh
-task's sweep removes it.
+`state:seen` (the last-seen generation of the sweepable keys), `espn:backoff`,
+`openligadb:backoff` (per-provider rate-limit waits), `aliases`, `corrections`,
+`logos/map` (upstream logo URL to cached URL). Values over 1 MiB are split over
+numbered keys with an index. Reading a cache entry never deletes it: an expired
+day stays readable ("stale but present") and only the refresh task's sweep
+removes it.
 
 ## Licence
 
@@ -249,6 +282,9 @@ Matchday is a port of [Teamarr](https://github.com/Pharaoh-Labs/teamarr),
 Copyright (C) 2025-2026 Pharaoh Labs and Teamarr contributors, and is licensed
 under AGPL-3.0-only (see `LICENSE` and `NOTICE`). Modifications Copyright (C)
 2026 tuliprox contributors.
+
+OpenLigaDB data is published under the Open Database License (ODbL); see
+[OpenLigaDB](https://www.openligadb.de).
 
 The league table in `data/leagues.json` comes from Teamarr's league seed; the
 default templates come from Teamarr's template seed. The provider, cache TTLs,

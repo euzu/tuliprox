@@ -129,6 +129,8 @@
   "settings.timezone.description": "اسم منطقة زمنية IANA (مثل Europe/Berlin) يحدد اليوم التقويمي الذي ينتمي إليه الحدث.",
   "settings.espn_base_url.title": "عنوان ESPN الأساسي",
   "settings.espn_base_url.description": "العنوان الأساسي لواجهة موقع ESPN. غيّره للمرور عبر وكيل أو خادم اختبار.",
+  "settings.openligadb_base_url.title": "عنوان OpenLigaDB الأساسي",
+  "settings.openligadb_base_url.description": "العنوان الأساسي لواجهة برمجة تطبيقات OpenLigaDB REST. غيّره للمرور عبر وكيل أو خادم اختبار.",
   "settings.sources.title": "المصادر",
   "settings.sources.description": "مدخلات tuliprox التي تُفحص بحثًا عن بثوث الأحداث. يحدد المصدر المدخل ومجموعات المزوّد التي تُقرأ؛ تضيّق المرشّحات الفحص.",
   "settings.sources.items.input.title": "المدخل",

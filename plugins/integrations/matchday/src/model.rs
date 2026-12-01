@@ -450,11 +450,16 @@ impl Event {
     pub fn is_final(&self) -> bool { self.status.is_final() }
 }
 
+fn default_provider() -> String { "espn".to_string() }
+
 /// One league (or competition) a provider exposes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct League {
     /// The code the user writes in `leagues` (`nfl`, `eng.1`).
     pub league_code: String,
+    /// Which provider serves this league (`espn`, `openligadb`).
+    #[serde(default = "default_provider")]
+    pub provider: String,
     /// The provider's own path below the sport (`football/nfl`, `soccer/eng.1`).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub provider_league_id: String,
@@ -493,6 +498,10 @@ pub enum EventType {
 }
 
 impl League {
+    /// Whether ESPN serves this league.
+    #[must_use]
+    pub fn is_espn(&self) -> bool { self.provider.trim().eq_ignore_ascii_case("espn") }
+
     /// The league name to show: the display name, or the code when absent.
     #[must_use]
     pub fn display(&self) -> &str {
@@ -501,5 +510,24 @@ impl League {
         } else {
             &self.display_name
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn league_provider_defaults_to_espn_and_matches_case_insensitively() {
+        let default_row: League = serde_json::from_str(r#"{"league_code":"nfl"}"#).expect("row parses");
+        assert_eq!(default_row.provider, "espn");
+        assert!(default_row.is_espn());
+
+        let upper_row: League = serde_json::from_str(r#"{"league_code":"nfl","provider":"ESPN"}"#).expect("row parses");
+        assert!(upper_row.is_espn());
+
+        let other_row: League =
+            serde_json::from_str(r#"{"league_code":"ger.3","provider":"openligadb"}"#).expect("row parses");
+        assert!(!other_row.is_espn());
     }
 }

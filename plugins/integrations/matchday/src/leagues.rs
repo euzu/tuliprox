@@ -47,18 +47,24 @@ pub struct Route {
 
 /// The ESPN API path for `code`.
 ///
-/// The built-in table answers first. A dotted code that the table does not know
-/// is a soccer slug (`eng.2`, `bra.carioca.groupa`) and routes as one: ESPN
-/// spells every soccer league that way, so the sport needs no table row. Any
-/// other unknown code is `None`, because a bare code (`epl`) carries no sport to
-/// build the path from.
+/// The built-in table answers first: an ESPN row splits its `sport/slug` path,
+/// while a row served by another provider returns `None`. A dotted code that the
+/// table does not know is a soccer slug (`eng.2`, `bra.carioca.groupa`) and
+/// routes as one: ESPN spells every soccer league that way, so the sport needs
+/// no table row. Any other unknown code is `None`, because a bare code (`epl`)
+/// carries no sport to build the path from.
 #[must_use]
-pub fn route(code: &str) -> Option<Route> {
+pub fn route(code: &str) -> Option<Route> { route_in(table(), code) }
+
+pub(crate) fn route_in(leagues: &[League], code: &str) -> Option<Route> {
     let code = code.trim();
     if code.is_empty() {
         return None;
     }
-    if let Some(league) = get(code) {
+    if let Some(league) = leagues.iter().find(|league| league.league_code.eq_ignore_ascii_case(code)) {
+        if !league.is_espn() {
+            return None;
+        }
         if let Some((sport, slug)) = league.provider_league_id.split_once('/') {
             return Some(Route { sport: sport.to_string(), league: slug.to_string() });
         }
@@ -78,10 +84,13 @@ mod tests {
     #[test]
     fn the_seed_holds_the_espn_leagues() {
         let all = all();
-        assert_eq!(all.len(), 109);
+        assert_eq!(all.len(), 111);
         assert!(all.iter().all(|league| !league.provider_league_id.is_empty()));
-        assert_eq!(all.iter().filter(|league| league.sport == "soccer").count(), 49);
+        assert_eq!(all.iter().filter(|league| league.sport == "soccer").count(), 51);
         assert_eq!(all.iter().filter(|league| league.event_type != EventType::TeamVsTeam).count(), 6);
+        assert_eq!(all.iter().filter(|league| league.is_espn()).count(), 109);
+        assert_eq!(get("ger.3").map(|league| league.provider.as_str()), Some("openligadb"));
+        assert_eq!(get("ger.w.1").map(|league| league.provider.as_str()), Some("openligadb"));
     }
 
     #[test]
@@ -103,5 +112,24 @@ mod tests {
         assert_eq!(route(""), None);
         assert_eq!(route("  "), None);
         assert_eq!(get("nope"), None);
+    }
+
+    #[test]
+    fn a_non_espn_row_has_no_espn_route_while_unknown_dotted_codes_still_route() {
+        assert_eq!(route("ger.3"), None);
+        assert_eq!(route("ger.w.1"), None);
+
+        let rows: Vec<League> = serde_json::from_str(
+            r#"[
+                {"league_code": "ger.3", "provider": "openligadb", "provider_league_id": "bl3"},
+                {"league_code": "ger.w.1", "provider": "openligadb", "provider_league_id": "soccer/ffb1"},
+                {"league_code": "ger.1", "provider_league_id": "soccer/ger.1"}
+            ]"#,
+        )
+        .expect("rows parse");
+        assert_eq!(route_in(&rows, "ger.3"), None);
+        assert_eq!(route_in(&rows, "GER.W.1"), None);
+        assert_eq!(route_in(&rows, "ger.1"), Some(Route { sport: "soccer".to_string(), league: "ger.1".to_string() }));
+        assert_eq!(route_in(&rows, "ger.2"), Some(Route { sport: "soccer".to_string(), league: "ger.2".to_string() }));
     }
 }

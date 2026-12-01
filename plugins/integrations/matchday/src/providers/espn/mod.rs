@@ -178,7 +178,8 @@ pub fn team_endpoints_absent(route: &leagues::Route) -> bool {
         return true;
     }
     leagues::all().iter().any(|league| {
-        league.event_type != crate::model::EventType::TeamVsTeam
+        league.is_espn()
+            && league.event_type != crate::model::EventType::TeamVsTeam
             && league.provider_league_id.split_once('/').is_some_and(|(sport, slug)| {
                 sport.eq_ignore_ascii_case(&route.sport) && slug.eq_ignore_ascii_case(&route.league)
             })

@@ -1,7 +1,7 @@
 # Matchday
 
 `matchday` is a bundled integration plugin that turns the sports streams of your providers into
-scheduled event channels. It caches the ESPN schedules of the configured leagues, matches the live streams of the
+scheduled event channels. It caches the schedules of the configured leagues, matches the live streams of the
 configured provider groups to those events, and returns one numbered channel per event with a pregame, event and
 postgame guide. Team mode adds an EPG-only guide channel per configured team and, optionally, a managed channel that
 plays the team's matched game streams.
@@ -14,19 +14,28 @@ update through `host-v1-2` when a lifecycle window opens or closes (see
 
 ## What it does
 
-- **`refresh-schedules` task**: fetches the ESPN scoreboard of every configured league for yesterday, today and the
-  next `days_ahead` days and caches each day separately; a day that is cached and still inside its TTL is skipped.
-  The same run caches the team list of every league named by a `teams` entry and the schedule of every configured team.
-  When the set of events whose create window opened or whose delete time passed — or a configured team's game window —
-  changed since the last run, the task asks the host for a playlist update. `busy` and `rate-limited` are normal
-  answers and never fail the run.
-- **ESPN backoff**: an HTTP 429 or 403 from ESPN is not retried. A 429, or 403 answers from three different leagues
-  in a row, starts one wait for every ESPN request of the plugin (the limit is per IP); a single league that answers
-  403 is only a failed day of that league. The wait is the `Retry-After` value, kept between 60 s and 6 h, or without that header 300 s,
-  doubled for each repeat up to 6 h. The wait is stored in the KV key `espn:backoff`, so it outlasts the run and a
-  restart. While it runs, the task fetches nothing from ESPN, keeps the cached days and reports
-  `espn backoff until <time>`; a successful answer resets the doubling. Timeouts and 5xx answers are still tried up to
-  three times.
+- **`refresh-schedules` task**: refreshes every configured league for yesterday, today and the next `days_ahead` days
+  and caches each day separately; a day that is cached and still inside its TTL is skipped. Each row in
+  `data/leagues.json` names its provider (ESPN stays the default; unknown dotted codes route to ESPN soccer). For ESPN
+  leagues, the task fetches the scoreboard per day. For OpenLigaDB leagues (`https://api.openligadb.de`, no API key),
+  it sends one season request (`getmatchdata/<shortcut>/<season>`) per league per run, only when a window day or a
+  configured team's schedule is stale (season = start year, July or later -> that year; up to two requests when the
+  window crosses July 1). The same run caches the team list of every league named by a `teams` entry (from
+  `getavailableteams` for OpenLigaDB) and the schedule of every configured team (OpenLigaDB team schedules come from the
+  season payload, with no extra request, and an unfinished match 3 hours past kickoff counts as final).
+  Team stats and records run for ESPN leagues only and are not available for OpenLigaDB leagues. When the set of
+  events whose create window opened or whose delete time passed — or a configured team's game window — changed since
+  the last run, the task asks the host for a playlist update. `busy` and `rate-limited` are normal answers and never
+  fail the run.
+- **Provider backoff**: an HTTP 429 or 403 from a provider is not retried. A 429 on either provider, 403 answers from
+  three different leagues in a row on ESPN, or a single 403 on OpenLigaDB starts one wait for every request to that
+  provider (on ESPN the limit is per IP, where a single league that answers 403 is only a failed day; OpenLigaDB shares
+  one host without per-league access rules). The wait is the `Retry-After` value, kept between 60 s
+  and 6 h, or without that header 300 s, doubled for each repeat up to 6 h. ESPN stores its wait in KV key
+  `espn:backoff` and OpenLigaDB in `openligadb:backoff`, so the wait outlasts the run and a restart, and a wait of one
+  provider never stops the other. While a provider's wait runs, the task fetches nothing from it, keeps the cached days
+  and reports `espn backoff until <time>` or `openligadb backoff until <time>`; a successful answer resets the doubling.
+  Timeouts and 5xx answers are still tried up to three times.
 - **`playlist.loaded` hook** (`source-hooks-v1-1`): for the inputs named in `sources`, snapshots the live channels of
   the configured groups, matches them against the cached events, and stores the inventory and the match results in
   KV. The host calls the hook once per batch of `plugins.batch_size` channels; the plugin merges the batches of one
@@ -47,11 +56,12 @@ update through `host-v1-2` when a lifecycle window opens or closes (see
 - tuliprox **3.3.214 or newer**. The manifest sets `min_tuliprox_version: 3.3.214`; an older host marks the plugin
   invalid with ``it needs tuliprox 3.3.214 or newer, this is <version>``.
 - The host contract `managed-channel-hooks-v1-1`, the host import `host-v1-2` and plugin SDK 1.1.0.
-- Outbound HTTPS to the ESPN site API (`https://site.api.espn.com/apis/site/v2/sports`, or `espn_base_url` through a
-  proxy or a test server).
+- Outbound HTTPS to the ESPN site API (`https://site.api.espn.com/apis/site/v2/sports`, or `espn_base_url`) and the
+  OpenLigaDB REST API (`https://api.openligadb.de`, or `openligadb_base_url`, no API key), configurable for a proxy or a
+  test server.
 - Only live streams are managed: live, live-unknown, HLS and DASH in the live cluster.
-- Capabilities: `network` (ESPN), `storage` (KV state), `playlist_write` (managed channels and the update request) and
-  `image_cache` (logos served from this server's resource cache).
+- Capabilities: `network` (ESPN and OpenLigaDB), `storage` (KV state), `playlist_write` (managed channels and the
+  update request) and `image_cache` (logos served from this server's resource cache).
 
 ## Install
 
@@ -116,8 +126,8 @@ only those publishes no guide.
 ### 2. Configure the plugin
 
 Settings are written to `config.yml` under `plugins.plugins[].settings`, or edited in the plugin's settings form in the
-Web UI. A source names the tuliprox input and the provider groups to scan; `leagues` decides which ESPN competitions
-the events may belong to.
+Web UI. A source names the tuliprox input and the provider groups to scan; `leagues` decides which competitions (from
+the built-in league table, or dotted ESPN soccer slugs) the events may belong to.
 
 ```yaml
 plugins:
@@ -152,7 +162,7 @@ list scans every group of the input. `include` and `exclude` narrow the scan by 
 
 ### 3. Team mode
 
-A `teams` entry names a league and a team. The team is the ESPN team id or any name the cached team list resolves
+A `teams` entry names a league and a team. The team is the provider team id or any name the cached team list resolves
 (display name, short name, abbreviation or location). Matchday publishes an EPG-only guide channel with a stable id,
 `DetroitLions.nfl` by default.
 
@@ -237,10 +247,11 @@ configuration never aborts the instance.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `leagues` | `[]` | ESPN league codes to track (`nfl`, `nba`, `eng.1`). Empty tracks nothing. At most 40. |
+| `leagues` | `[]` | League codes to track (`nfl`, `nba`, `eng.1`, `ger.3`, `ger.w.1`) from the built-in table, or dotted ESPN soccer slugs. Empty tracks nothing. At most 40. |
 | `days_ahead` | `3` | Days of schedules after today, 1 to 14. |
 | `timezone` | `UTC` | IANA timezone name. It decides which calendar day an event belongs to. |
 | `espn_base_url` | `https://site.api.espn.com/apis/site/v2/sports` | ESPN site API base URL, for a proxy or a test server. |
+| `openligadb_base_url` | `https://api.openligadb.de` | OpenLigaDB REST API base URL, for a proxy or a test server. |
 | `sources` | `[]` | Inputs to scan, see below. |
 | `teams` | `[]` | Team channels, see below. At most 200. |
 | `team_schedule_days_ahead` | `30` | Days of team schedules to fetch, 1 to 365. |
@@ -325,18 +336,32 @@ configuration never aborts the instance.
 
 | Field | Default | Meaning |
 | --- | --- | --- |
-| `league` | required | The ESPN league code the team plays in. |
-| `team` | required | The ESPN team id, or a name, short name or abbreviation resolved against the cached team list. |
+| `league` | required | The league code the team plays in (from the built-in table or a dotted ESPN soccer slug). |
+| `team` | required | The provider team id, or a name, short name or abbreviation resolved against the cached team list. |
 | `channel_id` | id from `channel_id_format` | The guide id. |
 | `mode` | `guide` | `guide` publishes the EPG channel only; `managed` adds a channel with the team's matched game streams inside the game window. |
 | `lifecycle` | `persistent` | `persistent`, `in_season` or `game_days`. |
 | `template` | starter for the sport | The team template name. |
 
+### Providers and OpenLigaDB leagues
+
+Each row in `data/leagues.json` names its provider; ESPN (`espn`) stays the default, and unknown dotted codes route
+to ESPN soccer. OpenLigaDB (`openligadb`, `https://api.openligadb.de`, no API key) serves two built-in leagues:
+
+| League code | League | OpenLigaDB shortcut |
+| --- | --- | --- |
+| `ger.3` | 3. Liga | `bl3` |
+| `ger.w.1` | Frauen-Bundesliga | `ffb1` |
+
+Team stats and records are not available for OpenLigaDB leagues (the stats step runs for ESPN leagues only).
+OpenLigaDB is community-maintained, and a league shortcut can change between seasons (the Frauen-Bundesliga was `fbl1`
+in 2025 and is `ffb1` in 2026), so the row is updated when OpenLigaDB renames it.
+
 ## UI pages
 
 - **Matchday** in the menu: a page with the tabs **Match report** (per input: matched streams with their event,
   unmatched streams with their reason, and counts), **Channels** (the stored plan per binding, with numbers, event,
-  start, delete time and members), **Events** (the cached ESPN events for a league and date range, with the days that
+  start, delete time and members), **Events** (the cached events for a league and date range, with the days that
   are not cached yet) and **Aliases & corrections** (team aliases and per-stream corrections). The page follows the
   host locale; `ui/locales` holds `ar`, `de`, `en`, `es`, `fr`, `ru` and `tr`.
 - **Source-editor tile**: a **Matchday** tile in the source editor opens the plugin page. Channel bindings are edited on
@@ -379,13 +404,13 @@ tool. The caller needs the `player_features.plugin_rpc` plan feature (default `f
 cluster; only then does `GET /api/v1/me/capabilities` list it under `plugin_rpc`. The route allows 30 calls per minute
 per user and plugin.
 
-The request reads the cache only — a player call never triggers an ESPN request. Every field is optional:
+The request reads the cache only — a player call never triggers a provider request. Every field is optional:
 
 | Field | Type | Meaning |
 | --- | --- | --- |
 | `from` | `YYYY-MM-DD` | First local day in the plugin timezone. Defaults to today. |
 | `to` | `YYYY-MM-DD` | Last local day in the plugin timezone. Defaults to tomorrow. The span is at most 7 days. |
-| `league` | string | One ESPN league code. Absent reads every configured league and the league of every configured team. |
+| `league` | string | One league code from the built-in table (or a dotted ESPN soccer slug). Absent reads every configured league and the league of every configured team. |
 | `live_only` | boolean | Keep only the events whose status is `live`. |
 | `limit` | integer 1..500 | At most this many events, earliest first. Defaults to 200. |
 
@@ -421,7 +446,7 @@ The plugin answers with one object per event:
 }
 ```
 
-- `id`, `league`, `sport`, `name`, `start` and `end` come from the cached ESPN event; `end` is the estimated end from
+- `id`, `league`, `sport`, `name`, `start` and `end` come from the cached event; `end` is the estimated end from
   the sport's usual length, the same figure `get-events` reports as `stop_unix`.
 - `status` is one of `scheduled`, `live`, `final`, `postponed` and `cancelled`; `live` is the value `live_only` keeps.
   `period` is the numeric period and `clock` the provider's clock text.
@@ -480,7 +505,7 @@ appears only inside `managed_channel_ref.name`, which the host drops with the re
 | Team guide programmes | at most 5,000 per team guide; a cut is logged |
 | Work per `playlist.loaded` call | 1 s inventory scan budget; at most 4,000 streams and 3 s from hook entry for matching |
 | Logos | through the host image cache: 2 MiB per image, 64 MiB per plugin |
-| ESPN requests | host outbound HTTP limits: 30 s per attempt, 8 concurrent, 20 per second (burst 40), circuit breaker after 5 failures for 30 s |
+| Upstream requests | host outbound HTTP limits: 30 s per attempt, 8 concurrent, 20 per second (burst 40), circuit breaker after 5 failures for 30 s |
 
 The match work is bounded: what does not fit into one `playlist.loaded` call is left for the next run. When the
 channel or programme budget of a binding runs out, the remaining team guides are omitted and the cut is logged, so the
@@ -558,11 +583,11 @@ An older host reports ``it needs tuliprox 3.3.214 or newer``. A host without `ma
 `host-v1-2` cannot load the component at all. Approving without all four capabilities leaves the plugin unable to run
 its task or its network calls.
 
-### ESPN is unreachable
+### A provider is unreachable
 
 The task keeps the cached schedules until their TTL and the reconcile hook keeps serving the previous plan. Point
-`espn_base_url` at a proxy or a test server, and check that the plugin has the `network` capability and that the host's
-outbound HTTP limits are not exhausted by other plugins.
+`espn_base_url` or `openligadb_base_url` at a proxy or a test server, and check that the plugin has the `network`
+capability and that the host's outbound HTTP limits are not exhausted by other plugins.
 
 ## License and credits
 
@@ -571,6 +596,8 @@ Teamarr contributors, and is licensed under **AGPL-3.0-only**. Modifications Cop
 The plugin directory carries its own `LICENSE` and `NOTICE`; the host keeps them in the installed package beside the
 wasm.
 
+OpenLigaDB data is published under the Open Database License (ODbL); see [OpenLigaDB](https://www.openligadb.de).
+
 The port is based on Teamarr v2.27.0, commit `5bf63b47edcffe0d0b9fa7cafffbacbac23ce59d` (2026-11-24). The league table
 comes from Teamarr's league seed and the default templates from its template seed. Upstream changes are ported with a
 `git diff <commit>..<new>` against a Teamarr checkout; see `plugins/integrations/matchday/UPSTREAM.md`.
@@ -578,7 +605,7 @@ comes from Teamarr's league seed and the default templates from its template see
 ## Not yet supported
 
 - **EPG-title matching**: matching a stream through the programme titles of a real guide instead of its name.
-- **Further providers**: only the ESPN site API is implemented. Other Teamarr providers (TheSportsDB, MLB Stats API,
+- **Further providers**: ESPN and OpenLigaDB are implemented. Other Teamarr providers (TheSportsDB, MLB Stats API,
   HockeyTech, NASCAR, Squiggle, Bell Media) and their extra sports are follow-ups.
 - **DVR recordings**: Matchday does not schedule recordings of the events it knows.
 - **Teamarr configuration import**: settings are not migrated from a Teamarr installation.

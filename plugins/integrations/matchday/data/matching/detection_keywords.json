@@ -210,6 +210,14 @@
    "ger.3"
   ],
   [
+   "\\b(?:google\\s+pixel\\s+)?frauen[\\s-]+bundesliga[:\\s-]",
+   "ger.w.1"
+  ],
+  [
+   "\\bwomen'?s\\s+bundesliga(?:\\s+soccer)?[:\\s-]",
+   "ger.w.1"
+  ],
+  [
    "\\bbundesliga[:\\s-]",
    [
     "ger.1",

@@ -1,0 +1,65 @@
+[
+ {
+  "teamId": 417,
+  "teamName": "1. FC Saarbrücken",
+  "shortName": "Saarbrücken",
+  "teamIconUrl": "https://upload.wikimedia.org/wikipedia/de/thumb/f/ff/1._FC_Saarbr%C3%BCcken.svg/960px-1._FC_Saarbr%C3%BCcken.svg.png",
+  "teamGroupName": null,
+  "tla": null,
+  "wikidataId": "Q157463"
+ },
+ {
+  "teamId": 23,
+  "teamName": "Alemannia Aachen",
+  "shortName": "Aachen",
+  "teamIconUrl": "https://upload.wikimedia.org/wikipedia/commons/9/94/Alemannia_Aachen_2010.svg",
+  "teamGroupName": null,
+  "tla": null,
+  "wikidataId": "Q153535"
+ },
+ {
+  "teamId": 171,
+  "teamName": "FC Ingolstadt 04",
+  "shortName": "Ingolstadt",
+  "teamIconUrl": "https://upload.wikimedia.org/wikipedia/de/thumb/5/55/FC-Ingolstadt_logo.svg/960px-FC-Ingolstadt_logo.svg.png",
+  "teamGroupName": null,
+  "tla": null,
+  "wikidataId": "Q170117"
+ },
+ {
+  "teamId": 185,
+  "teamName": "Fortuna Düsseldorf",
+  "shortName": "Düsseldorf",
+  "teamIconUrl": "https://upload.wikimedia.org/wikipedia/commons/thumb/9/94/Fortuna_D%C3%BCsseldorf.svg/960px-Fortuna_D%C3%BCsseldorf.svg.png",
+  "teamGroupName": null,
+  "tla": null,
+  "wikidataId": "Q151747"
+ },
+ {
+  "teamId": 1718,
+  "teamName": "Fortuna Köln",
+  "shortName": "Fortuna Köln",
+  "teamIconUrl": "https://upload.wikimedia.org/wikipedia/commons/thumb/d/d0/SC_Fortuna_Koeln_Logo_2013–2019%2C_2026–.svg/250px-SC_Fortuna_Koeln_Logo_2013–2019%2C_2026–.svg.png",
+  "teamGroupName": null,
+  "tla": null,
+  "wikidataId": null
+ },
+ {
+  "teamId": 102,
+  "teamName": "Hansa Rostock",
+  "shortName": "Rostock",
+  "teamIconUrl": "https://upload.wikimedia.org/wikipedia/commons/thumb/8/8f/F.C._Hansa_Rostock_Logo.svg/960px-F.C._Hansa_Rostock_Logo.svg.png?utm_source=de.wikipedia.org&utm_campaign=parser&utm_content=thumbnail",
+  "teamGroupName": null,
+  "tla": null,
+  "wikidataId": null
+ },
+ {
+  "teamId": 126,
+  "teamName": "TSV Havelse",
+  "shortName": "",
+  "teamIconUrl": "https://upload.wikimedia.org/wikipedia/commons/thumb/8/89/TSV_Havelse_logo.svg/120px-TSV_Havelse_logo.svg.png",
+  "teamGroupName": null,
+  "tla": null,
+  "wikidataId": "Q537301"
+ }
+]

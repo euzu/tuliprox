@@ -439,16 +439,7 @@ fn short_name_of(competition: &Value) -> String {
     }
 }
 
-/// A trimmed string field, empty when absent.
-pub(super) fn text(value: &Value, key: &str) -> String {
-    value.get(key).and_then(Value::as_str).unwrap_or_default().trim().to_string()
-}
-
-/// A string field, `None` when absent or blank.
-pub(super) fn non_empty(value: &Value, key: &str) -> Option<String> {
-    let value = text(value, key);
-    (!value.is_empty()).then_some(value)
-}
+pub(super) use crate::providers::{non_empty, text};
 
 /// A number that ESPN writes as an integer, a float, a numeric string, or an
 /// object with a `value` and a `displayValue` (a team-schedule score).

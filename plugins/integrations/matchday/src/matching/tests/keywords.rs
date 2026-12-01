@@ -255,5 +255,5 @@ fn a_user_alias_overrides_a_built_in_one() {
 
 #[test]
 fn every_built_in_detection_pattern_compiles() {
-    assert_eq!(keywords().pattern_counts(), [3, 74, 50, 15, 12, 14, 10]);
+    assert_eq!(keywords().pattern_counts(), [3, 76, 50, 15, 12, 14, 10]);
 }

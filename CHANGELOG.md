@@ -266,7 +266,7 @@
   [Host API](docs/src/plugins/host-api.md#playlist-loaded-batches-source-hooks-v1-1).
 
 - **Bundled `matchday` plugin: sports event channels from provider streams.** The new integration plugin
-  `plugins/integrations/matchday` keeps ESPN league schedules in its KV store, matches the live streams of the
+  `plugins/integrations/matchday` keeps league schedules in its KV store, matches the live streams of the
   configured provider groups to those events, and returns one numbered channel per event with pregame, event and
   postgame guide programmes. Team mode publishes an EPG-only guide channel per configured team (e.g.
   `DetroitLions.nfl`) with its schedule and filler, optionally with a managed channel that carries the team's matched
@@ -280,6 +280,16 @@
   and is a port of [Teamarr](https://github.com/Pharaoh-Labs/teamarr) v2.27.0 (commit `5bf63b4`), Copyright (C)
   2025-2026 Pharaoh Labs and Teamarr contributors, licensed AGPL-3.0-only. See
   [Matchday](docs/src/plugins/matchday.md).
+
+- **OpenLigaDB provider for `matchday`.** League rows in `data/leagues.json` now name their provider (ESPN stays the
+  default), and `matchday` adds OpenLigaDB (`https://api.openligadb.de`, no API key, data under ODbL) with two German
+  soccer leagues: `ger.3` (3. Liga, shortcut `bl3`) and `ger.w.1` (Frauen-Bundesliga, shortcut `ffb1`). The refresh
+  task sends one season request (`getmatchdata`) per OpenLigaDB league when a window day or a configured team's
+  schedule is stale (up to two when the window crosses July 1), derives team schedules from the season payload with no
+  extra request (treating unfinished matches 3 hours past kickoff as final), fetches team lists from
+  `getavailableteams`, skips team stats/records (ESPN only), adds `openligadb_base_url`, and isolates rate-limit waits
+  per provider (`espn:backoff` after a 429 or three consecutive 403 routes, and `openligadb:backoff` after a 429 or a
+  single 403).
 
 - **Plugin packages carry their license and notice files.** `bin/package-plugin.sh` adds `LICENSE`, `LICENSE.*`,
   `NOTICE`, `NOTICE.*` and `COPYING` from the plugin root to the `.tlpx`, and the host keeps every regular file of an
