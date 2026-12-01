@@ -1779,7 +1779,7 @@ version (for example `"1"` or `"7"`). `If-Match` accepts a single strong, weak, 
 
 - **Revoke (`X-Sync-Revoke: 1` on `PUT /{id}`):** writes the final blob, increments the version, sets the sync to
   revoked, skips `X-Sync-Device` checks, clears all device records, labels, and removed-device entries, and shortens
-  sync retention to 30 days. Every subsequent `PUT /{id}`, `GET /{id}/devices`, and `DELETE /{id}/devices/{slot}`
+  sync retention to exactly 30 days. Every subsequent `PUT /{id}`, `GET /{id}/devices`, and `DELETE /{id}/devices/{slot}`
   returns `410 Gone`. `GET /{id}` still returns the revoke blob (skipping device checks and expiry renewal) so offline
   devices can observe the reset.
 - **Delete sync (`DELETE /{id}`):** requires `X-Vault-Token` and deletes the sync directory completely (`204`),
@@ -1817,10 +1817,11 @@ version (for example `"1"` or `"7"`). `If-Match` accepts a single strong, weak, 
 
 #### Retention, rate limit, and storage
 
-- **Retention:** a sync without access for **90 days** is expired and deleted; a revoked sync expires after
-  **30 days** without renewal on `GET`. Devices idle for **30 days** are pruned on load, and removed-device block
-  entries expire after **30 days**. A daily background sweep removes expired sync directories and orphan blob or temp
-  files.
+- **Retention:** an active sync becomes eligible for expiry after **90 days** without access plus up to **1 day**
+  (daily access-time throttle); a reset (revoked) sync becomes eligible for expiry after **exactly 30 days**. A device
+  becomes eligible after **30 days** plus up to **1 hour** (hourly seen-time throttle) and is pruned on load, and
+  removed-device block entries expire after **30 days**. Eligible syncs are removed on access or by the next daily
+  sweep, which also cleans orphan blob and temp files.
 - **Rate limit:** **1200 requests per hour** per authenticated Player API user across all six Vesper sync routes.
   Exceeding the hourly window answers `429 Too Many Requests`.
 - **Storage:** `<storage_dir>/sync/<sha256(sync id)>/` (`meta.json` and `blob-<version>.bin`), one directory per lowercase

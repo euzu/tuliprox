@@ -235,8 +235,10 @@
   to the server, with no device limit (`max: 0`), ETag compare-and-swap (`If-Match` / `If-None-Match`), write-token
   verification via `X-Vault-Token` (SHA-256), `X-Sync-Revoke: 1` (`410` on subsequent writes), 30-day device removal
   blocks (`403` with `X-Sync-Error: device-removed`), a per-user limit of `1200` requests per hour (`429`), idle devices
-  dropped after 30 days when a sync is loaded, a 2 GiB total blob storage cap (`507`), and a daily sweep removing
-  expired syncs (after 90 days without access or 30 days after a reset) and orphan files. Sync directories live at
+  dropped after 30 days plus up to 1 hour (hourly seen-time throttle) when a sync is loaded, a 2 GiB total blob
+  storage cap (`507`), and a daily sweep removing expired syncs and orphan files. An active sync becomes eligible for
+  expiry after 90 days without access plus up to 1 day (daily access-time throttle), and a reset sync after exactly 30
+  days; eligible syncs are removed on access or by the next daily sweep. Sync directories live at
   `<storage_dir>/sync/<sha256(sync id)>/` and are shared across accounts that know the sync id.
 
 - **XMLTV `episode-num` and `sub-title` pass through.** The XMLTV importer keeps every `<episode-num>` of a programme

@@ -35,6 +35,55 @@ pub const MAX_DEVICES: u32 = 0;
 
 const META_FILE_NAME: &str = "meta.json";
 const VERSION_MAX_DIGITS: usize = 12;
+const BUDGET_LOCK_KEY: &str = "vesper-sync-budget";
+
+/// Time source for Vesper sync repository operations.
+///
+/// Operations sample [`VesperSyncClock::now`] inside the per-sync lock before loading `meta.json`
+/// and evaluating expiry so checks and recorded timestamps reflect lock acquisition time.
+#[derive(Clone)]
+pub enum VesperSyncClock {
+    /// Current wall-clock time in unix seconds.
+    System,
+    /// Fixed timestamp in unix seconds for deterministic tests.
+    Fixed(i64),
+    /// Dynamic callback returning unix seconds.
+    Custom(std::sync::Arc<dyn Fn() -> i64 + Send + Sync>),
+}
+
+impl std::fmt::Debug for VesperSyncClock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::System => f.write_str("VesperSyncClock::System"),
+            Self::Fixed(now) => f.debug_tuple("VesperSyncClock::Fixed").field(now).finish(),
+            Self::Custom(_) => f.write_str("VesperSyncClock::Custom(..)"),
+        }
+    }
+}
+
+impl VesperSyncClock {
+    /// Returns the production system wall clock.
+    #[must_use]
+    pub const fn system() -> Self { Self::System }
+
+    /// Returns a fixed-timestamp clock for tests.
+    #[must_use]
+    pub const fn fixed(now: i64) -> Self { Self::Fixed(now) }
+
+    /// Returns a clock backed by a custom callback.
+    #[must_use]
+    pub fn custom(f: impl Fn() -> i64 + Send + Sync + 'static) -> Self { Self::Custom(std::sync::Arc::new(f)) }
+
+    /// Samples the current unix timestamp in seconds.
+    #[must_use]
+    pub fn now(&self) -> i64 {
+        match self {
+            Self::System => chrono::Utc::now().timestamp(),
+            Self::Fixed(now) => *now,
+            Self::Custom(f) => f(),
+        }
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum VesperSyncError {
@@ -333,16 +382,16 @@ fn blob_file_name(version: u64) -> String { format!("blob-{version}.bin") }
 
 fn blob_path(sync_dir: &Path, version: u64) -> PathBuf { sync_dir.join(blob_file_name(version)) }
 
-const fn retention_secs(meta: &VesperSyncMeta) -> i64 {
+const fn retention_window_secs(meta: &VesperSyncMeta) -> i64 {
     if meta.revoked {
         SYNC_REVOKED_RETENTION_SECS
     } else {
-        SYNC_RETENTION_SECS
+        SYNC_RETENTION_SECS.saturating_add(SYNC_TOUCH_SECS)
     }
 }
 
 const fn is_sync_expired(meta: &VesperSyncMeta, now: i64) -> bool {
-    meta.last_access.saturating_add(retention_secs(meta)).saturating_add(SYNC_TOUCH_SECS) <= now
+    meta.last_access.saturating_add(retention_window_secs(meta)) <= now
 }
 
 const fn is_device_idle(device: &VesperDeviceRecord, now: i64) -> bool {
@@ -573,11 +622,11 @@ pub async fn get(
     device_id: Option<&str>,
     label: Option<&str>,
     if_none_match: Option<IfNoneMatch>,
-    now: i64,
+    clock: &VesperSyncClock,
     locks: &FileLockManager,
 ) -> Result<VesperGetOutcome, VesperSyncError> {
     let params = GetParams { device_id, label, if_none_match };
-    get_with_ops(root_dir, sync_id, params, now, locks, VesperAtomicWriteOps).await
+    get_with_ops(root_dir, sync_id, params, clock, locks, VesperAtomicWriteOps).await
 }
 
 struct GetParams<'a> {
@@ -590,7 +639,7 @@ async fn get_with_ops<O: AtomicWriteOps + 'static>(
     root_dir: &Path,
     sync_id: &str,
     params: GetParams<'_>,
-    now: i64,
+    clock: &VesperSyncClock,
     locks: &FileLockManager,
     ops: O,
 ) -> Result<VesperGetOutcome, VesperSyncError> {
@@ -599,10 +648,12 @@ async fn get_with_ops<O: AtomicWriteOps + 'static>(
     let valid_label = filter_valid_label(params.label).map(str::to_owned);
     let if_none_match = params.if_none_match;
     let sync_id_owned = sync_id.to_owned();
+    let clock = clock.clone();
 
     let (sync_dir, meta_path) = sync_paths(root_dir, sync_id);
     let lock_path = meta_path.clone();
     run_locked(locks, &lock_path, move || async move {
+        let now = clock.now();
         let (mut meta, pruned) = require_active_meta(&sync_dir, &meta_path, now).await?;
 
         // Revoked syncs skip device checks and expiry renewal so offline devices still learn of the reset.
@@ -643,57 +694,95 @@ async fn get_with_ops<O: AtomicWriteOps + 'static>(
     .await
 }
 
-async fn check_storage_budget(
+async fn existing_blob_size(sync_dir: &Path, old_version: u64) -> u64 {
+    if old_version == 0 {
+        return 0;
+    }
+    match tokio::fs::symlink_metadata(blob_path(sync_dir, old_version)).await {
+        Ok(file_meta) if file_meta.is_file() => file_meta.len(),
+        _ => 0,
+    }
+}
+
+async fn create_dir_if_missing(dir: &Path) -> Result<bool, VesperSyncError> {
+    match tokio::fs::create_dir(dir).await {
+        Ok(()) => Ok(true),
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+            let _ = reject_if_symlink(dir, false).await?;
+            Ok(false)
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            tokio::fs::create_dir_all(dir).await.map_err(map_io_error)?;
+            Ok(true)
+        }
+        Err(err) => Err(map_io_error(err)),
+    }
+}
+
+async fn ensure_put_dirs_durable<O: AtomicWriteOps>(
     root_dir: &Path,
     sync_dir: &Path,
-    old_version: u64,
-    new_blob_len: usize,
-    max_total_blob_bytes: u64,
-) -> Result<(), VesperSyncError> {
-    let new_blob_size = u64::try_from(new_blob_len).unwrap_or(u64::MAX);
-    let old_blob_size = if old_version > 0 {
-        match tokio::fs::symlink_metadata(blob_path(sync_dir, old_version)).await {
-            Ok(file_meta) if file_meta.is_file() => file_meta.len(),
-            _ => 0,
-        }
-    } else {
-        0
-    };
-    if new_blob_size > old_blob_size {
-        let total = sum_total_blob_bytes(root_dir).await?;
-        if total.saturating_sub(old_blob_size).saturating_add(new_blob_size) > max_total_blob_bytes {
-            return Err(VesperSyncError::StorageFull);
+    ops: &O,
+) -> Result<bool, VesperSyncError> {
+    let created_root = create_dir_if_missing(root_dir).await?;
+    if created_root {
+        if let Some(storage_dir) = root_dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+            if let Err(err) = ops.sync_parent(storage_dir).await {
+                let _ = tokio::fs::remove_dir(root_dir).await;
+                return Err(map_io_error(io::Error::from(err)));
+            }
         }
     }
-    Ok(())
+    let created_sync_dir = match create_dir_if_missing(sync_dir).await {
+        Ok(created) => created,
+        Err(err) => {
+            if created_root {
+                let _ = tokio::fs::remove_dir(root_dir).await;
+            }
+            return Err(err);
+        }
+    };
+    if created_sync_dir {
+        if let Some(parent) = sync_dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+            if let Err(err) = ops.sync_parent(parent).await {
+                let _ = tokio::fs::remove_dir(sync_dir).await;
+                if created_root {
+                    let _ = tokio::fs::remove_dir(root_dir).await;
+                }
+                return Err(map_io_error(io::Error::from(err)));
+            }
+        }
+    }
+    Ok(created_sync_dir)
 }
 
 async fn commit_put_files<O: AtomicWriteOps>(
+    root_dir: &Path,
     sync_dir: &Path,
     meta_path: &Path,
     meta: &VesperSyncMeta,
     blob: &[u8],
-    created: bool,
     old_version: u64,
     ops: &O,
 ) -> Result<(), VesperSyncError> {
+    let created_sync_dir = ensure_put_dirs_durable(root_dir, sync_dir, ops).await?;
     // Crash-safe commit order: write durable new blob, commit durable meta.json, then delete old blob.
     let new_blob = blob_path(sync_dir, meta.version);
     if let Err(err) = write_file_atomic_with_ops(&new_blob, blob, ops).await {
-        cleanup_failed_put(sync_dir, &new_blob, created).await;
+        cleanup_failed_put(sync_dir, &new_blob, created_sync_dir).await;
         return Err(map_io_error(io::Error::from(err)));
     }
     let meta_bytes = match serde_json::to_vec(meta) {
         Ok(bytes) => bytes,
         Err(err) => {
-            cleanup_failed_put(sync_dir, &new_blob, created).await;
+            cleanup_failed_put(sync_dir, &new_blob, created_sync_dir).await;
             return Err(VesperSyncError::Io(io::Error::other(err)));
         }
     };
     if let Err(err) = write_json_atomic_with_ops(meta_path, &meta_bytes, ops).await {
         // If SyncParent failed, meta.json was already renamed and points to meta.version; keep new_blob.
         if err.stage != AtomicWriteStage::SyncParent {
-            cleanup_failed_put(sync_dir, &new_blob, created).await;
+            cleanup_failed_put(sync_dir, &new_blob, created_sync_dir).await;
         }
         return Err(map_io_error(io::Error::from(err)));
     }
@@ -713,17 +802,17 @@ pub async fn put(
     root_dir: &Path,
     sync_id: &str,
     request: VesperPutRequest<'_>,
-    now: i64,
+    clock: &VesperSyncClock,
     locks: &FileLockManager,
 ) -> Result<VesperPutOutcome, VesperSyncError> {
-    put_with_ops(root_dir, sync_id, request, now, locks, VesperAtomicWriteOps, MAX_TOTAL_BLOB_BYTES).await
+    put_with_ops(root_dir, sync_id, request, clock, locks, VesperAtomicWriteOps, MAX_TOTAL_BLOB_BYTES).await
 }
 
 async fn put_with_ops<O: AtomicWriteOps + 'static>(
     root_dir: &Path,
     sync_id: &str,
     request: VesperPutRequest<'_>,
-    now: i64,
+    clock: &VesperSyncClock,
     locks: &FileLockManager,
     ops: O,
     max_total_blob_bytes: u64,
@@ -740,10 +829,13 @@ async fn put_with_ops<O: AtomicWriteOps + 'static>(
     let revoke = request.revoke;
     let created_by = request.created_by.to_owned();
     let blob = request.blob.to_vec();
+    let clock = clock.clone();
+    let locks_for_budget = locks.clone();
 
     let (sync_dir, meta_path) = sync_paths(root_dir, sync_id);
     let lock_path = meta_path.clone();
     run_locked(locks, &lock_path, move || async move {
+        let now = clock.now();
         let existing = load_active_meta(&sync_dir, &meta_path, now).await?;
         let (created, old_version, meta) = match existing {
             None => {
@@ -794,8 +886,21 @@ async fn put_with_ops<O: AtomicWriteOps + 'static>(
             }
         };
 
-        check_storage_budget(&root_dir_owned, &sync_dir, old_version, blob.len(), max_total_blob_bytes).await?;
-        commit_put_files(&sync_dir, &meta_path, &meta, &blob, created, old_version, &ops).await?;
+        let new_blob_size = u64::try_from(blob.len()).unwrap_or(u64::MAX);
+        let old_blob_size = existing_blob_size(&sync_dir, old_version).await;
+        // Lock order is always per-sync first, then root-wide budget (held only for growing writes).
+        let _budget_guard = if new_blob_size > old_blob_size {
+            let guard = locks_for_budget.write_lock_str(BUDGET_LOCK_KEY).await;
+            let total = sum_total_blob_bytes(&root_dir_owned).await?;
+            if total.saturating_sub(old_blob_size).saturating_add(new_blob_size) > max_total_blob_bytes {
+                return Err(VesperSyncError::StorageFull);
+            }
+            Some(guard)
+        } else {
+            None
+        };
+
+        commit_put_files(&root_dir_owned, &sync_dir, &meta_path, &meta, &blob, old_version, &ops).await?;
 
         Ok(VesperPutOutcome { version: meta.version, created })
     })
@@ -807,16 +912,18 @@ pub async fn delete_sync(
     root_dir: &Path,
     sync_id: &str,
     token: &str,
-    now: i64,
+    clock: &VesperSyncClock,
     locks: &FileLockManager,
 ) -> Result<(), VesperSyncError> {
     validate_sync_id(sync_id)?;
     validate_token(token)?;
 
     let token_owned = token.to_owned();
+    let clock = clock.clone();
     let (sync_dir, meta_path) = sync_paths(root_dir, sync_id);
     let lock_path = meta_path.clone();
     run_locked(locks, &lock_path, move || async move {
+        let now = clock.now();
         let (meta, _) = require_active_meta(&sync_dir, &meta_path, now).await?;
         verify_token(&meta, &token_owned)?;
         remove_sync_dir(&sync_dir).await
@@ -831,7 +938,7 @@ pub async fn free_device(
     sync_id: &str,
     token: &str,
     device_id: &str,
-    now: i64,
+    clock: &VesperSyncClock,
     locks: &FileLockManager,
 ) -> Result<(), VesperSyncError> {
     validate_sync_id(sync_id)?;
@@ -840,9 +947,11 @@ pub async fn free_device(
 
     let token_owned = token.to_owned();
     let device_hash = device_hash_hex(device_id);
+    let clock = clock.clone();
     let (sync_dir, meta_path) = sync_paths(root_dir, sync_id);
     let lock_path = meta_path.clone();
     run_locked(locks, &lock_path, move || async move {
+        let now = clock.now();
         let (mut meta, _) = require_active_meta(&sync_dir, &meta_path, now).await?;
         verify_token(&meta, &token_owned)?;
 
@@ -863,35 +972,40 @@ pub async fn list_devices(
     sync_id: &str,
     token: &str,
     device_id: Option<&str>,
-    now: i64,
+    clock: &VesperSyncClock,
     locks: &FileLockManager,
 ) -> Result<VesperDeviceList, VesperSyncError> {
     validate_sync_id(sync_id)?;
     validate_token(token)?;
 
+    let token_owned = token.to_owned();
     let caller_hash = device_id.filter(|id| validate_device_id(id).is_ok()).map(device_hash_hex);
+    let clock = clock.clone();
     let (sync_dir, meta_path) = sync_paths(root_dir, sync_id);
-    let _guard = locks.write_lock(&meta_path).await;
+    let lock_path = meta_path.clone();
+    run_locked(locks, &lock_path, move || async move {
+        let now = clock.now();
+        let (mut meta, _) = require_active_meta(&sync_dir, &meta_path, now).await?;
+        verify_token(&meta, &token_owned)?;
+        if meta.revoked {
+            return Err(VesperSyncError::Revoked);
+        }
 
-    let (mut meta, _) = require_active_meta(&sync_dir, &meta_path, now).await?;
-    verify_token(&meta, token)?;
-    if meta.revoked {
-        return Err(VesperSyncError::Revoked);
-    }
+        meta.devices.sort_by(|a, b| b.seen.cmp(&a.seen).then_with(|| a.hash.cmp(&b.hash)));
+        let devices = meta
+            .devices
+            .into_iter()
+            .map(|device| VesperDeviceInfo {
+                you: caller_hash.as_deref() == Some(device.hash.as_str()),
+                id: device.hash,
+                seen: device.seen,
+                label: device.label,
+            })
+            .collect();
 
-    meta.devices.sort_by(|a, b| b.seen.cmp(&a.seen).then_with(|| a.hash.cmp(&b.hash)));
-    let devices = meta
-        .devices
-        .into_iter()
-        .map(|device| VesperDeviceInfo {
-            you: caller_hash.as_deref() == Some(device.hash.as_str()),
-            id: device.hash,
-            seen: device.seen,
-            label: device.label,
-        })
-        .collect();
-
-    Ok(VesperDeviceList { max: MAX_DEVICES, idle: DEVICE_IDLE_SECS, now, devices })
+        Ok(VesperDeviceList { max: MAX_DEVICES, idle: DEVICE_IDLE_SECS, now, devices })
+    })
+    .await
 }
 
 /// Removes a device slot by its hash (if present) and blocks it for 30 days.
@@ -900,7 +1014,7 @@ pub async fn remove_device(
     sync_id: &str,
     token: &str,
     slot: &str,
-    now: i64,
+    clock: &VesperSyncClock,
     locks: &FileLockManager,
 ) -> Result<(), VesperSyncError> {
     validate_sync_id(sync_id)?;
@@ -909,9 +1023,11 @@ pub async fn remove_device(
 
     let token_owned = token.to_owned();
     let slot_owned = slot.to_owned();
+    let clock = clock.clone();
     let (sync_dir, meta_path) = sync_paths(root_dir, sync_id);
     let lock_path = meta_path.clone();
     run_locked(locks, &lock_path, move || async move {
+        let now = clock.now();
         let (mut meta, _) = require_active_meta(&sync_dir, &meta_path, now).await?;
         verify_token(&meta, &token_owned)?;
         if meta.revoked {
@@ -979,7 +1095,7 @@ async fn clean_orphan_files(sync_dir: &Path, active_version: u64) -> Result<usiz
     Ok(removed_blobs)
 }
 
-async fn sweep_sync_dir(sync_dir: &Path, meta_path: &Path, now: i64) -> VesperSweepStats {
+async fn sweep_sync_dir<O: AtomicWriteOps>(sync_dir: &Path, meta_path: &Path, now: i64, ops: &O) -> VesperSweepStats {
     let mut stats = VesperSweepStats::default();
     match reject_if_symlink(sync_dir, false).await {
         Ok(false) => return stats,
@@ -1025,6 +1141,11 @@ async fn sweep_sync_dir(sync_dir: &Path, meta_path: &Path, now: i64) -> VesperSw
         if try_remove_sync_dir_in_sweep(sync_dir).await {
             stats.removed_expired = 1;
         }
+    } else if let Err(err) = ops.sync_parent(sync_dir).await {
+        log::warn!(
+            "Skipping orphan cleanup for vesper sync directory {} after fsync failure: {err}",
+            sync_dir.display()
+        );
     } else {
         match clean_orphan_files(sync_dir, meta.version).await {
             Ok(removed) => stats.removed_orphan_blobs = removed,
@@ -1039,8 +1160,17 @@ async fn sweep_sync_dir(sync_dir: &Path, meta_path: &Path, now: i64) -> VesperSw
 /// Sweeps expired sync directories and orphan blob/temp files under `root_dir`.
 pub async fn sweep_expired(
     root_dir: &Path,
-    now: i64,
+    clock: &VesperSyncClock,
     locks: &FileLockManager,
+) -> Result<VesperSweepStats, VesperSyncError> {
+    sweep_expired_with_ops(root_dir, clock, locks, VesperAtomicWriteOps).await
+}
+
+async fn sweep_expired_with_ops<O: AtomicWriteOps + Clone + 'static>(
+    root_dir: &Path,
+    clock: &VesperSyncClock,
+    locks: &FileLockManager,
+    ops: O,
 ) -> Result<VesperSweepStats, VesperSyncError> {
     let mut entries = match tokio::fs::read_dir(root_dir).await {
         Ok(entries) => entries,
@@ -1060,9 +1190,13 @@ pub async fn sweep_expired(
         let sync_dir = entry.path();
         let meta_path = sync_dir.join(META_FILE_NAME);
         let lock_path = meta_path.clone();
-        let step_stats =
-            run_locked(locks, &lock_path, move || async move { Ok(sweep_sync_dir(&sync_dir, &meta_path, now).await) })
-                .await?;
+        let clock_clone = clock.clone();
+        let ops_clone = ops.clone();
+        let step_stats = run_locked(locks, &lock_path, move || async move {
+            let now = clock_clone.now();
+            Ok(sweep_sync_dir(&sync_dir, &meta_path, now, &ops_clone).await)
+        })
+        .await?;
         stats.scanned += step_stats.scanned;
         stats.removed_expired += step_stats.removed_expired;
         stats.removed_orphan_blobs += step_stats.removed_orphan_blobs;
@@ -1101,6 +1235,103 @@ mod tests {
         blob: &'a [u8],
     ) -> VesperPutRequest<'a> {
         VesperPutRequest { token, device_id, label, expected_version, revoke: false, created_by: "alice", blob }
+    }
+
+    async fn get(
+        root_dir: &Path,
+        sync_id: &str,
+        device_id: Option<&str>,
+        label: Option<&str>,
+        if_none_match: Option<IfNoneMatch>,
+        now: i64,
+        locks: &FileLockManager,
+    ) -> Result<VesperGetOutcome, VesperSyncError> {
+        super::get(root_dir, sync_id, device_id, label, if_none_match, &VesperSyncClock::fixed(now), locks).await
+    }
+
+    async fn get_with_ops<O: AtomicWriteOps + 'static>(
+        root_dir: &Path,
+        sync_id: &str,
+        params: GetParams<'_>,
+        now: i64,
+        locks: &FileLockManager,
+        ops: O,
+    ) -> Result<VesperGetOutcome, VesperSyncError> {
+        super::get_with_ops(root_dir, sync_id, params, &VesperSyncClock::fixed(now), locks, ops).await
+    }
+
+    async fn put(
+        root_dir: &Path,
+        sync_id: &str,
+        request: VesperPutRequest<'_>,
+        now: i64,
+        locks: &FileLockManager,
+    ) -> Result<VesperPutOutcome, VesperSyncError> {
+        super::put(root_dir, sync_id, request, &VesperSyncClock::fixed(now), locks).await
+    }
+
+    async fn put_with_ops<O: AtomicWriteOps + 'static>(
+        root_dir: &Path,
+        sync_id: &str,
+        request: VesperPutRequest<'_>,
+        now: i64,
+        locks: &FileLockManager,
+        ops: O,
+        max_total_blob_bytes: u64,
+    ) -> Result<VesperPutOutcome, VesperSyncError> {
+        super::put_with_ops(root_dir, sync_id, request, &VesperSyncClock::fixed(now), locks, ops, max_total_blob_bytes)
+            .await
+    }
+
+    async fn delete_sync(
+        root_dir: &Path,
+        sync_id: &str,
+        token: &str,
+        now: i64,
+        locks: &FileLockManager,
+    ) -> Result<(), VesperSyncError> {
+        super::delete_sync(root_dir, sync_id, token, &VesperSyncClock::fixed(now), locks).await
+    }
+
+    async fn free_device(
+        root_dir: &Path,
+        sync_id: &str,
+        token: &str,
+        device_id: &str,
+        now: i64,
+        locks: &FileLockManager,
+    ) -> Result<(), VesperSyncError> {
+        super::free_device(root_dir, sync_id, token, device_id, &VesperSyncClock::fixed(now), locks).await
+    }
+
+    async fn list_devices(
+        root_dir: &Path,
+        sync_id: &str,
+        token: &str,
+        device_id: Option<&str>,
+        now: i64,
+        locks: &FileLockManager,
+    ) -> Result<VesperDeviceList, VesperSyncError> {
+        super::list_devices(root_dir, sync_id, token, device_id, &VesperSyncClock::fixed(now), locks).await
+    }
+
+    async fn remove_device(
+        root_dir: &Path,
+        sync_id: &str,
+        token: &str,
+        slot: &str,
+        now: i64,
+        locks: &FileLockManager,
+    ) -> Result<(), VesperSyncError> {
+        super::remove_device(root_dir, sync_id, token, slot, &VesperSyncClock::fixed(now), locks).await
+    }
+
+    async fn sweep_expired(
+        root_dir: &Path,
+        now: i64,
+        locks: &FileLockManager,
+    ) -> Result<VesperSweepStats, VesperSyncError> {
+        super::sweep_expired(root_dir, &VesperSyncClock::fixed(now), locks).await
     }
 
     #[test]
@@ -1603,7 +1834,7 @@ mod tests {
         free_device(dir.path(), SYNC_ID, TOKEN, DEVICE_A, revoke_at + 1, &locks).await.unwrap();
 
         // GET still returns the revoke blob even for previously removed DEVICE_C and does not renew expiry
-        let almost_expired = revoke_at + SYNC_REVOKED_RETENTION_SECS + SYNC_TOUCH_SECS - 1;
+        let almost_expired = revoke_at + SYNC_REVOKED_RETENTION_SECS - 1;
         let fetched = get(dir.path(), SYNC_ID, Some(DEVICE_C), None, None, almost_expired, &locks).await.unwrap();
         assert_eq!(fetched, VesperGetOutcome::Found { version: 2, blob: revoke_blob.clone() });
         let not_mod =
@@ -1612,7 +1843,7 @@ mod tests {
                 .unwrap();
         assert_eq!(not_mod, VesperGetOutcome::NotModified { version: 2 });
 
-        // Revoked marker expires after 30 days + daily touch tolerance (not 90 days)
+        // Revoked marker expires after exactly 30 days (not 90 days, no daily touch tolerance)
         assert!(matches!(
             get(dir.path(), SYNC_ID, Some(DEVICE_B), None, None, almost_expired + 1, &locks).await,
             Err(VesperSyncError::NotFound)
@@ -1783,9 +2014,8 @@ mod tests {
         .await
         .unwrap();
 
-        // At 30 days + daily touch tolerance: revoked sync is swept, active syncs remain
-        let stats_30d =
-            sweep_expired(dir.path(), NOW + SYNC_REVOKED_RETENTION_SECS + SYNC_TOUCH_SECS, &locks).await.unwrap();
+        // At exactly 30 days: revoked sync is swept, active syncs remain
+        let stats_30d = sweep_expired(dir.path(), NOW + SYNC_REVOKED_RETENTION_SECS, &locks).await.unwrap();
         assert_eq!(stats_30d, VesperSweepStats { scanned: 3, removed_expired: 1, removed_orphan_blobs: 0 });
         assert!(!dir.path().join(sync_dir_name(revoked_id)).exists());
         assert!(dir.path().join(sync_dir_name(expired_id)).exists());
@@ -1871,6 +2101,7 @@ mod tests {
         put(dir.path(), unreadable_meta_id, put_req(TOKEN, Some(DEVICE_A), None, 0, &blob), sweep_at, &locks)
             .await
             .unwrap();
+        #[cfg(unix)]
         let unreadable_meta_path = dir.path().join(sync_dir_name(unreadable_meta_id)).join(META_FILE_NAME);
         #[cfg(unix)]
         {
@@ -2322,5 +2553,356 @@ mod tests {
         )
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn revoked_sync_expires_at_exact_30_days_without_touch_tolerance() {
+        let dir = TempDir::new().unwrap();
+        let locks = FileLockManager::new();
+        let blob1 = sample_blob(0x71, 32);
+        let revoke_blob = sample_blob(0x72, 40);
+        let sync_dir = dir.path().join(sync_dir_name(SYNC_ID));
+
+        put(dir.path(), SYNC_ID, put_req(TOKEN, Some(DEVICE_A), None, 0, &blob1), NOW, &locks).await.unwrap();
+        let revoke_at = NOW + 5;
+        put(
+            dir.path(),
+            SYNC_ID,
+            VesperPutRequest {
+                token: TOKEN,
+                device_id: None,
+                label: None,
+                expected_version: 1,
+                revoke: true,
+                created_by: "alice",
+                blob: &revoke_blob,
+            },
+            revoke_at,
+            &locks,
+        )
+        .await
+        .unwrap();
+
+        // At 30 days - 1s: still readable.
+        let before_expiry = revoke_at + SYNC_REVOKED_RETENTION_SECS - 1;
+        assert_eq!(
+            get(dir.path(), SYNC_ID, Some(DEVICE_A), None, None, before_expiry, &locks).await.unwrap(),
+            VesperGetOutcome::Found { version: 2, blob: revoke_blob }
+        );
+
+        // At exactly 30 days: expired (no SYNC_TOUCH_SECS allowance for revoked syncs).
+        let exact_expiry = revoke_at + SYNC_REVOKED_RETENTION_SECS;
+        assert!(matches!(
+            get(dir.path(), SYNC_ID, Some(DEVICE_A), None, None, exact_expiry, &locks).await,
+            Err(VesperSyncError::NotFound)
+        ));
+        assert!(!sync_dir.exists());
+    }
+
+    #[derive(Clone)]
+    struct RecordingSyncParentOps {
+        synced_parents: Arc<std::sync::Mutex<Vec<PathBuf>>>,
+        fail_on: Option<PathBuf>,
+    }
+
+    impl RecordingSyncParentOps {
+        fn new(fail_on: Option<PathBuf>) -> Self {
+            Self { synced_parents: Arc::new(std::sync::Mutex::new(Vec::new())), fail_on }
+        }
+
+        fn recorded(&self) -> Vec<PathBuf> { self.synced_parents.lock().unwrap().clone() }
+    }
+
+    impl AtomicWriteOps for RecordingSyncParentOps {
+        async fn write_temp(&self, tmp: &Path, content: &[u8]) -> Result<(), AtomicWriteError> {
+            tokio::fs::write(tmp, content).await.map_err(|e| AtomicWriteError::new(AtomicWriteStage::WriteTemp, e))
+        }
+
+        async fn rename(&self, tmp: &Path, final_path: &Path) -> Result<(), AtomicWriteError> {
+            tokio::fs::rename(tmp, final_path).await.map_err(|e| AtomicWriteError::new(AtomicWriteStage::Rename, e))
+        }
+
+        fn sync_parent(&self, parent: &Path) -> impl std::future::Future<Output = Result<(), AtomicWriteError>> + Send {
+            self.synced_parents.lock().unwrap().push(parent.to_path_buf());
+            if self.fail_on.as_deref() == Some(parent) {
+                return std::future::ready(Err(AtomicWriteError::new(
+                    AtomicWriteStage::SyncParent,
+                    io::Error::other("injected dir sync_parent failure"),
+                )));
+            }
+            std::future::ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn put_fsyncs_newly_created_root_and_sync_dir_parents_and_propagates_failure() {
+        let dir = TempDir::new().unwrap();
+        let locks = FileLockManager::new();
+        let root_dir = dir.path().join("sync");
+        let other_id = "other_durable_sync_0123456";
+        let blob = sample_blob(0x81, 32);
+
+        // First create: both root_dir and sync_dir are new, so storage dir and root_dir must be fsynced.
+        let ops1 = RecordingSyncParentOps::new(None);
+        put_with_ops(
+            &root_dir,
+            SYNC_ID,
+            put_req(TOKEN, Some(DEVICE_A), None, 0, &blob),
+            NOW,
+            &locks,
+            ops1.clone(),
+            MAX_TOTAL_BLOB_BYTES,
+        )
+        .await
+        .unwrap();
+        let sync_dir = root_dir.join(sync_dir_name(SYNC_ID));
+        let recorded1 = ops1.recorded();
+        assert!(recorded1.contains(&dir.path().to_path_buf()), "expected storage dir fsync, got {recorded1:?}");
+        assert!(recorded1.contains(&root_dir), "expected sync root fsync, got {recorded1:?}");
+        assert!(recorded1.contains(&sync_dir), "expected sync dir fsync, got {recorded1:?}");
+
+        // Second PUT on existing sync: neither storage dir nor sync root is newly created.
+        let ops2 = RecordingSyncParentOps::new(None);
+        put_with_ops(
+            &root_dir,
+            SYNC_ID,
+            put_req(TOKEN, Some(DEVICE_A), None, 1, &blob),
+            NOW + 1,
+            &locks,
+            ops2.clone(),
+            MAX_TOTAL_BLOB_BYTES,
+        )
+        .await
+        .unwrap();
+        let recorded2 = ops2.recorded();
+        assert!(!recorded2.contains(&dir.path().to_path_buf()));
+        assert!(!recorded2.contains(&root_dir));
+
+        // Create second sync under existing root_dir: root_dir is fsynced, storage dir is not.
+        let ops3 = RecordingSyncParentOps::new(None);
+        put_with_ops(
+            &root_dir,
+            other_id,
+            put_req(TOKEN, Some(DEVICE_A), None, 0, &blob),
+            NOW + 2,
+            &locks,
+            ops3.clone(),
+            MAX_TOTAL_BLOB_BYTES,
+        )
+        .await
+        .unwrap();
+        let recorded3 = ops3.recorded();
+        assert!(!recorded3.contains(&dir.path().to_path_buf()));
+        assert!(recorded3.contains(&root_dir));
+
+        // Failure on storage dir fsync fails before meta commit.
+        let fail_storage = TempDir::new().unwrap();
+        let fail_root = fail_storage.path().join("sync");
+        let ops_fail_storage = RecordingSyncParentOps::new(Some(fail_storage.path().to_path_buf()));
+        let res_storage = put_with_ops(
+            &fail_root,
+            SYNC_ID,
+            put_req(TOKEN, Some(DEVICE_A), None, 0, &blob),
+            NOW,
+            &locks,
+            ops_fail_storage,
+            MAX_TOTAL_BLOB_BYTES,
+        )
+        .await;
+        assert!(matches!(res_storage, Err(VesperSyncError::Io(_))));
+        assert!(!fail_root.join(sync_dir_name(SYNC_ID)).join(META_FILE_NAME).exists());
+
+        // Failure on sync root fsync fails before meta commit and cleans up new sync_dir.
+        let fail_root_dir = dir.path().join("sync_fail_root");
+        let ops_fail_root = RecordingSyncParentOps::new(Some(fail_root_dir.clone()));
+        let res_root = put_with_ops(
+            &fail_root_dir,
+            SYNC_ID,
+            put_req(TOKEN, Some(DEVICE_A), None, 0, &blob),
+            NOW,
+            &locks,
+            ops_fail_root,
+            MAX_TOTAL_BLOB_BYTES,
+        )
+        .await;
+        assert!(matches!(res_root, Err(VesperSyncError::Io(_))));
+        assert!(!fail_root_dir.join(sync_dir_name(SYNC_ID)).exists());
+    }
+
+    #[derive(Clone)]
+    struct NotifyWriteTempOps {
+        started: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+        armed: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl NotifyWriteTempOps {
+        fn new(started: Arc<tokio::sync::Notify>, release: Arc<tokio::sync::Notify>) -> Self {
+            Self { started, release, armed: Arc::new(std::sync::atomic::AtomicBool::new(true)) }
+        }
+    }
+
+    impl AtomicWriteOps for NotifyWriteTempOps {
+        async fn write_temp(&self, tmp: &Path, content: &[u8]) -> Result<(), AtomicWriteError> {
+            if self.armed.swap(false, Ordering::SeqCst) {
+                self.started.notify_one();
+                self.release.notified().await;
+            }
+            tokio::fs::write(tmp, content).await.map_err(|e| AtomicWriteError::new(AtomicWriteStage::WriteTemp, e))
+        }
+
+        async fn rename(&self, tmp: &Path, final_path: &Path) -> Result<(), AtomicWriteError> {
+            tokio::fs::rename(tmp, final_path).await.map_err(|e| AtomicWriteError::new(AtomicWriteStage::Rename, e))
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_growing_creates_serialize_budget_check_and_reject_overflow() {
+        let dir = TempDir::new().unwrap();
+        let locks = Arc::new(FileLockManager::new());
+        let cap = 100u64;
+        let id_existing = "budget_exist_sync_01234567";
+        let id_a = "budget_create_a_0123456789";
+        let id_b = "budget_create_b_0123456789";
+
+        let blob_60 = sample_blob(0x90, 60);
+        let blob_30_a = sample_blob(0x91, 30);
+        let blob_30_b = sample_blob(0x92, 30);
+
+        put_with_ops(
+            dir.path(),
+            id_existing,
+            put_req(TOKEN, Some(DEVICE_A), None, 0, &blob_60),
+            NOW,
+            &locks,
+            VesperAtomicWriteOps,
+            cap,
+        )
+        .await
+        .unwrap();
+
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let ops_a = NotifyWriteTempOps::new(Arc::clone(&started), Arc::clone(&release));
+
+        let root_a = dir.path().to_path_buf();
+        let locks_a = Arc::clone(&locks);
+        let task_a = tokio::spawn(async move {
+            put_with_ops(
+                &root_a,
+                id_a,
+                put_req(TOKEN, Some(DEVICE_A), None, 0, &blob_30_a),
+                NOW + 1,
+                &locks_a,
+                ops_a,
+                cap,
+            )
+            .await
+        });
+
+        tokio::time::timeout(std::time::Duration::from_secs(2), started.notified())
+            .await
+            .expect("task_a should reach write_temp");
+
+        // Concurrent growing create for a different id must wait on the budget lock and then see 90 + 30 > 100 -> 507.
+        let root_b = dir.path().to_path_buf();
+        let locks_b = Arc::clone(&locks);
+        let mut task_b = tokio::spawn(async move {
+            put_with_ops(
+                &root_b,
+                id_b,
+                put_req(TOKEN, Some(DEVICE_B), None, 0, &blob_30_b),
+                NOW + 1,
+                &locks_b,
+                VesperAtomicWriteOps,
+                cap,
+            )
+            .await
+        });
+
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), &mut task_b).await.is_err(),
+            "concurrent growing create must wait for budget lock"
+        );
+
+        // Non-growing write on existing sync does NOT take the budget lock and completes immediately.
+        let shrink_res = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            put_with_ops(
+                dir.path(),
+                id_existing,
+                put_req(TOKEN, Some(DEVICE_A), None, 1, &blob_60),
+                NOW + 2,
+                &locks,
+                VesperAtomicWriteOps,
+                cap,
+            ),
+        )
+        .await
+        .expect("non-growing write must not wait for budget lock");
+        assert!(shrink_res.is_ok());
+
+        release.notify_one();
+        let res_a = tokio::time::timeout(std::time::Duration::from_secs(2), task_a).await.unwrap().unwrap();
+        let res_b = tokio::time::timeout(std::time::Duration::from_secs(2), task_b).await.unwrap().unwrap();
+        assert_eq!(res_a.unwrap(), VesperPutOutcome { version: 1, created: true });
+        assert!(matches!(res_b, Err(VesperSyncError::StorageFull)));
+    }
+
+    #[tokio::test]
+    async fn put_samples_clock_under_per_sync_lock_after_waiting() {
+        let dir = TempDir::new().unwrap();
+        let locks = Arc::new(FileLockManager::new());
+        let blob = sample_blob(0x95, 32);
+
+        put(dir.path(), SYNC_ID, put_req(TOKEN, Some(DEVICE_A), None, 0, &blob), NOW, &locks).await.unwrap();
+
+        let (sync_dir, meta_path) = sync_paths(dir.path(), SYNC_ID);
+        let guard = locks.write_lock(&meta_path).await;
+
+        let clock_val = Arc::new(std::sync::atomic::AtomicI64::new(NOW + 1));
+        let clock_handle = Arc::clone(&clock_val);
+        let clock = VesperSyncClock::custom(move || clock_handle.load(Ordering::SeqCst));
+
+        let root = dir.path().to_path_buf();
+        let locks_clone = Arc::clone(&locks);
+        let blob_clone = blob.clone();
+        let mut waiting_put = tokio::spawn(async move {
+            super::put(&root, SYNC_ID, put_req(TOKEN, Some(DEVICE_A), None, 1, &blob_clone), &clock, &locks_clone).await
+        });
+
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(30), &mut waiting_put).await.is_err());
+
+        // Advance the clock past expiry before releasing the lock.
+        clock_val.store(NOW + SYNC_RETENTION_SECS + SYNC_TOUCH_SECS, Ordering::SeqCst);
+        drop(guard);
+
+        let res = tokio::time::timeout(std::time::Duration::from_secs(2), waiting_put)
+            .await
+            .expect("put should finish after lock release")
+            .unwrap();
+        assert!(matches!(res, Err(VesperSyncError::VersionMismatch { current_version: 0 })));
+        assert!(!sync_dir.exists());
+    }
+
+    #[tokio::test]
+    async fn sweep_skips_orphan_cleanup_when_sync_dir_fsync_fails() {
+        let dir = TempDir::new().unwrap();
+        let locks = FileLockManager::new();
+        let blob = sample_blob(0x96, 32);
+
+        put(dir.path(), SYNC_ID, put_req(TOKEN, Some(DEVICE_A), None, 0, &blob), NOW, &locks).await.unwrap();
+        let sync_dir = dir.path().join(sync_dir_name(SYNC_ID));
+        let orphan_blob = sync_dir.join("blob-2.bin");
+        tokio::fs::write(&orphan_blob, &blob).await.unwrap();
+
+        let ops = RecordingSyncParentOps::new(Some(sync_dir.clone()));
+        let stats =
+            sweep_expired_with_ops(dir.path(), &VesperSyncClock::fixed(NOW + 10), &locks, ops.clone()).await.unwrap();
+
+        assert_eq!(stats, VesperSweepStats { scanned: 1, removed_expired: 0, removed_orphan_blobs: 0 });
+        assert!(ops.recorded().contains(&sync_dir));
+        assert!(orphan_blob.exists());
+        assert!(sync_dir.join("blob-1.bin").exists());
     }
 }

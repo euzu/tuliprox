@@ -1176,7 +1176,7 @@ paths:
       description: |
         Creates (`If-Match: "0"`) or updates a Vesper sync blob with optimistic concurrency control (`If-Match`).
         Sending `X-Sync-Revoke: 1` writes the final blob, clears all device records/labels/blocks, marks the sync
-        revoked (shortening retention to 30 days), and causes later `PUT`, device list, and slot removal calls to return `410`.
+        revoked (shortening retention to exactly 30 days), and causes later `PUT`, device list, and slot removal calls to return `410`.
 
         **Requirements**:
         - Requires `player_features.vesper_sync: true`. If disabled, returns `403 Forbidden` (`feature_disabled`).
@@ -3424,7 +3424,7 @@ components:
         idle:
           type: integer
           format: int64
-          description: Idle device expiration threshold in seconds (`2592000`, 30 days).
+          description: Idle device expiration threshold in seconds (`2592000`, 30 days; pruning occurs after 30 days plus up to 1 hour due to the hourly seen-time throttle).
           example: 2592000
         now:
           type: integer

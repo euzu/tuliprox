@@ -9,7 +9,6 @@ use axum::{
     response::{IntoResponse, Response},
     Extension, Json, Router,
 };
-use chrono::Utc;
 use std::{
     collections::HashMap,
     path::PathBuf,
@@ -18,7 +17,8 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 use tuliprox_repository::vesper_sync_repository::{
-    self, VesperGetOutcome, VesperPutOutcome, VesperPutRequest, VesperSyncError, MAX_BLOB_BYTES,
+    self, IfNoneMatch, VesperGetOutcome, VesperPutOutcome, VesperPutRequest, VesperSyncClock, VesperSyncError,
+    MAX_BLOB_BYTES,
 };
 
 pub const DEFAULT_VESPER_SYNC_HOURLY_LIMIT: u32 = 1200;
@@ -83,14 +83,6 @@ impl VesperSyncRateLimiter {
     }
 }
 
-#[derive(Clone)]
-struct VesperSyncClock(Arc<dyn Fn() -> i64 + Send + Sync>);
-
-impl VesperSyncClock {
-    fn system() -> Self { Self(Arc::new(|| Utc::now().timestamp())) }
-    fn now(&self) -> i64 { (self.0)() }
-}
-
 fn sync_storage_root(app_config: &AppConfig) -> PathBuf { app_config.resolve_storage_dir().join(VESPER_SYNC_DIR_NAME) }
 
 /// Reads an optional header, distinguishing absent/empty (`Ok(None)`) from non-UTF-8/non-visible-ASCII (`Err(400)`).
@@ -106,6 +98,17 @@ fn strict_optional_header<'a>(headers: &'a HeaderMap, name: &str) -> Result<Opti
 
 fn optional_header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     strict_optional_header(headers, name).ok().flatten()
+}
+
+fn parse_if_none_match_headers(headers: &HeaderMap) -> Option<IfNoneMatch> {
+    let combined = headers
+        .get_all(header::IF_NONE_MATCH)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .filter(|text| !text.is_empty())
+        .collect::<Vec<_>>()
+        .join(", ");
+    (!combined.is_empty()).then(|| vesper_sync_repository::parse_if_none_match(&combined)).flatten()
 }
 
 fn etag_header_value(version: u64) -> HeaderValue {
@@ -177,8 +180,7 @@ async fn get_vesper_sync(
     Path(sync_id): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    let now = clock.now();
-    let sync_root = match authorize_vesper_sync(&app_state, &api_user, &limiter, &headers, now) {
+    let sync_root = match authorize_vesper_sync(&app_state, &api_user, &limiter, &headers, clock.now()) {
         Ok(root) => root,
         Err(resp) => return resp,
     };
@@ -187,8 +189,7 @@ async fn get_vesper_sync(
         Err(status) => return status.into_response(),
     };
     let label = optional_header(&headers, HEADER_SYNC_LABEL);
-    let if_none_match =
-        optional_header(&headers, header::IF_NONE_MATCH.as_str()).and_then(vesper_sync_repository::parse_if_none_match);
+    let if_none_match = parse_if_none_match_headers(&headers);
 
     match vesper_sync_repository::get(
         &sync_root,
@@ -196,7 +197,7 @@ async fn get_vesper_sync(
         device_id,
         label,
         if_none_match,
-        now,
+        &clock,
         &app_state.app_config.file_locks,
     )
     .await
@@ -228,9 +229,8 @@ async fn put_vesper_sync(
     Path(sync_id): Path<String>,
     request: Request,
 ) -> Response {
-    let now = clock.now();
     let headers = request.headers().clone();
-    let sync_root = match authorize_vesper_sync(&app_state, &api_user, &limiter, &headers, now) {
+    let sync_root = match authorize_vesper_sync(&app_state, &api_user, &limiter, &headers, clock.now()) {
         Ok(root) => root,
         Err(resp) => return resp,
     };
@@ -277,7 +277,7 @@ async fn put_vesper_sync(
             created_by: &api_user.user.username,
             blob: &body,
         },
-        now,
+        &clock,
         &app_state.app_config.file_locks,
     )
     .await
@@ -301,8 +301,7 @@ async fn delete_vesper_sync(
     Path(sync_id): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    let now = clock.now();
-    let sync_root = match authorize_vesper_sync(&app_state, &api_user, &limiter, &headers, now) {
+    let sync_root = match authorize_vesper_sync(&app_state, &api_user, &limiter, &headers, clock.now()) {
         Ok(root) => root,
         Err(resp) => return resp,
     };
@@ -310,7 +309,8 @@ async fn delete_vesper_sync(
         return StatusCode::BAD_REQUEST.into_response();
     };
 
-    match vesper_sync_repository::delete_sync(&sync_root, &sync_id, token, now, &app_state.app_config.file_locks).await
+    match vesper_sync_repository::delete_sync(&sync_root, &sync_id, token, &clock, &app_state.app_config.file_locks)
+        .await
     {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(err) => map_vesper_error(&sync_id, err),
@@ -325,8 +325,7 @@ async fn delete_vesper_sync_own_device(
     Path(sync_id): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    let now = clock.now();
-    let sync_root = match authorize_vesper_sync(&app_state, &api_user, &limiter, &headers, now) {
+    let sync_root = match authorize_vesper_sync(&app_state, &api_user, &limiter, &headers, clock.now()) {
         Ok(root) => root,
         Err(resp) => return resp,
     };
@@ -342,7 +341,7 @@ async fn delete_vesper_sync_own_device(
         &sync_id,
         token,
         device_id,
-        now,
+        &clock,
         &app_state.app_config.file_locks,
     )
     .await
@@ -360,8 +359,7 @@ async fn get_vesper_sync_devices(
     Path(sync_id): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    let now = clock.now();
-    let sync_root = match authorize_vesper_sync(&app_state, &api_user, &limiter, &headers, now) {
+    let sync_root = match authorize_vesper_sync(&app_state, &api_user, &limiter, &headers, clock.now()) {
         Ok(root) => root,
         Err(resp) => return resp,
     };
@@ -375,7 +373,7 @@ async fn get_vesper_sync_devices(
         &sync_id,
         token,
         device_id,
-        now,
+        &clock,
         &app_state.app_config.file_locks,
     )
     .await
@@ -397,8 +395,7 @@ async fn delete_vesper_sync_device_slot(
     Path((sync_id, slot)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> Response {
-    let now = clock.now();
-    let sync_root = match authorize_vesper_sync(&app_state, &api_user, &limiter, &headers, now) {
+    let sync_root = match authorize_vesper_sync(&app_state, &api_user, &limiter, &headers, clock.now()) {
         Ok(root) => root,
         Err(resp) => return resp,
     };
@@ -417,7 +414,7 @@ async fn delete_vesper_sync_device_slot(
         &sync_id,
         token,
         &slot,
-        now,
+        &clock,
         &app_state.app_config.file_locks,
     )
     .await
@@ -452,10 +449,9 @@ fn me_vesper_sync_api_router_with_limit_and_clock(
         .layer(Extension(clock))
 }
 
-/// Executes one Vesper sync sweep cycle at unix timestamp `now` and prunes unused file locks.
-pub(crate) async fn run_vesper_sync_sweep_once(app_config: &AppConfig, now: i64) {
+async fn run_vesper_sync_sweep_with_clock(app_config: &AppConfig, clock: &VesperSyncClock) {
     let root = sync_storage_root(app_config);
-    match vesper_sync_repository::sweep_expired(&root, now, &app_config.file_locks).await {
+    match vesper_sync_repository::sweep_expired(&root, clock, &app_config.file_locks).await {
         Ok(stats) => {
             log::debug!(
                 "Vesper sync sweep completed: scanned={}, removed_expired={}, removed_orphan_blobs={}",
@@ -471,13 +467,19 @@ pub(crate) async fn run_vesper_sync_sweep_once(app_config: &AppConfig, now: i64)
     app_config.file_locks.prune_unused_locks().await;
 }
 
+/// Executes one Vesper sync sweep cycle at unix timestamp `now` and prunes unused file locks.
+#[cfg(test)]
+async fn run_vesper_sync_sweep_once(app_config: &AppConfig, now: i64) {
+    run_vesper_sync_sweep_with_clock(app_config, &VesperSyncClock::fixed(now)).await;
+}
+
 /// Spawns the daily background sweep of expired Vesper sync directories and orphan files.
 pub(in crate::api) fn exec_vesper_sync_sweep(app_config: &Arc<AppConfig>, cancel: &CancellationToken) {
     let app_config = Arc::clone(app_config);
     let cancel = cancel.clone();
     tokio::spawn(async move {
         loop {
-            run_vesper_sync_sweep_once(&app_config, Utc::now().timestamp()).await;
+            run_vesper_sync_sweep_with_clock(&app_config, &VesperSyncClock::system()).await;
             tokio::select! {
                 () = cancel.cancelled() => break,
                 () = tokio::time::sleep(SWEEP_INTERVAL) => {}
@@ -1145,7 +1147,7 @@ mod tests {
         let env = setup_test_env();
         let clock_now = Arc::new(AtomicI64::new(1_799_999_999));
         let clock_handle = Arc::clone(&clock_now);
-        let clock = VesperSyncClock(Arc::new(move || clock_handle.load(Ordering::SeqCst)));
+        let clock = VesperSyncClock::custom(move || clock_handle.load(Ordering::SeqCst));
         let app = Router::new()
             .nest("/api/v1/me/vesper-sync", me_vesper_sync_api_router_with_limit_and_clock(2, clock))
             .layer(mock_peer())
@@ -1242,7 +1244,7 @@ mod tests {
                 created_by: "alice",
                 blob: &blob,
             },
-            1_000,
+            &VesperSyncClock::fixed(1_000),
             locks,
         )
         .await
@@ -1260,7 +1262,7 @@ mod tests {
                 created_by: "alice",
                 blob: &blob,
             },
-            5_000,
+            &VesperSyncClock::fixed(5_000),
             locks,
         )
         .await
@@ -1667,5 +1669,116 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(quoted_comma_res.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn if_none_match_combines_multiple_header_lines() {
+        let env = setup_test_env();
+        let app = v1_api_register(true, &env.app_state, "").with_state(Arc::clone(&env.app_state));
+        let blob = make_blob(0x72, MIN_BLOB_BYTES);
+
+        let create_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/api/v1/me/vesper-sync/{VALID_SYNC_ID}"))
+                    .header("Authorization", format!("Bearer {}", env.alice_token))
+                    .header("X-Vault-Token", VALID_TOKEN)
+                    .header("If-Match", "\"0\"")
+                    .body(Body::from(blob))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_res.status(), StatusCode::NO_CONTENT);
+
+        // Two separate If-None-Match header lines ("99" and W/"1") on version 1 -> 304, same as one line.
+        let multi_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/api/v1/me/vesper-sync/{VALID_SYNC_ID}"))
+                    .header("Authorization", format!("Bearer {}", env.alice_token))
+                    .header("If-None-Match", "\"99\"")
+                    .header("If-None-Match", "W/\"1\"")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(multi_res.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(multi_res.headers().get(header::ETAG).unwrap(), "\"1\"");
+
+        let single_res = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/api/v1/me/vesper-sync/{VALID_SYNC_ID}"))
+                    .header("Authorization", format!("Bearer {}", env.alice_token))
+                    .header("If-None-Match", "\"99\", W/\"1\"")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(single_res.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(single_res.headers().get(header::ETAG).unwrap(), "\"1\"");
+    }
+
+    #[tokio::test]
+    async fn put_samples_clock_under_lock_and_returns_412_etag_0_after_expiry() {
+        let env = setup_test_env();
+        let base_now = 1_800_000_000i64;
+        let call_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let call_count_handle = Arc::clone(&call_count);
+        let clock = VesperSyncClock::custom(move || {
+            let idx = call_count_handle.fetch_add(1, Ordering::SeqCst);
+            if idx <= 1 {
+                // First request (create) and second request's rate limiter sample: before expiry.
+                base_now
+            } else {
+                // Repository sample under the lock on the second request: past expiry.
+                base_now + SYNC_RETENTION_SECS + SYNC_TOUCH_SECS
+            }
+        });
+        let app = Router::new()
+            .nest("/api/v1/me/vesper-sync", me_vesper_sync_api_router_with_limit_and_clock(10, clock))
+            .layer(mock_peer())
+            .with_state(Arc::clone(&env.app_state));
+        let blob = make_blob(0x73, MIN_BLOB_BYTES);
+
+        let create_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/api/v1/me/vesper-sync/{VALID_SYNC_ID}"))
+                    .header("Authorization", format!("Bearer {}", env.alice_token))
+                    .header("X-Vault-Token", VALID_TOKEN)
+                    .header("If-Match", "\"0\"")
+                    .body(Body::from(blob.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_res.status(), StatusCode::NO_CONTENT);
+
+        let expired_put_res = app
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/api/v1/me/vesper-sync/{VALID_SYNC_ID}"))
+                    .header("Authorization", format!("Bearer {}", env.alice_token))
+                    .header("X-Vault-Token", VALID_TOKEN)
+                    .header("If-Match", "\"1\"")
+                    .body(Body::from(blob))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(expired_put_res.status(), StatusCode::PRECONDITION_FAILED);
+        assert_eq!(expired_put_res.headers().get(header::ETAG).unwrap(), "\"0\"");
     }
 }
