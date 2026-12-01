@@ -217,7 +217,7 @@ fn availability(window: &[Sample], now_ms: u64, window_secs: u64) -> OriginAvail
         cancelled,
         transport_error,
         #[allow(clippy::cast_precision_loss)]
-        success_ratio: (judged > 0).then(|| ok as f64 / judged as f64),
+        success_ratio: (judged > 0).then_some(ok as f64 / judged as f64),
     }
 }
 

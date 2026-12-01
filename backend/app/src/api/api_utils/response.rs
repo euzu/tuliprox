@@ -72,14 +72,11 @@ pub(super) fn stream_admission_rejected_response(
 pub fn reentry_suppressed_response() -> axum::response::Response { StatusCode::NO_CONTENT.into_response() }
 
 pub fn separate_number_and_remainder(input: &str) -> (&str, Option<&str>) {
-    input.rfind('.').map_or_else(
-        || (input, None),
-        |dot_index| {
-            let number_part = &input[..dot_index];
-            let rest = &input[dot_index..];
-            (number_part, if rest.len() < 2 { None } else { Some(rest) })
-        },
-    )
+    input.rfind('.').map_or((input, None), |dot_index| {
+        let number_part = &input[..dot_index];
+        let rest = &input[dot_index..];
+        (number_part, if rest.len() < 2 { None } else { Some(rest) })
+    })
 }
 
 /// # Panics

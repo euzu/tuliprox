@@ -154,14 +154,10 @@ impl HlsTransientOriginIoGuard {
             self.origin_work_finished = true;
             valid
         };
-        let refresh_reservation = if generation_valid {
-            self.session
-                .read()
-                .await
-                .should_refresh_origin_reservation(chrono::Utc::now().timestamp_millis().try_into().unwrap_or_default())
-        } else {
-            false
-        };
+        let refresh_reservation = generation_valid
+            && self.session.read().await.should_refresh_origin_reservation(
+                chrono::Utc::now().timestamp_millis().try_into().unwrap_or_default(),
+            );
         if let Some(lease_guard) = self.lease_guard.take() {
             crate::origin::finish_hls_origin_account_io(
                 &self.origin_io,

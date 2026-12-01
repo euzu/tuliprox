@@ -44,9 +44,10 @@ fn playback_kind_protocol(kind: PlaybackKind) -> &'static str {
 }
 
 /// Discovers the effective capabilities and limits of the authenticated playlist user.
-pub async fn get_me_capabilities(
+async fn get_me_capabilities(
     State(app_state): State<Arc<AppState>>,
     api_user: ApiUserContext,
+    vesper_sync_base_path: Arc<str>,
 ) -> Json<shared::model::PlayerCapabilitiesDto> {
     let features = &api_user.user.player_features;
     let active_connections = app_state.active_users.user_connections(&api_user.user.username).await;
@@ -68,6 +69,8 @@ pub async fn get_me_capabilities(
     let max_recording_rules =
         matches!(features.recording, PlayerRecordingLevel::Private | PlayerRecordingLevel::Shared)
             .then_some(features.max_recording_rules);
+    let vesper_sync = features.vesper_sync;
+    let vesper_sync_path = vesper_sync.then(|| vesper_sync_base_path.to_string());
 
     let dto = shared::model::PlayerCapabilitiesDto {
         source_switch: features.source_switch,
@@ -80,6 +83,8 @@ pub async fn get_me_capabilities(
         max_free_shared_joins: features.max_free_shared_joins,
         watch_progress: features.watch_progress,
         event_stream: features.event_stream,
+        vesper_sync,
+        vesper_sync_path,
         stream_split: features.source_switch,
         effective_permissions: effective_permission_names,
         max_connections: api_user.user.max_connections,
@@ -802,10 +807,17 @@ pub async fn get_me_epg(
 
 /// Registers the `/me` player API routes on the application router.
 pub fn me_player_api_register(web_ui_path: &str) -> axum::Router<Arc<AppState>> {
+    let vesper_sync_base_path: Arc<str> = concat_path_leading_slash(web_ui_path, "/api/v1/me/vesper-sync").into();
     axum::Router::new().nest(
         &concat_path_leading_slash(web_ui_path, "/api/v1/me"),
         axum::Router::new()
-            .route("/capabilities", axum::routing::get(get_me_capabilities))
+            .route(
+                "/capabilities",
+                axum::routing::get({
+                    let vesper_sync_base_path = Arc::clone(&vesper_sync_base_path);
+                    move |state, api_user| get_me_capabilities(state, api_user, vesper_sync_base_path)
+                }),
+            )
             .route("/channels", axum::routing::get(get_me_channels))
             .route("/epg", axum::routing::get(get_me_epg))
             .route("/streams", axum::routing::get(get_me_streams))
@@ -816,7 +828,8 @@ pub fn me_player_api_register(web_ui_path: &str) -> axum::Router<Arc<AppState>> 
             .route("/streams/{uid}/split", axum::routing::post(post_me_stream_split))
             .route("/channels/{vid}/failover-members", axum::routing::get(get_me_channel_failover_members))
             .route("/events", axum::routing::get(super::me_events_api::get_me_events))
-            .merge(super::me_progress_api::me_progress_api_router()),
+            .merge(super::me_progress_api::me_progress_api_router())
+            .nest("/vesper-sync", super::me_vesper_sync_api::me_vesper_sync_api_router()),
     )
 }
 
@@ -1496,7 +1509,7 @@ mod tests {
         assert_eq!(cap.shared_joins, 1);
         assert_eq!(cap.free_shared_joins_in_use, 0);
         assert_eq!(cap.source_switch_protocols, vec!["ts".to_string(), "hls".to_string()]);
-        assert!(cap.effective_permissions.contains(&"recording.read".to_string()));
+        assert!(cap.effective_permissions.iter().any(|i| i == "recording.read"));
     }
 
     #[tokio::test]
@@ -3900,5 +3913,47 @@ mod tests {
         req_allowed.extensions_mut().insert(axum::extract::ConnectInfo(SocketAddr::from(([10, 0, 0, 1], 12345))));
         let res_allowed = router.oneshot(req_allowed).await.unwrap();
         assert_eq!(res_allowed.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn test_me_capabilities_vesper_sync_path_when_enabled_and_disabled() {
+        let env = setup_test_env();
+        {
+            let mut api_proxy = (*env.app_state.app_config.api_proxy.load_full().unwrap()).clone();
+            Arc::make_mut(&mut api_proxy.user[0].credentials[0]).player_features.vesper_sync = true;
+            env.app_state.app_config.set_api_proxy(api_proxy).unwrap();
+        }
+
+        let router = me_player_api_register("portal").with_state(Arc::clone(&env.app_state));
+
+        // Enabled user (alice) gets vesper_sync = true and prefixed vesper_sync_path
+        let req_enabled = Request::builder()
+            .method("GET")
+            .uri("/portal/api/v1/me/capabilities")
+            .header("Authorization", format!("Bearer {}", env.alice_token))
+            .body(Body::empty())
+            .unwrap();
+        let res_enabled = router.clone().oneshot(req_enabled).await.unwrap();
+        assert_eq!(res_enabled.status(), StatusCode::OK);
+        let body_enabled = to_bytes(res_enabled.into_body(), 4096).await.unwrap();
+        let cap_enabled: PlayerCapabilitiesDto = serde_json::from_slice(&body_enabled).unwrap();
+        assert!(cap_enabled.vesper_sync);
+        assert_eq!(cap_enabled.vesper_sync_path.as_deref(), Some("/portal/api/v1/me/vesper-sync"));
+
+        // Disabled user (carol) gets vesper_sync = false and no vesper_sync_path field
+        let req_disabled = Request::builder()
+            .method("GET")
+            .uri("/portal/api/v1/me/capabilities")
+            .header("Authorization", format!("Bearer {}", env.carol_token))
+            .body(Body::empty())
+            .unwrap();
+        let res_disabled = router.oneshot(req_disabled).await.unwrap();
+        assert_eq!(res_disabled.status(), StatusCode::OK);
+        let body_disabled = to_bytes(res_disabled.into_body(), 4096).await.unwrap();
+        let raw_disabled: serde_json::Value = serde_json::from_slice(&body_disabled).unwrap();
+        assert_eq!(raw_disabled.get("vesper_sync_path"), None);
+        let cap_disabled: PlayerCapabilitiesDto = serde_json::from_slice(&body_disabled).unwrap();
+        assert!(!cap_disabled.vesper_sync);
+        assert_eq!(cap_disabled.vesper_sync_path, None);
     }
 }

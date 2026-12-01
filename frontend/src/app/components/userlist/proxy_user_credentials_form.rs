@@ -765,6 +765,14 @@ pub fn ProxyUserCredentialsForm(props: &ProxyUserCredentialsFormProps) -> Html {
         });
     });
 
+    let form_state_vesper_sync = form_state.clone();
+    let on_select_vesper_sync = Callback::from(move |(_, selections): (String, DropDownSelection)| {
+        let val = parse_tri_state_selection(&selections);
+        update_user_player_features(&form_state_vesper_sync, move |f| {
+            f.vesper_sync = val;
+        });
+    });
+
     let api_enabled_options = use_memo(
         (form_state.data().player_features.as_ref().and_then(|f| f.api_enabled), translate.clone()),
         |(val, t)| build_tri_state_options(*val, &t.t("LABEL.INHERIT"), &t.t("LABEL.ENABLED"), &t.t("LABEL.DISABLED")),
@@ -792,6 +800,11 @@ pub fn ProxyUserCredentialsForm(props: &ProxyUserCredentialsFormProps) -> Html {
 
     let event_stream_options = use_memo(
         (form_state.data().player_features.as_ref().and_then(|f| f.event_stream), translate.clone()),
+        |(val, t)| build_tri_state_options(*val, &t.t("LABEL.INHERIT"), &t.t("LABEL.ENABLED"), &t.t("LABEL.DISABLED")),
+    );
+
+    let vesper_sync_options = use_memo(
+        (form_state.data().player_features.as_ref().and_then(|f| f.vesper_sync), translate.clone()),
         |(val, t)| build_tri_state_options(*val, &t.t("LABEL.INHERIT"), &t.t("LABEL.ENABLED"), &t.t("LABEL.DISABLED")),
     );
 
@@ -1235,6 +1248,19 @@ pub fn ProxyUserCredentialsForm(props: &ProxyUserCredentialsFormProps) -> Html {
                 },
                 &|k| translate.t(k),
             ) }
+            { render_player_feature_field(
+                translate.t("LABEL.VESPER_SYNC"),
+                plan_feature_hint(plan_features.and_then(|f| f.vesper_sync), user_features.and_then(|f| f.vesper_sync), |v| {
+                    translate.t(if v { "LABEL.ENABLED" } else { "LABEL.DISABLED" })
+                }),
+                PlayerFeatureControl::Select {
+                    field_id: "PROXY_USER_CREDENTIALS.PLAYER_VESPER_SYNC",
+                    name: "player_vesper_sync",
+                    options: vesper_sync_options.clone(),
+                    on_select: on_select_vesper_sync.clone(),
+                },
+                &|k| translate.t(k),
+            ) }
           </div>
           <div class="tp__proxy-user-credentials-form__toolbar tp__form-page__toolbar">
              <TextButton class="secondary" name="cancel_user"
@@ -1443,5 +1469,30 @@ mod tests {
         };
         assert!(user.prepare().is_ok());
         assert_eq!(user.player_features.unwrap().api_enabled, Some(true));
+    }
+
+    #[test]
+    fn user_player_features_vesper_sync_retained_and_plan_hint() {
+        let mut user = ProxyUserCredentialsDto {
+            username: "testuser".to_string(),
+            password: "testpass".to_string(),
+            player_features: Some(PlayerFeaturesDto { vesper_sync: Some(false), ..Default::default() }),
+            ..ProxyUserCredentialsDto::default()
+        };
+        assert!(user.prepare().is_ok());
+        assert_eq!(user.player_features.as_ref().and_then(|f| f.vesper_sync), Some(false));
+
+        let to_label = |v: bool| String::from(if v { "enabled" } else { "disabled" });
+        let plan_feat = PlayerFeaturesDto { vesper_sync: Some(true), ..Default::default() };
+        assert_eq!(plan_feature_hint(plan_feat.vesper_sync, None, to_label), Some(("enabled".to_string(), true)));
+        assert_eq!(
+            plan_feature_hint(
+                plan_feat.vesper_sync,
+                user.player_features.as_ref().and_then(|f| f.vesper_sync),
+                to_label
+            ),
+            Some(("enabled".to_string(), false))
+        );
+        assert_eq!(plan_feature_hint(None, user.player_features.as_ref().and_then(|f| f.vesper_sync), to_label), None);
     }
 }

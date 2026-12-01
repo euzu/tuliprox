@@ -496,12 +496,11 @@ impl PlaylistService {
                     409 => body
                         .and_then(|body| serde_json::from_value::<OverrideConflictDto>(body).ok())
                         .map_or_else(|| OverrideSaveResult::Err(message.clone()), OverrideSaveResult::Conflict),
-                    422 => {
-                        body.and_then(|body| serde_json::from_value::<OverrideFieldErrorsDto>(body).ok()).map_or_else(
-                            || OverrideSaveResult::Err(message),
-                            |errors| OverrideSaveResult::FieldErrors(errors.field_errors),
-                        )
-                    }
+                    422 => body
+                        .and_then(|body| serde_json::from_value::<OverrideFieldErrorsDto>(body).ok())
+                        .map_or(OverrideSaveResult::Err(message), |errors| {
+                            OverrideSaveResult::FieldErrors(errors.field_errors)
+                        }),
                     _ => OverrideSaveResult::Err(message),
                 }
             }

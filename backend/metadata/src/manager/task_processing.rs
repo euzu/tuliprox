@@ -265,11 +265,8 @@ impl InputWorker {
                 };
                 let tmdb_pending = match task {
                     UpdateTask::ResolveVod { reason, .. } | UpdateTask::ResolveSeries { reason, .. } => {
-                        if reason.contains(ResolveReason::Tmdb) || reason.contains(ResolveReason::Date) {
-                            !tmdb_and_date_present
-                        } else {
-                            false
-                        }
+                        (reason.contains(ResolveReason::Tmdb) || reason.contains(ResolveReason::Date))
+                            && !tmdb_and_date_present
                     }
                     UpdateTask::ProbeLive { .. } | UpdateTask::ProbeStream { .. } => false,
                 };

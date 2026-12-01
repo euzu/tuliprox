@@ -39,10 +39,8 @@ pub fn AppIcon(props: &AppIconProps) -> Html {
 
     match &*icon_def {
         Some(definition) => {
-            let viewport = definition
-                .viewport
-                .as_ref()
-                .map_or_else(|| AttrValue::Static("0 0 24 24"), |vp| AttrValue::from(vp.clone()));
+            let viewport =
+                definition.viewport.as_ref().map_or(AttrValue::Static("0 0 24 24"), |vp| AttrValue::from(vp.clone()));
             html! {
                 <SvgIcon path={(*definition.path).to_string()} name={name} width={props.width.clone()} height={props.height.clone()} viewport={viewport}/>
             }

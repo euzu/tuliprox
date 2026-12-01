@@ -75,7 +75,7 @@ fn redaction_masks_every_channel_secret() {
     assert!(headers.contains(&format!("Authorization: {REDACTED_SECRET}")), "auth header not masked: {headers:?}");
     // A non-credential header keeps its value; masking everything would
     // make the config unreadable for no gain.
-    assert!(headers.contains(&"X-Trace: keep-me".to_string()), "harmless header was masked: {headers:?}");
+    assert!(headers.iter().any(|i| i == "X-Trace: keep-me"), "harmless header was masked: {headers:?}");
 }
 
 #[test]

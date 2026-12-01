@@ -401,27 +401,24 @@ fn rewrite_hls_url_with_archive_context<'a>(base: &'a str, reference: &'a str, b
         return Cow::Borrowed(reference);
     };
 
-    base_url.join(reference).map_or_else(
-        |_| Cow::Borrowed(reference),
-        |mut target| {
-            let is_same_origin = has_same_origin(&target, &base_url);
-            if is_same_origin {
-                target = if bounded_archive || is_bounded_flussonic_hls_url(&base_url) {
-                    preserve_bounded_archive_query(&base_url, target)
-                } else {
-                    preserve_token_query(&base_url, target)
-                };
-            }
-            let is_same_origin_child_playlist = is_same_origin
-                && extract_extension_from_url(target.as_str())
-                    .is_some_and(|extension| extension.eq_ignore_ascii_case(HLS_EXT));
-            Cow::Owned(if is_same_origin_child_playlist {
-                preserve_archive_start_query(&base_url, target).into()
+    base_url.join(reference).map_or(Cow::Borrowed(reference), |mut target| {
+        let is_same_origin = has_same_origin(&target, &base_url);
+        if is_same_origin {
+            target = if bounded_archive || is_bounded_flussonic_hls_url(&base_url) {
+                preserve_bounded_archive_query(&base_url, target)
             } else {
-                target.into()
-            })
-        },
-    )
+                preserve_token_query(&base_url, target)
+            };
+        }
+        let is_same_origin_child_playlist = is_same_origin
+            && extract_extension_from_url(target.as_str())
+                .is_some_and(|extension| extension.eq_ignore_ascii_case(HLS_EXT));
+        Cow::Owned(if is_same_origin_child_playlist {
+            preserve_archive_start_query(&base_url, target).into()
+        } else {
+            target.into()
+        })
+    })
 }
 
 fn bounded_archive_session_virtual_id(token: &str, username: &str) -> Option<u32> {

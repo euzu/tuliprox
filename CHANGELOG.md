@@ -228,6 +228,19 @@
 
 ## 🌟 New Features
 
+- **Vesper sync storage in the Player API.** With `player_features.vesper_sync: true` (default `false`, configurable on
+  plans and users), playlist users can store end-to-end encrypted VesperTV sync blobs under `/api/v1/me/vesper-sync`
+  (`{id}`, `{id}/device`, `{id}/devices`, `{id}/devices/{slot}`). `GET /api/v1/me/capabilities` advertises
+  `vesper_sync` and, when enabled, `vesper_sync_path`. Blobs (`29` B to `4 MiB`) and sealed device labels are opaque
+  to the server, with no device limit (`max: 0`), ETag compare-and-swap (`If-Match` / `If-None-Match`), write-token
+  verification via `X-Vault-Token` (SHA-256), `X-Sync-Revoke: 1` (`410` on subsequent writes), 30-day device removal
+  blocks (`403` with `X-Sync-Error: device-removed`), a per-user limit of `1200` requests per hour (`429`), idle devices
+  dropped after 30 days plus up to 1 hour (hourly seen-time throttle) when a sync is loaded, a 2 GiB total blob
+  storage cap (`507`), and a daily sweep removing expired syncs and orphan files. An active sync becomes eligible for
+  expiry after 90 days without access plus up to 1 day (daily access-time throttle), and a reset sync after exactly 30
+  days; eligible syncs are removed on access or by the next daily sweep. Sync directories live at
+  `<storage_dir>/sync/<sha256(sync id)>/` and are shared across accounts that know the sync id.
+
 - **XMLTV `episode-num` and `sub-title` pass through.** The XMLTV importer keeps every `<episode-num>` of a programme
   with its original `system` attribute and text, in source order, and the first `<sub-title>`. `xmltv.php` writes
   them back under the same programme, so clients can show season and episode numbers or use identifiers such as

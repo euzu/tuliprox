@@ -251,7 +251,7 @@ mod tests {
         for step in 0..100u64 {
             budget.on_switched(1, 0, secs(t0, step));
         }
-        assert!(budget.switches.is_empty());
+        assert_eq!(budget.switches, VecDeque::new());
     }
 
     #[test]

@@ -17,7 +17,7 @@ WASM_BINDGEN ?= $(call resolve_tool,wasm-bindgen)
 CARGO_SET_VERSION ?= $(call resolve_tool,cargo-set-version)
 CARGO_MACHETE ?= $(call resolve_tool,cargo-machete)
 MDBOOK ?= $(call resolve_tool,mdbook)
-PINNED_NIGHTLY_TOOLCHAIN := nightly-2026-09-21
+PINNED_NIGHTLY_TOOLCHAIN := nightly-2026-12-01
 NIGHTLY_TOOLCHAIN ?= $(shell \
 	if $(RUSTUP) toolchain list 2>/dev/null | grep -q '^$(PINNED_NIGHTLY_TOOLCHAIN)'; then \
 		echo $(PINNED_NIGHTLY_TOOLCHAIN); \
@@ -27,8 +27,8 @@ NIGHTLY_TOOLCHAIN ?= $(shell \
 	fi)
 
 # Explicitly force stable/nightly to avoid system-wide overrides
-CARGO_STABLE     := $(CARGO) +stable
-CARGO_NIGHTLY    := $(CARGO) +$(NIGHTLY_TOOLCHAIN)
+CARGO_STABLE     = $(CARGO) +stable
+CARGO_NIGHTLY    = $(CARGO) +$(NIGHTLY_TOOLCHAIN)
 
 # Colors for terminal output
 AQUA  := \033[36m
@@ -68,7 +68,7 @@ install-tools: rustup install-nightly-fmt cross trunk wasm-bindgen cargo-set-ver
 .PHONY: install-nightly-fmt
 install-nightly-fmt: ## Install nightly toolchain specifically for formatting and clippy
 	@echo "📦 Ensuring nightly rustfmt and clippy are available"
-	@$(RUSTUP) toolchain install $(NIGHTLY_TOOLCHAIN) --component rustfmt --component clippy --profile minimal
+	@$(RUSTUP) toolchain install $(PINNED_NIGHTLY_TOOLCHAIN) --component rustfmt --component clippy --profile minimal
 	@echo "✅ Nightly rustfmt and clippy ready"
 
 .PHONY: rustup
@@ -374,7 +374,11 @@ markdown-lint: ## Lint markdown files
 # 		echo "❌ markdownlint-cli2 not found. Install with: npm install -g markdownlint-cli2"; \
 # 		exit 1; \
 # 	}
-	@npx markdownlint-cli2 "docs/src/**/*.md" "README.md" "CHANGELOG.md" "CONTRIBUTING.md" "docker/README.md"
+	@# Installed markdownlint-cli2 (PATH or bun global bin) first, npx as fallback; paths stay in shell variables.
+	@ml="$$(command -v markdownlint-cli2 2>/dev/null)"; \
+	if [ -z "$$ml" ] && [ -x "$$HOME/.bun/bin/markdownlint-cli2" ]; then ml="$$HOME/.bun/bin/markdownlint-cli2"; fi; \
+	set -- "docs/src/**/*.md" "README.md" "CHANGELOG.md" "CONTRIBUTING.md" "docker/README.md"; \
+	if [ -n "$$ml" ]; then "$$ml" "$$@"; else npx markdownlint-cli2 "$$@"; fi
 	@echo "✅ Markdown linting complete"
 
 mdlint: markdown-lint ## Alias for markdown-lint

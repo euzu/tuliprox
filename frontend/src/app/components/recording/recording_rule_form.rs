@@ -569,10 +569,7 @@ mod tests {
         let s2 = mk_source(&["inp-a", "inp-c"], &["tgt-b"]);
         let sources: Vec<Rc<ConfigSourceDto>> = vec![Rc::new(s1), Rc::new(s2)];
         let result = all_input_names(&sources);
-        assert_eq!(result.len(), 3);
-        assert!(result.contains(&"inp-a".to_string()));
-        assert!(result.contains(&"inp-b".to_string()));
-        assert!(result.contains(&"inp-c".to_string()));
+        assert_eq!(result, ["inp-a", "inp-b", "inp-c"]);
     }
 
     #[test]

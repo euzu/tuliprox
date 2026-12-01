@@ -69,11 +69,7 @@ pub fn calculate_watched(
             return true;
         }
     }
-    if previous_watched {
-        position_secs >= 60
-    } else {
-        false
-    }
+    previous_watched && position_secs >= 60
 }
 
 /// Drops entries older than 180 days and retains at most the 500 newest entries.

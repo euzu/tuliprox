@@ -258,7 +258,7 @@ fn extract_item_info(pli: &mut PlaylistItem, use_metadata: bool) -> StrmItemInfo
         series_release_date,
         season,
         episode,
-        added: added.as_ref().map_or_else(|| Some(0), |a| a.parse::<u64>().ok()),
+        added: added.as_ref().map_or(Some(0), |a| a.parse::<u64>().ok()),
         tmdb_id,
     }
 }
@@ -728,7 +728,7 @@ fn get_quality(strm_target_output: &StrmTargetOutput, pli: &PlaylistItem, separa
             Some(props) => match props {
                 StreamProperties::Live(_) | StreamProperties::Series(_) => (None, None),
                 StreamProperties::Video(video) => {
-                    video.details.as_ref().map_or_else(|| (None, None), |d| (d.audio.as_deref(), d.video.as_deref()))
+                    video.details.as_ref().map_or((None, None), |d| (d.audio.as_deref(), d.video.as_deref()))
                 }
                 StreamProperties::Episode(episode) => (episode.audio.as_deref(), episode.video.as_deref()),
             },

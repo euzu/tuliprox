@@ -264,7 +264,7 @@ impl Config {
     }
 
     pub fn get_backup_dir(&self) -> Cow<'_, str> {
-        self.backup_dir.as_ref().map_or_else(|| Cow::Borrowed(DEFAULT_BACKUP_DIR), |v| Cow::Borrowed(v))
+        self.backup_dir.as_ref().map_or(Cow::Borrowed(DEFAULT_BACKUP_DIR), |v| Cow::Borrowed(v))
     }
 
     fn prepare_api_web_root(&mut self, home_path: &str) {
