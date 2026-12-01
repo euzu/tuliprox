@@ -96,7 +96,6 @@ async fn tmdb_profile_connect_timeout_covers_a_hanging_proxy_tunnel() {
 }
 
 #[test]
-
 fn tmdb_profile_construction_errors_are_not_unconfigured_fallbacks() {
     for proxy in ["not a url", "file:///tmp/proxy", "http://[invalid"] {
         let cfg = make_test_app_config(Config {

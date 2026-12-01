@@ -91,16 +91,16 @@ pub fn same_live_source(
     if left_meta.source.is_group && right_meta.source.is_group {
         left_meta.source.target_id == right_meta.source.target_id
             && left_meta.source.virtual_id == right_meta.source.virtual_id
-    } else if !left_meta.source.is_group && !right_meta.source.is_group {
-        match (&left_meta.source.provider_id, &right_meta.source.provider_id) {
-            (Some(left_pid), Some(right_pid)) => {
-                left_meta.source.input_name == right_meta.source.input_name && left_pid == right_pid
-            }
-            (None, None) => left_url == right_url,
-            _ => false,
-        }
     } else {
-        false
+        !left_meta.source.is_group
+            && !right_meta.source.is_group
+            && match (&left_meta.source.provider_id, &right_meta.source.provider_id) {
+                (Some(left_pid), Some(right_pid)) => {
+                    left_meta.source.input_name == right_meta.source.input_name && left_pid == right_pid
+                }
+                (None, None) => left_url == right_url,
+                _ => false,
+            }
     }
 }
 

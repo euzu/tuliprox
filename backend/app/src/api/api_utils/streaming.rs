@@ -339,17 +339,14 @@ pub(super) async fn create_stream_response_details(
                 sanitize_sensitive_info(guard_provider_name.as_deref().unwrap_or("?")),
                 sanitize_sensitive_info(resolve_request_url_for_logging(input, request_url.as_ref()).as_ref())
             );
-            let defer_provider_stream_until_grace_check = if should_defer_provider_open_for_grace_hold(
+            let defer_provider_stream_until_grace_check = should_defer_provider_open_for_grace_hold(
                 provider_grace_active,
                 grace_period_options.hold_stream,
                 item_type,
                 is_reopen,
-            ) {
-                if let Some(provider_name) = guard_provider_name.as_ref() {
-                    app_state.active_provider.is_over_limit(provider_name)
-                } else {
-                    false
-                }
+            ) && if let Some(provider_name) = guard_provider_name.as_ref()
+            {
+                app_state.active_provider.is_over_limit(provider_name)
             } else {
                 false
             };

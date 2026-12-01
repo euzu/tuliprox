@@ -74,7 +74,7 @@ jobs:
       - name: Install Nightly Rust
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
-          toolchain: nightly-2026-09-21
+          toolchain: nightly-2026-12-01
           components: rustfmt, clippy
 
       - name: Check Formatting

@@ -640,7 +640,7 @@ mod tests {
         let output = recording_partial_path(&recording.file_path);
         let args = build_recording_args(&recording, 5400, &output, RecordingContainerFormat::default());
 
-        assert!(args.contains(&"-y".to_string()));
+        assert!(args.iter().any(|i| i == "-y"));
         assert!(args.windows(2).any(|pair| pair == ["-t", "5400"]));
         assert!(args.windows(2).any(|pair| pair == ["-i", "https://example.com/live/1"]));
         assert!(args.windows(2).any(|pair| pair == ["-f", "mpegts"]));

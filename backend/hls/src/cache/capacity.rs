@@ -219,18 +219,18 @@ impl Drop for CapacityMutationReservation {
         let revision_changed = if self.filesystem_mutation_started {
             capacity.initialized = false;
             true
-        } else if capacity.initialized && capacity.cache_path == self.cache_path {
-            if let Some((old_size, new_size)) = self.replacement.take() {
-                let growth = new_size.saturating_sub(old_size);
-                capacity.total_bytes = capacity.total_bytes.saturating_sub(growth);
-                let session_size = capacity.session_bytes.get(&self.session_component).copied().unwrap_or_default();
-                store_session_bytes(&mut capacity, &self.session_component, session_size.saturating_sub(growth));
-                true
-            } else {
-                false
-            }
         } else {
-            false
+            capacity.initialized
+                && capacity.cache_path == self.cache_path
+                && if let Some((old_size, new_size)) = self.replacement.take() {
+                    let growth = new_size.saturating_sub(old_size);
+                    capacity.total_bytes = capacity.total_bytes.saturating_sub(growth);
+                    let session_size = capacity.session_bytes.get(&self.session_component).copied().unwrap_or_default();
+                    store_session_bytes(&mut capacity, &self.session_component, session_size.saturating_sub(growth));
+                    true
+                } else {
+                    false
+                }
         };
         if revision_changed {
             capacity.revision = Arc::new(CapacityRevision);

@@ -41,8 +41,8 @@ impl Reducible for UserSettingsState {
             },
             UserSettingsAction::Section(generation, table, section) if generation == self.generation => {
                 if self.settings.section_etags.get(&table) == Some(&section.etag)
-                    && self.settings.preferences.web_ui.tables.get(&table).map_or_else(
-                        || section.layout.column_order.is_empty() && section.layout.column_visibility.is_empty(),
+                    && self.settings.preferences.web_ui.tables.get(&table).map_or(
+                        section.layout.column_order.is_empty() && section.layout.column_visibility.is_empty(),
                         |layout| layout == &section.layout,
                     )
                 {

@@ -196,15 +196,12 @@ impl LibraryProcessor {
         // Check global ffprobe config
         let ffprobe_enabled = self.is_local_ffprobe_enabled().await;
 
-        let ffmpeg_available = if self.thumbnail_extractor.is_some() {
-            if let Some(probes) = &self.tool_probes {
+        let ffmpeg_available = self.thumbnail_extractor.is_some()
+            && if let Some(probes) = &self.tool_probes {
                 (probes.ffmpeg_available)().await
             } else {
                 FfmpegExecutor::new().check_ffmpeg_availability().await
-            }
-        } else {
-            false
-        };
+            };
 
         if self.thumbnail_extractor.is_some() && !ffmpeg_available {
             warn!("Thumbnail extraction disabled because ffmpeg is unavailable");

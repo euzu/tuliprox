@@ -632,9 +632,9 @@ mod tests {
             "extra": {"type": "object", "additionalProperties": {"not": {}}},
         }});
         let found = unsupported_constructs(&schema);
-        assert!(found.contains(&"`oneOf` at `inner.x`".to_string()), "{found:?}");
-        assert!(found.contains(&"`$ref` at `list[]`".to_string()), "{found:?}");
-        assert!(found.contains(&"`not` at `extra.*`".to_string()), "{found:?}");
+        assert!(found.iter().any(|i| i == "`oneOf` at `inner.x`"), "{found:?}");
+        assert!(found.iter().any(|i| i == "`$ref` at `list[]`"), "{found:?}");
+        assert!(found.iter().any(|i| i == "`not` at `extra.*`"), "{found:?}");
     }
 
     #[test]

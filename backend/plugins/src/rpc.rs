@@ -1024,7 +1024,7 @@ mod tests {
     fn form_secrets_are_scrubbed_from_rpc_result() {
         let input = RpcInput { form_secrets: vec!["my_form_secret_123".to_string()], ..living_room() };
         let secrets = input.secrets();
-        assert!(secrets.contains(&"my_form_secret_123".to_string()));
+        assert!(secrets.iter().any(|i| i == "my_form_secret_123"));
         let text = json!({"output": "leaked my_form_secret_123 in result"});
         let scrubbed = vet_result(text.to_string(), &secrets).unwrap();
         assert!(!scrubbed.contains("my_form_secret_123"));
@@ -1040,10 +1040,10 @@ mod tests {
         ];
         let form_paths = vec!["nested".to_string()];
         let secrets = collect_call_secrets(Some("my_user"), Some("my_pass"), &options, &form_paths);
-        assert!(secrets.contains(&"my_user".to_string()));
-        assert!(secrets.contains(&"my_pass".to_string()));
-        assert!(secrets.contains(&"tok-sec".to_string()));
-        assert!(secrets.contains(&"form-secret-val".to_string()));
-        assert!(!secrets.contains(&"not-a-secret".to_string()));
+        assert!(secrets.iter().any(|i| i == "my_user"));
+        assert!(secrets.iter().any(|i| i == "my_pass"));
+        assert!(secrets.iter().any(|i| i == "tok-sec"));
+        assert!(secrets.iter().any(|i| i == "form-secret-val"));
+        assert!(!secrets.iter().any(|i| i == "not-a-secret"));
     }
 }

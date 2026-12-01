@@ -17,7 +17,7 @@ WASM_BINDGEN ?= $(call resolve_tool,wasm-bindgen)
 CARGO_SET_VERSION ?= $(call resolve_tool,cargo-set-version)
 CARGO_MACHETE ?= $(call resolve_tool,cargo-machete)
 MDBOOK ?= $(call resolve_tool,mdbook)
-PINNED_NIGHTLY_TOOLCHAIN := nightly-2026-09-21
+PINNED_NIGHTLY_TOOLCHAIN := nightly-2026-12-01
 NIGHTLY_TOOLCHAIN ?= $(shell \
 	if $(RUSTUP) toolchain list 2>/dev/null | grep -q '^$(PINNED_NIGHTLY_TOOLCHAIN)'; then \
 		echo $(PINNED_NIGHTLY_TOOLCHAIN); \
@@ -68,7 +68,7 @@ install-tools: rustup install-nightly-fmt cross trunk wasm-bindgen cargo-set-ver
 .PHONY: install-nightly-fmt
 install-nightly-fmt: ## Install nightly toolchain specifically for formatting and clippy
 	@echo "📦 Ensuring nightly rustfmt and clippy are available"
-	@$(RUSTUP) toolchain install $(NIGHTLY_TOOLCHAIN) --component rustfmt --component clippy --profile minimal
+	@$(RUSTUP) toolchain install $(PINNED_NIGHTLY_TOOLCHAIN) --component rustfmt --component clippy --profile minimal
 	@echo "✅ Nightly rustfmt and clippy ready"
 
 .PHONY: rustup

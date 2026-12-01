@@ -283,7 +283,7 @@ pub(super) async fn resolve_streaming_strategy_with_provider_handle(
                         sanitize_sensitive_info(&input.name),
                         sanitize_sensitive_info(&provider_cfg.name),
                         sanitize_sensitive_info(
-                            provider_cfg.get_user_info().as_ref().map_or_else(|| "?", |u| u.username.as_str())
+                            provider_cfg.get_user_info().as_ref().map_or("?", |u| u.username.as_str())
                         ),
                         allocation.short_key(),
                         sanitize_sensitive_info(resolve_request_url_for_logging(input, &url).as_ref())
@@ -1163,14 +1163,13 @@ pub(crate) async fn stream_response_with_provider_handle(
         }
         // In the no-limits path there may be no placeholder yet. The body needs the
         // session's media flag before its first byte; create that session now.
-        let created_media_session = if !is_stream_shared
+        let created_media_session = !is_stream_shared
             && !item_type.is_live()
             && item_type.requires_provider_affinity()
             && placeholder_identity.is_none()
             && request_class != Some(PlaybackRequestClass::FollowUp)
             && app_state.active_users.media_started_flag(&user.username, session_token).await.is_none()
-        {
-            if let Some(provider) = provider_name.as_deref() {
+            && if let Some(provider) = provider_name.as_deref() {
                 let (_, identity) = app_state
                     .active_users
                     .ensure_user_session_placeholder_with_identity(
@@ -1193,10 +1192,7 @@ pub(crate) async fn stream_response_with_provider_handle(
                 true
             } else {
                 false
-            }
-        } else {
-            false
-        };
+            };
         let has_group_runtime = group_runtime.is_some();
         let has_provider_stream = stream_details.stream.is_some() && stream_details.custom_reason.is_none();
         let group_driver = group_runtime.filter(|_| has_provider_stream).map(|(group, index, playback)| {

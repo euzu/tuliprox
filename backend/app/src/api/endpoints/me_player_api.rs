@@ -1496,7 +1496,7 @@ mod tests {
         assert_eq!(cap.shared_joins, 1);
         assert_eq!(cap.free_shared_joins_in_use, 0);
         assert_eq!(cap.source_switch_protocols, vec!["ts".to_string(), "hls".to_string()]);
-        assert!(cap.effective_permissions.contains(&"recording.read".to_string()));
+        assert!(cap.effective_permissions.iter().any(|i| i == "recording.read"));
     }
 
     #[tokio::test]

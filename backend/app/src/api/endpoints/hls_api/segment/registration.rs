@@ -48,7 +48,7 @@ pub(in crate::api::endpoints::hls_api) async fn ensure_hls_cache_stream_register
     let provider = hls_cache_stats_provider(&origin_source, origin_account_binding.as_ref(), &user_session);
     let user_agent = req_headers
         .get(header::USER_AGENT)
-        .map_or_else(|| Cow::Borrowed(""), |value| String::from_utf8_lossy(value.as_bytes()));
+        .map_or(Cow::Borrowed(""), |value| String::from_utf8_lossy(value.as_bytes()));
 
     stream_channel.url = Arc::from(hls_cache_stream_stats_url(&proxy_session_id));
     // Panel Streams/History read this item_type. Shared HLS transport is still HLS, but

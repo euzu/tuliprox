@@ -343,11 +343,8 @@ impl ConnectionManager {
             } else {
                 let snapshot =
                     removed.close_socket.then(|| self.provider_manager.release_snapshot_for_addr(&stream_info.addr));
-                let closed = if removed.close_socket {
-                    self.close_connection_with_reason(&stream_info.addr, DisconnectReason::ClientKicked)
-                } else {
-                    false
-                };
+                let closed = removed.close_socket
+                    && self.close_connection_with_reason(&stream_info.addr, DisconnectReason::ClientKicked);
                 if closed {
                     if let Some(snapshot) = snapshot.filter(|s| !s.is_empty()) {
                         pending_snapshots.push(snapshot);
