@@ -17,8 +17,6 @@ WASM_BINDGEN ?= $(call resolve_tool,wasm-bindgen)
 CARGO_SET_VERSION ?= $(call resolve_tool,cargo-set-version)
 CARGO_MACHETE ?= $(call resolve_tool,cargo-machete)
 MDBOOK ?= $(call resolve_tool,mdbook)
-# Installed markdownlint-cli2 (PATH or bun global bin) first, npx as fallback.
-MARKDOWNLINT ?= $(or $(shell p=$$(command -v markdownlint-cli2 2>/dev/null); [ -n "$$p" ] && printf "'%s'" "$$p"),$(shell p="$(HOME)/.bun/bin/markdownlint-cli2"; [ -f "$$p" ] && [ -x "$$p" ] && printf "'%s'" "$$p"),npx markdownlint-cli2)
 PINNED_NIGHTLY_TOOLCHAIN := nightly-2026-12-01
 NIGHTLY_TOOLCHAIN ?= $(shell \
 	if $(RUSTUP) toolchain list 2>/dev/null | grep -q '^$(PINNED_NIGHTLY_TOOLCHAIN)'; then \
@@ -376,7 +374,11 @@ markdown-lint: ## Lint markdown files
 # 		echo "❌ markdownlint-cli2 not found. Install with: npm install -g markdownlint-cli2"; \
 # 		exit 1; \
 # 	}
-	@$(MARKDOWNLINT) "docs/src/**/*.md" "README.md" "CHANGELOG.md" "CONTRIBUTING.md" "docker/README.md"
+	@# Installed markdownlint-cli2 (PATH or bun global bin) first, npx as fallback; paths stay in shell variables.
+	@ml="$$(command -v markdownlint-cli2 2>/dev/null)"; \
+	if [ -z "$$ml" ] && [ -x "$$HOME/.bun/bin/markdownlint-cli2" ]; then ml="$$HOME/.bun/bin/markdownlint-cli2"; fi; \
+	set -- "docs/src/**/*.md" "README.md" "CHANGELOG.md" "CONTRIBUTING.md" "docker/README.md"; \
+	if [ -n "$$ml" ]; then "$$ml" "$$@"; else npx markdownlint-cli2 "$$@"; fi
 	@echo "✅ Markdown linting complete"
 
 mdlint: markdown-lint ## Alias for markdown-lint
