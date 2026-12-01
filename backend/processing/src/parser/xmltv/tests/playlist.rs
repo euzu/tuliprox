@@ -123,34 +123,37 @@ fn epg_priority_merge_keeps_same_priority_deterministic_order() {
 
 #[test]
 fn epg_priority_merge_flatten_uses_same_backfill_rules() {
-    let flattened = flatten_tvguide(vec![
-        Epg {
-            logo_override: false,
-            priority: 0,
-            attributes: None,
-            children: vec![Arc::new(epg_channel(
-                "demo.channel",
-                Some("High"),
-                None,
-                vec![epg_programme("demo.channel", 10, 20, Some("High Show"), None)],
-            ))],
-            channel_sources: None,
-            input_name: None,
-        },
-        Epg {
-            logo_override: false,
-            priority: 10,
-            attributes: None,
-            children: vec![Arc::new(epg_channel(
-                "demo.channel",
-                Some("Low"),
-                Some("http://low/icon.png"),
-                vec![epg_programme("demo.channel", 20, 30, Some("Low Show"), None)],
-            ))],
-            channel_sources: None,
-            input_name: None,
-        },
-    ])
+    let flattened = flatten_tvguide(
+        vec![
+            Epg {
+                logo_override: false,
+                priority: 0,
+                attributes: None,
+                children: vec![Arc::new(epg_channel(
+                    "demo.channel",
+                    Some("High"),
+                    None,
+                    vec![epg_programme("demo.channel", 10, 20, Some("High Show"), None)],
+                ))],
+                channel_sources: None,
+                input_name: None,
+            },
+            Epg {
+                logo_override: false,
+                priority: 10,
+                attributes: None,
+                children: vec![Arc::new(epg_channel(
+                    "demo.channel",
+                    Some("Low"),
+                    Some("http://low/icon.png"),
+                    vec![epg_programme("demo.channel", 20, 30, Some("Low Show"), None)],
+                ))],
+                channel_sources: None,
+                input_name: None,
+            },
+        ],
+        None,
+    )
     .expect("flattened epg");
 
     assert_eq!(flattened.children.len(), 1);
@@ -168,14 +171,17 @@ fn epg_priority_merge_flatten_keeps_shared_arc_channels() {
         vec![epg_programme("demo.channel", 10, 20, Some("Shared Show"), None)],
     ));
 
-    let flattened = flatten_tvguide(vec![Epg {
-        logo_override: false,
-        priority: 0,
-        attributes: None,
-        children: vec![Arc::clone(&shared_channel)],
-        channel_sources: None,
-        input_name: None,
-    }])
+    let flattened = flatten_tvguide(
+        vec![Epg {
+            logo_override: false,
+            priority: 0,
+            attributes: None,
+            children: vec![Arc::clone(&shared_channel)],
+            channel_sources: None,
+            input_name: None,
+        }],
+        None,
+    )
     .expect("flattened epg");
 
     assert_eq!(flattened.children.len(), 1);
@@ -199,7 +205,7 @@ fn epg_priority_merge_tracks_icon_override_per_channel() {
         epg_channel("demo.override", Some("Override"), Some("http://override/icon.png"), vec![]),
     );
 
-    let (_epg, icon_override_channels) = accumulator.finish_epg_with_icon_overrides().expect("merged epg");
+    let (_epg, icon_override_channels) = accumulator.finish_epg_with_icon_overrides(None).expect("merged epg");
 
     let keep_id: Arc<str> = "demo.keep".intern();
     let override_id: Arc<str> = "demo.override".intern();
@@ -543,7 +549,7 @@ fn backfill_programme_metadata_preserves_or_takes_sub_title_and_episode_nums() {
     incoming.sub_title = Some("Incoming Subtitle".intern());
     incoming.episode_nums = incoming_ep.clone();
 
-    backfill_programme_metadata(&mut existing_empty, incoming.clone());
+    existing_empty.backfill(incoming.clone());
     assert_eq!(existing_empty.sub_title.as_deref(), Some("Incoming Subtitle"));
     assert_eq!(existing_empty.episode_nums, incoming_ep);
 
@@ -552,7 +558,7 @@ fn backfill_programme_metadata_preserves_or_takes_sub_title_and_episode_nums() {
     existing_with_values.sub_title = Some("Existing Subtitle".intern());
     existing_with_values.episode_nums = existing_ep.clone();
 
-    backfill_programme_metadata(&mut existing_with_values, incoming);
+    existing_with_values.backfill(incoming);
     assert_eq!(existing_with_values.sub_title.as_deref(), Some("Existing Subtitle"));
     assert_eq!(existing_with_values.episode_nums, existing_ep);
 }

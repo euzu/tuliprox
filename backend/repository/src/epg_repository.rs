@@ -7,7 +7,7 @@ use crate::{
 };
 use shared::{
     error::TuliproxError,
-    model::{EpgChannel, EpgOutputOptions, PlaylistGroup},
+    model::{ClusterFlags, EpgChannel, EpgOutputOptions, PlaylistGroup},
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -19,6 +19,9 @@ use tuliprox_core::{
     model::{Config, ConfigTarget, Epg, TargetOutput},
     utils::{canonicalize_output_epg_id, debug_if_enabled, EpgIdOutputCase, FileLockManager},
 };
+
+mod guide_publication;
+use guide_publication::GuidePublication;
 
 pub const XML_PREAMBLE: &str = r#"<?xml version="1.0" encoding="utf-8"?>
 <!DOCTYPE tv SYSTEM "xmltv.dtd">
@@ -168,7 +171,18 @@ pub async fn epg_write_for_target(
     output: &TargetOutput,
     playlist: Option<&[PlaylistGroup]>,
 ) -> Result<(), TuliproxError> {
-    epg_write_for_target_tracked(cfg, file_locks, target, target_path, epg, output, playlist, None).await
+    epg_write_for_target_tracked(
+        cfg,
+        file_locks,
+        target,
+        target_path,
+        epg,
+        output,
+        playlist,
+        ClusterFlags::empty(),
+        None,
+    )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -180,6 +194,7 @@ pub(crate) async fn epg_write_for_target_tracked(
     epg: Option<&Epg>,
     output: &TargetOutput,
     playlist: Option<&[PlaylistGroup]>,
+    replace_empty_clusters: ClusterFlags,
     publication: Option<&crate::playlist_repository::OrdinaryPublication>,
 ) -> Result<(), TuliproxError> {
     if !output.target_type().supports_epg() {
@@ -192,9 +207,12 @@ pub(crate) async fn epg_write_for_target_tracked(
             target.options.as_ref().map_or_else(EpgOutputOptions::default, |options| options.epg_output.clone());
         let output_case = EpgIdOutputCase::from_lowercase(epg_output.lowercase_ids);
         let (rename_map, order_map) = build_epg_maps(playlist, output_case);
-        let epg_path = match output {
+        let (epg_path, guide_publication) = match output {
             TargetOutput::Xtream(_) => match xtream_get_storage_path(cfg, &target.name) {
-                Some(path) => xtream_get_epg_file_path_for_target(&path),
+                Some(path) => (
+                    xtream_get_epg_file_path_for_target(&path),
+                    GuidePublication::xtream_refresh(file_locks, &path, replace_empty_clusters),
+                ),
                 None => {
                     return Err(TuliproxError::RepositoryEpg(format!(
                         "failed to write epg for target: {}, storage path not found",
@@ -202,7 +220,7 @@ pub(crate) async fn epg_write_for_target_tracked(
                     )))
                 }
             },
-            TargetOutput::M3u(_) => m3u_get_epg_file_path_for_target(target_path),
+            TargetOutput::M3u(_) => (m3u_get_epg_file_path_for_target(target_path), GuidePublication::Provider),
             TargetOutput::Strm(_) | TargetOutput::HdHomeRun(_) | TargetOutput::Plugin(_) => return Ok(()),
         };
         debug_if_enabled!("writing {} epg to {}", output.target_type(), epg_path.display());
@@ -213,7 +231,7 @@ pub(crate) async fn epg_write_for_target_tracked(
             .map(|(playlist, keys)| build_epg_group_index(playlist, &keys, output_case));
         let target_name = target.name.clone();
         let target_name_err = target_name.clone();
-        let epg_data = epg_data.clone();
+        let epg_data = guide_publication.project(epg_data, target, playlist.unwrap_or_default()).await?;
         // Acquired before the blocking task so the wait does not occupy a blocking thread; the guard
         // moves into the task and is released only after the db and its index are written.
         let file_lock = file_locks.write_lock(&epg_path).await;
@@ -240,9 +258,11 @@ pub(crate) async fn epg_write_for_target_tracked(
     Ok(())
 }
 
-/// Stages the Xtream guide and both group trees for a whole-target publication.
+/// Stages one guide and both group trees for a whole-target publication.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn stage_replacement_epg(
     target: &ConfigTarget,
+    output: &TargetOutput,
     epg: &Epg,
     playlist: &[PlaylistGroup],
     database: PathBuf,
@@ -256,7 +276,12 @@ pub(crate) async fn stage_replacement_epg(
     let keys = epg_written_keys(epg, output_case).unwrap_or_default();
     let (mut groups, mut channels) = build_epg_group_index(playlist, &keys, output_case);
     let target_name = target.name.clone();
-    let epg = epg.clone();
+    let guide_publication = if matches!(output, TargetOutput::Xtream(_)) {
+        GuidePublication::XtreamOutputOnly
+    } else {
+        GuidePublication::Provider
+    };
+    let epg = guide_publication.project(epg, target, playlist).await?;
     let (artifacts, ()) = write_target_staging(artifacts, move || {
         epg_write_file(&target_name, &epg, &database, &rename, Some(&order), &options)?;
         groups.store(&group_index).and_then(|_| channels.store(&group_channels)).map_err(|error| {
@@ -268,15 +293,48 @@ pub(crate) async fn stage_replacement_epg(
     Ok(artifacts)
 }
 
+/// Queries one EPG channel by its exact target-storage key, without folding the key's case.
+pub async fn epg_query_channel_by_storage_key(
+    file_locks: &FileLockManager,
+    epg_path: &Path,
+    storage_key: &Arc<str>,
+) -> Result<Option<EpgChannel>, TuliproxError> {
+    let mut rows = epg_query_channels_by_storage_key(file_locks, epg_path, vec![Arc::clone(storage_key)]).await?;
+    Ok(rows.pop().and_then(|(_, channel)| channel))
+}
+
 /// Queries EPG channels by exact target-storage keys.
 ///
 /// Callers must prepare each key according to the target's configured output case. Results preserve
-/// the order of `storage_keys` and contain `None` for keys that are not present in the database.
+/// the order of `storage_keys` and contain `None` for missing keys. An unreadable row fails the batch.
 pub async fn epg_query_channels_by_storage_key(
     file_locks: &FileLockManager,
     epg_path: &Path,
     storage_keys: Vec<Arc<str>>,
 ) -> Result<Vec<(Arc<str>, Option<EpgChannel>)>, TuliproxError> {
+    map_epg_channels_by_storage_key(file_locks, epg_path, storage_keys, |key, result| {
+        result.map(|channel| (key, channel))
+    })
+    .await
+}
+
+type EpgChannelQueryResult = Result<Option<EpgChannel>, TuliproxError>;
+
+/// Reports missing and unreadable rows per key. A failure to open the database still fails the batch.
+pub(crate) async fn epg_query_channel_results_by_storage_key(
+    file_locks: &FileLockManager,
+    epg_path: &Path,
+    storage_keys: Vec<Arc<str>>,
+) -> Result<Vec<(Arc<str>, EpgChannelQueryResult)>, TuliproxError> {
+    map_epg_channels_by_storage_key(file_locks, epg_path, storage_keys, |key, result| Ok((key, result))).await
+}
+
+async fn map_epg_channels_by_storage_key<T: Send + 'static>(
+    file_locks: &FileLockManager,
+    epg_path: &Path,
+    storage_keys: Vec<Arc<str>>,
+    map_row: impl Fn(Arc<str>, EpgChannelQueryResult) -> Result<T, TuliproxError> + Send + 'static,
+) -> Result<Vec<T>, TuliproxError> {
     let file_lock = file_locks.read_lock(epg_path).await;
     let epg_path = epg_path.to_path_buf();
 
@@ -285,13 +343,14 @@ pub async fn epg_query_channels_by_storage_key(
         let mut query = BPlusTreeQuery::<Arc<str>, EpgChannel>::try_new(&epg_path)
             .map_err(|e| cant_open_result!(RepositoryEpg, "epg", &epg_path, e))?;
 
-        let mut results = Vec::with_capacity(storage_keys.len());
-        for storage_key in &storage_keys {
-            let channel =
-                query.query(storage_key).map_err(|e| cant_query_result!(RepositoryEpg, "epg", &epg_path, e))?;
-            results.push((Arc::clone(storage_key), channel));
-        }
-        Ok(results)
+        storage_keys
+            .into_iter()
+            .map(|storage_key| {
+                let result =
+                    query.query(&storage_key).map_err(|e| cant_query_result!(RepositoryEpg, "epg", &epg_path, e));
+                map_row(storage_key, result)
+            })
+            .collect()
     })
     .await
     .map_err(|e| TuliproxError::RepositoryEpg(format!("epg query task panicked: {e}")))?
@@ -300,12 +359,13 @@ pub async fn epg_query_channels_by_storage_key(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::BPlusTree;
+    use crate::{xtream_get_file_path, BPlusTree};
     use arc_swap::ArcSwapOption;
     use shared::{
         error::ErrorKind,
         model::{
-            EpgCategory, EpgChannel, EpgProgramme, PlaylistItem, PlaylistItemHeader, ProcessingOrder, XtreamCluster,
+            EpgCategory, EpgChannel, EpgProgramme, PlaylistItem, PlaylistItemHeader, ProcessingOrder, StreamProperties,
+            VirtualId, VodMovieIds, XtreamCluster,
         },
         utils::Internable,
     };
@@ -383,6 +443,29 @@ mod tests {
         assert!(results[2].1.is_none());
     }
 
+    #[tokio::test]
+    async fn epg_query_channel_results_distinguish_unreadable_missing_and_found_rows() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("epg.db");
+        let locks = FileLockManager::new();
+        let channel = EpgChannel::new("healthy".intern());
+        let mut tree = BPlusTree::<Arc<str>, serde_json::Value>::new();
+        tree.insert("unreadable".intern(), serde_json::Value::Bool(false));
+        tree.insert(channel.id.clone(), serde_json::to_value(&channel).unwrap());
+        tree.store(&path).unwrap();
+
+        let keys = vec!["unreadable".intern(), "missing".intern(), channel.id.clone()];
+        let rows = epg_query_channel_results_by_storage_key(&locks, &path, keys.clone()).await.unwrap();
+        assert!(rows.iter().map(|(key, _)| key).eq(&keys));
+        assert!(rows[0].1.is_err());
+        assert!(matches!(rows[1].1, Ok(None)));
+        assert!(matches!(&rows[2].1, Ok(Some(found)) if found.id == channel.id));
+        assert!(epg_query_channels_by_storage_key(&locks, &path, keys.clone()).await.is_err());
+        assert!(epg_query_channel_results_by_storage_key(&locks, &path.with_file_name("absent.db"), keys)
+            .await
+            .is_err());
+    }
+
     fn epg_with_channels(ids: &[&str]) -> Epg {
         Epg {
             priority: 0,
@@ -402,6 +485,241 @@ mod tests {
             channel_sources: None,
             input_name: None,
         }
+    }
+
+    #[tokio::test]
+    async fn vod_catchup_is_scoped_to_the_xtream_view_and_recomputed_on_refresh() {
+        use shared::model::{EpgEpisodeNum, PlaylistItemType, VideoStreamProperties};
+        let mut guide = epg_with_channels(&["Festival", "ordinary"]);
+        for channel in &mut guide.children {
+            let p = &mut Arc::make_mut(channel).programmes[0];
+            p.episode_nums
+                .push(EpgEpisodeNum { system: Some("themoviedb.org".intern()), value: "movie/1356670".intern() });
+            p.catchup_id = Some("original".intern());
+        }
+        let mut target = target_with_m3u_and_xtream();
+        let options = &mut target.options.get_or_insert_with(Default::default).epg_output;
+        options.lowercase_ids = true;
+        options.vod_catchup.insert("festival".into(), std::num::NonZeroU16::new(7).unwrap());
+        let movies = PlaylistGroup {
+            id: 2,
+            title: "VOD".intern(),
+            xtream_cluster: XtreamCluster::Video,
+            channels: [(17, 1), (8, 2)]
+                .map(|(vid, ordinal)| PlaylistItem {
+                    header: PlaylistItemHeader {
+                        virtual_id: VirtualId::new(vid),
+                        source_ordinal: ordinal,
+                        item_type: PlaylistItemType::Video,
+                        xtream_cluster: XtreamCluster::Video,
+                        additional_properties: Some(StreamProperties::Video(Box::new(VideoStreamProperties {
+                            tmdb: Some(1_356_670),
+                            ..Default::default()
+                        }))),
+                        ..Default::default()
+                    },
+                })
+                .into(),
+        };
+        let pl = [movies];
+        let m3u = GuidePublication::Provider.project(&guide, &target, &pl).await.unwrap();
+        let xc = GuidePublication::XtreamOutputOnly.project(&guide, &target, &pl).await.unwrap();
+        let removed = GuidePublication::XtreamOutputOnly.project(&xc, &target, &[]).await.unwrap();
+        assert_eq!(
+            xc.children[0].programmes[0].vod_movie_ids.as_ref().unwrap().as_slice(),
+            [17, 8].map(VirtualId::new)
+        );
+        assert!(xc.children[0].programmes[0].catchup_id.is_none());
+        assert!(removed.children[0].programmes[0].vod_movie_ids.is_none());
+        assert!(Arc::ptr_eq(&m3u.children[0], &guide.children[0]));
+        assert_eq!(guide.children[0].programmes[0].catchup_id.as_deref(), Some("original"));
+        assert!(Arc::ptr_eq(&xc.children[1], &guide.children[1]));
+
+        // The conflict must survive to the Xtream user, but the same target's M3U
+        // guide still backfills one provider row in priority order.
+        let rows = &mut Arc::make_mut(&mut guide.children[0]).programmes;
+        let mut other = rows[0].clone();
+        other.episode_nums[0].value = "movie/71".intern();
+        other.desc = Some("lower-priority description".intern());
+        rows.push(other);
+        let m3u = GuidePublication::Provider.project(&guide, &target, &pl).await.unwrap();
+        let xc = GuidePublication::XtreamOutputOnly.project(&guide, &target, &pl).await.unwrap();
+        let provider = &m3u.children[0].programmes;
+        assert_eq!(provider.len(), 1);
+        assert_eq!(provider[0].tmdb_movie_id(), Some(1_356_670));
+        assert_eq!(provider[0].catchup_id.as_deref(), Some("original"));
+        assert_eq!(provider[0].desc.as_deref(), Some("lower-priority description"));
+        assert_eq!(xc.children[0].programmes.len(), 2);
+        assert_eq!(xc.children[0].programmes[1].tmdb_movie_id(), Some(71));
+    }
+
+    #[tokio::test]
+    async fn vod_catchup_ordinary_refresh_links_the_retained_cluster_but_not_a_cleared_one() {
+        use crate::{
+            persist_playlist, persist_playlist_views, test_config::app_config_in, TargetPlaylistPersistOptions,
+        };
+        use shared::model::{ClusterFlags, EpgEpisodeNum, PlaylistItemType, VideoStreamProperties};
+        let tmp = TempDir::new().unwrap();
+        let app = app_config_in(tmp.path());
+        let mut target = target_with_m3u_and_xtream();
+        target.output.retain(|output| matches!(output, TargetOutput::Xtream(_)));
+        target
+            .options
+            .get_or_insert_with(Default::default)
+            .epg_output
+            .vod_catchup
+            .insert("festival".into(), 7u16.try_into().unwrap());
+        let mut guide = epg_with_channels(&["festival"]);
+        Arc::make_mut(&mut guide.children[0]).programmes[0]
+            .episode_nums
+            .push(EpgEpisodeNum { system: Some("themoviedb.org".intern()), value: "movie/42".intern() });
+        let mut movies =
+            PlaylistGroup { id: 2, title: "Movies".intern(), xtream_cluster: XtreamCluster::Video, channels: vec![] };
+        for (provider_id, edition) in [("101", "first"), ("202", "second")] {
+            let mut header = PlaylistItemHeader {
+                id: provider_id.intern(),
+                name: edition.intern(),
+                input_name: "movies".intern(),
+                group: movies.title.clone(),
+                url: format!("http://example.invalid/{edition}.mp4").intern(),
+                xtream_cluster: XtreamCluster::Video,
+                item_type: PlaylistItemType::Video,
+                additional_properties: Some(StreamProperties::Video(Box::new(VideoStreamProperties {
+                    tmdb: Some(42),
+                    ..Default::default()
+                }))),
+                ..Default::default()
+            };
+            header.gen_uuid();
+            movies.channels.push(PlaylistItem { header });
+        }
+        let mut groups = [live_group("Live", &[(1, "festival")]), movies];
+        let storage = xtream_get_storage_path(&app.config.load(), &target.name).unwrap();
+        let path = xtream_get_epg_file_path_for_target(&storage);
+        let vod_path = xtream_get_file_path(&storage, XtreamCluster::Video);
+        persist_playlist(&app, &mut groups, Some(&guide), &target, None, TargetPlaylistPersistOptions::default())
+            .await
+            .unwrap();
+        // The base still contains a film even on a live-only Xtream update. In the
+        // Xtream view A, B, A publishes B, A: the last row for A owns its ordinal.
+        let mut base = groups.clone();
+        base[1].channels.truncate(1);
+        let first = groups[1].channels[0].clone();
+        let order = [groups[1].channels[1].header.virtual_id, first.header.virtual_id];
+        assert!(order[0] > order[1]);
+        groups[1].channels.push(first);
+        let clear = TargetPlaylistPersistOptions { accepted_empty_clusters: ClusterFlags::Vod, ..Default::default() };
+        let replace = TargetPlaylistPersistOptions { replace_target_contents: true, ..Default::default() };
+        for (count, options, linked) in [
+            (2, TargetPlaylistPersistOptions::default(), true),
+            (1, TargetPlaylistPersistOptions::default(), true),
+            (1, clear, false),
+            (2, replace.clone(), true),
+            (1, replace, false),
+        ] {
+            persist_playlist_views(&app, &mut base, Some(&mut groups[..count]), Some(&guide), &target, None, options)
+                .await
+                .unwrap();
+            let rows =
+                epg_query_channels_by_storage_key(&app.file_locks, &path, vec!["festival".intern()]).await.unwrap();
+            let links = rows[0].1.as_ref().unwrap().programmes[0].vod_movie_ids.as_ref();
+            let mut published = Vec::new();
+            crate::visit_xtream_cluster_entries(
+                &vod_path,
+                &crate::get_file_path_for_db_index(&vod_path),
+                XtreamCluster::Video,
+                |key, _| {
+                    published.push(VirtualId::new(key));
+                    true
+                },
+            )
+            .unwrap();
+            assert_eq!(published.as_slice(), if linked { order.as_slice() } else { &[] });
+            assert_eq!(links.map(VodMovieIds::as_slice), linked.then_some(published.as_slice()));
+        }
+    }
+
+    #[tokio::test]
+    async fn vod_catchup_retained_catalogue_skips_unreadable_movies_but_not_open_errors() {
+        use shared::model::{EpgEpisodeNum, PlaylistItemType, VideoStreamProperties};
+        let tmp = TempDir::new().unwrap();
+        let cfg = Config { storage_dir: tmp.path().to_string_lossy().into_owned(), ..Default::default() };
+        let mut target = target_with_m3u_and_xtream();
+        target
+            .options
+            .get_or_insert_with(Default::default)
+            .epg_output
+            .vod_catchup
+            .insert("festival".into(), 7u16.try_into().unwrap());
+        let storage = crate::ensure_xtream_storage_path(&cfg, &target.name).await.unwrap();
+        let vod_path = xtream_get_file_path(&storage, XtreamCluster::Video);
+        let mut tree = BPlusTree::<u32, serde_json::Value>::new();
+        for (vid, tmdb) in [(10, 42), (30, 71)] {
+            let mut movie = crate::test_config::xtream_playlist_item(vid);
+            movie.xtream_cluster = XtreamCluster::Video;
+            movie.item_type = PlaylistItemType::Video;
+            movie.additional_properties = Some(StreamProperties::Video(Box::new(VideoStreamProperties {
+                tmdb: Some(tmdb),
+                ..Default::default()
+            })));
+            tree.insert(vid, serde_json::to_value(movie).unwrap());
+        }
+        tree.insert(20, serde_json::Value::Bool(false)); // not an XtreamPlaylistItem
+        tree.store_with_index(&vod_path, |_| 0u32).unwrap();
+
+        let mut guide = epg_with_channels(&["festival", "ordinary"]);
+        Arc::make_mut(&mut guide.children[0]).programmes = [42, 71]
+            .into_iter()
+            .enumerate()
+            .map(|(i, id)| {
+                let start = i64::try_from(i).unwrap() * 60;
+                let mut p = EpgProgramme::new(start, start + 60, "festival".intern());
+                p.episode_nums.push(EpgEpisodeNum {
+                    system: Some("themoviedb.org".intern()),
+                    value: format!("movie/{id}").into(),
+                });
+                p
+            })
+            .collect();
+        let locks = FileLockManager::new();
+        let root = crate::get_target_storage_path(&cfg, &target.name).unwrap();
+        let write_guide = |view, replace_empty| {
+            epg_write_for_target_tracked(
+                &cfg,
+                &locks,
+                &target,
+                &root,
+                Some(&guide),
+                &target.output[1],
+                view,
+                replace_empty,
+                None,
+            )
+        };
+        let epg_path = xtream_get_epg_file_path_for_target(&storage);
+        let stored_links = || async {
+            let rows =
+                epg_query_channels_by_storage_key(&locks, &epg_path, vec!["festival".intern(), "ordinary".intern()])
+                    .await
+                    .unwrap();
+            assert!(rows[1].1.is_some());
+            rows[0].1.as_ref().unwrap().programmes.iter().map(|p| p.vod_movie_ids.clone()).collect::<Vec<_>>()
+        };
+        write_guide(None, ClusterFlags::empty()).await.unwrap();
+        let retained = [Some(VodMovieIds::One(VirtualId::new(10))), Some(VodMovieIds::One(VirtualId::new(30)))];
+        assert_eq!(stored_links().await, retained);
+        // An open failure keeps the last guide. Only a refresh that actually retains Video
+        // needs this DB; both an authorized clear and fresh unidentifiable movies must ignore it.
+        std::fs::write(&vod_path, b"not a database").unwrap();
+        assert!(write_guide(None, ClusterFlags::empty()).await.is_err());
+        assert_eq!(stored_links().await, retained);
+        write_guide(None, ClusterFlags::Vod).await.unwrap();
+        assert_eq!(stored_links().await, [None, None]);
+        let mut unlinked = live_group("Mixed", &[(1, "festival")]);
+        unlinked.channels[0].header.xtream_cluster = XtreamCluster::Video;
+        unlinked.channels[0].header.item_type = PlaylistItemType::Video;
+        write_guide(Some(std::slice::from_ref(&unlinked)), ClusterFlags::empty()).await.unwrap();
+        assert_eq!(stored_links().await, [None, None]);
     }
 
     fn live_group(title: &str, channels: &[(u32, &str)]) -> PlaylistGroup {

@@ -32,6 +32,9 @@ pub mod update_guard;
 mod update_quality;
 pub mod update_task;
 pub mod user_api_request;
+mod vod_catalogue;
+mod vod_guide;
+pub mod vod_replay;
 pub mod xtream_response;
 
 pub use self::{
@@ -39,6 +42,6 @@ pub use self::{
     http_clients::*, input_source::*, maintenance::*, mapping::*, messaging::*, notification::*, overrides::*,
     playback::*, playlist_filter::*, playlist_key::*, provider::*, proxy_redirect::*, stalker_record::*,
     stream_error::*, stream_history::*, target_bouquet::*, update_guard::*, update_quality::*, update_task::*,
-    xmltv::*, xtream::*,
+    vod_catalogue::VodCatalogueSources, vod_guide::PublishedMovieEditions, xmltv::*, xtream::*,
 };
 pub use shared::model::xtream_const::*;

@@ -1,6 +1,6 @@
 use super::{
     merge::{normalize_channel_programmes, EPG_DISK_BATCH_SIZE},
-    EpgMergeAccumulator, TempFileGuard,
+    EpgMergeAccumulator, PreserveProgrammeRows, TempFileGuard,
 };
 use serde::{Deserialize, Serialize};
 use shared::{model::EpgChannel, utils::Internable};
@@ -23,7 +23,13 @@ impl EpgMergeAccumulator {
     ///
     /// Panics if `source_order` exceeds `u32`, which would mean four billion
     /// sources in one import.
-    pub fn finish_into_disk(self, path: PathBuf, source_priority: i16, source_order: u32) -> io::Result<DiskEpgSource> {
+    pub fn finish_into_disk(
+        self,
+        path: PathBuf,
+        source_priority: i16,
+        source_order: u32,
+        preserve_rows: PreserveProgrammeRows<'_>,
+    ) -> io::Result<DiskEpgSource> {
         // Fresh tree at the temp path. `store` creates the file; the
         // subsequent updater opens it for batched writes.
         BPlusTree::<EpgDiskChannelKey, EpgChannel>::new()
@@ -39,13 +45,13 @@ impl EpgMergeAccumulator {
             .map_err(|e| io::Error::other(format!("open temp EPG tree: {e}")))?;
         updater.set_flush_policy(FlushPolicy::Batch);
 
-        let EpgMergeAccumulator { attributes, channels, dummy_policies: _ } = self;
+        let EpgMergeAccumulator { attributes, channels, .. } = self;
         let total = channels.len();
         let mut batch: Vec<(EpgDiskChannelKey, EpgChannel)> = Vec::with_capacity(EPG_DISK_BATCH_SIZE);
         let mut written = 0usize;
 
         for (_, mut acc) in channels {
-            normalize_channel_programmes(&mut acc);
+            normalize_channel_programmes(&mut acc, preserve_rows);
             let folded = with_folded_epg_id(&acc.channel.id, |folded| folded.intern());
             batch.push((
                 EpgDiskChannelKey {

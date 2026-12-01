@@ -233,6 +233,7 @@ struct Publication {
     directory: TempDir,
     context: Arc<PlaylistProcessingContext<shared::model::NoopSink>>,
     target: ConfigTarget,
+    overrides: Arc<TargetOverrideSet>,
     tmdb_client: reqwest::Client,
 }
 
@@ -245,6 +246,7 @@ impl Publication {
             directory,
             context: Arc::new(context),
             target: ConfigTarget::from(dto),
+            overrides: Arc::new(TargetOverrideSet::empty(None)),
             tmdb_client: server.tmdb_client.clone(),
         }
     }
@@ -277,7 +279,7 @@ impl Publication {
             accepted_empty_clusters: ClusterFlags::empty(),
             library_empty: tuliprox_repository::LibraryEmptyPublication::None,
             analytics_input: TargetAnalyticsInput::default(),
-            overrides: Arc::new(crate::processor::playlist::overrides::TargetOverrideSet::empty(None)),
+            overrides: Arc::clone(&self.overrides),
         };
         let (result, errors, _) = tokio::time::timeout(
             Duration::from_secs(5),
@@ -376,6 +378,55 @@ impl Publication {
             .filter(|(path, _)| path.extension().is_some_and(|ext| ext == "strm"))
             .map(|(_, body)| String::from_utf8(body).unwrap())
             .collect()
+    }
+}
+
+#[tokio::test]
+async fn published_guide_id_respects_explicit_edits_in_both_curated_views() {
+    use shared::model::{FieldDelta, ItemOverride};
+    let server = DiscoveryServer::start().await;
+    let mut run = Publication::new(&server, &target("full", false, true));
+    run.target.favourites = Some(vec![ConfigFavourites {
+        cluster: XtreamCluster::Live,
+        group: "Favourites".into(),
+        filter: get_filter(r#"Group = "Live""#, None).unwrap(),
+        match_as_ascii: false,
+    }]);
+    let mut groups = catalog();
+    let live = &mut groups[0].channels[0];
+    live.header.epg_channel_id = Some("Fixture.LIVE".intern());
+    let mut manual = live.clone();
+    manual.header.id = "102".intern();
+    manual.header.uuid = hash_string("manual");
+    manual.header.name = "Manual".intern();
+    manual.header.title = "Manual".intern();
+    manual.header.url = "http://media.invalid/102.ts".intern();
+    // The target fixed only a logo on Live. Both it and its favourite must still adopt the guide ID.
+    run.overrides.target_locked().extend([
+        (live.header.uuid, Arc::new(ItemOverride { logo: FieldDelta::Set("manual.png".into()), ..Default::default() })),
+        (
+            manual.header.uuid,
+            Arc::new(ItemOverride { epg_channel_id: FieldDelta::Set("Fixture.LIVE".into()), ..Default::default() }),
+        ),
+    ]);
+    groups[0].channels.push(manual);
+    run.publish_catalog(groups).await.unwrap();
+
+    let xtream = run.xtream_rows().await;
+    let base = load_m3u_target_storage(&run.context.config, &run.target).await.unwrap();
+    assert!(xtream.iter().any(|row| row.group.as_ref() == "TMDB Movies"));
+    assert!(base.iter().all(|(_, row)| row.group.as_ref() != "TMDB Movies"));
+    for group in ["Live", "Favourites"] {
+        for (name, spelling) in [("Live", "fixture.live"), ("Manual", "Fixture.LIVE")] {
+            let m3u = base
+                .iter()
+                .map(|(_, row)| row)
+                .find(|row| row.group.as_ref() == group && row.name.as_ref() == name)
+                .unwrap();
+            let xc = xtream.iter().find(|row| row.group.as_ref() == group && row.name.as_ref() == name).unwrap();
+            assert_eq!(m3u.epg_channel_id.as_deref(), Some(spelling), "M3U {group}/{name}");
+            assert_eq!(xc.epg_channel_id.as_deref(), Some(spelling), "Xtream {group}/{name}");
+        }
     }
 }
 

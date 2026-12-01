@@ -35,7 +35,7 @@ impl ConfigTargetShareLiveStreams {
     pub fn is_empty(&self) -> bool { !self.hls && !self.mpeg_ts }
 }
 
-/// Controls optional canonicalization of EPG data emitted for a target.
+/// Controls EPG data emitted for a target.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct EpgOutputOptions {
@@ -50,6 +50,9 @@ pub struct EpgOutputOptions {
     /// guide's exact `<channel id>` spelling.
     #[serde(default = "default_as_true", skip_serializing_if = "is_true")]
     pub adopt_guide_id_case: bool,
+    /// Xtream guide channel ID -> archive window in days. Only these channels use the VOD catalogue for replay.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub vod_catchup: std::collections::BTreeMap<String, std::num::NonZeroU16>,
 }
 
 impl Default for EpgOutputOptions {
@@ -59,16 +62,18 @@ impl Default for EpgOutputOptions {
             lowercase_ids: false,
             lowercase_xmltv_display_names: false,
             adopt_guide_id_case: true,
+            vod_catchup: Default::default(),
         }
     }
 }
 
 impl EpgOutputOptions {
-    pub const fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         !self.clear_invalid_ids
             && !self.lowercase_ids
             && !self.lowercase_xmltv_display_names
             && self.adopt_guide_id_case
+            && self.vod_catchup.is_empty()
     }
 }
 

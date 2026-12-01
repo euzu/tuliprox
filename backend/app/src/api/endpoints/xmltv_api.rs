@@ -10,14 +10,14 @@ use crate::{
     },
     auth::Fingerprint,
     model::{
-        ApiProxyServerInfo, Config, ConfigTarget, ProxyUserCredentials, EPG_ATTRIB_ID, EPG_ATTRIB_LANG, EPG_ATTRIB_SRC,
-        EPG_ATTRIB_SYSTEM, EPG_TAG_CATEGORY, EPG_TAG_CHANNEL, EPG_TAG_EPISODE_NUM, EPG_TAG_ICON, EPG_TAG_LIVE,
-        EPG_TAG_NEW, EPG_TAG_SUB_TITLE,
+        ApiProxyServerInfo, Config, ConfigTarget, ProxyUserCredentials, VodCatchupChannel, EPG_ATTRIB_ID,
+        EPG_ATTRIB_LANG, EPG_ATTRIB_SRC, EPG_ATTRIB_SYSTEM, EPG_TAG_CATEGORY, EPG_TAG_CHANNEL, EPG_TAG_EPISODE_NUM,
+        EPG_TAG_ICON, EPG_TAG_LIVE, EPG_TAG_NEW, EPG_TAG_SUB_TITLE,
     },
     repository::{
-        epg_query_channels_by_storage_key, get_file_path_for_db_index, get_target_storage_path,
-        m3u_get_epg_file_path_for_target, open_playlist_reader, storage_const, xtream_get_epg_file_path_for_target,
-        xtream_get_storage_path, BPlusTreeQuery, XML_PREAMBLE,
+        epg_query_channel_by_storage_key, epg_query_channels_by_storage_key, get_file_path_for_db_index,
+        get_target_storage_path, m3u_get_epg_file_path_for_target, open_playlist_reader, storage_const,
+        xtream_get_epg_file_path_for_target, xtream_get_storage_path, VodCatchupGuide, VodChannelArchive, XML_PREAMBLE,
     },
     utils,
     utils::{
@@ -133,20 +133,6 @@ pub(in crate::api) fn get_epg_path_for_target_by_type(
             None
         }
         TargetType::Strm | TargetType::HdHomeRun | TargetType::Plugin => None,
-    }
-}
-
-pub async fn serve_epg(
-    app_state: &Arc<AppState>,
-    epg_path: &Path,
-    user: &ProxyUserCredentials,
-    target: &Arc<ConfigTarget>,
-    limit: Option<u32>,
-) -> axum::response::Response {
-    if file_exists_async(epg_path).await {
-        serve_epg_with_rewrites(app_state, epg_path, user, target, limit).await
-    } else {
-        get_empty_epg_response()
     }
 }
 
@@ -362,8 +348,9 @@ impl EpgIconOutput<'_> {
 }
 
 #[allow(clippy::too_many_lines)]
-async fn serve_epg_with_rewrites(
+async fn serve_epg(
     app_state: &Arc<AppState>,
+    output: TargetType,
     epg_path: &Path,
     user: &ProxyUserCredentials,
     target: &Arc<ConfigTarget>,
@@ -399,6 +386,18 @@ async fn serve_epg_with_rewrites(
         crate::api::endpoints::user_visibility::collect_visible_epg_channel_ids(&app_state.app_config, target, user)
             .await;
 
+    let vod_guide = if output == TargetType::Xtream {
+        VodCatchupGuide::for_xmltv(
+            &app_state.app_config,
+            &app_state.playlists,
+            target,
+            user,
+            chrono::Utc::now().timestamp(),
+        )
+        .await
+    } else {
+        VodCatchupGuide::default()
+    };
     let bg_lock = app_state.app_config.file_locks.read_lock(epg_path).await;
     let epg_path = epg_path.to_path_buf();
     let (channel_tx, mut channel_rx) = mpsc::channel::<Result<EpgChannel, String>>(256);
@@ -505,6 +504,7 @@ async fn serve_epg_with_rewrites(
                 let elem = BytesEnd::new(EPG_TAG_CHANNEL);
                 continue_on_err!(writer.write_event_async(Event::End(elem)).await);
 
+                let vod_archive = vod_guide.archive(&channel);
                 for programme in programmes {
                     let mut elem = BytesStart::new("programme");
                     let (user_start, user_stop) = (programme.start, programme.stop);
@@ -517,7 +517,11 @@ async fn serve_epg_with_rewrites(
                         format_xmltv_time_utc(user_stop, &epg_processing_options.time_shift).as_str(),
                     ));
                     elem.push_attribute(("channel", channel.id.as_ref()));
-                    if let Some(catchup_id) = programme.catchup_id.as_ref() {
+                    if let Some(archive) = &vod_archive {
+                        if archive.has(programme) {
+                            elem.push_attribute(("catchup-id", programme.start.to_string().as_str()));
+                        }
+                    } else if let Some(catchup_id) = programme.catchup_id.as_ref() {
                         elem.push_attribute(("catchup-id", catchup_id.as_ref()));
                     }
                     continue_on_err!(writer.write_event_async(Event::Start(elem)).await);
@@ -567,43 +571,6 @@ async fn serve_epg_with_rewrites(
     try_unwrap_body!(axum::response::Response::builder()
         .header(axum::http::header::CONTENT_TYPE, mime::TEXT_XML.to_string())
         .body(axum::body::Body::from_stream(coalesce_byte_stream(body_stream))))
-}
-
-/// Looks up an EPG channel by its exact, target-output-case storage key.
-async fn get_epg_channel_by_storage_key(
-    app_state: &Arc<AppState>,
-    storage_key: &Arc<str>,
-    epg_path: &Path,
-) -> Option<EpgChannel> {
-    let file_lock = app_state.app_config.file_locks.read_lock(epg_path).await;
-    let epg_path = epg_path.to_path_buf();
-    let storage_key = Arc::clone(storage_key);
-
-    match task::spawn_blocking(move || -> Option<EpgChannel> {
-        let _guard = file_lock;
-        match BPlusTreeQuery::<Arc<str>, EpgChannel>::try_new(&epg_path) {
-            Ok(mut query) => match query.query(&storage_key) {
-                Ok(Some(item)) => Some(item),
-                Ok(None) => None,
-                Err(err) => {
-                    error!("Failed to query db file {}: {err}", epg_path.display());
-                    None
-                }
-            },
-            Err(err) => {
-                error!("Failed to read db file {}: {err}", epg_path.display());
-                None
-            }
-        }
-    })
-    .await
-    {
-        Ok(result) => result,
-        Err(err) => {
-            error!("Failed to run epg query task: {err}");
-            None
-        }
-    }
 }
 
 fn format_xmltv_time(ts: i64) -> String {
@@ -658,14 +625,26 @@ fn format_epg_timeshift_strings(
     }
 }
 
+#[derive(Clone, Copy)]
+enum ProgrammeArchive<'a> {
+    Provider(Option<u8>),
+    Vod(&'a VodChannelArchive),
+}
+
 fn from_programme(
     stream_id: &Arc<str>,
     epg_id: &Arc<str>,
     programme: &EpgProgramme,
     epg_processing_options: &EpgProcessingOptions,
-    has_archive: bool,
+    archive: ProgrammeArchive<'_>,
 ) -> ShortEpgDto {
-    let (start_str, end_str, start_ts, stop_ts) = get_applied_epg_timeshift(programme, epg_processing_options);
+    let (start_str, end_str, display_start, display_stop) =
+        get_applied_epg_timeshift(programme, epg_processing_options);
+    let (start_ts, stop_ts, has_archive) = match archive {
+        ProgrammeArchive::Provider(flag) => (display_start, display_stop, flag),
+        // Numeric VOD replay keys identify source airings; only the strings use the user's clock.
+        ProgrammeArchive::Vod(vod) => (programme.start, programme.stop, Some(u8::from(vod.has(programme)))),
+    };
 
     ShortEpgDto {
         id: Arc::clone(stream_id),
@@ -680,61 +659,45 @@ fn from_programme(
         stop_timestamp: stop_ts.to_string(),
         stream_id: Arc::clone(stream_id),
         now_playing: None,
-        has_archive: has_archive.then_some(1),
+        has_archive,
     }
+}
+
+pub(super) enum VodEpgListing {
+    Short,
+    CatchupTable,
+}
+
+/// The two provider listings use different metadata; VOD resolves the same channel for either listing.
+pub(super) enum LocalGuideArchive {
+    ProviderShort(bool),
+    ProviderTable(Option<u32>),
+    Vod { channel: VodCatchupChannel, requested_vid: u32, listing: VodEpgListing },
 }
 
 const DEFAULT_SHORT_EPG_LIMIT: u32 = 4;
 
-#[allow(clippy::too_many_arguments)]
-pub async fn serve_short_epg(
-    app_state: &Arc<AppState>,
-    epg_path: &Path,
-    user: &ProxyUserCredentials,
-    target: &Arc<ConfigTarget>,
-    channel_id: &Arc<str>,
-    stream_id: Arc<str>,
-    limit: u32,
-    has_archive: bool,
-) -> axum::response::Response {
-    let output_case = target.epg_id_case();
-    let storage_key = canonicalize_output_epg_id(channel_id, output_case);
-    let response_channel_id = Arc::clone(&storage_key);
-    let short_epg = {
-        // It seems provider set limit to 4 if it is undefined oor 0.
-        let limit = if limit > 0 { limit } else { DEFAULT_SHORT_EPG_LIMIT };
-        if file_exists_async(epg_path).await {
-            if let Some(epg_channel) = get_epg_channel_by_storage_key(app_state, &storage_key, epg_path).await {
-                let epg_processing_options = get_epg_processing_options(&app_state.app_config, user, target);
-                ShortEpgResultDto {
-                    epg_listings: epg_channel
-                        .get_programme_with_limit(limit)
-                        .iter()
-                        .map(|p| {
-                            from_programme(&stream_id, &response_channel_id, p, &epg_processing_options, has_archive)
-                        })
-                        .collect(),
-                }
-            } else {
-                ShortEpgResultDto::default()
-            }
-        } else {
-            ShortEpgResultDto::default()
-        }
-    };
-
-    match serde_json::to_string(&short_epg) {
-        Ok(json) => {
-            (axum::http::StatusCode::OK, [(axum::http::header::CONTENT_TYPE, mime::APPLICATION_JSON.to_string())], json)
-                .into_response()
-        }
-        Err(_) => internal_server_error!(),
-    }
+fn build_short_epg(
+    programmes: Vec<&EpgProgramme>,
+    stream_id: &Arc<str>,
+    epg_id: &Arc<str>,
+    options: &EpgProcessingOptions,
+    archive: ProgrammeArchive<'_>,
+) -> ShortEpgResultDto {
+    ShortEpgResultDto::new(
+        programmes.into_iter().map(|p| from_programme(stream_id, epg_id, p, options, archive)).collect(),
+    )
 }
 
 /// Entry cap of the catch-up table when the client sends no `limit` (Xtream panels cap at 1000).
 const DEFAULT_CATCHUP_TABLE_LIMIT: u32 = 1000;
 const SECONDS_PER_DAY: i64 = 86_400;
+
+#[derive(Clone, Copy)]
+enum TableArchive<'a> {
+    Provider(Option<u32>),
+    Vod(&'a VodChannelArchive),
+}
 
 /// Builds the `get_simple_data_table` listing of one channel from the local EPG.
 ///
@@ -748,10 +711,14 @@ fn build_catchup_table(
     stream_id: &Arc<str>,
     epg_id: &Arc<str>,
     epg_processing_options: &EpgProcessingOptions,
-    archive_days: Option<u32>,
+    archive: TableArchive<'_>,
     limit: u32,
     now: i64,
 ) -> ShortEpgResultDto {
+    let archive_days = match archive {
+        TableArchive::Provider(days) => days,
+        TableArchive::Vod(vod) => vod.effective_days().map(u32::from),
+    };
     let limit = if limit > 0 { limit } else { DEFAULT_CATCHUP_TABLE_LIMIT };
     let archive_from = archive_days.filter(|days| *days > 0).map(|days| now - i64::from(days) * SECONDS_PER_DAY);
     // The archive window starts inclusive. Without an archive only programmes with
@@ -763,18 +730,24 @@ fn build_catchup_table(
             .into_iter()
             .map(|programme| {
                 let (start, stop) = get_source_epg_timestamps(programme);
-                let mut entry = from_programme(stream_id, epg_id, programme, epg_processing_options, false);
+                let flags = match archive {
+                    TableArchive::Provider(_) => {
+                        ProgrammeArchive::Provider(Some(u8::from(archive_from.is_some() && stop <= now)))
+                    }
+                    TableArchive::Vod(vod) => ProgrammeArchive::Vod(vod),
+                };
+                let mut entry = from_programme(stream_id, epg_id, programme, epg_processing_options, flags);
                 entry.now_playing = Some(u8::from(start <= now && now < stop));
-                entry.has_archive = Some(u8::from(archive_from.is_some() && stop <= now));
                 entry
             })
             .collect(),
     )
 }
 
-/// Serves `get_simple_data_table` from the local EPG database of the target.
+/// Serves an Xtream listing from the local guide. The response keeps the playlist's ID even
+/// when VOD replay reads the guide under a different spelling.
 #[allow(clippy::too_many_arguments)]
-pub async fn serve_catchup_table(
+pub(super) async fn serve_local_epg(
     app_state: &Arc<AppState>,
     epg_path: &Path,
     user: &ProxyUserCredentials,
@@ -782,22 +755,80 @@ pub async fn serve_catchup_table(
     channel_id: &Arc<str>,
     stream_id: &Arc<str>,
     limit: u32,
-    archive_days: Option<u32>,
+    archive: LocalGuideArchive,
 ) -> axum::response::Response {
-    let storage_key = canonicalize_output_epg_id(channel_id, target.epg_id_case());
-    let table = match get_epg_channel_by_storage_key(app_state, &storage_key, epg_path).await {
-        Some(epg_channel) => build_catchup_table(
-            &epg_channel,
-            stream_id,
-            &storage_key,
-            &get_epg_processing_options(&app_state.app_config, user, target),
-            archive_days,
-            limit,
-            chrono::Utc::now().timestamp(),
-        ),
-        None => ShortEpgResultDto::default(),
+    let epg_id = canonicalize_output_epg_id(channel_id, target.epg_id_case());
+    let storage_key = match &archive {
+        LocalGuideArchive::Vod { channel, .. } => &channel.guide_id,
+        LocalGuideArchive::ProviderShort(_) | LocalGuideArchive::ProviderTable(_) => &epg_id,
     };
-    match serde_json::to_string(&table) {
+    let short = matches!(
+        archive,
+        LocalGuideArchive::ProviderShort(_) | LocalGuideArchive::Vod { listing: VodEpgListing::Short, .. }
+    );
+    let channel = if short && !file_exists_async(epg_path).await {
+        None
+    } else {
+        match epg_query_channel_by_storage_key(&app_state.app_config.file_locks, epg_path, storage_key).await {
+            Ok(channel) => channel,
+            Err(err) => {
+                error!("{err}");
+                None
+            }
+        }
+    };
+    let listings = if let Some(epg) = channel {
+        let options = get_epg_processing_options(&app_state.app_config, user, target);
+        let now = chrono::Utc::now().timestamp();
+        let short_programmes = || {
+            let limit = if limit > 0 { limit } else { DEFAULT_SHORT_EPG_LIMIT };
+            epg.get_programme_with_limit_at(limit, now)
+        };
+        match archive {
+            LocalGuideArchive::ProviderShort(has_archive) => build_short_epg(
+                short_programmes(),
+                stream_id,
+                &epg_id,
+                &options,
+                ProgrammeArchive::Provider(has_archive.then_some(1)),
+            ),
+            LocalGuideArchive::ProviderTable(days) => {
+                build_catchup_table(&epg, stream_id, &epg_id, &options, TableArchive::Provider(days), limit, now)
+            }
+            LocalGuideArchive::Vod { channel, requested_vid, listing } => {
+                let resolve_archive = |programmes| {
+                    VodChannelArchive::for_user(
+                        &app_state.app_config,
+                        &app_state.playlists,
+                        target,
+                        user,
+                        requested_vid,
+                        programmes,
+                        channel.days,
+                        now,
+                    )
+                };
+                match listing {
+                    VodEpgListing::Short => {
+                        let programmes = short_programmes();
+                        // Only a listed row ending exactly now can be replayed. Check all siblings
+                        // of that start, including those omitted by the listing limit.
+                        let candidates =
+                            if programmes.iter().any(|p| p.stop == now) { epg.programmes.as_slice() } else { &[] };
+                        let vod = resolve_archive(candidates).await;
+                        build_short_epg(programmes, stream_id, &epg_id, &options, ProgrammeArchive::Vod(&vod))
+                    }
+                    VodEpgListing::CatchupTable => {
+                        let vod = resolve_archive(&epg.programmes).await;
+                        build_catchup_table(&epg, stream_id, &epg_id, &options, TableArchive::Vod(&vod), limit, now)
+                    }
+                }
+            }
+        }
+    } else {
+        ShortEpgResultDto::default()
+    };
+    match serde_json::to_string(&listings) {
         Ok(json) => {
             (axum::http::StatusCode::OK, [(axum::http::header::CONTENT_TYPE, mime::APPLICATION_JSON.to_string())], json)
                 .into_response()
@@ -1029,11 +1060,11 @@ async fn xmltv_api(
     }
 
     let config = &app_state.app_config.config.load();
-    let Some(epg_path) = get_epg_path_for_target(config, &target) else {
+    let Some((output, epg_path)) = get_epg_path_and_type_for_target(config, &target) else {
         return get_empty_epg_response();
     };
 
-    serve_epg(app_state, &epg_path, &user, &target, None).await
+    serve_epg(app_state, output, &epg_path, &user, &target, None).await
 }
 
 async fn xmltv_api_get(
@@ -1104,9 +1135,9 @@ mod tests {
     use super::{
         build_catchup_table, decode_xmltv_resource_url, empty_stream_epg_entries, encode_xmltv_resource_url,
         from_programme, get_epg_path_for_target, get_epg_path_for_target_by_type, group_stream_epg_items,
-        prepare_stream_epg_request, rewrite_epg_channel_resource_url, serve_epg, serve_epg_web_ui, serve_short_epg,
+        prepare_stream_epg_request, rewrite_epg_channel_resource_url, serve_epg, serve_epg_web_ui, serve_local_epg,
         serve_stream_epg, stream_epg_api, stream_epg_programmes_for_channel, write_programme_metadata_tags,
-        EpgIconOutput, MAX_STREAM_EPG_CHANNEL_ID_BYTES, MAX_STREAM_EPG_ITEMS,
+        EpgIconOutput, LocalGuideArchive, MAX_STREAM_EPG_CHANNEL_ID_BYTES, MAX_STREAM_EPG_ITEMS,
     };
     use crate::{
         api::model::{create_test_app_state, AppState},
@@ -1308,7 +1339,8 @@ mod tests {
         let config = test_config_with_storage(dir.path().to_string_lossy().as_ref());
         let app_state = create_test_app_state(config);
         let target = Arc::new(test_target_with_xtream_and_m3u());
-        let response = serve_epg(&app_state, &epg_path, &ProxyUserCredentials::default(), &target, None).await;
+        let response =
+            serve_epg(&app_state, TargetType::Xtream, &epg_path, &ProxyUserCredentials::default(), &target, None).await;
         let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.expect("read XMLTV response body");
         let xml = String::from_utf8(body.to_vec()).expect("XMLTV response is UTF-8");
 
@@ -1576,7 +1608,7 @@ mod tests {
         let options =
             EpgProcessingOptions { rewrite_urls: false, time_shift: EpgTimeShift::None, encrypt_secret: [0; 16] };
 
-        let result = from_programme(&stream_id, &epg_id, &programme, &options, false);
+        let result = from_programme(&stream_id, &epg_id, &programme, &options, super::ProgrammeArchive::Provider(None));
 
         assert_eq!(result.epg_id.as_ref(), "example.channel");
         assert_eq!(result.channel_id.as_ref(), "example.channel");
@@ -1590,8 +1622,10 @@ mod tests {
         let options =
             EpgProcessingOptions { rewrite_urls: false, time_shift: EpgTimeShift::None, encrypt_secret: [0; 16] };
 
-        let archived = from_programme(&stream_id, &epg_id, &programme, &options, true);
-        let live_only = from_programme(&stream_id, &epg_id, &programme, &options, false);
+        let archived =
+            from_programme(&stream_id, &epg_id, &programme, &options, super::ProgrammeArchive::Provider(Some(1)));
+        let live_only =
+            from_programme(&stream_id, &epg_id, &programme, &options, super::ProgrammeArchive::Provider(None));
 
         assert_eq!(archived.has_archive, Some(1));
         assert_eq!(live_only.has_archive, None);
@@ -1643,7 +1677,8 @@ mod tests {
         let app_state = test_app_state();
         let target = test_target_with_epg_options(true, true);
 
-        let response = serve_epg(&app_state, &epg_path, &ProxyUserCredentials::default(), &target, None).await;
+        let response =
+            serve_epg(&app_state, TargetType::Xtream, &epg_path, &ProxyUserCredentials::default(), &target, None).await;
         let xml = response_body_text(response).await;
 
         assert!(xml.contains(r#"<channel id="example.channel">"#), "XMLTV output: {xml}");
@@ -1724,7 +1759,8 @@ mod tests {
         let app_state = test_app_state();
         let target = test_target_with_epg_options(false, false);
 
-        let response = serve_epg(&app_state, &epg_path, &ProxyUserCredentials::default(), &target, None).await;
+        let response =
+            serve_epg(&app_state, TargetType::Xtream, &epg_path, &ProxyUserCredentials::default(), &target, None).await;
         let xml = response_body_text(response).await;
 
         // Verify Programme 1 contents and escaping
@@ -1924,7 +1960,8 @@ mod tests {
         let app_state = test_app_state();
         let target = Arc::new(test_target_with_epg_options(true, true));
 
-        let response = serve_epg(&app_state, &epg_path, &ProxyUserCredentials::default(), &target, None).await;
+        let response =
+            serve_epg(&app_state, TargetType::Xtream, &epg_path, &ProxyUserCredentials::default(), &target, None).await;
         let xml = response_body_text(response).await;
 
         assert!(!xml.contains("10.0.0.1"), "internal destination leaked into XMLTV output: {xml}");
@@ -1972,7 +2009,8 @@ mod tests {
         let app_state = test_app_state();
         let target = Arc::new(test_target_with_xtream_only());
 
-        let response = serve_epg(&app_state, &epg_path, &ProxyUserCredentials::default(), &target, None).await;
+        let response =
+            serve_epg(&app_state, TargetType::Xtream, &epg_path, &ProxyUserCredentials::default(), &target, None).await;
         let xml = response_body_text(response).await;
 
         assert!(xml.contains(r#"<channel id="Example.Channel">"#));
@@ -2004,7 +2042,8 @@ mod tests {
         let app_state = test_app_state();
         let target = Arc::new(test_target_with_xtream_only());
 
-        let response = serve_epg(&app_state, &epg_path, &ProxyUserCredentials::default(), &target, None).await;
+        let response =
+            serve_epg(&app_state, TargetType::Xtream, &epg_path, &ProxyUserCredentials::default(), &target, None).await;
         let xml = response_body_text(response).await;
         let first_position = xml.find(r#"<channel id="Z.Channel">"#).expect("first channel should exist");
         let second_position = xml.find(r#"<channel id="a.channel">"#).expect("second channel should exist");
@@ -2035,7 +2074,8 @@ mod tests {
         let app_state = test_app_state();
         let target = test_target_with_epg_options(false, true);
 
-        let response = serve_epg(&app_state, &epg_path, &ProxyUserCredentials::default(), &target, None).await;
+        let response =
+            serve_epg(&app_state, TargetType::Xtream, &epg_path, &ProxyUserCredentials::default(), &target, None).await;
         let xml = response_body_text(response).await;
 
         assert!(xml.contains(r#"<channel id="Example.Channel">"#));
@@ -2068,7 +2108,8 @@ mod tests {
         let app_state = test_app_state();
         let target = test_target_with_epg_options(true, false);
 
-        let response = serve_epg(&app_state, &epg_path, &ProxyUserCredentials::default(), &target, None).await;
+        let response =
+            serve_epg(&app_state, TargetType::Xtream, &epg_path, &ProxyUserCredentials::default(), &target, None).await;
         let xml = response_body_text(response).await;
 
         assert!(xml.contains(r#"<channel id="example.channel">"#));
@@ -2121,15 +2162,15 @@ mod tests {
         let target = test_target_with_epg_options(true, false);
         let request_id = "Example.Channel".intern();
 
-        let response = serve_short_epg(
+        let response = serve_local_epg(
             &app_state,
             &lowercase_epg_path,
             &ProxyUserCredentials::default(),
             &target,
             &request_id,
-            "42".intern(),
+            &"42".intern(),
             4,
-            false,
+            LocalGuideArchive::ProviderShort(false),
         )
         .await;
         let body = response_body_text(response).await;
@@ -2141,15 +2182,15 @@ mod tests {
         assert_eq!(result.epg_listings[0].channel_id.as_ref(), "example.channel");
 
         let disabled_target = Arc::new(test_target_with_xtream_only());
-        let disabled_response = serve_short_epg(
+        let disabled_response = serve_local_epg(
             &app_state,
             &legacy_epg_path,
             &ProxyUserCredentials::default(),
             &disabled_target,
             &request_id,
-            "42".intern(),
+            &"42".intern(),
             4,
-            false,
+            LocalGuideArchive::ProviderShort(false),
         )
         .await;
         let disabled_body = response_body_text(disabled_response).await;
@@ -2421,7 +2462,7 @@ mod tests {
             &"7".intern(),
             &"ch".intern(),
             &options,
-            archive_days,
+            super::TableArchive::Provider(archive_days),
             limit,
             100_000,
         )
@@ -2473,20 +2514,35 @@ mod tests {
         };
         let options =
             EpgProcessingOptions { rewrite_urls: false, time_shift: EpgTimeShift::None, encrypt_secret: [0; 16] };
-        let rows: Vec<_> = build_catchup_table(&channel, &"7".intern(), &"ch".intern(), &options, None, 1, 100_000)
-            .epg_listings
-            .into_iter()
-            .map(|entry| (entry.start_timestamp, entry.now_playing))
-            .collect();
+        let rows: Vec<_> = build_catchup_table(
+            &channel,
+            &"7".intern(),
+            &"ch".intern(),
+            &options,
+            super::TableArchive::Provider(None),
+            1,
+            100_000,
+        )
+        .epg_listings
+        .into_iter()
+        .map(|entry| (entry.start_timestamp, entry.now_playing))
+        .collect();
         assert_eq!(rows, vec![("100000".to_string(), Some(1))]);
 
         // The archive window keeps its inclusive start: a programme ending exactly there stays listed.
-        let rows: Vec<_> =
-            build_catchup_table(&channel, &"7".intern(), &"ch".intern(), &options, Some(1), 0, 100_000 + 86_400)
-                .epg_listings
-                .into_iter()
-                .map(|entry| entry.start_timestamp)
-                .collect();
+        let rows: Vec<_> = build_catchup_table(
+            &channel,
+            &"7".intern(),
+            &"ch".intern(),
+            &options,
+            super::TableArchive::Provider(Some(1)),
+            0,
+            100_000 + 86_400,
+        )
+        .epg_listings
+        .into_iter()
+        .map(|entry| entry.start_timestamp)
+        .collect();
         assert_eq!(rows, vec!["99000".to_string(), "100000".to_string()]);
     }
 
@@ -2500,8 +2556,15 @@ mod tests {
     fn catchup_table_entries_carry_stream_and_channel_ids() {
         let options =
             EpgProcessingOptions { rewrite_urls: false, time_shift: EpgTimeShift::None, encrypt_secret: [0; 16] };
-        let table =
-            build_catchup_table(&catchup_table_channel(), &"7".intern(), &"ch".intern(), &options, None, 1, 100_000);
+        let table = build_catchup_table(
+            &catchup_table_channel(),
+            &"7".intern(),
+            &"ch".intern(),
+            &options,
+            super::TableArchive::Provider(None),
+            1,
+            100_000,
+        );
         let json = serde_json::to_value(&table).expect("serialize catch-up table");
         assert_eq!(json["epg_listings"][0]["id"], "7");
         assert_eq!(json["epg_listings"][0]["stream_id"], "7");

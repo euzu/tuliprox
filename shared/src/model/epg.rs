@@ -1,3 +1,4 @@
+use crate::model::VirtualId;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -53,8 +54,62 @@ pub struct EpgChannel {
     pub programmes: Vec<EpgProgramme>,
 }
 
+/// How to combine source rows with identical start and stop times.
+#[derive(Clone, Copy)]
+pub enum ExactIntervalPolicy {
+    /// Keep the priority winner and backfill missing provider metadata from its siblings.
+    SourcePriority,
+    /// An interval is not a movie identity. Keep competing airings until replay is resolved for a viewer.
+    PreserveDistinctAirings,
+}
+
+impl ExactIntervalPolicy {
+    fn matching_row<'a>(self, rows: &'a mut [EpgProgramme], incoming: &EpgProgramme) -> Option<&'a mut EpgProgramme> {
+        match self {
+            Self::SourcePriority => rows.first_mut(),
+            Self::PreserveDistinctAirings => {
+                let movie = incoming.tmdb_movie_id();
+                rows.iter_mut().find(|row| match movie {
+                    Some(id) => row.tmdb_movie_id() == Some(id),
+                    None => {
+                        row.tmdb_movie_id().is_none()
+                            && incoming.title.is_some()
+                            && row.title == incoming.title
+                            && row.sub_title == incoming.sub_title
+                            && row.episode_nums == incoming.episode_nums
+                    }
+                })
+            }
+        }
+    }
+}
+
 impl EpgChannel {
     pub fn new(id: Arc<str>) -> Self { Self { id, title: None, icon: None, programmes: Vec::new() } }
+
+    pub fn has_exact_interval_duplicates(&self) -> bool {
+        self.programmes.windows(2).any(|w| (w[0].start, w[0].stop) == (w[1].start, w[1].stop))
+    }
+
+    /// Rows must be in (start, stop, source priority) order.
+    pub fn merge_exact_intervals(&mut self, policy: ExactIntervalPolicy) {
+        if !self.has_exact_interval_duplicates() {
+            return;
+        }
+        let rows = std::mem::take(&mut self.programmes);
+        let mut merged: Vec<EpgProgramme> = Vec::with_capacity(rows.len());
+        let mut first = 0;
+        for row in rows {
+            if merged.last().is_none_or(|p| (p.start, p.stop) != (row.start, row.stop)) {
+                first = merged.len();
+            } else if let Some(winner) = policy.matching_row(&mut merged[first..], &row) {
+                winner.backfill(row);
+                continue;
+            }
+            merged.push(row);
+        }
+        self.programmes = merged;
+    }
 
     pub fn get_programme_with_limit(&self, limit: u32) -> Vec<&EpgProgramme> {
         let now = Utc::now().timestamp();
@@ -87,6 +142,33 @@ pub struct EpgEpisodeNum {
     pub value: Arc<str>,
 }
 
+/// Published editions of one TMDB movie, in catalogue order. The common single-edition
+/// case keeps the original integer encoding; unlinked programmes store no field at all.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum VodMovieIds {
+    One(VirtualId),
+    Multiple(Arc<Vec<VirtualId>>),
+}
+
+impl VodMovieIds {
+    pub fn as_slice(&self) -> &[VirtualId] {
+        match self {
+            Self::One(id) => std::slice::from_ref(id),
+            Self::Multiple(ids) => ids.as_slice(),
+        }
+    }
+
+    pub fn add_edition(&mut self, id: VirtualId) {
+        if !self.as_slice().contains(&id) {
+            match self {
+                Self::One(first) => *self = Self::Multiple(Arc::new(vec![*first, id])),
+                Self::Multiple(ids) => Arc::make_mut(ids).push(id),
+            }
+        }
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct EpgProgramme {
     pub start: i64,
@@ -114,6 +196,9 @@ pub struct EpgProgramme {
     pub sub_title: Option<Arc<str>>,
     #[serde(default)]
     pub episode_nums: Vec<EpgEpisodeNum>,
+    /// Assigned by the target writer, never taken from the XMLTV `catchup-id` attribute.
+    #[serde(default, alias = "vod_virtual_id", skip_serializing_if = "Option::is_none")]
+    pub vod_movie_ids: Option<VodMovieIds>,
     #[serde(skip)]
     channel: Arc<str>,
 }
@@ -149,7 +234,55 @@ impl EpgProgramme {
             icon: None,
             sub_title: None,
             episode_nums: Vec::new(),
+            vod_movie_ids: None,
         }
+    }
+
+    /// An exact TMDB movie reference. TV IDs, `IMDb` IDs and ambiguous movie references do not name a movie.
+    pub fn tmdb_movie_id(&self) -> Option<u32> {
+        let mut movie = None;
+        for entry in &self.episode_nums {
+            if !entry.system.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("themoviedb.org")) {
+                continue;
+            }
+            let Some(id) = entry.value.trim().strip_prefix("movie/") else { continue };
+            if !id.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let id = id.parse::<u32>().ok().filter(|v| *v > 0)?;
+            if movie.is_some_and(|previous| previous != id) {
+                return None;
+            }
+            movie = Some(id);
+        }
+        movie
+    }
+
+    /// Fold one lower-priority source row into the winning row for this exact interval.
+    pub fn backfill(&mut self, incoming: Self) {
+        if self.title.is_none() {
+            self.title = incoming.title;
+        }
+        if self.sub_title.is_none() {
+            self.sub_title = incoming.sub_title;
+        }
+        if self.desc.is_none() {
+            self.desc = incoming.desc;
+        }
+        if self.icon.is_none() {
+            self.icon = incoming.icon;
+        }
+        if self.catchup_id.is_none() {
+            self.catchup_id = incoming.catchup_id;
+        }
+        if self.categories.is_empty() {
+            self.categories = incoming.categories;
+        }
+        if self.episode_nums.is_empty() {
+            self.episode_nums = incoming.episode_nums;
+        }
+        self.is_live |= incoming.is_live;
+        self.is_new |= incoming.is_new;
     }
 
     /// Pure: collapse the two XMLTV booleans into the tri-state
@@ -219,6 +352,74 @@ pub struct EpgProgrammeDto {
 mod tests {
     use super::{EpgChannel, EpgProgramme};
     use crate::utils::Internable;
+
+    #[test]
+    fn vod_catchup_requires_an_unambiguous_positive_tmdb_movie_reference() {
+        let mut p = EpgProgramme::new(0, 1, "festival".intern());
+        let entry =
+            |system: &str, value: &str| super::EpgEpisodeNum { system: Some(system.intern()), value: value.intern() };
+        for (system, value) in [
+            ("imdb.com", "movie/1"),
+            ("themoviedb.org", "tv/1"),
+            ("themoviedb.org", "movie/0"),
+            ("themoviedb.org", "movie/+1"),
+            ("themoviedb.org", "movie/1/credits"),
+            ("themoviedb.org", "movie/4294967296"),
+        ] {
+            p.episode_nums = vec![entry(system, value)];
+            assert_eq!(p.tmdb_movie_id(), None, "{system}: {value}");
+        }
+        p.episode_nums = vec![entry("imdb.com", "title/tt32204858"), entry("themoviedb.org", "movie/1356670")];
+        assert_eq!(p.tmdb_movie_id(), Some(1_356_670));
+        p.episode_nums.push(entry("themoviedb.org", "movie/7"));
+        assert_eq!(p.tmdb_movie_id(), None);
+    }
+
+    #[test]
+    fn vod_catchup_keeps_an_unidentified_programme_separate_from_a_movie_in_either_priority_order() {
+        let id = "festival".intern();
+        let news = EpgProgramme::new_all(10, 20, id.clone(), Some("Noticias".intern()), None, None);
+        let mut film = EpgProgramme::new_all(10, 20, id.clone(), Some("Película B".intern()), None, None);
+        film.episode_nums
+            .push(super::EpgEpisodeNum { system: Some("themoviedb.org".into()), value: "movie/42".into() });
+        let mut repeat = film.clone();
+        repeat.desc = Some("Synopsis".intern());
+        for rows in [vec![news.clone(), film.clone()], vec![film, news]] {
+            let mut channel = EpgChannel::new(id.clone());
+            channel.programmes = rows;
+            channel.programmes.push(repeat.clone());
+            channel.merge_exact_intervals(super::ExactIntervalPolicy::PreserveDistinctAirings);
+            assert_eq!(channel.programmes.len(), 2);
+            let news = channel.programmes.iter().find(|p| p.title.as_deref() == Some("Noticias")).unwrap();
+            assert_eq!((news.tmdb_movie_id(), news.desc.as_deref()), (None, None));
+            let film = channel.programmes.iter().find(|p| p.title.as_deref() == Some("Película B")).unwrap();
+            assert_eq!((film.tmdb_movie_id(), film.desc.as_deref()), (Some(42), Some("Synopsis")));
+        }
+    }
+
+    #[test]
+    fn vod_catchup_reads_old_guide_rows_and_round_trips_ordered_editions() {
+        use super::{VirtualId, VodMovieIds};
+        let p = EpgProgramme::new(0, 1, "festival".intern());
+        // B+Tree values are positional MessagePack. The old optional tail was absent or one integer.
+        let old: Vec<serde_json::Value> = rmp_serde::from_slice(&rmp_serde::to_vec(&p).unwrap()).unwrap();
+        for (tail, expected) in
+            [(None, None), (Some(serde_json::json!(17)), Some(VodMovieIds::One(VirtualId::new(17))))]
+        {
+            let mut fields = old.clone();
+            fields.extend(tail);
+            let row: EpgProgramme = rmp_serde::from_slice(&rmp_serde::to_vec(&fields).unwrap()).unwrap();
+            assert_eq!(row.vod_movie_ids, expected);
+        }
+        let mut ids = VodMovieIds::One(VirtualId::new(17));
+        for id in [8, 17, 4] {
+            ids.add_edition(VirtualId::new(id));
+        }
+        let row: EpgProgramme =
+            rmp_serde::from_slice(&rmp_serde::to_vec(&EpgProgramme { vod_movie_ids: Some(ids), ..p }).unwrap())
+                .unwrap();
+        assert_eq!(row.vod_movie_ids.unwrap().as_slice(), [17, 8, 4].map(VirtualId::new));
+    }
 
     #[test]
     fn programme_limit_handles_non_monotonic_stop_times() {

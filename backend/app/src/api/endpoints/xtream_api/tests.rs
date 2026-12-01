@@ -1,3 +1,5 @@
+mod vod_catchup;
+
 use super::{
     empty_stream_info_response, get_xtream_player_api_stream_url, is_hls_playback_request, override_live_hls_extension,
     recording_input_matches, resolve_m3u_xtream_timeshift, resolve_xtream_playback_extension,
@@ -2214,21 +2216,17 @@ mod recording_vod {
         let app_state = create_test_app_state(config);
         app_state.app_config.set_api_proxy(api_proxy(recording, alice_filter)).expect("api proxy");
         let target = Arc::new(ConfigTarget { name: "main".to_string(), ..short_epg_target() });
-        let inputs = if skip_vod_input {
-            vec![Arc::new(ConfigInput {
-                id: 1,
-                name: "input-a".intern(),
-                enabled: true,
-                options: Some(crate::model::ConfigInputOptions {
-                    flags: crate::model::ConfigInputFlags::SkipVod.into(),
-                    ..crate::model::ConfigInputOptions::defaults().clone()
-                }),
-                ..ConfigInput::default()
-            })]
-        } else {
-            Vec::new()
-        };
-        let source_inputs = if skip_vod_input { vec!["input-a".intern()] } else { Vec::new() };
+        let inputs = vec![Arc::new(ConfigInput {
+            id: 1,
+            name: "strong".intern(),
+            enabled: true,
+            options: skip_vod_input.then(|| crate::model::ConfigInputOptions {
+                flags: crate::model::ConfigInputFlags::SkipVod.into(),
+                ..crate::model::ConfigInputOptions::defaults().clone()
+            }),
+            ..ConfigInput::default()
+        })];
+        let source_inputs = vec![Arc::clone(&inputs[0].name)];
         let sources = SourcesConfig {
             inputs,
             sources: vec![crate::model::ConfigSource { inputs: source_inputs, targets: vec![Arc::clone(&target)] }],

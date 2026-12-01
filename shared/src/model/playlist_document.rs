@@ -486,6 +486,15 @@ pub enum XtreamDocument {
     Episode(XtreamEmptyDoc),
 }
 
+impl XtreamDocument {
+    pub fn set_live_archive_days(&mut self, days: u16) {
+        if let Self::Live(live) = self {
+            live.tv_archive = i32::from(days > 0);
+            live.tv_archive_duration = i32::from(days);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
