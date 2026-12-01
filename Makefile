@@ -17,6 +17,8 @@ WASM_BINDGEN ?= $(call resolve_tool,wasm-bindgen)
 CARGO_SET_VERSION ?= $(call resolve_tool,cargo-set-version)
 CARGO_MACHETE ?= $(call resolve_tool,cargo-machete)
 MDBOOK ?= $(call resolve_tool,mdbook)
+# Installed markdownlint-cli2 (PATH or bun global bin) first, npx as fallback.
+MARKDOWNLINT ?= $(or $(shell command -v markdownlint-cli2 2>/dev/null),$(wildcard $(HOME)/.bun/bin/markdownlint-cli2),npx markdownlint-cli2)
 PINNED_NIGHTLY_TOOLCHAIN := nightly-2026-12-01
 NIGHTLY_TOOLCHAIN ?= $(shell \
 	if $(RUSTUP) toolchain list 2>/dev/null | grep -q '^$(PINNED_NIGHTLY_TOOLCHAIN)'; then \
@@ -374,7 +376,7 @@ markdown-lint: ## Lint markdown files
 # 		echo "❌ markdownlint-cli2 not found. Install with: npm install -g markdownlint-cli2"; \
 # 		exit 1; \
 # 	}
-	@npx markdownlint-cli2 "docs/src/**/*.md" "README.md" "CHANGELOG.md" "CONTRIBUTING.md" "docker/README.md"
+	@$(MARKDOWNLINT) "docs/src/**/*.md" "README.md" "CHANGELOG.md" "CONTRIBUTING.md" "docker/README.md"
 	@echo "✅ Markdown linting complete"
 
 mdlint: markdown-lint ## Alias for markdown-lint
