@@ -717,7 +717,7 @@ api_proxy:
 | `free_shared_joins`         | Bool     | `false` | When `true`, joining an already-running shared stream does not count against `max_connections`, up to `max_free_shared_joins`.                                                                                    |
 | `max_free_shared_joins`     | Int      | `1`     | Concurrent free shared stream connection limit when `free_shared_joins` is enabled. Must be `> 0`.                                                                                                                |
 | `watch_progress`            | Bool     | `false` | When `true`, enables `GET`/`PUT`/`DELETE /api/v1/me/progress` to store and read playback positions per item. Progress is kept per user in the configuration directory.                                            |
-| `vesper_sync`               | Bool     | `false` | When `true`, enables `/api/v1/me/vesper-sync/*` for end-to-end encrypted VesperTV sync blobs, stored per sync id under `<storage_dir>/sync/<sync_id>/`.                                                           |
+| `vesper_sync`               | Bool     | `false` | When `true`, enables `/api/v1/me/vesper-sync/*` for end-to-end encrypted VesperTV sync blobs, stored per sync id under `<storage_dir>/sync/<sha256(sync id)>/`.                                                   |
 | `event_stream`              | Bool     | `false` | When `true`, enables the personal JSON event WebSocket at `GET /api/v1/me/events` (stream, failover, and recording events; at most four sockets per user).                                                        |
 
 Permissions for API users (`api:<username>`) are computed dynamically from `player_features` on every request. Updating `player_features`

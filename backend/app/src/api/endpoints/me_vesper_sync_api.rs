@@ -38,8 +38,8 @@ const HEADER_SYNC_MAX_DEVICES: HeaderName = HeaderName::from_static("x-sync-max-
 
 #[derive(Debug, Default)]
 struct RateLimitState {
-    active_bucket: i64,
-    counts: HashMap<String, (i64, u32)>,
+    active_bucket: Option<i64>,
+    counts: HashMap<String, u32>,
 }
 
 /// Fixed-window per-username hourly request limiter shared across all Vesper sync routes.
@@ -63,25 +63,32 @@ impl VesperSyncRateLimiter {
         }
         let bucket = now.div_euclid(HOUR_BUCKET_SECS);
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if guard.active_bucket != bucket {
-            guard.active_bucket = bucket;
-            guard.counts.retain(|_, (entry_bucket, _)| *entry_bucket == bucket);
-        }
-        if let Some((entry_bucket, count)) = guard.counts.get_mut(username) {
-            if *entry_bucket != bucket {
-                *entry_bucket = bucket;
-                *count = 1;
-                return true;
+        match guard.active_bucket {
+            None => guard.active_bucket = Some(bucket),
+            Some(active) if bucket > active => {
+                guard.active_bucket = Some(bucket);
+                guard.counts.clear();
             }
+            Some(_) => {}
+        }
+        if let Some(count) = guard.counts.get_mut(username) {
             if *count >= self.limit_per_hour {
                 return false;
             }
             *count += 1;
-            return true;
+        } else {
+            guard.counts.insert(username.to_owned(), 1);
         }
-        guard.counts.insert(username.to_owned(), (bucket, 1));
         true
     }
+}
+
+#[derive(Clone)]
+struct VesperSyncClock(Arc<dyn Fn() -> i64 + Send + Sync>);
+
+impl VesperSyncClock {
+    fn system() -> Self { Self(Arc::new(|| Utc::now().timestamp())) }
+    fn now(&self) -> i64 { (self.0)() }
 }
 
 fn sync_storage_root(app_config: &AppConfig) -> PathBuf { app_config.resolve_storage_dir().join(VESPER_SYNC_DIR_NAME) }
@@ -165,11 +172,12 @@ fn map_vesper_error(sync_id: &str, err: VesperSyncError) -> Response {
 async fn get_vesper_sync(
     State(app_state): State<Arc<AppState>>,
     Extension(limiter): Extension<Arc<VesperSyncRateLimiter>>,
+    Extension(clock): Extension<VesperSyncClock>,
     api_user: ApiUserContext,
     Path(sync_id): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    let now = Utc::now().timestamp();
+    let now = clock.now();
     let sync_root = match authorize_vesper_sync(&app_state, &api_user, &limiter, &headers, now) {
         Ok(root) => root,
         Err(resp) => return resp,
@@ -180,7 +188,7 @@ async fn get_vesper_sync(
     };
     let label = optional_header(&headers, HEADER_SYNC_LABEL);
     let if_none_match =
-        optional_header(&headers, header::IF_NONE_MATCH.as_str()).and_then(vesper_sync_repository::parse_etag);
+        optional_header(&headers, header::IF_NONE_MATCH.as_str()).and_then(vesper_sync_repository::parse_if_none_match);
 
     match vesper_sync_repository::get(
         &sync_root,
@@ -215,11 +223,12 @@ async fn get_vesper_sync(
 async fn put_vesper_sync(
     State(app_state): State<Arc<AppState>>,
     Extension(limiter): Extension<Arc<VesperSyncRateLimiter>>,
+    Extension(clock): Extension<VesperSyncClock>,
     api_user: ApiUserContext,
     Path(sync_id): Path<String>,
     request: Request,
 ) -> Response {
-    let now = Utc::now().timestamp();
+    let now = clock.now();
     let headers = request.headers().clone();
     let sync_root = match authorize_vesper_sync(&app_state, &api_user, &limiter, &headers, now) {
         Ok(root) => root,
@@ -287,11 +296,12 @@ async fn put_vesper_sync(
 async fn delete_vesper_sync(
     State(app_state): State<Arc<AppState>>,
     Extension(limiter): Extension<Arc<VesperSyncRateLimiter>>,
+    Extension(clock): Extension<VesperSyncClock>,
     api_user: ApiUserContext,
     Path(sync_id): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    let now = Utc::now().timestamp();
+    let now = clock.now();
     let sync_root = match authorize_vesper_sync(&app_state, &api_user, &limiter, &headers, now) {
         Ok(root) => root,
         Err(resp) => return resp,
@@ -310,11 +320,12 @@ async fn delete_vesper_sync(
 async fn delete_vesper_sync_own_device(
     State(app_state): State<Arc<AppState>>,
     Extension(limiter): Extension<Arc<VesperSyncRateLimiter>>,
+    Extension(clock): Extension<VesperSyncClock>,
     api_user: ApiUserContext,
     Path(sync_id): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    let now = Utc::now().timestamp();
+    let now = clock.now();
     let sync_root = match authorize_vesper_sync(&app_state, &api_user, &limiter, &headers, now) {
         Ok(root) => root,
         Err(resp) => return resp,
@@ -344,11 +355,12 @@ async fn delete_vesper_sync_own_device(
 async fn get_vesper_sync_devices(
     State(app_state): State<Arc<AppState>>,
     Extension(limiter): Extension<Arc<VesperSyncRateLimiter>>,
+    Extension(clock): Extension<VesperSyncClock>,
     api_user: ApiUserContext,
     Path(sync_id): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    let now = Utc::now().timestamp();
+    let now = clock.now();
     let sync_root = match authorize_vesper_sync(&app_state, &api_user, &limiter, &headers, now) {
         Ok(root) => root,
         Err(resp) => return resp,
@@ -380,11 +392,12 @@ async fn get_vesper_sync_devices(
 async fn delete_vesper_sync_device_slot(
     State(app_state): State<Arc<AppState>>,
     Extension(limiter): Extension<Arc<VesperSyncRateLimiter>>,
+    Extension(clock): Extension<VesperSyncClock>,
     api_user: ApiUserContext,
     Path((sync_id, slot)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> Response {
-    let now = Utc::now().timestamp();
+    let now = clock.now();
     let sync_root = match authorize_vesper_sync(&app_state, &api_user, &limiter, &headers, now) {
         Ok(root) => root,
         Err(resp) => return resp,
@@ -421,6 +434,13 @@ pub fn me_vesper_sync_api_router() -> Router<Arc<AppState>> {
 
 /// Builds the `/me/vesper-sync` sub-router with an explicit per-user hourly rate limit.
 pub fn me_vesper_sync_api_router_with_limit(limit_per_hour: u32) -> Router<Arc<AppState>> {
+    me_vesper_sync_api_router_with_limit_and_clock(limit_per_hour, VesperSyncClock::system())
+}
+
+fn me_vesper_sync_api_router_with_limit_and_clock(
+    limit_per_hour: u32,
+    clock: VesperSyncClock,
+) -> Router<Arc<AppState>> {
     let limiter = Arc::new(VesperSyncRateLimiter::new(limit_per_hour));
     Router::new()
         .route("/{id}", axum::routing::get(get_vesper_sync).put(put_vesper_sync).delete(delete_vesper_sync))
@@ -429,6 +449,7 @@ pub fn me_vesper_sync_api_router_with_limit(limit_per_hour: u32) -> Router<Arc<A
         .route("/{id}/devices/{slot}", axum::routing::delete(delete_vesper_sync_device_slot))
         .layer(DefaultBodyLimit::max(MAX_BLOB_BYTES))
         .layer(Extension(limiter))
+        .layer(Extension(clock))
 }
 
 /// Executes one Vesper sync sweep cycle at unix timestamp `now` and prunes unused file locks.
@@ -482,11 +503,15 @@ mod tests {
         ApiProxyConfigDto, PlayerFeaturesDto, ProxyUserCredentialsDto, TargetUserDto, UserId, WebAuthConfigDto,
         WebUiConfigDto,
     };
-    use std::net::SocketAddr;
+    use std::{
+        net::SocketAddr,
+        sync::atomic::{AtomicI64, Ordering},
+    };
     use tempfile::TempDir;
     use tower::ServiceExt;
     use tuliprox_repository::vesper_sync_repository::{
-        device_hash_hex, VesperDeviceList, DEVICE_IDLE_SECS, MIN_BLOB_BYTES, SYNC_RETENTION_SECS,
+        device_hash_hex, sync_dir_name, VesperDeviceList, DEVICE_IDLE_SECS, MIN_BLOB_BYTES, SYNC_RETENTION_SECS,
+        SYNC_TOUCH_SECS,
     };
 
     const VALID_SYNC_ID: &str = "sync_0123456789abcdef012345";
@@ -1118,8 +1143,11 @@ mod tests {
     #[tokio::test]
     async fn rate_limit_enforces_injected_limit_per_username_and_rolls_over_buckets() {
         let env = setup_test_env();
+        let clock_now = Arc::new(AtomicI64::new(1_799_999_999));
+        let clock_handle = Arc::clone(&clock_now);
+        let clock = VesperSyncClock(Arc::new(move || clock_handle.load(Ordering::SeqCst)));
         let app = Router::new()
-            .nest("/api/v1/me/vesper-sync", me_vesper_sync_api_router_with_limit(2))
+            .nest("/api/v1/me/vesper-sync", me_vesper_sync_api_router_with_limit_and_clock(2, clock))
             .layer(mock_peer())
             .with_state(Arc::clone(&env.app_state));
 
@@ -1156,6 +1184,7 @@ mod tests {
 
         // Bob has an independent bucket -> still allowed
         let bob_res = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .method("GET")
@@ -1167,6 +1196,21 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(bob_res.status(), StatusCode::NOT_FOUND);
+
+        // Advance fixed clock across hour boundary: route-level window rolls over deterministically.
+        clock_now.store(1_800_000_000, Ordering::SeqCst);
+        let rollover_res = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/api/v1/me/vesper-sync/{VALID_SYNC_ID}"))
+                    .header("Authorization", format!("Bearer {}", env.alice_token))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rollover_res.status(), StatusCode::NOT_FOUND);
 
         // Direct bucket rollover check with explicit `now` (no sleep)
         let limiter = VesperSyncRateLimiter::new(2);
@@ -1222,11 +1266,11 @@ mod tests {
         .await
         .unwrap();
 
-        let sweep_time = 1_000 + SYNC_RETENTION_SECS;
+        let sweep_time = 1_000 + SYNC_RETENTION_SECS + SYNC_TOUCH_SECS;
         run_vesper_sync_sweep_once(&env.app_state.app_config, sweep_time).await;
 
-        assert!(!root.join(VALID_SYNC_ID).exists());
-        assert!(root.join(UNKNOWN_SYNC_ID).exists());
+        assert!(!root.join(sync_dir_name(VALID_SYNC_ID)).exists());
+        assert!(root.join(sync_dir_name(UNKNOWN_SYNC_ID)).exists());
     }
 
     #[test]
@@ -1536,5 +1580,92 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(del_slot_res.status(), StatusCode::GONE);
+    }
+
+    #[test]
+    fn rate_limiter_ignores_older_bucket_and_rolls_over_forward() {
+        let limiter = VesperSyncRateLimiter::new(2);
+        assert!(limiter.allow("alice", 3600));
+        assert!(limiter.allow("alice", 3700));
+        assert!(!limiter.allow("alice", 3700));
+
+        // Older bucket must not move active_bucket backward or reset counts.
+        assert!(!limiter.allow("alice", 100));
+        assert!(!limiter.allow("alice", 3701));
+
+        // Normal forward rollover resets the window.
+        assert!(limiter.allow("alice", 7200));
+    }
+
+    #[tokio::test]
+    async fn if_none_match_supports_list_weak_and_wildcard() {
+        let env = setup_test_env();
+        let app = v1_api_register(true, &env.app_state, "").with_state(Arc::clone(&env.app_state));
+        let blob = make_blob(0x71, MIN_BLOB_BYTES);
+
+        let create_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/api/v1/me/vesper-sync/{VALID_SYNC_ID}"))
+                    .header("Authorization", format!("Bearer {}", env.alice_token))
+                    .header("X-Vault-Token", VALID_TOKEN)
+                    .header("If-Match", "\"0\"")
+                    .body(Body::from(blob))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_res.status(), StatusCode::NO_CONTENT);
+
+        // Comma-separated list containing weak tag matching version 1 -> 304
+        let list_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/api/v1/me/vesper-sync/{VALID_SYNC_ID}"))
+                    .header("Authorization", format!("Bearer {}", env.alice_token))
+                    .header("If-None-Match", "\"99\", W/\"1\", \"2\"")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(list_res.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(list_res.headers().get(header::ETAG).unwrap(), "\"1\"");
+
+        // Wildcard `*` matches any existing sync -> 304
+        let wildcard_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/api/v1/me/vesper-sync/{VALID_SYNC_ID}"))
+                    .header("Authorization", format!("Bearer {}", env.alice_token))
+                    .header("If-None-Match", "*")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(wildcard_res.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(wildcard_res.headers().get(header::ETAG).unwrap(), "\"1\"");
+
+        // Comma inside quotes is not split -> 200 OK
+        let quoted_comma_res = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/api/v1/me/vesper-sync/{VALID_SYNC_ID}"))
+                    .header("Authorization", format!("Bearer {}", env.alice_token))
+                    .header("If-None-Match", "\"1,2\"")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(quoted_comma_res.status(), StatusCode::OK);
     }
 }

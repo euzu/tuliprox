@@ -1763,8 +1763,8 @@ Omitting `X-Sync-Label` on later requests preserves the previously stored label 
 #### Versioning and ETags
 
 Sync versions start at `1` on creation and increment by `1` on each `PUT`. The `ETag` header is the quoted decimal
-version (for example `"1"` or `"7"`). Both `If-Match` and `If-None-Match` accept strong, weak, or unquoted decimal
-tags matching `^(?:W/)?"?(\d{1,12})"?$`.
+version (for example `"1"` or `"7"`). `If-Match` accepts a single strong, weak, or unquoted decimal tag matching
+`^(?:W/)?"?(\d{1,12})"?$`. `If-None-Match` accepts `*` or a comma-separated list of such tags.
 
 - **Create (`If-Match: "0"`):** creates a new sync at version `1` and returns `204 No Content` with `ETag: "1"`. If the
   sync already exists (and has not expired), `PUT` checks `X-Vault-Token` first and answers `412 Precondition Failed`
@@ -1772,8 +1772,8 @@ tags matching `^(?:W/)?"?(\d{1,12})"?$`.
 - **Update:** `If-Match` is required on `PUT`; missing or unparsable values answer `400`. When the sync does not exist
   and `If-Match` is non-zero, `PUT` answers `412` with `ETag: "0"` (never `404`). When the sync exists, the token is
   verified before checking revoked state or the version, so a wrong token cannot probe the current `ETag`.
-- **Conditional read:** on `GET /{id}`, a matching `If-None-Match` returns `304 Not Modified` with `ETag` and
-  `Cache-Control: no-store`. Unparsable `If-None-Match` values are ignored.
+- **Conditional read:** on `GET /{id}`, an `If-None-Match` header containing `*` or any listed tag matching the current
+  version returns `304 Not Modified` with `ETag` and `Cache-Control: no-store`. Unparsable tags are ignored.
 
 #### Revoke and deletion
 
@@ -1823,11 +1823,12 @@ tags matching `^(?:W/)?"?(\d{1,12})"?$`.
   files.
 - **Rate limit:** **1200 requests per hour** per authenticated Player API user across all six Vesper sync routes.
   Exceeding the hourly window answers `429 Too Many Requests`.
-- **Storage:** `<storage_dir>/sync/<sync_id>/` (`meta.json` and `blob-<version>.bin`), one directory per sync ID,
-  written atomically under a per-sync lock (disk full maps to `507 Insufficient Storage`). Sync directories are keyed
-  by sync ID rather than username, so multiple tuliprox accounts with `vesper_sync: true` that know the same sync ID
-  and vault token share the sync. Disabling `vesper_sync` for one user returns `403 feature_disabled` on their
-  requests while keeping the stored sync data intact.
+- **Storage:** `<storage_dir>/sync/<sha256(sync id)>/` (`meta.json` and `blob-<version>.bin`), one directory per lowercase
+  SHA-256 hex digest of the sync ID, written durably and atomically under a per-sync lock (total stored blob bytes are
+  capped at 2 GiB; exceeding the cap or disk full maps to `507 Insufficient Storage`). Sync directories are keyed by
+  sync ID rather than username, so multiple tuliprox accounts with `vesper_sync: true` that know the same sync ID and
+  vault token share the sync. Disabling `vesper_sync` for one user returns `403 feature_disabled` on their requests
+  while keeping the stored sync data intact.
 
 ## 5. Playback contracts
 

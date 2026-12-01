@@ -1112,7 +1112,7 @@ paths:
         - name: If-None-Match
           in: header
           required: false
-          description: Version ETag (`^(?:W/)?"?(\d{1,12})"?$`); unparsable values are ignored.
+          description: Wildcard (`*`) or comma-separated list of version ETags (`^(?:W/)?"?(\d{1,12})"?$`); unparsable values are ignored.
           schema:
             type: string
           example: '"1"'
@@ -1288,14 +1288,14 @@ paths:
         '500':
           description: Server I/O error.
         '507':
-          description: Insufficient storage (`ENOSPC`).
+          description: Insufficient storage (`ENOSPC` or 2 GiB total sync blob cap exceeded).
     delete:
       tags:
         - Player API
       operationId: deleteMeVesperSync
       summary: Delete a Vesper sync and all stored data
       description: |
-        Deletes the entire sync directory (`<storage_dir>/sync/<id>/`), including revoked syncs.
+        Deletes the entire sync directory (`<storage_dir>/sync/<sha256(sync id)>/`), including revoked syncs.
 
         **Requirements**:
         - Requires `player_features.vesper_sync: true`. If disabled, returns `403 Forbidden` (`feature_disabled`).

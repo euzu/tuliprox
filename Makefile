@@ -18,7 +18,7 @@ CARGO_SET_VERSION ?= $(call resolve_tool,cargo-set-version)
 CARGO_MACHETE ?= $(call resolve_tool,cargo-machete)
 MDBOOK ?= $(call resolve_tool,mdbook)
 # Installed markdownlint-cli2 (PATH or bun global bin) first, npx as fallback.
-MARKDOWNLINT ?= $(or $(shell command -v markdownlint-cli2 2>/dev/null),$(wildcard $(HOME)/.bun/bin/markdownlint-cli2),npx markdownlint-cli2)
+MARKDOWNLINT ?= $(or $(shell command -v markdownlint-cli2 2>/dev/null),$(shell test -f "$(HOME)/.bun/bin/markdownlint-cli2" && test -x "$(HOME)/.bun/bin/markdownlint-cli2" && echo "$(HOME)/.bun/bin/markdownlint-cli2"),npx markdownlint-cli2)
 PINNED_NIGHTLY_TOOLCHAIN := nightly-2026-12-01
 NIGHTLY_TOOLCHAIN ?= $(shell \
 	if $(RUSTUP) toolchain list 2>/dev/null | grep -q '^$(PINNED_NIGHTLY_TOOLCHAIN)'; then \
@@ -29,8 +29,8 @@ NIGHTLY_TOOLCHAIN ?= $(shell \
 	fi)
 
 # Explicitly force stable/nightly to avoid system-wide overrides
-CARGO_STABLE     := $(CARGO) +stable
-CARGO_NIGHTLY    := $(CARGO) +$(NIGHTLY_TOOLCHAIN)
+CARGO_STABLE     = $(CARGO) +stable
+CARGO_NIGHTLY    = $(CARGO) +$(NIGHTLY_TOOLCHAIN)
 
 # Colors for terminal output
 AQUA  := \033[36m
