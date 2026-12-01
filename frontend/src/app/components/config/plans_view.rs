@@ -345,6 +345,8 @@ pub fn PlansView() -> Html {
     let handle_event_stream_change = make_feature_toggle_handler(&dialog_form, |f, val| f.event_stream = val);
     let handle_plugin_rpc_change = make_feature_toggle_handler(&dialog_form, |f, val| f.plugin_rpc = val);
 
+    let handle_vesper_sync_change = make_feature_toggle_handler(&dialog_form, |f, val| f.vesper_sync = val);
+
     let handle_max_free_shared_joins_change = {
         let dialog_form = dialog_form.clone();
         Callback::from(move |value: String| {
@@ -655,6 +657,14 @@ pub fn PlansView() -> Html {
                                 />
                             }
                         }) }
+                        { config_field_child!(translate.t("LABEL.VESPER_SYNC"), "USER_PLAN.VESPER_SYNC", {
+                            html! {
+                                <ToggleSwitch
+                                    value={dialog_form.player_features.as_ref().and_then(|f| f.vesper_sync).unwrap_or(false)}
+                                    on_change={handle_vesper_sync_change.clone()}
+                                />
+                            }
+                        }) }
                     </div>
                     {
                         if let Some(error) = (*dialog_error).as_ref() {
@@ -802,5 +812,16 @@ mod tests {
         };
         assert!(plan.prepare().is_ok());
         assert_eq!(plan.player_features.unwrap().api_enabled, Some(false));
+    }
+
+    #[test]
+    fn plan_player_features_vesper_sync_retained() {
+        let mut plan = UserPlanDto {
+            name: "plan_vesper_sync".to_string(),
+            player_features: Some(PlayerFeaturesDto { vesper_sync: Some(true), ..Default::default() }),
+            ..Default::default()
+        };
+        assert!(plan.prepare().is_ok());
+        assert_eq!(plan.player_features.unwrap().vesper_sync, Some(true));
     }
 }

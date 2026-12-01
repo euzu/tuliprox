@@ -27,8 +27,8 @@ NIGHTLY_TOOLCHAIN ?= $(shell \
 	fi)
 
 # Explicitly force stable/nightly to avoid system-wide overrides
-CARGO_STABLE     := $(CARGO) +stable
-CARGO_NIGHTLY    := $(CARGO) +$(NIGHTLY_TOOLCHAIN)
+CARGO_STABLE     = $(CARGO) +stable
+CARGO_NIGHTLY    = $(CARGO) +$(NIGHTLY_TOOLCHAIN)
 
 # Colors for terminal output
 AQUA  := \033[36m
@@ -386,7 +386,11 @@ markdown-lint: ## Lint markdown files
 # 		echo "❌ markdownlint-cli2 not found. Install with: npm install -g markdownlint-cli2"; \
 # 		exit 1; \
 # 	}
-	@npx markdownlint-cli2 "docs/src/**/*.md" "README.md" "CHANGELOG.md" "CONTRIBUTING.md" "docker/README.md"
+	@# Installed markdownlint-cli2 (PATH or bun global bin) first, npx as fallback; paths stay in shell variables.
+	@ml="$$(command -v markdownlint-cli2 2>/dev/null)"; \
+	if [ -z "$$ml" ] && [ -x "$$HOME/.bun/bin/markdownlint-cli2" ]; then ml="$$HOME/.bun/bin/markdownlint-cli2"; fi; \
+	set -- "docs/src/**/*.md" "README.md" "CHANGELOG.md" "CONTRIBUTING.md" "docker/README.md"; \
+	if [ -n "$$ml" ]; then "$$ml" "$$@"; else npx markdownlint-cli2 "$$@"; fi
 	@echo "✅ Markdown linting complete"
 
 mdlint: markdown-lint ## Alias for markdown-lint

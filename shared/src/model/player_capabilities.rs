@@ -25,6 +25,10 @@ pub struct PlayerCapabilitiesDto {
     pub max_free_shared_joins: u32,
     pub watch_progress: bool,
     pub event_stream: bool,
+    #[serde(default)]
+    pub vesper_sync: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vesper_sync_path: Option<String>,
     pub stream_split: bool,
     pub effective_permissions: Vec<String>,
     pub max_connections: u32,
@@ -57,6 +61,8 @@ mod tests {
             max_free_shared_joins: 3,
             watch_progress: true,
             event_stream: false,
+            vesper_sync: true,
+            vesper_sync_path: Some("/api/v1/me/vesper-sync".to_string()),
             stream_split: true,
             effective_permissions: vec!["recording.read".to_string()],
             max_connections: 2,
@@ -77,7 +83,42 @@ mod tests {
         assert!(json.contains("\"watch_progress\":true"));
         assert!(json.contains("\"event_stream\":false"));
         assert!(json.contains("\"plugin_rpc\":[{\"plugin\":\"matchday\",\"method\":\"get-player-events\"}]"));
+        assert!(json.contains("\"vesper_sync\":true"));
+        assert!(json.contains("\"vesper_sync_path\":\"/api/v1/me/vesper-sync\""));
         let deserialized: PlayerCapabilitiesDto = serde_json::from_str(&json).expect("deserialize should succeed");
         assert_eq!(dto, deserialized);
+
+        let disabled_dto = PlayerCapabilitiesDto { vesper_sync: false, vesper_sync_path: None, ..dto };
+        let disabled_json = serde_json::to_string(&disabled_dto).expect("serialize disabled should succeed");
+        assert!(disabled_json.contains("\"vesper_sync\":false"));
+        assert!(!disabled_json.contains("vesper_sync_path"));
+        let deserialized_disabled: PlayerCapabilitiesDto =
+            serde_json::from_str(&disabled_json).expect("deserialize disabled should succeed");
+        assert_eq!(disabled_dto, deserialized_disabled);
+    }
+
+    #[test]
+    fn player_capabilities_dto_defaults_missing_vesper_fields() {
+        let legacy_json = r#"{
+            "source_switch": true,
+            "joinable_streams": false,
+            "recording": "none",
+            "free_shared_joins": false,
+            "max_free_shared_joins": 1,
+            "watch_progress": true,
+            "event_stream": false,
+            "stream_split": false,
+            "effective_permissions": [],
+            "max_connections": 2,
+            "active_connections": 0,
+            "shared_joins": 0,
+            "free_shared_joins_in_use": 0,
+            "share_live_streams": false,
+            "source_switch_protocols": [],
+            "recording_enabled": false
+        }"#;
+        let dto: PlayerCapabilitiesDto = serde_json::from_str(legacy_json).expect("legacy payload should deserialize");
+        assert!(!dto.vesper_sync);
+        assert_eq!(dto.vesper_sync_path, None);
     }
 }
