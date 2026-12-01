@@ -7,16 +7,16 @@ use std::collections::HashSet;
 use tokio_stream::StreamExt;
 
 /// Lowercased EPG channel ids of items visible to the user's content filter,
-/// across all clusters of the target's primary output. `None` when the user
-/// has no filter (callers must not thin in that case).
+/// across all clusters of the selected output. `None` when the user has no filter.
 pub(in crate::api) async fn collect_visible_epg_channel_ids(
     app_config: &AppConfig,
     target: &ConfigTarget,
     user: &ProxyUserCredentials,
+    output: TargetType,
 ) -> Option<HashSet<String>> {
     user.t_filter.as_ref()?;
     let mut visible = HashSet::new();
-    if target.has_output(TargetType::Xtream) {
+    if output == TargetType::Xtream {
         for cluster in [XtreamCluster::Live, XtreamCluster::Video, XtreamCluster::Series] {
             let Some(mut iterator) = iter_raw_xtream_target_playlist(app_config, target, cluster).await else {
                 continue;
@@ -33,7 +33,7 @@ pub(in crate::api) async fn collect_visible_epg_channel_ids(
                 }
             }
         }
-    } else if target.has_output(TargetType::M3u) {
+    } else if output == TargetType::M3u {
         let Some(mut iterator) = iter_raw_m3u_target_playlist(app_config, target, None).await else {
             return Some(visible);
         };

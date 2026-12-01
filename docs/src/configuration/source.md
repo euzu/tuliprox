@@ -521,8 +521,14 @@ sources:
 URL, and set `epg.sources[].url` to the XMLTV file. `movies` can be a [local library](local-library.md) or an existing
 VOD input. Use the published guide ID as the key (lowercase if `lowercase_ids` is enabled). With
 `adopt_guide_id_case: false`, a playlist ID of `festival.mix` still matches a guide key of `Festival.Mix`;
-neither output changes spelling. If the target also publishes M3U, list Xtream first for `/xmltv.php` to serve
-the guide with these replay markers.
+neither output changes spelling.
+
+On a mixed target with VOD catch-up, `/xmltv.php` serves the Xtream guide by default, regardless of output order.
+M3U downloads include `output=m3u` in `url-tvg` and `x-tvg-url` to keep the provider's `catchup-id` values. If you
+enter the guide URL into an M3U player by hand, append `&output=m3u` to the URL with your credentials.
+The `output` query parameter selects `m3u` or `xtream`. If the selected view has no published guide, the endpoint
+returns an empty guide instead of switching views. On targets without VOD catch-up, a request with no selector
+still uses the first published guide.
 
 On a target refresh, `<episode-num system="themoviedb.org">movie/1356670</episode-num>` matches a movie whose
 catalogue TMDB ID is `1356670`. No TMDB API call or title search is involved. A programme without a movie ID

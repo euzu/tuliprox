@@ -99,10 +99,6 @@ pub(in crate::api) fn get_epg_path_and_type_for_target(
     config: &Config,
     target: &ConfigTarget,
 ) -> Option<(TargetType, PathBuf)> {
-    // TODO if we have multiple targets, first one serves, this can be problematic when
-    // we use m3u playlist but serve xtream target epg
-
-    // TODO if we share the same virtual_id for epg, can we store an epg file for the target ?
     target.output.iter().map(TargetType::from).find_map(|output_type| {
         get_epg_path_for_target_by_type(config, target, output_type).map(|epg_path| (output_type, epg_path))
     })
@@ -354,7 +350,7 @@ async fn serve_epg(
     epg_path: &Path,
     user: &ProxyUserCredentials,
     target: &Arc<ConfigTarget>,
-    limit: Option<u32>,
+    visibility_override: Option<TargetType>,
 ) -> axum::response::Response {
     if !file_exists_async(epg_path).await {
         return get_empty_epg_response();
@@ -379,12 +375,13 @@ async fn serve_epg(
 
     let generator_info = server_info.as_ref().map(ApiProxyServerInfo::get_base_url).unwrap_or_default();
 
-    let limit = limit.unwrap_or_default();
-
-    // EPG ids visible under the user's content filter; None = no filtering.
-    let visible_epg_ids =
-        crate::api::endpoints::user_visibility::collect_visible_epg_channel_ids(&app_state.app_config, target, user)
-            .await;
+    let visible_epg_ids = crate::api::endpoints::user_visibility::collect_visible_epg_channel_ids(
+        &app_state.app_config,
+        target,
+        user,
+        visibility_override.unwrap_or(output),
+    )
+    .await;
 
     let vod_guide = if output == TargetType::Xtream {
         VodCatchupGuide::for_xmltv(
@@ -471,13 +468,7 @@ async fn serve_epg(
                     continue;
                 }
             }
-            let programmes = if limit > 0 {
-                channel.get_programme_with_limit(limit)
-            } else {
-                channel.programmes.iter().collect::<Vec<&EpgProgramme>>()
-            };
-
-            if !programmes.is_empty() {
+            if !channel.programmes.is_empty() {
                 let mut elem = BytesStart::new(EPG_TAG_CHANNEL);
                 elem.push_attribute((EPG_ATTRIB_ID, channel.id.as_ref()));
                 continue_on_err!(writer.write_event_async(Event::Start(elem)).await);
@@ -505,7 +496,7 @@ async fn serve_epg(
                 continue_on_err!(writer.write_event_async(Event::End(elem)).await);
 
                 let vod_archive = vod_guide.archive(&channel);
-                for programme in programmes {
+                for programme in &channel.programmes {
                     let mut elem = BytesStart::new("programme");
                     let (user_start, user_stop) = (programme.start, programme.stop);
                     elem.push_attribute((
@@ -1034,6 +1025,15 @@ pub(crate) async fn stream_epg_api(
     }
 }
 
+fn requested_xmltv_output(query: Option<&str>) -> Option<TargetType> {
+    // Only the two guide names select a view. Clients may also pass unrelated media output values.
+    url::form_urlencoded::parse(query?.as_bytes()).find_map(|(name, value)| match (name.as_ref(), value.as_ref()) {
+        ("output", "m3u") => Some(TargetType::M3u),
+        ("output", "xtream") => Some(TargetType::Xtream),
+        _ => None,
+    })
+}
+
 /// Handles XMLTV EPG API requests, serving the appropriate EPG file with optional time-shifting based on user configuration.
 ///
 /// Returns a 403 Forbidden response if the user or target is invalid or if the user lacks permission. If no EPG file is configured for the target, returns an empty EPG response. Otherwise, serves the EPG file, applying a time shift if specified by the user.
@@ -1048,6 +1048,7 @@ pub(crate) async fn stream_epg_api(
 async fn xmltv_api(
     fingerprint: &Fingerprint,
     api_req: UserApiRequest,
+    requested_output: Option<TargetType>,
     app_state: &Arc<AppState>,
 ) -> impl IntoResponse + Send {
     api_req.log_sanitized("xmltv_api");
@@ -1059,28 +1060,41 @@ async fn xmltv_api(
         return e.into_player_response(auth_status);
     }
 
+    let selected_output = requested_output.or_else(|| {
+        (target.has_output(TargetType::M3u) && target.vod_catchup_channels().is_some()).then_some(TargetType::Xtream)
+    });
     let config = &app_state.app_config.config.load();
-    let Some((output, epg_path)) = get_epg_path_and_type_for_target(config, &target) else {
-        return get_empty_epg_response();
+    let guide = match selected_output {
+        Some(output) if target.has_output(output) => {
+            get_epg_path_for_target_by_type(config, &target, output).map(|path| (output, path))
+        }
+        Some(_) => None,
+        None => get_epg_path_and_type_for_target(config, &target),
     };
+    let Some((output, epg_path)) = guide else { return get_empty_epg_response() };
 
-    serve_epg(app_state, output, &epg_path, &user, &target, None).await
+    // Keep the Xtream-first content filter for legacy requests with no selected view.
+    let legacy_visibility =
+        (selected_output.is_none() && target.has_output(TargetType::Xtream)).then_some(TargetType::Xtream);
+    serve_epg(app_state, output, &epg_path, &user, &target, legacy_visibility).await
 }
 
 async fn xmltv_api_get(
     fingerprint: Fingerprint,
     axum::extract::State(app_state): axum::extract::State<Arc<AppState>>,
+    axum::extract::RawQuery(query): axum::extract::RawQuery,
     axum::extract::Query(api_req): axum::extract::Query<UserApiRequest>,
 ) -> impl IntoResponse + Send {
-    xmltv_api(&fingerprint, api_req, &app_state).await
+    xmltv_api(&fingerprint, api_req, requested_xmltv_output(query.as_deref()), &app_state).await
 }
 
 async fn xmltv_api_post(
     fingerprint: Fingerprint,
     axum::extract::State(app_state): axum::extract::State<Arc<AppState>>,
+    axum::extract::RawQuery(query): axum::extract::RawQuery,
     UserApiRequestQueryOrBody(api_req): UserApiRequestQueryOrBody,
 ) -> impl IntoResponse + Send {
-    xmltv_api(&fingerprint, api_req, &app_state).await
+    xmltv_api(&fingerprint, api_req, requested_xmltv_output(query.as_deref()), &app_state).await
 }
 
 async fn epg_api_resource(

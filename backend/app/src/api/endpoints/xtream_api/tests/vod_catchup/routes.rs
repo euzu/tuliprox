@@ -1,5 +1,7 @@
 use super::{publish, publish_with, response_body_text, AppState, ConfigTarget};
-use crate::api::endpoints::{xmltv_api::xmltv_api_register, xtream_api::xtream_api_register};
+use crate::api::endpoints::{
+    m3u_api::m3u_api_register, xmltv_api::xmltv_api_register, xtream_api::xtream_api_register,
+};
 use axum::{
     body::Body,
     extract::ConnectInfo,
@@ -16,6 +18,16 @@ mod guide_identity;
 mod regressions;
 
 fn router(app: Arc<AppState>, target: &ConfigTarget, display: Option<&str>, request: Option<&str>) -> Router {
+    router_with_user_filter(app, target, display, request, None)
+}
+
+fn router_with_user_filter(
+    app: Arc<AppState>,
+    target: &ConfigTarget,
+    display: Option<&str>,
+    request: Option<&str>,
+    filter: Option<&str>,
+) -> Router {
     let dto = ApiProxyConfigDto {
         server: vec![ApiProxyServerInfoDto {
             name: "default".into(),
@@ -31,6 +43,7 @@ fn router(app: Arc<AppState>, target: &ConfigTarget, display: Option<&str>, requ
                 password: "pass".into(),
                 epg_timeshift: display.map(str::to_owned),
                 epg_request_timeshift: request.map(str::to_owned),
+                filter: filter.map(str::to_owned),
                 ..Default::default()
             }],
         }],
@@ -39,13 +52,17 @@ fn router(app: Arc<AppState>, target: &ConfigTarget, display: Option<&str>, requ
     let mut proxy = crate::model::ApiProxyConfig::from(&dto);
     Arc::make_mut(&mut proxy.user[0].credentials[0]).resolve_plan(&std::collections::HashMap::new());
     app.app_config.set_api_proxy(proxy).unwrap();
-    xtream_api_register().merge(xmltv_api_register()).with_state(app)
+    xtream_api_register().merge(xmltv_api_register()).merge(m3u_api_register()).with_state(app)
+}
+
+async fn send(router: &Router, mut request: Request<Body>) -> axum::response::Response {
+    request.extensions_mut().insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 12345))));
+    router.clone().oneshot(request).await.unwrap()
 }
 
 async fn response(router: &Router, uri: &str) -> axum::response::Response {
-    let mut req = Request::get(uri).header(header::RANGE, "bytes=4-10").body(Body::empty()).unwrap();
-    req.extensions_mut().insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 12345))));
-    router.clone().oneshot(req).await.unwrap()
+    let request = Request::get(uri).header(header::RANGE, "bytes=4-10").body(Body::empty()).unwrap();
+    send(router, request).await
 }
 
 async fn get(router: &Router, uri: &str) -> (StatusCode, String) {

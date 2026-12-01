@@ -1,7 +1,15 @@
-use super::{assert_replay, bouquet, get, publish_with, router, streams, table, Router, ShortEpgResultDto, StatusCode};
-use crate::model::{ConfigInputFlags, ConfigInputOptions};
+use super::{
+    assert_replay, bouquet, get, publish_with, response_body_text, router, router_with_user_filter, send, streams,
+    table, Router, ShortEpgResultDto, StatusCode,
+};
+use crate::model::{ConfigInputFlags, ConfigInputOptions, M3uTargetOutput, TargetOutput};
+use axum::{
+    body::Body,
+    http::{header, Request},
+};
 use shared::model::StreamProperties;
 use std::{collections::BTreeSet, sync::Arc};
+use url::{Position, Url};
 
 async fn xmltv(router: &Router) -> String {
     let (status, xml) = get(router, "/xmltv.php?username=alice&password=pass").await;
@@ -11,6 +19,7 @@ async fn xmltv(router: &Router) -> String {
 
 #[derive(serde::Deserialize)]
 struct Guide {
+    #[serde(default)]
     programme: Vec<Row>,
 }
 #[derive(serde::Deserialize)]
@@ -20,22 +29,114 @@ struct Row {
     replay: Option<String>,
 }
 
-#[tokio::test]
-async fn vod_catchup_xmltv_uses_the_first_published_output() {
-    use crate::model::{M3uTargetOutput, TargetOutput};
+const PROVIDER_CATCHUP_ID: &str = "upstream-id-is-not-authority";
 
+async fn m3u_guide_url(router: &Router) -> Url {
+    let (status, playlist) = get(router, "/get.php?username=alice&password=pass&type=m3u_plus").await;
+    assert_eq!(status, StatusCode::OK);
+    let header = playlist.lines().next().unwrap();
+    let read_url = |attr| header.split_once(attr).unwrap().1.split('"').next().unwrap();
+    let url = read_url(" url-tvg=\"");
+    assert_eq!(read_url(" x-tvg-url=\""), url);
+    Url::parse(url).unwrap()
+}
+
+async fn guide_at(router: &Router, uri: &str) -> Guide {
+    let (status, body) = get(router, uri).await;
+    assert_eq!(status, StatusCode::OK);
+    quick_xml::de::from_str(&body).unwrap()
+}
+
+#[tokio::test]
+async fn vod_catchup_xmltv_serves_each_output_in_either_order() {
     let t = chrono::Utc::now().timestamp() - 7200;
-    for (m3u_index, expected) in [(0, "upstream-id-is-not-authority".to_string()), (1, t.to_string())] {
+    for (m3u_index, replay_enabled) in [(0, true), (1, true), (0, false), (1, false)] {
         let dir = tempfile::tempdir().unwrap();
         let (app, target, _) = publish_with(dir.path(), &[(t, t + 1800, "movie/1356670")], |target, _, _, guide| {
             target.output.insert(m3u_index, TargetOutput::M3u(M3uTargetOutput::default()));
+            if !replay_enabled {
+                target.options.as_mut().unwrap().epg_output.vod_catchup.clear();
+            }
             guide.programmes[0].title = Some("Film".into());
         })
         .await;
         let router = router(app, &target, None, None);
         let guide: Guide = quick_xml::de::from_str(&xmltv(&router).await).unwrap();
         let [row] = guide.programme.as_slice() else { panic!("expected one airing") };
-        assert_eq!(row.replay.as_deref(), Some(expected.as_str()));
+        let epoch = t.to_string();
+        let expected = if replay_enabled { epoch.as_str() } else { PROVIDER_CATCHUP_ID };
+        assert_eq!(row.replay.as_deref(), Some(expected), "m3u_index={m3u_index}, replay={replay_enabled}");
+
+        let m3u = m3u_guide_url(&router).await;
+        let output = m3u.query_pairs().find(|(name, _)| name == "output").map(|(_, value)| value.into_owned());
+        assert_eq!(output.as_deref(), replay_enabled.then_some("m3u"));
+        let guide = guide_at(&router, &m3u[Position::BeforePath..Position::AfterQuery]).await;
+        let [row] = guide.programme.as_slice() else { panic!("expected one M3U airing") };
+        assert_eq!(row.replay.as_deref(), Some(PROVIDER_CATCHUP_ID));
+    }
+}
+
+#[tokio::test]
+async fn vod_catchup_xmltv_filters_channels_in_the_selected_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let t = chrono::Utc::now().timestamp() - 7200;
+    let (app, target, _) = publish_with(dir.path(), &[(t, t + 1800, "movie/1356670")], |target, _, _, guide| {
+        let TargetOutput::Xtream(xtream) = &mut target.output[0] else { panic!("expected Xtream output") };
+        xtream.filter = Some(shared::foundation::get_filter(r#"Group != "Sports""#, None).unwrap());
+        target.output.push(TargetOutput::M3u(M3uTargetOutput::default()));
+        guide.programmes[0].title = Some("Film".into());
+    })
+    .await;
+    // The Sports channel is only published to M3U, even though its programme is in both guide files.
+    let router = router_with_user_filter(app.clone(), &target, None, None, Some(r#"Group = "Sports""#));
+    let query = "/xmltv.php?username=alice&password=pass";
+    let m3u = format!("{query}&output=m3u");
+    assert!(guide_at(&router, query).await.programme.is_empty());
+    let request = Request::post("/xmltv.php?output=m3u")
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(Body::from("username=alice&password=pass"))
+        .unwrap();
+    let response = send(&router, request).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let xml = response_body_text(response).await.unwrap();
+    let guide: Guide = quick_xml::de::from_str(&xml).unwrap();
+    let [row] = guide.programme.as_slice() else { panic!("expected the visible M3U channel's airing") };
+    assert_eq!(row.replay.as_deref(), Some(PROVIDER_CATCHUP_ID));
+
+    let router = router_with_user_filter(app, &target, None, None, Some(r#"Group = "News""#));
+    assert!(guide_at(&router, &m3u).await.programme.is_empty());
+}
+
+#[tokio::test]
+async fn vod_catchup_xmltv_does_not_fall_back_when_a_selected_guide_is_missing() {
+    use crate::repository::{
+        get_target_storage_path, m3u_get_epg_file_path_for_target, xtream_get_epg_file_path_for_target,
+        xtream_get_storage_path,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let t = chrono::Utc::now().timestamp() - 7200;
+    let (app, target, _) = publish_with(dir.path(), &[(t, t + 1800, "movie/1356670")], |target, _, _, guide| {
+        target.output.insert(0, TargetOutput::M3u(M3uTargetOutput::default()));
+        guide.programmes[0].title = Some("Film".into());
+    })
+    .await;
+    let config = app.app_config.config.load_full();
+    let m3u_path = m3u_get_epg_file_path_for_target(&get_target_storage_path(&config, &target.name).unwrap());
+    let xtream_path = xtream_get_epg_file_path_for_target(&xtream_get_storage_path(&config, &target.name).unwrap());
+    let router = router(app, &target, None, None);
+    let xtream = "/xmltv.php?username=alice&password=pass";
+    let m3u = format!("{xtream}&output=m3u");
+    for (missing, available, path) in [(xtream, m3u.as_str(), xtream_path), (m3u.as_str(), xtream, m3u_path)] {
+        let saved = path.with_extension("saved");
+        std::fs::rename(&path, &saved).unwrap();
+        assert!(guide_at(&router, missing).await.programme.is_empty());
+        assert_eq!(guide_at(&router, available).await.programme.len(), 1);
+        assert_eq!(
+            guide_at(&router, &format!("{xtream}&output=xtream")).await.programme.len(),
+            usize::from(missing != xtream),
+        );
+        std::fs::rename(&saved, &path).unwrap();
     }
 }
 
