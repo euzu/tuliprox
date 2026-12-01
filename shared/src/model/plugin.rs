@@ -1157,6 +1157,19 @@ pub trait PluginNotifier: Send + Sync + 'static {
     fn send_notification<'a>(&'a self, plugin: &'a str, message: PluginNotification<'a>) -> PluginDeliveryFuture<'a>;
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManagedDestination {
+    Input,
+    Target,
+}
+#[derive(Debug, Clone, Copy)]
+pub struct ManagedChannelRequest<'a> {
+    pub destination: ManagedDestination,
+    pub name: &'a str,
+    pub stage: Option<super::ManagedChannelStage>,
+    pub inputs: &'a [String],
+}
+
 #[cfg(test)]
 mod tests {
     use super::plugin_options;
@@ -1180,17 +1193,4 @@ mod tests {
             ]
         );
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ManagedDestination {
-    Input,
-    Target,
-}
-#[derive(Debug, Clone, Copy)]
-pub struct ManagedChannelRequest<'a> {
-    pub destination: ManagedDestination,
-    pub name: &'a str,
-    pub stage: Option<super::ManagedChannelStage>,
-    pub inputs: &'a [String],
 }

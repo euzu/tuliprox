@@ -1200,9 +1200,9 @@ mod tests {
         assert!(view.visible(false).any(|tool| tool.kind() == McpToolKind::Write));
         let names: Vec<_> =
             tools_list(&view, true).iter().map(|tool| tool["name"].as_str().unwrap().to_string()).collect();
-        assert!(names.contains(&"get_status".to_string()));
-        assert!(!names.contains(&"update_playlists".to_string()));
-        assert!(!names.contains(&"update_imdb_ratings".to_string()));
+        assert!(names.iter().any(|i: &String| i == "get_status"));
+        assert!(!names.iter().any(|i: &String| i == "update_playlists"));
+        assert!(!names.iter().any(|i: &String| i == "update_imdb_ratings"));
     }
 
     #[test]
@@ -1306,7 +1306,7 @@ mod tests {
             .map(|tool| tool["name"].as_str().unwrap().to_string())
             .collect();
         for name in PLAYLIST_TOOLS {
-            assert!(names.contains(&name.to_string()), "{name} missing in read-only tools/list");
+            assert!(names.iter().any(|i: &String| i == name), "{name} missing in read-only tools/list");
             let tool = tool(name);
             assert_eq!(tool.kind, McpToolKind::Read, "{name}");
             assert_eq!(tool.method, McpToolMethod::Get, "{name}");
@@ -1502,11 +1502,11 @@ mod tests {
             .map(|tool| tool["name"].as_str().unwrap().to_owned())
             .collect();
         for name in ["get_overrides", "get_override_item", "list_override_orphans", "search_epg_ids"] {
-            assert!(read_only.contains(&name.to_string()), "{name} is missing read-only");
+            assert!(read_only.iter().any(|i: &String| i == name), "{name} is missing read-only");
         }
         for name in ["save_overrides", "discard_overrides"] {
-            assert!(!read_only.contains(&name.to_string()), "{name} must not be listed read-only");
-            assert!(writable.contains(&name.to_string()), "{name} is missing writable");
+            assert!(!read_only.iter().any(|i: &String| i == name), "{name} must not be listed read-only");
+            assert!(writable.iter().any(|i: &String| i == name), "{name} is missing writable");
         }
     }
 
@@ -2509,7 +2509,7 @@ mod tests {
         });
         assert!(!asked.get(), "the plugin host is not asked while mcp.plugin_tools is off");
         assert!(view.find("plugin_demo_ping").is_none());
-        assert!(!listed(&view, false).contains(&"plugin_demo_ping".to_string()));
+        assert!(!listed(&view, false).iter().any(|i| i == "plugin_demo_ping"));
         let admin_tool_count = MCP_TOOLS.iter().filter(|t| t.audience == McpAudience::Admin).count();
         assert_eq!(listed(&view, false).len(), admin_tool_count);
     }
@@ -2546,7 +2546,7 @@ mod tests {
             update["annotations"],
             json!({ "readOnlyHint": false, "destructiveHint": false, "openWorldHint": false })
         );
-        assert!(listed(&view, false).contains(&"get_status".to_string()));
+        assert!(listed(&view, false).iter().any(|i| i == "get_status"));
     }
 
     #[test]
@@ -2565,8 +2565,8 @@ mod tests {
             plugin_tool("plugin_demo_reset", McpToolKind::Write),
         ]);
         let names = listed(&view, true);
-        assert!(names.contains(&"plugin_demo_ping".to_string()));
-        assert!(!names.contains(&"plugin_demo_reset".to_string()));
+        assert!(names.iter().any(|i| i == "plugin_demo_ping"));
+        assert!(!names.iter().any(|i| i == "plugin_demo_reset"));
 
         let hit = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let seen = Arc::clone(&hit);
@@ -2586,7 +2586,7 @@ mod tests {
         assert!(!hit.load(std::sync::atomic::Ordering::SeqCst), "a rejected call never reaches the route");
 
         // The same tool is listed and callable once MCP is read/write.
-        assert!(listed(&view, false).contains(&"plugin_demo_reset".to_string()));
+        assert!(listed(&view, false).iter().any(|i| i == "plugin_demo_reset"));
         let state = plugin_state(rpc_router(|| async { "{}" }), false, 262_144);
         let reply = call_plugin(&state, &view, "plugin_demo_reset", json!({})).await.unwrap();
         assert_eq!(reply["isError"], false, "{reply}");
@@ -3101,9 +3101,9 @@ mod tests {
         assert_eq!(tool("refresh_media_server_input").path, "/media-server/{input}/refresh");
 
         let read_only = listed(&view, true);
-        assert!(read_only.contains(&"list_media_server_libraries".to_string()));
-        assert!(read_only.contains(&"get_media_server_status".to_string()));
-        assert!(!read_only.contains(&"refresh_media_server_input".to_string()));
+        assert!(read_only.iter().any(|i| i == "list_media_server_libraries"));
+        assert!(read_only.iter().any(|i| i == "get_media_server_status"));
+        assert!(!read_only.iter().any(|i| i == "refresh_media_server_input"));
     }
 
     #[tokio::test]
@@ -3399,7 +3399,7 @@ mod tests {
         let tools_admin = reply_admin["result"]["tools"].as_array().unwrap();
         let admin_names: Vec<String> = tools_admin.iter().map(|t| t["name"].as_str().unwrap().to_string()).collect();
         assert!(!admin_names.iter().any(|n| n.starts_with("me_")));
-        assert!(admin_names.contains(&"get_status".to_string()));
+        assert!(admin_names.iter().any(|i| i == "get_status"));
 
         // 2. API user Alice (all features on, player_tools = Write) sees exact list of 16 player tools, 0 admin tools
         let alice_headers = auth_headers(&env_write.alice_token);

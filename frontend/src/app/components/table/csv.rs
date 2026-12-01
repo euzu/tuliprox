@@ -115,10 +115,10 @@ fn parse_csv(input: &str, separator: char) -> Vec<Vec<String>> {
                 current.push(field.clone());
                 field.clear();
                 // skip last empty line
-                if !(current.is_empty() || current.len() == 1 && current[0].is_empty()) {
-                    rows.push(current);
+                let row = std::mem::take(&mut current);
+                if !(row.is_empty() || row.len() == 1 && row[0].is_empty()) {
+                    rows.push(row);
                 }
-                current = Vec::new();
             }
             other => field.push(other),
         }

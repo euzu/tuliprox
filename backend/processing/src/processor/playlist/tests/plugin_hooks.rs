@@ -931,9 +931,9 @@ async fn managed_insertion_respects_filter_position_and_later_rename_stages() {
         .await
         .unwrap();
         let names = result.items().map(|item| item.header.name.to_string()).collect::<Vec<_>>();
-        assert_eq!(names.contains(&"Renamed managed".to_string()), after);
-        assert!(!names.contains(&"Injected".to_string()));
-        assert!(!names.contains(&"Drop".to_string()));
+        assert_eq!(names.iter().any(|i: &String| i == "Renamed managed"), after);
+        assert!(!names.iter().any(|i: &String| i == "Injected"));
+        assert!(!names.iter().any(|i: &String| i == "Drop"));
         assert_eq!(names.len(), if after { 3 } else { 2 });
     }
 }

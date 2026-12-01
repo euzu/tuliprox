@@ -4307,15 +4307,12 @@ async fn execute_scenario_steps<'a>(
                     any_failed = true;
                 }
                 Ok(Ok(Ok(outcome))) => {
-                    let kicked_session = if matches!(outcome, PlaybackOutcome::StreamInterrupted { .. }) {
-                        if let Some(session_id) = playback_session_ids.get(&held.playback_id) {
+                    let kicked_session = matches!(outcome, PlaybackOutcome::StreamInterrupted { .. })
+                        && if let Some(session_id) = playback_session_ids.get(&held.playback_id) {
                             wait_for_kicked_session(observer, *session_id).await
                         } else {
                             false
-                        }
-                    } else {
-                        false
-                    };
+                        };
                     if matches_expected_eviction(&held.playback_id, &expected_terminations, &outcome, kicked_session) {
                         events.push((event_playback_id, "evicted"));
                     } else {

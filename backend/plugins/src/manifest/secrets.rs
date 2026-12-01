@@ -218,7 +218,7 @@ mod tests {
             "$ref": "#"
         });
         let found = secrets(&schema);
-        assert!(found.contains(&"tree.key".to_string()), "{found:?}");
+        assert!(found.iter().any(|i| i == "tree.key"), "{found:?}");
     }
 
     #[test]

@@ -983,14 +983,11 @@ pub(crate) fn get_query_path_with_sources(
     pli: &XtreamPlaylistItem,
     sources: &tuliprox_core::model::SourcesConfig,
 ) -> (String, String) {
-    let discard_extension = if pli.item_type.is_live() {
-        sources
+    let discard_extension = pli.item_type.is_live()
+        && sources
             .get_input_by_name(&pli.input_name)
             .as_ref()
-            .is_some_and(|i| i.has_flag(ConfigInputFlags::XtreamLiveStreamWithoutExtension))
-    } else {
-        false
-    };
+            .is_some_and(|i| i.has_flag(ConfigInputFlags::XtreamLiveStreamWithoutExtension));
 
     let extension: String = if discard_extension {
         String::new()

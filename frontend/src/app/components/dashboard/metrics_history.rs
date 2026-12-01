@@ -300,6 +300,6 @@ mod tests {
         assert_eq!(history.connections.len(), 1);
         assert_eq!(history.users[0], 7.0);
         assert_eq!(history.connections[0], 11.0);
-        assert!(history.cpu.is_empty());
+        assert_eq!(history.cpu, std::collections::VecDeque::<f64>::new());
     }
 }
