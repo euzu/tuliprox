@@ -112,6 +112,10 @@ pub(crate) struct VodCatchupChannelDays {
 }
 
 impl VodCatchupChannelDays {
+    pub(crate) fn configured(channels: &VodCatchupChannels<'_>) -> Self {
+        Self { channels: Some(channels.clone().into_owned()), ..Self::default() }
+    }
+
     fn playlist_window(&self, id: &str) -> Option<(&str, u16)> { self.channels.as_ref()?.for_playlist_id(id) }
 
     fn effective_days(&self, key: &str, days: u16) -> u16 {
@@ -146,7 +150,9 @@ impl VodCatchupGuide {
         user: &ProxyUserCredentials,
         now: i64,
     ) -> Self {
-        let mut guide = Self::for_user(app, playlists, target, user, now).await;
+        let Some(channels) = target.vod_catchup_channels() else { return Self::default() };
+        let keys = channels.published_keys().map(Arc::from).collect();
+        let mut guide = Self::for_keys(app, playlists, target, user, &channels, keys, now).await;
         let mut pending = std::mem::take(&mut guide.channel_days.playable_keys);
         if pending.is_empty() {
             return guide;
@@ -183,22 +189,20 @@ impl VodCatchupGuide {
         Some(VodChannelArchive { days, airings })
     }
 
-    /// The live playlist iterator filters its own rows; XMLTV must use `for_xmltv` instead.
-    /// Resolve movies before opening either long-lived reader to avoid nesting its lock with ID lookups.
-    pub(crate) async fn for_user(
+    /// Resolve replay for these exact guide storage keys. Callers must release any long-lived
+    /// playlist or guide reader before this lookup, which reads EPG and Video separately.
+    pub(crate) async fn for_keys(
         app: &Arc<AppConfig>,
         playlists: &PlaylistStorageState,
         target: &ConfigTarget,
         user: &ProxyUserCredentials,
+        channels: &VodCatchupChannels<'_>,
+        keys: Vec<Arc<str>>,
         now: i64,
     ) -> Self {
-        let Some(channels) = target.vod_catchup_channels() else { return Self::default() };
-        let mut guide = Self {
-            channel_days: VodCatchupChannelDays { channels: Some(channels.clone().into_owned()), ..Default::default() },
-            now,
-            ..Default::default()
-        };
-        if !user.allows_cluster(XtreamCluster::Video)
+        let mut guide = Self { channel_days: VodCatchupChannelDays::configured(channels), now, ..Self::default() };
+        if keys.is_empty()
+            || !user.allows_cluster(XtreamCluster::Video)
             || !user.allows_cluster(XtreamCluster::Live)
             || app.skipped_playlist_clusters(&target.name).contains(ClusterFlags::Live)
         {
@@ -208,7 +212,6 @@ impl VodCatchupGuide {
             return guide;
         };
         let path = xtream_get_epg_file_path_for_target(&storage);
-        let keys = channels.published_keys().map(Arc::from).collect();
         let guides = match epg_query_channel_results_by_storage_key(&app.file_locks, &path, keys).await {
             Ok(guides) => guides,
             Err(err) => {

@@ -10,7 +10,7 @@ use shared::{
     model::{ClusterFlags, StreamProperties, VodMovieIds, XtreamCluster, XtreamMappingOptions, XtreamPlaylistItem},
 };
 use std::{
-    collections::HashSet,
+    collections::{BTreeSet, HashSet},
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
@@ -19,6 +19,7 @@ use tokio::{sync::mpsc, task};
 use tuliprox_core::{
     model::{
         xtream_mapping_option_from_target_options, AppConfig, ConfigTarget, ProxyUserCredentials, VodCatalogueSources,
+        VodCatchupChannels,
     },
     utils::prepare_xtream_resource_hosts,
 };
@@ -132,6 +133,16 @@ impl XtreamPlaylistIterator {
         let Some(item_filter) = XtreamItemFilter::new(app_config, target, cluster, category_id, user).await else {
             return Ok(Self::empty());
         };
+        Self::with_filter(app_config, playlists, target, Arc::new(item_filter)).await
+    }
+
+    async fn with_filter(
+        app_config: &AppConfig,
+        playlists: &PlaylistStorageState,
+        target: &ConfigTarget,
+        item_filter: Arc<XtreamItemFilter>,
+    ) -> Result<Self, TuliproxError> {
+        let cluster = item_filter.cluster;
         let config = app_config.config.load();
 
         if target.use_memory_cache {
@@ -195,6 +206,30 @@ impl XtreamPlaylistIterator {
         } else {
             Err(TuliproxError::Config(format!("Failed to find xtream storage for target {}", target.name)))
         }
+    }
+
+    /// Keep a ready memory listing or drain and drop the disk reader before replay lookup.
+    async fn into_replay_scope(mut self, channels: &VodCatchupChannels<'_>) -> (Option<Self>, Vec<Arc<str>>) {
+        let mut keys = BTreeSet::new();
+        let mut collect = |item: &XtreamPlaylistItem| {
+            if let Some((key, _)) = item.epg_channel_id.as_deref().and_then(|id| channels.for_playlist_id(id)) {
+                keys.insert(key);
+            }
+        };
+        let ready = if let XtreamPlaylistIteratorInner::Memory(items) = &self.inner {
+            items.as_slice().iter().for_each(collect);
+            Some(self)
+        } else {
+            // End of stream also means the producer has released its share of the Live guard.
+            while let Some(entry) = self.next().await {
+                // The response's reader will report a storage error in the usual way.
+                let Ok((item, _)) = entry else { return (None, Vec::new()) };
+                collect(&item);
+            }
+            drop(self);
+            None
+        };
+        (ready, keys.into_iter().map(Arc::from).collect())
     }
 }
 
@@ -368,14 +403,38 @@ impl XtreamPlaylistJsonIterator {
             user,
             encrypt_secret,
         )?);
-        let vod_channels = if cluster == XtreamCluster::Live {
-            VodCatchupGuide::for_user(app_config, playlists, target, user, chrono::Utc::now().timestamp())
-                .await
-                .channel_days
-        } else {
-            VodCatchupChannelDays::default()
+        let Some(item_filter) = XtreamItemFilter::new(app_config, target, cluster, category_id, user).await else {
+            return Ok(Self { inner: Box::pin(futures::stream::empty()) });
         };
-        let raw = XtreamPlaylistIterator::new(cluster, app_config, playlists, target, category_id, user).await?;
+        let item_filter = Arc::new(item_filter);
+        let mut raw =
+            XtreamPlaylistIterator::with_filter(app_config, playlists, target, Arc::clone(&item_filter)).await?;
+        let mut vod_channels = VodCatchupChannelDays::default();
+        if cluster == XtreamCluster::Live {
+            if let Some(channels) = target.vod_catchup_channels() {
+                if user.allows_cluster(XtreamCluster::Video) {
+                    let (ready, keys) = raw.into_replay_scope(&channels).await;
+                    vod_channels = VodCatchupGuide::for_keys(
+                        app_config,
+                        playlists,
+                        target,
+                        user,
+                        &channels,
+                        keys,
+                        chrono::Utc::now().timestamp(),
+                    )
+                    .await
+                    .channel_days;
+                    // Reopen the disk listing to keep the response streamed, not buffered in memory.
+                    raw = match ready {
+                        Some(memory) => memory,
+                        None => XtreamPlaylistIterator::with_filter(app_config, playlists, target, item_filter).await?,
+                    };
+                } else {
+                    vod_channels = VodCatchupChannelDays::configured(&channels);
+                }
+            }
+        }
         let inner = raw.then(move |entry| {
             let options = Arc::clone(&options);
             let entry = entry.map(|(item, has_next)| {
@@ -415,6 +474,8 @@ mod tests {
     use std::time::Duration;
     use tokio::{sync::mpsc, time::timeout};
     use tuliprox_core::model::{ProxyUserCredentials, TargetOutput, XtreamTargetFlagsSet, XtreamTargetOutput};
+
+    mod vod_catchup;
 
     #[test]
     fn cluster_guard_respects_user_cluster_flags() {

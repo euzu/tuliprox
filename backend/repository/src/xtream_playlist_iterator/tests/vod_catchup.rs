@@ -1,0 +1,226 @@
+use crate::{
+    get_target_id_mapping_file, get_target_storage_path,
+    test_config::{app_config_from, empty_paths, target_with_output, xtream_playlist_item},
+    xtream_get_epg_file_path_for_target, xtream_get_file_path, xtream_get_storage_path, BPlusTree, PlaylistStorage,
+    PlaylistStorageState, PlaylistXtreamStorage, XtreamPlaylistJsonIterator,
+};
+use futures::StreamExt;
+use shared::{
+    foundation::get_filter,
+    model::{
+        ClusterFlags, EpgChannel, EpgEpisodeNum, EpgProgramme, LiveStreamProperties, PlaylistItemType,
+        StreamProperties, VideoStreamProperties, VirtualId, VodMovieIds, XtreamCluster,
+    },
+    utils::Internable,
+};
+use std::{path::PathBuf, sync::Arc, time::Duration};
+use tempfile::TempDir;
+use tokio::time::timeout;
+use tuliprox_core::model::{
+    AppConfig, Config, ConfigInput, ConfigSource, ConfigTarget, ProxyUserCredentials, SourcesConfig, TargetOutput,
+    XtreamTargetOutput,
+};
+
+const NEWS_CATEGORY: u32 = 11;
+const CINEMA_CATEGORY: u32 = 22;
+const MOVIE_VID: u32 = 200;
+
+fn test_user() -> ProxyUserCredentials {
+    let mut user = ProxyUserCredentials::default();
+    user.output_clusters = ClusterFlags::all();
+    user.t_is_api_user = true;
+    user
+}
+
+#[derive(serde::Deserialize)]
+struct LiveRow {
+    stream_id: u32,
+    tv_archive: i32,
+    tv_archive_duration: i32,
+}
+
+struct ListingFixture {
+    _dir: TempDir,
+    app: Arc<AppConfig>,
+    target: ConfigTarget,
+    playlists: PlaylistStorageState,
+    epg_path: PathBuf,
+    video_path: PathBuf,
+    mapping_path: PathBuf,
+}
+
+impl ListingFixture {
+    async fn publish() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let users = dir.path().join("users");
+        let app = Arc::new(app_config_from(
+            Config {
+                storage_dir: dir.path().join("storage").to_str().unwrap().into(),
+                user_config_dir: Some(users.to_str().unwrap().into()),
+                ..Default::default()
+            },
+            empty_paths(),
+            None,
+        ));
+        let mut target = target_with_output("replay-listing", TargetOutput::Xtream(XtreamTargetOutput::default()));
+        let epg = &mut target.options.get_or_insert_with(Default::default).epg_output;
+        epg.adopt_guide_id_case = false;
+        for (key, days) in [("Cinema.Guide", 7u16), ("other.guide", 5), ("unavailable.guide", 9)] {
+            epg.vod_catchup.insert(key.into(), days.try_into().unwrap());
+        }
+        let input = Arc::new(ConfigInput { name: "input".intern(), enabled: true, ..Default::default() });
+        app.sources.store(Arc::new(SourcesConfig {
+            sources: vec![ConfigSource { inputs: vec![input.name.clone()], targets: vec![Arc::new(target.clone())] }],
+            inputs: vec![input],
+            ..Default::default()
+        }));
+        let storage = xtream_get_storage_path(&app.config.load(), &target.name).unwrap();
+        let target_path = get_target_storage_path(&app.config.load(), &target.name).unwrap();
+        let video_path = xtream_get_file_path(&storage, XtreamCluster::Video);
+        let epg_path = xtream_get_epg_file_path_for_target(&storage);
+        std::fs::create_dir_all(&storage).unwrap();
+        let mut live = BPlusTree::new();
+        for (vid, ordinal, cid, group, id) in [
+            (1, 200, NEWS_CATEGORY, "News", "news.guide"),
+            (2, 100, CINEMA_CATEGORY, "Cinema", "cinema.guide"),
+            (3, 300, 33, "Other", "other.guide"),
+            (4, 400, 44, "Unavailable", "unavailable.guide"),
+        ] {
+            let mut item = xtream_playlist_item(vid);
+            item.source_ordinal = ordinal;
+            item.category_id = cid;
+            item.group = group.intern();
+            item.epg_channel_id = Some(id.intern());
+            item.additional_properties = Some(StreamProperties::Live(Box::new(LiveStreamProperties {
+                tv_archive: Some(1),
+                tv_archive_duration: Some(3),
+                ..Default::default()
+            })));
+            live.insert(vid, item);
+        }
+        live.store_with_index(&xtream_get_file_path(&storage, XtreamCluster::Live), |item| item.source_ordinal)
+            .unwrap();
+        let playlists = PlaylistStorageState::default();
+        // Cache Live but not Video: edition resolution must use the Video database in both modes.
+        playlists
+            .cache_playlist(
+                &target.name,
+                PlaylistStorage::XtreamPlaylist(Box::new(PlaylistXtreamStorage::from_trees(
+                    live,
+                    BPlusTree::new(),
+                    BPlusTree::new(),
+                ))),
+            )
+            .await;
+        let mut video = BPlusTree::new();
+        let mut movie = xtream_playlist_item(MOVIE_VID);
+        movie.xtream_cluster = XtreamCluster::Video;
+        movie.item_type = PlaylistItemType::Video;
+        movie.additional_properties =
+            Some(StreamProperties::Video(Box::new(VideoStreamProperties { tmdb: Some(42), ..Default::default() })));
+        video.insert(MOVIE_VID, movie);
+        video.store(&video_path).unwrap();
+        let now = chrono::Utc::now().timestamp();
+        let mut guide = BPlusTree::new();
+        for (key, vid) in [("Cinema.Guide", MOVIE_VID), ("other.guide", MOVIE_VID), ("unavailable.guide", 999)] {
+            let key = key.intern();
+            let mut channel = EpgChannel::new(key.clone());
+            let mut programme = EpgProgramme::new(now - 7_200, now - 3_600, key.clone());
+            programme
+                .episode_nums
+                .push(EpgEpisodeNum { system: Some("themoviedb.org".intern()), value: "movie/42".intern() });
+            programme.vod_movie_ids = Some(VodMovieIds::One(VirtualId::new(vid)));
+            channel.programmes.push(programme);
+            guide.insert(key, channel);
+        }
+        guide.store(&epg_path).unwrap();
+        let user_dir = users.join("news-bouquet");
+        std::fs::create_dir_all(&user_dir).unwrap();
+        std::fs::write(user_dir.join("xtream_live_bouquet.json"), br#"[{"id":11,"name":"News"}]"#).unwrap();
+        Self {
+            _dir: dir,
+            app,
+            target,
+            playlists,
+            epg_path,
+            video_path,
+            mapping_path: get_target_id_mapping_file(&target_path),
+        }
+    }
+
+    async fn list(
+        &self,
+        memory: bool,
+        category: Option<u32>,
+        user: &ProxyUserCredentials,
+    ) -> Vec<(u32, i32, i32, bool)> {
+        let target = ConfigTarget { use_memory_cache: memory, ..self.target.clone() };
+        let mut items =
+            XtreamPlaylistJsonIterator::new(XtreamCluster::Live, &self.app, &self.playlists, &target, category, user)
+                .await
+                .unwrap();
+        let mut rows = Vec::new();
+        while let Some(entry) = items.next().await {
+            let (json, has_next) = entry.unwrap();
+            let row: LiveRow = serde_json::from_str(&json).unwrap();
+            rows.push((row.stream_id, row.tv_archive, row.tv_archive_duration, has_next));
+        }
+        rows
+    }
+}
+
+#[tokio::test]
+async fn vod_catchup_live_listing_without_visible_keys_does_not_read_epg_or_video() {
+    let fixture = ListingFixture::publish().await;
+    let unrestricted = test_user();
+    let mut content = unrestricted.clone();
+    content.t_filter = Some(Arc::new(get_filter(r#"Group = "News""#, None).unwrap()));
+    let mut bouquet = unrestricted.clone();
+    bouquet.username = "news-bouquet".into();
+    let news = [(1, 1, 3, false)];
+    for path in [&fixture.video_path, &fixture.epg_path] {
+        let _blocked = fixture.app.file_locks.write_lock(path).await;
+        for memory in [false, true] {
+            for (category, user, expected) in [
+                (Some(NEWS_CATEGORY), &unrestricted, news.as_slice()),
+                (None, &content, news.as_slice()),
+                (None, &bouquet, news.as_slice()),
+                (Some(CINEMA_CATEGORY), &bouquet, &[]),
+            ] {
+                let rows = timeout(Duration::from_secs(2), fixture.list(memory, category, user))
+                    .await
+                    .unwrap_or_else(|_| panic!("listing {category:?} (memory={memory}) waited for {}", path.display()));
+                assert_eq!(rows, expected);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn vod_catchup_live_listing_reads_only_the_requested_categories_movie_links() {
+    let fixture = ListingFixture::publish().await;
+    let user = test_user();
+    // A linked edition in another category is missing from Video. Resolving it would fall back
+    // to the mapping, but this request should need only the film in Cinema.
+    let _mapping = fixture.app.file_locks.write_lock(&fixture.mapping_path).await;
+    for memory in [false, true] {
+        let rows = timeout(Duration::from_secs(2), fixture.list(memory, Some(CINEMA_CATEGORY), &user))
+            .await
+            .expect("Cinema should not wait for the missing movie's mapping");
+        assert_eq!(rows, [(2, 1, 7, false)]);
+    }
+}
+
+#[tokio::test]
+async fn vod_catchup_unfiltered_live_listing_preserves_order_and_archive_flags() {
+    let fixture = ListingFixture::publish().await;
+    let user = test_user();
+    for memory in [false, true] {
+        for category in [None, Some(0)] {
+            assert_eq!(
+                fixture.list(memory, category, &user).await,
+                [(2, 1, 7, true), (1, 1, 3, true), (3, 1, 5, true), (4, 0, 0, false)]
+            );
+        }
+    }
+}
