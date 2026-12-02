@@ -474,7 +474,7 @@ impl FailoverGroupStore {
         staged_name.push(format!(".stage-{}", uuid::Uuid::new_v4()));
         let staged = PathBuf::from(staged_name);
         write(&staged)
-            .and_then(|()| std::fs::File::open(&staged)?.sync_all())
+            .and_then(|()| crate::storage::open_staged_file_for_sync(&staged)?.sync_all())
             .and_then(|()| crate::xtream_repository::publish_staged_file_same_directory(&staged, path))
             .inspect_err(|_| {
                 let _ = remove_file_if_exists(&staged);

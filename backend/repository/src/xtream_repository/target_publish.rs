@@ -144,17 +144,20 @@ pub(crate) enum TargetEmptyReplacementMode {
 
 #[cfg(test)]
 #[derive(Debug, Clone)]
-pub(crate) struct TargetEmptyPublicationHook {
-    pub(crate) backup_window_entered: Arc<std::sync::Barrier>,
-    pub(crate) resume_publication: Arc<std::sync::Barrier>,
-}
+pub(crate) struct TargetEmptyPublicationHook(tokio::sync::mpsc::UnboundedSender<tokio::sync::oneshot::Sender<()>>);
 
 #[cfg(test)]
 impl TargetEmptyPublicationHook {
-    pub(crate) fn new() -> Self {
-        Self {
-            backup_window_entered: Arc::new(std::sync::Barrier::new(2)),
-            resume_publication: Arc::new(std::sync::Barrier::new(2)),
+    /// A writer that exits before the pause closes the signal; dropping the observer releases a paused writer.
+    pub(crate) fn channel() -> (Self, impl std::future::Future<Output = Option<tokio::sync::oneshot::Sender<()>>>) {
+        let (entered, mut observer) = tokio::sync::mpsc::unbounded_channel();
+        (Self(entered), async move { observer.recv().await })
+    }
+
+    fn pause(&self) {
+        let (resume, resumed) = tokio::sync::oneshot::channel();
+        if self.0.send(resume).is_ok() {
+            let _ = resumed.blocking_recv();
         }
     }
 }
@@ -813,7 +816,7 @@ mod file_move_checks {
 
 pub(crate) fn sync_staged_target_files(replacements: &[TargetFileReplacement]) -> io::Result<()> {
     for staging in replacements.iter().filter_map(|replacement| replacement.staging.as_deref()) {
-        File::open(staging)?.sync_all()?;
+        crate::storage::open_staged_file_for_sync(staging)?.sync_all()?;
     }
     Ok(())
 }
@@ -845,7 +848,7 @@ impl TargetFileReplacement {
         copy.as_file().set_times(fs::FileTimes::new().set_modified(previous.modified))?;
         copy.as_file().sync_all()?;
         if let Some(staging) = &self.staging {
-            let staged = File::open(staging)?;
+            let staged = crate::storage::open_staged_file_for_sync(staging)?;
             if staged.metadata()?.permissions() != previous.permissions {
                 staged.set_permissions(previous.permissions.clone())?;
                 staged.sync_all()?;
@@ -985,8 +988,7 @@ fn publish_target_files(
 
         #[cfg(test)]
         if let TargetEmptyReplacementMode::PauseDuringPublication(hook) = mode {
-            hook.backup_window_entered.wait();
-            hook.resume_publication.wait();
+            hook.pause();
         }
 
         for (index, replacement) in replacements.iter_mut().filter(|entry| entry.staging.is_some()).enumerate() {

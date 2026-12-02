@@ -14,6 +14,7 @@ pub(crate) enum TargetEmptyReplacementFailure {
     BTreePersistence,
     Publication,
     Rollback,
+    FinalMetadataSync,
 }
 
 // `CategoryKey` lives in `model`; re-exported for this layer's call sites.

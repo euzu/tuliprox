@@ -250,11 +250,10 @@ fn emit_replacement_failure<E: EventSink, M: MetadataUpdateSink, P: PluginHost>(
 
 pub(super) fn report_target_replacement_details<E: EventSink, M: MetadataUpdateSink, P: PluginHost>(
     ctx: &PlaylistProcessingContext<E, M, P>,
-    timeout: Option<(&[String], &str)>,
+    publications: &TargetPublicationReport,
+    timeout: Option<&str>,
 ) {
-    let Some(deadline) = &ctx.publication_deadline else { return };
-    let failures = deadline.take_target_failures();
-    if failures.is_empty() && timeout.is_none() {
+    if publications.is_empty() && timeout.is_none() {
         return;
     }
     let sources = ctx.config.sources.load();
@@ -268,25 +267,30 @@ pub(super) fn report_target_replacement_details<E: EventSink, M: MetadataUpdateS
                 .filter(|input| is_input_enabled(input, &ctx.user_targets))
                 .map(|input| input.id)
         };
-        for target in source.targets.iter().filter(|target| {
-            is_target_enabled(target, &ctx.user_targets)
-                && timeout.is_none_or(|(published, _)| !published.contains(&target.name))
-        }) {
-            if let Some(reason) = failures.get(&target.name) {
-                emit_replacement_failure(
-                    ctx,
-                    &target.name,
-                    inputs(),
-                    &replacement_failure_message(&target.name, reason),
-                );
-            } else if timeout.is_some() {
-                for input_id in inputs() {
-                    targets_by_input.entry(input_id).or_default().push(&target.name);
+        for target in source.targets.iter().filter(|target| is_target_enabled(target, &ctx.user_targets)) {
+            match publications.get(&target.name) {
+                Some(TargetPublicationOutcome::FailedBeforeCommit(reason)) => {
+                    emit_replacement_failure(
+                        ctx,
+                        &target.name,
+                        inputs(),
+                        &replacement_failure_message(&target.name, reason),
+                    );
                 }
+                Some(TargetPublicationOutcome::InstalledDurabilityUnconfirmed(reason)) => {
+                    let message = format!("Target '{}': {reason}", target.name);
+                    emit_replacement_failure(ctx, &target.name, inputs(), &sanitize_sensitive_info(&message));
+                }
+                None if timeout.is_some() => {
+                    for input_id in inputs() {
+                        targets_by_input.entry(input_id).or_default().push(&target.name);
+                    }
+                }
+                Some(TargetPublicationOutcome::Installed) | None => (),
             }
         }
     }
-    if let Some((_, reason)) = timeout {
+    if let Some(reason) = timeout {
         for (input_id, targets) in targets_by_input {
             let description = format!("'{}'", targets.join("', '"));
             let message = format!("Target replacement did not finish for {description}: {reason}");

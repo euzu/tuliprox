@@ -40,12 +40,17 @@ async fn filtered_empty_live_keeps_only_the_guides_of_entries_still_published() 
             if !clear_live {
                 assert_eq!(data.aliases.get(&alias), Some(&vid));
             }
+            let storage = xtream_get_storage_path(&app.config.load(), &target.name).unwrap();
+            let live_path = crate::xtream_get_file_path(&storage, XtreamCluster::Live);
+            let mut live = BPlusTreeQuery::<u32, XtreamPlaylistItem>::try_new(&live_path).expect("read published Live");
             for (entry, was_published) in [(vid, !favourite_only), (alias, true)] {
                 let retained = was_published && !clear_live;
-                let row =
-                    crate::xtream_get_item_for_stream_id(entry.get(), &app, &state, &target, Some(XtreamCluster::Live))
-                        .await;
-                assert_eq!(row.ok().and_then(|row| row.epg_channel_id).as_deref(), retained.then_some("old.guide"));
+                let row = live.query(&entry.get()).expect("query published Live");
+                if retained {
+                    assert_eq!(row.expect("retained Live row").epg_channel_id.as_deref(), Some("old.guide"));
+                } else {
+                    assert!(row.is_none(), "unpublished or cleared entry {entry} must be absent");
+                }
                 let guide = if let Some(group) = data.groups.get(&vid) {
                     state.failover_groups.published_xtream_live_guide(&app, &state, &target.name, group, entry).await
                 } else {
@@ -55,6 +60,29 @@ async fn filtered_empty_live_keeps_only_the_guides_of_entries_still_published() 
             }
         }
     }
+}
+
+#[tokio::test]
+async fn publication_observer_finishes_when_preparation_fails_before_the_pause() {
+    use crate::xtream_repository::target_publish::TargetEmptyPublicationHook;
+    let (app, mut target, _dir) = persist_test_env("");
+    target.output = vec![TargetOutput::Xtream(XtreamTargetOutput::default())];
+    target.use_memory_cache = true;
+    let (hook, entered) = TargetEmptyPublicationHook::channel();
+    let mut candidate = [target_group(XtreamCluster::Live, 42, "new")];
+    let publish = persist_playlist_with_mode(
+        &app,
+        &mut candidate,
+        None,
+        &target,
+        None,
+        TargetPlaylistPersistOptions { replace_target_contents: true, ..Default::default() },
+        TargetPersistenceMode::PauseDuringReplacement(hook),
+    );
+    let (result, pause) = tokio::join!(publish, entered);
+    let errors = result.unwrap_err();
+    assert!(errors.iter().any(|e| e.message().contains("memory cache is unavailable")), "{errors:?}");
+    assert!(pause.is_none(), "no files reached publication");
 }
 
 #[tokio::test]
@@ -76,23 +104,18 @@ async fn only_a_conflict_in_live_or_its_failover_store_invalidates_rolled_back_g
             ..Default::default()
         })));
         let foreign = internal.map_or_else(|| dir.path().join("strm/new.strm"), |name| storage.join(name));
-        let hook = TargetEmptyPublicationHook::new();
-        let observer = tokio::task::spawn_blocking({
-            let (entered, resume, foreign) =
-                (hook.backup_window_entered.clone(), hook.resume_publication.clone(), foreign.clone());
-            move || {
-                entered.wait();
-                // A restart in this window must not load a guide for partially installed rows.
-                let retired = FailoverGroupStore::read_meta(&storage);
-                let conflict = std::fs::write(foreign, b"other writer");
-                resume.wait();
-                conflict.unwrap();
-                retired.unwrap()
-            }
-        });
+        let (hook, entered) = TargetEmptyPublicationHook::channel();
+        let observe = async {
+            let resume = entered.await?;
+            // A restart in this window must not load a guide for partially installed rows.
+            let retired = FailoverGroupStore::read_meta(&storage).unwrap();
+            std::fs::write(&foreign, b"other writer").unwrap();
+            resume.send(()).expect("writer is paused");
+            Some(retired)
+        };
         let mut candidate = [target_group(XtreamCluster::Live, 42, "new")];
         candidate[0].channels[0].header.url = "https://example.test/new".intern();
-        let errors = persist_playlist_with_mode(
+        let publish = persist_playlist_with_mode(
             &app,
             &mut candidate,
             None,
@@ -100,10 +123,13 @@ async fn only_a_conflict_in_live_or_its_failover_store_invalidates_rolled_back_g
             Some(&state),
             TargetPlaylistPersistOptions { replace_target_contents: true, ..Default::default() },
             TargetPersistenceMode::PauseDuringReplacement(hook),
-        )
-        .await
-        .unwrap_err();
-        assert!(observer.await.unwrap().xtream_group_guides.is_empty());
+        );
+        let (result, observed) = tokio::join!(publish, observe);
+        let errors = result.unwrap_err();
+        assert!(observed
+            .unwrap_or_else(|| panic!("publication failed before the pause: {errors:?}"))
+            .xtream_group_guides
+            .is_empty());
         assert!(errors.iter().any(|e| e.message().contains(foreign.to_str().unwrap())), "{errors:?}");
         assert_eq!(std::fs::read(&foreign).unwrap(), b"other writer");
         for entry in [vid, alias] {

@@ -40,14 +40,33 @@ use tuliprox_core::{
 };
 use uuid::Uuid;
 
+/// The commit makes a target visible. Only the subsequent directory sync confirms durability.
+#[derive(Debug, PartialEq, Eq)]
+pub enum TargetPublicationOutcome {
+    Installed,
+    InstalledDurabilityUnconfirmed(String),
+    FailedBeforeCommit(String),
+}
+
+impl TargetPublicationOutcome {
+    pub const fn is_installed(&self) -> bool { !matches!(self, Self::FailedBeforeCommit(_)) }
+
+    fn failure_reason(&self) -> Option<&str> {
+        match self {
+            Self::Installed => None,
+            Self::InstalledDurabilityUnconfirmed(reason) | Self::FailedBeforeCommit(reason) => Some(reason),
+        }
+    }
+}
+
+pub type TargetPublicationReport = BTreeMap<String, TargetPublicationOutcome>;
+
 #[derive(Debug, Default)]
 struct PublicationState {
     closed: bool,
     active: usize,
     ordinary_jobs: usize,
-    published: Vec<String>,
-    target_failures: BTreeMap<String, String>,
-    failed_publications: Vec<(String, String)>,
+    outcomes: TargetPublicationReport,
 }
 
 /// Coordinates the processing deadline with target publications that have begun writing.
@@ -69,17 +88,11 @@ impl TargetReplacementDeadline {
     }
 
     pub fn record_target_failure(&self, target: &str, reason: &str) {
-        self.state().target_failures.entry(target.to_owned()).or_insert_with(|| reason.to_owned());
-    }
-
-    /// Take failure details for terminal reporting, including commit failures that outlived processing.
-    pub fn take_target_failures(&self) -> BTreeMap<String, String> {
-        let mut state = self.state();
-        let mut failures = std::mem::take(&mut state.target_failures);
-        for (target, reason) in std::mem::take(&mut state.failed_publications) {
-            failures.entry(target).or_insert(reason);
-        }
-        failures
+        // A finalizer can repeat a writer's error, but cannot reclassify an installed target.
+        self.state()
+            .outcomes
+            .entry(target.to_owned())
+            .or_insert_with(|| TargetPublicationOutcome::FailedBeforeCommit(reason.to_owned()));
     }
 
     fn try_begin(&self) -> io::Result<ActivePublication<'_>> {
@@ -108,14 +121,14 @@ impl TargetReplacementDeadline {
         }
     }
 
-    async fn close_and_drain(&self) -> Vec<String> {
+    async fn close_and_drain(&self) -> TargetPublicationReport {
         self.state().closed = true;
         self.closed.notify_waiters();
         loop {
             {
                 let mut state = self.state();
                 if state.active == 0 && state.ordinary_jobs == 0 {
-                    return std::mem::take(&mut state.published);
+                    return std::mem::take(&mut state.outcomes);
                 }
             }
             // notify_one retains a permit if the last commit finishes before we wait.
@@ -154,12 +167,18 @@ impl TargetReplacementDeadline {
         .map_err(io::Error::other)?
     }
 
-    /// Wait for started publications before reporting the end of processing.
-    /// At the deadline, cancel pending processing and return successfully replaced targets.
-    pub async fn run<F: std::future::Future>(&self, operation: F) -> Result<F::Output, Vec<String>> {
+    /// Drain started writers in both cases. A timeout loses the processing result, not the
+    /// evidence of which targets reached their commit and which durability checks failed.
+    pub async fn run<F: std::future::Future>(
+        &self,
+        operation: F,
+    ) -> Result<(F::Output, TargetPublicationReport), TargetPublicationReport> {
         let result = timeout_at(self.at, operation).await;
-        let published = self.close_and_drain().await;
-        result.map_err(|_| published)
+        let publications = self.close_and_drain().await;
+        match result {
+            Ok(output) => Ok((output, publications)),
+            Err(_) => Err(publications),
+        }
     }
 }
 
@@ -197,22 +216,30 @@ impl Drop for OrdinaryPublication {
 
 struct ActivePublication<'a> {
     deadline: &'a TargetReplacementDeadline,
-    result: Option<(String, Result<(), String>)>,
+    result: Option<(String, TargetPublicationOutcome)>,
 }
 
 impl Drop for ActivePublication<'_> {
     fn drop(&mut self) {
         let mut state = self.deadline.state();
-        match self.result.take() {
-            Some((target, Ok(()))) => state.published.push(target),
-            Some((target, Err(reason))) => state.failed_publications.push((target, reason)),
-            None => {}
+        if let Some((target, outcome)) = self.result.take() {
+            state.outcomes.insert(target, outcome);
         }
         state.active -= 1;
         if state.closed && state.active == 0 && state.ordinary_jobs == 0 {
             self.deadline.drained.notify_one();
         }
     }
+}
+
+fn sync_installed_metadata(path: &Path, mode: &TargetEmptyReplacementMode) -> io::Result<()> {
+    #[cfg(not(test))]
+    let _ = mode;
+    #[cfg(test)]
+    if matches!(mode, TargetEmptyReplacementMode::FailAt(crate::TargetEmptyReplacementFailure::FinalMetadataSync)) {
+        return Err(io::Error::other("injected final directory sync failure"));
+    }
+    crate::xtream_repository::sync_published_file_parent(path)
 }
 
 pub(super) struct TargetReplacement {
@@ -466,12 +493,18 @@ impl TargetReplacement {
         let Self { mut files, export_ownership_lock, .. } = replacement;
         // The same task owns every guard until both disk publication and cache swap are complete.
         tokio::task::spawn_blocking(move || {
-            let mut publication = deadline.as_deref().map(TargetReplacementDeadline::try_begin).transpose()?;
-            let result = (|| {
+            let mut publication = deadline
+                .as_deref()
+                .map(TargetReplacementDeadline::try_begin)
+                .transpose()
+                .map_err(|err| Self::error(&target_name, err))?;
+            let outcome = (|| {
                 let _guards = (mapping_lock, category_view, locks, export_ownership_lock);
                 let _group_staging = groups;
                 let cache = new_cache;
-                publish_complete_target_files(&mut files, &mut metadata, &mode)?;
+                if let Err(err) = publish_complete_target_files(&mut files, &mut metadata, &mode) {
+                    return TargetPublicationOutcome::FailedBeforeCommit(err.to_string());
+                }
                 if let Some((mut cache, storage)) = cache {
                     cache.insert(target_name.clone(), storage);
                 }
@@ -480,25 +513,25 @@ impl TargetReplacement {
                 }
                 // A failed final sync can lose the new guide on restart, but must not roll Live
                 // back under metadata which readers can already recover from disk.
-                crate::xtream_repository::sync_published_file_parent(&metadata.published).map_err(|err| {
-                    io::Error::new(
-                        err.kind(),
-                        format!("target installed, but failover metadata directory sync failed: {err}"),
-                    )
-                })
+                match sync_installed_metadata(&metadata.published, &mode) {
+                    Ok(()) => TargetPublicationOutcome::Installed,
+                    Err(err) => TargetPublicationOutcome::InstalledDurabilityUnconfirmed(format!(
+                        "target installed, but failover metadata directory sync failed: {err}"
+                    )),
+                }
             })();
             // Remove the remaining staging artifacts (sidecar lock, WAL) before the publication guard
             // reports completion; a drained deadline must find no staging files left behind.
             drop(files);
             drop(metadata);
+            let result = outcome.failure_reason().map_or(Ok(()), |reason| Err(Self::error(&target_name, reason)));
             if let Some(publication) = publication.as_mut() {
-                publication.result = Some((target_name, result.as_ref().copied().map_err(ToString::to_string)));
+                publication.result = Some((target_name, outcome));
             }
             result
         })
         .await
         .map_err(|err| error(&err))?
-        .map_err(|err| error(&err))
     }
     async fn stage_epg(
         &mut self,
