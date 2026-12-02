@@ -21,7 +21,7 @@ use tuliprox_core::{
 };
 
 mod guide_publication;
-use guide_publication::GuidePublication;
+use guide_publication::{project_guide_for_output, retained_video_db_for_refresh};
 
 pub const XML_PREAMBLE: &str = r#"<?xml version="1.0" encoding="utf-8"?>
 <!DOCTYPE tv SYSTEM "xmltv.dtd">
@@ -207,11 +207,11 @@ pub(crate) async fn epg_write_for_target_tracked(
             target.options.as_ref().map_or_else(EpgOutputOptions::default, |options| options.epg_output.clone());
         let output_case = EpgIdOutputCase::from_lowercase(epg_output.lowercase_ids);
         let (rename_map, order_map) = build_epg_maps(playlist, output_case);
-        let (epg_path, guide_publication) = match output {
+        let (epg_path, retained_video) = match output {
             TargetOutput::Xtream(_) => match xtream_get_storage_path(cfg, &target.name) {
                 Some(path) => (
                     xtream_get_epg_file_path_for_target(&path),
-                    GuidePublication::xtream_refresh(file_locks, &path, replace_empty_clusters),
+                    retained_video_db_for_refresh(file_locks, &path, replace_empty_clusters),
                 ),
                 None => {
                     return Err(TuliproxError::RepositoryEpg(format!(
@@ -220,7 +220,7 @@ pub(crate) async fn epg_write_for_target_tracked(
                     )))
                 }
             },
-            TargetOutput::M3u(_) => (m3u_get_epg_file_path_for_target(target_path), GuidePublication::Provider),
+            TargetOutput::M3u(_) => (m3u_get_epg_file_path_for_target(target_path), None),
             TargetOutput::Strm(_) | TargetOutput::HdHomeRun(_) | TargetOutput::Plugin(_) => return Ok(()),
         };
         debug_if_enabled!("writing {} epg to {}", output.target_type(), epg_path.display());
@@ -231,7 +231,14 @@ pub(crate) async fn epg_write_for_target_tracked(
             .map(|(playlist, keys)| build_epg_group_index(playlist, &keys, output_case));
         let target_name = target.name.clone();
         let target_name_err = target_name.clone();
-        let epg_data = guide_publication.project(epg_data, target, playlist.unwrap_or_default()).await?;
+        let epg_data = project_guide_for_output(
+            epg_data,
+            target,
+            output.target_type(),
+            playlist.unwrap_or_default(),
+            retained_video,
+        )
+        .await?;
         // Acquired before the blocking task so the wait does not occupy a blocking thread; the guard
         // moves into the task and is released only after the db and its index are written.
         let file_lock = file_locks.write_lock(&epg_path).await;
@@ -276,12 +283,7 @@ pub(crate) async fn stage_replacement_epg(
     let keys = epg_written_keys(epg, output_case).unwrap_or_default();
     let (mut groups, mut channels) = build_epg_group_index(playlist, &keys, output_case);
     let target_name = target.name.clone();
-    let guide_publication = if matches!(output, TargetOutput::Xtream(_)) {
-        GuidePublication::XtreamOutputOnly
-    } else {
-        GuidePublication::Provider
-    };
-    let epg = guide_publication.project(epg, target, playlist).await?;
+    let epg = project_guide_for_output(epg, target, output.target_type(), playlist, None).await?;
     let (artifacts, ()) = write_target_staging(artifacts, move || {
         epg_write_file(&target_name, &epg, &database, &rename, Some(&order), &options)?;
         groups.store(&group_index).and_then(|_| channels.store(&group_channels)).map_err(|error| {
@@ -365,7 +367,7 @@ mod tests {
         error::ErrorKind,
         model::{
             EpgCategory, EpgChannel, EpgProgramme, PlaylistItem, PlaylistItemHeader, ProcessingOrder, StreamProperties,
-            VirtualId, VodMovieIds, XtreamCluster,
+            TargetType, VirtualId, VodMovieIds, XtreamCluster,
         },
         utils::Internable,
     };
@@ -522,9 +524,9 @@ mod tests {
                 .into(),
         };
         let pl = [movies];
-        let m3u = GuidePublication::Provider.project(&guide, &target, &pl).await.unwrap();
-        let xc = GuidePublication::XtreamOutputOnly.project(&guide, &target, &pl).await.unwrap();
-        let removed = GuidePublication::XtreamOutputOnly.project(&xc, &target, &[]).await.unwrap();
+        let m3u = project_guide_for_output(&guide, &target, TargetType::M3u, &pl, None).await.unwrap();
+        let xc = project_guide_for_output(&guide, &target, TargetType::Xtream, &pl, None).await.unwrap();
+        let removed = project_guide_for_output(&xc, &target, TargetType::Xtream, &[], None).await.unwrap();
         assert_eq!(
             xc.children[0].programmes[0].vod_movie_ids.as_ref().unwrap().as_slice(),
             [17, 8].map(VirtualId::new)
@@ -542,8 +544,8 @@ mod tests {
         other.episode_nums[0].value = "movie/71".intern();
         other.desc = Some("lower-priority description".intern());
         rows.push(other);
-        let m3u = GuidePublication::Provider.project(&guide, &target, &pl).await.unwrap();
-        let xc = GuidePublication::XtreamOutputOnly.project(&guide, &target, &pl).await.unwrap();
+        let m3u = project_guide_for_output(&guide, &target, TargetType::M3u, &pl, None).await.unwrap();
+        let xc = project_guide_for_output(&guide, &target, TargetType::Xtream, &pl, None).await.unwrap();
         let provider = &m3u.children[0].programmes;
         assert_eq!(provider.len(), 1);
         assert_eq!(provider[0].tmdb_movie_id(), Some(1_356_670));

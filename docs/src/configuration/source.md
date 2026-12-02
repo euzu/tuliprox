@@ -542,7 +542,9 @@ user. `get_simple_data_table` sets `has_archive: 1` only for ended, in-window ai
 live channel and its matched movie. If none are playable, the table starts at the current programme. The Xtream
 XMLTV feed marks playable airings with `catchup-id` set to their start timestamp. Both `/timeshift/...` and `timeshift.php`
 play the complete movie from its beginning. A channel configured for VOD replay does not fall back to the provider
-archive if the local guide or replay is unavailable. Live playback is unchanged.
+archive if the local guide or replay is unavailable. For a failover group whose live playlist row cannot be read, a
+group or alias request whose published guide ID is overridden to a `vod_catchup` ID that no member carries still falls
+back to the provider archive. Live playback is unchanged.
 
 Use the table's `start_timestamp` or the XMLTV `catchup-id` for replay: both give the original start in Unix seconds
 (UTC). The table's text `start` uses the user's EPG display time. A minute-only key prefers a programme starting in
@@ -556,25 +558,9 @@ visible movies disappear from `get_vod_categories`. A saved `/movie` URL for one
 `404`; the retained catalogue is not deleted. If every target input sets `skip_live: true`, the movies remain
 available through VOD, but the live channel no longer offers replay.
 
-Before downgrading to a version without `vod_catchup`, remove the option and refresh the affected targets with the
-current binary, or restore their pre-upgrade guides. Older readers cannot decode EPG rows that contain a movie link.
-
-To try it without editing a running instance, run these commands from the repository root with FFmpeg and libx264
-installed:
-
-```sh
-cargo build --locked -p tuliprox --no-default-features --bin tuliprox
-python3 tools/vod-catchup-demo.py
-```
-
-The demo generates a local HLS slate, a six-second clip tagged `tmdb-1356670`, and an XMLTV guide with a recent airing.
-In an Xtream player, sign in with the credentials the script prints and open the channel's catch-up list to play the clip.
-
-To use your own guide, run `python3 tools/vod-catchup-demo.py /path/to/guide.xml`. The guide needs an airing on
-`cine-plus-festival.test` that ended within the last seven days, with
-`<episode-num system="themoviedb.org">movie/1356670</episode-num>` for the generated clip. To use your own movies,
-add `--library /path/to/movies` and reference the TMDB ID of a movie in that library. The script leaves dates in a
-supplied guide unchanged.
+Older versions without `vod_catchup` cannot decode any EPG rows written by this binary, even when `vod_catchup` was
+never enabled or no movie link is present. When downgrading, remove `vod_catchup` from the configuration if set and
+restore the pre-upgrade guides or refresh the targets with the older binary.
 
 #### Example Configuration
 

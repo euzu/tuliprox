@@ -619,16 +619,11 @@ fn from_programme(
     }
 }
 
-pub(super) enum VodEpgListing {
-    Short,
-    CatchupTable,
-}
-
 /// The two provider listings use different metadata; VOD resolves the same channel for either listing.
 pub(super) enum LocalGuideArchive {
     ProviderShort(bool),
     ProviderTable(Option<u32>),
-    Vod { channel: VodCatchupChannel, requested_vid: u32, listing: VodEpgListing },
+    Vod { channel: VodCatchupChannel, requested_vid: u32, short: bool },
 }
 
 const DEFAULT_SHORT_EPG_LIMIT: u32 = 4;
@@ -700,6 +695,20 @@ fn build_catchup_table(
     )
 }
 
+pub(super) async fn query_epg_channel_or_log(
+    app_state: &AppState,
+    epg_path: &Path,
+    storage_key: &Arc<str>,
+) -> Option<EpgChannel> {
+    match epg_query_channel_by_storage_key(&app_state.app_config.file_locks, epg_path, storage_key).await {
+        Ok(channel) => channel,
+        Err(err) => {
+            error!("{err}");
+            None
+        }
+    }
+}
+
 /// Serves an Xtream listing from the local guide. The response keeps the playlist's ID even
 /// when VOD replay reads the guide under a different spelling.
 #[allow(clippy::too_many_arguments)]
@@ -718,20 +727,11 @@ pub(super) async fn serve_local_epg(
         LocalGuideArchive::Vod { channel, .. } => &channel.guide_id,
         LocalGuideArchive::ProviderShort(_) | LocalGuideArchive::ProviderTable(_) => &epg_id,
     };
-    let short = matches!(
-        archive,
-        LocalGuideArchive::ProviderShort(_) | LocalGuideArchive::Vod { listing: VodEpgListing::Short, .. }
-    );
+    let short = matches!(archive, LocalGuideArchive::ProviderShort(_) | LocalGuideArchive::Vod { short: true, .. });
     let channel = if short && !file_exists_async(epg_path).await {
         None
     } else {
-        match epg_query_channel_by_storage_key(&app_state.app_config.file_locks, epg_path, storage_key).await {
-            Ok(channel) => channel,
-            Err(err) => {
-                error!("{err}");
-                None
-            }
-        }
+        query_epg_channel_or_log(app_state, epg_path, storage_key).await
     };
     let listings = if let Some(epg) = channel {
         let options = get_epg_processing_options(&app_state.app_config, user, target);
@@ -751,33 +751,34 @@ pub(super) async fn serve_local_epg(
             LocalGuideArchive::ProviderTable(days) => {
                 build_catchup_table(&epg, stream_id, &epg_id, &options, TableArchive::Provider(days), limit, now)
             }
-            LocalGuideArchive::Vod { channel, requested_vid, listing } => {
-                let resolve_archive = |programmes| {
-                    VodChannelArchive::for_user(
-                        &app_state.app_config,
-                        &app_state.playlists,
-                        target,
-                        user,
-                        requested_vid,
-                        programmes,
-                        channel.days,
-                        now,
-                    )
+            LocalGuideArchive::Vod { channel, requested_vid, short } => {
+                let programmes = if short {
+                    let list = short_programmes();
+                    // Only a listed row ending exactly now can be replayed. Check all siblings
+                    // of that start, including those omitted by the listing limit.
+                    if list.iter().any(|p| p.stop == now) {
+                        epg.programmes.as_slice()
+                    } else {
+                        &[]
+                    }
+                } else {
+                    &epg.programmes
                 };
-                match listing {
-                    VodEpgListing::Short => {
-                        let programmes = short_programmes();
-                        // Only a listed row ending exactly now can be replayed. Check all siblings
-                        // of that start, including those omitted by the listing limit.
-                        let candidates =
-                            if programmes.iter().any(|p| p.stop == now) { epg.programmes.as_slice() } else { &[] };
-                        let vod = resolve_archive(candidates).await;
-                        build_short_epg(programmes, stream_id, &epg_id, &options, ProgrammeArchive::Vod(&vod))
-                    }
-                    VodEpgListing::CatchupTable => {
-                        let vod = resolve_archive(&epg.programmes).await;
-                        build_catchup_table(&epg, stream_id, &epg_id, &options, TableArchive::Vod(&vod), limit, now)
-                    }
+                let vod = VodChannelArchive::for_user(
+                    &app_state.app_config,
+                    &app_state.playlists,
+                    target,
+                    user,
+                    requested_vid,
+                    programmes,
+                    channel.days,
+                    now,
+                )
+                .await;
+                if short {
+                    build_short_epg(short_programmes(), stream_id, &epg_id, &options, ProgrammeArchive::Vod(&vod))
+                } else {
+                    build_catchup_table(&epg, stream_id, &epg_id, &options, TableArchive::Vod(&vod), limit, now)
                 }
             }
         }

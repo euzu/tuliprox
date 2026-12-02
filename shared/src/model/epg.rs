@@ -140,7 +140,7 @@ pub struct EpgEpisodeNum {
 }
 
 /// Published editions of one TMDB movie, in catalogue order. The common single-edition
-/// case keeps the original integer encoding; unlinked programmes store no field at all.
+/// case keeps the compact integer encoding.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum VodMovieIds {
@@ -194,7 +194,7 @@ pub struct EpgProgramme {
     #[serde(default)]
     pub episode_nums: Vec<EpgEpisodeNum>,
     /// Assigned by the target writer, never taken from the XMLTV `catchup-id` attribute.
-    #[serde(default, alias = "vod_virtual_id", skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub vod_movie_ids: Option<VodMovieIds>,
     #[serde(skip)]
     channel: Arc<str>,
@@ -448,24 +448,38 @@ mod tests {
     fn vod_catchup_reads_old_guide_rows_and_round_trips_ordered_editions() {
         use super::{VirtualId, VodMovieIds};
         let p = EpgProgramme::new(0, 1, "festival".intern());
-        // B+Tree values are positional MessagePack. The old optional tail was absent or one integer.
-        let old: Vec<serde_json::Value> = rmp_serde::from_slice(&rmp_serde::to_vec(&p).unwrap()).unwrap();
-        for (tail, expected) in
-            [(None, None), (Some(serde_json::json!(17)), Some(VodMovieIds::One(VirtualId::new(17))))]
-        {
-            let mut fields = old.clone();
-            fields.extend(tail);
-            let row: EpgProgramme = rmp_serde::from_slice(&rmp_serde::to_vec(&fields).unwrap()).unwrap();
-            assert_eq!(row.vod_movie_ids, expected);
-        }
+        // B+Tree values are positional MessagePack: `vod_movie_ids` always occupies slot 12.
+        let none_bytes = rmp_serde::to_vec(&p).unwrap();
+        let none_fields: Vec<serde_json::Value> = rmp_serde::from_slice(&none_bytes).unwrap();
+        assert_eq!(none_fields.len(), 13);
+        assert_eq!(none_fields[12], serde_json::Value::Null);
+        let none_row: EpgProgramme = rmp_serde::from_slice(&none_bytes).unwrap();
+        assert_eq!(none_row.vod_movie_ids, None);
+
+        // Pre-upgrade rows have 12 positional fields without `vod_movie_ids`.
+        let old_row: EpgProgramme = rmp_serde::from_slice(&rmp_serde::to_vec(&none_fields[..12]).unwrap()).unwrap();
+        assert_eq!(old_row.vod_movie_ids, None);
+
+        let one = EpgProgramme { vod_movie_ids: Some(VodMovieIds::One(VirtualId::new(17))), ..p.clone() };
+        let one_bytes = rmp_serde::to_vec(&one).unwrap();
+        let one_fields: Vec<serde_json::Value> = rmp_serde::from_slice(&one_bytes).unwrap();
+        assert_eq!(one_fields.len(), 13);
+        assert_eq!(one_fields[12], serde_json::json!(17));
+        let one_row: EpgProgramme = rmp_serde::from_slice(&one_bytes).unwrap();
+        assert_eq!(one_row.vod_movie_ids, Some(VodMovieIds::One(VirtualId::new(17))));
+
         let mut ids = VodMovieIds::One(VirtualId::new(17));
         for id in [8, 17, 4] {
             ids.add_edition(VirtualId::new(id));
         }
-        let row: EpgProgramme =
-            rmp_serde::from_slice(&rmp_serde::to_vec(&EpgProgramme { vod_movie_ids: Some(ids), ..p }).unwrap())
-                .unwrap();
+        let multi_bytes = rmp_serde::to_vec(&EpgProgramme { vod_movie_ids: Some(ids), ..p }).unwrap();
+        let multi_fields: Vec<serde_json::Value> = rmp_serde::from_slice(&multi_bytes).unwrap();
+        assert_eq!(multi_fields.len(), 13);
+        let row: EpgProgramme = rmp_serde::from_slice(&multi_bytes).unwrap();
         assert_eq!(row.vod_movie_ids.unwrap().as_slice(), [17, 8, 4].map(VirtualId::new));
+
+        let alias_ignored: EpgProgramme = serde_json::from_str(r#"{"start":0,"stop":1,"vod_virtual_id":17}"#).unwrap();
+        assert_eq!(alias_ignored.vod_movie_ids, None);
     }
 
     #[test]

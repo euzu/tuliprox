@@ -66,7 +66,7 @@ use tuliprox_curation::{
 use tuliprox_repository::{
     persist_ordinary_playlist_views, persist_playlist_views_with_outputs, CategoryKey, FailoverGroupBatch,
     FailoverGroupMeta, MemoryPlaylistSource, PlaylistPublicationPlan, PlaylistSource, PlaylistStorageState,
-    TargetPlaylistPersistOptions, TargetPublicationOutcome, TargetPublicationReport, TargetReplacementDeadline,
+    TargetPlaylistPersistOptions, TargetReplacementDeadline,
 };
 use tuliprox_session::ActiveProviderManager;
 
@@ -567,42 +567,37 @@ pub async fn exec_processing<
     let start_time = Instant::now();
     let operation =
         std::panic::AssertUnwindSafe(manual_update::process_manual_update(&ctx, update_guard.as_ref())).catch_unwind();
-    let (processing, publications) = match publication_deadline.run(operation).await {
-        Ok(completed) => completed,
-        Err(publications) => {
+    let process_result = publication_deadline.run(operation).await;
+    if replace_target_contents && process_result.is_ok() {
+        target::report_target_replacement_details(&ctx, None);
+    }
+    let (stats, errors) = match process_result {
+        Ok(Ok((stats, errors))) => (stats, errors),
+        Ok(Err(_)) => {
+            error!("Playlist processing panicked");
+            events.emit(EventMessage::PlaylistUpdate(PlaylistUpdateSummary::for_run(
+                run_id,
+                execution_order,
+                shared::model::PlaylistUpdateState::Failure,
+            )));
+            return;
+        }
+        Err(published_targets) => {
             let reason = format!("Playlist processing timed out after {PLAYLIST_UPDATE_MAX_DURATION_SECS} secs");
             error!("{reason} while holding playlist lock");
-            let state = if publications.values().any(TargetPublicationOutcome::is_installed) {
-                PlaylistUpdateState::Partial
-            } else {
-                PlaylistUpdateState::Failure
-            };
+            let state =
+                if published_targets.is_empty() { PlaylistUpdateState::Failure } else { PlaylistUpdateState::Partial };
             let mut summary = PlaylistUpdateSummary::for_run(run_id, execution_order, state);
             if replace_target_contents {
-                target::report_target_replacement_details(&ctx, &publications, Some(&reason));
+                target::report_target_replacement_details(&ctx, Some((&published_targets, &reason)));
                 summary.error = Some(reason);
-                summary.stats = installed_targets_by_source(&app_config, &publications);
+                summary.stats = published_targets_by_source(&app_config, &published_targets);
             }
             drop(playlist_guard);
             events.emit(EventMessage::PlaylistUpdate(summary));
             return;
         }
     };
-    if replace_target_contents {
-        target::report_target_replacement_details(&ctx, &publications, None);
-    }
-    let Ok((mut stats, errors)) = processing else {
-        error!("Playlist processing panicked");
-        events.emit(EventMessage::PlaylistUpdate(PlaylistUpdateSummary::for_run(
-            run_id,
-            execution_order,
-            PlaylistUpdateState::Failure,
-        )));
-        return;
-    };
-    for target in stats.iter_mut().flat_map(|source| &mut source.targets) {
-        apply_durability_warning(target, &publications);
-    }
     log_memory_snapshot("exec_processing after_process_sources");
 
     // Keep the update lock only for the critical processing section.
@@ -635,7 +630,7 @@ pub async fn exec_processing<
     .state();
     let outcome = if replace_target_contents
         && outcome == PlaylistUpdateState::Failure
-        && stats.iter().flat_map(|source| &source.targets).any(TargetStats::was_installed)
+        && stats.iter().flat_map(|source| &source.targets).any(|target| target.success)
     {
         PlaylistUpdateState::Partial
     } else {
@@ -694,13 +689,7 @@ async fn queue_container_extension_sampling<E: EventSink + Clone + 'static, M: M
     }
 }
 
-fn apply_durability_warning(stats: &mut TargetStats, publications: &TargetPublicationReport) {
-    if let Some(TargetPublicationOutcome::InstalledDurabilityUnconfirmed(reason)) = publications.get(&stats.name) {
-        stats.mark_durability_unconfirmed(shared::utils::sanitize_sensitive_info(reason).into_owned());
-    }
-}
-
-fn installed_targets_by_source(config: &AppConfig, publications: &TargetPublicationReport) -> Vec<SourceStats> {
+fn published_targets_by_source(config: &AppConfig, published: &[String]) -> Vec<SourceStats> {
     config
         .sources
         .load()
@@ -710,12 +699,8 @@ fn installed_targets_by_source(config: &AppConfig, publications: &TargetPublicat
             let targets: Vec<_> = source
                 .targets
                 .iter()
-                .filter(|target| publications.get(&target.name).is_some_and(TargetPublicationOutcome::is_installed))
-                .map(|target| {
-                    let mut stats = TargetStats::success(&target.name);
-                    apply_durability_warning(&mut stats, publications);
-                    stats
-                })
+                .filter(|target| published.contains(&target.name))
+                .map(|target| TargetStats::success(&target.name))
                 .collect();
             (!targets.is_empty()).then_some(SourceStats { inputs: Vec::new(), targets })
         })

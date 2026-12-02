@@ -250,10 +250,11 @@ fn emit_replacement_failure<E: EventSink, M: MetadataUpdateSink, P: PluginHost>(
 
 pub(super) fn report_target_replacement_details<E: EventSink, M: MetadataUpdateSink, P: PluginHost>(
     ctx: &PlaylistProcessingContext<E, M, P>,
-    publications: &TargetPublicationReport,
-    timeout: Option<&str>,
+    timeout: Option<(&[String], &str)>,
 ) {
-    if publications.is_empty() && timeout.is_none() {
+    let Some(deadline) = &ctx.publication_deadline else { return };
+    let failures = deadline.take_target_failures();
+    if failures.is_empty() && timeout.is_none() {
         return;
     }
     let sources = ctx.config.sources.load();
@@ -267,30 +268,25 @@ pub(super) fn report_target_replacement_details<E: EventSink, M: MetadataUpdateS
                 .filter(|input| is_input_enabled(input, &ctx.user_targets))
                 .map(|input| input.id)
         };
-        for target in source.targets.iter().filter(|target| is_target_enabled(target, &ctx.user_targets)) {
-            match publications.get(&target.name) {
-                Some(TargetPublicationOutcome::FailedBeforeCommit(reason)) => {
-                    emit_replacement_failure(
-                        ctx,
-                        &target.name,
-                        inputs(),
-                        &replacement_failure_message(&target.name, reason),
-                    );
+        for target in source.targets.iter().filter(|target| {
+            is_target_enabled(target, &ctx.user_targets)
+                && timeout.is_none_or(|(published, _)| !published.contains(&target.name))
+        }) {
+            if let Some(reason) = failures.get(&target.name) {
+                emit_replacement_failure(
+                    ctx,
+                    &target.name,
+                    inputs(),
+                    &replacement_failure_message(&target.name, reason),
+                );
+            } else if timeout.is_some() {
+                for input_id in inputs() {
+                    targets_by_input.entry(input_id).or_default().push(&target.name);
                 }
-                Some(TargetPublicationOutcome::InstalledDurabilityUnconfirmed(reason)) => {
-                    let message = format!("Target '{}': {reason}", target.name);
-                    emit_replacement_failure(ctx, &target.name, inputs(), &sanitize_sensitive_info(&message));
-                }
-                None if timeout.is_some() => {
-                    for input_id in inputs() {
-                        targets_by_input.entry(input_id).or_default().push(&target.name);
-                    }
-                }
-                Some(TargetPublicationOutcome::Installed) | None => (),
             }
         }
     }
-    if let Some(reason) = timeout {
+    if let Some((_, reason)) = timeout {
         for (input_id, targets) in targets_by_input {
             let description = format!("'{}'", targets.join("', '"));
             let message = format!("Target replacement did not finish for {description}: {reason}");
@@ -1283,8 +1279,8 @@ pub(super) fn process_target_failover_groups(
         overrides_etag: overrides.map(|entry| Arc::clone(&entry.etag)),
         overrides_error: failover.error.clone(),
         applied_overrides: overrides.map(|entry| entry.overrides.clone()),
-        // The repository records the guide IDs once the actual Xtream view is known.
-        ..FailoverGroupMeta::default()
+        // A publication shows the current representatives, so nothing is stale after it.
+        display_stale_groups: Vec::new(),
     };
     step.tick("failover grouping");
     log_memory_snapshot(format!("target '{}' after_failover_grouping", target.name).as_str());

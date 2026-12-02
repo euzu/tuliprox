@@ -568,7 +568,7 @@ pub async fn persist_input_xtream_playlist_with_empty_replacements(
         if let Err(err) = write_playlists_to_file(
             app_config,
             storage_path,
-            None,
+            false,
             |item| ProviderId::new(item.provider_id),
             vec![(cluster, col.iter().map(Into::into).collect::<Vec<XtreamPlaylistItem>>())],
             replace_empty_clusters,

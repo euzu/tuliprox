@@ -42,7 +42,9 @@ async fn target_force_empty_category_reader_waits_through_the_backup_window() ->
         super::super::xtream_get_storage_path(&config, &target.name).expect("target Xtream storage")
     };
     let category_path = super::super::get_vod_cat_collection_path(&storage_path);
-    let (hook, entered) = TargetEmptyPublicationHook::channel();
+    let hook = TargetEmptyPublicationHook::new();
+    let entered = Arc::clone(&hook.backup_window_entered);
+    let resume = Arc::clone(&hook.resume_publication);
     let writer_app_config = Arc::clone(&app_config);
     let writer_target = target.clone();
     let writer = tokio::spawn(async move {
@@ -59,7 +61,7 @@ async fn target_force_empty_category_reader_waits_through_the_backup_window() ->
         .await
     });
 
-    let resume = entered.await.expect("writer must reach publication");
+    tokio::task::spawn_blocking(move || entered.wait()).await?;
     let category_remained_available = category_path.is_file();
     let category_lock_path = target_category_lock_path(&category_path);
     let category_write_lock_was_held = app_config.file_locks.try_write_lock(&category_lock_path).await.is_err();
@@ -74,7 +76,7 @@ async fn target_force_empty_category_reader_waits_through_the_backup_window() ->
         std::task::Poll::Ready(Some(_)) => "old-or-partial",
     };
 
-    resume.send(()).expect("writer is paused");
+    tokio::task::spawn_blocking(move || resume.wait()).await?;
     writer.await??;
     assert!(category_remained_available, "the live category file must stay available while its backup exists");
     assert!(category_write_lock_was_held, "writer must hold the target category lock during publication");

@@ -9,9 +9,6 @@ pub enum NoReplay {
     Ambiguous,
 }
 
-/// The exact edition to serve, or why this key cannot offer replay.
-pub type ReplayDecision = Result<VirtualId, NoReplay>;
-
 #[derive(Clone, Eq, Hash, PartialEq)]
 pub struct MovieLink {
     pub tmdb: u32,
@@ -165,7 +162,7 @@ pub struct ReplaySlot {
 impl ReplaySlot {
     pub fn movies(&self) -> impl Iterator<Item = &MovieLink> { self.airings.iter().map(|row| &row.movie) }
 
-    pub fn decide(&self, visible: impl Fn(&MovieLink) -> Option<VirtualId>) -> ReplayDecision {
+    pub fn decide(&self, visible: impl Fn(&MovieLink) -> Option<VirtualId>) -> Result<VirtualId, NoReplay> {
         let (edition, stop) = resolve_slot(&self.airings, &visible)?;
         (self.at < stop).then_some(edition).ok_or(NoReplay::Unavailable)
     }

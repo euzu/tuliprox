@@ -28,10 +28,7 @@ use crate::{
                 HlsEntryOutputScope, HlsEntryStreamContext, HlsRequestStage,
             },
             recording_api::AppRecordingVisibility,
-            xmltv_api::{
-                get_empty_epg_response, get_epg_path_for_target_by_type, serve_local_epg, LocalGuideArchive,
-                VodEpgListing,
-            },
+            xmltv_api::{get_empty_epg_response, get_epg_path_for_target_by_type, serve_local_epg, LocalGuideArchive},
         },
         model::{
             create_custom_video_stream_response, AppState, CustomVideoStreamType, UserApiRequest,
@@ -425,7 +422,6 @@ async fn xtream_player_api_stream_with_query(
             &user,
             published_live.then_some(&pli),
             &resolved_target,
-            VirtualId::new(req_virtual_id),
             stream_req.action_path,
         )
         .await
@@ -500,7 +496,12 @@ async fn xtream_player_api_stream_with_query(
         let virtual_id = pli.virtual_id;
         let input_option = if pli.item_type.is_video() {
             let owner = app_state.app_config.vod_catalogue_sources(&target.name).owner_of(&pli.input_name).cloned();
-            let Some(owner) = owner else { return axum::http::StatusCode::NOT_FOUND.into_response() };
+            let Some(owner) = owner else {
+                if is_last {
+                    return last_response.unwrap_or_else(|| axum::http::StatusCode::NOT_FOUND.into_response());
+                }
+                continue;
+            };
             Some(owner)
         } else {
             app_state.app_config.get_input_by_name(&pli.input_name)
@@ -1902,34 +1903,10 @@ async fn xtream_get_short_epg(
             if !(user.t_filter.is_none() || user.allows_content(&shared::model::PlaylistItem::from(&pli))) {
                 return axum::Json(json!(ShortEpgResultDto::default())).into_response();
             }
-            let config = &app_state.app_config.config.load();
-            let vod_channel = pli.epg_channel_id.as_ref().and_then(|id| target.vod_catchup_channel(id));
-            if let (Some(epg_path), Some(channel_id)) =
-                (get_epg_path_for_target_by_type(config, target, TargetType::Xtream), &pli.epg_channel_id)
+            if let Some(response) =
+                try_serve_local_epg(app_state, user, target, &pli, virtual_id, stream_id, limit, None).await
             {
-                if file_exists_async(&epg_path).await {
-                    let archive = match vod_channel {
-                        Some(channel) => {
-                            LocalGuideArchive::Vod { channel, requested_vid: virtual_id, listing: VodEpgListing::Short }
-                        }
-                        None => LocalGuideArchive::ProviderShort(pli_supports_archive(app_state, target, &pli).await),
-                    };
-                    return serve_local_epg(
-                        app_state,
-                        &epg_path,
-                        user,
-                        target,
-                        channel_id,
-                        &stream_id.intern(),
-                        limit,
-                        archive,
-                    )
-                    .await;
-                }
-            }
-
-            if vod_channel.is_some() {
-                return axum::Json(json!(ShortEpgResultDto::default())).into_response();
+                return response;
             }
             if pli.provider_id > 0 {
                 if let Some(input) = app_state.contactable_input(&pli.input_name) {
@@ -1985,6 +1962,16 @@ async fn xtream_get_short_epg(
     axum::Json(json!(ShortEpgResultDto::default())).into_response()
 }
 
+pub(super) fn should_check_category_streams(
+    app_config: &AppConfig,
+    target_name: &str,
+    cluster: XtreamCluster,
+    user: &ProxyUserCredentials,
+) -> bool {
+    user.t_filter.is_some()
+        || (cluster == XtreamCluster::Video && app_config.vod_catalogue_sources(target_name).hides_any())
+}
+
 async fn xtream_player_api_handle_content_action(
     app_state: &Arc<AppState>,
     target: &ConfigTarget,
@@ -2004,7 +1991,7 @@ async fn xtream_player_api_handle_content_action(
     }
     let config = app_state.app_config.config.load();
     let target_name = target.name.as_str();
-    let check_streams = cluster == XtreamCluster::Video || user.t_filter.is_some();
+    let check_streams = should_check_category_streams(&app_state.app_config, target_name, cluster, user);
     let _category_view = if check_streams {
         let Some(storage) = crate::repository::xtream_get_storage_path(&config, target_name) else {
             return Some(api_utils::empty_json_list_response().into_response());
@@ -2110,6 +2097,50 @@ async fn target_vod_categories_contain_reserved_id(app_config: &AppConfig, targe
     provider_publishes_reserved_vod_category(&categories)
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn try_serve_local_epg(
+    app_state: &Arc<AppState>,
+    user: &ProxyUserCredentials,
+    target: &Arc<ConfigTarget>,
+    pli: &XtreamPlaylistItem,
+    requested_vid: u32,
+    stream_id: &str,
+    limit: u32,
+    classified: Option<&ResolvedStreamTarget>,
+) -> Option<axum::response::Response> {
+    let vod_channel = pli.epg_channel_id.as_ref().and_then(|id| target.vod_catchup_channel(id));
+    if let Some(channel_id) = pli.epg_channel_id.as_ref() {
+        let config = app_state.app_config.config.load();
+        if let Some(epg_path) = get_epg_path_for_target_by_type(&config, target, TargetType::Xtream) {
+            if file_exists_async(&epg_path).await {
+                let archive = match vod_channel {
+                    Some(channel) => LocalGuideArchive::Vod { channel, requested_vid, short: classified.is_none() },
+                    None => match classified {
+                        Some(resolved) => {
+                            LocalGuideArchive::ProviderTable(catchup_archive_days(app_state, resolved, pli))
+                        }
+                        None => LocalGuideArchive::ProviderShort(pli_supports_archive(app_state, target, pli).await),
+                    },
+                };
+                return Some(
+                    serve_local_epg(
+                        app_state,
+                        &epg_path,
+                        user,
+                        target,
+                        channel_id,
+                        &stream_id.intern(),
+                        limit,
+                        archive,
+                    )
+                    .await,
+                );
+            }
+        }
+    }
+    vod_channel.map(|_| axum::Json(json!(ShortEpgResultDto::default())).into_response())
+}
+
 #[allow(clippy::too_many_lines)]
 async fn xtream_get_catchup_response(
     app_state: &Arc<AppState>,
@@ -2165,36 +2196,10 @@ async fn xtream_get_catchup_response(
     }
 
     // Prefer the local EPG. Only channels without VOD catchup may ask the provider when it is absent.
-    let vod_channel = pli.epg_channel_id.as_ref().and_then(|id| target.vod_catchup_channel(id));
-    if let Some(channel_id) = pli.epg_channel_id.as_ref() {
-        let config = app_state.app_config.config.load();
-        if let Some(epg_path) = get_epg_path_for_target_by_type(&config, target, TargetType::Xtream) {
-            if file_exists_async(&epg_path).await {
-                let archive = match vod_channel {
-                    Some(channel) => LocalGuideArchive::Vod {
-                        channel,
-                        requested_vid: req_virtual_id,
-                        listing: VodEpgListing::CatchupTable,
-                    },
-                    None => LocalGuideArchive::ProviderTable(catchup_archive_days(app_state, &classified, &pli)),
-                };
-                return serve_local_epg(
-                    app_state,
-                    &epg_path,
-                    user,
-                    target,
-                    channel_id,
-                    &stream_id.intern(),
-                    limit,
-                    archive,
-                )
-                .await;
-            }
-        }
-    }
-
-    if vod_channel.is_some() {
-        return axum::Json(json!(ShortEpgResultDto::default())).into_response();
+    if let Some(response) =
+        try_serve_local_epg(app_state, user, target, &pli, req_virtual_id, stream_id, limit, Some(&classified)).await
+    {
+        return response;
     }
     if let Some(group) = classified.group() {
         let start_ts = if start_time.is_empty() {

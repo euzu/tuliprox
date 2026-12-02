@@ -14,7 +14,7 @@ use crate::{
     target_id_mapping::get_uuid_index_path,
     xtream_category_view_lock_path, xtream_get_epg_file_path_for_target, xtream_lineup_guide_index_path,
     xtream_repository::target_publish::{
-        prepare_target_file_replacements, publish_complete_target_files, stage_complete_xtream_playlist,
+        prepare_target_file_replacements, publish_prepared_target_file_replacements, stage_complete_xtream_playlist,
         sync_staged_target_files, TargetEmptyReplacementMode, TargetFileReplacement,
     },
     BPlusTree, FailoverGroupStagedPublication, LineupGuideView, PlaylistM3uStorage, PlaylistStorageState,
@@ -40,32 +40,14 @@ use tuliprox_core::{
 };
 use uuid::Uuid;
 
-/// The commit makes a target visible. Only the subsequent directory sync confirms durability.
-#[derive(Debug, PartialEq, Eq)]
-pub enum TargetPublicationOutcome {
-    Installed,
-    InstalledDurabilityUnconfirmed(String),
-    FailedBeforeCommit(String),
-}
-
-impl TargetPublicationOutcome {
-    pub const fn is_installed(&self) -> bool { !matches!(self, Self::FailedBeforeCommit(_)) }
-
-    fn failure_reason(&self) -> Option<&str> {
-        match self {
-            Self::Installed => None,
-            Self::InstalledDurabilityUnconfirmed(reason) | Self::FailedBeforeCommit(reason) => Some(reason),
-        }
-    }
-}
-
-pub type TargetPublicationReport = BTreeMap<String, TargetPublicationOutcome>;
-
 #[derive(Debug, Default)]
 struct PublicationState {
     closed: bool,
-    in_flight: usize,
-    outcomes: TargetPublicationReport,
+    active: usize,
+    ordinary_jobs: usize,
+    published: Vec<String>,
+    target_failures: BTreeMap<String, String>,
+    failed_publications: Vec<(String, String)>,
 }
 
 /// Coordinates the processing deadline with target publications that have begun writing.
@@ -87,34 +69,24 @@ impl TargetReplacementDeadline {
     }
 
     pub fn record_target_failure(&self, target: &str, reason: &str) {
-        // A finalizer can repeat a writer's error, but cannot reclassify an installed target.
-        self.state()
-            .outcomes
-            .entry(target.to_owned())
-            .or_insert_with(|| TargetPublicationOutcome::FailedBeforeCommit(reason.to_owned()));
+        self.state().target_failures.entry(target.to_owned()).or_insert_with(|| reason.to_owned());
+    }
+
+    /// Take failure details for terminal reporting, including commit failures that outlived processing.
+    pub fn take_target_failures(&self) -> BTreeMap<String, String> {
+        let mut state = self.state();
+        let mut failures = std::mem::take(&mut state.target_failures);
+        for (target, reason) in std::mem::take(&mut state.failed_publications) {
+            failures.entry(target).or_insert(reason);
+        }
+        failures
     }
 
     fn try_begin(&self) -> io::Result<ActivePublication<'_>> {
-        self.register_publication()?;
-        Ok(ActivePublication { deadline: self, result: None })
-    }
-
-    fn register_publication(&self) -> io::Result<()> {
         let mut state = self.state();
         self.check_open(&state)?;
-        state.in_flight += 1;
-        Ok(())
-    }
-
-    fn finish_publication(&self, result: Option<(String, TargetPublicationOutcome)>) {
-        let mut state = self.state();
-        if let Some((target, outcome)) = result {
-            state.outcomes.insert(target, outcome);
-        }
-        state.in_flight -= 1;
-        if state.closed && state.in_flight == 0 {
-            self.drained.notify_one();
-        }
+        state.active += 1;
+        Ok(ActivePublication { deadline: self, result: None })
     }
 
     fn check_open(&self, state: &PublicationState) -> io::Result<()> {
@@ -136,14 +108,14 @@ impl TargetReplacementDeadline {
         }
     }
 
-    async fn close_and_drain(&self) -> TargetPublicationReport {
+    async fn close_and_drain(&self) -> Vec<String> {
         self.state().closed = true;
         self.closed.notify_waiters();
         loop {
             {
                 let mut state = self.state();
-                if state.in_flight == 0 {
-                    return std::mem::take(&mut state.outcomes);
+                if state.active == 0 && state.ordinary_jobs == 0 {
+                    return std::mem::take(&mut state.published);
                 }
             }
             // notify_one retains a permit if the last commit finishes before we wait.
@@ -158,8 +130,12 @@ impl TargetReplacementDeadline {
         F: std::future::Future + Send + 'static,
         F::Output: Send + 'static,
     {
-        self.register_publication()?;
-        let publication = Arc::new(OrdinaryPublication { deadline: Arc::clone(self), started: AtomicBool::new(false) });
+        let publication = {
+            let mut state = self.state();
+            self.check_open(&state)?;
+            state.ordinary_jobs += 1;
+            Arc::new(OrdinaryPublication { deadline: Arc::clone(self), started: AtomicBool::new(false) })
+        };
         tokio::spawn(async move {
             let future = operation(Arc::clone(&publication));
             tokio::pin!(future);
@@ -178,18 +154,12 @@ impl TargetReplacementDeadline {
         .map_err(io::Error::other)?
     }
 
-    /// Drain started writers in both cases. A timeout loses the processing result, not the
-    /// evidence of which targets reached their commit and which durability checks failed.
-    pub async fn run<F: std::future::Future>(
-        &self,
-        operation: F,
-    ) -> Result<(F::Output, TargetPublicationReport), TargetPublicationReport> {
+    /// Wait for started publications before reporting the end of processing.
+    /// At the deadline, cancel pending processing and return successfully replaced targets.
+    pub async fn run<F: std::future::Future>(&self, operation: F) -> Result<F::Output, Vec<String>> {
         let result = timeout_at(self.at, operation).await;
-        let publications = self.close_and_drain().await;
-        match result {
-            Ok(output) => Ok((output, publications)),
-            Err(_) => Err(publications),
-        }
+        let published = self.close_and_drain().await;
+        result.map_err(|_| published)
     }
 }
 
@@ -216,26 +186,33 @@ impl OrdinaryPublication {
 }
 
 impl Drop for OrdinaryPublication {
-    fn drop(&mut self) { self.deadline.finish_publication(None); }
+    fn drop(&mut self) {
+        let mut state = self.deadline.state();
+        state.ordinary_jobs -= 1;
+        if state.closed && state.active == 0 && state.ordinary_jobs == 0 {
+            self.deadline.drained.notify_one();
+        }
+    }
 }
 
 struct ActivePublication<'a> {
     deadline: &'a TargetReplacementDeadline,
-    result: Option<(String, TargetPublicationOutcome)>,
+    result: Option<(String, Result<(), String>)>,
 }
 
 impl Drop for ActivePublication<'_> {
-    fn drop(&mut self) { self.deadline.finish_publication(self.result.take()); }
-}
-
-fn sync_installed_metadata(path: &Path, mode: &TargetEmptyReplacementMode) -> io::Result<()> {
-    #[cfg(not(test))]
-    let _ = mode;
-    #[cfg(test)]
-    if matches!(mode, TargetEmptyReplacementMode::FailAt(crate::TargetEmptyReplacementFailure::FinalMetadataSync)) {
-        return Err(io::Error::other("injected final directory sync failure"));
+    fn drop(&mut self) {
+        let mut state = self.deadline.state();
+        match self.result.take() {
+            Some((target, Ok(()))) => state.published.push(target),
+            Some((target, Err(reason))) => state.failed_publications.push((target, reason)),
+            None => {}
+        }
+        state.active -= 1;
+        if state.closed && state.active == 0 && state.ordinary_jobs == 0 {
+            self.deadline.drained.notify_one();
+        }
     }
-    crate::xtream_repository::sync_published_file_parent(path)
 }
 
 pub(super) struct TargetReplacement {
@@ -300,7 +277,6 @@ impl TargetReplacement {
                 TargetFileReplacement::database(&index, &staged_index, token),
             ]
             .into_iter()
-            .map(|file| file.map(TargetFileReplacement::for_live_guides))
             .collect::<io::Result<Vec<_>>>()
             .map_err(|error| Self::error(&target_name, error))?;
             let replacement = Self { files, staged_mapping, token, export_ownership_lock: None };
@@ -436,11 +412,9 @@ impl TargetReplacement {
         } else {
             None
         };
-        let (group_files, metadata) = groups.replacement_files(self.token);
-        self.files.extend(group_files);
-        // Validate the commit record alongside every export (including alias/path collisions),
-        // then keep it separate from files that may be installed or rolled back piecemeal.
-        self.files.push(metadata);
+        self.files.extend(
+            groups.files().map(|(published, staging)| TargetFileReplacement::new(&published, staging, self.token)),
+        );
 
         let mapping_file = self.staged_mapping.clone();
         let keep_mapping = cache.is_some();
@@ -470,11 +444,10 @@ impl TargetReplacement {
             locks.push(app.file_locks.write_lock(&path).await);
         }
         // Back up live files before taking the cache lock shared by every target.
-        let (replacement, mut metadata) = tokio::task::spawn_blocking(move || {
+        let replacement = tokio::task::spawn_blocking(move || {
             let mut replacement = replacement;
             prepare_target_file_replacements(&mut replacement.files)?;
-            let metadata = replacement.files.pop().expect("metadata is prepared last");
-            Ok::<_, io::Error>((replacement, metadata))
+            Ok::<_, io::Error>(replacement)
         })
         .await
         .map_err(|err| error(&err))?
@@ -489,45 +462,30 @@ impl TargetReplacement {
         let Self { mut files, export_ownership_lock, .. } = replacement;
         // The same task owns every guard until both disk publication and cache swap are complete.
         tokio::task::spawn_blocking(move || {
-            let mut publication = deadline
-                .as_deref()
-                .map(TargetReplacementDeadline::try_begin)
-                .transpose()
-                .map_err(|err| Self::error(&target_name, err))?;
-            let outcome = (|| {
-                let _guards = (mapping_lock, category_view, locks, export_ownership_lock);
-                let _group_staging = groups;
+            let mut publication = deadline.as_deref().map(TargetReplacementDeadline::try_begin).transpose()?;
+            let result = (|| {
+                let _guards = (mapping_lock, category_view, locks, groups, export_ownership_lock);
                 let cache = new_cache;
-                if let Err(err) = publish_complete_target_files(&mut files, &mut metadata, &mode) {
-                    return TargetPublicationOutcome::FailedBeforeCommit(err.to_string());
-                }
+                publish_prepared_target_file_replacements(&mut files, &mode)?;
                 if let Some((mut cache, storage)) = cache {
                     cache.insert(target_name.clone(), storage);
                 }
                 if let Some(state) = state {
                     state.bump_failover_group_generation(&target_name);
                 }
-                // A failed final sync can lose the new guide on restart, but must not roll Live
-                // back under metadata which readers can already recover from disk.
-                match sync_installed_metadata(&metadata.published, &mode) {
-                    Ok(()) => TargetPublicationOutcome::Installed,
-                    Err(err) => TargetPublicationOutcome::InstalledDurabilityUnconfirmed(format!(
-                        "target installed, but failover metadata directory sync failed: {err}"
-                    )),
-                }
+                Ok::<_, io::Error>(())
             })();
             // Remove the remaining staging artifacts (sidecar lock, WAL) before the publication guard
             // reports completion; a drained deadline must find no staging files left behind.
             drop(files);
-            drop(metadata);
-            let result = outcome.failure_reason().map_or(Ok(()), |reason| Err(Self::error(&target_name, reason)));
             if let Some(publication) = publication.as_mut() {
-                publication.result = Some((target_name, outcome));
+                publication.result = Some((target_name, result.as_ref().copied().map_err(ToString::to_string)));
             }
             result
         })
         .await
         .map_err(|err| error(&err))?
+        .map_err(|err| error(&err))
     }
     async fn stage_epg(
         &mut self,

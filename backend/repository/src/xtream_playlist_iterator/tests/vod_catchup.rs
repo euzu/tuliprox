@@ -25,10 +25,11 @@ const NEWS_CATEGORY: u32 = 11;
 const CINEMA_CATEGORY: u32 = 22;
 const MOVIE_VID: u32 = 200;
 
-fn test_user() -> ProxyUserCredentials {
+fn test_user(configure: impl FnOnce(&mut ProxyUserCredentials)) -> ProxyUserCredentials {
     let mut user = ProxyUserCredentials::default();
     user.output_clusters = ClusterFlags::all();
     user.t_is_api_user = true;
+    configure(&mut user);
     user
 }
 
@@ -148,17 +149,7 @@ impl ListingFixture {
         }
     }
 
-    async fn list(
-        &self,
-        memory: bool,
-        category: Option<u32>,
-        user: &ProxyUserCredentials,
-    ) -> Vec<(u32, i32, i32, bool)> {
-        let target = ConfigTarget { use_memory_cache: memory, ..self.target.clone() };
-        let mut items =
-            XtreamPlaylistJsonIterator::new(XtreamCluster::Live, &self.app, &self.playlists, &target, category, user)
-                .await
-                .unwrap();
+    async fn collect_rows(mut items: XtreamPlaylistJsonIterator) -> Vec<(u32, i32, i32, bool)> {
         let mut rows = Vec::new();
         while let Some(entry) = items.next().await {
             let (json, has_next) = entry.unwrap();
@@ -167,62 +158,66 @@ impl ListingFixture {
         }
         rows
     }
+
+    async fn list(
+        &self,
+        memory: bool,
+        category: Option<u32>,
+        user: &ProxyUserCredentials,
+    ) -> Vec<(u32, i32, i32, bool)> {
+        let target = ConfigTarget { use_memory_cache: memory, ..self.target.clone() };
+        let items = timeout(
+            Duration::from_secs(2),
+            XtreamPlaylistJsonIterator::new(XtreamCluster::Live, &self.app, &self.playlists, &target, category, user),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("listing {category:?} (memory={memory}) timed out"))
+        .unwrap();
+        Self::collect_rows(items).await
+    }
 }
 
 #[tokio::test]
-async fn vod_catchup_live_listing_without_visible_keys_does_not_read_epg_or_video() {
+async fn vod_catchup_live_listing_scoping_and_flags() {
     let fixture = ListingFixture::publish().await;
-    let unrestricted = test_user();
-    let mut content = unrestricted.clone();
-    content.t_filter = Some(Arc::new(get_filter(r#"Group = "News""#, None).unwrap()));
-    let mut bouquet = unrestricted.clone();
-    bouquet.username = "news-bouquet".into();
-    let news = [(1, 1, 3, false)];
+    let unrestricted = test_user(|_| {});
+    let content = test_user(|u| u.t_filter = Some(Arc::new(get_filter(r#"Group = "News""#, None).unwrap())));
+    let bouquet = test_user(|u| u.username = "news-bouquet".into());
+    let live_only = test_user(|u| u.output_clusters = ClusterFlags::Live);
+    let news = &[(1, 1, 3, false)][..];
+    let all = &[(2, 1, 7, true), (1, 1, 3, true), (3, 1, 5, true), (4, 0, 0, false)][..];
+
     for path in [&fixture.video_path, &fixture.epg_path] {
-        let _blocked = fixture.app.file_locks.write_lock(path).await;
-        for memory in [false, true] {
-            for (category, user, expected) in [
-                (Some(NEWS_CATEGORY), &unrestricted, news.as_slice()),
-                (None, &content, news.as_slice()),
-                (None, &bouquet, news.as_slice()),
-                (Some(CINEMA_CATEGORY), &bouquet, &[]),
-            ] {
-                let rows = timeout(Duration::from_secs(2), fixture.list(memory, category, user))
-                    .await
-                    .unwrap_or_else(|_| panic!("listing {category:?} (memory={memory}) waited for {}", path.display()));
-                assert_eq!(rows, expected);
+        let _guard = fixture.app.file_locks.write_lock(path).await;
+        for (category, user, expected) in [
+            (Some(NEWS_CATEGORY), &unrestricted, news),
+            (None, &content, news),
+            (None, &bouquet, news),
+            (Some(CINEMA_CATEGORY), &bouquet, &[]),
+        ] {
+            for memory in [false, true] {
+                assert_eq!(fixture.list(memory, category, user).await, expected, "cat={category:?}, memory={memory}");
             }
         }
     }
-}
-
-#[tokio::test]
-async fn vod_catchup_live_only_listing_overrides_provider_flags_without_replay_reads() {
-    let fixture = ListingFixture::publish().await;
-    let mut user = test_user();
-    user.output_clusters = ClusterFlags::Live;
-    let _epg = fixture.app.file_locks.write_lock(&fixture.epg_path).await;
-    let _video = fixture.app.file_locks.write_lock(&fixture.video_path).await;
-    for memory in [false, true] {
-        let rows = timeout(Duration::from_secs(2), fixture.list(memory, None, &user))
-            .await
-            .expect("a Live-only user must not wait for EPG or Video while listing streams");
-        assert_eq!(rows, [(2, 0, 0, true), (1, 1, 3, true), (3, 0, 0, true), (4, 0, 0, false)]);
-    }
-}
-
-#[tokio::test]
-async fn vod_catchup_live_listing_reads_only_the_requested_categories_movie_links() {
-    let fixture = ListingFixture::publish().await;
-    let user = test_user();
-    // A linked edition in another category is missing from Video. Resolving it would fall back
-    // to the mapping, but this request should need only the film in Cinema.
-    let _mapping = fixture.app.file_locks.write_lock(&fixture.mapping_path).await;
-    for memory in [false, true] {
-        let rows = timeout(Duration::from_secs(2), fixture.list(memory, Some(CINEMA_CATEGORY), &user))
-            .await
-            .expect("Cinema should not wait for the missing movie's mapping");
-        assert_eq!(rows, [(2, 1, 7, false)]);
+    for (locks, category, user, expected) in [
+        (
+            vec![&fixture.epg_path, &fixture.video_path],
+            None,
+            &live_only,
+            &[(2, 0, 0, true), (1, 1, 3, true), (3, 0, 0, true), (4, 0, 0, false)][..],
+        ),
+        (vec![&fixture.mapping_path], Some(CINEMA_CATEGORY), &unrestricted, &[(2, 1, 7, false)]),
+        (vec![&fixture.mapping_path], None, &unrestricted, all),
+        (vec![&fixture.mapping_path], Some(0), &unrestricted, all),
+    ] {
+        let mut guards = Vec::with_capacity(locks.len());
+        for path in locks {
+            guards.push(fixture.app.file_locks.write_lock(path).await);
+        }
+        for memory in [false, true] {
+            assert_eq!(fixture.list(memory, category, user).await, expected, "cat={category:?}, memory={memory}");
+        }
     }
 }
 
@@ -231,11 +226,8 @@ async fn vod_catchup_xmltv_without_visible_keys_does_not_read_epg_or_video_for_r
     let fixture = ListingFixture::publish().await;
     let cinema = EpgChannel::new("Cinema.Guide".intern());
     let news = EpgChannel::new("news.guide".intern());
-    let mut user = test_user();
-    user.username = "news-bouquet".into();
+    let user = test_user(|u| u.username = "news-bouquet".into());
 
-    // XMLTV can still write the EPG. Its separate replay projection must not read
-    // the configured guides or look up movies when only News is visible.
     let _epg = fixture.app.file_locks.write_lock(&fixture.epg_path).await;
     let _video = fixture.app.file_locks.write_lock(&fixture.video_path).await;
     for use_memory_cache in [false, true] {
@@ -258,15 +250,32 @@ async fn vod_catchup_xmltv_without_visible_keys_does_not_read_epg_or_video_for_r
 }
 
 #[tokio::test]
-async fn vod_catchup_unfiltered_live_listing_preserves_order_and_archive_flags() {
+async fn vod_catchup_disk_live_listing_streams_from_disk_reader() {
     let fixture = ListingFixture::publish().await;
-    let user = test_user();
-    for memory in [false, true] {
-        for category in [None, Some(0)] {
-            assert_eq!(
-                fixture.list(memory, category, &user).await,
-                [(2, 1, 7, true), (1, 1, 3, true), (3, 1, 5, true), (4, 0, 0, false)]
-            );
-        }
-    }
+    let user = test_user(|_| {});
+    let storage = xtream_get_storage_path(&fixture.app.config.load(), &fixture.target.name).unwrap();
+    let live_path = xtream_get_file_path(&storage, XtreamCluster::Live);
+    let disk_target = ConfigTarget { use_memory_cache: false, ..fixture.target.clone() };
+
+    let items = XtreamPlaylistJsonIterator::new(
+        XtreamCluster::Live,
+        &fixture.app,
+        &fixture.playlists,
+        &disk_target,
+        None,
+        &user,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        fixture.app.file_locks.try_write_lock(&live_path).await.map(|_| ()).map_err(|err| err.kind()),
+        Err(std::io::ErrorKind::Other)
+    );
+
+    assert_eq!(
+        ListingFixture::collect_rows(items).await,
+        [(2, 1, 7, true), (1, 1, 3, true), (3, 1, 5, true), (4, 0, 0, false)]
+    );
+    assert!(fixture.app.file_locks.try_write_lock(&live_path).await.is_ok());
 }

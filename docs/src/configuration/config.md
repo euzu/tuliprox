@@ -1042,9 +1042,6 @@ The legacy keys below continue to work exactly as before, so existing templates 
     * **Target Processing:** A target may include a `processing` object with exact filter inspected/retained/removed
       counts, renamed item/field counts, matched mapping rules, emitted virtual items, and mapping diagnostics. The
       object is omitted when no processing work was recorded, so existing templates remain compatible.
-    * **Replacement durability:** If the new target is visible but its final disk sync failed, its stats report
-      `success: false` and a `durability_warning` with the reason. The target still appears in the list of processed
-      targets: clients should reload it, not assume the previous playlist is still active.
 * `{{processing}}`: **Engine State & Telemetry.** Provides insight into the *internal execution environment* during the
   task. It includes data on memory allocation peaks, active worker threads, and non-blocking diagnostic warnings.
   * **Access:** Access properties directly via dot-notation (e.g., `{{processing.memory_peak_mb}}`). Use this to

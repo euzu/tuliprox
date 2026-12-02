@@ -490,12 +490,12 @@ pub struct PlaylistUpdateSummary {
 }
 
 impl PlaylistUpdateSummary {
-    /// Targets whose new views readers can see, even if the last durability check failed.
+    /// Names of successfully published targets, in report order.
     pub fn processed_targets(&self) -> impl Iterator<Item = &str> {
         self.stats
             .iter()
             .flat_map(|source| &source.targets)
-            .filter(|target| target.was_installed())
+            .filter(|target| target.success)
             .map(|target| target.name.as_str())
     }
 

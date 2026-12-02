@@ -14,17 +14,21 @@ use tuliprox_core::model::{
 };
 
 impl XtreamUserItemLookup<'_> {
-    /// Resolve each distinct link once. Guides keep only edition IDs; a playback request
-    /// keeps the few rows for its start, so it can serve the chosen edition without a second read.
+    /// Resolve each distinct link once from a single batch Video lookup. Guides keep only edition
+    /// IDs; a playback request keeps the few rows for its start, so it can serve the chosen edition
+    /// without a second read.
     async fn visible_movies<T>(
         &self,
         links: HashSet<MovieLink>,
         keep: impl Fn(XtreamPlaylistItem) -> T,
     ) -> HashMap<MovieLink, T> {
+        let candidate_ids: Vec<u32> =
+            links.iter().flat_map(|link| link.editions.as_slice().iter().map(|vid| vid.get())).collect();
+        let items = self.resolve_video_items(candidate_ids).await;
         let mut visible = HashMap::new();
         for link in links {
-            if let Some(item) = self.first_visible_movie_edition(&link.editions, link.tmdb).await {
-                visible.insert(link, keep(item));
+            if let Some(item) = Self::matching_movie_edition(&items, &link.editions, link.tmdb) {
+                visible.insert(link, keep(item.clone()));
             }
         }
         visible
@@ -32,39 +36,33 @@ impl XtreamUserItemLookup<'_> {
 }
 
 /// Replay lookup for a user who can see the published live entry and may access VOD.
-pub struct ChannelReplay<'a> {
-    lookup: XtreamUserItemLookup<'a>,
+pub async fn vod_replay_lookup<'a>(
+    app: &'a Arc<AppConfig>,
+    playlists: &'a PlaylistStorageState,
+    target: &'a ConfigTarget,
+    user: &ProxyUserCredentials,
+    live_vid: VirtualId,
+) -> Option<XtreamUserItemLookup<'a>> {
+    if !user.allows_cluster(XtreamCluster::Video) {
+        return None;
+    }
+    let lookup =
+        XtreamUserItemLookup::new(app, playlists, target, user, &[XtreamCluster::Live, XtreamCluster::Video]).await;
+    lookup.get(live_vid.get(), XtreamCluster::Live).await?;
+    Some(lookup)
 }
 
-impl<'a> ChannelReplay<'a> {
-    pub async fn for_live_channel(
-        app: &'a Arc<AppConfig>,
-        playlists: &'a PlaylistStorageState,
-        target: &'a ConfigTarget,
-        user: &ProxyUserCredentials,
-        live_vid: VirtualId,
-    ) -> Option<Self> {
-        if !user.allows_cluster(XtreamCluster::Video) {
-            return None;
-        }
-        let lookup =
-            XtreamUserItemLookup::new(app, playlists, target, user, &[XtreamCluster::Live, XtreamCluster::Video]).await;
-        lookup.get(live_vid.get(), XtreamCluster::Live).await?;
-        Some(Self { lookup })
-    }
-
-    pub async fn replay_movie(
-        &self,
-        programmes: &[EpgProgramme],
-        start: ReplayStart,
-        days: u16,
-        now: i64,
-    ) -> Result<XtreamPlaylistItem, NoReplay> {
-        let slot = ReplaySchedule::new(programmes).select(start, days, now)?;
-        let movies = self.lookup.visible_movies(slot.movies().cloned().collect(), std::convert::identity).await;
-        let edition = slot.decide(|link| movies.get(link).map(|item| item.virtual_id))?;
-        movies.into_values().find(|item| item.virtual_id == edition).ok_or(NoReplay::Unavailable)
-    }
+pub async fn replay_vod_movie(
+    lookup: &XtreamUserItemLookup<'_>,
+    programmes: &[EpgProgramme],
+    start: ReplayStart,
+    days: u16,
+    now: i64,
+) -> Result<XtreamPlaylistItem, NoReplay> {
+    let slot = ReplaySchedule::new(programmes).select(start, days, now)?;
+    let movies = lookup.visible_movies(slot.movies().cloned().collect(), std::convert::identity).await;
+    let edition = slot.decide(|link| movies.get(link).map(|item| item.virtual_id))?;
+    movies.into_values().find(|item| item.virtual_id == edition).ok_or(NoReplay::Unavailable)
 }
 
 pub struct VodChannelArchive {
@@ -89,13 +87,10 @@ impl VodChannelArchive {
         if candidates.is_empty() {
             return empty;
         }
-        let Some(replay) =
-            ChannelReplay::for_live_channel(app, playlists, target, user, VirtualId::new(live_vid)).await
-        else {
+        let Some(lookup) = vod_replay_lookup(app, playlists, target, user, VirtualId::new(live_vid)).await else {
             return empty;
         };
-        let visible =
-            replay.lookup.visible_movies(candidates.movies().cloned().collect(), |item| item.virtual_id).await;
+        let visible = lookup.visible_movies(candidates.movies().cloned().collect(), |item| item.virtual_id).await;
         Self { days, airings: candidates.advertised(|link| visible.get(link).copied()) }
     }
 
@@ -105,12 +100,14 @@ impl VodChannelArchive {
 }
 
 #[derive(Default)]
-pub(crate) struct VodCatchupChannelDays {
+pub struct VodCatchupGuide {
     channels: Option<VodCatchupChannels<'static>>,
     playable_keys: HashSet<Arc<str>>,
+    visible_editions: HashMap<MovieLink, VirtualId>,
+    now: i64,
 }
 
-impl VodCatchupChannelDays {
+impl VodCatchupGuide {
     pub(crate) fn configured(channels: &VodCatchupChannels<'_>) -> Self {
         Self { channels: Some(channels.clone().into_owned()), ..Self::default() }
     }
@@ -120,16 +117,7 @@ impl VodCatchupChannelDays {
         // A configured channel without a playable airing must still override provider archive flags.
         Some(if self.playable_keys.contains(key) { days } else { 0 })
     }
-}
 
-#[derive(Default)]
-pub struct VodCatchupGuide {
-    pub(crate) channel_days: VodCatchupChannelDays,
-    visible_editions: HashMap<MovieLink, VirtualId>,
-    now: i64,
-}
-
-impl VodCatchupGuide {
     /// Scope replay to guide keys with at least one visible entry in the published Live view.
     pub async fn for_xmltv(
         app: &Arc<AppConfig>,
@@ -141,7 +129,7 @@ impl VodCatchupGuide {
         let Some(channels) = target.vod_catchup_channels() else { return Self::default() };
         let keys = if user.allows_cluster(XtreamCluster::Video) {
             match XtreamPlaylistIterator::new(XtreamCluster::Live, app, playlists, target, None, user).await {
-                Ok(live) => live.into_replay_scope(&channels).await.1,
+                Ok(live) => live.into_replay_keys(&channels).await,
                 Err(_) => Vec::new(),
             }
         } else {
@@ -152,12 +140,12 @@ impl VodCatchupGuide {
 
     pub fn archive(&self, channel: &EpgChannel) -> Option<VodChannelArchive> {
         let id = channel.id.as_ref();
-        let (key, days) = self.channel_days.channels.as_ref()?.for_guide_id(id)?;
+        let (key, days) = self.channels.as_ref()?.for_guide_id(id)?;
         // This ID was read from the database, so only an exact published key qualifies.
         if key != id {
             return None;
         }
-        let airings = if self.channel_days.playable_keys.contains(key) {
+        let airings = if self.playable_keys.contains(key) {
             ReplaySchedule::new(&channel.programmes)
                 .candidates(days, self.now)
                 .advertised(|link| self.visible_editions.get(link).copied())
@@ -178,7 +166,7 @@ impl VodCatchupGuide {
         keys: Vec<Arc<str>>,
         now: i64,
     ) -> Self {
-        let mut guide = Self { channel_days: VodCatchupChannelDays::configured(channels), now, ..Self::default() };
+        let mut guide = Self { now, ..Self::configured(channels) };
         if keys.is_empty()
             || !user.allows_cluster(XtreamCluster::Video)
             || !user.allows_cluster(XtreamCluster::Live)
@@ -219,7 +207,7 @@ impl VodCatchupGuide {
         }
         let lookup = XtreamUserItemLookup::new(app, playlists, target, user, &[XtreamCluster::Video]).await;
         guide.visible_editions = lookup.visible_movies(all_links, |item| item.virtual_id).await;
-        guide.channel_days.playable_keys = by_channel
+        guide.playable_keys = by_channel
             .into_iter()
             .filter_map(|(key, candidates)| {
                 candidates.has_playable(|link| guide.visible_editions.get(link).copied()).then_some(key)

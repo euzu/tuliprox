@@ -883,12 +883,10 @@ mod tests {
             PlaylistUpdateRunOrder::from(30),
             PlaylistUpdateState::Partial,
         );
-        let mut installed = TargetStats::failure("News");
-        installed.mark_durability_unconfirmed("directory sync failed".into());
         summary.stats = vec![
             SourceStats {
                 inputs: Vec::new(),
-                targets: vec![TargetStats::success("Main TV"), TargetStats::failure("Kids"), installed],
+                targets: vec![TargetStats::success("Main TV"), TargetStats::failure("Kids")],
             },
             SourceStats { inputs: Vec::new(), targets: vec![TargetStats::success("Sport")] },
         ];
@@ -896,7 +894,7 @@ mod tests {
         let ProtocolMessage::PlaylistUpdateResponse(terminal) = mapped.0 else {
             panic!("expected playlist update terminal response");
         };
-        assert_eq!(terminal.targets, ["Main TV", "News", "Sport"]);
+        assert_eq!(terminal.targets, ["Main TV", "Sport"]);
 
         let bare = to_protocol_message(EventMessage::PlaylistUpdate(PlaylistUpdateSummary::state_only(
             PlaylistUpdateState::Success,

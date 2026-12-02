@@ -283,7 +283,7 @@ async fn replacement_keeps_exports_available_and_preserves_a_concurrently_create
             fs::write(&new_file, "foreign").unwrap();
             let error = publish_prepared_target_file_replacements(&mut files, &TargetEmptyReplacementMode::Persist)
                 .unwrap_err();
-            assert_eq!(error.into_error().kind(), std::io::ErrorKind::AlreadyExists);
+            assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
         }
         drop(files);
         assert_eq!(fs::read(&main).unwrap(), previous_m3u);
@@ -1112,7 +1112,9 @@ async fn replace_target_contents_deadline_waits_for_started_publication() {
         replacement_deadline: Some(deadline.clone()),
         ..Default::default()
     };
-    let (hook, entered) = TargetEmptyPublicationHook::channel();
+    let hook = TargetEmptyPublicationHook::new();
+    let entered = Arc::clone(&hook.backup_window_entered);
+    let resume = Arc::clone(&hook.resume_publication);
     let writer = tokio::spawn({
         let (app, state, target) = (app.clone(), state.clone(), target.clone());
         async move {
@@ -1136,18 +1138,18 @@ async fn replace_target_contents_deadline_waits_for_started_publication() {
         }
     });
 
-    let resume = entered.await.expect("writer must reach publication");
+    tokio::task::spawn_blocking(move || entered.wait()).await.unwrap();
     advance(Duration::from_secs(61)).await;
     tokio::task::yield_now().await;
     let returned_before_commit = writer.is_finished();
-    resume.send(()).expect("writer is paused");
+    tokio::task::spawn_blocking(move || resume.wait()).await.unwrap();
     assert!(!returned_before_commit, "the run must retain the publication result after the deadline");
     let published = tokio::time::timeout(Duration::from_secs(1), writer)
         .await
         .expect("only the active commit may delay the timeout")
         .unwrap()
         .unwrap_err();
-    assert_eq!(published.get(&target.name), Some(&crate::TargetPublicationOutcome::Installed));
+    assert_eq!(published.as_slice(), std::slice::from_ref(&target.name));
 
     let stored = load_xtream_target_storage(&app, &target).await.unwrap();
     assert_eq!([stored.live.len(), stored.vod.len(), stored.series.len()], [1, 0, 0]);
@@ -1159,58 +1161,6 @@ async fn replace_target_contents_deadline_waits_for_started_publication() {
         .unwrap()
         .all(|entry| { !entry.unwrap().file_name().to_string_lossy().contains("force-empty") }));
     eprintln!("AP11 S04 countercheck completed-publication={published:?} disk=[1, 0, 0] cache=new-live VOD-categories=[] remaining=[]");
-}
-
-#[tokio::test(start_paused = true)]
-async fn target_replacement_deadline_reports_what_was_installed_not_just_whether_sync_succeeded() {
-    use crate::{TargetEmptyReplacementFailure, TargetPublicationOutcome, TargetReplacementDeadline};
-    use std::time::Duration;
-    use tokio::time::{advance, Instant};
-
-    for failure in [TargetEmptyReplacementFailure::Publication, TargetEmptyReplacementFailure::FinalMetadataSync] {
-        let dir = tempdir().unwrap();
-        let app = app_config_in(dir.path());
-        let state = Arc::new(PlaylistStorageState::new());
-        let target = xtream_target("replacement", true);
-        seed_memory_cached_xtream_target(&app, &state, &target).await;
-        let before = cached_target_signature(&state, &target.name).await;
-        let deadline = Arc::new(TargetReplacementDeadline::new(Instant::now() + Duration::from_secs(60)));
-        let errors = persist_playlist_with_mode(
-            &app,
-            &mut [target_group(XtreamCluster::Live, 102, "new-live")],
-            None,
-            &target,
-            Some(&state),
-            TargetPlaylistPersistOptions {
-                replace_target_contents: true,
-                replacement_deadline: Some(deadline.clone()),
-                ..Default::default()
-            },
-            TargetPersistenceMode::FailEmptyReplacementAt(failure),
-        )
-        .await
-        .unwrap_err();
-        // A finalizer reporting the error again must not erase the writer's knowledge of the commit.
-        deadline.record_target_failure(&target.name, errors[0].message());
-        advance(Duration::from_secs(61)).await;
-        let report = deadline.run(std::future::pending::<()>()).await.unwrap_err();
-        let stored = load_xtream_target_storage(&app, &target).await.unwrap();
-        let cached = cached_target_signature(&state, &target.name).await;
-        if failure == TargetEmptyReplacementFailure::FinalMetadataSync {
-            assert!(report[&target.name].is_installed());
-            assert!(
-                matches!(&report[&target.name], TargetPublicationOutcome::InstalledDurabilityUnconfirmed(reason) if reason.contains("injected final directory sync failure"))
-            );
-            assert!(errors[0].message().contains("target installed"));
-            assert_eq!([stored.live.len(), stored.vod.len(), stored.series.len()], [1, 0, 0]);
-            assert_eq!(cached.1[0].2.as_ref(), "new-live");
-        } else {
-            assert!(!report[&target.name].is_installed());
-            assert!(matches!(&report[&target.name], TargetPublicationOutcome::FailedBeforeCommit(_)));
-            assert_eq!([stored.live.len(), stored.vod.len(), stored.series.len()], [1, 1, 1]);
-            assert_eq!(cached, before);
-        }
-    }
 }
 
 #[tokio::test]
@@ -1364,7 +1314,7 @@ async fn replace_target_contents_deadline_rejects_late_publication() {
     advance(Duration::from_secs(61)).await;
     // Keep the test task alive across timeout to exercise the final guard even
     // if its caller no longer waits for it.
-    assert!(deadline.run(&mut writer).await.unwrap_err().is_empty());
+    assert_eq!(deadline.run(&mut writer).await.unwrap_err(), Vec::<String>::new());
     drop(reader);
     let errors = writer.await.unwrap().unwrap_err();
     assert!(errors[0].message().contains("deadline expired before publication"));

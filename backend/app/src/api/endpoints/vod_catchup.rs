@@ -1,18 +1,15 @@
 //! Resolve a timeshift request to a movie from the same target, not to the live provider.
-use super::xmltv_api::get_epg_path_for_target_by_type;
+use super::xmltv_api::{get_epg_path_for_target_by_type, query_epg_channel_or_log};
 use crate::{
     api::model::AppState,
     iptv::m3u::parse_xtream_start_minute,
     model::{vod_replay::ReplayStart, ConfigTarget, ProxyUserCredentials},
-    repository::{
-        epg_query_channel_by_storage_key, xtream_get_item_for_stream_id, ChannelReplay, PublishedXtreamLiveGuide,
-        ResolvedStreamTarget,
-    },
+    repository::{replay_vod_movie, vod_replay_lookup, xtream_get_item_for_stream_id, ResolvedStreamTarget},
     utils::{parse_timeshift, EpgTimeShift},
 };
 use axum::http::StatusCode;
 use chrono::{DateTime, NaiveDateTime, TimeZone};
-use shared::model::{TargetType, VirtualId, XtreamCluster, XtreamPlaylistItem};
+use shared::model::{TargetType, XtreamCluster, XtreamPlaylistItem};
 use std::sync::Arc;
 
 fn parse_replay_start(start: &str, display_shift: &EpgTimeShift) -> Option<ReplayStart> {
@@ -41,22 +38,21 @@ pub(super) async fn resolve_timeshift_movie(
     user: &ProxyUserCredentials,
     published_live: Option<&XtreamPlaylistItem>,
     resolved: &ResolvedStreamTarget,
-    requested_vid: VirtualId,
     action_path: &str,
 ) -> Result<Option<XtreamPlaylistItem>, StatusCode> {
-    if target.vod_catchup_channels().is_none() {
+    let Some(channels) = target.vod_catchup_channels() else {
         return Ok(None);
-    }
+    };
     // A published favourite has its own bouquet identity. A member or an alias
     // without a playlist row borrows the group's published live entry instead.
-    let parent = match resolved {
-        ResolvedStreamTarget::Member { group, .. } => Some((group, group.group_vid)),
-        ResolvedStreamTarget::Group(group) if published_live.is_none() => Some((group, requested_vid)),
+    let parent_group = match resolved {
+        ResolvedStreamTarget::Member { group, .. } => Some(group),
+        ResolvedStreamTarget::Group(group) if published_live.is_none() => Some(group),
         _ => None,
     };
     let published;
-    let live = if let Some((group, entry_vid)) = parent {
-        published = match xtream_get_item_for_stream_id(
+    let live = if let Some(group) = parent_group {
+        let Ok(item) = xtream_get_item_for_stream_id(
             group.group_vid.get(),
             &app.app_config,
             &app.playlists,
@@ -64,24 +60,25 @@ pub(super) async fn resolve_timeshift_movie(
             Some(XtreamCluster::Live),
         )
         .await
-        {
-            Ok(row) => row,
-            // The archive mode belongs to the group. The entry VID proves only that this
-            // access path was published; neither fact can stand in for a user's content filter.
-            Err(_) if user.t_filter.is_none() => {
-                let guide = app
-                    .playlists
-                    .failover_groups
-                    .published_xtream_live_guide(&app.app_config, &app.playlists, &target.name, group, entry_vid)
-                    .await;
-                return match guide {
-                    Some(PublishedXtreamLiveGuide::WithoutId) => Ok(None),
-                    Some(PublishedXtreamLiveGuide::Id(id)) if target.vod_catchup_channel(&id).is_none() => Ok(None),
-                    _ => Err(StatusCode::NOT_FOUND),
-                };
+        else {
+            let is_catchup_id = |epg_id: Option<&str>| epg_id.is_some_and(|id| channels.for_playlist_id(id).is_some());
+            let fail_closed = match resolved {
+                ResolvedStreamTarget::Member { group, index } => {
+                    group.members.get(*index).is_some_and(|member| is_catchup_id(member.epg_channel_id.as_deref()))
+                }
+                // Published group row is unknown for group/alias requests, so fall back to member IDs.
+                // Limit: a group whose published guide ID is overridden to a vod_catchup ID that no
+                // member carries falls back to the provider when its live row cannot be read.
+                ResolvedStreamTarget::Group(_) | ResolvedStreamTarget::Item => {
+                    group.members.iter().any(|member| is_catchup_id(member.epg_channel_id.as_deref()))
+                }
+            };
+            if fail_closed {
+                return Err(StatusCode::NOT_FOUND);
             }
-            Err(_) => return Err(StatusCode::NOT_FOUND),
+            return Ok(None);
         };
+        published = item;
         &published
     } else if let Some(live) = published_live {
         live
@@ -98,7 +95,7 @@ pub(super) async fn resolve_timeshift_movie(
     if app.active_users.is_user_blocked_for_stream(&user.username, block_vid).await {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let replay = ChannelReplay::for_live_channel(&app.app_config, &app.playlists, target, user, live.virtual_id)
+    let lookup = vod_replay_lookup(&app.app_config, &app.playlists, target, user, live.virtual_id)
         .await
         .ok_or(StatusCode::NOT_FOUND)?;
     let (duration, start) = action_path.split_once('/').ok_or(StatusCode::BAD_REQUEST)?;
@@ -109,15 +106,8 @@ pub(super) async fn resolve_timeshift_movie(
         parse_replay_start(start, &parse_timeshift(user.epg_timeshift.as_deref())).ok_or(StatusCode::BAD_REQUEST)?;
     let path = get_epg_path_for_target_by_type(&app.app_config.config.load(), target, TargetType::Xtream)
         .ok_or(StatusCode::NOT_FOUND)?;
-    let guide = epg_query_channel_by_storage_key(&app.app_config.file_locks, &path, &channel.guide_id)
-        .await
-        .map_err(|err| {
-            log::error!("{err}");
-            StatusCode::NOT_FOUND
-        })?
-        .ok_or(StatusCode::NOT_FOUND)?;
-    replay
-        .replay_movie(&guide.programmes, start, channel.days, chrono::Utc::now().timestamp())
+    let guide = query_epg_channel_or_log(app, &path, &channel.guide_id).await.ok_or(StatusCode::NOT_FOUND)?;
+    replay_vod_movie(&lookup, &guide.programmes, start, channel.days, chrono::Utc::now().timestamp())
         .await
         .map(Some)
         .map_err(|_| StatusCode::NOT_FOUND)

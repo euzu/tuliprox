@@ -582,7 +582,7 @@ async fn replace_target_contents_delivers_a_parallel_failure_before_the_timeout_
     let mut ctx = processing_context_with_events(temp.path(), CollectSink::default());
     let input = test_input("http://127.0.0.1:1", ConfigInputUpdateQualityDto::default(), 0, &[]);
     let target = xtream_target(false);
-    let targets: Vec<_> = ["A", "B", "C", "D"]
+    let targets: Vec<_> = ["A", "B", "C"]
         .into_iter()
         .zip(1..)
         .map(|(name, id)| Arc::new(ConfigTarget { name: name.into(), id, ..(*target).clone() }))
@@ -607,16 +607,10 @@ async fn replace_target_contents_delivers_a_parallel_failure_before_the_timeout_
     });
     failure_ready.await.unwrap();
     assert_eq!(ctx.events.0.lock().unwrap().len(), 0, "the finalizer only records the outcome");
-    let ((), mut report) = ctx.publication_deadline.as_ref().unwrap().run(async {}).await.unwrap();
-    report.insert("A".into(), TargetPublicationOutcome::Installed);
-    report.insert(
-        "D".into(),
-        TargetPublicationOutcome::InstalledDurabilityUnconfirmed("target installed, but sync failed".into()),
-    );
-    report_target_replacement_details(&ctx, &report, Some("Playlist processing timed out"));
+    report_target_replacement_details(&ctx, Some((&["A".into()], "Playlist processing timed out")));
     let mut summary =
         PlaylistUpdateSummary::for_run(ctx.run_id.clone(), ctx.execution_order, PlaylistUpdateState::Partial);
-    summary.stats = installed_targets_by_source(&ctx.config, &report);
+    summary.stats = vec![SourceStats { inputs: Vec::new(), targets: vec![TargetStats::success("A")] }];
     ctx.events.emit(EventMessage::PlaylistUpdate(summary));
     resume.send(()).unwrap();
     worker.await.unwrap();
@@ -624,15 +618,12 @@ async fn replace_target_contents_delivers_a_parallel_failure_before_the_timeout_
     let events = ctx.events.0.lock().unwrap();
     assert!(matches!(events.as_slice(), [
         EventMessage::PlaylistUpdateProgress(failure),
-        EventMessage::PlaylistUpdateProgress(warning),
         EventMessage::PlaylistUpdateProgress(timeout),
         EventMessage::PlaylistUpdate(summary),
-    ] if failure.target == "B" && timeout.target == "C" && warning.target == "D"
-        && warning.failure_reason.as_deref() == Some("Target 'D': target installed, but sync failed")
-        && summary.stats[0].targets.iter().any(|stat| stat.name == "D" && !stat.success && stat.durability_warning.is_some())
+    ] if failure.target == "B" && timeout.target == "C"
         && failure.failure_reason.as_deref() == Some("Target 'B' replacement failed: Target artifact is not a file")
         && timeout.failure_reason.as_deref() == Some("Target replacement did not finish for 'C': Playlist processing timed out")
-        && summary.state == PlaylistUpdateState::Partial && summary.processed_targets().eq(["A", "D"])));
+        && summary.state == PlaylistUpdateState::Partial && summary.processed_targets().eq(["A"])));
 }
 
 #[tokio::test]

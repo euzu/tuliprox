@@ -114,32 +114,18 @@ pub struct TargetStats {
     pub success: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub processing: Option<PipelineStats>,
-    /// If present, replacement reached its commit but durability could not be confirmed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub durability_warning: Option<String>,
 }
 
 impl TargetStats {
-    pub fn mark_durability_unconfirmed(&mut self, reason: String) {
-        self.success = false;
-        self.durability_warning = Some(reason);
-    }
-
-    pub const fn was_installed(&self) -> bool { self.success || self.durability_warning.is_some() }
-
-    pub fn success(name: &str) -> Self {
-        Self { name: name.to_string(), success: true, processing: None, durability_warning: None }
-    }
-    pub fn failure(name: &str) -> Self {
-        Self { name: name.to_string(), success: false, processing: None, durability_warning: None }
-    }
+    pub fn success(name: &str) -> Self { Self { name: name.to_string(), success: true, processing: None } }
+    pub fn failure(name: &str) -> Self { Self { name: name.to_string(), success: false, processing: None } }
 
     pub fn success_with_processing(name: &str, processing: PipelineStats) -> Self {
-        Self { processing: (!processing.is_empty()).then_some(processing), ..Self::success(name) }
+        Self { name: name.to_string(), success: true, processing: (!processing.is_empty()).then_some(processing) }
     }
 
     pub fn failure_with_processing(name: &str, processing: PipelineStats) -> Self {
-        Self { processing: (!processing.is_empty()).then_some(processing), ..Self::failure(name) }
+        Self { name: name.to_string(), success: false, processing: (!processing.is_empty()).then_some(processing) }
     }
 }
 
@@ -183,21 +169,6 @@ mod tests {
             serde_json::from_str(r#"{"target":"default","success":true}"#).expect("legacy stats should deserialize");
 
         assert_eq!(stats, TargetStats::success("default"));
-    }
-
-    #[test]
-    fn target_stats_keep_visibility_and_durability_distinct_on_the_wire() {
-        let mut stats = TargetStats::failure("live");
-        assert!(!stats.was_installed());
-        assert_eq!(serde_json::to_value(&stats).unwrap(), serde_json::json!({"target":"live","success":false}));
-        stats.mark_durability_unconfirmed("directory sync failed".into());
-        let json = serde_json::to_value(&stats).unwrap();
-        assert_eq!(
-            json,
-            serde_json::json!({"target":"live","success":false,"durability_warning":"directory sync failed"})
-        );
-        let received: TargetStats = serde_json::from_value(json).unwrap();
-        assert!(!received.success && received.was_installed());
     }
 
     #[test]
