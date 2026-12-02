@@ -1928,6 +1928,8 @@
     "RELEASES": "Релизы",
     "CREDITS": "Благодарности",
     "CREDITS_CONTENT": "Благодарности и сторонние уведомления",
+    "CREDITS_MATCHDAY": "Плагин Matchday — порт Teamarr, распространяется по лицензии AGPL-3.0-only.",
+    "CREDITS_MATCHDAY_SOURCE": "Исходный код Matchday",
     "REMOVE_DUPLICATES": "Удалить дубликаты",
     "CLEAR_INVALID_EPG_IDS": "Очистить недействительные EPG ID",
     "RENAME": "Переименовать",

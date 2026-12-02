@@ -388,7 +388,6 @@
     document.documentElement.setAttribute('dir', tuliprox.dir === 'rtl' ? 'rtl' : 'ltr');
     document.documentElement.setAttribute('lang', tuliprox.locale || 'en');
     document.title = t('menu.title');
-    $('heading').textContent = t('menu.title');
     $('tabs').setAttribute('aria-label', t('tabs.label'));
     TABS.forEach(function (name) {
       $('tab-' + name).textContent = t(TAB_KEYS[name]);
@@ -399,24 +398,6 @@
     $('channels-refresh').textContent = t('channels.refresh');
     $('events-league-label').textContent = t('events.league');
     $('events-refresh').textContent = t('events.refresh');
-    var footer = $('footer');
-    if (footer) {
-      c.clear(footer);
-      footer.appendChild(c.text(t('footer.license') + ' · '));
-      footer.appendChild(c.el('a', {
-        href: 'https://github.com/euzu/tuliprox/tree/develop/plugins/integrations/matchday',
-        target: '_blank',
-        rel: 'noopener noreferrer',
-        text: t('footer.source')
-      }));
-      footer.appendChild(c.text(' · '));
-      footer.appendChild(c.el('a', {
-        href: 'https://github.com/Pharaoh-Labs/teamarr',
-        target: '_blank',
-        rel: 'noopener noreferrer',
-        text: t('footer.teamarr')
-      }));
-    }
   }
 
   // ---------------------------------------------------------------------------

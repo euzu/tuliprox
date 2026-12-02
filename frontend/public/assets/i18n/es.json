@@ -2027,6 +2027,8 @@
     "RELEASES": "Versiones",
     "CREDITS": "Créditos",
     "CREDITS_CONTENT": "Atribuciones y avisos de terceros",
+    "CREDITS_MATCHDAY": "El plugin Matchday es una adaptación de Teamarr y tiene licencia AGPL-3.0-only.",
+    "CREDITS_MATCHDAY_SOURCE": "Código fuente de Matchday",
     "REMOVE_DUPLICATES": "Eliminar duplicados",
     "CLEAR_INVALID_EPG_IDS": "Borrar ID de EPG no válidos",
     "RENAME": "Renombrar",

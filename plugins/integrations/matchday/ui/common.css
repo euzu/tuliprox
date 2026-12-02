@@ -298,8 +298,3 @@ body.tile p {
   margin: 4px 0 8px;
 }
 
-.footer {
-  margin-top: 16px;
-  padding-top: 8px;
-  border-top: 1px solid var(--md-border-soft);
-}

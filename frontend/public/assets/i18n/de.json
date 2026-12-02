@@ -2031,6 +2031,8 @@
     "RELEASES": "Releases",
     "CREDITS": "Credits",
     "CREDITS_CONTENT": "Attributions and third-party notices",
+    "CREDITS_MATCHDAY": "Das Matchday-Plugin ist eine Portierung von Teamarr und steht unter der Lizenz AGPL-3.0-only.",
+    "CREDITS_MATCHDAY_SOURCE": "Matchday-Quellcode",
     "REMOVE_DUPLICATES": "Remove duplicates",
     "CLEAR_INVALID_EPG_IDS": "Clear invalid EPG IDs",
     "RENAME": "Rename",

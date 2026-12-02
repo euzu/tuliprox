@@ -594,7 +594,8 @@ capability and that the host's outbound HTTP limits are not exhausted by other p
 Matchday is a port of [Teamarr](https://github.com/Pharaoh-Labs/teamarr), Copyright (C) 2025-2026 Pharaoh Labs and
 Teamarr contributors, and is licensed under **AGPL-3.0-only**. Modifications Copyright (C) 2026 tuliprox contributors.
 The plugin directory carries its own `LICENSE` and `NOTICE`; the host keeps them in the installed package beside the
-wasm.
+wasm. While the plugin is installed, the dashboard **Credits** dialog shows the Teamarr attribution and links to
+Teamarr and to the plugin source.
 
 OpenLigaDB data is published under the Open Database License (ODbL); see [OpenLigaDB](https://www.openligadb.de).
 

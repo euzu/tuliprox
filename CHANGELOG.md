@@ -278,7 +278,8 @@
   exports (`get-events`, `get-match-report`, `get-channels`, `get-teams`, `list-aliases`, `set-alias`, `delete-alias`,
   `set-correction`, `delete-correction`), a Web-UI page and a source-editor tile. It needs tuliprox 3.3.214 or newer
   and is a port of [Teamarr](https://github.com/Pharaoh-Labs/teamarr) v2.27.0 (commit `5bf63b4`), Copyright (C)
-  2025-2026 Pharaoh Labs and Teamarr contributors, licensed AGPL-3.0-only. See
+  2025-2026 Pharaoh Labs and Teamarr contributors, licensed AGPL-3.0-only. While the plugin is installed, the
+  dashboard **Credits** dialog shows this attribution with links to Teamarr and the plugin source. See
   [Matchday](docs/src/plugins/matchday.md).
 
 - **OpenLigaDB provider for `matchday`.** League rows in `data/leagues.json` now name their provider (ESPN stays the

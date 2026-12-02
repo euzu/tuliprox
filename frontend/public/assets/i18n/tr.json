@@ -2031,6 +2031,8 @@
     "RELEASES": "Releases",
     "CREDITS": "Credits",
     "CREDITS_CONTENT": "Attributions and third-party notices",
+    "CREDITS_MATCHDAY": "Matchday eklentisi Teamarr'ın bir uyarlamasıdır ve AGPL-3.0-only ile lisanslanmıştır.",
+    "CREDITS_MATCHDAY_SOURCE": "Matchday kaynak kodu",
     "REMOVE_DUPLICATES": "Remove duplicates",
     "CLEAR_INVALID_EPG_IDS": "Clear invalid EPG IDs",
     "RENAME": "Rename",
