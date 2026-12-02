@@ -39,7 +39,7 @@ ui:
     - slot: menu
       title: Matchday
       title_key: menu.title
-      icon: Calendar
+      icon: Throphy
       element: ui/menu.html
     - slot: source-editor-tile
       title: Matchday

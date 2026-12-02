@@ -3,27 +3,31 @@ use crate::{
         plugins::{
             marketplace_view::MarketplaceView,
             plugin_category::category_label,
+            plugin_import_progress::{
+                use_plugin_import_progress, ImportActivityPhase, ImportProgressState, ImportWorkflow,
+                PluginImportProgress,
+            },
             plugin_logs::PluginLogs,
             plugin_settings::PluginSettings,
             plugin_slot::use_plugin_ui,
             plugin_updates::{
                 is_update_all_candidate, render_policy_selector, render_update_candidate, staged_review,
-                update_all_eligible, CandidateActions, PluginUpdatePanel,
+                update_all_eligible_with_progress, CandidateActions, PluginUpdatePanel,
             },
             plugin_upload::PluginUpload,
         },
-        Card, Checkbox, Chip, ConfirmDialog, ContentDialog, LoadingIndicator, NoContent, TabItem, TabSet, Table,
-        TableDefinition, TextButton, ToggleSwitch,
+        Card, Checkbox, Chip, ConfirmDialog, ContentDialog, LoadingIndicator, NoContent, ProgressSize, TabItem, TabSet,
+        Table, TableDefinition, TextButton, ToggleSwitch,
     },
     hooks::use_service_context,
     i18n::{use_translation, YewI18n},
     model::{DialogAction, DialogActions, DialogResult},
-    services::PluginService,
+    services::{next_plugin_progress_id, PluginService},
 };
 use shared::model::{
-    Permission, PluginHookStats, PluginReferenceDto, PluginReferenceKind, PluginStateDto, PluginStatsDto,
-    PluginSummaryDto, PluginTaskDto, PluginUpdateCandidateDto, PluginUpdateDto, PluginUpdatePolicy,
-    PluginUpdateRequestDto, PluginUpdateResultKindDto, PluginUpdatesDto, PluginUploadReviewDto,
+    Permission, PluginHookStats, PluginImportPhase, PluginReferenceDto, PluginReferenceKind, PluginStateDto,
+    PluginStatsDto, PluginSummaryDto, PluginTaskDto, PluginTaskRunDto, PluginUpdateCandidateDto, PluginUpdateDto,
+    PluginUpdatePolicy, PluginUpdateRequestDto, PluginUpdateResultKindDto, PluginUpdatesDto, PluginUploadReviewDto,
 };
 use std::rc::Rc;
 use web_sys::HtmlInputElement;
@@ -99,22 +103,71 @@ async fn load_entries(service: Rc<PluginService>) -> Result<Vec<PluginEntry>, St
     Ok(entries)
 }
 
-fn render_task_summary(translate: &YewI18n, tasks: &[PluginTaskDto]) -> Html {
+fn format_task_last_run(run: &PluginTaskRunDto) -> (bool, String) {
+    if let Some(error) = run.error.as_deref() {
+        return (true, error.to_owned());
+    }
+    match run.summary.as_deref() {
+        Some(summary) if !summary.trim().is_empty() => (false, format!("{summary} ({}ms)", run.duration_ms)),
+        _ => (false, format!("{}ms", run.duration_ms)),
+    }
+}
+
+fn render_task_summary(
+    translate: &YewI18n,
+    plugin_id: &str,
+    state: PluginStateDto,
+    actions: &RowActions<'_>,
+    tasks: &[PluginTaskDto],
+) -> Html {
     // A plugin without tasks has nothing to show here; saying so on every card only costs space.
     if tasks.is_empty() {
         return html! {};
     }
+    let can_run = state == PluginStateDto::Enabled;
     html! {
         <div class="tp__plugins__tasks">
             <h4>{ format!("{} ({})", translate.t("LABEL.PLUGIN_TASKS"), tasks.len()) }</h4>
             <ul>
-                { for tasks.iter().map(|task| html! {
-                    <li key={task.id.clone()}>
-                        { task.title.clone() }
-                        if let Some(schedule) = task.default_schedule.as_ref() {
-                            { " - " }<code>{ schedule.clone() }</code>
-                        }
-                    </li>
+                { for tasks.iter().map(|task| {
+                    let last_run = task
+                        .last_run
+                        .as_ref()
+                        .and_then(|value| serde_json::from_value::<PluginTaskRunDto>(value.clone()).ok())
+                        .map(|run| format_task_last_run(&run));
+                    let run_task = {
+                        let on_run_task = actions.on_run_task.clone();
+                        let plugin_id = plugin_id.to_owned();
+                        let task_id = task.id.clone();
+                        Callback::from(move |_: String| on_run_task.emit((plugin_id.clone(), task_id.clone())))
+                    };
+                    html! {
+                        <li key={task.id.clone()} class="tp__plugins__task-row">
+                            <div class="tp__plugins__task-info">
+                                <span class="tp__plugins__task-title">{ task.title.clone() }</span>
+                                if let Some(schedule) = task.default_schedule.as_ref() {
+                                    { " - " }<code>{ schedule.clone() }</code>
+                                }
+                                if let Some((is_error, status)) = last_run {
+                                    <span class={classes!("tp__plugins__task-last-run", is_error.then_some("tp__input-error"))}>
+                                        { format!(" — {status}") }
+                                    </span>
+                                }
+                            </div>
+                            if actions.can_write {
+                                <TextButton
+                                    name={format!("run-task-{plugin_id}-{}", task.id)}
+                                    icon="Play"
+                                    class="tp__plugins__action"
+                                    title={translate.t("LABEL.PLUGIN_TASK_RUN")}
+                                    hint={Some(translate.t("LABEL.PLUGIN_TASK_RUN"))}
+                                    aria_label={Some(format!("{} {}", translate.t("LABEL.PLUGIN_TASK_RUN"), task.title))}
+                                    disabled={actions.busy || !can_run}
+                                    onclick={run_task}
+                                />
+                            }
+                        </li>
+                    }
                 }) }
             </ul>
         </div>
@@ -225,6 +278,10 @@ struct RowActions<'a> {
     /// Plugin id, release version and whether to activate at once.
     on_update: &'a Callback<(String, String, bool)>,
     on_policy: &'a Callback<(String, PluginUpdatePolicy)>,
+    /// Plugin id and task id to run immediately.
+    on_run_task: &'a Callback<(String, String)>,
+    /// Live import/update progress when this plugin is currently updating.
+    updating_progress: Option<ImportProgressState>,
 }
 
 fn render_entry(translate: &YewI18n, entry: &PluginEntry, actions: &RowActions<'_>, logs_open: bool) -> Html {
@@ -404,6 +461,9 @@ fn render_entry(translate: &YewI18n, entry: &PluginEntry, actions: &RowActions<'
                 busy: actions.busy,
                 on_update: actions.on_update,
             })) }
+            if let Some(progress) = actions.updating_progress.as_ref() {
+                <PluginImportProgress state={progress.clone()} size={ProgressSize::Small} />
+            }
             if summary.origin.is_some() {
                 <div class="tp__plugins__update-policy-row">
                     { render_policy_selector(translate, &summary.id, summary.update_policy, actions.can_write,
@@ -418,7 +478,7 @@ fn render_entry(translate: &YewI18n, entry: &PluginEntry, actions: &RowActions<'
             }
             { render_stats(translate, entry.stats.as_ref()) }
             if let Some(tasks) = entry.tasks.as_ref() {
-                { render_task_summary(translate, tasks) }
+                { render_task_summary(translate, &summary.id, summary.state, actions, tasks) }
             }
             if logs_open {
                 <PluginLogs key={summary.id.clone()} plugin_id={summary.id.clone()} />
@@ -557,6 +617,8 @@ pub fn PluginsView() -> Html {
     let updates = use_state(PluginUpdatesDto::default);
     // An action is in flight: the write controls wait for it.
     let acting = use_state(|| false);
+    let updating_plugin = use_state(|| None::<String>);
+    let tracker = use_plugin_import_progress();
     let can_write = services.auth.has_permission(Permission::SystemWrite);
     let plugin_ui = use_plugin_ui();
 
@@ -742,6 +804,8 @@ pub fn PluginsView() -> Html {
         let services = services.clone();
         let translate = translate.clone();
         let acting = acting.clone();
+        let updating_plugin = updating_plugin.clone();
+        let tracker = tracker.clone();
         let reload = reload.clone();
         let update_review = update_review.clone();
         Callback::from(move |(id, version, apply): (String, String, bool)| {
@@ -749,14 +813,28 @@ pub fn PluginsView() -> Html {
                 return;
             }
             acting.set(true);
+            let op_id = next_plugin_progress_id();
+            updating_plugin.set(Some(id.clone()));
+            tracker.start(
+                op_id.clone(),
+                ImportWorkflow::Update { apply },
+                ImportActivityPhase::Server(PluginImportPhase::Downloading),
+                Some(id.clone()),
+            );
             let next = *reload + 1;
             let services = services.clone();
             let translate = translate.clone();
             let acting = acting.clone();
+            let updating_plugin = updating_plugin.clone();
+            let tracker = tracker.clone();
             let reload = reload.clone();
             let update_review = update_review.clone();
             spawn_local(async move {
-                match services.plugins.update(&id, &PluginUpdateRequestDto { version, apply }).await {
+                match services
+                    .plugins
+                    .update_with_operation(&id, &PluginUpdateRequestDto { version, apply }, &op_id)
+                    .await
+                {
                     Ok(result) => match result.result {
                         PluginUpdateResultKindDto::Applied => {
                             services.toastr.success(format!("{}: {id}", translate.t("MESSAGES.PLUGIN_UPDATE_APPLIED")));
@@ -774,6 +852,8 @@ pub fn PluginsView() -> Html {
                     },
                     Err(err) => services.toastr.error(err.message()),
                 }
+                tracker.finish(&op_id);
+                updating_plugin.set(None);
                 acting.set(false);
                 reload.set(next);
             });
@@ -846,6 +926,8 @@ pub fn PluginsView() -> Html {
         let services = services.clone();
         let translate = translate.clone();
         let acting = acting.clone();
+        let updating_plugin = updating_plugin.clone();
+        let tracker = tracker.clone();
         let reload = reload.clone();
         let updates = updates.clone();
         Callback::from(move |_: String| {
@@ -857,10 +939,31 @@ pub fn PluginsView() -> Html {
             let services = services.clone();
             let translate = translate.clone();
             let acting = acting.clone();
+            let updating_plugin = updating_plugin.clone();
+            let tracker = tracker.clone();
             let reload = reload.clone();
             let candidates = updates.candidates.clone();
             spawn_local(async move {
-                let summary = update_all_eligible(services.plugins.clone(), candidates).await;
+                let summary = update_all_eligible_with_progress(
+                    services.plugins.clone(),
+                    candidates,
+                    |candidate| {
+                        let op_id = next_plugin_progress_id();
+                        updating_plugin.set(Some(candidate.id.clone()));
+                        tracker.start(
+                            op_id.clone(),
+                            ImportWorkflow::Update { apply: true },
+                            ImportActivityPhase::Server(PluginImportPhase::Downloading),
+                            Some(candidate.id.clone()),
+                        );
+                        op_id
+                    },
+                    |op_id| {
+                        tracker.finish(op_id);
+                        updating_plugin.set(None);
+                    },
+                )
+                .await;
                 let message = format!(
                     "{}: {} {}, {} {}, {} {}",
                     translate.t("MESSAGES.PLUGIN_UPDATE_ALL_DONE"),
@@ -893,6 +996,51 @@ pub fn PluginsView() -> Html {
         let reload = reload.clone();
         Callback::from(move |()| reload.set(*reload + 1))
     };
+    let on_run_task = {
+        let services = services.clone();
+        let translate = translate.clone();
+        let acting = acting.clone();
+        let reload = reload.clone();
+        Callback::from(move |(plugin_id, task_id): (String, String)| {
+            if *acting {
+                return;
+            }
+            acting.set(true);
+            let next = *reload + 1;
+            let services = services.clone();
+            let translate = translate.clone();
+            let acting = acting.clone();
+            let reload = reload.clone();
+            spawn_local(async move {
+                match services.plugins.run_task(&plugin_id, &task_id).await {
+                    Ok(run) => {
+                        if let Some(err) = run.error.as_deref() {
+                            services
+                                .toastr
+                                .error(format!("{}: {task_id} — {err}", translate.t("MESSAGES.PLUGIN_TASK_FAILED")));
+                        } else {
+                            let details = run
+                                .summary
+                                .as_deref()
+                                .filter(|s| !s.trim().is_empty())
+                                .map(|s| format!(" — {s}"))
+                                .unwrap_or_default();
+                            services.toastr.success(format!(
+                                "{}: {task_id} ({}ms){details}",
+                                translate.t("MESSAGES.PLUGIN_TASK_RAN"),
+                                run.duration_ms
+                            ));
+                        }
+                    }
+                    Err(err) => services.toastr.error(err.message()),
+                }
+                acting.set(false);
+                reload.set(next);
+            });
+        })
+    };
+
+    let active_progress = tracker.current();
 
     let list = if let Some(message) = error.as_ref() {
         html! {
@@ -907,6 +1055,10 @@ pub fn PluginsView() -> Html {
             html! {
                 <div class="tp__plugins__grid">{ for entries.iter().map(|entry| {
                     let logs_open = logs_for.as_deref() == Some(entry.summary.id.as_str());
+                    let updating_progress = (*updating_plugin)
+                        .as_deref()
+                        .filter(|id| *id == entry.summary.id)
+                        .and_then(|_| active_progress.clone());
                     let actions = RowActions {
                         can_write,
                         busy: *acting,
@@ -924,6 +1076,8 @@ pub fn PluginsView() -> Html {
                             .collect(),
                         on_update: &on_update,
                         on_policy: &on_policy,
+                        on_run_task: &on_run_task,
+                        updating_progress,
                     };
                     render_entry(&translate, entry, &actions, logs_open)
                 }) }</div>
@@ -998,7 +1152,7 @@ pub fn PluginsView() -> Html {
                         disabled={*loading} onclick={on_refresh} />
                 </div>
             </div>
-            <LoadingIndicator loading={*loading} />
+            <LoadingIndicator loading={*loading || *acting} />
             <div class="tp__config-view__body">
                 <TabSet tabs={tabs} class="tp__config-view__tabset" on_tab_change={on_tab_change} />
             </div>

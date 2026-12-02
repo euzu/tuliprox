@@ -542,6 +542,9 @@ fn to_protocol_message(event: EventMessage) -> Option<(ProtocolMessage, &'static
         EventMessage::FailoverOverridesChanged { targets } => {
             (ProtocolMessage::FailoverOverridesChanged(targets), "Failover group overrides changed")
         }
+        EventMessage::PluginImportProgress(progress) => {
+            (ProtocolMessage::PluginImportProgressResponse(progress), "Plugin import progress event")
+        }
 
         // Handled by `handle_event_message`, not translatable here:
         // `RecordingChanged` needs a per-session snapshot re-fetch, and the
@@ -1083,6 +1086,13 @@ mod tests {
                 virtual_id: 1,
                 reason: shared::model::StreamEndedReason::Kicked,
             },
+            EventMessage::PluginImportProgress(shared::model::PluginImportProgressEvent::new(
+                Some("op-1".into()),
+                Some("matchday".into()),
+                shared::model::PluginImportPhase::Compiling,
+                None,
+                None,
+            )),
         ];
         assert_eq!(samples.len(), EventKind::ALL.len(), "add the new variant to this list");
         samples

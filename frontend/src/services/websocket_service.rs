@@ -551,6 +551,9 @@ impl WebSocketService {
             ProtocolMessage::RecordingWsError { code } => {
                 event_service.broadcast(EventMessage::RecordingUnavailable { code });
             }
+            ProtocolMessage::PluginImportProgressResponse(progress) => {
+                event_service.broadcast(EventMessage::PluginImportProgress(progress));
+            }
         }
         None
     }

@@ -58,13 +58,13 @@ pub use activation::{
 pub use api::{is_env_reference, mask_settings};
 pub use boot_update::{boot_report_path, read_boot_report, record_recovered, run_boot_update};
 pub use http_routes::{HostAuthorization, HttpRouteRequest, HttpRouteResponse};
-pub use install::{ActivatedUpdate, InstallGuard, InstallRejection, MarketplaceExpect};
+pub use install::{ActivatedUpdate, ImportProgressCallback, InstallGuard, InstallRejection, MarketplaceExpect};
 pub use managed_channels::managed_item_id;
 pub use manifest::secrets::secret_property_paths;
 pub use marketplace::{
-    browse, fetch_package, has_catalog, probe_source_name, remove_cache, resolve_release, source_info, source_warnings,
-    sync_source, Blocker, Eligibility, FetchPolicy, MarketplaceError, ReleaseLookup, ResolvedRelease, UpdateCandidate,
-    CATALOG_MAX_BYTES, PACKAGE_MAX_BYTES,
+    browse, fetch_package, fetch_package_with_progress, has_catalog, probe_source_name, remove_cache, resolve_release,
+    source_info, source_warnings, sync_source, Blocker, Eligibility, FetchPolicy, MarketplaceError, ReleaseLookup,
+    ResolvedRelease, UpdateCandidate, CATALOG_MAX_BYTES, PACKAGE_MAX_BYTES,
 };
 pub use mcp_tools::{validate_output, PluginMcpTool, PluginMcpToolKind};
 pub use migration::MigratedSettings;

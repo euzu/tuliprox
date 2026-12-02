@@ -40,6 +40,7 @@ mod playlist_request;
 mod playlist_update_run;
 mod playlist_update_status;
 mod plugin;
+mod plugin_import_progress;
 mod plugin_update_event;
 mod plugins_dto;
 mod plugins_marketplace_dto;
@@ -100,14 +101,14 @@ pub use self::{
     metadata_update_failure::*, notification::*, notification_dead_letter::*, pagination::*, player_api::*,
     player_capabilities::*, player_event::*, playlist::*, playlist_categories::*, playlist_info_document::*,
     playlist_override::*, playlist_request::*, playlist_update_run::*, playlist_update_status::*, plugin::*,
-    plugin_update_event::*, plugins_dto::*, plugins_marketplace_dto::*, plugins_updates_dto::*, processing_order::*,
-    progress::*, provider_fetch_failure::*, provider_pool::*, recording::*, recording_math::*, regex_cache::*,
-    resource::*, scheduled_task_failure::*, search_fields::*, search_request::*, server_lifecycle::*, short_epg::*,
-    stalker::*, stalker_item::*, stats::*, status_check::*, stream_history::*, stream_history_record::*,
-    stream_info::*, stream_meter::*, stream_probe_failure::*, stream_properties::*, strm_export_style::*,
-    system_info::*, target_analytics::*, target_bouquet::*, target_type::*, transfer::*, ui_playlist_item::*,
-    user_command::*, user_failover::*, user_id::*, user_lifecycle::*, user_stream::*, uuidtype::*, watch_health::*,
-    watch_progress::*, web_socket::*, xtream::*,
+    plugin_import_progress::*, plugin_update_event::*, plugins_dto::*, plugins_marketplace_dto::*,
+    plugins_updates_dto::*, processing_order::*, progress::*, provider_fetch_failure::*, provider_pool::*,
+    recording::*, recording_math::*, regex_cache::*, resource::*, scheduled_task_failure::*, search_fields::*,
+    search_request::*, server_lifecycle::*, short_epg::*, stalker::*, stalker_item::*, stats::*, status_check::*,
+    stream_history::*, stream_history_record::*, stream_info::*, stream_meter::*, stream_probe_failure::*,
+    stream_properties::*, strm_export_style::*, system_info::*, target_analytics::*, target_bouquet::*, target_type::*,
+    transfer::*, ui_playlist_item::*, user_command::*, user_failover::*, user_id::*, user_lifecycle::*, user_stream::*,
+    uuidtype::*, watch_health::*, watch_progress::*, web_socket::*, xtream::*,
 };
 pub use ids::*;
 pub use prepare::*;

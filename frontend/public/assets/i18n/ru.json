@@ -829,7 +829,9 @@
     "SCHEDULES_CONFIG": {
       "SCHEDULE": "Стандартное выражение cron, определяющее, когда выполняется задача (например, '0 0 8 * * * *').",
       "TARGETS": "Список целевых плейлистов для обновления во время запланированной задачи PlaylistUpdate.",
-      "TYPE": "Тип задачи для выполнения в запланированное время (например, PlaylistUpdate, LibraryScan)."
+      "TYPE": "Тип задачи для выполнения в запланированное время (например, PlaylistUpdate, LibraryScan).",
+      "PLUGIN": "Установленный плагин, которому принадлежит задача по расписанию.",
+      "PLUGIN_TASK": "Задача из манифеста выбранного плагина для выполнения по расписанию."
     },
     "STAGED_INPUT": {
       "HEADERS": "Пользовательские HTTP-заголовки, отправляемые при получении этой промежуточной конфигурации.",
@@ -2776,7 +2778,20 @@
     "PLAYER_TOOLS": "Инструменты плеера",
     "PLAYER_TOOLS_OFF": "Выкл",
     "PLAYER_TOOLS_READ": "Только чтение",
-    "PLAYER_TOOLS_WRITE": "Чтение и запись"
+    "PLAYER_TOOLS_WRITE": "Чтение и запись",
+    "PLUGIN_SCHEMA_ADD_ITEM": "Добавить элемент",
+    "PLUGIN_SCHEMA_ADD_ENTRY": "Добавить",
+    "PLUGIN_SCHEMA_EMPTY_LIST": "Элементы пока не добавлены.",
+    "PLUGIN_TASK": "Задача плагина",
+    "PLUGIN_TASK_RUN": "Запустить сейчас",
+    "PLUGIN_SELECT_FILE": "Выбрать файл",
+    "PLUGIN_NO_FILE_SELECTED": "Файл не выбран",
+    "PLUGIN_IMPORT_STEP_UPLOAD": "Загрузка",
+    "PLUGIN_IMPORT_STEP_DOWNLOAD": "Скачивание",
+    "PLUGIN_IMPORT_STEP_VALIDATE": "Проверка",
+    "PLUGIN_IMPORT_STEP_COMPILE": "Компиляция",
+    "PLUGIN_IMPORT_STEP_INSTALL": "Установка",
+    "PLUGIN_IMPORT_STEP_RELOAD": "Перезагрузка"
   },
   "MESSAGES": {
     "CLIPBOARD_NOT_SUPPORTED": "Буфер обмена не поддерживается.\nВаш браузер или текущий контекст не позволяют доступ к буферу обмена.\nПожалуйста, используйте HTTPS или localhost.",
@@ -3188,7 +3203,21 @@
     "PLUGIN_BOOT_REPORT_LOAD_FAILED": "Не удалось загрузить отчёт о запуске:",
     "PLUGIN_BOOT_BUDGET_EXCEEDED": "Запуск остановлен по лимиту времени; незавершённые плагины будут повторены при следующем запуске.",
     "PLUGIN_BOOT_RECOVERED_HINT": "Эти плагины были возвращены к предыдущей версии при запуске.",
-    "PLUGIN_UPDATES_DISABLED": "Система плагинов не включена. Добавьте раздел `plugins:` в config.yml, чтобы пользоваться обновлениями."
+    "PLUGIN_UPDATES_DISABLED": "Система плагинов не включена. Добавьте раздел `plugins:` в config.yml, чтобы пользоваться обновлениями.",
+    "PLUGIN_SCHEMA_INVALID_JSON_OBJECT": "Введите корректный JSON-объект.",
+    "PLUGIN_TASK_RAN": "Задача выполнена",
+    "PLUGIN_TASK_FAILED": "Ошибка выполнения задачи",
+    "PLUGIN_TASK_NOT_SET": "Выберите плагин и задачу.",
+    "PLUGIN_IMPORT_UPLOADING": "Загрузка пакета плагина...",
+    "PLUGIN_IMPORT_DOWNLOADING": "Скачивание пакета плагина...",
+    "PLUGIN_IMPORT_EXTRACTING": "Распаковка пакета плагина...",
+    "PLUGIN_IMPORT_VALIDATING": "Проверка манифеста и разрешений...",
+    "PLUGIN_IMPORT_COMPILING": "Компиляция модуля WebAssembly (это может занять некоторое время)...",
+    "PLUGIN_IMPORT_INSTALLING": "Установка пакета плагина...",
+    "PLUGIN_IMPORT_RELOADING": "Перезагрузка плагинов...",
+    "PLUGIN_IMPORT_READY_FOR_REVIEW": "Пакет проверен, ожидает подтверждения",
+    "PLUGIN_IMPORT_FINISHED": "Завершено",
+    "PLUGIN_APPROVING": "Одобрение плагина..."
   },
   "SETUP": {
     "DESC": {

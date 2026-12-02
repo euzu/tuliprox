@@ -22,9 +22,13 @@
 //! * `collapsed` — on a group: start collapsed.
 
 use crate::{
-    app::components::{
-        input::Input, number_input::NumberInput, Accordion, AccordionPanel, AppIcon, DropDownOption, DropDownSelection,
-        HideContent, IconButton, RadioButtonGroup, Select, Tag, TagList, TextArea, ToggleSwitch,
+    app::{
+        components::{
+            input::Input, number_input::NumberInput, Accordion, AccordionPanel, AppIcon, CollapsePanel, DropDownOption,
+            DropDownSelection, HideContent, IconButton, NumericRangeSlider, RadioButtonGroup, Select, Tag, TagList,
+            TextArea, TextButton, ToggleSwitch,
+        },
+        ConfigContext,
     },
     i18n::use_translation,
     model::{DialogAction, DialogActions, DialogResult},
@@ -35,12 +39,9 @@ use shared::{
     model::{PluginFieldErrorDto, PluginSecretDto},
     utils::PLUGIN_SCHEMA_MAX_DEPTH,
 };
-use std::rc::Rc;
-use web_sys::{HtmlInputElement, InputEvent, MouseEvent};
-use yew::{
-    classes, component, html, use_context, use_effect_with, use_mut_ref, use_state, Callback, Html, Properties,
-    TargetCast,
-};
+use std::{collections::HashSet, rc::Rc};
+use web_sys::MouseEvent;
+use yew::{classes, component, html, use_context, use_effect_with, use_mut_ref, use_state, Callback, Html, Properties};
 
 // ---------------------------------------------------------------------------
 // Schema analysis (pure)
@@ -92,6 +93,21 @@ pub enum Widget {
     Duration,
 }
 
+/// The value kind inside a dynamic map object (`object` without fixed `properties`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MapValueKind {
+    Scalar(ScalarKind),
+    List(ScalarKind),
+    Json,
+}
+
+/// How each object item in an [`FieldKind::ObjectList`] is structured.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ObjectItemKind {
+    Structured { fields: Vec<FieldModel>, columns: u8 },
+    Map(MapValueKind),
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum FieldKind {
     Text {
@@ -127,6 +143,11 @@ pub enum FieldKind {
         /// `maxItems`: no tag is added once the list is full.
         max_items: Option<usize>,
     },
+    /// An array of objects: repeatable structured items or freeform maps.
+    ObjectList {
+        item: ObjectItemKind,
+        max_items: Option<usize>,
+    },
     /// An array whose `items` is an `enum`: a pick of several values.
     MultiSelect {
         values: Vec<Value>,
@@ -138,6 +159,17 @@ pub enum FieldKind {
         columns: u8,
         collapsed: bool,
     },
+    /// An object without fixed `properties`: dynamic key/value map or JSON object.
+    ObjectMap {
+        value_kind: MapValueKind,
+    },
+}
+
+/// Dynamic host-provided option source (`x-host-options`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostOptionsKind {
+    Inputs,
+    Targets,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -162,6 +194,12 @@ pub struct FieldModel {
     pub kind: FieldKind,
     /// Named RPC export to load select options from (`x-options-rpc`).
     pub options_rpc: Option<String>,
+    /// Static picker suggestions (`x-options` or `examples`).
+    pub suggestions: Vec<ParsedRpcOption>,
+    /// Host configuration option source (`x-host-options`).
+    pub host_options: Option<HostOptionsKind>,
+    /// Whether text fields with suggestions also show a custom text box (`x-options-custom`).
+    pub allow_custom: bool,
 }
 
 impl FieldModel {
@@ -182,7 +220,7 @@ impl Default for FormModel {
 /// A schema construct the form cannot render.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnsupportedSchema {
-    /// The construct, for example `oneOf` or `array of objects`.
+    /// The construct, for example `oneOf` or `array of arrays`.
     pub construct: String,
     /// Where it occurs, in the same grammar as a field path.
     pub path: String,
@@ -335,13 +373,64 @@ fn scalar_enum(values: &Value, path: &str) -> Result<Vec<Value>, UnsupportedSche
         .as_array()
         .filter(|values| {
             !values.is_empty()
-                && values.iter().all(|v| matches!(v, Value::String(_) | Value::Number(_) | Value::Bool(_)))
+                && values
+                    .iter()
+                    .all(|v| matches!(v, Value::String(_) | Value::Number(_) | Value::Bool(_) | Value::Null))
+                && values.iter().any(|v| !v.is_null())
         })
         .cloned()
         .ok_or_else(|| UnsupportedSchema::new("enum of non-scalar values", path))
 }
 
-fn build_list_kind(node: &Map<String, Value>, path: &str) -> Result<FieldKind, UnsupportedSchema> {
+fn map_value_kind_of(node: &Map<String, Value>) -> MapValueKind {
+    let Some(extra) = node.get("additionalProperties").and_then(Value::as_object) else {
+        return MapValueKind::Json;
+    };
+    if extra.get("enum").is_some() {
+        return MapValueKind::Json;
+    }
+    match extra.get("type").and_then(Value::as_str) {
+        Some(name) => {
+            if let Some(scalar) = scalar_kind_of(name) {
+                return MapValueKind::Scalar(scalar);
+            }
+            if name == "array" {
+                if let Some(scalar) = extra
+                    .get("items")
+                    .and_then(Value::as_object)
+                    .filter(|items| items.get("enum").is_none())
+                    .and_then(|items| items.get("type").and_then(Value::as_str))
+                    .and_then(scalar_kind_of)
+                {
+                    return MapValueKind::List(scalar);
+                }
+            }
+            MapValueKind::Json
+        }
+        None => MapValueKind::Json,
+    }
+}
+
+fn build_object_item_kind(
+    items: &Map<String, Value>,
+    path: &str,
+    depth: usize,
+) -> Result<ObjectItemKind, UnsupportedSchema> {
+    if depth >= PLUGIN_SCHEMA_MAX_DEPTH {
+        return Err(UnsupportedSchema::new("object nested too deep", path));
+    }
+    let item_root = item_path(path);
+    let fields = build_properties_with(items, &[], &item_root, depth + 1)?;
+    if fields.is_empty() {
+        if items.get("additionalProperties").and_then(Value::as_bool) == Some(false) {
+            return Err(UnsupportedSchema::new("object without properties", &item_root));
+        }
+        return Ok(ObjectItemKind::Map(map_value_kind_of(items)));
+    }
+    Ok(ObjectItemKind::Structured { fields, columns: columns_of(items) })
+}
+
+fn build_list_kind(node: &Map<String, Value>, path: &str, depth: usize) -> Result<FieldKind, UnsupportedSchema> {
     let Some(items) = node.get("items").and_then(Value::as_object) else {
         return Err(UnsupportedSchema::new("array without an items schema", path));
     };
@@ -350,21 +439,29 @@ fn build_list_kind(node: &Map<String, Value>, path: &str) -> Result<FieldKind, U
         let labels = enum_labels(&[node, items], &values);
         return Ok(FieldKind::MultiSelect { values, labels });
     }
+    let max_items = node.get("maxItems").and_then(Value::as_u64).and_then(|max| usize::try_from(max).ok());
     let (item_type, _) = declared_type(items, &item_path(path))?;
-    let element = match item_type {
-        Some("object") => return Err(UnsupportedSchema::new("array of objects", path)),
-        Some("array") => return Err(UnsupportedSchema::new("array of arrays", path)),
-        Some(name) => {
-            scalar_kind_of(name).ok_or_else(|| UnsupportedSchema::new(&format!("array of type {name}"), path))?
+    match item_type {
+        Some("object") => {
+            let item = build_object_item_kind(items, path, depth + 1)?;
+            Ok(FieldKind::ObjectList { item, max_items })
         }
-        None if items.contains_key("properties") => return Err(UnsupportedSchema::new("array of objects", path)),
-        None => return Err(UnsupportedSchema::new("array items without a type", path)),
-    };
-    Ok(FieldKind::List {
-        element,
-        unique: node.get("uniqueItems").and_then(Value::as_bool) == Some(true),
-        max_items: node.get("maxItems").and_then(Value::as_u64).and_then(|max| usize::try_from(max).ok()),
-    })
+        Some("array") => Err(UnsupportedSchema::new("array of arrays", path)),
+        Some(name) => {
+            let element =
+                scalar_kind_of(name).ok_or_else(|| UnsupportedSchema::new(&format!("array of type {name}"), path))?;
+            Ok(FieldKind::List {
+                element,
+                unique: node.get("uniqueItems").and_then(Value::as_bool) == Some(true),
+                max_items,
+            })
+        }
+        None if items.contains_key("properties") => {
+            let item = build_object_item_kind(items, path, depth + 1)?;
+            Ok(FieldKind::ObjectList { item, max_items })
+        }
+        None => Err(UnsupportedSchema::new("array items without a type", path)),
+    }
 }
 
 /// `columns` of an object: 1 to [`MAX_COLUMNS`], 1 when absent or out of range.
@@ -405,21 +502,63 @@ fn help_url_of(node: &Map<String, Value>) -> Option<String> {
         .map(str::to_owned)
 }
 
+fn suggestions_of(node: &Map<String, Value>) -> Vec<ParsedRpcOption> {
+    if let Some(raw) = node.get("x-options") {
+        if let Ok(parsed) = parse_options_result(raw) {
+            return parsed;
+        }
+        if let Some(items) = raw.as_array() {
+            let labels = enum_labels(&[node], items);
+            return items
+                .iter()
+                .zip(labels)
+                .filter(|(val, _)| matches!(val, Value::String(_) | Value::Number(_) | Value::Bool(_)))
+                .map(|(val, label)| ParsedRpcOption { value: scalar_text(val), label })
+                .collect();
+        }
+    }
+    if let Some(items) = node.get("examples").and_then(Value::as_array) {
+        let scalars: Vec<Value> = items
+            .iter()
+            .filter(|val| matches!(val, Value::String(_) | Value::Number(_) | Value::Bool(_)))
+            .cloned()
+            .collect();
+        if !scalars.is_empty() {
+            let labels = enum_labels(&[node], &scalars);
+            return scalars
+                .iter()
+                .zip(labels)
+                .map(|(val, label)| ParsedRpcOption { value: scalar_text(val), label })
+                .collect();
+        }
+    }
+    Vec::new()
+}
+
+fn host_options_of(node: &Map<String, Value>) -> Option<HostOptionsKind> {
+    match non_blank_str(node, "x-host-options").map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("inputs") => Some(HostOptionsKind::Inputs),
+        Some("targets") => Some(HostOptionsKind::Targets),
+        _ => None,
+    }
+}
+
 /// `depth` is the number of object levels the property sits in: 0 at the root.
-fn build_field(
+fn build_field_with(
     key: &str,
     parent_keys: &[String],
+    path_prefix: &str,
     schema: &Value,
     required: bool,
     depth: usize,
 ) -> Result<FieldModel, UnsupportedSchema> {
     let mut keys = parent_keys.to_vec();
     keys.push(key.to_owned());
-    let path = keys.join(".");
+    let path = child_path(path_prefix, key);
     let Some(node) = schema.as_object() else {
         return Err(UnsupportedSchema::new("boolean schema", &path));
     };
-    let (type_name, nullable) = declared_type(node, &path)?;
+    let (type_name, declared_nullable) = declared_type(node, &path)?;
 
     let kind = if let Some(values) = node.get("enum") {
         let values = scalar_enum(values, &path)?;
@@ -443,15 +582,23 @@ fn build_field(
                 step: node.get("multipleOf").and_then(Value::as_f64).filter(|step| *step > 0.0),
             },
             Some("boolean") => FieldKind::Boolean,
-            Some("array") => build_list_kind(node, &path)?,
+            Some("array") => build_list_kind(node, &path, depth)?,
             Some("object") => {
                 if depth >= PLUGIN_SCHEMA_MAX_DEPTH {
                     return Err(UnsupportedSchema::new("object nested too deep", &path));
                 }
-                FieldKind::Group {
-                    fields: build_properties(node, &keys, depth + 1)?,
-                    columns: columns_of(node),
-                    collapsed: node.get("collapsed").and_then(Value::as_bool) == Some(true),
+                let fields = build_properties_with(node, &keys, &path, depth + 1)?;
+                if fields.is_empty() {
+                    if node.get("additionalProperties").and_then(Value::as_bool) == Some(false) {
+                        return Err(UnsupportedSchema::new("object without properties", &path));
+                    }
+                    FieldKind::ObjectMap { value_kind: map_value_kind_of(node) }
+                } else {
+                    FieldKind::Group {
+                        fields,
+                        columns: columns_of(node),
+                        collapsed: node.get("collapsed").and_then(Value::as_bool) == Some(true),
+                    }
                 }
             }
             Some(other) => return Err(UnsupportedSchema::new(&format!("type {other}"), &path)),
@@ -459,15 +606,16 @@ fn build_field(
         }
     };
 
-    if matches!(&kind, FieldKind::Group { fields, .. } if fields.is_empty()) {
-        return Err(UnsupportedSchema::new("object without properties", &path));
-    }
-
+    let nullable =
+        declared_nullable || matches!(&kind, FieldKind::Enum { values, .. } if values.iter().any(Value::is_null));
     let widget = widget_for(node, &kind);
     let full_row = node.get("row").and_then(Value::as_bool) == Some(true)
-        || matches!(kind, FieldKind::Group { .. })
+        || matches!(kind, FieldKind::Group { .. } | FieldKind::ObjectList { .. } | FieldKind::ObjectMap { .. })
         || matches!(widget, Widget::Textarea | Widget::Code);
     let options_rpc = non_blank_str(node, "x-options-rpc").map(str::to_owned);
+    let suggestions = suggestions_of(node);
+    let host_options = host_options_of(node);
+    let allow_custom = node.get("x-options-custom").and_then(Value::as_bool).unwrap_or_else(|| host_options.is_none());
     Ok(FieldModel {
         key: key.to_owned(),
         keys,
@@ -483,12 +631,16 @@ fn build_field(
         full_row,
         kind,
         options_rpc,
+        suggestions,
+        host_options,
+        allow_custom,
     })
 }
 
-fn build_properties(
+fn build_properties_with(
     node: &Map<String, Value>,
     parent_keys: &[String],
+    path_prefix: &str,
     depth: usize,
 ) -> Result<Vec<FieldModel>, UnsupportedSchema> {
     let required: Vec<&str> = node
@@ -501,7 +653,9 @@ fn build_properties(
     };
     properties
         .iter()
-        .map(|(key, child)| build_field(key, parent_keys, child, required.contains(&key.as_str()), depth))
+        .map(|(key, child)| {
+            build_field_with(key, parent_keys, path_prefix, child, required.contains(&key.as_str()), depth)
+        })
         .collect()
 }
 
@@ -521,7 +675,7 @@ pub fn analyze_schema(schema: &Value) -> Result<FormModel, UnsupportedSchema> {
         None if root.contains_key("properties") => {}
         _ => return Err(UnsupportedSchema::new("root schema that is not an object", ROOT_PATH)),
     }
-    Ok(FormModel { fields: build_properties(root, &[], 0)?, columns: columns_of(root) })
+    Ok(FormModel { fields: build_properties_with(root, &[], "", 0)?, columns: columns_of(root) })
 }
 
 /// Whether [`analyze_schema`] accepts the schema.
@@ -567,25 +721,56 @@ fn is_absent(value: Option<&Value>) -> bool { matches!(value, None | Some(Value:
 
 fn prefill_fields(fields: &[FieldModel], object: &mut Map<String, Value>) {
     for field in fields {
-        if let FieldKind::Group { fields: children, .. } = &field.kind {
-            let mut group = match object.get(&field.key) {
-                Some(Value::Object(existing)) => existing.clone(),
-                _ => Map::new(),
-            };
-            prefill_fields(children, &mut group);
-            if !group.is_empty() || object.get(&field.key).is_some_and(Value::is_object) {
-                object.insert(field.key.clone(), Value::Object(group));
+        match &field.kind {
+            FieldKind::Group { fields: children, .. } => {
+                let mut group = match object.get(&field.key) {
+                    Some(Value::Object(existing)) => existing.clone(),
+                    _ => Map::new(),
+                };
+                prefill_fields(children, &mut group);
+                if !group.is_empty() || object.get(&field.key).is_some_and(Value::is_object) {
+                    object.insert(field.key.clone(), Value::Object(group));
+                }
             }
-        } else if field.kind != FieldKind::Secret && is_absent(object.get(&field.key)) {
-            // A nullable field that was set to `null` on purpose keeps it.
-            if field.nullable && object.get(&field.key).is_some_and(Value::is_null) {
-                continue;
+            FieldKind::ObjectList { item, .. } => {
+                if is_absent(object.get(&field.key))
+                    && !(field.nullable && object.get(&field.key).is_some_and(Value::is_null))
+                {
+                    if let Some(default) = &field.default {
+                        object.insert(field.key.clone(), default.clone());
+                    }
+                }
+                if let (ObjectItemKind::Structured { fields: children, .. }, Some(Value::Array(items))) =
+                    (item, object.get_mut(&field.key))
+                {
+                    for entry in items {
+                        if let Some(entry_map) = entry.as_object_mut() {
+                            prefill_fields(children, entry_map);
+                        }
+                    }
+                }
             }
-            if let Some(default) = &field.default {
-                object.insert(field.key.clone(), default.clone());
+            _ => {
+                if field.kind != FieldKind::Secret && is_absent(object.get(&field.key)) {
+                    // A nullable field that was set to `null` on purpose keeps it.
+                    if field.nullable && object.get(&field.key).is_some_and(Value::is_null) {
+                        continue;
+                    }
+                    if let Some(default) = &field.default {
+                        object.insert(field.key.clone(), default.clone());
+                    }
+                }
             }
         }
     }
+}
+
+fn default_object_item(item: &ObjectItemKind) -> Value {
+    let mut map = Map::new();
+    if let ObjectItemKind::Structured { fields, .. } = item {
+        prefill_fields(fields, &mut map);
+    }
+    Value::Object(map)
 }
 
 /// `value` with every absent property filled from its schema `default`.
@@ -638,17 +823,39 @@ pub fn scalar_text(value: &Value) -> String {
     }
 }
 
-/// Messages of the errors whose path is `path` (or the elements of the list at `path`).
-pub fn errors_for(errors: &[PluginFieldErrorDto], path: &str) -> Vec<String> {
-    let items = item_path(path);
-    errors.iter().filter(|error| error.path == path || error.path == items).map(|error| error.message.clone()).collect()
+/// The text shown in an input for an optional scalar JSON value: empty for absent or `null`.
+fn display_text(value: Option<&Value>) -> String {
+    match value {
+        None | Some(Value::Null) => String::new(),
+        Some(other) => scalar_text(other),
+    }
 }
 
-fn collect_paths<'a>(fields: &'a [FieldModel], paths: &mut Vec<&'a str>) {
+fn matches_field_error_path(error_path: &str, field_path: &str) -> bool {
+    error_path == field_path || error_path == item_path(field_path) || error_path == child_path(field_path, "*")
+}
+
+/// Messages of the errors whose path is `path` (or the elements/entries of the collection at `path`).
+pub fn errors_for(errors: &[PluginFieldErrorDto], path: &str) -> Vec<String> {
+    errors
+        .iter()
+        .filter(|error| matches_field_error_path(&error.path, path))
+        .map(|error| error.message.clone())
+        .collect()
+}
+
+fn collect_paths(fields: &[FieldModel], paths: &mut Vec<String>) {
     for field in fields {
-        paths.push(&field.path);
-        if let FieldKind::Group { fields: children, .. } = &field.kind {
-            collect_paths(children, paths);
+        paths.push(field.path.clone());
+        match &field.kind {
+            FieldKind::Group { fields: children, .. }
+            | FieldKind::ObjectList { item: ObjectItemKind::Structured { fields: children, .. }, .. } => {
+                collect_paths(children, paths);
+            }
+            FieldKind::ObjectList { item: ObjectItemKind::Map(_), .. } => {
+                paths.push(item_path(&field.path));
+            }
+            _ => {}
         }
     }
 }
@@ -657,10 +864,7 @@ fn collect_paths<'a>(fields: &'a [FieldModel], paths: &mut Vec<&'a str>) {
 pub fn unmatched_errors<'a>(model: &FormModel, errors: &'a [PluginFieldErrorDto]) -> Vec<&'a PluginFieldErrorDto> {
     let mut paths = Vec::new();
     collect_paths(&model.fields, &mut paths);
-    errors
-        .iter()
-        .filter(|error| !paths.iter().any(|path| error.path == *path || error.path == item_path(path)))
-        .collect()
+    errors.iter().filter(|error| !paths.iter().any(|path| matches_field_error_path(&error.path, path))).collect()
 }
 
 /// The unit a duration field is edited in.
@@ -882,6 +1086,9 @@ struct FormContext<'a> {
     errors: &'a [PluginFieldErrorDto],
     plugin_id: Option<&'a str>,
     input_draft: Option<&'a Value>,
+    host_inputs: &'a [String],
+    host_targets: &'a [String],
+    scope: String,
     on_change: &'a Callback<Value>,
 }
 
@@ -896,7 +1103,32 @@ impl FormContext<'_> {
 
     /// The value shown for a field: the stored one, else its default.
     fn effective<'v>(&'v self, field: &'v FieldModel) -> Option<&'v Value> {
-        value_at(self.value, &field.keys).filter(|v| !v.is_null()).or(field.default.as_ref())
+        value_at(self.value, &field.keys).filter(|v| field.nullable || !v.is_null()).or(field.default.as_ref())
+    }
+
+    /// Unique DOM identifier scoped to any enclosing array item index.
+    fn dom_id(&self, path: &str) -> String {
+        if self.scope.is_empty() {
+            field_dom_id(path)
+        } else {
+            field_dom_id(&format!("{}_{}", self.scope, path))
+        }
+    }
+
+    /// Suggestions from schema `x-options`/`examples` merged with host options (`x-host-options`).
+    fn resolved_options(&self, field: &FieldModel) -> Vec<ParsedRpcOption> {
+        let mut out = field.suggestions.clone();
+        let host_list = match field.host_options {
+            Some(HostOptionsKind::Inputs) => self.host_inputs,
+            Some(HostOptionsKind::Targets) => self.host_targets,
+            None => &[],
+        };
+        for name in host_list {
+            if !out.iter().any(|opt| opt.value == *name) {
+                out.push(ParsedRpcOption { value: name.clone(), label: name.clone() });
+            }
+        }
+        out
     }
 }
 
@@ -986,6 +1218,7 @@ fn field_label(field: &FieldModel, field_id: &str) -> Html {
 
 #[derive(Properties, Clone, PartialEq)]
 struct SecretFieldProps {
+    field_id: String,
     field: Rc<FieldModel>,
     value: Option<Value>,
     is_set: bool,
@@ -1001,7 +1234,7 @@ fn SecretField(props: &SecretFieldProps) -> Html {
     let translate = use_translation();
     // The value the form was opened with; the form is remounted after a save.
     let original = use_state(|| props.value.clone());
-    let field_id = field_dom_id(&props.field.path);
+    let field_id = props.field_id.clone();
     let typed = secret_typed_text(props.value.as_ref(), (*original).as_ref());
 
     let on_input = {
@@ -1010,7 +1243,7 @@ fn SecretField(props: &SecretFieldProps) -> Html {
         Callback::from(move |typed: String| on_change.emit(secret_after_input(&typed, (*original).as_ref())))
     };
 
-    let shown = props.value.as_ref().map(scalar_text).filter(|text| !text.is_empty());
+    let shown = Some(display_text(props.value.as_ref())).filter(|text| !text.is_empty());
     let state_label = if props.is_set { "LABEL.PLUGIN_SECRET_SET" } else { "LABEL.PLUGIN_SECRET_NOT_SET" };
 
     let placeholder = if props.is_set {
@@ -1044,6 +1277,7 @@ fn SecretField(props: &SecretFieldProps) -> Html {
 
 #[derive(Properties, Clone, PartialEq)]
 struct DurationFieldProps {
+    field_id: String,
     field: Rc<FieldModel>,
     value: Option<Value>,
     errors: Vec<String>,
@@ -1060,7 +1294,7 @@ fn DurationField(props: &DurationFieldProps) -> Html {
     let unit = use_state(|| parts.map_or(DurationUnit::Minutes, |(_, unit)| unit));
     let current_unit = parts.map_or(*unit, |(_, unit)| unit);
     let amount = parts.map(|(amount, _)| amount);
-    let field_id = field_dom_id(&props.field.path);
+    let field_id = props.field_id.clone();
 
     let on_amount = {
         let on_change = props.on_change.clone();
@@ -1109,6 +1343,7 @@ fn DurationField(props: &DurationFieldProps) -> Html {
 
 #[derive(Properties, Clone, PartialEq)]
 struct OptionsRpcFieldProps {
+    field_id: String,
     field: Rc<FieldModel>,
     value: Option<Value>,
     errors: Vec<String>,
@@ -1126,7 +1361,7 @@ fn OptionsRpcField(props: &OptionsRpcFieldProps) -> Html {
     let ui_ctx = crate::app::components::use_plugin_ui();
     let service =
         ui_ctx.as_ref().map(|c| c.service.clone()).unwrap_or_else(|| Rc::new(crate::services::PluginUiService::new()));
-    let field_id = field_dom_id(&props.field.path);
+    let field_id = props.field_id.clone();
 
     let options = use_state(|| None::<Rc<Vec<ParsedRpcOption>>>);
     let loading = use_state(|| false);
@@ -1134,7 +1369,7 @@ fn OptionsRpcField(props: &OptionsRpcFieldProps) -> Html {
     let fallback_text = use_state(|| false);
     let request_gen = use_mut_ref(|| 0u64);
 
-    let current_val = props.value.as_ref().and_then(Value::as_str).unwrap_or_default().to_string();
+    let current_val = display_text(props.value.as_ref());
 
     let fetch_options = {
         let options = options.clone();
@@ -1291,7 +1526,7 @@ fn render_enum(
     labels: &[String],
     errors: &[String],
 ) -> Html {
-    let field_id = field_dom_id(&field.path);
+    let field_id = ctx.dom_id(&field.path);
     let current = ctx.effective(field).map(scalar_text);
     let setter = ctx.setter(field);
     let choices = values.to_vec();
@@ -1351,7 +1586,7 @@ fn render_multi_select(
     labels: &[String],
     errors: &[String],
 ) -> Html {
-    let field_id = field_dom_id(&field.path);
+    let field_id = ctx.dom_id(&field.path);
     let current: Vec<String> = ctx
         .effective(field)
         .and_then(Value::as_array)
@@ -1397,19 +1632,24 @@ fn render_list(
     (unique, max_items): (bool, Option<usize>),
     errors: &[String],
 ) -> Html {
-    let field_id = field_dom_id(&field.path);
-    let tags: Vec<Rc<Tag>> = ctx
+    let field_id = ctx.dom_id(&field.path);
+    let current_values: Vec<String> = ctx
         .effective(field)
         .and_then(Value::as_array)
-        .map(|items| items.iter().map(|item| Rc::new(Tag { label: scalar_text(item), class: None })).collect())
+        .map(|items| items.iter().filter(|item| !item.is_null()).map(scalar_text).collect())
         .unwrap_or_default();
+    let tags: Vec<Rc<Tag>> =
+        current_values.iter().map(|label| Rc::new(Tag { label: label.clone(), class: None })).collect();
     let setter = ctx.setter(field);
     let required = field.required;
-    let on_change = Callback::from(move |tags: Vec<Rc<Tag>>| {
-        let items = tags.iter().filter_map(|tag| element.parse(&tag.label)).collect::<Vec<_>>();
-        setter.emit(if items.is_empty() && !required { None } else { Some(Value::Array(items)) });
-    });
-    let existing: Vec<String> = tags.iter().map(|tag| tag.label.clone()).collect();
+    let on_change = {
+        let setter = setter.clone();
+        Callback::from(move |tags: Vec<Rc<Tag>>| {
+            let items = tags.iter().filter_map(|tag| element.parse(&tag.label)).collect::<Vec<_>>();
+            setter.emit(if items.is_empty() && !required { None } else { Some(Value::Array(items)) });
+        })
+    };
+    let existing = current_values.clone();
     let create_tag = Callback::from(move |raw: String| {
         let label = raw.trim().to_owned();
         if max_items.is_some_and(|max| existing.len() >= max) || (unique && existing.contains(&label)) {
@@ -1417,11 +1657,61 @@ fn render_list(
         }
         element.parse(&raw).map(|_| Tag { label, class: None })
     });
+
+    let suggestions = if element == ScalarKind::Text { ctx.resolved_options(field) } else { Vec::new() };
+    let picker = if suggestions.is_empty() {
+        html! {}
+    } else {
+        let option_values: HashSet<String> = suggestions.iter().map(|opt| opt.value.clone()).collect();
+        let dropdown_options = Rc::new(
+            suggestions
+                .iter()
+                .map(|opt| {
+                    let selected = current_values.contains(&opt.value);
+                    DropDownOption::new(&opt.value, html! { { &opt.label } }, selected)
+                })
+                .collect::<Vec<_>>(),
+        );
+        let current_snapshot = current_values.clone();
+        let ordered_suggestions: Vec<String> = suggestions.iter().map(|opt| opt.value.clone()).collect();
+        let on_select = Callback::from(move |(_, selection): (String, DropDownSelection)| {
+            let picked: HashSet<String> = match selection {
+                DropDownSelection::Empty => HashSet::new(),
+                DropDownSelection::Single(id) => HashSet::from([id]),
+                DropDownSelection::Multi(ids) => ids.into_iter().collect(),
+            };
+            // Keep existing custom items and already-picked items in their original order first,
+            // so reaching `max_items` never evicts custom unlisted entries.
+            let mut merged: Vec<String> = current_snapshot
+                .iter()
+                .filter(|val| !option_values.contains(val.as_str()) || picked.contains(val.as_str()))
+                .cloned()
+                .collect();
+            for candidate in &ordered_suggestions {
+                if max_items.is_some_and(|max| merged.len() >= max) {
+                    break;
+                }
+                if picked.contains(candidate.as_str()) && !merged.contains(candidate) {
+                    merged.push(candidate.clone());
+                }
+            }
+            let values: Vec<Value> = merged.into_iter().map(Value::String).collect();
+            setter.emit(if values.is_empty() && !required { None } else { Some(Value::Array(values)) });
+        });
+        html! {
+            <Select name={format!("{field_id}_picker")} options={dropdown_options} on_select={on_select}
+                multi_select={true} searchable={true} required={required} />
+        }
+    };
+
     html! {
         <div class="tp__schema-form__field">
             { field_label(field, &field_id) }
-            <TagList tags={tags} readonly={false} on_change={on_change} create_tag={create_tag}
-                placeholder={field.placeholder.clone().unwrap_or_else(|| "Add tag...".to_owned())} />
+            <div class="tp__schema-form__suggested">
+                { picker }
+                <TagList tags={tags} readonly={false} on_change={on_change} create_tag={create_tag}
+                    placeholder={field.placeholder.clone().unwrap_or_else(|| "Add tag...".to_owned())} />
+            </div>
             { render_errors(errors) }
         </div>
     }
@@ -1429,40 +1719,38 @@ fn render_list(
 
 /// A range input over `[min, max]`, with the current value beside it.
 fn render_slider(ctx: &FormContext<'_>, field: &FieldModel, errors: &[String]) -> Html {
-    let field_id = field_dom_id(&field.path);
+    let field_id = ctx.dom_id(&field.path);
     let setter = ctx.setter(field);
     let current = ctx.effective(field).and_then(Value::as_f64);
     let (min, max, step, integer) = match &field.kind {
-        FieldKind::Integer { min, max, step } => (
-            min.map(|min| min as f64),
-            max.map(|max| max as f64),
-            step.map_or_else(|| "1".to_owned(), |step| step.to_string()),
-            true,
-        ),
-        FieldKind::Number { min, max, step } => {
-            (*min, *max, step.map_or_else(|| "any".to_owned(), |step| step.to_string()), false)
+        FieldKind::Integer { min: Some(min), max: Some(max), step } => {
+            (*min as f64, *max as f64, step.map(|s| s as f64), true)
         }
-        _ => (None, None, "any".to_owned(), false),
+        FieldKind::Number { min: Some(min), max: Some(max), step } => (*min, *max, *step, false),
+        _ => (0.0, 100.0, None, false),
     };
-    let shown = current.or(min).unwrap_or_default();
-    let oninput = Callback::from(move |event: InputEvent| {
-        let input: HtmlInputElement = event.target_unchecked_into();
-        let Ok(number) = input.value().parse::<f64>() else { return };
+    let shown = current.unwrap_or(min);
+    let on_change = Callback::from(move |number: f64| {
         setter.emit(if integer {
             Some(Value::from(number.round() as i64))
         } else {
             Number::from_f64(number).map(Value::Number)
         });
     });
-    let text = if integer { format!("{}", shown.round() as i64) } else { format!("{shown}") };
     html! {
         <div class="tp__schema-form__field">
             { field_label(field, &field_id) }
             <div class="tp__schema-form__slider">
-                <input type="range" id={field_id} name={field.path.clone()}
-                    min={min.map(|min| min.to_string())} max={max.map(|max| max.to_string())} step={step}
-                    value={shown.to_string()} oninput={oninput} />
-                <span class="tp__schema-form__slider-value">{ text }</span>
+                <NumericRangeSlider
+                    name={field.path.clone()}
+                    field_id={Some(field_id)}
+                    value={shown}
+                    min={min}
+                    max={max}
+                    step={step}
+                    integer={integer}
+                    on_change={on_change}
+                />
             </div>
             { render_errors(errors) }
         </div>
@@ -1475,7 +1763,7 @@ fn render_integer(
     bounds: (Option<i64>, Option<i64>),
     errors: &[String],
 ) -> Html {
-    let field_id = field_dom_id(&field.path);
+    let field_id = ctx.dom_id(&field.path);
     let setter = ctx.setter(field);
     let current = ctx.effective(field).and_then(Value::as_i64);
     html! {
@@ -1491,7 +1779,7 @@ fn render_integer(
 }
 
 fn render_number(ctx: &FormContext<'_>, field: &FieldModel, errors: &[String]) -> Html {
-    let field_id = field_dom_id(&field.path);
+    let field_id = ctx.dom_id(&field.path);
     let setter = ctx.setter(field);
     let current = ctx.effective(field).and_then(Value::as_f64);
     html! {
@@ -1508,10 +1796,10 @@ fn render_number(ctx: &FormContext<'_>, field: &FieldModel, errors: &[String]) -
 }
 
 fn render_text(ctx: &FormContext<'_>, field: &FieldModel, errors: &[String]) -> Html {
-    let field_id = field_dom_id(&field.path);
+    let field_id = ctx.dom_id(&field.path);
     let setter = ctx.setter(field);
     let required = field.required;
-    let current = ctx.effective(field).map(scalar_text).unwrap_or_default();
+    let current = display_text(ctx.effective(field));
     let on_text = Callback::from(move |text: String| {
         setter.emit(if text.is_empty() && !required { None } else { Some(Value::String(text)) });
     });
@@ -1530,6 +1818,41 @@ fn render_text(ctx: &FormContext<'_>, field: &FieldModel, errors: &[String]) -> 
             </div>
         },
         _ => {
+            let suggestions = if field.widget == Widget::Default { ctx.resolved_options(field) } else { Vec::new() };
+            if !suggestions.is_empty() {
+                let mut options: Vec<DropDownOption> = suggestions
+                    .iter()
+                    .map(|opt| DropDownOption::new(&opt.value, html! { { &opt.label } }, opt.value == current))
+                    .collect();
+                if !current.is_empty() && !suggestions.iter().any(|opt| opt.value == current) {
+                    options.push(DropDownOption::new(&current, html! { current.clone() }, true));
+                }
+                let on_select = {
+                    let on_text = on_text.clone();
+                    Callback::from(move |(_, selection): (String, DropDownSelection)| {
+                        if let DropDownSelection::Single(id) = selection {
+                            on_text.emit(id);
+                        }
+                    })
+                };
+                return html! {
+                    <div class="tp__schema-form__field">
+                        { field_label(field, &field_id) }
+                        <div class="tp__schema-form__suggested">
+                            <Select name={format!("{field_id}_select")} options={Rc::new(options)} searchable={true}
+                                required={required}
+                                error={(!field.allow_custom).then(|| joined_error(errors)).flatten()}
+                                on_select={on_select} />
+                            if field.allow_custom {
+                                <Input name={format!("{field_id}_custom")} field_id={Some(field_id)} value={current}
+                                    required={required} max_length={max_length} placeholder={placeholder_for(field)}
+                                    on_change={Some(on_text)} />
+                                { render_errors(errors) }
+                            }
+                        </div>
+                    </div>
+                };
+            }
             let input_type =
                 if field.widget == Widget::Color { Some("color".to_owned()) } else { input_type_for(format) };
             html! {
@@ -1560,12 +1883,672 @@ fn render_fields(ctx: &FormContext<'_>, fields: &[FieldModel], columns: u8) -> H
     }
 }
 
+#[derive(Properties, Clone, PartialEq)]
+struct ObjectMapFieldProps {
+    label: Option<String>,
+    description: Option<String>,
+    help_url: Option<String>,
+    field_id: String,
+    path: String,
+    value_kind: MapValueKind,
+    required: bool,
+    value: Option<Value>,
+    errors: Vec<String>,
+    on_change: Callback<Option<Value>>,
+}
+
+fn emit_map_change(on_change: &Callback<Option<Value>>, required: bool, map: Map<String, Value>) {
+    on_change.emit(if map.is_empty() && !required { None } else { Some(Value::Object(map)) });
+}
+
+fn format_json_object(value: Option<&Value>) -> String {
+    match value {
+        Some(Value::Object(map)) => serde_json::to_string_pretty(map).unwrap_or_else(|_| "{}".to_owned()),
+        _ => "{}".to_owned(),
+    }
+}
+
+#[component]
+fn ObjectMapField(props: &ObjectMapFieldProps) -> Html {
+    let translate = use_translation();
+    let current_map = props.value.as_ref().and_then(Value::as_object).cloned().unwrap_or_default();
+
+    let new_key = use_state(String::new);
+    let new_text = use_state(String::new);
+    let new_int = use_state(|| None::<i64>);
+    let new_float = use_state(|| None::<f64>);
+    let new_bool = use_state(|| false);
+
+    let json_draft = use_state(|| format_json_object(props.value.as_ref()));
+    let json_error = use_state(|| None::<String>);
+    let last_emitted = use_mut_ref(|| None::<Option<Value>>);
+    {
+        let json_draft = json_draft.clone();
+        let json_error = json_error.clone();
+        let last_emitted = last_emitted.clone();
+        use_effect_with(props.value.clone(), move |val| {
+            let pending = last_emitted.borrow_mut().take();
+            let same_emitted = pending.as_ref() == Some(val);
+            let cleared_default = pending == Some(None)
+                && json_draft.trim().is_empty()
+                && val.as_ref().and_then(Value::as_object).is_some_and(serde_json::Map::is_empty);
+            if !same_emitted && !cleared_default {
+                json_draft.set(format_json_object(val.as_ref()));
+                json_error.set(None);
+            }
+            || ()
+        });
+    }
+
+    let body = match props.value_kind {
+        MapValueKind::Scalar(scalar) => {
+            let trimmed_key = new_key.trim().to_owned();
+            let candidate_val = match scalar {
+                ScalarKind::Text => Some(Value::String((*new_text).clone())),
+                ScalarKind::Integer => (*new_int).map(Value::from),
+                ScalarKind::Number => (*new_float).and_then(Number::from_f64).map(Value::Number),
+                ScalarKind::Boolean => Some(Value::Bool(*new_bool)),
+            };
+            let can_add = !trimmed_key.is_empty() && !current_map.contains_key(&trimmed_key) && candidate_val.is_some();
+
+            let on_add = {
+                let map = current_map.clone();
+                let on_change = props.on_change.clone();
+                let required = props.required;
+                let new_key = new_key.clone();
+                let new_text = new_text.clone();
+                let new_int = new_int.clone();
+                let new_float = new_float.clone();
+                let new_bool = new_bool.clone();
+                Callback::from(move |_: String| {
+                    let key = new_key.trim().to_owned();
+                    let val = match scalar {
+                        ScalarKind::Text => Some(Value::String((*new_text).clone())),
+                        ScalarKind::Integer => (*new_int).map(Value::from),
+                        ScalarKind::Number => (*new_float).and_then(Number::from_f64).map(Value::Number),
+                        ScalarKind::Boolean => Some(Value::Bool(*new_bool)),
+                    };
+                    if !key.is_empty() && !map.contains_key(&key) {
+                        if let Some(val) = val {
+                            let mut next = map.clone();
+                            next.insert(key, val);
+                            emit_map_change(&on_change, required, next);
+                            new_key.set(String::new());
+                            new_text.set(String::new());
+                            new_int.set(None);
+                            new_float.set(None);
+                            new_bool.set(false);
+                        }
+                    }
+                })
+            };
+
+            let rows = current_map.iter().map(|(key, val)| {
+                let remove = {
+                    let map = current_map.clone();
+                    let on_change = props.on_change.clone();
+                    let required = props.required;
+                    let key = key.clone();
+                    Callback::from(move |_: (String, MouseEvent)| {
+                        let mut next = map.clone();
+                        next.shift_remove(&key);
+                        emit_map_change(&on_change, required, next);
+                    })
+                };
+                let entry_setter = |key: &str| {
+                    let map = current_map.clone();
+                    let on_change = props.on_change.clone();
+                    let required = props.required;
+                    let key = key.to_owned();
+                    move |next_val: Value| {
+                        let mut next = map.clone();
+                        next.insert(key.clone(), next_val);
+                        emit_map_change(&on_change, required, next);
+                    }
+                };
+                let editor = match scalar {
+                    ScalarKind::Text => {
+                        let set_entry = entry_setter(key);
+                        html! {
+                            <Input name={format!("{}_{key}", props.field_id)} value={display_text(Some(val))}
+                                on_change={Some(Callback::from(move |txt: String| set_entry(Value::String(txt))))} />
+                        }
+                    }
+                    ScalarKind::Integer => {
+                        let set_entry = entry_setter(key);
+                        html! {
+                            <NumberInput name={format!("{}_{key}", props.field_id)} value={val.as_i64()}
+                                on_change={Callback::from(move |num: Option<i64>| {
+                                    if let Some(num) = num {
+                                        set_entry(Value::from(num));
+                                    }
+                                })} />
+                        }
+                    }
+                    ScalarKind::Number => {
+                        let set_entry = entry_setter(key);
+                        html! {
+                            <NumberInput name={format!("{}_{key}", props.field_id)} float_value={val.as_f64()}
+                                on_change_float={Some(Callback::from(move |num: Option<f64>| {
+                                    if let Some(num) = num.and_then(Number::from_f64) {
+                                        set_entry(Value::Number(num));
+                                    }
+                                }))} />
+                        }
+                    }
+                    ScalarKind::Boolean => {
+                        let set_entry = entry_setter(key);
+                        html! {
+                            <ToggleSwitch value={val.as_bool().unwrap_or(false)} aria_label={Some(key.clone())}
+                                on_change={Callback::from(move |on: bool| set_entry(Value::Bool(on)))} />
+                        }
+                    }
+                };
+                html! {
+                    <div key={key.clone()} class="tp__schema-form__map-row">
+                        <span class="tp__schema-form__map-key">{ key.clone() }</span>
+                        <div class="tp__schema-form__map-val">{ editor }</div>
+                        <IconButton name={format!("{}_del_{key}", props.field_id)} icon="Delete"
+                            hint={translate.t("LABEL.DELETE")}
+                            aria_label={Some(format!("{} {key}", translate.t("LABEL.DELETE")))}
+                            onclick={remove} />
+                    </div>
+                }
+            });
+
+            let new_val_input = match scalar {
+                ScalarKind::Text => {
+                    let new_text = new_text.clone();
+                    html! {
+                        <Input name={format!("{}_new_val", props.field_id)} value={(*new_text).clone()}
+                            placeholder={Some(translate.t("LABEL.ADD_VALUE"))}
+                            on_change={Some(Callback::from(move |txt: String| new_text.set(txt)))} />
+                    }
+                }
+                ScalarKind::Integer => {
+                    let new_int = new_int.clone();
+                    html! {
+                        <NumberInput name={format!("{}_new_val", props.field_id)} value={*new_int}
+                            placeholder={translate.t("LABEL.ADD_VALUE")}
+                            on_change={Callback::from(move |num: Option<i64>| new_int.set(num))} />
+                    }
+                }
+                ScalarKind::Number => {
+                    let new_float = new_float.clone();
+                    html! {
+                        <NumberInput name={format!("{}_new_val", props.field_id)} float_value={*new_float}
+                            placeholder={translate.t("LABEL.ADD_VALUE")}
+                            on_change_float={Some(Callback::from(move |num: Option<f64>| new_float.set(num)))} />
+                    }
+                }
+                ScalarKind::Boolean => {
+                    let new_bool = new_bool.clone();
+                    html! {
+                        <ToggleSwitch value={*new_bool} aria_label={Some(translate.t("LABEL.ADD_VALUE"))}
+                            on_change={Callback::from(move |on: bool| new_bool.set(on))} />
+                    }
+                }
+            };
+
+            html! {
+                <div class="tp__schema-form__map">
+                    { for rows }
+                    <div class="tp__schema-form__map-add">
+                        <Input name={format!("{}_new_key", props.field_id)} value={(*new_key).clone()}
+                            placeholder={Some(translate.t("LABEL.ADD_KEY"))}
+                            on_change={Some({
+                                let new_key = new_key.clone();
+                                Callback::from(move |txt: String| new_key.set(txt))
+                            })} />
+                        { new_val_input }
+                        <TextButton name={format!("{}_add_entry", props.field_id)} icon="Add"
+                            title={translate.t("LABEL.PLUGIN_SCHEMA_ADD_ENTRY")}
+                            disabled={!can_add} onclick={on_add} />
+                    </div>
+                </div>
+            }
+        }
+        MapValueKind::List(scalar) => {
+            let trimmed_key = new_key.trim().to_owned();
+            let can_add = !trimmed_key.is_empty() && !current_map.contains_key(&trimmed_key);
+            let on_add = {
+                let map = current_map.clone();
+                let on_change = props.on_change.clone();
+                let required = props.required;
+                let new_key = new_key.clone();
+                Callback::from(move |_: String| {
+                    let key = new_key.trim().to_owned();
+                    if !key.is_empty() && !map.contains_key(&key) {
+                        let mut next = map.clone();
+                        next.insert(key, Value::Array(Vec::new()));
+                        emit_map_change(&on_change, required, next);
+                        new_key.set(String::new());
+                    }
+                })
+            };
+            let rows = current_map.iter().map(|(key, val)| {
+                let tags: Vec<Rc<Tag>> = val
+                    .as_array()
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter(|item| !item.is_null())
+                            .map(|item| Rc::new(Tag { label: scalar_text(item), class: None }))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let on_tags = {
+                    let map = current_map.clone();
+                    let on_change = props.on_change.clone();
+                    let required = props.required;
+                    let key = key.clone();
+                    Callback::from(move |tags: Vec<Rc<Tag>>| {
+                        let items = tags.iter().filter_map(|tag| scalar.parse(&tag.label)).collect::<Vec<_>>();
+                        let mut next = map.clone();
+                        next.insert(key.clone(), Value::Array(items));
+                        emit_map_change(&on_change, required, next);
+                    })
+                };
+                let create_tag = Callback::from(move |raw: String| {
+                    let label = raw.trim().to_owned();
+                    scalar.parse(&raw).map(|_| Tag { label, class: None })
+                });
+                let remove = {
+                    let map = current_map.clone();
+                    let on_change = props.on_change.clone();
+                    let required = props.required;
+                    let key = key.clone();
+                    Callback::from(move |_: (String, MouseEvent)| {
+                        let mut next = map.clone();
+                        next.shift_remove(&key);
+                        emit_map_change(&on_change, required, next);
+                    })
+                };
+                html! {
+                    <div key={key.clone()} class="tp__schema-form__map-row tp__schema-form__map-row--list">
+                        <span class="tp__schema-form__map-key">{ key.clone() }</span>
+                        <div class="tp__schema-form__map-val">
+                            <TagList tags={tags} readonly={false} on_change={on_tags} create_tag={create_tag}
+                                placeholder={translate.t("LABEL.ADD_VALUE")} />
+                        </div>
+                        <IconButton name={format!("{}_del_{key}", props.field_id)} icon="Delete"
+                            hint={translate.t("LABEL.DELETE")}
+                            aria_label={Some(format!("{} {key}", translate.t("LABEL.DELETE")))}
+                            onclick={remove} />
+                    </div>
+                }
+            });
+
+            html! {
+                <div class="tp__schema-form__map">
+                    { for rows }
+                    <div class="tp__schema-form__map-add">
+                        <Input name={format!("{}_new_key", props.field_id)} value={(*new_key).clone()}
+                            placeholder={Some(translate.t("LABEL.ADD_KEY"))}
+                            on_change={Some({
+                                let new_key = new_key.clone();
+                                Callback::from(move |txt: String| new_key.set(txt))
+                            })} />
+                        <TextButton name={format!("{}_add_entry", props.field_id)} icon="Add"
+                            title={translate.t("LABEL.PLUGIN_SCHEMA_ADD_ENTRY")}
+                            disabled={!can_add} onclick={on_add} />
+                    </div>
+                </div>
+            }
+        }
+        MapValueKind::Json => {
+            let on_text = {
+                let json_draft = json_draft.clone();
+                let json_error = json_error.clone();
+                let last_emitted = last_emitted.clone();
+                let on_change = props.on_change.clone();
+                let required = props.required;
+                let invalid_msg = translate.t("MESSAGES.PLUGIN_SCHEMA_INVALID_JSON_OBJECT");
+                Callback::from(move |txt: String| {
+                    json_draft.set(txt.clone());
+                    let trimmed = txt.trim();
+                    if trimmed.is_empty() && !required {
+                        json_error.set(None);
+                        *last_emitted.borrow_mut() = Some(None);
+                        on_change.emit(None);
+                        return;
+                    }
+                    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(trimmed) {
+                        json_error.set(None);
+                        let next = if map.is_empty() && !required { None } else { Some(Value::Object(map)) };
+                        *last_emitted.borrow_mut() = Some(next.clone());
+                        on_change.emit(next);
+                    } else {
+                        json_error.set(Some(invalid_msg.clone()));
+                        let invalid_val = Some(Value::String(txt));
+                        *last_emitted.borrow_mut() = Some(invalid_val.clone());
+                        on_change.emit(invalid_val);
+                    }
+                })
+            };
+            html! {
+                <div class="tp__schema-form__code">
+                    <TextArea name={props.path.clone()} field_id={Some(props.field_id.clone())}
+                        value={(*json_draft).clone()} rows={Some(6)}
+                        placeholder={Some("{}".to_owned())} on_change={Some(on_text)} />
+                    if let Some(err) = (*json_error).as_ref() {
+                        <span class="tp__input-error" role="alert">{ err.clone() }</span>
+                    }
+                </div>
+            }
+        }
+    };
+
+    html! {
+        <div class="tp__schema-form__field">
+            if let Some(label) = props.label.as_ref() {
+                <SchemaFieldLabel label={label.clone()} field_id={props.field_id.clone()}
+                    description={props.description.clone()} help_url={props.help_url.clone()} />
+            }
+            { body }
+            { render_errors(&props.errors) }
+        </div>
+    }
+}
+
+fn object_item_summary(item: &ObjectItemKind, entry: &Value, index: usize) -> String {
+    let number = index + 1;
+    let Some(obj) = entry.as_object() else {
+        return format!("#{number}");
+    };
+    if let ObjectItemKind::Structured { fields, .. } = item {
+        for field in fields {
+            if matches!(field.kind, FieldKind::Text { .. } | FieldKind::Enum { .. }) {
+                if let Some(text) = obj
+                    .get(&field.key)
+                    .filter(|value| !value.is_null())
+                    .map(scalar_text)
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                {
+                    return format!("#{number}: {text}");
+                }
+            }
+        }
+    }
+    if obj.is_empty() {
+        format!("#{number}")
+    } else {
+        format!("#{number} ({})", obj.len())
+    }
+}
+
+fn emit_object_items(setter: &Callback<Option<Value>>, required: bool, next: Vec<Value>) {
+    setter.emit(if next.is_empty() && !required { None } else { Some(Value::Array(next)) });
+}
+
+#[derive(Properties, Clone, PartialEq)]
+struct ObjectListFieldProps {
+    field: Rc<FieldModel>,
+    field_id: String,
+    scope: String,
+    item: ObjectItemKind,
+    max_items: Option<usize>,
+    items: Vec<Value>,
+    secrets: Vec<PluginSecretDto>,
+    all_errors: Vec<PluginFieldErrorDto>,
+    errors: Vec<String>,
+    plugin_id: Option<String>,
+    input_draft: Option<Value>,
+    host_inputs: Vec<String>,
+    host_targets: Vec<String>,
+    on_change: Callback<Option<Value>>,
+}
+
+fn sync_row_ids(ids: &mut Vec<u64>, next_id: &mut u64, target_len: usize) -> bool {
+    if ids.len() == target_len {
+        return false;
+    }
+    if ids.len() > target_len {
+        ids.truncate(target_len);
+    } else {
+        while ids.len() < target_len {
+            ids.push(*next_id);
+            *next_id += 1;
+        }
+    }
+    true
+}
+
+#[component]
+fn ObjectListField(props: &ObjectListFieldProps) -> Html {
+    let translate = use_translation();
+    let next_id = use_mut_ref(|| 0_u64);
+    let row_ids = use_state(|| {
+        let mut ids = Vec::with_capacity(props.items.len());
+        let mut counter = 0_u64;
+        for _ in 0..props.items.len() {
+            ids.push(counter);
+            counter += 1;
+        }
+        *next_id.borrow_mut() = counter;
+        ids
+    });
+
+    {
+        let row_ids = row_ids.clone();
+        let next_id = next_id.clone();
+        use_effect_with(props.items.len(), move |&len| {
+            let mut next = (*row_ids).clone();
+            let mut counter = *next_id.borrow();
+            if sync_row_ids(&mut next, &mut counter, len) {
+                *next_id.borrow_mut() = counter;
+                row_ids.set(next);
+            }
+            || ()
+        });
+    }
+
+    let current_items = &props.items;
+    let required = props.field.required;
+    let can_add = props.max_items.is_none_or(|max| current_items.len() < max);
+    let effective_row_ids: Vec<u64> = if row_ids.len() == current_items.len() {
+        (*row_ids).clone()
+    } else {
+        let mut next = (*row_ids).clone();
+        let mut counter = *next_id.borrow();
+        sync_row_ids(&mut next, &mut counter, current_items.len());
+        next
+    };
+
+    let on_add = {
+        let items = current_items.clone();
+        let setter = props.on_change.clone();
+        let item_kind = props.item.clone();
+        let row_ids = row_ids.clone();
+        let next_id = next_id.clone();
+        Callback::from(move |_: String| {
+            let mut next_rows = (*row_ids).clone();
+            let mut counter = *next_id.borrow();
+            sync_row_ids(&mut next_rows, &mut counter, items.len());
+            next_rows.push(counter);
+            *next_id.borrow_mut() = counter + 1;
+            row_ids.set(next_rows);
+
+            let mut next = items.clone();
+            next.push(default_object_item(&item_kind));
+            emit_object_items(&setter, required, next);
+        })
+    };
+
+    let field = &props.field;
+    let field_id = &props.field_id;
+    let item = &props.item;
+    let setter = &props.on_change;
+    let item_path_str = item_path(&field.path);
+    let map_item_errors: Vec<String> = if matches!(item, ObjectItemKind::Map(_)) {
+        let map_wildcard = child_path(&item_path_str, "*");
+        props.all_errors.iter().filter(|err| err.path == map_wildcard).map(|err| err.message.clone()).collect()
+    } else {
+        Vec::new()
+    };
+
+    html! {
+        <div class="tp__schema-form__field tp__schema-form__object-list">
+            { field_label(field, field_id) }
+            if let Some(description) = field.description.as_ref() {
+                <p class="tp__schema-form__hint">{ description.clone() }</p>
+            }
+            if current_items.is_empty() {
+                <div class="tp__schema-form__object-list-empty">{ translate.t("LABEL.PLUGIN_SCHEMA_EMPTY_LIST") }</div>
+            } else {
+                <div class="tp__schema-form__object-list-items">
+                    { for current_items.iter().enumerate().map(|(index, entry)| {
+                        let row_id = effective_row_ids.get(index).copied().unwrap_or(index as u64);
+                        let summary = object_item_summary(item, entry, index);
+                        let item_scope = if props.scope.is_empty() {
+                            format!("item_{row_id}")
+                        } else {
+                            format!("{}_{row_id}", props.scope)
+                        };
+                        let on_move_up = (index > 0).then(|| {
+                            let items = current_items.clone();
+                            let setter = setter.clone();
+                            let row_ids = row_ids.clone();
+                            Callback::from(move |_: (String, MouseEvent)| {
+                                let mut next_rows = (*row_ids).clone();
+                                if index < next_rows.len() {
+                                    next_rows.swap(index - 1, index);
+                                    row_ids.set(next_rows);
+                                }
+                                let mut next = items.clone();
+                                next.swap(index - 1, index);
+                                emit_object_items(&setter, required, next);
+                            })
+                        });
+                        let on_move_down = (index + 1 < current_items.len()).then(|| {
+                            let items = current_items.clone();
+                            let setter = setter.clone();
+                            let row_ids = row_ids.clone();
+                            Callback::from(move |_: (String, MouseEvent)| {
+                                let mut next_rows = (*row_ids).clone();
+                                if index + 1 < next_rows.len() {
+                                    next_rows.swap(index, index + 1);
+                                    row_ids.set(next_rows);
+                                }
+                                let mut next = items.clone();
+                                next.swap(index, index + 1);
+                                emit_object_items(&setter, required, next);
+                            })
+                        });
+                        let on_remove = {
+                            let items = current_items.clone();
+                            let setter = setter.clone();
+                            let row_ids = row_ids.clone();
+                            Callback::from(move |_: (String, MouseEvent)| {
+                                let mut next_rows = (*row_ids).clone();
+                                if index < next_rows.len() {
+                                    next_rows.remove(index);
+                                    row_ids.set(next_rows);
+                                }
+                                let mut next = items.clone();
+                                if index < next.len() {
+                                    next.remove(index);
+                                }
+                                emit_object_items(&setter, required, next);
+                            })
+                        };
+                        let on_item_change = {
+                            let items = current_items.clone();
+                            let setter = setter.clone();
+                            Callback::from(move |updated: Value| {
+                                let mut next = items.clone();
+                                if index < next.len() {
+                                    next[index] = updated;
+                                }
+                                emit_object_items(&setter, required, next);
+                            })
+                        };
+                        let header = html! {
+                            <div class="tp__schema-form__item-header">
+                                <span class="tp__schema-form__item-title">{ summary.clone() }</span>
+                                <div class="tp__schema-form__item-actions">
+                                    if let Some(move_up) = on_move_up {
+                                        <IconButton name={format!("{field_id}_up_{row_id}")} icon="ArrowUp"
+                                            hint={translate.t("LABEL.MOVE_UP")}
+                                            aria_label={Some(format!("{} {summary}", translate.t("LABEL.MOVE_UP")))}
+                                            onclick={move_up} />
+                                    }
+                                    if let Some(move_down) = on_move_down {
+                                        <IconButton name={format!("{field_id}_down_{row_id}")} icon="ArrowDown"
+                                            hint={translate.t("LABEL.MOVE_DOWN")}
+                                            aria_label={Some(format!("{} {summary}", translate.t("LABEL.MOVE_DOWN")))}
+                                            onclick={move_down} />
+                                    }
+                                    <IconButton name={format!("{field_id}_del_{row_id}")} icon="Delete"
+                                        hint={translate.t("LABEL.DELETE")}
+                                        aria_label={Some(format!("{} {summary}", translate.t("LABEL.DELETE")))}
+                                        onclick={on_remove} />
+                                </div>
+                            </div>
+                        };
+                        let item_body = match item {
+                            ObjectItemKind::Structured { fields, columns } => {
+                                let item_ctx = FormContext {
+                                    value: entry,
+                                    secrets: &props.secrets,
+                                    errors: &props.all_errors,
+                                    plugin_id: props.plugin_id.as_deref(),
+                                    input_draft: props.input_draft.as_ref(),
+                                    host_inputs: &props.host_inputs,
+                                    host_targets: &props.host_targets,
+                                    scope: item_scope.clone(),
+                                    on_change: &on_item_change,
+                                };
+                                render_fields(&item_ctx, fields, *columns)
+                            }
+                            ObjectItemKind::Map(value_kind) => {
+                                let item_dom_id = field_dom_id(&format!("{item_scope}_{item_path_str}"));
+                                let on_map_change = Callback::from(move |updated: Option<Value>| {
+                                    on_item_change.emit(updated.unwrap_or_else(|| Value::Object(Map::new())));
+                                });
+                                html! {
+                                    <ObjectMapField key={item_dom_id.clone()}
+                                        label={None}
+                                        description={None}
+                                        help_url={None}
+                                        field_id={item_dom_id.clone()}
+                                        path={item_path_str.clone()}
+                                        value_kind={*value_kind}
+                                        required={true}
+                                        value={Some(entry.clone())}
+                                        errors={map_item_errors.clone()}
+                                        on_change={on_map_change} />
+                                }
+                            }
+                        };
+                        html! {
+                            <div key={row_id} class="tp__schema-form__object-list-item">
+                                <CollapsePanel expanded={true} title_content={Some(header)}>
+                                    { item_body }
+                                </CollapsePanel>
+                            </div>
+                        }
+                    }) }
+                </div>
+            }
+            <div class="tp__schema-form__object-list-toolbar">
+                <TextButton name={format!("{field_id}_add_item")} icon="Add"
+                    title={translate.t("LABEL.PLUGIN_SCHEMA_ADD_ITEM")}
+                    disabled={!can_add} onclick={on_add} />
+            </div>
+            { render_errors(&props.errors) }
+        </div>
+    }
+}
+
 fn render_field(ctx: &FormContext<'_>, field: &FieldModel) -> Html {
     let errors = errors_for(ctx.errors, &field.path);
+    let field_id = ctx.dom_id(&field.path);
     if let Some(rpc_name) = &field.options_rpc {
-        let value = value_at(ctx.value, &field.keys).cloned();
+        let value = ctx.effective(field).cloned();
         return html! {
-            <OptionsRpcField key={field.path.clone()} field={Rc::new(field.clone())}
+            <OptionsRpcField key={field_id.clone()} field_id={field_id.clone()} field={Rc::new(field.clone())}
                 value={value} errors={errors} rpc_name={rpc_name.clone()}
                 plugin_id={ctx.plugin_id.map(str::to_owned)}
                 input_draft={ctx.input_draft.cloned()}
@@ -1574,8 +2557,8 @@ fn render_field(ctx: &FormContext<'_>, field: &FieldModel) -> Html {
     }
     if field.widget == Widget::Duration {
         return html! {
-            <DurationField key={field.path.clone()} field={Rc::new(field.clone())}
-                value={value_at(ctx.value, &field.keys).filter(|v| !v.is_null()).or(field.default.as_ref()).cloned()}
+            <DurationField key={field_id.clone()} field_id={field_id.clone()} field={Rc::new(field.clone())}
+                value={ctx.effective(field).cloned()}
                 errors={errors} on_change={ctx.setter(field)} />
         };
     }
@@ -1586,10 +2569,14 @@ fn render_field(ctx: &FormContext<'_>, field: &FieldModel) -> Html {
         FieldKind::Text { .. } => render_text(ctx, field, &errors),
         FieldKind::Secret => {
             let value = value_at(ctx.value, &field.keys).cloned();
-            let is_set = secret_is_set(ctx.secrets, &field.path, value.as_ref());
+            let is_set = if ctx.scope.is_empty() {
+                secret_is_set(ctx.secrets, &field.path, value.as_ref())
+            } else {
+                value.as_ref().and_then(Value::as_str).is_some_and(|text| !text.is_empty())
+            };
             html! {
-                <SecretField key={field.path.clone()} field={Rc::new(field.clone())} value={value} is_set={is_set}
-                    errors={errors} on_change={ctx.setter(field)} />
+                <SecretField key={field_id.clone()} field_id={field_id.clone()} field={Rc::new(field.clone())} value={value}
+                    is_set={is_set} errors={errors} on_change={ctx.setter(field)} />
             }
         }
         FieldKind::Integer { min, max, .. } => render_integer(ctx, field, (*min, *max), &errors),
@@ -1599,7 +2586,7 @@ fn render_field(ctx: &FormContext<'_>, field: &FieldModel) -> Html {
             let current = ctx.effective(field).and_then(Value::as_bool).unwrap_or(false);
             html! {
                 <div class="tp__schema-form__field tp__schema-form__field--inline">
-                    { field_label(field, &field_dom_id(&field.path)) }
+                    { field_label(field, &field_id) }
                     <ToggleSwitch value={current} aria_label={Some(field.label().to_owned())}
                         on_change={Callback::from(move |on: bool| setter.emit(Some(Value::Bool(on))))} />
                     { render_errors(&errors) }
@@ -1611,9 +2598,47 @@ fn render_field(ctx: &FormContext<'_>, field: &FieldModel) -> Html {
         FieldKind::List { element, unique, max_items } => {
             render_list(ctx, field, *element, (*unique, *max_items), &errors)
         }
+        FieldKind::ObjectList { item, max_items } => {
+            let items: Vec<Value> = ctx.effective(field).and_then(Value::as_array).cloned().unwrap_or_default();
+            html! {
+                <ObjectListField
+                    key={field_id.clone()}
+                    field={Rc::new(field.clone())}
+                    field_id={field_id.clone()}
+                    scope={ctx.scope.clone()}
+                    item={item.clone()}
+                    max_items={*max_items}
+                    items={items}
+                    secrets={ctx.secrets.to_vec()}
+                    all_errors={ctx.errors.to_vec()}
+                    errors={errors}
+                    plugin_id={ctx.plugin_id.map(str::to_owned)}
+                    input_draft={ctx.input_draft.cloned()}
+                    host_inputs={ctx.host_inputs.to_vec()}
+                    host_targets={ctx.host_targets.to_vec()}
+                    on_change={ctx.setter(field)}
+                />
+            }
+        }
+        FieldKind::ObjectMap { value_kind } => {
+            let value = ctx.effective(field).cloned();
+            html! {
+                <ObjectMapField key={field_id.clone()}
+                    label={Some(field.label().to_owned())}
+                    description={field.description.clone()}
+                    help_url={field.help_url.clone()}
+                    field_id={field_id.clone()}
+                    path={field.path.clone()}
+                    value_kind={*value_kind}
+                    required={field.required}
+                    value={value}
+                    errors={errors}
+                    on_change={ctx.setter(field)} />
+            }
+        }
         FieldKind::Group { fields, columns, collapsed } => html! {
-            <Accordion default_panel={(!collapsed).then(|| field.path.clone())}>
-                <AccordionPanel id={field.path.clone()} title={field.label().to_owned()}>
+            <Accordion default_panel={(!collapsed).then(|| field_id.clone())}>
+                <AccordionPanel id={field_id} title={field.label().to_owned()}>
                     if let Some(description) = field.description.as_ref() {
                         <p class="tp__schema-form__hint">{ description.clone() }</p>
                     }
@@ -1628,6 +2653,28 @@ fn render_field(ctx: &FormContext<'_>, field: &FieldModel) -> Html {
 #[component]
 pub fn SchemaForm(props: &SchemaFormProps) -> Html {
     let translate = use_translation();
+    let config_ctx = use_context::<ConfigContext>();
+    let (host_inputs, host_targets) = config_ctx.as_ref().and_then(|ctx| ctx.config.as_ref()).map_or_else(
+        || (Vec::new(), Vec::new()),
+        |cfg| {
+            let inputs = cfg
+                .sources
+                .inputs
+                .iter()
+                .map(|input| input.name.to_string())
+                .filter(|name| !name.is_empty())
+                .collect::<Vec<_>>();
+            let targets = cfg
+                .sources
+                .sources
+                .iter()
+                .flat_map(|source| source.targets.iter())
+                .map(|target| target.name.clone())
+                .filter(|name| !name.is_empty())
+                .collect::<Vec<_>>();
+            (inputs, targets)
+        },
+    );
     let model = analyze_schema(&props.schema);
 
     match model {
@@ -1643,6 +2690,9 @@ pub fn SchemaForm(props: &SchemaFormProps) -> Html {
                 errors: &props.errors,
                 plugin_id: props.plugin_id.as_deref(),
                 input_draft: props.input_draft.as_ref(),
+                host_inputs: &host_inputs,
+                host_targets: &host_targets,
+                scope: String::new(),
                 on_change: &props.on_change,
             };
             let loose = unmatched_errors(&model, &props.errors);
@@ -1766,10 +2816,14 @@ mod tests {
     }
 
     #[test]
-    fn arrays_of_objects_and_arrays_are_unsupported() {
+    fn arrays_of_arrays_are_unsupported_while_arrays_of_objects_are_supported() {
         let objects = json!({"type": "object", "properties": {
             "servers": {"type": "array", "items": {"type": "object", "properties": {"k": {"type": "string"}}}}}});
-        assert_eq!(unsupported(&objects), "array of objects");
+        let model = analyze_schema(&objects).expect("array of objects should be supported");
+        assert!(matches!(
+            field(&model, "servers").kind,
+            FieldKind::ObjectList { item: ObjectItemKind::Structured { .. }, .. }
+        ));
         let nested = json!({"type": "object", "properties": {"m": {"type": "array", "items": {"type": "array"}}}});
         assert_eq!(unsupported(&nested), "array of arrays");
     }
@@ -2067,11 +3121,50 @@ mod tests {
     }
 
     #[test]
+    fn display_text_renders_absent_and_null_as_empty() {
+        assert_eq!(display_text(Some(&Value::Null)), "");
+        assert_eq!(display_text(None), "");
+        assert_eq!(display_text(Some(&json!("x"))), "x");
+        assert_eq!(display_text(Some(&json!(5))), "5");
+    }
+
+    #[test]
     fn enum_values_must_be_scalars() {
         let schema = json!({"type": "object", "properties": {"m": {"enum": [{"a": 1}]}}});
         assert_eq!(unsupported(&schema), "enum of non-scalar values");
         let empty = json!({"type": "object", "properties": {"m": {"enum": []}}});
         assert_eq!(unsupported(&empty), "enum of non-scalar values");
+        let null_only = json!({"type": "object", "properties": {"m": {"enum": [null]}}});
+        assert_eq!(unsupported(&null_only), "enum of non-scalar values");
+    }
+
+    #[test]
+    fn nullable_enum_accepts_null_option_and_parses_matchday_schema() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "channel_kind": {
+                    "type": ["string", "null"],
+                    "enum": ["team", "event", null],
+                    "default": null
+                }
+            }
+        });
+        let model = analyze_schema(&schema).expect("nullable enum should be supported");
+        let kind_field = field(&model, "channel_kind");
+        assert!(kind_field.nullable);
+        assert_eq!(
+            kind_field.kind,
+            FieldKind::Enum {
+                values: vec![json!("team"), json!("event"), json!(null)],
+                labels: vec!["team".into(), "event".into(), "null".into()],
+            }
+        );
+
+        let matchday_schema: Value =
+            serde_json::from_str(include_str!("../../../../../plugins/integrations/matchday/config-schema.json"))
+                .expect("matchday config schema should be valid JSON");
+        analyze_schema(&matchday_schema).expect("matchday config schema should be renderable");
     }
 
     #[test]
@@ -2133,5 +3226,163 @@ mod tests {
         let orig = Some(json!("hunter2"));
         assert_eq!(secret_after_input("", orig.as_ref()), orig);
         assert_eq!(secret_after_input("new_pass", orig.as_ref()), Some(json!("new_pass")));
+    }
+
+    #[test]
+    fn arrays_of_objects_prefill_item_defaults_and_route_errors() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "sources": {
+                    "type": "array",
+                    "maxItems": 4,
+                    "items": {
+                        "type": "object",
+                        "columns": 2,
+                        "properties": {
+                            "name": {"type": "string"},
+                            "enabled": {"type": "boolean", "default": true},
+                            "rules": {
+                                "type": "array",
+                                "items": {"type": "object"}
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        let model = analyze_schema(&schema).expect("supported");
+        let FieldKind::ObjectList { item: ObjectItemKind::Structured { fields, columns }, max_items } =
+            &field(&model, "sources").kind
+        else {
+            panic!("expected structured object list");
+        };
+        assert_eq!(*columns, 2);
+        assert_eq!(*max_items, Some(4));
+        assert_eq!(fields[0].keys, ["name"]);
+        assert_eq!(fields[0].path, "sources[].name");
+        assert!(matches!(fields[2].kind, FieldKind::ObjectList { item: ObjectItemKind::Map(MapValueKind::Json), .. }));
+
+        let filled = prefill_defaults(&schema, &json!({"sources": [{"name": "primary"}]}));
+        assert_eq!(filled, json!({"sources": [{"name": "primary", "enabled": true}]}));
+
+        let FieldKind::ObjectList { item, .. } = &field(&model, "sources").kind else {
+            panic!("expected object list");
+        };
+        let blank_item = default_object_item(item);
+        assert_eq!(blank_item, json!({"enabled": true}));
+
+        let errors = vec![
+            PluginFieldErrorDto { path: "sources[].name".into(), message: "required".into() },
+            PluginFieldErrorDto { path: "sources[]".into(), message: "invalid item".into() },
+            PluginFieldErrorDto { path: "unknown".into(), message: "other".into() },
+        ];
+        assert_eq!(errors_for(&errors, "sources[].name"), vec!["required".to_owned()]);
+        assert_eq!(errors_for(&errors, "sources"), vec!["invalid item".to_owned()]);
+        let loose = unmatched_errors(&model, &errors);
+        assert_eq!(loose.iter().map(|e| e.path.as_str()).collect::<Vec<_>>(), vec!["unknown"]);
+    }
+
+    #[test]
+    fn dynamic_object_maps_handle_scalar_list_and_json_additional_properties() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "durations": {"type": "object", "additionalProperties": {"type": "integer"}},
+                "keywords": {"type": "object", "additionalProperties": {"type": "array", "items": {"type": "string"}}},
+                "extra": {"type": "object"},
+                "sealed": {"type": "object", "additionalProperties": false}
+            }
+        });
+        let valid_only = json!({
+            "type": "object",
+            "properties": {
+                "durations": schema["properties"]["durations"],
+                "keywords": schema["properties"]["keywords"],
+                "extra": schema["properties"]["extra"]
+            }
+        });
+        let model = analyze_schema(&valid_only).expect("supported");
+        assert_eq!(
+            field(&model, "durations").kind,
+            FieldKind::ObjectMap { value_kind: MapValueKind::Scalar(ScalarKind::Integer) }
+        );
+        assert_eq!(
+            field(&model, "keywords").kind,
+            FieldKind::ObjectMap { value_kind: MapValueKind::List(ScalarKind::Text) }
+        );
+        assert_eq!(field(&model, "extra").kind, FieldKind::ObjectMap { value_kind: MapValueKind::Json });
+
+        let sealed_only = json!({
+            "type": "object",
+            "properties": {
+                "sealed": schema["properties"]["sealed"]
+            }
+        });
+        assert_eq!(unsupported(&sealed_only), "object without properties");
+
+        let errors = vec![PluginFieldErrorDto { path: "durations.*".into(), message: "must be >= 1".into() }];
+        assert_eq!(errors_for(&errors, "durations"), vec!["must be >= 1".to_owned()]);
+        assert_eq!(unmatched_errors(&model, &errors), Vec::<&PluginFieldErrorDto>::new());
+    }
+
+    #[test]
+    fn sync_row_ids_preserves_existing_ids_when_growing_or_shrinking() {
+        let mut ids = vec![10, 20];
+        let mut next = 21;
+        assert!(!sync_row_ids(&mut ids, &mut next, 2));
+        assert!(sync_row_ids(&mut ids, &mut next, 4));
+        assert_eq!(ids, vec![10, 20, 21, 22]);
+        assert_eq!(next, 23);
+        assert!(sync_row_ids(&mut ids, &mut next, 1));
+        assert_eq!(ids, vec![10]);
+    }
+
+    #[test]
+    fn x_options_examples_and_host_options_reach_field_model() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "tags": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "x-options": [
+                        {"value": "alpha", "label": "Alpha League"},
+                        {"value": "beta", "label": "Beta League"}
+                    ]
+                },
+                "fallback_ex": {
+                    "type": "string",
+                    "examples": ["one", "two"],
+                    "enumLabels": {"two": "Two"}
+                },
+                "source_input": {
+                    "type": "string",
+                    "x-host-options": "inputs"
+                },
+                "source_target": {
+                    "type": "string",
+                    "x-host-options": "targets",
+                    "x-options-custom": true
+                }
+            }
+        });
+        let model = analyze_schema(&schema).expect("supported");
+        let tags = field(&model, "tags");
+        assert_eq!(tags.suggestions.len(), 2);
+        assert_eq!(tags.suggestions[0].label, "Alpha League");
+
+        let ex = field(&model, "fallback_ex");
+        assert_eq!(ex.suggestions[0], ParsedRpcOption { value: "one".into(), label: "one".into() });
+        assert_eq!(ex.suggestions[1], ParsedRpcOption { value: "two".into(), label: "Two".into() });
+        assert!(ex.allow_custom);
+
+        let inp = field(&model, "source_input");
+        assert_eq!(inp.host_options, Some(HostOptionsKind::Inputs));
+        assert!(!inp.allow_custom);
+
+        let tgt = field(&model, "source_target");
+        assert_eq!(tgt.host_options, Some(HostOptionsKind::Targets));
+        assert!(tgt.allow_custom);
     }
 }

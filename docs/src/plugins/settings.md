@@ -73,8 +73,10 @@ Use `properties` for every field. Keep one flat object or a small nested one, as
 `SchemaForm` (`frontend/src/app/components/plugins/schema_form.rs`) renders the plugin's settings and its input and
 output forms. Fields appear in the order the schema lists them. A string is a text box (`format: email`, `uri` and
 `date` use the browser's matching input), an integer or number a number box, a boolean a switch, an `enum` a select,
-an array of scalars a tag list, an array whose `items` is an `enum` a multi-select, and an object a collapsible group,
-which may hold further groups. An array of objects or of arrays is not rendered.
+an array of scalars a tag list, an array whose `items` is an `enum` a multi-select, an array of objects repeatable
+collapsible item panels (with add, remove, and reorder controls), an object with fixed `properties` a collapsible
+group (which may hold further groups), and an object without fixed `properties` (with scalar, tag-list, or untyped
+`additionalProperties`) a dynamic key/value map or JSON object editor. An array of arrays is not rendered.
 
 A schema can add UI hints. The validator ignores them, so they never change what is valid:
 
@@ -92,6 +94,9 @@ A schema can add UI hints. The validator ignores them, so they never change what
 | `row: true` | any field | The field takes a row of its own in a multi-column layout. |
 | `collapsed: true` | a group | The group starts collapsed. |
 | `patternMessage` | string with `pattern` | The error shown when the pattern does not match. |
+| `x-options` / `examples` | string, array of strings | Adds a searchable picker (or multi-select picker alongside tags) with optional `{value, label}` entries. |
+| `x-host-options` | string, array of strings | Populates picker options from host config (`inputs` or `targets`). |
+| `x-options-custom` | string with `x-options`/`x-host-options` | When `true`, shows an extra text box below the select so unlisted custom values stay editable. |
 
 A widget that does not fit the field's type is ignored, and so is a slider without both bounds.
 

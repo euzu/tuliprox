@@ -1,7 +1,7 @@
 use crate::model::{
     user_command::UserCommand, ActiveUserConnectionChange, ConfigType, LibraryScanProgressEvent, PermissionSet,
-    PlaylistUpdateProgressEvent, PlaylistUpdateRunStateEvent, QueueRevision, RecordingTaskDto, RoleSet, StatusCheck,
-    StreamMeterEntry, SystemInfo,
+    PlaylistUpdateProgressEvent, PlaylistUpdateRunStateEvent, PluginImportProgressEvent, QueueRevision,
+    RecordingTaskDto, RoleSet, StatusCheck, StreamMeterEntry, SystemInfo,
 };
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
@@ -138,6 +138,8 @@ pub enum ProtocolMessage {
     RecordingWsError {
         code: String,
     },
+    /// Progress update of a plugin upload, download, validation, compilation, or install.
+    PluginImportProgressResponse(PluginImportProgressEvent),
 }
 
 impl ProtocolMessage {

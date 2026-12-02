@@ -135,7 +135,7 @@ characters dropped (newlines are kept) and is cut at 300 characters. Toasts are 
 then one every 2 seconds. A toast over the limit is dropped (`frontend/src/services/toastr_service.rs`).
 
 The frame reports its height with `resize`. The parent clamps the value to 80 to 2000 CSS pixels. A frame starts at
-200 pixels. The theme tokens the frame receives are a fixed list of 22 CSS custom properties, not the whole computed
+200 pixels. The theme tokens the frame receives are a fixed list of 41 CSS custom properties, not the whole computed
 style (`THEME_TOKENS` in `plugin_frame.rs`).
 
 ## Localisation

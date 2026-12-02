@@ -5,25 +5,30 @@ use crate::{
     app::components::{
         input::Input,
         plugins::{
-            marketplace_sources::MarketplaceSources, plugin_category::category_label, plugin_upload::PluginUpload,
+            marketplace_sources::MarketplaceSources,
+            plugin_category::category_label,
+            plugin_import_progress::{
+                use_plugin_import_progress, ImportActivityPhase, ImportProgressState, ImportWorkflow,
+                PluginImportProgress,
+            },
+            plugin_upload::PluginUpload,
         },
-        Card, Chip, DropDownOption, DropDownSelection, LoadingIndicator, NoContent, RadioButtonGroup, Select,
-        TextButton,
+        Card, Chip, DropDownOption, DropDownSelection, LoadingIndicator, NoContent, ProgressSize, RadioButtonGroup,
+        Select, TextButton,
     },
     hooks::use_service_context,
-    i18n::{use_translation, YewI18n},
-    services::PluginActionError,
+    i18n::use_translation,
+    services::{next_plugin_progress_id, PluginActionError},
 };
 use gloo_timers::future::TimeoutFuture;
 use shared::model::{
     MarketplaceDto, MarketplaceInstallDto, MarketplacePluginDto, MarketplaceQueryDto, MarketplaceReleaseDto,
-    PluginRepositoryInfoDto, PluginUploadReviewDto,
+    PluginImportPhase, PluginRepositoryInfoDto, PluginUploadReviewDto,
 };
 use std::{cell::RefCell, rc::Rc};
 use web_sys::KeyboardEvent;
 use yew::{
-    classes, component, html, platform::spawn_local, use_effect_with, use_mut_ref, use_state, Callback, Event, Html,
-    Properties,
+    component, html, platform::spawn_local, use_effect_with, use_mut_ref, use_state, Callback, Html, Properties,
 };
 
 /// How long the search waits after the last keystroke before it asks the server.
@@ -62,39 +67,15 @@ struct PluginCardProps {
     plugin: MarketplacePluginDto,
     can_write: bool,
     busy: bool,
+    installing_progress: Option<ImportProgressState>,
     /// Source id, plugin id and release version to install.
     on_install: Callback<(String, String, String)>,
 }
 
-fn render_release(
-    translate: &YewI18n,
-    plugin: &MarketplacePluginDto,
-    release: &MarketplaceReleaseDto,
-    selected: bool,
-    on_pick: &Callback<String>,
-) -> Html {
-    let pick = {
-        let on_pick = on_pick.clone();
-        let version = release.version.clone();
-        Callback::from(move |_: Event| on_pick.emit(version.clone()))
-    };
-    html! {
-        <li key={release.version.clone()}
-            class={classes!("tp__plugins__release", (!release.compatible).then_some("tp__plugins__release--incompatible"))}>
-            <label>
-                <input type="radio" name={format!("release-{}-{}", plugin.source, plugin.id)}
-                    checked={selected} disabled={!release.compatible} onchange={pick} />
-                { " " }<strong>{ release.version.clone() }</strong>
-                if let Some(published) = release.published.as_ref() {
-                    <span class="tp__plugins__muted">{ format!(" ({published})") }</span>
-                }
-            </label>
-            if !release.compatible {
-                <span class="tp__plugins__release-reason tp__input-error">
-                    { release.incompatible_reason.clone().unwrap_or_else(|| translate.t("LABEL.PLUGIN_MARKETPLACE_INCOMPATIBLE")) }
-                </span>
-            }
-        </li>
+fn release_option_label(release: &MarketplaceReleaseDto) -> String {
+    match release.published.as_ref() {
+        Some(published) => format!("{} ({published})", release.version),
+        None => release.version.clone(),
     }
 }
 
@@ -105,9 +86,24 @@ fn MarketplacePluginCard(props: &PluginCardProps) -> Html {
     let chosen = use_state(|| None::<String>);
     let plugin = &props.plugin;
     let selected = effective_release(&plugin.releases, chosen.as_deref());
+    let release_options = Rc::new(plugin.releases.iter().map(|release| release.version.clone()).collect::<Vec<_>>());
+    let release_labels = Rc::new(plugin.releases.iter().map(release_option_label).collect::<Vec<_>>());
+    let disabled_releases = Rc::new(
+        plugin
+            .releases
+            .iter()
+            .filter(|release| !release.compatible)
+            .map(|release| release.version.clone())
+            .collect::<Vec<_>>(),
+    );
+    let selected_release = Rc::new(selected.map(|release| vec![release.version.clone()]).unwrap_or_default());
     let on_pick = {
         let chosen = chosen.clone();
-        Callback::from(move |version: String| chosen.set(Some(version)))
+        Callback::from(move |picked: Rc<Vec<String>>| {
+            if let Some(version) = picked.first() {
+                chosen.set(Some(version.clone()));
+            }
+        })
     };
     let install = {
         let on_install = props.on_install.clone();
@@ -167,12 +163,19 @@ fn MarketplacePluginCard(props: &PluginCardProps) -> Html {
                 <p class="tp__plugins__muted">{ translate.t("MESSAGES.PLUGIN_MARKETPLACE_NO_RELEASES") }</p>
             } else {
                 <h4>{ translate.t("LABEL.PLUGIN_MARKETPLACE_RELEASES") }</h4>
-                <ul class="tp__plugins__releases">
-                    { for plugin.releases.iter().map(|release| {
-                        let is_selected = selected.is_some_and(|picked| picked.version == release.version);
-                        render_release(&translate, plugin, release, is_selected, &on_pick)
-                    }) }
-                </ul>
+                <RadioButtonGroup
+                    options={release_options}
+                    labels={Some(release_labels)}
+                    disabled_options={(!disabled_releases.is_empty()).then_some(disabled_releases)}
+                    selected={selected_release}
+                    wrap={true}
+                    on_select={on_pick}
+                />
+                { for plugin.releases.iter().filter(|release| !release.compatible).map(|release| html! {
+                    <span key={release.version.clone()} class="tp__plugins__release-reason tp__input-error">
+                        { format!("{}: {}", release.version, release.incompatible_reason.clone().unwrap_or_else(|| translate.t("LABEL.PLUGIN_MARKETPLACE_INCOMPATIBLE"))) }
+                    </span>
+                }) }
             }
             if let Some(release) = selected {
                 <div class="tp__plugins__release-details">
@@ -202,6 +205,9 @@ fn MarketplacePluginCard(props: &PluginCardProps) -> Html {
                         onclick={install}
                     />
                 </div>
+                if let Some(progress) = props.installing_progress.as_ref() {
+                    <PluginImportProgress state={progress.clone()} size={ProgressSize::Small} />
+                }
             }
         </Card>
     }
@@ -250,7 +256,8 @@ pub fn MarketplaceView(props: &MarketplaceViewProps) -> Html {
     let search = use_state(|| None::<String>);
     let category = use_state(|| None::<String>);
     let source = use_state(|| None::<String>);
-    let installing = use_state(|| false);
+    let installing_target = use_state(|| None::<(String, String)>);
+    let tracker = use_plugin_import_progress();
     let review = use_state(|| None::<PluginUploadReviewDto>);
     // The plugin just installed (id, name): the admin may enable it from the notice.
     let installed = use_state(|| None::<(String, String)>);
@@ -358,22 +365,36 @@ pub fn MarketplaceView(props: &MarketplaceViewProps) -> Html {
 
     let on_install = {
         let services = services.clone();
-        let installing = installing.clone();
+        let installing_target = installing_target.clone();
+        let tracker = tracker.clone();
         let review = review.clone();
         Callback::from(move |(source, id, version): (String, String, String)| {
-            if *installing {
+            if installing_target.is_some() {
                 return;
             }
-            installing.set(true);
+            let op_id = next_plugin_progress_id();
+            installing_target.set(Some((source.clone(), id.clone())));
+            tracker.start(
+                op_id.clone(),
+                ImportWorkflow::MarketplaceStage,
+                ImportActivityPhase::Server(PluginImportPhase::Downloading),
+                Some(id.clone()),
+            );
             let services = services.clone();
-            let installing = installing.clone();
+            let installing_target = installing_target.clone();
+            let tracker = tracker.clone();
             let review = review.clone();
             spawn_local(async move {
-                match services.plugins.marketplace_install(&MarketplaceInstallDto { source, id, version }).await {
+                match services
+                    .plugins
+                    .marketplace_install_with_operation(&MarketplaceInstallDto { source, id, version }, &op_id)
+                    .await
+                {
                     Ok(dto) => review.set(Some(dto)),
                     Err(err) => services.toastr.error(err.message()),
                 }
-                installing.set(false);
+                tracker.finish(&op_id);
+                installing_target.set(None);
             });
         })
     };
@@ -440,6 +461,9 @@ pub fn MarketplaceView(props: &MarketplaceViewProps) -> Html {
         source.as_deref(),
     );
 
+    let active_progress = tracker.current();
+    let is_installing = installing_target.is_some();
+
     let results = if let Some(message) = error.as_ref() {
         html! {
             <div class="tp__plugins__error tp__input-error" role="alert">
@@ -451,14 +475,22 @@ pub fn MarketplaceView(props: &MarketplaceViewProps) -> Html {
             html! { <NoContent text={translate.t("MESSAGES.PLUGIN_MARKETPLACE_EMPTY")} /> }
         } else {
             html! {
-                <>{ for data.plugins.iter().map(|plugin| html! {
-                    <MarketplacePluginCard
-                        key={format!("{}/{}", plugin.source, plugin.id)}
-                        plugin={plugin.clone()}
-                        can_write={props.can_write}
-                        busy={*installing}
-                        on_install={on_install.clone()}
-                    />
+                <>{ for data.plugins.iter().map(|plugin| {
+                    let card_progress = (*installing_target)
+                        .as_ref()
+                        .is_some_and(|(s, p)| s == &plugin.source && p == &plugin.id)
+                        .then(|| active_progress.clone())
+                        .flatten();
+                    html! {
+                        <MarketplacePluginCard
+                            key={format!("{}/{}", plugin.source, plugin.id)}
+                            plugin={plugin.clone()}
+                            can_write={props.can_write}
+                            busy={is_installing}
+                            installing_progress={card_progress}
+                            on_install={on_install.clone()}
+                        />
+                    }
                 }) }</>
             }
         }
@@ -495,7 +527,7 @@ pub fn MarketplaceView(props: &MarketplaceViewProps) -> Html {
                 <RadioButtonGroup options={category_ids} labels={Some(category_labels)} selected={category_selected}
                     on_select={on_category} wrap={true} />
             </div>
-            <LoadingIndicator loading={*loading || *installing} />
+            <LoadingIndicator loading={*loading || is_installing} />
             if let Some((_, name)) = (*installed).clone().filter(|_| props.can_write) {
                 <div class="tp__plugins__update" role="status">
                     <strong>{ format!("{}: {name}", translate.t("MESSAGES.PLUGIN_INSTALLED")) }</strong>

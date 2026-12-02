@@ -228,10 +228,11 @@ schedules:
     task: refresh-schedules
 ```
 
-`concurrency: skip` drops a new run while one is still going. A manual run is
-`POST /api/v1/plugins/matchday/tasks/refresh-schedules/run`; the plugin's task list is
-`GET /api/v1/plugins/matchday/tasks`. Run it after changing leagues, because the cached schedules of a new league are
-empty until the next run. See [Schedules](../configuration/config.md#4-schedules-schedules).
+`concurrency: skip` drops a new run while one is still going. In the Web UI, you can schedule the task under
+**Config -> Schedules** (**Plugin task** -> `matchday` / `refresh-schedules`) and run it immediately on **Plugins -> Tasks ->
+Run now**. Over HTTP, a manual run is `POST /api/v1/plugins/matchday/tasks/refresh-schedules/run` and the plugin's
+task list is `GET /api/v1/plugins/matchday/tasks`. Run it after changing leagues, because the cached schedules of a new
+league are empty until the next run. See [Schedules](../configuration/config.md#4-schedules-schedules).
 
 ### 5. First run
 

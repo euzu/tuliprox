@@ -830,7 +830,9 @@
     "SCHEDULES_CONFIG": {
       "SCHEDULE": "Standard cron expression defining when the task runs (e.g. '0 0 8 * * * *').",
       "TARGETS": "List of target playlists to update during a scheduled PlaylistUpdate task.",
-      "TYPE": "The type of task to perform at the scheduled time (e.g. PlaylistUpdate, LibraryScan)."
+      "TYPE": "The type of task to perform at the scheduled time (e.g. PlaylistUpdate, LibraryScan).",
+      "PLUGIN": "Zamanlanmış görevin ait olduğu yüklü eklenti.",
+      "PLUGIN_TASK": "Seçilen eklentinin manifestinde tanımlanan ve zamanlamaya göre çalıştırılan görev."
     },
     "STAGED_INPUT": {
       "HEADERS": "Custom HTTP headers sent when retrieving this staged configuration.",
@@ -2784,7 +2786,20 @@
     "PLAYER_TOOLS": "Oynatıcı araçları",
     "PLAYER_TOOLS_OFF": "Kapalı",
     "PLAYER_TOOLS_READ": "Salt okunur",
-    "PLAYER_TOOLS_WRITE": "Okuma ve Yazma"
+    "PLAYER_TOOLS_WRITE": "Okuma ve Yazma",
+    "PLUGIN_SCHEMA_ADD_ITEM": "Öğe ekle",
+    "PLUGIN_SCHEMA_ADD_ENTRY": "Ekle",
+    "PLUGIN_SCHEMA_EMPTY_LIST": "Henüz öğe eklenmedi.",
+    "PLUGIN_TASK": "Eklenti görevi",
+    "PLUGIN_TASK_RUN": "Şimdi çalıştır",
+    "PLUGIN_SELECT_FILE": "Dosya seç",
+    "PLUGIN_NO_FILE_SELECTED": "Dosya seçilmedi",
+    "PLUGIN_IMPORT_STEP_UPLOAD": "Yükle",
+    "PLUGIN_IMPORT_STEP_DOWNLOAD": "İndir",
+    "PLUGIN_IMPORT_STEP_VALIDATE": "Doğrula",
+    "PLUGIN_IMPORT_STEP_COMPILE": "Derle",
+    "PLUGIN_IMPORT_STEP_INSTALL": "Kur",
+    "PLUGIN_IMPORT_STEP_RELOAD": "Yeniden yükle"
   },
   "MESSAGES": {
     "CLIPBOARD_NOT_SUPPORTED": "Clipboard not supported.\nYour browser or current context does not allow clipboard access.\nPlease use HTTPS or localhost.",
@@ -3196,7 +3211,21 @@
     "PLUGIN_BOOT_REPORT_LOAD_FAILED": "Başlangıç raporu yüklenemedi:",
     "PLUGIN_BOOT_BUDGET_EXCEEDED": "Çalıştırma zaman bütçesinde durduruldu; tamamlanmamış eklentiler bir sonraki başlangıçta yeniden denenecek.",
     "PLUGIN_BOOT_RECOVERED_HINT": "Bu eklentiler başlangıçta önceki sürümlerine geri yüklendi.",
-    "PLUGIN_UPDATES_DISABLED": "Eklenti sistemi etkin değil. Güncellemeleri kullanmak için config.yml dosyasına bir `plugins:` bölümü ekleyin."
+    "PLUGIN_UPDATES_DISABLED": "Eklenti sistemi etkin değil. Güncellemeleri kullanmak için config.yml dosyasına bir `plugins:` bölümü ekleyin.",
+    "PLUGIN_SCHEMA_INVALID_JSON_OBJECT": "Geçerli bir JSON nesnesi girin.",
+    "PLUGIN_TASK_RAN": "Görev tamamlandı",
+    "PLUGIN_TASK_FAILED": "Görev başarısız oldu",
+    "PLUGIN_TASK_NOT_SET": "Hem bir eklenti hem de bir görev seçin.",
+    "PLUGIN_IMPORT_UPLOADING": "Eklenti paketi yükleniyor...",
+    "PLUGIN_IMPORT_DOWNLOADING": "Eklenti paketi indiriliyor...",
+    "PLUGIN_IMPORT_EXTRACTING": "Eklenti paketi açılıyor...",
+    "PLUGIN_IMPORT_VALIDATING": "Bildirim ve izinler doğrulanıyor...",
+    "PLUGIN_IMPORT_COMPILING": "WebAssembly modülü derleniyor (bu biraz sürebilir)...",
+    "PLUGIN_IMPORT_INSTALLING": "Eklenti paketi kuruluyor...",
+    "PLUGIN_IMPORT_RELOADING": "Eklentiler yeniden yükleniyor...",
+    "PLUGIN_IMPORT_READY_FOR_REVIEW": "Paket kontrol edildi, incelemeye hazır",
+    "PLUGIN_IMPORT_FINISHED": "Tamamlandı",
+    "PLUGIN_APPROVING": "Eklenti onaylanıyor..."
   },
   "SETUP": {
     "DESC": {

@@ -15,7 +15,7 @@ use crate::api::model::reload_plugins;
 use crate::api::model::AppState;
 use axum::{
     extract::{DefaultBodyLimit, Path},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::{delete, get, post, put},
     Router,
@@ -26,7 +26,10 @@ use axum::{
     Json,
 };
 #[cfg(feature = "plugins")]
-use shared::model::{PluginApproveDto, PluginUninstallQueryDto, PluginUploadErrorDto};
+use shared::model::{
+    sanitize_progress_id, EventMessage, PluginApproveDto, PluginImportPhase, PluginImportProgressEvent,
+    PluginUninstallQueryDto, PluginUploadErrorDto, HEADER_PROGRESS_ID,
+};
 use std::sync::Arc;
 
 /// The request body cap of an upload (32 MiB, this route only).
@@ -71,23 +74,79 @@ async fn read_package(mut multipart: Multipart) -> Result<Vec<u8>, (StatusCode, 
     }
 }
 
+#[cfg(feature = "plugins")]
+#[derive(Clone)]
+pub(super) struct ImportProgressEmitter {
+    event_manager: Arc<tuliprox_session::EventManager>,
+    operation_id: Option<String>,
+    default_plugin_id: Option<String>,
+}
+
+#[cfg(feature = "plugins")]
+impl ImportProgressEmitter {
+    pub(super) fn from_headers(app_state: &AppState, headers: &HeaderMap, default_plugin_id: Option<&str>) -> Self {
+        let operation_id =
+            headers.get(HEADER_PROGRESS_ID).and_then(|value| value.to_str().ok()).and_then(sanitize_progress_id);
+        Self {
+            event_manager: Arc::clone(&app_state.event_manager),
+            operation_id,
+            default_plugin_id: default_plugin_id.map(str::to_owned),
+        }
+    }
+
+    pub(super) fn callback(&self) -> tuliprox_plugins::ImportProgressCallback {
+        let emitter = self.clone();
+        Arc::new(move |phase, plugin_id, bytes, total_bytes| {
+            emitter.emit(phase, plugin_id, bytes, total_bytes);
+        })
+    }
+
+    pub(super) fn emit(
+        &self,
+        phase: PluginImportPhase,
+        plugin_id: Option<&str>,
+        bytes: Option<u64>,
+        total_bytes: Option<u64>,
+    ) {
+        let resolved_id = plugin_id.map(str::to_owned).or_else(|| self.default_plugin_id.clone());
+        self.event_manager.send_event(EventMessage::PluginImportProgress(PluginImportProgressEvent::new(
+            self.operation_id.clone(),
+            resolved_id,
+            phase,
+            bytes,
+            total_bytes,
+        )));
+    }
+}
+
 /// `POST /api/v1/plugins`: multipart field `file` holding a `.tlpx`. Answers
 /// `200 PluginUploadReviewDto` or `422 PluginUploadErrorDto`; nothing is
 /// installed before `PUT …/approve`.
 #[cfg(feature = "plugins")]
-async fn post_plugin_upload(State(app_state): State<Arc<AppState>>, multipart: Multipart) -> Response {
+async fn post_plugin_upload(
+    State(app_state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    multipart: Multipart,
+) -> Response {
     let Some(plugins) = app_state.plugins.as_ref() else {
         return StatusCode::NOT_FOUND.into_response();
     };
+    let progress = ImportProgressEmitter::from_headers(&app_state, &headers, None);
     // Read the whole body before taking the mutex: a slow upload must not block
     // the other management routes.
     let package = match read_package(multipart).await {
         Ok(package) => package,
-        Err((status, message)) => return error_response(status, message),
+        Err((status, message)) => {
+            progress.emit(PluginImportPhase::Failed, None, None, None);
+            return error_response(status, message);
+        }
     };
     let guard = plugins.install_lock().await;
-    match plugins.api_upload(&guard, package).await {
-        Ok(review) => Json(review).into_response(),
+    match plugins.api_upload_with_progress(&guard, package, Some(progress.callback())).await {
+        Ok(review) => {
+            progress.emit(PluginImportPhase::Completed, Some(&review.id), None, None);
+            Json(review).into_response()
+        }
         Err(rejection) => (rejection.status, Json(rejection.body)).into_response(),
     }
 }
@@ -98,6 +157,7 @@ async fn post_plugin_upload(State(app_state): State<Arc<AppState>>, multipart: M
 async fn put_plugin_approve(
     State(app_state): State<Arc<AppState>>,
     Path(id): Path<String>,
+    headers: HeaderMap,
     Json(body): Json<PluginApproveDto>,
 ) -> Response {
     // Detached, locks included: a client that hangs up must not cancel an
@@ -107,13 +167,20 @@ async fn put_plugin_approve(
         let Some(plugins) = app_state.plugins.as_ref() else {
             return StatusCode::NOT_FOUND.into_response();
         };
+        let progress = ImportProgressEmitter::from_headers(&app_state, &headers, Some(&id));
         let guard = plugins.install_lock().await;
         let config = match install_config(&app_state, &id).await {
             Ok(config) => config,
-            Err(response) => return *response,
+            Err(response) => {
+                progress.emit(PluginImportPhase::Failed, Some(&id), None, None);
+                return *response;
+            }
         };
-        match plugins.api_approve(&guard, &id, &body, &config).await {
-            Ok(summary) => Json(summary).into_response(),
+        match plugins.api_approve_with_progress(&guard, &id, &body, &config, Some(progress.callback())).await {
+            Ok(summary) => {
+                progress.emit(PluginImportPhase::Completed, Some(&id), None, None);
+                Json(summary).into_response()
+            }
             Err(rejection) => (rejection.status, Json(rejection.body)).into_response(),
         }
     })
@@ -387,5 +454,38 @@ mod tests {
         ] {
             assert_eq!(status(&router, method, uri, Body::empty(), "text/plain").await, StatusCode::NOT_FOUND, "{uri}");
         }
+    }
+
+    #[cfg(feature = "plugins")]
+    #[tokio::test]
+    async fn import_progress_emitter_sanitizes_header_and_emits_events() {
+        let dir = TempDir::new().unwrap();
+        let config = Config { storage_dir: dir.path().to_string_lossy().to_string(), ..Config::default() };
+        let state = create_test_app_state(config);
+        let mut rx = state.event_manager.get_event_channel();
+
+        let mut headers = HeaderMap::new();
+        headers.insert(shared::model::HEADER_PROGRESS_ID, "pi-42".parse().unwrap());
+        let emitter = ImportProgressEmitter::from_headers(&state, &headers, Some("matchday"));
+        emitter.emit(PluginImportPhase::Compiling, None, None, None);
+
+        let EventMessage::PluginImportProgress(progress) = rx.try_recv().unwrap() else {
+            panic!("expected PluginImportProgress");
+        };
+        assert_eq!(progress.operation_id.as_deref(), Some("pi-42"));
+        assert_eq!(progress.plugin_id.as_deref(), Some("matchday"));
+        assert_eq!(progress.phase, PluginImportPhase::Compiling);
+
+        let mut bad_headers = HeaderMap::new();
+        bad_headers.insert(shared::model::HEADER_PROGRESS_ID, "bad id/!".parse().unwrap());
+        let bad_emitter = ImportProgressEmitter::from_headers(&state, &bad_headers, None);
+        bad_emitter.emit(PluginImportPhase::Failed, Some("demo"), None, None);
+
+        let EventMessage::PluginImportProgress(bad_progress) = rx.try_recv().unwrap() else {
+            panic!("expected PluginImportProgress");
+        };
+        assert_eq!(bad_progress.operation_id, None);
+        assert_eq!(bad_progress.plugin_id.as_deref(), Some("demo"));
+        assert_eq!(bad_progress.phase, PluginImportPhase::Failed);
     }
 }

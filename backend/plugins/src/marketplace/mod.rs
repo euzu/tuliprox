@@ -19,5 +19,7 @@ pub use catalog::{
     browse, has_catalog, probe_source_name, remove_cache, resolve_release, source_info, source_warnings, sync_source,
     ReleaseLookup, ResolvedRelease,
 };
-pub use fetch::{fetch_package, FetchPolicy, MarketplaceError, CATALOG_MAX_BYTES, PACKAGE_MAX_BYTES};
+pub use fetch::{
+    fetch_package, fetch_package_with_progress, FetchPolicy, MarketplaceError, CATALOG_MAX_BYTES, PACKAGE_MAX_BYTES,
+};
 pub use updates::{Blocker, Eligibility, UpdateCandidate};

@@ -298,7 +298,8 @@ pub fn to_notification(message: &EventMessage) -> Option<NotificationEvent> {
         | EventMessage::FailoverGroupMemberSwitched { .. }
         | EventMessage::FailoverOverridesChanged { .. }
         | EventMessage::StreamEnded { .. }
-        | EventMessage::RecordingFinished { .. } => None,
+        | EventMessage::RecordingFinished { .. }
+        | EventMessage::PluginImportProgress(_) => None,
     }
 }
 
@@ -704,6 +705,13 @@ mod tests {
                 virtual_id: 1,
                 reason: shared::model::StreamEndedReason::Kicked,
             },
+            EventMessage::PluginImportProgress(shared::model::PluginImportProgressEvent::new(
+                Some("op-1".into()),
+                Some("matchday".into()),
+                shared::model::PluginImportPhase::Compiling,
+                None,
+                None,
+            )),
         ];
         assert_eq!(samples.len(), EventKind::ALL.len(), "add the new variant to this list");
         samples

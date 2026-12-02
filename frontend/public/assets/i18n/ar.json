@@ -829,7 +829,9 @@
     "SCHEDULES_CONFIG": {
       "SCHEDULE": "تعبير cron قياسي يحدد متى يتم تشغيل المهمة (مثل '0 0 8 * * * *').",
       "TARGETS": "قائمة قوائم التشغيل المستهدفة للتحديث أثناء مهمة PlaylistUpdate المجدولة.",
-      "TYPE": "نوع المهمة التي سيتم تنفيذها في الوقت المجدول (مثل PlaylistUpdate، LibraryScan)."
+      "TYPE": "نوع المهمة التي سيتم تنفيذها في الوقت المجدول (مثل PlaylistUpdate، LibraryScan).",
+      "PLUGIN": "الإضافة المثبتة التي تملك المهمة المجدولة.",
+      "PLUGIN_TASK": "المهمة المعرفة في بيان الإضافة المحددة للتشغيل حسب الجدول."
     },
     "STAGED_INPUT": {
       "HEADERS": "رؤوس HTTP مخصصة تُرسل عند استرداد هذه التهيئة المُرحّلة.",
@@ -2776,7 +2778,20 @@
     "PLAYER_TOOLS": "أدوات المشغل",
     "PLAYER_TOOLS_OFF": "معطل",
     "PLAYER_TOOLS_READ": "للقراءة فقط",
-    "PLAYER_TOOLS_WRITE": "قراءة وكتابة"
+    "PLAYER_TOOLS_WRITE": "قراءة وكتابة",
+    "PLUGIN_SCHEMA_ADD_ITEM": "إضافة عنصر",
+    "PLUGIN_SCHEMA_ADD_ENTRY": "إضافة",
+    "PLUGIN_SCHEMA_EMPTY_LIST": "لم يتمت إضافة عناصر بعد.",
+    "PLUGIN_TASK": "مهمة إضافة",
+    "PLUGIN_TASK_RUN": "تشغيل الآن",
+    "PLUGIN_SELECT_FILE": "اختيار ملف",
+    "PLUGIN_NO_FILE_SELECTED": "لم يتم اختيار ملف",
+    "PLUGIN_IMPORT_STEP_UPLOAD": "رفع",
+    "PLUGIN_IMPORT_STEP_DOWNLOAD": "تنزيل",
+    "PLUGIN_IMPORT_STEP_VALIDATE": "تحقق",
+    "PLUGIN_IMPORT_STEP_COMPILE": "ترجمة",
+    "PLUGIN_IMPORT_STEP_INSTALL": "تثبيت",
+    "PLUGIN_IMPORT_STEP_RELOAD": "إعادة تحميل"
   },
   "MESSAGES": {
     "CLIPBOARD_NOT_SUPPORTED": "الحافظة غير مدعومة.\nمتصفحك أو السياق الحالي لا يسمح بالوصول إلى الحافظة.\nيرجى استخدام HTTPS أو localhost.",
@@ -3188,7 +3203,21 @@
     "PLUGIN_BOOT_REPORT_LOAD_FAILED": "تعذّر تحميل تقرير الإقلاع:",
     "PLUGIN_BOOT_BUDGET_EXCEEDED": "توقف التشغيل عند حدّه الزمني؛ ستُعاد محاولة الإضافات غير المكتملة عند الإقلاع التالي.",
     "PLUGIN_BOOT_RECOVERED_HINT": "استُعيدت هذه الإضافات إلى إصدارها السابق عند بدء التشغيل.",
-    "PLUGIN_UPDATES_DISABLED": "نظام الإضافات غير مفعّل. أضف قسم `plugins:` إلى config.yml لاستخدام التحديثات."
+    "PLUGIN_UPDATES_DISABLED": "نظام الإضافات غير مفعّل. أضف قسم `plugins:` إلى config.yml لاستخدام التحديثات.",
+    "PLUGIN_SCHEMA_INVALID_JSON_OBJECT": "أدخل كائن JSON صالحاً.",
+    "PLUGIN_TASK_RAN": "اكتملت المهمة",
+    "PLUGIN_TASK_FAILED": "فشلت المهمة",
+    "PLUGIN_TASK_NOT_SET": "اختر إضافة ومهمة معاً.",
+    "PLUGIN_IMPORT_UPLOADING": "جارٍ رفع حزمة الإضافة...",
+    "PLUGIN_IMPORT_DOWNLOADING": "جارٍ تنزيل حزمة الإضافة...",
+    "PLUGIN_IMPORT_EXTRACTING": "جارٍ استخراج حزمة الإضافة...",
+    "PLUGIN_IMPORT_VALIDATING": "جارٍ التحقق من البيان والأذونات...",
+    "PLUGIN_IMPORT_COMPILING": "جارٍ ترجمة وحدة WebAssembly (قد يستغرق ذلك بضع لحظات)...",
+    "PLUGIN_IMPORT_INSTALLING": "جارٍ تثبيت حزمة الإضافة...",
+    "PLUGIN_IMPORT_RELOADING": "جارٍ إعادة تحميل الإضافات...",
+    "PLUGIN_IMPORT_READY_FOR_REVIEW": "تم فحص الحزمة، جاهزة للمراجعة",
+    "PLUGIN_IMPORT_FINISHED": "انتهى",
+    "PLUGIN_APPROVING": "جارٍ اعتماد الإضافة..."
   },
   "SETUP": {
     "DESC": {

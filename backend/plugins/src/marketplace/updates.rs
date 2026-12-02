@@ -9,7 +9,7 @@
 
 use super::{
     catalog::{cache_path, read_cache},
-    fetch::{fetch_package, FetchPolicy, MarketplaceError, PACKAGE_MAX_BYTES},
+    fetch::{FetchPolicy, MarketplaceError, PACKAGE_MAX_BYTES},
     format::{compatibility, Release as CatalogRelease},
 };
 use crate::{
@@ -366,7 +366,22 @@ impl PluginSystem {
         policy: FetchPolicy,
         candidate: &UpdateCandidate,
     ) -> Result<Vec<u8>, MarketplaceError> {
-        fetch_package(client, policy, &candidate.package_url, PACKAGE_MAX_BYTES).await
+        self.download_update_with_progress(client, policy, candidate, None).await
+    }
+
+    /// Variant of [`PluginSystem::download_update`] that emits throttled `Downloading` ticks.
+    ///
+    /// # Errors
+    /// Same as [`PluginSystem::download_update`].
+    pub async fn download_update_with_progress(
+        &self,
+        client: &reqwest::Client,
+        policy: FetchPolicy,
+        candidate: &UpdateCandidate,
+        progress: Option<crate::install::ImportProgressCallback>,
+    ) -> Result<Vec<u8>, MarketplaceError> {
+        super::fetch::fetch_package_with_progress(client, policy, &candidate.package_url, PACKAGE_MAX_BYTES, progress)
+            .await
     }
 
     /// Stage the downloaded `package` of `candidate` through the marketplace upload path
@@ -385,18 +400,54 @@ impl PluginSystem {
         candidate: &UpdateCandidate,
         package: Vec<u8>,
     ) -> Result<PluginUploadReviewDto, InstallRejection> {
+        self.stage_update_with_progress(guard, candidate, package, None).await
+    }
+
+    /// Variant of [`PluginSystem::stage_update`] that emits phase progress events.
+    ///
+    /// # Errors
+    /// Same as [`PluginSystem::stage_update`].
+    pub async fn stage_update_with_progress(
+        &self,
+        guard: &InstallGuard<'_>,
+        candidate: &UpdateCandidate,
+        package: Vec<u8>,
+        progress: Option<crate::install::ImportProgressCallback>,
+    ) -> Result<PluginUploadReviewDto, InstallRejection> {
         let root = self.marketplace_data_dir().join(STAGING_DIR);
         let (slot_id, slot_source) = (candidate.id.clone(), candidate.source.clone());
-        let foreign = tokio::task::spawn_blocking(move || {
+        let foreign = match tokio::task::spawn_blocking(move || {
             fs::symlink_metadata(root.join(&slot_id)).is_ok()
                 && pending_origin(&root, &slot_id).is_none_or(|origin| origin.source != slot_source)
         })
         .await
-        .map_err(|err| InstallRejection {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            body: PluginUploadErrorDto { error: format!("the staging check failed: {err}"), problems: Vec::new() },
-        })?;
+        {
+            Ok(foreign) => foreign,
+            Err(err) => {
+                crate::install::emit_import_progress(
+                    progress.as_ref(),
+                    shared::model::PluginImportPhase::Failed,
+                    Some(&candidate.id),
+                    None,
+                    None,
+                );
+                return Err(InstallRejection {
+                    status: StatusCode::INTERNAL_SERVER_ERROR,
+                    body: PluginUploadErrorDto {
+                        error: format!("the staging check failed: {err}"),
+                        problems: Vec::new(),
+                    },
+                });
+            }
+        };
         if foreign {
+            crate::install::emit_import_progress(
+                progress.as_ref(),
+                shared::model::PluginImportPhase::Failed,
+                Some(&candidate.id),
+                None,
+                None,
+            );
             return Err(InstallRejection {
                 status: StatusCode::CONFLICT,
                 body: PluginUploadErrorDto {
@@ -413,7 +464,7 @@ impl PluginSystem {
             version: candidate.version.clone(),
             origin: PluginOriginDto { source: candidate.source.clone(), version: candidate.version.clone() },
         };
-        self.api_upload_from_marketplace(guard, package, expect).await
+        self.api_upload_from_marketplace_with_progress(guard, package, expect, progress).await
     }
 
     /// `GET /api/v1/plugins/updates`: every candidate with its verdict.

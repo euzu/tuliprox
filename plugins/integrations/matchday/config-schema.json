@@ -13,7 +13,453 @@
       },
       "default": [],
       "maxItems": 40,
-      "uniqueItems": true
+      "uniqueItems": true,
+      "x-options": [
+        {
+          "value": "nfl",
+          "label": "nfl — National Football League (football)"
+        },
+        {
+          "value": "college-football",
+          "label": "college-football — NCAA Football (football)"
+        },
+        {
+          "value": "ufl",
+          "label": "ufl — United Football League (football)"
+        },
+        {
+          "value": "nba",
+          "label": "nba — National Basketball Association (basketball)"
+        },
+        {
+          "value": "nba-development",
+          "label": "nba-development — NBA G League (basketball)"
+        },
+        {
+          "value": "wnba",
+          "label": "wnba — Women's National Basketball Association (basketball)"
+        },
+        {
+          "value": "mens-college-basketball",
+          "label": "mens-college-basketball — NCAA Men's Basketball (basketball)"
+        },
+        {
+          "value": "womens-college-basketball",
+          "label": "womens-college-basketball — NCAA Women's Basketball (basketball)"
+        },
+        {
+          "value": "nbl",
+          "label": "nbl — National Basketball League (Australia) (basketball)"
+        },
+        {
+          "value": "nhl",
+          "label": "nhl — National Hockey League (hockey)"
+        },
+        {
+          "value": "mens-college-hockey",
+          "label": "mens-college-hockey — NCAA Men's Ice Hockey (hockey)"
+        },
+        {
+          "value": "womens-college-hockey",
+          "label": "womens-college-hockey — NCAA Women's Ice Hockey (hockey)"
+        },
+        {
+          "value": "olympics-mens-ice-hockey",
+          "label": "olympics-mens-ice-hockey — Men's Ice Hockey - Olympics (hockey)"
+        },
+        {
+          "value": "olympics-womens-ice-hockey",
+          "label": "olympics-womens-ice-hockey — Women's Ice Hockey - Olympics (hockey)"
+        },
+        {
+          "value": "mlb",
+          "label": "mlb — Major League Baseball (baseball)"
+        },
+        {
+          "value": "college-baseball",
+          "label": "college-baseball — NCAA Baseball (baseball)"
+        },
+        {
+          "value": "college-softball",
+          "label": "college-softball — NCAA Softball (softball)"
+        },
+        {
+          "value": "world-baseball-classic",
+          "label": "world-baseball-classic — World Baseball Classic (baseball)"
+        },
+        {
+          "value": "llb",
+          "label": "llb — Little League Baseball (baseball)"
+        },
+        {
+          "value": "usa.1",
+          "label": "usa.1 — Major League Soccer (soccer)"
+        },
+        {
+          "value": "usa.nwsl",
+          "label": "usa.nwsl — National Women's Soccer League (soccer)"
+        },
+        {
+          "value": "usa.ncaa.m.1",
+          "label": "usa.ncaa.m.1 — NCAA Men's Soccer (soccer)"
+        },
+        {
+          "value": "usa.ncaa.w.1",
+          "label": "usa.ncaa.w.1 — NCAA Women's Soccer (soccer)"
+        },
+        {
+          "value": "eng.1",
+          "label": "eng.1 — English Premier League (soccer)"
+        },
+        {
+          "value": "eng.2",
+          "label": "eng.2 — EFL Championship (soccer)"
+        },
+        {
+          "value": "eng.3",
+          "label": "eng.3 — EFL League One (soccer)"
+        },
+        {
+          "value": "eng.4",
+          "label": "eng.4 — EFL League Two (soccer)"
+        },
+        {
+          "value": "eng.fa",
+          "label": "eng.fa — FA Cup (soccer)"
+        },
+        {
+          "value": "eng.league_cup",
+          "label": "eng.league_cup — EFL Cup (soccer)"
+        },
+        {
+          "value": "esp.1",
+          "label": "esp.1 — La Liga (soccer)"
+        },
+        {
+          "value": "esp.copa_del_rey",
+          "label": "esp.copa_del_rey — Copa del Rey (soccer)"
+        },
+        {
+          "value": "ger.1",
+          "label": "ger.1 — Bundesliga (soccer)"
+        },
+        {
+          "value": "ger.2",
+          "label": "ger.2 — 2. Bundesliga (soccer)"
+        },
+        {
+          "value": "ger.3",
+          "label": "ger.3 — 3. Liga (soccer)"
+        },
+        {
+          "value": "ger.w.1",
+          "label": "ger.w.1 — Frauen-Bundesliga (soccer)"
+        },
+        {
+          "value": "ger.dfb_pokal",
+          "label": "ger.dfb_pokal — DFB-Pokal (soccer)"
+        },
+        {
+          "value": "ita.1",
+          "label": "ita.1 — Serie A (soccer)"
+        },
+        {
+          "value": "ita.coppa_italia",
+          "label": "ita.coppa_italia — Coppa Italia (soccer)"
+        },
+        {
+          "value": "fra.1",
+          "label": "fra.1 — Ligue 1 (soccer)"
+        },
+        {
+          "value": "fra.coupe_de_france",
+          "label": "fra.coupe_de_france — Coupe de France (soccer)"
+        },
+        {
+          "value": "uefa.champions",
+          "label": "uefa.champions — UEFA Champions League (soccer)"
+        },
+        {
+          "value": "uefa.wchampions",
+          "label": "uefa.wchampions — UEFA Women's Champions League (soccer)"
+        },
+        {
+          "value": "ksa.1",
+          "label": "ksa.1 — Saudi Pro League (soccer)"
+        },
+        {
+          "value": "ned.1",
+          "label": "ned.1 — Eredivisie (soccer)"
+        },
+        {
+          "value": "por.1",
+          "label": "por.1 — Primeira Liga (soccer)"
+        },
+        {
+          "value": "bel.1",
+          "label": "bel.1 — Belgian Pro League (soccer)"
+        },
+        {
+          "value": "sco.1",
+          "label": "sco.1 — Scottish Premiership (soccer)"
+        },
+        {
+          "value": "sui.1",
+          "label": "sui.1 — Swiss Super League (soccer)"
+        },
+        {
+          "value": "tur.1",
+          "label": "tur.1 — Turkish Süper Lig (soccer)"
+        },
+        {
+          "value": "gre.1",
+          "label": "gre.1 — Greek Super League (soccer)"
+        },
+        {
+          "value": "uefa.europa",
+          "label": "uefa.europa — UEFA Europa League (soccer)"
+        },
+        {
+          "value": "uefa.europa.conf",
+          "label": "uefa.europa.conf — UEFA Europa Conference League (soccer)"
+        },
+        {
+          "value": "fifa.world",
+          "label": "fifa.world — FIFA World Cup (soccer)"
+        },
+        {
+          "value": "fifa.wwc",
+          "label": "fifa.wwc — FIFA Women's World Cup (soccer)"
+        },
+        {
+          "value": "uefa.euro",
+          "label": "uefa.euro — UEFA European Championship (soccer)"
+        },
+        {
+          "value": "conmebol.america",
+          "label": "conmebol.america — Copa America (soccer)"
+        },
+        {
+          "value": "concacaf.gold",
+          "label": "concacaf.gold — CONCACAF Gold Cup (soccer)"
+        },
+        {
+          "value": "concacaf.nations.league",
+          "label": "concacaf.nations.league — CONCACAF Nations League (soccer)"
+        },
+        {
+          "value": "mex.1",
+          "label": "mex.1 — Liga MX (soccer)"
+        },
+        {
+          "value": "arg.1",
+          "label": "arg.1 — Argentine Liga Profesional (soccer)"
+        },
+        {
+          "value": "bra.1",
+          "label": "bra.1 — Brazilian Serie A (soccer)"
+        },
+        {
+          "value": "bra.camp.carioca",
+          "label": "bra.camp.carioca — Brazilian Campeonato Carioca (soccer)"
+        },
+        {
+          "value": "bra.camp.paulista",
+          "label": "bra.camp.paulista — Brazilian Campeonato Paulista (soccer)"
+        },
+        {
+          "value": "bra.camp.gaucho",
+          "label": "bra.camp.gaucho — Brazilian Campeonato Gaucho (soccer)"
+        },
+        {
+          "value": "bra.camp.mineiro",
+          "label": "bra.camp.mineiro — Brazilian Campeonato Mineiro (soccer)"
+        },
+        {
+          "value": "col.1",
+          "label": "col.1 — Colombian Primera A (soccer)"
+        },
+        {
+          "value": "conmebol.libertadores",
+          "label": "conmebol.libertadores — Copa Libertadores (soccer)"
+        },
+        {
+          "value": "conmebol.sudamericana",
+          "label": "conmebol.sudamericana — Copa Sudamericana (soccer)"
+        },
+        {
+          "value": "jpn.1",
+          "label": "jpn.1 — J1 League (soccer)"
+        },
+        {
+          "value": "aus.1",
+          "label": "aus.1 — A-League Men (soccer)"
+        },
+        {
+          "value": "ufc",
+          "label": "ufc — Ultimate Fighting Championship (mma)"
+        },
+        {
+          "value": "pfl",
+          "label": "pfl — Professional Fighters League (mma)"
+        },
+        {
+          "value": "mens-college-volleyball",
+          "label": "mens-college-volleyball — NCAA Men's Volleyball (volleyball)"
+        },
+        {
+          "value": "womens-college-volleyball",
+          "label": "womens-college-volleyball — NCAA Women's Volleyball (volleyball)"
+        },
+        {
+          "value": "womens-college-field-hockey",
+          "label": "womens-college-field-hockey — NCAA Women's Field Hockey (field hockey)"
+        },
+        {
+          "value": "mens-college-lacrosse",
+          "label": "mens-college-lacrosse — NCAA Men's Lacrosse (lacrosse)"
+        },
+        {
+          "value": "womens-college-lacrosse",
+          "label": "womens-college-lacrosse — NCAA Women's Lacrosse (lacrosse)"
+        },
+        {
+          "value": "nll",
+          "label": "nll — National Lacrosse League (lacrosse)"
+        },
+        {
+          "value": "pll",
+          "label": "pll — Premier Lacrosse League (lacrosse)"
+        },
+        {
+          "value": "cricket-odi",
+          "label": "cricket-odi — One Day Internationals (cricket)"
+        },
+        {
+          "value": "cricket-t20i",
+          "label": "cricket-t20i — T20 Internationals (cricket)"
+        },
+        {
+          "value": "cricket-test",
+          "label": "cricket-test — Test Matches (cricket)"
+        },
+        {
+          "value": "ipl",
+          "label": "ipl — Indian Premier League (cricket)"
+        },
+        {
+          "value": "bbl",
+          "label": "bbl — Big Bash League (cricket)"
+        },
+        {
+          "value": "sa20",
+          "label": "sa20 — South Africa Twenty20 (cricket)"
+        },
+        {
+          "value": "mlc",
+          "label": "mlc — Major League Cricket (cricket)"
+        },
+        {
+          "value": "cpl",
+          "label": "cpl — Caribbean Premier League (cricket)"
+        },
+        {
+          "value": "rwc",
+          "label": "rwc — Rugby World Cup (rugby)"
+        },
+        {
+          "value": "wrwc",
+          "label": "wrwc — Women's Rugby World Cup (rugby)"
+        },
+        {
+          "value": "6n",
+          "label": "6n — Six Nations (rugby)"
+        },
+        {
+          "value": "trc",
+          "label": "trc — The Rugby Championship (rugby)"
+        },
+        {
+          "value": "natchamp",
+          "label": "natchamp — Nations Championship (rugby)"
+        },
+        {
+          "value": "super-rugby",
+          "label": "super-rugby — Super Rugby Pacific (rugby)"
+        },
+        {
+          "value": "urc",
+          "label": "urc — United Rugby Championship (rugby)"
+        },
+        {
+          "value": "prem",
+          "label": "prem — Gallagher Premiership (rugby)"
+        },
+        {
+          "value": "top14",
+          "label": "top14 — French Top 14 (rugby)"
+        },
+        {
+          "value": "ercc",
+          "label": "ercc — European Rugby Champions Cup (rugby)"
+        },
+        {
+          "value": "epcr",
+          "label": "epcr — European Rugby Challenge Cup (rugby)"
+        },
+        {
+          "value": "mlr",
+          "label": "mlr — Major League Rugby (rugby)"
+        },
+        {
+          "value": "cc",
+          "label": "cc — Currie Cup (rugby)"
+        },
+        {
+          "value": "npc",
+          "label": "npc — National Provincial Championship (rugby)"
+        },
+        {
+          "value": "urba",
+          "label": "urba — URBA Primera A (rugby)"
+        },
+        {
+          "value": "itm",
+          "label": "itm — International Test Match (rugby)"
+        },
+        {
+          "value": "lions",
+          "label": "lions — British and Irish Lions Tour (rugby)"
+        },
+        {
+          "value": "om7s",
+          "label": "om7s — Olympic Men's Rugby Sevens (rugby)"
+        },
+        {
+          "value": "ow7s",
+          "label": "ow7s — Olympic Women's Rugby Sevens (rugby)"
+        },
+        {
+          "value": "nrl",
+          "label": "nrl — National Rugby League (rugby)"
+        },
+        {
+          "value": "f1",
+          "label": "f1 — Formula 1 (racing)"
+        },
+        {
+          "value": "indycar",
+          "label": "indycar — IndyCar Series (racing)"
+        },
+        {
+          "value": "atp",
+          "label": "atp — ATP Tour (tennis)"
+        },
+        {
+          "value": "wta",
+          "label": "wta — WTA Tour (tennis)"
+        }
+      ]
     },
     "days_ahead": {
       "type": "integer",
@@ -40,7 +486,454 @@
           "league": {
             "type": "string",
             "description": "settings.teams.items.league.description",
-            "pattern": "^[a-z0-9][a-z0-9.-]*$"
+            "pattern": "^[a-z0-9][a-z0-9.-]*$",
+            "x-options": [
+              {
+                "value": "nfl",
+                "label": "nfl — National Football League (football)"
+              },
+              {
+                "value": "college-football",
+                "label": "college-football — NCAA Football (football)"
+              },
+              {
+                "value": "ufl",
+                "label": "ufl — United Football League (football)"
+              },
+              {
+                "value": "nba",
+                "label": "nba — National Basketball Association (basketball)"
+              },
+              {
+                "value": "nba-development",
+                "label": "nba-development — NBA G League (basketball)"
+              },
+              {
+                "value": "wnba",
+                "label": "wnba — Women's National Basketball Association (basketball)"
+              },
+              {
+                "value": "mens-college-basketball",
+                "label": "mens-college-basketball — NCAA Men's Basketball (basketball)"
+              },
+              {
+                "value": "womens-college-basketball",
+                "label": "womens-college-basketball — NCAA Women's Basketball (basketball)"
+              },
+              {
+                "value": "nbl",
+                "label": "nbl — National Basketball League (Australia) (basketball)"
+              },
+              {
+                "value": "nhl",
+                "label": "nhl — National Hockey League (hockey)"
+              },
+              {
+                "value": "mens-college-hockey",
+                "label": "mens-college-hockey — NCAA Men's Ice Hockey (hockey)"
+              },
+              {
+                "value": "womens-college-hockey",
+                "label": "womens-college-hockey — NCAA Women's Ice Hockey (hockey)"
+              },
+              {
+                "value": "olympics-mens-ice-hockey",
+                "label": "olympics-mens-ice-hockey — Men's Ice Hockey - Olympics (hockey)"
+              },
+              {
+                "value": "olympics-womens-ice-hockey",
+                "label": "olympics-womens-ice-hockey — Women's Ice Hockey - Olympics (hockey)"
+              },
+              {
+                "value": "mlb",
+                "label": "mlb — Major League Baseball (baseball)"
+              },
+              {
+                "value": "college-baseball",
+                "label": "college-baseball — NCAA Baseball (baseball)"
+              },
+              {
+                "value": "college-softball",
+                "label": "college-softball — NCAA Softball (softball)"
+              },
+              {
+                "value": "world-baseball-classic",
+                "label": "world-baseball-classic — World Baseball Classic (baseball)"
+              },
+              {
+                "value": "llb",
+                "label": "llb — Little League Baseball (baseball)"
+              },
+              {
+                "value": "usa.1",
+                "label": "usa.1 — Major League Soccer (soccer)"
+              },
+              {
+                "value": "usa.nwsl",
+                "label": "usa.nwsl — National Women's Soccer League (soccer)"
+              },
+              {
+                "value": "usa.ncaa.m.1",
+                "label": "usa.ncaa.m.1 — NCAA Men's Soccer (soccer)"
+              },
+              {
+                "value": "usa.ncaa.w.1",
+                "label": "usa.ncaa.w.1 — NCAA Women's Soccer (soccer)"
+              },
+              {
+                "value": "eng.1",
+                "label": "eng.1 — English Premier League (soccer)"
+              },
+              {
+                "value": "eng.2",
+                "label": "eng.2 — EFL Championship (soccer)"
+              },
+              {
+                "value": "eng.3",
+                "label": "eng.3 — EFL League One (soccer)"
+              },
+              {
+                "value": "eng.4",
+                "label": "eng.4 — EFL League Two (soccer)"
+              },
+              {
+                "value": "eng.fa",
+                "label": "eng.fa — FA Cup (soccer)"
+              },
+              {
+                "value": "eng.league_cup",
+                "label": "eng.league_cup — EFL Cup (soccer)"
+              },
+              {
+                "value": "esp.1",
+                "label": "esp.1 — La Liga (soccer)"
+              },
+              {
+                "value": "esp.copa_del_rey",
+                "label": "esp.copa_del_rey — Copa del Rey (soccer)"
+              },
+              {
+                "value": "ger.1",
+                "label": "ger.1 — Bundesliga (soccer)"
+              },
+              {
+                "value": "ger.2",
+                "label": "ger.2 — 2. Bundesliga (soccer)"
+              },
+              {
+                "value": "ger.3",
+                "label": "ger.3 — 3. Liga (soccer)"
+              },
+              {
+                "value": "ger.w.1",
+                "label": "ger.w.1 — Frauen-Bundesliga (soccer)"
+              },
+              {
+                "value": "ger.dfb_pokal",
+                "label": "ger.dfb_pokal — DFB-Pokal (soccer)"
+              },
+              {
+                "value": "ita.1",
+                "label": "ita.1 — Serie A (soccer)"
+              },
+              {
+                "value": "ita.coppa_italia",
+                "label": "ita.coppa_italia — Coppa Italia (soccer)"
+              },
+              {
+                "value": "fra.1",
+                "label": "fra.1 — Ligue 1 (soccer)"
+              },
+              {
+                "value": "fra.coupe_de_france",
+                "label": "fra.coupe_de_france — Coupe de France (soccer)"
+              },
+              {
+                "value": "uefa.champions",
+                "label": "uefa.champions — UEFA Champions League (soccer)"
+              },
+              {
+                "value": "uefa.wchampions",
+                "label": "uefa.wchampions — UEFA Women's Champions League (soccer)"
+              },
+              {
+                "value": "ksa.1",
+                "label": "ksa.1 — Saudi Pro League (soccer)"
+              },
+              {
+                "value": "ned.1",
+                "label": "ned.1 — Eredivisie (soccer)"
+              },
+              {
+                "value": "por.1",
+                "label": "por.1 — Primeira Liga (soccer)"
+              },
+              {
+                "value": "bel.1",
+                "label": "bel.1 — Belgian Pro League (soccer)"
+              },
+              {
+                "value": "sco.1",
+                "label": "sco.1 — Scottish Premiership (soccer)"
+              },
+              {
+                "value": "sui.1",
+                "label": "sui.1 — Swiss Super League (soccer)"
+              },
+              {
+                "value": "tur.1",
+                "label": "tur.1 — Turkish Süper Lig (soccer)"
+              },
+              {
+                "value": "gre.1",
+                "label": "gre.1 — Greek Super League (soccer)"
+              },
+              {
+                "value": "uefa.europa",
+                "label": "uefa.europa — UEFA Europa League (soccer)"
+              },
+              {
+                "value": "uefa.europa.conf",
+                "label": "uefa.europa.conf — UEFA Europa Conference League (soccer)"
+              },
+              {
+                "value": "fifa.world",
+                "label": "fifa.world — FIFA World Cup (soccer)"
+              },
+              {
+                "value": "fifa.wwc",
+                "label": "fifa.wwc — FIFA Women's World Cup (soccer)"
+              },
+              {
+                "value": "uefa.euro",
+                "label": "uefa.euro — UEFA European Championship (soccer)"
+              },
+              {
+                "value": "conmebol.america",
+                "label": "conmebol.america — Copa America (soccer)"
+              },
+              {
+                "value": "concacaf.gold",
+                "label": "concacaf.gold — CONCACAF Gold Cup (soccer)"
+              },
+              {
+                "value": "concacaf.nations.league",
+                "label": "concacaf.nations.league — CONCACAF Nations League (soccer)"
+              },
+              {
+                "value": "mex.1",
+                "label": "mex.1 — Liga MX (soccer)"
+              },
+              {
+                "value": "arg.1",
+                "label": "arg.1 — Argentine Liga Profesional (soccer)"
+              },
+              {
+                "value": "bra.1",
+                "label": "bra.1 — Brazilian Serie A (soccer)"
+              },
+              {
+                "value": "bra.camp.carioca",
+                "label": "bra.camp.carioca — Brazilian Campeonato Carioca (soccer)"
+              },
+              {
+                "value": "bra.camp.paulista",
+                "label": "bra.camp.paulista — Brazilian Campeonato Paulista (soccer)"
+              },
+              {
+                "value": "bra.camp.gaucho",
+                "label": "bra.camp.gaucho — Brazilian Campeonato Gaucho (soccer)"
+              },
+              {
+                "value": "bra.camp.mineiro",
+                "label": "bra.camp.mineiro — Brazilian Campeonato Mineiro (soccer)"
+              },
+              {
+                "value": "col.1",
+                "label": "col.1 — Colombian Primera A (soccer)"
+              },
+              {
+                "value": "conmebol.libertadores",
+                "label": "conmebol.libertadores — Copa Libertadores (soccer)"
+              },
+              {
+                "value": "conmebol.sudamericana",
+                "label": "conmebol.sudamericana — Copa Sudamericana (soccer)"
+              },
+              {
+                "value": "jpn.1",
+                "label": "jpn.1 — J1 League (soccer)"
+              },
+              {
+                "value": "aus.1",
+                "label": "aus.1 — A-League Men (soccer)"
+              },
+              {
+                "value": "ufc",
+                "label": "ufc — Ultimate Fighting Championship (mma)"
+              },
+              {
+                "value": "pfl",
+                "label": "pfl — Professional Fighters League (mma)"
+              },
+              {
+                "value": "mens-college-volleyball",
+                "label": "mens-college-volleyball — NCAA Men's Volleyball (volleyball)"
+              },
+              {
+                "value": "womens-college-volleyball",
+                "label": "womens-college-volleyball — NCAA Women's Volleyball (volleyball)"
+              },
+              {
+                "value": "womens-college-field-hockey",
+                "label": "womens-college-field-hockey — NCAA Women's Field Hockey (field hockey)"
+              },
+              {
+                "value": "mens-college-lacrosse",
+                "label": "mens-college-lacrosse — NCAA Men's Lacrosse (lacrosse)"
+              },
+              {
+                "value": "womens-college-lacrosse",
+                "label": "womens-college-lacrosse — NCAA Women's Lacrosse (lacrosse)"
+              },
+              {
+                "value": "nll",
+                "label": "nll — National Lacrosse League (lacrosse)"
+              },
+              {
+                "value": "pll",
+                "label": "pll — Premier Lacrosse League (lacrosse)"
+              },
+              {
+                "value": "cricket-odi",
+                "label": "cricket-odi — One Day Internationals (cricket)"
+              },
+              {
+                "value": "cricket-t20i",
+                "label": "cricket-t20i — T20 Internationals (cricket)"
+              },
+              {
+                "value": "cricket-test",
+                "label": "cricket-test — Test Matches (cricket)"
+              },
+              {
+                "value": "ipl",
+                "label": "ipl — Indian Premier League (cricket)"
+              },
+              {
+                "value": "bbl",
+                "label": "bbl — Big Bash League (cricket)"
+              },
+              {
+                "value": "sa20",
+                "label": "sa20 — South Africa Twenty20 (cricket)"
+              },
+              {
+                "value": "mlc",
+                "label": "mlc — Major League Cricket (cricket)"
+              },
+              {
+                "value": "cpl",
+                "label": "cpl — Caribbean Premier League (cricket)"
+              },
+              {
+                "value": "rwc",
+                "label": "rwc — Rugby World Cup (rugby)"
+              },
+              {
+                "value": "wrwc",
+                "label": "wrwc — Women's Rugby World Cup (rugby)"
+              },
+              {
+                "value": "6n",
+                "label": "6n — Six Nations (rugby)"
+              },
+              {
+                "value": "trc",
+                "label": "trc — The Rugby Championship (rugby)"
+              },
+              {
+                "value": "natchamp",
+                "label": "natchamp — Nations Championship (rugby)"
+              },
+              {
+                "value": "super-rugby",
+                "label": "super-rugby — Super Rugby Pacific (rugby)"
+              },
+              {
+                "value": "urc",
+                "label": "urc — United Rugby Championship (rugby)"
+              },
+              {
+                "value": "prem",
+                "label": "prem — Gallagher Premiership (rugby)"
+              },
+              {
+                "value": "top14",
+                "label": "top14 — French Top 14 (rugby)"
+              },
+              {
+                "value": "ercc",
+                "label": "ercc — European Rugby Champions Cup (rugby)"
+              },
+              {
+                "value": "epcr",
+                "label": "epcr — European Rugby Challenge Cup (rugby)"
+              },
+              {
+                "value": "mlr",
+                "label": "mlr — Major League Rugby (rugby)"
+              },
+              {
+                "value": "cc",
+                "label": "cc — Currie Cup (rugby)"
+              },
+              {
+                "value": "npc",
+                "label": "npc — National Provincial Championship (rugby)"
+              },
+              {
+                "value": "urba",
+                "label": "urba — URBA Primera A (rugby)"
+              },
+              {
+                "value": "itm",
+                "label": "itm — International Test Match (rugby)"
+              },
+              {
+                "value": "lions",
+                "label": "lions — British and Irish Lions Tour (rugby)"
+              },
+              {
+                "value": "om7s",
+                "label": "om7s — Olympic Men's Rugby Sevens (rugby)"
+              },
+              {
+                "value": "ow7s",
+                "label": "ow7s — Olympic Women's Rugby Sevens (rugby)"
+              },
+              {
+                "value": "nrl",
+                "label": "nrl — National Rugby League (rugby)"
+              },
+              {
+                "value": "f1",
+                "label": "f1 — Formula 1 (racing)"
+              },
+              {
+                "value": "indycar",
+                "label": "indycar — IndyCar Series (racing)"
+              },
+              {
+                "value": "atp",
+                "label": "atp — ATP Tour (tennis)"
+              },
+              {
+                "value": "wta",
+                "label": "wta — WTA Tour (tennis)"
+              }
+            ],
+            "x-options-custom": true
           },
           "team": {
             "type": "string",
@@ -74,7 +967,13 @@
           "template": {
             "type": "string",
             "minLength": 1,
-            "description": "settings.teams.items.template.description"
+            "description": "settings.teams.items.template.description",
+            "x-options": [
+              "Default Team (Starter)",
+              "Soccer Team (Starter)",
+              "College Team (Starter)"
+            ],
+            "x-options-custom": true
           }
         }
       }
@@ -131,7 +1030,8 @@
           "input": {
             "type": "string",
             "title": "settings.sources.items.input.title",
-            "description": "settings.sources.items.input.description"
+            "description": "settings.sources.items.input.description",
+            "x-host-options": "inputs"
           },
           "groups": {
             "type": "array",
@@ -167,7 +1067,453 @@
             "items": {
               "type": "string"
             },
-            "default": []
+            "default": [],
+            "x-options": [
+              {
+                "value": "nfl",
+                "label": "nfl — National Football League (football)"
+              },
+              {
+                "value": "college-football",
+                "label": "college-football — NCAA Football (football)"
+              },
+              {
+                "value": "ufl",
+                "label": "ufl — United Football League (football)"
+              },
+              {
+                "value": "nba",
+                "label": "nba — National Basketball Association (basketball)"
+              },
+              {
+                "value": "nba-development",
+                "label": "nba-development — NBA G League (basketball)"
+              },
+              {
+                "value": "wnba",
+                "label": "wnba — Women's National Basketball Association (basketball)"
+              },
+              {
+                "value": "mens-college-basketball",
+                "label": "mens-college-basketball — NCAA Men's Basketball (basketball)"
+              },
+              {
+                "value": "womens-college-basketball",
+                "label": "womens-college-basketball — NCAA Women's Basketball (basketball)"
+              },
+              {
+                "value": "nbl",
+                "label": "nbl — National Basketball League (Australia) (basketball)"
+              },
+              {
+                "value": "nhl",
+                "label": "nhl — National Hockey League (hockey)"
+              },
+              {
+                "value": "mens-college-hockey",
+                "label": "mens-college-hockey — NCAA Men's Ice Hockey (hockey)"
+              },
+              {
+                "value": "womens-college-hockey",
+                "label": "womens-college-hockey — NCAA Women's Ice Hockey (hockey)"
+              },
+              {
+                "value": "olympics-mens-ice-hockey",
+                "label": "olympics-mens-ice-hockey — Men's Ice Hockey - Olympics (hockey)"
+              },
+              {
+                "value": "olympics-womens-ice-hockey",
+                "label": "olympics-womens-ice-hockey — Women's Ice Hockey - Olympics (hockey)"
+              },
+              {
+                "value": "mlb",
+                "label": "mlb — Major League Baseball (baseball)"
+              },
+              {
+                "value": "college-baseball",
+                "label": "college-baseball — NCAA Baseball (baseball)"
+              },
+              {
+                "value": "college-softball",
+                "label": "college-softball — NCAA Softball (softball)"
+              },
+              {
+                "value": "world-baseball-classic",
+                "label": "world-baseball-classic — World Baseball Classic (baseball)"
+              },
+              {
+                "value": "llb",
+                "label": "llb — Little League Baseball (baseball)"
+              },
+              {
+                "value": "usa.1",
+                "label": "usa.1 — Major League Soccer (soccer)"
+              },
+              {
+                "value": "usa.nwsl",
+                "label": "usa.nwsl — National Women's Soccer League (soccer)"
+              },
+              {
+                "value": "usa.ncaa.m.1",
+                "label": "usa.ncaa.m.1 — NCAA Men's Soccer (soccer)"
+              },
+              {
+                "value": "usa.ncaa.w.1",
+                "label": "usa.ncaa.w.1 — NCAA Women's Soccer (soccer)"
+              },
+              {
+                "value": "eng.1",
+                "label": "eng.1 — English Premier League (soccer)"
+              },
+              {
+                "value": "eng.2",
+                "label": "eng.2 — EFL Championship (soccer)"
+              },
+              {
+                "value": "eng.3",
+                "label": "eng.3 — EFL League One (soccer)"
+              },
+              {
+                "value": "eng.4",
+                "label": "eng.4 — EFL League Two (soccer)"
+              },
+              {
+                "value": "eng.fa",
+                "label": "eng.fa — FA Cup (soccer)"
+              },
+              {
+                "value": "eng.league_cup",
+                "label": "eng.league_cup — EFL Cup (soccer)"
+              },
+              {
+                "value": "esp.1",
+                "label": "esp.1 — La Liga (soccer)"
+              },
+              {
+                "value": "esp.copa_del_rey",
+                "label": "esp.copa_del_rey — Copa del Rey (soccer)"
+              },
+              {
+                "value": "ger.1",
+                "label": "ger.1 — Bundesliga (soccer)"
+              },
+              {
+                "value": "ger.2",
+                "label": "ger.2 — 2. Bundesliga (soccer)"
+              },
+              {
+                "value": "ger.3",
+                "label": "ger.3 — 3. Liga (soccer)"
+              },
+              {
+                "value": "ger.w.1",
+                "label": "ger.w.1 — Frauen-Bundesliga (soccer)"
+              },
+              {
+                "value": "ger.dfb_pokal",
+                "label": "ger.dfb_pokal — DFB-Pokal (soccer)"
+              },
+              {
+                "value": "ita.1",
+                "label": "ita.1 — Serie A (soccer)"
+              },
+              {
+                "value": "ita.coppa_italia",
+                "label": "ita.coppa_italia — Coppa Italia (soccer)"
+              },
+              {
+                "value": "fra.1",
+                "label": "fra.1 — Ligue 1 (soccer)"
+              },
+              {
+                "value": "fra.coupe_de_france",
+                "label": "fra.coupe_de_france — Coupe de France (soccer)"
+              },
+              {
+                "value": "uefa.champions",
+                "label": "uefa.champions — UEFA Champions League (soccer)"
+              },
+              {
+                "value": "uefa.wchampions",
+                "label": "uefa.wchampions — UEFA Women's Champions League (soccer)"
+              },
+              {
+                "value": "ksa.1",
+                "label": "ksa.1 — Saudi Pro League (soccer)"
+              },
+              {
+                "value": "ned.1",
+                "label": "ned.1 — Eredivisie (soccer)"
+              },
+              {
+                "value": "por.1",
+                "label": "por.1 — Primeira Liga (soccer)"
+              },
+              {
+                "value": "bel.1",
+                "label": "bel.1 — Belgian Pro League (soccer)"
+              },
+              {
+                "value": "sco.1",
+                "label": "sco.1 — Scottish Premiership (soccer)"
+              },
+              {
+                "value": "sui.1",
+                "label": "sui.1 — Swiss Super League (soccer)"
+              },
+              {
+                "value": "tur.1",
+                "label": "tur.1 — Turkish Süper Lig (soccer)"
+              },
+              {
+                "value": "gre.1",
+                "label": "gre.1 — Greek Super League (soccer)"
+              },
+              {
+                "value": "uefa.europa",
+                "label": "uefa.europa — UEFA Europa League (soccer)"
+              },
+              {
+                "value": "uefa.europa.conf",
+                "label": "uefa.europa.conf — UEFA Europa Conference League (soccer)"
+              },
+              {
+                "value": "fifa.world",
+                "label": "fifa.world — FIFA World Cup (soccer)"
+              },
+              {
+                "value": "fifa.wwc",
+                "label": "fifa.wwc — FIFA Women's World Cup (soccer)"
+              },
+              {
+                "value": "uefa.euro",
+                "label": "uefa.euro — UEFA European Championship (soccer)"
+              },
+              {
+                "value": "conmebol.america",
+                "label": "conmebol.america — Copa America (soccer)"
+              },
+              {
+                "value": "concacaf.gold",
+                "label": "concacaf.gold — CONCACAF Gold Cup (soccer)"
+              },
+              {
+                "value": "concacaf.nations.league",
+                "label": "concacaf.nations.league — CONCACAF Nations League (soccer)"
+              },
+              {
+                "value": "mex.1",
+                "label": "mex.1 — Liga MX (soccer)"
+              },
+              {
+                "value": "arg.1",
+                "label": "arg.1 — Argentine Liga Profesional (soccer)"
+              },
+              {
+                "value": "bra.1",
+                "label": "bra.1 — Brazilian Serie A (soccer)"
+              },
+              {
+                "value": "bra.camp.carioca",
+                "label": "bra.camp.carioca — Brazilian Campeonato Carioca (soccer)"
+              },
+              {
+                "value": "bra.camp.paulista",
+                "label": "bra.camp.paulista — Brazilian Campeonato Paulista (soccer)"
+              },
+              {
+                "value": "bra.camp.gaucho",
+                "label": "bra.camp.gaucho — Brazilian Campeonato Gaucho (soccer)"
+              },
+              {
+                "value": "bra.camp.mineiro",
+                "label": "bra.camp.mineiro — Brazilian Campeonato Mineiro (soccer)"
+              },
+              {
+                "value": "col.1",
+                "label": "col.1 — Colombian Primera A (soccer)"
+              },
+              {
+                "value": "conmebol.libertadores",
+                "label": "conmebol.libertadores — Copa Libertadores (soccer)"
+              },
+              {
+                "value": "conmebol.sudamericana",
+                "label": "conmebol.sudamericana — Copa Sudamericana (soccer)"
+              },
+              {
+                "value": "jpn.1",
+                "label": "jpn.1 — J1 League (soccer)"
+              },
+              {
+                "value": "aus.1",
+                "label": "aus.1 — A-League Men (soccer)"
+              },
+              {
+                "value": "ufc",
+                "label": "ufc — Ultimate Fighting Championship (mma)"
+              },
+              {
+                "value": "pfl",
+                "label": "pfl — Professional Fighters League (mma)"
+              },
+              {
+                "value": "mens-college-volleyball",
+                "label": "mens-college-volleyball — NCAA Men's Volleyball (volleyball)"
+              },
+              {
+                "value": "womens-college-volleyball",
+                "label": "womens-college-volleyball — NCAA Women's Volleyball (volleyball)"
+              },
+              {
+                "value": "womens-college-field-hockey",
+                "label": "womens-college-field-hockey — NCAA Women's Field Hockey (field hockey)"
+              },
+              {
+                "value": "mens-college-lacrosse",
+                "label": "mens-college-lacrosse — NCAA Men's Lacrosse (lacrosse)"
+              },
+              {
+                "value": "womens-college-lacrosse",
+                "label": "womens-college-lacrosse — NCAA Women's Lacrosse (lacrosse)"
+              },
+              {
+                "value": "nll",
+                "label": "nll — National Lacrosse League (lacrosse)"
+              },
+              {
+                "value": "pll",
+                "label": "pll — Premier Lacrosse League (lacrosse)"
+              },
+              {
+                "value": "cricket-odi",
+                "label": "cricket-odi — One Day Internationals (cricket)"
+              },
+              {
+                "value": "cricket-t20i",
+                "label": "cricket-t20i — T20 Internationals (cricket)"
+              },
+              {
+                "value": "cricket-test",
+                "label": "cricket-test — Test Matches (cricket)"
+              },
+              {
+                "value": "ipl",
+                "label": "ipl — Indian Premier League (cricket)"
+              },
+              {
+                "value": "bbl",
+                "label": "bbl — Big Bash League (cricket)"
+              },
+              {
+                "value": "sa20",
+                "label": "sa20 — South Africa Twenty20 (cricket)"
+              },
+              {
+                "value": "mlc",
+                "label": "mlc — Major League Cricket (cricket)"
+              },
+              {
+                "value": "cpl",
+                "label": "cpl — Caribbean Premier League (cricket)"
+              },
+              {
+                "value": "rwc",
+                "label": "rwc — Rugby World Cup (rugby)"
+              },
+              {
+                "value": "wrwc",
+                "label": "wrwc — Women's Rugby World Cup (rugby)"
+              },
+              {
+                "value": "6n",
+                "label": "6n — Six Nations (rugby)"
+              },
+              {
+                "value": "trc",
+                "label": "trc — The Rugby Championship (rugby)"
+              },
+              {
+                "value": "natchamp",
+                "label": "natchamp — Nations Championship (rugby)"
+              },
+              {
+                "value": "super-rugby",
+                "label": "super-rugby — Super Rugby Pacific (rugby)"
+              },
+              {
+                "value": "urc",
+                "label": "urc — United Rugby Championship (rugby)"
+              },
+              {
+                "value": "prem",
+                "label": "prem — Gallagher Premiership (rugby)"
+              },
+              {
+                "value": "top14",
+                "label": "top14 — French Top 14 (rugby)"
+              },
+              {
+                "value": "ercc",
+                "label": "ercc — European Rugby Champions Cup (rugby)"
+              },
+              {
+                "value": "epcr",
+                "label": "epcr — European Rugby Challenge Cup (rugby)"
+              },
+              {
+                "value": "mlr",
+                "label": "mlr — Major League Rugby (rugby)"
+              },
+              {
+                "value": "cc",
+                "label": "cc — Currie Cup (rugby)"
+              },
+              {
+                "value": "npc",
+                "label": "npc — National Provincial Championship (rugby)"
+              },
+              {
+                "value": "urba",
+                "label": "urba — URBA Primera A (rugby)"
+              },
+              {
+                "value": "itm",
+                "label": "itm — International Test Match (rugby)"
+              },
+              {
+                "value": "lions",
+                "label": "lions — British and Irish Lions Tour (rugby)"
+              },
+              {
+                "value": "om7s",
+                "label": "om7s — Olympic Men's Rugby Sevens (rugby)"
+              },
+              {
+                "value": "ow7s",
+                "label": "ow7s — Olympic Women's Rugby Sevens (rugby)"
+              },
+              {
+                "value": "nrl",
+                "label": "nrl — National Rugby League (rugby)"
+              },
+              {
+                "value": "f1",
+                "label": "f1 — Formula 1 (racing)"
+              },
+              {
+                "value": "indycar",
+                "label": "indycar — IndyCar Series (racing)"
+              },
+              {
+                "value": "atp",
+                "label": "atp — ATP Tour (tennis)"
+              },
+              {
+                "value": "wta",
+                "label": "wta — WTA Tour (tennis)"
+              }
+            ]
           },
           "teams": {
             "type": "string",
@@ -771,7 +2117,20 @@
             "type": "object",
             "properties": {
               "template": {
-                "type": "string"
+                "type": "string",
+                "x-options": [
+                  "Default Team (Starter)",
+                  "Soccer Team (Starter)",
+                  "College Team (Starter)",
+                  "Default Event (Starter)",
+                  "College Event (Starter)",
+                  "Soccer Club Event (Starter)",
+                  "Combat Event (Starter)",
+                  "International Event (Starter)",
+                  "Tennis Event (Starter)",
+                  "Racing Event (Starter)"
+                ],
+                "x-options-custom": true
               },
               "sports": {
                 "type": [
@@ -791,7 +2150,453 @@
                 "items": {
                   "type": "string"
                 },
-                "default": null
+                "default": null,
+                "x-options": [
+                  {
+                    "value": "nfl",
+                    "label": "nfl — National Football League (football)"
+                  },
+                  {
+                    "value": "college-football",
+                    "label": "college-football — NCAA Football (football)"
+                  },
+                  {
+                    "value": "ufl",
+                    "label": "ufl — United Football League (football)"
+                  },
+                  {
+                    "value": "nba",
+                    "label": "nba — National Basketball Association (basketball)"
+                  },
+                  {
+                    "value": "nba-development",
+                    "label": "nba-development — NBA G League (basketball)"
+                  },
+                  {
+                    "value": "wnba",
+                    "label": "wnba — Women's National Basketball Association (basketball)"
+                  },
+                  {
+                    "value": "mens-college-basketball",
+                    "label": "mens-college-basketball — NCAA Men's Basketball (basketball)"
+                  },
+                  {
+                    "value": "womens-college-basketball",
+                    "label": "womens-college-basketball — NCAA Women's Basketball (basketball)"
+                  },
+                  {
+                    "value": "nbl",
+                    "label": "nbl — National Basketball League (Australia) (basketball)"
+                  },
+                  {
+                    "value": "nhl",
+                    "label": "nhl — National Hockey League (hockey)"
+                  },
+                  {
+                    "value": "mens-college-hockey",
+                    "label": "mens-college-hockey — NCAA Men's Ice Hockey (hockey)"
+                  },
+                  {
+                    "value": "womens-college-hockey",
+                    "label": "womens-college-hockey — NCAA Women's Ice Hockey (hockey)"
+                  },
+                  {
+                    "value": "olympics-mens-ice-hockey",
+                    "label": "olympics-mens-ice-hockey — Men's Ice Hockey - Olympics (hockey)"
+                  },
+                  {
+                    "value": "olympics-womens-ice-hockey",
+                    "label": "olympics-womens-ice-hockey — Women's Ice Hockey - Olympics (hockey)"
+                  },
+                  {
+                    "value": "mlb",
+                    "label": "mlb — Major League Baseball (baseball)"
+                  },
+                  {
+                    "value": "college-baseball",
+                    "label": "college-baseball — NCAA Baseball (baseball)"
+                  },
+                  {
+                    "value": "college-softball",
+                    "label": "college-softball — NCAA Softball (softball)"
+                  },
+                  {
+                    "value": "world-baseball-classic",
+                    "label": "world-baseball-classic — World Baseball Classic (baseball)"
+                  },
+                  {
+                    "value": "llb",
+                    "label": "llb — Little League Baseball (baseball)"
+                  },
+                  {
+                    "value": "usa.1",
+                    "label": "usa.1 — Major League Soccer (soccer)"
+                  },
+                  {
+                    "value": "usa.nwsl",
+                    "label": "usa.nwsl — National Women's Soccer League (soccer)"
+                  },
+                  {
+                    "value": "usa.ncaa.m.1",
+                    "label": "usa.ncaa.m.1 — NCAA Men's Soccer (soccer)"
+                  },
+                  {
+                    "value": "usa.ncaa.w.1",
+                    "label": "usa.ncaa.w.1 — NCAA Women's Soccer (soccer)"
+                  },
+                  {
+                    "value": "eng.1",
+                    "label": "eng.1 — English Premier League (soccer)"
+                  },
+                  {
+                    "value": "eng.2",
+                    "label": "eng.2 — EFL Championship (soccer)"
+                  },
+                  {
+                    "value": "eng.3",
+                    "label": "eng.3 — EFL League One (soccer)"
+                  },
+                  {
+                    "value": "eng.4",
+                    "label": "eng.4 — EFL League Two (soccer)"
+                  },
+                  {
+                    "value": "eng.fa",
+                    "label": "eng.fa — FA Cup (soccer)"
+                  },
+                  {
+                    "value": "eng.league_cup",
+                    "label": "eng.league_cup — EFL Cup (soccer)"
+                  },
+                  {
+                    "value": "esp.1",
+                    "label": "esp.1 — La Liga (soccer)"
+                  },
+                  {
+                    "value": "esp.copa_del_rey",
+                    "label": "esp.copa_del_rey — Copa del Rey (soccer)"
+                  },
+                  {
+                    "value": "ger.1",
+                    "label": "ger.1 — Bundesliga (soccer)"
+                  },
+                  {
+                    "value": "ger.2",
+                    "label": "ger.2 — 2. Bundesliga (soccer)"
+                  },
+                  {
+                    "value": "ger.3",
+                    "label": "ger.3 — 3. Liga (soccer)"
+                  },
+                  {
+                    "value": "ger.w.1",
+                    "label": "ger.w.1 — Frauen-Bundesliga (soccer)"
+                  },
+                  {
+                    "value": "ger.dfb_pokal",
+                    "label": "ger.dfb_pokal — DFB-Pokal (soccer)"
+                  },
+                  {
+                    "value": "ita.1",
+                    "label": "ita.1 — Serie A (soccer)"
+                  },
+                  {
+                    "value": "ita.coppa_italia",
+                    "label": "ita.coppa_italia — Coppa Italia (soccer)"
+                  },
+                  {
+                    "value": "fra.1",
+                    "label": "fra.1 — Ligue 1 (soccer)"
+                  },
+                  {
+                    "value": "fra.coupe_de_france",
+                    "label": "fra.coupe_de_france — Coupe de France (soccer)"
+                  },
+                  {
+                    "value": "uefa.champions",
+                    "label": "uefa.champions — UEFA Champions League (soccer)"
+                  },
+                  {
+                    "value": "uefa.wchampions",
+                    "label": "uefa.wchampions — UEFA Women's Champions League (soccer)"
+                  },
+                  {
+                    "value": "ksa.1",
+                    "label": "ksa.1 — Saudi Pro League (soccer)"
+                  },
+                  {
+                    "value": "ned.1",
+                    "label": "ned.1 — Eredivisie (soccer)"
+                  },
+                  {
+                    "value": "por.1",
+                    "label": "por.1 — Primeira Liga (soccer)"
+                  },
+                  {
+                    "value": "bel.1",
+                    "label": "bel.1 — Belgian Pro League (soccer)"
+                  },
+                  {
+                    "value": "sco.1",
+                    "label": "sco.1 — Scottish Premiership (soccer)"
+                  },
+                  {
+                    "value": "sui.1",
+                    "label": "sui.1 — Swiss Super League (soccer)"
+                  },
+                  {
+                    "value": "tur.1",
+                    "label": "tur.1 — Turkish Süper Lig (soccer)"
+                  },
+                  {
+                    "value": "gre.1",
+                    "label": "gre.1 — Greek Super League (soccer)"
+                  },
+                  {
+                    "value": "uefa.europa",
+                    "label": "uefa.europa — UEFA Europa League (soccer)"
+                  },
+                  {
+                    "value": "uefa.europa.conf",
+                    "label": "uefa.europa.conf — UEFA Europa Conference League (soccer)"
+                  },
+                  {
+                    "value": "fifa.world",
+                    "label": "fifa.world — FIFA World Cup (soccer)"
+                  },
+                  {
+                    "value": "fifa.wwc",
+                    "label": "fifa.wwc — FIFA Women's World Cup (soccer)"
+                  },
+                  {
+                    "value": "uefa.euro",
+                    "label": "uefa.euro — UEFA European Championship (soccer)"
+                  },
+                  {
+                    "value": "conmebol.america",
+                    "label": "conmebol.america — Copa America (soccer)"
+                  },
+                  {
+                    "value": "concacaf.gold",
+                    "label": "concacaf.gold — CONCACAF Gold Cup (soccer)"
+                  },
+                  {
+                    "value": "concacaf.nations.league",
+                    "label": "concacaf.nations.league — CONCACAF Nations League (soccer)"
+                  },
+                  {
+                    "value": "mex.1",
+                    "label": "mex.1 — Liga MX (soccer)"
+                  },
+                  {
+                    "value": "arg.1",
+                    "label": "arg.1 — Argentine Liga Profesional (soccer)"
+                  },
+                  {
+                    "value": "bra.1",
+                    "label": "bra.1 — Brazilian Serie A (soccer)"
+                  },
+                  {
+                    "value": "bra.camp.carioca",
+                    "label": "bra.camp.carioca — Brazilian Campeonato Carioca (soccer)"
+                  },
+                  {
+                    "value": "bra.camp.paulista",
+                    "label": "bra.camp.paulista — Brazilian Campeonato Paulista (soccer)"
+                  },
+                  {
+                    "value": "bra.camp.gaucho",
+                    "label": "bra.camp.gaucho — Brazilian Campeonato Gaucho (soccer)"
+                  },
+                  {
+                    "value": "bra.camp.mineiro",
+                    "label": "bra.camp.mineiro — Brazilian Campeonato Mineiro (soccer)"
+                  },
+                  {
+                    "value": "col.1",
+                    "label": "col.1 — Colombian Primera A (soccer)"
+                  },
+                  {
+                    "value": "conmebol.libertadores",
+                    "label": "conmebol.libertadores — Copa Libertadores (soccer)"
+                  },
+                  {
+                    "value": "conmebol.sudamericana",
+                    "label": "conmebol.sudamericana — Copa Sudamericana (soccer)"
+                  },
+                  {
+                    "value": "jpn.1",
+                    "label": "jpn.1 — J1 League (soccer)"
+                  },
+                  {
+                    "value": "aus.1",
+                    "label": "aus.1 — A-League Men (soccer)"
+                  },
+                  {
+                    "value": "ufc",
+                    "label": "ufc — Ultimate Fighting Championship (mma)"
+                  },
+                  {
+                    "value": "pfl",
+                    "label": "pfl — Professional Fighters League (mma)"
+                  },
+                  {
+                    "value": "mens-college-volleyball",
+                    "label": "mens-college-volleyball — NCAA Men's Volleyball (volleyball)"
+                  },
+                  {
+                    "value": "womens-college-volleyball",
+                    "label": "womens-college-volleyball — NCAA Women's Volleyball (volleyball)"
+                  },
+                  {
+                    "value": "womens-college-field-hockey",
+                    "label": "womens-college-field-hockey — NCAA Women's Field Hockey (field hockey)"
+                  },
+                  {
+                    "value": "mens-college-lacrosse",
+                    "label": "mens-college-lacrosse — NCAA Men's Lacrosse (lacrosse)"
+                  },
+                  {
+                    "value": "womens-college-lacrosse",
+                    "label": "womens-college-lacrosse — NCAA Women's Lacrosse (lacrosse)"
+                  },
+                  {
+                    "value": "nll",
+                    "label": "nll — National Lacrosse League (lacrosse)"
+                  },
+                  {
+                    "value": "pll",
+                    "label": "pll — Premier Lacrosse League (lacrosse)"
+                  },
+                  {
+                    "value": "cricket-odi",
+                    "label": "cricket-odi — One Day Internationals (cricket)"
+                  },
+                  {
+                    "value": "cricket-t20i",
+                    "label": "cricket-t20i — T20 Internationals (cricket)"
+                  },
+                  {
+                    "value": "cricket-test",
+                    "label": "cricket-test — Test Matches (cricket)"
+                  },
+                  {
+                    "value": "ipl",
+                    "label": "ipl — Indian Premier League (cricket)"
+                  },
+                  {
+                    "value": "bbl",
+                    "label": "bbl — Big Bash League (cricket)"
+                  },
+                  {
+                    "value": "sa20",
+                    "label": "sa20 — South Africa Twenty20 (cricket)"
+                  },
+                  {
+                    "value": "mlc",
+                    "label": "mlc — Major League Cricket (cricket)"
+                  },
+                  {
+                    "value": "cpl",
+                    "label": "cpl — Caribbean Premier League (cricket)"
+                  },
+                  {
+                    "value": "rwc",
+                    "label": "rwc — Rugby World Cup (rugby)"
+                  },
+                  {
+                    "value": "wrwc",
+                    "label": "wrwc — Women's Rugby World Cup (rugby)"
+                  },
+                  {
+                    "value": "6n",
+                    "label": "6n — Six Nations (rugby)"
+                  },
+                  {
+                    "value": "trc",
+                    "label": "trc — The Rugby Championship (rugby)"
+                  },
+                  {
+                    "value": "natchamp",
+                    "label": "natchamp — Nations Championship (rugby)"
+                  },
+                  {
+                    "value": "super-rugby",
+                    "label": "super-rugby — Super Rugby Pacific (rugby)"
+                  },
+                  {
+                    "value": "urc",
+                    "label": "urc — United Rugby Championship (rugby)"
+                  },
+                  {
+                    "value": "prem",
+                    "label": "prem — Gallagher Premiership (rugby)"
+                  },
+                  {
+                    "value": "top14",
+                    "label": "top14 — French Top 14 (rugby)"
+                  },
+                  {
+                    "value": "ercc",
+                    "label": "ercc — European Rugby Champions Cup (rugby)"
+                  },
+                  {
+                    "value": "epcr",
+                    "label": "epcr — European Rugby Challenge Cup (rugby)"
+                  },
+                  {
+                    "value": "mlr",
+                    "label": "mlr — Major League Rugby (rugby)"
+                  },
+                  {
+                    "value": "cc",
+                    "label": "cc — Currie Cup (rugby)"
+                  },
+                  {
+                    "value": "npc",
+                    "label": "npc — National Provincial Championship (rugby)"
+                  },
+                  {
+                    "value": "urba",
+                    "label": "urba — URBA Primera A (rugby)"
+                  },
+                  {
+                    "value": "itm",
+                    "label": "itm — International Test Match (rugby)"
+                  },
+                  {
+                    "value": "lions",
+                    "label": "lions — British and Irish Lions Tour (rugby)"
+                  },
+                  {
+                    "value": "om7s",
+                    "label": "om7s — Olympic Men's Rugby Sevens (rugby)"
+                  },
+                  {
+                    "value": "ow7s",
+                    "label": "ow7s — Olympic Women's Rugby Sevens (rugby)"
+                  },
+                  {
+                    "value": "nrl",
+                    "label": "nrl — National Rugby League (rugby)"
+                  },
+                  {
+                    "value": "f1",
+                    "label": "f1 — Formula 1 (racing)"
+                  },
+                  {
+                    "value": "indycar",
+                    "label": "indycar — IndyCar Series (racing)"
+                  },
+                  {
+                    "value": "atp",
+                    "label": "atp — ATP Tour (tennis)"
+                  },
+                  {
+                    "value": "wta",
+                    "label": "wta — WTA Tour (tennis)"
+                  }
+                ]
               }
             },
             "required": [
@@ -803,7 +2608,17 @@
           "type": "string",
           "title": "settings.templates.fallback.title",
           "description": "settings.templates.fallback.description",
-          "default": "Default Event (Starter)"
+          "default": "Default Event (Starter)",
+          "x-options": [
+            "Default Event (Starter)",
+            "College Event (Starter)",
+            "Soccer Club Event (Starter)",
+            "Combat Event (Starter)",
+            "International Event (Starter)",
+            "Tennis Event (Starter)",
+            "Racing Event (Starter)"
+          ],
+          "x-options-custom": true
         },
         "time_format_24h": {
           "type": "boolean",

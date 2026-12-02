@@ -228,6 +228,31 @@
 
 ## 🌟 New Features
 
+- **Reusable `ProgressIndicator` component and live plugin import/install/update progress.**
+  - Added a reusable `ProgressIndicator` component (`frontend/src/app/components/progress_indicator.rs`,
+    `frontend/scss/app/components/_progress_indicator.scss`) supporting determinate percentages, indeterminate
+    activity bars, secondary transfer details, theme variants, size presets, and optional multi-step checklists.
+  - Plugin file uploads (`PluginUpload`), marketplace installs (`MarketplaceView`), approvals, and plugin updates
+    (`PluginsView`) now display live progress: browser multipart upload byte progress via `XMLHttpRequest`, throttled
+    server download byte progress for marketplace packages, and correlated WebSocket `PluginImportProgress` phase
+    updates (`Downloading`, `Extracting`, `Validating`, `Compiling`, `Installing`, `Reloading`) so large plugins such
+    as Matchday visibly report WebAssembly compilation and reload progress instead of appearing frozen.
+
+- **Schema-driven plugin forms support object arrays & dynamic maps, manual/scheduled plugin tasks in the Web UI, and
+  consistent component/theme styling.**
+  - `SchemaForm` (`frontend/src/app/components/plugins/schema_form.rs`) now renders arrays of structured or freeform
+    objects (`FieldKind::ObjectList`, with add/remove/reorder controls and nested error routing) as well as dynamic
+    map/untyped objects (`FieldKind::ObjectMap`, supporting scalar entries, tag-list entries, and JSON object editing),
+    and supports searchable pickers from `x-options`, `examples`, and `x-host-options` (`inputs` / `targets`) while
+    preserving custom freeform values (`x-options-custom`). Matchday uses these pickers for leagues, configured host
+    inputs, and templates so **Plugins -> Settings** no longer requires memorizing codes or typing everything manually.
+  - **Plugins** cards add a **Run now** trigger beside declared plugin tasks and surface the latest run status/summary;
+    **Config -> Schedules** now lets administrators create and edit `PluginTask` schedules for any installed plugin task.
+  - Replaced raw HTML controls in the plugin views with shared frontend components (`IconButton`, `RadioButtonGroup`
+    with per-option disabling, `NumericRangeSlider`, and styled file picker controls), extended `PluginFrame` theme
+    forwarding (`THEME_TOKENS`) to include tabset/table/toolbar/border tokens, and aligned Matchday's iframe UI stylesheet
+    and empty-state hints with tuliprox's frontend components.
+
 - **Player plugin functions and sports events for players.** A plugin can export an rpc function with
   `audience: player`; players call it with their own token at `POST /api/v1/me/plugins/{id}/rpc/{method}` when their
   plan has the new player feature `plugin_rpc` (30 calls per minute per user and plugin). `GET /api/v1/me/capabilities`

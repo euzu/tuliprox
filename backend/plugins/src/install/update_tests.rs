@@ -298,7 +298,7 @@ async fn a_failed_activation_after_an_update_restores_the_old_package_and_pin() 
     let guard = env.system.install_lock().await;
     env.system.api_upload(&guard, package("2.0.0", &["network"])).await.unwrap();
 
-    let replacement = env.system.approve_blocking("demo", &body(&["network"]), &env.config).unwrap().unwrap();
+    let replacement = env.system.approve_blocking("demo", &body(&["network"]), &env.config, None).unwrap().unwrap();
     assert_eq!(installed_version(&env).as_deref(), Some("2.0.0"), "swapped, not yet confirmed");
     assert_eq!(pin_capabilities(&env), ["network"]);
 
@@ -323,7 +323,7 @@ async fn a_failed_update_keeps_the_earlier_prior_and_a_failed_rollback_changes_n
     let guard = env.system.install_lock().await;
 
     env.system.api_upload(&guard, package("3.0.0", &[])).await.unwrap();
-    let replacement = env.system.approve_blocking("demo", &body(&[]), &env.config).unwrap().unwrap();
+    let replacement = env.system.approve_blocking("demo", &body(&[]), &env.config, None).unwrap().unwrap();
     env.system.finish_replacement(replacement, &env.config, Err("no".to_string())).await.unwrap_err();
     assert_eq!(installed_version(&env).as_deref(), Some("2.0.0"));
     assert_eq!(env.system.rollback_summary("demo").unwrap().version, "1.0.0", "the old prior survived");
@@ -438,4 +438,119 @@ async fn a_package_that_is_not_the_requested_release_is_refused_before_staging_c
     assert!(env.data.join("staging/demo/v1.1.0.txt").is_file(), "the staged update is untouched");
     assert_eq!(installed_version(&env).as_deref(), Some("1.0.0"));
     assert!(!origin_file(&env).exists());
+}
+
+fn minimal_lifecycle_component() -> Vec<u8> {
+    fn section(id: u8, body: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(2 + body.len());
+        out.push(id);
+        let mut len = body.len();
+        loop {
+            let mut byte = u8::try_from(len & 0x7f).unwrap();
+            len >>= 7;
+            if len != 0 {
+                byte |= 0x80;
+            }
+            out.push(byte);
+            if len == 0 {
+                break;
+            }
+        }
+        out.extend_from_slice(body);
+        out
+    }
+
+    let mut core = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+    core.extend(section(
+        0x01,
+        &[0x02, 0x60, 0x02, 0x7f, 0x7f, 0x01, 0x7f, 0x60, 0x04, 0x7f, 0x7f, 0x7f, 0x7f, 0x01, 0x7f],
+    ));
+    core.extend(section(0x03, &[0x02, 0x00, 0x01]));
+    core.extend(section(0x05, &[0x01, 0x00, 0x01]));
+    let mut exports = vec![0x03];
+    for (name, kind, idx) in [("memory", 0x02_u8, 0x00_u8), ("init", 0x00, 0x00), ("cabi_realloc", 0x00, 0x01)] {
+        exports.push(u8::try_from(name.len()).unwrap());
+        exports.extend_from_slice(name.as_bytes());
+        exports.push(kind);
+        exports.push(idx);
+    }
+    core.extend(section(0x07, &exports));
+    core.extend(section(0x0a, &[0x02, 0x04, 0x00, 0x41, 0x00, 0x0b, 0x04, 0x00, 0x41, 0x00, 0x0b]));
+
+    let mut comp = vec![0x00, 0x61, 0x73, 0x6d, 0x0d, 0x00, 0x01, 0x00];
+    comp.extend(section(0x01, &core));
+    comp.extend(section(0x02, &[0x01, 0x00, 0x00, 0x00]));
+    let mut aliases = vec![0x03];
+    for (sort, name) in [(0x02_u8, "memory"), (0x00, "cabi_realloc"), (0x00, "init")] {
+        aliases.extend_from_slice(&[0x00, sort, 0x01, 0x00, u8::try_from(name.len()).unwrap()]);
+        aliases.extend_from_slice(name.as_bytes());
+    }
+    comp.extend(section(0x06, &aliases));
+    let mut types = vec![0x02, 0x6a, 0x00, 0x01, 0x73, 0x40, 0x01, 0x08];
+    types.extend_from_slice(b"settings");
+    types.extend_from_slice(&[0x73, 0x00, 0x00]);
+    comp.extend(section(0x07, &types));
+    comp.extend(section(0x08, &[0x01, 0x00, 0x00, 0x01, 0x03, 0x00, 0x03, 0x00, 0x04, 0x00, 0x01]));
+    let mut inst = vec![0x01, 0x01, 0x01, 0x00, 0x04];
+    inst.extend_from_slice(b"init");
+    inst.extend_from_slice(&[0x01, 0x00]);
+    comp.extend(section(0x05, &inst));
+    let iface = crate::registry::interface_name("lifecycle");
+    let mut comp_export = vec![0x01, 0x00, u8::try_from(iface.len()).unwrap()];
+    comp_export.extend_from_slice(iface.as_bytes());
+    comp_export.extend_from_slice(&[0x05, 0x00, 0x00]);
+    comp.extend(section(0x0b, &comp_export));
+    comp
+}
+
+fn wasm_package(version: &str, wasm: &[u8]) -> Vec<u8> {
+    let text = format!("id: demo\nname: Demo\nversion: {version}\napi_version: 1\n");
+    let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+    let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+    writer.start_file("manifest.yml", options).unwrap();
+    writer.write_all(text.as_bytes()).unwrap();
+    writer.start_file(WASM_FILE, options).unwrap();
+    writer.write_all(wasm).unwrap();
+    writer.finish().unwrap().into_inner()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn approving_an_update_emits_each_progress_phase_once_in_order() {
+    let env = env();
+    let wasm = minimal_lifecycle_component();
+    let guard = env.system.install_lock().await;
+
+    let initial = env.system.api_upload(&guard, wasm_package("1.0.0", &wasm)).await.unwrap();
+    let approve_body = PluginApproveDto { wasm_sha256: initial.wasm_sha256, capabilities: Vec::new(), mcp: false };
+    env.system.api_approve(&guard, "demo", &approve_body, &env.config).await.unwrap();
+
+    let update = env.system.api_upload(&guard, wasm_package("2.0.0", &wasm)).await.unwrap();
+    let update_body = PluginApproveDto { wasm_sha256: update.wasm_sha256, capabilities: Vec::new(), mcp: false };
+
+    let phases: Arc<std::sync::Mutex<Vec<PluginImportPhase>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&phases);
+    let callback: ImportProgressCallback = Arc::new(move |phase, _, _, _| {
+        recorded.lock().unwrap().push(phase);
+    });
+
+    env.system.api_approve_with_progress(&guard, "demo", &update_body, &env.config, Some(callback)).await.unwrap();
+    let expected = vec![
+        PluginImportPhase::Validating,
+        PluginImportPhase::Compiling,
+        PluginImportPhase::Installing,
+        PluginImportPhase::Reloading,
+    ];
+    assert_eq!(*phases.lock().unwrap(), expected);
+
+    env.system.api_upload_from_marketplace(&guard, wasm_package("3.0.0", &wasm), expect("3.0.0")).await.unwrap();
+    phases.lock().unwrap().clear();
+    let recorded = Arc::clone(&phases);
+    let unattended_cb: ImportProgressCallback = Arc::new(move |phase, _, _, _| {
+        recorded.lock().unwrap().push(phase);
+    });
+    env.system
+        .activate_staged_unattended_with_progress(&guard, "demo", "3.0.0", &env.config, Some(unattended_cb))
+        .await
+        .unwrap();
+    assert_eq!(*phases.lock().unwrap(), expected);
 }

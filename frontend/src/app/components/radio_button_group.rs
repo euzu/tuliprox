@@ -9,6 +9,8 @@ pub struct RadioButtonGroupProps {
     pub on_select: Callback<Rc<Vec<String>>>,
     #[prop_or_default]
     pub labels: Option<Rc<Vec<String>>>, // optional localized labels, same length as options
+    #[prop_or_default]
+    pub disabled_options: Option<Rc<Vec<String>>>,
     #[prop_or(false)]
     pub multi_select: bool,
     #[prop_or(false)]
@@ -87,11 +89,12 @@ pub fn RadioButtonGroup(props: &RadioButtonGroupProps) -> Html {
         <div {class}>
             { for props.options.iter().map(|option| {
                 let is_selected = (*selections).contains(option);
+                let is_disabled = props.disabled_options.as_ref().is_some_and(|disabled| disabled.contains(option));
                 let class = if is_selected { "tp__radio-button-group__selected" } else { "" };
                 let onclick = on_click.clone();
                 let label = display_label(option);
                 html! {
-                    <TextButton {onclick} class={class} name={ option.clone() } title={ label } />
+                    <TextButton {onclick} class={class} disabled={is_disabled} name={ option.clone() } title={ label } />
                 }
             }) }
         </div>

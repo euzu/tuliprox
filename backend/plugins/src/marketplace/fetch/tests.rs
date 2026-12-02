@@ -77,6 +77,7 @@ async fn a_blocked_destination_is_refused_for_a_package_but_not_a_catalog_url() 
         conditional: HeaderMap::new(),
         cap: 1024,
         deadline: Duration::from_secs(5),
+        progress: None,
     };
     let err = request.check_hop(&Url::parse("https://127.0.0.1/p").unwrap()).await.unwrap_err();
     assert!(matches!(err, MarketplaceError::ForbiddenDestination(_)), "{err}");
@@ -98,6 +99,7 @@ async fn an_https_to_http_redirect_is_refused() {
         conditional: HeaderMap::new(),
         cap: 1024,
         deadline: Duration::from_secs(5),
+        progress: None,
     };
     let err = request.check_hop(&Url::parse("http://example.com/p").unwrap()).await.unwrap_err();
     assert!(matches!(err, MarketplaceError::Refused(_)));
@@ -195,6 +197,7 @@ async fn a_stalled_server_hits_the_whole_fetch_deadline() {
         conditional: HeaderMap::new(),
         cap: 1024,
         deadline: Duration::from_millis(200),
+        progress: None,
     };
     let err = request.get(&format!("http://{addr}/c")).await.unwrap_err();
     assert_eq!(err, MarketplaceError::Timeout);

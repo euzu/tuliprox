@@ -3,6 +3,7 @@ mod marketplace_view;
 mod plugin_category;
 mod plugin_frame;
 mod plugin_i18n;
+mod plugin_import_progress;
 mod plugin_logs;
 mod plugin_settings;
 mod plugin_slot;

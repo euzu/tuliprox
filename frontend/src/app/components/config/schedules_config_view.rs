@@ -21,9 +21,16 @@ use crate::{
     services::DialogService,
 };
 use cron::Schedule;
-use shared::model::{ScheduleConfigDto, ScheduleTaskType, SchedulesConfigDto};
+use shared::model::{PluginTaskDto, ScheduleConfigDto, ScheduleTaskType, SchedulesConfigDto};
 use std::{rc::Rc, str::FromStr};
 use yew::{platform::spawn_local, prelude::*};
+
+#[derive(Clone, PartialEq)]
+struct PluginTaskOwner {
+    id: String,
+    name: String,
+    tasks: Vec<PluginTaskDto>,
+}
 
 crate::app::components::define_table_columns! {
     enum ScheduleColumn {
@@ -73,6 +80,9 @@ pub fn SchedulesConfigView() -> Html {
     let selected_targets = use_state(|| None::<Vec<String>>);
     let selected_schedule = use_state(|| None::<String>);
     let selected_type = use_state(|| ScheduleTaskType::PlaylistUpdate);
+    let selected_plugin = use_state(|| None::<String>);
+    let selected_task = use_state(|| None::<String>);
+    let plugin_tasks = use_state(Vec::<PluginTaskOwner>::new);
     let editing_index = use_state(|| None::<usize>);
 
     let all_targets = use_memo(config_ctx.config.clone(), move |config| {
@@ -121,6 +131,8 @@ pub fn SchedulesConfigView() -> Html {
         let selected_schedule = selected_schedule.clone();
         let selected_targets = selected_targets.clone();
         let selected_type = selected_type.clone();
+        let selected_plugin = selected_plugin.clone();
+        let selected_task = selected_task.clone();
         let config = config_ctx.config.as_ref().map(|c| c.config.clone());
         use_effect_with((config, *config_view_ctx.edit_mode), move |(cfg, _mode)| {
             if let Some(conf) = cfg {
@@ -133,6 +145,34 @@ pub fn SchedulesConfigView() -> Html {
             selected_schedule.set(None);
             selected_targets.set(None);
             selected_type.set(ScheduleTaskType::PlaylistUpdate);
+            selected_plugin.set(None);
+            selected_task.set(None);
+            || ()
+        });
+    }
+
+    {
+        let plugin_tasks = plugin_tasks.clone();
+        let plugins_svc = services_ctx.plugins.clone();
+        use_effect_with(*config_view_ctx.edit_mode, move |edit_mode| {
+            if *edit_mode {
+                let plugin_tasks = plugin_tasks.clone();
+                let plugins_svc = plugins_svc.clone();
+                spawn_local(async move {
+                    let Ok(summaries) = plugins_svc.list().await else {
+                        return;
+                    };
+                    let mut owners = Vec::new();
+                    for summary in summaries {
+                        if let Ok(tasks) = plugins_svc.get_tasks(&summary.id).await {
+                            if !tasks.is_empty() {
+                                owners.push(PluginTaskOwner { id: summary.id, name: summary.name, tasks });
+                            }
+                        }
+                    }
+                    plugin_tasks.set(owners);
+                });
+            }
             || ()
         });
     }
@@ -181,6 +221,8 @@ pub fn SchedulesConfigView() -> Html {
         let set_selected_targets = selected_targets.clone();
         let set_selected_schedule = selected_schedule.clone();
         let selected_type = selected_type.clone();
+        let selected_plugin = selected_plugin.clone();
+        let selected_task = selected_task.clone();
         let editing_index = editing_index.clone();
         Callback::from(move |_| {
             if stale_targets {
@@ -196,16 +238,19 @@ pub fn SchedulesConfigView() -> Html {
                 } else {
                     None
                 };
+                let (plugin, task) = if task_type == ScheduleTaskType::PluginTask {
+                    let (Some(plugin), Some(task)) = ((*selected_plugin).clone(), (*selected_task).clone()) else {
+                        services.toastr.warning(translate.t("MESSAGES.PLUGIN_TASK_NOT_SET"));
+                        return;
+                    };
+                    (Some(plugin), Some(task))
+                } else {
+                    (None, None)
+                };
                 match Schedule::from_str(schedule) {
                     Ok(_) => {
                         let mut new_schedules = form_state.data().schedules.clone().unwrap_or_default();
                         let edited_index = *editing_index;
-                        // The editor offers no plugin task type yet (W6b); plugin tasks come
-                        // from config.yml. Editing one keeps its plugin and task.
-                        let (plugin, task) = edited_index
-                            .and_then(|idx| new_schedules.get(idx))
-                            .filter(|entry| task_type == ScheduleTaskType::PluginTask && entry.task_type == task_type)
-                            .map_or((None, None), |entry| (entry.plugin.clone(), entry.task.clone()));
                         let dto = ScheduleConfigDto { schedule: schedule.clone(), task_type, targets, plugin, task };
 
                         let exists = new_schedules.iter().enumerate().any(|(idx, s)| {
@@ -232,6 +277,8 @@ pub fn SchedulesConfigView() -> Html {
                             editing_index.set(None);
                             set_selected_schedule.set(None);
                             set_selected_targets.set(None);
+                            selected_plugin.set(None);
+                            selected_task.set(None);
                         }
                     }
                     Err(err) => {
@@ -278,6 +325,8 @@ pub fn SchedulesConfigView() -> Html {
         let selected_schedule = selected_schedule.clone();
         let selected_targets = selected_targets.clone();
         let selected_type = selected_type.clone();
+        let selected_plugin = selected_plugin.clone();
+        let selected_task = selected_task.clone();
         let form_state = form_state.clone();
         Callback::from(move |target_index: usize| {
             if let Some(entry) = form_state.data().schedules.as_ref().and_then(|schedules| schedules.get(target_index))
@@ -290,6 +339,13 @@ pub fn SchedulesConfigView() -> Html {
                 } else {
                     None
                 });
+                if entry.task_type == ScheduleTaskType::PluginTask {
+                    selected_plugin.set(entry.plugin.clone());
+                    selected_task.set(entry.task.clone());
+                } else {
+                    selected_plugin.set(None);
+                    selected_task.set(None);
+                }
             }
         })
     };
@@ -299,11 +355,15 @@ pub fn SchedulesConfigView() -> Html {
         let selected_schedule = selected_schedule.clone();
         let selected_targets = selected_targets.clone();
         let selected_type = selected_type.clone();
+        let selected_plugin = selected_plugin.clone();
+        let selected_task = selected_task.clone();
         Callback::from(move |_| {
             editing_index.set(None);
             selected_schedule.set(None);
             selected_targets.set(None);
             selected_type.set(ScheduleTaskType::PlaylistUpdate);
+            selected_plugin.set(None);
+            selected_task.set(None);
         })
     };
 
@@ -341,16 +401,27 @@ pub fn SchedulesConfigView() -> Html {
                                         ScheduleTaskType::LibraryScan => "LABEL.LIBRARY",
                                         ScheduleTaskType::GeoIpUpdate => "LABEL.GEOIP",
                                         ScheduleTaskType::ImdbRatingsUpdate => "LABEL.IMDB",
-                                        ScheduleTaskType::PluginTask => "LABEL.PLUGINS",
+                                        ScheduleTaskType::PluginTask => "LABEL.PLUGIN_TASK",
                                     })},
-                                    ScheduleColumn::Targets => html! {<div class="tp__config-view__tags">
-                                        {match entry.targets.as_ref() {
-                                            Some(targets) if !targets.is_empty() => html! {
-                                                for t in targets.iter() { <Chip label={t.clone()}/> }
-                                            },
-                                            _ => html! {<Chip label={translator.t(LABEL_ALL_TARGETS)}/>},
-                                        }}
-                                    </div>},
+                                    ScheduleColumn::Targets => if entry.task_type == ScheduleTaskType::PluginTask {
+                                        let label = match (entry.plugin.as_deref(), entry.task.as_deref()) {
+                                            (Some(plugin), Some(task)) => format!("{plugin} / {task}"),
+                                            (Some(plugin), None) => plugin.to_owned(),
+                                            _ => String::new(),
+                                        };
+                                        html! {<div class="tp__config-view__tags">
+                                            {if label.is_empty() { html! {} } else { html! { <Chip label={label}/> } }}
+                                        </div>}
+                                    } else {
+                                        html! {<div class="tp__config-view__tags">
+                                            {match entry.targets.as_ref() {
+                                                Some(targets) if !targets.is_empty() => html! {
+                                                    for t in targets.iter() { <Chip label={t.clone()}/> }
+                                                },
+                                                _ => html! {<Chip label={translator.t(LABEL_ALL_TARGETS)}/>},
+                                            }}
+                                        </div>}
+                                    },
                                     _ => html! {},
                                 };
                                 html! {<td key={column.id()} data-column-id={column.id()}>{content}</td>}
@@ -379,7 +450,7 @@ pub fn SchedulesConfigView() -> Html {
     let render_edit_mode = || {
         let set_selected_type = selected_type.clone();
         let is_editing = editing_index.is_some();
-        let types = Rc::new(vec![
+        let mut type_options = vec![
             DropDownOption {
                 id: "PlaylistUpdate".to_string(),
                 label: html! { translate.t("LABEL.PLAYLIST_UPDATE") },
@@ -400,7 +471,127 @@ pub fn SchedulesConfigView() -> Html {
                 label: html! { translate.t("LABEL.IMDB") },
                 selected: *selected_type == ScheduleTaskType::ImdbRatingsUpdate,
             },
-        ]);
+        ];
+        if !plugin_tasks.is_empty() || *selected_type == ScheduleTaskType::PluginTask {
+            type_options.push(DropDownOption {
+                id: "PluginTask".to_string(),
+                label: html! { translate.t("LABEL.PLUGIN_TASK") },
+                selected: *selected_type == ScheduleTaskType::PluginTask,
+            });
+        }
+        let types = Rc::new(type_options);
+
+        let mut plugin_options: Vec<DropDownOption> = plugin_tasks
+            .iter()
+            .map(|owner| DropDownOption {
+                id: owner.id.clone(),
+                label: html! { owner.name.clone() },
+                selected: selected_plugin.as_deref() == Some(owner.id.as_str()),
+            })
+            .collect();
+        if let Some(pid) = (*selected_plugin).as_ref() {
+            if !plugin_options.iter().any(|opt| opt.id == *pid) {
+                plugin_options.push(DropDownOption { id: pid.clone(), label: html! { pid.clone() }, selected: true });
+            }
+        }
+        let plugin_options = Rc::new(plugin_options);
+
+        let tasks_for_plugin = selected_plugin
+            .as_deref()
+            .and_then(|pid| plugin_tasks.iter().find(|owner| owner.id == pid))
+            .map(|owner| owner.tasks.as_slice())
+            .unwrap_or(&[]);
+        let mut task_options: Vec<DropDownOption> = tasks_for_plugin
+            .iter()
+            .map(|task| DropDownOption {
+                id: task.id.clone(),
+                label: html! { format!("{} ({})", task.title, task.id) },
+                selected: selected_task.as_deref() == Some(task.id.as_str()),
+            })
+            .collect();
+        if let Some(tid) = (*selected_task).as_ref() {
+            if !task_options.iter().any(|opt| opt.id == *tid) {
+                task_options.push(DropDownOption { id: tid.clone(), label: html! { tid.clone() }, selected: true });
+            }
+        }
+        let task_options = Rc::new(task_options);
+
+        let on_select_type = {
+            let set_selected_type = set_selected_type.clone();
+            let plugin_tasks = plugin_tasks.clone();
+            let selected_plugin = selected_plugin.clone();
+            let selected_task = selected_task.clone();
+            let selected_schedule = selected_schedule.clone();
+            Callback::from(move |(_name, selections): (String, DropDownSelection)| {
+                if let DropDownSelection::Single(option) = selections {
+                    match option.as_str() {
+                        "PlaylistUpdate" => set_selected_type.set(ScheduleTaskType::PlaylistUpdate),
+                        "LibraryScan" => set_selected_type.set(ScheduleTaskType::LibraryScan),
+                        "GeoIpUpdate" => set_selected_type.set(ScheduleTaskType::GeoIpUpdate),
+                        "ImdbRatingsUpdate" => set_selected_type.set(ScheduleTaskType::ImdbRatingsUpdate),
+                        "PluginTask" => {
+                            set_selected_type.set(ScheduleTaskType::PluginTask);
+                            if selected_plugin.is_none() {
+                                if let Some(first_owner) = plugin_tasks.first() {
+                                    selected_plugin.set(Some(first_owner.id.clone()));
+                                    if let Some(first_task) = first_owner.tasks.first() {
+                                        selected_task.set(Some(first_task.id.clone()));
+                                        if selected_schedule.is_none() && !is_editing {
+                                            if let Some(default_cron) = first_task.default_schedule.as_ref() {
+                                                selected_schedule.set(Some(default_cron.clone()));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            })
+        };
+
+        let on_select_plugin = {
+            let plugin_tasks = plugin_tasks.clone();
+            let selected_plugin = selected_plugin.clone();
+            let selected_task = selected_task.clone();
+            let selected_schedule = selected_schedule.clone();
+            Callback::from(move |(_name, selections): (String, DropDownSelection)| {
+                if let DropDownSelection::Single(pid) = selections {
+                    selected_plugin.set(Some(pid.clone()));
+                    let next_task =
+                        plugin_tasks.iter().find(|owner| owner.id == pid).and_then(|owner| owner.tasks.first());
+                    selected_task.set(next_task.map(|t| t.id.clone()));
+                    if selected_schedule.is_none() && !is_editing {
+                        if let Some(default_cron) = next_task.and_then(|t| t.default_schedule.as_ref()) {
+                            selected_schedule.set(Some(default_cron.clone()));
+                        }
+                    }
+                }
+            })
+        };
+
+        let on_select_task = {
+            let plugin_tasks = plugin_tasks.clone();
+            let selected_plugin = selected_plugin.clone();
+            let selected_task = selected_task.clone();
+            let selected_schedule = selected_schedule.clone();
+            Callback::from(move |(_name, selections): (String, DropDownSelection)| {
+                if let DropDownSelection::Single(tid) = selections {
+                    selected_task.set(Some(tid.clone()));
+                    if selected_schedule.is_none() && !is_editing {
+                        if let Some(default_cron) = selected_plugin
+                            .as_deref()
+                            .and_then(|pid| plugin_tasks.iter().find(|owner| owner.id == pid))
+                            .and_then(|owner| owner.tasks.iter().find(|task| task.id == tid))
+                            .and_then(|task| task.default_schedule.as_ref())
+                        {
+                            selected_schedule.set(Some(default_cron.clone()));
+                        }
+                    }
+                }
+            })
+        };
 
         html! {
             <div class="tp__schedules-config-view__editor">
@@ -409,17 +600,7 @@ pub fn SchedulesConfigView() -> Html {
             })}
             {config_field_child!(translate.t(LABEL_TYPE), "SCHEDULES_CONFIG.TYPE", {
                  html!{ <Select name="type"
-                      on_select={Callback::from(move |(_name, selections): (String, DropDownSelection)| if let DropDownSelection::Single(option) = selections {
-                          if option == "PlaylistUpdate" {
-                              set_selected_type.set(ScheduleTaskType::PlaylistUpdate);
-                          } else if option == "LibraryScan" {
-                              set_selected_type.set(ScheduleTaskType::LibraryScan);
-                          } else if option == "GeoIpUpdate" {
-                              set_selected_type.set(ScheduleTaskType::GeoIpUpdate);
-                          } else if option == "ImdbRatingsUpdate" {
-                              set_selected_type.set(ScheduleTaskType::ImdbRatingsUpdate);
-                          }
-                      })}
+                      on_select={on_select_type}
                       options={types}
                   />
              }})}
@@ -431,6 +612,22 @@ pub fn SchedulesConfigView() -> Html {
                         options={target_options.clone()}
                     />
                 }})
+            })}
+            {html_if!(*selected_type == ScheduleTaskType::PluginTask, {
+                <>
+                    {config_field_child!(translate.t("LABEL.PLUGIN"), "SCHEDULES_CONFIG.PLUGIN", {
+                        html!{ <Select name="schedule_plugin"
+                            on_select={on_select_plugin}
+                            options={plugin_options}
+                        /> }
+                    })}
+                    {config_field_child!(translate.t("LABEL.PLUGIN_TASK"), "SCHEDULES_CONFIG.PLUGIN_TASK", {
+                        html!{ <Select name="schedule_plugin_task"
+                            on_select={on_select_task}
+                            options={task_options}
+                        /> }
+                    })}
+                </>
             })}
             { html_if!(stale_targets, {
                 <p role="alert">{ translate.t("MESSAGES.CONFIG_CHANGED") }</p>

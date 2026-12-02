@@ -212,6 +212,7 @@ pub fn PluginSettings(props: &PluginSettingsProps) -> Html {
                     value={(*draft).clone()}
                     secrets={settings.secrets.clone()}
                     errors={(*field_errors).clone()}
+                    plugin_id={Some(props.plugin_id.clone())}
                     on_change={on_change.clone()}
                 />
             }
