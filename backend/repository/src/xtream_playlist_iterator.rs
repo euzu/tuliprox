@@ -208,8 +208,12 @@ impl XtreamPlaylistIterator {
         }
     }
 
-    /// Keep a ready memory listing or drain and drop the disk reader before replay lookup.
-    async fn into_replay_scope(mut self, channels: &VodCatchupChannels<'_>) -> (Option<Self>, Vec<Arc<str>>) {
+    /// Collect guide keys from this filtered listing. Keep a ready memory listing, but drain
+    /// and drop the disk reader before the caller looks up replay.
+    pub(crate) async fn into_replay_scope(
+        mut self,
+        channels: &VodCatchupChannels<'_>,
+    ) -> (Option<Self>, Vec<Arc<str>>) {
         let mut keys = BTreeSet::new();
         let mut collect = |item: &XtreamPlaylistItem| {
             if let Some((key, _)) = item.epg_channel_id.as_deref().and_then(|id| channels.for_playlist_id(id)) {

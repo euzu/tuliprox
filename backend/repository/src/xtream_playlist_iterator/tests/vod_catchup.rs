@@ -2,7 +2,7 @@ use crate::{
     get_target_id_mapping_file, get_target_storage_path,
     test_config::{app_config_from, empty_paths, target_with_output, xtream_playlist_item},
     xtream_get_epg_file_path_for_target, xtream_get_file_path, xtream_get_storage_path, BPlusTree, PlaylistStorage,
-    PlaylistStorageState, PlaylistXtreamStorage, XtreamPlaylistJsonIterator,
+    PlaylistStorageState, PlaylistXtreamStorage, VodCatchupGuide, XtreamPlaylistJsonIterator,
 };
 use futures::StreamExt;
 use shared::{
@@ -208,6 +208,37 @@ async fn vod_catchup_live_listing_reads_only_the_requested_categories_movie_link
             .await
             .expect("Cinema should not wait for the missing movie's mapping");
         assert_eq!(rows, [(2, 1, 7, false)]);
+    }
+}
+
+#[tokio::test]
+async fn vod_catchup_xmltv_without_visible_keys_does_not_read_epg_or_video_for_replay() {
+    let fixture = ListingFixture::publish().await;
+    let cinema = EpgChannel::new("Cinema.Guide".intern());
+    let news = EpgChannel::new("news.guide".intern());
+    let mut user = test_user();
+    user.username = "news-bouquet".into();
+
+    // XMLTV can still write the EPG. Its separate replay projection must not read
+    // the configured guides or look up movies when only News is visible.
+    let _epg = fixture.app.file_locks.write_lock(&fixture.epg_path).await;
+    let _video = fixture.app.file_locks.write_lock(&fixture.video_path).await;
+    for use_memory_cache in [false, true] {
+        let target = ConfigTarget { use_memory_cache, ..fixture.target.clone() };
+        let guide = timeout(
+            Duration::from_secs(2),
+            VodCatchupGuide::for_xmltv(
+                &fixture.app,
+                &fixture.playlists,
+                &target,
+                &user,
+                chrono::Utc::now().timestamp(),
+            ),
+        )
+        .await
+        .expect("an unconfigured bouquet must not wait for EPG or Video while resolving replay");
+        assert!(guide.archive(&news).is_none());
+        assert!(guide.archive(&cinema).expect("Cinema keeps its VOD policy").effective_days().is_none());
     }
 }
 

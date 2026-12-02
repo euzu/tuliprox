@@ -5,8 +5,7 @@ use super::sync_published_file_parent;
 #[cfg(test)]
 use super::TargetEmptyReplacementFailure;
 use super::{
-    cluster_flag, ensure_xtream_storage_path, get_collection_path, get_live_cat_collection_path, get_map_item_as_str,
-    get_series_cat_collection_path, get_vod_cat_collection_path, target_category_lock_path,
+    cluster_flag, ensure_xtream_storage_path, get_collection_path, get_map_item_as_str, target_category_lock_path,
     xtream_cluster_category_collection, xtream_get_file_path, CategoryEntry, CategoryKey,
 };
 #[cfg(windows)]
@@ -18,6 +17,7 @@ use crate::{
     error_macros::cant_write_result,
     playlist_backend::PlaylistKey,
     playlist_repository::OrdinaryPublication,
+    playlist_scratch::PlaylistScratch,
     storage::FileIdentity,
     storage_const, FailoverGroupStore,
 };
@@ -1205,26 +1205,11 @@ pub(crate) async fn xtream_write_playlist_with_mode(
         ensure_xtream_storage_path(&config, target.name.as_str()).await?
     };
     let _category_view = app_cfg.file_locks.write_lock(&super::xtream_category_view_lock_path(&path)).await;
-    let mut errors = Vec::new();
-    let mut cat_live_col = Vec::with_capacity(1_000);
-    let mut cat_series_col = Vec::with_capacity(1_000);
-    let mut cat_vod_col = Vec::with_capacity(1_000);
     let mut live_col = Vec::with_capacity(50_000);
     let mut series_col = Vec::with_capacity(50_000);
     let mut vod_col = Vec::with_capacity(50_000);
 
     let categories = create_categories(playlist, &path).await;
-    {
-        for (xtream_cluster, category) in categories {
-            match xtream_cluster {
-                XtreamCluster::Live => &mut cat_live_col,
-                XtreamCluster::Series => &mut cat_series_col,
-                XtreamCluster::Video => &mut cat_vod_col,
-            }
-            .push(category);
-        }
-    }
-
     for plg in playlist.iter_mut() {
         if plg.channels.is_empty() {
             continue;
@@ -1240,35 +1225,10 @@ pub(crate) async fn xtream_write_playlist_with_mode(
         }
     }
 
-    let root_path = path.clone();
-    let target_path = root_path.parent().ok_or_else(|| {
-        TuliproxError::RepositoryXtream(format!("Missing target directory for {}", root_path.display()))
-    })?;
-    let app_config = app_cfg.clone();
-    for (cluster, col_path, data) in [
-        (XtreamCluster::Live, get_live_cat_collection_path(&root_path), &cat_live_col),
-        (XtreamCluster::Video, get_vod_cat_collection_path(&root_path), &cat_vod_col),
-        (XtreamCluster::Series, get_series_cat_collection_path(&root_path), &cat_series_col),
-    ] {
-        if data.is_empty() {
-            if replace_empty_clusters.contains(cluster_flag(cluster)) {
-                continue;
-            }
-            if file_exists_async(&col_path).await {
-                continue;
-            }
-        }
-        let category_lock_path = target_category_lock_path(&col_path);
-        let lock = app_config.file_locks.write_lock(&category_lock_path).await;
-        OrdinaryPublication::begin(publication)?;
-        match json_write_documents_to_file(&col_path, data).await {
-            Ok(()) => {}
-            Err(err) => {
-                errors.push(format!("Persisting collection failed: {}: {err}", col_path.display()));
-            }
-        }
-        drop(lock);
-    }
+    let target_path = path
+        .parent()
+        .ok_or_else(|| TuliproxError::RepositoryXtream(format!("Missing target directory for {}", path.display())))?;
+    let mut errors = persist_target_categories(app_cfg, &path, categories, replace_empty_clusters, publication).await?;
 
     // Process each cluster sequentially to avoid holding multiple fully
     // materialized Xtream collections in memory at the same time.
@@ -1311,6 +1271,37 @@ pub(crate) async fn xtream_write_playlist_with_mode(
     }
 
     Ok(())
+}
+
+/// Write ordinary category collections under the caller's category-view lock.
+/// Empty clusters being replaced publish their categories with the empty stream tree.
+async fn persist_target_categories(
+    app: &AppConfig,
+    storage: &Path,
+    categories: Vec<(XtreamCluster, CategoryEntry)>,
+    replace_empty_clusters: ClusterFlags,
+    publication: Option<&OrdinaryPublication>,
+) -> Result<Vec<String>, TuliproxError> {
+    let mut by_cluster = PlaylistScratch::<Vec<_>>::new(1_000);
+    for (cluster, category) in categories {
+        by_cluster.get_mut(cluster).push(category);
+    }
+
+    let mut errors = Vec::new();
+    for cluster in [XtreamCluster::Live, XtreamCluster::Video, XtreamCluster::Series] {
+        let path = get_collection_path(storage, xtream_cluster_category_collection(cluster));
+        let data = by_cluster.get_mut(cluster);
+        if data.is_empty() && (replace_empty_clusters.contains(cluster_flag(cluster)) || file_exists_async(&path).await)
+        {
+            continue;
+        }
+        let _lock = app.file_locks.write_lock(&target_category_lock_path(&path)).await;
+        OrdinaryPublication::begin(publication)?;
+        if let Err(err) = json_write_documents_to_file(&path, data).await {
+            errors.push(format!("Persisting collection failed: {}: {err}", path.display()));
+        }
+    }
+    Ok(errors)
 }
 
 async fn create_categories(playlist: &mut [PlaylistGroup], path: &Path) -> Vec<(XtreamCluster, CategoryEntry)> {

@@ -166,7 +166,7 @@ async fn vod_catchup_does_not_advertise_a_film_under_another_programmes_title() 
     assert_replay(&router, &vid, &t.to_string(), Some("feature")).await;
 }
 
-async fn assert_vod_categories_match_streams(router: &Router, count: usize) {
+async fn assert_vod_categories_match_streams(router: &Router, expected: &[&str]) {
     let films = streams(router, "vod").await;
     let (status, body) = get(router, "/player_api.php?username=alice&password=pass&action=get_vod_categories").await;
     assert_eq!(status, StatusCode::OK);
@@ -174,7 +174,9 @@ async fn assert_vod_categories_match_streams(router: &Router, count: usize) {
     let ids = |rows: &[serde_json::Value]| -> BTreeSet<String> {
         rows.iter().map(|row| row["category_id"].as_str().unwrap().to_owned()).collect()
     };
-    assert_eq!(categories.len(), count);
+    let names: BTreeSet<_> = categories.iter().map(|row| row["category_name"].as_str().unwrap()).collect();
+    assert_eq!(categories.len(), expected.len());
+    assert_eq!(names, expected.iter().copied().collect());
     assert_eq!(ids(&categories), ids(&films));
 }
 
@@ -203,10 +205,10 @@ async fn vod_catchup_uses_the_first_current_edition_visible_in_the_user_bouquet(
         let original = app.app_config.sources.load_full();
         let router = router(app.clone(), &target, None, None);
         for (primary_active, group, visible_categories, movie) in [
-            (true, None, 2, Some("feature")),
-            (false, None, 1, Some("preview")),
-            (true, Some("Previews"), 1, Some("preview")),
-            (false, Some("Movies"), 0, None),
+            (true, None, &["Movies", "Previews"][..], Some("feature")),
+            (false, None, &["Previews"], Some("preview")),
+            (true, Some("Previews"), &["Previews"], Some("preview")),
+            (false, Some("Movies"), &[], None),
         ] {
             let mut config = (*original).clone();
             Arc::make_mut(&mut config.inputs[1]).enabled = primary_active;
@@ -441,7 +443,7 @@ async fn retained_movies_follow_current_inputs_even_without_vod_catchup() {
             let mut config = (*original).clone();
             Arc::make_mut(&mut config.inputs[1]).enabled = enabled;
             app.app_config.sources.store(Arc::new(config));
-            assert_vod_categories_match_streams(&router, if enabled { 2 } else { 0 }).await;
+            assert_vod_categories_match_streams(&router, if enabled { &["Movies", "Previews"] } else { &[] }).await;
             let (status, body) = get(&router, &info).await;
             assert_eq!(status, StatusCode::OK);
             let doc: serde_json::Value = serde_json::from_str(&body).unwrap();

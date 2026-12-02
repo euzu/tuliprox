@@ -2,6 +2,7 @@
 """Run a loopback-only Ciné+ Festival Xtream target without changing an existing instance."""
 import argparse
 from contextlib import ExitStack
+from datetime import datetime, timedelta, timezone
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -13,9 +14,11 @@ import subprocess
 import tempfile
 from threading import Thread
 import time
+from xml.etree import ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[1]
 CHANNEL = "cine-plus-festival.test"
+DEMO_TMDB_ID = 1356670
 FFMPEG = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error"]
 
 
@@ -48,14 +51,29 @@ def start_slate(work, stack):
     return f"http://127.0.0.1:{origin.server_port}/1.m3u8"
 
 
+def create_test_guide(work, now):
+    guide = work / "festival.xml"
+    start = now - timedelta(hours=2)
+    stop = start + timedelta(minutes=30)
+    stamp = "%Y%m%d%H%M%S %z"
+    tv = ET.Element("tv")
+    channel = ET.SubElement(tv, "channel", id=CHANNEL)
+    ET.SubElement(channel, "display-name").text = "Ciné+ Festival (prueba)"
+    programme = ET.SubElement(tv, "programme", channel=CHANNEL, start=start.strftime(stamp), stop=stop.strftime(stamp))
+    ET.SubElement(programme, "title").text = "Festival test clip"
+    ET.SubElement(programme, "episode-num", system="themoviedb.org").text = f"movie/{DEMO_TMDB_ID}"
+    ET.ElementTree(tv).write(guide, encoding="utf-8", xml_declaration=True)
+    return guide
+
+
 def create_test_library(work):
     # A test asset, not a copy of the film. The filename parser supplies its TMDB ID.
     library = work / "movies"
     library.mkdir()
-    print("VOD de prueba: clip de seis segundos con el TMDB de Heldin (1356670).", flush=True)
+    print(f"VOD de prueba: clip de seis segundos con el TMDB de Heldin ({DEMO_TMDB_ID}).", flush=True)
     subprocess.run(FFMPEG + [
         "-f", "lavfi", "-i", "testsrc2=size=480x270:rate=24", "-t", "6", "-threads", "1", "-c:v", "libx264",
-        "-movflags", "+faststart", str(library / "Festival test clip [tmdb-1356670].mp4"),
+        "-movflags", "+faststart", str(library / f"Festival test clip [tmdb-{DEMO_TMDB_ID}].mp4"),
     ], check=True)
     return library
 
@@ -103,8 +121,9 @@ def write_config(config, port, guide, library, live_url, password):
 def run_demo(args, work, stack):
     config = work / "config"
     password = secrets.token_hex(8)
+    guide = args.xml or create_test_guide(work, datetime.now(timezone.utc))
     library = args.library or create_test_library(work)
-    write_config(config, args.port, args.xml, library, start_slate(work, stack), password)
+    write_config(config, args.port, guide, library, start_slate(work, stack), password)
     cmd = [str(args.tuliprox.resolve()), "-H", str(work), "-p", str(config)]
     subprocess.run(cmd + ["--scan-library"], cwd=work, check=True)
     subprocess.run(cmd + ["-t", "festival"], cwd=work, check=True)
@@ -115,14 +134,16 @@ def run_demo(args, work, stack):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("xml", type=Path, nargs="?", default=Path.home() / "Downloads/cine-plus-festival-sin-huecos.xml")
+    parser.add_argument("xml", type=Path, nargs="?", help="XMLTV guide; by default generate one recent test airing")
     parser.add_argument("--library", type=Path, help="movie directory; by default create one 6-second test clip")
     parser.add_argument("--port", type=int, default=18901)
     build_dir = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target"))
     parser.add_argument("--tuliprox", type=Path, default=build_dir / "debug/tuliprox")
     args = parser.parse_args()
-    if not args.xml.is_file() or not args.tuliprox.is_file() or (args.library and not args.library.is_dir()):
-        parser.error("comprueba la ruta del XML, del binario compilado y de la biblioteca")
+    if args.xml is not None and not args.xml.is_file():
+        parser.error(f"no se encuentra el archivo XMLTV: {args.xml}")
+    if not args.tuliprox.is_file() or (args.library is not None and not args.library.is_dir()):
+        parser.error("comprueba la ruta del binario compilado y de la biblioteca")
     if not which("ffmpeg"):
         parser.error("necesitas ffmpeg con libx264 en el PATH")
     if not 1 <= args.port <= 65535:

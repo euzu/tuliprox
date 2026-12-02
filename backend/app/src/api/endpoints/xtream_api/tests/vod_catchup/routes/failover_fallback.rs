@@ -1,7 +1,10 @@
 use super::{assert_replay, replay_routes, response, router, router_with_user_filter, Router};
 use crate::{
-    api::{api_utils::failover_group_hot_apply::try_hot_apply, model::create_test_app_state},
-    model::{Config, ConfigSource, SourcesConfig, TargetOverridesEntry},
+    api::{
+        api_utils::failover_group_hot_apply::try_hot_apply,
+        model::{create_test_app_state, AppState},
+    },
+    model::{Config, ConfigSource, ConfigTarget, SourcesConfig, TargetOverridesEntry},
     repository::{
         get_target_storage_path, persist_playlist_views_with_groups, xtream_get_file_path, xtream_get_storage_path,
         FailoverGroupBatch, FailoverGroupMeta, FailoverGroupStore, PendingFailoverGroup, TargetPlaylistPersistOptions,
@@ -40,27 +43,11 @@ async fn assert_provider_archive(router: &Router, ids: &[VirtualId], start: &str
     }
 }
 
-#[tokio::test]
-async fn vod_catchup_failover_uses_the_published_channel_when_the_live_row_is_unreadable() {
-    let dir = tempfile::tempdir().unwrap();
-    let app = create_test_app_state(Config { storage_dir: dir.path().to_str().unwrap().into(), ..Config::default() });
-    let mut target = super::super::super::short_epg_target();
-    target.use_memory_cache = false;
-    let options = target.options.get_or_insert_with(Default::default);
-    // The other guide ID is also the backup member's EPG ID, not the group's published ID.
-    options.epg_output.vod_catchup.insert(BACKUP_EPG.into(), 7u16.try_into().unwrap());
-    let groups = FailoverGroupsTargetConfig { enabled: true, ..Default::default() };
-    options.failover_groups = Some(groups);
-    target.execution_plan.failover_groups = Some(groups);
-    let target = Arc::new(target);
-    let input =
-        Arc::new(crate::model::ConfigInput { id: 1, enabled: true, ..super::super::super::m3u_timeshift_input() });
-    app.app_config.sources.store(Arc::new(SourcesConfig {
-        sources: vec![ConfigSource { inputs: vec![input.name.clone()], targets: vec![target.clone()] }],
-        inputs: vec![input.clone()],
-        ..Default::default()
-    }));
-
+async fn publish_archive_group(
+    app: &AppState,
+    target: &ConfigTarget,
+    input_name: &str,
+) -> ([VirtualId; 2], TargetFailoverOverridesDto) {
     let members = vec![archive_member("100", "primary.news"), archive_member("200", BACKUP_EPG)];
     let group_uuid = UUIDType::from_valid_uuid("00000000-0000-4000-8000-000000000001");
     let mut live = members[0].clone();
@@ -92,7 +79,7 @@ async fn vod_catchup_failover_uses_the_published_channel_when_the_live_row_is_un
         policy: Some(FailoverGroupPolicy::Priority),
         members: ["100", "200"]
             .into_iter()
-            .map(|stream| ChannelMemberRefDto { input: input.name.to_string(), stream_id: stream.into() })
+            .map(|stream| ChannelMemberRefDto { input: input_name.to_owned(), stream_id: stream.into() })
             .collect(),
         ..Default::default()
     });
@@ -102,19 +89,42 @@ async fn vod_catchup_failover_uses_the_published_channel_when_the_live_row_is_un
         &mut playlist,
         None,
         None,
-        &target,
+        target,
         Some(&app.playlists),
         TargetPlaylistPersistOptions::default(),
         &mut batch,
     )
     .await
     .unwrap();
+    let published_ids = [playlist[0].channels[0].header.virtual_id, playlist[0].channels[1].header.virtual_id];
+    (published_ids, section)
+}
+
+#[tokio::test]
+async fn vod_catchup_failover_uses_the_published_channel_when_the_live_row_is_unreadable() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = create_test_app_state(Config { storage_dir: dir.path().to_str().unwrap().into(), ..Config::default() });
+    let mut target = super::super::super::short_epg_target();
+    target.use_memory_cache = false;
+    let options = target.options.get_or_insert_with(Default::default);
+    // The other guide ID is also the backup member's EPG ID, not the group's published ID.
+    options.epg_output.vod_catchup.insert(BACKUP_EPG.into(), 7u16.try_into().unwrap());
+    let groups = FailoverGroupsTargetConfig { enabled: true, ..Default::default() };
+    options.failover_groups = Some(groups);
+    target.execution_plan.failover_groups = Some(groups);
+    let target = Arc::new(target);
+    let input =
+        Arc::new(crate::model::ConfigInput { id: 1, enabled: true, ..super::super::super::m3u_timeshift_input() });
+    app.app_config.sources.store(Arc::new(SourcesConfig {
+        sources: vec![ConfigSource { inputs: vec![input.name.clone()], targets: vec![target.clone()] }],
+        inputs: vec![input.clone()],
+        ..Default::default()
+    }));
+    let ([group_vid, alias_vid], mut section) = publish_archive_group(&app, &target, &input.name).await;
 
     let config = app.app_config.config.load_full();
     let target_path = get_target_storage_path(&config, &target.name).unwrap();
     let storage = xtream_get_storage_path(&config, &target.name).unwrap();
-    let group_vid = playlist[0].channels[0].header.virtual_id;
-    let alias_vid = playlist[0].channels[1].header.virtual_id;
     let record = FailoverGroupStore::read_group(&target_path, group_vid).unwrap().unwrap();
     let ids = [group_vid, record.members[0].member_vid, alias_vid];
     let start = (chrono::Utc::now().timestamp() - 3_600).to_string();

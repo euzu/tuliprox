@@ -564,9 +564,14 @@ cargo build --locked -p tuliprox --no-default-features --bin tuliprox
 python3 tools/vod-catchup-demo.py
 ```
 
-The demo uses the Festival XML in `~/Downloads`, a local HLS stream showing a still image, and a six-second test
-movie tagged `tmdb-1356670`. Pass `--library /path/to/movies` to scan your own files instead.
-The demo preserves the dates in the XML: only airings that ended within the last seven days can be replayed.
+The demo generates a local HLS slate, a six-second clip tagged `tmdb-1356670`, and an XMLTV guide with a recent airing.
+In an Xtream player, sign in with the credentials the script prints and open the channel's catch-up list to play the clip.
+
+To use your own guide, run `python3 tools/vod-catchup-demo.py /path/to/guide.xml`. The guide needs an airing on
+`cine-plus-festival.test` that ended within the last seven days, with
+`<episode-num system="themoviedb.org">movie/1356670</episode-num>` for the generated clip. To use your own movies,
+add `--library /path/to/movies` and reference the TMDB ID of a movie in that library. The script leaves dates in a
+supplied guide unchanged.
 
 #### Example Configuration
 

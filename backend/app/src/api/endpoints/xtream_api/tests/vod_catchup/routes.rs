@@ -96,6 +96,8 @@ fn replay_routes(vid: &str, start: &str) -> [String; 2] {
     ]
 }
 
+fn loopback_client() -> reqwest::Client { reqwest::Client::builder().no_proxy().build().unwrap() }
+
 async fn assert_replay(router: &Router, vid: &str, start: &str, expected: Option<&str>) {
     for uri in replay_routes(vid, start) {
         let (status, body) = get(router, &uri).await;
@@ -114,7 +116,7 @@ async fn vod_catchup_round_trips_shifted_table_and_xmltv_keys() {
     let t = chrono::Utc::now().timestamp() / 60 * 60 - 7200 + 30;
     let (app, target, vid) =
         publish(dir.path(), &[(t, t + 1800, "movie/1356670"), (t + 3600, t + 5400, "movie/71")]).await;
-    let router = router(app, &target, Some("+1:00"), Some("+1:00"));
+    let router = router(app, &target, Some("+1:00"), Some("-2:00"));
     let rows = table(&router, &vid).await.epg_listings;
     let film = &rows[0];
     assert_eq!(film.has_archive, Some(1));
@@ -241,7 +243,9 @@ async fn vod_catchup_live_bouquet_controls_xmltv_table_and_both_replay_routes() 
             Some(u8::from(!visible)),
             "no playable archive must start at the current programme"
         );
-        let (_, xml) = get(&router, "/xmltv.php?username=alice&password=pass").await;
+        let (status, xml) = get(&router, "/xmltv.php?username=alice&password=pass").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(xml.contains("<programme "));
         assert_eq!(xml.contains(&format!("catchup-id=\"{t}\"")), visible);
         assert_replay(&router, &vid, &t.to_string(), visible.then_some("feature")).await;
 
@@ -392,6 +396,7 @@ async fn vod_catchup_member_and_alias_replay_the_published_group_epg() {
 #[tokio::test]
 async fn vod_catchup_and_ordinary_movies_preserve_the_upstream_suffix() {
     use shared::model::{InputType, PlaylistItemType, StreamProperties};
+    let client = loopback_client();
     let t = chrono::Utc::now().timestamp() - 7200;
     for (stored, upstream_suffix, advertised, client_suffixes) in
         [("", "", "mp4", &[""][..]), ("MKV", ".MKV", "mkv", &[".MKV", ".mkv", ""][..])]
@@ -434,7 +439,7 @@ async fn vod_catchup_and_ordinary_movies_preserve_the_upstream_suffix() {
                 assert!(res.status().is_redirection(), "{uri}: {}", res.status());
                 let location = res.headers()[header::LOCATION].to_str().unwrap();
                 assert_eq!(location, format!("{base}{path}"));
-                let upstream = reqwest::get(location).await.unwrap();
+                let upstream = client.get(location).send().await.unwrap();
                 assert_eq!(upstream.status(), StatusCode::OK);
                 assert_eq!(upstream.text().await.unwrap(), "movie bytes");
             }
@@ -514,6 +519,7 @@ async fn vod_catchup_guide_queries_do_not_fall_back_to_provider_without_local_gu
         .await;
     let storage = xtream_get_storage_path(&app.app_config.config.load(), &target.name).unwrap();
     std::fs::remove_file(xtream_get_epg_file_path_for_target(&storage)).unwrap();
+    app.http_clients.default.store(Arc::new(loopback_client()));
     let router = router(app.clone(), &target, None, None);
     let guide_url = |action| format!("/player_api.php?username=alice&password=pass&action={action}&stream_id={vid}");
     for action in ["get_short_epg", "get_simple_data_table"] {

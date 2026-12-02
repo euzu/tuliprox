@@ -3,7 +3,6 @@ use crate::{
     epg_repository::epg_query_channel_results_by_storage_key, xtream_get_epg_file_path_for_target,
     xtream_get_storage_path, PlaylistStorageState, XtreamPlaylistIterator, XtreamUserItemLookup,
 };
-use futures::StreamExt;
 use shared::model::{ClusterFlags, EpgChannel, EpgProgramme, VirtualId, XtreamCluster, XtreamPlaylistItem};
 use std::{
     collections::{HashMap, HashSet},
@@ -141,8 +140,7 @@ pub struct VodCatchupGuide {
 }
 
 impl VodCatchupGuide {
-    /// XMLTV identifies a channel by EPG ID, not stream ID. At least one published live
-    /// entry with that ID must be visible. A live playlist listing already filters its own entries.
+    /// Scope replay to guide keys with at least one visible entry in the published Live view.
     pub async fn for_xmltv(
         app: &Arc<AppConfig>,
         playlists: &PlaylistStorageState,
@@ -151,29 +149,15 @@ impl VodCatchupGuide {
         now: i64,
     ) -> Self {
         let Some(channels) = target.vod_catchup_channels() else { return Self::default() };
-        let keys = channels.published_keys().map(Arc::from).collect();
-        let mut guide = Self::for_keys(app, playlists, target, user, &channels, keys, now).await;
-        let mut pending = std::mem::take(&mut guide.channel_days.playable_keys);
-        if pending.is_empty() {
-            return guide;
-        }
-        if let Ok(mut live) = XtreamPlaylistIterator::new(XtreamCluster::Live, app, playlists, target, None, user).await
-        {
-            while let Some(Ok((item, _))) = live.next().await {
-                let Some((key, _)) =
-                    item.epg_channel_id.as_deref().and_then(|id| guide.channel_days.playlist_window(id))
-                else {
-                    continue;
-                };
-                if let Some(key) = pending.take(key) {
-                    guide.channel_days.playable_keys.insert(key);
-                    if pending.is_empty() {
-                        break;
-                    }
-                }
+        let keys = if user.allows_cluster(XtreamCluster::Video) && channels.published_keys().next().is_some() {
+            match XtreamPlaylistIterator::new(XtreamCluster::Live, app, playlists, target, None, user).await {
+                Ok(live) => live.into_replay_scope(&channels).await.1,
+                Err(_) => Vec::new(),
             }
-        }
-        guide
+        } else {
+            Vec::new()
+        };
+        Self::for_keys(app, playlists, target, user, &channels, keys, now).await
     }
 
     pub fn archive(&self, channel: &EpgChannel) -> Option<VodChannelArchive> {

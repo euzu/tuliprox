@@ -283,6 +283,7 @@ impl EpgProgramme {
         }
         self.is_live |= incoming.is_live;
         self.is_new |= incoming.is_new;
+        self.previously_shown |= incoming.previously_shown;
     }
 
     /// Pure: collapse the two XMLTV booleans into the tri-state
@@ -394,6 +395,31 @@ mod tests {
             assert_eq!((news.tmdb_movie_id(), news.desc.as_deref()), (None, None));
             let film = channel.programmes.iter().find(|p| p.title.as_deref() == Some("Película B")).unwrap();
             assert_eq!((film.tmdb_movie_id(), film.desc.as_deref()), (Some(42), Some("Synopsis")));
+        }
+    }
+
+    #[test]
+    fn exact_interval_merge_keeps_repeat_evidence_without_overriding_new() {
+        use super::ExactIntervalPolicy::{PreserveDistinctAirings, SourcePriority};
+        use crate::model::recording::AiringStatus;
+
+        for policy in [SourcePriority, PreserveDistinctAirings] {
+            for (is_new, expected) in [(false, AiringStatus::Repeat), (true, AiringStatus::New)] {
+                let mut channel = EpgChannel::new("film".intern());
+                let mut preferred =
+                    EpgProgramme::new_all(10, 20, channel.id.clone(), Some("Film".intern()), None, None);
+                preferred.is_new = is_new;
+                let mut repeat = preferred.clone();
+                repeat.is_new = false;
+                repeat.previously_shown = true;
+                channel.programmes = vec![preferred, repeat];
+
+                channel.merge_exact_intervals(policy);
+
+                let [merged] = channel.programmes.as_slice() else { panic!("expected one airing") };
+                assert!(merged.previously_shown);
+                assert_eq!(merged.airing_status(), expected);
+            }
         }
     }
 

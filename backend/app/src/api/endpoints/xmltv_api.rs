@@ -12,7 +12,7 @@ use crate::{
     model::{
         ApiProxyServerInfo, Config, ConfigTarget, ProxyUserCredentials, VodCatchupChannel, EPG_ATTRIB_ID,
         EPG_ATTRIB_LANG, EPG_ATTRIB_SRC, EPG_ATTRIB_SYSTEM, EPG_TAG_CATEGORY, EPG_TAG_CHANNEL, EPG_TAG_EPISODE_NUM,
-        EPG_TAG_ICON, EPG_TAG_LIVE, EPG_TAG_NEW, EPG_TAG_SUB_TITLE,
+        EPG_TAG_ICON, EPG_TAG_LIVE, EPG_TAG_NEW, EPG_TAG_PREVIOUSLY_SHOWN, EPG_TAG_SUB_TITLE,
     },
     repository::{
         epg_query_channel_by_storage_key, epg_query_channels_by_storage_key, get_file_path_for_db_index,
@@ -276,6 +276,9 @@ async fn write_programme_metadata_tags<W: AsyncWrite + Unpin>(
         writer.write_event_async(Event::End(BytesEnd::new(EPG_TAG_EPISODE_NUM))).await?;
     }
 
+    if programme.previously_shown {
+        writer.write_event_async(Event::Empty(BytesStart::new(EPG_TAG_PREVIOUSLY_SHOWN))).await?;
+    }
     if programme.is_live {
         writer.write_event_async(Event::Empty(BytesStart::new(EPG_TAG_LIVE))).await?;
     }
@@ -1745,6 +1748,7 @@ mod tests {
         ];
         p1.is_live = true;
         p1.is_new = true;
+        p1.previously_shown = true;
 
         let p2 = EpgProgramme::new_all(200, 300, "chan1".intern(), Some("Other Show".intern()), None, None);
 
@@ -1789,7 +1793,7 @@ mod tests {
         assert!(xml.contains("<live/>"));
         assert!(xml.contains("<new/>"));
 
-        // Verify Programme 1 DTD child order: title, sub-title, desc, category, icon, episode-num*, live, new
+        // Verify Programme 1 child order, including previously-shown before new.
         let title_pos = xml.find("<title>Show &amp; Tell</title>").expect("title pos");
         let sub_title_pos = xml.find("<sub-title>Part &amp; Parcel</sub-title>").expect("sub-title pos");
         let desc_pos = xml.find("<desc>A &amp; B description</desc>").expect("desc pos");
@@ -1798,6 +1802,7 @@ mod tests {
         let ep1_pos = xml.find(r#"<episode-num system="xmltv_ns">1 . 4 .</episode-num>"#).expect("ep1 pos");
         let ep2_pos = xml.find(r#"<episode-num system="onscreen">S02 &amp; E05</episode-num>"#).expect("ep2 pos");
         let ep3_pos = xml.find("<episode-num>ep &amp; 3</episode-num>").expect("ep3 pos");
+        let repeat_pos = xml.find("<previously-shown/>").expect("previously-shown pos");
         let live_pos = xml.find("<live/>").expect("live pos");
         let new_pos = xml.find("<new/>").expect("new pos");
 
@@ -1808,7 +1813,8 @@ mod tests {
         assert!(icon_pos < ep1_pos);
         assert!(ep1_pos < ep2_pos);
         assert!(ep2_pos < ep3_pos);
-        assert!(ep3_pos < live_pos);
+        assert!(ep3_pos < repeat_pos);
+        assert!(repeat_pos < live_pos);
         assert!(live_pos < new_pos);
 
         // Verify Programme 3 (under Channel 2) has its own elements with attributes escaped
@@ -1819,12 +1825,13 @@ mod tests {
         assert!(p3_title_pos < p3_sub_pos);
         assert!(p3_sub_pos < p3_ep_pos);
 
-        // Verify Programme 2 (without sub-title or episode-num) does not output them
+        // Programme 2 has none of the optional metadata under test.
         let p2_title_pos = xml.find("<title>Other Show</title>").expect("p2 title pos");
         let p2_end_pos = xml[p2_title_pos..].find("</programme>").expect("p2 end pos") + p2_title_pos;
         let p2_xml = &xml[p2_title_pos..p2_end_pos];
         assert!(!p2_xml.contains("sub-title"));
         assert!(!p2_xml.contains("episode-num"));
+        assert!(!p2_xml.contains("previously-shown"));
     }
 
     /// Icon output for tests. Destination verdicts come from the process-wide memo, so the icons used
