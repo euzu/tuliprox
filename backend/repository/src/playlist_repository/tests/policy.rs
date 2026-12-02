@@ -283,7 +283,7 @@ async fn replacement_keeps_exports_available_and_preserves_a_concurrently_create
             fs::write(&new_file, "foreign").unwrap();
             let error = publish_prepared_target_file_replacements(&mut files, &TargetEmptyReplacementMode::Persist)
                 .unwrap_err();
-            assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+            assert_eq!(error.into_error().kind(), std::io::ErrorKind::AlreadyExists);
         }
         drop(files);
         assert_eq!(fs::read(&main).unwrap(), previous_m3u);

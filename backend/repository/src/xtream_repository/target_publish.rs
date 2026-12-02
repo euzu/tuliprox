@@ -91,10 +91,12 @@ where
                 tree.insert(key, item);
             }
             if let Some(target_path) = target_path {
+                let mut write = || tree.store_with_index(&path_clone, |pli| pli.source_ordinal).map(drop);
                 if cluster == XtreamCluster::Live {
-                    FailoverGroupStore::invalidate_xtream_live_guides(&target_path)?;
+                    publish_indexed_live_database(&target_path, &path_clone, write)?;
+                } else {
+                    write()?;
                 }
-                tree.store_with_index(&path_clone, |pli| pli.source_ordinal)?;
             } else {
                 tree.store(&path_clone)?;
             }
@@ -443,6 +445,12 @@ fn rollback_target_file_replacements(
     let mut errors = Vec::new();
     for replacement in replacements.iter_mut().rev() {
         if !replacement.published_changed {
+            // Another writer may have changed an untouched destination and caused this rollback.
+            if move_mode == TargetFileMoveMode::PreserveDestination {
+                if let Err(error) = replacement.revalidate_destination() {
+                    errors.push(error.to_string());
+                }
+            }
             continue;
         }
         if move_mode == TargetFileMoveMode::PreserveDestination {
@@ -477,13 +485,76 @@ fn rollback_target_file_replacements(
     }
 }
 
-pub(crate) fn publish_target_file_replacements(
+/// Only a confirmed rollback (or a write which did not change the previous files) may
+/// put their guide identities back. An I/O error by itself is not that evidence.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum FilePublicationFailure {
+    #[error(transparent)]
+    PreviousIntact(io::Error),
+    #[error(transparent)]
+    Uncertain(io::Error),
+}
+
+impl FilePublicationFailure {
+    pub(crate) fn into_error(self) -> io::Error {
+        match self {
+            Self::PreviousIntact(error) | Self::Uncertain(error) => error,
+        }
+    }
+}
+
+fn with_retired_live_guides(
+    target_path: &Path,
+    publish: impl FnOnce() -> Result<(), FilePublicationFailure>,
+) -> io::Result<()> {
+    let previous = FailoverGroupStore::retire_xtream_group_guides(target_path)?;
+    match (publish(), previous) {
+        (Err(FilePublicationFailure::PreviousIntact(error)), Some(meta)) => {
+            FailoverGroupStore::write_meta(target_path, &meta).map_err(|restore| {
+                io::Error::new(
+                    error.kind(),
+                    format!("{error}; restoring the previous Xtream group guides failed: {restore}"),
+                )
+            })?;
+            Err(error)
+        }
+        (result, _) => result.map_err(FilePublicationFailure::into_error),
+    }
+}
+
+fn publish_indexed_live_database(
+    target_path: &Path,
+    database: &Path,
+    write: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    let index = get_file_path_for_db_index(database);
+    // store_with_index can fail before the database rename or after it, while writing the index.
+    let snapshot = || Some((PublishedTargetFile::read(database).ok()?, PublishedTargetFile::read(&index).ok()?));
+    with_retired_live_guides(target_path, || {
+        let before = snapshot();
+        write().map_err(|err| {
+            if before.is_some() && snapshot() == before {
+                FilePublicationFailure::PreviousIntact(err)
+            } else {
+                FilePublicationFailure::Uncertain(err)
+            }
+        })
+    })
+}
+
+fn publish_target_file_replacements(
     replacements: &mut [TargetFileReplacement],
     mode: &TargetEmptyReplacementMode,
+    live_target: Option<&Path>,
 ) -> io::Result<()> {
     sync_staged_target_files(replacements)?;
     prepare_target_file_replacements(replacements)?;
-    publish_prepared_target_file_replacements(replacements, mode)
+    let mut publish = || publish_prepared_target_file_replacements(replacements, mode);
+    if let Some(target) = live_target {
+        with_retired_live_guides(target, publish)
+    } else {
+        publish().map_err(FilePublicationFailure::into_error)
+    }
 }
 
 pub(crate) fn publish_ordinary_m3u_exports(replacements: &mut [TargetFileReplacement]) -> io::Result<()> {
@@ -491,6 +562,7 @@ pub(crate) fn publish_ordinary_m3u_exports(replacements: &mut [TargetFileReplace
     validate_target_file_replacements(replacements)?;
     // Regular exports have historically renamed over their configured files.
     publish_target_files(replacements, &TargetEmptyReplacementMode::Persist, TargetFileMoveMode::ReplaceDestination)
+        .map_err(FilePublicationFailure::into_error)
 }
 
 #[cfg(unix)]
@@ -556,7 +628,7 @@ mod file_move_checks {
 
         // Simulate a writer that generated a staged file with the normal umask.
         fs::set_permissions(file.staging_path(), fs::Permissions::from_mode(0o644)).unwrap();
-        publish_target_file_replacements(&mut [file], &TargetEmptyReplacementMode::Persist).unwrap();
+        publish_target_file_replacements(&mut [file], &TargetEmptyReplacementMode::Persist, None).unwrap();
         assert_eq!(fs::read_to_string(&published).unwrap(), "replacement");
         assert_eq!(fs::metadata(published).unwrap().permissions().mode() & 0o777, 0o600);
     }
@@ -710,7 +782,7 @@ impl TargetFileReplacement {
 pub(crate) fn publish_prepared_target_file_replacements(
     replacements: &mut [TargetFileReplacement],
     mode: &TargetEmptyReplacementMode,
-) -> io::Result<()> {
+) -> Result<(), FilePublicationFailure> {
     publish_target_files(replacements, mode, TargetFileMoveMode::PreserveDestination)
 }
 
@@ -746,7 +818,7 @@ fn publish_target_files(
     replacements: &mut [TargetFileReplacement],
     mode: &TargetEmptyReplacementMode,
     move_mode: TargetFileMoveMode,
-) -> io::Result<()> {
+) -> Result<(), FilePublicationFailure> {
     #[cfg(not(test))]
     let _ = &mode;
     // Keep owned paths for directory sync after publication or rollback.
@@ -783,10 +855,14 @@ fn publish_target_files(
             move_target_file_platform(replacement.staging_path(), &replacement.published, destination_mode)?;
             replacement.published_changed = true;
             #[cfg(test)]
-            if matches!(mode, TargetEmptyReplacementMode::FailAt(TargetEmptyReplacementFailure::Publication))
-                && index == 0
-            {
-                return Err(io::Error::other("injected target empty-replacement publication failure"));
+            if index == 0 {
+                if let TargetEmptyReplacementMode::FailAt(TargetEmptyReplacementFailure::Rollback) = mode {
+                    fs::remove_file(&replacement.backup)?;
+                    return Err(io::Error::other("injected loss of rollback backup"));
+                }
+                if let TargetEmptyReplacementMode::FailAt(TargetEmptyReplacementFailure::Publication) = mode {
+                    return Err(io::Error::other("injected target empty-replacement publication failure"));
+                }
             }
             #[cfg(not(test))]
             let _ = index;
@@ -807,15 +883,15 @@ fn publish_target_files(
         let rollback_result = rollback_target_file_replacements(replacements, move_mode);
         let durability_result = sync_parents();
         return match (rollback_result, durability_result) {
-            (Ok(()), Ok(())) => Err(publication_error),
-            (rollback, durability) => Err(io::Error::new(
+            (Ok(()), Ok(())) => Err(FilePublicationFailure::PreviousIntact(publication_error)),
+            (rollback, durability) => Err(FilePublicationFailure::Uncertain(io::Error::new(
                 publication_error.kind(),
                 format!(
                     "{publication_error}; rollback result: {}; rollback directory sync result: {}",
                     rollback.map_or_else(|error| error.to_string(), |()| "ok".to_string()),
                     durability.map_or_else(|error| error.to_string(), |()| "ok".to_string())
                 ),
-            )),
+            ))),
         };
     }
 
@@ -991,13 +1067,11 @@ async fn replace_target_xtream_cluster_with_empty(
         let publication_mode = mode.clone();
         let target_path = target_path.to_path_buf();
         tokio::task::spawn_blocking(move || {
-            if cluster == XtreamCluster::Live {
-                FailoverGroupStore::invalidate_xtream_live_guides(&target_path)?;
-            }
             let token = Uuid::new_v4().simple();
             let result = publish_target_file_replacements(
                 &mut cluster_replacements(&publication_paths, token),
                 &publication_mode,
+                (cluster == XtreamCluster::Live).then_some(target_path.as_path()),
             );
             drop(file_locks);
             result

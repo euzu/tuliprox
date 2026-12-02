@@ -66,8 +66,8 @@ pub(super) async fn resolve_timeshift_movie(
         .await
         {
             Ok(row) => row,
-            // Guide identity can establish the archive mode, but cannot stand in for the row
-            // needed to evaluate a user's content filter.
+            // The archive mode belongs to the group. The entry VID proves only that this
+            // access path was published; neither fact can stand in for a user's content filter.
             Err(_) if user.t_filter.is_none() => {
                 let guide = app
                     .playlists

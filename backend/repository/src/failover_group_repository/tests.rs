@@ -119,6 +119,18 @@ fn applied_meta(etag: &str) -> FailoverGroupMeta {
     }
 }
 
+#[test]
+fn legacy_per_entry_guides_are_unknown_until_the_next_publication() {
+    let meta: FailoverGroupMeta = serde_json::from_str(
+        r#"{
+        "overrides_etag": "old", "xtream_live_guides": {"100": {"id": "news"}, "101": "without_id"}
+    }"#,
+    )
+    .unwrap();
+    assert_eq!(meta.overrides_etag.as_deref(), Some("old"));
+    assert!(meta.xtream_group_guides.is_empty());
+}
+
 fn store_with(meta: &FailoverGroupMeta) -> tempfile::TempDir {
     let dir = tempfile::tempdir().expect("tempdir");
     FailoverGroupStore::write(dir.path(), &[record()], &[], Some(FailoverGroupSideFiles { catalog: &[], meta }))

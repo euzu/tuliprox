@@ -15,7 +15,7 @@ use crate::{
     xtream_category_view_lock_path, xtream_get_epg_file_path_for_target, xtream_lineup_guide_index_path,
     xtream_repository::target_publish::{
         prepare_target_file_replacements, publish_prepared_target_file_replacements, stage_complete_xtream_playlist,
-        sync_staged_target_files, TargetEmptyReplacementMode, TargetFileReplacement,
+        sync_staged_target_files, FilePublicationFailure, TargetEmptyReplacementMode, TargetFileReplacement,
     },
     BPlusTree, FailoverGroupStagedPublication, LineupGuideView, PlaylistM3uStorage, PlaylistStorageState,
     PlaylistXtreamStorage, TargetIdMapping, TargetPlaylistStorage,
@@ -464,9 +464,20 @@ impl TargetReplacement {
         tokio::task::spawn_blocking(move || {
             let mut publication = deadline.as_deref().map(TargetReplacementDeadline::try_begin).transpose()?;
             let result = (|| {
-                let _guards = (mapping_lock, category_view, locks, groups, export_ownership_lock);
+                let _guards = (mapping_lock, category_view, locks, export_ownership_lock);
+                let group_store = groups;
                 let cache = new_cache;
-                publish_prepared_target_file_replacements(&mut files, &mode)?;
+                publish_prepared_target_file_replacements(&mut files, &mode).map_err(|failure| {
+                    if let FilePublicationFailure::Uncertain(error) = &failure {
+                        if let Err(retire) = group_store.retire_uncertain_live_guides() {
+                            return io::Error::new(
+                                error.kind(),
+                                format!("{error}; retiring uncertain Xtream group guides failed: {retire}"),
+                            );
+                        }
+                    }
+                    failure.into_error()
+                })?;
                 if let Some((mut cache, storage)) = cache {
                     cache.insert(target_name.clone(), storage);
                 }

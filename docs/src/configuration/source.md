@@ -521,7 +521,8 @@ sources:
 URL, and set `epg.sources[].url` to the XMLTV file. `movies` can be a [local library](local-library.md) or an existing
 VOD input. Use the published guide ID as the key (lowercase if `lowercase_ids` is enabled). With
 `adopt_guide_id_case: false`, a playlist ID of `festival.mix` still matches a guide key of `Festival.Mix`;
-neither output changes spelling.
+neither output changes spelling. Adding a live channel to the target's `favourites` does not require a second
+`vod_catchup` entry: the favourite has its own stream ID and bouquet visibility but uses the same guide.
 
 On a mixed target with VOD catch-up, `/xmltv.php` serves the Xtream guide by default, regardless of output order.
 M3U downloads include `output=m3u` in `url-tvg` and `x-tvg-url` to keep the provider's `catchup-id` values. If you

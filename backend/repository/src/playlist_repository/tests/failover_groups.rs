@@ -801,12 +801,14 @@ async fn output_filter_dropping_the_group_channel_persists_no_group_or_alias() {
 #[tokio::test]
 async fn failover_guide_identity_comes_from_the_filtered_xtream_view() {
     let (app, mut target, _dir) = persist_test_env("");
-    let path = target_path(&app, &target);
     target.options.get_or_insert_with(Default::default).epg_output.lowercase_ids = true;
-    for (id, filter, expected) in [
-        (Some("Guide.Xtream"), None, Some(PublishedXtreamLiveGuide::Id("guide.xtream".intern()))),
-        (None, None, Some(PublishedXtreamLiveGuide::WithoutId)),
-        (Some("Guide.Xtream"), Some(r#"Group = "News""#), None),
+    let state = Arc::new(PlaylistStorageState::new());
+    for (id, filter, published) in [
+        (Some("Guide.Xtream"), None, [true, true]),
+        (None, None, [true, true]),
+        (Some("Guide.Xtream"), Some(r#"Group = "My Favourites""#), [false, true]),
+        (Some("Guide.Xtream"), Some(r#"Group = "Entertainment""#), [true, false]),
+        (Some("Guide.Xtream"), Some(r#"Group = "News""#), [false, false]),
     ] {
         let output = TargetOutput::Xtream(XtreamTargetOutput {
             filter: filter.map(|filter| get_filter(filter, None).unwrap()),
@@ -815,11 +817,12 @@ async fn failover_guide_identity_comes_from_the_filtered_xtream_view() {
         target.output.truncate(1);
         target.output.push(output);
         let (mut base, mut batch) = grouped_fixture_with_favourite_copy();
-        base[0].channels[0].header.epg_channel_id = Some("guide.m3u".intern());
         batch.groups[0].members[0].header.epg_channel_id = Some("guide.member".intern());
         let mut xtream = base.clone();
-        xtream[0].channels[0].header.epg_channel_id = id.map(Internable::intern);
-        xtream[2].channels[0].header.epg_channel_id = Some("guide.alias".intern());
+        for index in [0, 2] {
+            base[index].channels[0].header.epg_channel_id = Some("guide.m3u".intern());
+            xtream[index].channels[0].header.epg_channel_id = id.map(Internable::intern);
+        }
         // Rewrite the hint through the atomic replacement path as well as an ordinary publication.
         persist_playlist_views_with_groups(
             &app,
@@ -827,21 +830,100 @@ async fn failover_guide_identity_comes_from_the_filtered_xtream_view() {
             Some(&mut xtream),
             None,
             &target,
-            None,
+            Some(&state),
             TargetPlaylistPersistOptions { replace_target_contents: id.is_none(), ..Default::default() },
             &mut batch,
         )
         .await
         .unwrap();
         let vid = xtream[0].channels[0].header.virtual_id;
-        let meta = FailoverGroupStore::read_meta(&path).unwrap();
         let alias = xtream[2].channels[0].header.virtual_id;
-        assert_eq!(meta.xtream_live_guides.get(&vid), expected.as_ref());
+        let data = state.failover_groups.get_or_load(&app, &state, &target).await;
+        let group = data.groups.get(&vid).expect("M3U still publishes the group");
+        assert_eq!(data.meta.xtream_group_guides.len(), usize::from(published.contains(&true)));
+        let expected =
+            id.map_or(PublishedXtreamLiveGuide::WithoutId, |_| PublishedXtreamLiveGuide::Id("guide.xtream".intern()));
+        for (entry, was_published) in [vid, alias].into_iter().zip(published) {
+            let guide =
+                state.failover_groups.published_xtream_live_guide(&app, &state, &target.name, group, entry).await;
+            assert_eq!(guide.as_ref(), was_published.then_some(&expected));
+        }
+    }
+}
+
+async fn assert_live_guide_after_rollback(
+    replace_target_contents: bool,
+    failure: crate::TargetEmptyReplacementFailure,
+) {
+    let (app, mut target, _dir) = persist_test_env("");
+    target.output = vec![TargetOutput::Xtream(XtreamTargetOutput::default())];
+    let state = Arc::new(PlaylistStorageState::new());
+    let (mut playlist, mut batch) = grouped_fixture_with_favourite_copy();
+    let id = Some("old.guide".intern());
+    for index in [0, 2] {
+        playlist[index].channels[0].header.epg_channel_id.clone_from(&id);
+    }
+    persist_playlist_views_with_groups(
+        &app,
+        &mut playlist,
+        None,
+        None,
+        &target,
+        Some(&state),
+        TargetPlaylistPersistOptions::default(),
+        &mut batch,
+    )
+    .await
+    .unwrap();
+    let vid = playlist[0].channels[0].header.virtual_id;
+    let alias = playlist[2].channels[0].header.virtual_id;
+    let data = state.failover_groups.get_or_load(&app, &state, &target).await;
+    let group = &data.groups[&vid];
+
+    let errors = persist_playlist_with_mode(
+        &app,
+        &mut [],
+        None,
+        &target,
+        Some(&state),
+        TargetPlaylistPersistOptions {
+            accepted_empty_clusters: ClusterFlags::Live,
+            replace_target_contents,
+            ..Default::default()
+        },
+        TargetPersistenceMode::FailEmptyReplacementAt(failure),
+    )
+    .await
+    .unwrap_err();
+    let restored = matches!(failure, crate::TargetEmptyReplacementFailure::Publication);
+    let reason = if restored { "injected target empty-replacement publication failure" } else { "failed to restore" };
+    assert!(errors.iter().any(|e| e.to_string().contains(reason)), "{errors:?}");
+    for entry in [vid, alias] {
+        if restored {
+            let row =
+                crate::xtream_get_item_for_stream_id(entry.get(), &app, &state, &target, Some(XtreamCluster::Live))
+                    .await
+                    .unwrap();
+            assert_eq!(row.epg_channel_id, id);
+        }
         assert_eq!(
-            meta.xtream_live_guides.get(&alias),
-            filter.is_none().then(|| PublishedXtreamLiveGuide::Id("guide.alias".intern())).as_ref()
+            state.failover_groups.published_xtream_live_guide(&app, &state, &target.name, group, entry).await,
+            restored.then(|| PublishedXtreamLiveGuide::Id("old.guide".intern()))
         );
-        assert!(FailoverGroupStore::read_group(&path, vid).unwrap().is_some(), "M3U still publishes the group");
+    }
+}
+
+#[tokio::test]
+async fn rolled_back_empty_live_refresh_keeps_the_published_failover_guide() {
+    for replace_target in [false, true] {
+        assert_live_guide_after_rollback(replace_target, crate::TargetEmptyReplacementFailure::Publication).await;
+    }
+}
+
+#[tokio::test]
+async fn incomplete_live_rollback_leaves_the_failover_guide_unknown() {
+    for replace_target in [false, true] {
+        assert_live_guide_after_rollback(replace_target, crate::TargetEmptyReplacementFailure::Rollback).await;
     }
 }
 
@@ -874,10 +956,22 @@ async fn failed_ordinary_refresh_cannot_reuse_a_stale_failover_guide_identity() 
         state.failover_groups.published_xtream_live_guide(&app, &state, &target.name, group, vid).await,
         Some(PublishedXtreamLiveGuide::Id("old.guide".intern()))
     );
+    playlist[0].channels[0].header.epg_channel_id = Some("new.guide".intern());
+    // Refuse the tree's write lock before either Live file is replaced.
+    let storage = xtream_get_storage_path(&app.config.load(), &target.name).unwrap();
+    let lock = crate::bplustree::sidecar_lock_path(&crate::xtream_get_file_path(&storage, XtreamCluster::Live));
+    std::fs::remove_file(&lock).unwrap();
+    std::fs::create_dir(&lock).unwrap();
+    assert!(persist_batch(&app, &target, &mut playlist, &mut batch).await.is_err());
+    std::fs::remove_dir(lock).unwrap();
+    assert_eq!(
+        state.failover_groups.published_xtream_live_guide(&app, &state, &target.name, group, vid).await,
+        Some(PublishedXtreamLiveGuide::Id("old.guide".intern()))
+    );
+
     let m3u_db = crate::m3u_get_file_path_for_db(&path);
     std::fs::create_dir_all(&m3u_db).unwrap();
     target.output.push(m3u);
-    playlist[0].channels[0].header.epg_channel_id = Some("new.guide".intern());
     assert!(persist_playlist_views_with_groups(
         &app,
         &mut playlist,

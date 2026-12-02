@@ -19,7 +19,6 @@ use std::sync::Arc;
 
 const GROUP_EPG: &str = "published.news";
 const BACKUP_EPG: &str = "backup.news";
-const ALIAS_EPG: &str = "alias.news";
 
 fn archive_member(stream: &str, epg_id: &str) -> PlaylistItem {
     let mut item = super::super::super::m3u_timeshift_item();
@@ -54,15 +53,13 @@ async fn publish_archive_group(
     live.header.uuid = group_uuid;
     live.header.failover_group_uuid = Some(group_uuid);
     live.header.epg_channel_id = Some(GROUP_EPG.into());
-    let mut alias = live.clone();
-    alias.header.uuid = UUIDType::from_valid_uuid("00000000-0000-4000-8000-000000000002");
-    alias.header.epg_channel_id = Some(ALIAS_EPG.into());
     let mut playlist = vec![PlaylistGroup {
         id: 1,
         title: live.header.group.clone(),
         xtream_cluster: XtreamCluster::Live,
-        channels: vec![live, alias],
+        channels: vec![live],
     }];
+    crate::processing::processor::process_favourites(&mut playlist, target.favourites.as_deref());
     let mut batch = FailoverGroupBatch::with_groups(vec![PendingFailoverGroup {
         group_uuid,
         key: "news".into(),
@@ -96,7 +93,7 @@ async fn publish_archive_group(
     )
     .await
     .unwrap();
-    let published_ids = [playlist[0].channels[0].header.virtual_id, playlist[0].channels[1].header.virtual_id];
+    let published_ids = [playlist[0].channels[0].header.virtual_id, playlist[1].channels[0].header.virtual_id];
     (published_ids, section)
 }
 
@@ -106,6 +103,12 @@ async fn vod_catchup_failover_uses_the_published_channel_when_the_live_row_is_un
     let app = create_test_app_state(Config { storage_dir: dir.path().to_str().unwrap().into(), ..Config::default() });
     let mut target = super::super::super::short_epg_target();
     target.use_memory_cache = false;
+    target.favourites = Some(vec![crate::model::ConfigFavourites {
+        cluster: XtreamCluster::Live,
+        group: "Favourites".into(),
+        filter: shared::foundation::get_filter(r#"Group ~ ".*""#, None).unwrap(),
+        match_as_ascii: false,
+    }]);
     let options = target.options.get_or_insert_with(Default::default);
     // The other guide ID is also the backup member's EPG ID, not the group's published ID.
     options.epg_output.vod_catchup.insert(BACKUP_EPG.into(), 7u16.try_into().unwrap());
@@ -154,17 +157,14 @@ async fn vod_catchup_failover_uses_the_published_channel_when_the_live_row_is_un
     drop(router(app.clone(), &target, None, None));
 
     let unconfigured = app.app_config.sources.load_full();
-    for (key, allowed, denied) in [(ALIAS_EPG, &ids[..2], &ids[2..]), (GROUP_EPG, &ids[2..], &ids[..2])] {
-        let mut sources = (*unconfigured).clone();
-        let channels =
-            &mut Arc::make_mut(&mut sources.sources[0].targets[0]).options.as_mut().unwrap().epg_output.vod_catchup;
-        channels.clear();
-        channels.insert(key.into(), 7u16.try_into().unwrap());
-        app.app_config.sources.store(Arc::new(sources));
-        assert_provider_archive(&player, allowed, &start).await;
-        for id in denied {
-            assert_replay(&player, &id.to_string(), &start, None).await;
-        }
+    let mut sources = (*unconfigured).clone();
+    let channels =
+        &mut Arc::make_mut(&mut sources.sources[0].targets[0]).options.as_mut().unwrap().epg_output.vod_catchup;
+    channels.insert(GROUP_EPG.into(), 7u16.try_into().unwrap());
+    app.app_config.sources.store(Arc::new(sources));
+    // One VOD setting covers the group, its favourite and requests through a member.
+    for id in ids {
+        assert_replay(&player, &id.to_string(), &start, None).await;
     }
 
     // An older publication has no hint. Never treat missing evidence as "not configured".

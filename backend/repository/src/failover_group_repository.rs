@@ -15,7 +15,7 @@ use shared::{
     utils::{arc_str_option_serde, arc_str_serde},
 };
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -155,12 +155,19 @@ pub struct CatalogRecord {
     pub has_archive: bool,
 }
 
-/// Guide identity of a group or favourite row in the published Xtream Live view.
+/// Guide identity shared by the published Xtream Live entries of a failover group.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PublishedXtreamLiveGuide {
     WithoutId,
     Id(Arc<str>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PublishedXtreamGroupGuide {
+    pub(crate) guide: PublishedXtreamLiveGuide,
+    /// A target output filter may publish just the group, just a favourite, or both.
+    pub(crate) entries: BTreeSet<VirtualId>,
 }
 
 /// Publication metadata for the failover group store.
@@ -179,10 +186,9 @@ pub struct FailoverGroupMeta {
     /// still shows the old one. A playlist update writes a fresh meta, which clears the list.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub display_stale_groups: Vec<String>,
-    /// Keyed by the published entry VID, including favourites with their own guide ID.
-    /// A missing entry is unknown, not a row that was published without an EPG ID.
+    /// Keyed by group VID. Older metadata without group publication evidence is unknown.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub xtream_live_guides: BTreeMap<VirtualId, PublishedXtreamLiveGuide>,
+    pub xtream_group_guides: BTreeMap<VirtualId, PublishedXtreamGroupGuide>,
 }
 
 /// New member order and policy of one persisted group, applied without a playlist update.
@@ -254,6 +260,11 @@ impl FailoverGroupStagedPublication {
     }
 
     pub fn discard(self) { drop(self); }
+
+    /// A failed rollback of the complete target cannot vouch for either generation's Live rows.
+    pub(crate) fn retire_uncertain_live_guides(&self) -> std::io::Result<()> {
+        FailoverGroupStore::retire_xtream_group_guides(&self.target_path).map(drop)
+    }
 
     pub(crate) fn files(&self) -> impl Iterator<Item = (PathBuf, Option<&Path>)> {
         self.staged.iter().zip(PUBLISHED_FILES).map(|(staged, name)| (self.target_path.join(name), staged.as_deref()))
@@ -407,11 +418,9 @@ impl FailoverGroupStore {
         if !changes.is_empty() {
             let invalidated = FailoverGroupMeta {
                 overrides_etag: None,
-                overrides_error: meta.overrides_error.clone(),
                 applied_overrides: None,
-                display_stale_groups: meta.display_stale_groups.clone(),
                 // Only member order or policy changes. The published Live rows stay the same.
-                xtream_live_guides: meta.xtream_live_guides.clone(),
+                ..meta.clone()
             };
             Self::write_meta(target_path, &invalidated)?;
             Self::update_order_and_policy(target_path, changes)?;
@@ -419,18 +428,20 @@ impl FailoverGroupStore {
         write_final_meta(target_path, meta)
     }
 
-    /// Retire the hint before an ordinary Live write, which need not finish the whole target
-    /// publication. A successful target commit installs the new hint along with its group store.
-    pub(crate) fn invalidate_xtream_live_guides(target_path: &Path) -> std::io::Result<()> {
+    /// Retire the old guides before changing Live. While it holds the target lock the caller can
+    /// reinstate this metadata if the previous Live publication is confirmed intact.
+    pub(crate) fn retire_xtream_group_guides(target_path: &Path) -> std::io::Result<Option<FailoverGroupMeta>> {
         let mut meta = match Self::read_meta(target_path) {
-            Ok(meta) if !meta.xtream_live_guides.is_empty() => meta,
-            Ok(_) => return Ok(()),
+            Ok(meta) if !meta.xtream_group_guides.is_empty() => meta,
+            Ok(_) => return Ok(None),
             // Corrupt metadata already cannot authorize fallback. Let a refresh repair it.
-            Err(err) if err.kind() == std::io::ErrorKind::InvalidData => return Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::InvalidData => return Ok(None),
             Err(err) => return Err(err),
         };
-        meta.xtream_live_guides.clear();
-        Self::write_meta(target_path, &meta)
+        let guides = std::mem::take(&mut meta.xtream_group_guides);
+        Self::write_meta(target_path, &meta)?;
+        meta.xtream_group_guides = guides;
+        Ok(Some(meta))
     }
 
     /// Replaces the publication metadata. The caller holds the target lock.
@@ -689,14 +700,14 @@ impl FailoverGroupCache {
         let path = crate::get_target_storage_path(&app_config.config.load(), target_name)?;
         let lock = app_config.file_locks.read_lock(&crate::get_target_id_mapping_file(&path)).await;
         let snapshot = self.cached(target_name, playlists.failover_group_generation(target_name)).await?;
-        if !Arc::ptr_eq(snapshot.groups.get(&group.group_vid)?, group)
-            || (entry_vid != group.group_vid && snapshot.aliases.get(&entry_vid) != Some(&group.group_vid))
-        {
+        let group_vid = group.group_vid;
+        if !Arc::ptr_eq(snapshot.groups.get(&group_vid)?, group) {
             return None;
         }
         tokio::task::spawn_blocking(move || {
             let _guard = lock;
-            FailoverGroupStore::read_meta(&path).ok()?.xtream_live_guides.remove(&entry_vid)
+            let published = FailoverGroupStore::read_meta(&path).ok()?.xtream_group_guides.remove(&group_vid)?;
+            published.entries.contains(&entry_vid).then_some(published.guide)
         })
         .await
         .ok()?

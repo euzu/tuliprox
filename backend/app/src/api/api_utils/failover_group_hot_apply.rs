@@ -4,8 +4,8 @@
 use crate::{
     api::model::AppState,
     repository::{
-        get_target_id_mapping_file, get_target_storage_path, FailoverGroupMeta, FailoverGroupOrigin,
-        FailoverGroupRecord, FailoverGroupStore, FailoverGroupTargetData,
+        get_target_id_mapping_file, get_target_storage_path, FailoverGroupOrigin, FailoverGroupRecord,
+        FailoverGroupStore, FailoverGroupTargetData,
     },
 };
 use log::warn;
@@ -276,17 +276,12 @@ pub async fn try_hot_apply(app_state: &AppState, target: &str, next: &TargetOver
         if plan.changes.is_empty() && data.meta.overrides_etag.as_deref() == Some(etag.as_ref()) {
             return Ok(Outcome::Unchanged);
         }
-        let mut display_stale_groups = data.meta.display_stale_groups;
-        display_stale_groups.extend(plan.display_stale);
-        display_stale_groups.sort_unstable();
-        display_stale_groups.dedup();
-        let meta = FailoverGroupMeta {
-            overrides_etag: Some(etag),
-            overrides_error: data.meta.overrides_error,
-            applied_overrides: Some(section),
-            display_stale_groups,
-            xtream_live_guides: data.meta.xtream_live_guides,
-        };
+        let mut meta = data.meta;
+        meta.overrides_etag = Some(etag);
+        meta.applied_overrides = Some(section);
+        meta.display_stale_groups.extend(plan.display_stale);
+        meta.display_stale_groups.sort_unstable();
+        meta.display_stale_groups.dedup();
         FailoverGroupStore::apply_hot_change(&target_path, &plan.changes, &meta)?;
         Ok(Outcome::Written)
     })
