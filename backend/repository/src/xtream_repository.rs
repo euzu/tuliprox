@@ -118,12 +118,7 @@ use self::paths::encode_windows_path;
 use self::paths::refresh_staging_path;
 #[cfg(all(test, not(windows)))]
 use self::publish::publish_staged_file_with_parent_sync;
-#[cfg(all(not(unix), not(windows)))]
-use self::publish::sync_published_file_parent;
-#[cfg(unix)]
-use self::publish::sync_published_file_parent;
-#[cfg(windows)]
-use self::publish::sync_published_file_parent;
+pub(crate) use self::publish::{publish_staged_file_same_directory, sync_published_file_parent};
 #[cfg(all(not(unix), not(windows)))]
 use self::target_publish::move_target_file_platform;
 #[cfg(windows)]
@@ -138,7 +133,7 @@ use self::{
     details::{cluster_flag, preserve_details_input_xtream_playlist_cluster_to_disk, PreserveDetailsOutcome},
     input_refresh::XtreamRefreshLease,
     paths::{target_category_lock_path, XtreamRefreshPaths},
-    publish::{publish_staged_file_same_directory, save_xtream_categories_to_file},
+    publish::save_xtream_categories_to_file,
     read::{get_map_item_as_str, xtream_get_file_path_for_name},
     target_publish::write_playlists_to_file,
 };

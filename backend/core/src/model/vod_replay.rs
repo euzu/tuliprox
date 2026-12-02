@@ -1,7 +1,7 @@
 //! A replay key identifies a start on a channel, not an arbitrary programme at that time.
 //! The caller resolves each published movie link to its visible preferred edition before the decision.
 use shared::model::{EpgProgramme, VirtualId, VodMovieIds};
-use std::collections::HashSet;
+use std::{borrow::Cow, collections::HashSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NoReplay {
@@ -47,12 +47,30 @@ fn decide_slot(rows: &[LinkedAiring], at: i64, visible: &impl Fn(&MovieLink) -> 
     (first.start..stop).contains(&at).then_some(edition).ok_or(NoReplay::Unavailable)
 }
 
+/// Both replay lookup and advertising group airings by start. Published guides are already
+/// ordered; normalize an out-of-order guide once rather than splitting equal starts into different slots.
+pub struct ReplaySchedule<'a>(Cow<'a, [EpgProgramme]>);
+
+impl<'a> ReplaySchedule<'a> {
+    pub fn new(rows: &'a [EpgProgramme]) -> Self {
+        let mut rows = Cow::Borrowed(rows);
+        if !rows.is_sorted_by_key(|p| p.start) {
+            rows.to_mut().sort_by_key(|p| p.start);
+        }
+        Self(rows)
+    }
+
+    pub fn candidates(&self, days: u16, now: i64) -> ReplayCandidates {
+        ReplayCandidates::from_ordered(&self.0, days, now)
+    }
+}
+
 /// Only linked, ended airings whose stop is inside the window, in published start order.
 /// Retains no guide text, user configuration or movie URLs.
 pub struct ReplayCandidates(Vec<LinkedAiring>);
 
 impl ReplayCandidates {
-    pub fn new(programmes: &[EpgProgramme], days: u16, now: i64) -> Self {
+    fn from_ordered(programmes: &[EpgProgramme], days: u16, now: i64) -> Self {
         if days == 0 {
             return Self(Vec::new());
         }
@@ -111,12 +129,13 @@ pub enum ReplayStart {
     Minute(i64),
 }
 
-impl ReplayStart {
-    /// Choose the key from the whole, start-sorted schedule before filtering movies.
-    /// A hidden or unidentified airing must not make a minute precise or redirect it to an older movie.
-    pub fn select(self, programmes: &[EpgProgramme], days: u16, now: i64) -> Result<ReplaySlot, NoReplay> {
-        let at = match self {
-            Self::Minute(minute) => {
+impl ReplaySchedule<'_> {
+    /// Choose the key from the whole schedule before filtering movies. A hidden or unidentified
+    /// airing must not make a minute precise or redirect it to an older movie.
+    pub fn select(&self, start: ReplayStart, days: u16, now: i64) -> Result<ReplaySlot, NoReplay> {
+        let programmes = self.0.as_ref();
+        let at = match start {
+            ReplayStart::Minute(minute) => {
                 let lo = programmes.partition_point(|p| p.start < minute);
                 let hi = programmes.partition_point(|p| p.start <= minute.saturating_add(59));
                 match &programmes[lo..hi] {
@@ -125,13 +144,13 @@ impl ReplayStart {
                     [] => minute,
                 }
             }
-            Self::Second(ts) => ts,
+            ReplayStart::Second(ts) => ts,
         };
         let prefix = &programmes[..programmes.partition_point(|p| p.start <= at)];
         let key = prefix.iter().rev().find(|p| p.start == at || at < p.stop).ok_or(NoReplay::Unavailable)?.start;
         let lo = prefix.partition_point(|p| p.start < key);
         let hi = prefix.partition_point(|p| p.start <= key);
-        Ok(ReplaySlot { at, candidates: ReplayCandidates::new(&prefix[lo..hi], days, now) })
+        Ok(ReplaySlot { at, candidates: ReplayCandidates::from_ordered(&prefix[lo..hi], days, now) })
     }
 }
 

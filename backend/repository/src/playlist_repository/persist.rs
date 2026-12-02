@@ -1,5 +1,6 @@
 use super::{
     episode::{assign_item_identity, prepare_target_playlist_for_persistence},
+    failover_guides::XtreamGuidePublication,
     get_target_id_mapping,
     publication::{
         persist_xtream_target_playlist, playlist_has_items, prepare_target_output_playlists,
@@ -19,9 +20,9 @@ use crate::{
     persist_input_library_playlist,
     strm_repository::write_strm_playlist_tracked,
     xtream_get_file_path, xtream_get_storage_path, xtream_lineup_guide_index_path,
-    xtream_repository::target_publish::TargetEmptyReplacementMode,
+    xtream_repository::target_publish::{TargetEmptyReplacementMode, XtreamClusterPublication},
     FailoverGroupBatch, FailoverGroupRecord, FailoverGroupStore, GroupMember, LineupGuideCarryOver, LineupGuideView,
-    MemberArchive, PendingFailoverGroup, PublishedXtreamGroupGuide, PublishedXtreamLiveGuide, TargetIdMapping,
+    MemberArchive, PendingFailoverGroup, TargetIdMapping,
 };
 use log::warn;
 use shared::{
@@ -29,7 +30,7 @@ use shared::{
     model::{archive_info, ClusterFlags, PlaylistGroup, UUIDType, VirtualId, XtreamCluster},
 };
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    collections::HashSet,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -312,45 +313,6 @@ fn build_failover_group_records(
         .collect()
 }
 
-/// The last Live row for a VID wins in the Xtream writer. Only those surviving rows
-/// establish publication; any one of the group's copies carries its shared guide ID.
-fn published_xtream_group_guides(
-    playlist: &[PlaylistGroup],
-    groups: &[FailoverGroupRecord],
-    aliases: &[(VirtualId, VirtualId)],
-) -> BTreeMap<VirtualId, PublishedXtreamGroupGuide> {
-    let mut guides = BTreeMap::new();
-    let mut owners: HashMap<_, _> = groups.iter().map(|g| (g.group_vid, g.group_vid)).collect();
-    if owners.is_empty() {
-        return guides;
-    }
-    for &(alias, group) in aliases {
-        if owners.get(&group) == Some(&group) {
-            owners.insert(alias, group);
-        }
-    }
-    for row in playlist.iter().rev().flat_map(|g| g.channels.iter().rev()).map(|item| &item.header) {
-        if row.xtream_cluster != XtreamCluster::Live {
-            continue;
-        }
-        let Some(group) = owners.remove(&row.virtual_id) else { continue };
-        if row.failover_group_uuid.is_some() && row.item_type.is_live() {
-            let published = guides.entry(group).or_insert_with(|| PublishedXtreamGroupGuide {
-                guide: row
-                    .epg_channel_id
-                    .clone()
-                    .map_or(PublishedXtreamLiveGuide::WithoutId, PublishedXtreamLiveGuide::Id),
-                entries: BTreeSet::new(),
-            });
-            published.entries.insert(row.virtual_id);
-        }
-        if owners.is_empty() {
-            break;
-        }
-    }
-    guides
-}
-
 struct LockedTargetPublication {
     config: Arc<Config>,
     path: PathBuf,
@@ -464,6 +426,7 @@ async fn persist_locked_playlist_views(
 
     // A group is only playable through the view that publishes its group channel. Output filters can
     // drop that channel from every view while the mapping still knows its id.
+    let mut xtream_guides = XtreamGuidePublication::None;
     let published_group_uuids = {
         let mut published = HashSet::new();
         for (output, prepared_output) in target.output.iter().zip(&prepared_outputs) {
@@ -471,8 +434,20 @@ async fn persist_locked_playlist_views(
                 TargetOutput::Xtream(_) => xtream_playlist.as_deref().unwrap_or(&*base_playlist),
                 _ => base_playlist,
             };
-            collect_published_group_uuids(prepared_output.as_deref().unwrap_or(source), &mut published);
+            let rows = prepared_output.as_deref().unwrap_or(source);
+            collect_published_group_uuids(rows, &mut published);
+            if failover_groups.enabled && matches!(output, TargetOutput::Xtream(_)) {
+                xtream_guides =
+                    XtreamGuidePublication::for_output(&target_path, output, rows, &options).map_err(|error| {
+                        target_id_mapping.discard_unpersisted_changes();
+                        vec![TuliproxError::RepositoryPlaylist(format!(
+                            "Failed to read retained Xtream guides for target '{}': {error}",
+                            target.name
+                        ))]
+                    })?;
+            }
         }
+        xtream_guides.include_retained_groups(&failover_groups.groups, &target_id_mapping, &mut published);
         published
     };
     let records = build_failover_group_records(&failover_groups.groups, &target_id_mapping, &published_group_uuids);
@@ -481,16 +456,7 @@ async fn persist_locked_playlist_views(
     if let Some(xtream_view) = xtream_playlist.as_deref() {
         collect_failover_group_aliases(xtream_view, &target_id_mapping, &published_group_uuids, &mut aliases);
     }
-    // Neither M3U rows nor the current failover representative describe what Xtream published.
-    failover_groups.meta.xtream_group_guides = target
-        .output
-        .iter()
-        .zip(&prepared_outputs)
-        .find(|(output, _)| matches!(output, TargetOutput::Xtream(_)))
-        .map_or_else(BTreeMap::new, |(_, prepared)| {
-            let view = prepared.as_deref().or(xtream_playlist.as_deref()).unwrap_or(base_playlist);
-            published_xtream_group_guides(view, &records, &aliases)
-        });
+    failover_groups.meta.xtream_group_guides = xtream_guides.for_groups(&records, &mut aliases);
 
     let staged_groups =
         match FailoverGroupStore::write_staged(&target_path, &records, &aliases, failover_groups.side_files()) {
@@ -573,12 +539,10 @@ async fn persist_locked_playlist_views(
             source_playlist
         };
         let library_empty = options.library_empty.for_filtered_playlist(pl);
-        let curation_empty_clusters = output_publication_plan.replacement_clusters();
         let allows_empty_base =
             library_empty.replaces_empty_target() || output_publication_plan.allows_empty_base_output();
 
-        let replace_empty_clusters =
-            options.accepted_empty_clusters | library_empty.replacement_clusters() | curation_empty_clusters;
+        let replace_empty_clusters = options.replace_empty_clusters(output, pl);
 
         // Guide index of the HDHomeRun lineup. It describes the playlist db of this output, so it
         // follows what the writer below does with that db:
@@ -673,11 +637,7 @@ async fn persist_locked_playlist_views(
                     }
                 }
                 let allows_empty_output = match output {
-                    TargetOutput::Xtream(_) => {
-                        !curation_empty_clusters.is_empty()
-                            || !library_empty.replacement_clusters().is_empty()
-                            || !options.accepted_empty_clusters.is_empty()
-                    }
+                    TargetOutput::Xtream(_) => !replace_empty_clusters.is_empty(),
                     _ => allows_empty_base,
                 };
                 if !pl.is_empty() || allows_empty_output {
@@ -804,10 +764,10 @@ async fn xtream_guide_index_action(
     let storage_path = xtream_get_storage_path(&app_config.config.load(), &target.name);
     let mut rewritten = false;
     let mut kept = Vec::new();
-    for (cluster, flag, has_items) in
-        [(XtreamCluster::Live, ClusterFlags::Live, has_live), (XtreamCluster::Video, ClusterFlags::Vod, has_video)]
-    {
-        if has_items || replace_empty_clusters.contains(flag) {
+    for (cluster, has_items) in [(XtreamCluster::Live, has_live), (XtreamCluster::Video, has_video)] {
+        if XtreamClusterPublication::decide(cluster, has_items, replace_empty_clusters)
+            != XtreamClusterPublication::Retain
+        {
             rewritten = true;
             continue;
         }

@@ -4,6 +4,7 @@ use crate::{
         FILE_FAILOVER_GROUPS, FILE_FAILOVER_GROUPS_ALIAS, FILE_FAILOVER_GROUPS_CATALOG, FILE_FAILOVER_GROUPS_MEMBER,
         FILE_FAILOVER_GROUPS_META,
     },
+    xtream_repository::target_publish::TargetFileReplacement,
     PlaylistStorageState,
 };
 pub use shared::model::FailoverGroupOrigin;
@@ -261,13 +262,22 @@ impl FailoverGroupStagedPublication {
 
     pub fn discard(self) { drop(self); }
 
-    /// A failed rollback of the complete target cannot vouch for either generation's Live rows.
-    pub(crate) fn retire_uncertain_live_guides(&self) -> std::io::Result<()> {
-        FailoverGroupStore::retire_xtream_group_guides(&self.target_path).map(drop)
-    }
-
-    pub(crate) fn files(&self) -> impl Iterator<Item = (PathBuf, Option<&Path>)> {
-        self.staged.iter().zip(PUBLISHED_FILES).map(|(staged, name)| (self.target_path.join(name), staged.as_deref()))
+    /// Keep the commit record separate. The editor catalogue, unlike the playback indexes,
+    /// does not establish which group or favourite a viewer can resolve.
+    pub(crate) fn replacement_files(
+        &self,
+        token: uuid::fmt::Simple,
+    ) -> (impl Iterator<Item = TargetFileReplacement> + '_, TargetFileReplacement) {
+        let file = move |slot: usize| {
+            TargetFileReplacement::new(
+                &self.target_path.join(PUBLISHED_FILES[slot]),
+                self.staged[slot].as_deref(),
+                token,
+            )
+        };
+        let playback =
+            [Self::GROUPS, Self::MEMBERS, Self::ALIASES].into_iter().map(move |slot| file(slot).for_live_guides());
+        (playback.chain(std::iter::once(file(Self::CATALOG))), file(Self::META))
     }
 
     pub fn publish(mut self) -> std::io::Result<()> {
@@ -433,7 +443,15 @@ impl FailoverGroupStore {
     pub(crate) fn retire_xtream_group_guides(target_path: &Path) -> std::io::Result<Option<FailoverGroupMeta>> {
         let mut meta = match Self::read_meta(target_path) {
             Ok(meta) if !meta.xtream_group_guides.is_empty() => meta,
-            Ok(_) => return Ok(None),
+            Ok(_) => {
+                // A previous retirement may have renamed the file but failed its directory sync.
+                // Confirm the visible no-guide state before allowing another Live mutation.
+                let path = target_path.join(FILE_FAILOVER_GROUPS_META);
+                if path.try_exists()? {
+                    crate::xtream_repository::sync_published_file_parent(&path)?;
+                }
+                return Ok(None);
+            }
             // Corrupt metadata already cannot authorize fallback. Let a refresh repair it.
             Err(err) if err.kind() == std::io::ErrorKind::InvalidData => return Ok(None),
             Err(err) => return Err(err),
@@ -455,9 +473,12 @@ impl FailoverGroupStore {
         let mut staged_name = path.as_os_str().to_owned();
         staged_name.push(format!(".stage-{}", uuid::Uuid::new_v4()));
         let staged = PathBuf::from(staged_name);
-        write(&staged).and_then(|()| std::fs::rename(&staged, path)).inspect_err(|_| {
-            let _ = remove_file_if_exists(&staged);
-        })
+        write(&staged)
+            .and_then(|()| std::fs::File::open(&staged)?.sync_all())
+            .and_then(|()| crate::xtream_repository::publish_staged_file_same_directory(&staged, path))
+            .inspect_err(|_| {
+                let _ = remove_file_if_exists(&staged);
+            })
     }
 
     pub fn delete(target_path: &Path) -> std::io::Result<()> {

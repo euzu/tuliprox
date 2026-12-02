@@ -9,7 +9,7 @@ use std::{
     sync::Arc,
 };
 use tuliprox_core::model::{
-    vod_replay::{AdvertisedAirings, MovieLink, NoReplay, ReplayCandidates, ReplayStart},
+    vod_replay::{AdvertisedAirings, MovieLink, NoReplay, ReplaySchedule, ReplayStart},
     AppConfig, ConfigTarget, ProxyUserCredentials, VodCatchupChannels,
 };
 
@@ -60,7 +60,7 @@ impl<'a> ChannelReplay<'a> {
         days: u16,
         now: i64,
     ) -> Result<XtreamPlaylistItem, NoReplay> {
-        let slot = start.select(programmes, days, now)?;
+        let slot = ReplaySchedule::new(programmes).select(start, days, now)?;
         let movies = self.lookup.visible_movies(slot.movies().cloned().collect(), std::convert::identity).await;
         let edition = slot.decide(|link| movies.get(link).map(|item| item.virtual_id))?;
         movies.into_values().find(|item| item.virtual_id == edition).ok_or(NoReplay::Unavailable)
@@ -84,7 +84,7 @@ impl VodChannelArchive {
         days: u16,
         now: i64,
     ) -> Self {
-        let candidates = ReplayCandidates::new(programmes, days, now);
+        let candidates = ReplaySchedule::new(programmes).candidates(days, now);
         let empty = Self { days, airings: AdvertisedAirings::default() };
         if candidates.is_empty() {
             return empty;
@@ -149,7 +149,7 @@ impl VodCatchupGuide {
         now: i64,
     ) -> Self {
         let Some(channels) = target.vod_catchup_channels() else { return Self::default() };
-        let keys = if user.allows_cluster(XtreamCluster::Video) && channels.published_keys().next().is_some() {
+        let keys = if user.allows_cluster(XtreamCluster::Video) {
             match XtreamPlaylistIterator::new(XtreamCluster::Live, app, playlists, target, None, user).await {
                 Ok(live) => live.into_replay_scope(&channels).await.1,
                 Err(_) => Vec::new(),
@@ -168,7 +168,8 @@ impl VodCatchupGuide {
             return None;
         }
         let days = self.channel_days.effective_days(key, days);
-        let airings = ReplayCandidates::new(&channel.programmes, days, self.now)
+        let airings = ReplaySchedule::new(&channel.programmes)
+            .candidates(days, self.now)
             .advertised(|link| self.visible_editions.get(link).copied());
         Some(VodChannelArchive { days, airings })
     }
@@ -215,7 +216,7 @@ impl VodCatchupGuide {
                 }
             };
             if let Some((_, days)) = channels.for_guide_id(&key) {
-                let candidates = ReplayCandidates::new(&channel.programmes, days, now);
+                let candidates = ReplaySchedule::new(&channel.programmes).candidates(days, now);
                 all_links.extend(candidates.movies().cloned());
                 by_channel.push((key, candidates));
             }

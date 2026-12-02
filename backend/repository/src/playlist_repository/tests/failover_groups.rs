@@ -6,6 +6,8 @@ use crate::{
 use shared::model::FailoverGroupPolicy;
 use std::path::PathBuf;
 
+mod live_publication;
+
 fn persist_test_env(_config_json: &str) -> (Arc<AppConfig>, ConfigTarget, tempfile::TempDir) {
     let dir = tempfile::tempdir().expect("tempdir");
     let app_config = app_config_in(dir.path());
@@ -851,6 +853,30 @@ async fn failover_guide_identity_comes_from_the_filtered_xtream_view() {
     }
 }
 
+async fn seed_live_guides(
+    app: &Arc<AppConfig>,
+    target: &ConfigTarget,
+    state: &Arc<PlaylistStorageState>,
+) -> [VirtualId; 2] {
+    let (mut playlist, mut batch) = grouped_fixture_with_favourite_copy();
+    for index in [0, 2] {
+        playlist[index].channels[0].header.epg_channel_id = Some("old.guide".intern());
+    }
+    persist_playlist_views_with_groups(
+        app,
+        &mut playlist,
+        None,
+        None,
+        target,
+        Some(state),
+        TargetPlaylistPersistOptions::default(),
+        &mut batch,
+    )
+    .await
+    .unwrap();
+    [playlist[0].channels[0].header.virtual_id, playlist[2].channels[0].header.virtual_id]
+}
+
 async fn assert_live_guide_after_rollback(
     replace_target_contents: bool,
     failure: crate::TargetEmptyReplacementFailure,
@@ -858,25 +884,7 @@ async fn assert_live_guide_after_rollback(
     let (app, mut target, _dir) = persist_test_env("");
     target.output = vec![TargetOutput::Xtream(XtreamTargetOutput::default())];
     let state = Arc::new(PlaylistStorageState::new());
-    let (mut playlist, mut batch) = grouped_fixture_with_favourite_copy();
-    let id = Some("old.guide".intern());
-    for index in [0, 2] {
-        playlist[index].channels[0].header.epg_channel_id.clone_from(&id);
-    }
-    persist_playlist_views_with_groups(
-        &app,
-        &mut playlist,
-        None,
-        None,
-        &target,
-        Some(&state),
-        TargetPlaylistPersistOptions::default(),
-        &mut batch,
-    )
-    .await
-    .unwrap();
-    let vid = playlist[0].channels[0].header.virtual_id;
-    let alias = playlist[2].channels[0].header.virtual_id;
+    let [vid, alias] = seed_live_guides(&app, &target, &state).await;
     let data = state.failover_groups.get_or_load(&app, &state, &target).await;
     let group = &data.groups[&vid];
 
@@ -904,7 +912,7 @@ async fn assert_live_guide_after_rollback(
                 crate::xtream_get_item_for_stream_id(entry.get(), &app, &state, &target, Some(XtreamCluster::Live))
                     .await
                     .unwrap();
-            assert_eq!(row.epg_channel_id, id);
+            assert_eq!(row.epg_channel_id.as_deref(), Some("old.guide"));
         }
         assert_eq!(
             state.failover_groups.published_xtream_live_guide(&app, &state, &target.name, group, entry).await,

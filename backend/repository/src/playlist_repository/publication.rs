@@ -178,6 +178,17 @@ pub struct TargetPlaylistPersistOptions {
     pub publication_plan: PlaylistPublicationPlan,
 }
 
+impl TargetPlaylistPersistOptions {
+    pub(super) fn replace_empty_clusters(&self, output: &TargetOutput, playlist: &[PlaylistGroup]) -> ClusterFlags {
+        if self.replace_target_contents {
+            return ClusterFlags::all();
+        }
+        self.accepted_empty_clusters
+            | self.library_empty.for_filtered_playlist(playlist).replacement_clusters()
+            | self.publication_plan.with_output_filter(output.filter().is_some()).replacement_clusters()
+    }
+}
+
 impl Default for TargetPlaylistPersistOptions {
     fn default() -> Self {
         Self {

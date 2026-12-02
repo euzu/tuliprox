@@ -14,8 +14,8 @@ use crate::{
     target_id_mapping::get_uuid_index_path,
     xtream_category_view_lock_path, xtream_get_epg_file_path_for_target, xtream_lineup_guide_index_path,
     xtream_repository::target_publish::{
-        prepare_target_file_replacements, publish_prepared_target_file_replacements, stage_complete_xtream_playlist,
-        sync_staged_target_files, FilePublicationFailure, TargetEmptyReplacementMode, TargetFileReplacement,
+        prepare_target_file_replacements, publish_complete_target_files, stage_complete_xtream_playlist,
+        sync_staged_target_files, TargetEmptyReplacementMode, TargetFileReplacement,
     },
     BPlusTree, FailoverGroupStagedPublication, LineupGuideView, PlaylistM3uStorage, PlaylistStorageState,
     PlaylistXtreamStorage, TargetIdMapping, TargetPlaylistStorage,
@@ -277,6 +277,7 @@ impl TargetReplacement {
                 TargetFileReplacement::database(&index, &staged_index, token),
             ]
             .into_iter()
+            .map(|file| file.map(TargetFileReplacement::for_live_guides))
             .collect::<io::Result<Vec<_>>>()
             .map_err(|error| Self::error(&target_name, error))?;
             let replacement = Self { files, staged_mapping, token, export_ownership_lock: None };
@@ -412,9 +413,11 @@ impl TargetReplacement {
         } else {
             None
         };
-        self.files.extend(
-            groups.files().map(|(published, staging)| TargetFileReplacement::new(&published, staging, self.token)),
-        );
+        let (group_files, metadata) = groups.replacement_files(self.token);
+        self.files.extend(group_files);
+        // Validate the commit record alongside every export (including alias/path collisions),
+        // then keep it separate from files that may be installed or rolled back piecemeal.
+        self.files.push(metadata);
 
         let mapping_file = self.staged_mapping.clone();
         let keep_mapping = cache.is_some();
@@ -444,10 +447,11 @@ impl TargetReplacement {
             locks.push(app.file_locks.write_lock(&path).await);
         }
         // Back up live files before taking the cache lock shared by every target.
-        let replacement = tokio::task::spawn_blocking(move || {
+        let (replacement, mut metadata) = tokio::task::spawn_blocking(move || {
             let mut replacement = replacement;
             prepare_target_file_replacements(&mut replacement.files)?;
-            Ok::<_, io::Error>(replacement)
+            let metadata = replacement.files.pop().expect("metadata is prepared last");
+            Ok::<_, io::Error>((replacement, metadata))
         })
         .await
         .map_err(|err| error(&err))?
@@ -465,30 +469,28 @@ impl TargetReplacement {
             let mut publication = deadline.as_deref().map(TargetReplacementDeadline::try_begin).transpose()?;
             let result = (|| {
                 let _guards = (mapping_lock, category_view, locks, export_ownership_lock);
-                let group_store = groups;
+                let _group_staging = groups;
                 let cache = new_cache;
-                publish_prepared_target_file_replacements(&mut files, &mode).map_err(|failure| {
-                    if let FilePublicationFailure::Uncertain(error) = &failure {
-                        if let Err(retire) = group_store.retire_uncertain_live_guides() {
-                            return io::Error::new(
-                                error.kind(),
-                                format!("{error}; retiring uncertain Xtream group guides failed: {retire}"),
-                            );
-                        }
-                    }
-                    failure.into_error()
-                })?;
+                publish_complete_target_files(&mut files, &mut metadata, &mode)?;
                 if let Some((mut cache, storage)) = cache {
                     cache.insert(target_name.clone(), storage);
                 }
                 if let Some(state) = state {
                     state.bump_failover_group_generation(&target_name);
                 }
-                Ok::<_, io::Error>(())
+                // A failed final sync can lose the new guide on restart, but must not roll Live
+                // back under metadata which readers can already recover from disk.
+                crate::xtream_repository::sync_published_file_parent(&metadata.published).map_err(|err| {
+                    io::Error::new(
+                        err.kind(),
+                        format!("target installed, but failover metadata directory sync failed: {err}"),
+                    )
+                })
             })();
             // Remove the remaining staging artifacts (sidecar lock, WAL) before the publication guard
             // reports completion; a drained deadline must find no staging files left behind.
             drop(files);
+            drop(metadata);
             if let Some(publication) = publication.as_mut() {
                 publication.result = Some((target_name, result.as_ref().copied().map_err(ToString::to_string)));
             }

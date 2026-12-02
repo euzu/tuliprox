@@ -509,11 +509,9 @@ impl VodCatchupChannels<'_> {
             if self.adopt_guide_id_case || self.output_case != EpgIdOutputCase::Preserve {
                 return None;
             }
-            // BTreeMap order gives case variants a deterministic fallback.
-            self.windows
-                .iter()
-                .find(|(key, _)| key.eq_ignore_ascii_case(id))
-                .map(|(key, days)| (key.as_str(), days.get()))
+            let mut aliases = self.windows.iter().filter(|(key, _)| key.eq_ignore_ascii_case(id));
+            let (key, days) = aliases.next()?;
+            aliases.next().is_none().then_some((key.as_str(), days.get()))
         })
     }
 
@@ -593,11 +591,17 @@ impl ConfigTarget {
 
     pub fn vod_catchup_channels(&self) -> Option<VodCatchupChannels<'_>> {
         let options = &self.options.as_ref()?.epg_output;
-        (!options.vod_catchup.is_empty() && self.has_output(TargetType::Xtream)).then(|| VodCatchupChannels {
+        if options.vod_catchup.is_empty() || !self.has_output(TargetType::Xtream) {
+            return None;
+        }
+        let channels = VodCatchupChannels {
             windows: Cow::Borrowed(&options.vod_catchup),
             output_case: self.epg_id_case(),
             adopt_guide_id_case: options.adopt_guide_id_case,
-        })
+        };
+        // Programmatically constructed targets may not have passed configuration preparation.
+        channels.published_keys().next()?;
+        Some(channels)
     }
 
     pub fn vod_catchup_channel(&self, playlist_id: &Arc<str>) -> Option<VodCatchupChannel> {
@@ -739,9 +743,11 @@ mod tests {
 
         let options = &mut target.options.as_mut().unwrap().epg_output;
         options.adopt_guide_id_case = false;
+        assert_eq!(target.vod_catchup_channels().unwrap().for_playlist_id("FESTIVAL.MIX"), Some(("Festival.Mix", 7)));
+        let options = &mut target.options.as_mut().unwrap().epg_output;
         options.vod_catchup.insert("festival.mix".into(), 3u16.try_into().unwrap());
         let channels = target.vod_catchup_channels().unwrap();
-        assert_eq!(channels.for_playlist_id("FESTIVAL.MIX"), Some(("Festival.Mix", 7)));
+        assert_eq!(channels.for_playlist_id("FESTIVAL.MIX"), None);
         assert_eq!(channels.for_playlist_id("festival.mix"), Some(("festival.mix", 3)));
         assert_eq!(channels.for_guide_id("FESTIVAL.MIX"), None);
 
@@ -753,6 +759,8 @@ mod tests {
         assert_eq!(channels.for_guide_id("Festival.Mix"), Some(("festival.mix", 3)));
         assert_eq!(channels.for_playlist_id("Festival.Mix"), Some(("festival.mix", 3)));
         assert!(!channels.source_row_filter()("Invalid.Uppercase"));
+        target.options.as_mut().unwrap().epg_output.vod_catchup.remove("festival.mix");
+        assert!(target.vod_catchup_channels().is_none(), "no usable keys must not switch the default XMLTV view");
     }
 
     #[test]

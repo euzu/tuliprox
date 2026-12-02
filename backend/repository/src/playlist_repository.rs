@@ -12,6 +12,7 @@ struct LocalEpisodeKey {
 mod tests;
 
 mod episode;
+mod failover_guides;
 mod input;
 mod persist;
 mod publication;

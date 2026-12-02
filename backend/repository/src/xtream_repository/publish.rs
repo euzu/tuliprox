@@ -11,7 +11,7 @@ use std::{
 use tuliprox_core::utils::parent_or_dot;
 use tuliprox_core::{model::XtreamCategory, utils::require_same_parent_directory};
 
-pub(super) fn publish_staged_file_same_directory(staging: &Path, published: &Path) -> io::Result<()> {
+pub(crate) fn publish_staged_file_same_directory(staging: &Path, published: &Path) -> io::Result<()> {
     require_same_parent_directory(staging, published)?;
     let staging_path = tempfile::TempPath::try_from_path(staging).map_err(|error| {
         io::Error::new(
@@ -57,19 +57,19 @@ fn publish_staged_file_platform(mut staging_path: tempfile::TempPath, published:
 }
 
 #[cfg(unix)]
-pub(super) fn sync_published_file_parent(path: &Path) -> io::Result<()> { File::open(parent_or_dot(path))?.sync_all() }
+pub(crate) fn sync_published_file_parent(path: &Path) -> io::Result<()> { File::open(parent_or_dot(path))?.sync_all() }
 
 /// Every Windows transaction move uses `MOVEFILE_WRITE_THROUGH`; reaching
 /// this barrier therefore means all preceding backup or publication moves
 /// have completed durably without a second raw rename.
 #[cfg(windows)]
 #[allow(clippy::unnecessary_wraps)] // keeps the signature identical across platforms
-pub(super) fn sync_published_file_parent(_path: &Path) -> io::Result<()> { Ok(()) }
+pub(crate) fn sync_published_file_parent(_path: &Path) -> io::Result<()> { Ok(()) }
 
 /// There is no supported directory durability barrier for other targets.
 /// Callers report this only after the atomic rename has completed.
 #[cfg(all(not(unix), not(windows)))]
-pub(super) fn sync_published_file_parent(_path: &Path) -> io::Result<()> {
+pub(crate) fn sync_published_file_parent(_path: &Path) -> io::Result<()> {
     Err(io::Error::new(io::ErrorKind::Unsupported, "parent-directory synchronization is unsupported on this platform"))
 }
 
