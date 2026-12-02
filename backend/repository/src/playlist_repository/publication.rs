@@ -178,14 +178,23 @@ pub struct TargetPlaylistPersistOptions {
     pub publication_plan: PlaylistPublicationPlan,
 }
 
+pub(super) struct EmptyOutputPolicy {
+    pub allows_empty_base: bool,
+    pub replace_empty_clusters: ClusterFlags,
+}
+
 impl TargetPlaylistPersistOptions {
-    pub(super) fn replace_empty_clusters(&self, output: &TargetOutput, playlist: &[PlaylistGroup]) -> ClusterFlags {
-        if self.replace_target_contents {
-            return ClusterFlags::all();
+    pub(super) fn empty_output_policy(&self, output: &TargetOutput, playlist: &[PlaylistGroup]) -> EmptyOutputPolicy {
+        let library = self.library_empty.for_filtered_playlist(playlist);
+        let curation = self.publication_plan.with_output_filter(output.filter().is_some());
+        EmptyOutputPolicy {
+            allows_empty_base: library.replaces_empty_target() || curation.allows_empty_base_output(),
+            replace_empty_clusters: if self.replace_target_contents {
+                ClusterFlags::all()
+            } else {
+                self.accepted_empty_clusters | library.replacement_clusters() | curation.replacement_clusters()
+            },
         }
-        self.accepted_empty_clusters
-            | self.library_empty.for_filtered_playlist(playlist).replacement_clusters()
-            | self.publication_plan.with_output_filter(output.filter().is_some()).replacement_clusters()
     }
 }
 

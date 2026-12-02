@@ -197,6 +197,21 @@ async fn vod_catchup_live_listing_without_visible_keys_does_not_read_epg_or_vide
 }
 
 #[tokio::test]
+async fn vod_catchup_live_only_listing_overrides_provider_flags_without_replay_reads() {
+    let fixture = ListingFixture::publish().await;
+    let mut user = test_user();
+    user.output_clusters = ClusterFlags::Live;
+    let _epg = fixture.app.file_locks.write_lock(&fixture.epg_path).await;
+    let _video = fixture.app.file_locks.write_lock(&fixture.video_path).await;
+    for memory in [false, true] {
+        let rows = timeout(Duration::from_secs(2), fixture.list(memory, None, &user))
+            .await
+            .expect("a Live-only user must not wait for EPG or Video while listing streams");
+        assert_eq!(rows, [(2, 0, 0, true), (1, 1, 3, true), (3, 0, 0, true), (4, 0, 0, false)]);
+    }
+}
+
+#[tokio::test]
 async fn vod_catchup_live_listing_reads_only_the_requested_categories_movie_links() {
     let fixture = ListingFixture::publish().await;
     let user = test_user();

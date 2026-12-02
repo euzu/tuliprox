@@ -67,19 +67,16 @@ impl ExactIntervalPolicy {
     fn matching_row<'a>(self, rows: &'a mut [EpgProgramme], incoming: &EpgProgramme) -> Option<&'a mut EpgProgramme> {
         match self {
             Self::SourcePriority => rows.first_mut(),
-            Self::PreserveDistinctAirings => {
-                let movie = incoming.tmdb_movie_id();
-                rows.iter_mut().find(|row| match movie {
-                    Some(id) => row.tmdb_movie_id() == Some(id),
-                    None => {
-                        row.tmdb_movie_id().is_none()
-                            && incoming.title.is_some()
-                            && row.title == incoming.title
-                            && row.sub_title == incoming.sub_title
-                            && row.episode_nums == incoming.episode_nums
-                    }
-                })
-            }
+            Self::PreserveDistinctAirings => match incoming.tmdb_movie_id() {
+                Some(id) => rows.iter_mut().find(|row| row.tmdb_movie_id() == Some(id)),
+                // Equal episode numbers already imply the same absence of a movie ID.
+                None if incoming.title.is_some() => rows.iter_mut().find(|row| {
+                    row.title == incoming.title
+                        && row.sub_title == incoming.sub_title
+                        && row.episode_nums == incoming.episode_nums
+                }),
+                None => None,
+            },
         }
     }
 }
@@ -396,6 +393,30 @@ mod tests {
             let film = channel.programmes.iter().find(|p| p.title.as_deref() == Some("Película B")).unwrap();
             assert_eq!((film.tmdb_movie_id(), film.desc.as_deref()), (Some(42), Some("Synopsis")));
         }
+    }
+
+    #[test]
+    fn vod_catchup_merges_non_movies_only_with_matching_title_and_episode_metadata() {
+        let mut channel = EpgChannel::new("festival".intern());
+        let untitled = EpgProgramme::new(10, 20, channel.id.clone());
+        let mut first = untitled.clone();
+        first.title = Some("Festival".intern());
+        first.episode_nums.push(super::EpgEpisodeNum { system: None, value: "1".intern() });
+        let mut other = first.clone();
+        other.episode_nums[0].value = "2".intern();
+        let mut duplicate = first.clone();
+        duplicate.desc = Some("Synopsis".intern());
+        channel.programmes = vec![untitled.clone(), first, other, untitled, duplicate];
+
+        channel.merge_exact_intervals(super::ExactIntervalPolicy::PreserveDistinctAirings);
+
+        let [untitled, first, other, next_untitled] = channel.programmes.as_slice() else {
+            panic!("expected one merge")
+        };
+        assert!(untitled.title.is_none() && next_untitled.title.is_none());
+        assert_eq!(first.desc.as_deref(), Some("Synopsis"));
+        assert_eq!(other.episode_nums[0].value.as_ref(), "2");
+        assert!(other.desc.is_none());
     }
 
     #[test]

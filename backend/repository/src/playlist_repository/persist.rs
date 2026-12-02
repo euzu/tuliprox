@@ -4,7 +4,8 @@ use super::{
     get_target_id_mapping,
     publication::{
         persist_xtream_target_playlist, playlist_has_items, prepare_target_output_playlists,
-        validate_force_empty_output_filters, validate_target_playlist_persistence, TargetPersistenceMode,
+        validate_force_empty_output_filters, validate_target_playlist_persistence, EmptyOutputPolicy,
+        TargetPersistenceMode,
     },
     replacement::{OrdinaryPublication, StagePluginOutputs, TargetReplacement, TargetReplacementDeadline},
     target::load_target_memory_cache_snapshot,
@@ -437,8 +438,9 @@ async fn persist_locked_playlist_views(
             let rows = prepared_output.as_deref().unwrap_or(source);
             collect_published_group_uuids(rows, &mut published);
             if failover_groups.enabled && matches!(output, TargetOutput::Xtream(_)) {
-                xtream_guides =
-                    XtreamGuidePublication::for_output(&target_path, output, rows, &options).map_err(|error| {
+                let replace_empty_clusters = options.empty_output_policy(output, rows).replace_empty_clusters;
+                xtream_guides = XtreamGuidePublication::for_output(&target_path, rows, replace_empty_clusters)
+                    .map_err(|error| {
                         target_id_mapping.discard_unpersisted_changes();
                         vec![TuliproxError::RepositoryPlaylist(format!(
                             "Failed to read retained Xtream guides for target '{}': {error}",
@@ -528,7 +530,6 @@ async fn persist_locked_playlist_views(
     }
 
     for (output, prepared_output) in target.output.iter().zip(&mut prepared_outputs) {
-        let output_publication_plan = options.publication_plan.with_output_filter(output.filter().is_some());
         let source_playlist = match output {
             TargetOutput::Xtream(_) => xtream_playlist.as_deref_mut().unwrap_or(base_playlist),
             _ => &mut *base_playlist,
@@ -538,11 +539,7 @@ async fn persist_locked_playlist_views(
         } else {
             source_playlist
         };
-        let library_empty = options.library_empty.for_filtered_playlist(pl);
-        let allows_empty_base =
-            library_empty.replaces_empty_target() || output_publication_plan.allows_empty_base_output();
-
-        let replace_empty_clusters = options.replace_empty_clusters(output, pl);
+        let EmptyOutputPolicy { allows_empty_base, replace_empty_clusters } = options.empty_output_policy(output, pl);
 
         // Guide index of the HDHomeRun lineup. It describes the playlist db of this output, so it
         // follows what the writer below does with that db:

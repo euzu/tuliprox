@@ -64,8 +64,7 @@ pub type TargetPublicationReport = BTreeMap<String, TargetPublicationOutcome>;
 #[derive(Debug, Default)]
 struct PublicationState {
     closed: bool,
-    active: usize,
-    ordinary_jobs: usize,
+    in_flight: usize,
     outcomes: TargetPublicationReport,
 }
 
@@ -96,10 +95,26 @@ impl TargetReplacementDeadline {
     }
 
     fn try_begin(&self) -> io::Result<ActivePublication<'_>> {
+        self.register_publication()?;
+        Ok(ActivePublication { deadline: self, result: None })
+    }
+
+    fn register_publication(&self) -> io::Result<()> {
         let mut state = self.state();
         self.check_open(&state)?;
-        state.active += 1;
-        Ok(ActivePublication { deadline: self, result: None })
+        state.in_flight += 1;
+        Ok(())
+    }
+
+    fn finish_publication(&self, result: Option<(String, TargetPublicationOutcome)>) {
+        let mut state = self.state();
+        if let Some((target, outcome)) = result {
+            state.outcomes.insert(target, outcome);
+        }
+        state.in_flight -= 1;
+        if state.closed && state.in_flight == 0 {
+            self.drained.notify_one();
+        }
     }
 
     fn check_open(&self, state: &PublicationState) -> io::Result<()> {
@@ -127,7 +142,7 @@ impl TargetReplacementDeadline {
         loop {
             {
                 let mut state = self.state();
-                if state.active == 0 && state.ordinary_jobs == 0 {
+                if state.in_flight == 0 {
                     return std::mem::take(&mut state.outcomes);
                 }
             }
@@ -143,12 +158,8 @@ impl TargetReplacementDeadline {
         F: std::future::Future + Send + 'static,
         F::Output: Send + 'static,
     {
-        let publication = {
-            let mut state = self.state();
-            self.check_open(&state)?;
-            state.ordinary_jobs += 1;
-            Arc::new(OrdinaryPublication { deadline: Arc::clone(self), started: AtomicBool::new(false) })
-        };
+        self.register_publication()?;
+        let publication = Arc::new(OrdinaryPublication { deadline: Arc::clone(self), started: AtomicBool::new(false) });
         tokio::spawn(async move {
             let future = operation(Arc::clone(&publication));
             tokio::pin!(future);
@@ -205,13 +216,7 @@ impl OrdinaryPublication {
 }
 
 impl Drop for OrdinaryPublication {
-    fn drop(&mut self) {
-        let mut state = self.deadline.state();
-        state.ordinary_jobs -= 1;
-        if state.closed && state.active == 0 && state.ordinary_jobs == 0 {
-            self.deadline.drained.notify_one();
-        }
-    }
+    fn drop(&mut self) { self.deadline.finish_publication(None); }
 }
 
 struct ActivePublication<'a> {
@@ -220,16 +225,7 @@ struct ActivePublication<'a> {
 }
 
 impl Drop for ActivePublication<'_> {
-    fn drop(&mut self) {
-        let mut state = self.deadline.state();
-        if let Some((target, outcome)) = self.result.take() {
-            state.outcomes.insert(target, outcome);
-        }
-        state.active -= 1;
-        if state.closed && state.active == 0 && state.ordinary_jobs == 0 {
-            self.deadline.drained.notify_one();
-        }
-    }
+    fn drop(&mut self) { self.deadline.finish_publication(self.result.take()); }
 }
 
 fn sync_installed_metadata(path: &Path, mode: &TargetEmptyReplacementMode) -> io::Result<()> {

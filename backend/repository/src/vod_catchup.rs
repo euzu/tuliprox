@@ -115,20 +115,10 @@ impl VodCatchupChannelDays {
         Self { channels: Some(channels.clone().into_owned()), ..Self::default() }
     }
 
-    fn playlist_window(&self, id: &str) -> Option<(&str, u16)> { self.channels.as_ref()?.for_playlist_id(id) }
-
-    fn effective_days(&self, key: &str, days: u16) -> u16 {
-        // A configured channel without a playable airing must still override provider archive flags.
-        if self.playable_keys.contains(key) {
-            days
-        } else {
-            0
-        }
-    }
-
     pub(crate) fn for_playlist_id(&self, id: &str) -> Option<u16> {
-        let (key, days) = self.playlist_window(id)?;
-        Some(self.effective_days(key, days))
+        let (key, days) = self.channels.as_ref()?.for_playlist_id(id)?;
+        // A configured channel without a playable airing must still override provider archive flags.
+        Some(if self.playable_keys.contains(key) { days } else { 0 })
     }
 }
 
@@ -167,10 +157,13 @@ impl VodCatchupGuide {
         if key != id {
             return None;
         }
-        let days = self.channel_days.effective_days(key, days);
-        let airings = ReplaySchedule::new(&channel.programmes)
-            .candidates(days, self.now)
-            .advertised(|link| self.visible_editions.get(link).copied());
+        let airings = if self.channel_days.playable_keys.contains(key) {
+            ReplaySchedule::new(&channel.programmes)
+                .candidates(days, self.now)
+                .advertised(|link| self.visible_editions.get(link).copied())
+        } else {
+            AdvertisedAirings::default()
+        };
         Some(VodChannelArchive { days, airings })
     }
 

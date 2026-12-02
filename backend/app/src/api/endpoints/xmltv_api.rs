@@ -28,7 +28,7 @@ use crate::{
     },
 };
 use axum::response::IntoResponse;
-use chrono::{DateTime, TimeZone};
+use chrono::DateTime;
 use log::{error, trace};
 use quick_xml::events::{BytesEnd, BytesStart, BytesText, Event};
 use shared::{
@@ -82,14 +82,6 @@ pub fn get_empty_epg_response() -> axum::response::Response {
         .body(axum::body::Body::from(r#"<?xml version="1.0" encoding="utf-8" ?><!DOCTYPE tv SYSTEM "xmltv.dtd"><tv generator-info-name="Xtream Codes" generator-info-url=""></tv>"#)))
 }
 
-fn get_epg_path_for_target_of_type(target_name: &str, epg_path: PathBuf) -> Option<PathBuf> {
-    if utils::path_exists(&epg_path) {
-        return Some(epg_path);
-    }
-    trace!("Can't find epg file for {target_name} target: {}", epg_path.to_str().unwrap_or("?"));
-    None
-}
-
 pub(in crate::api) fn get_epg_path_for_target(config: &Config, target: &ConfigTarget) -> Option<PathBuf> {
     get_epg_path_and_type_for_target(config, target).map(|(_, epg_path)| epg_path)
 }
@@ -112,24 +104,16 @@ pub(in crate::api) fn get_epg_path_for_target_by_type(
     if !output_type.supports_epg() {
         return None;
     }
-    match output_type {
-        TargetType::Xtream => {
-            if let Some(storage_path) = xtream_get_storage_path(config, &target.name) {
-                return get_epg_path_for_target_of_type(
-                    &target.name,
-                    xtream_get_epg_file_path_for_target(&storage_path),
-                );
-            }
-            None
-        }
-        TargetType::M3u => {
-            if let Some(target_path) = get_target_storage_path(config, &target.name) {
-                return get_epg_path_for_target_of_type(&target.name, m3u_get_epg_file_path_for_target(&target_path));
-            }
-            None
-        }
-        TargetType::Strm | TargetType::HdHomeRun | TargetType::Plugin => None,
+    let epg_path = match output_type {
+        TargetType::Xtream => xtream_get_epg_file_path_for_target(&xtream_get_storage_path(config, &target.name)?),
+        TargetType::M3u => m3u_get_epg_file_path_for_target(&get_target_storage_path(config, &target.name)?),
+        TargetType::Strm | TargetType::HdHomeRun | TargetType::Plugin => return None,
+    };
+    if utils::path_exists(&epg_path) {
+        return Some(epg_path);
     }
+    trace!("Can't find epg file for {} target: {}", target.name, epg_path.to_str().unwrap_or("?"));
+    None
 }
 
 pub async fn serve_epg_web_ui(
@@ -353,7 +337,7 @@ async fn serve_epg(
     epg_path: &Path,
     user: &ProxyUserCredentials,
     target: &Arc<ConfigTarget>,
-    visibility_override: Option<TargetType>,
+    visibility_output: TargetType,
 ) -> axum::response::Response {
     if !file_exists_async(epg_path).await {
         return get_empty_epg_response();
@@ -382,7 +366,7 @@ async fn serve_epg(
         &app_state.app_config,
         target,
         user,
-        visibility_override.unwrap_or(output),
+        visibility_output,
     )
     .await;
 
@@ -501,14 +485,13 @@ async fn serve_epg(
                 let vod_archive = vod_guide.archive(&channel);
                 for programme in &channel.programmes {
                     let mut elem = BytesStart::new("programme");
-                    let (user_start, user_stop) = (programme.start, programme.stop);
                     elem.push_attribute((
                         "start",
-                        format_xmltv_time_utc(user_start, &epg_processing_options.time_shift).as_str(),
+                        format_xmltv_time_utc(programme.start, &epg_processing_options.time_shift).as_str(),
                     ));
                     elem.push_attribute((
                         "stop",
-                        format_xmltv_time_utc(user_stop, &epg_processing_options.time_shift).as_str(),
+                        format_xmltv_time_utc(programme.stop, &epg_processing_options.time_shift).as_str(),
                     ));
                     elem.push_attribute(("channel", channel.id.as_ref()));
                     if let Some(archive) = &vod_archive {
@@ -575,48 +558,27 @@ fn format_xmltv_time(ts: i64) -> String {
     }
 }
 
-fn get_applied_epg_timeshift(
-    programme: &EpgProgramme,
-    epg_processing_options: &EpgProcessingOptions,
-) -> (String, String, i64, i64) {
-    let (start_ts, stop_ts) = get_applied_epg_timestamps(programme, epg_processing_options);
-    let (start_str, stop_str) = format_epg_timeshift_strings(programme, epg_processing_options, start_ts, stop_ts);
-    (start_str, stop_str, start_ts, stop_ts)
-}
-
-fn get_applied_epg_timestamps(programme: &EpgProgramme, epg_processing_options: &EpgProcessingOptions) -> (i64, i64) {
-    match &epg_processing_options.time_shift {
-        EpgTimeShift::None | EpgTimeShift::TimeZone(_) => (programme.start, programme.stop),
-        EpgTimeShift::Fixed(m) => {
-            let off = i64::from(*m) * 60;
-            (programme.start + off, programme.stop + off)
-        }
-    }
-}
-
-fn get_source_epg_timestamps(programme: &EpgProgramme) -> (i64, i64) { (programme.start, programme.stop) }
-
-fn format_epg_timeshift_strings(
-    programme: &EpgProgramme,
-    epg_processing_options: &EpgProcessingOptions,
-    start_ts: i64,
-    stop_ts: i64,
-) -> (String, String) {
-    match &epg_processing_options.time_shift {
+fn programme_display_times(programme: &EpgProgramme, shift: &EpgTimeShift) -> (String, String, i64, i64) {
+    let offset = match shift {
+        EpgTimeShift::None => 0,
+        EpgTimeShift::Fixed(minutes) => i64::from(*minutes) * 60,
         EpgTimeShift::TimeZone(tz) => {
-            match (
-                chrono::Utc.timestamp_opt(programme.start, 0).single(),
-                chrono::Utc.timestamp_opt(programme.stop, 0).single(),
-            ) {
-                (Some(s_dt), Some(e_dt)) => (
-                    s_dt.with_timezone(tz).format("%Y-%m-%d %H:%M:%S").to_string(),
-                    e_dt.with_timezone(tz).format("%Y-%m-%d %H:%M:%S").to_string(),
-                ),
-                _ => (format_xmltv_time(start_ts), format_xmltv_time(stop_ts)),
+            if let (Some(start), Some(stop)) =
+                (DateTime::from_timestamp(programme.start, 0), DateTime::from_timestamp(programme.stop, 0))
+            {
+                return (
+                    start.with_timezone(tz).format("%Y-%m-%d %H:%M:%S").to_string(),
+                    stop.with_timezone(tz).format("%Y-%m-%d %H:%M:%S").to_string(),
+                    programme.start,
+                    programme.stop,
+                );
             }
+            // Do not mix local and UTC text when one timestamp cannot be converted.
+            0
         }
-        EpgTimeShift::None | EpgTimeShift::Fixed(_) => (format_xmltv_time(start_ts), format_xmltv_time(stop_ts)),
-    }
+    };
+    let (start, stop) = (programme.start + offset, programme.stop + offset);
+    (format_xmltv_time(start), format_xmltv_time(stop), start, stop)
 }
 
 #[derive(Clone, Copy)]
@@ -633,7 +595,7 @@ fn from_programme(
     archive: ProgrammeArchive<'_>,
 ) -> ShortEpgDto {
     let (start_str, end_str, display_start, display_stop) =
-        get_applied_epg_timeshift(programme, epg_processing_options);
+        programme_display_times(programme, &epg_processing_options.time_shift);
     let (start_ts, stop_ts, has_archive) = match archive {
         ProgrammeArchive::Provider(flag) => (display_start, display_stop, flag),
         // Numeric VOD replay keys identify source airings; only the strings use the user's clock.
@@ -723,7 +685,7 @@ fn build_catchup_table(
             .get_programme_with_limit_at(limit, listing_from)
             .into_iter()
             .map(|programme| {
-                let (start, stop) = get_source_epg_timestamps(programme);
+                let (start, stop) = (programme.start, programme.stop);
                 let flags = match archive {
                     TableArchive::Provider(_) => {
                         ProgrammeArchive::Provider(Some(u8::from(archive_from.is_some() && stop <= now)))
@@ -923,20 +885,17 @@ fn stream_epg_programmes_for_channel(
 ) -> Vec<EpgProgrammeDto> {
     programmes
         .iter()
-        .filter_map(|programme| {
-            let (source_start_ts, source_stop_ts) = get_source_epg_timestamps(programme);
-            (source_stop_ts > window_start && source_start_ts <= window_end).then(|| {
-                let (start_ts, stop_ts) = get_applied_epg_timestamps(programme, epg_processing_options);
-                let (start_str, stop_str) =
-                    format_epg_timeshift_strings(programme, epg_processing_options, start_ts, stop_ts);
-                EpgProgrammeDto {
-                    start: start_str,
-                    stop: stop_str,
-                    start_timestamp: start_ts,
-                    stop_timestamp: stop_ts,
-                    title: programme.title.as_ref().map_or_else(String::new, ToString::to_string),
-                }
-            })
+        .filter(|programme| programme.stop > window_start && programme.start <= window_end)
+        .map(|programme| {
+            let (start, stop, start_timestamp, stop_timestamp) =
+                programme_display_times(programme, &epg_processing_options.time_shift);
+            EpgProgrammeDto {
+                start,
+                stop,
+                start_timestamp,
+                stop_timestamp,
+                title: programme.title.as_ref().map_or_else(String::new, ToString::to_string),
+            }
         })
         .collect()
 }
@@ -1077,9 +1036,9 @@ async fn xmltv_api(
     let Some((output, epg_path)) = guide else { return get_empty_epg_response() };
 
     // Keep the Xtream-first content filter for legacy requests with no selected view.
-    let legacy_visibility =
-        (selected_output.is_none() && target.has_output(TargetType::Xtream)).then_some(TargetType::Xtream);
-    serve_epg(app_state, output, &epg_path, &user, &target, legacy_visibility).await
+    let visibility_output =
+        if selected_output.is_none() && target.has_output(TargetType::Xtream) { TargetType::Xtream } else { output };
+    serve_epg(app_state, output, &epg_path, &user, &target, visibility_output).await
 }
 
 async fn xmltv_api_get(
@@ -1303,6 +1262,15 @@ mod tests {
         StreamEpgItemRequest { epg_channel_id: id.into(), target_id, reference_ts }
     }
 
+    async fn serve_xtream_test_guide(
+        app_state: &Arc<AppState>,
+        epg_path: &std::path::Path,
+        target: &Arc<ConfigTarget>,
+    ) -> axum::response::Response {
+        serve_epg(app_state, TargetType::Xtream, epg_path, &ProxyUserCredentials::default(), target, TargetType::Xtream)
+            .await
+    }
+
     async fn response_body_text(response: axum::response::Response) -> String {
         let body =
             axum::body::to_bytes(response.into_body(), 64 * 1024).await.expect("response body should be readable");
@@ -1356,8 +1324,7 @@ mod tests {
         let config = test_config_with_storage(dir.path().to_string_lossy().as_ref());
         let app_state = create_test_app_state(config);
         let target = Arc::new(test_target_with_xtream_and_m3u());
-        let response =
-            serve_epg(&app_state, TargetType::Xtream, &epg_path, &ProxyUserCredentials::default(), &target, None).await;
+        let response = serve_xtream_test_guide(&app_state, &epg_path, &target).await;
         let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.expect("read XMLTV response body");
         let xml = String::from_utf8(body.to_vec()).expect("XMLTV response is UTF-8");
 
@@ -1694,8 +1661,7 @@ mod tests {
         let app_state = test_app_state();
         let target = test_target_with_epg_options(true, true);
 
-        let response =
-            serve_epg(&app_state, TargetType::Xtream, &epg_path, &ProxyUserCredentials::default(), &target, None).await;
+        let response = serve_xtream_test_guide(&app_state, &epg_path, &target).await;
         let xml = response_body_text(response).await;
 
         assert!(xml.contains(r#"<channel id="example.channel">"#), "XMLTV output: {xml}");
@@ -1777,8 +1743,7 @@ mod tests {
         let app_state = test_app_state();
         let target = test_target_with_epg_options(false, false);
 
-        let response =
-            serve_epg(&app_state, TargetType::Xtream, &epg_path, &ProxyUserCredentials::default(), &target, None).await;
+        let response = serve_xtream_test_guide(&app_state, &epg_path, &target).await;
         let xml = response_body_text(response).await;
 
         // Verify Programme 1 contents and escaping
@@ -1981,8 +1946,7 @@ mod tests {
         let app_state = test_app_state();
         let target = Arc::new(test_target_with_epg_options(true, true));
 
-        let response =
-            serve_epg(&app_state, TargetType::Xtream, &epg_path, &ProxyUserCredentials::default(), &target, None).await;
+        let response = serve_xtream_test_guide(&app_state, &epg_path, &target).await;
         let xml = response_body_text(response).await;
 
         assert!(!xml.contains("10.0.0.1"), "internal destination leaked into XMLTV output: {xml}");
@@ -2030,8 +1994,7 @@ mod tests {
         let app_state = test_app_state();
         let target = Arc::new(test_target_with_xtream_only());
 
-        let response =
-            serve_epg(&app_state, TargetType::Xtream, &epg_path, &ProxyUserCredentials::default(), &target, None).await;
+        let response = serve_xtream_test_guide(&app_state, &epg_path, &target).await;
         let xml = response_body_text(response).await;
 
         assert!(xml.contains(r#"<channel id="Example.Channel">"#));
@@ -2063,8 +2026,7 @@ mod tests {
         let app_state = test_app_state();
         let target = Arc::new(test_target_with_xtream_only());
 
-        let response =
-            serve_epg(&app_state, TargetType::Xtream, &epg_path, &ProxyUserCredentials::default(), &target, None).await;
+        let response = serve_xtream_test_guide(&app_state, &epg_path, &target).await;
         let xml = response_body_text(response).await;
         let first_position = xml.find(r#"<channel id="Z.Channel">"#).expect("first channel should exist");
         let second_position = xml.find(r#"<channel id="a.channel">"#).expect("second channel should exist");
@@ -2095,8 +2057,7 @@ mod tests {
         let app_state = test_app_state();
         let target = test_target_with_epg_options(false, true);
 
-        let response =
-            serve_epg(&app_state, TargetType::Xtream, &epg_path, &ProxyUserCredentials::default(), &target, None).await;
+        let response = serve_xtream_test_guide(&app_state, &epg_path, &target).await;
         let xml = response_body_text(response).await;
 
         assert!(xml.contains(r#"<channel id="Example.Channel">"#));
@@ -2129,8 +2090,7 @@ mod tests {
         let app_state = test_app_state();
         let target = test_target_with_epg_options(true, false);
 
-        let response =
-            serve_epg(&app_state, TargetType::Xtream, &epg_path, &ProxyUserCredentials::default(), &target, None).await;
+        let response = serve_xtream_test_guide(&app_state, &epg_path, &target).await;
         let xml = response_body_text(response).await;
 
         assert!(xml.contains(r#"<channel id="example.channel">"#));
@@ -2357,6 +2317,22 @@ mod tests {
         let rewritten = rewrite_epg_channel_resource_url(&secret, resource_url, channel);
 
         assert_eq!(rewritten.icon.as_deref(), Some("/api/v1/library/thumbnail/test"));
+    }
+
+    #[test]
+    fn programme_display_times_keeps_zone_epochs_and_falls_back_to_utc_as_a_pair() {
+        let zone = EpgTimeShift::TimeZone(chrono_tz::Europe::Madrid);
+        let mut programme = EpgProgramme::new(60, 120, "channel".intern());
+        assert_eq!(
+            super::programme_display_times(&programme, &zone),
+            ("1970-01-01 01:01:00".into(), "1970-01-01 01:02:00".into(), 60, 120),
+        );
+
+        programme.stop = i64::MAX;
+        assert_eq!(
+            super::programme_display_times(&programme, &zone),
+            ("1970-01-01 00:01:00".into(), String::new(), 60, i64::MAX),
+        );
     }
 
     #[test]

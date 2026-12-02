@@ -1,18 +1,15 @@
 //! A failover guide is evidence about published Xtream Live entries, not about the
 //! representative in the current group batch or the guide of another output.
-use super::TargetPlaylistPersistOptions;
 use crate::{
     xtream_repository::target_publish::XtreamClusterPublication, FailoverGroupRecord, FailoverGroupStore,
     PendingFailoverGroup, PublishedXtreamGroupGuide, PublishedXtreamLiveGuide, TargetIdMapping,
 };
-use shared::model::{PlaylistGroup, UUIDType, VirtualId, XtreamCluster};
+use shared::model::{ClusterFlags, PlaylistGroup, UUIDType, VirtualId, XtreamCluster};
 use std::{
     collections::{hash_map::Entry, BTreeMap, BTreeSet, HashMap, HashSet},
     io,
     path::Path,
 };
-use tuliprox_core::model::TargetOutput;
-
 type GroupGuides = BTreeMap<VirtualId, PublishedXtreamGroupGuide>;
 
 pub(super) enum XtreamGuidePublication<'a> {
@@ -25,17 +22,12 @@ impl<'a> XtreamGuidePublication<'a> {
     /// Called under the target mapping lock, before any output changes.
     pub(super) fn for_output(
         path: &Path,
-        output: &TargetOutput,
         rows: &'a [PlaylistGroup],
-        options: &TargetPlaylistPersistOptions,
+        replace_empty_clusters: ClusterFlags,
     ) -> io::Result<Self> {
         let has_live =
             rows.iter().flat_map(|g| &g.channels).any(|row| row.header.xtream_cluster == XtreamCluster::Live);
-        match XtreamClusterPublication::decide(
-            XtreamCluster::Live,
-            has_live,
-            options.replace_empty_clusters(output, rows),
-        ) {
+        match XtreamClusterPublication::decide(XtreamCluster::Live, has_live, replace_empty_clusters) {
             XtreamClusterPublication::Replace => Ok(Self::FromRows(rows)),
             XtreamClusterPublication::Clear => Ok(Self::None),
             XtreamClusterPublication::Retain => match FailoverGroupStore::read_meta(path) {

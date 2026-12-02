@@ -43,23 +43,24 @@ impl<'a> GuidePublication<'a> {
         let mut guide = guide.clone();
         let Some(channels) = target.vod_catchup_channels() else { return Ok(guide) };
         let configured = |id: &str| channels.for_guide_id(id).is_some();
+        if matches!(self, Self::Provider) {
+            for channel in &mut guide.children {
+                if configured(&channel.id) && channel.has_exact_interval_duplicates() {
+                    Arc::make_mut(channel).merge_exact_intervals(ExactIntervalPolicy::SourcePriority);
+                }
+            }
+            return Ok(guide);
+        }
         if !guide.children.iter().any(|channel| configured(&channel.id)) {
             return Ok(guide);
         }
-        let editions = match self {
-            Self::Provider => {
-                for channel in &mut guide.children {
-                    if configured(&channel.id) && channel.has_exact_interval_duplicates() {
-                        Arc::make_mut(channel).merge_exact_intervals(ExactIntervalPolicy::SourcePriority);
-                    }
-                }
-                return Ok(guide);
-            }
-            Self::XtreamOutputOnly => editions_in_view(view).unwrap_or_default(),
-            Self::XtreamRetainMissing { locks, video_db } => match editions_in_view(view) {
-                Some(editions) => editions,
-                None => read_retained_editions(locks, video_db).await?,
-            },
+
+        let editions = if let Some(editions) = editions_in_view(view) {
+            editions
+        } else if let Self::XtreamRetainMissing { locks, video_db } = self {
+            read_retained_editions(locks, video_db).await?
+        } else {
+            PublishedMovieEditions::default()
         };
         for channel in &mut guide.children {
             if configured(&channel.id) {
