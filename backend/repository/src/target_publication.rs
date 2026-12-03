@@ -33,6 +33,13 @@ pub fn read_target_publication_generation(target_dir: &Path) -> u64 {
     std::fs::read_to_string(generation_path(target_dir)).ok().and_then(|text| text.trim().parse().ok()).unwrap_or(0)
 }
 
+/// Reads the generation under the commit lock, so it never sees a playlist publication that is still writing:
+/// such a publication holds the lock (and has already advanced the generation) until its files are in place.
+pub async fn snapshot_target_publication_generation(file_locks: &FileLockManager, target_dir: &Path) -> u64 {
+    let _commit_lock = acquire_target_commit_lock(file_locks, target_dir).await;
+    read_target_publication_generation(target_dir)
+}
+
 /// Advances the generation. Call only while holding the target commit lock.
 pub fn bump_target_publication_generation(target_dir: &Path) -> io::Result<u64> {
     let next = read_target_publication_generation(target_dir).wrapping_add(1);

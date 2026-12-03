@@ -157,7 +157,7 @@ impl PersistedEpgStoreMeta {
 
     /// The minimum spacing between attempts after a failure or rejection, so restarts and cron runs do not
     /// hammer (and risk a ban from) an upstream that keeps failing.
-    fn cooldown_elapsed(&self, now: i64, cache_duration_secs: u64) -> bool {
+    pub fn cooldown_elapsed(&self, now: i64, cache_duration_secs: u64) -> bool {
         let failed_last = self.last_attempt_at.is_some()
             && self.last_attempt_at != self.last_successful_update_at
             && !matches!(self.status, EpgStoreStatus::Ok);
@@ -603,9 +603,13 @@ impl EpgStoreCandidate {
 ///
 /// The percentage checks only apply when there is a previous store with a non-zero total, and use `u128`
 /// cross-multiplication so large counts cannot overflow.
+///
+/// `candidate_retention` is the `(past, future)` window the candidate was built with. When it differs from the
+/// previous store's window the totals are not comparable, so the percentage checks are skipped.
 pub fn evaluate_epg_quality_gate(
     quality: &ConfigEpgQuality,
     candidate: &EpgStoreStats,
+    candidate_retention: (u64, u64),
     previous: &PersistedEpgStoreMeta,
     now: i64,
 ) -> Result<(), EpgQualityRejection> {
@@ -630,7 +634,8 @@ pub fn evaluate_epg_quality_gate(
     if quality.require_future_programmes && candidate.active_channel_count == 0 {
         return Err(reject("no channel has programmes ending in the future".to_string()));
     }
-    if previous.has_published_store() {
+    let same_window = candidate_retention == (previous.retention_past_secs, previous.retention_future_secs);
+    if previous.has_published_store() && same_window {
         if previous.channel_count > 0
             && u128::from(candidate.channel_count) * 100
                 < u128::from(previous.channel_count) * u128::from(quality.min_channels_percent)

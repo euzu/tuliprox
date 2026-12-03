@@ -37,10 +37,13 @@ use std::{
     sync::Arc,
     time::Instant,
 };
-use tuliprox_core::model::{AppConfig, ConfigTarget, Epg, MaintenanceGate, ProcessTargets, TargetOutput, UpdateGuard};
+use tuliprox_core::{
+    model::{AppConfig, ConfigTarget, Epg, MaintenanceGate, ProcessTargets, TargetOutput, UpdateGuard},
+    utils::fold_epg_id_arc,
+};
 use tuliprox_repository::{
-    iter_raw_m3u_target_playlist, iter_raw_xtream_target_playlist, persist_target_epg_only,
-    target_publication::read_target_publication_generation, MemoryPlaylistSource, TargetEpgCommit,
+    iter_raw_m3u_target_playlist, iter_raw_xtream_target_playlist, persist_target_epg_only, read_target_epg_channels,
+    target_publication::snapshot_target_publication_generation, MemoryPlaylistSource, TargetEpgCommit,
 };
 
 /// One standalone EPG refresh.
@@ -125,6 +128,7 @@ pub async fn exec_epg_processing<E: EventSink + Clone + 'static, P: PluginHost>(
         }
     }
 
+    crate::epg::cleanup_unused_shared_epg_stores(&run.app_config);
     summary.duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     info!(
         "📺 EPG update finished in {} ms: {} target(s) updated, {} skipped, {} error(s)",
@@ -247,11 +251,9 @@ async fn refresh_target_guide<E: EventSink + Clone + 'static, P: PluginHost>(
         return Ok(false);
     };
     for attempt in 0..2 {
-        let generation = read_target_publication_generation(&target_dir);
-        if generation == 0 {
-            info!("Target {} has no published playlist yet; EPG update skipped", target.name);
-            return Ok(false);
-        }
+        // Generation 0 is a target published before generations existed (or never published): no live
+        // channels means nothing to do, otherwise it is fenced like any other generation.
+        let generation = snapshot_target_publication_generation(&ctx.config.file_locks, &target_dir).await;
         let Some(live_groups) = load_published_live_groups(&ctx.config, target).await else {
             return Ok(false);
         };
@@ -326,6 +328,7 @@ async fn build_target_guide<E: EventSink + Clone + 'static, P: PluginHost>(
     }
 
     retain_epg_referenced_by_groups(live_groups, &mut new_epg);
+    carry_over_unrebuilt_channels(ctx, target, live_groups, &mut new_epg).await;
     if new_epg.iter().all(|epg| epg.children.is_empty()) {
         return Ok(None);
     }
@@ -337,6 +340,48 @@ async fn build_target_guide<E: EventSink + Clone + 'static, P: PluginHost>(
         spill_epg_to_disk(new_epg, preserve_rows, output_rows)
     } else {
         Ok(flatten_tvguide(new_epg, output_rows))
+    }
+}
+
+/// Keeps the published guide's channels this pass could not rebuild (plugin-managed channels, inputs without EPG
+/// configuration, sources that failed without a stored guide) instead of dropping them from the target. They are
+/// merged last, so a rebuilt channel always wins.
+async fn carry_over_unrebuilt_channels<E: EventSink + Clone + 'static, P: PluginHost>(
+    ctx: &PlaylistProcessingContext<E, NoopMetadataSink, P>,
+    target: &ConfigTarget,
+    live_groups: &[PlaylistGroup],
+    new_epg: &mut Vec<Epg>,
+) {
+    let referenced: HashSet<Arc<str>> = live_groups
+        .iter()
+        .flat_map(|group| &group.channels)
+        .filter_map(|item| item.header.epg_channel_id.as_ref().filter(|id| !id.is_empty()))
+        .map(fold_epg_id_arc)
+        .collect();
+    let rebuilt: HashSet<Arc<str>> = new_epg
+        .iter()
+        .flat_map(|epg| &epg.children)
+        .filter(|channel| !channel.programmes.is_empty())
+        .map(|channel| fold_epg_id_arc(&channel.id))
+        .collect();
+    let config = ctx.config.config.load_full();
+    let previous = match read_target_epg_channels(&config, &ctx.config.file_locks, target).await {
+        Ok(previous) => previous,
+        Err(err) => {
+            warn!("Could not read the published guide of target {}: {err}", target.name);
+            return;
+        }
+    };
+    let carried: Vec<Arc<shared::model::EpgChannel>> = previous
+        .into_iter()
+        .filter(|channel| {
+            let folded = fold_epg_id_arc(&channel.id);
+            referenced.contains(&folded) && !rebuilt.contains(&folded)
+        })
+        .map(Arc::new)
+        .collect();
+    if !carried.is_empty() {
+        new_epg.push(Epg { priority: i16::MAX, children: carried, ..Epg::default() });
     }
 }
 

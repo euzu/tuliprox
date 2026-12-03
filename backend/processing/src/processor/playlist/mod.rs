@@ -658,6 +658,7 @@ pub async fn exec_processing<
         "Playlist Update",
         update_finished_message.clone(),
     )));
+    crate::epg::cleanup_unused_shared_epg_stores(&app_config);
     log_memory_snapshot("exec_processing before_interner_gc");
     debug!("StringInterner GC removed {} strings", interner_gc());
     log_memory_snapshot("exec_processing after_interner_gc");

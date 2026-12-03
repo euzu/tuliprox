@@ -358,6 +358,41 @@ async fn map_epg_channels_by_storage_key<T: Send + 'static>(
     .map_err(|e| TuliproxError::RepositoryEpg(format!("epg query task panicked: {e}")))?
 }
 
+/// Every channel of the target's published guide (the first EPG-capable output), with programme channel ids
+/// restored. Empty when the target has no published guide.
+pub async fn read_target_epg_channels(
+    cfg: &Config,
+    file_locks: &FileLockManager,
+    target: &ConfigTarget,
+) -> Result<Vec<EpgChannel>, TuliproxError> {
+    let path = if target.output.iter().any(|output| matches!(output, TargetOutput::Xtream(_))) {
+        xtream_get_storage_path(cfg, &target.name).map(|path| xtream_get_epg_file_path_for_target(&path))
+    } else if target.output.iter().any(|output| matches!(output, TargetOutput::M3u(_))) {
+        crate::get_target_storage_path(cfg, &target.name).map(|path| m3u_get_epg_file_path_for_target(&path))
+    } else {
+        None
+    };
+    let Some(path) = path.filter(|path| path.is_file()) else { return Ok(Vec::new()) };
+    let _read_lock = file_locks.read_lock(&path).await;
+    task::spawn_blocking(move || {
+        let mut tree = BPlusTreeQuery::<Arc<str>, EpgChannel>::try_new(&path)
+            .map_err(|err| TuliproxError::RepositoryEpg(format!("Failed to open {}: {err}", path.display())))?;
+        let mut channels = Vec::new();
+        for entry in tree.iter() {
+            let (_, mut channel) = entry
+                .map_err(|err| TuliproxError::RepositoryEpg(format!("Failed to read {}: {err}", path.display())))?;
+            let id = Arc::clone(&channel.id);
+            for programme in &mut channel.programmes {
+                programme.set_transient_channel_id(Arc::clone(&id));
+            }
+            channels.push(channel);
+        }
+        Ok(channels)
+    })
+    .await
+    .map_err(|err| TuliproxError::RepositoryEpg(format!("EPG read task failed: {err}")))?
+}
+
 /// Outcome of a guide-only target commit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TargetEpgCommit {

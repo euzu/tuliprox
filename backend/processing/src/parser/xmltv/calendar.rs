@@ -75,6 +75,13 @@ impl TVGuide {
         .await
         {
             Ok(mut channel) => {
+                if epg_source.time_shift_minutes != 0 {
+                    let shift = i64::from(epg_source.time_shift_minutes) * 60;
+                    for programme in &mut channel.programmes {
+                        programme.start = programme.start.saturating_add(shift);
+                        programme.stop = programme.stop.saturating_add(shift);
+                    }
+                }
                 if hooks.transform {
                     let programmes = std::mem::take(&mut channel.programmes);
                     channel.programmes = transform_in_batches(plugins, &ctx, programmes, &mut report).await;

@@ -277,11 +277,14 @@ pub async fn get_xmltv<E: EventSink + Clone + 'static, M: MetadataUpdateSink, P:
             for (source_idx, epg_source) in epg_config.sources.iter().enumerate() {
                 let label = epg_source_label(&epg_source.url);
                 let now = shared::utils::current_time_secs();
+                // Kept even when the fetch fails: its meta.json holds the retry cooldown.
+                if !epg_source.origin.is_shared() {
+                    if let Ok(paths) = epg_source_store_paths(epg_source, input, storage_dir).await {
+                        kept_input_stores.push(paths.dir);
+                    }
+                }
                 match acquire_epg_store(epg_source, ctx, input, headers, storage_dir, policy).await {
                     Ok(acquired) => {
-                        if !epg_source.origin.is_shared() {
-                            kept_input_stores.push(acquired.paths.dir.clone());
-                        }
                         match acquired.outcome.warning() {
                             Some(warning) => {
                                 let short = sanitize_sensitive_info(&warning).chars().take(200).collect::<String>();
@@ -348,6 +351,17 @@ pub async fn get_xmltv<E: EventSink + Clone + 'static, M: MetadataUpdateSink, P:
                 (Some(TVGuide::new(sources).with_file_locks(Arc::clone(&ctx.config.file_locks))), errors)
             }
         }
+    }
+}
+
+/// Removes `{storage_dir}/epg_sources/*` stores that no enabled input links any more.
+pub fn cleanup_unused_shared_epg_stores(app_config: &tuliprox_core::model::AppConfig) {
+    let storage_dir = app_config.config.load().storage_dir.clone();
+    let keep: Vec<Arc<str>> =
+        app_config.sources.load().shared_epg_sources().into_iter().map(|source| source.store_dir_name).collect();
+    let keep: Vec<&str> = keep.iter().map(AsRef::as_ref).collect();
+    if let Err(err) = tuliprox_repository::epg_store::cleanup_orphan_epg_stores(Path::new(&storage_dir), &keep) {
+        warn!("Failed to clean up unused EPG source stores: {err}");
     }
 }
 

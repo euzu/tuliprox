@@ -25,6 +25,9 @@ use tuliprox_core::{
     model::{ConfigInput, EpgSource, EpgSourceOrigin, EpgSourceType},
     utils::request,
 };
+/// Serialises acquisitions of one store across runs (`FileLockManager` path inside the store directory).
+const EPG_STORE_ACQUIRE_LOCK: &str = ".acquire.lock";
+
 use tuliprox_repository::epg_store::{
     evaluate_epg_quality_gate, read_epg_store_meta, write_epg_store_meta, EpgStorePaths, PersistedEpgStoreMeta,
 };
@@ -118,8 +121,10 @@ fn fetch_input(epg_source: &EpgSource, input: &ConfigInput) -> ConfigInput {
     let mut fetch = input.clone();
     if epg_source.origin.is_shared() {
         fetch.headers.clone_from(&epg_source.headers);
-    }
-    if let Some(method) = epg_source.method {
+        fetch.method = epg_source.method.unwrap_or_default();
+        fetch.username = None;
+        fetch.password = None;
+    } else if let Some(method) = epg_source.method {
         fetch.method = method;
     }
     fetch
@@ -142,8 +147,10 @@ pub async fn acquire_epg_store<E: EventSink + Clone + 'static, M: MetadataUpdate
     let raw_file = paths.raw_file(source_extension(epg_source.source_type));
     let store_key: Arc<str> = Arc::from(format!("epg-store:{}", paths.dir.display()));
 
-    // One acquisition per store at a time, across inputs and parallel sources of this process.
-    let _store_guard = ctx.get_input_lock(&store_key).await;
+    // One acquisition per store at a time across the whole process: a playlist update and a standalone EPG
+    // update run with separate contexts and permits, so a per-run lock would let both build into the same
+    // staging files.
+    let _store_guard = ctx.config.file_locks.write_lock(&paths.dir.join(EPG_STORE_ACQUIRE_LOCK)).await;
     if ctx.epg_downloads.lock().await.contains_key(&store_key) && raw_file.is_file() && paths.is_published() {
         return Ok(AcquiredEpgStore { paths, raw_file, outcome: EpgStoreOutcome::ReusedThisRun });
     }
@@ -155,6 +162,13 @@ pub async fn acquire_epg_store<E: EventSink + Clone + 'static, M: MetadataUpdate
     let published = paths.is_published() && raw_file.is_file();
     let now = now_secs();
     let ttl = epg_source.effective_cache_duration_seconds(input.cache_duration_seconds);
+    // A source that has never published still honours the retry cooldown of its failed attempts.
+    if !published && !policy.bypasses_cache() && !meta.cooldown_elapsed(now, ttl) {
+        return Err(TuliproxError::ConfigEpg(format!(
+            "EPG source {} failed recently and has no stored guide yet; waiting for the retry cooldown",
+            sanitize_sensitive_info(&epg_source.url)
+        )));
+    }
     let due = !published
         || policy.bypasses_cache()
         || meta.is_refresh_due(now, ttl, epg_source.past_retention_seconds, epg_source.future_retention_seconds);
@@ -301,7 +315,8 @@ async fn fetch_and_publish<E: EventSink + Clone + 'static, M: MetadataUpdateSink
     };
 
     if let Some(quality) = epg_source.quality.as_ref().filter(|_| !request.policy.bypasses_quality()) {
-        if let Err(rejection) = evaluate_epg_quality_gate(quality, &candidate.stats, meta, now) {
+        let retention = (candidate.past_secs, candidate.future_secs);
+        if let Err(rejection) = evaluate_epg_quality_gate(quality, &candidate.stats, retention, meta, now) {
             candidate.discard();
             // The rejected document is deleted with its temp path; a later input must not try to reuse it.
             if let CandidateDocument::Downloaded { download_key, .. } = &document_source {
@@ -329,15 +344,23 @@ async fn fetch_and_publish<E: EventSink + Clone + 'static, M: MetadataUpdateSink
             .map_err(|err| TuliproxError::Io(format!("Could not publish epg store: {err}")))?
     };
     *meta = publish_meta;
-    if let CandidateDocument::Downloaded { file, download_key } = document_source {
-        file.persist(raw_file)
-            .map_err(|err| TuliproxError::Io(format!("Could not keep epg source document: {}", err.error)))?;
-        ctx.epg_downloads.lock().await.insert(download_key, raw_file.to_path_buf());
-    }
+    // The trees are live now, so the meta records them before anything else can fail.
     meta.last_successful_update_at = Some(now);
     meta.status = EpgStoreStatus::Ok;
     meta.last_error = None;
     meta.quality_rejection = None;
+    if let CandidateDocument::Downloaded { file, download_key } = document_source {
+        match file.persist(raw_file) {
+            Ok(()) => {
+                ctx.epg_downloads.lock().await.insert(download_key, raw_file.to_path_buf());
+            }
+            Err(err) => {
+                // Only the plugin-hook path reads the document; it keeps the previous one.
+                warn!("Could not keep the document of EPG source {}: {}", meta.source_name, err.error);
+                meta.last_error = Some(format!("could not keep the source document: {}", err.error));
+            }
+        }
+    }
     persist_meta(paths, meta).await;
     info!(
         "EPG source {} updated: {} channels, {} programmes",

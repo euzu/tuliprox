@@ -4,6 +4,7 @@ use tuliprox_core::model::ConfigEpgQuality;
 
 const NOW: i64 = 1_800_000_000;
 const HOUR: i64 = 3600;
+const WINDOW: (u64, u64) = (10, 20);
 
 fn programme(channel: &str, start: i64, stop: i64, title: &str) -> (Arc<str>, EpgProgramme) {
     let id = channel.intern();
@@ -117,6 +118,8 @@ fn previous(channels: u32, programmes: u64) -> PersistedEpgStoreMeta {
     PersistedEpgStoreMeta {
         channel_count: channels,
         programme_count: programmes,
+        retention_past_secs: WINDOW.0,
+        retention_future_secs: WINDOW.1,
         last_successful_update_at: Some(NOW - HOUR),
         ..Default::default()
     }
@@ -125,32 +128,41 @@ fn previous(channels: u32, programmes: u64) -> PersistedEpgStoreMeta {
 #[test]
 fn quality_gate_matrix() {
     let first_run = PersistedEpgStoreMeta::default();
-    assert!(evaluate_epg_quality_gate(&quality(), &stats(10, 10, 100), &first_run, NOW).is_ok());
-    assert!(evaluate_epg_quality_gate(&quality(), &stats(0, 0, 0), &first_run, NOW).is_err(), "min_channels");
+    assert!(evaluate_epg_quality_gate(&quality(), &stats(10, 10, 100), WINDOW, &first_run, NOW).is_ok());
+    assert!(evaluate_epg_quality_gate(&quality(), &stats(0, 0, 0), WINDOW, &first_run, NOW).is_err(), "min_channels");
     assert!(
-        evaluate_epg_quality_gate(&quality(), &stats(10, 0, 100), &first_run, NOW).is_err(),
+        evaluate_epg_quality_gate(&quality(), &stats(10, 0, 100), WINDOW, &first_run, NOW).is_err(),
         "require_future_programmes"
     );
     let no_future = ConfigEpgQuality { require_future_programmes: false, ..quality() };
-    assert!(evaluate_epg_quality_gate(&no_future, &stats(10, 0, 100), &first_run, NOW).is_ok());
+    assert!(evaluate_epg_quality_gate(&no_future, &stats(10, 0, 100), WINDOW, &first_run, NOW).is_ok());
 
     let prev = previous(100, 10_000);
-    assert!(evaluate_epg_quality_gate(&quality(), &stats(50, 50, 5_000), &prev, NOW).is_ok(), "exactly 50%");
-    let rejection = evaluate_epg_quality_gate(&quality(), &stats(49, 49, 9_000), &prev, NOW).expect_err("channels");
+    assert!(evaluate_epg_quality_gate(&quality(), &stats(50, 50, 5_000), WINDOW, &prev, NOW).is_ok(), "exactly 50%");
+    let rejection =
+        evaluate_epg_quality_gate(&quality(), &stats(49, 49, 9_000), WINDOW, &prev, NOW).expect_err("channels");
     assert_eq!(rejection.previous_channel_count, 100);
     assert_eq!(rejection.candidate_channel_count, 49);
-    assert!(evaluate_epg_quality_gate(&quality(), &stats(90, 90, 4_999), &prev, NOW).is_err(), "programmes");
+    assert!(evaluate_epg_quality_gate(&quality(), &stats(90, 90, 4_999), WINDOW, &prev, NOW).is_err(), "programmes");
 
     let disabled = ConfigEpgQuality { enabled: false, ..quality() };
-    assert!(evaluate_epg_quality_gate(&disabled, &stats(0, 0, 0), &prev, NOW).is_ok());
+    assert!(evaluate_epg_quality_gate(&disabled, &stats(0, 0, 0), WINDOW, &prev, NOW).is_ok());
+}
+
+#[test]
+fn quality_gate_skips_drop_checks_after_a_retention_change() {
+    let prev = previous(100, 10_000);
+    let narrower = (WINDOW.0, WINDOW.1 / 4);
+    assert!(evaluate_epg_quality_gate(&quality(), &stats(100, 100, 2_000), narrower, &prev, NOW).is_ok());
+    assert!(evaluate_epg_quality_gate(&quality(), &stats(100, 100, 2_000), WINDOW, &prev, NOW).is_err());
 }
 
 #[test]
 fn quality_gate_percentages_do_not_overflow() {
     let prev = previous(u32::MAX, u64::MAX);
     let strict = ConfigEpgQuality { min_channels_percent: 100, min_programmes_percent: 100, ..quality() };
-    assert!(evaluate_epg_quality_gate(&strict, &stats(u32::MAX, 1, u64::MAX), &prev, NOW).is_ok());
-    assert!(evaluate_epg_quality_gate(&strict, &stats(u32::MAX - 1, 1, u64::MAX), &prev, NOW).is_err());
+    assert!(evaluate_epg_quality_gate(&strict, &stats(u32::MAX, 1, u64::MAX), WINDOW, &prev, NOW).is_ok());
+    assert!(evaluate_epg_quality_gate(&strict, &stats(u32::MAX - 1, 1, u64::MAX), WINDOW, &prev, NOW).is_err());
 }
 
 #[test]
