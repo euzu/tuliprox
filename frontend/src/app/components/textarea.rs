@@ -24,6 +24,8 @@ pub struct TextAreaProps {
     pub rows: Option<u32>,
     #[prop_or_default]
     pub collapse_on_empty: bool,
+    #[prop_or_default]
+    pub readonly: bool,
 }
 
 #[component]
@@ -45,7 +47,11 @@ pub fn TextArea(props: &TextAreaProps) -> Html {
 
     let handle_oninput = {
         let ontext_clone = props.on_change.clone();
+        let readonly = props.readonly;
         Callback::from(move |event: InputEvent| {
+            if readonly {
+                return;
+            }
             if let Some(input) = event.target_dyn_into::<web_sys::HtmlTextAreaElement>() {
                 let value = input.value();
                 if let Some(cb) = ontext_clone.as_ref() {
@@ -59,6 +65,7 @@ pub fn TextArea(props: &TextAreaProps) -> Html {
         <textarea id={resolved_field_id.clone()} ref={local_ref} name={props.name.clone()} onkeydown={props.onkeydown.clone()}
             oninput={handle_oninput} placeholder={props.placeholder.clone()}
             rows={props.rows.unwrap_or(5).to_string()} value={props.value.clone()}
+            readonly={props.readonly}
         />
     };
 

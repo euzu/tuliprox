@@ -17,6 +17,8 @@ pub struct RadioButtonGroupProps {
     pub none_allowed: bool,
     #[prop_or(false)]
     pub wrap: bool,
+    #[prop_or(false)]
+    pub disabled: bool,
 }
 
 fn radio_button_group_classes(wrap: bool) -> Classes {
@@ -39,8 +41,12 @@ pub fn RadioButtonGroup(props: &RadioButtonGroupProps) -> Html {
         let set_selections = selections.clone();
         let multiselect = props.multi_select;
         let none_allowed = props.none_allowed;
+        let disabled = props.disabled;
 
         Callback::from(move |value: String| {
+            if disabled {
+                return;
+            }
             let mut sel_list = (*set_selections).as_ref().clone();
             let is_selected = sel_list.contains(&value);
 
@@ -89,7 +95,8 @@ pub fn RadioButtonGroup(props: &RadioButtonGroupProps) -> Html {
         <div {class}>
             { for props.options.iter().map(|option| {
                 let is_selected = (*selections).contains(option);
-                let is_disabled = props.disabled_options.as_ref().is_some_and(|disabled| disabled.contains(option));
+                let is_disabled = props.disabled
+                    || props.disabled_options.as_ref().is_some_and(|disabled| disabled.contains(option));
                 let class = if is_selected { "tp__radio-button-group__selected" } else { "" };
                 let onclick = on_click.clone();
                 let label = display_label(option);

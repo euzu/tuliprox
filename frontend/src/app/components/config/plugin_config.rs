@@ -488,16 +488,17 @@ pub fn PluginConfigExtensions(props: &PluginConfigExtensionsProps) -> Html {
                     <div key={key} class="tp__plugin-ext">
                         <div class="tp__plugin-ext__divider"><PluginBadge name={plugin.name.clone()} /></div>
                         { render_form_errors(draft) }
-                        <fieldset class="tp__plugin-ext__fields" disabled={!editing}>
+                        <div class="tp__plugin-ext__fields">
                             <SchemaForm
                                 key={draft.generation.to_string()}
                                 schema={translate_schema(&extension.schema, &strings)}
                                 value={section_value(&draft.draft, &extension.section)}
                                 secrets={section_secrets(&draft.secrets, &extension.section)}
                                 errors={section_errors(&draft.errors, &extension.section)}
+                                readonly={!editing}
                                 on_change={on_change}
                             />
-                        </fieldset>
+                        </div>
                     </div>
                 }
             }) }
@@ -544,16 +545,17 @@ pub fn PluginConfigTab(props: &PluginConfigTabProps) -> Html {
         return html! {
             <div class="tp__plugin-ext">
                 { render_form_errors(draft) }
-                <fieldset class="tp__plugin-ext__fields" disabled={!editing}>
+                <div class="tp__plugin-ext__fields">
                     <SchemaForm
                         key={draft.generation.to_string()}
                         schema={translate_schema(schema, &strings)}
                         value={main_value(&draft.draft)}
                         secrets={main_secrets(&draft.secrets)}
                         errors={main_errors(&draft.errors)}
+                        readonly={!editing}
                         on_change={on_change}
                     />
-                </fieldset>
+                </div>
             </div>
         };
     }

@@ -1077,6 +1077,9 @@ pub struct SchemaFormProps {
     /// The unsaved input values for x-options-rpc.
     #[prop_or_default]
     pub input_draft: Option<Value>,
+    /// Render all inputs and list/map editors in read-only View mode while keeping accordions and help buttons active.
+    #[prop_or_default]
+    pub readonly: bool,
 }
 
 /// Everything a field needs to render and to report a change.
@@ -1089,12 +1092,16 @@ struct FormContext<'a> {
     host_inputs: &'a [String],
     host_targets: &'a [String],
     scope: String,
+    readonly: bool,
     on_change: &'a Callback<Value>,
 }
 
 impl FormContext<'_> {
     /// A callback that stores a field's new value (or removes it) and emits the object.
     fn setter(&self, field: &FieldModel) -> Callback<Option<Value>> {
+        if self.readonly {
+            return Callback::noop();
+        }
         let root = self.value.clone();
         let keys = field.keys.clone();
         let on_change = self.on_change.clone();
@@ -1223,6 +1230,8 @@ struct SecretFieldProps {
     value: Option<Value>,
     is_set: bool,
     errors: Vec<String>,
+    #[prop_or_default]
+    readonly: bool,
     on_change: Callback<Option<Value>>,
 }
 
@@ -1267,6 +1276,7 @@ fn SecretField(props: &SecretFieldProps) -> Html {
                 hidden={true}
                 value={typed}
                 placeholder={Some(placeholder)}
+                readonly={props.readonly}
                 on_change={Some(on_input)}
                 error={joined_error(&props.errors)}
             />
@@ -1281,6 +1291,8 @@ struct DurationFieldProps {
     field: Rc<FieldModel>,
     value: Option<Value>,
     errors: Vec<String>,
+    #[prop_or_default]
+    readonly: bool,
     on_change: Callback<Option<Value>>,
 }
 
@@ -1333,8 +1345,9 @@ fn DurationField(props: &DurationFieldProps) -> Html {
                 <NumberInput name={props.field.path.clone()} field_id={Some(field_id.clone())}
                     value={amount.and_then(|amount| i64::try_from(amount).ok())}
                     placeholder={props.field.placeholder.clone().unwrap_or_default()}
+                    readonly={props.readonly}
                     on_change={on_amount} />
-                <Select name={format!("{field_id}_unit")} options={options} on_select={on_unit} />
+                <Select name={format!("{field_id}_unit")} options={options} readonly={props.readonly} on_select={on_unit} />
             </div>
             { render_errors(&props.errors) }
         </div>
@@ -1352,6 +1365,8 @@ struct OptionsRpcFieldProps {
     plugin_id: Option<String>,
     #[prop_or_default]
     input_draft: Option<Value>,
+    #[prop_or_default]
+    readonly: bool,
     on_change: Callback<Option<Value>>,
 }
 
@@ -1495,9 +1510,11 @@ fn OptionsRpcField(props: &OptionsRpcFieldProps) -> Html {
         <div class="tp__schema-form__field tp__schema-form__options-rpc">
             <div class="tp__schema-form__options-rpc-header">
                 { field_label(&props.field, &field_id) }
-                <IconButton name={format!("{field_id}_refresh")} icon="Refresh"
-                    hint={translate.t("LABEL.REFRESH_OPTIONS")}
-                    onclick={on_refresh} />
+                if !props.readonly {
+                    <IconButton name={format!("{field_id}_refresh")} icon="Refresh"
+                        hint={translate.t("LABEL.REFRESH_OPTIONS")}
+                        onclick={on_refresh} />
+                }
             </div>
             if *loading {
                 <div class="tp__schema-form__options-loading">
@@ -1507,11 +1524,13 @@ fn OptionsRpcField(props: &OptionsRpcFieldProps) -> Html {
                 <Input name={props.field.path.clone()} field_id={Some(field_id.clone())}
                     value={current_val}
                     placeholder={props.field.placeholder.clone()}
+                    readonly={props.readonly}
                     on_change={Some(on_text_input)}
                     error={joined_error(&all_errors)} />
             } else if let Some(opts) = dropdown_options {
                 <Select name={field_id} options={opts} on_select={on_select}
                     required={props.field.required}
+                    readonly={props.readonly}
                     error={joined_error(&all_errors)} />
             }
             { render_errors(&all_errors) }
@@ -1548,7 +1567,7 @@ fn render_enum(
             <div class="tp__schema-form__field">
                 { field_label(field, &field_id) }
                 <RadioButtonGroup options={options} selected={selected} labels={Some(Rc::new(labels.to_vec()))}
-                    on_select={on_select} wrap={true} />
+                    disabled={ctx.readonly} on_select={on_select} wrap={true} />
                 { render_errors(errors) }
             </div>
         };
@@ -1574,7 +1593,7 @@ fn render_enum(
         <div class="tp__schema-form__field">
             { field_label(field, &field_id) }
             <Select name={field_id} options={options} on_select={on_select} required={field.required}
-                error={joined_error(errors)} />
+                readonly={ctx.readonly} error={joined_error(errors)} />
         </div>
     }
 }
@@ -1620,7 +1639,7 @@ fn render_multi_select(
         <div class="tp__schema-form__field">
             { field_label(field, &field_id) }
             <Select name={field_id} options={options} on_select={on_select} multi_select={true}
-                required={field.required} error={joined_error(errors)} />
+                required={field.required} readonly={ctx.readonly} error={joined_error(errors)} />
         </div>
     }
 }
@@ -1700,7 +1719,7 @@ fn render_list(
         });
         html! {
             <Select name={format!("{field_id}_picker")} options={dropdown_options} on_select={on_select}
-                multi_select={true} searchable={true} required={required} />
+                multi_select={true} searchable={true} required={required} readonly={ctx.readonly} />
         }
     };
 
@@ -1709,7 +1728,7 @@ fn render_list(
             { field_label(field, &field_id) }
             <div class="tp__schema-form__suggested">
                 { picker }
-                <TagList tags={tags} readonly={false} on_change={on_change} create_tag={create_tag}
+                <TagList tags={tags} readonly={ctx.readonly} on_change={on_change} create_tag={create_tag}
                     placeholder={field.placeholder.clone().unwrap_or_else(|| "Add tag...".to_owned())} />
             </div>
             { render_errors(errors) }
@@ -1749,6 +1768,7 @@ fn render_slider(ctx: &FormContext<'_>, field: &FieldModel, errors: &[String]) -
                     max={max}
                     step={step}
                     integer={integer}
+                    disabled={ctx.readonly}
                     on_change={on_change}
                 />
             </div>
@@ -1772,6 +1792,7 @@ fn render_integer(
             <NumberInput name={field.path.clone()} field_id={Some(field_id)} value={current}
                 min_i64={bounds.0} max_i64={bounds.1}
                 placeholder={field.placeholder.clone().unwrap_or_default()}
+                readonly={ctx.readonly}
                 on_change={Callback::from(move |number: Option<i64>| setter.emit(number.map(Value::from)))} />
             { render_errors(errors) }
         </div>
@@ -1787,6 +1808,7 @@ fn render_number(ctx: &FormContext<'_>, field: &FieldModel, errors: &[String]) -
             { field_label(field, &field_id) }
             <NumberInput name={field.path.clone()} field_id={Some(field_id)} float_value={current}
                 placeholder={field.placeholder.clone().unwrap_or_default()}
+                readonly={ctx.readonly}
                 on_change_float={Some(Callback::from(move |number: Option<f64>| {
                     setter.emit(number.and_then(Number::from_f64).map(Value::Number));
                 }))} />
@@ -1813,7 +1835,7 @@ fn render_text(ctx: &FormContext<'_>, field: &FieldModel, errors: &[String]) -> 
                 { field_label(field, &field_id) }
                 <TextArea name={field.path.clone()} field_id={Some(field_id)} value={current}
                     rows={Some(if field.widget == Widget::Code { 8 } else { 4 })}
-                    placeholder={placeholder_for(field)} on_change={Some(on_text)} />
+                    placeholder={placeholder_for(field)} readonly={ctx.readonly} on_change={Some(on_text)} />
                 { render_errors(errors) }
             </div>
         },
@@ -1841,11 +1863,13 @@ fn render_text(ctx: &FormContext<'_>, field: &FieldModel, errors: &[String]) -> 
                         <div class="tp__schema-form__suggested">
                             <Select name={format!("{field_id}_select")} options={Rc::new(options)} searchable={true}
                                 required={required}
+                                readonly={ctx.readonly}
                                 error={(!field.allow_custom).then(|| joined_error(errors)).flatten()}
                                 on_select={on_select} />
                             if field.allow_custom {
                                 <Input name={format!("{field_id}_custom")} field_id={Some(field_id)} value={current}
                                     required={required} max_length={max_length} placeholder={placeholder_for(field)}
+                                    readonly={ctx.readonly}
                                     on_change={Some(on_text)} />
                                 { render_errors(errors) }
                             }
@@ -1860,6 +1884,7 @@ fn render_text(ctx: &FormContext<'_>, field: &FieldModel, errors: &[String]) -> 
                     { field_label(field, &field_id) }
                     <Input name={field.path.clone()} field_id={Some(field_id)} value={current} required={required}
                         input_type={input_type} max_length={max_length} placeholder={placeholder_for(field)}
+                        readonly={ctx.readonly}
                         on_change={Some(on_text)} error={joined_error(errors)} />
                 </div>
             }
@@ -1894,6 +1919,8 @@ struct ObjectMapFieldProps {
     required: bool,
     value: Option<Value>,
     errors: Vec<String>,
+    #[prop_or_default]
+    readonly: bool,
     on_change: Callback<Option<Value>>,
 }
 
@@ -2011,6 +2038,7 @@ fn ObjectMapField(props: &ObjectMapFieldProps) -> Html {
                         let set_entry = entry_setter(key);
                         html! {
                             <Input name={format!("{}_{key}", props.field_id)} value={display_text(Some(val))}
+                                readonly={props.readonly}
                                 on_change={Some(Callback::from(move |txt: String| set_entry(Value::String(txt))))} />
                         }
                     }
@@ -2018,6 +2046,7 @@ fn ObjectMapField(props: &ObjectMapFieldProps) -> Html {
                         let set_entry = entry_setter(key);
                         html! {
                             <NumberInput name={format!("{}_{key}", props.field_id)} value={val.as_i64()}
+                                readonly={props.readonly}
                                 on_change={Callback::from(move |num: Option<i64>| {
                                     if let Some(num) = num {
                                         set_entry(Value::from(num));
@@ -2029,6 +2058,7 @@ fn ObjectMapField(props: &ObjectMapFieldProps) -> Html {
                         let set_entry = entry_setter(key);
                         html! {
                             <NumberInput name={format!("{}_{key}", props.field_id)} float_value={val.as_f64()}
+                                readonly={props.readonly}
                                 on_change_float={Some(Callback::from(move |num: Option<f64>| {
                                     if let Some(num) = num.and_then(Number::from_f64) {
                                         set_entry(Value::Number(num));
@@ -2040,6 +2070,7 @@ fn ObjectMapField(props: &ObjectMapFieldProps) -> Html {
                         let set_entry = entry_setter(key);
                         html! {
                             <ToggleSwitch value={val.as_bool().unwrap_or(false)} aria_label={Some(key.clone())}
+                                readonly={props.readonly}
                                 on_change={Callback::from(move |on: bool| set_entry(Value::Bool(on)))} />
                         }
                     }
@@ -2048,10 +2079,12 @@ fn ObjectMapField(props: &ObjectMapFieldProps) -> Html {
                     <div key={key.clone()} class="tp__schema-form__map-row">
                         <span class="tp__schema-form__map-key">{ key.clone() }</span>
                         <div class="tp__schema-form__map-val">{ editor }</div>
-                        <IconButton name={format!("{}_del_{key}", props.field_id)} icon="Delete"
-                            hint={translate.t("LABEL.DELETE")}
-                            aria_label={Some(format!("{} {key}", translate.t("LABEL.DELETE")))}
-                            onclick={remove} />
+                        if !props.readonly {
+                            <IconButton name={format!("{}_del_{key}", props.field_id)} icon="Delete"
+                                hint={translate.t("LABEL.DELETE")}
+                                aria_label={Some(format!("{} {key}", translate.t("LABEL.DELETE")))}
+                                onclick={remove} />
+                        }
                     </div>
                 }
             });
@@ -2093,18 +2126,20 @@ fn ObjectMapField(props: &ObjectMapFieldProps) -> Html {
             html! {
                 <div class="tp__schema-form__map">
                     { for rows }
-                    <div class="tp__schema-form__map-add">
-                        <Input name={format!("{}_new_key", props.field_id)} value={(*new_key).clone()}
-                            placeholder={Some(translate.t("LABEL.ADD_KEY"))}
-                            on_change={Some({
-                                let new_key = new_key.clone();
-                                Callback::from(move |txt: String| new_key.set(txt))
-                            })} />
-                        { new_val_input }
-                        <TextButton name={format!("{}_add_entry", props.field_id)} icon="Add"
-                            title={translate.t("LABEL.PLUGIN_SCHEMA_ADD_ENTRY")}
-                            disabled={!can_add} onclick={on_add} />
-                    </div>
+                    if !props.readonly {
+                        <div class="tp__schema-form__map-add">
+                            <Input name={format!("{}_new_key", props.field_id)} value={(*new_key).clone()}
+                                placeholder={Some(translate.t("LABEL.ADD_KEY"))}
+                                on_change={Some({
+                                    let new_key = new_key.clone();
+                                    Callback::from(move |txt: String| new_key.set(txt))
+                                })} />
+                            { new_val_input }
+                            <TextButton name={format!("{}_add_entry", props.field_id)} icon="Add"
+                                title={translate.t("LABEL.PLUGIN_SCHEMA_ADD_ENTRY")}
+                                disabled={!can_add} onclick={on_add} />
+                        </div>
+                    }
                 </div>
             }
         }
@@ -2168,13 +2203,15 @@ fn ObjectMapField(props: &ObjectMapFieldProps) -> Html {
                     <div key={key.clone()} class="tp__schema-form__map-row tp__schema-form__map-row--list">
                         <span class="tp__schema-form__map-key">{ key.clone() }</span>
                         <div class="tp__schema-form__map-val">
-                            <TagList tags={tags} readonly={false} on_change={on_tags} create_tag={create_tag}
+                            <TagList tags={tags} readonly={props.readonly} on_change={on_tags} create_tag={create_tag}
                                 placeholder={translate.t("LABEL.ADD_VALUE")} />
                         </div>
-                        <IconButton name={format!("{}_del_{key}", props.field_id)} icon="Delete"
-                            hint={translate.t("LABEL.DELETE")}
-                            aria_label={Some(format!("{} {key}", translate.t("LABEL.DELETE")))}
-                            onclick={remove} />
+                        if !props.readonly {
+                            <IconButton name={format!("{}_del_{key}", props.field_id)} icon="Delete"
+                                hint={translate.t("LABEL.DELETE")}
+                                aria_label={Some(format!("{} {key}", translate.t("LABEL.DELETE")))}
+                                onclick={remove} />
+                        }
                     </div>
                 }
             });
@@ -2182,17 +2219,19 @@ fn ObjectMapField(props: &ObjectMapFieldProps) -> Html {
             html! {
                 <div class="tp__schema-form__map">
                     { for rows }
-                    <div class="tp__schema-form__map-add">
-                        <Input name={format!("{}_new_key", props.field_id)} value={(*new_key).clone()}
-                            placeholder={Some(translate.t("LABEL.ADD_KEY"))}
-                            on_change={Some({
-                                let new_key = new_key.clone();
-                                Callback::from(move |txt: String| new_key.set(txt))
-                            })} />
-                        <TextButton name={format!("{}_add_entry", props.field_id)} icon="Add"
-                            title={translate.t("LABEL.PLUGIN_SCHEMA_ADD_ENTRY")}
-                            disabled={!can_add} onclick={on_add} />
-                    </div>
+                    if !props.readonly {
+                        <div class="tp__schema-form__map-add">
+                            <Input name={format!("{}_new_key", props.field_id)} value={(*new_key).clone()}
+                                placeholder={Some(translate.t("LABEL.ADD_KEY"))}
+                                on_change={Some({
+                                    let new_key = new_key.clone();
+                                    Callback::from(move |txt: String| new_key.set(txt))
+                                })} />
+                            <TextButton name={format!("{}_add_entry", props.field_id)} icon="Add"
+                                title={translate.t("LABEL.PLUGIN_SCHEMA_ADD_ENTRY")}
+                                disabled={!can_add} onclick={on_add} />
+                        </div>
+                    }
                 </div>
             }
         }
@@ -2230,7 +2269,7 @@ fn ObjectMapField(props: &ObjectMapFieldProps) -> Html {
                 <div class="tp__schema-form__code">
                     <TextArea name={props.path.clone()} field_id={Some(props.field_id.clone())}
                         value={(*json_draft).clone()} rows={Some(6)}
-                        placeholder={Some("{}".to_owned())} on_change={Some(on_text)} />
+                        placeholder={Some("{}".to_owned())} readonly={props.readonly} on_change={Some(on_text)} />
                     if let Some(err) = (*json_error).as_ref() {
                         <span class="tp__input-error" role="alert">{ err.clone() }</span>
                     }
@@ -2297,6 +2336,8 @@ struct ObjectListFieldProps {
     input_draft: Option<Value>,
     host_inputs: Vec<String>,
     host_targets: Vec<String>,
+    #[prop_or_default]
+    readonly: bool,
     on_change: Callback<Option<Value>>,
 }
 
@@ -2467,24 +2508,26 @@ fn ObjectListField(props: &ObjectListFieldProps) -> Html {
                         let header = html! {
                             <div class="tp__schema-form__item-header">
                                 <span class="tp__schema-form__item-title">{ summary.clone() }</span>
-                                <div class="tp__schema-form__item-actions">
-                                    if let Some(move_up) = on_move_up {
-                                        <IconButton name={format!("{field_id}_up_{row_id}")} icon="ArrowUp"
-                                            hint={translate.t("LABEL.MOVE_UP")}
-                                            aria_label={Some(format!("{} {summary}", translate.t("LABEL.MOVE_UP")))}
-                                            onclick={move_up} />
-                                    }
-                                    if let Some(move_down) = on_move_down {
-                                        <IconButton name={format!("{field_id}_down_{row_id}")} icon="ArrowDown"
-                                            hint={translate.t("LABEL.MOVE_DOWN")}
-                                            aria_label={Some(format!("{} {summary}", translate.t("LABEL.MOVE_DOWN")))}
-                                            onclick={move_down} />
-                                    }
-                                    <IconButton name={format!("{field_id}_del_{row_id}")} icon="Delete"
-                                        hint={translate.t("LABEL.DELETE")}
-                                        aria_label={Some(format!("{} {summary}", translate.t("LABEL.DELETE")))}
-                                        onclick={on_remove} />
-                                </div>
+                                if !props.readonly {
+                                    <div class="tp__schema-form__item-actions">
+                                        if let Some(move_up) = on_move_up {
+                                            <IconButton name={format!("{field_id}_up_{row_id}")} icon="ArrowUp"
+                                                hint={translate.t("LABEL.MOVE_UP")}
+                                                aria_label={Some(format!("{} {summary}", translate.t("LABEL.MOVE_UP")))}
+                                                onclick={move_up} />
+                                        }
+                                        if let Some(move_down) = on_move_down {
+                                            <IconButton name={format!("{field_id}_down_{row_id}")} icon="ArrowDown"
+                                                hint={translate.t("LABEL.MOVE_DOWN")}
+                                                aria_label={Some(format!("{} {summary}", translate.t("LABEL.MOVE_DOWN")))}
+                                                onclick={move_down} />
+                                        }
+                                        <IconButton name={format!("{field_id}_del_{row_id}")} icon="Delete"
+                                            hint={translate.t("LABEL.DELETE")}
+                                            aria_label={Some(format!("{} {summary}", translate.t("LABEL.DELETE")))}
+                                            onclick={on_remove} />
+                                    </div>
+                                }
                             </div>
                         };
                         let item_body = match item {
@@ -2498,6 +2541,7 @@ fn ObjectListField(props: &ObjectListFieldProps) -> Html {
                                     host_inputs: &props.host_inputs,
                                     host_targets: &props.host_targets,
                                     scope: item_scope.clone(),
+                                    readonly: props.readonly,
                                     on_change: &on_item_change,
                                 };
                                 render_fields(&item_ctx, fields, *columns)
@@ -2518,6 +2562,7 @@ fn ObjectListField(props: &ObjectListFieldProps) -> Html {
                                         required={true}
                                         value={Some(entry.clone())}
                                         errors={map_item_errors.clone()}
+                                        readonly={props.readonly}
                                         on_change={on_map_change} />
                                 }
                             }
@@ -2532,11 +2577,13 @@ fn ObjectListField(props: &ObjectListFieldProps) -> Html {
                     }) }
                 </div>
             }
-            <div class="tp__schema-form__object-list-toolbar">
-                <TextButton name={format!("{field_id}_add_item")} icon="Add"
-                    title={translate.t("LABEL.PLUGIN_SCHEMA_ADD_ITEM")}
-                    disabled={!can_add} onclick={on_add} />
-            </div>
+            if !props.readonly {
+                <div class="tp__schema-form__object-list-toolbar">
+                    <TextButton name={format!("{field_id}_add_item")} icon="Add"
+                        title={translate.t("LABEL.PLUGIN_SCHEMA_ADD_ITEM")}
+                        disabled={!can_add} onclick={on_add} />
+                </div>
+            }
             { render_errors(&props.errors) }
         </div>
     }
@@ -2552,6 +2599,7 @@ fn render_field(ctx: &FormContext<'_>, field: &FieldModel) -> Html {
                 value={value} errors={errors} rpc_name={rpc_name.clone()}
                 plugin_id={ctx.plugin_id.map(str::to_owned)}
                 input_draft={ctx.input_draft.cloned()}
+                readonly={ctx.readonly}
                 on_change={ctx.setter(field)} />
         };
     }
@@ -2559,7 +2607,7 @@ fn render_field(ctx: &FormContext<'_>, field: &FieldModel) -> Html {
         return html! {
             <DurationField key={field_id.clone()} field_id={field_id.clone()} field={Rc::new(field.clone())}
                 value={ctx.effective(field).cloned()}
-                errors={errors} on_change={ctx.setter(field)} />
+                errors={errors} readonly={ctx.readonly} on_change={ctx.setter(field)} />
         };
     }
     if field.widget == Widget::Slider {
@@ -2576,7 +2624,7 @@ fn render_field(ctx: &FormContext<'_>, field: &FieldModel) -> Html {
             };
             html! {
                 <SecretField key={field_id.clone()} field_id={field_id.clone()} field={Rc::new(field.clone())} value={value}
-                    is_set={is_set} errors={errors} on_change={ctx.setter(field)} />
+                    is_set={is_set} errors={errors} readonly={ctx.readonly} on_change={ctx.setter(field)} />
             }
         }
         FieldKind::Integer { min, max, .. } => render_integer(ctx, field, (*min, *max), &errors),
@@ -2587,7 +2635,7 @@ fn render_field(ctx: &FormContext<'_>, field: &FieldModel) -> Html {
             html! {
                 <div class="tp__schema-form__field tp__schema-form__field--inline">
                     { field_label(field, &field_id) }
-                    <ToggleSwitch value={current} aria_label={Some(field.label().to_owned())}
+                    <ToggleSwitch value={current} readonly={ctx.readonly} aria_label={Some(field.label().to_owned())}
                         on_change={Callback::from(move |on: bool| setter.emit(Some(Value::Bool(on))))} />
                     { render_errors(&errors) }
                 </div>
@@ -2616,6 +2664,7 @@ fn render_field(ctx: &FormContext<'_>, field: &FieldModel) -> Html {
                     input_draft={ctx.input_draft.cloned()}
                     host_inputs={ctx.host_inputs.to_vec()}
                     host_targets={ctx.host_targets.to_vec()}
+                    readonly={ctx.readonly}
                     on_change={ctx.setter(field)}
                 />
             }
@@ -2633,6 +2682,7 @@ fn render_field(ctx: &FormContext<'_>, field: &FieldModel) -> Html {
                     required={field.required}
                     value={value}
                     errors={errors}
+                    readonly={ctx.readonly}
                     on_change={ctx.setter(field)} />
             }
         }
@@ -2693,6 +2743,7 @@ pub fn SchemaForm(props: &SchemaFormProps) -> Html {
                 host_inputs: &host_inputs,
                 host_targets: &host_targets,
                 scope: String::new(),
+                readonly: props.readonly,
                 on_change: &props.on_change,
             };
             let loose = unmatched_errors(&model, &props.errors);

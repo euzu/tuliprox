@@ -14,6 +14,10 @@ ui:
     schema: config-schema.json
 ```
 
+When a plugin also contributes a `menu` page (`ui.contributions` with `slot: menu`), the menu page header shows a
+**Config** button that switches inline to a second settings panel (`PluginSettingsPanel`) with tuliprox's standard
+View/Edit toggle and Save toolbar, alongside the settings dialog in the Plugin Manager.
+
 This is the schema of the template, `plugins/examples/template/config-schema.json`:
 
 ```json

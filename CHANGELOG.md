@@ -257,6 +257,9 @@
     with per-option disabling, `NumericRangeSlider`, and styled file picker controls), extended `PluginFrame` theme
     forwarding (`THEME_TOKENS`) to include tabset/table/toolbar/border tokens, and aligned Matchday's iframe UI stylesheet
     and empty-state hints with tuliprox's frontend components.
+  - Plugin menu pages (`PluginMenuPage`) whose manifest declares `ui.config_section` now include a header **Config**
+    button that switches via `<Panel>` to an inline View/Edit/Save settings panel (`PluginSettingsPanel`), using a
+    read-only `SchemaForm` mode (`readonly`) so accordions and field help stay interactive in View mode.
 
 - **Player plugin functions and sports events for players.** A plugin can export an rpc function with
   `audience: player`; players call it with their own token at `POST /api/v1/me/plugins/{id}/rpc/{method}` when their

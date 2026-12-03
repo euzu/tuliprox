@@ -8,9 +8,10 @@
 use super::{
     plugin_frame::PluginFrame,
     plugin_i18n::{contribution_title, load_plugin_strings, title_or_key, PluginStrings},
+    plugin_settings::PluginSettingsPanel,
 };
 use crate::{
-    app::components::{menu_item::MenuItem, Card, ContentDialog},
+    app::components::{menu_item::MenuItem, Card, ContentDialog, Panel, TextButton},
     hooks::{use_icon_context, use_service_context, Icons},
     i18n::{use_active_locale, use_translation, YewI18n},
     model::{DialogAction, DialogActions, DialogResult, EventMessage},
@@ -18,7 +19,7 @@ use crate::{
 };
 use serde_json::Value;
 use shared::model::{permission::Permission, PluginContributionDto, PluginSlotDto, PluginStateDto, PluginUiDto};
-use std::{cell::Cell, collections::HashMap, rc::Rc};
+use std::{cell::Cell, collections::HashMap, rc::Rc, sync::Arc};
 use yew::{
     classes, component, hook, html, platform::spawn_local, use_callback, use_context, use_effect_with, use_memo,
     use_reducer, use_state, Callback, Children, Html, Properties, Reducible,
@@ -561,46 +562,137 @@ pub fn PluginActionDialog(props: &PluginActionDialogProps) -> Html {
 // Menu page
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PluginMenuPanel {
+    Main,
+    Settings,
+}
+
+impl PluginMenuPanel {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Main => "main",
+            Self::Settings => "settings",
+        }
+    }
+}
+
+const fn effective_menu_panel(active: PluginMenuPanel, has_settings: bool) -> PluginMenuPanel {
+    if has_settings {
+        active
+    } else {
+        PluginMenuPanel::Main
+    }
+}
+
 #[derive(Properties, PartialEq)]
 pub struct PluginMenuPageProps {
     /// The `plugin/{id}/{element}` route of the page.
     pub route: String,
 }
 
-/// A menu contribution as a full page: the frame fills the content area.
+/// A menu contribution as a full page: the frame fills the content area, and
+/// plugins with `ui.config_section` expose a second inline Settings panel.
 #[component]
 pub fn PluginMenuPage(props: &PluginMenuPageProps) -> Html {
     let ui = use_plugin_ui();
     let translate = use_translation();
+    let active_panel = use_state(|| PluginMenuPanel::Main);
+    let frame_generation = use_state(|| 0_u32);
+
+    let entry = ui.as_ref().and_then(|ui| {
+        ui.contributions(PluginSlotDto::Menu)
+            .into_iter()
+            .find(|entry| plugin_route(&entry.plugin.id, &entry.contribution().element) == props.route)
+    });
+    let has_settings = entry.as_ref().is_some_and(|entry| entry.plugin.config_section);
+
+    {
+        let active_panel = active_panel.clone();
+        use_effect_with((props.route.clone(), has_settings), move |_| {
+            active_panel.set(PluginMenuPanel::Main);
+            || ()
+        });
+    }
+
     let Some(ui) = ui else { return html! {} };
-    let entry = ui
-        .contributions(PluginSlotDto::Menu)
-        .into_iter()
-        .find(|entry| plugin_route(&entry.plugin.id, &entry.contribution().element) == props.route);
     let Some(entry) = entry else {
         // The list may still be loading, or the plugin was removed.
         return html! { <div class="tp__plugin-page"><span class="tp__plugin__reason">{ translate.t("LABEL.LOADING") }</span></div> };
     };
     let title = ui.title_of(&entry);
+    let current_panel = effective_menu_panel(*active_panel, has_settings);
+    let active_panel_value: Arc<str> = Arc::from(current_panel.as_str());
+
+    let open_settings = {
+        let active_panel = active_panel.clone();
+        Callback::from(move |_| active_panel.set(PluginMenuPanel::Settings))
+    };
+    let close_settings = {
+        let active_panel = active_panel.clone();
+        Callback::from(move |()| active_panel.set(PluginMenuPanel::Main))
+    };
+    let on_settings_saved = {
+        let frame_generation = frame_generation.clone();
+        Callback::from(move |()| frame_generation.set(frame_generation.wrapping_add(1)))
+    };
+
     html! {
         <div class="tp__plugin-page">
-            <div class="tp__plugin-page__header">
-                <h1>{ title.clone() }</h1>
-                <PluginBadge name={entry.plugin.name.clone()} />
-            </div>
-            if plugin_available(&entry.plugin) {
-                <div class="tp__plugin-page__body">
-                    <PluginFrame
-                        key={props.route.clone()}
-                        plugin={Rc::clone(&entry.plugin)}
-                        element={entry.contribution().element.clone()}
-                        slot={PluginSlotDto::Menu}
-                        fill={true}
-                    />
+            <Panel
+                class="tp__plugin-page__panel"
+                value={Arc::<str>::from(PluginMenuPanel::Main.as_str())}
+                active={active_panel_value.clone()}
+            >
+                <div class="tp__config-view tp__plugin-page__view">
+                    <div class="tp__config-view__header">
+                        <div class="tp__plugin-page__title">
+                            <h1>{ title.clone() }</h1>
+                            <PluginBadge name={entry.plugin.name.clone()} />
+                        </div>
+                        if has_settings {
+                            <div class="tp__config-view__header-tools">
+                                <TextButton
+                                    name="plugin_config"
+                                    class="primary"
+                                    icon="Settings"
+                                    title={translate.t("LABEL.CONFIG")}
+                                    onclick={open_settings}
+                                />
+                            </div>
+                        }
+                    </div>
+                    if plugin_available(&entry.plugin) {
+                        <div class="tp__plugin-page__body">
+                            <PluginFrame
+                                key={format!("{}:{}", props.route, *frame_generation)}
+                                plugin={Rc::clone(&entry.plugin)}
+                                element={entry.contribution().element.clone()}
+                                slot={PluginSlotDto::Menu}
+                                fill={true}
+                            />
+                        </div>
+                    } else {
+                        <span class="tp__plugin__reason">{ unavailable_reason(&translate, &entry.plugin) }</span>
+                    }
                 </div>
-            } else {
-                <span class="tp__plugin__reason">{ unavailable_reason(&translate, &entry.plugin) }</span>
-            }
+            </Panel>
+            <Panel
+                class="tp__plugin-page__panel"
+                value={Arc::<str>::from(PluginMenuPanel::Settings.as_str())}
+                active={active_panel_value}
+            >
+                if current_panel == PluginMenuPanel::Settings {
+                    <PluginSettingsPanel
+                        key={entry.plugin.id.clone()}
+                        plugin_id={entry.plugin.id.clone()}
+                        plugin_name={entry.plugin.name.clone()}
+                        page_title={title}
+                        on_back={close_settings}
+                        on_saved={Some(on_settings_saved)}
+                    />
+                }
+            </Panel>
         </div>
     }
 }
@@ -766,5 +858,14 @@ mod tests {
         // The app has no icon called like this, so it falls back instead of becoming an image URL.
         assert_eq!(resolve_icon(&Icons::new(), Some("https://evil.test/x.png")), FALLBACK_ICON);
         assert_eq!(resolve_icon(&Icons::new(), None), FALLBACK_ICON);
+    }
+
+    #[test]
+    fn menu_page_panel_names_and_config_section_fallback() {
+        assert_eq!(PluginMenuPanel::Main.as_str(), "main");
+        assert_eq!(PluginMenuPanel::Settings.as_str(), "settings");
+        assert_eq!(effective_menu_panel(PluginMenuPanel::Main, false), PluginMenuPanel::Main);
+        assert_eq!(effective_menu_panel(PluginMenuPanel::Settings, false), PluginMenuPanel::Main);
+        assert_eq!(effective_menu_panel(PluginMenuPanel::Settings, true), PluginMenuPanel::Settings);
     }
 }

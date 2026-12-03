@@ -53,17 +53,78 @@
   // so its frame is not left at the 300 px default width of an iframe.
   width: 100%;
   align-self: stretch;
+  overflow: hidden;
 
-  &__header {
+  &__panel {
+    flex: 1 1 auto;
+    min-height: 0;
+    height: 100%;
+    width: 100%;
+  }
+
+  &__view {
+    height: 100%;
+    flex: 1 1 auto;
+    min-height: 0;
+  }
+
+  &__title {
     display: flex;
     align-items: center;
     gap: var(--margin-small);
+    min-width: 0;
+
+    h1 {
+      margin: 0;
+    }
   }
 
   &__body {
     flex: 1;
     min-height: 0;
     width: 100%;
+  }
+}
+
+.tp__plugin-settings {
+  display: flex;
+  flex-direction: column;
+  gap: var(--gap-default);
+
+  &__body {
+    display: flex;
+    flex-direction: column;
+    gap: var(--gap-default);
+  }
+}
+
+.tp__plugin-settings-panel {
+  height: 100%;
+  flex: 1 1 auto;
+  min-height: 0;
+
+  &__body {
+    flex: 1 1 auto;
+    min-height: 0;
+  }
+
+  &__card {
+    display: flex;
+    flex-direction: column;
+    flex: 1 1 auto;
+    min-height: 0;
+  }
+
+  .tp__plugin-settings__body {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    overscroll-behavior-y: contain;
+    scrollbar-gutter: stable;
+  }
+
+  .tp__config-view__toolbar {
+    flex-shrink: 0;
   }
 }
 
@@ -717,10 +778,14 @@
 
 // `SchemaForm`: the fields of a plugin's settings and of its input/output forms.
 .tp__schema-form {
+  display: flex;
+  flex-direction: column;
+  gap: var(--gap-default);
+
   &__grid {
     display: grid;
     grid-template-columns: repeat(var(--tp-schema-form-columns, 1), minmax(0, 1fr));
-    gap: 0 var(--margin-default);
+    gap: var(--gap-default) var(--gap-large);
 
     @media (max-width: size.$mobile-breakpoint) {
       grid-template-columns: minmax(0, 1fr);
@@ -733,6 +798,32 @@
     &--row {
       grid-column: 1 / -1;
     }
+  }
+
+  &__field {
+    display: flex;
+    flex-direction: column;
+    gap: var(--gap-small);
+    min-width: 0;
+
+    &--inline {
+      flex-direction: row;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: var(--gap-default);
+    }
+  }
+
+  &__hint {
+    margin: 0;
+    color: var(--theme-brand-text-muted);
+    font-size: var(--font-size-sm);
+  }
+
+  .tp__collapse-panel__body {
+    gap: var(--gap-default);
+    padding: var(--padding-small);
   }
 
   &__code textarea {
@@ -751,7 +842,7 @@
   &__slider {
     display: flex;
     align-items: center;
-    gap: var(--margin-small);
+    gap: var(--gap-default);
 
     input[type='range'] {
       flex: 1;
@@ -768,7 +859,7 @@
   &__duration {
     display: grid;
     grid-template-columns: minmax(0, 1fr) minmax(8em, auto);
-    gap: var(--margin-small);
+    gap: var(--gap-default);
     align-items: start;
   }
 
@@ -782,10 +873,11 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
+    gap: var(--gap-small);
   }
 
   &__options-loading {
-    padding: var(--margin-small) 0;
+    padding: var(--padding-mini) 0;
     color: var(--theme-brand-text-muted);
     font-size: var(--font-size-sm);
   }
@@ -793,13 +885,13 @@
   &__object-list {
     display: flex;
     flex-direction: column;
-    gap: var(--margin-small);
+    gap: var(--gap-default);
   }
 
   &__object-list-items {
     display: flex;
     flex-direction: column;
-    gap: var(--margin-small);
+    gap: var(--gap-default);
   }
 
   &__object-list-item {
@@ -812,7 +904,7 @@
   &__object-list-empty {
     font-size: var(--font-size-sm);
     color: var(--modest-text-color);
-    padding: var(--margin-mini) 0;
+    padding: var(--padding-micro) 0;
   }
 
   &__object-list-toolbar {
@@ -824,7 +916,7 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: var(--margin-small);
+    gap: var(--gap-small);
     width: 100%;
   }
 
@@ -838,20 +930,20 @@
   &__item-actions {
     display: inline-flex;
     align-items: center;
-    gap: var(--margin-micro);
+    gap: var(--gap-micro);
     flex-shrink: 0;
   }
 
   &__map {
     display: flex;
     flex-direction: column;
-    gap: var(--margin-small);
+    gap: var(--gap-default);
   }
 
   &__map-row {
     display: grid;
     grid-template-columns: minmax(8rem, auto) minmax(0, 1fr) auto;
-    gap: var(--margin-small);
+    gap: var(--gap-default);
     align-items: center;
 
     &--list {
@@ -876,13 +968,13 @@
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    gap: var(--margin-small);
+    gap: var(--gap-default);
   }
 
   &__suggested {
     display: flex;
     flex-direction: column;
-    gap: var(--margin-mini);
+    gap: var(--gap-small);
   }
 }
 
