@@ -717,8 +717,9 @@ epg:
 #### EPG store, quality gate and last known good
 
 Every EPG source is parsed once per download into a store (`headers.db`, `channels.db` and `meta.json`, next to the
-downloaded document). Guides for targets, the EPG status, the Explorer channel search and maintenance all read the
-store instead of parsing the XML again. Large guides are stored with bounded memory.
+downloaded document). The guide a `type: plugin` input's plugin returns is stored the same way. Guides for targets,
+the EPG status, the Explorer channel search and maintenance all read the store instead of parsing the XML again. Large
+guides are stored with bounded memory.
 
 With a `quality` block, a fresh download only replaces the store when it passes all of these checks:
 
@@ -740,8 +741,11 @@ Guides can be refreshed without a playlist update: with an `EpgUpdate` [schedule
 with `POST /api/v1/epg/update`, or with *Refresh EPG* in the Web UI. An EPG update refreshes the sources that are due
 and rebuilds each affected target's guide from the target's published channels. It runs alongside a playlist update
 that is resolving VOD/series metadata or probing streams. If a playlist update publishes the same target meanwhile,
-the EPG update drops its result and retries once. Channel-to-guide assignments come from the last playlist update, so a
-newly matching channel gets its guide with the next playlist update.
+the EPG update drops its result and retries once. Existing channel-to-guide assignments come from the last playlist
+update. A published live channel without an EPG id that now matches a guide channel gets that id right away, unless its
+input has item [overrides](playlist-overrides.md) (those are applied by playlist updates only). Changed assignments of
+already-matched channels, and fresh programmes for plugin-managed channels, follow with the next playlist update; until
+then the EPG update keeps their published programmes. The EPG part of the target analytics is refreshed too.
 
 #### XMLTV Sources
 

@@ -255,7 +255,8 @@
     only after a cooldown.
   - `EpgUpdate` schedules, `POST /api/v1/epg/update` and *Refresh EPG* rebuild target guides from the published
     channels without downloading playlists, and run while a playlist update is busy. A guide built from channels a
-    concurrent playlist update replaced is never committed.
+    concurrent playlist update replaced is never committed. Published live channels without an EPG id that now match
+    get it right away, and the EPG part of the target analytics is refreshed.
   - `POST /api/v1/epg/source/test` checks a candidate source and `GET /api/v1/playlist/source_status` reports input and
     EPG source health. A new `epg.update` event (`EpgUpdate`) carries each run's summary to plugins and the Web UI.
   - The source editor shows EPG sources as blocks wired to inputs (many to many), with a form to edit, test and refresh
