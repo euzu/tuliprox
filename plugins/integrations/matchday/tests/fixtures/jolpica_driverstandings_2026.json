@@ -1,0 +1,118 @@
+{
+  "MRData": {
+    "xmlns": "",
+    "series": "f1",
+    "url": "https://api.jolpi.ca/ergast/f1/2026/driverstandings.json",
+    "limit": "30",
+    "offset": "0",
+    "total": "25",
+    "StandingsTable": {
+      "season": "2026",
+      "round": "22",
+      "StandingsLists": [
+        {
+          "season": "2026",
+          "round": "22",
+          "DriverStandings": [
+            {
+              "position": "1",
+              "positionText": "1",
+              "points": "427",
+              "wins": "10",
+              "Driver": {
+                "driverId": "antonelli",
+                "permanentNumber": "12",
+                "code": "ANT",
+                "url": "https://en.wikipedia.org/wiki/Andrea_Kimi_Antonelli",
+                "givenName": "Andrea Kimi",
+                "familyName": "Antonelli",
+                "dateOfBirth": "2006-08-25",
+                "nationality": "Italian"
+              },
+              "Constructors": [
+                {
+                  "constructorId": "mercedes",
+                  "url": "https://en.wikipedia.org/wiki/Mercedes-Benz_in_Formula_One",
+                  "name": "Mercedes",
+                  "nationality": "German"
+                }
+              ]
+            },
+            {
+              "position": "2",
+              "positionText": "2",
+              "points": "316",
+              "wins": "4",
+              "Driver": {
+                "driverId": "max_verstappen",
+                "permanentNumber": "3",
+                "code": "VER",
+                "url": "http://en.wikipedia.org/wiki/Max_Verstappen",
+                "givenName": "Max",
+                "familyName": "Verstappen",
+                "dateOfBirth": "1997-09-30",
+                "nationality": "Dutch"
+              },
+              "Constructors": [
+                {
+                  "constructorId": "red_bull",
+                  "url": "https://en.wikipedia.org/wiki/Red_Bull_Racing",
+                  "name": "Red Bull",
+                  "nationality": "Austrian"
+                }
+              ]
+            },
+            {
+              "position": "3",
+              "positionText": "3",
+              "points": "282",
+              "wins": "3",
+              "Driver": {
+                "driverId": "russell",
+                "permanentNumber": "63",
+                "code": "RUS",
+                "url": "http://en.wikipedia.org/wiki/George_Russell_(racing_driver)",
+                "givenName": "George",
+                "familyName": "Russell",
+                "dateOfBirth": "1998-02-15",
+                "nationality": "British"
+              },
+              "Constructors": [
+                {
+                  "constructorId": "mercedes",
+                  "url": "https://en.wikipedia.org/wiki/Mercedes-Benz_in_Formula_One",
+                  "name": "Mercedes",
+                  "nationality": "German"
+                }
+              ]
+            },
+            {
+              "position": "4",
+              "positionText": "4",
+              "points": "275",
+              "wins": "1",
+              "Driver": {
+                "driverId": "hamilton",
+                "permanentNumber": "44",
+                "code": "HAM",
+                "url": "http://en.wikipedia.org/wiki/Lewis_Hamilton",
+                "givenName": "Lewis",
+                "familyName": "Hamilton",
+                "dateOfBirth": "1985-01-07",
+                "nationality": "British"
+              },
+              "Constructors": [
+                {
+                  "constructorId": "ferrari",
+                  "url": "https://en.wikipedia.org/wiki/Scuderia_Ferrari",
+                  "name": "Ferrari",
+                  "nationality": "Italian"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

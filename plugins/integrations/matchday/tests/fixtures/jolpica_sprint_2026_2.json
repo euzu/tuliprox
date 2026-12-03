@@ -1,0 +1,145 @@
+{
+  "MRData": {
+    "xmlns": "",
+    "series": "f1",
+    "url": "https://api.jolpi.ca/ergast/f1/2026/2/sprint.json",
+    "limit": "30",
+    "offset": "0",
+    "total": "22",
+    "RaceTable": {
+      "season": "2026",
+      "round": "2",
+      "Races": [
+        {
+          "season": "2026",
+          "round": "2",
+          "url": "https://en.wikipedia.org/wiki/2026_Chinese_Grand_Prix",
+          "raceName": "Chinese Grand Prix",
+          "Circuit": {
+            "circuitId": "shanghai",
+            "url": "https://en.wikipedia.org/wiki/Shanghai_International_Circuit",
+            "circuitName": "Shanghai International Circuit",
+            "Location": {
+              "lat": "31.3389",
+              "long": "121.22",
+              "locality": "Shanghai",
+              "country": "China"
+            }
+          },
+          "date": "2026-03-15",
+          "time": "07:00:00Z",
+          "SprintResults": [
+            {
+              "number": "63",
+              "position": "1",
+              "positionText": "1",
+              "points": "8",
+              "Driver": {
+                "driverId": "russell",
+                "permanentNumber": "63",
+                "code": "RUS",
+                "url": "http://en.wikipedia.org/wiki/George_Russell_(racing_driver)",
+                "givenName": "George",
+                "familyName": "Russell",
+                "dateOfBirth": "1998-02-15",
+                "nationality": "British"
+              },
+              "Constructor": {
+                "constructorId": "mercedes",
+                "url": "https://en.wikipedia.org/wiki/Mercedes-Benz_in_Formula_One",
+                "name": "Mercedes",
+                "nationality": "German"
+              },
+              "grid": "1",
+              "laps": "19",
+              "status": "Finished",
+              "Time": {
+                "millis": "2018998",
+                "time": "33:38.998"
+              },
+              "FastestLap": {
+                "rank": "4",
+                "lap": "18",
+                "Time": {
+                  "time": "1:35.101"
+                }
+              }
+            },
+            {
+              "number": "16",
+              "position": "2",
+              "positionText": "2",
+              "points": "7",
+              "Driver": {
+                "driverId": "leclerc",
+                "permanentNumber": "16",
+                "code": "LEC",
+                "url": "http://en.wikipedia.org/wiki/Charles_Leclerc",
+                "givenName": "Charles",
+                "familyName": "Leclerc",
+                "dateOfBirth": "1997-10-16",
+                "nationality": "Monegasque"
+              },
+              "Constructor": {
+                "constructorId": "ferrari",
+                "url": "https://en.wikipedia.org/wiki/Scuderia_Ferrari",
+                "name": "Ferrari",
+                "nationality": "Italian"
+              },
+              "grid": "6",
+              "laps": "19",
+              "status": "Finished",
+              "Time": {
+                "millis": "2019672",
+                "time": "+0.674"
+              },
+              "FastestLap": {
+                "rank": "1",
+                "lap": "18",
+                "Time": {
+                  "time": "1:34.753"
+                }
+              }
+            },
+            {
+              "number": "44",
+              "position": "3",
+              "positionText": "3",
+              "points": "6",
+              "Driver": {
+                "driverId": "hamilton",
+                "permanentNumber": "44",
+                "code": "HAM",
+                "url": "http://en.wikipedia.org/wiki/Lewis_Hamilton",
+                "givenName": "Lewis",
+                "familyName": "Hamilton",
+                "dateOfBirth": "1985-01-07",
+                "nationality": "British"
+              },
+              "Constructor": {
+                "constructorId": "ferrari",
+                "url": "https://en.wikipedia.org/wiki/Scuderia_Ferrari",
+                "name": "Ferrari",
+                "nationality": "Italian"
+              },
+              "grid": "4",
+              "laps": "19",
+              "status": "Finished",
+              "Time": {
+                "millis": "2021552",
+                "time": "+2.554"
+              },
+              "FastestLap": {
+                "rank": "3",
+                "lap": "18",
+                "Time": {
+                  "time": "1:34.926"
+                }
+              }
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

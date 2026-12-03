@@ -5,9 +5,13 @@
 
 pub mod backoff;
 pub mod espn;
+pub mod jolpica;
 pub mod openligadb;
 
-use crate::{leagues, model::League};
+use crate::{
+    leagues,
+    model::{League, Team},
+};
 use backoff::Gate;
 use serde_json::Value;
 use std::time::Duration;
@@ -118,6 +122,39 @@ pub(crate) fn id_text(value: &Value) -> Option<String> {
     value.as_i64().map(|id| id.to_string())
 }
 
+/// The placeholder competitor that stands for a single-entry racing or
+/// tournament event itself.
+pub(crate) fn placeholder_team(
+    id: &str,
+    provider: &str,
+    name: &str,
+    short_name: &str,
+    league: &str,
+    sport: &str,
+) -> Team {
+    Team {
+        id: id.to_string(),
+        provider: provider.to_string(),
+        name: name.to_string(),
+        short_name: short_name.chars().take(20).collect(),
+        abbreviation: event_abbrev(name),
+        league: league.to_string(),
+        sport: sport.to_string(),
+        ..Team::default()
+    }
+}
+
+/// Initials of the significant words of an event name, or its first letters when
+/// it is one word.
+fn event_abbrev(name: &str) -> String {
+    let words: Vec<&str> = name.split_whitespace().filter(|word| word.chars().count() > 2).collect();
+    if words.len() >= 2 {
+        words.iter().take(4).filter_map(|word| word.chars().next()).flat_map(char::to_uppercase).collect()
+    } else {
+        name.chars().take(6).collect::<String>().to_uppercase()
+    }
+}
+
 /// Which upstream API serves a league.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProviderKind {
@@ -125,6 +162,8 @@ pub enum ProviderKind {
     Espn,
     /// OpenLigaDB REST API.
     OpenLigaDb,
+    /// Jolpica-F1 Ergast-compatible API.
+    Jolpica,
 }
 
 impl ProviderKind {
@@ -148,6 +187,9 @@ impl ProviderKind {
             let provider = row.provider.trim();
             if provider.eq_ignore_ascii_case(openligadb::PROVIDER) {
                 return Some(Self::OpenLigaDb);
+            }
+            if provider.eq_ignore_ascii_case(jolpica::PROVIDER) {
+                return Some(Self::Jolpica);
             }
             warn!("league `{code}` names unknown provider `{provider}`, skipping it");
             return None;
@@ -177,6 +219,7 @@ mod tests {
             r#"[
                 {"league_code": "ger.3", "provider": "openligadb", "provider_league_id": "bl3"},
                 {"league_code": "ger.w.1", "provider": "OpenLigaDB", "provider_league_id": "ffb1"},
+                {"league_code": "f1-jolpica", "provider": "Jolpica", "provider_league_id": "f1"},
                 {"league_code": "bad.1", "provider": "thesportsdb", "provider_league_id": "4328"}
             ]"#,
         )
@@ -184,6 +227,7 @@ mod tests {
 
         assert_eq!(ProviderKind::of_in(&rows, "ger.3"), Some(ProviderKind::OpenLigaDb));
         assert_eq!(ProviderKind::of_in(&rows, "GER.W.1"), Some(ProviderKind::OpenLigaDb));
+        assert_eq!(ProviderKind::of_in(&rows, "f1-jolpica"), Some(ProviderKind::Jolpica));
         assert_eq!(ProviderKind::of_in(&rows, "bad.1"), None);
         assert!(
             mock::logs().iter().any(|entry| entry.message.contains("unknown provider `thesportsdb`")),

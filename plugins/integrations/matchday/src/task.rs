@@ -16,7 +16,7 @@ use crate::{
     cache, leagues, logos,
     model::{Event, Team},
     pipeline::update,
-    providers::{espn, openligadb, ProviderKind},
+    providers::{espn, jolpica, openligadb, ProviderKind},
     state::registry,
     stats::{self, StatsConfig, TeamRef},
     team::{self, TeamCatalog},
@@ -220,6 +220,7 @@ pub fn refresh_run(settings: &Settings, started: i64) -> Result<String, String> 
     let provider = espn::Provider::new(settings.base_url());
     let client = espn::Client::new(settings.base_url());
     let openligadb = openligadb::Provider::new(settings.openligadb_base_url());
+    let jolpica = jolpica::Provider::new(settings.jolpica_base_url());
     let days_ahead = i64::from(settings.days_ahead());
     let deadline = run_deadline(started);
 
@@ -230,12 +231,13 @@ pub fn refresh_run(settings: &Settings, started: i64) -> Result<String, String> 
     let mut stopped_early = false;
     let mut espn_backoff_until: Option<i64> = None;
     let mut openligadb_backoff_until: Option<i64> = None;
+    let mut jolpica_backoff_until: Option<i64> = None;
     let mut in_run_seasons: BTreeMap<(String, i32), Option<Vec<Event>>> = BTreeMap::new();
 
     'leagues: for code in &codes {
         match ProviderKind::of(code) {
             Some(ProviderKind::Espn) => {}
-            Some(ProviderKind::OpenLigaDb) => {
+            Some(ProviderKind::OpenLigaDb | ProviderKind::Jolpica) => {
                 // Leagues of other providers are refreshed by their own path.
                 debug!("skipping `{code}` in the ESPN refresh path");
                 continue;
@@ -302,27 +304,10 @@ pub fn refresh_run(settings: &Settings, started: i64) -> Result<String, String> 
         if ProviderKind::of(code) != Some(ProviderKind::OpenLigaDb) {
             continue;
         }
-        let mut stale_days: Vec<(i64, i64, chrono::NaiveDate)> = Vec::new();
-        for offset in fetch_offsets(days_ahead) {
-            let Some(date) = time::shift(today, offset) else {
-                continue;
-            };
-            let day = time::key_of(date);
-            if cache::is_fresh(code, day) {
-                skipped += 1;
-                continue;
-            }
-            stale_days.push((offset, day, date));
-        }
+        let (stale_days, needed_seasons) =
+            collect_stale_season_days(code, today, days_ahead, openligadb::season_for_date, &mut skipped);
         if stale_days.is_empty() {
             continue;
-        }
-        let mut needed_seasons: Vec<i32> = Vec::new();
-        for &(_, _, date) in &stale_days {
-            let season = openligadb::season_for_date(date);
-            if !needed_seasons.contains(&season) {
-                needed_seasons.push(season);
-            }
         }
         let mut succeeded_seasons: Vec<i32> = Vec::new();
         let mut buckets: BTreeMap<i64, Vec<Event>> = BTreeMap::new();
@@ -353,31 +338,95 @@ pub fn refresh_run(settings: &Settings, started: i64) -> Result<String, String> 
             in_run_seasons.insert((code.clone(), season), Some(events));
             succeeded_seasons.push(season);
         }
-        for (offset, day, date) in stale_days {
-            let season = openligadb::season_for_date(date);
-            if !succeeded_seasons.contains(&season) {
-                continue;
-            }
-            let day_events = buckets.remove(&day).unwrap_or_default();
-            let ttl = cache::ttl_for(offset, cache::all_final(&day_events));
-            match cache::store(code, day, &day_events, ttl) {
-                Ok(()) => {
-                    refreshed += 1;
-                    stored_events += day_events.len();
-                }
-                Err(err) => {
-                    warn!("could not cache {code} {day}: {err}");
-                    failures.push(format!("{code} {day}"));
-                }
-            }
-        }
+        store_stale_season_days(
+            code,
+            &stale_days,
+            openligadb::season_for_date,
+            &succeeded_seasons,
+            &mut buckets,
+            &mut refreshed,
+            &mut stored_events,
+            &mut failures,
+        );
         if stopped_early || openligadb_backoff_until.is_some() {
             break 'openligadb;
         }
     }
 
-    // A wait stops only the provider that asked for it: ESPN and OpenLigaDB
-    // keep independent gates, and steps that need no provider still run.
+    'jolpica: for code in &codes {
+        if ProviderKind::of(code) != Some(ProviderKind::Jolpica) {
+            continue;
+        }
+        let (stale_days, needed_seasons) =
+            collect_stale_season_days(code, today, days_ahead, jolpica::season_for_date, &mut skipped);
+        if stale_days.is_empty() {
+            continue;
+        }
+        let mut succeeded_seasons: Vec<i32> = Vec::new();
+        let mut buckets: BTreeMap<i64, Vec<Event>> = BTreeMap::new();
+        for season in needed_seasons {
+            if clock::now_unix() >= deadline {
+                stopped_early = true;
+                break;
+            }
+            let entries = match jolpica.season(code, season, clock::now_unix()) {
+                Ok(entries) => entries,
+                Err(err) => {
+                    if let Some(until) = err.backoff_until() {
+                        info!("jolpica asked to slow down; the run fetches nothing before {until}");
+                        jolpica_backoff_until = Some(until);
+                        break;
+                    }
+                    warn!("could not fetch {code} season {season}: {err}");
+                    failures.push(format!("{code} {season}"));
+                    continue;
+                }
+            };
+            let mut roster_cache = None;
+            for mut entry in entries {
+                let covered_days = race_covered_days(&entry.event, &tz);
+                let in_stale_window =
+                    covered_days.iter().any(|day| stale_days.iter().any(|&(_, stale_day, _)| stale_day == *day));
+                if in_stale_window {
+                    if clock::now_unix() >= deadline {
+                        stopped_early = true;
+                        break;
+                    }
+                    if let Err(err) = jolpica.enrich_race(&mut entry, clock::now_unix(), &mut roster_cache) {
+                        if let Some(until) = err.backoff_until() {
+                            info!("jolpica asked to slow down; the run fetches nothing before {until}");
+                            jolpica_backoff_until = Some(until);
+                            break;
+                        }
+                        warn!("could not enrich {code} {}: {err}", entry.event.id);
+                    }
+                }
+                for day in covered_days {
+                    buckets.entry(day).or_default().push(entry.event.clone());
+                }
+            }
+            if stopped_early || jolpica_backoff_until.is_some() {
+                break;
+            }
+            succeeded_seasons.push(season);
+        }
+        store_stale_season_days(
+            code,
+            &stale_days,
+            jolpica::season_for_date,
+            &succeeded_seasons,
+            &mut buckets,
+            &mut refreshed,
+            &mut stored_events,
+            &mut failures,
+        );
+        if stopped_early || jolpica_backoff_until.is_some() {
+            break 'jolpica;
+        }
+    }
+
+    // A wait stops only the provider that asked for it: ESPN, OpenLigaDB and
+    // Jolpica-F1 keep independent gates, and steps that need no provider still run.
     let mut teams = TeamRefresh::default();
     if !team_configs.is_empty() {
         if espn_backoff_until.is_none() {
@@ -433,7 +482,9 @@ pub fn refresh_run(settings: &Settings, started: i64) -> Result<String, String> 
     if stopped_early {
         report.push_str(", stopped at the run budget");
     }
-    for (label, until) in [("espn", espn_backoff_until), ("openligadb", openligadb_backoff_until)] {
+    for (label, until) in
+        [("espn", espn_backoff_until), ("openligadb", openligadb_backoff_until), ("jolpica", jolpica_backoff_until)]
+    {
         if let Some(until) = until {
             let at = time::iso8601(until).unwrap_or_else(|| until.to_string());
             report.push_str(&format!(", {label} backoff until {at}"));
@@ -442,7 +493,8 @@ pub fn refresh_run(settings: &Settings, started: i64) -> Result<String, String> 
 
     // A wait is no failure: it keeps the cache as it was, and the days it skipped
     // are fetched by a later run. Only the days that answered count here.
-    let any_backoff = espn_backoff_until.is_some() || openligadb_backoff_until.is_some();
+    let any_backoff =
+        espn_backoff_until.is_some() || openligadb_backoff_until.is_some() || jolpica_backoff_until.is_some();
     if !any_backoff && refreshed == 0 && teams.schedules == 0 && teams.lists == 0 && !failures.is_empty() {
         return Err(report);
     }
@@ -853,9 +905,80 @@ fn has_espn_team_endpoints(league: &str) -> bool {
 /// the difference between "no games" and "no such endpoint".
 fn team_endpoints(league: &str) -> TeamEndpoints { team_endpoints_in(leagues::all(), league) }
 
+fn collect_stale_season_days(
+    code: &str,
+    today: chrono::NaiveDate,
+    days_ahead: i64,
+    season_for_date: fn(chrono::NaiveDate) -> i32,
+    skipped: &mut u32,
+) -> (Vec<(i64, i64, chrono::NaiveDate)>, Vec<i32>) {
+    let mut stale_days = Vec::new();
+    let mut needed_seasons = Vec::new();
+    for offset in fetch_offsets(days_ahead) {
+        let Some(date) = time::shift(today, offset) else {
+            continue;
+        };
+        let day = time::key_of(date);
+        if cache::is_fresh(code, day) {
+            *skipped += 1;
+            continue;
+        }
+        let season = season_for_date(date);
+        if !needed_seasons.contains(&season) {
+            needed_seasons.push(season);
+        }
+        stale_days.push((offset, day, date));
+    }
+    (stale_days, needed_seasons)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn store_stale_season_days(
+    code: &str,
+    stale_days: &[(i64, i64, chrono::NaiveDate)],
+    season_for_date: fn(chrono::NaiveDate) -> i32,
+    succeeded_seasons: &[i32],
+    buckets: &mut BTreeMap<i64, Vec<Event>>,
+    refreshed: &mut u32,
+    stored_events: &mut usize,
+    failures: &mut Vec<String>,
+) {
+    for &(offset, day, date) in stale_days {
+        let season = season_for_date(date);
+        if !succeeded_seasons.contains(&season) {
+            continue;
+        }
+        let day_events = buckets.remove(&day).unwrap_or_default();
+        let ttl = cache::ttl_for(offset, cache::all_final(&day_events));
+        match cache::store(code, day, &day_events, ttl) {
+            Ok(()) => {
+                *refreshed += 1;
+                *stored_events += day_events.len();
+            }
+            Err(err) => {
+                warn!("could not cache {code} {day}: {err}");
+                failures.push(format!("{code} {day}"));
+            }
+        }
+    }
+}
+
+fn race_covered_days(event: &Event, tz: &chrono_tz::Tz) -> Vec<i64> {
+    let mut days = Vec::new();
+    for unix in std::iter::once(event.start_unix).chain(event.sessions.iter().map(|session| session.start_unix)) {
+        if let Some(day) = time::day_key(tz, unix) {
+            if !days.contains(&day) {
+                days.push(day);
+            }
+        }
+    }
+    days
+}
+
 fn team_endpoints_in(table: &[crate::model::League], league: &str) -> TeamEndpoints {
     match ProviderKind::of_in(table, league) {
         Some(ProviderKind::OpenLigaDb) => TeamEndpoints::OtherProvider,
+        Some(ProviderKind::Jolpica) => TeamEndpoints::Absent,
         Some(ProviderKind::Espn) => match leagues::route_in(table, league) {
             Some(route) if espn::team_endpoints_absent(&route) => TeamEndpoints::Absent,
             Some(_) => TeamEndpoints::Present,
@@ -1798,6 +1921,7 @@ mod tests {
         let rows: Vec<crate::model::League> = serde_json::from_str(
             r#"[
                 {"league_code": "ger.3", "provider": "openligadb", "provider_league_id": "bl3"},
+                {"league_code": "f1-jolpica", "provider": "jolpica", "provider_league_id": "f1"},
                 {"league_code": "nfl", "provider_league_id": "football/nfl"},
                 {"league_code": "ufc", "provider_league_id": "mma/ufc", "event_type": "event_card"},
                 {"league_code": "bad.1", "provider": "thesportsdb", "provider_league_id": "4328"}
@@ -1806,6 +1930,7 @@ mod tests {
         .expect("rows parse");
 
         assert_eq!(team_endpoints_in(&rows, "ger.3"), TeamEndpoints::OtherProvider);
+        assert_eq!(team_endpoints_in(&rows, "f1-jolpica"), TeamEndpoints::Absent);
         assert_eq!(team_endpoints_in(&rows, "nfl"), TeamEndpoints::Present);
         assert_eq!(team_endpoints_in(&rows, "ufc"), TeamEndpoints::Absent);
         assert_eq!(team_endpoints_in(&rows, "bad.1"), TeamEndpoints::Unknown);
@@ -2118,6 +2243,81 @@ mod tests {
             )
         );
         assert_eq!(mock::http_requests().len(), 1);
+    }
+
+    #[test]
+    fn jolpica_refresh_stores_multiday_weekend_bounds_roster_and_isolates_backoff() {
+        const JOLPICA_BASE: &str = "http://127.0.0.1:18982";
+        const RACES_2026: &str = include_str!("../tests/fixtures/jolpica_races_2026.json");
+        const QUALIFYING_1: &str = include_str!("../tests/fixtures/jolpica_qualifying_2026_1.json");
+        const STANDINGS_2026: &str = include_str!("../tests/fixtures/jolpica_driverstandings_2026.json");
+
+        mock::reset();
+        mock::set_now(NOW); // 2026-11-29T12:00Z: Qatar GP weekend spans 20261127..=20261129; rounds 1 & 2 are outside window.
+        let settings = configured(&format!(
+            r#"{{"leagues":["f1-jolpica"],"days_ahead":1,"timezone":"UTC","jolpica_base_url":"{JOLPICA_BASE}"}}"#
+        ));
+        let races_url = format!("{JOLPICA_BASE}/2026/races.json");
+        let qual_22_url = format!("{JOLPICA_BASE}/2026/22/qualifying.json");
+        mock::http_respond(http::Method::Get, &races_url, 200, RACES_2026);
+        mock::http_respond(http::Method::Get, &qual_22_url, 200, QUALIFYING_1);
+
+        let report = refresh(&settings).expect("jolpica refresh succeeds");
+        assert_eq!(report, "refreshed 5 day(s) of 1 league(s), 3 events");
+        assert_eq!(
+            mock::http_requests().iter().map(|request| request.url().to_string()).collect::<Vec<_>>(),
+            [races_url.clone(), qual_22_url.clone()],
+            "only the in-window race (round 22) triggers qualifying/roster; out-of-window rounds 1 & 2 make 0 calls"
+        );
+        for day in [20261127, 20261128, 20261129] {
+            let cached = cache::load("f1-jolpica", day).expect("weekend day cached");
+            assert_eq!(cached.len(), 1, "day {day} holds Qatar GP");
+            assert_eq!(cached[0].id, "jolpica-2026-22");
+            let race = cached[0].sessions.iter().find(|s| s.code == "race").unwrap();
+            assert_eq!(race.results.len(), 3, "pre-race roster populated from qualifying grid");
+            assert!(race.results.iter().all(|row| row.position.is_none()));
+        }
+        assert_eq!(cache::load("f1-jolpica", 20261130), Some(Vec::new()));
+
+        // Fresh window skips all HTTP calls.
+        let again = refresh(&settings).expect("fresh window costs no request");
+        assert_eq!(again, "refreshed 0 day(s) of 1 league(s), 0 events, 5 already fresh");
+        assert_eq!(mock::http_requests().len(), 2);
+
+        // Pre-weekend run falls back to driverstandings once per season.
+        mock::reset();
+        let before_qatar = time::rfc3339_unix("2026-11-26T12:00:00Z").unwrap();
+        mock::set_now(before_qatar);
+        mock::http_respond(http::Method::Get, &races_url, 200, RACES_2026);
+        let standings_url = format!("{JOLPICA_BASE}/2026/driverstandings.json");
+        mock::http_respond(http::Method::Get, &standings_url, 200, STANDINGS_2026);
+        let pre = refresh(&settings).expect("pre-weekend refresh succeeds");
+        assert_eq!(pre, "refreshed 5 day(s) of 1 league(s), 2 events");
+        assert_eq!(
+            mock::http_requests().iter().map(|request| request.url().to_string()).collect::<Vec<_>>(),
+            [races_url.clone(), standings_url]
+        );
+
+        // Single 403 on Jolpica isolates backoff to jolpica:backoff while ESPN still runs.
+        mock::reset();
+        mock::set_now(NOW);
+        let mixed = configured(&format!(
+            r#"{{"leagues":["nfl","f1-jolpica"],"days_ahead":1,"timezone":"UTC","espn_base_url":"{BASE}","jolpica_base_url":"{JOLPICA_BASE}"}}"#
+        ));
+        for day in FETCHED_DAYS {
+            mock::http_respond(http::Method::Get, &url(day), 200, "{}");
+        }
+        mock::http_respond(http::Method::Get, &races_url, 403, "");
+        let mixed_report = refresh(&mixed).expect("jolpica 403 does not block espn");
+        assert_eq!(
+            mixed_report,
+            format!(
+                "refreshed 5 day(s) of 2 league(s), 0 events, jolpica backoff until {}",
+                time::iso8601(NOW + 300).unwrap()
+            )
+        );
+        assert!(cache::is_fresh("nfl", 20261129));
+        assert!(!cache::is_present("f1-jolpica", 20261129));
     }
 
     #[test]

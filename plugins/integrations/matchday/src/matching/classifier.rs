@@ -1119,8 +1119,8 @@ pub fn is_event_card(text: &str, league_event_type: Option<EventType>, keywords:
     keywords.detect_event_type(text) == Some("EVENT_CARD")
 }
 
-const RACING_LEAGUE_HINTS: [&str; 8] =
-    ["f1", "nascar-cup", "nascar-xfinity", "nascar-truck", "indycar", "motogp", "imsa", "wec"];
+const RACING_LEAGUE_HINTS: [&str; 9] =
+    ["f1", "f1-jolpica", "nascar-cup", "nascar-xfinity", "nascar-truck", "indycar", "motogp", "imsa", "wec"];
 
 /// The league codes that read as racing by name alone.
 #[must_use]
@@ -1168,7 +1168,7 @@ fn racing_signatures() -> &'static [RacingSignature] {
     static SIGNATURES: OnceLock<Vec<RacingSignature>> = OnceLock::new();
     SIGNATURES.get_or_init(|| {
         let specs: [(&str, &'static [&'static str]); 9] = [
-            (r"\b(?:formula\s*1|f1)\b", &["f1"]),
+            (r"\b(?:formula\s*1|f1)\b", &["f1", "f1-jolpica"]),
             (r"\b(?:formula\s*[23e]|f[23]|f1\s*academy|f1a)\b", &["formula-feeder"]),
             (r"\bnascar\b", &["nascar-cup", "nascar-xfinity", "nascar-truck"]),
             (r"\b(?:indycar|indy\s*(?:500|nxt))\b", &["indycar"]),
@@ -1185,7 +1185,7 @@ fn racing_signatures() -> &'static [RacingSignature] {
     })
 }
 
-const FEEDER_PARENTS: [(&str, &[&str]); 2] = [("formula-feeder", &["f1"]), ("moto-feeder", &["motogp"])];
+const FEEDER_PARENTS: [(&str, &[&str]); 2] = [("formula-feeder", &["f1", "f1-jolpica"]), ("moto-feeder", &["motogp"])];
 
 /// The NASCAR series league codes the text names by their own words.
 #[must_use]

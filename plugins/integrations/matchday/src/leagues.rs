@@ -84,13 +84,14 @@ mod tests {
     #[test]
     fn the_seed_holds_the_espn_leagues() {
         let all = all();
-        assert_eq!(all.len(), 111);
+        assert_eq!(all.len(), 112);
         assert!(all.iter().all(|league| !league.provider_league_id.is_empty()));
         assert_eq!(all.iter().filter(|league| league.sport == "soccer").count(), 51);
-        assert_eq!(all.iter().filter(|league| league.event_type != EventType::TeamVsTeam).count(), 6);
+        assert_eq!(all.iter().filter(|league| league.event_type != EventType::TeamVsTeam).count(), 7);
         assert_eq!(all.iter().filter(|league| league.is_espn()).count(), 109);
         assert_eq!(get("ger.3").map(|league| league.provider.as_str()), Some("openligadb"));
         assert_eq!(get("ger.w.1").map(|league| league.provider.as_str()), Some("openligadb"));
+        assert_eq!(get("f1-jolpica").map(|league| league.provider.as_str()), Some("jolpica"));
     }
 
     #[test]
@@ -118,6 +119,7 @@ mod tests {
     fn a_non_espn_row_has_no_espn_route_while_unknown_dotted_codes_still_route() {
         assert_eq!(route("ger.3"), None);
         assert_eq!(route("ger.w.1"), None);
+        assert_eq!(route("f1-jolpica"), None);
 
         let rows: Vec<League> = serde_json::from_str(
             r#"[

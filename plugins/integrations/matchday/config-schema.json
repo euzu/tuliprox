@@ -448,6 +448,10 @@
           "label": "f1 — Formula 1 (racing)"
         },
         {
+          "value": "f1-jolpica",
+          "label": "f1-jolpica — Formula 1 (Jolpica) (racing)"
+        },
+        {
           "value": "indycar",
           "label": "indycar — IndyCar Series (racing)"
         },
@@ -921,6 +925,10 @@
                 "label": "f1 — Formula 1 (racing)"
               },
               {
+                "value": "f1-jolpica",
+                "label": "f1-jolpica — Formula 1 (Jolpica) (racing)"
+              },
+              {
                 "value": "indycar",
                 "label": "indycar — IndyCar Series (racing)"
               },
@@ -1017,6 +1025,13 @@
       "title": "settings.openligadb_base_url.title",
       "description": "settings.openligadb_base_url.description",
       "default": "https://api.openligadb.de",
+      "format": "uri"
+    },
+    "jolpica_base_url": {
+      "type": "string",
+      "title": "settings.jolpica_base_url.title",
+      "description": "settings.jolpica_base_url.description",
+      "default": "https://api.jolpi.ca/ergast/f1",
       "format": "uri"
     },
     "sources": {
@@ -1500,6 +1515,10 @@
               {
                 "value": "f1",
                 "label": "f1 — Formula 1 (racing)"
+              },
+              {
+                "value": "f1-jolpica",
+                "label": "f1-jolpica — Formula 1 (Jolpica) (racing)"
               },
               {
                 "value": "indycar",
@@ -2583,6 +2602,10 @@
                   {
                     "value": "f1",
                     "label": "f1 — Formula 1 (racing)"
+                  },
+                  {
+                    "value": "f1-jolpica",
+                    "label": "f1-jolpica — Formula 1 (Jolpica) (racing)"
                   },
                   {
                     "value": "indycar",

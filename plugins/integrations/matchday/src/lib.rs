@@ -89,6 +89,12 @@ mod plugin {
             deserialize_with = "crate::settings::lenient_string"
         )]
         pub openligadb_base_url: String,
+        /// The Jolpica-F1 Ergast-compatible API base URL.
+        #[serde(
+            default = "crate::settings::default_jolpica_base_url",
+            deserialize_with = "crate::settings::lenient_string"
+        )]
+        pub jolpica_base_url: String,
         /// Inputs to scan for event streams, with group and name filters.
         #[serde(default)]
         pub sources: serde_json::Value,

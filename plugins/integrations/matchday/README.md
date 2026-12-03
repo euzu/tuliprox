@@ -16,7 +16,12 @@ channel per event with a pregame, event and postgame guide.
   season request (`getmatchdata/<shortcut>/<season>`) per league per run, only
   when a window day or a configured team's schedule is stale (season = start
   year, July or later -> that year; up to two requests when the window crosses
-  July 1). The task runs only when an administrator adds a `schedules:` entry of
+  July 1). For Jolpica-F1 (`f1-jolpica`, `https://api.jolpi.ca/ergast/f1`,
+  Ergast-compatible, no API key), it sends one season calendar request
+  (`<season>/races.json`) per needed season when a window day is stale and
+  fetches qualifying, sprint, race results or season driver standings only for
+  races overlapping stale window days. The task runs only when an administrator
+  adds a `schedules:` entry of
   type `plugin_task` for it in `config.yml`; the `default_schedule` in
   `manifest.yml` is a suggestion the host does not apply by itself. A day that
   is cached and still inside its TTL is skipped, so a run costs only the
@@ -35,18 +40,19 @@ channel per event with a pregame, event and postgame guide.
   `inv:`/`match:`/`plan:` keys of inputs and bindings no run has used for a few
   generations.
 - **Provider backoff**: an HTTP 429 or 403 from a provider is not retried. A
-  429 on either provider, 403 answers from three different leagues in a row on
-  ESPN, or a single 403 on OpenLigaDB starts one wait for every request to that
-  provider (on ESPN the limit is per IP, where a single league that answers 403
-  is only a failed day; OpenLigaDB shares one host without per-league access
-  rules). The wait is
-  the `Retry-After` value, kept between 1 minute and 6 hours, or without that
-  header 5 minutes, doubled for each repeat up to 6 hours. ESPN stores its wait
-  in KV key `espn:backoff` and OpenLigaDB in `openligadb:backoff`, so a wait
-  outlasts the run and a restart, and a wait of one provider never stops the
-  other. While a wait runs, the task fetches nothing from that provider, keeps
-  the cached days and reports `espn backoff until <time>` or
-  `openligadb backoff until <time>`; a successful answer resets the doubling.
+  429 on any provider, 403 answers from three different leagues in a row on
+  ESPN, or a single 403 on OpenLigaDB or Jolpica-F1 starts one wait for every
+  request to that provider (on ESPN the limit is per IP, where a single league
+  that answers 403 is only a failed day; OpenLigaDB and Jolpica-F1 each share
+  one host without per-league access rules). The wait is the `Retry-After`
+  value, kept between 1 minute and 6 hours, or without that header 5 minutes,
+  doubled for each repeat up to 6 hours. ESPN stores its wait in KV key
+  `espn:backoff`, OpenLigaDB in `openligadb:backoff` and Jolpica-F1 in
+  `jolpica:backoff`, so a wait outlasts the run and a restart, and a wait of
+  one provider never stops another. While a wait runs, the task fetches nothing
+  from that provider, keeps the cached days and reports
+  `espn backoff until <time>`, `openligadb backoff until <time>` or
+  `jolpica backoff until <time>`; a successful answer resets the doubling.
   Timeouts and 5xx answers are still tried up to three times.
 - **`playlist.loaded` hook**: for the inputs named in `sources`, merges the
   live channels of the configured groups into a per-input inventory. The host
@@ -180,11 +186,12 @@ with a stable id, `DetroitLions.nfl` by default:
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `leagues` | empty | League codes to track (`nfl`, `nba`, `eng.1`, `ger.3`, `ger.w.1`) from `data/leagues.json`, or dotted ESPN soccer slugs. Empty tracks nothing. |
+| `leagues` | empty | League codes to track (`nfl`, `nba`, `eng.1`, `ger.3`, `ger.w.1`, `f1-jolpica`) from `data/leagues.json`, or dotted ESPN soccer slugs. Empty tracks nothing. |
 | `days_ahead` | `3` | Days of schedules after today, 1 to 14. |
 | `timezone` | `UTC` | IANA timezone name. It decides which calendar day an event belongs to. |
 | `espn_base_url` | `https://site.api.espn.com/apis/site/v2/sports` | ESPN site API base URL, for a proxy or a test server. |
 | `openligadb_base_url` | `https://api.openligadb.de` | OpenLigaDB REST API base URL, for a proxy or a test server. |
+| `jolpica_base_url` | `https://api.jolpi.ca/ergast/f1` | Jolpica-F1 Ergast-compatible API base URL, for a proxy or a test server. |
 | `teams` | empty | Team channels: `league`, `team`, optional `channel_id`, `mode` (`guide`/`managed`), `lifecycle` (`persistent`/`in_season`/`game_days`) and `template`. |
 | `team_schedule_days_ahead` | `30` | Days of team schedules to fetch, 1 to 365. |
 | `channel_id_format` | `{team_name\|pascal}.{league_id}` | The id template of a team channel. Tokens: `{team_name\|pascal}`, `{team_name_pascal}`, `{team_name}`, `{team_abbrev}`, `{provider_team_id}`, `{league_id}`, `{league}`, `{sport}`. |
@@ -218,17 +225,21 @@ until the next task run caches it.
 
 Each row in `data/leagues.json` names its provider; ESPN (`espn`) stays the
 default, and unknown dotted codes route to ESPN soccer. OpenLigaDB
-(`openligadb`, `https://api.openligadb.de`, no API key) serves two leagues:
+(`openligadb`, `https://api.openligadb.de`, no API key) serves two leagues,
+and Jolpica-F1 (`jolpica`, `https://api.jolpi.ca/ergast/f1`, Ergast-compatible,
+no API key) serves Formula 1 with full session calendars, qualifying grids,
+sprint/race classifications and pre-race driver rosters:
 
-| League code | League | OpenLigaDB shortcut |
+| League code | League | Provider / ID |
 | --- | --- | --- |
-| `ger.3` | 3. Liga | `bl3` |
-| `ger.w.1` | Frauen-Bundesliga | `ffb1` |
+| `ger.3` | 3. Liga | `openligadb` (`bl3`) |
+| `ger.w.1` | Frauen-Bundesliga | `openligadb` (`ffb1`) |
+| `f1-jolpica` | Formula 1 (Jolpica) | `jolpica` (`f1`) |
 
-Team stats and records are not available for OpenLigaDB leagues (the stats step
-is ESPN only). OpenLigaDB is community-maintained, and a league shortcut can
-change between seasons (Frauen-Bundesliga was `fbl1` in 2025 and is `ffb1` in
-2026), so the row is updated when OpenLigaDB renames it.
+Team stats and records are not available for OpenLigaDB or Jolpica-F1 leagues
+(the stats step is ESPN only). OpenLigaDB is community-maintained, and a league
+shortcut can change between seasons (Frauen-Bundesliga was `fbl1` in 2025 and
+is `ffb1` in 2026), so the row is updated when OpenLigaDB renames it.
 
 ## RPC
 
@@ -270,8 +281,8 @@ each `title` and `description` in `config-schema.json` is a locale key.
 `match:generation:<input>` (the input's load counter the matcher cache ages by),
 `state:generation` (the registry's run counter for the age of a sweepable key),
 `state:seen` (the last-seen generation of the sweepable keys), `espn:backoff`,
-`openligadb:backoff` (per-provider rate-limit waits), `aliases`, `corrections`,
-`logos/map` (upstream logo URL to cached URL). Values over 1 MiB are split over
+`openligadb:backoff`, `jolpica:backoff` (per-provider rate-limit waits), `aliases`,
+`corrections`, `logos/map` (upstream logo URL to cached URL). Values over 1 MiB are split over
 numbered keys with an index. Reading a cache entry never deletes it: an expired
 day stays readable ("stale but present") and only the refresh task's sweep
 removes it.

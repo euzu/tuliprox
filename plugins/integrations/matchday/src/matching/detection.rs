@@ -406,14 +406,13 @@ fn league_maps() -> &'static LeagueMaps {
             maps.codes.insert(canonical.to_lowercase(), canonical.clone());
             for alias in [&league.league_id, &league.league_alias].into_iter().flatten() {
                 if !alias.is_empty() {
-                    maps.aliases.insert(alias.to_lowercase(), canonical.clone());
+                    maps.aliases.entry(alias.to_lowercase()).or_insert_with(|| canonical.clone());
                 }
             }
             if !league.display_name.is_empty() {
-                maps.displays.insert(
-                    league.display_name.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase(),
-                    canonical,
-                );
+                maps.displays
+                    .entry(league.display_name.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase())
+                    .or_insert(canonical);
             }
         }
         maps
@@ -423,7 +422,9 @@ fn league_maps() -> &'static LeagueMaps {
 /// Resolves a league alias or short code to its canonical code.
 #[must_use]
 pub fn resolve_league_code(code: &str) -> String {
-    league_maps().aliases.get(&code.to_lowercase()).cloned().unwrap_or_else(|| code.to_string())
+    let key = code.to_lowercase();
+    let maps = league_maps();
+    maps.codes.get(&key).or_else(|| maps.aliases.get(&key)).cloned().unwrap_or_else(|| code.to_string())
 }
 
 /// Resolves free text naming a league to its canonical code(s).

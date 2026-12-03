@@ -457,7 +457,7 @@ fn default_provider() -> String { "espn".to_string() }
 pub struct League {
     /// The code the user writes in `leagues` (`nfl`, `eng.1`).
     pub league_code: String,
-    /// Which provider serves this league (`espn`, `openligadb`).
+    /// Which provider serves this league (`espn`, `openligadb`, `jolpica`).
     #[serde(default = "default_provider")]
     pub provider: String,
     /// The provider's own path below the sport (`football/nfl`, `soccer/eng.1`).

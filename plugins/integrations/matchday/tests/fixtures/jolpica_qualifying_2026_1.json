@@ -1,0 +1,106 @@
+{
+  "MRData": {
+    "xmlns": "",
+    "series": "f1",
+    "url": "https://api.jolpi.ca/ergast/f1/2026/1/qualifying.json",
+    "limit": "30",
+    "offset": "0",
+    "total": "19",
+    "RaceTable": {
+      "season": "2026",
+      "round": "1",
+      "Races": [
+        {
+          "season": "2026",
+          "round": "1",
+          "url": "https://en.wikipedia.org/wiki/2026_Australian_Grand_Prix",
+          "raceName": "Australian Grand Prix",
+          "Circuit": {
+            "circuitId": "albert_park",
+            "url": "https://en.wikipedia.org/wiki/Albert_Park_Circuit",
+            "circuitName": "Albert Park Grand Prix Circuit",
+            "Location": {
+              "lat": "-37.8497",
+              "long": "144.968",
+              "locality": "Melbourne",
+              "country": "Australia"
+            }
+          },
+          "date": "2026-03-08",
+          "time": "04:00:00Z",
+          "QualifyingResults": [
+            {
+              "number": "63",
+              "position": "1",
+              "Driver": {
+                "driverId": "russell",
+                "permanentNumber": "63",
+                "code": "RUS",
+                "url": "http://en.wikipedia.org/wiki/George_Russell_(racing_driver)",
+                "givenName": "George",
+                "familyName": "Russell",
+                "dateOfBirth": "1998-02-15",
+                "nationality": "British"
+              },
+              "Constructor": {
+                "constructorId": "mercedes",
+                "url": "https://en.wikipedia.org/wiki/Mercedes-Benz_in_Formula_One",
+                "name": "Mercedes",
+                "nationality": "German"
+              },
+              "Q1": "1:19.507",
+              "Q2": "1:18.934",
+              "Q3": "1:18.518"
+            },
+            {
+              "number": "12",
+              "position": "2",
+              "Driver": {
+                "driverId": "antonelli",
+                "permanentNumber": "12",
+                "code": "ANT",
+                "url": "https://en.wikipedia.org/wiki/Andrea_Kimi_Antonelli",
+                "givenName": "Andrea Kimi",
+                "familyName": "Antonelli",
+                "dateOfBirth": "2006-08-25",
+                "nationality": "Italian"
+              },
+              "Constructor": {
+                "constructorId": "mercedes",
+                "url": "https://en.wikipedia.org/wiki/Mercedes-Benz_in_Formula_One",
+                "name": "Mercedes",
+                "nationality": "German"
+              },
+              "Q1": "1:20.120",
+              "Q2": "1:19.435",
+              "Q3": "1:18.811"
+            },
+            {
+              "number": "6",
+              "position": "3",
+              "Driver": {
+                "driverId": "hadjar",
+                "permanentNumber": "6",
+                "code": "HAD",
+                "url": "https://en.wikipedia.org/wiki/Isack_Hadjar",
+                "givenName": "Isack",
+                "familyName": "Hadjar",
+                "dateOfBirth": "2004-09-28",
+                "nationality": "French"
+              },
+              "Constructor": {
+                "constructorId": "red_bull",
+                "url": "https://en.wikipedia.org/wiki/Red_Bull_Racing",
+                "name": "Red Bull",
+                "nationality": "Austrian"
+              },
+              "Q1": "1:20.023",
+              "Q2": "1:19.653",
+              "Q3": "1:19.303"
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

@@ -233,6 +233,12 @@
 
 ## 🌟 New Features
 
+- **Matchday Jolpica-F1 provider (`f1-jolpica`).** Added an Ergast-compatible Jolpica-F1 provider
+  (`https://api.jolpi.ca/ergast/f1`, configurable via `jolpica_base_url`) to Matchday (`plugins/integrations/matchday`).
+  Fetches season calendars and sessions once per needed season when a window day is stale, enriches only in-window
+  races with qualifying grids, sprint/race results, or pre-race driver/constructor rosters from `driverstandings.json`,
+  and keeps an independent `jolpica:backoff` wait gate.
+
 - **Reusable `ProgressIndicator` component and live plugin import/install/update progress.**
   - Added a reusable `ProgressIndicator` component (`frontend/src/app/components/progress_indicator.rs`,
     `frontend/scss/app/components/_progress_indicator.scss`) supporting determinate percentages, indeterminate

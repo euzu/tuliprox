@@ -128,6 +128,8 @@
   "settings.espn_base_url.description": "العنوان الأساسي لواجهة موقع ESPN. غيّره للمرور عبر وكيل أو خادم اختبار.",
   "settings.openligadb_base_url.title": "عنوان OpenLigaDB الأساسي",
   "settings.openligadb_base_url.description": "العنوان الأساسي لواجهة برمجة تطبيقات OpenLigaDB REST. غيّره للمرور عبر وكيل أو خادم اختبار.",
+  "settings.jolpica_base_url.title": "عنوان Jolpica-F1 الأساسي",
+  "settings.jolpica_base_url.description": "العنوان الأساسي لواجهة برمجة تطبيقات Jolpica-F1 المتوافقة مع Ergast. غيّره للمرور عبر وكيل أو خادم اختبار.",
   "settings.sources.title": "المصادر",
   "settings.sources.description": "مدخلات tuliprox التي تُفحص بحثًا عن بثوث الأحداث. يحدد المصدر المدخل ومجموعات المزوّد التي تُقرأ؛ تضيّق المرشّحات الفحص.",
   "settings.sources.items.input.title": "المدخل",

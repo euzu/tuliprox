@@ -7,7 +7,9 @@ use crate::matching::{
         infer_date_formats, parse_date_string, parse_time_string, CustomRegexConfig,
     },
     constants,
-    detection::{parse_league_target, parse_sport_target, resolve_league_name, DetectionKeywords, Target},
+    detection::{
+        parse_league_target, parse_sport_target, resolve_league_code, resolve_league_name, DetectionKeywords, Target,
+    },
     tests::reference_day,
     Hint,
 };
@@ -217,10 +219,15 @@ fn a_captured_league_name_resolves_to_the_canonical_code() {
         ("laliga", "esp.1"),
         ("eng.1", "eng.1"),
         ("ITA.1", "ita.1"),
+        ("f1", "f1"),
+        ("f1-jolpica", "f1-jolpica"),
         ("Champions League", "uefa.champions"),
     ] {
         assert_eq!(resolve_league_name(captured, keywords()), Some(Hint::One(expected.to_string())), "{captured}");
     }
+    assert_eq!(resolve_league_code("f1"), "f1");
+    assert_eq!(resolve_league_code("F1"), "f1");
+    assert_eq!(resolve_league_code("f1-jolpica"), "f1-jolpica");
     for captured in ["Totally Made Up League", "", "   "] {
         assert_eq!(resolve_league_name(captured, keywords()), None, "{captured}");
     }

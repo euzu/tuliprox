@@ -128,6 +128,8 @@
   "settings.espn_base_url.description": "ESPN site API'sinin temel URL'si. Proxy veya test sunucusu üzerinden gitmek için değiştirin.",
   "settings.openligadb_base_url.title": "OpenLigaDB temel URL'si",
   "settings.openligadb_base_url.description": "OpenLigaDB REST API'sinin temel URL'si. Proxy veya test sunucusu üzerinden gitmek için değiştirin.",
+  "settings.jolpica_base_url.title": "Jolpica-F1 temel URL'si",
+  "settings.jolpica_base_url.description": "Ergast uyumlu Jolpica-F1 API'sinin temel URL'si. Proxy veya test sunucusu üzerinden gitmek için değiştirin.",
   "settings.sources.title": "Kaynaklar",
   "settings.sources.description": "Etkinlik yayınları için taranacak tuliprox girişleri. Bir kaynak girişi ve okunacak sağlayıcı gruplarını belirtir; filtreler taramayı daraltır.",
   "settings.sources.items.input.title": "Giriş",
