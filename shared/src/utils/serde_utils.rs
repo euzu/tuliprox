@@ -183,9 +183,9 @@ impl AliasValues {
 
 fn is_missing_alias_value(value: &Value) -> bool {
     match value {
-        Value::Null => true,
+        Value::Null | Value::Bool(_) | Value::Array(_) | Value::Object(_) => true,
         Value::String(value) => value.trim().is_empty(),
-        _ => false,
+        Value::Number(_) => false,
     }
 }
 
@@ -822,6 +822,24 @@ mod tests {
         assert_eq!(value.tmdb, Some(789));
         assert_eq!(value.release_date.as_deref(), Some("2022-07-01"));
         assert_eq!(value.this_is_a_very_long_passthrough_key_exceeding_32_bytes.as_deref(), Some("ok"));
+    }
+
+    #[test]
+    fn coalescing_treats_non_scalar_containers_and_booleans_as_missing() {
+        for missing in ["[]", "{}", "false", "true"] {
+            let alone = format!(r#"{{"tmdb":{missing},"release_date":{missing}}}"#);
+            let mut deserializer = serde_json::Deserializer::from_str(&alone);
+            let value = coalesce_target(&mut deserializer).expect("missing non-scalar values decode to None");
+            assert_eq!(value.tmdb, None);
+            assert_eq!(value.release_date, None);
+
+            let with_fallback =
+                format!(r#"{{"tmdb":{missing},"tmdb_id":456,"release_date":{missing},"releaseDate":"2023-08-01"}}"#);
+            let mut deserializer = serde_json::Deserializer::from_str(&with_fallback);
+            let fallback_value = coalesce_target(&mut deserializer).expect("fallback after non-scalar decodes");
+            assert_eq!(fallback_value.tmdb, Some(456));
+            assert_eq!(fallback_value.release_date.as_deref(), Some("2023-08-01"));
+        }
     }
 
     /// The stack buffer must hold every number `serde_json` can render. If a future

@@ -1224,4 +1224,40 @@ mod tests {
         assert_eq!(props.release_date.as_deref(), Some("2020"));
         assert_eq!(props.details.expect("details present").year, Some(2020));
     }
+
+    #[test]
+    fn series_properties_from_provider_info_handles_non_scalar_release_dates() {
+        let array_fallback = r#"{
+            "info": {"name": "Array Date Show", "release_date": [], "releaseDate": "2022-05-01"},
+            "episodes": {
+                "1": [
+                    {
+                        "id": 201,
+                        "episode_num": 1,
+                        "title": "Ep1",
+                        "container_extension": "mkv",
+                        "info": {"air_date": {}, "releasedate": "2022-05-01"}
+                    }
+                ]
+            }
+        }"#;
+        let props = series_properties_from_provider_info(array_fallback, 79).expect("array date falls back");
+        assert_eq!(props.release_date.as_deref(), Some("2022-05-01"));
+        let details = props.details.expect("details present");
+        let episodes = details.episodes.expect("episodes present");
+        assert_eq!(episodes.len(), 1);
+        assert_eq!(episodes[0].release_date.as_ref(), "2022-05-01");
+
+        for invalid in ["[]", "{}", "false"] {
+            let payload = format!(
+                r#"{{"info": {{"name": "Non-Scalar Show", "release_date": {invalid}}}, "episodes": {{"1": [{{"id": 202, "episode_num": 1, "title": "Ep1", "container_extension": "mkv", "info": {{"air_date": {invalid}}}}}]}}}}"#
+            );
+            let parsed = series_properties_from_provider_info(&payload, 80)
+                .expect("non-scalar release_date without fallback still decodes series");
+            assert_eq!(parsed.release_date.as_deref(), Some(""));
+            let ep = parsed.details.expect("details present").episodes.expect("episodes present");
+            assert_eq!(ep.len(), 1);
+            assert_eq!(ep[0].release_date.as_ref(), "");
+        }
+    }
 }

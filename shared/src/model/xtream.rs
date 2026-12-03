@@ -505,4 +505,85 @@ mod tests {
         assert!(serialized_info.get("tmdb_id").is_none());
         assert!(serialized_info.get("releaseDate").is_none());
     }
+
+    #[test]
+    fn test_xtream_info_non_scalar_alias_values_fall_back_and_decode_empty() {
+        let series_info: XtreamSeriesInfo = serde_json::from_value(json!({
+            "seasons": [
+                {"season_number": 1, "air_date": [], "release_date": "2011-04-17"},
+                {"season_number": 2, "air_date": {}, "releaseDate": false}
+            ],
+            "info": {
+                "name": "Example",
+                "tmdb": [],
+                "tmdb_id": "1399",
+                "release_date": [],
+                "releaseDate": "2011-04-17"
+            },
+            "episodes": {
+                "1": [
+                    {
+                        "id": 1,
+                        "episode_num": 1,
+                        "title": "Ep1",
+                        "container_extension": "mkv",
+                        "info": {"air_date": {}, "releasedate": "2011-04-17"}
+                    },
+                    {
+                        "id": 2,
+                        "episode_num": 2,
+                        "title": "Ep2",
+                        "container_extension": "mkv",
+                        "info": {"air_date": false}
+                    }
+                ]
+            }
+        }))
+        .expect("series info with non-scalar alias values deserializes");
+
+        assert_eq!(series_info.info.tmdb, Some(1399));
+        assert_eq!(series_info.info.release_date.as_ref(), "2011-04-17");
+        let seasons = series_info.seasons.expect("seasons present");
+        assert_eq!(seasons[0].air_date.as_ref(), "2011-04-17");
+        assert_eq!(seasons[1].air_date.as_ref(), "");
+        let episodes = series_info.episodes.expect("episodes present");
+        assert_eq!(episodes[0].info.as_ref().expect("ep1 info").air_date.as_ref(), "2011-04-17");
+        assert_eq!(episodes[1].info.as_ref().expect("ep2 info").air_date.as_ref(), "");
+
+        let series_only_empty: XtreamSeriesInfo = serde_json::from_value(json!({
+            "info": {
+                "name": "Empty",
+                "tmdb": [],
+                "release_date": false
+            },
+            "episodes": {}
+        }))
+        .expect("series info with non-scalar values alone deserializes");
+        assert_eq!(series_only_empty.info.tmdb, None);
+        assert_eq!(series_only_empty.info.release_date.as_ref(), "");
+
+        let video_info: XtreamVideoInfo = serde_json::from_value(json!({
+            "info": {
+                "tmdb_id": [],
+                "tmdb": 603,
+                "releasedate": {},
+                "releaseDate": "1999-03-31"
+            },
+            "movie_data": {"stream_id": 10}
+        }))
+        .expect("video info with non-scalar alias values deserializes");
+        assert_eq!(video_info.info.tmdb_id.as_ref(), "603");
+        assert_eq!(video_info.info.releasedate.as_deref(), Some("1999-03-31"));
+
+        let video_only_empty: XtreamVideoInfo = serde_json::from_value(json!({
+            "info": {
+                "tmdb_id": {},
+                "releasedate": false
+            },
+            "movie_data": {"stream_id": 11}
+        }))
+        .expect("video info with non-scalar values alone deserializes");
+        assert_eq!(video_only_empty.info.tmdb_id.as_ref(), "");
+        assert_eq!(video_only_empty.info.releasedate, None);
+    }
 }
