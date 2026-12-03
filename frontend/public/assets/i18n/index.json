@@ -5,6 +5,7 @@
     { "code": "ar", "label": "العربية", "dir": "rtl" },
     { "code": "es", "label": "Español", "dir": "ltr" },
     { "code": "de", "label": "Deutsch", "dir": "ltr" },
-    { "code": "tr", "label": "Türkçe", "dir": "ltr" }
+    { "code": "tr", "label": "Türkçe", "dir": "ltr" },
+    { "code": "fr", "label": "Français", "dir": "ltr" }
   ]
 }

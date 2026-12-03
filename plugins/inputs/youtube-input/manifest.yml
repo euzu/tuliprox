@@ -21,7 +21,7 @@ hooks:
 # There is no settings schema: update policy and boot updates are host settings
 # (`plugins.plugins[].update_policy`).
 ui:
-  locales: [ar, en, es, ru]
+  locales: [ar, en, es, fr, ru]
   # The tile in the source editor sidebar; dropping it adds an input bound to this plugin.
   input_tile:
     title: YouTube

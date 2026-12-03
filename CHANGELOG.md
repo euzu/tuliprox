@@ -233,6 +233,11 @@
 
 ## 🌟 New Features
 
+- **French (`fr`) Web UI localization.** Added complete French (`fr`) translations across all 3,050 keys of the core
+  frontend (`frontend/public/assets/i18n/fr.json`), registered `{ "code": "fr", "label": "Français", "dir": "ltr" }` in
+  `frontend/public/assets/i18n/index.json` and `frontend/src/i18n.rs`, and added `fr` plugin locale support to
+  `youtube-input` (`plugins/inputs/youtube-input/ui/locales/fr.json`, alongside existing `matchday` `fr` support).
+
 - **Matchday Jolpica-F1 provider (`f1-jolpica`).** Added an Ergast-compatible Jolpica-F1 provider
   (`https://api.jolpi.ca/ergast/f1`, configurable via `jolpica_base_url`) to Matchday (`plugins/integrations/matchday`).
   Fetches season calendars and sessions once per needed season when a window day is stale, enriches only in-window

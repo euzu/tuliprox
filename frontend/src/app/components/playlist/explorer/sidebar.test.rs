@@ -175,6 +175,7 @@ fn group_order_i18n_keys_exist_in_all_locales() {
         ("de", include_str!("../../../../../public/assets/i18n/de.json")),
         ("en", include_str!("../../../../../public/assets/i18n/en.json")),
         ("es", include_str!("../../../../../public/assets/i18n/es.json")),
+        ("fr", include_str!("../../../../../public/assets/i18n/fr.json")),
         ("ru", include_str!("../../../../../public/assets/i18n/ru.json")),
         ("tr", include_str!("../../../../../public/assets/i18n/tr.json")),
     ];
