@@ -541,6 +541,7 @@ pub async fn exec_processing<
         input_completions: Arc::new(Mutex::new(HashMap::new())),
         input_locks: Arc::new(Mutex::new(HashMap::new())),
         epg_downloads: Arc::default(),
+        epg_refresh_policy: shared::model::InputRefreshPolicy::NORMAL,
         disabled_headers,
         provider_manager,
         metadata_manager,

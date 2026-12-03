@@ -13,7 +13,7 @@ use crate::{
         IcsDummyPolicy,
     },
     processing::{
-        epg::get_input_raw_epg_file_path,
+        epg::{get_input_raw_epg_file_path, read_store_channels},
         parser::{
             ics::parse_ics_file_to_channel,
             xmltv::{merge_epg_channels_by_priority_with_dummy_policies, EpgDummyPolicySource},
@@ -100,6 +100,11 @@ async fn load_ics_epg_source_channels(
         }
     }
 
+    if let Some(parent) = raw_epg_path.parent() {
+        tokio::fs::create_dir_all(parent).await.map_err(|err| {
+            TuliproxError::Io(format!("Could not create epg store directory {}: {err}", parent.display()))
+        })?;
+    }
     let client = app_state.http_clients.default.load();
     request::get_input_epg_content_as_file(
         &app_state.app_config,
@@ -138,6 +143,12 @@ pub(super) async fn load_cached_epg_channels_for_input(
     let mut channels_by_source = Vec::new();
 
     for epg_source in &epg_config.sources {
+        if let Some(channels) =
+            read_store_channels(&app_state.app_config.file_locks, epg_source, input, &storage_dir).await
+        {
+            channels_by_source.push((epg_source.priority, channels));
+            continue;
+        }
         let Ok(raw_epg_path) = get_input_raw_epg_file_path(epg_source, input, &storage_dir).await else {
             continue;
         };

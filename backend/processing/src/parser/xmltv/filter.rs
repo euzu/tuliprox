@@ -1,4 +1,7 @@
-use super::{EpgMergeAccumulator, IcsPersistedSource, MergedEpgWithIconOverrides, PreserveProgrammeRows, TVGuide};
+use super::{
+    xml::GuideHooks, EpgMergeAccumulator, IcsPersistedSource, MergedEpgWithIconOverrides, PreserveProgrammeRows,
+    TVGuide,
+};
 use crate::processor::EpgIdCache;
 #[cfg(test)]
 use shared::model::NoPlugins;
@@ -36,9 +39,15 @@ impl TVGuide {
                 None => None,
             };
             match &epg_source.kind {
-                PersistedEpgSourceKind::Xmltv => {
-                    Self::process_epg_file(plugins, id_cache, epg_source, source_order, &mut accumulator).await;
-                }
+                PersistedEpgSourceKind::Xmltv => match epg_source.store_dir.as_deref() {
+                    // The store holds the already-parsed guide; plugin hooks still need the tag stream.
+                    Some(store_dir) if !GuideHooks::probe(plugins, id_cache).any() => {
+                        Self::process_epg_store(id_cache, epg_source, store_dir, source_order, &mut accumulator).await;
+                    }
+                    _ => {
+                        Self::process_epg_file(plugins, id_cache, epg_source, source_order, &mut accumulator).await;
+                    }
+                },
                 PersistedEpgSourceKind::Ics { channel_id, channel_title, match_names, config } => {
                     Self::process_ics_file(
                         plugins,

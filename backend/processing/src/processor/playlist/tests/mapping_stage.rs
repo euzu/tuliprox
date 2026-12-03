@@ -93,6 +93,7 @@ fn processing_context() -> PlaylistProcessingContext<shared::model::NoopSink> {
         input_completions: Arc::new(Mutex::new(HashMap::new())),
         input_locks: Arc::new(Mutex::new(HashMap::new())),
         epg_downloads: Arc::default(),
+        epg_refresh_policy: shared::model::InputRefreshPolicy::NORMAL,
         provider_manager: None,
         metadata_manager: None,
         pre_processed_inputs: None,
@@ -454,6 +455,7 @@ fn prepare_target_applies_after_epg_mapping_before_sampling_stats() {
                         config: Box::new(IcsEpgSourceConfig::default()),
                     },
                     source_idx: 0,
+                    ..PersistedEpgSource::default()
                 }]);
 
                 let mut playlist = FetchedPlaylist {
@@ -554,6 +556,7 @@ fn clear_invalid_epg_ids_clears_ids_invalidated_by_after_epg_mapping() {
                         config: Box::new(IcsEpgSourceConfig::default()),
                     },
                     source_idx: 0,
+                    ..PersistedEpgSource::default()
                 }]);
                 let mut playlist = FetchedPlaylist {
                     input: &input,

@@ -92,6 +92,7 @@ pub(crate) async fn with_plugin_epg<E: EventSink + Clone + 'static, M: MetadataU
         // Not a configured `epg.sources` entry: keep its channels out of the
         // per-source analytics of the input's own sources.
         source_idx: usize::MAX,
+        ..PersistedEpgSource::default()
     });
     Some(TVGuide::new(sources).with_file_locks(Arc::clone(&ctx.config.file_locks)))
 }
@@ -502,6 +503,7 @@ mod tests {
                 input_completions: Arc::default(),
                 input_locks: Arc::default(),
                 epg_downloads: Arc::default(),
+                epg_refresh_policy: shared::model::InputRefreshPolicy::NORMAL,
                 provider_manager: None,
                 metadata_manager: None,
                 pre_processed_inputs: None,
@@ -602,6 +604,7 @@ mod tests {
                 input_completions: Arc::default(),
                 input_locks: Arc::default(),
                 epg_downloads: Arc::default(),
+                epg_refresh_policy: shared::model::InputRefreshPolicy::NORMAL,
                 provider_manager: None,
                 metadata_manager: None,
                 pre_processed_inputs: None,

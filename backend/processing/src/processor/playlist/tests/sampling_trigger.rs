@@ -119,6 +119,7 @@ fn context(
         input_completions: Arc::default(),
         input_locks: Arc::default(),
         epg_downloads: Arc::default(),
+        epg_refresh_policy: shared::model::InputRefreshPolicy::NORMAL,
         provider_manager: None::<Arc<ActiveProviderManager>>,
         metadata_manager: Some(Arc::new(sink)),
         pre_processed_inputs: None,

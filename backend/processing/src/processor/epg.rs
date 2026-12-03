@@ -2025,6 +2025,7 @@ mod tests {
                 config: Box::new(IcsEpgSourceConfig::default()),
             },
             source_idx: 0,
+            ..PersistedEpgSource::default()
         }])
     }
 
@@ -2170,6 +2171,7 @@ mod tests {
             logo_override: false,
             kind: PersistedEpgSourceKind::Xmltv,
             source_idx: 0,
+            ..PersistedEpgSource::default()
         }]);
         let mut playlist = FetchedPlaylist {
             input: &input,
@@ -2300,6 +2302,7 @@ mod tests {
             logo_override: false,
             kind: PersistedEpgSourceKind::Xmltv,
             source_idx: 0,
+            ..PersistedEpgSource::default()
         }]);
         let mut playlist = FetchedPlaylist {
             input: &input,
@@ -2407,6 +2410,7 @@ mod tests {
             logo_override: false,
             kind: PersistedEpgSourceKind::Xmltv,
             source_idx: 0,
+            ..PersistedEpgSource::default()
         }]);
         let mut playlist = FetchedPlaylist {
             input: &input,
@@ -2721,6 +2725,7 @@ mod tests {
                 logo_override: true,
                 kind: PersistedEpgSourceKind::Xmltv,
                 source_idx: 0,
+                ..PersistedEpgSource::default()
             }]);
             let mut playlist = FetchedPlaylist {
                 input: &input,
@@ -2847,6 +2852,7 @@ mod tests {
                     logo_override: false,
                     kind: PersistedEpgSourceKind::Xmltv,
                     source_idx: 0,
+                    ..PersistedEpgSource::default()
                 }])),
                 managed_epg: ManagedEpg::default(),
             };
@@ -2923,6 +2929,7 @@ mod tests {
                 logo_override: false,
                 kind: PersistedEpgSourceKind::Xmltv,
                 source_idx: 0,
+                ..PersistedEpgSource::default()
             }]);
             let mut playlist = FetchedPlaylist {
                 input: &input,
@@ -3060,6 +3067,7 @@ mod tests {
                 logo_override: false,
                 kind: PersistedEpgSourceKind::Xmltv,
                 source_idx: 0,
+                ..PersistedEpgSource::default()
             }]);
             let mut playlist = FetchedPlaylist {
                 input: &input,
@@ -3108,6 +3116,7 @@ mod tests {
                 logo_override: false,
                 kind: PersistedEpgSourceKind::Xmltv,
                 source_idx: 0,
+                ..PersistedEpgSource::default()
             }]);
             let mut playlist = FetchedPlaylist {
                 input: &input,

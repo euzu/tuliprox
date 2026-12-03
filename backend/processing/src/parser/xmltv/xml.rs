@@ -206,7 +206,7 @@ impl TVGuide {
     /// The `<channel>` arm of the guide parser: offers the channel to the smart
     /// matcher and, when the playlist wants it, adds it to `accumulator`. Returns
     /// `true` when it was added. Shared by the streaming and the hooked pass.
-    fn accept_channel(
+    pub(super) fn accept_channel(
         id_cache: &mut EpgIdCache,
         accumulator: &mut EpgMergeAccumulator,
         epg_source: &PersistedEpgSource,
@@ -294,12 +294,19 @@ impl TVGuide {
         tag: &XmlTag,
         source_processed: &HashSet<Arc<str>>,
         attribs: &GuideAttribs,
+        time_shift_minutes: i32,
     ) -> Option<EpgProgramme> {
         let epg_id = tag.get_attribute_value(&attribs.channel)?;
         if !with_folded_epg_id(epg_id, |folded| source_processed.contains(folded)) {
             return None;
         }
-        Self::extract_programme(tag, epg_id, &attribs.start, &attribs.stop, &attribs.catchup_id)
+        let mut programme = Self::extract_programme(tag, epg_id, &attribs.start, &attribs.stop, &attribs.catchup_id)?;
+        if time_shift_minutes != 0 {
+            let shift = i64::from(time_shift_minutes) * 60;
+            programme.start = programme.start.saturating_add(shift);
+            programme.stop = programme.stop.saturating_add(shift);
+        }
+        Some(programme)
     }
 
     /// Parses and filters a compressed EPG XML file, extracting relevant channel and program tags based on smart and fuzzy matching criteria.
@@ -357,7 +364,12 @@ impl TVGuide {
                             }
                         }
                         EPG_TAG_PROGRAMME => {
-                            if let Some(programme) = Self::accepted_programme(&tag, &source_processed, &attribs) {
+                            if let Some(programme) = Self::accepted_programme(
+                                &tag,
+                                &source_processed,
+                                &attribs,
+                                epg_source.time_shift_minutes,
+                            ) {
                                 accumulator.push_programme(epg_source.priority, source_order, programme);
                             }
                         }
@@ -381,16 +393,16 @@ impl TVGuide {
 }
 
 /// The interned attribute names of the tags the guide parser reads.
-struct GuideAttribs {
-    id: Arc<str>,
-    channel: Arc<str>,
-    start: Arc<str>,
-    stop: Arc<str>,
-    catchup_id: Arc<str>,
+pub(super) struct GuideAttribs {
+    pub(super) id: Arc<str>,
+    pub(super) channel: Arc<str>,
+    pub(super) start: Arc<str>,
+    pub(super) stop: Arc<str>,
+    pub(super) catchup_id: Arc<str>,
 }
 
 impl GuideAttribs {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             id: EPG_ATTRIB_ID.intern(),
             channel: EPG_ATTRIB_CHANNEL.intern(),
@@ -731,7 +743,12 @@ impl<'a, P: PluginHost> HookedPass<'a, P> {
                 self.accept_channel(&mut tag);
             }
             EPG_TAG_PROGRAMME => {
-                if let Some(programme) = TVGuide::accepted_programme(&tag, &self.source_processed, &self.attribs) {
+                if let Some(programme) = TVGuide::accepted_programme(
+                    &tag,
+                    &self.source_processed,
+                    &self.attribs,
+                    self.epg_source.time_shift_minutes,
+                ) {
                     self.batch.push(programme);
                     if self.batch.len() >= EPG_HOOK_BATCH {
                         self.flush().await;
@@ -795,7 +812,7 @@ impl<'a, P: PluginHost> HookedPass<'a, P> {
 /// Pull-style twin of [`parse_tvguide`]: the same tags, produced on demand so a
 /// caller may `.await` (a plugin hook) between them. `parse_tvguide` keeps its
 /// callback form for the plugin-free path.
-struct TvGuideStream<R: AsyncRead + Unpin> {
+pub(super) struct TvGuideStream<R: AsyncRead + Unpin> {
     reader: quick_xml::reader::Reader<tokio::io::BufReader<R>>,
     stack: Vec<XmlTag>,
     text: String,
@@ -803,7 +820,7 @@ struct TvGuideStream<R: AsyncRead + Unpin> {
 }
 
 impl<R: AsyncRead + Unpin> TvGuideStream<R> {
-    fn new(content: R) -> Self {
+    pub(super) fn new(content: R) -> Self {
         Self {
             reader: quick_xml::reader::Reader::from_reader(async_file_reader(content)),
             stack: Vec::new(),
@@ -815,7 +832,7 @@ impl<R: AsyncRead + Unpin> TvGuideStream<R> {
 
     /// Reads until at least one complete tag is appended to `out`, or the input
     /// ends. `false` means the end: no further call produces a tag.
-    async fn next_tags(&mut self, out: &mut Vec<XmlTag>) -> bool {
+    pub(super) async fn next_tags(&mut self, out: &mut Vec<XmlTag>) -> bool {
         loop {
             let before = out.len();
             match self.reader.read_event_into_async(&mut self.buf).await {
@@ -1089,6 +1106,7 @@ mod tests {
             logo_override: false,
             kind: PersistedEpgSourceKind::Xmltv,
             source_idx: 0,
+            ..PersistedEpgSource::default()
         };
 
         let hooks = GuideHooks { loaded: false, transform: true, early_match: false };

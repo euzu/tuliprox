@@ -10,7 +10,10 @@ use crate::{
         model::{check_scan_cancelled, AppState},
     },
     model::{ConfigInput, ConfigTarget, EpgSource, EpgSourceType},
-    processing::{epg::get_input_raw_epg_file_path, parser::ics::parse_ics_file_to_channel},
+    processing::{
+        epg::{get_input_raw_epg_file_path, read_store_max_stops},
+        parser::ics::parse_ics_file_to_channel,
+    },
     repository::{OverrideParseResult, OverrideScope, ParsedOverrideFile},
     utils::file_exists_async,
 };
@@ -246,7 +249,7 @@ pub async fn get_input_epg_status_index(app_state: &Arc<AppState>, input: &Confi
             continue;
         }
 
-        let parsed_res = parse_input_epg_source_file(app_state, &raw_epg_path, epg_source).await;
+        let parsed_res = parse_input_epg_source_file(app_state, input, &storage_dir, &raw_epg_path, epg_source).await;
         match parsed_res {
             Ok(parsed) => {
                 let idx = Arc::new(parsed);
@@ -268,9 +271,16 @@ pub async fn get_input_epg_status_index(app_state: &Arc<AppState>, input: &Confi
 
 async fn parse_input_epg_source_file(
     app_state: &Arc<AppState>,
+    input: &ConfigInput,
+    storage_dir: &str,
     raw_epg_path: &Path,
     epg_source: &EpgSource,
 ) -> Result<EpgStatusIndex, TuliproxError> {
+    // The parsed store answers from its headers without reading any programme.
+    if let Some(max_stop) = read_store_max_stops(&app_state.app_config.file_locks, epg_source, input, storage_dir).await
+    {
+        return Ok(EpgStatusIndex::new(max_stop, EpgIdOutputCase::LowercaseAscii));
+    }
     let _cache_lock = app_state.app_config.file_locks.read_lock(raw_epg_path).await;
     match epg_source.source_type {
         EpgSourceType::Xmltv => {

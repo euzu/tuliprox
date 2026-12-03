@@ -98,6 +98,7 @@ mod disk;
 mod filter;
 mod merge;
 mod normalize;
+mod store;
 mod xml;
 
 pub use disk::{DiskEpgSource, EpgDiskChannelKey};
@@ -111,4 +112,5 @@ pub use merge::{
 pub use normalize::normalize_channel_name;
 #[cfg(test)]
 use normalize::strip_markers;
+pub use store::{build_epg_store_candidate, EpgIngestDocument, EpgIngestWindow};
 pub use xml::parse_tvguide;

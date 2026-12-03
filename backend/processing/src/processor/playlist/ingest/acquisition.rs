@@ -1230,6 +1230,7 @@ mod tests {
                 input_completions: base.input_completions,
                 input_locks: base.input_locks,
                 epg_downloads: base.epg_downloads,
+                epg_refresh_policy: base.epg_refresh_policy,
                 provider_manager: base.provider_manager,
                 metadata_manager: base.metadata_manager,
                 pre_processed_inputs: base.pre_processed_inputs,

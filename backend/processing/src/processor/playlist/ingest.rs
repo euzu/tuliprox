@@ -131,6 +131,8 @@ pub struct PlaylistProcessingContext<E: EventSink, M: MetadataUpdateSink = NoopM
     /// Completed EPG downloads in this run keyed by a hash of source type, configured source URL,
     /// request method, request headers and ICS byte limit; the resolved request target is not part of the key.
     pub epg_downloads: Arc<Mutex<HashMap<Arc<str>, PathBuf>>>,
+    /// Cache and quality policy for EPG source refreshes in this run (a per-input `input_refresh` wins).
+    pub epg_refresh_policy: shared::model::InputRefreshPolicy,
 
     // New field for STRM probes & background updates
     pub provider_manager: Option<Arc<ActiveProviderManager>>,
@@ -177,6 +179,7 @@ impl PlaylistProcessingContext<shared::model::NoopSink> {
             input_completions: Arc::default(),
             input_locks: Arc::default(),
             epg_downloads: Arc::default(),
+            epg_refresh_policy: shared::model::InputRefreshPolicy::NORMAL,
             provider_manager: None,
             metadata_manager: None,
             pre_processed_inputs: None,

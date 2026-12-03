@@ -114,8 +114,9 @@ impl Epg {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub enum PersistedEpgSourceKind {
+    #[default]
     Xmltv,
     Ics {
         channel_id: Arc<str>,
@@ -125,13 +126,18 @@ pub enum PersistedEpgSourceKind {
     },
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct PersistedEpgSource {
+    /// The raw document (the last known good one when the source has a store).
     pub file_path: PathBuf,
     pub priority: i16,
     pub logo_override: bool,
     pub kind: PersistedEpgSourceKind,
     pub source_idx: usize,
+    /// The parse-once store built from `file_path`, when published.
+    pub store_dir: Option<PathBuf>,
+    /// Added to programme start/stop when the source is read.
+    pub time_shift_minutes: i32,
 }
 
 fn filter_channels_and_programmes(channels: &mut Vec<EpgChannel>, programmes: &mut Vec<EpgProgramme>) {

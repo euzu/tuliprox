@@ -1,44 +1,38 @@
 use crate::{metadata_sink::MetadataUpdateSink, parser::xmltv::TVGuide, processor::PlaylistProcessingContext};
+
+mod store_acquire;
+mod store_read;
 use log::{debug, warn};
 use shared::{
-    concat_string,
     error::TuliproxError,
     model::{EventSink, InputFetchMethod, PluginHost},
-    utils::{hash_bytes, hex_encode, sanitize_sensitive_info, short_hash},
+    utils::{hash_bytes, hex_encode, sanitize_sensitive_info},
 };
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::Arc,
 };
+pub use store_acquire::{
+    acquire_epg_store, epg_policy_for_input, epg_source_store_paths, AcquiredEpgStore, EpgStoreOutcome,
+};
+pub use store_read::{read_store_channels, read_store_max_stops};
 use tuliprox_core::{
     model::{ConfigInput, EpgConfig, EpgSource, EpgSourceType, PersistedEpgSource, PersistedEpgSourceKind},
-    utils::{add_prefix_to_filename, prepare_file_path, request},
+    utils::request,
 };
-use tuliprox_repository::get_input_storage_path;
 
+/// Where the raw document of `epg_source` lives: inside the source's store directory.
+///
+/// For a published store this is the last known good document the store was built from.
 pub async fn get_input_raw_epg_file_path(
     epg_source: &EpgSource,
     input: &ConfigInput,
     storage_dir: &str,
 ) -> std::io::Result<PathBuf> {
-    let cache_key = epg_cache_key(epg_source);
-    let file_prefix = short_hash(&cache_key);
-    let suffix = epg_source_cache_suffix(epg_source.source_type);
-    let extension = epg_source_cache_extension(epg_source.source_type);
-
-    if let Some(persist_path) = input.persist.as_deref() {
-        if !persist_path.is_empty() {
-            if let Some(path) = prepare_file_path(input.persist.as_deref(), storage_dir, "").map(|path| {
-                add_prefix_to_filename(&path, concat_string!(&file_prefix, "_epg_").as_str(), Some(extension))
-            }) {
-                return Ok(path);
-            }
-        }
-    }
-
-    let download_path = get_input_storage_path(&input.name, storage_dir).await?;
-    Ok(download_path.join(format!("{file_prefix}{suffix}")))
+    let paths = epg_source_store_paths(epg_source, input, storage_dir).await?;
+    tokio::fs::create_dir_all(&paths.dir).await?;
+    Ok(paths.raw_file(store_acquire::source_extension(epg_source.source_type)))
 }
 
 // Used only by the playlist API's tests, which build EPG cache paths directly.
@@ -49,17 +43,7 @@ pub async fn get_input_raw_xmltv_file_path(
     input: &ConfigInput,
     storage_dir: &str,
 ) -> std::io::Result<PathBuf> {
-    let source = EpgSource {
-        source_type: EpgSourceType::Xmltv,
-        url: url.to_string(),
-        priority: 0,
-        logo_override: false,
-        channel_id: None,
-        channel_title: None,
-        match_names: Vec::new(),
-        ics: None,
-        ..EpgSource::default()
-    };
+    let source = EpgSource { source_type: EpgSourceType::Xmltv, url: url.to_string(), ..EpgSource::default() };
     get_input_raw_epg_file_path(&source, input, storage_dir).await
 }
 
@@ -70,88 +54,6 @@ fn epg_cache_key(epg_source: &EpgSource) -> String {
             format!("ics|{}|{}", epg_source.url, epg_source.channel_id.as_deref().unwrap_or_default())
         }
     }
-}
-
-fn epg_source_cache_suffix(source_type: EpgSourceType) -> &'static str {
-    match source_type {
-        EpgSourceType::Xmltv => "_epg.xml",
-        EpgSourceType::Ics => "_epg.ics",
-    }
-}
-
-fn epg_source_cache_extension(source_type: EpgSourceType) -> &'static str {
-    match source_type {
-        EpgSourceType::Xmltv => "xml",
-        EpgSourceType::Ics => "ics",
-    }
-}
-
-async fn download_epg_file<E: EventSink + Clone + 'static, M: MetadataUpdateSink, P: PluginHost>(
-    epg_source: &EpgSource,
-    ctx: &PlaylistProcessingContext<E, M, P>,
-    input: &ConfigInput,
-    headers: Option<&reqwest::header::HeaderMap>,
-    storage_dir: &str,
-) -> Result<PathBuf, TuliproxError> {
-    debug!("Getting epg file path for url: {}", sanitize_sensitive_info(&epg_source.url));
-    let persist_file_path = get_input_raw_epg_file_path(epg_source, input, storage_dir)
-        .await
-        .map_err(|e| TuliproxError::Io(format!("Could not access epg file download directory: {e}")))?;
-
-    if input.cache_duration_seconds > 0 {
-        let _cache_lock = ctx.config.file_locks.read_lock(&persist_file_path).await;
-        if let Ok(metadata) = tokio::fs::metadata(&persist_file_path).await {
-            if let Ok(modified) = metadata.modified() {
-                if let Ok(elapsed) = std::time::SystemTime::now().duration_since(modified) {
-                    if elapsed.as_secs() < input.cache_duration_seconds {
-                        debug!("Using cached epg file: {}", persist_file_path.display());
-                        return Ok(persist_file_path);
-                    }
-                }
-            }
-        }
-    }
-
-    let download_key = epg_download_key(epg_source, ctx, input, headers);
-    let _download_lock = ctx.get_input_lock(&download_key).await;
-
-    let cached_path = {
-        let downloads = ctx.epg_downloads.lock().await;
-        downloads.get(&download_key).cloned()
-    };
-
-    if let Some(downloaded_path) = cached_path {
-        match link_or_copy_epg_file(&ctx.config.file_locks, &downloaded_path, &persist_file_path).await {
-            Ok(true) => return Ok(persist_file_path),
-            Ok(false) => {}
-            Err(err) => {
-                debug!("Failed to reuse cached epg file for input '{}' ({err}); falling back to download", input.name);
-            }
-        }
-    }
-
-    debug!("Downloading epg for input '{}'", input.name);
-    let max_bytes = epg_download_limit(epg_source);
-    let path = request::get_input_epg_content_as_file(
-        &ctx.config,
-        &ctx.client,
-        input,
-        request::InputEpgFileRequest {
-            headers,
-            storage_dir,
-            url: &epg_source.url,
-            persist_path: &persist_file_path,
-            max_bytes,
-        },
-    )
-    .await?;
-
-    {
-        let mut downloads = ctx.epg_downloads.lock().await;
-        downloads.retain(|k, v| k == &download_key || v != &path);
-        downloads.insert(download_key, path.clone());
-    }
-    Ok(path)
 }
 
 fn push_len_prefixed(buf: &mut Vec<u8>, bytes: &[u8]) {
@@ -315,38 +217,6 @@ fn epg_download_limit(epg_source: &EpgSource) -> Option<u64> {
     }
 }
 
-async fn cleanup_unlisted_epg_files(
-    file_locks: &tuliprox_core::utils::FileLockManager,
-    keep_files: &[PathBuf],
-    suffix: &str,
-) -> std::io::Result<()> {
-    let keep_set: HashSet<&Path> = keep_files.iter().map(PathBuf::as_path).collect();
-    let directories: HashSet<&Path> = keep_files.iter().filter_map(|file| file.parent()).collect();
-
-    for directory in directories {
-        let mut entries = tokio::fs::read_dir(directory).await?;
-        while let Some(entry) = entries.next_entry().await? {
-            let path = entry.path();
-            let suffix_matches =
-                path.file_name().and_then(|name| name.to_str()).is_some_and(|name| name.ends_with(suffix));
-            if keep_set.contains(path.as_path()) || !suffix_matches {
-                continue;
-            }
-
-            let _file_lock = file_locks.write_lock(&path).await;
-            if tokio::fs::metadata(&path).await.is_ok_and(|metadata| metadata.is_file()) {
-                match tokio::fs::remove_file(&path).await {
-                    Ok(()) => log::trace!("Deleted {:?}", path.display()),
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(err) => return Err(err),
-                }
-            }
-        }
-    }
-
-    Ok(())
-}
-
 pub fn epg_source_label(raw_url: &str) -> String {
     if raw_url.eq_ignore_ascii_case("auto") {
         return "auto".to_string();
@@ -382,6 +252,10 @@ enum EpgFetchOutcome {
     Failure { source_idx: usize, label: String, timestamp: u64, error: String },
 }
 
+/// Brings every EPG source of `input` up to date in its store and returns a guide over the stores.
+///
+/// A source whose update fails or is rejected by its quality gate keeps serving its last known good store; the
+/// problem is still reported in the input's status and in the returned errors.
 pub async fn get_xmltv<E: EventSink + Clone + 'static, M: MetadataUpdateSink, P: PluginHost>(
     ctx: &PlaylistProcessingContext<E, M, P>,
     input: &ConfigInput,
@@ -394,20 +268,35 @@ pub async fn get_xmltv<E: EventSink + Clone + 'static, M: MetadataUpdateSink, P:
             persisted_epg_for_maintenance(ctx, input, epg_config, storage_dir).await
         }
         Some(epg_config) => {
+            let policy = epg_policy_for_input(ctx, input);
             let mut errors = vec![];
-            let mut file_paths = vec![];
-            let mut stored_file_paths = vec![];
+            let mut sources = vec![];
+            let mut kept_input_stores = vec![];
             let mut fetch_outcomes = Vec::with_capacity(epg_config.sources.len());
 
             for (source_idx, epg_source) in epg_config.sources.iter().enumerate() {
                 let label = epg_source_label(&epg_source.url);
                 let now = shared::utils::current_time_secs();
-                match download_epg_file(epg_source, ctx, input, headers, storage_dir).await {
-                    Ok(file_path) => {
-                        fetch_outcomes.push(EpgFetchOutcome::Success { source_idx, label, timestamp: now });
-                        stored_file_paths.push(file_path.clone());
-                        match persisted_source_from_config(epg_source, source_idx, file_path) {
-                            Ok(persisted) => file_paths.push(persisted),
+                match acquire_epg_store(epg_source, ctx, input, headers, storage_dir, policy).await {
+                    Ok(acquired) => {
+                        if !epg_source.origin.is_shared() {
+                            kept_input_stores.push(acquired.paths.dir.clone());
+                        }
+                        match acquired.outcome.warning() {
+                            Some(warning) => {
+                                let short = sanitize_sensitive_info(&warning).chars().take(200).collect::<String>();
+                                fetch_outcomes.push(EpgFetchOutcome::Failure {
+                                    source_idx,
+                                    label,
+                                    timestamp: now,
+                                    error: short,
+                                });
+                                errors.push(TuliproxError::ConfigEpg(warning));
+                            }
+                            None => fetch_outcomes.push(EpgFetchOutcome::Success { source_idx, label, timestamp: now }),
+                        }
+                        match persisted_source_from_config(epg_source, source_idx, &acquired) {
+                            Ok(persisted) => sources.push(persisted),
                             Err(err) => errors.push(err),
                         }
                     }
@@ -447,23 +336,59 @@ pub async fn get_xmltv<E: EventSink + Clone + 'static, M: MetadataUpdateSink, P:
             .await;
             drop(input_lock);
 
-            for suffix in ["_epg.xml", "_epg.ics"] {
-                if let Err(err) = cleanup_unlisted_epg_files(&ctx.config.file_locks, &stored_file_paths, suffix).await {
-                    warn!("Failed to clean up stale {suffix} files: {err}");
-                }
+            if let Err(err) =
+                cleanup_input_epg_artifacts(&ctx.config.file_locks, &input_storage, &kept_input_stores).await
+            {
+                warn!("Failed to clean up stale epg files of input {}: {err}", input.name);
             }
 
-            if file_paths.is_empty() {
+            if sources.is_empty() {
                 (None, errors)
             } else {
-                (Some(TVGuide::new(file_paths).with_file_locks(std::sync::Arc::clone(&ctx.config.file_locks))), errors)
+                (Some(TVGuide::new(sources).with_file_locks(Arc::clone(&ctx.config.file_locks))), errors)
             }
         }
     }
 }
 
-/// The EPG files fetched last, without contacting any source and without cleanup:
-/// deleting "unlisted" files here would throw away exactly what maintenance keeps.
+/// Removes the input's EPG artifacts that no current source uses: legacy `*_epg.xml`/`*_epg.ics` files from
+/// before the store layout, and `epg_*` store directories of sources that were removed or changed URL.
+async fn cleanup_input_epg_artifacts(
+    file_locks: &tuliprox_core::utils::FileLockManager,
+    input_storage: &Path,
+    kept_stores: &[PathBuf],
+) -> std::io::Result<()> {
+    let keep: HashSet<&Path> = kept_stores.iter().map(PathBuf::as_path).collect();
+    let mut entries = match tokio::fs::read_dir(input_storage).await {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    while let Some(entry) = entries.next_entry().await? {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else { continue };
+        let file_type = entry.file_type().await?;
+        if file_type.is_file() && (name.ends_with("_epg.xml") || name.ends_with("_epg.ics")) {
+            let _file_lock = file_locks.write_lock(&path).await;
+            match tokio::fs::remove_file(&path).await {
+                Ok(()) => log::trace!("Deleted legacy epg file {}", path.display()),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err),
+            }
+        } else if file_type.is_dir() && name.starts_with("epg_") && !keep.contains(path.as_path()) {
+            let _store_lock = file_locks.write_lock(&path.join(tuliprox_repository::epg_store::EPG_STORE_LOCK)).await;
+            match tokio::fs::remove_dir_all(&path).await {
+                Ok(()) => log::debug!("Deleted unused epg store {}", path.display()),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The stores fetched last, without contacting any source and without cleanup: deleting "unused" stores here
+/// would throw away exactly what maintenance keeps.
 async fn persisted_epg_for_maintenance<E: EventSink + Clone + 'static, M: MetadataUpdateSink, P: PluginHost>(
     ctx: &PlaylistProcessingContext<E, M, P>,
     input: &ConfigInput,
@@ -472,29 +397,32 @@ async fn persisted_epg_for_maintenance<E: EventSink + Clone + 'static, M: Metada
 ) -> (Option<TVGuide>, Vec<TuliproxError>) {
     debug!("Input '{}' is in maintenance; using its persisted epg", input.name);
     let mut errors = vec![];
-    let mut file_paths = vec![];
+    let mut sources = vec![];
     for (source_idx, epg_source) in epg_config.sources.iter().enumerate() {
-        let Ok(path) = get_input_raw_epg_file_path(epg_source, input, storage_dir).await else {
+        let Ok(paths) = epg_source_store_paths(epg_source, input, storage_dir).await else {
             continue;
         };
-        if tokio::fs::metadata(&path).await.is_ok_and(|metadata| metadata.is_file()) {
-            match persisted_source_from_config(epg_source, source_idx, path) {
-                Ok(persisted) => file_paths.push(persisted),
-                Err(err) => errors.push(err),
-            }
+        let raw_file = paths.raw_file(store_acquire::source_extension(epg_source.source_type));
+        if !tokio::fs::metadata(&raw_file).await.is_ok_and(|metadata| metadata.is_file()) {
+            continue;
+        }
+        let acquired = AcquiredEpgStore { paths, raw_file, outcome: EpgStoreOutcome::Fresh };
+        match persisted_source_from_config(epg_source, source_idx, &acquired) {
+            Ok(persisted) => sources.push(persisted),
+            Err(err) => errors.push(err),
         }
     }
-    if file_paths.is_empty() {
+    if sources.is_empty() {
         (None, errors)
     } else {
-        (Some(TVGuide::new(file_paths).with_file_locks(std::sync::Arc::clone(&ctx.config.file_locks))), errors)
+        (Some(TVGuide::new(sources).with_file_locks(Arc::clone(&ctx.config.file_locks))), errors)
     }
 }
 
 fn persisted_source_from_config(
     epg_source: &EpgSource,
     source_idx: usize,
-    file_path: PathBuf,
+    acquired: &AcquiredEpgStore,
 ) -> Result<PersistedEpgSource, TuliproxError> {
     let kind = match epg_source.source_type {
         EpgSourceType::Xmltv => PersistedEpgSourceKind::Xmltv,
@@ -513,11 +441,13 @@ fn persisted_source_from_config(
     };
 
     Ok(PersistedEpgSource {
-        file_path,
+        file_path: acquired.raw_file.clone(),
         priority: epg_source.priority,
         logo_override: epg_source.logo_override,
         kind,
         source_idx,
+        store_dir: acquired.paths.is_published().then(|| acquired.paths.dir.clone()),
+        time_shift_minutes: epg_source.time_shift_minutes,
     })
 }
 
@@ -553,7 +483,7 @@ mod tests {
         )
         .await
         .expect("path");
-        assert!(path.to_string_lossy().ends_with("_epg.xml"));
+        assert!(path.to_string_lossy().ends_with("source.xml"));
     }
 
     #[tokio::test]
@@ -567,7 +497,7 @@ mod tests {
         )
         .await
         .expect("path");
-        assert!(path.to_string_lossy().ends_with("_epg.ics"));
+        assert!(path.to_string_lossy().ends_with("source.ics"));
     }
 
     #[tokio::test]
@@ -592,28 +522,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn epg_cleanup_waits_for_readers_and_only_removes_unlisted_matching_files() {
+    async fn input_cleanup_removes_legacy_files_and_unused_stores_only() {
         let dir = tempdir().expect("temp dir");
-        let keep = dir.path().join("keep_epg.ics");
-        let stale = dir.path().join("stale_epg.ics");
-        let other = dir.path().join("other_epg.xml");
-        tokio::fs::write(&keep, b"keep").await.expect("write kept file");
-        tokio::fs::write(&stale, b"stale").await.expect("write stale file");
-        tokio::fs::write(&other, b"other").await.expect("write non-matching file");
+        let legacy = dir.path().join("ABC_epg.xml");
+        let other = dir.path().join("playlist.db");
+        let kept_store = dir.path().join("epg_kept");
+        let stale_store = dir.path().join("epg_stale");
+        tokio::fs::write(&legacy, b"legacy").await.expect("write legacy file");
+        tokio::fs::write(&other, b"other").await.expect("write other file");
+        tokio::fs::create_dir_all(&kept_store).await.expect("kept store");
+        tokio::fs::create_dir_all(&stale_store).await.expect("stale store");
         let file_locks = FileLockManager::default();
-        let read_guard = file_locks.read_lock(&stale).await;
-        let keep_files = vec![keep.clone()];
-        let cleanup = cleanup_unlisted_epg_files(&file_locks, &keep_files, "_epg.ics");
-        tokio::pin!(cleanup);
-
-        assert!(tokio::time::timeout(std::time::Duration::from_millis(25), cleanup.as_mut()).await.is_err());
-        assert!(stale.exists());
-
-        drop(read_guard);
-        cleanup.await.expect("cleanup after reader release");
-        assert!(keep.exists());
-        assert!(!stale.exists());
+        cleanup_input_epg_artifacts(&file_locks, dir.path(), std::slice::from_ref(&kept_store)).await.expect("cleanup");
+        assert!(!legacy.exists());
         assert!(other.exists());
+        assert!(kept_store.exists());
+        assert!(!stale_store.exists());
     }
 
     #[test]

@@ -746,6 +746,7 @@ async fn series_episode_pipeline_merges_filter_eval_report_into_caller_report() 
             input_completions: Arc::default(),
             input_locks: Arc::default(),
             epg_downloads: Arc::default(),
+            epg_refresh_policy: shared::model::InputRefreshPolicy::NORMAL,
             provider_manager: None,
             metadata_manager: None,
             pre_processed_inputs: None,
@@ -996,6 +997,7 @@ fn managed_epg_test_ctx<P: PluginHost>(
         input_completions: Arc::default(),
         input_locks: Arc::default(),
         epg_downloads: Arc::default(),
+        epg_refresh_policy: shared::model::InputRefreshPolicy::NORMAL,
         provider_manager: None,
         metadata_manager: None,
         pre_processed_inputs: None,
@@ -1110,6 +1112,7 @@ fn xmltv_guide(
         logo_override: false,
         kind: tuliprox_core::model::PersistedEpgSourceKind::Xmltv,
         source_idx: 0,
+        ..tuliprox_core::model::PersistedEpgSource::default()
     }]);
     (epg_cfg, guide)
 }

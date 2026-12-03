@@ -72,6 +72,7 @@ pub(super) fn processing_context(
         input_completions: Arc::new(Mutex::new(HashMap::new())),
         input_locks: Arc::new(Mutex::new(HashMap::new())),
         epg_downloads: Arc::default(),
+        epg_refresh_policy: shared::model::InputRefreshPolicy::NORMAL,
         provider_manager: None,
         metadata_manager: None,
         pre_processed_inputs: None,

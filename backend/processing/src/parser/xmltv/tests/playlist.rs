@@ -392,6 +392,7 @@ fn ics_dummy_policy_fills_after_real_programme_merge_without_overwriting_xmltv()
                     }),
                 },
                 source_idx: 1,
+                ..PersistedEpgSource::default()
             },
         ]);
         let mut id_cache = EpgIdCache::new(None);
