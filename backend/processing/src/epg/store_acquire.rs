@@ -145,7 +145,10 @@ pub async fn acquire_epg_store<E: EventSink + Clone + 'static, M: MetadataUpdate
         .await
         .map_err(|err| TuliproxError::Io(format!("Could not access epg store directory: {err}")))?;
     let raw_file = paths.raw_file(source_extension(epg_source.source_type));
-    let store_key: Arc<str> = Arc::from(format!("epg-store:{}", paths.dir.display()));
+    // Keyed by the request too: inputs that share a store directory (one `persist` path) but send different
+    // headers must not reuse each other's refresh.
+    let request_key = epg_download_key(epg_source, ctx, &fetch_input(epg_source, input), headers);
+    let store_key: Arc<str> = Arc::from(format!("epg-store:{}|{request_key}", paths.dir.display()));
 
     // One acquisition per store at a time across the whole process: a playlist update and a standalone EPG
     // update run with separate contexts and permits, so a per-run lock would let both build into the same
@@ -352,7 +355,13 @@ async fn fetch_and_publish<E: EventSink + Clone + 'static, M: MetadataUpdateSink
     if let CandidateDocument::Downloaded { file, download_key } = document_source {
         match file.persist(raw_file) {
             Ok(()) => {
-                ctx.epg_downloads.lock().await.insert(download_key, raw_file.to_path_buf());
+                let mut downloads = ctx.epg_downloads.lock().await;
+                // Every other run entry that pointed at this document (or this store) now names other content.
+                let store_prefix = format!("epg-store:{}|", paths.dir.display());
+                downloads.retain(|key, path| {
+                    key == &download_key || (path.as_path() != raw_file && !key.starts_with(&store_prefix))
+                });
+                downloads.insert(download_key, raw_file.to_path_buf());
             }
             Err(err) => {
                 // Only the plugin-hook path reads the document; it keeps the previous one.

@@ -87,7 +87,9 @@ async fn playlist_update_status_epg_preserves_changes_from_another_process() {
             .unwrap();
     let epg = crate::epg::get_xmltv(&ctx, &input, None, &storage_dir);
     tokio::pin!(epg);
-    assert!(tokio::time::timeout(Duration::from_millis(250), epg.as_mut()).await.is_err());
+    // The fetch now also parses the guide into its store before the status write, so allow more than a
+    // bare file copy; the call must still be blocked on the other process's status lock afterwards.
+    assert!(tokio::time::timeout(Duration::from_secs(3), epg.as_mut()).await.is_err());
     assert!(guide_path.is_file(), "EPG has finished fetching while the other process still holds the status lock");
     assert!(!path.join(input_cache::STATUS_FILE).exists());
     std::fs::write(path.join("release-writer"), b"").unwrap();

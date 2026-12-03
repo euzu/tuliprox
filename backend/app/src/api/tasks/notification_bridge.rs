@@ -713,6 +713,7 @@ mod tests {
                 None,
                 None,
             )),
+            EventMessage::EpgUpdate(shared::model::EpgUpdateSummary::default()),
         ];
         assert_eq!(samples.len(), EventKind::ALL.len(), "add the new variant to this list");
         samples
