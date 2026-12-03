@@ -437,11 +437,14 @@ alias;user2;pass2;http://provider;1;\n";
             let (_dir, app, path) = fixture(batch).await?;
             let observation = banned();
             app.active_provider.observe_account(observation.clone()).ok_or("observation not queued")?;
-            // The renewal takes the file lock first and holds it across its file I/O ...
+            // Hold the file lock while both futures enqueue on the fair RwLock so renewal
+            // deterministically takes the lock first and the queued ban waits behind it.
+            let blocker = app.app_config.file_locks.write_lock(&path).await;
             let mut renewal = Box::pin(renew(&app, &path, batch, "root", ("user", "pass")));
             assert!(futures::poll!(&mut renewal).is_pending());
-            // ... so the queued ban waits for the lock and must notice that it was cleared.
             let mut waiting = Box::pin(persist_observation(&app, &observation));
+            assert!(futures::poll!(&mut waiting).is_pending());
+            drop(blocker);
             assert!(futures::poll!(&mut waiting).is_pending());
             renewal.await?;
             assert!(!waiting.await?, "stale ban was persisted (batch={batch})");
