@@ -3,12 +3,25 @@ use crate::{
     utils::{
         arc_str_null_is_none_serde, arc_str_option_null_if_empty_serde, arc_str_option_serde, arc_str_serde,
         deserialize_as_string_array, deserialize_json_as_opt_string, deserialize_number_from_string,
-        deserialize_number_from_string_or_zero, deserialize_opt_year, serialize_json_as_opt_string,
+        deserialize_number_from_string_or_zero, deserialize_opt_year, serialize_json_as_opt_string, AliasGroup,
     },
 };
 use serde::{ser::SerializeMap, Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 use std::{collections::BTreeMap, fmt, sync::Arc};
+
+const VIDEO_INFO_ALIAS_GROUPS: &[AliasGroup] = &[
+    AliasGroup { canonical: "tmdb_id", aliases: &["tmdb"] },
+    AliasGroup { canonical: "releasedate", aliases: &["release_date", "releaseDate"] },
+];
+
+const SERIES_INFO_ALIAS_GROUPS: &[AliasGroup] = &[
+    AliasGroup { canonical: "tmdb", aliases: &["tmdb_id"] },
+    AliasGroup { canonical: "release_date", aliases: &["releaseDate", "releasedate"] },
+];
+
+const AIR_DATE_ALIAS_GROUPS: &[AliasGroup] =
+    &[AliasGroup { canonical: "air_date", aliases: &["release_date", "releaseDate", "releasedate"] }];
 
 #[derive(Serialize, Deserialize, Debug, Default, Clone, PartialEq)]
 pub struct XtreamLoginInfo {
@@ -54,6 +67,7 @@ pub struct XtreamVideoInfoMovieData {
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(remote = "Self")]
 pub struct XtreamVideoInfoInfo {
     #[serde(default, with = "arc_str_option_serde")]
     pub kinopoisk_url: Option<Arc<str>>,
@@ -121,6 +135,8 @@ pub struct XtreamVideoInfoInfo {
     pub year: Option<u32>,
 }
 
+crate::impl_coalesced_serde!(XtreamVideoInfoInfo, VIDEO_INFO_ALIAS_GROUPS);
+
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct XtreamVideoInfo {
     pub info: XtreamVideoInfoInfo,
@@ -128,6 +144,7 @@ pub struct XtreamVideoInfo {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(remote = "Self")]
 pub struct XtreamSeriesInfoSeason {
     #[serde(default, with = "arc_str_serde")]
     pub air_date: Arc<str>,
@@ -153,7 +170,10 @@ pub struct XtreamSeriesInfoSeason {
     pub duration: Arc<str>,
 }
 
+crate::impl_coalesced_serde!(XtreamSeriesInfoSeason, AIR_DATE_ALIAS_GROUPS);
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(remote = "Self")]
 #[allow(non_snake_case)]
 pub struct XtreamSeriesInfoInfo {
     #[serde(default, with = "arc_str_serde")]
@@ -188,8 +208,11 @@ pub struct XtreamSeriesInfoInfo {
     pub category_id: u32,
 }
 
+crate::impl_coalesced_serde!(XtreamSeriesInfoInfo, SERIES_INFO_ALIAS_GROUPS);
+
 #[allow(non_snake_case)]
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(remote = "Self")]
 pub struct XtreamSeriesInfoEpisodeInfo {
     #[serde(default, with = "arc_str_serde")]
     pub air_date: Arc<str>,
@@ -222,6 +245,8 @@ pub struct XtreamSeriesInfoEpisodeInfo {
     #[serde(default, deserialize_with = "deserialize_number_from_string_or_zero")]
     pub bitrate: u32,
 }
+
+crate::impl_coalesced_serde!(XtreamSeriesInfoEpisodeInfo, AIR_DATE_ALIAS_GROUPS);
 
 // Used for serde_json deserialization, cannot be used with bincode
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -339,7 +364,8 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::XtreamVideoInfo;
+    use super::{XtreamSeriesInfo, XtreamVideoInfo};
+    use crate::model::SeriesStreamProperties;
     use serde_json::json;
 
     #[test]
@@ -361,5 +387,122 @@ mod tests {
         .expect("numeric tmdb_id should deserialize");
 
         assert_eq!(parsed.info.tmdb_id.as_ref(), "1285728");
+    }
+
+    #[test]
+    fn xtream_video_info_accepts_tmdb_and_release_date_variants_with_canonical_precedence() {
+        let variant: XtreamVideoInfo = serde_json::from_value(json!({
+            "info": {
+                "tmdb": 603,
+                "releaseDate": "1999-03-31",
+                "name": "The Matrix"
+            },
+            "movie_data": { "stream_id": 1 }
+        }))
+        .expect("variant vod info deserializes");
+        assert_eq!(variant.info.tmdb_id.as_ref(), "603");
+        assert_eq!(variant.info.releasedate.as_deref(), Some("1999-03-31"));
+
+        let numeric_date: XtreamVideoInfo = serde_json::from_value(json!({
+            "info": {
+                "tmdb_id": "",
+                "tmdb": "604",
+                "releasedate": "   ",
+                "release_date": 2003,
+                "name": "Reloaded"
+            },
+            "movie_data": { "stream_id": 2 }
+        }))
+        .expect("fallback numeric vod info deserializes");
+        assert_eq!(numeric_date.info.tmdb_id.as_ref(), "604");
+        assert_eq!(numeric_date.info.releasedate.as_deref(), Some("2003"));
+
+        let canonical_wins: XtreamVideoInfo = serde_json::from_value(json!({
+            "info": {
+                "tmdb": 999,
+                "tmdb_id": "605",
+                "release_date": "2000-01-01",
+                "releasedate": "2003-11-05",
+                "name": "Revolutions"
+            },
+            "movie_data": { "stream_id": 3 }
+        }))
+        .expect("coexisting vod info deserializes");
+        assert_eq!(canonical_wins.info.tmdb_id.as_ref(), "605");
+        assert_eq!(canonical_wins.info.releasedate.as_deref(), Some("2003-11-05"));
+
+        let serialized = serde_json::to_value(&canonical_wins.info).expect("vod info serializes");
+        assert_eq!(serialized.get("tmdb_id"), Some(&json!("605")));
+        assert_eq!(serialized.get("releasedate"), Some(&json!("2003-11-05")));
+        assert!(serialized.get("tmdb").is_none());
+        assert!(serialized.get("release_date").is_none());
+        assert!(serialized.get("releaseDate").is_none());
+    }
+
+    #[test]
+    fn xtream_series_info_accepts_tmdb_id_and_release_date_variants_across_info_seasons_and_episodes() {
+        let parsed: XtreamSeriesInfo = serde_json::from_value(json!({
+            "seasons": [
+                {
+                    "season_number": 1,
+                    "name": "Season 1",
+                    "releaseDate": "2020-01-01"
+                }
+            ],
+            "info": {
+                "name": "Example Show",
+                "tmdb_id": "1399",
+                "release_date": "",
+                "releaseDate": "2011-04-17"
+            },
+            "episodes": {
+                "1": [
+                    {
+                        "id": 101,
+                        "episode_num": 1,
+                        "season": 1,
+                        "title": "Winter Is Coming",
+                        "container_extension": "mkv",
+                        "info": {
+                            "air_date": "   ",
+                            "releasedate": "2011-04-17"
+                        }
+                    },
+                    {
+                        "id": 102,
+                        "episode_num": 2,
+                        "season": 1,
+                        "title": "The Kingsroad",
+                        "container_extension": "mkv",
+                        "info": {
+                            "releasedate": "2099-01-01",
+                            "air_date": "2011-04-24"
+                        }
+                    }
+                ]
+            }
+        }))
+        .expect("series info with variants deserializes");
+
+        assert_eq!(parsed.info.tmdb, Some(1399));
+        assert_eq!(parsed.info.release_date.as_ref(), "2011-04-17");
+        assert_eq!(parsed.seasons.as_ref().expect("seasons")[0].air_date.as_ref(), "2020-01-01");
+
+        let props = SeriesStreamProperties::from_info_without_existing(&parsed, 77);
+        assert_eq!(props.tmdb, Some(1399));
+        assert_eq!(props.release_date.as_deref(), Some("2011-04-17"));
+
+        let details = props.details.expect("series details");
+        assert_eq!(details.year, Some(2011));
+        assert_eq!(details.seasons.expect("seasons")[0].air_date.as_deref(), Some("2020-01-01"));
+        let episodes = details.episodes.expect("episodes");
+        assert_eq!(episodes[0].release_date.as_ref(), "2011-04-17");
+        assert_eq!(episodes[1].release_date.as_ref(), "2011-04-24");
+
+        let serialized_info = serde_json::to_value(&parsed.info).expect("series info serializes");
+        assert_eq!(serialized_info.get("tmdb"), Some(&json!(1399)));
+        assert_eq!(serialized_info.get("release_date"), Some(&json!("2011-04-17")));
+        assert!(serialized_info.get("tmdb_id").is_none());
+        assert!(serialized_info.get("releaseDate").is_none());
     }
 }

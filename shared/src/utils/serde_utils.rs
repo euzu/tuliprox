@@ -9,11 +9,78 @@ use serde::{
     Deserialize, Deserializer, Serialize, Serializer,
 };
 use serde_json::Value;
-use std::{borrow::Cow, collections::VecDeque, fmt, io, marker::PhantomData, sync::Arc};
+use smallvec::{smallvec, SmallVec};
+use std::{fmt, io, marker::PhantomData, sync::Arc};
+
+const INLINE_MAP_KEY_CAP: usize = 32;
 
 pub struct AliasGroup {
     pub canonical: &'static str,
     pub aliases: &'static [&'static str],
+}
+
+enum MapKey<'de> {
+    Borrowed(&'de str),
+    Inline { buf: [u8; INLINE_MAP_KEY_CAP], len: u8 },
+    Owned(String),
+}
+
+impl MapKey<'_> {
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Borrowed(key) => key,
+            Self::Inline { buf, len } => {
+                let slice = &buf[..usize::from(*len)];
+                std::str::from_utf8(slice).unwrap_or_default()
+            }
+            Self::Owned(key) => key.as_str(),
+        }
+    }
+}
+
+struct MapKeyVisitor;
+
+impl<'de> Visitor<'de> for MapKeyVisitor {
+    type Value = MapKey<'de>;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result { formatter.write_str("a string map key") }
+
+    fn visit_borrowed_str<E>(self, v: &'de str) -> Result<Self::Value, E>
+    where
+        E: Error,
+    {
+        Ok(MapKey::Borrowed(v))
+    }
+
+    fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
+    where
+        E: Error,
+    {
+        if v.len() <= INLINE_MAP_KEY_CAP {
+            if let Ok(len) = u8::try_from(v.len()) {
+                let mut buf = [0u8; INLINE_MAP_KEY_CAP];
+                buf[..v.len()].copy_from_slice(v.as_bytes());
+                return Ok(MapKey::Inline { buf, len });
+            }
+        }
+        Ok(MapKey::Owned(v.to_owned()))
+    }
+
+    fn visit_string<E>(self, v: String) -> Result<Self::Value, E>
+    where
+        E: Error,
+    {
+        Ok(MapKey::Owned(v))
+    }
+}
+
+impl<'de> Deserialize<'de> for MapKey<'de> {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_str(MapKeyVisitor)
+    }
 }
 
 #[macro_export]
@@ -87,35 +154,37 @@ where
 
 #[derive(Default)]
 struct AliasValues {
-    values: Vec<Option<Value>>,
+    values: SmallVec<[Option<Value>; 4]>,
 }
 
 impl AliasValues {
-    fn new(len: usize) -> Self { Self { values: vec![None; len] } }
+    fn new(len: usize) -> Self { Self { values: smallvec![None; len] } }
 
     fn stash(&mut self, index: usize, value: Value) {
         if let Some(slot) = self.values.get_mut(index) {
-            *slot = Some(value);
+            if slot.as_ref().is_none_or(is_missing_alias_value) || !is_missing_alias_value(&value) {
+                *slot = Some(value);
+            }
         }
     }
 
     fn coalesce(&mut self) -> Option<Value> {
-        let mut fallback = None;
+        let mut saw_missing = false;
         for value in self.values.iter_mut().filter_map(Option::take) {
             if is_missing_alias_value(&value) {
-                fallback.get_or_insert(value);
+                saw_missing = true;
             } else {
                 return Some(value);
             }
         }
-        fallback
+        saw_missing.then_some(Value::Null)
     }
 }
 
 fn is_missing_alias_value(value: &Value) -> bool {
     match value {
         Value::Null => true,
-        Value::String(value) => value.is_empty(),
+        Value::String(value) => value.trim().is_empty(),
         _ => false,
     }
 }
@@ -123,8 +192,9 @@ fn is_missing_alias_value(value: &Value) -> bool {
 struct AliasMapAccess<'de, A: MapAccess<'de>> {
     map: A,
     groups: &'static [AliasGroup],
-    values: Vec<AliasValues>,
-    pending: VecDeque<(&'static str, Value)>,
+    values: SmallVec<[AliasValues; 4]>,
+    pending: SmallVec<[(&'static str, Value); 4]>,
+    pending_index: usize,
     current: Option<Value>,
     done: bool,
     _marker: PhantomData<&'de ()>,
@@ -136,7 +206,8 @@ impl<'de, A: MapAccess<'de>> AliasMapAccess<'de, A> {
             map,
             groups,
             values: groups.iter().map(|group| AliasValues::new(1 + group.aliases.len())).collect(),
-            pending: VecDeque::new(),
+            pending: SmallVec::new(),
+            pending_index: 0,
             current: None,
             done: false,
             _marker: PhantomData,
@@ -158,7 +229,7 @@ impl<'de, A: MapAccess<'de>> AliasMapAccess<'de, A> {
     fn finish(&mut self) {
         for (group, values) in self.groups.iter().zip(self.values.iter_mut()) {
             if let Some(value) = values.coalesce() {
-                self.pending.push_back((group.canonical, value));
+                self.pending.push((group.canonical, value));
             }
         }
     }
@@ -167,8 +238,9 @@ impl<'de, A: MapAccess<'de>> AliasMapAccess<'de, A> {
     where
         K: DeserializeSeed<'de>,
     {
-        if let Some((key, value)) = self.pending.pop_front() {
-            self.current = Some(value);
+        if let Some((key, value)) = self.pending.get_mut(self.pending_index) {
+            self.pending_index += 1;
+            self.current = Some(std::mem::take(value));
             seed.deserialize(StrDeserializer::new(key)).map(Some)
         } else {
             Ok(None)
@@ -186,7 +258,7 @@ impl<'de, A: MapAccess<'de>> MapAccess<'de> for AliasMapAccess<'de, A> {
         if self.current.is_some() {
             return Err(<A::Error as Error>::custom("next_key called before next_value"));
         }
-        if !self.pending.is_empty() {
+        if self.pending_index < self.pending.len() {
             return self.next_pending_key(seed);
         }
         if self.done {
@@ -194,21 +266,26 @@ impl<'de, A: MapAccess<'de>> MapAccess<'de> for AliasMapAccess<'de, A> {
         }
 
         loop {
-            let Some(key) = self.map.next_key::<Cow<'de, str>>()? else {
+            let Some(key) = self.map.next_key::<MapKey<'de>>()? else {
                 self.done = true;
                 self.finish();
                 return self.next_pending_key(seed);
             };
 
-            if let Some((group_index, value_index)) = self.field_index(key.as_ref()) {
+            if let Some((group_index, value_index)) = self.field_index(key.as_str()) {
                 let value = self.map.next_value::<Value>()?;
                 self.values[group_index].stash(value_index, value);
                 continue;
             }
 
             return match key {
-                Cow::Borrowed(key) => seed.deserialize(StrDeserializer::new(key)).map(Some),
-                Cow::Owned(key) => seed.deserialize(StringDeserializer::new(key)).map(Some),
+                MapKey::Borrowed(key) => seed.deserialize(StrDeserializer::new(key)).map(Some),
+                MapKey::Inline { ref buf, len } => {
+                    let slice = &buf[..usize::from(len)];
+                    let key = std::str::from_utf8(slice).map_err(Error::custom)?;
+                    seed.deserialize(StrDeserializer::new(key)).map(Some)
+                }
+                MapKey::Owned(key) => seed.deserialize(StringDeserializer::new(key)).map(Some),
             };
         }
     }
@@ -685,6 +762,8 @@ mod tests {
         tmdb: Option<u32>,
         #[serde(default)]
         release_date: Option<String>,
+        #[serde(default)]
+        this_is_a_very_long_passthrough_key_exceeding_32_bytes: Option<String>,
     }
 
     const COALESCE_ALIASES: &[AliasGroup] = &[
@@ -710,9 +789,9 @@ mod tests {
     }
 
     #[test]
-    fn coalescing_falls_back_when_canonical_value_is_null_or_empty() {
+    fn coalescing_falls_back_when_canonical_value_is_null_empty_or_whitespace() {
         let mut deserializer = serde_json::Deserializer::from_str(
-            r#"{"tmdb":null,"tmdb_id":456,"release_date":"","releasedate":"2020-05-01"}"#,
+            r#"{"tmdb":null,"tmdb_id":456,"release_date":"   ","releasedate":"2020-05-01"}"#,
         );
         let value = coalesce_target(&mut deserializer).expect("coalesced decode");
         assert_eq!(value.tmdb, Some(456));
@@ -720,13 +799,30 @@ mod tests {
     }
 
     #[test]
-    fn coalescing_skips_null_alias_before_a_valid_alias() {
+    fn coalescing_skips_null_or_whitespace_alias_before_a_valid_alias() {
         let mut deserializer =
-            serde_json::Deserializer::from_str(r#"{"releaseDate":null,"releasedate":"2020-05-01"}"#);
+            serde_json::Deserializer::from_str(r#"{"releaseDate":" \t ","releasedate":"2020-05-01"}"#);
         let value = coalesce_target(&mut deserializer).expect("coalesced decode");
         assert_eq!(value.release_date.as_deref(), Some("2020-05-01"));
     }
 
+    #[test]
+    fn coalescing_does_not_overwrite_populated_slot_with_duplicate_empty_key() {
+        let mut deserializer =
+            serde_json::Deserializer::from_str(r#"{"releaseDate":"2020-05-01","releaseDate":"","release_date":"   "}"#);
+        let value = coalesce_target(&mut deserializer).expect("coalesced decode");
+        assert_eq!(value.release_date.as_deref(), Some("2020-05-01"));
+    }
+
+    #[test]
+    fn coalescing_streams_from_reader_with_short_and_long_keys() {
+        let payload = br#"{"tmdb_id":789,"releaseDate":"2022-07-01","this_is_a_very_long_passthrough_key_exceeding_32_bytes":"ok"}"#;
+        let mut deserializer = serde_json::Deserializer::from_reader(payload.as_slice());
+        let value = coalesce_target(&mut deserializer).expect("streaming coalesced decode");
+        assert_eq!(value.tmdb, Some(789));
+        assert_eq!(value.release_date.as_deref(), Some("2022-07-01"));
+        assert_eq!(value.this_is_a_very_long_passthrough_key_exceeding_32_bytes.as_deref(), Some("ok"));
+    }
 
     /// The stack buffer must hold every number `serde_json` can render. If a future
     /// `serde_json` bump changes the float formatting, this fails instead of silently

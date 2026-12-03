@@ -118,7 +118,6 @@ pub struct SeriesStreamDetailSeasonProperties {
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
-#[serde(remote = "Self")]
 pub struct SeriesStreamDetailEpisodeProperties {
     #[serde(default, deserialize_with = "deserialize_number_from_string_or_zero")]
     pub id: u32,
@@ -169,8 +168,6 @@ pub struct SeriesStreamDetailEpisodeProperties {
     )]
     pub audio: Option<Arc<str>>,
 }
-
-crate::impl_coalesced_serde!(SeriesStreamDetailEpisodeProperties, SERIES_ALIAS_GROUPS);
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct SeriesStreamDetailProperties {

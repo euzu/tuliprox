@@ -1,6 +1,5 @@
 use crate::model::{AppConfig, ConfigTarget, ProxyUserCredentials, XtreamTargetFlags, XtreamTargetOutput};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use shared::{
     error::TuliproxError,
     model::{
@@ -136,27 +135,6 @@ fn default_container_extensions(app_config: &AppConfig) -> Arc<HashMap<Arc<str>,
         }
     }
     Arc::new(configured)
-}
-
-pub fn normalize_release_date(document: &mut serde_json::Map<String, Value>) {
-    // Find the first non-empty release date key
-    let date_value = document
-        .get("release_date")
-        .or_else(|| document.get("releaseDate"))
-        .or_else(|| document.get("releasedate"))
-        .filter(|v| v.as_str().is_some_and(|s| !s.is_empty()))
-        .cloned();
-
-    // Remove unused keys (optional)
-    document.remove("releaseDate");
-    document.remove("releasedate");
-
-    // Insert the normalized release date or null if not found
-    if let Some(date) = date_value {
-        document.insert("release_date".to_string(), date);
-    } else {
-        document.insert("release_date".to_string(), Value::Null);
-    }
 }
 
 #[derive(Deserialize, Serialize, Clone)]
@@ -384,28 +362,5 @@ mod tests {
                 .expect("mapping options");
 
         assert!(options.default_container_extensions.is_empty());
-    }
-
-    #[test]
-    fn normalize_release_date_folds_camel_and_lowercase_keys() {
-        let mut camel = serde_json::json!({ "releaseDate": "1960-12-09" })
-            .as_object()
-            .expect("object")
-            .clone();
-        super::normalize_release_date(&mut camel);
-        assert_eq!(camel.get("release_date").and_then(|v| v.as_str()), Some("1960-12-09"));
-        assert!(camel.get("releaseDate").is_none(), "camel key must be folded away");
-
-        let mut lower = serde_json::json!({ "releasedate": "1961-01-01" })
-            .as_object()
-            .expect("object")
-            .clone();
-        super::normalize_release_date(&mut lower);
-        assert_eq!(lower.get("release_date").and_then(|v| v.as_str()), Some("1961-01-01"));
-
-        // An empty value must not win over a missing date.
-        let mut empty = serde_json::json!({ "releaseDate": "" }).as_object().expect("object").clone();
-        super::normalize_release_date(&mut empty);
-        assert_eq!(empty.get("release_date"), Some(&serde_json::Value::Null));
     }
 }
