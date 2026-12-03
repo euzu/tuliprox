@@ -27,6 +27,8 @@ pub enum Error {
     UnknownLeague(String),
     /// The request or its JSON failed.
     Http(client::Error),
+    /// The races payload lacked a valid `MRData.RaceTable.Races` array.
+    InvalidPayload(String),
 }
 
 impl std::fmt::Display for Error {
@@ -36,6 +38,7 @@ impl std::fmt::Display for Error {
                 write!(f, "unknown league `{code}`: it has no jolpica entry in the built-in league table")
             }
             Self::Http(err) => err.fmt(f),
+            Self::InvalidPayload(message) => write!(f, "invalid jolpica races payload: {message}"),
         }
     }
 }
@@ -65,11 +68,12 @@ impl From<Error> for String {
 /// Outcome of enriching one race weekend against Jolpica-F1 session endpoints.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EnrichOutcome {
-    /// Every due endpoint ran without hitting the run deadline or a race-results failure.
+    /// Every due endpoint ran with classifications present and without hitting the run deadline.
     Complete,
-    /// Enrichment finished without race classification (fetching race results
-    /// failed or returned no results yet); the event keeps its calendar-derived
-    /// status while callers must treat its days as unsettled for cache TTLs.
+    /// Enrichment finished with at least one due session classification still
+    /// missing (qualifying, sprint, or race results failed or returned empty);
+    /// valid Grand Prix classifications and the event's calendar-derived status
+    /// are preserved while callers must treat its days as unsettled for cache TTLs.
     ResultsFailed,
     /// Stopped before a due endpoint because the run deadline was reached.
     StoppedAtBudget,
@@ -89,7 +93,7 @@ impl Provider {
     pub fn season(&self, league: &str, season: i32, now_unix: i64) -> Result<Vec<RaceEntry>, Error> {
         let (code, sport) = resolve_league(league)?;
         let payload = self.client.races(season)?;
-        Ok(parse::races(&payload, code, sport, now_unix))
+        parse::races(&payload, code, sport, now_unix).map_err(|msg| Error::InvalidPayload(msg.to_string()))
     }
 
     /// Enriches one race weekend with qualifying, sprint, race results, or a
@@ -103,8 +107,9 @@ impl Provider {
     /// pre-race grid roster, or `driverstandings.json` is fetched at most once
     /// per season via `season_roster`. Backoff errors abort immediately;
     /// non-backoff session or roster failures are logged and leave the calendar
-    /// event usable, and missing or failed race results return
-    /// [`EnrichOutcome::ResultsFailed`] so callers avoid long settled cache TTLs.
+    /// event usable, and missing or failed classifications on any due session
+    /// endpoint return [`EnrichOutcome::ResultsFailed`] so callers avoid long
+    /// settled cache TTLs.
     pub fn enrich_race(
         &self,
         entry: &mut RaceEntry,
@@ -123,6 +128,8 @@ impl Provider {
         season_roster: &mut Option<Option<Vec<RacingResult>>>,
         mut now_fn: impl FnMut() -> i64,
     ) -> Result<EnrichOutcome, Error> {
+        let mut results_failed = false;
+
         if session_started(&entry.event, "qualifying", now_unix) {
             if now_fn() >= deadline {
                 return Ok(EnrichOutcome::StoppedAtBudget);
@@ -132,6 +139,7 @@ impl Provider {
                 Err(err) if err.backoff_until().is_some() => return Err(err.into()),
                 Err(err) => warn!("jolpica qualifying {} round {} failed: {err}", entry.season, entry.round),
             }
+            results_failed |= !session_has_results(&entry.event, "qualifying");
         }
 
         if entry.has_sprint && session_started(&entry.event, "sprint", now_unix) {
@@ -143,9 +151,9 @@ impl Provider {
                 Err(err) if err.backoff_until().is_some() => return Err(err.into()),
                 Err(err) => warn!("jolpica sprint {} round {} failed: {err}", entry.season, entry.round),
             }
+            results_failed |= !session_has_results(&entry.event, "sprint");
         }
 
-        let mut results_failed = false;
         if session_started(&entry.event, "race", now_unix) {
             if now_fn() >= deadline {
                 return Ok(EnrichOutcome::StoppedAtBudget);
@@ -198,7 +206,11 @@ fn session_results<'a>(event: &'a Event, code: &str) -> Option<&'a [RacingResult
     event.sessions.iter().find(|session| session.code == code).map(|session| session.results.as_slice())
 }
 
-fn race_has_results(event: &Event) -> bool { session_results(event, "race").is_some_and(|results| !results.is_empty()) }
+fn session_has_results(event: &Event, code: &str) -> bool {
+    session_results(event, code).is_some_and(|results| !results.is_empty())
+}
+
+fn race_has_results(event: &Event) -> bool { session_has_results(event, "race") }
 
 fn resolve_league(league: &str) -> Result<(&'static str, &'static str), Error> {
     let trimmed = league.trim();
@@ -237,6 +249,17 @@ mod tests {
         let races = provider.season("F1-JOLPICA", 2026, 0).expect("season parses");
         assert_eq!(races.len(), 3);
         assert_eq!(races[0].event.league, "f1-jolpica");
+
+        mock::http_respond(http::Method::Get, &format!("{BASE}/2026/races.json"), 200, r#"{"MRData":{}}"#);
+        assert!(matches!(provider.season("f1-jolpica", 2026, 0), Err(Error::InvalidPayload(_))));
+
+        mock::http_respond(
+            http::Method::Get,
+            &format!("{BASE}/2026/races.json"),
+            200,
+            r#"{"MRData":{"RaceTable":{"Races":[]}}}"#,
+        );
+        assert_eq!(provider.season("f1-jolpica", 2026, 0), Ok(Vec::new()));
     }
 
     #[test]
@@ -460,5 +483,52 @@ mod tests {
                 format!("{BASE}/2026/2/results.json"),
             ]
         );
+    }
+
+    #[test]
+    fn enrich_race_keeps_missing_qualifying_or_sprint_retryable_while_preserving_gp_results() {
+        let provider = Provider::new(BASE);
+
+        // Missing qualifying classification + valid GP results -> ResultsFailed with GP results intact.
+        mock::reset();
+        let after_r1 = time::rfc3339_unix("2026-03-09T12:00:00Z").unwrap();
+        mock::set_now(after_r1);
+        mock::http_respond(http::Method::Get, &format!("{BASE}/2026/races.json"), 200, RACES_2026);
+        mock::http_respond(http::Method::Get, &format!("{BASE}/2026/1/qualifying.json"), 404, "");
+        mock::http_respond(http::Method::Get, &format!("{BASE}/2026/1/results.json"), 200, RESULTS_1);
+
+        let mut races = provider.season("f1-jolpica", 2026, after_r1).expect("season");
+        let mut roster_cache = None;
+        assert_eq!(
+            provider.enrich_race(&mut races[0], after_r1, i64::MAX, &mut roster_cache),
+            Ok(EnrichOutcome::ResultsFailed)
+        );
+        assert_eq!(races[0].event.status.state, StatusState::Final);
+        assert_eq!(races[0].event.race_laps, Some(58));
+        assert!(races[0].event.sessions.iter().find(|s| s.code == "race").unwrap().results[0].position.is_some());
+
+        // Missing sprint classification (empty 200) + valid GP results -> ResultsFailed with GP results intact.
+        mock::reset();
+        let after_r2 = time::rfc3339_unix("2026-03-16T12:00:00Z").unwrap();
+        mock::set_now(after_r2);
+        mock::http_respond(http::Method::Get, &format!("{BASE}/2026/races.json"), 200, RACES_2026);
+        mock::http_respond(http::Method::Get, &format!("{BASE}/2026/2/qualifying.json"), 200, QUALIFYING_1);
+        mock::http_respond(
+            http::Method::Get,
+            &format!("{BASE}/2026/2/sprint.json"),
+            200,
+            r#"{"MRData":{"RaceTable":{"Races":[]}}}"#,
+        );
+        mock::http_respond(http::Method::Get, &format!("{BASE}/2026/2/results.json"), 200, RESULTS_1);
+
+        let mut races = provider.season("f1-jolpica", 2026, after_r2).expect("season");
+        let mut roster_cache = None;
+        assert_eq!(
+            provider.enrich_race(&mut races[1], after_r2, i64::MAX, &mut roster_cache),
+            Ok(EnrichOutcome::ResultsFailed)
+        );
+        assert_eq!(races[1].event.status.state, StatusState::Final);
+        assert_eq!(races[1].event.race_laps, Some(58));
+        assert!(races[1].event.sessions.iter().find(|s| s.code == "race").unwrap().results[0].position.is_some());
     }
 }

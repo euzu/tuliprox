@@ -34,16 +34,19 @@ pub struct RaceEntry {
 
 /// Every race weekend of a `<season>/races.json` payload, in payload order and
 /// deduplicated by event id.
-#[must_use]
-pub fn races(payload: &Value, league: &str, sport: &str, now_unix: i64) -> Vec<RaceEntry> {
+///
+/// Returns an error when `MRData.RaceTable.Races` is absent or not an array;
+/// a valid empty array returns `Ok(Vec::new())`.
+pub fn races(payload: &Value, league: &str, sport: &str, now_unix: i64) -> Result<Vec<RaceEntry>, &'static str> {
     let Some(list) = payload.pointer("/MRData/RaceTable/Races").and_then(Value::as_array) else {
-        return Vec::new();
+        return Err("missing or non-array MRData.RaceTable.Races");
     };
     let mut seen = HashSet::new();
-    list.iter()
+    Ok(list
+        .iter()
         .filter_map(|entry| race(entry, league, sport, now_unix))
         .filter(|entry| seen.insert(entry.event.id.clone()))
-        .collect()
+        .collect())
 }
 
 /// One race object from `RaceTable.Races`, or `None` when required fields are
@@ -378,7 +381,7 @@ mod tests {
         let payload: Value = serde_json::from_str(RACES_2026).expect("fixture parses");
         // Between Australian GP (2026-03-08) and Chinese GP (2026-03-15): 2026-03-10T12:00:00Z.
         let now = time::rfc3339_unix("2026-03-10T12:00:00Z").unwrap();
-        let parsed = races(&payload, "f1-jolpica", "racing", now);
+        let parsed = races(&payload, "f1-jolpica", "racing", now).expect("fixture parses");
         assert_eq!(parsed.len(), 3);
 
         let r1 = &parsed[0];
@@ -421,7 +424,7 @@ mod tests {
         let sprint_doc: Value = serde_json::from_str(SPRINT_2).expect("sprint");
         let standings_doc: Value = serde_json::from_str(STANDINGS_2026).expect("standings");
 
-        let mut parsed = races(&races_doc, "f1-jolpica", "racing", 0);
+        let mut parsed = races(&races_doc, "f1-jolpica", "racing", 0).expect("fixture parses");
         let r1 = &mut parsed[0].event;
         assert_eq!(r1.status.state, StatusState::Scheduled);
 
@@ -490,7 +493,7 @@ mod tests {
                 }
             }
         });
-        let parsed = races(&payload, "f1-jolpica", "racing", 0);
+        let parsed = races(&payload, "f1-jolpica", "racing", 0).expect("fixture parses");
         assert_eq!(parsed.len(), 1);
         assert!(parsed[0].event.time_tbd);
         assert_eq!(parsed[0].event.start_unix, time::rfc3339_unix("2026-05-03T12:00:00Z").unwrap());
@@ -498,5 +501,14 @@ mod tests {
         assert_eq!(laps, Some(57));
         assert_eq!(res[0].grid_position, None);
         assert!(res[0].fastest_lap);
+    }
+
+    #[test]
+    fn races_rejects_missing_or_non_array_and_accepts_empty_array() {
+        assert!(races(&json!({}), "f1-jolpica", "racing", 0).is_err());
+        assert!(races(&json!({"MRData": {"RaceTable": {}}}), "f1-jolpica", "racing", 0).is_err());
+        assert!(races(&json!({"MRData": {"RaceTable": {"Races": null}}}), "f1-jolpica", "racing", 0).is_err());
+        assert!(races(&json!({"MRData": {"RaceTable": {"Races": {}}}}), "f1-jolpica", "racing", 0).is_err());
+        assert_eq!(races(&json!({"MRData": {"RaceTable": {"Races": []}}}), "f1-jolpica", "racing", 0), Ok(Vec::new()));
     }
 }
