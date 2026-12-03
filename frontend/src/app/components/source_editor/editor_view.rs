@@ -498,6 +498,28 @@ fn output_has_target_curation(state: &EditorState, output_id: BlockId) -> bool {
     })
 }
 
+/// Points every input link named `old_name` at `new_name`, keeping the link's overrides and position.
+fn rename_epg_source_links(editor_state: &mut EditorState, old_name: &str, new_name: &str) {
+    for block in &mut editor_state.blocks {
+        let BlockInstance::Input(input) = &block.instance else { continue };
+        let Some(entries) = input.epg.as_ref().and_then(|epg| epg.sources.as_ref()) else { continue };
+        if !entries.iter().any(|entry| entry.link_name().is_some_and(|name| name.trim() == old_name)) {
+            continue;
+        }
+        let mut updated = input.as_ref().clone();
+        if let Some(entries) = updated.epg.as_mut().and_then(|epg| epg.sources.as_mut()) {
+            for entry in entries.iter_mut() {
+                match entry {
+                    EpgSourceEntryDto::Shorthand(name) if name.trim() == old_name => *name = new_name.into(),
+                    EpgSourceEntryDto::Link(link) if link.source.trim() == old_name => link.source = new_name.into(),
+                    _ => {}
+                }
+            }
+        }
+        block.instance = BlockInstance::Input(Rc::new(updated));
+    }
+}
+
 /// Rewrites each input's `epg.sources` links from the EPG source wires drawn into it.
 ///
 /// Inline legacy entries are kept as they are. A link that still has its wire keeps its per-input overrides and
@@ -2256,6 +2278,16 @@ pub fn SourceEditor(props: &SourceEditorProps) -> Html {
                 return;
             }
             let mut editor_state = editor_state_ref.borrow_mut();
+            // Renaming an EPG source renames the links pointing at it, so per-input overrides survive.
+            if let BlockInstance::EpgSource(renamed) = &instance {
+                let old_name = editor_state.get_block(block_id).and_then(|block| match &block.instance {
+                    BlockInstance::EpgSource(source) => Some(source.name.trim().to_string()),
+                    _ => None,
+                });
+                if let Some(old_name) = old_name.filter(|old| !old.is_empty() && old != renamed.name.trim()) {
+                    rename_epg_source_links(&mut editor_state, &old_name, renamed.name.trim());
+                }
+            }
             if let Some(block) = editor_state.get_block_mut(block_id) {
                 block.instance = match instance {
                     BlockInstance::Input(input_cfg) => {

@@ -509,6 +509,9 @@ pub fn ConfigInputView(props: &ConfigInputViewProps) -> Html {
     // Links to top-level `epg_sources`; kept as loaded and written back on save. They are edited by wiring EPG
     // source blocks to the input in the graph.
     let epg_links_state = use_state(Vec::<EpgSourceEntryDto>::new);
+    // Whether each loaded `epg.sources` entry was a link (`true`) or inline (`false`), to write them back in the
+    // same interleaved order.
+    let epg_entry_order_state = use_state(Vec::<bool>::new);
     // Provider-derived EPG (`epg.auto`), Xtream inputs only.
     let epg_auto_state = use_state(|| None::<InputAutoEpgDto>);
     let aliases_state = use_state(Vec::<ConfigInputAliasDto>::new);
@@ -534,6 +537,7 @@ pub fn ConfigInputView(props: &ConfigInputViewProps) -> Html {
         let epg_sources_state = epg_sources_state.clone();
         let epg_links_state = epg_links_state.clone();
         let epg_auto_state = epg_auto_state.clone();
+        let epg_entry_order_state = epg_entry_order_state.clone();
         let epg_smart_match_state = epg_smart_match_state.clone();
         let aliases_state = aliases_state.clone();
         let headers_state = headers_state.clone();
@@ -577,6 +581,14 @@ pub fn ConfigInputView(props: &ConfigInputViewProps) -> Html {
                         .collect(),
                 );
                 epg_auto_state.set(input.epg.as_ref().and_then(|epg| epg.auto.clone()));
+                epg_entry_order_state.set(
+                    input
+                        .epg
+                        .iter()
+                        .flat_map(|epg| epg.sources.iter().flatten())
+                        .map(|entry| entry.link_name().is_some())
+                        .collect(),
+                );
 
                 // Load EPG smart match
                 epg_smart_match_state.set(input.epg.as_ref().and_then(|epg| epg.smart_match.clone()));
@@ -615,6 +627,7 @@ pub fn ConfigInputView(props: &ConfigInputViewProps) -> Html {
                 epg_sources_state.set(Vec::new());
                 epg_links_state.set(Vec::new());
                 epg_auto_state.set(None);
+                epg_entry_order_state.set(Vec::new());
                 epg_smart_match_state.set(None);
                 aliases_state.set(Vec::new());
                 providers_state.set(Vec::new());
@@ -1395,6 +1408,7 @@ pub fn ConfigInputView(props: &ConfigInputViewProps) -> Html {
         let epg_sources_state = epg_sources_state.clone();
         let epg_links_state = epg_links_state.clone();
         let epg_auto_state = epg_auto_state.clone();
+        let epg_entry_order_state = epg_entry_order_state.clone();
         let epg_smart_match_state = epg_smart_match_state.clone();
         let aliases_state = aliases_state.clone();
         let providers_state = providers_state.clone();
@@ -1424,11 +1438,11 @@ pub fn ConfigInputView(props: &ConfigInputViewProps) -> Html {
             input.headers = (*headers_state).clone();
 
             // Handle EPG: update sources and smart_match
-            let epg_sources: Vec<EpgSourceEntryDto> = (*epg_links_state)
-                .iter()
-                .cloned()
-                .chain(epg_sources_state.iter().cloned().map(EpgSourceEntryDto::from))
-                .collect();
+            let epg_sources = interleave_epg_entries(
+                &epg_entry_order_state,
+                epg_links_state.iter().cloned(),
+                epg_sources_state.iter().cloned().map(EpgSourceEntryDto::from),
+            );
             let smart_match = (*epg_smart_match_state).clone();
             let sources_opt = if epg_sources.is_empty() { None } else { Some(epg_sources) };
             let auto = if input.input_type.is_xtream() { (*epg_auto_state).clone() } else { None };
@@ -1596,6 +1610,24 @@ pub fn ConfigInputView(props: &ConfigInputViewProps) -> Html {
         </div>
         </div>
     }
+}
+
+/// Rebuilds `epg.sources` in the loaded link/inline order (the order breaks priority ties in the guide merge).
+/// Inline entries added in the form go after the existing ones; links are not edited here.
+fn interleave_epg_entries(
+    order: &[bool],
+    links: impl Iterator<Item = EpgSourceEntryDto>,
+    inline: impl Iterator<Item = EpgSourceEntryDto>,
+) -> Vec<EpgSourceEntryDto> {
+    let (mut links, mut inline) = (links, inline);
+    let mut entries = Vec::new();
+    for is_link in order {
+        let next = if *is_link { links.next() } else { inline.next() };
+        entries.extend(next);
+    }
+    entries.extend(inline);
+    entries.extend(links);
+    entries
 }
 
 #[cfg(test)]
@@ -1876,5 +1908,19 @@ mod browser_tests {
         settle_render().await;
         root.remove();
         Ok(())
+    }
+
+    #[test]
+    fn epg_entries_keep_their_loaded_interleaving() {
+        use super::interleave_epg_entries;
+        use shared::model::{EpgSourceDto, EpgSourceEntryDto};
+        let inline = |url: &str| EpgSourceEntryDto::from(EpgSourceDto { url: url.into(), ..EpgSourceDto::default() });
+        let link = |name: &str| EpgSourceEntryDto::Shorthand(name.into());
+        let entries = interleave_epg_entries(
+            &[false, true, false],
+            vec![link("b")].into_iter(),
+            vec![inline("a"), inline("c"), inline("new")].into_iter(),
+        );
+        assert_eq!(entries, vec![inline("a"), link("b"), inline("c"), inline("new")]);
     }
 }
