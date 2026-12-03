@@ -503,6 +503,38 @@ fn check_unique_member_names(inputs: &[ConfigInput]) -> Result<(), TuliproxError
 }
 
 impl SourcesConfig {
+    /// The top-level `epg_sources` entries linked by at least one enabled input, by name.
+    ///
+    /// An entry no input links is never fetched, so it is not part of the runtime set.
+    pub fn shared_epg_sources(&self) -> Vec<crate::model::ConfigEpgSource> {
+        let mut seen = HashSet::new();
+        let mut result = Vec::new();
+        for input in self.inputs.iter().filter(|input| input.enabled) {
+            let Some(epg) = input.epg.as_ref() else { continue };
+            for dto in &epg.linked_shared_sources {
+                if seen.insert(Arc::clone(&dto.name)) {
+                    result.push(crate::model::ConfigEpgSource::from(dto));
+                }
+            }
+        }
+        result
+    }
+
+    /// Inputs whose resolved EPG includes the shared source called `name`.
+    pub fn inputs_linking_epg_source(&self, name: &str) -> Vec<Arc<ConfigInput>> {
+        self.inputs
+            .iter()
+            .filter(|input| {
+                input.epg.as_ref().is_some_and(|epg| {
+                    epg.sources.iter().any(|source| source.origin.shared_name().is_some_and(|n| n.as_ref() == name))
+                })
+            })
+            .cloned()
+            .collect()
+    }
+}
+
+impl SourcesConfig {
     /// Identity used to resolve an ID-scoped update against the loaded sources.
     #[must_use]
     pub fn playlist_update_scope(&self) -> PlaylistUpdateScopeDto {
