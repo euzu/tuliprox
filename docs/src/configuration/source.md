@@ -497,8 +497,72 @@ Tuliprox aggregates all configured EPG sources and assigns EPG data based on pri
 From each XMLTV `<programme>`, Tuliprox keeps `title`, the first `sub-title`, `desc`, `category` (with `lang`),
 `icon`, every `episode-num` and the `live`, `new` and `previously-shown` flags. The `xmltv.php` output writes them
 back under the same programme. `episode-num` elements keep their `system` attribute and text unchanged and in source
-order (for example `xmltv_ns`, `onscreen` or `themoviedb.org`); Tuliprox does not interpret them. Other programme
-elements are not passed through.
+order (for example `xmltv_ns`, `onscreen` or `themoviedb.org`). Other programme elements are not passed through.
+
+#### Use the VOD catalogue as an Xtream archive
+
+A test channel can play a still image live and offer films from the same target for replay. Add its guide ID
+and archive window (days) to the target in `source.yml`:
+
+```yaml
+sources:
+  - inputs: [festival-live, movies]
+    targets:
+      - name: festival
+        filter: 'Group ~ ".*"'
+        output: [{ type: xtream }]
+        options:
+          epg_output:
+            vod_catchup:
+              cine-plus-festival.test: 7
+```
+
+`festival-live` is an ordinary live input: set its M3U `tvg-id` to `cine-plus-festival.test`, give it a playable live
+URL, and set `epg.sources[].url` to the XMLTV file. `movies` can be a [local library](local-library.md) or an existing
+VOD input. Use the published guide ID as the key. Empty IDs and IDs with surrounding whitespace are rejected.
+With `lowercase_ids: true`, write ASCII letters in lowercase. With `adopt_guide_id_case: false`, a playlist ID of
+`festival.mix` still matches a guide key of `Festival.Mix`; neither output changes spelling. In this mode, do not
+configure two keys differing only in ASCII case: the playlist alias would be ambiguous.
+Adding a live channel to the target's `favourites` does not require a second
+`vod_catchup` entry: the favourite has its own stream ID and bouquet visibility but uses the same guide.
+
+On a mixed target with VOD catch-up, `/xmltv.php` serves the Xtream guide by default, regardless of output order.
+M3U downloads include `output=m3u` in `url-tvg` and `x-tvg-url` to keep the provider's `catchup-id` values. If you
+enter the guide URL into an M3U player by hand, append `&output=m3u` to the URL with your credentials.
+The `output` query parameter selects `m3u` or `xtream`. If the selected view has no published guide, the endpoint
+returns an empty guide instead of switching views. On targets without VOD catch-up, a request with no selector
+still uses the first published guide.
+
+On a target refresh, `<episode-num system="themoviedb.org">movie/1356670</episode-num>` matches a movie whose
+catalogue TMDB ID is `1356670`. No TMDB API call or title search is involved. A programme without a movie ID
+does not inherit one from a film scheduled at the same time. If several editions match, replay uses the first in
+playlist order whose input still supplies VOD and that passes the user's bouquet and content filter. Unmatched
+programmes stay in the guide. `get_live_streams` advertises an archive when at least one airing is playable for the
+user. `get_simple_data_table` sets `has_archive: 1` only for ended, in-window airings when the user can access both the
+live channel and its matched movie. If none are playable, the table starts at the current programme. The Xtream
+XMLTV feed marks playable airings with `catchup-id` set to their start timestamp. Both `/timeshift/...` and `timeshift.php`
+play the complete movie from its beginning. A channel configured for VOD replay does not fall back to the provider
+archive if the local guide or replay is unavailable. For a failover group whose live playlist row cannot be read, a
+request whose published guide ID is overridden to a `vod_catchup` ID still falls back to the provider archive when
+the requested member (for a group or alias request: every member) does not carry that ID. Live playback is unchanged.
+
+Use the table's `start_timestamp` or the XMLTV `catchup-id` for replay: both give the original start in Unix seconds
+(UTC). The table's text `start` uses the user's EPG display time. A minute-only key prefers a programme starting in
+that minute over one already in progress. Use the epoch if programmes start at different seconds in the same minute
+or the clock repeats an hour. If the same start resolves to different visible editions, neither gets a replay marker.
+`epg_request_timeshift` still adjusts provider requests, not local replays.
+
+A live-only refresh can keep a previously published movie catalogue. If you remove a movie input from the target,
+disable it, or set `skip_vod: true`, its films disappear from `get_vod_streams`. Categories with no remaining
+visible movies disappear from `get_vod_categories` when the input is disabled or skipped, or when no movie input
+remains. After you remove one of several movie inputs, unfiltered users still see the emptied categories until the
+next refresh. A saved `/movie` URL for one of the removed films returns
+`404`; the retained catalogue is not deleted. If every target input sets `skip_live: true`, the movies remain
+available through VOD, but the live channel no longer offers replay.
+
+Older versions without `vod_catchup` cannot decode any EPG rows written by this binary, even when `vod_catchup` was
+never enabled or no movie link is present. When downgrading, remove `vod_catchup` from the configuration if set and
+restore the pre-upgrade guides or refresh the targets with the older binary.
 
 #### Example Configuration
 

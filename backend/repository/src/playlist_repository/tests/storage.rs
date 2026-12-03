@@ -609,6 +609,16 @@ async fn disk_and_memory_list_output_match_canonical_sort_order_after_upserts() 
         })],
         true,
     );
+    let input =
+        Arc::new(tuliprox_core::model::ConfigInput { name: "input".intern(), enabled: true, ..Default::default() });
+    app_config.sources.store(Arc::new(tuliprox_core::model::SourcesConfig {
+        sources: vec![tuliprox_core::model::ConfigSource {
+            inputs: vec![input.name.clone()],
+            targets: vec![Arc::new(target.clone())],
+        }],
+        inputs: vec![input],
+        ..Default::default()
+    }));
     let storage_path = {
         let config = app_config.config.load();
         xtream_get_storage_path(&config, &target.name).expect("storage path")

@@ -545,16 +545,18 @@ fn xtream_m3u_catchup_segments(source_url: &str, catchup: &CatchupProperties) ->
     has_placeholder.then_some(segments)
 }
 
+pub fn parse_xtream_start_minute(start: &str) -> Option<NaiveDateTime> {
+    XTREAM_BRIDGE_START_FORMATS.iter().find_map(|fmt| NaiveDateTime::parse_from_str(start, fmt).ok())
+}
+
 pub fn parse_xtream_bridge_start(start: &str) -> Result<i64, TuliproxError> {
     if let Ok(ts) = start.parse::<i64>() {
         return DateTime::from_timestamp(ts, 0)
             .map(|_| ts)
             .ok_or_else(|| TuliproxError::RepositoryM3u(format!("Invalid Xtream start timestamp: {start}")));
     }
-    for fmt in XTREAM_BRIDGE_START_FORMATS {
-        if let Ok(dt) = NaiveDateTime::parse_from_str(start, fmt) {
-            return Ok(dt.and_utc().timestamp());
-        }
+    if let Some(dt) = parse_xtream_start_minute(start) {
+        return Ok(dt.and_utc().timestamp());
     }
     Err(TuliproxError::RepositoryM3u(format!("Unsupported Xtream start time format: {start}")))
 }

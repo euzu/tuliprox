@@ -1,4 +1,4 @@
-use super::{EpgMergeAccumulator, IcsPersistedSource, MergedEpgWithIconOverrides, TVGuide};
+use super::{EpgMergeAccumulator, IcsPersistedSource, MergedEpgWithIconOverrides, PreserveProgrammeRows, TVGuide};
 use crate::processor::EpgIdCache;
 #[cfg(test)]
 use shared::model::NoPlugins;
@@ -17,13 +17,14 @@ impl TVGuide {
     // Exercised only by this module's own tests.
     #[cfg(test)]
     pub async fn filter_merged(&self, id_cache: &mut EpgIdCache) -> Option<Epg> {
-        self.filter_merged_with_icon_overrides(&NoPlugins, id_cache).await.map(|(epg, _)| epg)
+        self.filter_merged_with_icon_overrides(&NoPlugins, id_cache, None).await.map(|(epg, _)| epg)
     }
 
     pub async fn filter_merged_with_icon_overrides<P: PluginHost>(
         &self,
         plugins: &P,
         id_cache: &mut EpgIdCache,
+        preserve_rows: PreserveProgrammeRows<'_>,
     ) -> Option<MergedEpgWithIconOverrides> {
         if id_cache.channel_epg_id.is_empty() && id_cache.normalized.is_empty() {
             return None;
@@ -63,6 +64,6 @@ impl TVGuide {
         selected_epg_ids.extend(id_cache.channel_epg_id.iter().cloned());
         let retained_epg_ids = accumulator.retain_channels(&selected_epg_ids);
         id_cache.replace_processed_epg_ids(retained_epg_ids.intersection(&available_epg_ids).cloned().collect());
-        accumulator.finish_epg_with_icon_overrides()
+        accumulator.finish_epg_with_icon_overrides(preserve_rows)
     }
 }

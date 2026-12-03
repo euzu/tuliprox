@@ -1,9 +1,10 @@
 use crate::{
     model::{
         ApiProxyConfig, ApiProxyServerInfo, CompiledMappings, CompiledTargetMappings, Config, ConfigInput,
-        ConfigInputOptions, ConfigTarget, CustomStreamResponse, FailoverOverrides, GracePeriodOptions, HdHomeRunConfig,
-        HdHomeRunFlags, MediaToolCapabilities, PluginsConfig, ProxyUserCredentials, ReverseProxyDisabledHeaderConfig,
-        SourcesConfig, TargetOutput, TargetOverridesEntry,
+        ConfigInputFlags, ConfigInputOptions, ConfigTarget, CustomStreamResponse, FailoverOverrides,
+        GracePeriodOptions, HdHomeRunConfig, HdHomeRunFlags, MediaToolCapabilities, PluginsConfig,
+        ProxyUserCredentials, ReverseProxyDisabledHeaderConfig, SourcesConfig, TargetOutput, TargetOverridesEntry,
+        VodCatalogueSources,
     },
     utils,
 };
@@ -17,7 +18,7 @@ use shared::{
         PROVIDER_CONNECTIONS_EXHAUSTED, USER_ACCOUNT_EXPIRED, USER_CONNECTIONS_EXHAUSTED,
     },
     error::TuliproxError,
-    model::{ConfigPaths, GeoIpUnavailablePolicy},
+    model::{ClusterFlags, ConfigPaths, GeoIpUnavailablePolicy},
 };
 use std::{
     borrow::Cow,
@@ -263,6 +264,27 @@ impl AppConfig {
             }
         }
         None
+    }
+
+    /// A cluster explicitly skipped by every target input is not served, even if its last
+    /// database is still on disk. With no input configuration there is no explicit skip.
+    pub fn skipped_playlist_clusters(&self, target_name: &str) -> ClusterFlags {
+        let Some(inputs) = self.get_inputs_for_target(target_name) else { return ClusterFlags::empty() };
+        let mut skipped = ClusterFlags::empty();
+        for (cluster, flag) in [
+            (ClusterFlags::Live, ConfigInputFlags::SkipLive),
+            (ClusterFlags::Vod, ConfigInputFlags::SkipVod),
+            (ClusterFlags::Series, ConfigInputFlags::SkipSeries),
+        ] {
+            if inputs.iter().all(|input| input.has_flag(flag)) {
+                skipped.insert(cluster);
+            }
+        }
+        skipped
+    }
+
+    pub fn vod_catalogue_sources(&self, target_name: &str) -> VodCatalogueSources {
+        VodCatalogueSources::from_target_inputs(self.get_inputs_for_target(target_name).as_deref().unwrap_or_default())
     }
 
     pub fn get_target_for_username(&self, username: &str) -> Option<(Arc<ProxyUserCredentials>, Arc<ConfigTarget>)> {

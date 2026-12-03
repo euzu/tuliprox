@@ -1087,7 +1087,7 @@ fn programme(channel: &str, start: i64, stop: i64, title: &str) -> shared::model
 fn finalize_target_epg(prepared: &mut super::super::target::PreparedTarget) -> Option<tuliprox_core::model::Epg> {
     let mut epg = std::mem::take(&mut prepared.epg);
     crate::processor::epg::retain_epg_referenced_by_groups(&prepared.playlist, &mut epg);
-    crate::parser::xmltv::flatten_tvguide(epg)
+    crate::parser::xmltv::flatten_tvguide(epg, None)
 }
 
 fn xmltv_guide(

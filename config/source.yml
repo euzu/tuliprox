@@ -31,6 +31,8 @@ sources:
             adopt_guide_id_case: true
             lowercase_ids: false
             lowercase_xmltv_display_names: false
+            # vod_catchup:
+            #   example.channel: 7
           share_live_streams:
             hls: true
             mpeg_ts: true
@@ -107,6 +109,8 @@ sources:
             adopt_guide_id_case: true
             lowercase_ids: false
             lowercase_xmltv_display_names: false
+            # vod_catchup:
+            #   example.channel: 7
           share_live_streams:
             hls: true
             mpeg_ts: true

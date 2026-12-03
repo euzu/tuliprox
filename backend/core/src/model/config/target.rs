@@ -5,7 +5,7 @@ use crate::{
         mapping::CompiledMapping,
         ConfigRename, ConfigSort, CurationConfig,
     },
-    utils::EpgIdOutputCase,
+    utils::{with_folded_epg_id, EpgIdOutputCase},
 };
 use arc_swap::ArcSwapOption;
 use shared::{
@@ -18,7 +18,12 @@ use shared::{
         WatchContext, WatchContextSet, XtreamTargetOutputDto,
     },
 };
-use std::{borrow::Cow, sync::Arc};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, HashSet},
+    num::NonZeroU16,
+    sync::Arc,
+};
 
 create_bitset!(u8, XtreamTargetFlags, SkipLiveDirectSource, SkipVideoDirectSource, SkipSeriesDirectSource);
 create_bitset!(u8, StrmTargetFlags, Flat, UnderscoreWhitespace, Cleanup, AddQualityToFilename, UseMetadata);
@@ -460,6 +465,62 @@ pub struct ConfigTarget {
     pub managed_channels: Vec<shared::model::ManagedChannelBinding>,
 }
 
+/// A configured replay channel names the guide's storage key, not necessarily the spelling in the live playlist.
+pub struct VodCatchupChannel {
+    pub guide_id: Arc<str>,
+    pub days: u16,
+}
+
+/// The target's configured replay channels, before checking publication or user visibility.
+#[derive(Clone, Debug)]
+pub struct VodCatchupChannels<'a> {
+    windows: Cow<'a, BTreeMap<String, NonZeroU16>>,
+    output_case: EpgIdOutputCase,
+    adopt_guide_id_case: bool,
+}
+
+impl VodCatchupChannels<'_> {
+    /// Storage keys to query. With lowercase output, a mixed-case config key cannot be published.
+    pub fn published_keys(&self) -> impl Iterator<Item = &str> {
+        self.windows
+            .keys()
+            .map(String::as_str)
+            .filter(|key| self.output_case == EpgIdOutputCase::Preserve || !key.bytes().any(|b| b.is_ascii_uppercase()))
+    }
+
+    /// Keep candidates under any source spelling until the final merge chooses the guide ID.
+    pub fn source_row_filter(&self) -> impl Fn(&str) -> bool + use<> {
+        let keys: HashSet<_> = self.published_keys().map(str::to_ascii_lowercase).collect();
+        move |id| with_folded_epg_id(id, |folded| keys.contains(folded))
+    }
+
+    /// Apply only the writer's output casing. A guide ID never uses the playlist's alias lookup.
+    pub fn for_guide_id(&self, id: &str) -> Option<(&str, u16)> {
+        let find = |key: &str| self.windows.get_key_value(key).map(|(key, days)| (key.as_str(), days.get()));
+        match self.output_case {
+            EpgIdOutputCase::Preserve => find(id),
+            EpgIdOutputCase::LowercaseAscii => with_folded_epg_id(id, find),
+        }
+    }
+
+    /// Exact output keys win. Only playlists keeping their own case can use a folded alias.
+    pub fn for_playlist_id(&self, id: &str) -> Option<(&str, u16)> {
+        self.for_guide_id(id).or_else(|| {
+            if self.adopt_guide_id_case || self.output_case != EpgIdOutputCase::Preserve {
+                return None;
+            }
+            let mut aliases = self.windows.iter().filter(|(key, _)| key.eq_ignore_ascii_case(id));
+            let (key, days) = aliases.next()?;
+            aliases.next().is_none().then_some((key.as_str(), days.get()))
+        })
+    }
+
+    /// For streamed listings that outlive their borrowed target configuration.
+    pub fn into_owned(self) -> VodCatchupChannels<'static> {
+        VodCatchupChannels { windows: Cow::Owned(self.windows.into_owned()), ..self }
+    }
+}
+
 impl ConfigTarget {
     #[must_use]
     pub fn is_xtream_only(&self) -> bool { matches!(self.output.as_slice(), [TargetOutput::Xtream(_)]) }
@@ -526,6 +587,28 @@ impl ConfigTarget {
 
     pub fn epg_id_case(&self) -> EpgIdOutputCase {
         EpgIdOutputCase::from_lowercase(self.options.as_ref().is_some_and(ConfigTargetOptions::lowercase_epg_ids))
+    }
+
+    pub fn vod_catchup_channels(&self) -> Option<VodCatchupChannels<'_>> {
+        let options = &self.options.as_ref()?.epg_output;
+        if options.vod_catchup.is_empty() || !self.has_output(TargetType::Xtream) {
+            return None;
+        }
+        let channels = VodCatchupChannels {
+            windows: Cow::Borrowed(&options.vod_catchup),
+            output_case: self.epg_id_case(),
+            adopt_guide_id_case: options.adopt_guide_id_case,
+        };
+        // Programmatically constructed targets may not have passed configuration preparation.
+        channels.published_keys().next()?;
+        Some(channels)
+    }
+
+    pub fn vod_catchup_channel(&self, playlist_id: &Arc<str>) -> Option<VodCatchupChannel> {
+        let channels = self.vod_catchup_channels()?;
+        let (key, days) = channels.for_playlist_id(playlist_id)?;
+        let guide_id = if key == playlist_id.as_ref() { Arc::clone(playlist_id) } else { Arc::from(key) };
+        Some(VodCatchupChannel { guide_id, days })
     }
 
     pub fn is_force_redirect(&self, item_type: PlaylistItemType) -> bool {
@@ -643,6 +726,41 @@ mod tests {
         options.epg_output.lowercase_ids = true;
         target.options = Some(options);
         assert_eq!(target.epg_id_case(), EpgIdOutputCase::LowercaseAscii);
+    }
+
+    #[test]
+    fn vod_catchup_distinguishes_source_guide_and_playlist_ids() {
+        let mut target = ConfigTarget::from(&ConfigTargetDto::default());
+        let options = &mut target.options.get_or_insert_with(Default::default).epg_output;
+        options.vod_catchup.insert("Festival.Mix".into(), 7u16.try_into().unwrap());
+        assert!(target.vod_catchup_channels().is_none());
+        target.output = vec![TargetOutput::Xtream(XtreamTargetOutput::from(&XtreamTargetOutputDto::default()))];
+
+        let channels = target.vod_catchup_channels().unwrap();
+        assert!(channels.source_row_filter()("festival.mix"));
+        assert_eq!(channels.for_guide_id("festival.mix"), None);
+        assert_eq!(channels.for_playlist_id("festival.mix"), None);
+
+        let options = &mut target.options.as_mut().unwrap().epg_output;
+        options.adopt_guide_id_case = false;
+        assert_eq!(target.vod_catchup_channels().unwrap().for_playlist_id("FESTIVAL.MIX"), Some(("Festival.Mix", 7)));
+        let options = &mut target.options.as_mut().unwrap().epg_output;
+        options.vod_catchup.insert("festival.mix".into(), 3u16.try_into().unwrap());
+        let channels = target.vod_catchup_channels().unwrap();
+        assert_eq!(channels.for_playlist_id("FESTIVAL.MIX"), None);
+        assert_eq!(channels.for_playlist_id("festival.mix"), Some(("festival.mix", 3)));
+        assert_eq!(channels.for_guide_id("FESTIVAL.MIX"), None);
+
+        let options = &mut target.options.as_mut().unwrap().epg_output;
+        options.lowercase_ids = true;
+        options.vod_catchup.insert("Invalid.Uppercase".into(), 1u16.try_into().unwrap());
+        let channels = target.vod_catchup_channels().unwrap();
+        assert!(channels.published_keys().eq(["festival.mix"]));
+        assert_eq!(channels.for_guide_id("Festival.Mix"), Some(("festival.mix", 3)));
+        assert_eq!(channels.for_playlist_id("Festival.Mix"), Some(("festival.mix", 3)));
+        assert!(!channels.source_row_filter()("Invalid.Uppercase"));
+        target.options.as_mut().unwrap().epg_output.vod_catchup.remove("festival.mix");
+        assert!(target.vod_catchup_channels().is_none(), "no usable keys must not switch the default XMLTV view");
     }
 
     #[test]

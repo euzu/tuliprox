@@ -46,6 +46,7 @@ pub mod target_bouquet_repository;
 pub mod token_revocations;
 mod user_db_repair;
 mod user_repository;
+mod vod_catchup;
 mod xtream_playlist_iterator;
 mod xtream_repository;
 
@@ -95,6 +96,7 @@ pub use tuliprox_btree as bplustree;
 pub use tuliprox_btree::*;
 pub use user_db_repair::*;
 pub use user_repository::*;
+pub use vod_catchup::*;
 pub use xtream_playlist_iterator::*;
 pub use xtream_repository::*;
 

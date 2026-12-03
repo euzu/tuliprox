@@ -4,6 +4,11 @@
 
 ## ⚠️ Breaking Changes
 
+- **Downgrading requires refreshing or restoring the EPG.** Older versions cannot read any EPG rows written by this
+  version, even if `options.epg_output.vod_catchup` was never enabled. When downgrading, remove `vod_catchup` if
+  configured and restore the pre-upgrade guides or refresh targets with the older binary. See
+  [Use the VOD catalogue as an Xtream archive](docs/src/configuration/source.md#use-the-vod-catalogue-as-an-xtream-archive).
+
 - **Recording quota keys renamed.** Under `video.recording.quota`, `default_private_bytes`, `per_user_bytes` and
   `shared_bytes` are now `default_private`, `per_user` and `shared`. They accept plain byte counts and human-readable
   sizes such as `50GB` or `500MB` (binary units, `50GB` = 53687091200 bytes). The old key names stay accepted as
@@ -321,6 +326,15 @@
   `NOTICE`, `NOTICE.*` and `COPYING` from the plugin root to the `.tlpx`, and the host keeps every regular file of an
   installed package, so an AGPL plugin such as the bundled `matchday` integration ships its license text beside the
   binary. `bin/publish-plugins.sh` now publishes `plugins/integrations/*` beside `plugins/inputs/*`.
+
+- **Xtream VOD catch-up (`options.epg_output.vod_catchup`).** Targets with an `xtream` output can offer catch-up
+  replay from the target's VOD catalogue by mapping each XMLTV channel id to an archive window in days under
+  `options.epg_output.vod_catchup`. Guide programmes with `<episode-num system="themoviedb.org">movie/<id></episode-num>`
+  match the corresponding movie in the target's VOD catalogue (`get_live_streams`, `get_simple_data_table`, XMLTV
+  `catchup-id`, `/timeshift`, and `timeshift.php`), while configured channels without a playable replay return `404` on
+  timeshift instead of falling back to the provider archive. Movies from a disabled input, an input with `skip_vod`, or
+  a disabled alias return `{}` on `get_vod_info` and `404` on movie streams, also on targets without `vod_catchup`. See
+  [Use the VOD catalogue as an Xtream archive](docs/src/configuration/source.md#use-the-vod-catalogue-as-an-xtream-archive).
 
 - **Vesper sync storage in the Player API.** With `player_features.vesper_sync: true` (default `false`, configurable on
   plans and users), playlist users can store end-to-end encrypted VesperTV sync blobs under `/api/v1/me/vesper-sync`

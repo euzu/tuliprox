@@ -18,6 +18,15 @@ pub(crate) type FileIdentity = (u64, u64);
 #[cfg(not(any(unix, windows)))]
 pub(crate) type FileIdentity = PathBuf;
 
+/// Reopen an existing staging file without changing its bytes. Windows `FlushFileBuffers`
+/// requires write access; Unix can also sync a file staged with read-only permissions.
+pub(crate) fn open_staged_file_for_sync(path: &Path) -> io::Result<File> {
+    #[cfg(windows)]
+    return OpenOptions::new().write(true).open(path);
+    #[cfg(not(windows))]
+    File::open(path)
+}
+
 pub(crate) fn existing_file_identity(path: &Path) -> io::Result<Option<FileIdentity>> {
     match file_identity(path) {
         Ok(identity) => Ok(Some(identity)),

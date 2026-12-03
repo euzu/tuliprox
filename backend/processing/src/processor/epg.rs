@@ -1,4 +1,7 @@
-use crate::{fetched_playlist::FetchedPlaylist, parser::xmltv::normalize_channel_name};
+use crate::{
+    fetched_playlist::FetchedPlaylist,
+    parser::xmltv::{normalize_channel_name, PreserveProgrammeRows},
+};
 use log::{debug, trace, warn};
 use rphonetic::{DoubleMetaphone, Encoder};
 use shared::{
@@ -26,9 +29,10 @@ const MATCH_SHORTLIST_LEN: usize = 5;
 /// Neighbours read from one phonetic / prefix / core bucket when building a shortlist.
 const MATCH_BUCKET_SCAN: usize = 256;
 
-/// Target options that control how matched guide ids are written back to live channels.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct EpgAssignOptions {
+/// Options for merging a source guide and assigning it to the live playlist.
+#[derive(Clone, Copy)]
+pub struct EpgAssignOptions<'a> {
+    pub preserve_rows: PreserveProgrammeRows<'a>,
     pub clear_invalid_epg_ids: bool,
     pub adopt_guide_id_case: bool,
     /// `false` while the input is in maintenance (`MaintenanceGate`): no EPG
@@ -36,16 +40,18 @@ pub struct EpgAssignOptions {
     pub plugin_hooks: bool,
 }
 
-impl Default for EpgAssignOptions {
-    fn default() -> Self { Self { clear_invalid_epg_ids: false, adopt_guide_id_case: true, plugin_hooks: true } }
+impl Default for EpgAssignOptions<'_> {
+    fn default() -> Self {
+        Self { clear_invalid_epg_ids: false, adopt_guide_id_case: true, plugin_hooks: true, preserve_rows: None }
+    }
 }
 
-impl EpgAssignOptions {
+impl EpgAssignOptions<'_> {
     pub fn from_target_options(options: Option<&ConfigTargetOptions>) -> Self {
         options.map_or_else(Self::default, |options| Self {
             clear_invalid_epg_ids: options.clear_invalid_epg_ids(),
             adopt_guide_id_case: options.adopt_guide_epg_id_case(),
-            plugin_hooks: true,
+            ..Self::default()
         })
     }
 }
@@ -1329,7 +1335,7 @@ fn assign_live_channel_epg(
     icon_override_channels: &HashSet<Arc<str>>,
     icon_assigned: &mut HashSet<Arc<str>>,
     stats: &mut EpgAssignmentStats,
-    options: EpgAssignOptions,
+    options: EpgAssignOptions<'_>,
     smart_pass: bool,
 ) {
     if smart_pass && id_cache.smart_match_enabled {
@@ -1496,9 +1502,14 @@ pub(crate) fn clear_invalid_live_epg_ids(fp: &mut FetchedPlaylist<'_>, epg: &[Ep
 /// Re-adopts the guide id spelling for live channels whose ids were rewritten after EPG assignment,
 /// e.g. by `AfterEpg` mappings, so the playlist id stays identical to the processed guide channel id.
 pub(crate) fn adopt_guide_live_epg_id_case(fp: &mut FetchedPlaylist<'_>, epg: &[Epg]) {
-    if !fp.is_memory() {
-        return;
+    if fp.is_memory() {
+        adopt_matching_guide_ids(fp.items_mut(), epg);
     }
+}
+
+/// The supplied guide owns the spelling; this pass neither assigns missing IDs nor clears unmatched ones.
+/// Both target views can share one index by passing their live items in the same iterator.
+pub(super) fn adopt_matching_guide_ids<'a>(items: impl Iterator<Item = &'a mut PlaylistItem>, epg: &[Epg]) {
     let guide_channels = epg
         .iter()
         .flat_map(|source| &source.children)
@@ -1507,9 +1518,7 @@ pub(crate) fn adopt_guide_live_epg_id_case(fp: &mut FetchedPlaylist<'_>, epg: &[
     if guide_channels.is_empty() {
         return;
     }
-    fp.items_mut()
-        .filter(|item| is_live_epg_item(item))
-        .for_each(|item| adopt_guide_epg_id_case(item, &guide_channels));
+    items.filter(|item| is_live_epg_item(item)).for_each(|item| adopt_guide_epg_id_case(item, &guide_channels));
 }
 
 /// Assigns EPG IDs and logos to live playlist channels by matching them with EPG data.
@@ -1530,7 +1539,7 @@ async fn assign_channel_epg<P: PluginHost>(
     new_epg: &mut Vec<Epg>,
     fp: &mut FetchedPlaylist<'_>,
     id_cache: &mut EpgIdCache,
-    options: EpgAssignOptions,
+    options: EpgAssignOptions<'_>,
 ) {
     if fp.epg.is_none() {
         return;
@@ -1545,7 +1554,7 @@ async fn assign_channel_epg<P: PluginHost>(
     let Some(tv_guide) = &fp.epg else {
         return;
     };
-    let mut merged_epg = tv_guide.filter_merged_with_icon_overrides(plugins, id_cache).await;
+    let mut merged_epg = tv_guide.filter_merged_with_icon_overrides(plugins, id_cache, options.preserve_rows).await;
 
     let mut stats = EpgAssignmentStats::default();
     if fp.is_memory() {
@@ -1653,7 +1662,7 @@ pub async fn process_playlist_epg<P: PluginHost>(
     plugins: &P,
     fp: &mut FetchedPlaylist<'_>,
     epg: &mut Vec<Epg>,
-    options: EpgAssignOptions,
+    options: EpgAssignOptions<'_>,
 ) -> PluginRunReport {
     let mut report = PluginRunReport::default();
     assign_playlist_epg(plugins, fp, epg, options, &mut report).await;
@@ -1673,10 +1682,8 @@ pub async fn process_playlist_epg<P: PluginHost>(
 /// The hook replaces each channel's programmes with the guest's enriched list
 /// (which receives the existing programmes to inspect, modify, or extend), never
 /// adding new channels, so the playlist `source_ordinal` order of the generated
-/// XMLTV (`epg_repository.rs`) is untouched. The one rule that applies to an
-/// injected programme across multiple sources is the merge's: it collapses an
-/// EXACT `(start, stop)` collision with an existing programme of the channel,
-/// keeping the existing one and backfilling only what it lacks.
+/// XMLTV (`epg_repository.rs`) is untouched. Exact `(start, stop)` collisions
+/// follow the same merge policy as any other programmes.
 pub async fn enrich_playlist_programmes<P: PluginHost>(
     plugins: &P,
     ctx: &HookCtx<'_>,
@@ -1748,7 +1755,7 @@ async fn assign_playlist_epg<P: PluginHost>(
     plugins: &P,
     fp: &mut FetchedPlaylist<'_>,
     epg: &mut Vec<Epg>,
-    options: EpgAssignOptions,
+    options: EpgAssignOptions<'_>,
     report: &mut PluginRunReport,
 ) {
     if fp.input.epg.is_none() {

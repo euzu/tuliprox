@@ -1993,16 +1993,20 @@ correct extension. Playlist credentials can also be passed as `?token=<token>` i
 `stream_id` is the virtual id from the playlist. `get_series_info` takes `series_id`, `get_vod_info` takes `vod_id`, and
 `get_epg`/`get_short_epg`/`get_simple_data_table` take `stream_id`.
 
-`get_short_epg` and `get_simple_data_table` answer from the target's local EPG database when the target has one and the
-channel has an `epg_channel_id`; otherwise the request goes to the provider. A channel that is missing in the local EPG
-gets an empty answer.
+`get_short_epg` and `get_simple_data_table` use the target's local EPG when it exists and the channel has an
+`epg_channel_id`. If the channel is absent from that guide, the answer is empty. Without a local guide or channel ID,
+these requests normally go to the provider. A channel configured for VOD replay returns an empty listing instead
+when its guide is unavailable; its timeshift routes return `404` rather than using the provider archive.
 
 - `get_short_epg`: the current and next programmes, `limit` entries (default 4).
 - `get_simple_data_table`: the catch-up table. It starts at the oldest programme that ends inside the archive window
   (`tv_archive_duration` days; for a failover group the longest archive of a playable member), or at the current
   programme when the channel has no playable archive. Each entry has `now_playing` (`1` for the programme on air) and
   `has_archive` (`1` for a programme that has ended inside the window). `limit` caps the entries (default 1000).
-  `start` and `end` are forwarded only when the provider answers.
+  For a [VOD-backed archive](configuration/source.md#use-the-vod-catalogue-as-an-xtream-archive), `has_archive` also
+  requires access to both the live entry and the matched TMDB movie. Use the original UTC `start_timestamp` (Unix
+  seconds) as the timeshift key to play the full movie. The text `start` in each row uses the user's EPG display time.
+  The query parameters `start` and `end` are forwarded only when the provider answers.
 
 ### Recordings as Xtream VOD
 

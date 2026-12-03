@@ -1,8 +1,7 @@
 use super::TVGuide;
 use crate::parser::xmltv::{
-    backfill_programme_metadata, flatten_tvguide, merge_epg_channels_by_priority,
-    merge_epg_channels_by_priority_with_dummy_policies, normalize_channel_name, EpgDummyPolicySource,
-    EpgMergeAccumulator,
+    flatten_tvguide, merge_epg_channels_by_priority, merge_epg_channels_by_priority_with_dummy_policies,
+    normalize_channel_name, EpgDummyPolicySource, EpgMergeAccumulator,
 };
 use shared::model::{EpgCategory, EpgChannel, EpgEpisodeNum, EpgProgramme};
 use std::{collections::HashSet, fs, path::PathBuf, sync::Arc};

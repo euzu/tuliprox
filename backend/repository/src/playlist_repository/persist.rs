@@ -645,6 +645,7 @@ async fn persist_locked_playlist_views(
                         epg,
                         output,
                         Some(epg_pl),
+                        replace_empty_clusters,
                         publication,
                     )
                     .await

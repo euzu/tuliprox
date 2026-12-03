@@ -30,6 +30,38 @@ async fn target_writer_creates_missing_empty_category_files_without_force() -> R
 }
 
 #[tokio::test]
+async fn target_writer_keeps_category_ids_when_rows_from_different_clusters_are_reordered() {
+    use XtreamCluster::{Live, Video};
+
+    let dir = tempdir().unwrap();
+    let app = app_config_in(dir.path());
+    let target = target_writer_config();
+    let row = |cluster, vid, name: &str| {
+        let mut item = target_writer_group(cluster, 0, vid).channels.pop().unwrap();
+        item.header.group = name.into();
+        item
+    };
+    let mut group = target_writer_group(Live, 0, 101);
+    group.channels =
+        vec![row(Video, 201, "Shared"), row(Live, 101, "Shared"), row(Video, 202, "Shared"), row(Video, 203, "Films")];
+    let mut playlist = [group];
+    xtream_write_playlist(&app, &target, &mut playlist, ClusterFlags::empty()).await.unwrap();
+    playlist[0].channels.reverse();
+    xtream_write_playlist(&app, &target, &mut playlist, ClusterFlags::empty()).await.unwrap();
+
+    let stored = crate::load_xtream_target_storage(&app, &target).await.unwrap();
+    for (row, id) in playlist[0].channels.iter().zip([3, 1, 2, 1]) {
+        let (tree, _) = stored.get_cluster(row.header.xtream_cluster);
+        assert_eq!(row.header.category_id, id);
+        assert_eq!(tree.query(&row.header.virtual_id.get()).unwrap().category_id, id);
+    }
+    for (cluster, expected) in [(Video, &[("Films", 3), ("Shared", 1)][..]), (Live, &[("Shared", 2)][..])] {
+        let categories = crate::xtream_get_playlist_categories(&app, &target.name, cluster).await.unwrap();
+        assert_eq!(categories.iter().map(|c| (c.name.as_str(), c.id)).collect::<Vec<_>>(), expected);
+    }
+}
+
+#[tokio::test]
 async fn target_writer_preserves_an_unauthorized_empty_cluster() -> Result<(), Box<dyn std::error::Error>> {
     let directory = tempfile::tempdir()?;
     let app_config = app_config_in(directory.path());

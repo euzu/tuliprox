@@ -35,7 +35,7 @@ impl ConfigTargetShareLiveStreams {
     pub fn is_empty(&self) -> bool { !self.hls && !self.mpeg_ts }
 }
 
-/// Controls optional canonicalization of EPG data emitted for a target.
+/// Controls EPG data emitted for a target.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct EpgOutputOptions {
@@ -50,6 +50,9 @@ pub struct EpgOutputOptions {
     /// guide's exact `<channel id>` spelling.
     #[serde(default = "default_as_true", skip_serializing_if = "is_true")]
     pub adopt_guide_id_case: bool,
+    /// Xtream guide channel ID -> archive window in days. Only these channels use the VOD catalogue for replay.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub vod_catchup: std::collections::BTreeMap<String, std::num::NonZeroU16>,
 }
 
 impl Default for EpgOutputOptions {
@@ -59,16 +62,45 @@ impl Default for EpgOutputOptions {
             lowercase_ids: false,
             lowercase_xmltv_display_names: false,
             adopt_guide_id_case: true,
+            vod_catchup: Default::default(),
         }
     }
 }
 
 impl EpgOutputOptions {
-    pub const fn is_empty(&self) -> bool {
+    fn validate_vod_catchup(&self) -> Result<(), crate::error::TuliproxError> {
+        use crate::error::TuliproxError;
+
+        let mut aliases = std::collections::BTreeMap::new();
+        for id in self.vod_catchup.keys() {
+            if id.is_empty() || id.trim() != id {
+                return Err(TuliproxError::Config(format!(
+                    "epg_output.vod_catchup: expected a guide ID without surrounding whitespace, got {id:?}"
+                )));
+            }
+            if self.lowercase_ids && id.bytes().any(|b| b.is_ascii_uppercase()) {
+                return Err(TuliproxError::Config(format!(
+                    "epg_output.vod_catchup: use {:?} instead of {id:?} with lowercase_ids enabled",
+                    id.to_ascii_lowercase()
+                )));
+            }
+            if !self.adopt_guide_id_case && !self.lowercase_ids {
+                if let Some(other) = aliases.insert(id.to_ascii_lowercase(), id) {
+                    return Err(TuliproxError::Config(format!(
+                        "epg_output.vod_catchup: {other:?} and {id:?} match the same playlist ID with adopt_guide_id_case disabled"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn is_empty(&self) -> bool {
         !self.clear_invalid_ids
             && !self.lowercase_ids
             && !self.lowercase_xmltv_display_names
             && self.adopt_guide_id_case
+            && self.vod_catchup.is_empty()
     }
 }
 
@@ -187,7 +219,7 @@ impl ConfigTargetOptions {
             && self.failover_groups.is_none()
     }
 
-    pub fn prepare(&mut self) -> Result<(), crate::error::TuliproxError> { Ok(()) }
+    pub fn prepare(&mut self) -> Result<(), crate::error::TuliproxError> { self.epg_output.validate_vod_catchup() }
 
     pub const fn lowercase_epg_ids(&self) -> bool { self.epg_output.lowercase_ids }
 
@@ -207,6 +239,29 @@ impl ConfigTargetOptions {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vod_catchup_validates_published_keys_and_only_rejects_ambiguous_aliases() {
+        let mut options = ConfigTargetOptions::default();
+        let days = std::num::NonZeroU16::new(7).unwrap();
+        for invalid in ["", " ", " festival"] {
+            options.epg_output.vod_catchup.insert(invalid.into(), days);
+            assert!(options.prepare().unwrap_err().to_string().contains("vod_catchup"));
+            options.epg_output.vod_catchup.clear();
+        }
+        options.epg_output.vod_catchup.insert("Festival.Mix".into(), days);
+        options.epg_output.lowercase_ids = true;
+        assert!(options.prepare().unwrap_err().to_string().contains("festival.mix"));
+        options.epg_output.lowercase_ids = false;
+        options.epg_output.vod_catchup.insert("festival.mix".into(), days);
+        options.prepare().expect("distinct exact guide IDs");
+        options.epg_output.adopt_guide_id_case = false;
+        assert!(options.prepare().unwrap_err().to_string().contains("Festival.Mix"));
+        options.epg_output.vod_catchup.remove("Festival.Mix");
+        options.epg_output.lowercase_ids = true;
+        options.epg_output.vod_catchup.insert("Été".into(), days);
+        options.prepare().expect("lowercase_ids only folds ASCII");
+    }
 
     #[test]
     fn deduplicate_match_by_serde_roundtrip() {

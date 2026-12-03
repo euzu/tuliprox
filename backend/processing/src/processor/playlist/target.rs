@@ -5,7 +5,9 @@ use super::{
     },
     *,
 };
+use crate::parser::xmltv::PreserveProgrammeRows;
 use shared::{model::ItemOverride, utils::sanitize_sensitive_info};
+use tuliprox_core::model::VodCatchupChannels;
 
 pub(crate) fn join_arc_strs(values: &[Arc<str>], separator: &str) -> String {
     let mut result = String::new();
@@ -641,6 +643,8 @@ pub(crate) async fn prepare_playlist_for_target<
     .await
     .map_err(|abort| vec![TuliproxError::Plugin(abort.to_string())])?;
     let mut step = StepMeasure::new(&target.name, broadcast_step);
+    let keep_source_rows = target.vod_catchup_channels().as_ref().map(VodCatchupChannels::source_row_filter);
+    let preserve_rows: PreserveProgrammeRows<'_> = keep_source_rows.as_ref().map(|keep| keep as _);
     for provider_fpl in playlists.iter_mut() {
         let insertion = managed.remove(&provider_fpl.input.name).unwrap_or_default();
         let input_is_empty = provider_fpl.source.is_empty() && insertion.is_empty();
@@ -690,6 +694,7 @@ pub(crate) async fn prepare_playlist_for_target<
         let clear_invalid_epg_ids = target.options.as_ref().is_some_and(ConfigTargetOptions::clear_invalid_epg_ids);
         let input_epg_start = new_epg.len();
         let epg_assign_options = EpgAssignOptions {
+            preserve_rows,
             // An input in maintenance runs no plugin hook that could reach its provider's EPG.
             plugin_hooks: !ctx.is_input_in_maintenance(&processed_fpl.input.name),
             ..EpgAssignOptions::from_target_options(target.options.as_ref())
@@ -791,7 +796,11 @@ pub(crate) async fn prepare_playlist_for_target<
 /// the contract of `flatten_tvguide`. The temp directory lives inside
 /// this function call — all temp files are removed by the
 /// `DiskEpgSource` drop guards before this function returns.
-pub(crate) fn spill_epg_to_disk(sources: Vec<Epg>) -> Result<Option<Epg>, TuliproxError> {
+pub(crate) fn spill_epg_to_disk(
+    sources: Vec<Epg>,
+    source_rows: PreserveProgrammeRows<'_>,
+    output_rows: PreserveProgrammeRows<'_>,
+) -> Result<Option<Epg>, TuliproxError> {
     let dir =
         tempfile::tempdir().map_err(|e| TuliproxError::RepositoryXtream(format!("tempdir for EPG spill: {e}")))?;
     let mut disk_sources = Vec::with_capacity(sources.len());
@@ -809,14 +818,14 @@ pub(crate) fn spill_epg_to_disk(sources: Vec<Epg>) -> Result<Option<Epg>, Tulipr
         let path = dir.path().join(format!("epg-src-{source_order}.db"));
         let source_order_u32 = u32::try_from(source_order).unwrap_or(0);
         let source = acc
-            .finish_into_disk(path, guide.priority, source_order_u32)
+            .finish_into_disk(path, guide.priority, source_order_u32, source_rows)
             .map_err(|e| TuliproxError::RepositoryXtream(format!("EPG spill to disk failed: {e}")))?;
         disk_sources.push(source);
     }
     if disk_sources.is_empty() {
         Ok(None)
     } else {
-        merge_epg_trees(disk_sources)
+        merge_epg_trees(disk_sources, output_rows)
             .map_err(|e| TuliproxError::RepositoryXtream(format!("EPG disk merge failed: {e}")))
             .map(|opt| opt.map(|(epg, _)| epg))
     }
@@ -1320,11 +1329,20 @@ async fn finalize_target_views<E: EventSink + Clone + 'static, M: MetadataUpdate
 
     let pending_failover_groups =
         process_target_failover_groups(&ctx.config, target, &mut new_playlist, &mut step, &mut errors);
-    lock_group_representatives(&pending_failover_groups.groups, &mut prepared.overrides.target_locked.lock());
+    let adopt_guide_ids = target.options.as_ref().is_none_or(ConfigTargetOptions::adopt_guide_epg_id_case);
+    let mut fixed_epg_ids = {
+        let mut locked = prepared.overrides.target_locked();
+        lock_group_representatives(&pending_failover_groups.groups, &mut locked);
+        locked.iter().filter_map(|(id, ov)| (!ov.epg_channel_id.is_keep()).then_some(*id)).collect::<HashSet<_>>()
+    };
 
-    if target.favourites.is_some() {
+    if let Some(favourites) = target.favourites.as_deref() {
         step.broadcast("Processing favourites for '{}' playlist", &target.name);
-        process_favourites(&mut new_playlist, target.favourites.as_deref());
+        copy_favourites(&mut new_playlist, favourites, |source, alias| {
+            if has_fixed_epg_id(source, &fixed_epg_ids) {
+                fixed_epg_ids.insert(alias);
+            }
+        });
         log_memory_snapshot(format!("target '{}' after_favourites", target.name).as_str());
     }
 
@@ -1439,6 +1457,9 @@ async fn finalize_target_views<E: EventSink + Clone + 'static, M: MetadataUpdate
     let (analytics_dto, unmapped_csv) =
         compute_target_analytics(&config.storage_dir, &prepared.analytics_input, watch_playlist, &new_epg);
 
+    let catchup_channels = target.vod_catchup_channels();
+    let keep_output_rows = |id: &str| catchup_channels.as_ref().is_some_and(|c| c.for_guide_id(id).is_some());
+    let output_rows: PreserveProgrammeRows<'_> = catchup_channels.as_ref().map(|_| &keep_output_rows as _);
     let merged_epg = if config.disk_based_processing {
         // Per-source drain to disk, then multi-way merge. Errors are pushed
         // to `errors` rather than `?` because the function returns
@@ -1449,7 +1470,9 @@ async fn finalize_target_views<E: EventSink + Clone + 'static, M: MetadataUpdate
         // persist step entirely: continuing with `merged_epg = None` would
         // overwrite the existing on-disk EPG with nothing and discard the
         // previously persisted artifact on a transient error.
-        match spill_epg_to_disk(new_epg) {
+        let keep_source_rows = catchup_channels.as_ref().map(VodCatchupChannels::source_row_filter);
+        let source_rows = keep_source_rows.as_ref().map(|keep| keep as _);
+        match spill_epg_to_disk(new_epg, source_rows, output_rows) {
             Ok(epg) => epg,
             Err(err) => {
                 let result_error = TuliproxError::new(err.kind(), err.message());
@@ -1468,8 +1491,11 @@ async fn finalize_target_views<E: EventSink + Clone + 'static, M: MetadataUpdate
             }
         }
     } else {
-        flatten_tvguide(new_epg)
+        flatten_tvguide(new_epg, output_rows)
     };
+    if let Some(guide) = merged_epg.as_ref().filter(|_| adopt_guide_ids) {
+        adopt_published_guide_ids(guide, &mut finalized_base, finalized_xtream.as_deref_mut(), &fixed_epg_ids);
+    }
     let library_empty = library_empty.for_filtered_playlist(&finalized_base);
     let stage_plugins =
         |playlist: &[PlaylistGroup], target_dir: &std::path::Path| -> futures::future::BoxFuture<'_, _> {
@@ -1809,35 +1835,61 @@ pub(crate) async fn playlist_probe<E: EventSink + Clone + 'static, M: MetadataUp
     }
 }
 
+fn has_fixed_epg_id(item: &PlaylistItem, fixed: &HashSet<UUIDType>) -> bool {
+    !fixed.is_empty()
+        && (resolve_item_uuid(item).is_some_and(|id| fixed.contains(&id))
+            || item.header.failover_group_uuid.is_some_and(|id| fixed.contains(&id)))
+}
+
+/// Reconcile the live references only after the cross-input merge has chosen the published ID.
+/// An explicit target EPG edit (including one inherited by a copy) is not a guide assignment.
+fn adopt_published_guide_ids(
+    guide: &Epg,
+    base: &mut [PlaylistGroup],
+    xtream: Option<&mut [PlaylistGroup]>,
+    fixed: &HashSet<UUIDType>,
+) {
+    let items = base.iter_mut().chain(xtream.into_iter().flatten()).flat_map(|group| &mut group.channels);
+    crate::processor::epg::adopt_matching_guide_ids(
+        items.filter(|item| !has_fixed_epg_id(item, fixed)),
+        std::slice::from_ref(guide),
+    );
+}
+
 pub fn process_favourites(playlist: &mut Vec<PlaylistGroup>, favourites_cfg: Option<&[ConfigFavourites]>) {
     if let Some(favourites) = favourites_cfg {
-        let mut fav_groups: IndexMap<CategoryKey, Vec<PlaylistItem>> = IndexMap::new();
-        for pg in playlist.iter() {
-            for pli in &pg.channels {
-                // series episodes can't be included in favourites
-                if pli.header.item_type == PlaylistItemType::Series
-                    || pli.header.item_type == PlaylistItemType::LocalSeries
-                {
-                    continue;
-                }
-                for fav in favourites {
-                    if pli.header.xtream_cluster == fav.cluster && is_valid(pli, &fav.filter, fav.match_as_ascii) {
-                        let mut channel = pli.clone();
-                        channel.header.group.clone_from(&fav.group);
-                        // Update UUID to be an alias of the original
-                        channel.header.uuid = create_alias_uuid(&pli.header.uuid, &fav.group);
-                        fav_groups.entry((fav.cluster, fav.group.clone())).or_default().push(channel);
-                    }
-                }
-            }
-        }
+        copy_favourites(playlist, favourites, |_, _| {});
+    }
+}
 
-        for (fav_group, channels) in fav_groups {
-            if !channels.is_empty() {
-                let (xtream_cluster, group_name) = fav_group;
-                playlist.push(PlaylistGroup { id: 0, title: group_name, channels, xtream_cluster });
+fn copy_favourites(
+    playlist: &mut Vec<PlaylistGroup>,
+    favourites: &[ConfigFavourites],
+    mut on_copy: impl FnMut(&PlaylistItem, UUIDType),
+) {
+    let mut fav_groups: IndexMap<CategoryKey, Vec<PlaylistItem>> = IndexMap::new();
+    for pg in playlist.iter() {
+        for pli in &pg.channels {
+            // series episodes can't be included in favourites
+            if pli.header.item_type == PlaylistItemType::Series || pli.header.item_type == PlaylistItemType::LocalSeries
+            {
+                continue;
+            }
+            for fav in favourites {
+                if pli.header.xtream_cluster == fav.cluster && is_valid(pli, &fav.filter, fav.match_as_ascii) {
+                    let mut channel = pli.clone();
+                    channel.header.group.clone_from(&fav.group);
+                    // Update UUID to be an alias of the original
+                    channel.header.uuid = create_alias_uuid(&pli.header.uuid, &fav.group);
+                    on_copy(pli, channel.header.uuid);
+                    fav_groups.entry((fav.cluster, fav.group.clone())).or_default().push(channel);
+                }
             }
         }
+    }
+
+    for ((xtream_cluster, title), channels) in fav_groups {
+        playlist.push(PlaylistGroup { id: 0, title, channels, xtream_cluster });
     }
 }
 
