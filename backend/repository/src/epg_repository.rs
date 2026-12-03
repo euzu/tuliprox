@@ -402,18 +402,30 @@ pub enum TargetEpgCommit {
     Stale { current_generation: u64 },
 }
 
-/// Replaces only the guide (`epg.db` + group index) of every EPG-capable output of `target`.
+/// A guide match a standalone EPG update found for a live channel published without an EPG id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveEpgIdPatch {
+    pub virtual_id: u32,
+    pub epg_channel_id: Arc<str>,
+}
+
+/// Replaces only the guide (`epg.db` + group index) of every EPG-capable output of `target`, and fills in the
+/// EPG id of published live channels that had none (`live_patches`).
 ///
 /// Used by standalone EPG updates. Runs under the target commit lock and only when the target's publication
 /// generation still equals `expected_generation`, so a guide built from channels a newer playlist publication
-/// has replaced is never committed. `playlist` is the target's persisted live view, used for channel titles,
-/// ordering, the group index and catchup projection.
+/// has replaced is never committed. `playlist` is the target's persisted live view (already carrying the
+/// patches), used for channel titles, ordering, the group index and catchup projection. A patch never replaces
+/// an existing EPG id.
+#[allow(clippy::too_many_arguments)]
 pub async fn persist_target_epg_only(
     cfg: &Config,
     file_locks: &FileLockManager,
     target: &ConfigTarget,
     epg: &Epg,
     playlist: &[PlaylistGroup],
+    live_patches: &[LiveEpgIdPatch],
+    playlist_state: Option<&crate::PlaylistStorageState>,
     expected_generation: u64,
 ) -> Result<TargetEpgCommit, TuliproxError> {
     let target_path = crate::ensure_target_storage_path(cfg, &target.name).await?;
@@ -422,10 +434,100 @@ pub async fn persist_target_epg_only(
     if current_generation != expected_generation {
         return Ok(TargetEpgCommit::Stale { current_generation });
     }
+    if !live_patches.is_empty() {
+        apply_live_epg_id_patches(cfg, file_locks, target, &target_path, live_patches, playlist_state).await?;
+    }
     for output in &target.output {
         epg_write_for_target(cfg, file_locks, target, &target_path, Some(epg), output, Some(playlist)).await?;
     }
     Ok(TargetEpgCommit::Committed)
+}
+
+/// Writes the EPG ids of `patches` into the target's published live databases (Xtream and M3U views), the
+/// memory cache, and drops the `HDHomeRun` guide-number index, whose numbers derive from EPG ids (readers fall
+/// back to the playlist scan until the next publication rebuilds it).
+async fn apply_live_epg_id_patches(
+    cfg: &Config,
+    file_locks: &FileLockManager,
+    target: &ConfigTarget,
+    target_path: &Path,
+    patches: &[LiveEpgIdPatch],
+    playlist_state: Option<&crate::PlaylistStorageState>,
+) -> Result<(), TuliproxError> {
+    let by_id: Arc<HashMap<u32, Arc<str>>> =
+        Arc::new(patches.iter().map(|patch| (patch.virtual_id, Arc::clone(&patch.epg_channel_id))).collect());
+
+    let xtream_db = xtream_get_storage_path(cfg, &target.name)
+        .map(|path| crate::xtream_get_file_path(&path, shared::model::XtreamCluster::Live))
+        .filter(|path| path.is_file());
+    let mut patched_xtream = Vec::new();
+    if let Some(path) = xtream_db {
+        let lock = file_locks.write_lock(&path).await;
+        let by_id = Arc::clone(&by_id);
+        patched_xtream = task::spawn_blocking(move || {
+            let _lock = lock;
+            patch_live_tree::<shared::model::XtreamPlaylistItem>(&path, &by_id, |item| &mut item.epg_channel_id)
+        })
+        .await
+        .map_err(|err| TuliproxError::RepositoryEpg(format!("live EPG id patch task failed: {err}")))??;
+    }
+
+    let m3u_db = crate::m3u_get_file_path_for_db(target_path);
+    if m3u_db.is_file() {
+        let lock = file_locks.write_lock(&m3u_db).await;
+        let by_id = Arc::clone(&by_id);
+        task::spawn_blocking(move || {
+            let _lock = lock;
+            patch_live_tree::<shared::model::M3uPlaylistItem>(&m3u_db, &by_id, |item| &mut item.epg_channel_id)
+        })
+        .await
+        .map_err(|err| TuliproxError::RepositoryEpg(format!("live EPG id patch task failed: {err}")))??;
+    }
+
+    if let Some(state) = playlist_state {
+        if !patched_xtream.is_empty() {
+            let refs: Vec<&shared::model::XtreamPlaylistItem> = patched_xtream.iter().collect();
+            state.update_playlist_items(target, &refs).await;
+        }
+        state.drop_item_index(&target.name);
+    }
+
+    let mut lineup_indexes = vec![crate::m3u_lineup_guide_index_path(target_path)];
+    lineup_indexes.extend(crate::xtream_lineup_guide_index_path(cfg, &target.name));
+    crate::lineup_guide_index_remove(file_locks, &lineup_indexes).await?;
+    log::info!("EPG update assigned a guide to {} live channel(s) of target {}", patches.len(), target.name);
+    Ok(())
+}
+
+/// Sets the EPG id of the items in `by_id` whose id is empty and returns the changed items.
+fn patch_live_tree<V>(
+    path: &Path,
+    by_id: &HashMap<u32, Arc<str>>,
+    epg_id: impl Fn(&mut V) -> &mut Option<Arc<str>>,
+) -> Result<Vec<V>, TuliproxError>
+where
+    V: serde::Serialize + for<'de> serde::Deserialize<'de> + Clone,
+{
+    let error = |err: &dyn std::fmt::Display| TuliproxError::RepositoryEpg(format!("{}: {err}", path.display()));
+    let mut tree = crate::BPlusTreeUpdate::<u32, V>::try_new_with_backoff(path).map_err(|err| error(&err))?;
+    let mut changed: Vec<(u32, V)> = Vec::new();
+    for (virtual_id, new_id) in by_id {
+        let Some(mut item) = tree.query(virtual_id).map_err(|err| error(&err))? else {
+            continue;
+        };
+        let slot = epg_id(&mut item);
+        if slot.as_deref().is_some_and(|id| !id.is_empty()) {
+            continue;
+        }
+        *slot = Some(Arc::clone(new_id));
+        changed.push((*virtual_id, item));
+    }
+    if !changed.is_empty() {
+        let refs: Vec<(&u32, &V)> = changed.iter().map(|(id, item)| (id, item)).collect();
+        tree.update_batch(&refs).map_err(|err| error(&err))?;
+        tree.commit().map_err(|err| error(&err))?;
+    }
+    Ok(changed.into_iter().map(|(_, item)| item).collect())
 }
 
 #[cfg(test)]

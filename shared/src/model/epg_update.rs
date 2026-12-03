@@ -81,6 +81,9 @@ pub struct EpgUpdateSummary {
     /// Sources brought up to date: fetched when due, otherwise served from their fresh store.
     pub checked_sources: u32,
     pub updated_targets: Vec<String>,
+    /// Published live channels without an EPG id that received one.
+    #[serde(default)]
+    pub newly_matched_channels: u32,
     pub skipped_targets: Vec<String>,
     /// Failed or rejected source updates (served from their last known good store) and target failures.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

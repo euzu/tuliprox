@@ -4,10 +4,10 @@
 //! live channels, without downloading playlists, resolving VOD/series metadata or probing streams. It holds the
 //! `epg_refresh` permit, never the `playlist_ingest` one, so it runs while a long playlist update is busy.
 //!
-//! Only the guide (`epg.db` + group index) is replaced. A target's live channels, and therefore their
-//! `epg_channel_id`s, are owned by playlist updates: the guide is rebuilt for the channel-to-guide assignment
-//! that is published, and a new assignment (a channel that would now match a different guide channel) appears
-//! with the next playlist update. The commit is fenced by the target's publication generation, so a guide built
+//! The guide (`epg.db` + group index) is replaced. Published live channels keep their `epg_channel_id`; a
+//! channel published without one that now matches a guide channel gets it written into the published live
+//! databases (unless its input has item overrides, which only a playlist update applies). Changing an existing
+//! assignment stays with playlist updates. The commit is fenced by the target's publication generation, so a guide built
 //! from channels a concurrent playlist update just replaced is dropped, and the pass is retried once.
 
 use super::{manual_update::LibraryUpdateMode, spill_epg_to_disk, PlaylistProcessingContext};
@@ -43,7 +43,8 @@ use tuliprox_core::{
 };
 use tuliprox_repository::{
     iter_raw_m3u_target_playlist, iter_raw_xtream_target_playlist, persist_target_epg_only, read_target_epg_channels,
-    target_publication::snapshot_target_publication_generation, MemoryPlaylistSource, TargetEpgCommit,
+    target_publication::snapshot_target_publication_generation, LiveEpgIdPatch, MemoryPlaylistSource,
+    PlaylistStorageState, TargetEpgCommit,
 };
 
 /// One standalone EPG refresh.
@@ -59,6 +60,8 @@ pub struct EpgUpdateRun<E: EventSink + Clone + 'static, P: PluginHost> {
     pub epg_sources: Vec<String>,
     pub policy: InputRefreshPolicy,
     pub maintenance: Option<Arc<dyn MaintenanceGate>>,
+    /// Memory cache of published playlists, kept in step when live channels receive an EPG id.
+    pub playlist_state: Option<Arc<PlaylistStorageState>>,
 }
 
 fn has_guide_output(target: &ConfigTarget) -> bool {
@@ -156,7 +159,7 @@ fn epg_update_context<E: EventSink + Clone + 'static, P: PluginHost>(
             target_names: Vec::new(),
         }),
         events: run.events.clone(),
-        playlist_state: None,
+        playlist_state: run.playlist_state.clone(),
         disabled_headers: None,
         processed_inputs: Arc::default(),
         input_completions: Arc::default(),
@@ -254,16 +257,30 @@ async fn refresh_target_guide<E: EventSink + Clone + 'static, P: PluginHost>(
         // Generation 0 is a target published before generations existed (or never published): no live
         // channels means nothing to do, otherwise it is fenced like any other generation.
         let generation = snapshot_target_publication_generation(&ctx.config.file_locks, &target_dir).await;
-        let Some(live_groups) = load_published_live_groups(&ctx.config, target).await else {
+        let Some(mut live_groups) = load_published_live_groups(&ctx.config, target).await else {
             return Ok(false);
         };
-        let Some(guide) = build_target_guide(ctx, target, inputs, &live_groups, refreshed_stores, summary).await?
+        let Some((guide, patches)) =
+            build_target_guide(ctx, target, inputs, &mut live_groups, refreshed_stores, summary).await?
         else {
             return Ok(false);
         };
-        match persist_target_epg_only(&config, &ctx.config.file_locks, target, &guide, &live_groups, generation).await?
-        {
-            TargetEpgCommit::Committed => return Ok(true),
+        let commit = persist_target_epg_only(
+            &config,
+            &ctx.config.file_locks,
+            target,
+            &guide,
+            &live_groups,
+            &patches,
+            ctx.playlist_state.as_deref(),
+            generation,
+        )
+        .await?;
+        match commit {
+            TargetEpgCommit::Committed => {
+                summary.newly_matched_channels += u32::try_from(patches.len()).unwrap_or(u32::MAX);
+                return Ok(true);
+            }
             TargetEpgCommit::Stale { current_generation } => {
                 info!(
                     "Target {} was republished during the EPG update (generation {generation} -> {current_generation}); {}",
@@ -276,19 +293,29 @@ async fn refresh_target_guide<E: EventSink + Clone + 'static, P: PluginHost>(
     Ok(false)
 }
 
+/// Builds the target's guide and the EPG ids newly matched for published live channels that had none.
+///
+/// The matches are applied to `live_groups`, so the guide keeps those channels. Inputs with item overrides get
+/// no new matches: an override may have cleared the id on purpose, and only a playlist update applies overrides.
 async fn build_target_guide<E: EventSink + Clone + 'static, P: PluginHost>(
     ctx: &PlaylistProcessingContext<E, NoopMetadataSink, P>,
     target: &ConfigTarget,
     inputs: &[Arc<tuliprox_core::model::ConfigInput>],
-    live_groups: &[PlaylistGroup],
+    live_groups: &mut [PlaylistGroup],
     refreshed_stores: &mut HashSet<String>,
     summary: &mut EpgUpdateSummary,
-) -> Result<Option<Epg>, TuliproxError> {
+) -> Result<Option<(Epg, Vec<LiveEpgIdPatch>)>, TuliproxError> {
     let storage_dir = ctx.config.config.load().storage_dir.clone();
     let keep_source_rows =
         target.vod_catchup_channels().as_ref().map(tuliprox_core::model::VodCatchupChannels::source_row_filter);
     let preserve_rows: PreserveProgrammeRows<'_> = keep_source_rows.as_ref().map(|keep| keep as _);
     let mut new_epg: Vec<Epg> = Vec::new();
+    let mut patches: Vec<LiveEpgIdPatch> = Vec::new();
+    let input_names: Vec<&str> = inputs.iter().map(|input| input.name.as_ref()).collect();
+    let overrides = {
+        let input_set = Arc::new(super::InputOverrideSet::load(&ctx.config).await);
+        super::TargetOverrideSet::load_for_target(&input_set, &ctx.config, target, &input_names).await
+    };
 
     for input in inputs {
         let input_groups = groups_of_input(live_groups, &input.name);
@@ -315,6 +342,9 @@ async fn build_target_guide<E: EventSink + Clone + 'static, P: PluginHost>(
         };
         let input_epg_start = new_epg.len();
         process_playlist_epg(&ctx.plugins, &mut fetched, &mut new_epg, options).await;
+        if !overrides.has_overrides_for(&input.name) {
+            collect_new_matches(live_groups, &fetched.source.take_groups(), &mut patches);
+        }
         if plugin_hooks {
             let mut report = shared::model::PluginRunReport::default();
             enrich_playlist_programmes(
@@ -327,6 +357,7 @@ async fn build_target_guide<E: EventSink + Clone + 'static, P: PluginHost>(
         }
     }
 
+    apply_matches(live_groups, &patches);
     retain_epg_referenced_by_groups(live_groups, &mut new_epg);
     carry_over_unrebuilt_channels(ctx, target, live_groups, &mut new_epg).await;
     if new_epg.iter().all(|epg| epg.children.is_empty()) {
@@ -336,10 +367,48 @@ async fn build_target_guide<E: EventSink + Clone + 'static, P: PluginHost>(
     let catchup_channels = target.vod_catchup_channels();
     let keep_output_rows = |id: &str| catchup_channels.as_ref().is_some_and(|c| c.for_guide_id(id).is_some());
     let output_rows: PreserveProgrammeRows<'_> = catchup_channels.as_ref().map(|_| &keep_output_rows as _);
-    if ctx.config.config.load().disk_based_processing {
-        spill_epg_to_disk(new_epg, preserve_rows, output_rows)
+    let guide = if ctx.config.config.load().disk_based_processing {
+        spill_epg_to_disk(new_epg, preserve_rows, output_rows)?
     } else {
-        Ok(flatten_tvguide(new_epg, output_rows))
+        flatten_tvguide(new_epg, output_rows)
+    };
+    Ok(guide.map(|guide| (guide, patches)))
+}
+
+fn has_epg_id(item: &PlaylistItem) -> bool { item.header.epg_channel_id.as_deref().is_some_and(|id| !id.is_empty()) }
+
+/// Live channels the EPG pass matched that were published without an EPG id.
+fn collect_new_matches(published: &[PlaylistGroup], processed: &[PlaylistGroup], patches: &mut Vec<LiveEpgIdPatch>) {
+    let without_id: HashSet<u32> = published
+        .iter()
+        .flat_map(|group| &group.channels)
+        .filter(|item| !has_epg_id(item))
+        .map(|item| item.header.virtual_id.get())
+        .collect();
+    if without_id.is_empty() {
+        return;
+    }
+    for item in processed.iter().flat_map(|group| &group.channels) {
+        if without_id.contains(&item.header.virtual_id.get()) && has_epg_id(item) {
+            if let Some(epg_channel_id) = item.header.epg_channel_id.clone() {
+                patches.push(LiveEpgIdPatch { virtual_id: item.header.virtual_id.get(), epg_channel_id });
+            }
+        }
+    }
+}
+
+fn apply_matches(live_groups: &mut [PlaylistGroup], patches: &[LiveEpgIdPatch]) {
+    if patches.is_empty() {
+        return;
+    }
+    let by_id: HashMap<u32, &Arc<str>> =
+        patches.iter().map(|patch| (patch.virtual_id, &patch.epg_channel_id)).collect();
+    for item in live_groups.iter_mut().flat_map(|group| group.channels.iter_mut()) {
+        if !has_epg_id(item) {
+            if let Some(id) = by_id.get(&item.header.virtual_id.get()) {
+                item.header.epg_channel_id = Some(Arc::clone(id));
+            }
+        }
     }
 }
 

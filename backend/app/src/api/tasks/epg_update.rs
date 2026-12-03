@@ -31,6 +31,7 @@ pub async fn run_epg_update(
         epg_sources: scope.epg_sources,
         policy: scope.policy,
         maintenance: Some(Arc::clone(&app_state.maintenance) as Arc<dyn crate::model::MaintenanceGate>),
+        playlist_state: Some(Arc::clone(&app_state.playlists)),
     })
     .await;
     app_state.event_manager.send_event(EventMessage::EpgUpdate(summary.clone()));
