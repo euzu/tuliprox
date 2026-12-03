@@ -58,6 +58,7 @@ pub async fn get_input_raw_xmltv_file_path(
         channel_title: None,
         match_names: Vec::new(),
         ics: None,
+        ..EpgSource::default()
     };
     get_input_raw_epg_file_path(&source, input, storage_dir).await
 }
@@ -537,6 +538,7 @@ mod tests {
             channel_title: None,
             match_names: Vec::new(),
             ics: None,
+            ..EpgSource::default()
         }
     }
 
@@ -821,6 +823,8 @@ mod tests {
             epg: Some(EpgConfig {
                 sources: vec![source(EpgSourceType::Xmltv, url, None)],
                 configured_sources: None,
+                configured_auto: None,
+                linked_shared_sources: Vec::new(),
                 smart_match: None,
             }),
             ..ConfigInput::default()
@@ -842,7 +846,9 @@ mod tests {
             username: Some("u".to_string()),
             password: Some("p".to_string()),
             epg: Some(shared::model::EpgConfigDto {
-                sources: Some(vec![shared::model::EpgSourceDto { url: "auto".to_string(), ..Default::default() }]),
+                sources: Some(vec![
+                    shared::model::EpgSourceDto { url: "auto".to_string(), ..Default::default() }.into()
+                ]),
                 ..Default::default()
             }),
             ..Default::default()
@@ -1064,12 +1070,24 @@ mod tests {
 
         let input_a = ConfigInput {
             name: "input-a".intern(),
-            epg: Some(EpgConfig { sources: vec![source_a], configured_sources: None, smart_match: None }),
+            epg: Some(EpgConfig {
+                sources: vec![source_a],
+                configured_sources: None,
+                configured_auto: None,
+                linked_shared_sources: Vec::new(),
+                smart_match: None,
+            }),
             ..ConfigInput::default()
         };
         let input_b = ConfigInput {
             name: "input-b".intern(),
-            epg: Some(EpgConfig { sources: vec![source_b], configured_sources: None, smart_match: None }),
+            epg: Some(EpgConfig {
+                sources: vec![source_b],
+                configured_sources: None,
+                configured_auto: None,
+                linked_shared_sources: Vec::new(),
+                smart_match: None,
+            }),
             ..ConfigInput::default()
         };
 
@@ -1104,12 +1122,24 @@ mod tests {
 
         let input_a = ConfigInput {
             name: "input-a".intern(),
-            epg: Some(EpgConfig { sources: vec![source_a], configured_sources: None, smart_match: None }),
+            epg: Some(EpgConfig {
+                sources: vec![source_a],
+                configured_sources: None,
+                configured_auto: None,
+                linked_shared_sources: Vec::new(),
+                smart_match: None,
+            }),
             ..ConfigInput::default()
         };
         let input_b = ConfigInput {
             name: "input-b".intern(),
-            epg: Some(EpgConfig { sources: vec![source_b], configured_sources: None, smart_match: None }),
+            epg: Some(EpgConfig {
+                sources: vec![source_b],
+                configured_sources: None,
+                configured_auto: None,
+                linked_shared_sources: Vec::new(),
+                smart_match: None,
+            }),
             ..ConfigInput::default()
         };
 

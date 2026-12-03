@@ -669,6 +669,7 @@ mod tests {
         SourcesConfigDto {
             templates: None,
             provider: None,
+            epg_sources: None,
             inputs: vec![ConfigInputDto {
                 name: "first-input".into(),
                 url: "https://provider.example/playlist.m3u".to_string(),

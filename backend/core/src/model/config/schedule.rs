@@ -6,6 +6,8 @@ pub struct ScheduleConfig {
     pub schedule: String,
     pub task_type: ScheduleTaskType,
     pub targets: Option<Vec<String>>,
+    /// `EpgUpdate` only: limit the refresh to these top-level `epg_sources`.
+    pub epg_sources: Option<Vec<String>>,
     /// `PluginTask` only: the plugin id and its task id.
     pub plugin: Option<String>,
     pub task: Option<String>,
@@ -18,6 +20,7 @@ impl From<&ScheduleConfigDto> for ScheduleConfig {
             schedule: dto.schedule.clone(),
             task_type: dto.task_type,
             targets: dto.targets.clone(),
+            epg_sources: dto.epg_sources.clone(),
             plugin: dto.plugin.clone(),
             task: dto.task.clone(),
         }
@@ -29,6 +32,7 @@ impl From<&ScheduleConfig> for ScheduleConfigDto {
             schedule: dto.schedule.clone(),
             task_type: dto.task_type,
             targets: dto.targets.clone(),
+            epg_sources: dto.epg_sources.clone(),
             plugin: dto.plugin.clone(),
             task: dto.task.clone(),
         }

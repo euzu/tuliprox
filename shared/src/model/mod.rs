@@ -10,6 +10,7 @@ pub mod failover_group;
 mod epg;
 mod epg_grid;
 mod epg_request;
+mod epg_update;
 mod event;
 mod ids;
 mod info_doc_utils;
@@ -95,7 +96,7 @@ pub mod xtream_const;
 
 pub use self::{
     active_user_connection_change::*, auth::*, auth_audit::*, cluster_flags::*, config::*, connection_denied::*,
-    custom_video_stream_type::*, epg::*, epg_grid::*, epg_request::*, event::*, failover_group::*,
+    custom_video_stream_type::*, epg::*, epg_grid::*, epg_request::*, epg_update::*, event::*, failover_group::*,
     input_refresh_policy::*, input_update_action::*, ip_check::*, item_field::*, joinable_stream::*,
     library_request::*, log::*, maintenance::*, mapping::*, media_properties::*, messaging::*,
     metadata_update_failure::*, notification::*, notification_dead_letter::*, pagination::*, player_api::*,

@@ -493,6 +493,7 @@ pub async fn prepare_sources_batch(
 
     current_index = std::cmp::max(current_index, max_id_in_source);
 
+    let shared_epg_sources = sources.epg_sources.clone().unwrap_or_default();
     for input in &mut sources.inputs {
         // Normalize batch type from URL before deciding whether aliases must be loaded from CSV.
         input.prepare_type()?;
@@ -509,7 +510,7 @@ pub async fn prepare_sources_batch(
             }
         }
         // we need to prepare epg after alias, because epg `auto` depends on the first input url.
-        input.prepare_epg(include_computed)?;
+        input.prepare_epg_with_shared(include_computed, &shared_epg_sources)?;
     }
     Ok(())
 }

@@ -2,7 +2,7 @@ use super::{ConfigInputAliasDto, ConfigInputDto, InputType, StagedInputType};
 use crate::{
     check_input_connections, check_input_credentials,
     error::TuliproxError,
-    model::{is_valid_plugin_id, PatternTemplate, Prepare},
+    model::{is_valid_plugin_id, ConfigEpgSourceDto, PatternTemplate, Prepare},
     utils::{
         get_credentials_from_url_str, get_trimmed_string, is_non_blank_optional_string, parse_duration_seconds,
         parse_provider_scheme_url_parts, sanitize_sensitive_info, trim_last_slash, Internable, BATCH_SCHEME_PREFIX,
@@ -386,11 +386,15 @@ impl ConfigInputDto {
 
         // Validate provider:// URLs in EPG sources
         if let Some(epg) = self.epg.as_ref() {
-            if let Some(sources) = epg.sources.as_ref() {
-                for epg_source in sources {
-                    let url = epg_source.url.trim();
-                    check_provider_scheme_url!(url, provider_names);
-                }
+            for epg_source in epg.inline_sources() {
+                let url = epg_source.url.trim();
+                check_provider_scheme_url!(url, provider_names);
+            }
+            if epg.auto.as_ref().is_some_and(|auto| auto.enabled) && !self.input_type.is_xtream() {
+                return Err(TuliproxError::ConfigInput(format!(
+                    "epg.auto is only supported for xtream inputs (input: {}, type: {})",
+                    self.name, self.input_type
+                )));
             }
         }
 
@@ -469,6 +473,15 @@ impl ConfigInputDto {
     }
 
     pub fn prepare_epg(&mut self, include_computed: bool) -> Result<(), TuliproxError> {
+        self.prepare_epg_with_shared(include_computed, &[])
+    }
+
+    /// Resolves this input's EPG, including links to the top-level `epg_sources`.
+    pub fn prepare_epg_with_shared(
+        &mut self,
+        include_computed: bool,
+        shared_sources: &[ConfigEpgSourceDto],
+    ) -> Result<(), TuliproxError> {
         if let Some(mut epg) = self.epg.take() {
             if self.input_type == InputType::Library {
                 warn!("EPG is not supported for library inputs {}, skipping", self.name);
@@ -476,7 +489,8 @@ impl ConfigInputDto {
                 return Ok(());
             }
 
-            epg.prepare(|| self.generate_auto_epg_url(), include_computed)?;
+            let input_name = Arc::clone(&self.name);
+            epg.prepare_with_shared(|| self.generate_auto_epg_url(), include_computed, shared_sources, &input_name)?;
             epg.t_sources = {
                 let mut seen_sources = HashSet::new();
                 epg.t_sources.drain(..).filter(|src| seen_sources.insert(src.source_identity())).collect()

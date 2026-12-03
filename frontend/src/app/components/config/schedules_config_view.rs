@@ -251,7 +251,14 @@ pub fn SchedulesConfigView() -> Html {
                     Ok(_) => {
                         let mut new_schedules = form_state.data().schedules.clone().unwrap_or_default();
                         let edited_index = *editing_index;
-                        let dto = ScheduleConfigDto { schedule: schedule.clone(), task_type, targets, plugin, task };
+                        let dto = ScheduleConfigDto {
+                            schedule: schedule.clone(),
+                            task_type,
+                            targets,
+                            epg_sources: None,
+                            plugin,
+                            task,
+                        };
 
                         let exists = new_schedules.iter().enumerate().any(|(idx, s)| {
                             Some(idx) != edited_index
@@ -402,6 +409,7 @@ pub fn SchedulesConfigView() -> Html {
                                         ScheduleTaskType::GeoIpUpdate => "LABEL.GEOIP",
                                         ScheduleTaskType::ImdbRatingsUpdate => "LABEL.IMDB",
                                         ScheduleTaskType::PluginTask => "LABEL.PLUGIN_TASK",
+                                        ScheduleTaskType::EpgUpdate => "LABEL.EPG",
                                     })},
                                     ScheduleColumn::Targets => if entry.task_type == ScheduleTaskType::PluginTask {
                                         let label = match (entry.plugin.as_deref(), entry.task.as_deref()) {

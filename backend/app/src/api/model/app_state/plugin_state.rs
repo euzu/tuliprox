@@ -1011,6 +1011,7 @@ mod tests {
             schedule: expression.to_string(),
             task_type: shared::model::ScheduleTaskType::PluginTask,
             targets: None,
+            epg_sources: None,
             plugin: Some("sports".to_string()),
             task: Some("refresh".to_string()),
         }

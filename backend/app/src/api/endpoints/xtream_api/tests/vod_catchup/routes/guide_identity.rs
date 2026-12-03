@@ -44,6 +44,8 @@ fn live_input(root: &Path, id: u16, spelling: &str, start: i64) -> ConfigInput {
             sources: vec![EpgSource::from(&EpgSourceDto { url: guide.to_str().unwrap().into(), ..Default::default() })],
             smart_match: None,
             configured_sources: None,
+            configured_auto: None,
+            linked_shared_sources: Vec::new(),
         }),
         input_type: InputType::M3u,
         enabled: true,

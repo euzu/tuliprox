@@ -100,9 +100,10 @@ async fn load_epg_channels_for_input_prefers_high_priority_ics_dummy_policy() {
         id: 7,
         name: "input".intern(),
         epg: Some(crate::model::EpgConfig::from(&EpgConfigDto {
-            sources: Some(vec![low_priority.clone(), high_priority.clone()]),
-            t_sources: vec![low_priority, high_priority],
+            sources: Some(vec![low_priority.clone().into(), high_priority.clone().into()]),
+            t_sources: vec![low_priority.into(), high_priority.into()],
             smart_match: None,
+            ..EpgConfigDto::default()
         })),
         ..Default::default()
     });
@@ -140,16 +141,17 @@ async fn playlist_epg_input_route_merges_multiple_cached_sources_by_priority() {
         name: "input".intern(),
         epg: Some(crate::model::EpgConfig::from(&EpgConfigDto {
             sources: Some(vec![
-                xmltv_source_dto(secondary_url, 10),
-                xmltv_source_dto(primary_url, 0),
-                xmltv_source_dto("provider://demo/xmltv-same-priority.php?username=user&password=pass", 0),
+                xmltv_source_dto(secondary_url, 10).into(),
+                xmltv_source_dto(primary_url, 0).into(),
+                xmltv_source_dto("provider://demo/xmltv-same-priority.php?username=user&password=pass", 0).into(),
             ]),
             t_sources: vec![
-                xmltv_source_dto(secondary_url, 10),
-                xmltv_source_dto(primary_url, 0),
-                xmltv_source_dto("provider://demo/xmltv-same-priority.php?username=user&password=pass", 0),
+                xmltv_source_dto(secondary_url, 10).into(),
+                xmltv_source_dto(primary_url, 0).into(),
+                xmltv_source_dto("provider://demo/xmltv-same-priority.php?username=user&password=pass", 0).into(),
             ],
             smart_match: None,
+            ..EpgConfigDto::default()
         })),
         provider_configs: Some(vec![Arc::new(provider)]),
         ..Default::default()

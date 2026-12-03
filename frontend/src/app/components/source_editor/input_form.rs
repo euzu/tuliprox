@@ -38,9 +38,9 @@ use shared::{
     error::TuliproxError,
     model::{
         ConfigInputAliasDto, ConfigInputDto, ConfigInputOptionsDto, ConfigInputStagedDto, ConfigInputUpdateQualityDto,
-        ConfigProviderDto, EpgSmartMatchConfigDto, EpgSourceDto, FlussonicHlsCatchup, InputFetchMethod, InputType,
-        MediaServerInputConfigDto, MediaServerLibrarySelector, OnConnectErrorPolicy, PluginSummaryDto,
-        ProviderUrlSelectionPolicy, StagedInputType, StalkerDeviceProfileDto, StalkerInputConfigDto,
+        ConfigProviderDto, EpgSmartMatchConfigDto, EpgSourceDto, EpgSourceEntryDto, FlussonicHlsCatchup,
+        InputFetchMethod, InputType, MediaServerInputConfigDto, MediaServerLibrarySelector, OnConnectErrorPolicy,
+        PluginSummaryDto, ProviderUrlSelectionPolicy, StagedInputType, StalkerDeviceProfileDto, StalkerInputConfigDto,
     },
     utils::{Internable, BATCH_SCHEME_PREFIX},
 };
@@ -505,6 +505,8 @@ pub fn ConfigInputView(props: &ConfigInputViewProps) -> Html {
 
     // State for EPG sources, Aliases, Headers, and Providers
     let epg_sources_state = use_state(Vec::<EpgSourceDto>::new);
+    // Links to top-level `epg_sources`; kept as loaded and written back on save.
+    let epg_links_state = use_state(Vec::<EpgSourceEntryDto>::new);
     let aliases_state = use_state(Vec::<ConfigInputAliasDto>::new);
     let headers_state = use_state(HashMap::<String, String>::new);
     let providers_state = use_state(Vec::<ConfigProviderDto>::new);
@@ -526,6 +528,7 @@ pub fn ConfigInputView(props: &ConfigInputViewProps) -> Html {
         let input_form_state = input_form_state.clone();
         let input_options_state = input_options_state.clone();
         let epg_sources_state = epg_sources_state.clone();
+        let epg_links_state = epg_links_state.clone();
         let epg_smart_match_state = epg_smart_match_state.clone();
         let aliases_state = aliases_state.clone();
         let headers_state = headers_state.clone();
@@ -557,7 +560,17 @@ pub fn ConfigInputView(props: &ConfigInputViewProps) -> Html {
                 headers_state.set(input.headers.clone());
 
                 // Load EPG sources
-                epg_sources_state.set(input.epg.as_ref().and_then(|epg| epg.sources.clone()).unwrap_or_default());
+                epg_sources_state
+                    .set(input.epg.as_ref().map(|epg| epg.inline_sources().cloned().collect()).unwrap_or_default());
+                epg_links_state.set(
+                    input
+                        .epg
+                        .iter()
+                        .flat_map(|epg| epg.sources.iter().flatten())
+                        .filter(|entry| entry.link_name().is_some())
+                        .cloned()
+                        .collect(),
+                );
 
                 // Load EPG smart match
                 epg_smart_match_state.set(input.epg.as_ref().and_then(|epg| epg.smart_match.clone()));
@@ -594,6 +607,7 @@ pub fn ConfigInputView(props: &ConfigInputViewProps) -> Html {
                 input_options_state.dispatch(ConfigInputOptionsFormAction::SetAll(ConfigInputOptionsDto::default()));
                 headers_state.set(HashMap::new());
                 epg_sources_state.set(Vec::new());
+                epg_links_state.set(Vec::new());
                 epg_smart_match_state.set(None);
                 aliases_state.set(Vec::new());
                 providers_state.set(Vec::new());
@@ -1314,6 +1328,7 @@ pub fn ConfigInputView(props: &ConfigInputViewProps) -> Html {
         let input_options_state = input_options_state.clone();
         let headers_state = headers_state.clone();
         let epg_sources_state = epg_sources_state.clone();
+        let epg_links_state = epg_links_state.clone();
         let epg_smart_match_state = epg_smart_match_state.clone();
         let aliases_state = aliases_state.clone();
         let providers_state = providers_state.clone();
@@ -1343,10 +1358,15 @@ pub fn ConfigInputView(props: &ConfigInputViewProps) -> Html {
             input.headers = (*headers_state).clone();
 
             // Handle EPG: update sources and smart_match
-            let epg_sources = (*epg_sources_state).clone();
+            let epg_sources: Vec<EpgSourceEntryDto> = (*epg_links_state)
+                .iter()
+                .cloned()
+                .chain(epg_sources_state.iter().cloned().map(EpgSourceEntryDto::from))
+                .collect();
             let smart_match = (*epg_smart_match_state).clone();
             let sources_opt = if epg_sources.is_empty() { None } else { Some(epg_sources) };
-            input.epg = if sources_opt.is_some() || smart_match.is_some() {
+            let has_auto = input.epg.as_ref().is_some_and(|epg| epg.auto.is_some());
+            input.epg = if sources_opt.is_some() || smart_match.is_some() || has_auto {
                 let mut epg_cfg = input.epg.take().unwrap_or_default();
                 epg_cfg.sources = sources_opt;
                 epg_cfg.smart_match = smart_match;

@@ -2,9 +2,13 @@ use crate::{
     error::TuliproxError,
     foundation::prepare_templates,
     model::{
-        config::target::ConfigTargetDto, ConfigInputDto, ConfigProviderDto, HdHomeRunDeviceOverview, PatternTemplate,
+        config::target::ConfigTargetDto, ConfigEpgSourceDto, ConfigInputDto, ConfigProviderDto,
+        HdHomeRunDeviceOverview, PatternTemplate,
     },
-    utils::{arc_str_vec_serde, is_sanitize_sensitive_info_enabled, Internable},
+    utils::{
+        arc_str_vec_serde, is_sanitize_sensitive_info_enabled, parse_provider_scheme_url_parts,
+        sanitize_sensitive_info, Internable, PROVIDER_SCHEME_PREFIX,
+    },
 };
 use log::warn;
 use std::{
@@ -80,6 +84,9 @@ pub struct SourcesConfigDto {
     pub templates: Option<Vec<PatternTemplate>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<Vec<ConfigProviderDto>>,
+    /// Reusable EPG sources, linked from `inputs[].epg.sources` by name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epg_sources: Option<Vec<ConfigEpgSourceDto>>,
     pub inputs: Vec<ConfigInputDto>,
     pub sources: Vec<ConfigSourceDto>,
 }
@@ -95,7 +102,9 @@ impl SourcesConfigDto {
             if prepared_templates.is_none() { self.prepare_local_templates()? } else { None };
         let templates_to_use = prepared_templates.or(local_prepared_templates.as_deref());
         let provider_names = self.prepare_providers()?;
+        self.prepare_epg_sources(&provider_names)?;
         self.prepare_sources(include_computed, hdhr_config, &provider_names, templates_to_use)?;
+        self.validate_epg_source_links()?;
         self.check_unique_target_names()?;
         Ok(())
     }
@@ -115,6 +124,75 @@ impl SourcesConfigDto {
             }
         }
         Ok(names)
+    }
+
+    /// The prepared top-level EPG sources, empty when none are declared.
+    pub fn shared_epg_sources(&self) -> &[ConfigEpgSourceDto] { self.epg_sources.as_deref().unwrap_or_default() }
+
+    fn prepare_epg_sources(&mut self, provider_names: &HashSet<String>) -> Result<(), TuliproxError> {
+        let Some(epg_sources) = self.epg_sources.as_mut() else {
+            return Ok(());
+        };
+        let mut names = HashSet::new();
+        let mut slugs = HashMap::new();
+        for epg_source in epg_sources.iter_mut() {
+            epg_source.prepare()?;
+            if !names.insert(Arc::clone(&epg_source.name)) {
+                return Err(TuliproxError::ConfigSource(format!(
+                    "epg_sources names should be unique: {}",
+                    epg_source.name
+                )));
+            }
+            let slug = ConfigEpgSourceDto::store_slug(&epg_source.name);
+            if let Some(previous) = slugs.insert(slug.clone(), Arc::clone(&epg_source.name)) {
+                return Err(TuliproxError::ConfigSource(format!(
+                    "epg_sources '{previous}' and '{}' map to the same storage name '{slug}'; rename one of them",
+                    epg_source.name
+                )));
+            }
+            if epg_source.url.starts_with(PROVIDER_SCHEME_PREFIX) {
+                let (host, _path) = parse_provider_scheme_url_parts(&epg_source.url).map_err(|err| {
+                    TuliproxError::ConfigSource(format!(
+                        "Malformed provider URL {} in epg_sources '{}': {}",
+                        sanitize_sensitive_info(&epg_source.url),
+                        epg_source.name,
+                        sanitize_sensitive_info(&err.to_string())
+                    ))
+                })?;
+                if !provider_names.contains(host) {
+                    return Err(TuliproxError::ConfigSource(format!(
+                        "Provider name {host} is not defined (epg_sources '{}')",
+                        epg_source.name
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Every `inputs[].epg.sources` link names a declared `epg_sources` entry, at most once per input.
+    fn validate_epg_source_links(&self) -> Result<(), TuliproxError> {
+        let known: HashSet<&str> = self.shared_epg_sources().iter().map(|source| source.name.as_ref()).collect();
+        for input in &self.inputs {
+            let Some(epg) = input.epg.as_ref() else { continue };
+            let mut linked = HashSet::new();
+            for name in epg.linked_source_names() {
+                let name = name.trim();
+                if !known.contains(name) {
+                    return Err(TuliproxError::ConfigSource(format!(
+                        "input '{}' references unknown epg_sources entry '{name}'",
+                        input.name
+                    )));
+                }
+                if !linked.insert(name) {
+                    return Err(TuliproxError::ConfigSource(format!(
+                        "input '{}' links epg_sources entry '{name}' more than once",
+                        input.name
+                    )));
+                }
+            }
+        }
+        Ok(())
     }
 
     fn prepare_sources(

@@ -678,8 +678,8 @@ mod tests {
 
         let epg_dto = EpgConfigDto {
             t_sources: vec![
-                EpgSourceDto { url: "http://example.com/source0.xml".to_string(), ..Default::default() },
-                EpgSourceDto { url: "http://example.com/source1.xml".to_string(), ..Default::default() },
+                EpgSourceDto { url: "http://example.com/source0.xml".to_string(), ..Default::default() }.into(),
+                EpgSourceDto { url: "http://example.com/source1.xml".to_string(), ..Default::default() }.into(),
             ],
             ..Default::default()
         };

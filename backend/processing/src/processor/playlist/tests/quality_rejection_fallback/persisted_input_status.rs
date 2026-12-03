@@ -18,10 +18,17 @@ fn local_epg_config(root: &Path, names: &[&str]) -> EpgConfig {
                 channel_title: None,
                 match_names: Vec::new(),
                 ics: None,
+                ..EpgSource::default()
             }
         })
         .collect();
-    EpgConfig { configured_sources: None, sources, smart_match: None }
+    EpgConfig {
+        configured_sources: None,
+        configured_auto: None,
+        linked_shared_sources: Vec::new(),
+        sources,
+        smart_match: None,
+    }
 }
 
 const STATUS_WRITER_DIR: &str = "TULIPROX_TEST_STATUS_WRITER_DIR";

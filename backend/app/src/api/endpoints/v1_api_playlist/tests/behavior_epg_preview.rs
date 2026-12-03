@@ -29,9 +29,10 @@ async fn load_epg_channels_for_input_uses_resolved_provider_epg_cache_file() {
         id: 7,
         name: "input".intern(),
         epg: Some(crate::model::EpgConfig::from(&EpgConfigDto {
-            sources: Some(vec![xmltv_source_dto("provider://demo/xmltv.php?username=user&password=pass", 0)]),
-            t_sources: vec![xmltv_source_dto("provider://demo/xmltv.php?username=user&password=pass", 0)],
+            sources: Some(vec![xmltv_source_dto("provider://demo/xmltv.php?username=user&password=pass", 0).into()]),
+            t_sources: vec![xmltv_source_dto("provider://demo/xmltv.php?username=user&password=pass", 0).into()],
             smart_match: None,
+            ..EpgConfigDto::default()
         })),
         provider_configs: Some(vec![Arc::new(provider)]),
         ..Default::default()
@@ -90,9 +91,10 @@ async fn load_epg_channels_for_input_reads_cached_ics_source() {
         id: 7,
         name: "input".intern(),
         epg: Some(crate::model::EpgConfig::from(&EpgConfigDto {
-            sources: Some(vec![ics_dto.clone()]),
-            t_sources: vec![ics_dto],
+            sources: Some(vec![ics_dto.clone().into()]),
+            t_sources: vec![ics_dto.into()],
             smart_match: None,
+            ..EpgConfigDto::default()
         })),
         ..Default::default()
     });
@@ -142,9 +144,10 @@ async fn load_epg_channels_for_input_redownloads_invalid_cached_ics_source() {
         id: 7,
         name: "input".intern(),
         epg: Some(crate::model::EpgConfig::from(&EpgConfigDto {
-            sources: Some(vec![ics_dto.clone()]),
-            t_sources: vec![ics_dto],
+            sources: Some(vec![ics_dto.clone().into()]),
+            t_sources: vec![ics_dto.into()],
             smart_match: None,
+            ..EpgConfigDto::default()
         })),
         ..Default::default()
     });
@@ -186,9 +189,10 @@ async fn load_epg_channels_for_input_preserves_invalid_cache_when_refresh_fails(
         id: 7,
         name: "input".intern(),
         epg: Some(crate::model::EpgConfig::from(&EpgConfigDto {
-            sources: Some(vec![ics_dto.clone()]),
-            t_sources: vec![ics_dto],
+            sources: Some(vec![ics_dto.clone().into()]),
+            t_sources: vec![ics_dto.into()],
             smart_match: None,
+            ..EpgConfigDto::default()
         })),
         ..Default::default()
     });
@@ -234,9 +238,10 @@ async fn load_epg_channels_for_input_applies_ics_dummy_policy_in_preview() {
         id: 7,
         name: "input".intern(),
         epg: Some(crate::model::EpgConfig::from(&EpgConfigDto {
-            sources: Some(vec![ics_dto.clone()]),
-            t_sources: vec![ics_dto],
+            sources: Some(vec![ics_dto.clone().into()]),
+            t_sources: vec![ics_dto.into()],
             smart_match: None,
+            ..EpgConfigDto::default()
         })),
         ..Default::default()
     });
@@ -289,9 +294,10 @@ async fn playlist_epg_input_route_returns_cached_provider_epg() {
         id: 7,
         name: "input".intern(),
         epg: Some(crate::model::EpgConfig::from(&EpgConfigDto {
-            sources: Some(vec![xmltv_source_dto("provider://demo/xmltv.php?username=user&password=pass", 0)]),
-            t_sources: vec![xmltv_source_dto("provider://demo/xmltv.php?username=user&password=pass", 0)],
+            sources: Some(vec![xmltv_source_dto("provider://demo/xmltv.php?username=user&password=pass", 0).into()]),
+            t_sources: vec![xmltv_source_dto("provider://demo/xmltv.php?username=user&password=pass", 0).into()],
             smart_match: None,
+            ..EpgConfigDto::default()
         })),
         provider_configs: Some(vec![Arc::new(provider)]),
         ..Default::default()

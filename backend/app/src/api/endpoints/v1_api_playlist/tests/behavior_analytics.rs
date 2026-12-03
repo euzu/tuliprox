@@ -90,6 +90,7 @@ async fn setup_fixture() -> Fixture {
             schedule: "0 0 12 * * * *".to_string(),
             task_type: ScheduleTaskType::PlaylistUpdate,
             targets: Some(vec!["target-alpha".to_string()]),
+            epg_sources: None,
             plugin: None,
             task: None,
         },
@@ -97,6 +98,7 @@ async fn setup_fixture() -> Fixture {
             schedule: "0 0 18 * * * *".to_string(),
             task_type: ScheduleTaskType::PlaylistUpdate,
             targets: None,
+            epg_sources: None,
             plugin: None,
             task: None,
         },
@@ -104,6 +106,7 @@ async fn setup_fixture() -> Fixture {
             schedule: "0 0 6 * * * *".to_string(),
             task_type: ScheduleTaskType::LibraryScan,
             targets: None,
+            epg_sources: None,
             plugin: None,
             task: None,
         },
@@ -281,6 +284,7 @@ fn test_schedule_filtering_and_next_run_helper() {
             schedule: "0 0 12 * * * *".to_string(), // next: 12:00 (timestamp: 1761912000)
             task_type: ScheduleTaskType::PlaylistUpdate,
             targets: Some(vec!["target-alpha".to_string()]),
+            epg_sources: None,
             plugin: None,
             task: None,
         },
@@ -288,6 +292,7 @@ fn test_schedule_filtering_and_next_run_helper() {
             schedule: "0 0 14 * * * *".to_string(), // next: 14:00 (timestamp: 1761919200)
             task_type: ScheduleTaskType::PlaylistUpdate,
             targets: None, // applies to all
+            epg_sources: None,
             plugin: None,
             task: None,
         },
@@ -295,6 +300,7 @@ fn test_schedule_filtering_and_next_run_helper() {
             schedule: "0 0 11 * * * *".to_string(),   // next: 11:00
             task_type: ScheduleTaskType::LibraryScan, // must be ignored
             targets: None,
+            epg_sources: None,
             plugin: None,
             task: None,
         },

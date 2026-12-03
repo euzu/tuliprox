@@ -294,6 +294,7 @@ fn filter_app_config_by_permissions(app_config: &mut shared::model::AppConfigDto
             if can_read_targets {
                 app_config.sources.inputs.clear();
                 app_config.sources.provider = None;
+                app_config.sources.epg_sources = None;
                 app_config.sources.templates = None;
                 for source in &mut app_config.sources.sources {
                     source.inputs.clear();
@@ -1715,6 +1716,7 @@ mod tests {
                 inputs: vec![],
                 sources: vec![],
                 provider: Some(vec![]),
+                epg_sources: Some(vec![]),
                 templates: Some(vec![]),
             },
             mappings: None,
@@ -1817,6 +1819,11 @@ mod tests {
                     }],
                 }],
                 provider: Some(vec![]),
+                epg_sources: Some(vec![shared::model::ConfigEpgSourceDto {
+                    name: Arc::from("secret-guide"),
+                    url: String::from("http://guide/xmltv.php?token=secret"),
+                    ..Default::default()
+                }]),
                 templates: Some(vec![]),
             },
             mappings: None,
@@ -1829,6 +1836,7 @@ mod tests {
         assert_eq!(app_config.config.storage_dir, None);
         assert_eq!(app_config.sources.inputs.len(), 0);
         assert!(app_config.sources.provider.is_none());
+        assert!(app_config.sources.epg_sources.is_none(), "epg_sources carry URLs and headers");
         assert!(app_config.sources.templates.is_none());
         assert!(app_config.mappings.is_none());
         assert!(app_config.templates.is_none());

@@ -3,7 +3,7 @@ use crate::{
     config_field, config_field_bool, config_field_child, config_field_optional,
     i18n::use_translation,
 };
-use shared::model::{EpgConfigDto, EpgSmartMatchConfigDto, EpgSourceDto};
+use shared::model::{EpgConfigDto, EpgSmartMatchConfigDto, EpgSourceEntryDto};
 use yew::prelude::*;
 
 #[derive(Properties, PartialEq, Clone)]
@@ -16,7 +16,7 @@ pub struct EpgConfigViewProps {
 pub fn EpgConfigView(props: &EpgConfigViewProps) -> Html {
     let translate = use_translation();
 
-    let render_sources = |sources: Option<&Vec<EpgSourceDto>>| {
+    let render_sources = |sources: Option<&Vec<EpgSourceEntryDto>>| {
         let render_empty_sources = || {
             html! {
                 <Card class="tp__config-view__card">
@@ -31,13 +31,29 @@ pub fn EpgConfigView(props: &EpgConfigViewProps) -> Html {
                 render_empty_sources()
             } else {
                 html! {
-                  for entry in sources.iter() {
-                    <Card key={entry.url.clone()} class="tp__config-view__card">
-                        <h1>{translate.t("LABEL.SOURCE")}</h1>
-                        { config_field!(entry, translate.t("LABEL.URL"), url) }
-                        { config_field!(entry, translate.t("LABEL.PRIORITY"), priority) }
-                        { config_field_bool!(entry, translate.t("LABEL.LOGO_OVERRIDE"), logo_override) }
-                    </Card>
+                  for (idx, entry) in sources.iter().enumerate() {
+                    {
+                        match entry {
+                            EpgSourceEntryDto::LegacyInline(entry) => html! {
+                                <Card key={format!("inline-{idx}")} class="tp__config-view__card">
+                                    <h1>{translate.t("LABEL.SOURCE")}</h1>
+                                    { config_field!(entry, translate.t("LABEL.URL"), url) }
+                                    { config_field!(entry, translate.t("LABEL.PRIORITY"), priority) }
+                                    { config_field_bool!(entry, translate.t("LABEL.LOGO_OVERRIDE"), logo_override) }
+                                </Card>
+                            },
+                            EpgSourceEntryDto::Link(_) | EpgSourceEntryDto::Shorthand(_) => {
+                                let link = entry.as_link().unwrap_or_else(|| shared::model::EpgSourceLinkDto::new(""));
+                                html! {
+                                    <Card key={format!("link-{idx}")} class="tp__config-view__card">
+                                        <h1>{translate.t("LABEL.SOURCE")}</h1>
+                                        { config_field!(link, translate.t("LABEL.NAME"), source) }
+                                        { config_field_optional!(link, translate.t("LABEL.PRIORITY"), priority) }
+                                    </Card>
+                                }
+                            }
+                        }
+                    }
                   }
                 }
             }

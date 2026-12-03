@@ -164,7 +164,7 @@ impl Fixture {
                 None
             } else {
                 Some(EpgConfigDto {
-                    sources: Some(sources),
+                    sources: Some(sources.into_iter().map(Into::into).collect()),
                     smart_match: Some(EpgSmartMatchConfigDto {
                         enabled: true,
                         fuzzy_matching: true,
@@ -198,9 +198,8 @@ impl Fixture {
         let explicit_sources = dto
             .epg
             .as_ref()
-            .and_then(|epg| epg.sources.as_ref())
             .into_iter()
-            .flatten()
+            .flat_map(EpgConfigDto::inline_sources)
             .filter(|source| !source.url.eq_ignore_ascii_case("auto"))
             .map(crate::model::EpgSource::from)
             .collect();
@@ -486,7 +485,7 @@ async fn root_rotation_isolated_between_inputs_of_same_provider() {
             username: Some("peer-user".into()),
             password: Some("peer-pass".into()),
             epg: Some(EpgConfigDto {
-                sources: Some(vec![EpgSourceDto { url: "auto".into(), ..Default::default() }]),
+                sources: Some(vec![EpgSourceDto { url: "auto".into(), ..Default::default() }.into()]),
                 ..Default::default()
             }),
             ..Default::default()

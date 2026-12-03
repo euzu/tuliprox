@@ -113,7 +113,12 @@ fn input(id: u16, name: &str, input_type: InputType) -> Arc<ConfigInput> {
 /// Runtime EPG configuration of one XMLTV source; the cache path derives from it.
 fn epg_config(url: &str) -> crate::model::EpgConfig {
     let source = EpgSourceDto { url: url.to_string(), priority: 0, ..EpgSourceDto::default() };
-    let dto = EpgConfigDto { sources: Some(vec![source.clone()]), smart_match: None, t_sources: vec![source] };
+    let dto = EpgConfigDto {
+        sources: Some(vec![source.clone().into()]),
+        smart_match: None,
+        t_sources: vec![source.into()],
+        ..EpgConfigDto::default()
+    };
     crate::model::EpgConfig::from(&dto)
 }
 

@@ -1,8 +1,10 @@
 use super::{
     ics::{strip_prefix_ignore_ascii_case, validate_ics_config, validate_ics_url_scheme},
-    EpgConfigDto, EpgSourceDto, EpgSourceTypeDto, IcsEpgSourceConfigDto, AUTO_URL,
+    ConfigEpgSourceDto, EpgConfigDto, EpgSourceDto, EpgSourceEntryDto, EpgSourceLinkDto, EpgSourceOriginDto,
+    EpgSourceTypeDto, IcsEpgSourceConfigDto, ResolvedEpgSourceDto, AUTO_URL,
 };
 use crate::error::TuliproxError;
+use std::{collections::HashMap, sync::Arc};
 
 impl EpgSourceDto {
     pub fn prepare(&mut self) -> Result<(), TuliproxError> {
@@ -73,47 +75,184 @@ impl EpgSourceDto {
     }
 }
 
+impl ResolvedEpgSourceDto {
+    /// Deduplication identity: a shared source is one source however many inputs link it.
+    pub fn source_identity(&self) -> String {
+        match &self.origin {
+            EpgSourceOriginDto::Shared { name, .. } => format!("shared|{name}"),
+            EpgSourceOriginDto::Inline | EpgSourceOriginDto::Auto => self.source.source_identity(),
+        }
+    }
+}
+
 impl EpgConfigDto {
     /// Prepares the EPG configuration by resolving all source URLs into `t_sources`.
     ///
     /// - `create_auto_url` derives an XMLTV URL from the parent input when XMLTV `url` is `auto`.
     /// - `include_computed` skips resolution when serialisation round-trips do not need computed URLs.
+    ///
+    /// Links to top-level `epg_sources` fail to resolve here; use [`Self::prepare_with_shared`].
     pub fn prepare<F>(&mut self, create_auto_url: F, include_computed: bool) -> Result<(), TuliproxError>
     where
         F: Fn() -> Result<String, String>,
     {
-        if include_computed {
-            self.t_sources = Vec::new();
-            if let Some(epg_sources) = self.sources.as_mut() {
-                for epg_source in epg_sources.iter_mut() {
-                    epg_source.prepare()?;
-                    if !epg_source.is_valid() {
-                        continue;
-                    }
+        self.prepare_with_shared(create_auto_url, include_computed, &[], "input")
+    }
 
-                    if epg_source.source_type == EpgSourceTypeDto::Xmltv
-                        && epg_source.url.eq_ignore_ascii_case(AUTO_URL)
-                    {
-                        match create_auto_url() {
-                            Ok(provider_url) => {
-                                let mut resolved = epg_source.clone();
-                                resolved.url = provider_url;
-                                self.t_sources.push(resolved);
-                            }
-                            Err(err) => return Err(TuliproxError::ConfigEpg(err.clone())),
+    /// Resolves legacy inline entries, links to `shared_sources`, and `auto` into `t_sources`.
+    ///
+    /// Never mutates `sources` or `auto` as serialised: `source.yml` text patches rely on the DTO staying
+    /// byte-for-byte what the user wrote.
+    pub fn prepare_with_shared<F>(
+        &mut self,
+        create_auto_url: F,
+        include_computed: bool,
+        shared_sources: &[ConfigEpgSourceDto],
+        input_name: &str,
+    ) -> Result<(), TuliproxError>
+    where
+        F: Fn() -> Result<String, String>,
+    {
+        if !include_computed {
+            return Ok(());
+        }
+        self.t_sources = Vec::new();
+        self.t_linked_shared = Vec::new();
+        if let Some(entries) = self.sources.as_ref() {
+            for entry in entries {
+                match entry {
+                    EpgSourceEntryDto::LegacyInline(inline) => {
+                        let mut epg_source = EpgSourceDto::clone(inline);
+                        epg_source.prepare()?;
+                        if !epg_source.is_valid() {
+                            continue;
                         }
-                    } else {
-                        self.t_sources.push(epg_source.clone());
+                        if epg_source.source_type == EpgSourceTypeDto::Xmltv
+                            && epg_source.url.eq_ignore_ascii_case(AUTO_URL)
+                        {
+                            epg_source.url = create_auto_url().map_err(TuliproxError::ConfigEpg)?;
+                            let mut resolved = ResolvedEpgSourceDto::from(epg_source);
+                            resolved.origin = EpgSourceOriginDto::Auto;
+                            self.t_sources.push(resolved);
+                        } else {
+                            self.t_sources.push(ResolvedEpgSourceDto::from(epg_source));
+                        }
+                    }
+                    EpgSourceEntryDto::Link(_) | EpgSourceEntryDto::Shorthand(_) => {
+                        let Some(link) = entry.as_link() else { continue };
+                        if let Some((resolved, shared)) = resolve_link(&link, shared_sources, input_name)? {
+                            self.t_sources.push(resolved);
+                            if !self.t_linked_shared.iter().any(|known| known.name == shared.name) {
+                                self.t_linked_shared.push(shared);
+                            }
+                        }
                     }
                 }
             }
+        }
 
-            if let Some(smart_match) = self.smart_match.as_mut() {
-                smart_match.prepare()?;
-            }
+        if let Some(auto) = self.auto.as_ref().filter(|auto| auto.enabled) {
+            let mut auto = auto.clone();
+            auto.prepare(input_name)?;
+            let url = create_auto_url().map_err(TuliproxError::ConfigEpg)?;
+            self.t_sources.push(ResolvedEpgSourceDto {
+                source: EpgSourceDto {
+                    url,
+                    priority: auto.priority,
+                    logo_override: auto.logo_override,
+                    ..EpgSourceDto::default()
+                },
+                origin: EpgSourceOriginDto::Auto,
+                cache_duration_seconds: auto.cache_duration_seconds,
+                time_shift_minutes: auto.time_shift_minutes,
+                past_retention_seconds: auto.past_retention_seconds,
+                future_retention_seconds: auto.future_retention_seconds,
+                quality: auto.quality,
+                headers: HashMap::new(),
+                method: None,
+            });
+        }
+
+        if let Some(smart_match) = self.smart_match.as_mut() {
+            smart_match.prepare()?;
         }
         Ok(())
     }
+}
+
+fn resolve_link(
+    link: &EpgSourceLinkDto,
+    shared_sources: &[ConfigEpgSourceDto],
+    input_name: &str,
+) -> Result<Option<(ResolvedEpgSourceDto, ConfigEpgSourceDto)>, TuliproxError> {
+    let name = link.source.trim();
+    let Some(shared) = shared_sources.iter().find(|candidate| candidate.name.trim() == name) else {
+        return Err(TuliproxError::ConfigEpg(format!(
+            "input '{input_name}' references unknown epg_sources entry '{name}'"
+        )));
+    };
+    if !shared.enabled {
+        return Ok(None);
+    }
+    let mut shared = shared.clone();
+    shared.prepare()?;
+
+    let mut source = shared.to_epg_source_dto();
+    if let Some(priority) = link.priority {
+        source.priority = priority;
+    }
+    if let Some(logo_override) = link.logo_override {
+        source.logo_override = logo_override;
+    }
+    let time_shift_minutes = match link.time_shift.as_deref().map(str::trim).filter(|raw| !raw.is_empty()) {
+        Some(raw) => parse_epg_time_shift_minutes(raw).map_err(|err| {
+            TuliproxError::ConfigEpg(format!(
+                "Invalid time_shift '{raw}' on the link from input '{input_name}' to epg_sources '{name}': {err}"
+            ))
+        })?,
+        None => shared.time_shift_minutes,
+    };
+
+    let resolved = ResolvedEpgSourceDto {
+        source,
+        origin: EpgSourceOriginDto::Shared { store_dir_name: shared.store_dir_name(), name: Arc::clone(&shared.name) },
+        cache_duration_seconds: Some(shared.cache_duration_seconds),
+        time_shift_minutes,
+        past_retention_seconds: shared.past_retention_seconds,
+        future_retention_seconds: shared.future_retention_seconds,
+        quality: shared.quality,
+        headers: shared.headers.clone(),
+        method: shared.method,
+    };
+    Ok(Some((resolved, shared)))
+}
+
+/// Parses an EPG source time correction into minutes: `+1`, `-2`, `+5:30`, `-0:45`.
+///
+/// The value is added to programme start/stop times when the parsed store is read.
+pub fn parse_epg_time_shift_minutes(value: &str) -> Result<i32, String> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Ok(0);
+    }
+    let (sign, rest) = match value.as_bytes()[0] {
+        b'-' => (-1, &value[1..]),
+        b'+' => (1, &value[1..]),
+        _ => (1, value),
+    };
+    let (hours, minutes) = match rest.split_once(':') {
+        Some((hours, minutes)) => (hours, minutes),
+        None => (rest, "0"),
+    };
+    let hours: i32 = hours.trim().parse().map_err(|_| "expected [+|-]hours[:minutes]".to_string())?;
+    let minutes: i32 = minutes.trim().parse().map_err(|_| "expected [+|-]hours[:minutes]".to_string())?;
+    if !(0..=48).contains(&hours) {
+        return Err("hours must be in the range 0..=48".to_string());
+    }
+    if !(0..60).contains(&minutes) {
+        return Err("minutes must be in the range 0..=59".to_string());
+    }
+    Ok(sign * (hours * 60 + minutes))
 }
 
 pub(super) fn is_absolute_local_path(value: &str) -> bool {

@@ -1097,7 +1097,13 @@ fn xmltv_guide(
 ) -> (tuliprox_core::model::EpgConfig, crate::parser::xmltv::TVGuide) {
     let path = dir.join(filename);
     std::fs::write(&path, xml).expect("write xmltv fixture");
-    let epg_cfg = tuliprox_core::model::EpgConfig { configured_sources: None, sources: vec![], smart_match: None };
+    let epg_cfg = tuliprox_core::model::EpgConfig {
+        configured_sources: None,
+        configured_auto: None,
+        linked_shared_sources: Vec::new(),
+        sources: vec![],
+        smart_match: None,
+    };
     let guide = crate::parser::xmltv::TVGuide::new(vec![tuliprox_core::model::PersistedEpgSource {
         file_path: path,
         priority: 0,

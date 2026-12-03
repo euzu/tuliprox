@@ -69,6 +69,11 @@ pub fn exec_scheduler(client: &reqwest::Client, app_state: &Arc<AppState>, cance
                 let plugins_on = false;
                 plugins_on && schedule.plugin.is_some() && schedule.task.is_some()
             }
+            // Wired to the standalone EPG pipeline in a later change; until then it is skipped.
+            ScheduleTaskType::EpgUpdate => {
+                log::warn!("Scheduled EpgUpdate ({}) is not available yet and is skipped", schedule.schedule);
+                false
+            }
         };
         if !task_enabled {
             log::info!("Skipping disabled scheduled task {:?} ({})", schedule.task_type, schedule.schedule);
@@ -114,6 +119,7 @@ pub fn exec_scheduler(client: &reqwest::Client, app_state: &Arc<AppState>, cance
                     .await;
                 });
             }
+            ScheduleTaskType::EpgUpdate => {}
             ScheduleTaskType::LibraryScan
             | ScheduleTaskType::GeoIpUpdate
             | ScheduleTaskType::ImdbRatingsUpdate
@@ -257,7 +263,9 @@ async fn start_scheduler(
             tokio::select! {
                 () = tokio::time::sleep_until(tokio::time::Instant::from(datetime_to_instant(datetime))) => {
                     match task_type {
-                        ScheduleTaskType::PlaylistUpdate => unreachable!("handled by channel-based path"),
+                        ScheduleTaskType::PlaylistUpdate | ScheduleTaskType::EpgUpdate => {
+                            unreachable!("handled by channel-based path")
+                        }
                         ScheduleTaskType::LibraryScan => {
                             run_library_scan(&client, &app_state);
                         }

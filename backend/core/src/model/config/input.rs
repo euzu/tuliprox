@@ -10,10 +10,10 @@ use shared::{
     foundation::Filter,
     model::{
         ClusterFlags, ConfigInputAliasDto, ConfigInputDto, ConfigInputOptionsDto, ConfigInputStagedDto,
-        ContainerExtensionSamplingDto, EpgConfigDto, EpgSourceTypeDto, FlussonicHlsCatchup, InputFetchMethod,
-        InputPersistence, InputType, MediaServerCatalogConfigDto, MediaServerInputConfigDto,
-        MediaServerLibrarySelector, PluginHook, PluginHost, ProviderAccountIdentity, StagedInputType, StalkerAuthMode,
-        StalkerDeviceProfileDto, StalkerEndpointPreference, StalkerInputConfigDto, StalkerMagPreset,
+        ContainerExtensionSamplingDto, EpgConfigDto, FlussonicHlsCatchup, InputFetchMethod, InputPersistence,
+        InputType, MediaServerCatalogConfigDto, MediaServerInputConfigDto, MediaServerLibrarySelector, PluginHook,
+        PluginHost, ProviderAccountIdentity, StagedInputType, StalkerAuthMode, StalkerDeviceProfileDto,
+        StalkerEndpointPreference, StalkerInputConfigDto, StalkerMagPreset,
     },
     utils::{
         get_credentials_from_url, get_credentials_from_url_str, is_non_blank_optional_string,
@@ -192,15 +192,15 @@ impl ConfigInput {
         let Some(epg) = self.epg.as_ref() else {
             return Ok(());
         };
-        let Some(sources) = epg.configured_sources.as_ref() else {
-            return Ok(());
-        };
-        if !sources
-            .iter()
-            .any(|source| source.source_type == EpgSourceTypeDto::Xmltv && source.url.eq_ignore_ascii_case("auto"))
-        {
+        if !epg.has_auto_source() {
             return Ok(());
         }
+        let configured = EpgConfigDto {
+            sources: epg.configured_sources.clone(),
+            auto: epg.configured_auto.clone(),
+            ..Default::default()
+        };
+        let linked_shared = epg.linked_shared_sources.clone();
         let mut input = ConfigInputDto {
             name: Arc::clone(&self.name),
             input_type: self.input_type,
@@ -224,10 +224,10 @@ impl ConfigInput {
                     })
                     .collect()
             }),
-            epg: Some(EpgConfigDto { sources: Some(sources.clone()), ..Default::default() }),
+            epg: Some(configured),
             ..Default::default()
         };
-        input.prepare_epg(true)?;
+        input.prepare_epg_with_shared(true, &linked_shared)?;
         if let (Some(epg), Some(prepared)) = (self.epg.as_mut(), input.epg) {
             epg.sources = prepared.t_sources.iter().map(crate::model::EpgSource::from).collect();
         }
