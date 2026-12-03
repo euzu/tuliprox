@@ -495,6 +495,54 @@ pub async fn persist_target_analytics(
     }
 }
 
+/// Refreshes only the EPG part of a target's stored analytics after a standalone EPG update.
+///
+/// The playlist counts (live/VOD/series, groups, episodes, catchup) come from the last playlist update and are
+/// kept; the EPG coverage, per-source rows and the unmapped-channels CSV are recomputed from the published live
+/// channels and the new guide. Without an earlier snapshot nothing is written: the next playlist update creates it.
+pub async fn refresh_target_epg_analytics(
+    config: &Config,
+    target_name: &str,
+    inputs: &[Arc<tuliprox_core::model::ConfigInput>],
+    live_groups: &[PlaylistGroup],
+    guide: &Epg,
+) {
+    let Some(target_storage_path) = get_target_storage_path(config, target_name) else { return };
+    let mut previous = match load_target_analytics(&target_storage_path).await {
+        Ok(Some(previous)) => previous,
+        Ok(None) => return,
+        Err(err) => {
+            warn!("Failed to read previous target '{target_name}' analytics: {err}");
+            return;
+        }
+    };
+    let mut input_statuses = HashMap::with_capacity(inputs.len());
+    for input in inputs.iter().filter(|input| input.epg.is_some()) {
+        let input_storage = tuliprox_repository::build_input_storage_path(&input.name, &config.storage_dir);
+        input_statuses
+            .insert(input.name.to_string(), crate::input_cache::load_input_status_async(&input_storage).await);
+    }
+    let source_info = SourceAnalyticsInfo {
+        inputs: inputs
+            .iter()
+            .map(|input| TargetInputInfo { name: input.name.to_string(), epg: input.epg.clone() })
+            .collect(),
+        raw_counts: TargetAnalyticsRawCounts::default(),
+        input_statuses: Arc::new(input_statuses),
+    };
+    let analytics_input = TargetAnalyticsInput::new(Arc::new(source_info));
+    let (computed, unmapped_csv) =
+        compute_target_analytics(&config.storage_dir, &analytics_input, live_groups, std::slice::from_ref(guide));
+    previous.epg = computed.epg;
+    previous.updated_at = computed.updated_at;
+    if let Err(err) = save_target_analytics(&target_storage_path, &previous).await {
+        warn!("Failed to persist target '{target_name}' analytics: {err}");
+    }
+    if let Err(err) = save_target_analytics_unmapped_csv(&target_storage_path, &unmapped_csv).await {
+        warn!("Failed to persist target '{target_name}' unmapped channels CSV: {err}");
+    }
+}
+
 /// Records a target run that failed before analytics could be computed from a playlist
 /// (e.g. while preparing the target): previous metrics stay, the run is marked as failed.
 /// `started` is when the preparation attempt began, so `took_secs` covers the whole attempt.

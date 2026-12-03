@@ -279,6 +279,7 @@ async fn refresh_target_guide<E: EventSink + Clone + 'static, P: PluginHost>(
         match commit {
             TargetEpgCommit::Committed => {
                 summary.newly_matched_channels += u32::try_from(patches.len()).unwrap_or(u32::MAX);
+                super::refresh_target_epg_analytics(&config, &target.name, inputs, &live_groups, &guide).await;
                 return Ok(true);
             }
             TargetEpgCommit::Stale { current_generation } => {
