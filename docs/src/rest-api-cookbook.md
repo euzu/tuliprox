@@ -287,6 +287,29 @@ Typical use:
 - verify `playlist.write` permission
 - integrate Tuliprox into external automation
 
+## Example 9b: Refresh EPG without a playlist update
+
+```bash
+#!/bin/bash
+BASE_URL="http://localhost:8901"
+TOKEN="PUT_YOUR_TOKEN_HERE"
+
+# Refresh one shared EPG source and the targets that use it; wait (up to two minutes) for the summary.
+curl -s -X POST "$BASE_URL/api/v1/epg/update" \
+    -H "Authorization: Bearer $TOKEN" \
+    -H "Content-Type: application/json" \
+    --data-raw '{"epg_sources": ["tvguide"], "wait": true}'
+
+# Bypass the cache and the quality gate.
+curl -s -X POST "$BASE_URL/api/v1/epg/update" \
+    -H "Authorization: Bearer $TOKEN" \
+    -H "Content-Type: application/json" \
+    --data-raw '{"targets": ["main"], "policy": {"cache": "bypass", "quality": "bypass"}}'
+```
+
+Without `wait` the request answers `202 Accepted` and the outcome arrives as an `epg.update` event. Unknown target or
+source names are rejected with `400`.
+
 ## Example 10: Preview a Stalker live input in the Web UI playlist API
 
 ```bash
@@ -1202,6 +1225,9 @@ form's scheduled interval, never as a hard block.
 | `POST` | `/api/v1/playlist/series`                                 | Query series playlist content                                                                       |
 | `POST` | `/api/v1/playlist/resolve_url`                            | Resolve provider-backed stream URLs                                                                 |
 | `POST` | `/api/v1/playlist/update`                                 | Trigger target updates                                                                              |
+| `POST` | `/api/v1/epg/update`                                      | Refresh EPG sources and target guides without a playlist update (`playlist.write`)                  |
+| `POST` | `/api/v1/epg/source/test`                                 | Fetch and parse a candidate EPG source into a throwaway store (`source.write`)                      |
+| `GET`  | `/api/v1/playlist/source_status`                          | Health of every input and shared EPG source for the source editor (`source.read`)                   |
 | `POST` | `/api/v1/playlist/epg`                                    | Query EPG data for the Web UI                                                                       |
 | `GET`  | `/api/v1/playlist/sources`                                | Targets and inputs whose stored playlists can be inspected, with EPG availability (`playlist.read`) |
 | `GET`  | `/api/v1/playlist/items`                                  | Paged, filtered stored records of one target or input (`playlist.read`)                             |

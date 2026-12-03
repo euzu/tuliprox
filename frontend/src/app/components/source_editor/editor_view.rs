@@ -715,6 +715,38 @@ pub fn SourceEditor(props: &SourceEditorProps) -> Html {
     let config_ctx = use_context::<ConfigContext>().expect("ConfigContext not found");
     let dialog = use_context::<DialogService>().expect("Dialog service not found");
     let services = use_service_context();
+    let source_health = use_state(|| Rc::new(shared::model::SourceEditorHealthMapDto::default()));
+    {
+        // Health dots: loaded once, then refreshed whenever a playlist or EPG update finishes.
+        let services = services.clone();
+        let source_health = source_health.clone();
+        use_effect_with((), move |()| {
+            let load = {
+                let services = services.clone();
+                let source_health = source_health.clone();
+                move || {
+                    let services = services.clone();
+                    let source_health = source_health.clone();
+                    yew::platform::spawn_local(async move {
+                        if let Ok(Some(health)) = services.playlist.get_source_status().await {
+                            source_health.set(Rc::new(health));
+                        }
+                    });
+                }
+            };
+            load();
+            let services_for_cleanup = services.clone();
+            let sub_id = services.event.subscribe(move |msg| {
+                if matches!(
+                    msg,
+                    crate::model::EventMessage::PlaylistUpdate(_) | crate::model::EventMessage::EpgUpdate(_)
+                ) {
+                    load();
+                }
+            });
+            move || services_for_cleanup.event.unsubscribe(sub_id)
+        });
+    }
     let can_write_sources = services.auth.has_permission(Permission::SourceWrite);
     let translate = use_translation();
     let plugin_ui = use_plugin_ui();
@@ -2292,10 +2324,11 @@ pub fn SourceEditor(props: &SourceEditorProps) -> Html {
         let canvas_offset = editor_state.canvas_offset; // Apply virtual canvas offset
         (canvas_offset, editor_state.zoom_factor, editor_state.pending_line)
     };
-    let (selected_input_blocks, selected_target_blocks, selected_output_blocks) = {
+    let (selected_input_blocks, selected_target_blocks, selected_output_blocks, selected_epg_blocks) = {
         let mut inputs = HashSet::<BlockId>::new();
         let mut targets = HashSet::<BlockId>::new();
         let mut outputs = HashSet::<BlockId>::new();
+        let mut epg_sources = HashSet::<BlockId>::new();
         for selected_id in &editor_state.selection.selected_blocks {
             if let Some(block) = editor_state.get_block(*selected_id) {
                 if block.block_type.is_input() {
@@ -2304,10 +2337,12 @@ pub fn SourceEditor(props: &SourceEditorProps) -> Html {
                     targets.insert(*selected_id);
                 } else if block.block_type.is_output() {
                     outputs.insert(*selected_id);
+                } else if block.block_type.is_epg_source() {
+                    epg_sources.insert(*selected_id);
                 }
             }
         }
-        (inputs, targets, outputs)
+        (inputs, targets, outputs, epg_sources)
     };
     let render_block = |b: &Block| {
         let port_status = get_port_status(b);
@@ -2322,6 +2357,11 @@ pub fn SourceEditor(props: &SourceEditorProps) -> Html {
                     .map(|issue| plugin_issue_text(&translate, kind, &issue)),
             ),
             _ => (None, None),
+        };
+        let health = match &b.instance {
+            BlockInstance::Input(input) => source_health.inputs.get(input.name.as_ref()).cloned(),
+            BlockInstance::EpgSource(source) => source_health.epg_sources.get(source.name.as_ref()).cloned(),
+            BlockInstance::Target(_) | BlockInstance::Output(_) => None,
         };
         html! {
             <BlockView
@@ -2340,6 +2380,7 @@ pub fn SourceEditor(props: &SourceEditorProps) -> Html {
                 on_connection_start={handle_connection_start.clone()}
                 plugin_label={plugin_label}
                 plugin_issue={plugin_issue}
+                health={health}
             />
         }
     };
@@ -2423,7 +2464,10 @@ pub fn SourceEditor(props: &SourceEditorProps) -> Html {
                             let is_active_connection = selected_input_blocks.contains(&c.from)
                                 || selected_target_blocks.contains(&c.from)
                                 || selected_target_blocks.contains(&c.to)
-                                || selected_output_blocks.contains(&c.to);
+                                || selected_output_blocks.contains(&c.to)
+                                || selected_epg_blocks.contains(&c.from)
+                                // A selected input also lights up the EPG sources feeding it.
+                                || (selected_input_blocks.contains(&c.to) && from_block.block_type.is_epg_source());
                             let connection_color = if is_active_connection {
                                 "var(--source-editor-active-line-color)"
                             } else {

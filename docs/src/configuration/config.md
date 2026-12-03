@@ -725,13 +725,19 @@ schedules:
   # Every day at 04:00:00 (IMDb ratings index refresh)
   - schedule: "0 0 4 * * * *"
     type: ImdbRatingsUpdate
+
+  # Every 4 hours (EPG only, no playlist download)
+  - schedule: "0 0 */4 * * * *"
+    type: EpgUpdate
+    epg_sources: [ "tvguide" ]
 ```
 
-| Parameter  | Type   | Default          | Description                                                                                                                        |
-| :--------- | :----- | :--------------- | :--------------------------------------------------------------------------------------------------------------------------------- |
-| `schedule` | String | -                | Cron expression with 7 fields (Seconds included at the start).                                                                     |
-| `type`     | Enum   | `PlaylistUpdate` | The task to execute. See [Task Types](#task-types) below.                                                                          |
-| `targets`  | List   | -                | *(Optional, only for PlaylistUpdate)* List of target names to restrict the update to. If omitted, all enabled targets are updated. |
+| Parameter     | Type   | Default          | Description                                                                                                                             |
+| :------------ | :----- | :--------------- | :-------------------------------------------------------------------------------------------------------------------------------------- |
+| `schedule`    | String | -                | Cron expression with 7 fields (Seconds included at the start).                                                                          |
+| `type`        | Enum   | `PlaylistUpdate` | The task to execute. See [Task Types](#task-types) below.                                                                               |
+| `targets`     | List   | -                | *(Optional, PlaylistUpdate and EpgUpdate)* List of target names to restrict the update to. If omitted, all enabled targets are updated. |
+| `epg_sources` | List   | -                | *(Optional, only for EpgUpdate)* Only refresh these top-level `epg_sources` and the targets whose inputs link them.                     |
 
 ### Task Types
 
@@ -745,6 +751,9 @@ schedules:
   The aliases `imdb_ratings_update` and `imdb` are accepted.
   *Note: Requires `metadata_update.imdb.enabled: true`.* A daily run is the recommended default.
   See [IMDb Ratings](metadata-update.md#5-imdb-ratings-imdb).
+* **`EpgUpdate`**: Refreshes EPG sources and rebuilds the targets' guides without downloading playlists. It runs
+  alongside a playlist update. The aliases `epg_update`, `epg-update` and `epg` are accepted.
+  See [Independent EPG updates](source.md#independent-epg-updates).
 
 ---
 

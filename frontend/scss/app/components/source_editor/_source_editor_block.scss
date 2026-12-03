@@ -51,6 +51,26 @@ $port-size: 10px;
     }
   }
 
+  // Health of an input or EPG source: a small dot in the header, details in the tooltip.
+  &-health {
+    flex: 0 0 auto;
+    align-self: center;
+    width: 8px;
+    height: 8px;
+    margin: 0 4px;
+    border-radius: 50%;
+    border: 1px solid var(--theme-brand-text-inverse, #000);
+    cursor: help;
+
+    &--ok { background-color: var(--success-color); }
+    &--degraded { background-color: var(--theme-brand-warning); }
+    &--error { background-color: var(--error-color); }
+    &--updating {
+      background-color: var(--theme-brand-warning-background);
+      animation: tp-source-editor-health-pulse 1.2s ease-in-out infinite;
+    }
+  }
+
   &-handle {
     width: 50%;
     height: 100%;
@@ -414,5 +434,16 @@ $port-size: 10px;
     &-handle {
       cursor: grabbing;
     }
+  }
+}
+
+@keyframes tp-source-editor-health-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.35; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tp__source-editor__block-health--updating {
+    animation: none;
   }
 }

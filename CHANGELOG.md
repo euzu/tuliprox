@@ -4,6 +4,13 @@
 
 ## ⚠️ Breaking Changes
 
+- **EPG caches move into per-source stores and are re-downloaded once.** Raw EPG files are no longer kept as
+  `*_epg.xml`/`*_epg.ics` in the input directory. Each source now has a store directory (`epg_<hash>/` in the input
+  directory, or `epg_sources/<name>_<hash>/` for shared sources) holding the document and its parsed form. The first
+  update after upgrading downloads every EPG source again and removes the old files. Stored guides keep programmes from
+  7 days back to 14 days ahead by default; set `past_retention`/`future_retention` to keep more. See
+  [EPG store, quality gate and last known good](docs/src/configuration/source.md#epg-store-quality-gate-and-last-known-good).
+
 - **Downgrading requires refreshing or restoring the EPG.** Older versions cannot read any EPG rows written by this
   version, even if `options.epg_output.vod_catchup` was never enabled. When downgrading, remove `vod_catchup` if
   configured and restore the pre-upgrade guides or refresh targets with the older binary. See
@@ -232,6 +239,28 @@
   id added.
 
 ## 🌟 New Features
+
+- **Reusable EPG sources, EPG quality gate and EPG updates without a playlist update.**
+  - `source.yml` gains top-level `epg_sources`: an EPG service declared once and linked from inputs by name (or with
+    per-input `priority`, `logo_override` and `time_shift` overrides). It is fetched once with its own headers, its
+    own `cache_duration`, retention window and time shift, and parsed once for all linked inputs. Inline
+    `inputs[].epg.sources` entries keep working unchanged. See
+    [Reusable EPG sources](docs/src/configuration/source.md#reusable-epg-sources-epg_sources).
+  - Provider `xmltv.php` EPG can be configured as `inputs[].epg.auto` on Xtream inputs with its own cache and quality
+    settings. See [Provider EPG](docs/src/configuration/source.md#provider-epg-epgauto).
+  - Every EPG source is parsed once per download into a store that guide building, the EPG status, the Explorer search
+    and maintenance read instead of re-parsing XML; large guides are stored with bounded memory.
+  - An optional `quality` gate rejects truncated or empty guides (minimum channels, upcoming programmes, maximum drop
+    against the last good guide); a rejected or failed download keeps serving the last known good guide and is retried
+    only after a cooldown.
+  - `EpgUpdate` schedules, `POST /api/v1/epg/update` and *Refresh EPG* rebuild target guides from the published
+    channels without downloading playlists, and run while a playlist update is busy. A guide built from channels a
+    concurrent playlist update replaced is never committed.
+  - `POST /api/v1/epg/source/test` checks a candidate source and `GET /api/v1/playlist/source_status` reports input and
+    EPG source health. A new `epg.update` event (`EpgUpdate`) carries each run's summary to plugins and the Web UI.
+  - The source editor shows EPG sources as blocks wired to inputs (many to many), with a form to edit, test and refresh
+    them, health dots on input and EPG source blocks, and EPG update scheduling. Connecting an EPG source no longer
+    blocks wiring a staged input to the same provider input.
 
 - **Reusable `ProgressIndicator` component and live plugin import/install/update progress.**
   - Added a reusable `ProgressIndicator` component (`frontend/src/app/components/progress_indicator.rs`,
@@ -3040,6 +3069,17 @@
   episodes are unchanged: their properties carry no provider URL at that layer.
 
 ## ⚙️ New Settings
+
+- **source.yml (`epg_sources`, `inputs[].epg.sources` links, `inputs[].epg.auto`)**:
+  - Added top-level `epg_sources` (`name`, `enabled`, `type`, `url`, `cache_duration`, `time_shift`, `past_retention`,
+    `future_retention`, `priority`, `logo_override`, `headers`, `method`, `quality`, ICS fields), name or `source:`
+    links in `inputs[].epg.sources`, and `inputs[].epg.auto`. `quality` takes `enabled`, `min_channels`,
+    `min_channels_percent`, `min_programmes_percent` and `require_future_programmes`. See
+    [Reusable EPG sources](docs/src/configuration/source.md#reusable-epg-sources-epg_sources).
+
+- **config.yml (`schedules`)**:
+  - Added the `EpgUpdate` task type and its optional `epg_sources` filter. See
+    [Schedules](docs/src/configuration/config.md#4-schedules-schedules).
 
 - **config.yml (`failover_groups`)**:
   - Added the global failover group settings: `match_by`, `match_as_ascii`, `match_normalize`, `epg_conflict`,

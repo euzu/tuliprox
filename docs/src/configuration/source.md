@@ -627,9 +627,121 @@ epg:
 #### Shared EPG downloads
 
 Within one playlist update, Tuliprox downloads each EPG source only once when several inputs use the same URL, source
-type, request method, headers and ICS size limit (for example one EPG service configured on many inputs). The other inputs get a
-hard link of the downloaded file in their own cache directory, or a copy when a hard link is not possible. The input
-`cache_duration` still applies first: an input with a fresh cached file does not download it again.
+type, request method, headers and ICS size limit (for example one EPG service configured on many inputs). The other
+inputs reuse that download. An inline source is refreshed when the input's `cache_duration` has passed; a source that
+is still fresh is not downloaded again. To share one parse, one cache and one refresh schedule between inputs, declare
+the source once under the top-level [`epg_sources`](#reusable-epg-sources-epg_sources) instead.
+
+#### Reusable EPG sources (`epg_sources`)
+
+An EPG service used by several inputs can be declared once at the top level of `source.yml` and linked from each
+input by name. Tuliprox then fetches it once, parses it once and keeps one store for all of them.
+
+```yaml
+epg_sources:
+  - name: tvguide
+    url: "https://example.org/xmltv.xml.gz"
+    cache_duration: 6h
+    time_shift: "+1"
+    past_retention: 2d
+    future_retention: 7d
+    quality:
+      min_channels: 100
+      min_channels_percent: 80
+      min_programmes_percent: 60
+  - name: sports-calendar
+    type: ics
+    url: "https://example.org/f1.ics"
+    channel_id: "f1.calendar"
+
+inputs:
+  - name: provider_a
+    type: xtream
+    url: "http://provider-a.example"
+    username: user
+    password: pass
+    epg:
+      sources:
+        - tvguide                      # link by name
+        - source: sports-calendar      # link with per-input overrides
+          priority: -1
+          logo_override: true
+          time_shift: "-0:30"
+        - url: "https://example.org/extra.xml"   # inline sources keep working
+```
+
+An entry of `inputs[].epg.sources` is one of three shapes:
+
+* a **name** (string) links the `epg_sources` entry of that name,
+* a map with **`source`** links an entry and can override `priority`, `logo_override` and `time_shift` for this input,
+* a map with **`url`** is an inline source as before.
+
+Existing configurations need no change: inline entries are read and written back as they are.
+
+| Parameter              | Type   | Required | Default | Technical Impact & Background                                                                                                                    |
+| :--------------------- | :----- | :------: | :------ | :----------------------------------------------------------------------------------------------------------------------------------------------- |
+| **`name`**             | String | Yes      |         | Unique name inputs link to. It also names the store directory under `{storage_dir}/epg_sources/`.                                                |
+| **`enabled`**          | Bool   | No       | `true`  | A disabled source is skipped by every input that links it.                                                                                       |
+| **`type`**             | Enum   | No       | `xmltv` | `xmltv` or `ics`.                                                                                                                                |
+| **`url`**              | String | Yes      |         | `http(s)://`, `file://`, a local path or `provider://`. `auto` is not allowed here; use [`epg.auto`](#provider-epg-epgauto) on the Xtream input. |
+| **`cache_duration`**   | String | No       | `0`     | How long a fetched guide is reused (`30m`, `6h`, `1d`). Independent of the inputs' playlist `cache_duration`. `0` refreshes on every run.        |
+| **`time_shift`**       | String | No       |         | Fixed correction added to every programme when the guide is read: `+1`, `-2`, `+5:30`. Changing it takes effect without a new download.          |
+| **`past_retention`**   | String | No       | `7d`    | Programmes that ended longer ago are not stored.                                                                                                 |
+| **`future_retention`** | String | No       | `14d`   | Programmes that start further ahead are not stored. Changing either retention rebuilds the store on the next refresh.                            |
+| **`priority`**         | Int    | No       | `0`     | Default priority of the source; a link can override it.                                                                                          |
+| **`logo_override`**    | Bool   | No       | `false` | Default logo override; a link can override it.                                                                                                   |
+| **`headers`**          | Map    | No       | `{}`    | Request headers sent with this source. A shared source never sends the headers of whichever linked input triggered the fetch.                    |
+| **`method`**           | Enum   | No       | `GET`   | `GET` or `POST`.                                                                                                                                 |
+| **`quality`**          | Object | No       |         | Quality gate, see [EPG store, quality gate and last known good](#epg-store-quality-gate-and-last-known-good).                                    |
+| ICS fields             |        | ICS only |         | `channel_id`, `channel_title`, `match_names` and `ics` as for inline [ICS sources](#ics-calendar-source-parameters-ics).                         |
+
+#### Provider EPG (`epg.auto`)
+
+For Xtream inputs the provider's own `xmltv.php` can be enabled with its own cache and quality settings. It stays on
+the input because its URL contains that input's credentials.
+
+```yaml
+epg:
+  auto:
+    cache_duration: 12h
+    priority: -2
+    logo_override: true
+    quality:
+      min_channels_percent: 70
+```
+
+`auto` accepts `enabled`, `cache_duration`, `time_shift`, `past_retention`, `future_retention`, `priority`,
+`logo_override` and `quality`. Without `cache_duration` it follows the input's `cache_duration`. The older inline form
+`- url: auto` keeps working.
+
+#### EPG store, quality gate and last known good
+
+Every EPG source is parsed once per download into a store (`headers.db`, `channels.db` and `meta.json`, next to the
+downloaded document). Guides for targets, the EPG status, the Explorer channel search and maintenance all read the
+store instead of parsing the XML again. Large guides are stored with bounded memory.
+
+With a `quality` block, a fresh download only replaces the store when it passes all of these checks:
+
+| Parameter                       | Default | Check                                                                                        |
+| :------------------------------ | :------ | :------------------------------------------------------------------------------------------- |
+| **`enabled`**                   | `true`  | Turns the gate off without removing the block.                                               |
+| **`min_channels`**              | `1`     | The guide has at least this many channels.                                                   |
+| **`min_channels_percent`**      | `50`    | At least this share of the previous good guide's channels (skipped on the first download).   |
+| **`min_programmes_percent`**    | `50`    | At least this share of the previous good guide's programmes (skipped on the first download). |
+| **`require_future_programmes`** | `true`  | At least one channel has a programme ending in the future.                                   |
+
+A rejected or failed download keeps serving the last known good guide; the reason is shown in the input status and
+on the source editor's health dot. Tuliprox waits at least the source's `cache_duration` (between 5 minutes and 6
+hours) before retrying, so a broken upstream is not hammered. A *Force refresh* bypasses the cache and the gate.
+
+#### Independent EPG updates
+
+Guides can be refreshed without a playlist update: with an `EpgUpdate` [schedule](config.md#4-schedules-schedules),
+with `POST /api/v1/epg/update`, or with *Refresh EPG* in the Web UI. An EPG update refreshes the sources that are due
+and rebuilds each affected target's guide from the target's published channels. It runs alongside a playlist update
+that is resolving VOD/series metadata or probing streams. If a playlist update publishes the same target meanwhile,
+the EPG update drops its result and retries once. Channel-to-guide assignments come from the last playlist update, so a
+newly matching channel gets its guide with the next playlist update.
 
 #### XMLTV Sources
 

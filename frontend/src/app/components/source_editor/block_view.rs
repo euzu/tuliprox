@@ -4,7 +4,7 @@ use crate::{
     html_if,
     i18n::use_translation,
 };
-use shared::model::PluginSlotDto;
+use shared::model::{BlockHealthInfo, BlockHealthState, PluginSlotDto};
 use web_sys::{HtmlElement, MouseEvent, TouchEvent};
 use yew::{
     classes, component, html, use_effect_with, use_mut_ref, use_node_ref, Callback, Html, Properties, TargetCast,
@@ -37,6 +37,25 @@ pub struct BlockProps {
     /// A plugin block whose plugin cannot run: why, already localized.
     #[prop_or_default]
     pub(crate) plugin_issue: Option<String>,
+    /// Last known health of an input or EPG source block, shown as a status dot.
+    #[prop_or_default]
+    pub(crate) health: Option<BlockHealthInfo>,
+}
+
+fn health_state_class(state: BlockHealthState) -> &'static str {
+    match state {
+        BlockHealthState::Unknown => "unknown",
+        BlockHealthState::Ok => "ok",
+        BlockHealthState::Degraded => "degraded",
+        BlockHealthState::Error => "error",
+        BlockHealthState::Updating => "updating",
+    }
+}
+
+fn health_tooltip(health: &BlockHealthInfo) -> String {
+    let mut lines = vec![health.summary_label.clone()];
+    lines.extend(health.details.iter().cloned());
+    lines.join("\n")
 }
 
 #[derive(Properties, PartialEq)]
@@ -189,6 +208,11 @@ pub fn BlockView(props: &BlockProps) -> Html {
             <div class={"tp__source-editor__block-header"}>
                 // Block handle (drag)
                 <div class="tp__source-editor__block-handle" onmousedown={handle_mouse_down.clone()} ontouchstart={handle_touch_start.clone()} />
+                // A `div`, not a `span`: a span target is a port and does not start a block drag.
+                if let Some(health) = props.health.as_ref().filter(|health| health.state != BlockHealthState::Unknown) {
+                    <div class={classes!("tp__source-editor__block-health", format!("tp__source-editor__block-health--{}", health_state_class(health.state)))}
+                        role="img" aria-label={health.summary_label.clone()} title={health_tooltip(health)} />
+                }
                 // Delete button for block
                 {
                     html_if!(delete_mode, {
