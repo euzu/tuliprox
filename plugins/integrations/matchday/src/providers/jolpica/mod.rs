@@ -62,6 +62,19 @@ impl From<Error> for String {
     fn from(err: Error) -> Self { err.to_string() }
 }
 
+/// Outcome of enriching one race weekend against Jolpica-F1 session endpoints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnrichOutcome {
+    /// Every due endpoint ran without hitting the run deadline or a race-results failure.
+    Complete,
+    /// Enrichment finished without race classification (fetching race results
+    /// failed or returned no results yet); the event keeps its calendar-derived
+    /// status while callers must treat its days as unsettled for cache TTLs.
+    ResultsFailed,
+    /// Stopped before a due endpoint because the run deadline was reached.
+    StoppedAtBudget,
+}
+
 /// The Jolpica-F1 provider for one base URL.
 #[derive(Debug, Clone)]
 pub struct Provider {
@@ -83,19 +96,37 @@ impl Provider {
     /// pre-race driver/constructor roster.
     ///
     /// Session endpoints are requested only once their scheduled start time has
-    /// passed (`now_unix >= session.start_unix`). When the Grand Prix has no race
-    /// classification yet, qualifying provides the pre-race grid roster, or
-    /// `driverstandings.json` is fetched at most once per season via
-    /// `season_roster`. Backoff errors abort immediately; non-backoff session or
-    /// roster failures are logged and leave the calendar event usable.
+    /// passed (`now_unix >= session.start_unix`). Before each due endpoint, the
+    /// host clock is checked against `deadline`; once reached, enrichment stops
+    /// immediately and returns [`EnrichOutcome::StoppedAtBudget`]. When the
+    /// Grand Prix has no race classification yet, qualifying provides the
+    /// pre-race grid roster, or `driverstandings.json` is fetched at most once
+    /// per season via `season_roster`. Backoff errors abort immediately;
+    /// non-backoff session or roster failures are logged and leave the calendar
+    /// event usable, and missing or failed race results return
+    /// [`EnrichOutcome::ResultsFailed`] so callers avoid long settled cache TTLs.
     pub fn enrich_race(
         &self,
         entry: &mut RaceEntry,
         now_unix: i64,
+        deadline: i64,
         season_roster: &mut Option<Option<Vec<RacingResult>>>,
-    ) -> Result<(), Error> {
-        let qual_started = session_started(&entry.event, "qualifying", now_unix);
-        if qual_started {
+    ) -> Result<EnrichOutcome, Error> {
+        self.enrich_race_with(entry, now_unix, deadline, season_roster, clock::now_unix)
+    }
+
+    fn enrich_race_with(
+        &self,
+        entry: &mut RaceEntry,
+        now_unix: i64,
+        deadline: i64,
+        season_roster: &mut Option<Option<Vec<RacingResult>>>,
+        mut now_fn: impl FnMut() -> i64,
+    ) -> Result<EnrichOutcome, Error> {
+        if session_started(&entry.event, "qualifying", now_unix) {
+            if now_fn() >= deadline {
+                return Ok(EnrichOutcome::StoppedAtBudget);
+            }
             match self.client.qualifying(entry.season, entry.round) {
                 Ok(payload) => parse::apply_qualifying(&mut entry.event, parse::qualifying_results(&payload)),
                 Err(err) if err.backoff_until().is_some() => return Err(err.into()),
@@ -104,6 +135,9 @@ impl Provider {
         }
 
         if entry.has_sprint && session_started(&entry.event, "sprint", now_unix) {
+            if now_fn() >= deadline {
+                return Ok(EnrichOutcome::StoppedAtBudget);
+            }
             match self.client.sprint(entry.season, entry.round) {
                 Ok(payload) => parse::apply_sprint(&mut entry.event, parse::sprint_results(&payload)),
                 Err(err) if err.backoff_until().is_some() => return Err(err.into()),
@@ -111,19 +145,30 @@ impl Provider {
             }
         }
 
+        let mut results_failed = false;
         if session_started(&entry.event, "race", now_unix) {
+            if now_fn() >= deadline {
+                return Ok(EnrichOutcome::StoppedAtBudget);
+            }
             match self.client.results(entry.season, entry.round) {
                 Ok(payload) => {
                     let (results, laps) = parse::race_results(&payload);
                     parse::apply_race_results(&mut entry.event, results, laps);
                 }
                 Err(err) if err.backoff_until().is_some() => return Err(err.into()),
-                Err(err) => warn!("jolpica results {} round {} failed: {err}", entry.season, entry.round),
+                Err(err) => {
+                    warn!("jolpica results {} round {} failed: {err}", entry.season, entry.round);
+                    results_failed = true;
+                }
             }
+            results_failed |= !race_has_results(&entry.event);
         }
 
         if !race_has_results(&entry.event) && !parse::apply_qualifying_pre_race_roster(&mut entry.event) {
             if season_roster.is_none() {
+                if now_fn() >= deadline {
+                    return Ok(EnrichOutcome::StoppedAtBudget);
+                }
                 match self.client.driver_standings(entry.season) {
                     Ok(payload) => {
                         let roster = parse::driver_standings_roster(&payload);
@@ -141,7 +186,7 @@ impl Provider {
             }
         }
 
-        Ok(())
+        Ok(if results_failed { EnrichOutcome::ResultsFailed } else { EnrichOutcome::Complete })
     }
 }
 
@@ -207,8 +252,14 @@ mod tests {
 
         let mut races = provider.season("f1-jolpica", 2026, before_weekend).expect("season");
         let mut roster_cache = None;
-        provider.enrich_race(&mut races[0], before_weekend, &mut roster_cache).expect("r1");
-        provider.enrich_race(&mut races[1], before_weekend, &mut roster_cache).expect("r2");
+        assert_eq!(
+            provider.enrich_race(&mut races[0], before_weekend, i64::MAX, &mut roster_cache),
+            Ok(EnrichOutcome::Complete)
+        );
+        assert_eq!(
+            provider.enrich_race(&mut races[1], before_weekend, i64::MAX, &mut roster_cache),
+            Ok(EnrichOutcome::Complete)
+        );
 
         let urls: Vec<String> = mock::http_requests().iter().map(|r| r.url().to_string()).collect();
         assert_eq!(urls, [format!("{BASE}/2026/races.json"), format!("{BASE}/2026/driverstandings.json")]);
@@ -226,7 +277,10 @@ mod tests {
 
         let mut races = provider.season("f1-jolpica", 2026, after_r1).expect("season");
         let mut roster_cache = None;
-        provider.enrich_race(&mut races[0], after_r1, &mut roster_cache).expect("r1 finished");
+        assert_eq!(
+            provider.enrich_race(&mut races[0], after_r1, i64::MAX, &mut roster_cache),
+            Ok(EnrichOutcome::Complete)
+        );
         assert_eq!(races[0].event.status.state, StatusState::Final);
         assert_eq!(races[0].event.race_laps, Some(58));
         assert_eq!(
@@ -248,7 +302,10 @@ mod tests {
 
         let mut races = provider.season("f1-jolpica", 2026, before_r2_race).expect("season");
         let mut roster_cache = None;
-        provider.enrich_race(&mut races[1], before_r2_race, &mut roster_cache).expect("r2 pre-race");
+        assert_eq!(
+            provider.enrich_race(&mut races[1], before_r2_race, i64::MAX, &mut roster_cache),
+            Ok(EnrichOutcome::Complete)
+        );
         let r2_race = races[1].event.sessions.iter().find(|s| s.code == "race").unwrap();
         assert_eq!(r2_race.results.len(), 3, "uses qualifying grid as pre-race roster without calling driverstandings");
         assert!(r2_race.results.iter().all(|row| row.position.is_none()));
@@ -258,6 +315,149 @@ mod tests {
                 format!("{BASE}/2026/races.json"),
                 format!("{BASE}/2026/2/qualifying.json"),
                 format!("{BASE}/2026/2/sprint.json"),
+            ]
+        );
+    }
+
+    #[test]
+    fn enrich_race_tracks_results_failure_separately_from_calendar_final_status() {
+        mock::reset();
+        let provider = Provider::new(BASE);
+        let after_r1 = time::rfc3339_unix("2026-03-09T12:00:00Z").unwrap();
+        mock::set_now(after_r1);
+        mock::http_respond(http::Method::Get, &format!("{BASE}/2026/races.json"), 200, RACES_2026);
+        mock::http_respond(http::Method::Get, &format!("{BASE}/2026/1/qualifying.json"), 200, QUALIFYING_1);
+        mock::http_respond(http::Method::Get, &format!("{BASE}/2026/1/results.json"), 404, "");
+
+        let mut races = provider.season("f1-jolpica", 2026, after_r1).expect("season");
+        assert_eq!(races[0].event.status.state, StatusState::Final);
+
+        let mut roster_cache = None;
+        assert_eq!(
+            provider.enrich_race(&mut races[0], after_r1, i64::MAX, &mut roster_cache),
+            Ok(EnrichOutcome::ResultsFailed)
+        );
+        assert_eq!(races[0].event.status.state, StatusState::Final, "calendar fallback stays intact");
+        assert_eq!(races[0].event.race_laps, None);
+
+        // Empty 200 OK results (not published yet) also keep the event unsettled.
+        mock::reset();
+        mock::set_now(after_r1);
+        mock::http_respond(http::Method::Get, &format!("{BASE}/2026/races.json"), 200, RACES_2026);
+        mock::http_respond(http::Method::Get, &format!("{BASE}/2026/1/qualifying.json"), 200, QUALIFYING_1);
+        mock::http_respond(
+            http::Method::Get,
+            &format!("{BASE}/2026/1/results.json"),
+            200,
+            r#"{"MRData":{"RaceTable":{"Races":[]}}}"#,
+        );
+        let mut races = provider.season("f1-jolpica", 2026, after_r1).expect("season");
+        let mut roster_cache = None;
+        assert_eq!(
+            provider.enrich_race(&mut races[0], after_r1, i64::MAX, &mut roster_cache),
+            Ok(EnrichOutcome::ResultsFailed)
+        );
+        assert_eq!(races[0].event.status.state, StatusState::Final, "calendar fallback stays intact");
+        assert_eq!(races[0].event.race_laps, None);
+    }
+
+    #[test]
+    fn enrich_race_stops_at_deadline_before_each_endpoint() {
+        let provider = Provider::new(BASE);
+        let after_r2 = time::rfc3339_unix("2026-03-16T12:00:00Z").unwrap();
+        let deadline = after_r2 + 10;
+
+        // 1. Stop before qualifying.
+        mock::reset();
+        mock::set_now(after_r2);
+        mock::http_respond(http::Method::Get, &format!("{BASE}/2026/races.json"), 200, RACES_2026);
+        let mut races = provider.season("f1-jolpica", 2026, after_r2).expect("season");
+        mock::set_now(deadline);
+        let mut roster_cache = None;
+        assert_eq!(
+            provider.enrich_race(&mut races[1], after_r2, deadline, &mut roster_cache),
+            Ok(EnrichOutcome::StoppedAtBudget)
+        );
+        assert_eq!(
+            mock::http_requests().iter().map(|r| r.url().to_string()).collect::<Vec<_>>(),
+            [format!("{BASE}/2026/races.json")]
+        );
+
+        // 2. Stop after qualifying, before sprint.
+        mock::reset();
+        mock::set_now(after_r2);
+        mock::http_respond(http::Method::Get, &format!("{BASE}/2026/races.json"), 200, RACES_2026);
+        mock::http_respond(http::Method::Get, &format!("{BASE}/2026/2/qualifying.json"), 200, QUALIFYING_1);
+        let mut races = provider.season("f1-jolpica", 2026, after_r2).expect("season");
+        let mut checks = 0;
+        let mut roster_cache = None;
+        let outcome = provider.enrich_race_with(&mut races[1], after_r2, deadline, &mut roster_cache, || {
+            checks += 1;
+            if checks >= 2 {
+                deadline
+            } else {
+                after_r2
+            }
+        });
+        assert_eq!(outcome, Ok(EnrichOutcome::StoppedAtBudget));
+        assert_eq!(
+            mock::http_requests().iter().map(|r| r.url().to_string()).collect::<Vec<_>>(),
+            [format!("{BASE}/2026/races.json"), format!("{BASE}/2026/2/qualifying.json")]
+        );
+
+        // 3. Stop after sprint, before results.
+        mock::reset();
+        mock::set_now(after_r2);
+        mock::http_respond(http::Method::Get, &format!("{BASE}/2026/races.json"), 200, RACES_2026);
+        mock::http_respond(http::Method::Get, &format!("{BASE}/2026/2/qualifying.json"), 200, QUALIFYING_1);
+        mock::http_respond(http::Method::Get, &format!("{BASE}/2026/2/sprint.json"), 200, SPRINT_2);
+        let mut races = provider.season("f1-jolpica", 2026, after_r2).expect("season");
+        let mut checks = 0;
+        let mut roster_cache = None;
+        let outcome = provider.enrich_race_with(&mut races[1], after_r2, deadline, &mut roster_cache, || {
+            checks += 1;
+            if checks >= 3 {
+                deadline
+            } else {
+                after_r2
+            }
+        });
+        assert_eq!(outcome, Ok(EnrichOutcome::StoppedAtBudget));
+        assert_eq!(
+            mock::http_requests().iter().map(|r| r.url().to_string()).collect::<Vec<_>>(),
+            [
+                format!("{BASE}/2026/races.json"),
+                format!("{BASE}/2026/2/qualifying.json"),
+                format!("{BASE}/2026/2/sprint.json"),
+            ]
+        );
+
+        // 4. Stop after results failure/absence, before driverstandings.
+        mock::reset();
+        mock::set_now(after_r2);
+        mock::http_respond(http::Method::Get, &format!("{BASE}/2026/races.json"), 200, RACES_2026);
+        mock::http_respond(http::Method::Get, &format!("{BASE}/2026/2/qualifying.json"), 404, "");
+        mock::http_respond(http::Method::Get, &format!("{BASE}/2026/2/sprint.json"), 200, SPRINT_2);
+        mock::http_respond(http::Method::Get, &format!("{BASE}/2026/2/results.json"), 404, "");
+        let mut races = provider.season("f1-jolpica", 2026, after_r2).expect("season");
+        let mut checks = 0;
+        let mut roster_cache = None;
+        let outcome = provider.enrich_race_with(&mut races[1], after_r2, deadline, &mut roster_cache, || {
+            checks += 1;
+            if checks >= 4 {
+                deadline
+            } else {
+                after_r2
+            }
+        });
+        assert_eq!(outcome, Ok(EnrichOutcome::StoppedAtBudget));
+        assert_eq!(
+            mock::http_requests().iter().map(|r| r.url().to_string()).collect::<Vec<_>>(),
+            [
+                format!("{BASE}/2026/races.json"),
+                format!("{BASE}/2026/2/qualifying.json"),
+                format!("{BASE}/2026/2/sprint.json"),
+                format!("{BASE}/2026/2/results.json"),
             ]
         );
     }

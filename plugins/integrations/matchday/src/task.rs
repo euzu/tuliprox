@@ -22,7 +22,7 @@ use crate::{
     team::{self, TeamCatalog},
     time, Settings,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use tuliprox_plugin_sdk::prelude::*;
 
 /// The task id of `manifest.yml`.
@@ -338,12 +338,14 @@ pub fn refresh_run(settings: &Settings, started: i64) -> Result<String, String> 
             in_run_seasons.insert((code.clone(), season), Some(events));
             succeeded_seasons.push(season);
         }
+        let unsettled_days = BTreeSet::new();
         store_stale_season_days(
             code,
             &stale_days,
             openligadb::season_for_date,
             &succeeded_seasons,
             &mut buckets,
+            &unsettled_days,
             &mut refreshed,
             &mut stored_events,
             &mut failures,
@@ -357,70 +359,22 @@ pub fn refresh_run(settings: &Settings, started: i64) -> Result<String, String> 
         if ProviderKind::of(code) != Some(ProviderKind::Jolpica) {
             continue;
         }
-        let (stale_days, needed_seasons) =
-            collect_stale_season_days(code, today, days_ahead, jolpica::season_for_date, &mut skipped);
-        if stale_days.is_empty() {
-            continue;
-        }
-        let mut succeeded_seasons: Vec<i32> = Vec::new();
-        let mut buckets: BTreeMap<i64, Vec<Event>> = BTreeMap::new();
-        for season in needed_seasons {
-            if clock::now_unix() >= deadline {
-                stopped_early = true;
-                break;
-            }
-            let entries = match jolpica.season(code, season, clock::now_unix()) {
-                Ok(entries) => entries,
-                Err(err) => {
-                    if let Some(until) = err.backoff_until() {
-                        info!("jolpica asked to slow down; the run fetches nothing before {until}");
-                        jolpica_backoff_until = Some(until);
-                        break;
-                    }
-                    warn!("could not fetch {code} season {season}: {err}");
-                    failures.push(format!("{code} {season}"));
-                    continue;
-                }
-            };
-            let mut roster_cache = None;
-            for mut entry in entries {
-                let covered_days = race_covered_days(&entry.event, &tz);
-                let in_stale_window =
-                    covered_days.iter().any(|day| stale_days.iter().any(|&(_, stale_day, _)| stale_day == *day));
-                if in_stale_window {
-                    if clock::now_unix() >= deadline {
-                        stopped_early = true;
-                        break;
-                    }
-                    if let Err(err) = jolpica.enrich_race(&mut entry, clock::now_unix(), &mut roster_cache) {
-                        if let Some(until) = err.backoff_until() {
-                            info!("jolpica asked to slow down; the run fetches nothing before {until}");
-                            jolpica_backoff_until = Some(until);
-                            break;
-                        }
-                        warn!("could not enrich {code} {}: {err}", entry.event.id);
-                    }
-                }
-                for day in covered_days {
-                    buckets.entry(day).or_default().push(entry.event.clone());
-                }
-            }
-            if stopped_early || jolpica_backoff_until.is_some() {
-                break;
-            }
-            succeeded_seasons.push(season);
-        }
-        store_stale_season_days(
+        let league_run = refresh_jolpica_league(
+            &jolpica,
             code,
-            &stale_days,
-            jolpica::season_for_date,
-            &succeeded_seasons,
-            &mut buckets,
-            &mut refreshed,
-            &mut stored_events,
+            today,
+            days_ahead,
+            &tz,
+            deadline,
             &mut failures,
+            |entry, now, deadline, roster| jolpica.enrich_race(entry, now, deadline, roster),
         );
-        if stopped_early || jolpica_backoff_until.is_some() {
+        refreshed += league_run.refreshed;
+        skipped += league_run.skipped;
+        stored_events += league_run.stored_events;
+        stopped_early |= league_run.stopped;
+        jolpica_backoff_until = jolpica_backoff_until.or(league_run.backoff);
+        if league_run.stopped || league_run.backoff.is_some() {
             break 'jolpica;
         }
     }
@@ -932,6 +886,110 @@ fn collect_stale_season_days(
     (stale_days, needed_seasons)
 }
 
+#[derive(Default)]
+struct JolpicaRefresh {
+    refreshed: u32,
+    skipped: u32,
+    stored_events: usize,
+    stopped: bool,
+    backoff: Option<i64>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn refresh_jolpica_league(
+    jolpica: &jolpica::Provider,
+    code: &str,
+    today: chrono::NaiveDate,
+    days_ahead: i64,
+    tz: &chrono_tz::Tz,
+    deadline: i64,
+    failures: &mut Vec<String>,
+    mut enrich: impl FnMut(
+        &mut jolpica::RaceEntry,
+        i64,
+        i64,
+        &mut Option<Option<Vec<crate::model::RacingResult>>>,
+    ) -> Result<jolpica::EnrichOutcome, jolpica::Error>,
+) -> JolpicaRefresh {
+    let mut out = JolpicaRefresh::default();
+    let (stale_days, needed_seasons) =
+        collect_stale_season_days(code, today, days_ahead, jolpica::season_for_date, &mut out.skipped);
+    if stale_days.is_empty() {
+        return out;
+    }
+    let mut succeeded_seasons: Vec<i32> = Vec::new();
+    let mut buckets: BTreeMap<i64, Vec<Event>> = BTreeMap::new();
+    let mut unsettled_days: BTreeSet<i64> = BTreeSet::new();
+    for season in needed_seasons {
+        if clock::now_unix() >= deadline {
+            out.stopped = true;
+            break;
+        }
+        let entries = match jolpica.season(code, season, clock::now_unix()) {
+            Ok(entries) => entries,
+            Err(err) => {
+                if let Some(until) = err.backoff_until() {
+                    info!("jolpica asked to slow down; the run fetches nothing before {until}");
+                    out.backoff = Some(until);
+                    break;
+                }
+                warn!("could not fetch {code} season {season}: {err}");
+                failures.push(format!("{code} {season}"));
+                continue;
+            }
+        };
+        let mut roster_cache = None;
+        for mut entry in entries {
+            let covered_days = race_covered_days(&entry.event, tz);
+            let in_stale_window =
+                covered_days.iter().any(|day| stale_days.iter().any(|&(_, stale_day, _)| stale_day == *day));
+            if in_stale_window {
+                if clock::now_unix() >= deadline {
+                    out.stopped = true;
+                    break;
+                }
+                match enrich(&mut entry, clock::now_unix(), deadline, &mut roster_cache) {
+                    Ok(jolpica::EnrichOutcome::Complete) => {}
+                    Ok(jolpica::EnrichOutcome::ResultsFailed) => {
+                        unsettled_days.extend(covered_days.iter().copied());
+                    }
+                    Ok(jolpica::EnrichOutcome::StoppedAtBudget) => {
+                        out.stopped = true;
+                        break;
+                    }
+                    Err(err) => {
+                        if let Some(until) = err.backoff_until() {
+                            info!("jolpica asked to slow down; the run fetches nothing before {until}");
+                            out.backoff = Some(until);
+                            break;
+                        }
+                        warn!("could not enrich {code} {}: {err}", entry.event.id);
+                    }
+                }
+            }
+            for day in covered_days {
+                buckets.entry(day).or_default().push(entry.event.clone());
+            }
+        }
+        if out.stopped || out.backoff.is_some() {
+            break;
+        }
+        succeeded_seasons.push(season);
+    }
+    store_stale_season_days(
+        code,
+        &stale_days,
+        jolpica::season_for_date,
+        &succeeded_seasons,
+        &mut buckets,
+        &unsettled_days,
+        &mut out.refreshed,
+        &mut out.stored_events,
+        failures,
+    );
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 fn store_stale_season_days(
     code: &str,
@@ -939,6 +997,7 @@ fn store_stale_season_days(
     season_for_date: fn(chrono::NaiveDate) -> i32,
     succeeded_seasons: &[i32],
     buckets: &mut BTreeMap<i64, Vec<Event>>,
+    unsettled_days: &BTreeSet<i64>,
     refreshed: &mut u32,
     stored_events: &mut usize,
     failures: &mut Vec<String>,
@@ -949,7 +1008,8 @@ fn store_stale_season_days(
             continue;
         }
         let day_events = buckets.remove(&day).unwrap_or_default();
-        let ttl = cache::ttl_for(offset, cache::all_final(&day_events));
+        let settled = cache::all_final(&day_events) && !unsettled_days.contains(&day);
+        let ttl = cache::ttl_for(offset, settled);
         match cache::store(code, day, &day_events, ttl) {
             Ok(()) => {
                 *refreshed += 1;
@@ -2318,6 +2378,103 @@ mod tests {
         );
         assert!(cache::is_fresh("nfl", 20261129));
         assert!(!cache::is_present("f1-jolpica", 20261129));
+    }
+
+    #[test]
+    fn jolpica_results_failure_uses_short_retry_ttl_and_preserves_final_status() {
+        const JOLPICA_BASE: &str = "http://127.0.0.1:18982";
+        const RACES_2026: &str = include_str!("../tests/fixtures/jolpica_races_2026.json");
+        const QUALIFYING_1: &str = include_str!("../tests/fixtures/jolpica_qualifying_2026_1.json");
+        const RESULTS_1: &str = include_str!("../tests/fixtures/jolpica_results_2026_1.json");
+
+        mock::reset();
+        let after_r1 = time::rfc3339_unix("2026-03-09T12:00:00Z").unwrap();
+        mock::set_now(after_r1);
+        let settings = configured(&format!(
+            r#"{{"leagues":["f1-jolpica"],"days_ahead":1,"timezone":"UTC","jolpica_base_url":"{JOLPICA_BASE}"}}"#
+        ));
+        let races_url = format!("{JOLPICA_BASE}/2026/races.json");
+        let qual_1_url = format!("{JOLPICA_BASE}/2026/1/qualifying.json");
+        let results_1_url = format!("{JOLPICA_BASE}/2026/1/results.json");
+
+        mock::http_respond(http::Method::Get, &races_url, 200, RACES_2026);
+        mock::http_respond(http::Method::Get, &qual_1_url, 200, QUALIFYING_1);
+        mock::http_respond(http::Method::Get, &results_1_url, 404, "");
+
+        let report = refresh(&settings).expect("results failure keeps calendar fallback");
+        assert_eq!(report, "refreshed 5 day(s) of 1 league(s), 2 events");
+        for day in [20260307, 20260308] {
+            assert!(cache::is_fresh("f1-jolpica", day));
+            let events = cache::load("f1-jolpica", day).expect("affected day is cached");
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].status.state, StatusState::Final);
+            assert_eq!(events[0].race_laps, None);
+        }
+
+        // Affected past days expire after the short open-past TTL rather than 30 days.
+        mock::advance(i64::from(cache::TTL_PAST_OPEN_SECS));
+        assert!(!cache::is_fresh("f1-jolpica", 20260307));
+        assert!(!cache::is_fresh("f1-jolpica", 20260308));
+
+        // Once results succeed on retry, those past days settle with the 30-day TTL.
+        mock::http_respond(http::Method::Get, &races_url, 200, RACES_2026);
+        mock::http_respond(http::Method::Get, &qual_1_url, 200, QUALIFYING_1);
+        mock::http_respond(http::Method::Get, &results_1_url, 200, RESULTS_1);
+        let retry = refresh(&settings).expect("retry settles affected days");
+        assert_eq!(retry, "refreshed 3 day(s) of 1 league(s), 2 events, 2 already fresh");
+        let settled = cache::load("f1-jolpica", 20260308).expect("retried day is cached");
+        assert_eq!(settled[0].race_laps, Some(58));
+
+        mock::advance(i64::from(cache::TTL_PAST_OPEN_SECS));
+        assert!(cache::is_fresh("f1-jolpica", 20260307));
+        assert!(cache::is_fresh("f1-jolpica", 20260308));
+    }
+
+    #[test]
+    fn jolpica_budget_stop_mid_enrichment_does_not_cache_unfinished_season() {
+        const JOLPICA_BASE: &str = "http://127.0.0.1:18982";
+        const RACES_2026: &str = include_str!("../tests/fixtures/jolpica_races_2026.json");
+
+        mock::reset();
+        let after_r1 = time::rfc3339_unix("2026-03-09T12:00:00Z").unwrap();
+        mock::set_now(after_r1);
+        let deadline = after_r1 + 10;
+        let provider = jolpica::Provider::new(JOLPICA_BASE);
+        mock::http_respond(http::Method::Get, &format!("{JOLPICA_BASE}/2026/races.json"), 200, RACES_2026);
+
+        let today = time::date_of_key(20260309).unwrap();
+        let mut failures = Vec::new();
+        let outcome = refresh_jolpica_league(
+            &provider,
+            "f1-jolpica",
+            today,
+            1,
+            &chrono_tz::Tz::UTC,
+            deadline,
+            &mut failures,
+            |entry, now, race_deadline, roster| {
+                mock::set_now(race_deadline);
+                provider.enrich_race(entry, now, race_deadline, roster)
+            },
+        );
+        assert!(outcome.stopped);
+        assert_eq!(outcome.refreshed, 0);
+        assert_eq!(outcome.stored_events, 0);
+        assert!(failures.is_empty());
+        for day in [20260307, 20260308, 20260309, 20260310, 20260311] {
+            assert!(!cache::is_present("f1-jolpica", day), "unfinished season day {day} must not be cached");
+        }
+
+        // Full run report when budget expires before season fetch.
+        mock::reset();
+        mock::set_now(after_r1);
+        let settings = configured(&format!(
+            r#"{{"leagues":["f1-jolpica"],"days_ahead":1,"timezone":"UTC","jolpica_base_url":"{JOLPICA_BASE}"}}"#
+        ));
+        let report =
+            refresh_run(&settings, after_r1 - FETCH_BUDGET_SECS + RUN_RESERVE_SECS).expect("budget stop is Ok");
+        assert_eq!(report, "refreshed 0 day(s) of 1 league(s), 0 events, stopped at the run budget");
+        assert!(mock::http_requests().is_empty());
     }
 
     #[test]
