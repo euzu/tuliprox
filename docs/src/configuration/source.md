@@ -543,8 +543,8 @@ live channel and its matched movie. If none are playable, the table starts at th
 XMLTV feed marks playable airings with `catchup-id` set to their start timestamp. Both `/timeshift/...` and `timeshift.php`
 play the complete movie from its beginning. A channel configured for VOD replay does not fall back to the provider
 archive if the local guide or replay is unavailable. For a failover group whose live playlist row cannot be read, a
-group or alias request whose published guide ID is overridden to a `vod_catchup` ID that no member carries still falls
-back to the provider archive. Live playback is unchanged.
+request whose published guide ID is overridden to a `vod_catchup` ID still falls back to the provider archive when
+the requested member (for a group or alias request: every member) does not carry that ID. Live playback is unchanged.
 
 Use the table's `start_timestamp` or the XMLTV `catchup-id` for replay: both give the original start in Unix seconds
 (UTC). The table's text `start` uses the user's EPG display time. A minute-only key prefers a programme starting in
@@ -554,7 +554,9 @@ or the clock repeats an hour. If the same start resolves to different visible ed
 
 A live-only refresh can keep a previously published movie catalogue. If you remove a movie input from the target,
 disable it, or set `skip_vod: true`, its films disappear from `get_vod_streams`. Categories with no remaining
-visible movies disappear from `get_vod_categories`. A saved `/movie` URL for one of the removed films returns
+visible movies disappear from `get_vod_categories` when the input is disabled or skipped, or when no movie input
+remains. After you remove one of several movie inputs, unfiltered users still see the emptied categories until the
+next refresh. A saved `/movie` URL for one of the removed films returns
 `404`; the retained catalogue is not deleted. If every target input sets `skip_live: true`, the movies remain
 available through VOD, but the live channel no longer offers replay.
 
