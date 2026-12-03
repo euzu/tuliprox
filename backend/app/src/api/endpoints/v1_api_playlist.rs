@@ -60,6 +60,7 @@ mod content;
 mod epg;
 pub(in crate::api::endpoints) mod epg_inspect;
 pub(in crate::api::endpoints) mod epg_status;
+mod epg_update;
 mod error;
 mod filter_preview;
 mod group_order;

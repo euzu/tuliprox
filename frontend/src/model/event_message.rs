@@ -40,4 +40,6 @@ pub enum EventMessage {
         code: String,
     },
     PluginImportProgress(PluginImportProgressEvent),
+    /// A standalone EPG refresh finished.
+    EpgUpdate(Rc<shared::model::EpgUpdateSummary>),
 }

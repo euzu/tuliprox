@@ -1,7 +1,10 @@
 use crate::{
     api::{
         model::AppState,
-        tasks::{run_plugin_task, spawn_library_scan, LibraryScanTaskOptions, TaskTrigger},
+        tasks::{
+            run_epg_update, run_plugin_task, spawn_library_scan, unknown_epg_update_names, EpgUpdateScope,
+            LibraryScanTaskOptions, TaskTrigger,
+        },
     },
     model::{AppConfig, ProcessTargets, ScheduleConfig},
     processing::{
@@ -52,7 +55,7 @@ pub fn exec_scheduler(client: &reqwest::Client, app_state: &Arc<AppState>, cance
         if let Some(schedules) = &config.schedules { schedules.clone() } else { vec![] };
     for schedule in schedules {
         let task_enabled = match schedule.task_type {
-            ScheduleTaskType::PlaylistUpdate => true,
+            ScheduleTaskType::PlaylistUpdate | ScheduleTaskType::EpgUpdate => true,
             ScheduleTaskType::LibraryScan => config.library.as_ref().is_some_and(|library| library.enabled),
             ScheduleTaskType::GeoIpUpdate => config
                 .reverse_proxy
@@ -68,11 +71,6 @@ pub fn exec_scheduler(client: &reqwest::Client, app_state: &Arc<AppState>, cance
                 #[cfg(not(feature = "plugins"))]
                 let plugins_on = false;
                 plugins_on && schedule.plugin.is_some() && schedule.task.is_some()
-            }
-            // Wired to the standalone EPG pipeline in a later change; until then it is skipped.
-            ScheduleTaskType::EpgUpdate => {
-                log::warn!("Scheduled EpgUpdate ({}) is not available yet and is skipped", schedule.schedule);
-                false
             }
         };
         if !task_enabled {
@@ -119,7 +117,30 @@ pub fn exec_scheduler(client: &reqwest::Client, app_state: &Arc<AppState>, cance
                     .await;
                 });
             }
-            ScheduleTaskType::EpgUpdate => {}
+            ScheduleTaskType::EpgUpdate => {
+                // Same coalescing as playlist updates: at most one refresh pending behind the running one.
+                let (tx, rx) = mpsc::channel::<()>(1);
+                let trigger_cancel = cancel_token.clone();
+                tokio::spawn(async move {
+                    start_playlist_trigger(expression.as_str(), trigger_cancel, tx).await;
+                });
+                let scope = EpgUpdateScope {
+                    targets: schedule_target_names.unwrap_or_default(),
+                    epg_sources: schedule.epg_sources.clone().unwrap_or_default(),
+                    policy: shared::model::InputRefreshPolicy::NORMAL,
+                };
+                let unknown = unknown_epg_update_names(&app_state_clone, &scope);
+                if !unknown.is_empty() {
+                    log::warn!(
+                        "Scheduled EpgUpdate ({}) names unknown {}; they match nothing",
+                        schedule.schedule,
+                        unknown.join(", ")
+                    );
+                }
+                tokio::spawn(async move {
+                    run_epg_update_worker(http_client, app_state_clone, scope, rx, cancel_token).await;
+                });
+            }
             ScheduleTaskType::LibraryScan
             | ScheduleTaskType::GeoIpUpdate
             | ScheduleTaskType::ImdbRatingsUpdate
@@ -185,6 +206,34 @@ async fn run_playlist_update_worker(
                     break; // Sender dropped (scheduler task exited)
                 }
                 run_playlist_update_inner(&client, &app_state, schedule_target_names.as_ref()).await;
+                if !drain_pending_playlist_triggers(&mut rx) {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// Worker for scheduled EPG updates: one at a time, waiting on the `epg_refresh` permit (never the playlist one).
+async fn run_epg_update_worker(
+    client: reqwest::Client,
+    app_state: Arc<AppState>,
+    scope: EpgUpdateScope,
+    mut rx: mpsc::Receiver<()>,
+    cancel: CancellationToken,
+) {
+    loop {
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => break,
+            msg = rx.recv() => {
+                if msg.is_none() {
+                    break;
+                }
+                let summary = run_epg_update(&client, &app_state, scope.clone()).await;
+                if !summary.errors.is_empty() {
+                    log::warn!("Scheduled EPG update finished with {} error(s)", summary.errors.len());
+                }
                 if !drain_pending_playlist_triggers(&mut rx) {
                     break;
                 }

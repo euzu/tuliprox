@@ -1,4 +1,5 @@
 use super::{
+    epg_update::{epg_source_test, epg_update, playlist_source_status},
     get_target_epg_channel, imdb_update, list_playlist_sources, playlist_analytics, playlist_analytics_unmapped_csv,
     playlist_content_live, playlist_content_series, playlist_content_vod, playlist_epg, playlist_epg_search,
     playlist_episode_item, playlist_filter_preview, playlist_group_order, playlist_group_order_save,
@@ -48,6 +49,9 @@ pub fn v1_api_playlist_register_protected(router: Router<Arc<AppState>>) -> axum
         // The Explorer group order belongs to the Playlist Explorer as well; without this mount the
         // endpoints answer 404 when authentication is disabled.
         .route("/playlist/group_order", axum::routing::get(playlist_group_order).put(playlist_group_order_save))
+        .route("/playlist/source_status", axum::routing::get(playlist_source_status))
+        .route("/epg/update", axum::routing::post(epg_update))
+        .route("/epg/source/test", axum::routing::post(epg_source_test))
 }
 
 pub fn v1_api_playlist_register_public(router: Router<Arc<AppState>>) -> axum::Router<Arc<AppState>> {
@@ -117,5 +121,17 @@ pub fn v1_api_playlist_register_with_permissions(
         .route("/imdb/update", axum::routing::get(imdb_update))
         .layer(permission_layer!(app_state, Permission::PlaylistWrite));
 
-    playlist_routes.merge(imdb_write)
+    // Source health describes inputs and EPG sources, so it needs the source permission.
+    let source_status = Router::new()
+        .route("/playlist/source_status", axum::routing::get(playlist_source_status))
+        .layer(permission_layer!(app_state, Permission::SourceRead));
+    let epg_update_routes = Router::new()
+        .route("/epg/update", axum::routing::post(epg_update))
+        .layer(permission_layer!(app_state, Permission::PlaylistWrite));
+    // Testing fetches an arbitrary URL from this host, so it is limited to source editors.
+    let epg_source_test_routes = Router::new()
+        .route("/epg/source/test", axum::routing::post(epg_source_test))
+        .layer(permission_layer!(app_state, Permission::SourceWrite));
+
+    playlist_routes.merge(imdb_write).merge(source_status).merge(epg_update_routes).merge(epg_source_test_routes)
 }

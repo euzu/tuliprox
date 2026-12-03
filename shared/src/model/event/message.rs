@@ -4,13 +4,13 @@ use crate::model::{
     notification::{registry, EventId, Severity},
     stats::SourceStats,
     ActiveUserConnectionChange, CapacityTier, CircuitState, ConfigReloadFailure, ConfigType, ConnectionDenied,
-    DiskAlert, LibraryScanProgressEvent, LibraryScanSummaryStatus, MaintenanceEntries, MetadataUpdateFailure, MsgKind,
-    NotificationDeadLetter, Permission, PlaylistUpdateProgressEvent, PlaylistUpdateRunId, PlaylistUpdateRunOrder,
-    PlaylistUpdateState, PluginImportProgressEvent, PluginUpdateEvent, PluginUpdateOutcome, ProviderAccountEvent,
-    ProviderAccountState, ProviderFetchFailure, ProviderPoolExhausted, ProviderPriorityFallback,
-    RecordingFinishedState, RecordingLifecycleMessage, RecordingMetadata, ScheduledTaskFailure, ServerLifecycleEvent,
-    ServerLifecycleState, StreamEndedReason, StreamProbeFailure, SwitchReason, SystemInfo, UserLifecycleEvent,
-    UserLifecycleState, WatchChanges, WatchDisabled, WatchUnmatched,
+    DiskAlert, EpgUpdateSummary, LibraryScanProgressEvent, LibraryScanSummaryStatus, MaintenanceEntries,
+    MetadataUpdateFailure, MsgKind, NotificationDeadLetter, Permission, PlaylistUpdateProgressEvent,
+    PlaylistUpdateRunId, PlaylistUpdateRunOrder, PlaylistUpdateState, PluginImportProgressEvent, PluginUpdateEvent,
+    PluginUpdateOutcome, ProviderAccountEvent, ProviderAccountState, ProviderFetchFailure, ProviderPoolExhausted,
+    ProviderPriorityFallback, RecordingFinishedState, RecordingLifecycleMessage, RecordingMetadata,
+    ScheduledTaskFailure, ServerLifecycleEvent, ServerLifecycleState, StreamEndedReason, StreamProbeFailure,
+    SwitchReason, SystemInfo, UserLifecycleEvent, UserLifecycleState, WatchChanges, WatchDisabled, WatchUnmatched,
 };
 use std::sync::Arc;
 
@@ -149,6 +149,8 @@ pub enum EventMessage {
     },
     /// Progress of a plugin upload, download, validation, compilation, or install.
     PluginImportProgress(PluginImportProgressEvent),
+    /// A standalone EPG refresh finished.
+    EpgUpdate(EpgUpdateSummary),
 }
 
 impl EventMessage {
@@ -235,6 +237,7 @@ impl EventMessage {
                 RecordingFinishedState::Failed => EventKind::RecordingFailed,
             },
             Self::PluginImportProgress(_) => EventKind::PluginImportProgress,
+            Self::EpgUpdate(_) => EventKind::EpgUpdate,
         }
     }
 
@@ -347,7 +350,9 @@ impl EventMessage {
             | Self::FailoverOverridesChanged { .. }
             | Self::StreamEnded { .. }
             | Self::RecordingFinished { .. }
-            | Self::PluginImportProgress(_) => return None,
+            | Self::PluginImportProgress(_)
+            // Reported through the Web UI and plugins; it has no notification of its own yet.
+            | Self::EpgUpdate(_) => return None,
         })
     }
 
@@ -455,6 +460,7 @@ impl EventMessage {
                 })
             }
             Self::PluginImportProgress(progress) => encode(progress),
+            Self::EpgUpdate(summary) => encode(summary),
         }
     }
 

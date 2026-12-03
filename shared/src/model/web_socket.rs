@@ -140,6 +140,8 @@ pub enum ProtocolMessage {
     },
     /// Progress update of a plugin upload, download, validation, compilation, or install.
     PluginImportProgressResponse(PluginImportProgressEvent),
+    /// A standalone EPG refresh finished; the source editor re-fetches source health.
+    EpgUpdateResponse(crate::model::EpgUpdateSummary),
 }
 
 impl ProtocolMessage {

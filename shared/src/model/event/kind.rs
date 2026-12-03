@@ -77,6 +77,8 @@ pub enum EventKind {
     StreamEnded,
     /// Progress of a plugin upload, download, validation, compilation, or install.
     PluginImportProgress,
+    /// A standalone EPG refresh finished. Appended last so no existing kind's bit position shifts.
+    EpgUpdate,
 }
 
 impl EventKind {
@@ -84,7 +86,7 @@ impl EventKind {
     ///
     /// The mask type below indexes into this, so the order is load-bearing:
     /// it is the bit order, not just a listing.
-    pub const ALL: [Self; 53] = [
+    pub const ALL: [Self; 54] = [
         Self::ServerError,
         Self::ServerStarted,
         Self::ServerShutdown,
@@ -138,6 +140,7 @@ impl EventKind {
         Self::PluginUpdateFailed,
         Self::StreamEnded,
         Self::PluginImportProgress,
+        Self::EpgUpdate,
     ];
 
     /// This kind's bit position.
@@ -212,7 +215,7 @@ impl EventKind {
             | Self::PluginUpdateFailed => Permission::SystemRead,
             Self::MaintenanceChanged => Permission::MaintenanceRead,
             // The failover files back the failover group editor, which is a playlist view.
-            Self::FailoverOverridesChanged => Permission::PlaylistRead,
+            Self::FailoverOverridesChanged | Self::EpgUpdate => Permission::PlaylistRead,
             Self::PluginImportProgress => Permission::SystemWrite,
         }
     }
@@ -327,6 +330,7 @@ impl EventKind {
             Self::PluginUpdateFailed => "plugin.update.failed",
             Self::StreamEnded => "stream.ended",
             Self::PluginImportProgress => "plugin.import.progress",
+            Self::EpgUpdate => "epg.update",
         }
     }
 

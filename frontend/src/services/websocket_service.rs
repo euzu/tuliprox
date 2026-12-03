@@ -554,6 +554,9 @@ impl WebSocketService {
             ProtocolMessage::PluginImportProgressResponse(progress) => {
                 event_service.broadcast(EventMessage::PluginImportProgress(progress));
             }
+            ProtocolMessage::EpgUpdateResponse(summary) => {
+                event_service.broadcast(EventMessage::EpgUpdate(Rc::new(summary)));
+            }
         }
         None
     }

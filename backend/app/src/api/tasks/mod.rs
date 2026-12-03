@@ -16,6 +16,7 @@
 //!   degrading a leaf crate or minting a package to hold.
 
 mod config_watch;
+mod epg_update;
 mod failover_group_members;
 mod hdhomerun_ssdp;
 mod library_scan;
@@ -27,6 +28,7 @@ mod scheduler;
 mod xtream_expiry;
 
 pub(in crate::api) use config_watch::*;
+pub(in crate::api) use epg_update::*;
 pub(in crate::api) use failover_group_members::*;
 pub(in crate::api) use hdhomerun_ssdp::*;
 pub(in crate::api) use library_scan::*;
