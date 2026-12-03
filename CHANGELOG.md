@@ -1967,10 +1967,10 @@
   longer holds back the others. The wait is kept across runs and restarts, the run keeps the cached days and reports
   `espn backoff until <time>`.
 
-- **Xtream VOD keeps the provider release date.** A provider `get_vod_info` that sent `info.releasedate` returned an
-  empty `releasedate` from tuliprox, and `get_vod_streams` then had no `year` when the provider sent none. The release
-  date is now read from `releasedate`, `release_date` or `releaseDate` (the first non-empty one), so an empty key no
-  longer hides a filled one. This also applies to series info.
+- **Xtream provider field variants on bulk and detail payloads.** Bulk `get_vod_streams` / `get_series` and detail
+  `get_vod_info` / `get_series_info` responses (including seasons and episode metadata) now accept `tmdb_id` / `tmdb`
+  and `release_date` / `releaseDate` / `releasedate` / `air_date` variants with canonical precedence, blank/null
+  fallback, and unchanged positional B+Tree storage and canonical Xtream output field names.
 
 - **Bundled plugins keep their approval after an update.** Plugins shipped in `/app/plugins` are rebuilt on every
   release, which changed their `plugin.wasm` hash and put them back to `pending_approval`. Once approved, a bundled

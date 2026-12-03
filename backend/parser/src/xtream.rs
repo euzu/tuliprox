@@ -858,4 +858,70 @@ mod tests {
             parsed.container_extension
         );
     }
+
+    #[tokio::test]
+    async fn parse_xtream_bulk_accepts_tmdb_id_and_release_date_variants() {
+        use shared::model::StreamProperties;
+
+        let categories = r#"[{"category_id":"1","category_name":"General"}]"#;
+        let vod_streams = r#"[
+            {"name":"VOD Alias","stream_id":10,"category_id":"1","tmdb_id":"229594","container_extension":"mp4"},
+            {"name":"VOD Canonical Wins","stream_id":11,"category_id":"1","tmdb_id":"999","tmdb":"603","container_extension":"mkv"}
+        ]"#;
+        let series_streams = r#"[
+            {"name":"Series Alias","series_id":20,"category_id":"1","tmdb_id":"291","releaseDate":"1960-12-09"},
+            {"name":"Series Lowercase Fallback","series_id":21,"category_id":"1","tmdb":null,"tmdb_id":1399,"release_date":"","releasedate":"2011-04-17"}
+        ]"#;
+
+        let vod_items: Arc<Mutex<Vec<XtreamPlaylistItem>>> = Arc::new(Mutex::new(Vec::new()));
+        let vod_sink = Arc::clone(&vod_items);
+        parse_xtream_streaming(
+            &test_input(),
+            XtreamCluster::Video,
+            make_reader(categories),
+            make_reader(vod_streams),
+            move |item| {
+                vod_sink.lock().unwrap().push(item);
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+
+        {
+            let vod_items = vod_items.lock().unwrap();
+            assert_eq!(vod_items.len(), 2);
+            match vod_items[0].additional_properties.as_ref() {
+                Some(StreamProperties::Video(video)) => assert_eq!(video.tmdb, Some(229_594)),
+                other => panic!("expected video properties, got {other:?}"),
+            }
+            match vod_items[1].additional_properties.as_ref() {
+                Some(StreamProperties::Video(video)) => assert_eq!(video.tmdb, Some(603)),
+                other => panic!("expected video properties, got {other:?}"),
+            }
+        }
+
+        let series_groups =
+            parse_xtream(&test_input(), XtreamCluster::Series, make_reader(categories), make_reader(series_streams))
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(series_groups.len(), 1);
+        assert_eq!(series_groups[0].channels.len(), 2);
+
+        match series_groups[0].channels[0].header.additional_properties.as_ref() {
+            Some(StreamProperties::Series(series)) => {
+                assert_eq!(series.tmdb, Some(291));
+                assert_eq!(series.release_date.as_deref(), Some("1960-12-09"));
+            }
+            other => panic!("expected series properties, got {other:?}"),
+        }
+        match series_groups[0].channels[1].header.additional_properties.as_ref() {
+            Some(StreamProperties::Series(series)) => {
+                assert_eq!(series.tmdb, Some(1399));
+                assert_eq!(series.release_date.as_deref(), Some("2011-04-17"));
+            }
+            other => panic!("expected series properties, got {other:?}"),
+        }
+    }
 }

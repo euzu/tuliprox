@@ -70,27 +70,13 @@ pub async fn get_xtream_stream_info_content(
 }
 
 /// Parses a provider `get_vod_info` answer into the VOD info model.
-///
-/// Providers spell the release date `releasedate`, `release_date` or `releaseDate`;
-/// `normalize_release_date` folds all three onto `releasedate`, the key [`XtreamVideoInfo`] reads.
 fn parse_provider_vod_info(content: &str) -> Result<XtreamVideoInfo, serde_json::Error> {
-    let mut document = serde_json::from_str::<serde_json::Value>(content)?;
-    if let Some(info) = document.get_mut("info").and_then(serde_json::Value::as_object_mut) {
-        tuliprox_core::model::normalize_release_date(info, "releasedate");
-    }
-    serde_json::from_value(document)
+    serde_json::from_str(content)
 }
 
 /// Parses a provider `get_series_info` answer into the series info model.
-///
-/// Providers spell the release date `release_date`, `releaseDate` or `releasedate`;
-/// `normalize_release_date` folds all three onto `release_date`, the key [`XtreamSeriesInfo`] reads.
 fn parse_provider_series_info(content: &str) -> Result<XtreamSeriesInfo, serde_json::Error> {
-    let mut document = serde_json::from_str::<serde_json::Value>(content)?;
-    if let Some(info) = document.get_mut("info").and_then(serde_json::Value::as_object_mut) {
-        tuliprox_core::model::normalize_release_date(info, "release_date");
-    }
-    serde_json::from_value(document)
+    serde_json::from_str(content)
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]

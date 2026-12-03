@@ -4,12 +4,17 @@ use crate::{
         arc_str_none_default_on_null, arc_str_null_is_none_serde, arc_str_option_null_if_empty_serde,
         arc_str_option_serde, deserialize_as_option_arc_str, deserialize_as_string_array,
         deserialize_json_as_opt_string, deserialize_number_from_string, deserialize_number_from_string_or_zero,
-        serialize_json_as_opt_string, Internable, CONSTANTS,
+        serialize_json_as_opt_string, AliasGroup, Internable, CONSTANTS,
     },
 };
 use log::warn;
 use serde::{Deserialize, Serialize};
 use std::{cell::Cell, sync::Arc};
+
+const SERIES_ALIAS_GROUPS: &[AliasGroup] = &[
+    AliasGroup { canonical: "tmdb", aliases: &["tmdb_id"] },
+    AliasGroup { canonical: "release_date", aliases: &["releaseDate", "releasedate"] },
+];
 
 thread_local! {
     static SKIP_SERIES_DETAILS: Cell<bool> = const { Cell::new(false) };
@@ -187,6 +192,7 @@ impl SeriesStreamDetailProperties {
 }
 
 #[derive(Default, Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(remote = "Self")]
 pub struct SeriesStreamProperties {
     #[serde(default, deserialize_with = "arc_str_none_default_on_null")]
     pub name: Arc<str>,
@@ -240,6 +246,8 @@ pub struct SeriesStreamProperties {
     #[serde(default, deserialize_with = "deserialize_number_from_string")]
     pub effective_rating: Option<f32>,
 }
+
+crate::impl_coalesced_serde!(SeriesStreamProperties, SERIES_ALIAS_GROUPS);
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct EpisodeStreamProperties {
