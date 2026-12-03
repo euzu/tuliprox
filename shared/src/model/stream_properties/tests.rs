@@ -486,6 +486,77 @@ fn provider_json_with_unexpected_imdb_values_still_decodes() {
 }
 
 #[test]
+fn provider_bulk_tmdb_id_and_release_date_aliases_decode() {
+    let video: VideoStreamProperties =
+        serde_json::from_str(r#"{"name":"Movie","stream_id":1,"tmdb_id":"229594"}"#).expect("video decodes");
+    assert_eq!(video.tmdb, Some(229_594));
+
+    let series: SeriesStreamProperties =
+        serde_json::from_str(r#"{"name":"Show","series_id":2,"tmdb_id":"291","releaseDate":"1960-12-09"}"#)
+            .expect("series decodes");
+    assert_eq!(series.tmdb, Some(291));
+    assert_eq!(series.release_date.as_deref(), Some("1960-12-09"));
+
+    // Lowercase `releasedate` is what the VOD/episode metadata uses.
+    let lowercase: SeriesStreamProperties =
+        serde_json::from_str(r#"{"name":"Show","series_id":2,"releasedate":"1961-01-01"}"#)
+            .expect("series with lowercase release date decodes");
+    assert_eq!(lowercase.release_date.as_deref(), Some("1961-01-01"));
+}
+
+#[test]
+fn series_detail_episode_accepts_tmdb_id_and_release_date_aliases() {
+    let episode: SeriesStreamDetailEpisodeProperties = serde_json::from_str(
+        r#"{"id":101,"episode_num":1,"season":1,"title":"Pilot","tmdb_id":"291","releaseDate":"1960-12-09"}"#,
+    )
+    .expect("episode decodes");
+    assert_eq!(episode.tmdb, Some(291));
+    assert_eq!(episode.release_date.as_ref(), "1960-12-09");
+
+    // The canonical names must keep working alongside the aliases.
+    let canonical: SeriesStreamDetailEpisodeProperties = serde_json::from_str(
+        r#"{"id":102,"episode_num":2,"season":1,"title":"Pilot 2","tmdb":292,"release_date":"1961-01-01"}"#,
+    )
+    .expect("episode with canonical keys decodes");
+    assert_eq!(canonical.tmdb, Some(292));
+    assert_eq!(canonical.release_date.as_ref(), "1961-01-01");
+
+    let lowercase: SeriesStreamDetailEpisodeProperties = serde_json::from_str(
+        r#"{"id":103,"episode_num":3,"season":1,"title":"Pilot 3","releasedate":"1962-02-02"}"#,
+    )
+    .expect("episode with lowercase release date decodes");
+    assert_eq!(lowercase.release_date.as_ref(), "1962-02-02");
+}
+
+#[test]
+fn aliases_do_not_change_serialized_field_names() {
+    let series = SeriesStreamProperties {
+        release_date: Some("1960-12-09".into()),
+        tmdb: Some(291),
+        ..SeriesStreamProperties::default()
+    };
+    let value = serde_json::to_value(&series).expect("series serializes");
+    assert_eq!(value.get("release_date").and_then(|v| v.as_str()), Some("1960-12-09"));
+    assert_eq!(value.get("tmdb").and_then(|v| v.as_u64()), Some(291));
+    assert!(value.get("releaseDate").is_none(), "alias must not become an output field");
+    assert!(value.get("releasedate").is_none(), "alias must not become an output field");
+    assert!(value.get("tmdb_id").is_none(), "alias must not become an output field");
+}
+
+#[test]
+fn tmdb_and_release_date_aliases_treat_null_as_missing() {
+    let video: VideoStreamProperties =
+        serde_json::from_str(r#"{"name":"Movie","stream_id":1,"tmdb_id":null}"#).expect("video decodes");
+    assert_eq!(video.tmdb, None);
+
+    let series: SeriesStreamProperties =
+        serde_json::from_str(r#"{"name":"Show","series_id":2,"tmdb_id":null,"releaseDate":null}"#)
+            .expect("series decodes");
+    assert_eq!(series.tmdb, None);
+    assert_eq!(series.release_date, None);
+}
+
+#[test]
 fn from_series_info_keeps_imdb_fields_of_existing_item() {
     let info: XtreamSeriesInfo =
         serde_json::from_value(json!({ "info": { "name": "Example Show" }, "episodes": {} })).expect("series info");

@@ -385,4 +385,27 @@ mod tests {
 
         assert!(options.default_container_extensions.is_empty());
     }
+
+    #[test]
+    fn normalize_release_date_folds_camel_and_lowercase_keys() {
+        let mut camel = serde_json::json!({ "releaseDate": "1960-12-09" })
+            .as_object()
+            .expect("object")
+            .clone();
+        super::normalize_release_date(&mut camel);
+        assert_eq!(camel.get("release_date").and_then(|v| v.as_str()), Some("1960-12-09"));
+        assert!(camel.get("releaseDate").is_none(), "camel key must be folded away");
+
+        let mut lower = serde_json::json!({ "releasedate": "1961-01-01" })
+            .as_object()
+            .expect("object")
+            .clone();
+        super::normalize_release_date(&mut lower);
+        assert_eq!(lower.get("release_date").and_then(|v| v.as_str()), Some("1961-01-01"));
+
+        // An empty value must not win over a missing date.
+        let mut empty = serde_json::json!({ "releaseDate": "" }).as_object().expect("object").clone();
+        super::normalize_release_date(&mut empty);
+        assert_eq!(empty.get("release_date"), Some(&serde_json::Value::Null));
+    }
 }

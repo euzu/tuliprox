@@ -99,7 +99,7 @@ pub struct VideoStreamProperties {
     pub stream_type: Option<Arc<str>>,
     #[serde(default, deserialize_with = "deserialize_as_option_arc_str")]
     pub trailer: Option<Arc<str>>,
-    #[serde(default, deserialize_with = "deserialize_number_from_string")]
+    #[serde(default, alias = "tmdb_id", deserialize_with = "deserialize_number_from_string")]
     pub tmdb: Option<u32>,
     #[serde(default, deserialize_with = "deserialize_number_from_string_or_zero")]
     pub is_adult: i32,

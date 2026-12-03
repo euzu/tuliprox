@@ -130,9 +130,14 @@ pub struct SeriesStreamDetailEpisodeProperties {
     pub added: Arc<str>,
     #[serde(default, deserialize_with = "arc_str_none_default_on_null")]
     pub direct_source: Arc<str>,
-    #[serde(default, deserialize_with = "deserialize_number_from_string")]
+    #[serde(default, alias = "tmdb_id", deserialize_with = "deserialize_number_from_string")]
     pub tmdb: Option<u32>,
-    #[serde(default, deserialize_with = "arc_str_none_default_on_null")]
+    #[serde(
+        default,
+        alias = "releaseDate",
+        alias = "releasedate",
+        deserialize_with = "arc_str_none_default_on_null"
+    )]
     pub release_date: Arc<str>,
     #[serde(default, deserialize_with = "deserialize_as_option_arc_str")]
     pub series_release_date: Option<Arc<str>>, // Global series release date
@@ -214,11 +219,11 @@ pub struct SeriesStreamProperties {
     pub rating: f64,
     #[serde(default, deserialize_with = "deserialize_number_from_string_or_zero")]
     pub rating_5based: f64,
-    #[serde(default, with = "arc_str_option_serde")]
+    #[serde(default, alias = "releaseDate", alias = "releasedate", with = "arc_str_option_serde")]
     pub release_date: Option<Arc<str>>,
     #[serde(default, deserialize_with = "arc_str_none_default_on_null")]
     pub youtube_trailer: Arc<str>,
-    #[serde(default, deserialize_with = "deserialize_number_from_string")]
+    #[serde(default, alias = "tmdb_id", deserialize_with = "deserialize_number_from_string")]
     pub tmdb: Option<u32>,
     #[serde(default, deserialize_with = "deserialize_series_details")]
     pub details: Option<SeriesStreamDetailProperties>,
