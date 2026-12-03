@@ -1,9 +1,229 @@
 use crate::{error::to_io_error, utils::Internable};
 use base64::{engine::general_purpose, Engine};
 use chrono::{NaiveDateTime, ParseError, TimeZone, Utc};
-use serde::{de::Error, Deserialize, Deserializer, Serialize, Serializer};
+use serde::{
+    de::{
+        value::{MapAccessDeserializer, SeqAccessDeserializer, StrDeserializer, StringDeserializer},
+        DeserializeSeed, Error, IntoDeserializer, MapAccess, SeqAccess, Visitor,
+    },
+    Deserialize, Deserializer, Serialize, Serializer,
+};
 use serde_json::Value;
-use std::{io, sync::Arc};
+use std::{borrow::Cow, collections::VecDeque, fmt, io, marker::PhantomData, sync::Arc};
+
+pub struct AliasGroup {
+    pub canonical: &'static str,
+    pub aliases: &'static [&'static str],
+}
+
+#[macro_export]
+macro_rules! impl_coalesced_serde {
+    ($ty:ty, $aliases:expr) => {
+        impl serde::Serialize for $ty {
+            fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+            where
+                S: serde::Serializer,
+            {
+                <$ty>::serialize(self, serializer)
+            }
+        }
+
+        impl<'de> serde::Deserialize<'de> for $ty {
+            fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct Remote($ty);
+
+                impl<'de> serde::Deserialize<'de> for Remote {
+                    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+                    where
+                        D: serde::Deserializer<'de>,
+                    {
+                        <$ty>::deserialize(deserializer).map(Remote)
+                    }
+                }
+
+                $crate::utils::deserialize_coalescing_aliases::<D, Remote>(deserializer, $aliases).map(|r| r.0)
+            }
+        }
+    };
+}
+
+pub fn deserialize_coalescing_aliases<'de, D, T>(deserializer: D, groups: &'static [AliasGroup]) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    struct AliasVisitor<T> {
+        groups: &'static [AliasGroup],
+        marker: PhantomData<T>,
+    }
+
+    impl<'de, T: Deserialize<'de>> Visitor<'de> for AliasVisitor<T> {
+        type Value = T;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+            formatter.write_str("a struct with aliased fields")
+        }
+
+        fn visit_map<A>(self, map: A) -> Result<Self::Value, A::Error>
+        where
+            A: MapAccess<'de>,
+        {
+            T::deserialize(MapAccessDeserializer::new(AliasMapAccess::new(map, self.groups)))
+        }
+
+        fn visit_seq<A>(self, seq: A) -> Result<Self::Value, A::Error>
+        where
+            A: SeqAccess<'de>,
+        {
+            T::deserialize(SeqAccessDeserializer::new(seq))
+        }
+    }
+
+    deserializer.deserialize_struct("aliased properties", &[], AliasVisitor { groups, marker: PhantomData })
+}
+
+#[derive(Default)]
+struct AliasValues {
+    values: Vec<Option<Value>>,
+}
+
+impl AliasValues {
+    fn new(len: usize) -> Self { Self { values: vec![None; len] } }
+
+    fn stash(&mut self, index: usize, value: Value) {
+        if let Some(slot) = self.values.get_mut(index) {
+            *slot = Some(value);
+        }
+    }
+
+    fn coalesce(&mut self) -> Option<Value> {
+        let mut fallback = None;
+        for value in self.values.iter_mut().filter_map(Option::take) {
+            if is_missing_alias_value(&value) {
+                fallback.get_or_insert(value);
+            } else {
+                return Some(value);
+            }
+        }
+        fallback
+    }
+}
+
+fn is_missing_alias_value(value: &Value) -> bool {
+    match value {
+        Value::Null => true,
+        Value::String(value) => value.is_empty(),
+        _ => false,
+    }
+}
+
+struct AliasMapAccess<'de, A: MapAccess<'de>> {
+    map: A,
+    groups: &'static [AliasGroup],
+    values: Vec<AliasValues>,
+    pending: VecDeque<(&'static str, Value)>,
+    current: Option<Value>,
+    done: bool,
+    _marker: PhantomData<&'de ()>,
+}
+
+impl<'de, A: MapAccess<'de>> AliasMapAccess<'de, A> {
+    fn new(map: A, groups: &'static [AliasGroup]) -> Self {
+        Self {
+            map,
+            groups,
+            values: groups.iter().map(|group| AliasValues::new(1 + group.aliases.len())).collect(),
+            pending: VecDeque::new(),
+            current: None,
+            done: false,
+            _marker: PhantomData,
+        }
+    }
+
+    fn field_index(&self, key: &str) -> Option<(usize, usize)> {
+        for (group_index, group) in self.groups.iter().enumerate() {
+            if group.canonical == key {
+                return Some((group_index, 0));
+            }
+            if let Some(alias_index) = group.aliases.iter().position(|alias| *alias == key) {
+                return Some((group_index, alias_index + 1));
+            }
+        }
+        None
+    }
+
+    fn finish(&mut self) {
+        for (group, values) in self.groups.iter().zip(self.values.iter_mut()) {
+            if let Some(value) = values.coalesce() {
+                self.pending.push_back((group.canonical, value));
+            }
+        }
+    }
+
+    fn next_pending_key<K>(&mut self, seed: K) -> Result<Option<K::Value>, A::Error>
+    where
+        K: DeserializeSeed<'de>,
+    {
+        if let Some((key, value)) = self.pending.pop_front() {
+            self.current = Some(value);
+            seed.deserialize(StrDeserializer::new(key)).map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+}
+
+impl<'de, A: MapAccess<'de>> MapAccess<'de> for AliasMapAccess<'de, A> {
+    type Error = A::Error;
+
+    fn next_key_seed<K>(&mut self, seed: K) -> Result<Option<K::Value>, Self::Error>
+    where
+        K: DeserializeSeed<'de>,
+    {
+        if self.current.is_some() {
+            return Err(<A::Error as Error>::custom("next_key called before next_value"));
+        }
+        if !self.pending.is_empty() {
+            return self.next_pending_key(seed);
+        }
+        if self.done {
+            return Ok(None);
+        }
+
+        loop {
+            let Some(key) = self.map.next_key::<Cow<'de, str>>()? else {
+                self.done = true;
+                self.finish();
+                return self.next_pending_key(seed);
+            };
+
+            if let Some((group_index, value_index)) = self.field_index(key.as_ref()) {
+                let value = self.map.next_value::<Value>()?;
+                self.values[group_index].stash(value_index, value);
+                continue;
+            }
+
+            return match key {
+                Cow::Borrowed(key) => seed.deserialize(StrDeserializer::new(key)).map(Some),
+                Cow::Owned(key) => seed.deserialize(StringDeserializer::new(key)).map(Some),
+            };
+        }
+    }
+
+    fn next_value_seed<V>(&mut self, seed: V) -> Result<V::Value, Self::Error>
+    where
+        V: DeserializeSeed<'de>,
+    {
+        if let Some(value) = self.current.take() {
+            seed.deserialize(value.into_deserializer()).map_err(<A::Error as Error>::custom)
+        } else {
+            self.map.next_value_seed(seed)
+        }
+    }
+}
 
 /// Formats a JSON number into a stack buffer and parses it, without touching the heap.
 ///

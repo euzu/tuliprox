@@ -5,11 +5,13 @@ use crate::{
         arc_str_none_default_on_null, arc_str_null_is_none_serde, arc_str_option_null_if_empty_serde,
         arc_str_option_serde, deserialize_as_option_arc_str, deserialize_as_string_array,
         deserialize_json_as_opt_string, deserialize_number_from_string, deserialize_number_from_string_or_zero,
-        deserialize_opt_year, serialize_json_as_opt_string, validate_year, Internable,
+        deserialize_opt_year, serialize_json_as_opt_string, validate_year, AliasGroup, Internable,
     },
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
+
+const VIDEO_ALIAS_GROUPS: &[AliasGroup] = &[AliasGroup { canonical: "tmdb", aliases: &["tmdb_id"] }];
 
 #[derive(Default, Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct VideoStreamDetailProperties {
@@ -74,6 +76,7 @@ pub struct VideoStreamDetailProperties {
 }
 
 #[derive(Default, Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(remote = "Self")]
 pub struct VideoStreamProperties {
     #[serde(default, deserialize_with = "arc_str_none_default_on_null")]
     pub name: Arc<str>,
@@ -99,7 +102,7 @@ pub struct VideoStreamProperties {
     pub stream_type: Option<Arc<str>>,
     #[serde(default, deserialize_with = "deserialize_as_option_arc_str")]
     pub trailer: Option<Arc<str>>,
-    #[serde(default, alias = "tmdb_id", deserialize_with = "deserialize_number_from_string")]
+    #[serde(default, deserialize_with = "deserialize_number_from_string")]
     pub tmdb: Option<u32>,
     #[serde(default, deserialize_with = "deserialize_number_from_string_or_zero")]
     pub is_adult: i32,
@@ -126,6 +129,8 @@ pub struct VideoStreamProperties {
     #[serde(default, deserialize_with = "deserialize_opt_year")]
     pub year: Option<u32>,
 }
+
+crate::impl_coalesced_serde!(VideoStreamProperties, VIDEO_ALIAS_GROUPS);
 
 impl VideoStreamProperties {
     /// Returns the explicit catalog year when present, otherwise the year extracted from `details.release_date`.

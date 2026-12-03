@@ -4,12 +4,17 @@ use crate::{
         arc_str_none_default_on_null, arc_str_null_is_none_serde, arc_str_option_null_if_empty_serde,
         arc_str_option_serde, deserialize_as_option_arc_str, deserialize_as_string_array,
         deserialize_json_as_opt_string, deserialize_number_from_string, deserialize_number_from_string_or_zero,
-        serialize_json_as_opt_string, Internable, CONSTANTS,
+        serialize_json_as_opt_string, AliasGroup, Internable, CONSTANTS,
     },
 };
 use log::warn;
 use serde::{Deserialize, Serialize};
 use std::{cell::Cell, sync::Arc};
+
+const SERIES_ALIAS_GROUPS: &[AliasGroup] = &[
+    AliasGroup { canonical: "tmdb", aliases: &["tmdb_id"] },
+    AliasGroup { canonical: "release_date", aliases: &["releaseDate", "releasedate"] },
+];
 
 thread_local! {
     static SKIP_SERIES_DETAILS: Cell<bool> = const { Cell::new(false) };
@@ -113,6 +118,7 @@ pub struct SeriesStreamDetailSeasonProperties {
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
+#[serde(remote = "Self")]
 pub struct SeriesStreamDetailEpisodeProperties {
     #[serde(default, deserialize_with = "deserialize_number_from_string_or_zero")]
     pub id: u32,
@@ -130,14 +136,9 @@ pub struct SeriesStreamDetailEpisodeProperties {
     pub added: Arc<str>,
     #[serde(default, deserialize_with = "arc_str_none_default_on_null")]
     pub direct_source: Arc<str>,
-    #[serde(default, alias = "tmdb_id", deserialize_with = "deserialize_number_from_string")]
+    #[serde(default, deserialize_with = "deserialize_number_from_string")]
     pub tmdb: Option<u32>,
-    #[serde(
-        default,
-        alias = "releaseDate",
-        alias = "releasedate",
-        deserialize_with = "arc_str_none_default_on_null"
-    )]
+    #[serde(default, deserialize_with = "arc_str_none_default_on_null")]
     pub release_date: Arc<str>,
     #[serde(default, deserialize_with = "deserialize_as_option_arc_str")]
     pub series_release_date: Option<Arc<str>>, // Global series release date
@@ -169,6 +170,8 @@ pub struct SeriesStreamDetailEpisodeProperties {
     pub audio: Option<Arc<str>>,
 }
 
+crate::impl_coalesced_serde!(SeriesStreamDetailEpisodeProperties, SERIES_ALIAS_GROUPS);
+
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct SeriesStreamDetailProperties {
     #[serde(default, deserialize_with = "deserialize_number_from_string")]
@@ -192,6 +195,7 @@ impl SeriesStreamDetailProperties {
 }
 
 #[derive(Default, Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(remote = "Self")]
 pub struct SeriesStreamProperties {
     #[serde(default, deserialize_with = "arc_str_none_default_on_null")]
     pub name: Arc<str>,
@@ -219,11 +223,11 @@ pub struct SeriesStreamProperties {
     pub rating: f64,
     #[serde(default, deserialize_with = "deserialize_number_from_string_or_zero")]
     pub rating_5based: f64,
-    #[serde(default, alias = "releaseDate", alias = "releasedate", with = "arc_str_option_serde")]
+    #[serde(default, with = "arc_str_option_serde")]
     pub release_date: Option<Arc<str>>,
     #[serde(default, deserialize_with = "arc_str_none_default_on_null")]
     pub youtube_trailer: Arc<str>,
-    #[serde(default, alias = "tmdb_id", deserialize_with = "deserialize_number_from_string")]
+    #[serde(default, deserialize_with = "deserialize_number_from_string")]
     pub tmdb: Option<u32>,
     #[serde(default, deserialize_with = "deserialize_series_details")]
     pub details: Option<SeriesStreamDetailProperties>,
@@ -245,6 +249,8 @@ pub struct SeriesStreamProperties {
     #[serde(default, deserialize_with = "deserialize_number_from_string")]
     pub effective_rating: Option<f32>,
 }
+
+crate::impl_coalesced_serde!(SeriesStreamProperties, SERIES_ALIAS_GROUPS);
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct EpisodeStreamProperties {

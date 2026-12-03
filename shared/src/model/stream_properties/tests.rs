@@ -557,6 +557,108 @@ fn tmdb_and_release_date_aliases_treat_null_as_missing() {
 }
 
 #[test]
+fn canonical_and_alias_keys_coexist_and_canonical_wins() {
+    let series: SeriesStreamProperties = serde_json::from_str(
+        r#"{"name":"Show","series_id":2,"tmdb":291,"tmdb_id":"999","release_date":"1960-12-09","releaseDate":"1999-01-01","releasedate":"2000-01-01"}"#,
+    )
+    .expect("series with canonical and alias keys decodes");
+    assert_eq!(series.tmdb, Some(291));
+    assert_eq!(series.release_date.as_deref(), Some("1960-12-09"));
+
+    let alias_first: SeriesStreamProperties = serde_json::from_str(
+        r#"{"name":"Show","series_id":2,"tmdb_id":"999","tmdb":291,"releaseDate":"1999-01-01","release_date":"1960-12-09"}"#,
+    )
+    .expect("series with alias-first keys decodes");
+    assert_eq!(alias_first.tmdb, Some(291));
+    assert_eq!(alias_first.release_date.as_deref(), Some("1960-12-09"));
+
+    let video: VideoStreamProperties =
+        serde_json::from_str(r#"{"name":"Movie","stream_id":1,"tmdb":7,"tmdb_id":"8"}"#)
+            .expect("video with canonical and alias keys decodes");
+    assert_eq!(video.tmdb, Some(7));
+
+    let episode: SeriesStreamDetailEpisodeProperties = serde_json::from_str(
+        r#"{"id":101,"episode_num":1,"season":1,"tmdb":291,"tmdb_id":"999","release_date":"1960-12-09","releaseDate":"1999-01-01"}"#,
+    )
+    .expect("episode with canonical and alias keys decodes");
+    assert_eq!(episode.tmdb, Some(291));
+    assert_eq!(episode.release_date.as_ref(), "1960-12-09");
+
+    let bulk: Vec<SeriesStreamProperties> = serde_json::from_str(
+        r#"[{"name":"Show","series_id":2,"tmdb":291,"tmdb_id":999,"release_date":"1960-12-09","releaseDate":"1999-01-01"}]"#,
+    )
+    .expect("bulk series list with canonical and alias keys decodes");
+    assert_eq!(bulk[0].tmdb, Some(291));
+    assert_eq!(bulk[0].release_date.as_deref(), Some("1960-12-09"));
+}
+
+#[test]
+fn null_canonical_values_yield_to_aliases() {
+    let series: SeriesStreamProperties = serde_json::from_str(
+        r#"{"name":"Show","series_id":2,"tmdb":null,"tmdb_id":"12345","release_date":null,"releaseDate":"1960-12-09"}"#,
+    )
+    .expect("series with null canonical values decodes");
+    assert_eq!(series.tmdb, Some(12_345));
+    assert_eq!(series.release_date.as_deref(), Some("1960-12-09"));
+
+    let video: VideoStreamProperties =
+        serde_json::from_str(r#"{"name":"Movie","stream_id":1,"tmdb":null,"tmdb_id":"12345"}"#)
+            .expect("video with null canonical value decodes");
+    assert_eq!(video.tmdb, Some(12_345));
+
+    let episode: SeriesStreamDetailEpisodeProperties = serde_json::from_str(
+        r#"{"id":101,"episode_num":1,"season":1,"tmdb":null,"tmdb_id":"12345","release_date":null,"releasedate":"1960-12-09"}"#,
+    )
+    .expect("episode with null canonical values decodes");
+    assert_eq!(episode.tmdb, Some(12_345));
+    assert_eq!(episode.release_date.as_ref(), "1960-12-09");
+
+    let empty: SeriesStreamProperties =
+        serde_json::from_str(r#"{"name":"Show","series_id":2,"release_date":"","releasedate":"1960-12-09"}"#)
+            .expect("series with empty canonical date decodes");
+    assert_eq!(empty.release_date.as_deref(), Some("1960-12-09"));
+}
+
+#[test]
+fn msgpack_roundtrips_keep_alias_aware_types() {
+    let series = SeriesStreamProperties {
+        tmdb: Some(291),
+        release_date: Some("1960-12-09".into()),
+        ..SeriesStreamProperties::default()
+    };
+    let episode = SeriesStreamDetailEpisodeProperties {
+        id: 101,
+        tmdb: Some(291),
+        release_date: "1960-12-09".into(),
+        ..SeriesStreamDetailEpisodeProperties::default()
+    };
+    let video = VideoStreamProperties { tmdb: Some(603), ..VideoStreamProperties::default() };
+
+    for bytes in [
+        rmp_serde::to_vec(&series).expect("series compact msgpack"),
+        rmp_serde::to_vec_named(&series).expect("series named msgpack"),
+    ] {
+        let decoded: SeriesStreamProperties = rmp_serde::from_slice(&bytes).expect("series msgpack decode");
+        assert_eq!(decoded, series);
+    }
+    for bytes in [
+        rmp_serde::to_vec(&episode).expect("episode compact msgpack"),
+        rmp_serde::to_vec_named(&episode).expect("episode named msgpack"),
+    ] {
+        let decoded: SeriesStreamDetailEpisodeProperties =
+            rmp_serde::from_slice(&bytes).expect("episode msgpack decode");
+        assert_eq!(decoded, episode);
+    }
+    for bytes in [
+        rmp_serde::to_vec(&video).expect("video compact msgpack"),
+        rmp_serde::to_vec_named(&video).expect("video named msgpack"),
+    ] {
+        let decoded: VideoStreamProperties = rmp_serde::from_slice(&bytes).expect("video msgpack decode");
+        assert_eq!(decoded, video);
+    }
+}
+
+#[test]
 fn from_series_info_keeps_imdb_fields_of_existing_item() {
     let info: XtreamSeriesInfo =
         serde_json::from_value(json!({ "info": { "name": "Example Show" }, "episodes": {} })).expect("series info");
