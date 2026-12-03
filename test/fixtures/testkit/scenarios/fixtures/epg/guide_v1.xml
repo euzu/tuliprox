@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<tv generator-info-name="tuliprox-testkit">
+  <channel id="testkit.one">
+    <display-name>Testkit One</display-name>
+  </channel>
+  <programme start="{{xmltv_plus_hours:-1}}" stop="{{xmltv_plus_hours:1}}" channel="testkit.one">
+    <title>Morning News v1</title>
+  </programme>
+  <programme start="{{xmltv_plus_hours:1}}" stop="{{xmltv_plus_hours:3}}" channel="testkit.one">
+    <title>Afternoon Show v1</title>
+  </programme>
+</tv>

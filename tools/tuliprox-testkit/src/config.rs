@@ -47,6 +47,10 @@ pub struct FixtureMockHttp {
     /// Reference instant for the body templates, normally the frozen plugin clock.
     #[serde(default)]
     pub now_unix: Option<i64>,
+    /// Use the controller's wall clock at fixture start as the reference instant (when `now_unix` is absent),
+    /// for bodies that must be current for the SUT's real clock, such as an XMLTV guide.
+    #[serde(default)]
+    pub now_wall_clock: bool,
     #[serde(default)]
     pub routes: Vec<FixtureMockRoute>,
 }
@@ -59,6 +63,13 @@ pub struct FixtureMockRoute {
     pub path: String,
     /// Response body file, relative to the scenario file's directory.
     pub fixture: String,
+    /// Bodies for the following requests, in order; the last one repeats. Lets a scenario change what an
+    /// upstream serves between steps (for example a guide that is updated, then truncated).
+    #[serde(default)]
+    pub then: Vec<String>,
+    /// `Content-Type` of the responses; `application/json` when absent.
+    #[serde(default)]
+    pub content_type: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -279,6 +290,13 @@ pub struct TuliproxConfig {
     /// (`managed-channels-v1.1`). Each entry is `plugin:<id>`.
     #[serde(default)]
     pub input_managed_channels: Vec<String>,
+    /// Top-level `epg_sources` entries of the generated `source.yml`, as `source.yml` expects them.
+    /// `{mock_http_url}` in any string is replaced with the scenario's mock HTTP server.
+    #[serde(default)]
+    pub epg_sources: Vec<serde_json::Value>,
+    /// `epg.sources` links of the generated provider input, by `epg_sources` name.
+    #[serde(default)]
+    pub input_epg_sources: Vec<String>,
 }
 
 /// Plugin host settings for an isolated fixture.
@@ -1095,11 +1113,12 @@ impl Scenario {
                     route.path
                 )));
             }
-            if !is_confined_relative_path(&route.fixture) {
-                return Err(TestkitError::Configuration(format!(
-                    "mock_http fixture '{}' must stay inside the scenario directory",
-                    route.fixture
-                )));
+            for fixture in std::iter::once(&route.fixture).chain(&route.then) {
+                if !is_confined_relative_path(fixture) {
+                    return Err(TestkitError::Configuration(format!(
+                        "mock_http fixture '{fixture}' must stay inside the scenario directory"
+                    )));
+                }
             }
             if !paths.insert(route.path.as_str()) {
                 return Err(TestkitError::Configuration(format!("mock_http route '{}' is declared twice", route.path)));
@@ -1355,6 +1374,8 @@ steps:
                 plugins: None,
                 update_on_boot: true,
                 input_managed_channels: Vec::new(),
+                epg_sources: Vec::new(),
+                input_epg_sources: Vec::new(),
                 base_url: "http://example.invalid".to_owned(),
                 api_base_url: None,
                 admin_username: None,
@@ -1716,6 +1737,8 @@ steps:
                 plugins: None,
                 update_on_boot: true,
                 input_managed_channels: Vec::new(),
+                epg_sources: Vec::new(),
+                input_epg_sources: Vec::new(),
                 base_url: "http://example.invalid".to_owned(),
                 api_base_url: None,
                 admin_username: None,
@@ -1938,5 +1961,17 @@ tuliprox:
         assert!(!is_confined_relative_path("a/../../b"));
         assert!(!is_confined_relative_path(""));
         Ok(())
+    }
+
+    #[test]
+    fn epg_scenarios_parse_and_validate() {
+        let scenarios = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test/fixtures/testkit/scenarios");
+        for name in ["epg-update-shared-source-refresh.yml", "epg-quality-gate-keeps-last-known-good.yml"] {
+            let scenario = Scenario::from_path(&scenarios.join(name)).unwrap_or_else(|err| panic!("{name}: {err}"));
+            assert_eq!(scenario.tuliprox.input_epg_sources, vec!["testkit-guide".to_owned()], "{name}");
+            let mock = scenario.mock_http.as_ref().expect("mock_http");
+            assert!(mock.now_wall_clock, "{name}");
+            assert_eq!(mock.routes[0].then.len(), 1, "{name}");
+        }
     }
 }

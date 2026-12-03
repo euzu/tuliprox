@@ -1,0 +1,86 @@
+schema_version: 1
+name: epg-quality-gate-keeps-last-known-good
+# The quality gate of a shared EPG source rejects a truncated upstream guide.
+#
+# The first request (the playlist update) gets a valid guide, every later one an empty
+# `<tv/>`. With `quality.min_channels: 1` the empty guide is rejected.
+#
+# Asserted from the outside:
+#   - the playlist update publishes the v1 programmes,
+#   - a standalone EPG update that bypasses the cache but enforces the quality gate keeps
+#     serving the last known good guide: the published XMLTV still carries v1,
+#   - the source editor health map reports the source as degraded with the gate's reason.
+tuliprox:
+  base_url: http://fixture.invalid
+  execution_mode: isolated_fixture
+  update_on_boot: false
+  bootstrap:
+    command: "${env:TULIPROX_TESTKIT_SUT_BINARY}"
+    arguments: ["-s", "-c", "{config_file}", "-i", "{source_file}", "-a", "{api_proxy_file}"]
+    readiness_url: "{base_url}/healthcheck"
+    readiness_timeout_millis: 60000
+  epg_sources:
+    - name: testkit-guide
+      url: "{mock_http_url}/epg/guide.xml"
+      cache_duration: 1h
+      quality:
+        min_channels: 1
+  input_epg_sources: ["testkit-guide"]
+mock_http:
+  now_wall_clock: true
+  routes:
+    - path: /epg/guide.xml
+      fixture: fixtures/epg/guide_v1.xml
+      then: [fixtures/epg/guide_truncated.xml]
+      content_type: application/xml
+channels:
+  testkit-one:
+    origin_marker: 31
+    protocol: mpeg_ts
+    name: "Testkit One"
+    group: "General"
+    tvg_id: "testkit.one"
+actors:
+  - id: testkit-viewer
+    agent: local
+    username: testkit
+steps:
+  - command_id: publish-playlist
+    api_request:
+      actor: testkit-viewer
+      method: POST
+      path: /api/v1/playlist/update
+      body: { "targets": ["testkit"] }
+      expect_status_any: [202, 409]
+  - command_id: guide-has-first-version
+    api_request:
+      actor: testkit-viewer
+      method: GET
+      path: /xmltv.php?username=testkit&password=testkit-password
+      timeout_millis: 30000
+      assert_body_contains_all:
+        - '<title>Morning News v1</title>'
+  - command_id: epg-refresh-rejected-by-gate
+    api_request:
+      actor: testkit-viewer
+      method: POST
+      path: /api/v1/epg/update
+      body: { "epg_sources": ["testkit-guide"], "policy": { "cache": "bypass", "quality": "enforce" }, "wait": true }
+      expect_status_any: [200]
+      assert_body_contains: 'quality gate rejected the update'
+  - command_id: guide-keeps-last-known-good
+    api_request:
+      actor: testkit-viewer
+      method: GET
+      path: /xmltv.php?username=testkit&password=testkit-password
+      assert_body_contains_all:
+        - '<title>Morning News v1</title>'
+  - command_id: source-health-degraded
+    api_request:
+      actor: testkit-viewer
+      method: GET
+      path: /api/v1/playlist/source_status
+      assert_body_contains_all:
+        - '"testkit-guide"'
+        - '"state":"degraded"'
+        - 'Quality gate'

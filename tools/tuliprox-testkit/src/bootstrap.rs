@@ -17,7 +17,10 @@ use std::{
     fmt::Write,
     net::SocketAddr,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
     time::Duration,
 };
 use tempfile::TempDir;
@@ -36,6 +39,10 @@ pub struct FixtureInputPlan<'a> {
     pub failover_runtime: Option<FixtureFailoverGroupsRuntime>,
     /// Managed-channel plugin references rendered on the generated input.
     pub managed_channels: &'a [String],
+    /// Top-level `epg_sources` entries, rendered as given; `{mock_http_url}` is replaced.
+    pub epg_sources: &'a [serde_json::Value],
+    /// `epg.sources` links of the generated provider input, by `epg_sources` name.
+    pub epg_links: &'a [String],
 }
 
 impl FixtureInputPlan<'_> {
@@ -110,10 +117,12 @@ impl FixturePaths {
             let admin_line = "admin:$argon2id$v=19$m=19456,t=2,p=1$TjNpMk1qWGMwcm5XMVNUV1BzUlZzSnFtYWFuSzJObVRINnBDVGFEdnpYejZSb3VXYmthdWYzd0ZHcG5kRWpNSQ$dt199nB/Vs2AG21XUHrNEJqCW4v11kaDt4mufXy0fWM:admin\n";
             std::fs::write(root.join("web-users.txt"), admin_line)?;
         }
-        std::fs::write(
-            &source_file,
-            render_sources(run_id, origin_address, channels, policy, fixture_stream, add_xtream_output, input),
-        )?;
+        let mut source =
+            render_sources(run_id, origin_address, channels, policy, fixture_stream, add_xtream_output, input);
+        if let Some(url) = mock_http_url {
+            source = source.replace("{mock_http_url}", url);
+        }
+        std::fs::write(&source_file, source)?;
         std::fs::write(&api_proxy_file, render_api_proxy(tuliprox_address, policy))?;
 
         Ok(Self { _directory: directory, root, config_file, source_file, api_proxy_file, web_root })
@@ -341,9 +350,34 @@ fn render_sources(
     let source_inputs = render_source_input_names(input);
     let failover_options =
         if input.failover_inputs.is_empty() { "" } else { "          failover_groups:\n            enabled: true\n" };
+    let epg_sources = render_epg_sources(input.epg_sources);
     format!(
-        "inputs:\n{provider_config}sources:\n  - inputs:\n{source_inputs}    targets:\n      - name: testkit\n        output:\n          - type: m3u\n{extra_output}        options:\n          share_live_streams:\n            hls: {share_hls}\n            mpeg_ts: {share_mpeg_ts}\n{failover_options}# Origin markers for this fixture: {marker_comment}\n"
+        "{epg_sources}inputs:\n{provider_config}sources:\n  - inputs:\n{source_inputs}    targets:\n      - name: testkit\n        output:\n          - type: m3u\n{extra_output}        options:\n          share_live_streams:\n            hls: {share_hls}\n            mpeg_ts: {share_mpeg_ts}\n{failover_options}# Origin markers for this fixture: {marker_comment}\n"
     )
+}
+
+/// The top-level `epg_sources:` block. Entries are written as JSON, which is valid YAML flow style.
+fn render_epg_sources(entries: &[serde_json::Value]) -> String {
+    if entries.is_empty() {
+        return String::new();
+    }
+    let mut rendered = "epg_sources:\n".to_owned();
+    for entry in entries {
+        let _ = writeln!(rendered, "  - {entry}");
+    }
+    rendered
+}
+
+/// The `epg.sources` links of one input, indented for that input's block.
+fn render_input_epg_links(indent: &str, links: &[String]) -> String {
+    if links.is_empty() {
+        return String::new();
+    }
+    let mut rendered = format!("{indent}epg:\n{indent}  sources:\n");
+    for link in links {
+        let _ = writeln!(rendered, "{indent}    - {}", yaml_string(link));
+    }
+    rendered
 }
 
 fn render_source_input_names(input: &FixtureInputPlan<'_>) -> String {
@@ -368,7 +402,12 @@ fn render_provider_input(
     if !input.failover_inputs.is_empty() {
         return render_failover_inputs(run_id, origin_address, input);
     }
-    render_provider_pool(run_id, origin_address, policy, input.managed_channels)
+    let mut rendered = render_provider_pool(run_id, origin_address, policy, input.managed_channels);
+    if !rendered.ends_with('\n') {
+        rendered.push('\n');
+    }
+    rendered.push_str(&render_input_epg_links("    ", input.epg_links));
+    rendered
 }
 
 /// The `managed_channels` list of one input, indented for that input's block.
@@ -541,14 +580,26 @@ struct MockHttpFixture {
 
 impl MockHttpFixture {
     async fn start(config: &FixtureMockHttp, scenario_directory: &Path) -> Result<Self, TestkitError> {
-        let mut routes: HashMap<String, Vec<u8>> = HashMap::new();
+        let reference_now = config.now_unix.or_else(|| {
+            config.now_wall_clock.then(|| {
+                i64::try_from(
+                    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs(),
+                )
+                .unwrap_or(i64::MAX)
+            })
+        });
+        let mut routes: HashMap<String, MockRoute> = HashMap::new();
         for route in &config.routes {
-            let fixture = scenario_directory.join(&route.fixture);
-            let body = std::fs::read_to_string(&fixture).map_err(|error| {
-                TestkitError::Configuration(format!("cannot read mock HTTP fixture {}: {error}", fixture.display()))
-            })?;
-            let body = render_mock_template(&body, config.now_unix)?;
-            routes.insert(route.path.clone(), body.into_bytes());
+            let mut bodies = Vec::with_capacity(1 + route.then.len());
+            for name in std::iter::once(&route.fixture).chain(&route.then) {
+                let fixture = scenario_directory.join(name);
+                let body = std::fs::read_to_string(&fixture).map_err(|error| {
+                    TestkitError::Configuration(format!("cannot read mock HTTP fixture {}: {error}", fixture.display()))
+                })?;
+                bodies.push(render_mock_template(&body, reference_now)?.into_bytes());
+            }
+            let content_type = route.content_type.clone().unwrap_or_else(|| "application/json".to_owned());
+            routes.insert(route.path.clone(), MockRoute { bodies, content_type, served: AtomicUsize::new(0) });
         }
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
@@ -573,7 +624,7 @@ fn render_mock_template(body: &str, now_unix: Option<i64>) -> Result<String, Tes
     }
     let Some(now) = now_unix else {
         return Err(TestkitError::Configuration(
-            "a mock_http body uses a {{now_*}} token but mock_http.now_unix is not set".to_owned(),
+            "a mock_http body uses a time token but neither mock_http.now_unix nor now_wall_clock is set".to_owned(),
         ));
     };
     let mut rendered = String::with_capacity(body.len());
@@ -607,6 +658,7 @@ fn mock_token_value(token: &str, now: i64) -> Result<String, TestkitError> {
         "now_plus_hours" => Ok(rfc3339_utc(now.saturating_add(offset.saturating_mul(3600)))),
         "now_date" => Ok(date_utc(now)),
         "now_date_plus_days" => Ok(date_utc(now.saturating_add(offset.saturating_mul(86_400)))),
+        "xmltv_plus_hours" => Ok(xmltv_utc(now.saturating_add(offset.saturating_mul(3600)))),
         other => Err(TestkitError::Configuration(format!("unknown mock_http token '{{{{{other}}}}}'"))),
     }
 }
@@ -618,14 +670,37 @@ fn rfc3339_utc(unix: i64) -> String {
         .unwrap_or_default()
 }
 
+/// `20261129200000 +0000`, an XMLTV programme time.
+fn xmltv_utc(unix: i64) -> String {
+    chrono::DateTime::from_timestamp(unix, 0)
+        .map(|instant| instant.format("%Y%m%d%H%M%S +0000").to_string())
+        .unwrap_or_default()
+}
+
 /// `20261129`, the ESPN scoreboard `dates` key.
 fn date_utc(unix: i64) -> String {
     chrono::DateTime::from_timestamp(unix, 0).map(|instant| instant.format("%Y%m%d").to_string()).unwrap_or_default()
 }
 
-async fn mock_http_response(State(routes): State<Arc<HashMap<String, Vec<u8>>>>, uri: Uri) -> Response {
+/// One mock route: the first request gets the first body, each later one the next, and the last repeats.
+struct MockRoute {
+    bodies: Vec<Vec<u8>>,
+    content_type: String,
+    served: AtomicUsize,
+}
+
+impl MockRoute {
+    fn next_body(&self) -> Vec<u8> {
+        let index = self.served.fetch_add(1, Ordering::SeqCst).min(self.bodies.len().saturating_sub(1));
+        self.bodies.get(index).cloned().unwrap_or_default()
+    }
+}
+
+async fn mock_http_response(State(routes): State<Arc<HashMap<String, MockRoute>>>, uri: Uri) -> Response {
     match routes.get(uri.path()) {
-        Some(body) => ([(header::CONTENT_TYPE, "application/json")], Body::from(body.clone())).into_response(),
+        Some(route) => {
+            ([(header::CONTENT_TYPE, route.content_type.clone())], Body::from(route.next_body())).into_response()
+        }
         None => StatusCode::NOT_FOUND.into_response(),
     }
 }
@@ -1039,6 +1114,8 @@ mod tests {
                 failover_inputs: &[],
                 failover_runtime: None,
                 managed_channels: &[],
+                epg_sources: &[],
+                epg_links: &[],
             },
             None,
             None,
@@ -1083,6 +1160,8 @@ mod tests {
             failover_inputs: &[],
             failover_runtime: None,
             managed_channels: &[],
+            epg_sources: &[],
+            epg_links: &[],
         }
     }
 
@@ -1101,6 +1180,8 @@ mod tests {
             failover_inputs: &[],
             failover_runtime: None,
             managed_channels: &[],
+            epg_sources: &[],
+            epg_links: &[],
         };
         let source = render_sources(
             "run",
@@ -1142,6 +1223,8 @@ mod tests {
             failover_inputs: &[],
             failover_runtime: None,
             managed_channels: &references,
+            epg_sources: &[],
+            epg_links: &[],
         };
         let source = render_sources(
             "run",
@@ -1302,6 +1385,8 @@ mod tests {
                 same_source_retries: Some(1),
             }),
             managed_channels: &[],
+            epg_sources: &[],
+            epg_links: &[],
         };
         let paths = FixturePaths::create(
             "failover-runtime-run",
@@ -1371,6 +1456,8 @@ mod tests {
             failover_inputs: &names,
             failover_runtime: None,
             managed_channels: &[],
+            epg_sources: &[],
+            epg_links: &[],
         };
         let source = render_sources(
             "run",
@@ -1470,5 +1557,27 @@ mod tests {
         let _: serde_json::Value =
             serde_saphyr::from_str(&proxy).map_err(|e| TestkitError::Configuration(e.to_string()))?;
         Ok(())
+    }
+
+    #[test]
+    fn xmltv_token_renders_programme_time() {
+        let rendered = render_mock_template("{{xmltv_plus_hours:1}}", Some(1_795_953_600)).expect("renders");
+        assert_eq!(rendered, "20261129130000 +0000");
+    }
+
+    #[test]
+    fn render_sources_writes_epg_sources_and_input_links() {
+        let opts = crate::config::FixtureStreamOptions::default();
+        let entries = vec![serde_json::json!({"name": "guide", "url": "{mock_http_url}/epg.xml"})];
+        let links = vec!["guide".to_owned()];
+        let plan = FixtureInputPlan { epg_sources: &entries, epg_links: &links, ..m3u_input() };
+        let source =
+            render_sources("run", "127.0.0.1:9910".parse().unwrap(), &HashMap::new(), None, &opts, false, &plan);
+        assert!(source.starts_with("epg_sources:\n  - {"), "{source}");
+        assert!(source.contains("\"url\":\"{mock_http_url}/epg.xml\""), "{source}");
+        assert!(source.contains("    epg:\n      sources:\n        - 'guide'\n"), "{source}");
+        let parsed: serde_json::Value = serde_saphyr::from_str(&source).expect("valid YAML");
+        assert_eq!(parsed["epg_sources"][0]["name"], "guide");
+        assert_eq!(parsed["inputs"][0]["epg"]["sources"][0], "guide");
     }
 }

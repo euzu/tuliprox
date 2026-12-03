@@ -1,0 +1,82 @@
+schema_version: 1
+name: epg-update-shared-source-refresh
+# A shared `epg_sources` entry refreshed by a standalone EPG update.
+#
+# The input links the shared source `testkit-guide`, served by the mock HTTP server. The
+# first request (the playlist update) gets guide_v1, every later one guide_v2. The guide is
+# rendered from the controller's wall clock, so its programmes sit inside the store's
+# retention window for the SUT's real clock.
+#
+# Asserted from the outside:
+#   - the playlist update publishes the v1 programmes,
+#   - `POST /api/v1/epg/update` with a cache-bypassing policy refreshes the source and
+#     rebuilds the target guide without a playlist update: the published XMLTV carries the
+#     v2 programmes and no v1 programme.
+tuliprox:
+  base_url: http://fixture.invalid
+  execution_mode: isolated_fixture
+  update_on_boot: false
+  bootstrap:
+    command: "${env:TULIPROX_TESTKIT_SUT_BINARY}"
+    arguments: ["-s", "-c", "{config_file}", "-i", "{source_file}", "-a", "{api_proxy_file}"]
+    readiness_url: "{base_url}/healthcheck"
+    readiness_timeout_millis: 60000
+  epg_sources:
+    - name: testkit-guide
+      url: "{mock_http_url}/epg/guide.xml"
+      cache_duration: 1h
+  input_epg_sources: ["testkit-guide"]
+mock_http:
+  now_wall_clock: true
+  routes:
+    - path: /epg/guide.xml
+      fixture: fixtures/epg/guide_v1.xml
+      then: [fixtures/epg/guide_v2.xml]
+      content_type: application/xml
+channels:
+  testkit-one:
+    origin_marker: 31
+    protocol: mpeg_ts
+    name: "Testkit One"
+    group: "General"
+    tvg_id: "testkit.one"
+actors:
+  - id: testkit-viewer
+    agent: local
+    username: testkit
+steps:
+  - command_id: publish-playlist
+    api_request:
+      actor: testkit-viewer
+      method: POST
+      path: /api/v1/playlist/update
+      body: { "targets": ["testkit"] }
+      expect_status_any: [202, 409]
+  - command_id: guide-has-first-version
+    api_request:
+      actor: testkit-viewer
+      method: GET
+      path: /xmltv.php?username=testkit&password=testkit-password
+      timeout_millis: 30000
+      assert_body_contains_all:
+        - '<channel id="testkit.one">'
+        - '<title>Morning News v1</title>'
+  - command_id: epg-only-refresh
+    api_request:
+      actor: testkit-viewer
+      method: POST
+      path: /api/v1/epg/update
+      body: { "epg_sources": ["testkit-guide"], "policy": { "cache": "bypass", "quality": "enforce" }, "wait": true }
+      expect_status_any: [200]
+      assert_body_contains: '"updated_targets":["testkit"]'
+  - command_id: guide-has-second-version
+    api_request:
+      actor: testkit-viewer
+      method: GET
+      path: /xmltv.php?username=testkit&password=testkit-password
+      timeout_millis: 30000
+      assert_body_contains_all:
+        - '<title>Morning News v2</title>'
+        - '<title>Afternoon Show v2</title>'
+      assert_body_not_contains:
+        - 'Morning News v1'

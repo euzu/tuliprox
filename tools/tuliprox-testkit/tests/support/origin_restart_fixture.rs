@@ -422,6 +422,8 @@ impl Fixture {
                 failover_inputs: &[],
                 failover_runtime: None,
                 managed_channels: &[],
+                epg_sources: &[],
+                epg_links: &[],
             },
             None,
             None,

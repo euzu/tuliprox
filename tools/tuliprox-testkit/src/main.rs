@@ -2488,6 +2488,8 @@ async fn run_controller(
                         .map_or(&[][..], |failover| failover.inputs.as_slice()),
                     failover_runtime: scenario.tuliprox.failover_groups.as_ref().and_then(|failover| failover.runtime),
                     managed_channels: &scenario.tuliprox.input_managed_channels,
+                    epg_sources: &scenario.tuliprox.epg_sources,
+                    epg_links: &scenario.tuliprox.input_epg_sources,
                 },
                 scenario.mock_http.as_ref(),
                 scenario.tuliprox.plugins.as_ref(),
