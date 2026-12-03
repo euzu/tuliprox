@@ -1,8 +1,10 @@
+mod vod_catchup;
+
 use super::{
     empty_stream_info_response, get_xtream_player_api_stream_url, is_hls_playback_request, override_live_hls_extension,
     recording_input_matches, resolve_m3u_xtream_timeshift, resolve_xtream_playback_extension,
-    xtream_get_catchup_response, xtream_get_short_epg, xtream_player_api_stream, xtream_player_api_stream_with_token,
-    ApiStreamContext, ApiStreamRequest, XtreamApiTimeShiftRequest,
+    should_check_category_streams, xtream_get_catchup_response, xtream_get_short_epg, xtream_player_api_stream,
+    xtream_player_api_stream_with_token, ApiStreamContext, ApiStreamRequest, XtreamApiTimeShiftRequest,
 };
 use crate::{
     api::model::{create_test_app_state, AppState, PlaylistStorage, PlaylistXtreamStorage, UserApiRequest},
@@ -36,6 +38,68 @@ fn recording_input_must_match_canonical_playlist_item_input() {
     assert!(recording_input_matches(Some(&expected), "input-a"));
     assert!(!recording_input_matches(Some(&expected), "input-b"));
     assert!(recording_input_matches(None, "input-b"));
+}
+
+#[tokio::test]
+async fn vod_category_stream_scan_decision_requires_filter_or_hidden_vod_source() {
+    use crate::model::{ConfigInputAlias, ConfigInputFlags, ConfigInputOptions, ConfigSource};
+    use shared::model::ConfigInputAliasDto;
+
+    let alias = |name: &str, enabled| {
+        ConfigInputAlias::from(&ConfigInputAliasDto { name: name.into(), enabled, ..Default::default() })
+    };
+    let app = create_test_app_state(Config::default());
+    let target = Arc::new(ConfigTarget { name: "main".to_string(), ..short_epg_target() });
+    let active_input = ConfigInput {
+        name: "films".intern(),
+        enabled: true,
+        aliases: Some(vec![alias("backup", true)]),
+        ..Default::default()
+    };
+    let plain_user = ProxyUserCredentials::default();
+    let mut filtered_user = ProxyUserCredentials::default();
+    filtered_user.t_filter = Some(Arc::new(shared::foundation::get_filter(r#"Group = "Movies""#, None).unwrap()));
+
+    let store_inputs = |inputs: Vec<ConfigInput>, source_names: Vec<Arc<str>>| {
+        app.app_config.sources.store(Arc::new(SourcesConfig {
+            inputs: inputs.into_iter().map(Arc::new).collect(),
+            sources: vec![ConfigSource { inputs: source_names, targets: vec![Arc::clone(&target)] }],
+            ..Default::default()
+        }));
+    };
+
+    // Baseline: all configured VOD sources and aliases are active and user has no t_filter.
+    store_inputs(vec![active_input.clone()], vec![Arc::clone(&active_input.name)]);
+    assert!(!should_check_category_streams(&app.app_config, &target.name, XtreamCluster::Video, &plain_user));
+    assert!(should_check_category_streams(&app.app_config, &target.name, XtreamCluster::Video, &filtered_user));
+
+    // Disabled input hides retained VOD streams.
+    let disabled = ConfigInput { enabled: false, ..active_input.clone() };
+    store_inputs(vec![disabled], vec![Arc::clone(&active_input.name)]);
+    assert!(should_check_category_streams(&app.app_config, &target.name, XtreamCluster::Video, &plain_user));
+    assert!(!should_check_category_streams(&app.app_config, &target.name, XtreamCluster::Live, &plain_user));
+    assert!(!should_check_category_streams(&app.app_config, &target.name, XtreamCluster::Series, &plain_user));
+    assert!(should_check_category_streams(&app.app_config, &target.name, XtreamCluster::Live, &filtered_user));
+
+    // SkipVod input hides retained VOD streams.
+    let skip_vod = ConfigInput {
+        options: Some(ConfigInputOptions {
+            flags: ConfigInputFlags::SkipVod.into(),
+            ..ConfigInputOptions::defaults().clone()
+        }),
+        ..active_input.clone()
+    };
+    store_inputs(vec![skip_vod], vec![Arc::clone(&active_input.name)]);
+    assert!(should_check_category_streams(&app.app_config, &target.name, XtreamCluster::Video, &plain_user));
+
+    // Disabled alias on an enabled input hides retained VOD streams supplied by that alias.
+    let disabled_alias = ConfigInput { aliases: Some(vec![alias("backup", false)]), ..active_input.clone() };
+    store_inputs(vec![disabled_alias], vec![Arc::clone(&active_input.name)]);
+    assert!(should_check_category_streams(&app.app_config, &target.name, XtreamCluster::Video, &plain_user));
+
+    // Target with empty inputs hides retained VOD streams.
+    store_inputs(vec![active_input], Vec::new());
+    assert!(should_check_category_streams(&app.app_config, &target.name, XtreamCluster::Video, &plain_user));
 }
 
 #[test]
@@ -2214,21 +2278,17 @@ mod recording_vod {
         let app_state = create_test_app_state(config);
         app_state.app_config.set_api_proxy(api_proxy(recording, alice_filter)).expect("api proxy");
         let target = Arc::new(ConfigTarget { name: "main".to_string(), ..short_epg_target() });
-        let inputs = if skip_vod_input {
-            vec![Arc::new(ConfigInput {
-                id: 1,
-                name: "input-a".intern(),
-                enabled: true,
-                options: Some(crate::model::ConfigInputOptions {
-                    flags: crate::model::ConfigInputFlags::SkipVod.into(),
-                    ..crate::model::ConfigInputOptions::defaults().clone()
-                }),
-                ..ConfigInput::default()
-            })]
-        } else {
-            Vec::new()
-        };
-        let source_inputs = if skip_vod_input { vec!["input-a".intern()] } else { Vec::new() };
+        let inputs = vec![Arc::new(ConfigInput {
+            id: 1,
+            name: "strong".intern(),
+            enabled: true,
+            options: skip_vod_input.then(|| crate::model::ConfigInputOptions {
+                flags: crate::model::ConfigInputFlags::SkipVod.into(),
+                ..crate::model::ConfigInputOptions::defaults().clone()
+            }),
+            ..ConfigInput::default()
+        })];
+        let source_inputs = vec![Arc::clone(&inputs[0].name)];
         let sources = SourcesConfig {
             inputs,
             sources: vec![crate::model::ConfigSource { inputs: source_inputs, targets: vec![Arc::clone(&target)] }],

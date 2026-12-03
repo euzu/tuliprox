@@ -5,8 +5,7 @@ use super::sync_published_file_parent;
 #[cfg(test)]
 use super::TargetEmptyReplacementFailure;
 use super::{
-    cluster_flag, ensure_xtream_storage_path, get_collection_path, get_live_cat_collection_path, get_map_item_as_str,
-    get_series_cat_collection_path, get_vod_cat_collection_path, target_category_lock_path,
+    cluster_flag, ensure_xtream_storage_path, get_collection_path, get_map_item_as_str, target_category_lock_path,
     xtream_cluster_category_collection, xtream_get_file_path, CategoryEntry, CategoryKey,
 };
 #[cfg(windows)]
@@ -18,15 +17,17 @@ use crate::{
     error_macros::cant_write_result,
     playlist_backend::PlaylistKey,
     playlist_repository::OrdinaryPublication,
+    playlist_scratch::PlaylistScratch,
     storage::FileIdentity,
     storage_const,
 };
-use indexmap::IndexMap;
 use log::warn;
 use serde_json::Value;
 use shared::{
     error::TuliproxError,
-    model::{ClusterFlags, PlaylistGroup, XtreamCluster, XtreamPlaylistItem},
+    model::{
+        xtream_const::XTREAM_CLUSTER, ClusterFlags, PlaylistGroup, PlaylistItem, XtreamCluster, XtreamPlaylistItem,
+    },
     utils::{get_u32_from_serde_value, sanitize_sensitive_info, Internable},
 };
 use std::{
@@ -636,7 +637,7 @@ mod file_move_checks {
 
 pub(crate) fn sync_staged_target_files(replacements: &[TargetFileReplacement]) -> io::Result<()> {
     for staging in replacements.iter().filter_map(|replacement| replacement.staging.as_deref()) {
-        File::open(staging)?.sync_all()?;
+        crate::storage::open_staged_file_for_sync(staging)?.sync_all()?;
     }
     Ok(())
 }
@@ -668,7 +669,7 @@ impl TargetFileReplacement {
         copy.as_file().set_times(fs::FileTimes::new().set_modified(previous.modified))?;
         copy.as_file().sync_all()?;
         if let Some(staging) = &self.staging {
-            let staged = File::open(staging)?;
+            let staged = crate::storage::open_staged_file_for_sync(staging)?;
             if staged.metadata()?.permissions() != previous.permissions {
                 staged.set_permissions(previous.permissions.clone())?;
                 staged.sync_all()?;
@@ -837,11 +838,7 @@ pub(crate) async fn stage_complete_xtream_playlist(
     replacements: &mut Vec<TargetFileReplacement>,
     lock_paths: &mut Vec<PathBuf>,
 ) -> Result<Option<crate::PlaylistXtreamStorage>, TuliproxError> {
-    let categories = create_categories(playlist, storage_path).await;
-    let mut streams: HashMap<_, Vec<_>> = HashMap::new();
-    for item in playlist.iter().flat_map(|group| &group.channels) {
-        streams.entry(item.header.xtream_cluster).or_default().push(item);
-    }
+    let mut rows = TargetPlaylistRows::prepare(playlist, storage_path).await;
     let mut cached = Vec::new();
     let token = Uuid::new_v4().simple();
     for cluster in [XtreamCluster::Live, XtreamCluster::Video, XtreamCluster::Series] {
@@ -854,13 +851,10 @@ pub(crate) async fn stage_complete_xtream_playlist(
             TargetFileReplacement::new(&paths.published_categories, Some(&paths.staging_categories), token),
         ];
         lock_paths.extend([paths.published_database, target_category_lock_path(&paths.published_categories)]);
-        let data =
-            categories.iter().filter_map(|(kind, category)| (*kind == cluster).then_some(category)).collect::<Vec<_>>();
-        let data = serde_json::to_vec(&data).map_err(|error| {
+        let data = serde_json::to_vec(&rows.categories.take(cluster)).map_err(|error| {
             TuliproxError::RepositoryXtream(format!("Failed to stage {cluster} categories: {error}"))
         })?;
-        let items =
-            streams.remove(&cluster).unwrap_or_default().into_iter().map(XtreamPlaylistItem::from).collect::<Vec<_>>();
+        let items = rows.streams.take(cluster).into_iter().map(XtreamPlaylistItem::from).collect::<Vec<_>>();
         #[cfg(any(test, feature = "test-support"))]
         let mut probe = super::publication_fixture::TargetStagingProbe::take(storage_path, cluster);
         // The probe's cleanup signal drops after the file owners.
@@ -944,18 +938,6 @@ async fn replace_target_xtream_cluster_with_empty(
                 ))
             },
         )?;
-        let staging_category_file = tokio::fs::File::open(&paths.staging_categories).await.map_err(|error| {
-            TuliproxError::RepositoryXtream(format!(
-                "Failed to reopen empty {cluster} target categories {}: {error}",
-                paths.staging_categories.display()
-            ))
-        })?;
-        staging_category_file.sync_all().await.map_err(|error| {
-            TuliproxError::RepositoryXtream(format!(
-                "Failed to synchronize empty {cluster} target categories {}: {error}",
-                paths.staging_categories.display()
-            ))
-        })?;
 
         #[cfg(test)]
         if matches!(&mode, TargetEmptyReplacementMode::FailAt(TargetEmptyReplacementFailure::BTreePersistence)) {
@@ -1195,74 +1177,14 @@ pub(crate) async fn xtream_write_playlist_with_mode(
         ensure_xtream_storage_path(&config, target.name.as_str()).await?
     };
     let _category_view = app_cfg.file_locks.write_lock(&super::xtream_category_view_lock_path(&path)).await;
-    let mut errors = Vec::new();
-    let mut cat_live_col = Vec::with_capacity(1_000);
-    let mut cat_series_col = Vec::with_capacity(1_000);
-    let mut cat_vod_col = Vec::with_capacity(1_000);
-    let mut live_col = Vec::with_capacity(50_000);
-    let mut series_col = Vec::with_capacity(50_000);
-    let mut vod_col = Vec::with_capacity(50_000);
-
-    let categories = create_categories(playlist, &path).await;
-    {
-        for (xtream_cluster, category) in categories {
-            match xtream_cluster {
-                XtreamCluster::Live => &mut cat_live_col,
-                XtreamCluster::Series => &mut cat_series_col,
-                XtreamCluster::Video => &mut cat_vod_col,
-            }
-            .push(category);
-        }
-    }
-
-    for plg in playlist.iter_mut() {
-        if plg.channels.is_empty() {
-            continue;
-        }
-
-        for pli in &plg.channels {
-            let col = match pli.header.xtream_cluster {
-                XtreamCluster::Live => &mut live_col,
-                XtreamCluster::Series => &mut series_col,
-                XtreamCluster::Video => &mut vod_col,
-            };
-            col.push(pli);
-        }
-    }
-
-    let root_path = path.clone();
-    let app_config = app_cfg.clone();
-    for (cluster, col_path, data) in [
-        (XtreamCluster::Live, get_live_cat_collection_path(&root_path), &cat_live_col),
-        (XtreamCluster::Video, get_vod_cat_collection_path(&root_path), &cat_vod_col),
-        (XtreamCluster::Series, get_series_cat_collection_path(&root_path), &cat_series_col),
-    ] {
-        if data.is_empty() {
-            if replace_empty_clusters.contains(cluster_flag(cluster)) {
-                continue;
-            }
-            if file_exists_async(&col_path).await {
-                continue;
-            }
-        }
-        let category_lock_path = target_category_lock_path(&col_path);
-        let lock = app_config.file_locks.write_lock(&category_lock_path).await;
-        OrdinaryPublication::begin(publication)?;
-        match json_write_documents_to_file(&col_path, data).await {
-            Ok(()) => {}
-            Err(err) => {
-                errors.push(format!("Persisting collection failed: {}: {err}", col_path.display()));
-            }
-        }
-        drop(lock);
-    }
+    let TargetPlaylistRows { mut streams, categories } = TargetPlaylistRows::prepare(playlist, &path).await;
+    let mut errors = persist_target_categories(app_cfg, &path, categories, replace_empty_clusters, publication).await?;
 
     // Process each cluster sequentially to avoid holding multiple fully
     // materialized Xtream collections in memory at the same time.
-    for (cluster, col) in
-        [(XtreamCluster::Live, &live_col), (XtreamCluster::Video, &vod_col), (XtreamCluster::Series, &series_col)]
-    {
-        if col.is_empty() && replace_empty_clusters.contains(cluster_flag(cluster)) {
+    for cluster in XTREAM_CLUSTER {
+        let items = streams.take(cluster);
+        if items.is_empty() && replace_empty_clusters.contains(cluster_flag(cluster)) {
             if let Err(error) = replace_target_xtream_cluster_with_empty(
                 app_cfg,
                 &path,
@@ -1276,7 +1198,10 @@ pub(crate) async fn xtream_write_playlist_with_mode(
             }
             continue;
         }
-        let data = col.iter().map(|item| XtreamPlaylistItem::from(&**item)).collect::<Vec<XtreamPlaylistItem>>();
+        if items.is_empty() {
+            continue;
+        }
+        let data = items.into_iter().map(XtreamPlaylistItem::from).collect();
         if let Err(err) = write_playlists_to_file(
             app_cfg,
             &path,
@@ -1299,37 +1224,60 @@ pub(crate) async fn xtream_write_playlist_with_mode(
     Ok(())
 }
 
-async fn create_categories(playlist: &mut [PlaylistGroup], path: &Path) -> Vec<(XtreamCluster, CategoryEntry)> {
-    // preserve category_ids
-    let (max_cat_id, existing_cat_ids) = load_old_category_ids(path).await;
-    let mut cat_id_counter = max_cat_id;
-
-    let mut new_categories: IndexMap<CategoryKey, CategoryEntry> = IndexMap::new();
-
-    for plg in playlist.iter_mut() {
-        if plg.channels.is_empty() {
+/// Write ordinary category collections under the caller's category-view lock.
+/// Empty clusters being replaced publish their categories with the empty stream tree.
+async fn persist_target_categories(
+    app: &AppConfig,
+    storage: &Path,
+    mut categories: PlaylistScratch<Vec<CategoryEntry>>,
+    replace_empty_clusters: ClusterFlags,
+    publication: Option<&OrdinaryPublication>,
+) -> Result<Vec<String>, TuliproxError> {
+    let mut errors = Vec::new();
+    for cluster in XTREAM_CLUSTER {
+        let path = get_collection_path(storage, xtream_cluster_category_collection(cluster));
+        let data = categories.take(cluster);
+        if data.is_empty() && (replace_empty_clusters.contains(cluster_flag(cluster)) || file_exists_async(&path).await)
+        {
             continue;
         }
-
-        for channel in &mut plg.channels {
-            let cluster = channel.header.xtream_cluster;
-            let group = &channel.header.group;
-
-            let entry = new_categories.entry((cluster, group.clone())).or_insert_with(|| {
-                let cat_id = existing_cat_ids.get(&(cluster, group.clone())).copied().unwrap_or_else(|| {
-                    cat_id_counter += 1;
-                    cat_id_counter
-                });
-
-                CategoryEntry { category_id: cat_id, category_name: group.clone(), parent_id: 0 }
-            });
-
-            channel.header.category_id = entry.category_id;
+        let _lock = app.file_locks.write_lock(&target_category_lock_path(&path)).await;
+        OrdinaryPublication::begin(publication)?;
+        if let Err(err) = json_write_documents_to_file(&path, &data).await {
+            errors.push(format!("Persisting collection failed: {}: {err}", path.display()));
         }
     }
+    Ok(errors)
+}
 
-    new_categories
-        .into_iter()
-        .map(|((cluster, _group), value)| (cluster, value))
-        .collect::<Vec<(XtreamCluster, CategoryEntry)>>()
+struct TargetPlaylistRows<'a> {
+    streams: PlaylistScratch<Vec<&'a PlaylistItem>>,
+    categories: PlaylistScratch<Vec<CategoryEntry>>,
+}
+
+impl<'a> TargetPlaylistRows<'a> {
+    /// Assign IDs in playlist order, before partitioning by the row's cluster (not its enclosing group).
+    async fn prepare(playlist: &'a mut [PlaylistGroup], path: &Path) -> Self {
+        let (mut max_id, previous_ids) = load_old_category_ids(path).await;
+        let mut assigned = HashMap::new();
+        let mut rows = Self { streams: PlaylistScratch::new(0), categories: PlaylistScratch::new(0) };
+        for item in playlist.iter_mut().flat_map(|group| &mut group.channels) {
+            let cluster = item.header.xtream_cluster;
+            let key = (cluster, Arc::clone(&item.header.group));
+            item.header.category_id = *assigned.entry(key).or_insert_with_key(|key| {
+                let id = previous_ids.get(key).copied().unwrap_or_else(|| {
+                    max_id += 1;
+                    max_id
+                });
+                rows.categories.get_mut(cluster).push(CategoryEntry {
+                    category_id: id,
+                    category_name: Arc::clone(&item.header.group),
+                    parent_id: 0,
+                });
+                id
+            });
+            rows.streams.get_mut(cluster).push(item);
+        }
+        rows
+    }
 }

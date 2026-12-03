@@ -1,11 +1,11 @@
 use super::{
     ChannelMergeAcc, DiskEpgSource, EpgDiskChannelKey, EpgMergeAccumulator, PreferredAttributes, PreferredDummyPolicy,
-    ProgrammeMergeEntry,
+    PreserveProgrammeRows, ProgrammeMergeEntry,
 };
 use log::error;
 use quick_xml::events::BytesStart;
 use shared::{
-    model::{EpgChannel, EpgProgramme},
+    model::{EpgChannel, EpgProgramme, ExactIntervalPolicy},
     utils::Internable,
 };
 use std::{
@@ -126,12 +126,11 @@ impl EpgMergeAccumulator {
         source_idx: usize,
         logo_override: bool,
         mut channel: EpgChannel,
-    ) {
+    ) -> &mut ChannelMergeAcc {
         let channel_key = with_folded_epg_id(&channel.id, |folded| folded.intern());
         match self.channels.entry(channel_key) {
-            std::collections::hash_map::Entry::Occupied(mut entry) => {
-                let acc = entry.get_mut();
-                acc.needs_programme_merge = true;
+            std::collections::hash_map::Entry::Occupied(entry) => {
+                let acc = entry.into_mut();
                 if (priority, source_order) < (acc.priority, acc.source_order) {
                     if channel.title.is_none() {
                         channel.title = acc.channel.title.take();
@@ -156,6 +155,7 @@ impl EpgMergeAccumulator {
                         acc.icon_logo_override = logo_override;
                     }
                 }
+                acc
             }
             std::collections::hash_map::Entry::Vacant(entry) => {
                 let icon_logo_override = channel.icon.is_some() && logo_override;
@@ -165,10 +165,9 @@ impl EpgMergeAccumulator {
                     source_idx: u16::try_from(source_idx).unwrap_or(u16::MAX),
                     logo_override,
                     icon_logo_override,
-                    needs_programme_merge: false,
                     channel,
                     programmes: Vec::new(),
-                });
+                })
             }
         }
     }
@@ -222,21 +221,15 @@ impl EpgMergeAccumulator {
         mut channel: EpgChannel,
     ) {
         let programmes = std::mem::take(&mut channel.programmes);
-        let channel_key = with_folded_epg_id(&channel.id, |folded| folded.intern());
-        self.upsert_channel(priority, source_order, source_idx, logo_override, channel);
-        if let Some(acc) = self.channels.get_mut(&channel_key) {
-            if !acc.programmes.is_empty() {
-                acc.needs_programme_merge = true;
-            }
-            acc.programmes.extend(programmes.into_iter().map(|programme| ProgrammeMergeEntry {
-                priority,
-                source_order,
-                programme,
-            }));
-        }
+        let acc = self.upsert_channel(priority, source_order, source_idx, logo_override, channel);
+        acc.programmes.extend(programmes.into_iter().map(|programme| ProgrammeMergeEntry {
+            priority,
+            source_order,
+            programme,
+        }));
     }
 
-    pub(super) fn finish_channels(mut self) -> Option<FinishedEpgChannels> {
+    pub(super) fn finish_channels(mut self, preserve_rows: PreserveProgrammeRows<'_>) -> Option<FinishedEpgChannels> {
         if self.channels.is_empty() {
             return None;
         }
@@ -245,7 +238,7 @@ impl EpgMergeAccumulator {
             .channels
             .drain()
             .map(|(_, mut acc)| {
-                normalize_channel_programmes(&mut acc);
+                normalize_channel_programmes(&mut acc, preserve_rows);
                 acc
             })
             .collect::<Vec<_>>();
@@ -255,8 +248,8 @@ impl EpgMergeAccumulator {
         Some((self.attributes.map(|attributes| attributes.attributes), channels))
     }
 
-    pub(super) fn finish(self) -> Option<Epg> {
-        self.finish_channels().map(|(attributes, channels)| Epg {
+    pub(super) fn finish(self, preserve_rows: PreserveProgrammeRows<'_>) -> Option<Epg> {
+        self.finish_channels(preserve_rows).map(|(attributes, channels)| Epg {
             logo_override: false,
             priority: 0,
             attributes,
@@ -266,7 +259,10 @@ impl EpgMergeAccumulator {
         })
     }
 
-    pub(super) fn finish_epg_with_icon_overrides(self) -> Option<MergedEpgWithIconOverrides> {
+    pub(super) fn finish_epg_with_icon_overrides(
+        self,
+        preserve_rows: PreserveProgrammeRows<'_>,
+    ) -> Option<MergedEpgWithIconOverrides> {
         let EpgMergeAccumulator { attributes, channels, dummy_policies } = self;
         let mut channels = channels.into_values().collect::<Vec<_>>();
         if channels.is_empty() {
@@ -274,7 +270,7 @@ impl EpgMergeAccumulator {
         }
 
         for acc in &mut channels {
-            normalize_channel_programmes(acc);
+            normalize_channel_programmes(acc, preserve_rows);
         }
 
         apply_dummy_policies(&mut channels, &dummy_policies);
@@ -321,33 +317,7 @@ fn apply_dummy_policies(channels: &mut [ChannelMergeAcc], dummy_policies: &HashM
     }
 }
 
-pub(crate) fn backfill_programme_metadata(existing: &mut EpgProgramme, incoming: EpgProgramme) {
-    if existing.title.is_none() {
-        existing.title = incoming.title;
-    }
-    if existing.sub_title.is_none() {
-        existing.sub_title = incoming.sub_title;
-    }
-    if existing.desc.is_none() {
-        existing.desc = incoming.desc;
-    }
-    if existing.icon.is_none() {
-        existing.icon = incoming.icon;
-    }
-    if existing.catchup_id.is_none() {
-        existing.catchup_id = incoming.catchup_id;
-    }
-    if existing.categories.is_empty() {
-        existing.categories = incoming.categories;
-    }
-    if existing.episode_nums.is_empty() {
-        existing.episode_nums = incoming.episode_nums;
-    }
-    existing.is_live |= incoming.is_live;
-    existing.is_new |= incoming.is_new;
-}
-
-pub(super) fn normalize_channel_programmes(acc: &mut ChannelMergeAcc) {
+pub(super) fn normalize_channel_programmes(acc: &mut ChannelMergeAcc, preserve_rows: PreserveProgrammeRows<'_>) {
     // `acc.programmes` is the cross-source list of `ProgrammeMergeEntry` records
     // (populated by `add_channel_with_programmes` and `push_programme`).
     // When the list is empty, the channel's own programmes — set by the
@@ -361,24 +331,10 @@ pub(super) fn normalize_channel_programmes(acc: &mut ChannelMergeAcc) {
     acc.programmes
         .sort_by_key(|entry| (entry.programme.start, entry.programme.stop, entry.priority, entry.source_order));
 
-    let programme_entries = std::mem::take(&mut acc.programmes);
-    let mut merged_programmes = Vec::with_capacity(programme_entries.len());
-    let mut entries = programme_entries.into_iter();
-    if let Some(first_entry) = entries.next() {
-        let mut current = first_entry.programme;
-        for entry in entries {
-            if entry.programme.start == current.start && entry.programme.stop == current.stop {
-                backfill_programme_metadata(&mut current, entry.programme);
-            } else {
-                merged_programmes.push(current);
-                current = entry.programme;
-            }
-        }
-        merged_programmes.push(current);
+    acc.channel.programmes = std::mem::take(&mut acc.programmes).into_iter().map(|entry| entry.programme).collect();
+    if !preserve_rows.is_some_and(|keep| keep(&acc.channel.id)) {
+        acc.channel.merge_exact_intervals(ExactIntervalPolicy::SourcePriority);
     }
-
-    merged_programmes.sort_by_key(|programme| (programme.start, programme.stop));
-    acc.channel.programmes = merged_programmes;
 }
 
 #[cfg(test)]
@@ -389,7 +345,7 @@ pub fn merge_epg_channels_by_priority(channels_by_source: Vec<(i16, Vec<EpgChann
             accumulator.add_channel_with_programmes(priority, source_order, false, channel);
         }
     }
-    accumulator.finish_channels().map(|(_, channels)| channels).unwrap_or_default()
+    accumulator.finish_channels(None).map(|(_, channels)| channels).unwrap_or_default()
 }
 
 pub fn merge_epg_channels_by_priority_with_dummy_policies(
@@ -406,12 +362,12 @@ pub fn merge_epg_channels_by_priority_with_dummy_policies(
         accumulator.register_dummy_policy(&source.channel_id, source.priority, source.source_order, source.policy);
     }
     accumulator
-        .finish_epg_with_icon_overrides()
+        .finish_epg_with_icon_overrides(None)
         .map(|(epg, _)| epg.children.into_iter().map(Arc::unwrap_or_clone).collect())
         .unwrap_or_default()
 }
 
-pub fn flatten_tvguide(tv_guides: Vec<Epg>) -> Option<Epg> {
+pub fn flatten_tvguide(tv_guides: Vec<Epg>, preserve_rows: PreserveProgrammeRows<'_>) -> Option<Epg> {
     let mut accumulator = EpgMergeAccumulator::new();
     for (source_order, guide) in tv_guides.into_iter().enumerate() {
         accumulator.set_attributes_if_preferred(guide.priority, source_order, guide.attributes);
@@ -424,7 +380,7 @@ pub fn flatten_tvguide(tv_guides: Vec<Epg>) -> Option<Epg> {
             );
         }
     }
-    accumulator.finish()
+    accumulator.finish(preserve_rows)
 }
 
 /// Merge N temp `BPlusTree`s (one per EPG source) into a single `Epg`,
@@ -449,7 +405,10 @@ pub fn flatten_tvguide(tv_guides: Vec<Epg>) -> Option<Epg> {
 /// not the override metadata. If a caller later needs that set, the
 /// `MergedEpgWithIconOverrides` tuple is already in scope via this
 /// function's return type.
-pub fn merge_epg_trees(sources: Vec<DiskEpgSource>) -> io::Result<Option<MergedEpgWithIconOverrides>> {
+pub fn merge_epg_trees(
+    sources: Vec<DiskEpgSource>,
+    preserve_rows: PreserveProgrammeRows<'_>,
+) -> io::Result<Option<MergedEpgWithIconOverrides>> {
     let mut accumulator = EpgMergeAccumulator::new();
     for source in sources {
         if let Some(attrs) = &source.attributes {
@@ -463,15 +422,11 @@ pub fn merge_epg_trees(sources: Vec<DiskEpgSource>) -> io::Result<Option<MergedE
             .map_err(|e| io::Error::other(format!("open temp EPG tree at {}: {e}", source.path.display())))?;
         for entry in query.iter() {
             let (key, channel) = entry.map_err(|e| io::Error::other(format!("read temp EPG entry: {e}")))?;
-            // `add_channel_with_programmes` preserves the channel's programmes
-            // on the merge accumulator; plain `upsert_channel` would drop them
-            // because the vacant-entry path constructs a fresh `ChannelMergeAcc`
-            // with `programmes: Vec::new()`.
             accumulator.add_channel_with_programmes(key.priority, key.source_order as usize, false, channel);
         }
         // `source` drops at the end of this iteration, which removes the
         // temp file. The query's mmap/buffer is closed first because `query`
         // goes out of scope before `source`.
     }
-    Ok(accumulator.finish_epg_with_icon_overrides())
+    Ok(accumulator.finish_epg_with_icon_overrides(preserve_rows))
 }

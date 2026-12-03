@@ -9,7 +9,7 @@ use shared::{
     error::TuliproxError,
     model::{
         ClusterFlags, ConfigTargetOptions, M3uPlaylistItem, PlaylistItemType, ProxyType, ResourceOutputPolicy,
-        StreamProperties, XtreamCluster,
+        StreamProperties, TargetType, XtreamCluster,
     },
     utils::{concat_path, extract_extension_from_url, sanitize_sensitive_info, Internable, PROVIDER_SCHEME_PREFIX},
 };
@@ -508,15 +508,17 @@ impl Stream for M3uPlaylistIterator {
     }
 }
 
-fn build_proxy_xmltv_url_tvg(base_url: &str, username: &str, password: &str) -> Option<String> {
+fn build_proxy_xmltv_url_tvg(base_url: &str, username: &str, password: &str, select_m3u: bool) -> Option<String> {
     let base = base_url.trim_end_matches('/');
     if base.is_empty() || username.is_empty() || password.is_empty() {
         return None;
     }
-    let query = url::form_urlencoded::Serializer::new(String::new())
-        .append_pair("username", username)
-        .append_pair("password", password)
-        .finish();
+    let mut query = url::form_urlencoded::Serializer::new(String::new());
+    query.append_pair("username", username).append_pair("password", password);
+    if select_m3u {
+        query.append_pair("output", TargetType::M3u.as_str());
+    }
+    let query = query.finish();
     Some(format!("{base}/xmltv.php?{query}"))
 }
 
@@ -573,7 +575,12 @@ impl M3uPlaylistM3uTextIterator {
         player_api_path: Option<String>,
     ) -> Result<Self, TuliproxError> {
         let base_url = cfg.get_user_server_info(user).map(|server| server.get_base_url()).unwrap_or_default();
-        let url_tvg = build_proxy_xmltv_url_tvg(&base_url, &user.username, &user.password);
+        let url_tvg = build_proxy_xmltv_url_tvg(
+            &base_url,
+            &user.username,
+            &user.password,
+            target.vod_catchup_channels().is_some(),
+        );
         let target_options = target.options.clone().map(Arc::new);
         let rewrite =
             Arc::new(ResourceRewrite { base_url, username: user.username.clone(), password: user.password.clone() });
@@ -923,10 +930,14 @@ mod tests {
     #[test]
     fn proxy_xmltv_url_uses_user_server_path_and_encoded_credentials() {
         assert_eq!(
-            build_proxy_xmltv_url_tvg("https://proxy.example/iptv/", "u ser", "p&ss").as_deref(),
+            build_proxy_xmltv_url_tvg("https://proxy.example/iptv/", "u ser", "p&ss", false).as_deref(),
             Some("https://proxy.example/iptv/xmltv.php?username=u+ser&password=p%26ss")
         );
-        assert_eq!(build_proxy_xmltv_url_tvg("", "user", "pass"), None);
+        assert_eq!(
+            build_proxy_xmltv_url_tvg("https://proxy.example/iptv/", "u ser", "p&ss", true).as_deref(),
+            Some("https://proxy.example/iptv/xmltv.php?username=u+ser&password=p%26ss&output=m3u")
+        );
+        assert_eq!(build_proxy_xmltv_url_tvg("", "user", "pass", false), None);
     }
 
     #[tokio::test]

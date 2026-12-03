@@ -111,7 +111,7 @@ fn finish_into_disk_writes_a_real_temp_tree() {
 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("epg-source.db");
-    let src = acc.finish_into_disk(path.clone(), 5, 0).unwrap();
+    let src = acc.finish_into_disk(path.clone(), 5, 0, None).unwrap();
     assert!(path.exists(), "temp tree file must exist while guard is alive");
     let size = std::fs::metadata(&path).unwrap().len();
     assert!(size > 1024, "expected non-trivial size, got {size}");
@@ -191,14 +191,14 @@ fn disk_path_matches_in_memory_finish() {
             },
         );
     }
-    let reference = ref_acc.finish_epg_with_icon_overrides().unwrap().0;
+    let reference = ref_acc.finish_epg_with_icon_overrides(None).unwrap().0;
     let _ = (ref_acc_a, ref_acc_b); // keep the per-source builder API in the test
 
     // Disk path: two temp trees, then merge.
     let dir = tempfile::tempdir().unwrap();
-    let src_a = build_acc(0, 0..50).finish_into_disk(dir.path().join("a.db"), 5, 0).unwrap();
-    let src_b = build_acc(1, 0..50).finish_into_disk(dir.path().join("b.db"), 3, 1).unwrap();
-    let merged = merge_epg_trees(vec![src_a, src_b]).unwrap().unwrap().0;
+    let src_a = build_acc(0, 0..50).finish_into_disk(dir.path().join("a.db"), 5, 0, None).unwrap();
+    let src_b = build_acc(1, 0..50).finish_into_disk(dir.path().join("b.db"), 3, 1, None).unwrap();
+    let merged = merge_epg_trees(vec![src_a, src_b], None).unwrap().unwrap().0;
 
     assert_eq!(reference.children.len(), merged.children.len(), "channel counts must match");
     for (left, right) in reference.children.iter().zip(merged.children.iter()) {

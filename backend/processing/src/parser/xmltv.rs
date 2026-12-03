@@ -70,10 +70,13 @@ struct ChannelMergeAcc {
     source_idx: u16,
     logo_override: bool,
     icon_logo_override: bool,
-    needs_programme_merge: bool,
     channel: EpgChannel,
     programmes: Vec<ProgrammeMergeEntry>,
 }
+
+/// Defer merging rows with identical intervals for these channels until their output is known.
+/// `None` uses source priority for every channel.
+pub type PreserveProgrammeRows<'a> = Option<&'a (dyn Fn(&str) -> bool + Sync)>;
 
 #[derive(Debug, Default)]
 pub struct EpgMergeAccumulator {
@@ -98,8 +101,6 @@ mod normalize;
 mod xml;
 
 pub use disk::{DiskEpgSource, EpgDiskChannelKey};
-#[cfg(test)]
-pub(crate) use merge::backfill_programme_metadata;
 #[cfg(test)]
 pub use merge::merge_epg_channels_by_priority;
 #[allow(unused_imports, reason = "Retains the existing module interface in production and test builds.")]

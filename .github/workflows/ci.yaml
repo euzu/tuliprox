@@ -173,6 +173,11 @@ jobs:
       - name: Check Windows build
         run: cargo check --workspace --all-targets
 
+      # File access rights used for durability are enforced at runtime on Windows.
+      - name: Test failover and target publication on Windows
+        shell: bash
+        run: ./bin/test.sh --locked -p tuliprox-repository -- hot_change_writes_groups_then_final_meta replace_target_contents_deadline_waits_for_started_publication
+
   # Master releases ship bundles for these targets; check them before the merge, not at release time.
   release-targets:
     name: Release Target ${{ matrix.target }}

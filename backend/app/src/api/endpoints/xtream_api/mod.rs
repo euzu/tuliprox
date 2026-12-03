@@ -28,9 +28,7 @@ use crate::{
                 HlsEntryOutputScope, HlsEntryStreamContext, HlsRequestStage,
             },
             recording_api::AppRecordingVisibility,
-            xmltv_api::{
-                get_empty_epg_response, get_epg_path_for_target_by_type, serve_catchup_table, serve_short_epg,
-            },
+            xmltv_api::{get_empty_epg_response, get_epg_path_for_target_by_type, serve_local_epg, LocalGuideArchive},
         },
         model::{
             create_custom_video_stream_response, AppState, CustomVideoStreamType, UserApiRequest,
@@ -72,8 +70,8 @@ use shared::{
     model::{
         archive_info, create_stream_channel_with_type,
         xtream_const::{RECORDINGS_VOD_CATEGORY_ID, RECORDING_VOD_ID_BASE},
-        ConnectFailureReason, PlaylistEntry, PlaylistItemType, ProxyType, ShortEpgResultDto, StreamProperties,
-        TargetType, UserConnectionPermission, VirtualId, XtreamCluster, XtreamPlaylistItem,
+        ClusterFlags, ConnectFailureReason, PlaylistEntry, PlaylistItemType, ProxyType, ShortEpgResultDto,
+        StreamProperties, TargetType, UserConnectionPermission, VirtualId, XtreamCluster, XtreamPlaylistItem,
     },
     utils::{
         deserialize_as_string, extract_extension_from_url, generate_provider_playlist_uuid, sanitize_sensitive_info,
@@ -340,7 +338,8 @@ async fn xtream_player_api_stream_with_query(
     }
 
     let _guard = app_state.app_config.file_locks.write_lock_str(&user.username).await;
-    let (action_stream_id, stream_ext) = separate_number_and_remainder(stream_req.stream_id);
+    let mut stream_req = stream_req;
+    let (action_stream_id, mut stream_ext) = separate_number_and_remainder(stream_req.stream_id);
     let is_hls_manifest_request = stream_ext == Some(HLS_EXT);
 
     let target_name = &target.name;
@@ -360,7 +359,7 @@ async fn xtream_player_api_stream_with_query(
         .into_response();
     }
 
-    let req_virtual_id: u32 = try_result_bad_request!(action_stream_id.trim().parse());
+    let mut req_virtual_id: u32 = try_result_bad_request!(action_stream_id.trim().parse());
     let mut resolved_target =
         classify_virtual_id(&app_state.app_config, &app_state.playlists, &target, VirtualId::new(req_virtual_id)).await;
 
@@ -374,11 +373,10 @@ async fn xtream_player_api_stream_with_query(
         }
     }
 
-    let is_group = resolved_target.group().is_some();
-
     let pli_res =
         xtream_get_item_for_stream_id(req_virtual_id, &app_state.app_config, &app_state.playlists, &target, None).await;
-    let pli = match pli_res {
+    let published_live = pli_res.as_ref().is_ok_and(|item| item.item_type.is_live());
+    let mut pli = match pli_res {
         Ok(pli) => pli,
         Err(err) => match &resolved_target {
             ResolvedStreamTarget::Group(group) => member_to_xtream_item(group, 0),
@@ -415,6 +413,42 @@ async fn xtream_player_api_stream_with_query(
             }
         },
     };
+
+    let provider_action_path;
+    if stream_req.context == ApiStreamContext::Timeshift {
+        match super::vod_catchup::resolve_timeshift_movie(
+            app_state,
+            &target,
+            &user,
+            published_live.then_some(&pli),
+            &resolved_target,
+            stream_req.action_path,
+        )
+        .await
+        {
+            Ok(Some(movie)) => {
+                // Continue through normal movie admission and playback, without the live URL or suffix.
+                pli = movie;
+                req_virtual_id = pli.virtual_id.get();
+                resolved_target =
+                    classify_virtual_id(&app_state.app_config, &app_state.playlists, &target, pli.virtual_id).await;
+                stream_req.context = ApiStreamContext::Movie;
+                stream_req.action_path = "";
+                stream_ext = None;
+            }
+            Ok(None) => {
+                if let (Some(shift), Some((duration, start))) =
+                    (user.epg_request_timeshift.as_deref(), stream_req.action_path.split_once('/'))
+                {
+                    provider_action_path =
+                        format!("{duration}/{}", apply_timeshift(start, &parse_timeshift(Some(shift))));
+                    stream_req.action_path = &provider_action_path;
+                }
+            }
+            Err(status) => return status.into_response(),
+        }
+    }
+    let is_group = resolved_target.group().is_some();
 
     // The content filter judges the requested entry once: for a member VID the group's playlist entry, never the
     // member rows that timeshift candidates or member playback are built from.
@@ -460,7 +494,18 @@ async fn xtream_player_api_stream_with_query(
         let is_last = cand_idx + 1 == num_candidates;
         let mut pli = cand_pli;
         let virtual_id = pli.virtual_id;
-        let input_option = app_state.app_config.get_input_by_name(&pli.input_name);
+        let input_option = if pli.item_type.is_video() {
+            let owner = app_state.app_config.vod_catalogue_sources(&target.name).owner_of(&pli.input_name).cloned();
+            let Some(owner) = owner else {
+                if is_last {
+                    return last_response.unwrap_or_else(|| axum::http::StatusCode::NOT_FOUND.into_response());
+                }
+                continue;
+            };
+            Some(owner)
+        } else {
+            app_state.app_config.get_input_by_name(&pli.input_name)
+        };
         let client_stream_ext = input_option
             .as_deref()
             .map_or(stream_ext, |input| override_live_hls_extension(stream_req.context, input, stream_ext));
@@ -1030,6 +1075,8 @@ fn resolve_effective_playback_extension(
     }
 }
 
+// Catalogue defaults are for clients, not upstream paths. Keep the provider's spelling
+// and leave a bare request bare when the movie has no known suffix.
 fn resolve_xtream_playback_extension(stream_ext: Option<&str>, pli: &XtreamPlaylistItem) -> Option<String> {
     let requested_extension = stream_ext.filter(|ext| !ext.is_empty()).map(ToString::to_string);
     let canonical_extension = pli
@@ -1626,21 +1673,7 @@ async fn xtream_player_api_timeshift_stream(
         ..UserApiRequest::default()
     };
     let api_req = UserApiRequest::merge_prefer_primary(&path_req, &query_req);
-
-    let auth_status = app_state.app_config.get_auth_error_status();
-    let Some((user, target)) =
-        get_user_target_by_credentials(&api_req.username, &api_req.password, &api_req, &app_state)
-    else {
-        return auth_status.into_response();
-    };
-
-    let epg_timeshift = parse_timeshift(user.epg_request_timeshift.as_deref());
-    let start = apply_timeshift(&api_req.start, &epg_timeshift);
-    let action_path = if start.is_empty() {
-        format!("{}/{}", api_req.duration, api_req.start)
-    } else {
-        format!("{}/{}", api_req.duration, start)
-    };
+    let action_path = format!("{}/{}", api_req.duration, api_req.start);
 
     xtream_player_api_stream(
         &fingerprint,
@@ -1654,7 +1687,7 @@ async fn xtream_player_api_timeshift_stream(
             &api_req.stream_id,
             &action_path,
         ),
-        Some((user, target)),
+        None,
     )
     .await
     .into_response()
@@ -1674,21 +1707,7 @@ async fn xtream_player_api_timeshift_query_stream(
     {
         return axum::http::StatusCode::BAD_REQUEST.into_response();
     }
-
-    let auth_status = app_state.app_config.get_auth_error_status();
-    let Some((user, target)) =
-        get_user_target_by_credentials(&api_req.username, &api_req.password, &api_req, &app_state)
-    else {
-        return auth_status.into_response();
-    };
-
-    let epg_timeshift = parse_timeshift(user.epg_request_timeshift.as_deref());
-    let start = apply_timeshift(&api_req.start, &epg_timeshift);
-    let action_path = if start.is_empty() {
-        format!("{}/{}", api_req.duration, api_req.start)
-    } else {
-        format!("{}/{}", api_req.duration, start)
-    };
+    let action_path = format!("{}/{}", api_req.duration, api_req.start);
 
     xtream_player_api_stream(
         &fingerprint,
@@ -1702,7 +1721,7 @@ async fn xtream_player_api_timeshift_query_stream(
             &api_req.stream,
             &action_path,
         ),
-        Some((user, target)),
+        None,
     )
     .await
     .into_response()
@@ -1772,8 +1791,13 @@ pub async fn xtream_get_stream_info_response(
     }
 
     let input = app_state.app_config.get_input_by_name(&pli.input_name);
-    // Resolved through the member name, so an item fetched by an alias finds its parent's option.
-    let member_input = app_state.app_config.get_input_by_member_name(&pli.input_name);
+    let member_input = if cluster == XtreamCluster::Video {
+        let owner = app_state.app_config.vod_catalogue_sources(&target.name).owner_of(&pli.input_name).cloned();
+        let Some(owner) = owner else { return empty_stream_info_response(cluster) };
+        Some(owner)
+    } else {
+        app_state.app_config.get_input_by_member_name(&pli.input_name)
+    };
     let configured_container_extension = member_input.as_deref().and_then(ConfigInput::default_container_extension);
     let is_media_server = input.as_ref().is_some_and(|i| i.is_media_server_with_plugins(&app_state.plugins));
     // handle local items, media server, and items with embedded details
@@ -1879,26 +1903,11 @@ async fn xtream_get_short_epg(
             if !(user.t_filter.is_none() || user.allows_content(&shared::model::PlaylistItem::from(&pli))) {
                 return axum::Json(json!(ShortEpgResultDto::default())).into_response();
             }
-            let config = &app_state.app_config.config.load();
-            let has_archive = pli_supports_archive(app_state, target, &pli).await;
-            if let (Some(epg_path), Some(channel_id)) =
-                (get_epg_path_for_target_by_type(config, target, TargetType::Xtream), &pli.epg_channel_id)
+            if let Some(response) =
+                try_serve_local_epg(app_state, user, target, &pli, virtual_id, stream_id, limit, None).await
             {
-                if file_exists_async(&epg_path).await {
-                    return serve_short_epg(
-                        app_state,
-                        epg_path.as_path(),
-                        user,
-                        target,
-                        channel_id,
-                        stream_id.intern(),
-                        limit,
-                        has_archive,
-                    )
-                    .await;
-                }
+                return response;
             }
-
             if pli.provider_id > 0 {
                 if let Some(input) = app_state.contactable_input(&pli.input_name) {
                     if let Some(action_url) =
@@ -1953,6 +1962,16 @@ async fn xtream_get_short_epg(
     axum::Json(json!(ShortEpgResultDto::default())).into_response()
 }
 
+pub(super) fn should_check_category_streams(
+    app_config: &AppConfig,
+    target_name: &str,
+    cluster: XtreamCluster,
+    user: &ProxyUserCredentials,
+) -> bool {
+    user.t_filter.is_some()
+        || (cluster == XtreamCluster::Video && app_config.vod_catalogue_sources(target_name).hides_any())
+}
+
 async fn xtream_player_api_handle_content_action(
     app_state: &Arc<AppState>,
     target: &ConfigTarget,
@@ -1972,7 +1991,8 @@ async fn xtream_player_api_handle_content_action(
     }
     let config = app_state.app_config.config.load();
     let target_name = target.name.as_str();
-    let _category_view = if user.t_filter.is_some() {
+    let check_streams = should_check_category_streams(&app_state.app_config, target_name, cluster, user);
+    let _category_view = if check_streams {
         let Some(storage) = crate::repository::xtream_get_storage_path(&config, target_name) else {
             return Some(api_utils::empty_json_list_response().into_response());
         };
@@ -2000,18 +2020,25 @@ async fn xtream_player_api_handle_content_action(
                                         .is_none_or(|names| names.contains(category.category_name.as_str()))
                             });
                         }
-                        // Hide categories fully filtered out by the user's content filter.
-                        if let Some(visible) = crate::api::endpoints::user_visibility::collect_visible_category_ids(
-                            &app_state.app_config,
-                            target,
-                            cluster,
-                            user,
-                        )
-                        .await
-                        {
-                            categories.retain(|category| {
-                                category.category_id.parse::<u32>().is_ok_and(|id| visible.contains(&id))
-                            });
+                        if check_streams && !categories.is_empty() {
+                            let ids = categories
+                                .iter()
+                                .filter_map(|c| c.category_id.parse().ok())
+                                .collect::<std::collections::HashSet<_>>();
+                            if let Some(visible) = crate::repository::xtream_visible_category_ids(
+                                &app_state.app_config,
+                                target,
+                                cluster,
+                                user,
+                                ids,
+                            )
+                            .await
+                            {
+                                categories
+                                    .retain(|c| c.category_id.parse::<u32>().is_ok_and(|id| visible.contains(&id)));
+                            } else if cluster == XtreamCluster::Video {
+                                categories.clear(); // No published movie database.
+                            }
                         }
                         (categories, provider_owns_recording_category)
                     }
@@ -2070,6 +2097,50 @@ async fn target_vod_categories_contain_reserved_id(app_config: &AppConfig, targe
     provider_publishes_reserved_vod_category(&categories)
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn try_serve_local_epg(
+    app_state: &Arc<AppState>,
+    user: &ProxyUserCredentials,
+    target: &Arc<ConfigTarget>,
+    pli: &XtreamPlaylistItem,
+    requested_vid: u32,
+    stream_id: &str,
+    limit: u32,
+    classified: Option<&ResolvedStreamTarget>,
+) -> Option<axum::response::Response> {
+    let vod_channel = pli.epg_channel_id.as_ref().and_then(|id| target.vod_catchup_channel(id));
+    if let Some(channel_id) = pli.epg_channel_id.as_ref() {
+        let config = app_state.app_config.config.load();
+        if let Some(epg_path) = get_epg_path_for_target_by_type(&config, target, TargetType::Xtream) {
+            if file_exists_async(&epg_path).await {
+                let archive = match vod_channel {
+                    Some(channel) => LocalGuideArchive::Vod { channel, requested_vid, short: classified.is_none() },
+                    None => match classified {
+                        Some(resolved) => {
+                            LocalGuideArchive::ProviderTable(catchup_archive_days(app_state, resolved, pli))
+                        }
+                        None => LocalGuideArchive::ProviderShort(pli_supports_archive(app_state, target, pli).await),
+                    },
+                };
+                return Some(
+                    serve_local_epg(
+                        app_state,
+                        &epg_path,
+                        user,
+                        target,
+                        channel_id,
+                        &stream_id.intern(),
+                        limit,
+                        archive,
+                    )
+                    .await,
+                );
+            }
+        }
+    }
+    vod_channel.map(|_| axum::Json(json!(ShortEpgResultDto::default())).into_response())
+}
+
 #[allow(clippy::too_many_lines)]
 async fn xtream_get_catchup_response(
     app_state: &Arc<AppState>,
@@ -2124,28 +2195,12 @@ async fn xtream_get_catchup_response(
         return axum::Json(json!(ShortEpgResultDto::default())).into_response();
     }
 
-    // The local EPG answers whenever the target has one; the provider is asked only
-    // for channels without local EPG data, like `get_short_epg`.
-    if let Some(channel_id) = pli.epg_channel_id.as_ref() {
-        let config = app_state.app_config.config.load();
-        if let Some(epg_path) = get_epg_path_for_target_by_type(&config, target, TargetType::Xtream) {
-            if file_exists_async(&epg_path).await {
-                let archive_days = catchup_archive_days(app_state, &classified, &pli);
-                return serve_catchup_table(
-                    app_state,
-                    epg_path.as_path(),
-                    user,
-                    target,
-                    channel_id,
-                    &stream_id.intern(),
-                    limit,
-                    archive_days,
-                )
-                .await;
-            }
-        }
+    // Prefer the local EPG. Only channels without VOD catchup may ask the provider when it is absent.
+    if let Some(response) =
+        try_serve_local_epg(app_state, user, target, &pli, req_virtual_id, stream_id, limit, Some(&classified)).await
+    {
+        return response;
     }
-
     if let Some(group) = classified.group() {
         let start_ts = if start_time.is_empty() {
             chrono::Utc::now().timestamp()
@@ -2321,23 +2376,12 @@ async fn xtream_player_api(
     }
 
     // Process specific playlist actions
-    let (skip_live_input, skip_vod_input, skip_series_input) =
-        if let Some(inputs) = app_state.app_config.get_inputs_for_target(&target.name) {
-            inputs.iter().fold((true, true, true), |acc, i| {
-                let (live, vod, series) = acc;
-                (
-                    live && i.has_flag(ConfigInputFlags::SkipLive),
-                    vod && i.has_flag(ConfigInputFlags::SkipVod),
-                    series && i.has_flag(ConfigInputFlags::SkipSeries),
-                )
-            })
-        } else {
-            (false, false, false)
-        };
+    let skipped = app_state.app_config.skipped_playlist_clusters(&target.name);
+    let skip_vod_input = skipped.contains(ClusterFlags::Vod);
     let vod_cluster_blocked = !user.allows_cluster(XtreamCluster::Video);
-    let skip_live = skip_live_input || !user.allows_cluster(XtreamCluster::Live);
+    let skip_live = skipped.contains(ClusterFlags::Live) || !user.allows_cluster(XtreamCluster::Live);
     let skip_vod = skip_vod_input || vod_cluster_blocked;
-    let skip_series = skip_series_input || !user.allows_cluster(XtreamCluster::Series);
+    let skip_series = skipped.contains(ClusterFlags::Series) || !user.allows_cluster(XtreamCluster::Series);
 
     match action {
         crate::model::XC_ACTION_GET_ACCOUNT_INFO => {

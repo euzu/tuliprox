@@ -340,18 +340,18 @@ impl TargetReplacement {
                     )
                     .await?;
                     let epg_path = xtream_get_epg_file_path_for_target(&storage);
-                    self.stage_epg(target, &epg_path, playlist, epg).await?;
+                    self.stage_epg(target, output, &epg_path, playlist, epg).await?;
                     staged.lock_paths.push(epg_path);
                     LineupGuideView::Xtream
                 }
-                TargetOutput::M3u(output) => {
+                TargetOutput::M3u(m3u_output) => {
                     let (m3u, files) =
-                        stage_m3u_playlist(app, target, output, target_path, playlist, self.token).await?;
+                        stage_m3u_playlist(app, target, m3u_output, target_path, playlist, self.token).await?;
                     staged.m3u = target.use_memory_cache.then_some(m3u);
                     self.files.extend(files);
                     staged.lock_paths.push(m3u_get_file_path_for_db(target_path));
                     let epg_path = m3u_get_epg_file_path_for_target(target_path);
-                    self.stage_epg(target, &epg_path, playlist, epg).await?;
+                    self.stage_epg(target, output, &epg_path, playlist, epg).await?;
                     staged.lock_paths.push(epg_path);
                     LineupGuideView::M3u
                 }
@@ -490,6 +490,7 @@ impl TargetReplacement {
     async fn stage_epg(
         &mut self,
         target: &ConfigTarget,
+        output: &TargetOutput,
         epg_path: &Path,
         playlist: &[PlaylistGroup],
         epg: Option<&Epg>,
@@ -511,7 +512,8 @@ impl TargetReplacement {
             ];
             let files = files.into_iter().collect::<io::Result<Vec<_>>>().map_err(|err| error(&err))?;
             self.files.extend(
-                stage_replacement_epg(target, epg, playlist, database, group_index, group_channels, files).await?,
+                stage_replacement_epg(target, output, epg, playlist, database, group_index, group_channels, files)
+                    .await?,
             );
         } else {
             self.files.extend(
