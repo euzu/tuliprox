@@ -78,12 +78,11 @@ pub struct EpgQualityRejection {
 /// Outcome of one standalone EPG refresh run, carried by the `EpgUpdate` event.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EpgUpdateSummary {
-    pub refreshed_sources: u32,
-    pub reused_sources: u32,
-    pub rejected_sources: u32,
-    pub failed_sources: u32,
+    /// Sources brought up to date: fetched when due, otherwise served from their fresh store.
+    pub checked_sources: u32,
     pub updated_targets: Vec<String>,
     pub skipped_targets: Vec<String>,
+    /// Failed or rejected source updates (served from their last known good store) and target failures.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub errors: Vec<String>,
     pub duration_ms: u64,

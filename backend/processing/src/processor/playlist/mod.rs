@@ -81,6 +81,7 @@ pub fn next_playlist_update_run_order() -> PlaylistUpdateRunOrder {
 }
 
 mod analytics;
+mod epg_update;
 mod fetch_outcome;
 mod ingest;
 mod input_status;
@@ -93,7 +94,7 @@ mod plugin_output;
 mod target;
 mod transform;
 
-pub use self::{analytics::*, ingest::*, overrides::*, target::*, transform::*};
+pub use self::{analytics::*, epg_update::*, ingest::*, overrides::*, target::*, transform::*};
 
 /// Work the composition root runs once the playlist lock is held, before the
 /// update proper starts.

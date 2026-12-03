@@ -1,0 +1,360 @@
+//! Standalone EPG refresh (`EpgUpdate`).
+//!
+//! Refreshes EPG source stores and rebuilds the guide of every affected target from the target's *persisted*
+//! live channels, without downloading playlists, resolving VOD/series metadata or probing streams. It holds the
+//! `epg_refresh` permit, never the `playlist_ingest` one, so it runs while a long playlist update is busy.
+//!
+//! Only the guide (`epg.db` + group index) is replaced. A target's live channels, and therefore their
+//! `epg_channel_id`s, are owned by playlist updates: the guide is rebuilt for the channel-to-guide assignment
+//! that is published, and a new assignment (a channel that would now match a different guide channel) appears
+//! with the next playlist update. The commit is fenced by the target's publication generation, so a guide built
+//! from channels a concurrent playlist update just replaced is dropped, and the pass is retried once.
+
+use super::{manual_update::LibraryUpdateMode, spill_epg_to_disk, PlaylistProcessingContext};
+use crate::{
+    epg::get_xmltv,
+    fetched_playlist::FetchedPlaylist,
+    imdb::ImdbRatingRuntime,
+    metadata_sink::NoopMetadataSink,
+    parser::xmltv::{flatten_tvguide, PreserveProgrammeRows},
+    processor::{
+        epg::{enrich_playlist_programmes, process_playlist_epg, retain_epg_referenced_by_groups, EpgAssignOptions},
+        StalkerRefreshMode,
+    },
+};
+use futures::StreamExt;
+use log::{info, warn};
+use shared::{
+    error::TuliproxError,
+    model::{
+        EpgUpdateSummary, EventSink, HookCtx, InputRefreshPolicy, PlaylistGroup, PlaylistItem, PlaylistItemType,
+        PlaylistUpdateRunOrder, PluginHost, XtreamCluster,
+    },
+    utils::interner_gc,
+};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::Instant,
+};
+use tuliprox_core::model::{AppConfig, ConfigTarget, Epg, MaintenanceGate, ProcessTargets, TargetOutput, UpdateGuard};
+use tuliprox_repository::{
+    iter_raw_m3u_target_playlist, iter_raw_xtream_target_playlist, persist_target_epg_only,
+    target_publication::read_target_publication_generation, MemoryPlaylistSource, TargetEpgCommit,
+};
+
+/// One standalone EPG refresh.
+pub struct EpgUpdateRun<E: EventSink + Clone + 'static, P: PluginHost> {
+    pub client: reqwest::Client,
+    pub app_config: Arc<AppConfig>,
+    pub events: E,
+    pub plugins: P,
+    pub update_guard: Option<UpdateGuard>,
+    /// Restrict to these target names; empty means every target with a guide output.
+    pub targets: Vec<String>,
+    /// Restrict to targets fed by inputs linking these shared `epg_sources`; empty means no restriction.
+    pub epg_sources: Vec<String>,
+    pub policy: InputRefreshPolicy,
+    pub maintenance: Option<Arc<dyn MaintenanceGate>>,
+}
+
+fn has_guide_output(target: &ConfigTarget) -> bool {
+    target.output.iter().any(|output| matches!(output, TargetOutput::Xtream(_) | TargetOutput::M3u(_)))
+}
+
+/// Runs a standalone EPG refresh and returns its summary. Waits for (and holds) the `epg_refresh` permit.
+pub async fn exec_epg_processing<E: EventSink + Clone + 'static, P: PluginHost>(
+    run: EpgUpdateRun<E, P>,
+) -> EpgUpdateSummary {
+    let started = Instant::now();
+    let _permit = match run.update_guard.as_ref() {
+        Some(guard) => {
+            let Some(permit) = guard.acquire_epg_lock().await else {
+                warn!("EPG update lock is closed; update skipped.");
+                return EpgUpdateSummary {
+                    errors: vec!["EPG update lock is closed".to_string()],
+                    ..Default::default()
+                };
+            };
+            Some(permit)
+        }
+        None => None,
+    };
+    info!("📺 EPG update started.");
+
+    let ctx = epg_update_context(&run);
+    let sources = run.app_config.sources.load_full();
+    let wanted_targets: HashSet<&str> = run.targets.iter().map(String::as_str).collect();
+    let wanted_epg_sources: HashSet<&str> = run.epg_sources.iter().map(String::as_str).collect();
+    let mut summary = EpgUpdateSummary::default();
+    let mut refreshed_stores = HashSet::new();
+
+    for source in &sources.sources {
+        let inputs: Vec<_> = source
+            .inputs
+            .iter()
+            .filter_map(|name| sources.get_input_by_name(name))
+            .filter(|input| input.enabled && input.epg.is_some())
+            .cloned()
+            .collect();
+        let links_wanted_source = wanted_epg_sources.is_empty()
+            || inputs.iter().any(|input| {
+                input.epg.iter().flat_map(|epg| &epg.sources).any(|epg_source| {
+                    epg_source.origin.shared_name().is_some_and(|name| wanted_epg_sources.contains(name.as_ref()))
+                })
+            });
+        for target in &source.targets {
+            if !target.enabled || !has_guide_output(target) {
+                continue;
+            }
+            if !wanted_targets.is_empty() && !wanted_targets.contains(target.name.as_str()) {
+                continue;
+            }
+            if !links_wanted_source {
+                continue;
+            }
+            match refresh_target_guide(&ctx, target, &inputs, &mut refreshed_stores, &mut summary).await {
+                Ok(true) => summary.updated_targets.push(target.name.clone()),
+                Ok(false) => summary.skipped_targets.push(target.name.clone()),
+                Err(err) => {
+                    warn!("EPG update of target {} failed: {err}", target.name);
+                    summary.errors.push(format!("{}: {err}", target.name));
+                    summary.skipped_targets.push(target.name.clone());
+                }
+            }
+        }
+    }
+
+    summary.duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    info!(
+        "📺 EPG update finished in {} ms: {} target(s) updated, {} skipped, {} error(s)",
+        summary.duration_ms,
+        summary.updated_targets.len(),
+        summary.skipped_targets.len(),
+        summary.errors.len()
+    );
+    interner_gc();
+    summary
+}
+
+fn epg_update_context<E: EventSink + Clone + 'static, P: PluginHost>(
+    run: &EpgUpdateRun<E, P>,
+) -> PlaylistProcessingContext<E, NoopMetadataSink, P> {
+    PlaylistProcessingContext {
+        client: run.client.clone(),
+        run_id: shared::model::PlaylistUpdateRunId::generate(),
+        execution_order: PlaylistUpdateRunOrder::from(0),
+        config: Arc::clone(&run.app_config),
+        user_targets: Arc::new(ProcessTargets {
+            enabled: false,
+            inputs: Vec::new(),
+            targets: Vec::new(),
+            target_names: Vec::new(),
+        }),
+        events: run.events.clone(),
+        playlist_state: None,
+        disabled_headers: None,
+        processed_inputs: Arc::default(),
+        input_completions: Arc::default(),
+        input_locks: Arc::default(),
+        epg_downloads: Arc::default(),
+        epg_refresh_policy: run.policy,
+        provider_manager: None,
+        metadata_manager: None,
+        pre_processed_inputs: None,
+        stalker_refresh_mode: StalkerRefreshMode::Complete,
+        partial_refresh: Arc::default(),
+        had_quality_rejections: Arc::default(),
+        replace_target_contents: false,
+        imdb: ImdbRatingRuntime::default(),
+        publication_deadline: None,
+        input_refresh: None,
+        library_update_mode: LibraryUpdateMode::ExistingCatalog,
+        maintenance: run.maintenance.clone(),
+        plugins: run.plugins.clone(),
+        override_status: None,
+    }
+}
+
+/// The target's published live channels, grouped like the published playlist.
+async fn load_published_live_groups(app_config: &AppConfig, target: &ConfigTarget) -> Option<Vec<PlaylistGroup>> {
+    let mut items: Vec<PlaylistItem> = Vec::new();
+    if target.output.iter().any(|output| matches!(output, TargetOutput::Xtream(_))) {
+        let mut stream = iter_raw_xtream_target_playlist(app_config, target, XtreamCluster::Live).await?;
+        while let Some(item) = stream.next().await {
+            match item {
+                Ok(item) => items.push(PlaylistItem::from(&item)),
+                Err(err) => warn!("Skipping unreadable live channel of target {}: {err}", target.name),
+            }
+        }
+    } else {
+        let mut stream = iter_raw_m3u_target_playlist(app_config, target, Some(XtreamCluster::Live)).await?;
+        while let Some(item) = stream.next().await {
+            match item {
+                Ok(item) => items.push(PlaylistItem::from(&item)),
+                Err(err) => warn!("Skipping unreadable live channel of target {}: {err}", target.name),
+            }
+        }
+    }
+    items.retain(|item| matches!(item.header.item_type, PlaylistItemType::Live | PlaylistItemType::Catchup));
+    if items.is_empty() {
+        return None;
+    }
+    let mut groups: Vec<PlaylistGroup> = Vec::new();
+    let mut by_title: HashMap<Arc<str>, usize> = HashMap::new();
+    for item in items {
+        let index = *by_title.entry(Arc::clone(&item.header.group)).or_insert_with(|| {
+            groups.push(PlaylistGroup {
+                id: u32::try_from(groups.len() + 1).unwrap_or(u32::MAX),
+                title: Arc::clone(&item.header.group),
+                channels: Vec::new(),
+                xtream_cluster: XtreamCluster::Live,
+            });
+            groups.len() - 1
+        });
+        groups[index].channels.push(item);
+    }
+    Some(groups)
+}
+
+/// The groups holding only the channels that came from `input_name`.
+fn groups_of_input(groups: &[PlaylistGroup], input_name: &str) -> Vec<PlaylistGroup> {
+    groups
+        .iter()
+        .filter_map(|group| {
+            let channels: Vec<PlaylistItem> =
+                group.channels.iter().filter(|item| item.header.input_name.as_ref() == input_name).cloned().collect();
+            (!channels.is_empty()).then(|| PlaylistGroup {
+                id: group.id,
+                title: Arc::clone(&group.title),
+                channels,
+                xtream_cluster: group.xtream_cluster,
+            })
+        })
+        .collect()
+}
+
+/// Rebuilds and commits one target's guide. `Ok(false)` means there was nothing to commit.
+async fn refresh_target_guide<E: EventSink + Clone + 'static, P: PluginHost>(
+    ctx: &PlaylistProcessingContext<E, NoopMetadataSink, P>,
+    target: &ConfigTarget,
+    inputs: &[Arc<tuliprox_core::model::ConfigInput>],
+    refreshed_stores: &mut HashSet<String>,
+    summary: &mut EpgUpdateSummary,
+) -> Result<bool, TuliproxError> {
+    let config = ctx.config.config.load_full();
+    let Some(target_dir) = tuliprox_repository::get_target_storage_path(&config, &target.name) else {
+        return Ok(false);
+    };
+    for attempt in 0..2 {
+        let generation = read_target_publication_generation(&target_dir);
+        if generation == 0 {
+            info!("Target {} has no published playlist yet; EPG update skipped", target.name);
+            return Ok(false);
+        }
+        let Some(live_groups) = load_published_live_groups(&ctx.config, target).await else {
+            return Ok(false);
+        };
+        let Some(guide) = build_target_guide(ctx, target, inputs, &live_groups, refreshed_stores, summary).await?
+        else {
+            return Ok(false);
+        };
+        match persist_target_epg_only(&config, &ctx.config.file_locks, target, &guide, &live_groups, generation).await?
+        {
+            TargetEpgCommit::Committed => return Ok(true),
+            TargetEpgCommit::Stale { current_generation } => {
+                info!(
+                    "Target {} was republished during the EPG update (generation {generation} -> {current_generation}); {}",
+                    target.name,
+                    if attempt == 0 { "retrying" } else { "giving up" }
+                );
+            }
+        }
+    }
+    Ok(false)
+}
+
+async fn build_target_guide<E: EventSink + Clone + 'static, P: PluginHost>(
+    ctx: &PlaylistProcessingContext<E, NoopMetadataSink, P>,
+    target: &ConfigTarget,
+    inputs: &[Arc<tuliprox_core::model::ConfigInput>],
+    live_groups: &[PlaylistGroup],
+    refreshed_stores: &mut HashSet<String>,
+    summary: &mut EpgUpdateSummary,
+) -> Result<Option<Epg>, TuliproxError> {
+    let storage_dir = ctx.config.config.load().storage_dir.clone();
+    let keep_source_rows =
+        target.vod_catchup_channels().as_ref().map(tuliprox_core::model::VodCatchupChannels::source_row_filter);
+    let preserve_rows: PreserveProgrammeRows<'_> = keep_source_rows.as_ref().map(|keep| keep as _);
+    let mut new_epg: Vec<Epg> = Vec::new();
+
+    for input in inputs {
+        let input_groups = groups_of_input(live_groups, &input.name);
+        if input_groups.is_empty() {
+            continue;
+        }
+        let (guide, errors) = get_xmltv(ctx, input, None, &storage_dir).await;
+        for error in errors {
+            summary.errors.push(format!("{}: {error}", input.name));
+        }
+        tally_sources(input, &storage_dir, refreshed_stores, summary);
+        let Some(guide) = guide else { continue };
+        let plugin_hooks = !ctx.is_input_in_maintenance(&input.name);
+        let options = EpgAssignOptions {
+            preserve_rows,
+            plugin_hooks,
+            ..EpgAssignOptions::from_target_options(target.options.as_ref())
+        };
+        let mut fetched = FetchedPlaylist {
+            input,
+            source: MemoryPlaylistSource::new(input_groups).into_source(),
+            epg: Some(guide),
+            managed_epg: crate::fetched_playlist::ManagedEpg::default(),
+        };
+        let input_epg_start = new_epg.len();
+        process_playlist_epg(&ctx.plugins, &mut fetched, &mut new_epg, options).await;
+        if plugin_hooks {
+            let mut report = shared::model::PluginRunReport::default();
+            enrich_playlist_programmes(
+                &ctx.plugins,
+                &HookCtx::new(&target.name).with_input(&input.name),
+                &mut new_epg[input_epg_start..],
+                &mut report,
+            )
+            .await;
+        }
+    }
+
+    retain_epg_referenced_by_groups(live_groups, &mut new_epg);
+    if new_epg.iter().all(|epg| epg.children.is_empty()) {
+        return Ok(None);
+    }
+
+    let catchup_channels = target.vod_catchup_channels();
+    let keep_output_rows = |id: &str| catchup_channels.as_ref().is_some_and(|c| c.for_guide_id(id).is_some());
+    let output_rows: PreserveProgrammeRows<'_> = catchup_channels.as_ref().map(|_| &keep_output_rows as _);
+    if ctx.config.config.load().disk_based_processing {
+        spill_epg_to_disk(new_epg, preserve_rows, output_rows)
+    } else {
+        Ok(flatten_tvguide(new_epg, output_rows))
+    }
+}
+
+/// Counts each source once per run (a shared source feeds many inputs and targets).
+fn tally_sources(
+    input: &tuliprox_core::model::ConfigInput,
+    storage_dir: &str,
+    seen: &mut HashSet<String>,
+    summary: &mut EpgUpdateSummary,
+) {
+    let Some(epg) = input.epg.as_ref() else { return };
+    for source in &epg.sources {
+        let key = source
+            .origin
+            .shared_name()
+            .map_or_else(|| format!("{storage_dir}|{}|{}", input.name, source.url), |name| format!("shared|{name}"));
+        if seen.insert(key) {
+            summary.checked_sources += 1;
+        }
+    }
+}
