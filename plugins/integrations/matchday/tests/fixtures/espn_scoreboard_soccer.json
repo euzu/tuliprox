@@ -1,0 +1,141 @@
+{
+  "leagues": [
+    {
+      "id": "23",
+      "uid": "s:600~l:23",
+      "name": "English Premier League",
+      "abbreviation": "Premier League",
+      "slug": "english-premier-league",
+      "logos": [
+        { "href": "https://a.espncdn.com/i/leaguelogos/soccer/500/23.png", "rel": ["full", "default"] }
+      ]
+    }
+  ],
+  "events": [
+    {
+      "id": "704572",
+      "uid": "s:600~l:23~e:704572",
+      "date": "2026-11-29T14:20Z",
+      "name": "Chelsea at Arsenal",
+      "shortName": "CHE @ ARS",
+      "season": { "year": 2026, "type": 1, "slug": "regular-season" },
+      "competitions": [
+        {
+          "id": "704572",
+          "date": "2026-11-29T14:20Z",
+          "neutralSite": false,
+          "timeValid": true,
+          "venue": {
+            "id": "3594",
+            "fullName": "Emirates Stadium",
+            "address": { "city": "London", "country": "England" }
+          },
+          "competitors": [
+            {
+              "id": "359",
+              "homeAway": "home",
+              "score": "1",
+              "team": {
+                "id": "359",
+                "location": "London",
+                "name": "Arsenal",
+                "abbreviation": "ARS",
+                "displayName": "Arsenal",
+                "shortDisplayName": "Arsenal",
+                "logo": "https://a.espncdn.com/i/teamlogos/soccer/500/359.png"
+              }
+            },
+            {
+              "id": "363",
+              "homeAway": "away",
+              "score": "1",
+              "team": {
+                "id": "363",
+                "location": "London",
+                "name": "Chelsea",
+                "abbreviation": "CHE",
+                "displayName": "Chelsea",
+                "shortDisplayName": "Chelsea",
+                "logo": "https://a.espncdn.com/i/teamlogos/soccer/500/363.png"
+              }
+            }
+          ],
+          "status": {
+            "clock": 2700.0,
+            "displayClock": "45'+2'",
+            "period": 1,
+            "type": {
+              "id": "2",
+              "name": "STATUS_IN_PROGRESS",
+              "state": "in",
+              "completed": false,
+              "description": "45'+2'",
+              "detail": "45'+2'",
+              "shortDetail": "45'+2'"
+            }
+          },
+          "broadcasts": [
+            { "market": "home", "names": ["Sky Sports Premier League"] },
+            { "market": "away", "names": ["NBC Sports"] }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "704573",
+      "uid": "s:600~l:23~e:704573",
+      "date": "2026-11-30T20:00Z",
+      "name": "Everton at Liverpool",
+      "shortName": "EVE @ LIV",
+      "season": { "year": 2026, "type": 1, "slug": "regular-season" },
+      "competitions": [
+        {
+          "id": "704573",
+          "date": "2026-11-30T20:00Z",
+          "neutralSite": true,
+          "timeValid": true,
+          "competitors": [
+            {
+              "id": "364",
+              "homeAway": "home",
+              "score": "",
+              "team": {
+                "id": "364",
+                "name": "Liverpool",
+                "abbreviation": "LIV",
+                "displayName": "Liverpool",
+                "shortDisplayName": "Liverpool"
+              }
+            },
+            {
+              "id": "368",
+              "homeAway": "away",
+              "score": "",
+              "team": {
+                "id": "368",
+                "name": "Everton",
+                "abbreviation": "EVE",
+                "displayName": "Everton",
+                "shortDisplayName": "Everton"
+              }
+            }
+          ],
+          "status": {
+            "clock": 0.0,
+            "displayClock": "0:00",
+            "period": 0,
+            "type": {
+              "id": "5",
+              "name": "STATUS_POSTPONED",
+              "state": "post",
+              "completed": false,
+              "description": "Postponed",
+              "detail": "Postponed",
+              "shortDetail": "Postponed"
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

@@ -224,6 +224,8 @@ fn world_module(exports: &[Export]) -> TokenStream {
     for (key, path) in [
         ("tuliprox:plugin/types@1.0.0", quote!(#sdk::bindings::tuliprox::plugin::types)),
         ("tuliprox:plugin/host@1.0.0", quote!(#sdk::bindings::tuliprox::plugin::host)),
+        ("tuliprox:plugin/host-v1-1@1.0.0", quote!(#sdk::bindings::tuliprox::plugin::host_v1_1)),
+        ("tuliprox:plugin/host-v1-2@1.0.0", quote!(#sdk::bindings::tuliprox::plugin::host_v1_2)),
         ("wasi:io/poll@0.2.12", quote!(#sdk::bindings::wasi::io::poll)),
         ("wasi:io/error@0.2.12", quote!(#sdk::bindings::wasi::io::error)),
         ("wasi:io/streams@0.2.12", quote!(#sdk::bindings::wasi::io::streams)),
@@ -243,6 +245,18 @@ fn world_module(exports: &[Export]) -> TokenStream {
         let module = format_ident!("{}", name.replace('-', "_"));
         with.push(quote!(#key: #sdk::bindings::tuliprox::plugin::#module));
     }
+    let mut export_type_only: Vec<&'static str> =
+        exports.iter().flat_map(|export| hooks::export_type_interfaces(export.interface).iter().copied()).collect();
+    export_type_only.sort_unstable();
+    export_type_only.dedup();
+    for name in export_type_only {
+        if exports.iter().any(|export| export.interface == name) {
+            continue;
+        }
+        let key = LitStr::new(&hooks::qualified(name), Span::call_site());
+        let module = format_ident!("{}", name.replace('-', "_"));
+        with.push(quote!(#key: #sdk::bindings::exports::tuliprox::plugin::#module));
+    }
     let mut world_exports = String::new();
     for export in exports {
         let key = LitStr::new(&hooks::qualified(export.interface), Span::call_site());
@@ -254,7 +268,8 @@ fn world_module(exports: &[Export]) -> TokenStream {
     }
     let wit = LitStr::new(
         &format!(
-            "package tuliprox:guest;\nworld plugin {{\n  include tuliprox:plugin/base@1.0.0;\n{world_exports}}}\n"
+            "package tuliprox:guest;\nworld plugin {{\n  include tuliprox:plugin/base@1.0.0;\n  import \
+             tuliprox:plugin/host-v1-1@1.0.0;\n  import tuliprox:plugin/host-v1-2@1.0.0;\n{world_exports}}}\n"
         ),
         Span::call_site(),
     );
@@ -424,6 +439,26 @@ mod tests {
                 "implements both `EpgTransformHooks` and `EpgTransformHooksV1_1` for `epg.transform-programmes`"
             ),
             "{err}"
+        );
+
+        let managed_v1_1 = "mod plugin { impl ManagedChannelHooksV1_1 for P {} }";
+        assert_eq!(check(managed_v1_1, &["playlist.managed-channels"]), Ok(()));
+        let managed_both = "mod plugin { impl ManagedChannelHooks for P {} impl ManagedChannelHooksV1_1 for P {} }";
+        let managed_err = check(managed_both, &["playlist.managed-channels"]).unwrap_err();
+        assert!(
+            managed_err.contains(
+                "implements both `ManagedChannelHooks` and `ManagedChannelHooksV1_1` for `playlist.managed-channels`"
+            ),
+            "{managed_err}"
+        );
+
+        let source_v1_1 = "mod plugin { impl SourceHooksV1_1 for P {} }";
+        assert_eq!(check(source_v1_1, &["playlist.loaded"]), Ok(()));
+        let source_both = "mod plugin { impl SourceHooks for P {} impl SourceHooksV1_1 for P {} }";
+        let source_err = check(source_both, &["playlist.loaded"]).unwrap_err();
+        assert!(
+            source_err.contains("implements both `SourceHooks` and `SourceHooksV1_1` for `playlist.loaded`"),
+            "{source_err}"
         );
     }
 }

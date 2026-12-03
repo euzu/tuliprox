@@ -764,6 +764,7 @@
       "PLAYER_MAX_FREE_SHARED_JOINS": "الحد الأقصى لعدد الانضمامات المجانية في الوقت نفسه. الافتراضي: 1. القيمة `0` غير مسموح بها.\n\nوراثة = أخذ القيمة من الخطة؛ بدون خطة تُطبَّق القيمة الافتراضية المدمجة.",
       "PLAYER_WATCH_PROGRESS": "يسمح للمشغل بحفظ موضع تشغيل الأفلام والحلقات والاستئناف منه.\n\nوراثة = أخذ القيمة من الخطة؛ بدون خطة تُطبَّق القيمة الافتراضية المدمجة.",
       "PLAYER_EVENT_STREAM": "يسمح بتدفق الأحداث الشخصي (WebSocket) الذي يُبلغ المشغل بتغييرات البث والتبديل الاحتياطي والتسجيلات.\n\nوراثة = أخذ القيمة من الخطة؛ بدون خطة تُطبَّق القيمة الافتراضية المدمجة.",
+      "PLAYER_PLUGIN_RPC": "يسمح للمشغل باستدعاء وظائف الإضافة المقدمة للمشغلات (على سبيل المثال الأحداث الرياضية مع قنواتها).\n\nوراثة = أخذ القيمة من الخطة؛ بدون خطة تُطبَّق القيمة الافتراضية المدمجة.",
       "PLAYER_VESPER_SYNC": "يسمح للمشغل بتخزين بيانات مزامنة VesperTV المشفرة بين الطرفين ومزامنتها عبر الأجهزة.\n\nوراثة = أخذ القيمة من الخطة؛ بدون خطة تُطبَّق القيمة الافتراضية المدمجة."
     },
     "USER_PLAN": {
@@ -785,6 +786,7 @@
       "MAX_FREE_SHARED_JOINS": "الحد الأقصى لعدد الانضمامات المجانية في الوقت نفسه. الافتراضي: 1. القيمة `0` غير مسموح بها.\n\nيرث مستخدمو هذه الخطة الذين ليس لديهم قيمة خاصة هذا الإعداد.",
       "WATCH_PROGRESS": "يسمح للمشغل بحفظ موضع تشغيل الأفلام والحلقات والاستئناف منه.\n\nيرث مستخدمو هذه الخطة الذين ليس لديهم قيمة خاصة هذا الإعداد.",
       "EVENT_STREAM": "يسمح بتدفق الأحداث الشخصي (WebSocket) الذي يُبلغ المشغل بتغييرات البث والتبديل الاحتياطي والتسجيلات.\n\nيرث مستخدمو هذه الخطة الذين ليس لديهم قيمة خاصة هذا الإعداد.",
+      "PLUGIN_RPC": "يسمح للمشغل باستدعاء وظائف الإضافات المتاحة لمشغلي هذه الخطة.\n\nيرث مستخدمو هذه الخطة الذين ليس لديهم قيمة خاصة هذا الإعداد.",
       "VESPER_SYNC": "يسمح للمشغل بتخزين بيانات مزامنة VesperTV المشفرة بين الطرفين ومزامنتها عبر الأجهزة.\n\nيرث مستخدمو هذه الخطة الذين ليس لديهم قيمة خاصة هذا الإعداد."
     },
     "RATE_LIMIT_CONFIG": {
@@ -827,7 +829,9 @@
     "SCHEDULES_CONFIG": {
       "SCHEDULE": "تعبير cron قياسي يحدد متى يتم تشغيل المهمة (مثل '0 0 8 * * * *').",
       "TARGETS": "قائمة قوائم التشغيل المستهدفة للتحديث أثناء مهمة PlaylistUpdate المجدولة.",
-      "TYPE": "نوع المهمة التي سيتم تنفيذها في الوقت المجدول (مثل PlaylistUpdate، LibraryScan)."
+      "TYPE": "نوع المهمة التي سيتم تنفيذها في الوقت المجدول (مثل PlaylistUpdate، LibraryScan).",
+      "PLUGIN": "الإضافة المثبتة التي تملك المهمة المجدولة.",
+      "PLUGIN_TASK": "المهمة المعرفة في بيان الإضافة المحددة للتشغيل حسب الجدول."
     },
     "STAGED_INPUT": {
       "HEADERS": "رؤوس HTTP مخصصة تُرسل عند استرداد هذه التهيئة المُرحّلة.",
@@ -1926,6 +1930,8 @@
     "RELEASES": "الإصدارات",
     "CREDITS": "الاعتمادات",
     "CREDITS_CONTENT": "إشعارات وتراخيص الجهات الخارجية",
+    "CREDITS_MATCHDAY": "إضافة Matchday هي نقل لـ Teamarr ومرخّصة بموجب AGPL-3.0-only.",
+    "CREDITS_MATCHDAY_SOURCE": "الشيفرة المصدرية لـ Matchday",
     "REMOVE_DUPLICATES": "إزالة التكرارات",
     "CLEAR_INVALID_EPG_IDS": "مسح معرفات EPG غير الصالحة",
     "RENAME": "إعادة تسمية",
@@ -2318,6 +2324,7 @@
     "MAX_RECORDING_RULES": "الحد الأقصى لقواعد التسجيل",
     "WATCH_PROGRESS": "تقدم المشاهدة",
     "EVENT_STREAM": "بث الأحداث",
+    "PLUGIN_RPC": "وظائف الإضافات",
     "VESPER_SYNC": "مزامنة Vesper",
     "PLAYER_RECORDING_QUOTA": "حصة التسجيل",
     "INHERIT": "وراثة من الخطة",
@@ -2613,6 +2620,7 @@
     "PLUGIN_RPC_EXPORTS": "الدوال القابلة للاستدعاء",
     "PLUGIN_RPC_READ": "قراءة",
     "PLUGIN_RPC_WRITE": "كتابة",
+    "PLUGIN_RPC_AUDIENCE_PLAYER": "دالة للمشغل",
     "PLUGIN_SECRETS": "الإعدادات السرية",
     "PLUGIN_REPLACES": "يستبدل الإصدار المثبت",
     "PLUGIN_AUTHOR": "المؤلف",
@@ -2770,7 +2778,20 @@
     "PLAYER_TOOLS": "أدوات المشغل",
     "PLAYER_TOOLS_OFF": "معطل",
     "PLAYER_TOOLS_READ": "للقراءة فقط",
-    "PLAYER_TOOLS_WRITE": "قراءة وكتابة"
+    "PLAYER_TOOLS_WRITE": "قراءة وكتابة",
+    "PLUGIN_SCHEMA_ADD_ITEM": "إضافة عنصر",
+    "PLUGIN_SCHEMA_ADD_ENTRY": "إضافة",
+    "PLUGIN_SCHEMA_EMPTY_LIST": "لم يتمت إضافة عناصر بعد.",
+    "PLUGIN_TASK": "مهمة إضافة",
+    "PLUGIN_TASK_RUN": "تشغيل الآن",
+    "PLUGIN_SELECT_FILE": "اختيار ملف",
+    "PLUGIN_NO_FILE_SELECTED": "لم يتم اختيار ملف",
+    "PLUGIN_IMPORT_STEP_UPLOAD": "رفع",
+    "PLUGIN_IMPORT_STEP_DOWNLOAD": "تنزيل",
+    "PLUGIN_IMPORT_STEP_VALIDATE": "تحقق",
+    "PLUGIN_IMPORT_STEP_COMPILE": "ترجمة",
+    "PLUGIN_IMPORT_STEP_INSTALL": "تثبيت",
+    "PLUGIN_IMPORT_STEP_RELOAD": "إعادة تحميل"
   },
   "MESSAGES": {
     "CLIPBOARD_NOT_SUPPORTED": "الحافظة غير مدعومة.\nمتصفحك أو السياق الحالي لا يسمح بالوصول إلى الحافظة.\nيرجى استخدام HTTPS أو localhost.",
@@ -3182,7 +3203,21 @@
     "PLUGIN_BOOT_REPORT_LOAD_FAILED": "تعذّر تحميل تقرير الإقلاع:",
     "PLUGIN_BOOT_BUDGET_EXCEEDED": "توقف التشغيل عند حدّه الزمني؛ ستُعاد محاولة الإضافات غير المكتملة عند الإقلاع التالي.",
     "PLUGIN_BOOT_RECOVERED_HINT": "استُعيدت هذه الإضافات إلى إصدارها السابق عند بدء التشغيل.",
-    "PLUGIN_UPDATES_DISABLED": "نظام الإضافات غير مفعّل. أضف قسم `plugins:` إلى config.yml لاستخدام التحديثات."
+    "PLUGIN_UPDATES_DISABLED": "نظام الإضافات غير مفعّل. أضف قسم `plugins:` إلى config.yml لاستخدام التحديثات.",
+    "PLUGIN_SCHEMA_INVALID_JSON_OBJECT": "أدخل كائن JSON صالحاً.",
+    "PLUGIN_TASK_RAN": "اكتملت المهمة",
+    "PLUGIN_TASK_FAILED": "فشلت المهمة",
+    "PLUGIN_TASK_NOT_SET": "اختر إضافة ومهمة معاً.",
+    "PLUGIN_IMPORT_UPLOADING": "جارٍ رفع حزمة الإضافة...",
+    "PLUGIN_IMPORT_DOWNLOADING": "جارٍ تنزيل حزمة الإضافة...",
+    "PLUGIN_IMPORT_EXTRACTING": "جارٍ استخراج حزمة الإضافة...",
+    "PLUGIN_IMPORT_VALIDATING": "جارٍ التحقق من البيان والأذونات...",
+    "PLUGIN_IMPORT_COMPILING": "جارٍ ترجمة وحدة WebAssembly (قد يستغرق ذلك بضع لحظات)...",
+    "PLUGIN_IMPORT_INSTALLING": "جارٍ تثبيت حزمة الإضافة...",
+    "PLUGIN_IMPORT_RELOADING": "جارٍ إعادة تحميل الإضافات...",
+    "PLUGIN_IMPORT_READY_FOR_REVIEW": "تم فحص الحزمة، جاهزة للمراجعة",
+    "PLUGIN_IMPORT_FINISHED": "انتهى",
+    "PLUGIN_APPROVING": "جارٍ اعتماد الإضافة..."
   },
   "SETUP": {
     "DESC": {

@@ -271,9 +271,17 @@ impl PluginSystem {
         let resolved = candidate.resolved_settings(&record.id).unwrap_or_else(|| Value::Object(Map::new()));
         let secrets = secret_values(&resolved, paths);
         let settings_json = resolved.to_string();
+        // `init` validates settings, it is not a live hook: without manifest
+        // hooks the guest cannot call `request-playlist-update`.
         let env = self
             .shared()
-            .env_for(&record.id, loaded.env.capabilities, Arc::from(settings_json.as_str()), Arc::from(secrets.clone()))
+            .env_for(
+                &record.id,
+                loaded.env.capabilities,
+                Arc::from([]),
+                Arc::from(settings_json.as_str()),
+                Arc::from(secrets.clone()),
+            )
             .map_err(|err| rejection(StatusCode::INTERNAL_SERVER_ERROR, redact(err.message(), &secrets)))?;
 
         let failed = |err: &CallError| match err {
@@ -694,5 +702,111 @@ mod tests {
         let (masked, secrets) = mask_settings(&json!({"token": "t", "pass": "${env:P}", "name": "n"}), &paths);
         assert_eq!(masked, json!({"token": REDACTED_SECRET, "pass": "${env:P}", "name": "n"}));
         assert_eq!(secrets.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn candidate_init_cannot_request_playlist_update_or_consume_limiter() {
+        use crate::{
+            manifest::{Capabilities, FailMode, Resources},
+            migration::tests::UPDATE_CALLING_COMPONENT,
+            registry::{sha256_hex, LoadedPlugin, PluginFingerprint, PluginRecord},
+            runtime::PluginLimits,
+            state::PluginServices,
+        };
+        use shared::model::{PluginHook, PluginScope};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tuliprox_plugin_api::bindings::exports::tuliprox::plugin::lifecycle;
+
+        let plugins_dir = tempfile::tempdir().unwrap();
+        let data_dir = tempfile::tempdir().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_handler = Arc::clone(&calls);
+        let services = PluginServices::new(reqwest::Client::new(), data_dir.path().to_path_buf())
+            .with_request_playlist_update(Arc::new(move |_| {
+                calls_handler.fetch_add(1, Ordering::SeqCst);
+                Ok("run-1".to_string())
+            }));
+        let config = PluginsConfig {
+            enabled: true,
+            directory: plugins_dir.path().to_string_lossy().to_string(),
+            ..PluginsConfig::default()
+        };
+        let system = PluginSystem::load(&config, services).unwrap().unwrap();
+
+        let id: Arc<str> = Arc::from("candidate-update");
+        let wasm_sha256 = sha256_hex(UPDATE_CALLING_COMPONENT);
+        let limits = PluginLimits::clamp(&Resources::default(), system.runtime().config());
+        let (_component, prepared) =
+            system.runtime().prepare_cached(&wasm_sha256, UPDATE_CALLING_COMPONENT, limits).unwrap();
+        let lifecycle = lifecycle::GuestIndices::new(prepared.pre()).unwrap();
+        let env = system
+            .shared()
+            .env_for(
+                &id,
+                Capabilities { playlist_write: true, ..Capabilities::default() },
+                Arc::from([PluginHook::ManagedChannels]),
+                Arc::from("{}"),
+                Arc::from([]),
+            )
+            .unwrap();
+        let mut record = PluginRecord::new(&id, plugins_dir.path().to_path_buf(), 0);
+        record.loaded = Some(LoadedPlugin {
+            prepared,
+            env,
+            lifecycle,
+            playlist_hooks: None,
+            source_hooks: None,
+            sort_hooks: None,
+            sort_key_hooks: None,
+            chno_hooks: None,
+            dedupe_hooks: None,
+            group_merge_hooks: None,
+            filter_hooks: None,
+            epg_load_hooks: None,
+            epg_transform_hooks: None,
+            epg_enrich_hooks: None,
+            epg_match_hooks: None,
+            metadata_hooks: None,
+            event_hooks: None,
+            metrics_hooks: None,
+            notification_hooks: None,
+            input_provider: None,
+            media_provider: None,
+            output_generator: None,
+            stream_hooks: None,
+            tasks: None,
+            rpc: None,
+            http_routes: None,
+            managed_channels: None,
+            settings_migration: None,
+            hooks: vec![PluginHook::ManagedChannels],
+            scope: Arc::new(PluginScope::new(&[], &[]).unwrap()),
+            fail_mode: FailMode::Continue,
+            fingerprint: PluginFingerprint {
+                id: Arc::clone(&id),
+                version: "1.0.0".to_string(),
+                wasm_sha256: wasm_sha256.clone(),
+                settings_hash: String::new(),
+                abi: ABI_VERSION,
+                digest: String::new(),
+            },
+        });
+
+        let result = system.run_candidate_init(&record, &Map::new(), &[]).await;
+        assert_eq!(
+            result,
+            Err((
+                StatusCode::UNPROCESSABLE_ENTITY,
+                PluginSettingsErrorDto {
+                    error: "init rejected the settings: forbidden".to_string(),
+                    fields: Vec::new()
+                },
+            ))
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(
+            system.shared().playlist_updates.try_reserve(&id).is_some(),
+            "a refused candidate init call must leave the rate-limit slot free"
+        );
     }
 }

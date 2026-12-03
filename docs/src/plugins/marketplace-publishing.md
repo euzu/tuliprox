@@ -120,10 +120,10 @@ seconds (catalog) or 120 seconds (package). Package URLs that resolve to local o
 The official plugins are not stored as packages in the source repository. The workflow
 `.github/workflows/plugins-release.yml` runs `bin/publish-plugins.sh` on every push to `develop` that touches `plugins/`:
 
-1. For each plugin under `plugins/inputs/`, it reads `id` and `version` from `manifest.yml`. If the release
-   `plugin-<id>-v<version>` does not exist yet, it builds the package and creates that release with
-   `<id>-<version>.tlpx` and `<id>-<version>.release.json` (the catalog entry of this version). An existing release is
-   never replaced; a changed plugin needs a new version in its manifest.
+1. For each plugin under `plugins/inputs/` and `plugins/integrations/`, it reads `id` and `version` from
+   `manifest.yml`. If the release `plugin-<id>-v<version>` does not exist yet, it builds the package and creates that
+   release with `<id>-<version>.tlpx` and `<id>-<version>.release.json` (the catalog entry of this version). An existing
+   release is never replaced; a changed plugin needs a new version in its manifest.
 2. It rebuilds `marketplace.json` from the `release.json` of every plugin release and uploads it to the fixed release
    `plugin-marketplace`. The catalog URL never changes:
    `https://github.com/euzu/tuliprox/releases/download/plugin-marketplace/marketplace.json`.
@@ -132,6 +132,10 @@ The catalog data comes from the manifest: `name`, `description`, `author`, `cate
 folder on GitHub), `min_tuliprox_version`, `api_version` (as `plugin_api`) and the enabled `capabilities`. Every published
 version stays in the catalog with the requirements of that version, so an older Tuliprox still installs the newest
 version it is compatible with. Plugin releases are never marked as the repository's latest release.
+
+A plugin that ships a license at its root (`LICENSE`, `LICENSE.*`, `NOTICE`, `NOTICE.*`, `COPYING`) has those files in
+the `.tlpx`; the host keeps them in the installed package. An AGPL plugin such as `plugins/integrations/matchday`
+depends on this, because the license text must travel with the binary.
 
 `plugins/marketplace.json` in the repository is kept for Tuliprox 3.3.192 and older, whose default source is its raw URL.
 It is not updated by the workflow.

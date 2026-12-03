@@ -25,7 +25,6 @@ pub(crate) fn channel_to_wit(channel: &PluginEpgChannel) -> WitChannel {
     WitChannel { id: channel.id.clone(), names: channel.names.clone(), icon: channel.icon.clone() }
 }
 
-#[cfg(test)]
 pub(crate) fn channel_from_wit(channel: WitChannel) -> PluginEpgChannel {
     PluginEpgChannel { id: channel.id, names: channel.names, icon: channel.icon }
 }
@@ -142,7 +141,7 @@ impl ChannelIds {
         ids
     }
 
-    fn add(&mut self, id: &Arc<str>) {
+    pub(crate) fn add(&mut self, id: &Arc<str>) {
         with_folded_epg_id(id, |folded| {
             if !self.by_folded.contains_key(folded) {
                 self.by_folded.insert(folded.to_string(), Arc::clone(id));

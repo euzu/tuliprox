@@ -2,7 +2,9 @@
 
 #[cfg(feature = "plugins")]
 use super::create_plugin_http_client_no_redirect;
-use crate::model::AppConfig;
+#[cfg(feature = "plugins")]
+use crate::model::{ProcessTargets, SourcesConfig};
+use crate::{api::model::ManualPlaylistUpdateRequest, model::AppConfig};
 use arc_swap::ArcSwapOption;
 use std::sync::Arc;
 use tokio::sync::RwLock;
@@ -175,6 +177,166 @@ fn warn_crash_knob() {
     }
 }
 
+/// The app's `request-playlist-update`: resolve the requested targets against the current sources
+/// and enqueue one manual update.
+#[cfg(feature = "plugins")]
+fn playlist_update_handler(
+    sender: tokio::sync::mpsc::Sender<ManualPlaylistUpdateRequest>,
+    app_config: Arc<AppConfig>,
+) -> tuliprox_plugins::RequestPlaylistUpdate {
+    Arc::new(move |request: tuliprox_plugins::PlaylistUpdateRequest| {
+        let sources = app_config.sources.load_full();
+        enqueue_plugin_playlist_update(&sources, &sender, &request)
+    })
+}
+
+/// Resolve the request against one sources snapshot and enqueue it pinned to that snapshot's scope.
+///
+/// The scope pin makes a config reload between resolution and the run reject the run instead of
+/// updating the targets that now own the resolved ids.
+#[cfg(feature = "plugins")]
+fn enqueue_plugin_playlist_update(
+    sources: &SourcesConfig,
+    sender: &tokio::sync::mpsc::Sender<ManualPlaylistUpdateRequest>,
+    request: &tuliprox_plugins::PlaylistUpdateRequest,
+) -> Result<String, tuliprox_plugins::PlaylistUpdateRequestError> {
+    use crate::api::endpoints::v1_api_playlist::{enqueue_manual_playlist_update, ManualUpdateEnqueueError};
+    let targets = resolve_plugin_update_targets(sources, &request.plugin_id, &request.targets)?;
+    enqueue_manual_playlist_update(sender, Arc::new(targets), None, Some(sources.playlist_update_scope()), false)
+        .map(|run_id| run_id.to_string())
+        .map_err(|error| match error {
+            ManualUpdateEnqueueError::Busy => tuliprox_plugins::PlaylistUpdateRequestError::Busy,
+            ManualUpdateEnqueueError::Unavailable => tuliprox_plugins::PlaylistUpdateRequestError::Unavailable,
+        })
+}
+
+/// Named targets go through the manual-update resolver; an empty list resolves
+/// to the targets bound to this plugin, directly or through an input binding.
+/// Disabled targets and inputs are skipped: a name that resolves only to a
+/// disabled target is reported as unknown.
+#[cfg(feature = "plugins")]
+fn resolve_plugin_update_targets(
+    sources: &SourcesConfig,
+    plugin_id: &str,
+    targets: &[String],
+) -> Result<ProcessTargets, tuliprox_plugins::PlaylistUpdateRequestError> {
+    use crate::api::endpoints::v1_api_playlist::resolve_manual_playlist_update_targets;
+    use shared::model::PlaylistUpdateRequestDto;
+
+    let mut resolved = if targets.is_empty() {
+        managed_binding_targets(sources, plugin_id)?
+    } else {
+        // A disabled target is not updated through a plugin request. The
+        // manual-update resolver accepts it by name, so refuse it here and
+        // report it like a name the config does not know.
+        if let Some(unknown) = targets.iter().find(|name| !has_enabled_target_named(sources, name)) {
+            return Err(tuliprox_plugins::PlaylistUpdateRequestError::UnknownTarget(unknown.clone()));
+        }
+        let request = PlaylistUpdateRequestDto { targets: targets.to_vec(), ..PlaylistUpdateRequestDto::default() };
+        let mut resolved = resolve_manual_playlist_update_targets(sources, &request).map_err(|_| {
+            let unknown = targets.iter().find(|name| !has_target_named(sources, name)).cloned();
+            unknown.map_or(
+                tuliprox_plugins::PlaylistUpdateRequestError::Forbidden,
+                tuliprox_plugins::PlaylistUpdateRequestError::UnknownTarget,
+            )
+        })?;
+        // A name can match an enabled and a disabled target; keep only the enabled ones.
+        resolved.targets.retain(|id| is_enabled_target(sources, *id));
+        resolved.target_names = resolved.targets.iter().filter_map(|id| target_name(sources, *id)).collect();
+        resolved
+    };
+    // Both resolvers list every configured input; a plugin request refreshes only what its targets read.
+    resolved.inputs = inputs_read_by(sources, &resolved.targets);
+    Ok(resolved)
+}
+
+/// Ids of the inputs that the sources of the given targets read.
+#[cfg(feature = "plugins")]
+fn inputs_read_by(sources: &SourcesConfig, target_ids: &[u16]) -> Vec<u16> {
+    let mut ids = Vec::new();
+    for source in &sources.sources {
+        if !source.targets.iter().any(|target| target_ids.contains(&target.id)) {
+            continue;
+        }
+        for name in &source.inputs {
+            if let Some(input) = sources.inputs.iter().find(|input| input.enabled && &input.name == name) {
+                if !ids.contains(&input.id) {
+                    ids.push(input.id);
+                }
+            }
+        }
+    }
+    ids
+}
+
+#[cfg(feature = "plugins")]
+fn has_target_named(sources: &SourcesConfig, name: &str) -> bool {
+    sources.sources.iter().flat_map(|source| &source.targets).any(|target| target.name.eq_ignore_ascii_case(name))
+}
+
+#[cfg(feature = "plugins")]
+fn has_enabled_target_named(sources: &SourcesConfig, name: &str) -> bool {
+    sources
+        .sources
+        .iter()
+        .flat_map(|source| &source.targets)
+        .any(|target| target.enabled && target.name.eq_ignore_ascii_case(name))
+}
+
+#[cfg(feature = "plugins")]
+fn is_enabled_target(sources: &SourcesConfig, id: u16) -> bool {
+    sources.sources.iter().flat_map(|source| &source.targets).any(|target| target.enabled && target.id == id)
+}
+
+#[cfg(feature = "plugins")]
+fn target_name(sources: &SourcesConfig, id: u16) -> Option<String> {
+    sources
+        .sources
+        .iter()
+        .flat_map(|source| &source.targets)
+        .find(|target| target.id == id)
+        .map(|target| target.name.clone())
+}
+
+#[cfg(feature = "plugins")]
+fn managed_binding_targets(
+    sources: &SourcesConfig,
+    plugin_id: &str,
+) -> Result<ProcessTargets, tuliprox_plugins::PlaylistUpdateRequestError> {
+    use std::collections::HashSet;
+    let bound_inputs: HashSet<&str> = sources
+        .inputs
+        .iter()
+        .filter(|input| input.enabled)
+        .filter(|input| input.managed_channels.iter().any(|reference| reference.id() == plugin_id))
+        .map(|input| input.name.as_ref())
+        .collect();
+    let mut target_ids = Vec::new();
+    let mut target_names = Vec::new();
+    for source in &sources.sources {
+        let consumes_bound_input = source.inputs.iter().any(|name| bound_inputs.contains(name.as_ref()));
+        for target in &source.targets {
+            if !target.enabled {
+                continue;
+            }
+            let bound = target.managed_channels.iter().any(|binding| binding.plugin.id() == plugin_id);
+            if (bound || consumes_bound_input) && !target_ids.contains(&target.id) {
+                target_ids.push(target.id);
+                target_names.push(target.name.clone());
+            }
+        }
+    }
+    if target_ids.is_empty() {
+        return Err(tuliprox_plugins::PlaylistUpdateRequestError::Forbidden);
+    }
+    Ok(ProcessTargets {
+        enabled: true,
+        inputs: sources.inputs.iter().map(|input| input.id).collect(),
+        targets: target_ids,
+        target_names,
+    })
+}
+
 /// Load the configured plugins.
 ///
 /// Compiling components is CPU-bound, so it runs on the blocking pool. A
@@ -185,9 +347,15 @@ fn warn_crash_knob() {
 /// kill are recovered ([`tuliprox_plugins::recover_activations`]).
 ///
 /// `resource_cache` is the server's resource cache; the CLI passes `None`, and
-/// `cache-image` then returns `Err`.
+/// `cache-image` then returns `Err`. `manual_update_sender` is the server's
+/// manual playlist update queue; `None` (a CLI run) makes
+/// `request-playlist-update` return `unavailable`.
 #[cfg(feature = "plugins")]
-pub async fn load_plugins(app_config: &AppConfig, resource_cache: Option<&ResourceCacheHandle>) -> AppPlugins {
+pub async fn load_plugins(
+    app_config: &Arc<AppConfig>,
+    resource_cache: Option<&ResourceCacheHandle>,
+    manual_update_sender: Option<tokio::sync::mpsc::Sender<ManualPlaylistUpdateRequest>>,
+) -> AppPlugins {
     let config = app_config.plugins.load_full()?;
     let config = (*config).clone();
     let client = match create_plugin_http_client_no_redirect(app_config) {
@@ -211,6 +379,9 @@ pub async fn load_plugins(app_config: &AppConfig, resource_cache: Option<&Resour
             shared::utils::concat_path(&resource_url, &shared::utils::seal_web_ui_resource_url(&secret, url))
         });
         services = services.with_resource_cache(Arc::clone(cache), seal);
+    }
+    if let Some(sender) = manual_update_sender {
+        services = services.with_request_playlist_update(playlist_update_handler(sender, Arc::clone(app_config)));
     }
     if tuliprox_core::model::marketplace_allow_http() {
         log::warn!(
@@ -249,7 +420,11 @@ pub async fn load_plugins(app_config: &AppConfig, resource_cache: Option<&Resour
 
 #[cfg(not(feature = "plugins"))]
 #[allow(clippy::unused_async, reason = "Same signature as the `plugins` build.")]
-pub async fn load_plugins(_app_config: &AppConfig, _resource_cache: Option<&ResourceCacheHandle>) -> AppPlugins {
+pub async fn load_plugins(
+    _app_config: &Arc<AppConfig>,
+    _resource_cache: Option<&ResourceCacheHandle>,
+    _manual_update_sender: Option<tokio::sync::mpsc::Sender<ManualPlaylistUpdateRequest>>,
+) -> AppPlugins {
     shared::model::NoPlugins
 }
 
@@ -289,10 +464,11 @@ pub async fn reload_plugins(_plugins: &AppPlugins, _app_config: &AppConfig) {}
 /// that was already unsatisfied is logged again and carried over, so a deleted
 /// plugin never blocks an unrelated edit.
 pub async fn load_validated_plugins(
-    app_config: &AppConfig,
+    app_config: &Arc<AppConfig>,
     resource_cache: Option<&ResourceCacheHandle>,
+    manual_update_sender: Option<tokio::sync::mpsc::Sender<ManualPlaylistUpdateRequest>>,
 ) -> AppPlugins {
-    let plugins = load_plugins(app_config, resource_cache).await;
+    let plugins = load_plugins(app_config, resource_cache, manual_update_sender).await;
     report_unsatisfied_plugin_refs(
         &plugins,
         app_config.sources.load().as_ref(),
@@ -540,6 +716,221 @@ mod tests {
     use super::*;
     use shared::model::{PluginHook, PluginHost};
     use tuliprox_core::model::{ConfigSource, ConfigTarget, PluginTargetOutput, SourcesConfig, TargetOutput};
+
+    #[cfg(feature = "plugins")]
+    #[test]
+    fn plugin_update_targets_resolve_names_unknown_names_and_managed_bindings() {
+        use shared::model::{ManagedChannelBinding, ManagedChannelStage, PluginRef};
+
+        let reference = PluginRef::new("sports").expect("plugin id");
+        let bound_input = std::sync::Arc::new(tuliprox_core::model::ConfigInput {
+            id: 7,
+            name: "provider".into(),
+            enabled: true,
+            managed_channels: vec![reference.clone()],
+            ..Default::default()
+        });
+        let mut direct = ConfigTarget::from(&shared::model::ConfigTargetDto::default());
+        direct.id = 1;
+        direct.name = "Direct".into();
+        direct.managed_channels =
+            vec![ManagedChannelBinding { plugin: reference.clone(), stage: ManagedChannelStage::default() }];
+        let mut via_input = ConfigTarget::from(&shared::model::ConfigTargetDto::default());
+        via_input.id = 2;
+        via_input.name = "Via Input".into();
+        let mut unrelated = ConfigTarget::from(&shared::model::ConfigTargetDto::default());
+        unrelated.id = 3;
+        unrelated.name = "Other".into();
+        let sources = SourcesConfig {
+            inputs: vec![bound_input],
+            sources: vec![
+                ConfigSource { inputs: vec!["provider".into()], targets: vec![direct.into(), via_input.into()] },
+                ConfigSource { inputs: vec![], targets: vec![unrelated.into()] },
+            ],
+            ..Default::default()
+        };
+
+        let bound = resolve_plugin_update_targets(&sources, "sports", &[]).expect("managed bindings resolve");
+        assert_eq!(bound.targets, [1, 2], "a target binding and a target consuming a bound input");
+        assert_eq!(bound.target_names, ["Direct", "Via Input"]);
+
+        let named = resolve_plugin_update_targets(&sources, "sports", &["via input".to_string()])
+            .expect("a target name resolves case-insensitively");
+        assert_eq!(named.targets, [2]);
+
+        assert_eq!(
+            resolve_plugin_update_targets(&sources, "sports", &["nope".to_string()]).unwrap_err(),
+            tuliprox_plugins::PlaylistUpdateRequestError::UnknownTarget("nope".to_string())
+        );
+        assert_eq!(
+            resolve_plugin_update_targets(&sources, "absent", &[]).unwrap_err(),
+            tuliprox_plugins::PlaylistUpdateRequestError::Forbidden,
+            "no binding means no update rather than an empty target"
+        );
+    }
+
+    /// One plugin-bound target, one input it reads and one input it does not read.
+    #[cfg(feature = "plugins")]
+    fn plugin_update_sources() -> SourcesConfig {
+        use shared::model::{ManagedChannelBinding, ManagedChannelStage, PluginRef};
+
+        let reference = PluginRef::new("sports").expect("plugin id");
+        let bound_input = std::sync::Arc::new(tuliprox_core::model::ConfigInput {
+            id: 7,
+            name: "provider".into(),
+            enabled: true,
+            managed_channels: vec![reference.clone()],
+            ..Default::default()
+        });
+        let unread_input = std::sync::Arc::new(tuliprox_core::model::ConfigInput {
+            id: 9,
+            name: "other".into(),
+            ..Default::default()
+        });
+        let mut direct = ConfigTarget::from(&shared::model::ConfigTargetDto::default());
+        direct.id = 1;
+        direct.name = "Direct".into();
+        direct.managed_channels =
+            vec![ManagedChannelBinding { plugin: reference, stage: ManagedChannelStage::default() }];
+        SourcesConfig {
+            inputs: vec![bound_input, unread_input],
+            sources: vec![ConfigSource { inputs: vec!["provider".into()], targets: vec![direct.into()] }],
+            ..Default::default()
+        }
+    }
+
+    #[cfg(feature = "plugins")]
+    #[tokio::test]
+    async fn plugin_update_requests_pin_the_scope_and_refresh_only_their_inputs() {
+        use shared::model::PlaylistUpdateScopeDto;
+
+        let sources = plugin_update_sources();
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+        let request = tuliprox_plugins::PlaylistUpdateRequest { plugin_id: "sports".into(), targets: vec![] };
+
+        let run_id = enqueue_plugin_playlist_update(&sources, &sender, &request).expect("binding resolves");
+        let queued = receiver.recv().await.expect("request queued");
+
+        assert_eq!(queued.targets.targets, [1]);
+        assert_eq!(queued.targets.inputs, [7], "only the input the target reads is refreshed");
+        assert_eq!(
+            queued.expected_scope.as_ref().map(PlaylistUpdateScopeDto::revision),
+            Some(sources.playlist_update_scope().revision()),
+            "the run is pinned to the resolved sources snapshot"
+        );
+        assert_eq!(queued.run_id.to_string(), run_id);
+    }
+
+    #[cfg(feature = "plugins")]
+    #[test]
+    fn named_plugin_update_targets_refresh_only_their_inputs() {
+        let sources = plugin_update_sources();
+        let named =
+            resolve_plugin_update_targets(&sources, "sports", &["direct".to_string()]).expect("a target name resolves");
+        assert_eq!(named.targets, [1]);
+        assert_eq!(named.inputs, [7]);
+        assert_eq!(resolve_plugin_update_targets(&sources, "sports", &[]).expect("bindings").inputs, [7]);
+    }
+
+    #[cfg(feature = "plugins")]
+    #[test]
+    fn plugin_update_targets_skip_disabled_inputs_and_targets_and_reject_named_disabled_targets() {
+        use shared::model::{ManagedChannelBinding, ManagedChannelStage, PluginRef};
+
+        let sports = PluginRef::new("sports").expect("plugin id");
+        let only_disabled = PluginRef::new("only-disabled").expect("plugin id");
+
+        let enabled_bound_input = std::sync::Arc::new(tuliprox_core::model::ConfigInput {
+            id: 7,
+            name: "enabled-provider".into(),
+            enabled: true,
+            managed_channels: vec![sports.clone()],
+            ..Default::default()
+        });
+        let disabled_bound_input = std::sync::Arc::new(tuliprox_core::model::ConfigInput {
+            id: 8,
+            name: "disabled-provider".into(),
+            enabled: false,
+            managed_channels: vec![sports.clone(), only_disabled.clone()],
+            ..Default::default()
+        });
+        let disabled_extra_input = std::sync::Arc::new(tuliprox_core::model::ConfigInput {
+            id: 9,
+            name: "disabled-extra".into(),
+            enabled: false,
+            ..Default::default()
+        });
+
+        let mut enabled_direct = ConfigTarget::from(&shared::model::ConfigTargetDto::default());
+        enabled_direct.id = 1;
+        enabled_direct.name = "Enabled Direct".into();
+        enabled_direct.enabled = true;
+        enabled_direct.managed_channels =
+            vec![ManagedChannelBinding { plugin: sports.clone(), stage: ManagedChannelStage::default() }];
+
+        let mut disabled_direct = ConfigTarget::from(&shared::model::ConfigTargetDto::default());
+        disabled_direct.id = 2;
+        disabled_direct.name = "Disabled Direct".into();
+        disabled_direct.enabled = false;
+        disabled_direct.managed_channels = vec![
+            ManagedChannelBinding { plugin: sports, stage: ManagedChannelStage::default() },
+            ManagedChannelBinding { plugin: only_disabled, stage: ManagedChannelStage::default() },
+        ];
+
+        let mut enabled_via_disabled_input = ConfigTarget::from(&shared::model::ConfigTargetDto::default());
+        enabled_via_disabled_input.id = 3;
+        enabled_via_disabled_input.name = "Enabled Via Disabled Input".into();
+        enabled_via_disabled_input.enabled = true;
+
+        let mut disabled_via_enabled_input = ConfigTarget::from(&shared::model::ConfigTargetDto::default());
+        disabled_via_enabled_input.id = 4;
+        disabled_via_enabled_input.name = "Disabled Via Enabled Input".into();
+        disabled_via_enabled_input.enabled = false;
+
+        let sources = SourcesConfig {
+            inputs: vec![enabled_bound_input, disabled_bound_input, disabled_extra_input],
+            sources: vec![
+                ConfigSource {
+                    inputs: vec!["enabled-provider".into(), "disabled-extra".into()],
+                    targets: vec![enabled_direct.into(), disabled_direct.into(), disabled_via_enabled_input.into()],
+                },
+                ConfigSource {
+                    inputs: vec!["disabled-provider".into()],
+                    targets: vec![enabled_via_disabled_input.into()],
+                },
+            ],
+            ..Default::default()
+        };
+
+        let bound = resolve_plugin_update_targets(&sources, "sports", &[]).expect("enabled binding resolves");
+        assert_eq!(bound.targets, [1]);
+        assert_eq!(bound.target_names, ["Enabled Direct"]);
+        assert_eq!(bound.inputs, [7]);
+
+        assert_eq!(
+            resolve_plugin_update_targets(&sources, "only-disabled", &[]).unwrap_err(),
+            tuliprox_plugins::PlaylistUpdateRequestError::Forbidden,
+        );
+
+        assert_eq!(
+            resolve_plugin_update_targets(&sources, "sports", &["Disabled Direct".to_string()]).unwrap_err(),
+            tuliprox_plugins::PlaylistUpdateRequestError::UnknownTarget("Disabled Direct".to_string()),
+        );
+        assert_eq!(
+            resolve_plugin_update_targets(
+                &sources,
+                "sports",
+                &["Enabled Direct".to_string(), "disabled direct".to_string()],
+            )
+            .unwrap_err(),
+            tuliprox_plugins::PlaylistUpdateRequestError::UnknownTarget("disabled direct".to_string()),
+        );
+
+        let named = resolve_plugin_update_targets(&sources, "sports", &["Enabled Direct".to_string()])
+            .expect("enabled named target resolves");
+        assert_eq!(named.targets, [1]);
+        assert_eq!(named.inputs, [7]);
+    }
 
     #[derive(Clone)]
     struct ManagedHost;

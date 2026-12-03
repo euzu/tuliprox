@@ -1,12 +1,14 @@
 use crate::error::{Error, ErrorInfo, ErrorSetInfo};
+use futures::channel::oneshot;
 use gloo_net::http::{Request, RequestBuilder, Response};
 use gloo_storage::{LocalStorage, Storage};
 use log::{error, warn};
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::Value;
 use shared::utils::{bin_deserialize, bin_serialize, CONTENT_TYPE_CBOR, CONTENT_TYPE_JSON};
-use std::{collections::HashMap, sync::OnceLock};
-use web_sys::{window, FormData};
+use std::{cell::RefCell, collections::HashMap, rc::Rc, sync::OnceLock};
+use wasm_bindgen::{closure::Closure, JsCast};
+use web_sys::{window, FormData, ProgressEvent, XmlHttpRequest};
 
 enum RequestMethod {
     Get,
@@ -430,6 +432,119 @@ pub async fn request_post_form(url: &str, form: FormData) -> Result<RawResponse,
     let status = response.status();
     let body = response.text().await.unwrap_or_default();
     Ok(RawResponse { status, body })
+}
+
+struct XhrUploadGuard {
+    xhr: XmlHttpRequest,
+    settled: bool,
+    _on_progress: Closure<dyn FnMut(ProgressEvent)>,
+    _on_load: Closure<dyn FnMut()>,
+    _on_error: Closure<dyn FnMut()>,
+    _on_abort: Closure<dyn FnMut()>,
+}
+
+impl Drop for XhrUploadGuard {
+    fn drop(&mut self) {
+        if let Ok(upload) = self.xhr.upload() {
+            upload.set_onprogress(None);
+        }
+        self.xhr.set_onload(None);
+        self.xhr.set_onerror(None);
+        self.xhr.set_onabort(None);
+        if !self.settled {
+            let _ = self.xhr.abort();
+        }
+    }
+}
+
+/// `POST` a `multipart/form-data` body via `XMLHttpRequest` so the caller receives
+/// live upload byte progress `(loaded_bytes, total_bytes)`.
+///
+/// Like [`request_post_form`], `Content-Type` is intentionally omitted so the
+/// browser computes the multipart boundary.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+pub async fn request_post_form_with_progress<F>(
+    url: &str,
+    form: FormData,
+    extra_headers: Option<&[(String, String)]>,
+    on_progress: F,
+) -> Result<RawResponse, Error>
+where
+    F: Fn(u64, Option<u64>) + 'static,
+{
+    let xhr = XmlHttpRequest::new().map_err(|_| Error::RequestError)?;
+    xhr.open_with_async("POST", url, true).map_err(|_| Error::RequestError)?;
+    xhr.set_request_header("Accept", CONTENT_TYPE_JSON).map_err(|_| Error::RequestError)?;
+    if let Some(token) = get_token() {
+        xhr.set_request_header("Authorization", &format!("Bearer {token}")).map_err(|_| Error::RequestError)?;
+    }
+    if let Some(headers) = extra_headers {
+        for (key, value) in headers {
+            xhr.set_request_header(key, value).map_err(|_| Error::RequestError)?;
+        }
+    }
+
+    let (tx, rx) = oneshot::channel::<Result<RawResponse, Error>>();
+    let sender = Rc::new(RefCell::new(Some(tx)));
+
+    let on_upload_progress = Closure::<dyn FnMut(ProgressEvent)>::new(move |event: ProgressEvent| {
+        let loaded = event.loaded().max(0.0) as u64;
+        let total = (event.length_computable() && event.total() > 0.0).then_some(event.total().max(0.0) as u64);
+        on_progress(loaded, total);
+    });
+    if let Ok(upload) = xhr.upload() {
+        upload.set_onprogress(Some(on_upload_progress.as_ref().unchecked_ref()));
+    }
+
+    let on_load = {
+        let xhr = xhr.clone();
+        let sender = Rc::clone(&sender);
+        Closure::<dyn FnMut()>::new(move || {
+            if let Some(tx) = sender.borrow_mut().take() {
+                let status = xhr.status().unwrap_or(0);
+                let body = xhr.response_text().ok().flatten().unwrap_or_default();
+                let _ = tx.send(Ok(RawResponse { status, body }));
+            }
+        })
+    };
+    let on_error = {
+        let sender = Rc::clone(&sender);
+        Closure::<dyn FnMut()>::new(move || {
+            if let Some(tx) = sender.borrow_mut().take() {
+                let _ = tx.send(Err(Error::RequestError));
+            }
+        })
+    };
+    let on_abort = {
+        let sender = Rc::clone(&sender);
+        Closure::<dyn FnMut()>::new(move || {
+            if let Some(tx) = sender.borrow_mut().take() {
+                let _ = tx.send(Err(Error::RequestError));
+            }
+        })
+    };
+
+    xhr.set_onload(Some(on_load.as_ref().unchecked_ref()));
+    xhr.set_onerror(Some(on_error.as_ref().unchecked_ref()));
+    xhr.set_onabort(Some(on_abort.as_ref().unchecked_ref()));
+
+    let mut guard = XhrUploadGuard {
+        xhr,
+        settled: false,
+        _on_progress: on_upload_progress,
+        _on_load: on_load,
+        _on_error: on_error,
+        _on_abort: on_abort,
+    };
+
+    if guard.xhr.send_with_opt_form_data(Some(&form)).is_err() {
+        guard.settled = true;
+        return Err(Error::RequestError);
+    }
+
+    let result = rx.await.unwrap_or(Err(Error::RequestError));
+    guard.settled = true;
+    result
 }
 
 /// Send `request` with the bearer token and an optional JSON body, and hand

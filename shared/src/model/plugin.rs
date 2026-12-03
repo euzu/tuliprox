@@ -123,14 +123,28 @@ impl PluginHook {
     }
 }
 
+/// Prefix of the host-assigned id of a managed channel: `plugin:<hash>`. The
+/// id is opaque to the pipeline; the plugin owns the channel's identity and its
+/// failover key.
+pub const MANAGED_CHANNEL_ID_PREFIX: &str = "plugin:";
+
 /// An XMLTV channel as `on-epg-loaded` and `match-channel` see it. The id is
 /// compared case-insensitively.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PluginEpgChannel {
     pub id: String,
     /// XMLTV display-names.
     pub names: Vec<String>,
     pub icon: Option<String>,
+}
+
+/// Output of `managed-channel-hooks` / `managed-channel-hooks-v1-1`:
+/// managed playlist items plus optional EPG programmes and guide-only channels.
+#[derive(Debug, Clone, Default)]
+pub struct ManagedChannelsOutput {
+    pub items: Vec<PlaylistItem>,
+    pub programmes: Vec<EpgProgramme>,
+    pub guide_channels: Vec<PluginEpgChannel>,
 }
 
 /// One EPG channel's programmes, handed to `enrich-programmes` and replaced
@@ -529,15 +543,16 @@ pub trait PluginHost: Clone + Send + Sync + 'static {
         async { Ok(()) }
     }
 
-    /// Return managed channels for an input, without modifying provider items.
+    /// Return managed channels (and optional EPG programmes / guide channels) for a binding,
+    /// without modifying provider items.
     /// The host reconciles each owner's snapshot and retains last-good data on failures.
     fn managed_channels(
         &self,
         _plugin: &str,
         _request: &ManagedChannelRequest<'_>,
         _report: &mut PluginRunReport,
-    ) -> impl Future<Output = Result<Vec<PlaylistItem>, PluginAbort>> + Send {
-        async { Ok(Vec::new()) }
+    ) -> impl Future<Output = Result<ManagedChannelsOutput, PluginAbort>> + Send {
+        async { Ok(ManagedChannelsOutput::default()) }
     }
 
     /// `true` when `plugin` is enabled and runs `hook`. Strategy and filter
@@ -812,10 +827,10 @@ impl<P: PluginHost> PluginHost for Option<P> {
         plugin: &str,
         request: &ManagedChannelRequest<'_>,
         report: &mut PluginRunReport,
-    ) -> Result<Vec<PlaylistItem>, PluginAbort> {
+    ) -> Result<ManagedChannelsOutput, PluginAbort> {
         match self {
             Some(host) => host.managed_channels(plugin, request, report).await,
-            None => Ok(Vec::new()),
+            None => Ok(ManagedChannelsOutput::default()),
         }
     }
 

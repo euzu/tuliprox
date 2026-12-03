@@ -329,6 +329,7 @@ fn make_media_server_episode(
 }
 
 mod failover_groups;
+mod generation;
 mod lifecycle;
 mod playlist;
 mod policy;

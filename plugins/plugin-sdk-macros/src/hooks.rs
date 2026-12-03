@@ -38,9 +38,19 @@ pub(crate) fn type_interfaces(interface: &str) -> &'static [&'static str] {
         | "epg-match-hooks"
         | "epg-conflict-hooks"
         | "input-provider" => &["epg-types"],
-        "epg-transform-hooks-v1-1" | "epg-enrich-hooks-v1-1" => &["epg-types", "epg-types-v1-1"],
+        "epg-transform-hooks-v1-1" | "epg-enrich-hooks-v1-1" | "managed-channel-hooks-v1-1" => {
+            &["epg-types", "epg-types-v1-1"]
+        }
         "media-provider-v1-1" => &["media-types-v1-1"],
         "metrics-hooks" | "notification-hooks" => &["status"],
+        _ => &[],
+    }
+}
+
+/// Exported interfaces whose types an export `use`s without exporting them.
+pub(crate) fn export_type_interfaces(interface: &str) -> &'static [&'static str] {
+    match interface {
+        "managed-channel-hooks-v1-1" => &["managed-channel-hooks"],
         _ => &[],
     }
 }
@@ -65,6 +75,7 @@ hook_table! {
         "playlist.after-rename", "playlist.before-map", "playlist.after-map",
     ];
     "SourceHooks", "source-hooks", ["playlist.loaded"];
+    "SourceHooksV1_1", "source-hooks-v1-1", ["playlist.loaded"];
     "SortHooks", "sort-hooks", ["playlist.after-sort"];
     "MetadataHooks", "metadata-hooks", ["playlist.enrich-metadata"];
     "SortKeyHooks", "sort-key-hooks", ["playlist.sort-key"];
@@ -91,6 +102,7 @@ hook_table! {
     "SettingsMigration", "settings-migration", ["settings.migrate"];
     "HttpRoutes", "http-routes", ["http.handle"];
     "ManagedChannelHooks", "managed-channel-hooks", ["playlist.managed-channels"];
+    "ManagedChannelHooksV1_1", "managed-channel-hooks-v1-1", ["playlist.managed-channels"];
 }
 
 /// The primary family that serves a manifest hook id.

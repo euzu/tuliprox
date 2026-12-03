@@ -1,6 +1,7 @@
 use tuliprox_repository::token_revocations::TokenRevocations;
 
-/// Sign-in and token revocation.
+/// Session-scoped security state: the sign-in throttle, the player rpc call windows and token
+/// revocation.
 ///
 /// Subject identities need no state: a principal's `UserId` is derived from
 /// its configured username (`web:<name>` / `api:<name>`).
@@ -15,11 +16,20 @@ pub struct AuthState {
     /// The tokens this server mints are stateless, so nothing could take one
     /// back: a leak stayed valid until it expired.
     pub token_revocations: TokenRevocations,
+    /// Call windows of the player plugin rpc route, per caller and plugin.
+    ///
+    /// Held here rather than in a process-wide static, so the window belongs to
+    /// this server state and dies with it.
+    pub player_rpc_windows: crate::api::model::PlayerRpcWindows,
 }
 
 impl AuthState {
     pub fn new(token_revocations: TokenRevocations) -> Self {
-        Self { login_throttle: crate::auth::LoginThrottle::new(), token_revocations }
+        Self {
+            login_throttle: crate::auth::LoginThrottle::new(),
+            token_revocations,
+            player_rpc_windows: crate::api::model::PlayerRpcWindows::new(),
+        }
     }
 
     /// An empty, unpersisted revocation list.

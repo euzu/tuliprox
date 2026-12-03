@@ -32,7 +32,7 @@ use shared::{
     error::TuliproxError,
     model::{
         PluginFingerprintStats, PluginHook, PluginHookStats, PluginScope, DEFAULT_PLUGINS_BATCH_SIZE,
-        DEFAULT_PLUGIN_PRIORITY, DEFAULT_PLUGIN_SETTINGS_VERSION,
+        DEFAULT_PLUGIN_PRIORITY, DEFAULT_PLUGIN_SETTINGS_VERSION, DEFAULT_SYSTEM_PLUGINS_DIR,
     },
 };
 use std::{
@@ -58,9 +58,9 @@ use tuliprox_plugin_api::{
     bindings::exports::tuliprox::plugin::{
         chno_hooks, dedupe_hooks, epg_enrich_hooks, epg_enrich_hooks_v1_1, epg_load_hooks, epg_match_hooks,
         epg_transform_hooks, epg_transform_hooks_v1_1, event_hooks, filter_hooks, group_merge_hooks, http_routes,
-        input_provider, lifecycle, managed_channel_hooks, media_provider_v1_1, metadata_hooks, metrics_hooks,
-        notification_hooks, output_generator, playlist_hooks, rpc, settings_migration, sort_hooks, sort_key_hooks,
-        source_hooks, stream_hooks, tasks,
+        input_provider, lifecycle, managed_channel_hooks, managed_channel_hooks_v1_1, media_provider_v1_1,
+        metadata_hooks, metrics_hooks, notification_hooks, output_generator, playlist_hooks, rpc, settings_migration,
+        sort_hooks, sort_key_hooks, source_hooks, source_hooks_v1_1, stream_hooks, tasks,
     },
     ABI_VERSION, EXPORT_INTERFACES,
 };
@@ -167,6 +167,18 @@ pub(crate) enum EpgEnrichHooksBinding {
     V1_1(epg_enrich_hooks_v1_1::GuestIndices),
 }
 
+/// Bound `playlist.managed-channels` export: v1-1 when present, else 1.0.
+pub(crate) enum ManagedChannelHooksBinding {
+    V1(managed_channel_hooks::GuestIndices),
+    V1_1(managed_channel_hooks_v1_1::GuestIndices),
+}
+
+/// Bound `playlist.loaded` export: v1-1 when present, else 1.0.
+pub(crate) enum SourceHooksBinding {
+    V1(source_hooks::GuestIndices),
+    V1_1(source_hooks_v1_1::GuestIndices),
+}
+
 /// A plugin that compiled, linked and passed the export check.
 pub(crate) struct LoadedPlugin {
     pub(crate) prepared: PreparedPlugin,
@@ -174,8 +186,8 @@ pub(crate) struct LoadedPlugin {
     pub(crate) lifecycle: lifecycle::GuestIndices,
     /// `Some` when the component exports `playlist-hooks`.
     pub(crate) playlist_hooks: Option<playlist_hooks::GuestIndices>,
-    /// `Some` when the component exports `source-hooks`.
-    pub(crate) source_hooks: Option<source_hooks::GuestIndices>,
+    /// `Some` when the component exports `source-hooks` or `source-hooks-v1-1`.
+    pub(crate) source_hooks: Option<SourceHooksBinding>,
     /// The interfaces, each `Some` when the component exports it.
     pub(crate) sort_hooks: Option<sort_hooks::GuestIndices>,
     pub(crate) sort_key_hooks: Option<sort_key_hooks::GuestIndices>,
@@ -201,7 +213,7 @@ pub(crate) struct LoadedPlugin {
     /// `Some` when the component exports `rpc` (`ui.rpc_exports`).
     pub(crate) rpc: Option<rpc::GuestIndices>,
     pub(crate) http_routes: Option<http_routes::GuestIndices>,
-    pub(crate) managed_channels: Option<managed_channel_hooks::GuestIndices>,
+    pub(crate) managed_channels: Option<ManagedChannelHooksBinding>,
     /// `Some` when the component exports `settings-migration`
     /// (`settings.migrate`); called by the migration step, never by a hook site.
     pub(crate) settings_migration: Option<settings_migration::GuestIndices>,
@@ -527,7 +539,19 @@ enum Verdict {
     Approved,
     /// No pin, but the config entry is `enabled`: pin what is on disk.
     PinNow,
+    /// A bundled plugin replaced its wasm or dropped capabilities without adding any.
+    Repin,
     Pending(String),
+}
+
+enum PinReason {
+    TrustOnFirstUse,
+    BundledRepin { version: String, previous_sha256: String },
+}
+
+struct PinUpdate {
+    pin: ApprovalPin,
+    reason: PinReason,
 }
 
 fn short(sha256: &str) -> &str { sha256.get(..12).unwrap_or(sha256) }
@@ -540,14 +564,16 @@ fn list(names: &[String]) -> String {
     }
 }
 
-/// Approval of a plugin: no pin and an enabled config entry
-/// approves (trust on first use); no pin otherwise waits; a pin that no longer
-/// matches the hash or the capabilities always waits.
+/// Approval of a plugin: no pin and an enabled config entry approves (trust on
+/// first use); no pin otherwise waits; a pin that no longer matches waits,
+/// except a bundled plugin whose capabilities are a subset of the pin, which
+/// re-pins.
 fn decide_approval(
     pin: Option<&ApprovalPin>,
     wasm_sha256: &str,
     capabilities: &[String],
     entry_enabled: bool,
+    bundled: bool,
 ) -> Verdict {
     let Some(pin) = pin else {
         return if entry_enabled {
@@ -556,28 +582,33 @@ fn decide_approval(
             Verdict::Pending(format!("not approved yet; it asks for capabilities: {}", list(capabilities)))
         };
     };
+    let hash_changed = pin.wasm_sha256 != wasm_sha256;
+    let mut approved = pin.capabilities.clone();
+    approved.sort_unstable();
+    let caps_changed = approved.as_slice() != capabilities;
+    if !hash_changed && !caps_changed {
+        return Verdict::Approved;
+    }
+    let caps_added = capabilities.iter().any(|name| !approved.contains(name));
+    if bundled && !caps_added {
+        return Verdict::Repin;
+    }
     let mut changes = Vec::new();
-    if pin.wasm_sha256 != wasm_sha256 {
+    if hash_changed {
         changes.push(format!(
             "{WASM_FILE} changed since it was approved (approved sha256 {}..., now {}...)",
             short(&pin.wasm_sha256),
             short(wasm_sha256)
         ));
     }
-    let mut approved = pin.capabilities.clone();
-    approved.sort_unstable();
-    if approved.as_slice() != capabilities {
+    if caps_changed {
         changes.push(format!(
             "capabilities changed since it was approved (approved: {}; now: {})",
             list(&approved),
             list(capabilities)
         ));
     }
-    if changes.is_empty() {
-        Verdict::Approved
-    } else {
-        Verdict::Pending(changes.join("; "))
-    }
+    Verdict::Pending(changes.join("; "))
 }
 
 /// Enabled, disabled or merely loaded, from the operator's config entry.
@@ -638,10 +669,12 @@ pub(crate) fn check_hooks(hooks: &[HookId], exports: &[String]) -> Result<(), St
     }
 }
 
-const CONFLICTING_EXPORTS: [(&str, &str, &str); 3] = [
+const CONFLICTING_EXPORTS: [(&str, &str, &str); 5] = [
     ("input-provider", "media-provider-v1-1", "input provider"),
     ("epg-transform-hooks", "epg-transform-hooks-v1-1", "epg-transform-hooks"),
     ("epg-enrich-hooks", "epg-enrich-hooks-v1-1", "epg-enrich-hooks"),
+    ("managed-channel-hooks", "managed-channel-hooks-v1-1", "managed-channel-hooks"),
+    ("source-hooks", "source-hooks-v1-1", "source-hooks"),
 ];
 
 /// At most one interface per versioned hook family may be exported (1.0 or v1-1, never both).
@@ -744,11 +777,12 @@ pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
 struct Candidate {
     id: String,
     dir: PathBuf,
+    bundled: bool,
 }
 
 /// Every `<directory>/<id>/` holding a manifest, by id. Loose files, hidden
 /// directories and directories without a manifest are skipped.
-fn discover(directory: &Path) -> io::Result<Vec<Candidate>> {
+fn discover(directory: &Path, bundled: bool) -> io::Result<Vec<Candidate>> {
     let mut candidates = Vec::new();
     for entry in fs::read_dir(directory)? {
         let entry = entry?;
@@ -759,7 +793,7 @@ fn discover(directory: &Path) -> io::Result<Vec<Candidate>> {
         if id.starts_with('.') || !dir.is_dir() || !dir.join(MANIFEST_FILE).is_file() {
             continue;
         }
-        candidates.push(Candidate { id, dir });
+        candidates.push(Candidate { id, dir, bundled });
     }
     candidates.sort_by(|a, b| a.id.cmp(&b.id));
     Ok(candidates)
@@ -823,7 +857,13 @@ fn load(
     let secrets = secret_values(&settings, secret_paths);
     let env = ctx
         .shared
-        .env_for(&record.id, manifest.capabilities, Arc::from(settings_json.as_str()), Arc::from(secrets))
+        .env_for(
+            &record.id,
+            manifest.capabilities,
+            Arc::from(manifest.pipeline_hooks()),
+            Arc::from(settings_json.as_str()),
+            Arc::from(secrets),
+        )
         .map_err(|err| Rejection::invalid(err.message()))?;
 
     let fingerprint =
@@ -866,9 +906,19 @@ fn bind_loaded_plugin(
     } else {
         bind!(epg_enrich_hooks, "epg-enrich-hooks").map(EpgEnrichHooksBinding::V1)
     };
+    let managed_channels = if let Some(v1_1) = bind!(managed_channel_hooks_v1_1, "managed-channel-hooks-v1-1") {
+        Some(ManagedChannelHooksBinding::V1_1(v1_1))
+    } else {
+        bind!(managed_channel_hooks, "managed-channel-hooks").map(ManagedChannelHooksBinding::V1)
+    };
+    let source_hooks = if let Some(v1_1) = bind!(source_hooks_v1_1, "source-hooks-v1-1") {
+        Some(SourceHooksBinding::V1_1(v1_1))
+    } else {
+        bind!(source_hooks, "source-hooks").map(SourceHooksBinding::V1)
+    };
     Ok(LoadedPlugin {
         playlist_hooks: bind!(playlist_hooks, "playlist-hooks"),
-        source_hooks: bind!(source_hooks, "source-hooks"),
+        source_hooks,
         sort_hooks: bind!(sort_hooks, "sort-hooks"),
         sort_key_hooks: bind!(sort_key_hooks, "sort-key-hooks"),
         chno_hooks: bind!(chno_hooks, "chno-hooks"),
@@ -890,7 +940,7 @@ fn bind_loaded_plugin(
         tasks: bind!(tasks, "tasks"),
         rpc: bind!(rpc, "rpc"),
         http_routes: bind!(http_routes, "http-routes"),
-        managed_channels: bind!(managed_channel_hooks, "managed-channel-hooks"),
+        managed_channels,
         settings_migration: bind!(settings_migration, "settings-migration"),
         prepared,
         env,
@@ -903,12 +953,14 @@ fn bind_loaded_plugin(
 }
 
 /// Parse, check, approve and load one plugin directory into `record`. Returns
-/// the pin to write when the config entry approved the plugin just now.
+/// the pin to write when the config entry approved the plugin just now or a
+/// bundled plugin replaced its approved build.
 fn evaluate(
     ctx: &ScanContext<'_>,
     record: &mut PluginRecord,
     entry: Option<&PluginEntry>,
-) -> Result<Option<ApprovalPin>, Rejection> {
+    bundled: bool,
+) -> Result<Option<PinUpdate>, Rejection> {
     let text = fs::read_to_string(record.dir.join(MANIFEST_FILE))
         .map_err(|err| Rejection::invalid(format!("cannot read {MANIFEST_FILE}: {err}")))?;
     let manifest = Arc::new(Manifest::parse(&text, &record.id).map_err(|err| Rejection::invalid(err.message()))?);
@@ -943,15 +995,28 @@ fn evaluate(
     let pinned_hash = wasm_sha256.as_deref().unwrap_or_default();
 
     let capabilities = capability_names(manifest.capabilities);
+    let existing_pin = ctx.approvals.get(&*record.id);
     let pin = match decide_approval(
-        ctx.approvals.get(&*record.id),
+        existing_pin,
         pinned_hash,
         &capabilities,
         ctx.trust_entries && entry.is_some_and(|entry| entry.enabled),
+        bundled,
     ) {
         Verdict::Approved => None,
-        Verdict::PinNow => {
-            Some(ApprovalPin { wasm_sha256: pinned_hash.to_string(), capabilities, mcp: false, origin: None })
+        Verdict::PinNow => Some(PinUpdate {
+            pin: ApprovalPin { wasm_sha256: pinned_hash.to_string(), capabilities, mcp: false, origin: None },
+            reason: PinReason::TrustOnFirstUse,
+        }),
+        Verdict::Repin => {
+            let (previous_sha256, mcp, origin) = existing_pin.map_or_else(
+                || (String::new(), false, None),
+                |old| (old.wasm_sha256.clone(), old.mcp, old.origin.clone()),
+            );
+            Some(PinUpdate {
+                pin: ApprovalPin { wasm_sha256: pinned_hash.to_string(), capabilities, mcp, origin },
+                reason: PinReason::BundledRepin { version: manifest.version.to_string(), previous_sha256 },
+            })
         }
         Verdict::Pending(reason) => return Err(Rejection { state: PluginState::PendingApproval, reason }),
     };
@@ -974,11 +1039,11 @@ pub(crate) fn host_version_problem(manifest: &Manifest) -> Option<String> {
     manifest.requires_newer_host(&host).then(|| format!("it needs tuliprox {minimum} or newer, this is {host}"))
 }
 
-fn build_record(ctx: &ScanContext<'_>, candidate: &Candidate) -> (PluginRecord, Option<ApprovalPin>) {
+fn build_record(ctx: &ScanContext<'_>, candidate: &Candidate) -> (PluginRecord, Option<PinUpdate>) {
     let entry = ctx.config.entry(&candidate.id);
     let priority = entry.map_or(DEFAULT_PLUGIN_PRIORITY, |entry| entry.priority);
     let mut record = PluginRecord::new(&candidate.id, candidate.dir.clone(), priority);
-    match evaluate(ctx, &mut record, entry) {
+    match evaluate(ctx, &mut record, entry, candidate.bundled) {
         Ok(pin) => {
             log::info!("plugin `{}` is {}", record.id, record.state.as_str());
             (record, pin)
@@ -1001,14 +1066,19 @@ struct Scan {
 
 /// Scan `config.directories`. `None` when a directory exists but cannot be
 /// read, so a reload keeps what it had instead of dropping every plugin.
-fn scan(config: &PluginsConfig, runtime: &Runtime, shared: &Shared) -> Option<Scan> {
+fn scan(config: &PluginsConfig, runtime: &Runtime, shared: &Shared, bundled_dir: Option<&Path>) -> Option<Scan> {
     if !config.enabled {
         return Some(Scan { plugins: Vec::new(), kept: HashSet::new() });
     }
+    let search_dirs = config.search_directories();
+    // The bundled directory counts only while it is not the mutable directory installs and uploads go
+    // to: a plugin found there changed like any other installed plugin and needs approval again.
+    let bundled_dir = bundled_dir.filter(|bundled| *bundled != Path::new(&config.directory));
     let mut candidates_map = std::collections::BTreeMap::new();
-    for dir_str in config.search_directories() {
+    for dir_str in search_dirs {
         let directory = Path::new(dir_str);
-        match discover(directory) {
+        let is_bundled = bundled_dir.is_some_and(|bundled| directory == bundled);
+        match discover(directory, is_bundled) {
             Ok(found) => {
                 for candidate in found {
                     candidates_map.insert(candidate.id.clone(), candidate);
@@ -1049,14 +1119,26 @@ fn scan(config: &PluginsConfig, runtime: &Runtime, shared: &Shared) -> Option<Sc
         }
     }
     if !new_pins.is_empty() {
-        for (id, pin) in new_pins {
-            // A config entry is an approval: say what it granted, so
-            // the log shows it the way the install dialog would have.
-            log::warn!(
-                "plugin `{id}` approved by its config entry (trust on first use), capabilities: {}; \
-                 approve through the Plugin Manager to review them first",
-                list(&pin.capabilities)
-            );
+        for (id, PinUpdate { pin, reason }) in new_pins {
+            match reason {
+                PinReason::TrustOnFirstUse => {
+                    // A config entry is an approval: say what it granted, so
+                    // the log shows it the way the install dialog would have.
+                    log::warn!(
+                        "plugin `{id}` approved by its config entry (trust on first use), capabilities: {}; \
+                         approve through the Plugin Manager to review them first",
+                        list(&pin.capabilities)
+                    );
+                }
+                PinReason::BundledRepin { version, previous_sha256 } => {
+                    log::info!(
+                        "plugin `{id}` {version} from the bundled plugins replaced its approved build \
+                         (sha256 {}... -> {}...)",
+                        short(&previous_sha256),
+                        short(&pin.wasm_sha256)
+                    );
+                }
+            }
             approvals.insert(id, pin);
         }
         if let Err(err) = write_approvals(&approvals_file, &approvals) {
@@ -1091,6 +1173,8 @@ pub(crate) struct Registry {
     snapshot: ArcSwap<RegistrySnapshot>,
     runtime: Arc<Runtime>,
     shared: Arc<Shared>,
+    /// The image's bundled plugins directory, if configured.
+    bundled_dir: Option<PathBuf>,
     /// The config of the last scan. Held for the whole of a scan, so scans
     /// (a reload and the watcher's) never overlap.
     config: Mutex<PluginsConfig>,
@@ -1149,10 +1233,20 @@ impl Registry {
     /// Scan `config.directory` and load what is approved. Synchronous and
     /// CPU-bound (compiles components): call it from `spawn_blocking`.
     pub(crate) fn load(config: &PluginsConfig, runtime: &Arc<Runtime>, shared: &Arc<Shared>) -> Self {
+        Self::load_with_bundled_dir(config, runtime, shared, Some(PathBuf::from(DEFAULT_SYSTEM_PLUGINS_DIR)))
+    }
+
+    fn load_with_bundled_dir(
+        config: &PluginsConfig,
+        runtime: &Arc<Runtime>,
+        shared: &Arc<Shared>,
+        bundled_dir: Option<PathBuf>,
+    ) -> Self {
         let registry = Self {
             snapshot: ArcSwap::from_pointee(RegistrySnapshot::default()),
             runtime: Arc::clone(runtime),
             shared: Arc::clone(shared),
+            bundled_dir,
             config: Mutex::new(config.clone()),
             watch: Mutex::new(None),
             generation: tokio::sync::watch::Sender::new(0),
@@ -1252,7 +1346,7 @@ impl Registry {
     }
 
     fn rescan(&self, config: &PluginsConfig) {
-        let Some(scan) = scan(config, &self.runtime, &self.shared) else {
+        let Some(scan) = scan(config, &self.runtime, &self.shared, self.bundled_dir.as_deref()) else {
             return;
         };
         self.runtime.retain_cached(&scan.kept);
@@ -1386,6 +1480,10 @@ mod tests {
 
         fn registry(&self, config: &PluginsConfig) -> Registry { Registry::load(config, &self.runtime, &self.shared) }
 
+        fn registry_with_bundled_dir(&self, config: &PluginsConfig, bundled_dir: &Path) -> Registry {
+            Registry::load_with_bundled_dir(config, &self.runtime, &self.shared, Some(bundled_dir.to_path_buf()))
+        }
+
         fn approvals_file(&self) -> PathBuf { approvals_path(self.data.path()) }
     }
 
@@ -1407,7 +1505,7 @@ mod tests {
         fs::write(dir.path().join("loose-file"), "").unwrap();
         // a manifest without a wasm file is still discovered (and then invalid)
         plugin_dir(dir.path(), "only-manifest", "", None);
-        let ids: Vec<_> = discover(dir.path()).unwrap().into_iter().map(|c| c.id).collect();
+        let ids: Vec<_> = discover(dir.path(), false).unwrap().into_iter().map(|c| c.id).collect();
         assert_eq!(ids, ["a", "b", "only-manifest"]);
     }
 
@@ -1564,9 +1662,9 @@ mod tests {
     fn decide_approval_follows_the_freeze() {
         let caps = vec!["network".to_string(), "storage".to_string()];
         // no pin: an enabled entry approves, anything else waits
-        assert_eq!(decide_approval(None, "abc", &caps, true), Verdict::PinNow);
+        assert_eq!(decide_approval(None, "abc", &caps, true, false), Verdict::PinNow);
         assert!(
-            matches!(decide_approval(None, "abc", &caps, false), Verdict::Pending(reason) if reason.contains("network"))
+            matches!(decide_approval(None, "abc", &caps, false, false), Verdict::Pending(reason) if reason.contains("network"))
         );
         // a matching pin approves, whatever the entry says and however the pin is ordered
         let matching = ApprovalPin {
@@ -1575,18 +1673,250 @@ mod tests {
             mcp: false,
             origin: None,
         };
-        assert_eq!(decide_approval(Some(&matching), "abc", &caps, false), Verdict::Approved);
-        assert_eq!(decide_approval(Some(&matching), "abc", &caps, true), Verdict::Approved);
+        assert_eq!(decide_approval(Some(&matching), "abc", &caps, false, false), Verdict::Approved);
+        assert_eq!(decide_approval(Some(&matching), "abc", &caps, true, false), Verdict::Approved);
         // a changed hash or capability set always waits, even for an enabled entry
         assert!(
-            matches!(decide_approval(Some(&matching), "def", &caps, true), Verdict::Pending(r) if r.contains("changed"))
+            matches!(decide_approval(Some(&matching), "def", &caps, true, false), Verdict::Pending(r) if r.contains("changed"))
         );
         let fewer = vec!["network".to_string()];
         assert!(
-            matches!(decide_approval(Some(&matching), "abc", &fewer, true), Verdict::Pending(r) if r.contains("capabilities"))
+            matches!(decide_approval(Some(&matching), "abc", &fewer, true, false), Verdict::Pending(r) if r.contains("capabilities"))
         );
-        let both = decide_approval(Some(&matching), "def", &fewer, true);
+        let both = decide_approval(Some(&matching), "def", &fewer, true, false);
         assert!(matches!(both, Verdict::Pending(r) if r.contains("plugin.wasm") && r.contains("capabilities")));
+    }
+
+    #[test]
+    fn decide_approval_bundled_matrix() {
+        let caps = vec!["network".to_string(), "storage".to_string()];
+        let fewer = vec!["network".to_string()];
+        let added = vec!["epg_write".to_string(), "network".to_string(), "storage".to_string()];
+        let old_hash = "111111111111aaaa";
+        let new_hash = "222222222222bbbb";
+        let pinned = ApprovalPin {
+            wasm_sha256: old_hash.into(),
+            capabilities: vec!["storage".into(), "network".into()],
+            mcp: true,
+            origin: None,
+        };
+
+        // bundled + hash equal + same caps -> Approved (no write)
+        assert_eq!(decide_approval(Some(&pinned), old_hash, &caps, false, true), Verdict::Approved);
+        // bundled + hash changed + same caps -> Repin
+        assert_eq!(decide_approval(Some(&pinned), new_hash, &caps, false, true), Verdict::Repin);
+        // bundled + hash changed + fewer caps -> Repin
+        assert_eq!(decide_approval(Some(&pinned), new_hash, &fewer, false, true), Verdict::Repin);
+        // bundled + hash changed + empty caps -> Repin
+        assert_eq!(decide_approval(Some(&pinned), new_hash, &[], false, true), Verdict::Repin);
+        // bundled + hash changed + added cap -> Pending with both hash and capability changes listed
+        assert_eq!(
+            decide_approval(Some(&pinned), new_hash, &added, true, true),
+            Verdict::Pending(
+                "plugin.wasm changed since it was approved (approved sha256 111111111111..., now 222222222222...); \
+                 capabilities changed since it was approved (approved: network, storage; now: epg_write, network, storage)"
+                    .to_string()
+            )
+        );
+        // bundled + hash same + fewer caps -> Repin
+        assert_eq!(decide_approval(Some(&pinned), old_hash, &fewer, false, true), Verdict::Repin);
+        // bundled + UI-only (empty hash) + fewer caps -> Repin
+        let ui_only = ApprovalPin { wasm_sha256: String::new(), capabilities: caps.clone(), mcp: false, origin: None };
+        assert_eq!(decide_approval(Some(&ui_only), "", &fewer, false, true), Verdict::Repin);
+        // not bundled + hash changed + same caps -> Pending
+        assert_eq!(
+            decide_approval(Some(&pinned), new_hash, &caps, true, false),
+            Verdict::Pending(
+                "plugin.wasm changed since it was approved (approved sha256 111111111111..., now 222222222222...)"
+                    .to_string()
+            )
+        );
+        // bundled + no pin + entry enabled -> PinNow
+        assert_eq!(decide_approval(None, new_hash, &caps, true, true), Verdict::PinNow);
+        // bundled + no pin + not enabled -> Pending
+        assert_eq!(
+            decide_approval(None, new_hash, &caps, false, true),
+            Verdict::Pending("not approved yet; it asks for capabilities: network, storage".to_string())
+        );
+    }
+
+    /// Minimal valid WebAssembly component exporting `tuliprox:plugin/lifecycle@1.0.0`
+    /// (`init: func(settings: string) -> result<_, string>`), so `load` compiles
+    /// and binds it without needing a prebuilt fixture. A re-pin is written only
+    /// when the plugin then loads, like a trust-on-first-use pin.
+    fn minimal_lifecycle_component() -> Vec<u8> {
+        fn section(id: u8, body: &[u8]) -> Vec<u8> {
+            let mut out = Vec::with_capacity(2 + body.len());
+            out.push(id);
+            let mut len = body.len();
+            loop {
+                let mut byte = u8::try_from(len & 0x7f).unwrap();
+                len >>= 7;
+                if len != 0 {
+                    byte |= 0x80;
+                }
+                out.push(byte);
+                if len == 0 {
+                    break;
+                }
+            }
+            out.extend_from_slice(body);
+            out
+        }
+
+        let mut core = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+        // type section: (i32, i32) -> i32 and (i32, i32, i32, i32) -> i32
+        core.extend(section(
+            0x01,
+            &[0x02, 0x60, 0x02, 0x7f, 0x7f, 0x01, 0x7f, 0x60, 0x04, 0x7f, 0x7f, 0x7f, 0x7f, 0x01, 0x7f],
+        ));
+        core.extend(section(0x03, &[0x02, 0x00, 0x01]));
+        core.extend(section(0x05, &[0x01, 0x00, 0x01]));
+        let mut exports = vec![0x03];
+        for (name, kind, idx) in [("memory", 0x02u8, 0x00u8), ("init", 0x00, 0x00), ("cabi_realloc", 0x00, 0x01)] {
+            exports.push(u8::try_from(name.len()).unwrap());
+            exports.extend_from_slice(name.as_bytes());
+            exports.push(kind);
+            exports.push(idx);
+        }
+        core.extend(section(0x07, &exports));
+        core.extend(section(0x0a, &[0x02, 0x04, 0x00, 0x41, 0x00, 0x0b, 0x04, 0x00, 0x41, 0x00, 0x0b]));
+
+        let mut comp = vec![0x00, 0x61, 0x73, 0x6d, 0x0d, 0x00, 0x01, 0x00];
+        comp.extend(section(0x01, &core));
+        // instantiate core module 0
+        comp.extend(section(0x02, &[0x01, 0x00, 0x00, 0x00]));
+        // alias core exports: memory 0, cabi_realloc (func 0), init (func 1)
+        let mut aliases = vec![0x03];
+        for (sort, name) in [(0x02u8, "memory"), (0x00, "cabi_realloc"), (0x00, "init")] {
+            aliases.extend_from_slice(&[0x00, sort, 0x01, 0x00, u8::try_from(name.len()).unwrap()]);
+            aliases.extend_from_slice(name.as_bytes());
+        }
+        comp.extend(section(0x06, &aliases));
+        // type 0: result<_, string>; type 1: func(settings: string) -> type 0
+        let mut types = vec![0x02, 0x6a, 0x00, 0x01, 0x73, 0x40, 0x01, 0x08];
+        types.extend_from_slice(b"settings");
+        types.extend_from_slice(&[0x73, 0x00, 0x00]);
+        comp.extend(section(0x07, &types));
+        // canon lift core func 1 (utf8, memory 0, realloc 0) as type 1
+        comp.extend(section(0x08, &[0x01, 0x00, 0x00, 0x01, 0x03, 0x00, 0x03, 0x00, 0x04, 0x00, 0x01]));
+        // component instance 0 exporting func 0 as "init"
+        let mut inst = vec![0x01, 0x01, 0x01, 0x00, 0x04];
+        inst.extend_from_slice(b"init");
+        inst.extend_from_slice(&[0x01, 0x00]);
+        comp.extend(section(0x05, &inst));
+        // component export "tuliprox:plugin/lifecycle@1.0.0" -> instance 0
+        let iface = interface_name("lifecycle");
+        let mut comp_export = vec![0x01, 0x00, u8::try_from(iface.len()).unwrap()];
+        comp_export.extend_from_slice(iface.as_bytes());
+        comp_export.extend_from_slice(&[0x05, 0x00, 0x00]);
+        comp.extend(section(0x0b, &comp_export));
+        comp
+    }
+
+    #[test]
+    fn bundled_plugin_repins_on_wasm_replacement_while_user_and_override_go_pending() {
+        let fixture = Fixture::new();
+        let bundled_dir = tempfile::tempdir().unwrap();
+        let user_dir = tempfile::tempdir().unwrap();
+        let component_v1 = minimal_lifecycle_component();
+        let mut component_v2 = component_v1.clone();
+        // Append an empty custom section: valid component with a different sha256.
+        component_v2.extend_from_slice(&[0x00, 0x03, 0x01, b'x', 0x00]);
+        let (wasm_v1, wasm_v2) = (component_v1.as_slice(), component_v2.as_slice());
+
+        let manifest_for = |id: &str, version: &str| {
+            format!("id: {id}\nname: Demo\nversion: {version}\napi_version: 1\ncapabilities:\n  storage: true\n")
+        };
+        plugin_dir(bundled_dir.path(), "bundled-demo", &manifest_for("bundled-demo", "0.1.0"), Some(wasm_v1));
+        plugin_dir(user_dir.path(), "user-demo", &manifest_for("user-demo", "0.1.0"), Some(wasm_v1));
+        plugin_dir(bundled_dir.path(), "override-demo", &manifest_for("override-demo", "0.1.0"), Some(wasm_v1));
+        plugin_dir(user_dir.path(), "override-demo", &manifest_for("override-demo", "0.1.0"), Some(wasm_v1));
+
+        let origin = shared::model::PluginOriginDto { source: "official".to_string(), version: "0.1.0".to_string() };
+        let mut bundled_pin = pin(wasm_v1, &["storage"]);
+        bundled_pin.mcp = true;
+        bundled_pin.origin = Some(origin.clone());
+        let mut user_pin = pin(wasm_v1, &["storage"]);
+        user_pin.mcp = true;
+        let override_pin = pin(wasm_v1, &["storage"]);
+
+        let mut pins = Approvals::new();
+        pins.insert("bundled-demo".into(), bundled_pin);
+        pins.insert("user-demo".into(), user_pin.clone());
+        pins.insert("override-demo".into(), override_pin.clone());
+        write_approvals(&fixture.approvals_file(), &pins).unwrap();
+
+        let cfg = PluginsConfig {
+            enabled: true,
+            directory: user_dir.path().to_string_lossy().to_string(),
+            directories: vec![
+                bundled_dir.path().to_string_lossy().to_string(),
+                user_dir.path().to_string_lossy().to_string(),
+            ],
+            plugins: vec![
+                entry("bundled-demo", true, 100),
+                entry("user-demo", true, 100),
+                entry("override-demo", true, 100),
+            ],
+            ..PluginsConfig::default()
+        };
+
+        let registry = fixture.registry_with_bundled_dir(&cfg, bundled_dir.path());
+        assert_eq!(record_of(&registry, "bundled-demo").state(), PluginState::Enabled);
+        assert_eq!(record_of(&registry, "user-demo").state(), PluginState::Enabled);
+        assert_eq!(record_of(&registry, "override-demo").state(), PluginState::Enabled);
+
+        fs::write(bundled_dir.path().join("bundled-demo").join(WASM_FILE), wasm_v2).unwrap();
+        fs::write(user_dir.path().join("user-demo").join(WASM_FILE), wasm_v2).unwrap();
+        fs::write(user_dir.path().join("override-demo").join(WASM_FILE), wasm_v2).unwrap();
+        registry.reload(&cfg);
+
+        assert_eq!(record_of(&registry, "bundled-demo").state(), PluginState::Enabled);
+        assert_eq!(record_of(&registry, "user-demo").state(), PluginState::PendingApproval);
+        assert_eq!(record_of(&registry, "override-demo").state(), PluginState::PendingApproval);
+
+        let updated = read_approvals(&fixture.approvals_file());
+        let mut expected_bundled_pin = pin(wasm_v2, &["storage"]);
+        expected_bundled_pin.mcp = true;
+        expected_bundled_pin.origin = Some(origin);
+        assert_eq!(updated["bundled-demo"], expected_bundled_pin);
+        assert_eq!(updated["user-demo"], user_pin);
+        assert_eq!(updated["override-demo"], override_pin);
+    }
+
+    #[test]
+    fn a_changed_wasm_in_the_mutable_bundled_directory_goes_pending() {
+        let fixture = Fixture::new();
+        // The operator configured the image's bundled directory as the mutable plugins directory, so
+        // installs and uploads land in it. What is found there changed like any installed plugin.
+        let directory = tempfile::tempdir().unwrap();
+        let component_v1 = minimal_lifecycle_component();
+        let mut component_v2 = component_v1.clone();
+        component_v2.extend_from_slice(&[0x00, 0x03, 0x01, b'x', 0x00]);
+        let text =
+            concat!("id: installed\nname: Demo\nversion: 0.1.0\napi_version: 1\n", "capabilities:\n  storage: true\n");
+        plugin_dir(directory.path(), "installed", text, Some(component_v1.as_slice()));
+        let mut pins = Approvals::new();
+        pins.insert("installed".into(), pin(component_v1.as_slice(), &["storage"]));
+        write_approvals(&fixture.approvals_file(), &pins).unwrap();
+
+        let cfg = PluginsConfig {
+            enabled: true,
+            directory: directory.path().to_string_lossy().to_string(),
+            directories: vec![directory.path().to_string_lossy().to_string()],
+            plugins: vec![entry("installed", true, 100)],
+            ..PluginsConfig::default()
+        };
+
+        let registry = fixture.registry_with_bundled_dir(&cfg, directory.path());
+        assert_eq!(record_of(&registry, "installed").state(), PluginState::Enabled);
+
+        fs::write(directory.path().join("installed").join(WASM_FILE), &component_v2).unwrap();
+        registry.reload(&cfg);
+
+        assert_eq!(record_of(&registry, "installed").state(), PluginState::PendingApproval);
+        assert_eq!(read_approvals(&fixture.approvals_file())["installed"], pin(component_v1.as_slice(), &["storage"]));
     }
 
     #[test]
@@ -1936,6 +2266,29 @@ mod tests {
         assert_eq!(
             check_conflicting_exports(&[en_v1, en_v1_1]).unwrap_err(),
             "component exports both `epg-enrich-hooks` and `epg-enrich-hooks-v1-1`; at most one epg-enrich-hooks interface is allowed"
+        );
+
+        assert_eq!(
+            check_hooks(&[HookId::PlaylistManagedChannels], &exports(&["lifecycle", "managed-channel-hooks-v1-1"])),
+            Ok(())
+        );
+        let mc_v1 = interface_name("managed-channel-hooks");
+        let mc_v1_1 = interface_name("managed-channel-hooks-v1-1");
+        assert!(check_conflicting_exports(std::slice::from_ref(&mc_v1)).is_ok());
+        assert!(check_conflicting_exports(std::slice::from_ref(&mc_v1_1)).is_ok());
+        assert_eq!(
+            check_conflicting_exports(&[mc_v1, mc_v1_1]).unwrap_err(),
+            "component exports both `managed-channel-hooks` and `managed-channel-hooks-v1-1`; at most one managed-channel-hooks interface is allowed"
+        );
+
+        assert_eq!(check_hooks(&[HookId::PlaylistLoaded], &exports(&["lifecycle", "source-hooks-v1-1"])), Ok(()));
+        let src_v1 = interface_name("source-hooks");
+        let src_v1_1 = interface_name("source-hooks-v1-1");
+        assert!(check_conflicting_exports(std::slice::from_ref(&src_v1)).is_ok());
+        assert!(check_conflicting_exports(std::slice::from_ref(&src_v1_1)).is_ok());
+        assert_eq!(
+            check_conflicting_exports(&[src_v1, src_v1_1]).unwrap_err(),
+            "component exports both `source-hooks` and `source-hooks-v1-1`; at most one source-hooks interface is allowed"
         );
     }
 

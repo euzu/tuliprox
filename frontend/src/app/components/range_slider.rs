@@ -35,6 +35,77 @@ where
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct NormalizedNumericRange {
+    min: f64,
+    max: f64,
+    value: f64,
+    fill_percent: f64,
+}
+
+fn normalize_numeric_range(min: f64, max: f64, value: f64) -> NormalizedNumericRange {
+    let (min, max) = if min <= max { (min, max) } else { (max, min) };
+    let value = if value.is_finite() { value.clamp(min, max) } else { min };
+    let span = max - min;
+    let fill_percent = if span > 0.0 && span.is_finite() { ((value - min) / span) * 100.0 } else { 0.0 };
+    NormalizedNumericRange { min, max, value, fill_percent }
+}
+
+fn parse_numeric_slider_value(raw: &str, min: f64, max: f64, integer: bool) -> Option<f64> {
+    let parsed = raw.parse::<f64>().ok().filter(|v| v.is_finite())?;
+    let clamped = parsed.clamp(min, max);
+    Some(if integer { clamped.round() } else { clamped })
+}
+
+struct SliderRenderSpec<'a> {
+    name: AttrValue,
+    field_id: Option<String>,
+    min: String,
+    max: String,
+    step: String,
+    value: String,
+    fill_css: String,
+    disabled: bool,
+    oninput: Callback<InputEvent>,
+    on_value_blur: &'a Callback<FocusEvent>,
+}
+
+fn render_range_slider_inputs(spec: SliderRenderSpec<'_>) -> Html {
+    let value_label = format!("{} value", spec.name.as_str());
+    let disabled = spec.disabled;
+    html! {
+        <div class={classes!("tp__range-slider", disabled.then_some("tp__range-slider--disabled"))}>
+            <input
+                class="tp__range-slider__range"
+                id={spec.field_id}
+                type="range"
+                name={spec.name}
+                min={spec.min.clone()}
+                max={spec.max.clone()}
+                step={spec.step.clone()}
+                value={spec.value.clone()}
+                style={spec.fill_css}
+                disabled={disabled}
+                aria-readonly={disabled.to_string()}
+                oninput={spec.oninput.clone()}
+            />
+            <input
+                class="tp__range-slider__value"
+                type="number"
+                min={spec.min}
+                max={spec.max}
+                step={spec.step}
+                value={spec.value}
+                disabled={disabled}
+                aria-label={value_label}
+                aria-readonly={disabled.to_string()}
+                oninput={spec.oninput}
+                onblur={spec.on_value_blur.clone()}
+            />
+        </div>
+    }
+}
+
 #[derive(Properties, Clone, PartialEq)]
 pub struct RangeSliderProps {
     pub name: AttrValue,
@@ -53,7 +124,6 @@ pub struct RangeSliderProps {
 pub fn RangeSlider(props: &RangeSliderProps) -> Html {
     let range = normalize_range(props.min, props.max, props.value);
     let value = range.value.to_string();
-    let value_label = format!("{} value", props.name.as_str());
     let slider_style = format!("--tp-range-slider-fill: {}%;", range.fill_percent);
     let disabled = props.disabled;
     let on_change = props.on_change.clone();
@@ -76,35 +146,80 @@ pub fn RangeSlider(props: &RangeSliderProps) -> Html {
         })
     };
 
-    html! {
-        <div class={classes!("tp__range-slider", disabled.then_some("tp__range-slider--disabled"))}>
-            <input
-                class="tp__range-slider__range"
-                type="range"
-                name={props.name.clone()}
-                min={range.min.to_string()}
-                max={range.max.to_string()}
-                value={value.clone()}
-                style={slider_style}
-                disabled={disabled}
-                aria-readonly={disabled.to_string()}
-                oninput={oninput.clone()}
-            />
-            <input
-                class="tp__range-slider__value"
-                type="number"
-                min={range.min.to_string()}
-                max={range.max.to_string()}
-                step="1"
-                value={value}
-                disabled={disabled}
-                aria-label={value_label}
-                aria-readonly={disabled.to_string()}
-                oninput={oninput}
-                onblur={on_value_blur}
-            />
-        </div>
-    }
+    render_range_slider_inputs(SliderRenderSpec {
+        name: props.name.clone(),
+        field_id: None,
+        min: range.min.to_string(),
+        max: range.max.to_string(),
+        step: "1".to_owned(),
+        value,
+        fill_css: slider_style,
+        disabled,
+        oninput,
+        on_value_blur: &on_value_blur,
+    })
+}
+
+#[derive(Properties, Clone, PartialEq)]
+pub struct NumericRangeSliderProps {
+    pub name: AttrValue,
+    #[prop_or_default]
+    pub field_id: Option<String>,
+    pub value: f64,
+    pub min: f64,
+    pub max: f64,
+    #[prop_or_default]
+    pub step: Option<f64>,
+    #[prop_or(false)]
+    pub integer: bool,
+    #[prop_or(false)]
+    pub disabled: bool,
+    pub on_change: Callback<f64>,
+}
+
+/// Bounded floating-point or integer range input with an editable numeric box and visual fill level.
+#[component]
+pub fn NumericRangeSlider(props: &NumericRangeSliderProps) -> Html {
+    let range = normalize_numeric_range(props.min, props.max, props.value);
+    let value = if props.integer { format!("{}", range.value.round() as i64) } else { format!("{}", range.value) };
+    let slider_style = format!("--tp-range-slider-fill: {:.2}%;", range.fill_percent);
+    let disabled = props.disabled;
+    let integer = props.integer;
+    let on_change = props.on_change.clone();
+    let oninput = Callback::from(move |event: InputEvent| {
+        if disabled {
+            return;
+        }
+        let input: HtmlInputElement = event.target_unchecked_into();
+        if let Some(parsed) = parse_numeric_slider_value(&input.value(), range.min, range.max, integer) {
+            on_change.emit(parsed);
+        }
+    });
+    let on_value_blur = {
+        let value = value.clone();
+        Callback::from(move |event: FocusEvent| {
+            let input: HtmlInputElement = event.target_unchecked_into();
+            input.set_value(&value);
+        })
+    };
+    let step = match props.step {
+        Some(step) if step > 0.0 => step.to_string(),
+        _ if props.integer => "1".to_owned(),
+        _ => "any".to_owned(),
+    };
+
+    render_range_slider_inputs(SliderRenderSpec {
+        name: props.name.clone(),
+        field_id: props.field_id.clone(),
+        min: range.min.to_string(),
+        max: range.max.to_string(),
+        step,
+        value,
+        fill_css: slider_style,
+        disabled,
+        oninput,
+        on_value_blur: &on_value_blur,
+    })
 }
 
 #[cfg(test)]
@@ -158,5 +273,18 @@ mod tests {
         emitted.set(None);
         emit_slider_value(true, range, || panic!("disabled slider must not read the event value"), &callback);
         assert_eq!(emitted.get(), None);
+    }
+
+    #[test]
+    fn numeric_range_normalization_and_parsing_respect_bounds_and_integer_mode() {
+        let range = super::normalize_numeric_range(10.0, 2.0, 6.0);
+        assert_eq!(range.min, 2.0);
+        assert_eq!(range.max, 10.0);
+        assert_eq!(range.value, 6.0);
+        assert!((range.fill_percent - 50.0).abs() < f64::EPSILON);
+
+        assert_eq!(super::parse_numeric_slider_value("5.6", 0.0, 10.0, true), Some(6.0));
+        assert_eq!(super::parse_numeric_slider_value("12.5", 0.0, 10.0, false), Some(10.0));
+        assert_eq!(super::parse_numeric_slider_value("NaN", 0.0, 10.0, false), None);
     }
 }

@@ -772,6 +772,7 @@
       "PLAYER_MAX_FREE_SHARED_JOINS": "Maximum number of free shared joins at the same time. Default: 1. `0` is not allowed.\n\nInherit = take the value from the plan; without a plan, the built-in default applies.",
       "PLAYER_WATCH_PROGRESS": "Allows the player to store and resume the playback position of movies and episodes.\n\nInherit = take the value from the plan; without a plan, the built-in default applies.",
       "PLAYER_EVENT_STREAM": "Allows the personal event stream (WebSocket) that reports stream, failover and recording changes to the player.\n\nInherit = take the value from the plan; without a plan, the built-in default applies.",
+      "PLAYER_PLUGIN_RPC": "Allows the player to call the plugin functions offered to players (for example sports events with their channels).\n\nInherit = take the value from the plan; without a plan, the built-in default applies.",
       "PLAYER_VESPER_SYNC": "Allows the player to store and synchronize end-to-end encrypted VesperTV sync data across devices.\n\nInherit = take the value from the plan; without a plan, the built-in default applies."
     },
     "USER_PLAN": {
@@ -793,6 +794,7 @@
       "MAX_FREE_SHARED_JOINS": "Maximum number of free shared joins at the same time. Default: 1. `0` is not allowed.\n\nUsers of this plan without an own value inherit this setting.",
       "WATCH_PROGRESS": "Allows the player to store and resume the playback position of movies and episodes.\n\nUsers of this plan without an own value inherit this setting.",
       "EVENT_STREAM": "Allows the personal event stream (WebSocket) that reports stream, failover and recording changes to the player.\n\nUsers of this plan without an own value inherit this setting.",
+      "PLUGIN_RPC": "Allows the player to call plugin functions that are offered to players of this plan.\n\nUsers of this plan without an own value inherit this setting.",
       "VESPER_SYNC": "Allows the player to store and synchronize end-to-end encrypted VesperTV sync data across devices.\n\nUsers of this plan without an own value inherit this setting."
     },
     "RATE_LIMIT_CONFIG": {
@@ -835,7 +837,9 @@
     "SCHEDULES_CONFIG": {
       "SCHEDULE": "Standard cron expression defining when the task runs (e.g. '0 0 8 * * * *').",
       "TARGETS": "List of target playlists to update during a scheduled PlaylistUpdate task.",
-      "TYPE": "The type of task to perform at the scheduled time (e.g. PlaylistUpdate, LibraryScan)."
+      "TYPE": "The type of task to perform at the scheduled time (e.g. PlaylistUpdate, LibraryScan).",
+      "PLUGIN": "Installed plugin that owns the scheduled task.",
+      "PLUGIN_TASK": "Declared task from the selected plugin manifest to execute on schedule."
     },
     "STAGED_INPUT": {
       "HEADERS": "Custom HTTP headers sent when retrieving this staged configuration.",
@@ -1940,6 +1944,7 @@
     "MAX_RECORDING_RULES": "Max recording rules",
     "WATCH_PROGRESS": "Watch progress",
     "EVENT_STREAM": "Event stream",
+    "PLUGIN_RPC": "Plugin functions",
     "VESPER_SYNC": "Vesper sync",
     "PLAYER_RECORDING_QUOTA": "Recording quota",
     "INHERIT": "Inherit from plan",
@@ -2035,6 +2040,8 @@
     "RELEASES": "Releases",
     "CREDITS": "Credits",
     "CREDITS_CONTENT": "Attributions and third-party notices",
+    "CREDITS_MATCHDAY": "The Matchday plugin is a port of Teamarr and is licensed AGPL-3.0-only.",
+    "CREDITS_MATCHDAY_SOURCE": "Matchday source",
     "REMOVE_DUPLICATES": "Remove duplicates",
     "CLEAR_INVALID_EPG_IDS": "Clear invalid EPG IDs",
     "RENAME": "Rename",
@@ -2624,6 +2631,7 @@
     "PLUGIN_RPC_EXPORTS": "Callable functions",
     "PLUGIN_RPC_READ": "Read",
     "PLUGIN_RPC_WRITE": "Write",
+    "PLUGIN_RPC_AUDIENCE_PLAYER": "player method",
     "PLUGIN_SECRETS": "Secret settings",
     "PLUGIN_REPLACES": "Replaces installed version",
     "PLUGIN_AUTHOR": "Author",
@@ -2778,7 +2786,20 @@
     "PLAYER_TOOLS": "Player tools",
     "PLAYER_TOOLS_OFF": "Off",
     "PLAYER_TOOLS_READ": "Read-only",
-    "PLAYER_TOOLS_WRITE": "Read & Write"
+    "PLAYER_TOOLS_WRITE": "Read & Write",
+    "PLUGIN_SCHEMA_ADD_ITEM": "Add item",
+    "PLUGIN_SCHEMA_ADD_ENTRY": "Add",
+    "PLUGIN_SCHEMA_EMPTY_LIST": "No items added yet.",
+    "PLUGIN_TASK": "Plugin task",
+    "PLUGIN_TASK_RUN": "Run now",
+    "PLUGIN_SELECT_FILE": "Choose file",
+    "PLUGIN_NO_FILE_SELECTED": "No file selected",
+    "PLUGIN_IMPORT_STEP_UPLOAD": "Upload",
+    "PLUGIN_IMPORT_STEP_DOWNLOAD": "Download",
+    "PLUGIN_IMPORT_STEP_VALIDATE": "Validate",
+    "PLUGIN_IMPORT_STEP_COMPILE": "Compile",
+    "PLUGIN_IMPORT_STEP_INSTALL": "Install",
+    "PLUGIN_IMPORT_STEP_RELOAD": "Reload"
   },
   "MESSAGES": {
     "CLIPBOARD_NOT_SUPPORTED": "Clipboard not supported.\nYour browser or current context does not allow clipboard access.\nPlease use HTTPS or localhost.",
@@ -3190,7 +3211,21 @@
     "PLUGIN_BOOT_REPORT_LOAD_FAILED": "Could not load the boot report:",
     "PLUGIN_BOOT_BUDGET_EXCEEDED": "The run stopped at its budget; unfinished plugins will be retried at the next boot.",
     "PLUGIN_BOOT_RECOVERED_HINT": "These plugins were restored to their previous version at startup.",
-    "PLUGIN_UPDATES_DISABLED": "The plugin system is not enabled. Add a `plugins:` section to config.yml to use updates."
+    "PLUGIN_UPDATES_DISABLED": "The plugin system is not enabled. Add a `plugins:` section to config.yml to use updates.",
+    "PLUGIN_SCHEMA_INVALID_JSON_OBJECT": "Enter a valid JSON object.",
+    "PLUGIN_TASK_RAN": "Task finished",
+    "PLUGIN_TASK_FAILED": "Task failed",
+    "PLUGIN_TASK_NOT_SET": "Select both a plugin and a task.",
+    "PLUGIN_IMPORT_UPLOADING": "Uploading plugin package...",
+    "PLUGIN_IMPORT_DOWNLOADING": "Downloading plugin package...",
+    "PLUGIN_IMPORT_EXTRACTING": "Extracting plugin package...",
+    "PLUGIN_IMPORT_VALIDATING": "Validating plugin manifest and capabilities...",
+    "PLUGIN_IMPORT_COMPILING": "Compiling WebAssembly module (this may take a moment)...",
+    "PLUGIN_IMPORT_INSTALLING": "Installing plugin package...",
+    "PLUGIN_IMPORT_RELOADING": "Reloading plugins...",
+    "PLUGIN_IMPORT_READY_FOR_REVIEW": "Package checked, ready for review",
+    "PLUGIN_IMPORT_FINISHED": "Finished",
+    "PLUGIN_APPROVING": "Approving plugin..."
   },
   "SETUP": {
     "DESC": {

@@ -765,6 +765,7 @@
       "PLAYER_MAX_FREE_SHARED_JOINS": "Maximale Anzahl gleichzeitiger freier Beitritte. Standard: 1. `0` ist nicht erlaubt.\n\nErben = Wert aus dem Plan übernehmen; ohne Plan gilt der eingebaute Standard.",
       "PLAYER_WATCH_PROGRESS": "Erlaubt dem Player, die Wiedergabeposition von Filmen und Episoden zu speichern und dort fortzusetzen.\n\nErben = Wert aus dem Plan übernehmen; ohne Plan gilt der eingebaute Standard.",
       "PLAYER_EVENT_STREAM": "Erlaubt den persönlichen Event-Stream (WebSocket), der dem Player Änderungen an Streams, Failover und Aufnahmen meldet.\n\nErben = Wert aus dem Plan übernehmen; ohne Plan gilt der eingebaute Standard.",
+      "PLAYER_PLUGIN_RPC": "Erlaubt dem Player, die für Player angebotenen Plugin-Funktionen aufzurufen (zum Beispiel Sportereignisse mit ihren Kanälen).\n\nErben = Wert aus dem Plan übernehmen; ohne Plan gilt der eingebaute Standard.",
       "PLAYER_VESPER_SYNC": "Erlaubt dem Player, Ende-zu-Ende-verschlüsselte VesperTV-Sync-Daten geräteübergreifend zu speichern und zu synchronisieren.\n\nErben = Wert aus dem Plan übernehmen; ohne Plan gilt der eingebaute Standard."
     },
     "USER_PLAN": {
@@ -786,6 +787,7 @@
       "MAX_FREE_SHARED_JOINS": "Maximale Anzahl gleichzeitiger freier Beitritte. Standard: 1. `0` ist nicht erlaubt.\n\nBenutzer dieses Plans ohne eigenen Wert erben diese Einstellung.",
       "WATCH_PROGRESS": "Erlaubt dem Player, die Wiedergabeposition von Filmen und Episoden zu speichern und dort fortzusetzen.\n\nBenutzer dieses Plans ohne eigenen Wert erben diese Einstellung.",
       "EVENT_STREAM": "Erlaubt den persönlichen Event-Stream (WebSocket), der dem Player Änderungen an Streams, Failover und Aufnahmen meldet.\n\nBenutzer dieses Plans ohne eigenen Wert erben diese Einstellung.",
+      "PLUGIN_RPC": "Erlaubt dem Player, Plugin-Funktionen aufzurufen, die Playern dieses Plans angeboten werden.\n\nBenutzer dieses Plans ohne eigenen Wert erben diese Einstellung.",
       "VESPER_SYNC": "Erlaubt dem Player, Ende-zu-Ende-verschlüsselte VesperTV-Sync-Daten geräteübergreifend zu speichern und zu synchronisieren.\n\nBenutzer dieses Plans ohne eigenen Wert erben diese Einstellung."
     },
     "RATE_LIMIT_CONFIG": {
@@ -828,7 +830,9 @@
     "SCHEDULES_CONFIG": {
       "SCHEDULE": "Standard cron expression defining when the task runs (e.g. '0 0 8 * * * *').",
       "TARGETS": "List of target playlists to update during a scheduled PlaylistUpdate task.",
-      "TYPE": "The type of task to perform at the scheduled time (e.g. PlaylistUpdate, LibraryScan)."
+      "TYPE": "The type of task to perform at the scheduled time (e.g. PlaylistUpdate, LibraryScan).",
+      "PLUGIN": "Installiertes Plugin, dem der geplante Task gehört.",
+      "PLUGIN_TASK": "Im Manifest des ausgewählten Plugins definierter Task für den Zeitplan."
     },
     "STAGED_INPUT": {
       "HEADERS": "Custom HTTP headers sent when retrieving this staged configuration.",
@@ -1933,6 +1937,7 @@
     "MAX_RECORDING_RULES": "Max. Aufnahme-Regeln",
     "WATCH_PROGRESS": "Wiedergabefortschritt",
     "EVENT_STREAM": "Event-Stream",
+    "PLUGIN_RPC": "Plugin-Funktionen",
     "VESPER_SYNC": "Vesper-Sync",
     "PLAYER_RECORDING_QUOTA": "Aufnahme-Quota",
     "INHERIT": "Vom Plan erben",
@@ -2028,6 +2033,8 @@
     "RELEASES": "Releases",
     "CREDITS": "Credits",
     "CREDITS_CONTENT": "Attributions and third-party notices",
+    "CREDITS_MATCHDAY": "Das Matchday-Plugin ist eine Portierung von Teamarr und steht unter der Lizenz AGPL-3.0-only.",
+    "CREDITS_MATCHDAY_SOURCE": "Matchday-Quellcode",
     "REMOVE_DUPLICATES": "Remove duplicates",
     "CLEAR_INVALID_EPG_IDS": "Clear invalid EPG IDs",
     "RENAME": "Rename",
@@ -2624,6 +2631,7 @@
     "PLUGIN_RPC_EXPORTS": "Aufrufbare Funktionen",
     "PLUGIN_RPC_READ": "Lesen",
     "PLUGIN_RPC_WRITE": "Schreiben",
+    "PLUGIN_RPC_AUDIENCE_PLAYER": "Player-Methode",
     "PLUGIN_SECRETS": "Geheime Einstellungen",
     "PLUGIN_REPLACES": "Ersetzt die installierte Version",
     "PLUGIN_AUTHOR": "Autor",
@@ -2778,7 +2786,20 @@
     "PLAYER_TOOLS": "Player-Tools",
     "PLAYER_TOOLS_OFF": "Aus",
     "PLAYER_TOOLS_READ": "Nur Lesen",
-    "PLAYER_TOOLS_WRITE": "Lesen & Schreiben"
+    "PLAYER_TOOLS_WRITE": "Lesen & Schreiben",
+    "PLUGIN_SCHEMA_ADD_ITEM": "Eintrag hinzufügen",
+    "PLUGIN_SCHEMA_ADD_ENTRY": "Hinzufügen",
+    "PLUGIN_SCHEMA_EMPTY_LIST": "Noch keine Einträge vorhanden.",
+    "PLUGIN_TASK": "Plugin-Task",
+    "PLUGIN_TASK_RUN": "Jetzt ausführen",
+    "PLUGIN_SELECT_FILE": "Datei auswählen",
+    "PLUGIN_NO_FILE_SELECTED": "Keine Datei ausgewählt",
+    "PLUGIN_IMPORT_STEP_UPLOAD": "Hochladen",
+    "PLUGIN_IMPORT_STEP_DOWNLOAD": "Herunterladen",
+    "PLUGIN_IMPORT_STEP_VALIDATE": "Prüfen",
+    "PLUGIN_IMPORT_STEP_COMPILE": "Kompilieren",
+    "PLUGIN_IMPORT_STEP_INSTALL": "Installieren",
+    "PLUGIN_IMPORT_STEP_RELOAD": "Neu laden"
   },
   "MESSAGES": {
     "CLIPBOARD_NOT_SUPPORTED": "Clipboard not supported.\nYour browser or current context does not allow clipboard access.\nPlease use HTTPS or localhost.",
@@ -3190,7 +3211,21 @@
     "PLUGIN_BOOT_REPORT_LOAD_FAILED": "Startbericht konnte nicht geladen werden:",
     "PLUGIN_BOOT_BUDGET_EXCEEDED": "Der Durchlauf wurde beim Zeitlimit angehalten; nicht abgeschlossene Plugins werden beim nächsten Start erneut versucht.",
     "PLUGIN_BOOT_RECOVERED_HINT": "Diese Plugins wurden beim Start auf ihre vorherige Version zurückgesetzt.",
-    "PLUGIN_UPDATES_DISABLED": "Das Plugin-System ist nicht aktiviert. Fügen Sie einen `plugins:`-Abschnitt zur config.yml hinzu, um Updates zu nutzen."
+    "PLUGIN_UPDATES_DISABLED": "Das Plugin-System ist nicht aktiviert. Fügen Sie einen `plugins:`-Abschnitt zur config.yml hinzu, um Updates zu nutzen.",
+    "PLUGIN_SCHEMA_INVALID_JSON_OBJECT": "Bitte ein gültiges JSON-Objekt eingeben.",
+    "PLUGIN_TASK_RAN": "Task abgeschlossen",
+    "PLUGIN_TASK_FAILED": "Task fehlgeschlagen",
+    "PLUGIN_TASK_NOT_SET": "Bitte sowohl ein Plugin als auch einen Task auswählen.",
+    "PLUGIN_IMPORT_UPLOADING": "Plugin-Paket wird hochgeladen...",
+    "PLUGIN_IMPORT_DOWNLOADING": "Plugin-Paket wird heruntergeladen...",
+    "PLUGIN_IMPORT_EXTRACTING": "Plugin-Paket wird entpackt...",
+    "PLUGIN_IMPORT_VALIDATING": "Manifest und Berechtigungen werden geprüft...",
+    "PLUGIN_IMPORT_COMPILING": "WebAssembly-Modul wird kompiliert (dies kann einen Moment dauern)...",
+    "PLUGIN_IMPORT_INSTALLING": "Plugin-Paket wird installiert...",
+    "PLUGIN_IMPORT_RELOADING": "Plugins werden neu geladen...",
+    "PLUGIN_IMPORT_READY_FOR_REVIEW": "Paket geprüft, bereit zur Freigabe",
+    "PLUGIN_IMPORT_FINISHED": "Abgeschlossen",
+    "PLUGIN_APPROVING": "Plugin wird genehmigt..."
   },
   "SETUP": {
     "DESC": {

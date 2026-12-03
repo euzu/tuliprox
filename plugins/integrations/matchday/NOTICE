@@ -1,0 +1,5 @@
+Matchday is a port of Teamarr (https://github.com/Pharaoh-Labs/teamarr), Copyright (C) 2025-2026 Pharaoh Labs and Teamarr contributors, licensed under AGPL-3.0-only.
+Modifications Copyright (C) 2026 tuliprox contributors.
+
+Matchday source: https://github.com/euzu/tuliprox/tree/develop/plugins/integrations/matchday
+Based on Teamarr v2.27.0 (commit 5bf63b47edcffe0d0b9fa7cafffbacbac23ce59d, 2026-11-24).

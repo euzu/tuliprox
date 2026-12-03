@@ -1,0 +1,147 @@
+schema_version: 1
+name: matchday-managed-channels
+# Bundled Matchday plugin end to end, managed-channel-hooks v1.1.
+#
+# Prerequisite:
+#   make plugins
+# stages the bundled Matchday wasm package into target/staged-plugins/matchday,
+# which is the plugin directory this scenario loads.
+#
+# The SUT is started with `update_on_boot: false` and a frozen plugin clock
+# (TULIPROX_PLUGIN_FROZEN_CLOCK = 2026-11-29T12:00Z). The mock ESPN scoreboard
+# renders its kickoff from that clock (`{{now_plus_hours:8}}`), so the event sits
+# at 20:00Z on the same local day and inside the default `same_day` create
+# window on every run, whatever the wall clock says. The order is deliberate:
+# the plugin caches the league schedule first. A playlist update before the
+# schedules are cached would store a negative match cache entry for the day and
+# replay it for every later run.
+#
+# Step 2 asks for a playlist update explicitly instead of relying on the one
+# `refresh-schedules` requests: 202 means this request is queued, 409 means the
+# task's own update is still queued or running. Either way the provider playlist
+# is imported and matched, so the scenario does not race the task.
+#
+# Testkit keys this scenario uses (all additions to the scenario schema):
+#   tuliprox.plugins              - the plugin directory and one `plugins.plugins[]`
+#                                   entry per plugin; an enabled entry is the host's
+#                                   trust-on-first-use approval. `{mock_http_url}` in a
+#                                   setting is replaced with the mock server below.
+#   tuliprox.input_managed_channels - `plugin:<id>` references rendered as the
+#                                   generated input's `managed_channels` list.
+#   tuliprox.update_on_boot        - `false` publishes no playlist before the scenario
+#                                   asks for one.
+#   bootstrap.env                  - environment for the SUT process.
+#   mock_http                      - read-only loopback HTTP routes served by the
+#                                   controller; bodies are scenario-relative files with
+#                                   `{{now_*}}` tokens rendered from `mock_http.now_unix`.
+#   api_request.expect_status_any,
+#   api_request.assert_body_contains_all / assert_body_not_contains / timeout_millis
+#                                  - polling assertions against a published artifact.
+#
+# Asserted from the outside:
+#   - the target M3U carries the managed channel: name, group, number and the
+#     proxied `/m3u-stream/...` playback URL the target configuration defines,
+#   - the target XMLTV carries channel `matchday-event-401671789` with the event
+#     programme and the pregame filler titles of the default templates,
+#   - the `get-match-report` RPC lists the provider stream as matched.
+tuliprox:
+  base_url: http://fixture.invalid
+  execution_mode: isolated_fixture
+  update_on_boot: false
+  bootstrap:
+    command: "${env:TULIPROX_TESTKIT_SUT_BINARY}"
+    arguments: ["-s", "-c", "{config_file}", "-i", "{source_file}", "-a", "{api_proxy_file}"]
+    readiness_url: "{base_url}/healthcheck"
+    # The first boot compiles the wasm component, so readiness can take a while.
+    readiness_timeout_millis: 120000
+    env:
+      TULIPROX_PLUGIN_FROZEN_CLOCK: "1795953600"
+  plugins:
+    directory: target/staged-plugins
+    batch_size: 2
+    entries:
+      - id: matchday
+        enabled: true
+        settings:
+          leagues: ["nfl"]
+          days_ahead: 1
+          timezone: UTC
+          cache_logos: false
+          espn_base_url: "{mock_http_url}"
+          sources:
+            - input: testkit-origin
+              groups: ["^Sports$"]
+  input_managed_channels:
+    - "plugin:matchday"
+mock_http:
+  now_unix: 1795953600
+  routes:
+    - path: /football/nfl/scoreboard
+      fixture: fixtures/matchday/espn_scoreboard_nfl.json
+channels:
+  nfl-lions-chiefs:
+    origin_marker: 21
+    protocol: mpeg_ts
+    name: "NFL 01: Detroit Lions vs Kansas City Chiefs"
+    group: "Sports"
+    tvg_id: "nfl-01"
+actors:
+  - id: testkit-viewer
+    agent: local
+    username: testkit
+steps:
+  # The task caches the ESPN scoreboard and requests a playlist update, because
+  # the create window of the newly cached event opened.
+  - command_id: run-refresh-schedules
+    api_request:
+      actor: testkit-viewer
+      method: POST
+      path: /api/v1/plugins/matchday/tasks/refresh-schedules/run
+      body: {}
+      assert_body_contains: 'refreshed 5 day(s) of 1 league(s), 5 events'
+  # Import the provider playlist. The task above already asked for an update
+  # (202 here), and 409 means that update is still queued or running; both
+  # publish the playlist.
+  - command_id: publish-playlist
+    api_request:
+      actor: testkit-viewer
+      method: POST
+      path: /api/v1/playlist/update
+      body: { "targets": ["testkit"] }
+      expect_status_any: [202, 409]
+  - command_id: match-report-lists-stream-as-matched
+    api_request:
+      actor: testkit-viewer
+      method: POST
+      path: /api/v1/plugins/matchday/rpc/get-match-report
+      body: { "input": "testkit-origin" }
+      timeout_millis: 30000
+      assert_body_contains_all:
+        - '"category":"matched"'
+        - '"id":"401671789"'
+        - 'NFL 01: Detroit Lions vs Kansas City Chiefs'
+  - command_id: live-playlist-carries-managed-channel
+    api_request:
+      actor: testkit-viewer
+      method: GET
+      path: /m3u?username=testkit&password=testkit-password
+      timeout_millis: 30000
+      assert_body_contains_all:
+        - 'tvg-id="matchday-event-401671789"'
+        - 'tvg-name="NFL | DET/KC"'
+        - 'group-title="Football | NFL"'
+        - 'tvg-chno="101"'
+        - '/m3u-stream/testkit/testkit-password/'
+      assert_body_not_contains:
+        - '/live/21.ts?run='
+  - command_id: xmltv-carries-event-and-pregame
+    api_request:
+      actor: testkit-viewer
+      method: GET
+      path: /xmltv.php?username=testkit&password=testkit-password
+      timeout_millis: 30000
+      assert_body_contains_all:
+        - '<channel id="matchday-event-401671789">'
+        - '<display-name>NFL | DET/KC</display-name>'
+        - '<title>NFL Football</title>'
+        - '<title>Coming up: NFL Football at 8:00 PM UTC</title>'

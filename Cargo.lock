@@ -5599,7 +5599,7 @@ dependencies = [
 
 [[package]]
 name = "tuliprox-plugin-api"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "wasmtime",
  "wasmtime-wasi",
@@ -5608,7 +5608,7 @@ dependencies = [
 
 [[package]]
 name = "tuliprox-plugin-sdk"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -5620,7 +5620,7 @@ dependencies = [
 
 [[package]]
 name = "tuliprox-plugin-sdk-macros"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "proc-macro2",
  "quote",

@@ -1,6 +1,8 @@
 use crate::{
     error::{Error, ErrorInfo},
-    services::{get_base_href, request_get, request_post_form, request_raw, RawResponse},
+    services::{
+        get_base_href, request_get, request_post_form, request_post_form_with_progress, request_raw, RawResponse,
+    },
 };
 use gloo_net::http::Request;
 use js_sys::encode_uri_component;
@@ -10,13 +12,31 @@ use shared::{
         MarketplaceDto, MarketplaceInstallDto, MarketplaceQueryDto, PluginApproveDto, PluginBootReportDto,
         PluginLogEntryDto, PluginLogLevelDto, PluginLogQueryDto, PluginReferenceDto, PluginRepositoryAddDto,
         PluginRepositoryDto, PluginRepositoryInfoDto, PluginSettingsDto, PluginSettingsErrorDto, PluginSettingsSaveDto,
-        PluginStatsDto, PluginSummaryDto, PluginTaskDto, PluginUpdatePolicy, PluginUpdatePolicyDto,
+        PluginStatsDto, PluginSummaryDto, PluginTaskDto, PluginTaskRunDto, PluginUpdatePolicy, PluginUpdatePolicyDto,
         PluginUpdateRequestDto, PluginUpdateResultDto, PluginUpdateSettingsDto, PluginUpdatesDto, PluginUploadErrorDto,
-        PluginUploadReviewDto,
+        PluginUploadReviewDto, HEADER_PROGRESS_ID,
     },
     utils::{concat_path, concat_path_leading_slash},
 };
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    OnceLock,
+};
 use web_sys::{File, FormData};
+
+static PROGRESS_INSTANCE_PREFIX: OnceLock<u64> = OnceLock::new();
+static PROGRESS_OP_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+/// Generates a short unique correlation ID (`[A-Za-z0-9_-]`) for `X-Progress-Id`.
+///
+/// Combines a per-tab random prefix with a monotonic sequence so concurrent tabs
+/// or administrators never collide when sharing the WebSocket event stream.
+#[must_use]
+pub fn next_plugin_progress_id() -> String {
+    let prefix = *PROGRESS_INSTANCE_PREFIX.get_or_init(|| fastrand::u64(..));
+    let seq = PROGRESS_OP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("pi-{prefix:016x}-{seq}")
+}
 
 /// Why a settings save failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -157,12 +177,46 @@ impl PluginService {
         decode_action(&response)
     }
 
+    /// Variant of [`PluginService::upload`] that reports multipart upload progress
+    /// and attaches `X-Progress-Id` for server-side stage correlation.
+    pub async fn upload_with_progress<F>(
+        &self,
+        file: &File,
+        operation_id: &str,
+        on_progress: F,
+    ) -> Result<PluginUploadReviewDto, PluginActionError>
+    where
+        F: Fn(u64, Option<u64>) + 'static,
+    {
+        let form = FormData::new().map_err(|_| PluginActionError::transport(&Error::RequestError))?;
+        form.append_with_blob_and_filename("file", file, &file.name())
+            .map_err(|_| PluginActionError::transport(&Error::RequestError))?;
+        let headers = [(HEADER_PROGRESS_ID.to_string(), operation_id.to_string())];
+        let response = request_post_form_with_progress(&self.plugins_path, form, Some(&headers), on_progress)
+            .await
+            .map_err(|err| PluginActionError::transport(&err))?;
+        decode_action(&response)
+    }
+
     /// `PUT …/approve` with the hash and capabilities that were reviewed.
     pub async fn approve(&self, id: &str, body: &PluginApproveDto) -> Result<PluginSummaryDto, PluginActionError> {
+        self.approve_with_operation(id, body, "").await
+    }
+
+    /// Variant of [`PluginService::approve`] that attaches `X-Progress-Id` when non-empty.
+    pub async fn approve_with_operation(
+        &self,
+        id: &str,
+        body: &PluginApproveDto,
+        operation_id: &str,
+    ) -> Result<PluginSummaryDto, PluginActionError> {
         let payload = serde_json::to_string(body).map_err(|_| PluginActionError::transport(&Error::RequestError))?;
         let url = concat_path(&self.plugins_path, &format!("{}/approve", encode_path_segment(id)));
-        let response =
-            request_raw(Request::put(&url), Some(payload)).await.map_err(|err| PluginActionError::transport(&err))?;
+        let mut req = Request::put(&url);
+        if !operation_id.is_empty() {
+            req = req.header(HEADER_PROGRESS_ID, operation_id);
+        }
+        let response = request_raw(req, Some(payload)).await.map_err(|err| PluginActionError::transport(&err))?;
         decode_action(&response)
     }
 
@@ -286,10 +340,22 @@ impl PluginService {
         &self,
         request: &MarketplaceInstallDto,
     ) -> Result<PluginUploadReviewDto, PluginActionError> {
+        self.marketplace_install_with_operation(request, "").await
+    }
+
+    /// Variant of [`PluginService::marketplace_install`] that attaches `X-Progress-Id` when non-empty.
+    pub async fn marketplace_install_with_operation(
+        &self,
+        request: &MarketplaceInstallDto,
+        operation_id: &str,
+    ) -> Result<PluginUploadReviewDto, PluginActionError> {
         let payload = serde_json::to_string(request).map_err(|_| PluginActionError::transport(&Error::RequestError))?;
         let url = concat_path(&self.plugins_path, "marketplace/install");
-        let response =
-            request_raw(Request::post(&url), Some(payload)).await.map_err(|err| PluginActionError::transport(&err))?;
+        let mut req = Request::post(&url);
+        if !operation_id.is_empty() {
+            req = req.header(HEADER_PROGRESS_ID, operation_id);
+        }
+        let response = request_raw(req, Some(payload)).await.map_err(|err| PluginActionError::transport(&err))?;
         decode_action(&response)
     }
 
@@ -314,10 +380,23 @@ impl PluginService {
         id: &str,
         request: &PluginUpdateRequestDto,
     ) -> Result<PluginUpdateResultDto, PluginActionError> {
+        self.update_with_operation(id, request, "").await
+    }
+
+    /// Variant of [`PluginService::update`] that attaches `X-Progress-Id` when non-empty.
+    pub async fn update_with_operation(
+        &self,
+        id: &str,
+        request: &PluginUpdateRequestDto,
+        operation_id: &str,
+    ) -> Result<PluginUpdateResultDto, PluginActionError> {
         let payload = serde_json::to_string(request).map_err(|_| PluginActionError::transport(&Error::RequestError))?;
         let url = concat_path(&self.plugins_path, &format!("{}/update", encode_path_segment(id)));
-        let response =
-            request_raw(Request::post(&url), Some(payload)).await.map_err(|err| PluginActionError::transport(&err))?;
+        let mut req = Request::post(&url);
+        if !operation_id.is_empty() {
+            req = req.header(HEADER_PROGRESS_ID, operation_id);
+        }
+        let response = request_raw(req, Some(payload)).await.map_err(|err| PluginActionError::transport(&err))?;
         decode_action(&response)
     }
 
@@ -372,6 +451,15 @@ impl PluginService {
         request_get(&concat_path(&self.plugins_path, &format!("{id}/tasks")), None, None)
             .await
             .map(Option::unwrap_or_default)
+    }
+
+    pub async fn run_task(&self, id: &str, task: &str) -> Result<PluginTaskRunDto, PluginActionError> {
+        let id = encode_path_segment(id);
+        let task = encode_path_segment(task);
+        let url = concat_path(&self.plugins_path, &format!("{id}/tasks/{task}/run"));
+        let response =
+            request_raw(Request::post(&url), None).await.map_err(|err| PluginActionError::transport(&err))?;
+        decode_action(&response)
     }
 
     /// Only the set query fields are sent.

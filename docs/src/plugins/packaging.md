@@ -16,6 +16,7 @@ The upload route accepts a zip archive. The layout and the checks below are thos
 | Every file the manifest names | Schema, element and `input_schema` paths |
 | `ui/**` | Every file under `ui/`, except TypeScript sources |
 | `rpc/*.json` | Input schemas of `rpc_exports` |
+| `LICENSE`, `LICENSE.*`, `NOTICE`, `NOTICE.*`, `COPYING` | When present at the zip root; the license text travels with the binary |
 
 Limits enforced at upload:
 
@@ -48,6 +49,10 @@ bin/package-plugin.sh <plugin-dir> [--wasm FILE] [--out FILE.tlpx]
 - `--wasm FILE` packages an existing component instead of building one.
 - The default output is `target/plugin-examples/<id>.tlpx` under the repository.
 - A referenced file that is missing or is a symbolic link fails the run.
+- `LICENSE`, `LICENSE.*`, `NOTICE`, `NOTICE.*` and `COPYING` at the plugin root are packaged when present. A license
+  that is a symbolic link fails the run, because a link ships no text. This matters for AGPL plugins (for example
+  `plugins/integrations/matchday`): the installed package directory keeps every file, so the license stays beside the
+  wasm.
 - TypeScript sources (`*.ts`, `*.tsx`, `*.tsbuildinfo` and `tsconfig*.json`) are left out. The compiled `.js` ships.
 - The build output goes to `target/plugin-examples/build` under the repository, not into the plugin directory.
 - The manifest is read by a small line-based scanner, not a YAML library. It handles the shapes the template and the
@@ -64,8 +69,11 @@ the template into a new directory first. See the [Quickstart](./quickstart.md).
 The template's `README.md` gives a zip command with the same layout:
 
 ```sh
-zip -X -D -r my-plugin.tlpx manifest.yml plugin.wasm config-schema.json ui -x 'ui/*.ts'
+zip -X -D -r my-plugin.tlpx manifest.yml plugin.wasm config-schema.json ui LICENSE NOTICE -x 'ui/*.ts'
 ```
+
+List `LICENSE`, `NOTICE` and any `LICENSE.*`/`NOTICE.*`/`COPYING` file your plugin ships at the root; `zip` does not
+add them on its own.
 
 Add `rpc` to the command only when `ui.rpc_exports` is used. Unlike the script, `zip` does not read the manifest, so
 you must list every file it names, and you must leave out `*.tsbuildinfo` and `tsconfig*.json` yourself.

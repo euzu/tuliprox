@@ -24,7 +24,7 @@ pub const WIT_SOURCE: &str = include_str!("../wit/tuliprox-plugin.wit");
 /// Every interface a plugin may export, as the fully qualified component export
 /// name the registry looks up. `lifecycle` is mandatory; each other entry is
 /// one manifest hook family.
-pub const EXPORT_INTERFACES: [&str; 29] = [
+pub const EXPORT_INTERFACES: [&str; 31] = [
     "tuliprox:plugin/lifecycle@1.0.0",
     "tuliprox:plugin/playlist-hooks@1.0.0",
     "tuliprox:plugin/source-hooks@1.0.0",
@@ -54,6 +54,8 @@ pub const EXPORT_INTERFACES: [&str; 29] = [
     "tuliprox:plugin/media-provider-v1-1@1.0.0",
     "tuliprox:plugin/epg-transform-hooks-v1-1@1.0.0",
     "tuliprox:plugin/epg-enrich-hooks-v1-1@1.0.0",
+    "tuliprox:plugin/managed-channel-hooks-v1-1@1.0.0",
+    "tuliprox:plugin/source-hooks-v1-1@1.0.0",
 ];
 
 /// Host bindings for the whole contract.
@@ -110,6 +112,10 @@ pub mod bindings {
                 include tuliprox:plugin/media-input-plugin@1.0.0;
                 include tuliprox:plugin/epg-transform-plugin-v1-1@1.0.0;
                 include tuliprox:plugin/epg-enrich-plugin-v1-1@1.0.0;
+                include tuliprox:plugin/managed-channel-plugin-v1-1@1.0.0;
+                include tuliprox:plugin/source-plugin-v1-1@1.0.0;
+                include tuliprox:plugin/host-v1-1-plugin@1.0.0;
+                include tuliprox:plugin/host-v1-2-plugin@1.0.0;
             }
         ",
         world: "tuliprox:host/union",
@@ -189,6 +195,8 @@ mod tests {
             e::media_provider_v1_1::GuestIndices::new::<()>,
             e::epg_transform_hooks_v1_1::GuestIndices::new::<()>,
             e::epg_enrich_hooks_v1_1::GuestIndices::new::<()>,
+            e::managed_channel_hooks_v1_1::GuestIndices::new::<()>,
+            e::source_hooks_v1_1::GuestIndices::new::<()>,
         );
     }
 }

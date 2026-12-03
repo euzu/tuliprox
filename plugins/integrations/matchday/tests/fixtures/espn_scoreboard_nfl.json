@@ -1,0 +1,92 @@
+{
+  "leagues": [
+    {
+      "id": "28",
+      "uid": "s:20~l:28",
+      "name": "National Football League",
+      "abbreviation": "NFL",
+      "slug": "nfl",
+      "season": { "year": 2023, "type": 2, "slug": "regular-season" },
+      "logos": [
+        { "href": "https://a.espncdn.com/i/teamlogos/leagues/500/nfl.png", "rel": ["full", "default"] }
+      ]
+    }
+  ],
+  "events": [
+    {
+      "id": "401671789",
+      "uid": "s:20~l:28~e:401671789",
+      "date": "2023-09-08T00:15Z",
+      "name": "Detroit Lions at Kansas City Chiefs",
+      "shortName": "DET @ KC",
+      "season": { "year": 2023, "type": 2, "slug": "regular-season" },
+      "competitions": [
+        {
+          "id": "401671789",
+          "uid": "s:20~l:28~e:401671789~c:401671789",
+          "date": "2023-09-08T00:15Z",
+          "neutralSite": false,
+          "timeValid": true,
+          "venue": {
+            "id": "3622",
+            "fullName": "GEHA Field at Arrowhead Stadium",
+            "address": { "city": "Kansas City", "state": "MO", "country": "USA" },
+            "indoor": false
+          },
+          "competitors": [
+            {
+              "id": "12",
+              "homeAway": "home",
+              "winner": false,
+              "score": "20",
+              "team": {
+                "id": "12",
+                "location": "Kansas City",
+                "name": "Chiefs",
+                "abbreviation": "KC",
+                "displayName": "Kansas City Chiefs",
+                "shortDisplayName": "Chiefs",
+                "color": "e31837",
+                "logo": "https://a.espncdn.com/i/teamlogos/nfl/500/kc.png"
+              }
+            },
+            {
+              "id": "8",
+              "homeAway": "away",
+              "winner": true,
+              "score": "21",
+              "team": {
+                "id": "8",
+                "location": "Detroit",
+                "name": "Lions",
+                "abbreviation": "DET",
+                "displayName": "Detroit Lions",
+                "shortDisplayName": "Lions",
+                "color": "0076b6",
+                "logo": "https://a.espncdn.com/i/teamlogos/nfl/500/det.png"
+              }
+            }
+          ],
+          "status": {
+            "clock": 0.0,
+            "displayClock": "0:00",
+            "period": 4,
+            "type": {
+              "id": "3",
+              "name": "STATUS_FINAL",
+              "state": "post",
+              "completed": true,
+              "description": "Final",
+              "detail": "Final",
+              "shortDetail": "Final"
+            }
+          },
+          "broadcasts": [
+            { "market": "national", "names": ["NBC"] },
+            { "market": "national", "names": ["Peacock"] }
+          ]
+        }
+      ]
+    }
+  ]
+}

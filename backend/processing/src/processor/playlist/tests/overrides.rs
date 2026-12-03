@@ -1,5 +1,5 @@
 use super::*;
-use crate::parser::xmltv::TVGuide;
+use crate::{fetched_playlist::ManagedEpg, parser::xmltv::TVGuide};
 use arc_swap::{ArcSwap, ArcSwapOption};
 use shared::{
     foundation::get_filter,
@@ -131,7 +131,8 @@ async fn no_override_files_output_identical() {
         },
     ])
     .into_source();
-    let mut fetched1 = FetchedPlaylist { input: &input, source: source1, epg: None };
+    let mut fetched1 =
+        FetchedPlaylist { input: &input, source: source1, epg: None, managed_epg: ManagedEpg::default() };
     let mut duplicates1 = std::collections::HashSet::new();
     let target = ConfigTarget::from(&ConfigTargetDto::default());
     let pipe = get_processing_pipe(&target);
@@ -148,7 +149,8 @@ async fn no_override_files_output_identical() {
         PlaylistGroup { id: 2, title: "Sports".intern(), channels: vec![item2], xtream_cluster: XtreamCluster::Live },
     ])
     .into_source();
-    let mut fetched2 = FetchedPlaylist { input: &input, source: source2, epg: None };
+    let mut fetched2 =
+        FetchedPlaylist { input: &input, source: source2, epg: None, managed_epg: ManagedEpg::default() };
     let mut duplicates2 = std::collections::HashSet::new();
 
     // Set has overrides for test-input, but for key 999 which matches no item.
@@ -185,7 +187,7 @@ async fn input_override_visible_to_filter_and_mapper() {
         xtream_cluster: XtreamCluster::Live,
     }])
     .into_source();
-    let mut fetched = FetchedPlaylist { input: &input, source, epg: None };
+    let mut fetched = FetchedPlaylist { input: &input, source, epg: None, managed_epg: ManagedEpg::default() };
     let mut duplicates = std::collections::HashSet::new();
 
     let mapping = super::mapping_stage::build_mapping(
@@ -357,7 +359,7 @@ async fn bouquet_filter_sees_edited_group() {
         xtream_cluster: XtreamCluster::Live,
     }])
     .into_source();
-    let mut fetched = FetchedPlaylist { input: &input, source, epg: None };
+    let mut fetched = FetchedPlaylist { input: &input, source, epg: None, managed_epg: ManagedEpg::default() };
     let mut duplicates = std::collections::HashSet::new();
     let target = ConfigTarget::from(&ConfigTargetDto::default());
 
@@ -642,7 +644,7 @@ async fn target_group_override_filtered_in_any_processing_order() {
             xtream_cluster: XtreamCluster::Live,
         }])
         .into_source();
-        let mut fpl = FetchedPlaylist { input: &input, source, epg: None };
+        let mut fpl = FetchedPlaylist { input: &input, source, epg: None, managed_epg: ManagedEpg::default() };
         let mut duplicates = std::collections::HashSet::new();
 
         let (mut processed, _) = execute_pipe(
@@ -682,7 +684,7 @@ async fn target_group_override_filtered_in_any_processing_order() {
             xtream_cluster: XtreamCluster::Live,
         }])
         .into_source();
-        let mut fpl = FetchedPlaylist { input: &input, source, epg: None };
+        let mut fpl = FetchedPlaylist { input: &input, source, epg: None, managed_epg: ManagedEpg::default() };
         let mut duplicates = std::collections::HashSet::new();
 
         let (mut processed, _) = execute_pipe(
@@ -754,7 +756,7 @@ async fn rename_and_both_mapper_stages_cannot_change_target_field() {
         xtream_cluster: XtreamCluster::Live,
     }])
     .into_source();
-    let mut fpl = FetchedPlaylist { input: &input, source, epg: None };
+    let mut fpl = FetchedPlaylist { input: &input, source, epg: None, managed_epg: ManagedEpg::default() };
     let mut duplicates = std::collections::HashSet::new();
 
     let (mut processed, _) =
@@ -858,6 +860,7 @@ async fn edited_epg_id_drives_assignment_and_is_not_cleared_or_recased() {
         input: &input,
         source: MemoryPlaylistSource::new(groups).into_source(),
         epg: Some(TVGuide::new(Vec::new())),
+        managed_epg: crate::fetched_playlist::ManagedEpg::default(),
     };
 
     crate::processor::epg::adopt_guide_live_epg_id_case(&mut fpl, &epg_sources);
@@ -1017,7 +1020,7 @@ async fn mapper_changing_id_does_not_break_reapply() {
         xtream_cluster: XtreamCluster::Live,
     }])
     .into_source();
-    let mut fpl = FetchedPlaylist { input: &input, source, epg: None };
+    let mut fpl = FetchedPlaylist { input: &input, source, epg: None, managed_epg: ManagedEpg::default() };
     let mut duplicates = std::collections::HashSet::new();
 
     let (mut processed, _) =
@@ -1096,7 +1099,7 @@ async fn end_to_end_pipeline_test() {
         xtream_cluster: XtreamCluster::Live,
     }])
     .into_source();
-    let fpl = FetchedPlaylist { input: &input, source, epg: None };
+    let fpl = FetchedPlaylist { input: &input, source, epg: None, managed_epg: ManagedEpg::default() };
     let mut playlists = vec![fpl];
     let mut stats = HashMap::new();
     let mut errors = Vec::new();
@@ -1196,7 +1199,7 @@ async fn status_hook_records_on_success_and_not_on_failure_through_process_targe
         xtream_cluster: XtreamCluster::Live,
     }])
     .into_source();
-    let mut playlists = vec![FetchedPlaylist { input: &input, source, epg: None }];
+    let mut playlists = vec![FetchedPlaylist { input: &input, source, epg: None, managed_epg: ManagedEpg::default() }];
     let mut stats = HashMap::new();
     let mut errors = Vec::new();
 
@@ -1237,7 +1240,8 @@ async fn status_hook_records_on_success_and_not_on_failure_through_process_targe
         xtream_cluster: XtreamCluster::Live,
     }])
     .into_source();
-    let mut playlists_fail = vec![FetchedPlaylist { input: &input, source: source_fail, epg: None }];
+    let mut playlists_fail =
+        vec![FetchedPlaylist { input: &input, source: source_fail, epg: None, managed_epg: ManagedEpg::default() }];
     let target_fail_arc = Arc::new(target_fail);
     let results_fail = process_targets(
         &ctx,

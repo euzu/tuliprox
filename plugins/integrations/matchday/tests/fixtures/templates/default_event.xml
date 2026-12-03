@@ -1,0 +1,60 @@
+<tv generator-info-name="Teamarr">
+  <channel id="teamarr-event-e1">
+    <display-name>NBA | DET/BOS</display-name>
+    <icon src="nba/DetroitPistons/BostonCeltics/logo.png?style=1&amp;logo=true&amp;fallback=true&amp;badge=%20" />
+  </channel>
+  <programme start="20260710090000 +0000" stop="20260710120000 +0000" channel="teamarr-event-e1">
+    <title lang="en">Coming up: NBA Basketball at 3:00 PM EDT</title>
+    <sub-title lang="en">Detroit Pistons at Boston Celtics</sub-title>
+    <desc lang="en">The Boston Celtics (10-2) host the Detroit Pistons (8-4) today at 3:00 PM EDT.</desc>
+    <icon src="nba/DetroitPistons/BostonCeltics/cover.png?style=6&amp;logo=true&amp;fallback=true" />
+  </programme>
+  <programme start="20260710120000 +0000" stop="20260710180000 +0000" channel="teamarr-event-e1">
+    <title lang="en">Coming up: NBA Basketball at 3:00 PM EDT</title>
+    <sub-title lang="en">Detroit Pistons at Boston Celtics</sub-title>
+    <desc lang="en">The Boston Celtics (10-2) host the Detroit Pistons (8-4) today at 3:00 PM EDT.</desc>
+    <icon src="nba/DetroitPistons/BostonCeltics/cover.png?style=6&amp;logo=true&amp;fallback=true" />
+  </programme>
+  <programme start="20260710180000 +0000" stop="20260710190000 +0000" channel="teamarr-event-e1">
+    <title lang="en">Coming up: NBA Basketball at 3:00 PM EDT</title>
+    <sub-title lang="en">Detroit Pistons at Boston Celtics</sub-title>
+    <desc lang="en">The Boston Celtics (10-2) host the Detroit Pistons (8-4) today at 3:00 PM EDT.</desc>
+    <icon src="nba/DetroitPistons/BostonCeltics/cover.png?style=6&amp;logo=true&amp;fallback=true" />
+  </programme>
+  <programme start="20260710190000 +0000" stop="20260710220000 +0000" channel="teamarr-event-e1">
+    <title lang="en">NBA Basketball</title>
+    <sub-title lang="en">Detroit Pistons at Boston Celtics</sub-title>
+    <desc lang="en">The Boston Celtics (10-2) host the Detroit Pistons (8-4) at The Palace. The Boston Celtics have won 4 of their last five; the Detroit Pistons have won 2 of their last five. Series tied 1-1.</desc>
+    <date>20260710</date>
+    <category lang="en">Sports</category>
+    <category lang="en">Basketball</category>
+    <category lang="en">Sports event</category>
+    <icon src="nba/DetroitPistons/BostonCeltics/cover.png?style=6&amp;logo=true&amp;fallback=true" />
+    <new />
+    <live />
+  </programme>
+  <programme start="20260710220000 +0000" stop="20260711000000 +0000" channel="teamarr-event-e1">
+    <title lang="en">NBA Basketball: Final</title>
+    <sub-title lang="en">Detroit Pistons at Boston Celtics</sub-title>
+    <desc lang="en">The game between the Detroit Pistons and the Boston Celtics has not yet ended as of the last update.</desc>
+    <icon src="nba/DetroitPistons/BostonCeltics/cover.png?style=6&amp;logo=true&amp;fallback=true" />
+  </programme>
+  <programme start="20260711000000 +0000" stop="20260711060000 +0000" channel="teamarr-event-e1">
+    <title lang="en">NBA Basketball: Final</title>
+    <sub-title lang="en">Detroit Pistons at Boston Celtics</sub-title>
+    <desc lang="en">The game between the Detroit Pistons and the Boston Celtics has not yet ended as of the last update.</desc>
+    <icon src="nba/DetroitPistons/BostonCeltics/cover.png?style=6&amp;logo=true&amp;fallback=true" />
+  </programme>
+  <programme start="20260711060000 +0000" stop="20260711120000 +0000" channel="teamarr-event-e1">
+    <title lang="en">NBA Basketball: Final</title>
+    <sub-title lang="en">Detroit Pistons at Boston Celtics</sub-title>
+    <desc lang="en">The game between the Detroit Pistons and the Boston Celtics has not yet ended as of the last update.</desc>
+    <icon src="nba/DetroitPistons/BostonCeltics/cover.png?style=6&amp;logo=true&amp;fallback=true" />
+  </programme>
+  <programme start="20260711120000 +0000" stop="20260711150000 +0000" channel="teamarr-event-e1">
+    <title lang="en">NBA Basketball: Final</title>
+    <sub-title lang="en">Detroit Pistons at Boston Celtics</sub-title>
+    <desc lang="en">The game between the Detroit Pistons and the Boston Celtics has not yet ended as of the last update.</desc>
+    <icon src="nba/DetroitPistons/BostonCeltics/cover.png?style=6&amp;logo=true&amp;fallback=true" />
+  </programme>
+</tv>

@@ -5,15 +5,25 @@
 //! capability names back, so the server can refuse a package that changed in
 //! between. Nothing is installed before that.
 use crate::{
-    app::components::{AppIcon, Checkbox, Chip, ContentDialog},
+    app::components::{
+        plugins::plugin_import_progress::{
+            use_plugin_import_progress, ImportActivityPhase, ImportWorkflow, PluginImportProgress,
+        },
+        AppIcon, Checkbox, Chip, ContentDialog, ProgressSize, TextButton,
+    },
     hooks::use_service_context,
     i18n::{use_translation, YewI18n},
     model::{DialogAction, DialogActions, DialogResult},
-    services::PluginActionError,
+    services::{next_plugin_progress_id, PluginActionError},
 };
-use shared::model::{PluginApproveDto, PluginRpcKindDto, PluginSlotDto, PluginUploadReviewDto};
+use shared::model::{
+    PluginApproveDto, PluginImportPhase, PluginRpcAudienceDto, PluginRpcKindDto, PluginSlotDto, PluginUploadReviewDto,
+};
 use web_sys::{File, HtmlInputElement};
-use yew::{classes, component, html, platform::spawn_local, use_state, Callback, Event, Html, Properties, TargetCast};
+use yew::{
+    classes, component, html, platform::spawn_local, use_node_ref, use_state, Callback, Event, Html, Properties,
+    TargetCast,
+};
 
 #[derive(Properties, Clone, PartialEq)]
 pub struct PluginUploadProps {
@@ -176,6 +186,9 @@ fn render_rpc_exports(translate: &YewI18n, review: &PluginUploadReviewDto) -> Ht
                     <li key={export.name.clone()}>
                         <code>{ export.name.clone() }</code>{ " " }
                         { translate.t(rpc_kind_label_key(export.kind)) }
+                        if export.audience == PluginRpcAudienceDto::Player {
+                            { " " }<em>{ translate.t("LABEL.PLUGIN_RPC_AUDIENCE_PLAYER") }</em>
+                        }
                         if let Some(description) = export.description.as_ref() {
                             { ": " }{ description.clone() }
                         }
@@ -190,6 +203,7 @@ fn render_review(
     translate: &YewI18n,
     review: &PluginUploadReviewDto,
     expose_mcp: bool,
+    busy: bool,
     on_mcp: &Callback<Event>,
     in_place: bool,
 ) -> Html {
@@ -243,14 +257,14 @@ fn render_review(
             if !review.warnings.is_empty() {
                 <ul class="tp__plugin-upload__notes">
                     { for review.warnings.iter().map(|warning| html! {
-                        <li><AppIcon name="Warning"/>{ " " }{ warning.clone() }</li>
+                        <li><AppIcon name="Warning"/><span>{ warning.clone() }</span></li>
                     }) }
                 </ul>
             }
             if review.mcp_requested {
                 // separate from the approval, and off until the admin ticks it
                 <div class="tp__plugin-upload__mcp">
-                    <Checkbox checked={expose_mcp} aria_label={Some(translate.t("LABEL.PLUGIN_EXPOSE_MCP"))} onchange={on_mcp.clone()} />
+                    <Checkbox checked={expose_mcp} disabled={busy} aria_label={Some(translate.t("LABEL.PLUGIN_EXPOSE_MCP"))} onchange={on_mcp.clone()} />
                     <span>{ translate.t("LABEL.PLUGIN_EXPOSE_MCP") }</span>
                 </div>
             }
@@ -265,11 +279,15 @@ pub fn PluginUpload(props: &PluginUploadProps) -> Html {
     let services = use_service_context();
 
     let file = use_state(|| None::<File>);
+    let file_input_ref = use_node_ref();
     let review = use_state(|| props.initial_review.clone());
     let busy = use_state(|| false);
     let error = use_state(|| None::<PluginActionError>);
     let expose_mcp = use_state(|| false);
     let in_place = props.approve_in_place;
+    let tracker = use_plugin_import_progress();
+    let progress_state = tracker.current();
+    let is_busy = *busy || progress_state.is_some();
 
     let on_file = {
         let file = file.clone();
@@ -294,6 +312,7 @@ pub fn PluginUpload(props: &PluginUploadProps) -> Html {
         let review = review.clone();
         let busy = busy.clone();
         let error = error.clone();
+        let tracker = tracker.clone();
         Callback::from(move |()| {
             let Some(selected) = (*file).clone() else {
                 return;
@@ -302,18 +321,35 @@ pub fn PluginUpload(props: &PluginUploadProps) -> Html {
                 return;
             }
             busy.set(true);
+            let op_id = next_plugin_progress_id();
+            tracker.start(
+                op_id.clone(),
+                ImportWorkflow::FileUpload,
+                ImportActivityPhase::Uploading,
+                Some(selected.name()),
+            );
             let services = services.clone();
             let review = review.clone();
             let busy = busy.clone();
             let error = error.clone();
+            let tracker = tracker.clone();
             spawn_local(async move {
-                match services.plugins.upload(&selected).await {
+                let tracker_cb = tracker.clone();
+                let op_id_cb = op_id.clone();
+                match services
+                    .plugins
+                    .upload_with_progress(&selected, &op_id, move |loaded, total| {
+                        tracker_cb.update_upload_bytes(&op_id_cb, loaded, total);
+                    })
+                    .await
+                {
                     Ok(dto) => {
                         review.set(Some(dto));
                         error.set(None);
                     }
                     Err(err) => error.set(Some(err)),
                 }
+                tracker.finish(&op_id);
                 busy.set(false);
             });
         })
@@ -325,6 +361,7 @@ pub fn PluginUpload(props: &PluginUploadProps) -> Html {
         let review = review.clone();
         let busy = busy.clone();
         let expose_mcp = expose_mcp.clone();
+        let tracker = tracker.clone();
         let on_installed = props.on_installed.clone();
         let on_close = props.on_close.clone();
         Callback::from(move |()| {
@@ -335,15 +372,23 @@ pub fn PluginUpload(props: &PluginUploadProps) -> Html {
                 return;
             }
             busy.set(true);
+            let op_id = next_plugin_progress_id();
+            tracker.start(
+                op_id.clone(),
+                ImportWorkflow::Approve { in_place },
+                ImportActivityPhase::Server(PluginImportPhase::Validating),
+                Some(reviewed.name.clone()),
+            );
             let body = approve_body(&reviewed, *expose_mcp);
             let services = services.clone();
             let translate = translate.clone();
             let busy = busy.clone();
+            let tracker = tracker.clone();
             let on_installed = on_installed.clone();
             let on_close = on_close.clone();
             let done_key = if in_place { "MESSAGES.PLUGIN_APPROVED" } else { "MESSAGES.PLUGIN_INSTALLED" };
             spawn_local(async move {
-                match services.plugins.approve(&reviewed.id, &body).await {
+                match services.plugins.approve_with_operation(&reviewed.id, &body, &op_id).await {
                     Ok(summary) => {
                         services.toastr.success(format!("{}: {}", translate.t(done_key), summary.name));
                         on_installed.emit(());
@@ -351,6 +396,7 @@ pub fn PluginUpload(props: &PluginUploadProps) -> Html {
                     }
                     Err(err) => services.toastr.error(err.message()),
                 }
+                tracker.finish(&op_id);
                 busy.set(false);
             });
         })
@@ -362,7 +408,8 @@ pub fn PluginUpload(props: &PluginUploadProps) -> Html {
         let approve = approve.clone();
         let reviewing = review.is_some();
         Callback::from(move |result: DialogResult| match result {
-            DialogResult::Cancel => on_close.emit(()),
+            DialogResult::Cancel if !is_busy => on_close.emit(()),
+            DialogResult::Cancel => {}
             DialogResult::Ok if reviewing => approve.emit(()),
             DialogResult::Ok => upload.emit(()),
         })
@@ -376,7 +423,7 @@ pub fn PluginUpload(props: &PluginUploadProps) -> Html {
             Some("Save".to_owned()),
             Some("primary".to_owned()),
         )
-        .with_disabled(*busy)
+        .with_disabled(is_busy)
     } else {
         DialogAction::new(
             "upload",
@@ -385,7 +432,7 @@ pub fn PluginUpload(props: &PluginUploadProps) -> Html {
             Some("Add".to_owned()),
             Some("primary".to_owned()),
         )
-        .with_disabled(*busy || file.is_none())
+        .with_disabled(is_busy || file.is_none())
     };
     let actions = DialogActions {
         left: Some(vec![DialogAction::new(
@@ -394,18 +441,50 @@ pub fn PluginUpload(props: &PluginUploadProps) -> Html {
             DialogResult::Cancel,
             Some("Close".to_owned()),
             Some("secondary".to_owned()),
-        )]),
+        )
+        .with_disabled(is_busy)]),
         right: vec![primary],
     };
 
     let body = if let Some(reviewed) = review.as_ref() {
-        render_review(&translate, reviewed, *expose_mcp, &on_mcp, in_place)
+        render_review(&translate, reviewed, *expose_mcp, is_busy, &on_mcp, in_place)
     } else {
+        let on_pick_file = {
+            let file_input_ref = file_input_ref.clone();
+            Callback::from(move |_: String| {
+                if let Some(input) = file_input_ref.cast::<HtmlInputElement>() {
+                    input.click();
+                }
+            })
+        };
+        let selected_name = (*file).as_ref().map(File::name);
         html! {
             <>
                 <p>{ translate.t("MESSAGES.PLUGIN_UPLOAD_HINT") }</p>
                 // no Content-Type is set anywhere: the browser derives the multipart boundary itself
-                <input type="file" accept=".tlpx" aria-label={translate.t("LABEL.PLUGIN_FILE")} onchange={on_file} />
+                <div class="tp__plugin-upload__file-picker">
+                    <TextButton
+                        name="select-plugin-file"
+                        icon="Add"
+                        class="primary"
+                        title={translate.t("LABEL.PLUGIN_SELECT_FILE")}
+                        disabled={is_busy}
+                        onclick={on_pick_file}
+                    />
+                    <span class="tp__plugin-upload__file-name">
+                        { selected_name.unwrap_or_else(|| translate.t("LABEL.PLUGIN_NO_FILE_SELECTED")) }
+                    </span>
+                    <input
+                        ref={file_input_ref}
+                        class="tp__plugin-upload__file-input"
+                        type="file"
+                        accept=".tlpx"
+                        tabindex="-1"
+                        aria-hidden="true"
+                        aria-label={translate.t("LABEL.PLUGIN_FILE")}
+                        onchange={on_file}
+                    />
+                </div>
                 if let Some(err) = error.as_ref() {
                     <div class="tp__plugin-upload__error tp__input-error" role="alert">
                         <strong>{ translate.t("MESSAGES.PLUGIN_UPLOAD_FAILED") }</strong>{ " " }{ err.error.clone() }
@@ -421,6 +500,9 @@ pub fn PluginUpload(props: &PluginUploadProps) -> Html {
     let content = html! {
         <div class="tp__plugin-upload">
             <h2>{ translate.t(if in_place { "LABEL.PLUGIN_APPROVE" } else { "LABEL.PLUGIN_INSTALL" }) }</h2>
+            if let Some(progress) = progress_state {
+                <PluginImportProgress state={progress} size={ProgressSize::Medium} />
+            }
             <div class="tp__plugin-upload__body">{ body }</div>
         </div>
     };

@@ -69,6 +69,16 @@ pub async fn get_xtream_stream_info_content(
     }
 }
 
+/// Parses a provider `get_vod_info` answer into the VOD info model.
+fn parse_provider_vod_info(content: &str) -> Result<XtreamVideoInfo, serde_json::Error> {
+    serde_json::from_str(content)
+}
+
+/// Parses a provider `get_series_info` answer into the series info model.
+fn parse_provider_series_info(content: &str) -> Result<XtreamSeriesInfo, serde_json::Error> {
+    serde_json::from_str(content)
+}
+
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub async fn get_xtream_stream_info(
     client: &reqwest::Client,
@@ -111,7 +121,7 @@ pub async fn get_xtream_stream_info(
                 XtreamCluster::Video => {
                     let storage_dir = &app_config.config.load().storage_dir;
                     if let Ok(storage_path) = get_input_storage_path(&input.name, storage_dir).await {
-                        match serde_json::from_str::<XtreamVideoInfo>(&content) {
+                        match parse_provider_vod_info(&content) {
                             Ok(info) => {
                                 // parse downloaded info into StreamProperties
                                 let video_stream_props = VideoStreamProperties::from_info(&info, pli);
@@ -170,7 +180,7 @@ pub async fn get_xtream_stream_info(
                     let group = pli.get_group();
                     let series_name = pli.get_name();
 
-                    match serde_json::from_str::<XtreamSeriesInfo>(&content) {
+                    match parse_provider_series_info(&content) {
                         Ok(info) => {
                             // parse series info
                             let series_stream_props = SeriesStreamProperties::from_info(&info, pli);
@@ -1276,6 +1286,58 @@ mod tests {
             set.set(*flag);
         }
         ConfigInputOptions { flags: set, ..ConfigInputOptions::defaults().clone() }
+    }
+
+    #[test]
+    fn a_provider_vod_release_date_survives_in_every_spelling() {
+        for key in ["releasedate", "release_date", "releaseDate"] {
+            let mut info = serde_json::json!({ "name": "Movie" });
+            info[key] = serde_json::json!("2020-01-10");
+            let content = serde_json::json!({ "info": info, "movie_data": { "stream_id": 1 } }).to_string();
+
+            let parsed = super::parse_provider_vod_info(&content).expect("provider answer parses");
+
+            assert_eq!(parsed.info.releasedate.as_deref(), Some("2020-01-10"), "{key}");
+        }
+    }
+
+    #[test]
+    fn a_provider_series_release_date_survives_in_every_spelling() {
+        for key in ["release_date", "releaseDate", "releasedate"] {
+            let mut info = serde_json::json!({ "name": "Show" });
+            info[key] = serde_json::json!("2020-01-10");
+            let content = serde_json::json!({ "info": info, "seasons": [], "episodes": [] }).to_string();
+
+            let parsed = super::parse_provider_series_info(&content).expect("provider answer parses");
+
+            assert_eq!(parsed.info.release_date.as_ref(), "2020-01-10", "{key}");
+        }
+    }
+
+    #[test]
+    fn a_numeric_provider_release_date_reaches_the_vod_info() {
+        for key in ["releasedate", "release_date", "releaseDate"] {
+            let mut info = serde_json::json!({ "name": "Movie" });
+            info[key] = serde_json::json!(2020);
+            let content = serde_json::json!({ "info": info, "movie_data": { "stream_id": 1 } }).to_string();
+
+            let parsed = super::parse_provider_vod_info(&content).expect("provider answer parses");
+
+            assert_eq!(parsed.info.releasedate.as_deref(), Some("2020"), "{key}");
+        }
+    }
+
+    #[test]
+    fn a_numeric_provider_release_date_reaches_the_series_info() {
+        for key in ["release_date", "releaseDate", "releasedate"] {
+            let mut info = serde_json::json!({ "name": "Show" });
+            info[key] = serde_json::json!(2020);
+            let content = serde_json::json!({ "info": info, "seasons": [], "episodes": [] }).to_string();
+
+            let parsed = super::parse_provider_series_info(&content).expect("provider answer parses");
+
+            assert_eq!(parsed.info.release_date.as_ref(), "2020", "{key}");
+        }
     }
 
     #[test]

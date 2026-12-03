@@ -233,6 +233,103 @@
 
 ## 🌟 New Features
 
+- **Reusable `ProgressIndicator` component and live plugin import/install/update progress.**
+  - Added a reusable `ProgressIndicator` component (`frontend/src/app/components/progress_indicator.rs`,
+    `frontend/scss/app/components/_progress_indicator.scss`) supporting determinate percentages, indeterminate
+    activity bars, secondary transfer details, theme variants, size presets, and optional multi-step checklists.
+  - Plugin file uploads (`PluginUpload`), marketplace installs (`MarketplaceView`), approvals, and plugin updates
+    (`PluginsView`) now display live progress: browser multipart upload byte progress via `XMLHttpRequest`, throttled
+    server download byte progress for marketplace packages, and correlated WebSocket `PluginImportProgress` phase
+    updates (`Downloading`, `Extracting`, `Validating`, `Compiling`, `Installing`, `Reloading`) so large plugins such
+    as Matchday visibly report WebAssembly compilation and reload progress instead of appearing frozen.
+
+- **Schema-driven plugin forms support object arrays & dynamic maps, manual/scheduled plugin tasks in the Web UI, and
+  consistent component/theme styling.**
+  - `SchemaForm` (`frontend/src/app/components/plugins/schema_form.rs`) now renders arrays of structured or freeform
+    objects (`FieldKind::ObjectList`, with add/remove/reorder controls and nested error routing) as well as dynamic
+    map/untyped objects (`FieldKind::ObjectMap`, supporting scalar entries, tag-list entries, and JSON object editing),
+    and supports searchable pickers from `x-options`, `examples`, and `x-host-options` (`inputs` / `targets`) while
+    preserving custom freeform values (`x-options-custom`). Matchday uses these pickers for leagues, configured host
+    inputs, and templates so **Plugins -> Settings** no longer requires memorizing codes or typing everything manually.
+  - **Plugins** cards add a **Run now** trigger beside declared plugin tasks and surface the latest run status/summary;
+    **Config -> Schedules** now lets administrators create and edit `PluginTask` schedules for any installed plugin task.
+  - Replaced raw HTML controls in the plugin views with shared frontend components (`IconButton`, `RadioButtonGroup`
+    with per-option disabling, `NumericRangeSlider`, and styled file picker controls), extended `PluginFrame` theme
+    forwarding (`THEME_TOKENS`) to include tabset/table/toolbar/border tokens, and aligned Matchday's iframe UI stylesheet
+    and empty-state hints with tuliprox's frontend components.
+  - Plugin menu pages (`PluginMenuPage`) whose manifest declares `ui.config_section` now include a header **Config**
+    button that switches via `<Panel>` to an inline View/Edit/Save settings panel (`PluginSettingsPanel`), using a
+    read-only `SchemaForm` mode (`readonly`) so accordions and field help stay interactive in View mode.
+
+- **Player plugin functions and sports events for players.** A plugin can export an rpc function with
+  `audience: player`; players call it with their own token at `POST /api/v1/me/plugins/{id}/rpc/{method}` when their
+  plan has the new player feature `plugin_rpc` (30 calls per minute per user and plugin). `GET /api/v1/me/capabilities`
+  lists the callable functions in `plugin_rpc`. A function answers with managed channel references; the host replaces
+  each one with the `virtual_id`, name and logo of that channel in the caller's own playlist (the group channel for a
+  failover group) and removes the channels the caller's playlist does not carry. Input names and provider URLs never
+  reach the player. Matchday uses it for `get-player-events`: cached events with status, score and the event, segment
+  and team channels that show them, so a player app shows the right channel without its own matching.
+
+- **Managed channels return failover keys, programmes and guide channels.** The additive `managed-channel-hooks-v1-1`
+  contract (world `managed-channel-plugin-v1-1`, SDK trait `ManagedChannelHooksV1_1`) lets a plugin return a
+  `failover-group` key per channel, EPG programmes and EPG-only guide channels. Channels with the same trimmed,
+  ASCII-case-folded key form one failover group when the target enables `options.failover_groups.enabled`; the key is
+  opaque, so alias and quality-word rules never rewrite it. Programmes attach by channel id (case-insensitive) to
+  managed channels or to guide channels, and a guide channel appears in the target XMLTV only when a channel of the
+  final playlist references its id. Real XMLTV/ICS data keeps precedence per input, and smart matching and
+  `clear_invalid_epg_ids` keep managed ids that have plugin programmes. Snapshots are versioned (v1 still loads; v2
+  carries programmes and guide channels), the limits are 10,000 channels, 200,000 programmes, 10,000 guide channels
+  and 64 MiB per binding, and any validation failure keeps the previous last-good snapshot. A component exports v1 or
+  v1.1, not both. With the additive `host-v1-2` import, such a plugin can also ask the host for a playlist update:
+  `request-playlist-update(targets)` needs `playlist_write` and the managed-channels hook, accepts at most one request
+  per plugin per 60 seconds (`rate-limited`), answers `busy` when a request is already queued and
+  `unknown-target:<name>` for a target that does not exist, and returns the run id; an empty target list resolves to the
+  plugin's own bindings. The SDK is 1.1.0 (`tuliprox-plugin-api`, `tuliprox-plugin-sdk`, `tuliprox-plugin-sdk-macros`),
+  and existing 1.0 plugins keep loading. See
+  [Managed Channels](docs/src/plugins/managed-channels.md#contract-v11-managed-channel-hooks-v1-1) and
+  [Host API](docs/src/plugins/host-api.md#requesting-a-playlist-update-host-v1-2).
+
+- **`playlist.loaded` batches carry their position in the input pass.** The additive
+  `source-hooks-v1-1` contract (world `source-plugin-v1-1`, SDK trait `SourceHooksV1_1`) passes a
+  `loaded-batch` record with a host-minted `pass` id, a 0-based `index` and the total `count` of
+  calls for one input load. A pass is every call of one input load, its calls are sequential, and
+  a call's KV writes commit at its end, so a plugin can replace a per-input inventory exactly once
+  per pass. A component exports `source-hooks` or `source-hooks-v1-1`, not both; existing 1.0
+  plugins keep receiving `on-playlist-loaded`. See
+  [Host API](docs/src/plugins/host-api.md#playlist-loaded-batches-source-hooks-v1-1).
+
+- **Bundled `matchday` plugin: sports event channels from provider streams.** The new integration plugin
+  `plugins/integrations/matchday` keeps league schedules in its KV store, matches the live streams of the
+  configured provider groups to those events, and returns one numbered channel per event with pregame, event and
+  postgame guide programmes. Team mode publishes an EPG-only guide channel per configured team (e.g.
+  `DetroitLions.nfl`) with its schedule and filler, optionally with a managed channel that carries the team's matched
+  game streams inside the game window; a provider channel references the guide by its EPG id. The streams of an event
+  fold into one channel (`fallback_streams: best_only`) or become failover-group members (`failover`, needs
+  `failover_groups.enabled` on the target). A `refresh-schedules` task fetches yesterday, today and the next
+  `days_ahead` days and asks the host for a playlist update when a lifecycle window opens or closes; the plugin covers
+  leagues, sources, lifecycle, numbering, templates, filler and logos through the host image cache, and ships RPC
+  exports (`get-events`, `get-match-report`, `get-channels`, `get-teams`, `list-aliases`, `set-alias`, `delete-alias`,
+  `set-correction`, `delete-correction`), a Web-UI page and a source-editor tile. It needs tuliprox 3.3.214 or newer
+  and is a port of [Teamarr](https://github.com/Pharaoh-Labs/teamarr) v2.27.0 (commit `5bf63b4`), Copyright (C)
+  2025-2026 Pharaoh Labs and Teamarr contributors, licensed AGPL-3.0-only. While the plugin is installed, the
+  dashboard **Credits** dialog shows this attribution with links to Teamarr and the plugin source. See
+  [Matchday](docs/src/plugins/matchday.md).
+
+- **OpenLigaDB provider for `matchday`.** League rows in `data/leagues.json` now name their provider (ESPN stays the
+  default), and `matchday` adds OpenLigaDB (`https://api.openligadb.de`, no API key, data under ODbL) with two German
+  soccer leagues: `ger.3` (3. Liga, shortcut `bl3`) and `ger.w.1` (Frauen-Bundesliga, shortcut `ffb1`). The refresh
+  task sends one season request (`getmatchdata`) per OpenLigaDB league when a window day or a configured team's
+  schedule is stale (up to two when the window crosses July 1), derives team schedules from the season payload with no
+  extra request (treating unfinished matches 3 hours past kickoff as final), fetches team lists from
+  `getavailableteams`, skips team stats/records (ESPN only), adds `openligadb_base_url`, and isolates rate-limit waits
+  per provider (`espn:backoff` after a 429 or three consecutive 403 routes, and `openligadb:backoff` after a 429 or a
+  single 403).
+
+- **Plugin packages carry their license and notice files.** `bin/package-plugin.sh` adds `LICENSE`, `LICENSE.*`,
+  `NOTICE`, `NOTICE.*` and `COPYING` from the plugin root to the `.tlpx`, and the host keeps every regular file of an
+  installed package, so an AGPL plugin such as the bundled `matchday` integration ships its license text beside the
+  binary. `bin/publish-plugins.sh` now publishes `plugins/integrations/*` beside `plugins/inputs/*`.
+
 - **Xtream VOD catch-up (`options.epg_output.vod_catchup`).** Targets with an `xtream` output can offer catch-up
   replay from the target's VOD catalogue by mapping each XMLTV channel id to an archive window in days under
   `options.epg_output.vod_catchup`. Guide programmes with `<episode-num system="themoviedb.org">movie/<id></episode-num>`
@@ -1867,10 +1964,22 @@
 
 ## 🐛 Fixes
 
+- **Matchday pauses ESPN requests when ESPN asks for it.** An HTTP 429 was retried at once up to three times per URL,
+  for every URL of a refresh run. Now a 429, or 403 answers from three different leagues in a row, starts one
+  plugin-wide wait (the `Retry-After` value, or 5 minutes doubling up to 6 hours); one league that answers 403 no
+  longer holds back the others. The wait is kept across runs and restarts, the run keeps the cached days and reports
+  `espn backoff until <time>`.
+
 - **Xtream provider field variants on bulk and detail payloads.** Bulk `get_vod_streams` / `get_series` and detail
   `get_vod_info` / `get_series_info` responses (including seasons and episode metadata) now accept `tmdb_id` / `tmdb`
   and `release_date` / `releaseDate` / `releasedate` / `air_date` variants with canonical precedence, blank/null
   fallback, and unchanged positional B+Tree storage and canonical Xtream output field names.
+
+- **Bundled plugins keep their approval after an update.** Plugins shipped in `/app/plugins` are rebuilt on every
+  release, which changed their `plugin.wasm` hash and put them back to `pending_approval`. Once approved, a bundled
+  plugin now re-pins automatically when an update only replaces `plugin.wasm` or removes capabilities, keeping its
+  recorded MCP and origin settings. A new capability still waits for approval. Plugins from other directories, uploads
+  and marketplace installs keep their existing pin checks.
 
 - **Xtream timeshift error responses for M3U HLS archives.** An expired user or a denied request on an M3U HLS
   archive received the MPEG-TS style error answer, because the HLS decision used the client's `.ts` extension before

@@ -6,11 +6,11 @@ use crate::model::{
     ActiveUserConnectionChange, CapacityTier, CircuitState, ConfigReloadFailure, ConfigType, ConnectionDenied,
     DiskAlert, LibraryScanProgressEvent, LibraryScanSummaryStatus, MaintenanceEntries, MetadataUpdateFailure, MsgKind,
     NotificationDeadLetter, Permission, PlaylistUpdateProgressEvent, PlaylistUpdateRunId, PlaylistUpdateRunOrder,
-    PlaylistUpdateState, PluginUpdateEvent, PluginUpdateOutcome, ProviderAccountEvent, ProviderAccountState,
-    ProviderFetchFailure, ProviderPoolExhausted, ProviderPriorityFallback, RecordingFinishedState,
-    RecordingLifecycleMessage, RecordingMetadata, ScheduledTaskFailure, ServerLifecycleEvent, ServerLifecycleState,
-    StreamEndedReason, StreamProbeFailure, SwitchReason, SystemInfo, UserLifecycleEvent, UserLifecycleState,
-    WatchChanges, WatchDisabled, WatchUnmatched,
+    PlaylistUpdateState, PluginImportProgressEvent, PluginUpdateEvent, PluginUpdateOutcome, ProviderAccountEvent,
+    ProviderAccountState, ProviderFetchFailure, ProviderPoolExhausted, ProviderPriorityFallback,
+    RecordingFinishedState, RecordingLifecycleMessage, RecordingMetadata, ScheduledTaskFailure, ServerLifecycleEvent,
+    ServerLifecycleState, StreamEndedReason, StreamProbeFailure, SwitchReason, SystemInfo, UserLifecycleEvent,
+    UserLifecycleState, WatchChanges, WatchDisabled, WatchUnmatched,
 };
 use std::sync::Arc;
 
@@ -147,6 +147,8 @@ pub enum EventMessage {
         state: RecordingFinishedState,
         metadata: Arc<RecordingMetadata>,
     },
+    /// Progress of a plugin upload, download, validation, compilation, or install.
+    PluginImportProgress(PluginImportProgressEvent),
 }
 
 impl EventMessage {
@@ -232,6 +234,7 @@ impl EventMessage {
                 RecordingFinishedState::Completed => EventKind::RecordingCompleted,
                 RecordingFinishedState::Failed => EventKind::RecordingFailed,
             },
+            Self::PluginImportProgress(_) => EventKind::PluginImportProgress,
         }
     }
 
@@ -343,7 +346,8 @@ impl EventMessage {
             | Self::FailoverGroupMemberSwitched { .. }
             | Self::FailoverOverridesChanged { .. }
             | Self::StreamEnded { .. }
-            | Self::RecordingFinished { .. } => return None,
+            | Self::RecordingFinished { .. }
+            | Self::PluginImportProgress(_) => return None,
         })
     }
 
@@ -450,6 +454,7 @@ impl EventMessage {
                     "state": state,
                 })
             }
+            Self::PluginImportProgress(progress) => encode(progress),
         }
     }
 

@@ -652,6 +652,7 @@ fn check_needs_probe(pli: &PlaylistItem, reasons: &mut ResolveReasonSet) {
         reasons.set(ResolveReason::Probe);
     }
 }
+/// Parses a provider `get_series_info` answer into series properties.
 fn series_properties_from_provider_info(
     content: &str,
     canonical_series_id: u32,
@@ -1146,6 +1147,60 @@ mod tests {
         model::{PlaylistItemHeader, XtreamCluster},
         utils::Internable,
     };
+
+    /// A provider `get_series_info` answer that carries the release date under `key`.
+    fn provider_series_info(key: Option<&str>) -> String {
+        let mut info = serde_json::json!({ "name": "The Show" });
+        if let Some(key) = key {
+            info[key] = serde_json::json!("2020-01-10");
+        }
+        serde_json::json!({ "seasons": [], "info": info, "episodes": [] }).to_string()
+    }
+
+    #[test]
+    fn a_provider_release_date_reaches_the_series_properties() {
+        for key in ["release_date", "releaseDate", "releasedate"] {
+            let properties = series_properties_from_provider_info(&provider_series_info(Some(key)), 77)
+                .expect("provider answer parses into series properties");
+            assert_eq!(properties.release_date.as_deref(), Some("2020-01-10"), "{key}");
+        }
+    }
+
+    #[test]
+    fn a_series_without_a_provider_release_date_still_parses() {
+        let properties = series_properties_from_provider_info(&provider_series_info(None), 77)
+            .expect("provider answer parses into series properties");
+
+        assert_eq!(properties.release_date.as_deref(), Some(""));
+    }
+
+    #[test]
+    fn a_numeric_provider_release_date_reaches_the_series_properties() {
+        let content = serde_json::json!({
+            "seasons": [],
+            "info": { "name": "The Show", "release_date": 2020 },
+            "episodes": [],
+        })
+        .to_string();
+
+        let properties = series_properties_from_provider_info(&content, 77).expect("provider answer parses");
+
+        assert_eq!(properties.release_date.as_deref(), Some("2020"));
+    }
+
+    #[test]
+    fn an_empty_release_date_does_not_hide_a_filled_provider_releasedate() {
+        let content = serde_json::json!({
+            "seasons": [],
+            "info": { "name": "The Show", "release_date": "", "releasedate": "2020-01-10" },
+            "episodes": [],
+        })
+        .to_string();
+
+        let properties = series_properties_from_provider_info(&content, 77).expect("provider answer parses");
+
+        assert_eq!(properties.release_date.as_deref(), Some("2020-01-10"));
+    }
 
     #[test]
     fn apply_resolved_series_properties_preserves_in_memory_imdb_fields() {

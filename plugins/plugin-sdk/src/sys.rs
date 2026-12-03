@@ -15,6 +15,9 @@ mod imp {
     pub(crate) fn cache_image_with_headers(url: &str, headers: &[(String, String)]) -> Result<String, String> {
         crate::bindings::tuliprox::plugin::host_v1_1::cache_image_with_headers(url, headers)
     }
+    pub(crate) fn request_playlist_update(targets: &[String]) -> Result<String, String> {
+        crate::bindings::tuliprox::plugin::host_v1_2::request_playlist_update(targets)
+    }
     pub(crate) fn run_process(
         program: &str,
         args: &[String],
@@ -42,6 +45,9 @@ mod imp {
     pub(crate) fn cache_image(url: &str) -> Result<String, String> { mock::cache_image(url) }
     pub(crate) fn cache_image_with_headers(url: &str, headers: &[(String, String)]) -> Result<String, String> {
         mock::cache_image_with_headers(url, headers)
+    }
+    pub(crate) fn request_playlist_update(targets: &[String]) -> Result<String, String> {
+        mock::request_playlist_update(targets)
     }
     pub(crate) fn run_process(
         program: &str,

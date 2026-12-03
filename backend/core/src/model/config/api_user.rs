@@ -106,6 +106,8 @@ pub struct PlayerFeatures {
     pub max_free_shared_joins: u32,
     pub watch_progress: bool,
     pub event_stream: bool,
+    /// Player-audience plugin functions the plan allows.
+    pub plugin_rpc: bool,
     pub vesper_sync: bool,
     pub api_enabled: Option<bool>,
 }
@@ -123,6 +125,7 @@ impl Default for PlayerFeatures {
             max_free_shared_joins: 1,
             watch_progress: false,
             event_stream: false,
+            plugin_rpc: false,
             vesper_sync: false,
             api_enabled: None,
         }
@@ -320,6 +323,7 @@ fn resolve_player_features(
     let max_recording_rules = pick!(max_recording_rules).unwrap_or(default.max_recording_rules);
     let watch_progress = pick!(watch_progress).unwrap_or(default.watch_progress);
     let event_stream = pick!(event_stream).unwrap_or(default.event_stream);
+    let plugin_rpc = pick!(plugin_rpc).unwrap_or(default.plugin_rpc);
     let vesper_sync = pick!(vesper_sync).unwrap_or(default.vesper_sync);
     let api_enabled = pick!(api_enabled);
 
@@ -334,6 +338,7 @@ fn resolve_player_features(
         max_free_shared_joins,
         watch_progress,
         event_stream,
+        plugin_rpc,
         vesper_sync,
         api_enabled,
     }
@@ -636,6 +641,7 @@ mod tests {
                 max_free_shared_joins: Some(3),
                 watch_progress: Some(false),
                 event_stream: Some(false),
+                plugin_rpc: Some(false),
                 vesper_sync: Some(false),
                 api_enabled: None,
             }),
@@ -659,6 +665,7 @@ mod tests {
                 max_free_shared_joins: Some(10),
                 watch_progress: Some(true),
                 event_stream: Some(true),
+                plugin_rpc: Some(true),
                 vesper_sync: Some(true),
                 api_enabled: None,
             }),
@@ -679,6 +686,7 @@ mod tests {
                 max_free_shared_joins: 10,
                 watch_progress: true,
                 event_stream: true,
+                plugin_rpc: true,
                 vesper_sync: true,
                 api_enabled: None,
             }
@@ -700,6 +708,7 @@ mod tests {
                 max_free_shared_joins: Some(8),
                 watch_progress: Some(true),
                 event_stream: Some(true),
+                plugin_rpc: Some(true),
                 vesper_sync: Some(true),
                 api_enabled: None,
             }),
@@ -730,6 +739,7 @@ mod tests {
                 max_free_shared_joins: 8,
                 watch_progress: true,
                 event_stream: true,
+                plugin_rpc: true,
                 vesper_sync: true,
                 api_enabled: None,
             }
@@ -764,6 +774,7 @@ mod tests {
                 max_free_shared_joins: 1,
                 watch_progress: false,
                 event_stream: false,
+                plugin_rpc: false,
                 vesper_sync: false,
                 api_enabled: None,
             }
@@ -853,6 +864,40 @@ mod tests {
         assert!(!user2.player_features.watch_progress);
         assert!(!user2.player_features.event_stream);
         assert!(!user2.player_features.vesper_sync);
+    }
+
+    #[test]
+    fn player_features_plugin_rpc_defaults_off_and_inherits() {
+        assert!(!PlayerFeatures::default().plugin_rpc);
+
+        let plan_dto = UserPlanDto {
+            name: "plan_rpc".to_string(),
+            player_features: Some(PlayerFeaturesDto { plugin_rpc: Some(true), ..Default::default() }),
+            ..Default::default()
+        };
+        let mut plans = HashMap::new();
+        plans.insert("plan_rpc".to_string(), Arc::new(UserPlan::from(&plan_dto)));
+
+        let inheriting = ProxyUserCredentialsDto {
+            username: "u_rpc".to_string(),
+            password: "p".to_string(),
+            plan: Some("plan_rpc".to_string()),
+            ..Default::default()
+        };
+        let mut user = ProxyUserCredentials::from(&inheriting);
+        user.resolve_plan(&plans);
+        assert!(user.player_features.plugin_rpc);
+
+        let overriding = ProxyUserCredentialsDto {
+            username: "u_rpc".to_string(),
+            password: "p".to_string(),
+            plan: Some("plan_rpc".to_string()),
+            player_features: Some(PlayerFeaturesDto { plugin_rpc: Some(false), ..Default::default() }),
+            ..Default::default()
+        };
+        let mut user = ProxyUserCredentials::from(&overriding);
+        user.resolve_plan(&plans);
+        assert!(!user.player_features.plugin_rpc);
     }
 
     #[test]

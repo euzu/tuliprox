@@ -83,11 +83,25 @@ pub fn lowercase_xmltv_text(value: &str, enabled: bool) -> Cow<'_, str> {
     }
 }
 
+/// Removes characters that XML 1.0 does not allow, so one illegal code point in provider or plugin
+/// data cannot invalidate the whole guide.
+pub fn sanitize_xmltv_text(value: &str) -> Cow<'_, str> {
+    if !value.chars().any(is_illegal_xml_1_0_char) {
+        return Cow::Borrowed(value);
+    }
+    Cow::Owned(value.chars().filter(|ch| !is_illegal_xml_1_0_char(*ch)).collect())
+}
+
+/// XML 1.0 forbids C0 controls except tab, LF and CR, plus the noncharacters U+FFFE and U+FFFF.
+fn is_illegal_xml_1_0_char(ch: char) -> bool {
+    matches!(ch, '\u{0}'..='\u{8}' | '\u{B}'..='\u{C}' | '\u{E}'..='\u{1F}' | '\u{FFFE}' | '\u{FFFF}')
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         canonicalize_output_epg_id, canonicalize_untrusted_epg_id, fold_epg_id_arc, fold_untrusted_epg_id,
-        lowercase_xmltv_text, EpgIdOutputCase,
+        lowercase_xmltv_text, sanitize_xmltv_text, EpgIdOutputCase,
     };
     use quick_xml::{
         events::{BytesText, Event},
@@ -191,6 +205,14 @@ mod tests {
 
         assert!(matches!(disabled, Cow::Borrowed("MixedCase")));
         assert!(matches!(already_lowercase, Cow::Borrowed("lowercase")));
+    }
+
+    #[test]
+    fn sanitize_xmltv_text_removes_characters_xml_1_0_forbids() {
+        assert_eq!(sanitize_xmltv_text("A\u{1}B"), "AB");
+        assert_eq!(sanitize_xmltv_text("tab\tlf\ncr\r"), "tab\tlf\ncr\r");
+        assert_eq!(sanitize_xmltv_text("x\u{FFFE}y\u{FFFF}z"), "xyz");
+        assert!(matches!(sanitize_xmltv_text("clean"), std::borrow::Cow::Borrowed("clean")));
     }
 
     #[test]

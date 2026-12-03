@@ -589,7 +589,9 @@ mod tests {
         use std::path::PathBuf;
         let dir = tempfile::tempdir().unwrap();
         let shared = Arc::new(Shared::new(PluginServices::new(reqwest::Client::new(), dir.path().to_path_buf())));
-        let env = shared.env_for(&Arc::from("p"), Capabilities::default(), Arc::from("{}"), Arc::from([])).unwrap();
+        let env = shared
+            .env_for(&Arc::from("p"), Capabilities::default(), Arc::default(), Arc::from("{}"), Arc::from([]))
+            .unwrap();
         let record = PluginRecord::new("p", PathBuf::from("p"), 100);
 
         assert_eq!(env.kv_generation.load(Ordering::Relaxed), 0);

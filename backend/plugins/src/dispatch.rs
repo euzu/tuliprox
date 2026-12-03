@@ -28,17 +28,20 @@ use crate::{
     convert::{apply_channel, item_to_channel},
     host_fns,
     manifest::FailMode,
-    registry::{sha256_hex, LoadedPlugin, PluginRecord, RegistrySnapshot},
+    registry::{sha256_hex, LoadedPlugin, PluginRecord, RegistrySnapshot, SourceHooksBinding},
     runtime::{call_with_deadline, CallError, LiveInstance, PreparedPlugin, Runtime},
 };
 use shared::model::{HookCtx, PlaylistItem, PluginAbort, PluginHook, PluginHookStats, PluginRunReport, PluginScopes};
 use std::{
     fmt::Write as _,
-    sync::Arc,
-    time::{Duration, Instant},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, OnceLock,
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tuliprox_plugin_api::bindings::{
-    exports::tuliprox::plugin::{playlist_hooks, source_hooks},
+    exports::tuliprox::plugin::{playlist_hooks, source_hooks, source_hooks_v1_1},
     tuliprox::plugin::types::{Channel, ChannelChange},
 };
 
@@ -66,7 +69,20 @@ const fn stage_for(hook: PluginHook) -> Option<playlist_hooks::Stage> {
 enum Guest {
     Stage(playlist_hooks::Stage, playlist_hooks::Guest),
     Loaded(source_hooks::Guest),
+    LoadedV1_1(source_hooks_v1_1::Guest),
 }
+
+/// The pass id of the next `playlist.loaded` call, process-wide. Seeded from
+/// the wall clock at first use, so an id differs across restarts.
+static NEXT_PASS: OnceLock<AtomicU64> = OnceLock::new();
+
+fn clock_seed() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX))
+}
+
+fn next_pass() -> u64 { NEXT_PASS.get_or_init(|| AtomicU64::new(clock_seed())).fetch_add(1, Ordering::Relaxed) }
 
 /// Dispatches over one registry snapshot, so a reload mid-run never mixes two
 /// plugin sets in one hook call.
@@ -296,14 +312,23 @@ impl<'a> HookDispatcher<'a> {
                 let indices = loaded.playlist_hooks.as_ref().ok_or_else(|| missing("playlist-hooks"))?;
                 Guest::Stage(stage, indices.load(live.store_mut(), &instance).map_err(bind)?)
             }
-            Call::Loaded => {
-                let indices = loaded.source_hooks.as_ref().ok_or_else(|| missing("source-hooks"))?;
-                Guest::Loaded(indices.load(live.store_mut(), &instance).map_err(bind)?)
-            }
+            Call::Loaded => match loaded.source_hooks.as_ref().ok_or_else(|| missing("source-hooks"))? {
+                SourceHooksBinding::V1(indices) => {
+                    Guest::Loaded(indices.load(live.store_mut(), &instance).map_err(bind)?)
+                }
+                SourceHooksBinding::V1_1(indices) => {
+                    Guest::LoadedV1_1(indices.load(live.store_mut(), &instance).map_err(bind)?)
+                }
+            },
         };
 
+        let pass = match call {
+            Call::Loaded => next_pass(),
+            Call::Stage(_) => 0,
+        };
+        let count = u32::try_from(scoped.len().div_ceil(batch_size)).unwrap_or(u32::MAX);
         let mut results = Vec::with_capacity(scoped.len().div_ceil(batch_size));
-        for chunk in scoped.chunks(batch_size) {
+        for (batch_index, chunk) in scoped.chunks(batch_size).enumerate() {
             let channels: Vec<Channel> = chunk
                 .iter()
                 .enumerate()
@@ -318,6 +343,19 @@ impl<'a> HookDispatcher<'a> {
                 Guest::Loaded(hooks) => {
                     let input = ctx.input.unwrap_or_default();
                     call_with_deadline(limits, hooks.call_on_playlist_loaded(live.armed(), input, &channels)).await
+                }
+                Guest::LoadedV1_1(hooks) => {
+                    let input = ctx.input.unwrap_or_default();
+                    let batch = source_hooks_v1_1::LoadedBatch {
+                        pass,
+                        index: u32::try_from(batch_index).unwrap_or(u32::MAX),
+                        count,
+                    };
+                    call_with_deadline(
+                        limits,
+                        hooks.call_on_playlist_loaded_batch(live.armed(), input, batch, &channels),
+                    )
+                    .await
                 }
             };
             host_fns::end_call(live.store_mut().data_mut()).await;

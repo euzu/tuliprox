@@ -96,6 +96,8 @@ pub struct NumberInputProps {
     pub allow_empty_u64: bool,
     #[prop_or_default]
     pub on_invalid_u64: Option<Callback<UnsignedInputError>>,
+    #[prop_or_default]
+    pub readonly: bool,
 }
 
 #[component]
@@ -138,7 +140,11 @@ pub fn NumberInput(props: &NumberInputProps) -> Html {
         let min_u64 = props.min_u64;
         let max_u64 = props.max_u64;
         let allow_empty_u64 = props.allow_empty_u64;
+        let readonly = props.readonly;
         Callback::from(move |e: InputEvent| {
+            if readonly {
+                return;
+            }
             if let Some(input) = e.target_dyn_into::<HtmlInputElement>() {
                 let raw = input.value().trim().to_string();
                 if prefers_u64 {
@@ -180,7 +186,11 @@ pub fn NumberInput(props: &NumberInputProps) -> Html {
     };
 
     let handle_keydown = {
+        let readonly = props.readonly;
         Callback::from(move |e: KeyboardEvent| {
+            if readonly {
+                return;
+            }
             let key = e.key();
             let allowed = key.chars().all(|c| c.is_ascii_digit())
                 || key == "Backspace"
@@ -208,6 +218,7 @@ pub fn NumberInput(props: &NumberInputProps) -> Html {
                 type="text"
                 name={props.name.clone()}
                 placeholder={props.placeholder.clone()}
+                readonly={props.readonly}
                 onkeydown={handle_keydown.clone()}
                 oninput={on_input.clone()}
             />

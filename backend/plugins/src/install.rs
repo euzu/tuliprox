@@ -30,7 +30,7 @@
 
 use crate::{
     activation::{journal_pending, remove_path, ActivationKind, ActivationStage, Journal, SwapPaths},
-    manifest::{package::check_package, Capability, Contribution, Manifest, RpcExport, RpcKind, Slot},
+    manifest::{package::check_package, Capability, Contribution, Manifest, RpcAudience, RpcExport, RpcKind, Slot},
     registry::{
         approvals_path, capability_names, check_hooks, export_names, host_version_problem, read_approvals, sha256_hex,
         ApprovalPin, PluginState, MANIFEST_FILE, WASM_FILE,
@@ -43,15 +43,19 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use shared::model::{
     is_valid_plugin_id, MarketplaceInstalledDto, PluginApproveDto, PluginCapabilityDiffDto, PluginCapabilityReviewDto,
-    PluginContributionDto, PluginOriginDto, PluginRollbackDto, PluginRpcExportDto, PluginRpcKindDto, PluginSlotDto,
-    PluginSummaryDto, PluginUpdateDto, PluginUploadErrorDto, PluginUploadReviewDto,
+    PluginContributionDto, PluginImportPhase, PluginOriginDto, PluginRollbackDto, PluginRpcAudienceDto,
+    PluginRpcExportDto, PluginRpcKindDto, PluginSlotDto, PluginSummaryDto, PluginUpdateDto, PluginUploadErrorDto,
+    PluginUploadReviewDto,
 };
 use std::{
     collections::HashMap,
     fs,
     io::{self, Cursor, Read, Write},
     path::{Component, Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
 use tuliprox_core::model::{PluginEntry, PluginsConfig};
@@ -706,12 +710,34 @@ fn manifest_problems(message: &str) -> Vec<String> {
     }
 }
 
+/// Callback invoked at major plugin import, download, validation, compilation, and reload steps.
+/// Arguments: `(phase, plugin_id, bytes, total_bytes)`.
+pub type ImportProgressCallback = Arc<dyn Fn(PluginImportPhase, Option<&str>, Option<u64>, Option<u64>) + Send + Sync>;
+
+pub(crate) fn emit_import_progress(
+    callback: Option<&ImportProgressCallback>,
+    phase: PluginImportPhase,
+    plugin_id: Option<&str>,
+    bytes: Option<u64>,
+    total_bytes: Option<u64>,
+) {
+    if let Some(cb) = callback {
+        cb(phase, plugin_id, bytes, total_bytes);
+    }
+}
+
 impl PluginSystem {
     /// The full validation of the package at `dir`, as plugin `id`:
     /// manifest, host version, schemas, locales and extension sections, and the
     /// wasm (compiled, linked, and its exports matched to the manifest hooks).
     /// CPU-bound: call it from a blocking thread. Reports every problem.
-    fn validate_package(&self, dir: &Path, id: &str) -> Result<Validated, Vec<String>> {
+    fn validate_package(
+        &self,
+        dir: &Path,
+        id: &str,
+        progress: Option<&ImportProgressCallback>,
+    ) -> Result<Validated, Vec<String>> {
+        emit_import_progress(progress, PluginImportPhase::Validating, Some(id), None, None);
         let text = fs::read_to_string(dir.join(MANIFEST_FILE))
             .map_err(|err| vec![format!("cannot read {MANIFEST_FILE}: {err}")])?;
         let manifest = Manifest::parse(&text, id).map_err(|err| manifest_problems(err.message()))?;
@@ -736,6 +762,7 @@ impl PluginSystem {
         let wasm_sha256 = sha256_hex(&wasm);
         let runtime = self.runtime();
         let limits = PluginLimits::clamp(&manifest.resources, runtime.config());
+        emit_import_progress(progress, PluginImportPhase::Compiling, Some(id), None, None);
         let (component, _prepared) =
             runtime.prepare_cached(&wasm_sha256, &wasm, limits).map_err(|err| vec![err.message().to_string()])?;
         let (exports, unknown) = export_names(runtime.engine(), &component);
@@ -799,6 +826,10 @@ fn rpc_export_dto(export: &RpcExport) -> PluginRpcExportDto {
             RpcKind::Write => PluginRpcKindDto::Write,
         },
         mcp: export.mcp,
+        audience: match export.audience {
+            RpcAudience::Admin => PluginRpcAudienceDto::Admin,
+            RpcAudience::Player => PluginRpcAudienceDto::Player,
+        },
         description: export.description.as_deref().map(|text| sanitize_text(text, 512)),
     }
 }
@@ -912,13 +943,39 @@ impl PluginSystem {
     /// `500` when the filesystem fails.
     pub async fn api_upload(
         &self,
-        _guard: &InstallGuard<'_>,
+        guard: &InstallGuard<'_>,
         package: Vec<u8>,
     ) -> Result<PluginUploadReviewDto, InstallRejection> {
+        self.api_upload_with_progress(guard, package, None).await
+    }
+
+    /// Variant of [`PluginSystem::api_upload`] that emits phase progress events.
+    ///
+    /// # Errors
+    /// Same as [`PluginSystem::api_upload`].
+    pub async fn api_upload_with_progress(
+        &self,
+        _guard: &InstallGuard<'_>,
+        package: Vec<u8>,
+        progress: Option<ImportProgressCallback>,
+    ) -> Result<PluginUploadReviewDto, InstallRejection> {
         let system = self.clone();
-        tokio::task::spawn_blocking(move || system.upload_blocking(&package, None))
-            .await
-            .map_err(|err| InstallRejection::internal("the upload task failed", &err))?
+        let progress_err = progress.clone();
+        let result = match tokio::task::spawn_blocking(move || {
+            system.upload_blocking(&package, None, progress.as_ref())
+        })
+        .await
+        {
+            Ok(res) => res,
+            Err(err) => {
+                emit_import_progress(progress_err.as_ref(), PluginImportPhase::Failed, None, None, None);
+                return Err(InstallRejection::internal("the upload task failed", &err));
+            }
+        };
+        if result.is_err() {
+            emit_import_progress(progress_err.as_ref(), PluginImportPhase::Failed, None, None, None);
+        }
+        result
     }
 
     /// `POST /api/v1/plugins/marketplace/install` after the download: the same
@@ -932,14 +989,42 @@ impl PluginSystem {
     /// untouched). `500` when the filesystem fails.
     pub async fn api_upload_from_marketplace(
         &self,
-        _guard: &InstallGuard<'_>,
+        guard: &InstallGuard<'_>,
         package: Vec<u8>,
         expect: MarketplaceExpect,
     ) -> Result<PluginUploadReviewDto, InstallRejection> {
+        self.api_upload_from_marketplace_with_progress(guard, package, expect, None).await
+    }
+
+    /// Variant of [`PluginSystem::api_upload_from_marketplace`] that emits phase progress events.
+    ///
+    /// # Errors
+    /// Same as [`PluginSystem::api_upload_from_marketplace`].
+    pub async fn api_upload_from_marketplace_with_progress(
+        &self,
+        _guard: &InstallGuard<'_>,
+        package: Vec<u8>,
+        expect: MarketplaceExpect,
+        progress: Option<ImportProgressCallback>,
+    ) -> Result<PluginUploadReviewDto, InstallRejection> {
         let system = self.clone();
-        tokio::task::spawn_blocking(move || system.upload_blocking(&package, Some(&expect)))
-            .await
-            .map_err(|err| InstallRejection::internal("the upload task failed", &err))?
+        let expect_id = expect.id.clone();
+        let progress_err = progress.clone();
+        let result = match tokio::task::spawn_blocking(move || {
+            system.upload_blocking(&package, Some(&expect), progress.as_ref())
+        })
+        .await
+        {
+            Ok(res) => res,
+            Err(err) => {
+                emit_import_progress(progress_err.as_ref(), PluginImportPhase::Failed, Some(&expect_id), None, None);
+                return Err(InstallRejection::internal("the upload task failed", &err));
+            }
+        };
+        if result.is_err() {
+            emit_import_progress(progress_err.as_ref(), PluginImportPhase::Failed, Some(&expect_id), None, None);
+        }
+        result
     }
 
     /// The review of a validated package: `replaces` and the capability diff
@@ -977,7 +1062,7 @@ impl PluginSystem {
         let id = id.to_string();
         tokio::task::spawn_blocking(move || {
             let (dir, is_staged) = system.approval_package(&id)?;
-            let validated = system.validate_package(&dir, &id).map_err(InstallRejection::invalid)?;
+            let validated = system.validate_package(&dir, &id, None).map_err(InstallRejection::invalid)?;
             if is_staged {
                 return Ok(system.review_of(&validated, &id));
             }
@@ -998,7 +1083,9 @@ impl PluginSystem {
         &self,
         package: &[u8],
         expect: Option<&MarketplaceExpect>,
+        progress: Option<&ImportProgressCallback>,
     ) -> Result<PluginUploadReviewDto, InstallRejection> {
+        emit_import_progress(progress, PluginImportPhase::Extracting, expect.map(|item| item.id.as_str()), None, None);
         let root = self.staging_root();
         let work = create_upload_dir(&root)
             .map_err(|err| InstallRejection::internal("cannot create the staging directory", &err))?;
@@ -1031,7 +1118,7 @@ impl PluginSystem {
             .map_err(|err| InstallRejection::internal("cannot stage the package", &err))?;
         staging.path = staged;
 
-        let validated = self.validate_package(&staging.path, &id).map_err(InstallRejection::invalid)?;
+        let validated = self.validate_package(&staging.path, &id, progress).map_err(InstallRejection::invalid)?;
         let answer = self.review_of(&validated, &id);
         if let Some(expect) = expect {
             write_origin(&root, &id, &expect.origin)
@@ -1054,10 +1141,25 @@ impl PluginSystem {
     /// waiting for approval, `422` when the package no longer validates.
     pub async fn api_approve(
         &self,
+        guard: &InstallGuard<'_>,
+        id: &str,
+        body: &PluginApproveDto,
+        config: &PluginsConfig,
+    ) -> Result<PluginSummaryDto, InstallRejection> {
+        self.api_approve_with_progress(guard, id, body, config, None).await
+    }
+
+    /// Variant of [`PluginSystem::api_approve`] that emits phase progress events.
+    ///
+    /// # Errors
+    /// Same as [`PluginSystem::api_approve`].
+    pub async fn api_approve_with_progress(
+        &self,
         _guard: &InstallGuard<'_>,
         id: &str,
         body: &PluginApproveDto,
         config: &PluginsConfig,
+        progress: Option<ImportProgressCallback>,
     ) -> Result<PluginSummaryDto, InstallRejection> {
         let system = self.clone();
         let (id, body, config) = (id.to_string(), body.clone(), config.clone());
@@ -1065,18 +1167,34 @@ impl PluginSystem {
         // check: the route runs this on a detached task that also holds `_guard`.
         async move {
             let blocking = system.clone();
-            let (blocking_id, blocking_config) = (id.clone(), config.clone());
-            let replacement =
-                tokio::task::spawn_blocking(move || blocking.approve_blocking(&blocking_id, &body, &blocking_config))
-                    .await
-                    .map_err(|err| InstallRejection::internal("the approve task failed", &err))??;
+            let (blocking_id, blocking_config, blocking_progress) = (id.clone(), config.clone(), progress.clone());
+            let replacement = match tokio::task::spawn_blocking(move || {
+                blocking.approve_blocking(&blocking_id, &body, &blocking_config, blocking_progress.as_ref())
+            })
+            .await
+            {
+                Ok(Ok(replacement)) => replacement,
+                Ok(Err(err)) => {
+                    emit_import_progress(progress.as_ref(), PluginImportPhase::Failed, Some(&id), None, None);
+                    return Err(err);
+                }
+                Err(err) => {
+                    emit_import_progress(progress.as_ref(), PluginImportPhase::Failed, Some(&id), None, None);
+                    return Err(InstallRejection::internal("the approve task failed", &err));
+                }
+            };
             if let Some(replacement) = replacement {
                 let check = system.check_replacement(&replacement, &config).await;
-                system.finish_replacement(replacement, &config, check).await?;
+                if let Err(err) = system.finish_replacement(replacement, &config, check).await {
+                    emit_import_progress(progress.as_ref(), PluginImportPhase::Failed, Some(&id), None, None);
+                    return Err(err);
+                }
             }
-            system
-                .api_summary(&id, Some(&config))
-                .ok_or_else(|| InstallRejection::new(StatusCode::NOT_FOUND, "unknown plugin"))
+            let Some(summary) = system.api_summary(&id, Some(&config)) else {
+                emit_import_progress(progress.as_ref(), PluginImportPhase::Failed, Some(&id), None, None);
+                return Err(InstallRejection::new(StatusCode::NOT_FOUND, "unknown plugin"));
+            };
+            Ok(summary)
         }
         .await
     }
@@ -1115,12 +1233,13 @@ impl PluginSystem {
         id: &str,
         body: &PluginApproveDto,
         config: &PluginsConfig,
+        progress: Option<&ImportProgressCallback>,
     ) -> Result<Option<Replacement>, InstallRejection> {
         let (dir, is_staged) = self.approval_package(id)?;
         let registry = self.registry();
         let plugins_dir = registry.directory();
 
-        let validated = self.validate_package(&dir, id).map_err(InstallRejection::invalid)?;
+        let validated = self.validate_package(&dir, id, progress).map_err(InstallRejection::invalid)?;
         if body.wasm_sha256 != validated.wasm_sha256 {
             return Err(InstallRejection::new(
                 StatusCode::CONFLICT,
@@ -1149,6 +1268,7 @@ impl PluginSystem {
         };
 
         if is_staged && is_real_dir(&plugins_dir.join(id)) {
+            emit_import_progress(progress, PluginImportPhase::Installing, Some(id), None, None);
             // An update: keep the installed package as the prior version.
             let target_version = validated.manifest.version.to_string();
             let mut replacement = self.begin_replacement(
@@ -1164,10 +1284,12 @@ impl PluginSystem {
                 pin.capabilities.join(", ")
             );
             clear_origin(&self.staging_root(), id);
+            emit_import_progress(progress, PluginImportPhase::Reloading, Some(id), None, None);
             self.reload_replacement(&mut replacement, config);
             return Ok(Some(replacement));
         }
 
+        emit_import_progress(progress, PluginImportPhase::Installing, Some(id), None, None);
         // The pin goes first: the watcher can rescan as soon as the directory
         // moves, and it must find the pin there.
         let mut previous = None;
@@ -1192,6 +1314,7 @@ impl PluginSystem {
         }
         clear_origin(&self.staging_root(), id);
         log::info!("plugin `{id}` approved with capabilities: {}", pin.capabilities.join(", "));
+        emit_import_progress(progress, PluginImportPhase::Reloading, Some(id), None, None);
         self.reload(config);
         Ok(None)
     }
@@ -1620,7 +1743,7 @@ impl PluginSystem {
         let Some(pin) = meta.pin.clone() else {
             return Err(InstallRejection::new(StatusCode::CONFLICT, "the earlier version was never approved"));
         };
-        let validated = self.validate_package(&package, id).map_err(InstallRejection::invalid)?;
+        let validated = self.validate_package(&package, id, None).map_err(InstallRejection::invalid)?;
         if validated.wasm_sha256.clone().unwrap_or_default() != pin.wasm_sha256 {
             return Err(InstallRejection::new(
                 StatusCode::CONFLICT,
@@ -1661,24 +1784,52 @@ impl PluginSystem {
     /// activation check failed (rolled back); `422` when it does not validate.
     pub async fn activate_staged_unattended(
         &self,
+        guard: &InstallGuard<'_>,
+        id: &str,
+        expected_version: &str,
+        config: &PluginsConfig,
+    ) -> Result<ActivatedUpdate, InstallRejection> {
+        self.activate_staged_unattended_with_progress(guard, id, expected_version, config, None).await
+    }
+
+    /// Variant of [`PluginSystem::activate_staged_unattended`] that emits phase progress events.
+    ///
+    /// # Errors
+    /// Same as [`PluginSystem::activate_staged_unattended`].
+    pub async fn activate_staged_unattended_with_progress(
+        &self,
         _guard: &InstallGuard<'_>,
         id: &str,
         expected_version: &str,
         config: &PluginsConfig,
+        progress: Option<ImportProgressCallback>,
     ) -> Result<ActivatedUpdate, InstallRejection> {
         let system = self.clone();
         let (id, expected, config) = (id.to_string(), expected_version.to_string(), config.clone());
         async move {
             let blocking = system.clone();
-            let (blocking_id, blocking_config) = (id.clone(), config.clone());
-            let (replacement, source) = tokio::task::spawn_blocking(move || {
-                blocking.unattended_blocking(&blocking_id, &expected, &blocking_config)
+            let (blocking_id, blocking_config, blocking_progress) = (id.clone(), config.clone(), progress.clone());
+            let (replacement, source) = match tokio::task::spawn_blocking(move || {
+                blocking.unattended_blocking(&blocking_id, &expected, &blocking_config, blocking_progress.as_ref())
             })
             .await
-            .map_err(|err| InstallRejection::internal("the activation task failed", &err))??;
+            {
+                Ok(Ok(value)) => value,
+                Ok(Err(err)) => {
+                    emit_import_progress(progress.as_ref(), PluginImportPhase::Failed, Some(&id), None, None);
+                    return Err(err);
+                }
+                Err(err) => {
+                    emit_import_progress(progress.as_ref(), PluginImportPhase::Failed, Some(&id), None, None);
+                    return Err(InstallRejection::internal("the activation task failed", &err));
+                }
+            };
             let (from, to) = (replacement.kept_version.clone(), replacement.target_version.clone());
             let check = system.check_replacement(&replacement, &config).await;
-            system.finish_replacement(replacement, &config, check).await?;
+            if let Err(err) = system.finish_replacement(replacement, &config, check).await {
+                emit_import_progress(progress.as_ref(), PluginImportPhase::Failed, Some(&id), None, None);
+                return Err(err);
+            }
             log::info!("plugin `{id}` updated from {from} to {to} without a review (source `{source}`)");
             Ok(ActivatedUpdate { from, to, source })
         }
@@ -1690,6 +1841,7 @@ impl PluginSystem {
         id: &str,
         expected: &str,
         config: &PluginsConfig,
+        progress: Option<&ImportProgressCallback>,
     ) -> Result<(Replacement, String), InstallRejection> {
         if !is_installable_id(id) {
             return Err(InstallRejection::new(StatusCode::NOT_FOUND, "unknown plugin"));
@@ -1702,7 +1854,7 @@ impl PluginSystem {
         if !is_real_dir(&self.registry().directory().join(id)) {
             return Err(InstallRejection::new(StatusCode::NOT_FOUND, format!("plugin `{id}` is not installed")));
         }
-        let validated = self.validate_package(&staged, id).map_err(InstallRejection::invalid)?;
+        let validated = self.validate_package(&staged, id, progress).map_err(InstallRejection::invalid)?;
         let version = validated.manifest.version.to_string();
         if !same_version(&version, expected) {
             return Err(InstallRejection::new(
@@ -1767,6 +1919,7 @@ impl PluginSystem {
             mcp: current.mcp && !staged_tools.is_empty(),
             origin: Some(origin.clone()),
         };
+        emit_import_progress(progress, PluginImportPhase::Installing, Some(id), None, None);
         let mut replacement = self.begin_replacement(
             id,
             Incoming::Staged(staged),
@@ -1775,6 +1928,7 @@ impl PluginSystem {
             config,
         )?;
         clear_origin(&staging_root, id);
+        emit_import_progress(progress, PluginImportPhase::Reloading, Some(id), None, None);
         self.reload_replacement(&mut replacement, config);
         Ok((replacement, origin.source))
     }

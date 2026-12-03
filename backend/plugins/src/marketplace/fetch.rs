@@ -4,13 +4,17 @@
 //! whole-fetch deadline. Package hops are also classified, so a catalog cannot
 //! point the host at its own loopback or link-local addresses.
 
+use crate::install::{emit_import_progress, ImportProgressCallback};
 use http::StatusCode;
 use reqwest::{
     header::{HeaderMap, HeaderValue, ETAG, IF_MODIFIED_SINCE, IF_NONE_MATCH, LAST_MODIFIED, LOCATION},
     Client, Url,
 };
-use shared::model::ENV_PLUGIN_MARKETPLACE_ALLOW_HTTP;
-use std::{fmt, time::Duration};
+use shared::model::{PluginImportPhase, ENV_PLUGIN_MARKETPLACE_ALLOW_HTTP};
+use std::{
+    fmt,
+    time::{Duration, Instant},
+};
 use tuliprox_core::utils::request::{classify_resource_destination, ResourceDestination};
 
 /// Largest catalog body accepted.
@@ -119,8 +123,15 @@ pub(crate) async fn fetch_catalog(
     if let Some(value) = last_modified.and_then(|value| HeaderValue::from_str(value).ok()) {
         conditional.insert(IF_MODIFIED_SINCE, value);
     }
-    let request =
-        Request { client, policy, classify: false, conditional, cap: CATALOG_MAX_BYTES, deadline: CATALOG_DEADLINE };
+    let request = Request {
+        client,
+        policy,
+        classify: false,
+        conditional,
+        cap: CATALOG_MAX_BYTES,
+        deadline: CATALOG_DEADLINE,
+        progress: None,
+    };
     request.get(url).await
 }
 
@@ -136,6 +147,20 @@ pub async fn fetch_package(
     url: &str,
     max_bytes: usize,
 ) -> Result<Vec<u8>, MarketplaceError> {
+    fetch_package_with_progress(client, policy, url, max_bytes, None).await
+}
+
+/// Variant of [`fetch_package`] that emits throttled `Downloading` progress ticks.
+///
+/// # Errors
+/// Same as [`fetch_package`].
+pub async fn fetch_package_with_progress(
+    client: &Client,
+    policy: FetchPolicy,
+    url: &str,
+    max_bytes: usize,
+    progress: Option<ImportProgressCallback>,
+) -> Result<Vec<u8>, MarketplaceError> {
     let request = Request {
         client,
         policy,
@@ -143,6 +168,7 @@ pub async fn fetch_package(
         conditional: HeaderMap::new(),
         cap: max_bytes,
         deadline: PACKAGE_DEADLINE,
+        progress: progress.as_ref(),
     };
     match request.get(url).await? {
         CatalogFetch::Fresh { bytes, .. } => Ok(bytes),
@@ -157,6 +183,7 @@ struct Request<'a> {
     conditional: HeaderMap,
     cap: usize,
     deadline: Duration,
+    progress: Option<&'a ImportProgressCallback>,
 }
 
 impl Request<'_> {
@@ -222,15 +249,35 @@ impl Request<'_> {
     async fn read_body(&self, mut response: reqwest::Response) -> Result<CatalogFetch, MarketplaceError> {
         let header = |name| response.headers().get(name).and_then(|value| value.to_str().ok()).map(str::to_string);
         let (etag, last_modified) = (header(ETAG), header(LAST_MODIFIED));
-        if response.content_length().is_some_and(|length| length > self.cap as u64) {
+        let total = response.content_length();
+        if total.is_some_and(|length| length > self.cap as u64) {
             return Err(MarketplaceError::TooLarge(self.cap));
         }
+        emit_import_progress(self.progress, PluginImportPhase::Downloading, None, Some(0), total);
+        let mut last_emit = Instant::now();
+        let mut emitted_bytes = 0u64;
         let mut bytes = Vec::new();
         while let Some(chunk) = response.chunk().await.map_err(|err| network_error(&err))? {
             if bytes.len() + chunk.len() > self.cap {
                 return Err(MarketplaceError::TooLarge(self.cap));
             }
             bytes.extend_from_slice(&chunk);
+            let received = bytes.len() as u64;
+            if last_emit.elapsed() >= Duration::from_millis(150) || total.is_some_and(|expected| received >= expected) {
+                last_emit = Instant::now();
+                emitted_bytes = received;
+                emit_import_progress(self.progress, PluginImportPhase::Downloading, None, Some(received), total);
+            }
+        }
+        let final_bytes = bytes.len() as u64;
+        if emitted_bytes != final_bytes {
+            emit_import_progress(
+                self.progress,
+                PluginImportPhase::Downloading,
+                None,
+                Some(final_bytes),
+                total.or(Some(final_bytes)),
+            );
         }
         Ok(CatalogFetch::Fresh { bytes, etag, last_modified })
     }

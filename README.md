@@ -175,6 +175,8 @@ Tuliprox binary — no Python, Node.js or other runtime to install.
 - **Output plugins** render additional playlist formats
 - **Pipeline hooks** for filtering, renaming, mapping, sorting, deduplication, channel numbering, metadata, EPG
   loading, matching and enrichment, stream headers and managed channels
+- **Bundled integrations** — the official `matchday` plugin turns the sports streams of your providers into scheduled
+  event channels and team guide channels from ESPN schedules; see [Matchday](docs/src/plugins/matchday.md)
 - **Notification channels** such as Matrix, Discord, ntfy or Gotify as plugins (source examples in `plugins/examples/`)
 - **Custom UI**: settings forms, source-editor tiles, dashboard cards, explorer actions and pages inside the Web UI
 - **MCP tools**: plugins can offer their own tools to AI assistants

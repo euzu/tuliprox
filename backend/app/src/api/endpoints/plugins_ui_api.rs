@@ -99,8 +99,14 @@ fn frame_response(
     for (name, value) in PluginSystem::frame_headers(etag) {
         headers.insert(name, value);
     }
-    if let Some(Ok(value)) = content_type.map(header::HeaderValue::from_str) {
-        headers.insert(header::CONTENT_TYPE, value);
+    if let Some(mime) = content_type {
+        if let Ok(value) = header::HeaderValue::from_str(mime) {
+            headers.insert(header::CONTENT_TYPE, value);
+        }
+        // Web fonts inside an opaque-origin sandbox (`sandbox allow-scripts`) are fetched in CORS mode.
+        if mime.starts_with("font/") {
+            headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, header::HeaderValue::from_static("*"));
+        }
     }
     if let Some(length) = length {
         headers.insert(header::CONTENT_LENGTH, header::HeaderValue::from(length));
@@ -310,6 +316,15 @@ mod tests {
         assert!(not_modified(&headers("*"), "\"a\""));
         assert!(!not_modified(&headers("\"b\""), "\"a\""));
         assert!(!not_modified(&HeaderMap::new(), "\"a\""));
+    }
+
+    #[test]
+    fn font_frame_responses_allow_opaque_origin_cors() {
+        let font = frame_response(StatusCode::OK, "\"e\"", Some("font/woff"), Some(4), Body::empty());
+        assert_eq!(font.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).and_then(|v| v.to_str().ok()), Some("*"));
+
+        let html = frame_response(StatusCode::OK, "\"e\"", Some("text/html; charset=utf-8"), Some(4), Body::empty());
+        assert!(!html.headers().contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN));
     }
 
     #[tokio::test]

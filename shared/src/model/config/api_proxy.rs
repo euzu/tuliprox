@@ -96,6 +96,9 @@ pub struct PlayerFeaturesDto {
     pub watch_progress: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub event_stream: Option<bool>,
+    /// Player-audience plugin functions (`POST /api/v1/me/plugins/{id}/rpc/{method}`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin_rpc: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vesper_sync: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -681,11 +684,13 @@ mod tests {
             max_free_shared_joins: Some(3),
             watch_progress: Some(true),
             event_stream: Some(false),
+            plugin_rpc: Some(true),
             vesper_sync: Some(true),
             api_enabled: Some(true),
         };
         let json = serde_json::to_string(&dto).expect("serialize should succeed");
         assert!(json.contains("\"recording\":\"private\""));
+        assert!(json.contains("\"plugin_rpc\":true"));
         assert!(json.contains("\"vesper_sync\":true"));
         let deserialized: PlayerFeaturesDto = serde_json::from_str(&json).expect("deserialize should succeed");
         assert_eq!(dto, deserialized);

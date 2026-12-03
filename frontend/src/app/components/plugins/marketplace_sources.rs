@@ -1,7 +1,7 @@
 //! Marketplace source management: the list of configured sources with their sync state, the add/edit dialog, remove and sync.
 use crate::{
     app::components::{
-        input::Input, menu_item::MenuItem, popup_menu::PopupMenu, AppIcon, ConfirmDialog, ContentDialog, Table,
+        input::Input, menu_item::MenuItem, popup_menu::PopupMenu, ConfirmDialog, ContentDialog, IconButton, Table,
         TableDefinition, TextButton, ToggleSwitch,
     },
     hooks::use_service_context,
@@ -386,11 +386,19 @@ pub fn MarketplaceSources(props: &MarketplaceSourcesProps) -> Html {
                                 return html! {};
                             }
                             let popup_onclick = popup_onclick.clone();
+                            let source_id = dto.id.clone();
+                            let source_name = dto.name.clone();
+                            let actions_label = translate.t("LABEL.ACTIONS");
                             html! {
-                                <button class="tp__icon-button"
-                                    onclick={Callback::from(move |event: MouseEvent| popup_onclick.emit((dto.clone(), event)))}>
-                                    <AppIcon name="Popup" />
-                                </button>
+                                <IconButton
+                                    name={format!("marketplace-source-menu-{source_id}")}
+                                    icon="Popup"
+                                    hint={actions_label.clone()}
+                                    aria_label={Some(format!("{actions_label}: {source_name}"))}
+                                    onclick={Callback::from(move |(_name, event): (String, MouseEvent)| {
+                                        popup_onclick.emit((dto.clone(), event));
+                                    })}
+                                />
                             }
                         }
                         Some(MarketplaceSourceColumn::Name) => {

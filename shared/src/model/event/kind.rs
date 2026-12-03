@@ -75,6 +75,8 @@ pub enum EventKind {
     PluginUpdateFailed,
     /// An active stream was ended by the server (e.g. kicked or preempted).
     StreamEnded,
+    /// Progress of a plugin upload, download, validation, compilation, or install.
+    PluginImportProgress,
 }
 
 impl EventKind {
@@ -82,7 +84,7 @@ impl EventKind {
     ///
     /// The mask type below indexes into this, so the order is load-bearing:
     /// it is the bit order, not just a listing.
-    pub const ALL: [Self; 52] = [
+    pub const ALL: [Self; 53] = [
         Self::ServerError,
         Self::ServerStarted,
         Self::ServerShutdown,
@@ -135,6 +137,7 @@ impl EventKind {
         Self::PluginUpdateApplied,
         Self::PluginUpdateFailed,
         Self::StreamEnded,
+        Self::PluginImportProgress,
     ];
 
     /// This kind's bit position.
@@ -210,6 +213,7 @@ impl EventKind {
             Self::MaintenanceChanged => Permission::MaintenanceRead,
             // The failover files back the failover group editor, which is a playlist view.
             Self::FailoverOverridesChanged => Permission::PlaylistRead,
+            Self::PluginImportProgress => Permission::SystemWrite,
         }
     }
 
@@ -227,7 +231,11 @@ impl EventKind {
     pub const fn is_high_frequency(self) -> bool {
         matches!(
             self,
-            Self::PlaylistUpdateProgress | Self::LibraryScanProgress | Self::RecordingProgress | Self::SystemInfoUpdate
+            Self::PlaylistUpdateProgress
+                | Self::LibraryScanProgress
+                | Self::RecordingProgress
+                | Self::SystemInfoUpdate
+                | Self::PluginImportProgress
         )
     }
 
@@ -318,6 +326,7 @@ impl EventKind {
             Self::PluginUpdateApplied => "plugin.update.applied",
             Self::PluginUpdateFailed => "plugin.update.failed",
             Self::StreamEnded => "stream.ended",
+            Self::PluginImportProgress => "plugin.import.progress",
         }
     }
 

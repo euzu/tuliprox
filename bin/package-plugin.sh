@@ -10,6 +10,8 @@
 #   manifest.yml                 at the ZIP ROOT, always
 #   plugin.wasm                  iff the manifest lists hooks (built, or --wasm)
 #   config-schema.json           iff the file exists
+#   LICENSE, LICENSE.*, NOTICE, NOTICE.*, COPYING   iff present at the plugin root;
+#                                a license text must travel with the binary
 #   every file the manifest names: schema and element paths, locale files
 #   ui/**                        iff ui/ exists (every regular file, except TypeScript
 #                                sources: *.ts, *.tsx, *.tsbuildinfo, tsconfig*.json;
@@ -259,6 +261,21 @@ def is_typescript_source(name):
     return name.endswith((".ts", ".tsx", ".tsbuildinfo")) or (name.startswith("tsconfig") and name.endswith(".json"))
 
 
+def license_files(root):
+    # License and notice texts at the plugin root travel with the package (AGPL
+    # requires the license text beside the binary). A symlink would ship no text.
+    found = {}
+    for name in sorted(os.listdir(root)):
+        if name not in ("COPYING", "LICENSE", "NOTICE") and not name.startswith(("LICENSE.", "NOTICE.")):
+            continue
+        path = os.path.join(root, name)
+        if os.path.islink(path):
+            fail("`%s` is a symlink; packages carry regular files only" % name)
+        if os.path.isfile(path):
+            found[name] = path
+    return found
+
+
 def collect(root, wasm):
     manifest_id, hooks, locales, refs = read_manifest(os.path.join(root, "manifest.yml"))
     if not manifest_id or not ID_RE.match(manifest_id):
@@ -272,6 +289,7 @@ def collect(root, wasm):
         files["plugin.wasm"] = os.path.abspath(wasm)
     elif wasm:
         fail("the manifest lists no hooks, so plugin.wasm must not be packaged")
+    files.update(license_files(root))
     if os.path.lexists(os.path.join(root, "config-schema.json")):
         files["config-schema.json"] = regular_file(root, "config-schema.json", "config-schema.json")
     for locale in locales:

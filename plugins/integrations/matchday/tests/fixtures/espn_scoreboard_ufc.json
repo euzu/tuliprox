@@ -1,0 +1,161 @@
+{
+  "events": [
+    {
+      "id": "600049178",
+      "name": "UFC 310: Pantoja vs. Asakura",
+      "competitions": [
+        {
+          "id": "401701001",
+          "date": "2024-12-07T23:00Z",
+          "type": {
+            "abbreviation": "Flyweight"
+          },
+          "status": {
+            "period": 3,
+            "displayClock": "5:00",
+            "type": {
+              "name": "STATUS_FINAL",
+              "state": "post",
+              "detail": "Final",
+              "description": "Final"
+            }
+          },
+          "competitors": [
+            {
+              "order": 1,
+              "athlete": {
+                "id": "4350812",
+                "displayName": "Cody Durden",
+                "shortName": "C. Durden"
+              }
+            },
+            {
+              "order": 2,
+              "athlete": {
+                "id": "5089821",
+                "displayName": "Joshua Van",
+                "shortName": "J. Van"
+              }
+            }
+          ]
+        },
+        {
+          "id": "401701002",
+          "date": "2024-12-08T01:00Z",
+          "type": {
+            "abbreviation": "Light Heavyweight"
+          },
+          "status": {
+            "period": 2,
+            "displayClock": "4:46",
+            "type": {
+              "name": "STATUS_FINAL",
+              "state": "post",
+              "detail": "Final",
+              "description": "Final"
+            }
+          },
+          "competitors": [
+            {
+              "order": 1,
+              "athlete": {
+                "id": "4077401",
+                "displayName": "Dominick Reyes",
+                "shortName": "D. Reyes"
+              }
+            },
+            {
+              "order": 2,
+              "athlete": {
+                "id": "2552907",
+                "displayName": "Anthony Smith",
+                "shortName": "A. Smith"
+              }
+            }
+          ]
+        },
+        {
+          "id": "401701003",
+          "date": "2024-12-08T03:00Z",
+          "type": {
+            "abbreviation": "Flyweight"
+          },
+          "venue": {
+            "fullName": "T-Mobile Arena",
+            "address": {
+              "city": "Las Vegas",
+              "state": "NV",
+              "country": "USA"
+            }
+          },
+          "broadcasts": [
+            {
+              "market": "national",
+              "names": [
+                "ESPN+ PPV"
+              ]
+            }
+          ],
+          "status": {
+            "period": 2,
+            "displayClock": "2:05",
+            "type": {
+              "name": "STATUS_FINAL",
+              "state": "post",
+              "detail": "Final",
+              "description": "Final"
+            }
+          },
+          "details": [
+            {
+              "type": {
+                "text": "Winner by Submission"
+              }
+            }
+          ],
+          "competitors": [
+            {
+              "order": 1,
+              "records": [
+                {
+                  "type": "total",
+                  "name": "overall",
+                  "summary": "29-5-0"
+                }
+              ],
+              "athlete": {
+                "id": "3933168",
+                "displayName": "Alexandre Pantoja",
+                "shortName": "A. Pantoja",
+                "headshots": {
+                  "full": {
+                    "href": "https://a.espncdn.com/i/headshots/mma/players/full/3933168.png"
+                  }
+                }
+              }
+            },
+            {
+              "order": 2,
+              "records": [
+                {
+                  "name": "overall",
+                  "summary": "21-5-0"
+                }
+              ],
+              "athlete": {
+                "id": "4691021",
+                "displayName": "Kai Asakura",
+                "shortName": "K. Asakura",
+                "headshots": {
+                  "large": {
+                    "href": "https://a.espncdn.com/i/headshots/mma/players/large/4691021.png"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

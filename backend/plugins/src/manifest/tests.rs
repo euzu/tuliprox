@@ -183,6 +183,7 @@ fn the_full_example_parses_into_typed_fields() {
         [RpcExport {
             name: "get-fixtures".to_string(),
             kind: RpcKind::Read,
+            audience: RpcAudience::Admin,
             mcp: true,
             description: Some("Upcoming fixtures for the tracked leagues".to_string()),
             input_schema: Some("rpc/get-fixtures.schema.json".to_string()),
@@ -503,6 +504,46 @@ fn destructive_is_only_allowed_on_a_write_export() {
 }
 
 #[test]
+fn a_player_export_is_read_only_schema_checked_and_never_an_mcp_tool() {
+    let hook = "hooks: [rpc.call]\nui:\n  rpc_exports:\n";
+    // Without `audience` an export stays the admin's.
+    let manifest = parse(&with(&format!("{hook}    - {{ name: ping, kind: read }}\n"))).unwrap();
+    assert_eq!(manifest.ui.rpc_exports[0].audience, RpcAudience::Admin);
+
+    // A complete player export is accepted.
+    let manifest = parse(&with(&format!(
+        "{hook}    - {{ name: get-player-events, kind: read, audience: player, mcp: false, input_schema: rpc/in.json }}\n"
+    )))
+    .unwrap();
+    assert_eq!(manifest.ui.rpc_exports[0].audience, RpcAudience::Player);
+
+    assert_problem(
+        &with(&format!("{hook}    - {{ name: bump, kind: write, audience: player, input_schema: rpc/in.json }}\n")),
+        "`audience: player` requires `kind: read`",
+    );
+    assert_problem(
+        &with(&format!("{hook}    - {{ name: ping, kind: read, audience: player }}\n")),
+        "`input_schema` is required for `audience: player`",
+    );
+    assert_problem(
+        &with(&format!(
+            "{hook}    - {{ name: ping, kind: read, audience: player, mcp: true, input_schema: rpc/in.json }}\n"
+        )),
+        "`audience: player` requires `mcp: false`",
+    );
+    assert_problem(
+        &with(&format!(
+            "{hook}    - {{ name: ping, kind: read, audience: player, input_scoped: true, input_schema: rpc/in.json }}\n"
+        )),
+        "`audience: player` is not allowed together with `input_scoped`",
+    );
+    assert_problem(
+        &with(&format!("{hook}    - {{ name: ping, kind: read, audience: everyone }}\n")),
+        "audience `everyone` is not one of admin, player",
+    );
+}
+
+#[test]
 fn output_schema_must_be_a_path_inside_the_package() {
     let hook = "hooks: [rpc.call]\nui:\n  rpc_exports:\n";
     for path in ["../escape.json", "/etc/schema.json", "rpc\\out.json"] {
@@ -648,6 +689,22 @@ fn form_actions_need_an_id_a_title_and_a_declared_rpc() {
         "needs `ui.locales` to resolve in",
     );
     assert!(parse(&section("{ id: check, title: Check, rpc: check-channel }")).is_ok());
+}
+
+#[test]
+fn a_form_action_cannot_name_a_player_export() {
+    let section = |field: &str, audience: &str| {
+        with(&format!(
+            "hooks: [rpc.call]\nui:\n  rpc_exports: [{{ name: check-channel, kind: read{audience} }}]\n  {field}:\n    - {{ id: main, schema: forms/a.json, actions: [{{ id: check, title: Check, rpc: check-channel }}] }}\n"
+        ))
+    };
+    for field in ["input_form", "output_form"] {
+        assert_problem(
+            &section(field, ", audience: player, input_schema: rpc/in.json"),
+            "rpc `check-channel` is exported to players, not to the admin UI",
+        );
+        assert!(parse(&section(field, "")).is_ok(), "an admin export stays usable: {field}");
+    }
 }
 
 /// `MINIMAL` as an input provider and an output renderer.

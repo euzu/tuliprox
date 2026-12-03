@@ -387,6 +387,17 @@ pub enum PluginRpcKindDto {
     Write,
 }
 
+/// `ui.rpc_exports[].audience`: who may call the method.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginRpcAudienceDto {
+    /// The admin rpc route, plugin UI frames and MCP tools.
+    #[default]
+    Admin,
+    /// Playlist users on `POST /api/v1/me/plugins/{id}/rpc/{method}`.
+    Player,
+}
+
 /// An `rpc_exports` entry, as the review and the web UI see it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -395,6 +406,9 @@ pub struct PluginRpcExportDto {
     pub kind: PluginRpcKindDto,
     /// The manifest asks to offer it as an MCP tool.
     pub mcp: bool,
+    /// Who may call it; a player export is never an MCP tool.
+    #[serde(default)]
+    pub audience: PluginRpcAudienceDto,
     /// Sanitized: control characters stripped, at most 512 chars.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,

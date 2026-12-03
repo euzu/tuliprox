@@ -14,7 +14,7 @@
 
 #[cfg(feature = "plugins")]
 use super::{
-    plugins_install_api::{detached, install_config},
+    plugins_install_api::{detached, install_config, ImportProgressEmitter},
     plugins_marketplace_api::sync_one,
     plugins_settings_api::{config_file_path, written_plugins_config},
 };
@@ -25,7 +25,7 @@ use crate::model::AppConfig;
 use axum::extract::State;
 use axum::{
     extract::Path,
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post, put},
     Json, Router,
@@ -35,9 +35,10 @@ use shared::model::{PluginUpdatePolicyDto, PluginUpdateRequestDto, PluginUpdateS
 use shared::{
     error::TuliproxError,
     model::{
-        is_default_plugins_directory, is_valid_plugin_id, EventMessage, PluginBootReportDto, PluginUpdateBlockerDto,
-        PluginUpdateEvent, PluginUpdateOutcome, PluginUpdateResultDto, PluginUpdateResultKindDto,
-        PluginUpdateSourceErrorDto, PluginUploadErrorDto, PluginsConfigDto, Prepare, DEFAULT_PLUGINS_DIR,
+        is_default_plugins_directory, is_valid_plugin_id, EventMessage, PluginBootReportDto, PluginImportPhase,
+        PluginUpdateBlockerDto, PluginUpdateEvent, PluginUpdateOutcome, PluginUpdateResultDto,
+        PluginUpdateResultKindDto, PluginUpdateSourceErrorDto, PluginUploadErrorDto, PluginsConfigDto, Prepare,
+        DEFAULT_PLUGINS_DIR,
     },
 };
 use std::sync::Arc;
@@ -467,18 +468,27 @@ fn emit(app_state: &AppState, outcome: PluginUpdateOutcome, candidate: &UpdateCa
 async fn post_plugin_update(
     State(app_state): State<Arc<AppState>>,
     Path(id): Path<String>,
+    headers: HeaderMap,
     Json(body): Json<PluginUpdateRequestDto>,
 ) -> Response {
+    let progress = ImportProgressEmitter::from_headers(&app_state, &headers, Some(&id));
     let plugins = match plugins_on(&app_state) {
         Ok(plugins) => plugins,
-        Err(response) => return *response,
+        Err(response) => {
+            progress.emit(PluginImportPhase::Failed, Some(&id), None, None);
+            return *response;
+        }
     };
     if !is_valid_plugin_id(&id) {
+        progress.emit(PluginImportPhase::Failed, Some(&id), None, None);
         return StatusCode::NOT_FOUND.into_response();
     }
     let written = match written_config(&app_state).await {
         Ok(config) => config,
-        Err(response) => return *response,
+        Err(response) => {
+            progress.emit(PluginImportPhase::Failed, Some(&id), None, None);
+            return *response;
+        }
     };
     let candidate = plugins
         .update_candidates(&written)
@@ -486,6 +496,7 @@ async fn post_plugin_update(
         .into_iter()
         .find(|candidate| candidate.id == id && candidate.version == body.version);
     let Some(candidate) = candidate else {
+        progress.emit(PluginImportPhase::Failed, Some(&id), None, None);
         return error_response(
             StatusCode::NOT_FOUND,
             format!("no update of `{id}` to {} is available from its marketplace source", body.version),
@@ -498,79 +509,107 @@ async fn post_plugin_update(
     } else {
         app_state.http_clients.resource_public_no_redirect.load_full()
     };
-    let package = match plugins.download_update(&client, policy, &candidate).await {
-        Ok(package) => package,
-        Err(err) => {
-            // A failed download is a failed update, as in the boot run.
-            emit(&app_state, PluginUpdateOutcome::Failed, &candidate, Some(format!("download failed: {err}")));
-            return error_response(err.status(), err.to_string());
-        }
-    };
+    let package =
+        match plugins.download_update_with_progress(&client, policy, &candidate, Some(progress.callback())).await {
+            Ok(package) => package,
+            Err(err) => {
+                // A failed download is a failed update, as in the boot run.
+                progress.emit(PluginImportPhase::Failed, Some(&id), None, None);
+                emit(&app_state, PluginUpdateOutcome::Failed, &candidate, Some(format!("download failed: {err}")));
+                return error_response(err.status(), err.to_string());
+            }
+        };
     // Detached, locks included: the activation must not be cancelled halfway
     // by a client that hangs up.
-    detached(async move {
-        let Some(plugins) = app_state.plugins.as_ref() else {
-            return StatusCode::NOT_FOUND.into_response();
-        };
-        let guard = plugins.install_lock().await;
-        let review = match plugins.stage_update(&guard, &candidate, package).await {
-            Ok(review) => review,
-            Err(rejection) => {
-                // A package that does not stage (malformed, incompatible, not the
-                // release asked for) is a failed update; a slot held by another
-                // upload (409) is not.
-                if rejection.status != StatusCode::CONFLICT {
-                    let reason = format!("staging failed: {}", rejection.body.error);
-                    emit(&app_state, PluginUpdateOutcome::Failed, &candidate, Some(reason));
-                }
-                return (rejection.status, Json(rejection.body)).into_response();
+    detached(finish_staged_plugin_update(app_state, id, written, candidate, package, body.apply, progress)).await
+}
+
+#[cfg(feature = "plugins")]
+async fn finish_staged_plugin_update(
+    app_state: Arc<AppState>,
+    id: String,
+    written: PluginsConfig,
+    candidate: UpdateCandidate,
+    package: Vec<u8>,
+    apply: bool,
+    progress: ImportProgressEmitter,
+) -> Response {
+    let Some(plugins) = app_state.plugins.as_ref() else {
+        progress.emit(PluginImportPhase::Failed, Some(&id), None, None);
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let guard = plugins.install_lock().await;
+    let review = match plugins.stage_update_with_progress(&guard, &candidate, package, Some(progress.callback())).await
+    {
+        Ok(review) => review,
+        Err(rejection) => {
+            // A package that does not stage (malformed, incompatible, not the
+            // release asked for) is a failed update; a slot held by another
+            // upload (409) is not.
+            if rejection.status != StatusCode::CONFLICT {
+                let reason = format!("staging failed: {}", rejection.body.error);
+                emit(&app_state, PluginUpdateOutcome::Failed, &candidate, Some(reason));
             }
-        };
-        // From the staged package this time: `verified` eligibility.
-        let eligibility = plugins.evaluate_update(&written, &candidate).await;
-        let blockers: Vec<PluginUpdateBlockerDto> = eligibility.blockers.iter().map(Into::into).collect();
-        if !body.apply || !eligibility.is_eligible() {
-            return Json(PluginUpdateResultDto {
-                result: PluginUpdateResultKindDto::Staged,
-                review: Some(review),
-                blockers,
+            return (rejection.status, Json(rejection.body)).into_response();
+        }
+    };
+    // From the staged package this time: `verified` eligibility.
+    let eligibility = plugins.evaluate_update(&written, &candidate).await;
+    let blockers: Vec<PluginUpdateBlockerDto> = eligibility.blockers.iter().map(Into::into).collect();
+    if !apply || !eligibility.is_eligible() {
+        progress.emit(PluginImportPhase::Completed, Some(&id), None, None);
+        return Json(PluginUpdateResultDto {
+            result: PluginUpdateResultKindDto::Staged,
+            review: Some(review),
+            blockers,
+            reason: None,
+        })
+        .into_response();
+    }
+    let config = match install_config(&app_state, &candidate.id).await {
+        Ok(config) => config,
+        Err(response) => {
+            progress.emit(PluginImportPhase::Failed, Some(&id), None, None);
+            return *response;
+        }
+    };
+    let file_path = config_file_path(&app_state);
+    let _lock = app_state.app_config.file_locks.write_lock(std::path::Path::new(&file_path)).await;
+    match plugins
+        .activate_staged_unattended_with_progress(
+            &guard,
+            &candidate.id,
+            &candidate.version,
+            &config,
+            Some(progress.callback()),
+        )
+        .await
+    {
+        Ok(activated) => {
+            progress.emit(PluginImportPhase::Completed, Some(&id), None, None);
+            log::info!("Plugin `{}` updated from {} to {}", candidate.id, activated.from, activated.to);
+            emit(&app_state, PluginUpdateOutcome::Applied, &candidate, None);
+            Json(PluginUpdateResultDto {
+                result: PluginUpdateResultKindDto::Applied,
+                review: None,
+                blockers: Vec::new(),
                 reason: None,
             })
-            .into_response();
+            .into_response()
         }
-        let config = match install_config(&app_state, &candidate.id).await {
-            Ok(config) => config,
-            Err(response) => return *response,
-        };
-        let file_path = config_file_path(&app_state);
-        let _lock = app_state.app_config.file_locks.write_lock(std::path::Path::new(&file_path)).await;
-        match plugins.activate_staged_unattended(&guard, &candidate.id, &candidate.version, &config).await {
-            Ok(activated) => {
-                log::info!("Plugin `{}` updated from {} to {}", candidate.id, activated.from, activated.to);
-                emit(&app_state, PluginUpdateOutcome::Applied, &candidate, None);
-                Json(PluginUpdateResultDto {
-                    result: PluginUpdateResultKindDto::Applied,
-                    review: None,
-                    blockers: Vec::new(),
-                    reason: None,
-                })
-                .into_response()
-            }
-            Err(rejection) => {
-                let reason = rejection.body.error;
-                log::warn!("Update of plugin `{}` to {} failed: {reason}", candidate.id, candidate.version);
-                emit(&app_state, PluginUpdateOutcome::Failed, &candidate, Some(reason.clone()));
-                Json(PluginUpdateResultDto {
-                    result: PluginUpdateResultKindDto::Failed,
-                    review: None,
-                    blockers: Vec::new(),
-                    reason: Some(reason),
-                })
-                .into_response()
-            }
+        Err(rejection) => {
+            let reason = rejection.body.error;
+            log::warn!("Update of plugin `{}` to {} failed: {reason}", candidate.id, candidate.version);
+            emit(&app_state, PluginUpdateOutcome::Failed, &candidate, Some(reason.clone()));
+            Json(PluginUpdateResultDto {
+                result: PluginUpdateResultKindDto::Failed,
+                review: None,
+                blockers: Vec::new(),
+                reason: Some(reason),
+            })
+            .into_response()
         }
-    })
-    .await
+    }
 }
 
 #[cfg(not(feature = "plugins"))]

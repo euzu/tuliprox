@@ -1,0 +1,40 @@
+[package]
+name = "matchday"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Matchday: sports channel management for tuliprox"
+license = "AGPL-3.0-only"
+
+# A plugin is its own workspace: it targets wasm32-wasip2 and is not a member of
+# the tuliprox workspace. `bin/package-plugin.sh plugins/integrations/matchday` builds it.
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+# Keep the dependency name: the SDK macros expand to ::tuliprox_plugin_sdk.
+tuliprox-plugin-sdk = { path = "../../plugin-sdk" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Calendar arithmetic in the configured timezone (local days, DST-safe day windows).
+# `clock` is off: the plugin reads the host clock (`clock::now_unix`), never the system one.
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+chrono-tz = { version = "0.10", default-features = false, features = ["std"] }
+# Stream-name normalization and pattern classification. `fancy-regex` adds
+# lookaround and backreferences, which provider keyword patterns and user
+# custom patterns use; plain `regex` would refuse them.
+fancy-regex = "0.17"
+# Unicode transliteration of stream names (`München` -> `Munchen`).
+deunicode = "1.6"
+# NFKD folding for the `pascal`/`slug` template filters, so accented names
+# fold to ASCII exactly as the Python engine did.
+unicode-normalization = "0.1"
+# SHA-256 for the stream-match cache fingerprint (group, stream id, name).
+sha2 = "0.10"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true

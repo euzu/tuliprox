@@ -56,9 +56,8 @@ async fn update_target_caches(app_state: &Arc<AppState>, target_changes: Option<
             }
         }
         if !to_remove.is_empty() {
-            let mut guard = app_state.playlists.data.write().await;
             for name in to_remove {
-                guard.remove(&name);
+                app_state.playlists.remove_target(&name).await;
             }
         }
     }
@@ -249,6 +248,10 @@ impl AppState {
             error!("{err}");
         }
 
+        if old_storage_dir != storage_dir {
+            // A derived index describes the playlist files of the previous storage directory.
+            self.playlists.clear_item_indexes();
+        }
         let geoip_reload_needed =
             changes.flags.contains(UpdateChangesFlags::Geoip) || (use_geoip && old_storage_dir != storage_dir);
         if geoip_reload_needed {

@@ -1,7 +1,8 @@
 use crate::model::BusyStatus;
 use shared::model::{
     ActiveUserConnectionChange, ConfigType, LibraryScanProgressEvent, PlaylistUpdateProgressEvent,
-    PlaylistUpdateRunStateEvent, RecordingTaskDto, StatusCheck, StreamMeterEntry, SystemInfo,
+    PlaylistUpdateRunStateEvent, PluginImportProgressEvent, RecordingTaskDto, StatusCheck, StreamMeterEntry,
+    SystemInfo,
 };
 use std::{rc::Rc, sync::Arc};
 
@@ -38,4 +39,5 @@ pub enum EventMessage {
     RecordingUnavailable {
         code: String,
     },
+    PluginImportProgress(PluginImportProgressEvent),
 }

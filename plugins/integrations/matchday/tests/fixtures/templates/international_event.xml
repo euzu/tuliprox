@@ -1,0 +1,60 @@
+<tv generator-info-name="Teamarr">
+  <channel id="teamarr-event-e1">
+    <display-name>BEL v ESP</display-name>
+    <icon src="fifa.world/Belgium/Spain/logo.png?style=1&amp;logo=true&amp;fallback=true&amp;badge=%20" />
+  </channel>
+  <programme start="20260710090000 +0000" stop="20260710120000 +0000" channel="teamarr-event-e1">
+    <title lang="en">Coming up: FIFA World Cup at 3:00 PM EDT</title>
+    <sub-title lang="en">Spain vs. Belgium</sub-title>
+    <desc lang="en">Spain face Belgium at MetLife Stadium today at 3:00 PM EDT.</desc>
+    <icon src="world-cup/Belgium/Spain/cover.png?style=6&amp;logo=true&amp;fallback=true" />
+  </programme>
+  <programme start="20260710120000 +0000" stop="20260710180000 +0000" channel="teamarr-event-e1">
+    <title lang="en">Coming up: FIFA World Cup at 3:00 PM EDT</title>
+    <sub-title lang="en">Spain vs. Belgium</sub-title>
+    <desc lang="en">Spain face Belgium at MetLife Stadium today at 3:00 PM EDT.</desc>
+    <icon src="world-cup/Belgium/Spain/cover.png?style=6&amp;logo=true&amp;fallback=true" />
+  </programme>
+  <programme start="20260710180000 +0000" stop="20260710190000 +0000" channel="teamarr-event-e1">
+    <title lang="en">Coming up: FIFA World Cup at 3:00 PM EDT</title>
+    <sub-title lang="en">Spain vs. Belgium</sub-title>
+    <desc lang="en">Spain face Belgium at MetLife Stadium today at 3:00 PM EDT.</desc>
+    <icon src="world-cup/Belgium/Spain/cover.png?style=6&amp;logo=true&amp;fallback=true" />
+  </programme>
+  <programme start="20260710190000 +0000" stop="20260710213000 +0000" channel="teamarr-event-e1">
+    <title lang="en">FIFA World Cup 2026</title>
+    <sub-title lang="en">Spain vs. Belgium</sub-title>
+    <desc lang="en">Spain face Belgium at MetLife Stadium. Spain have won 4 of their last five; Belgium have won 3 of their last five.</desc>
+    <date>20260710</date>
+    <category lang="en">Sports</category>
+    <category lang="en">Soccer</category>
+    <category lang="en">Sports event</category>
+    <icon src="world-cup/Belgium/Spain/cover.png?style=6&amp;logo=true&amp;fallback=true" />
+    <new />
+    <live />
+  </programme>
+  <programme start="20260710213000 +0000" stop="20260711000000 +0000" channel="teamarr-event-e1">
+    <title lang="en">FIFA World Cup: Full Time</title>
+    <sub-title lang="en">Spain vs. Belgium</sub-title>
+    <desc lang="en">The match between Spain and Belgium has not yet ended as of the last update.</desc>
+    <icon src="world-cup/Belgium/Spain/cover.png?style=6&amp;logo=true&amp;fallback=true" />
+  </programme>
+  <programme start="20260711000000 +0000" stop="20260711060000 +0000" channel="teamarr-event-e1">
+    <title lang="en">FIFA World Cup: Full Time</title>
+    <sub-title lang="en">Spain vs. Belgium</sub-title>
+    <desc lang="en">The match between Spain and Belgium has not yet ended as of the last update.</desc>
+    <icon src="world-cup/Belgium/Spain/cover.png?style=6&amp;logo=true&amp;fallback=true" />
+  </programme>
+  <programme start="20260711060000 +0000" stop="20260711120000 +0000" channel="teamarr-event-e1">
+    <title lang="en">FIFA World Cup: Full Time</title>
+    <sub-title lang="en">Spain vs. Belgium</sub-title>
+    <desc lang="en">The match between Spain and Belgium has not yet ended as of the last update.</desc>
+    <icon src="world-cup/Belgium/Spain/cover.png?style=6&amp;logo=true&amp;fallback=true" />
+  </programme>
+  <programme start="20260711120000 +0000" stop="20260711150000 +0000" channel="teamarr-event-e1">
+    <title lang="en">FIFA World Cup: Full Time</title>
+    <sub-title lang="en">Spain vs. Belgium</sub-title>
+    <desc lang="en">The match between Spain and Belgium has not yet ended as of the last update.</desc>
+    <icon src="world-cup/Belgium/Spain/cover.png?style=6&amp;logo=true&amp;fallback=true" />
+  </programme>
+</tv>

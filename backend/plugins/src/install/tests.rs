@@ -67,6 +67,35 @@ fn a_well_formed_package_extracts() {
 }
 
 #[test]
+fn license_and_notice_files_are_kept_beside_the_installed_package() {
+    // `bin/package-plugin.sh` adds these root files when present; the host keeps
+    // every regular file of the package, so the license text stays beside the binary.
+    let bytes = zip_of(|writer| {
+        file(writer, "manifest.yml", b"id: demo\nname: Demo\nversion: 0.1.0\napi_version: 1\n");
+        file(writer, "LICENSE", b"AGPL-3.0-only text");
+        file(writer, "LICENSE.APACHE", b"apache text");
+        file(writer, "NOTICE", b"notice text");
+        file(writer, "COPYING", b"copying text");
+    });
+    let (root, result) = extract_package(&bytes);
+    result.unwrap();
+    let work = root.path().join("work");
+    let manifest = Manifest::parse("id: demo\nname: Demo\nversion: 0.1.0\napi_version: 1\n", "demo").unwrap();
+    check_package(&work, &manifest).expect("license files are part of the package");
+    let plugins = root.path().join("plugins");
+    fs::create_dir(&plugins).unwrap();
+    install_staged(&work, &plugins, "demo").unwrap();
+    for (name, text) in [
+        ("LICENSE", "AGPL-3.0-only text"),
+        ("LICENSE.APACHE", "apache text"),
+        ("NOTICE", "notice text"),
+        ("COPYING", "copying text"),
+    ] {
+        assert_eq!(fs::read_to_string(plugins.join("demo").join(name)).unwrap(), text, "{name}");
+    }
+}
+
+#[test]
 fn parent_directory_paths_are_refused() {
     for name in ["../evil.txt", "a/../../evil.txt", "a/../b.txt", "ui/.."] {
         refused(&zip_of(|writer| file(writer, name, b"x")), "..");

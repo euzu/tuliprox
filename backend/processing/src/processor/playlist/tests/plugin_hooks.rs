@@ -767,9 +767,14 @@ async fn series_episode_pipeline_merges_filter_eval_report_into_caller_report() 
         input: &input,
         source: MemoryPlaylistSource::new(vec![group.clone()]).into_source(),
         epg: None,
+        managed_epg: crate::fetched_playlist::ManagedEpg::default(),
     };
-    let mut processed_fpl =
-        FetchedPlaylist { input: &input, source: MemoryPlaylistSource::new(vec![group]).into_source(), epg: None };
+    let mut processed_fpl = FetchedPlaylist {
+        input: &input,
+        source: MemoryPlaylistSource::new(vec![group]).into_source(),
+        epg: None,
+        managed_epg: crate::fetched_playlist::ManagedEpg::default(),
+    };
 
     let mut errors = Vec::new();
     let pipe: ProcessingPipe = vec![TransformStage::Filter];
@@ -792,21 +797,24 @@ impl PluginHost for ManagedHost {
         _plugin: &str,
         request: &shared::model::ManagedChannelRequest<'_>,
         _report: &mut PluginRunReport,
-    ) -> Result<Vec<PlaylistItem>, PluginAbort> {
+    ) -> Result<shared::model::ManagedChannelsOutput, PluginAbort> {
         self.calls.fetch_add(1, Ordering::Relaxed);
         assert_eq!(request.destination, shared::model::ManagedDestination::Target);
         assert_eq!(request.name, "Sports target");
         assert_eq!(request.stage, Some(shared::model::ManagedChannelStage::AfterFilter));
-        Ok(request
-            .inputs
-            .iter()
-            .map(|input| {
-                let mut value = item("Injected", "News");
-                value.header.input_name = input.intern();
-                value.header.id = format!("plugin:{input}").intern();
-                value
-            })
-            .collect())
+        Ok(shared::model::ManagedChannelsOutput {
+            items: request
+                .inputs
+                .iter()
+                .map(|input| {
+                    let mut value = item("Injected", "News");
+                    value.header.input_name = input.intern();
+                    value.header.id = format!("plugin:{input}").intern();
+                    value
+                })
+                .collect(),
+            ..Default::default()
+        })
     }
 }
 
@@ -839,7 +847,12 @@ async fn managed_target_binding_runs_once_and_retains_each_source_input() {
             channels: vec![provider],
         }])
         .into_source();
-        let mut fpl = crate::fetched_playlist::FetchedPlaylist { input, source, epg: None };
+        let mut fpl = crate::fetched_playlist::FetchedPlaylist {
+            input,
+            source,
+            epg: None,
+            managed_epg: crate::fetched_playlist::ManagedEpg::default(),
+        };
         let staged = prepared.remove(&input.name).unwrap();
         assert!(staged.before.is_empty());
         assert_eq!(staged.after.len(), 1);
@@ -901,6 +914,7 @@ async fn managed_insertion_respects_filter_position_and_later_rename_stages() {
             }])
             .into_source(),
             epg: None,
+            managed_epg: crate::fetched_playlist::ManagedEpg::default(),
         };
         let (mut result, _) = execute_pipe_with_insertions(
             &target,
@@ -922,4 +936,989 @@ async fn managed_insertion_respects_filter_position_and_later_rename_stages() {
         assert!(!names.iter().any(|i: &String| i == "Drop"));
         assert_eq!(names.len(), if after { 3 } else { 2 });
     }
+}
+
+fn managed_epg_test_ctx<P: PluginHost>(
+    storage_dir: &std::path::Path,
+    plugins: P,
+) -> super::super::PlaylistProcessingContext<shared::model::NoopSink, crate::metadata_sink::NoopMetadataSink, P> {
+    use arc_swap::{ArcSwap, ArcSwapOption};
+    use shared::model::{ConfigPaths, PlaylistUpdateRunOrder};
+    use tuliprox_core::{
+        model::{AppConfig, Config, MediaToolCapabilities, ProcessTargets, SourcesConfig},
+        utils::FileLockManager,
+    };
+
+    let config = Config { storage_dir: storage_dir.to_string_lossy().to_string(), ..Config::default() };
+    let app_config = AppConfig {
+        config: Arc::new(ArcSwap::from_pointee(config)),
+        sources: Arc::new(ArcSwap::from_pointee(SourcesConfig::default())),
+        hdhomerun: Arc::new(ArcSwapOption::default()),
+        plugins: Arc::default(),
+        api_proxy: Arc::new(ArcSwapOption::default()),
+        file_locks: Arc::new(FileLockManager::default()),
+        failover: Arc::default(),
+        paths: Arc::new(ArcSwap::from_pointee(ConfigPaths {
+            home_path: String::new(),
+            config_path: String::new(),
+            storage_path: String::new(),
+            config_file_path: String::new(),
+            sources_file_path: String::new(),
+            mapping_file_path: None,
+            mapping_files_used: None,
+            template_file_path: None,
+            template_files_used: None,
+            failover_file_path: None,
+            api_proxy_file_path: String::new(),
+            custom_stream_response_path: None,
+        })),
+        custom_stream_response: Arc::new(ArcSwapOption::default()),
+        access_token_secret: [0; 32],
+        encrypt_secret: [0; 16],
+        media_tools: Arc::new(MediaToolCapabilities::new()),
+    };
+
+    super::super::PlaylistProcessingContext {
+        client: reqwest::Client::new(),
+        run_id: "test-managed-epg".into(),
+        execution_order: PlaylistUpdateRunOrder::from(1),
+        config: Arc::new(app_config),
+        user_targets: Arc::new(ProcessTargets {
+            enabled: false,
+            inputs: Vec::new(),
+            targets: Vec::new(),
+            target_names: Vec::new(),
+        }),
+        events: shared::model::NoopSink,
+        playlist_state: None,
+        disabled_headers: None,
+        processed_inputs: Arc::default(),
+        input_completions: Arc::default(),
+        input_locks: Arc::default(),
+        epg_downloads: Arc::default(),
+        provider_manager: None,
+        metadata_manager: None,
+        pre_processed_inputs: None,
+        stalker_refresh_mode: crate::processor::StalkerRefreshMode::Complete,
+        partial_refresh: Arc::default(),
+        had_quality_rejections: Arc::default(),
+        replace_target_contents: false,
+        publication_deadline: None,
+        input_refresh: None,
+        library_update_mode: super::super::LibraryUpdateMode::default(),
+        maintenance: None,
+        override_status: None,
+        plugins,
+        imdb: crate::imdb::ImdbRatingRuntime::default(),
+    }
+}
+
+#[derive(Clone)]
+struct ScriptedManagedEpgHost {
+    output: shared::model::ManagedChannelsOutput,
+    match_calls: Arc<Mutex<Vec<String>>>,
+    match_answer: Option<String>,
+}
+
+impl ScriptedManagedEpgHost {
+    fn new(output: shared::model::ManagedChannelsOutput) -> Self {
+        Self { output, match_calls: Arc::default(), match_answer: None }
+    }
+}
+
+impl PluginHost for ScriptedManagedEpgHost {
+    fn wants(&self, hook: PluginHook, _target: &str) -> bool {
+        hook == PluginHook::MatchChannel && self.match_answer.is_some()
+    }
+
+    async fn managed_channels(
+        &self,
+        _plugin: &str,
+        _request: &shared::model::ManagedChannelRequest<'_>,
+        _report: &mut PluginRunReport,
+    ) -> Result<shared::model::ManagedChannelsOutput, PluginAbort> {
+        Ok(self.output.clone())
+    }
+
+    async fn match_channels(
+        &self,
+        _ctx: &HookCtx<'_>,
+        requests: &[shared::model::PluginMatchRequest<'_>],
+        _report: &mut PluginRunReport,
+    ) -> Vec<Option<String>> {
+        let mut calls = self.match_calls.lock().unwrap();
+        for req in requests {
+            calls.push(req.item.header.name.to_string());
+        }
+        vec![self.match_answer.clone(); requests.len()]
+    }
+}
+
+fn live_channel(name: &str, input_name: &str, epg_id: Option<&str>) -> PlaylistItem {
+    PlaylistItem {
+        header: PlaylistItemHeader {
+            id: name.intern(),
+            input_stream_id: name.intern(),
+            input_name: input_name.intern(),
+            name: name.intern(),
+            title: name.intern(),
+            group: "Sports".intern(),
+            url: format!("https://stream.test/{name}.ts").intern(),
+            epg_channel_id: epg_id.map(Internable::intern),
+            item_type: shared::model::PlaylistItemType::Live,
+            xtream_cluster: XtreamCluster::Live,
+            ..Default::default()
+        },
+    }
+}
+
+fn managed_item(id: &str, name: &str, input_name: &str, epg_id: Option<&str>, logo: &str) -> PlaylistItem {
+    let mut item = live_channel(name, input_name, epg_id);
+    item.header.id = format!("plugin:{id}").intern();
+    item.header.input_stream_id = item.header.id.clone();
+    item.header.logo = logo.intern();
+    item
+}
+
+fn programme(channel: &str, start: i64, stop: i64, title: &str) -> shared::model::EpgProgramme {
+    shared::model::EpgProgramme::new_all(start, stop, channel.intern(), Some(title.intern()), None, None)
+}
+
+fn finalize_target_epg(prepared: &mut super::super::target::PreparedTarget) -> Option<tuliprox_core::model::Epg> {
+    let mut epg = std::mem::take(&mut prepared.epg);
+    crate::processor::epg::retain_epg_referenced_by_groups(&prepared.playlist, &mut epg);
+    crate::parser::xmltv::flatten_tvguide(epg, None)
+}
+
+fn xmltv_guide(
+    dir: &std::path::Path,
+    filename: &str,
+    xml: &str,
+) -> (tuliprox_core::model::EpgConfig, crate::parser::xmltv::TVGuide) {
+    let path = dir.join(filename);
+    std::fs::write(&path, xml).expect("write xmltv fixture");
+    let epg_cfg = tuliprox_core::model::EpgConfig { configured_sources: None, sources: vec![], smart_match: None };
+    let guide = crate::parser::xmltv::TVGuide::new(vec![tuliprox_core::model::PersistedEpgSource {
+        file_path: path,
+        priority: 0,
+        logo_override: false,
+        kind: tuliprox_core::model::PersistedEpgSourceKind::Xmltv,
+        source_idx: 0,
+    }]);
+    (epg_cfg, guide)
+}
+
+#[tokio::test]
+async fn managed_target_binding_injects_programmes_without_input_epg_config() {
+    use shared::model::{ClusterFlags, ConfigTargetOptions, EpgOutputOptions};
+    use std::collections::HashMap;
+    use tuliprox_core::model::ConfigInput;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut item_m = managed_item("m1", "Match One", "provider", Some("match.one"), "https://img/match1.png");
+    item_m.header.epg_channel_id = Some("match.one".intern());
+    let host = ScriptedManagedEpgHost::new(shared::model::ManagedChannelsOutput {
+        items: vec![item_m],
+        programmes: vec![
+            programme("match.one", 1_700_000_000, 1_700_003_600, "Pregame"),
+            programme("match.one", 1_700_003_600, 1_700_010_800, "Kickoff"),
+        ],
+        guide_channels: vec![],
+    });
+    let ctx = managed_epg_test_ctx(dir.path(), host);
+    let input = ConfigInput { name: "provider".intern(), ..ConfigInput::default() };
+    let provider = live_channel("Provider One", "provider", None);
+    let mut playlists = vec![crate::fetched_playlist::FetchedPlaylist {
+        input: &input,
+        source: MemoryPlaylistSource::new(vec![PlaylistGroup {
+            id: 1,
+            title: "Sports".intern(),
+            xtream_cluster: XtreamCluster::Live,
+            channels: vec![provider],
+        }])
+        .into_source(),
+        epg: None,
+        managed_epg: crate::fetched_playlist::ManagedEpg::default(),
+    }];
+    let mut target = ConfigTarget::from(&ConfigTargetDto {
+        options: Some(ConfigTargetOptions {
+            epg_output: EpgOutputOptions { clear_invalid_ids: true, ..Default::default() },
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    target.name = "TargetNoEpg".into();
+    target.managed_channels = vec![shared::model::ManagedChannelBinding {
+        plugin: PluginRef::new("bridge").unwrap(),
+        stage: shared::model::ManagedChannelStage::AfterFilter,
+    }];
+
+    let mut stats = HashMap::new();
+    let mut errors = Vec::new();
+    let mut prepared = super::super::target::prepare_playlist_for_target(
+        &ctx,
+        &mut playlists,
+        &target,
+        &mut stats,
+        &mut errors,
+        ClusterFlags::empty(),
+        false,
+        &HashMap::new(),
+        &Arc::default(),
+        &Arc::default(),
+    )
+    .await
+    .expect("target preparation");
+
+    assert!(errors.is_empty());
+    let managed_out = prepared
+        .playlist
+        .iter()
+        .flat_map(|g| &g.channels)
+        .find(|c| c.header.id.as_ref() == "plugin:m1")
+        .expect("managed channel present");
+    assert_eq!(managed_out.header.epg_channel_id.as_deref(), Some("match.one"));
+
+    let merged = finalize_target_epg(&mut prepared).expect("target EPG produced");
+    let ch = merged.children.iter().find(|c| c.id.as_ref() == "match.one").expect("managed epg channel");
+    assert_eq!(ch.title.as_deref(), Some("Match One"));
+    assert_eq!(ch.icon.as_deref(), Some("https://img/match1.png"));
+    let progs: Vec<_> = ch.programmes.iter().map(|p| (p.title.as_deref(), p.start, p.stop)).collect();
+    assert_eq!(
+        progs,
+        vec![(Some("Pregame"), 1_700_000_000, 1_700_003_600), (Some("Kickoff"), 1_700_003_600, 1_700_010_800),]
+    );
+}
+
+#[tokio::test]
+async fn managed_input_binding_with_cached_input_carries_programmes_to_all_targets() {
+    use super::super::apply_managed_channels;
+    use shared::model::{ClusterFlags, PluginEpgChannel};
+    use std::collections::HashMap;
+    use tuliprox_core::model::ConfigInput;
+
+    let dir = tempfile::tempdir().unwrap();
+    let host = ScriptedManagedEpgHost::new(shared::model::ManagedChannelsOutput {
+        items: vec![managed_item("i1", "Input Match", "provider", Some("input.match"), "https://img/in.png")],
+        programmes: vec![
+            programme("input.match", 100, 200, "Input Event"),
+            programme("guide.team", 300, 400, "Team Schedule"),
+        ],
+        guide_channels: vec![PluginEpgChannel {
+            id: "guide.team".into(),
+            names: vec!["Team Guide".into()],
+            icon: Some("https://img/team.png".into()),
+        }],
+    });
+    let input = ConfigInput { name: "provider".intern(), ..ConfigInput::default() };
+    let cached_source = MemoryPlaylistSource::new(vec![PlaylistGroup {
+        id: 1,
+        title: "Sports".intern(),
+        xtream_cluster: XtreamCluster::Live,
+        channels: vec![live_channel("Provider Team", "provider", Some("guide.team"))],
+    }])
+    .into_source();
+
+    let (overlaid, managed_epg) = apply_managed_channels(
+        &host,
+        &input.name,
+        &[PluginRef::new("bridge").unwrap()],
+        cached_source.clone_source().unwrap(),
+        &mut PluginRunReport::default(),
+    )
+    .await
+    .ok()
+    .expect("input overlay succeeds");
+    assert!(managed_epg.is_some());
+
+    let ctx = managed_epg_test_ctx(dir.path(), shared::model::NoPlugins);
+    let mut playlists = vec![crate::fetched_playlist::FetchedPlaylist {
+        input: &input,
+        source: overlaid,
+        epg: None,
+        managed_epg: crate::fetched_playlist::ManagedEpg {
+            input: managed_epg,
+            ..crate::fetched_playlist::ManagedEpg::default()
+        },
+    }];
+    let target_a = ConfigTarget::from(&ConfigTargetDto { name: "TargetA".into(), ..Default::default() });
+    let target_b = ConfigTarget::from(&ConfigTargetDto { name: "TargetB".into(), ..Default::default() });
+
+    for (target, consume) in [(&target_a, false), (&target_b, true)] {
+        let mut stats = HashMap::new();
+        let mut errors = Vec::new();
+        let mut prepared = super::super::target::prepare_playlist_for_target(
+            &ctx,
+            &mut playlists,
+            target,
+            &mut stats,
+            &mut errors,
+            ClusterFlags::empty(),
+            consume,
+            &HashMap::new(),
+            &Arc::default(),
+            &Arc::default(),
+        )
+        .await
+        .expect("target preparation");
+        assert!(errors.is_empty());
+        let merged = finalize_target_epg(&mut prepared).expect("EPG present for target");
+        let match_ch = merged.children.iter().find(|c| c.id.as_ref() == "input.match").expect("input.match");
+        assert_eq!(match_ch.programmes.len(), 1);
+        assert_eq!(match_ch.programmes[0].title.as_deref(), Some("Input Event"));
+        assert_eq!((match_ch.programmes[0].start, match_ch.programmes[0].stop), (100, 200));
+
+        let guide_ch = merged.children.iter().find(|c| c.id.as_ref() == "guide.team").expect("guide.team");
+        assert_eq!(guide_ch.title.as_deref(), Some("Team Guide"));
+        assert_eq!(guide_ch.icon.as_deref(), Some("https://img/team.png"));
+        assert_eq!(guide_ch.programmes.len(), 1);
+        assert_eq!(guide_ch.programmes[0].title.as_deref(), Some("Team Schedule"));
+    }
+}
+
+#[tokio::test]
+async fn managed_epg_real_xmltv_source_wins_on_id_conflict() {
+    use shared::model::ClusterFlags;
+    use std::collections::HashMap;
+    use tuliprox_core::model::ConfigInput;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (epg_cfg, guide) = xmltv_guide(
+        dir.path(),
+        "real.xml",
+        r#"<tv>
+  <channel id="shared.id"><display-name>Real Channel</display-name></channel>
+  <programme start="20261129120000 +0000" stop="20261129130000 +0000" channel="shared.id">
+    <title>Real Programme</title>
+  </programme>
+</tv>"#,
+    );
+    let host = ScriptedManagedEpgHost::new(shared::model::ManagedChannelsOutput {
+        items: vec![
+            managed_item("m1", "Shared Channel", "provider", Some("SHARED.ID"), ""),
+            managed_item("m2", "Plugin Only", "provider", Some("plugin.only"), ""),
+        ],
+        programmes: vec![
+            programme("SHARED.ID", 3_000, 4_000, "Plugin Conflict Programme"),
+            programme("plugin.only", 5_000, 6_000, "Plugin Only Programme"),
+        ],
+        guide_channels: vec![],
+    });
+    let ctx = managed_epg_test_ctx(dir.path(), host);
+    let input = ConfigInput { name: "provider".intern(), epg: Some(epg_cfg), ..ConfigInput::default() };
+    let mut playlists = vec![crate::fetched_playlist::FetchedPlaylist {
+        input: &input,
+        source: MemoryPlaylistSource::new(vec![PlaylistGroup {
+            id: 1,
+            title: "Sports".intern(),
+            xtream_cluster: XtreamCluster::Live,
+            channels: vec![live_channel("Provider", "provider", None)],
+        }])
+        .into_source(),
+        epg: Some(guide),
+        managed_epg: crate::fetched_playlist::ManagedEpg::default(),
+    }];
+    let mut target = ConfigTarget::from(&ConfigTargetDto::default());
+    target.managed_channels = vec![shared::model::ManagedChannelBinding {
+        plugin: PluginRef::new("bridge").unwrap(),
+        stage: shared::model::ManagedChannelStage::AfterFilter,
+    }];
+
+    let mut stats = HashMap::new();
+    let mut errors = Vec::new();
+    let mut prepared = super::super::target::prepare_playlist_for_target(
+        &ctx,
+        &mut playlists,
+        &target,
+        &mut stats,
+        &mut errors,
+        ClusterFlags::empty(),
+        false,
+        &HashMap::new(),
+        &Arc::default(),
+        &Arc::default(),
+    )
+    .await
+    .expect("target preparation");
+
+    let merged = finalize_target_epg(&mut prepared).expect("EPG produced");
+    let shared_ch =
+        merged.children.iter().find(|c| c.id.eq_ignore_ascii_case("shared.id")).expect("shared channel present");
+    assert_eq!(shared_ch.programmes.len(), 1);
+    assert_eq!(shared_ch.programmes[0].title.as_deref(), Some("Real Programme"));
+
+    let plugin_ch = merged.children.iter().find(|c| c.id.as_ref() == "plugin.only").expect("plugin.only present");
+    assert_eq!(plugin_ch.programmes.len(), 1);
+    assert_eq!(plugin_ch.programmes[0].title.as_deref(), Some("Plugin Only Programme"));
+}
+
+#[tokio::test]
+async fn managed_guide_channels_kept_only_when_referenced_and_placed_on_first_managed_input() {
+    use super::super::target::reconcile_target_managed;
+    use shared::model::{ClusterFlags, PluginEpgChannel};
+    use std::collections::HashMap;
+    use tuliprox_core::model::ConfigInput;
+
+    let dir = tempfile::tempdir().unwrap();
+    let host = ScriptedManagedEpgHost::new(shared::model::ManagedChannelsOutput {
+        items: vec![managed_item("m1", "Match B", "input-b", Some("b.item"), "")],
+        programmes: vec![
+            programme("b.item", 100, 200, "Item B Game"),
+            programme("team.ref", 300, 400, "Referenced Guide Show"),
+            programme("team.unref", 500, 600, "Unreferenced Guide Show"),
+        ],
+        guide_channels: vec![
+            PluginEpgChannel {
+                id: "team.ref".into(),
+                names: vec!["Arsenal TV".into()],
+                icon: Some("https://img/arsenal.png".into()),
+            },
+            PluginEpgChannel { id: "team.unref".into(), names: vec!["Unused TV".into()], icon: None },
+        ],
+    });
+    let input_a = ConfigInput { name: "input-a".intern(), ..ConfigInput::default() };
+    let input_b = ConfigInput { name: "input-b".intern(), ..ConfigInput::default() };
+    let mut target = ConfigTarget::from(&ConfigTargetDto::default());
+    target.managed_channels = vec![shared::model::ManagedChannelBinding {
+        plugin: PluginRef::new("bridge").unwrap(),
+        stage: shared::model::ManagedChannelStage::AfterFilter,
+    }];
+
+    // Placement check: guide channels go to input-b (first input with managed data), not input-a.
+    let buckets =
+        reconcile_target_managed(&host, &target, &[&input_a, &input_b], None, &mut PluginRunReport::default())
+            .await
+            .unwrap();
+    assert!(!buckets.contains_key(&input_a.name));
+    assert_eq!(buckets[&input_b.name].epg.len(), 3);
+
+    let ctx = managed_epg_test_ctx(dir.path(), host);
+    let mut playlists = vec![
+        crate::fetched_playlist::FetchedPlaylist {
+            input: &input_a,
+            source: MemoryPlaylistSource::new(vec![PlaylistGroup {
+                id: 1,
+                title: "Sports".intern(),
+                xtream_cluster: XtreamCluster::Live,
+                channels: vec![live_channel("Arsenal Stream", "input-a", Some("team.ref"))],
+            }])
+            .into_source(),
+            epg: None,
+            managed_epg: crate::fetched_playlist::ManagedEpg::default(),
+        },
+        crate::fetched_playlist::FetchedPlaylist {
+            input: &input_b,
+            source: MemoryPlaylistSource::new(vec![PlaylistGroup {
+                id: 2,
+                title: "Sports".intern(),
+                xtream_cluster: XtreamCluster::Live,
+                channels: vec![live_channel("Other Stream", "input-b", None)],
+            }])
+            .into_source(),
+            epg: None,
+            managed_epg: crate::fetched_playlist::ManagedEpg::default(),
+        },
+    ];
+    let mut stats = HashMap::new();
+    let mut errors = Vec::new();
+    let mut prepared = super::super::target::prepare_playlist_for_target(
+        &ctx,
+        &mut playlists,
+        &target,
+        &mut stats,
+        &mut errors,
+        ClusterFlags::empty(),
+        false,
+        &HashMap::new(),
+        &Arc::default(),
+        &Arc::default(),
+    )
+    .await
+    .expect("target preparation");
+
+    let merged = finalize_target_epg(&mut prepared).expect("EPG produced");
+    let ref_ch = merged.children.iter().find(|c| c.id.as_ref() == "team.ref").expect("referenced guide present");
+    assert_eq!(ref_ch.title.as_deref(), Some("Arsenal TV"));
+    assert_eq!(ref_ch.icon.as_deref(), Some("https://img/arsenal.png"));
+    assert_eq!(ref_ch.programmes.len(), 1);
+    assert_eq!(ref_ch.programmes[0].title.as_deref(), Some("Referenced Guide Show"));
+    assert!(merged.children.iter().all(|c| c.id.as_ref() != "team.unref"));
+
+    // No managed items -> guide channels land on the first input slice processed (input-a).
+    let guide_only_host = ScriptedManagedEpgHost::new(shared::model::ManagedChannelsOutput {
+        items: vec![],
+        programmes: vec![programme("team.ref", 300, 400, "Referenced Guide Show")],
+        guide_channels: vec![PluginEpgChannel { id: "team.ref".into(), names: vec!["Arsenal TV".into()], icon: None }],
+    });
+    let guide_only_buckets = reconcile_target_managed(
+        &guide_only_host,
+        &target,
+        &[&input_a, &input_b],
+        None,
+        &mut PluginRunReport::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(guide_only_buckets[&input_a.name].epg.len(), 1);
+    assert!(!guide_only_buckets.contains_key(&input_b.name));
+}
+
+/// Answers one managed-channel binding per plugin id.
+#[derive(Clone, Default)]
+struct MultiManagedEpgHost {
+    outputs: std::collections::HashMap<String, shared::model::ManagedChannelsOutput>,
+}
+
+impl PluginHost for MultiManagedEpgHost {
+    async fn managed_channels(
+        &self,
+        plugin: &str,
+        _request: &shared::model::ManagedChannelRequest<'_>,
+        _report: &mut PluginRunReport,
+    ) -> Result<shared::model::ManagedChannelsOutput, PluginAbort> {
+        Ok(self.outputs.get(plugin).cloned().unwrap_or_default())
+    }
+}
+
+#[tokio::test]
+async fn guide_channels_follow_the_input_that_receives_managed_items() {
+    use shared::model::{ClusterFlags, PluginEpgChannel};
+    use std::collections::HashMap;
+    use tuliprox_core::model::ConfigInput;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut outputs = HashMap::new();
+    outputs.insert(
+        "guides".to_string(),
+        shared::model::ManagedChannelsOutput {
+            items: vec![],
+            programmes: vec![programme("team.ref", 300, 400, "Team Schedule")],
+            guide_channels: vec![PluginEpgChannel {
+                id: "team.ref".into(),
+                names: vec!["Arsenal TV".into()],
+                icon: None,
+            }],
+        },
+    );
+    outputs.insert(
+        "items".to_string(),
+        shared::model::ManagedChannelsOutput {
+            items: vec![managed_item("m1", "Match B", "input-b", Some("b.item"), "")],
+            programmes: vec![programme("b.item", 100, 200, "B Game")],
+            guide_channels: vec![],
+        },
+    );
+    let host = MultiManagedEpgHost { outputs };
+    let input_a = ConfigInput { name: "input-a".intern(), ..ConfigInput::default() };
+    let input_b = ConfigInput { name: "input-b".intern(), ..ConfigInput::default() };
+    let mut target = ConfigTarget::from(&ConfigTargetDto::default());
+    target.managed_channels = vec![
+        shared::model::ManagedChannelBinding {
+            plugin: PluginRef::new("guides").unwrap(),
+            stage: shared::model::ManagedChannelStage::AfterFilter,
+        },
+        shared::model::ManagedChannelBinding {
+            plugin: PluginRef::new("items").unwrap(),
+            stage: shared::model::ManagedChannelStage::AfterFilter,
+        },
+    ];
+    let ctx = managed_epg_test_ctx(dir.path(), host);
+    let mut playlists = vec![
+        crate::fetched_playlist::FetchedPlaylist {
+            input: &input_a,
+            source: MemoryPlaylistSource::new(vec![PlaylistGroup {
+                id: 1,
+                title: "Sports".intern(),
+                xtream_cluster: XtreamCluster::Live,
+                channels: vec![live_channel("Provider A", "input-a", None)],
+            }])
+            .into_source(),
+            epg: None,
+            managed_epg: crate::fetched_playlist::ManagedEpg::default(),
+        },
+        crate::fetched_playlist::FetchedPlaylist {
+            input: &input_b,
+            source: MemoryPlaylistSource::new(vec![PlaylistGroup {
+                id: 2,
+                title: "Sports".intern(),
+                xtream_cluster: XtreamCluster::Live,
+                channels: vec![live_channel("Arsenal Stream", "input-b", Some("team.ref"))],
+            }])
+            .into_source(),
+            epg: None,
+            managed_epg: crate::fetched_playlist::ManagedEpg::default(),
+        },
+    ];
+    let mut stats = HashMap::new();
+    let mut errors = Vec::new();
+    let mut prepared = super::super::target::prepare_playlist_for_target(
+        &ctx,
+        &mut playlists,
+        &target,
+        &mut stats,
+        &mut errors,
+        ClusterFlags::empty(),
+        false,
+        &HashMap::new(),
+        &Arc::default(),
+        &Arc::default(),
+    )
+    .await
+    .expect("target preparation");
+
+    assert!(errors.is_empty());
+    let injected = prepared
+        .epg
+        .iter()
+        .find(|epg| epg.children.iter().any(|channel| channel.id.as_ref() == "team.ref"))
+        .expect("the guide channel is injected");
+    assert_eq!(
+        injected.input_name.as_deref(),
+        Some("input-b"),
+        "the guide follows the input that receives managed items, not the first input"
+    );
+    assert!(injected.children.iter().any(|channel| channel.id.as_ref() == "b.item"));
+
+    let merged = finalize_target_epg(&mut prepared).expect("EPG produced");
+    let guide = merged.children.iter().find(|channel| channel.id.as_ref() == "team.ref").expect("team.ref kept");
+    assert_eq!(guide.programmes.len(), 1);
+    assert_eq!(guide.programmes[0].title.as_deref(), Some("Team Schedule"));
+}
+
+#[tokio::test]
+async fn input_and_target_bindings_merge_one_channel_per_epg_id() {
+    use shared::model::{ClusterFlags, EpgChannel};
+    use std::collections::HashMap;
+    use tuliprox_core::model::ConfigInput;
+
+    let dir = tempfile::tempdir().unwrap();
+    let input_epg = EpgChannel {
+        id: "shared.id".intern(),
+        title: Some("Shared".intern()),
+        icon: None,
+        programmes: vec![
+            programme("shared.id", 100, 200, "Input Early"),
+            programme("shared.id", 300, 400, "Input Late"),
+        ],
+    };
+    let host = ScriptedManagedEpgHost::new(shared::model::ManagedChannelsOutput {
+        items: vec![managed_item("m1", "Shared Channel", "provider", Some("shared.id"), "")],
+        // The first contribution repeats the input-level window; only the second window is new.
+        programmes: vec![
+            programme("shared.id", 100, 200, "Target Copy"),
+            programme("shared.id", 500, 600, "Target Late"),
+        ],
+        guide_channels: vec![],
+    });
+    let ctx = managed_epg_test_ctx(dir.path(), host);
+    let input = ConfigInput { name: "provider".intern(), ..ConfigInput::default() };
+    let mut playlists = vec![crate::fetched_playlist::FetchedPlaylist {
+        input: &input,
+        source: MemoryPlaylistSource::new(vec![PlaylistGroup {
+            id: 1,
+            title: "Sports".intern(),
+            xtream_cluster: XtreamCluster::Live,
+            channels: vec![live_channel("Provider", "provider", None)],
+        }])
+        .into_source(),
+        epg: None,
+        managed_epg: crate::fetched_playlist::ManagedEpg {
+            input: Some(Arc::from(vec![input_epg])),
+            ..crate::fetched_playlist::ManagedEpg::default()
+        },
+    }];
+    let mut target = ConfigTarget::from(&ConfigTargetDto::default());
+    target.managed_channels = vec![shared::model::ManagedChannelBinding {
+        plugin: PluginRef::new("bridge").unwrap(),
+        stage: shared::model::ManagedChannelStage::AfterFilter,
+    }];
+
+    let mut stats = HashMap::new();
+    let mut errors = Vec::new();
+    let mut prepared = super::super::target::prepare_playlist_for_target(
+        &ctx,
+        &mut playlists,
+        &target,
+        &mut stats,
+        &mut errors,
+        ClusterFlags::empty(),
+        false,
+        &HashMap::new(),
+        &Arc::default(),
+        &Arc::default(),
+    )
+    .await
+    .expect("target preparation");
+
+    assert!(errors.is_empty());
+    let merged = finalize_target_epg(&mut prepared).expect("EPG produced");
+    let shared: Vec<_> =
+        merged.children.iter().filter(|channel| channel.id.eq_ignore_ascii_case("shared.id")).collect();
+    assert_eq!(shared.len(), 1, "input-level and target-level data share one guide channel");
+    let windows: Vec<_> = shared[0]
+        .programmes
+        .iter()
+        .map(|programme| (programme.start, programme.stop, programme.title.as_deref()))
+        .collect();
+    assert_eq!(
+        windows,
+        vec![(100, 200, Some("Input Early")), (300, 400, Some("Input Late")), (500, 600, Some("Target Late")),]
+    );
+}
+
+#[tokio::test]
+async fn smart_match_fuzzy_and_match_channel_do_not_rewrite_managed_epg_id() {
+    use shared::model::{ClusterFlags, ConfigTargetOptions, EpgOutputOptions, EpgSmartMatchConfigDto};
+    use std::collections::HashMap;
+    use tuliprox_core::model::{ConfigInput, EpgSmartMatchConfig};
+
+    let dir = tempfile::tempdir().unwrap();
+    let (mut epg_cfg, guide) = xmltv_guide(
+        dir.path(),
+        "smart.xml",
+        r#"<tv>
+  <channel id="real.arsenal"><display-name>Arsenal</display-name></channel>
+  <programme start="20261129120000 +0000" stop="20261129130000 +0000" channel="real.arsenal">
+    <title>Real Arsenal Show</title>
+  </programme>
+</tv>"#,
+    );
+    let mut smart_dto =
+        EpgSmartMatchConfigDto { enabled: true, fuzzy_matching: true, ..EpgSmartMatchConfigDto::default() };
+    smart_dto.prepare().unwrap();
+    epg_cfg.smart_match = Some(EpgSmartMatchConfig::from(smart_dto));
+
+    let mut host = ScriptedManagedEpgHost::new(shared::model::ManagedChannelsOutput {
+        items: vec![managed_item("m1", "Arsenal", "provider", Some("matchday.arsenal"), "")],
+        programmes: vec![programme("matchday.arsenal", 7_000, 8_000, "Arsenal vs Chelsea")],
+        guide_channels: vec![],
+    });
+    host.match_answer = Some("real.arsenal".to_string());
+    let match_calls = Arc::clone(&host.match_calls);
+
+    let ctx = managed_epg_test_ctx(dir.path(), host);
+    let input = ConfigInput { name: "provider".intern(), epg: Some(epg_cfg), ..ConfigInput::default() };
+    let mut playlists = vec![crate::fetched_playlist::FetchedPlaylist {
+        input: &input,
+        source: MemoryPlaylistSource::new(vec![PlaylistGroup {
+            id: 1,
+            title: "Sports".intern(),
+            xtream_cluster: XtreamCluster::Live,
+            channels: vec![live_channel("Provider", "provider", None)],
+        }])
+        .into_source(),
+        epg: Some(guide),
+        managed_epg: crate::fetched_playlist::ManagedEpg::default(),
+    }];
+    let mut target = ConfigTarget::from(&ConfigTargetDto {
+        options: Some(ConfigTargetOptions {
+            epg_output: EpgOutputOptions { clear_invalid_ids: true, ..Default::default() },
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    target.managed_channels = vec![shared::model::ManagedChannelBinding {
+        plugin: PluginRef::new("bridge").unwrap(),
+        stage: shared::model::ManagedChannelStage::AfterFilter,
+    }];
+
+    let mut stats = HashMap::new();
+    let mut errors = Vec::new();
+    let mut prepared = super::super::target::prepare_playlist_for_target(
+        &ctx,
+        &mut playlists,
+        &target,
+        &mut stats,
+        &mut errors,
+        ClusterFlags::empty(),
+        false,
+        &HashMap::new(),
+        &Arc::default(),
+        &Arc::default(),
+    )
+    .await
+    .expect("target preparation");
+
+    let managed_out = prepared
+        .playlist
+        .iter()
+        .flat_map(|g| &g.channels)
+        .find(|c| c.header.id.as_ref() == "plugin:m1")
+        .expect("managed item survives");
+    assert_eq!(managed_out.header.epg_channel_id.as_deref(), Some("matchday.arsenal"));
+    assert!(!match_calls.lock().unwrap().iter().any(|name| name == "Arsenal"));
+
+    let merged = finalize_target_epg(&mut prepared).expect("EPG produced");
+    let ch = merged.children.iter().find(|c| c.id.as_ref() == "matchday.arsenal").expect("managed epg present");
+    assert_eq!(ch.programmes.len(), 1);
+    assert_eq!(ch.programmes[0].title.as_deref(), Some("Arsenal vs Chelsea"));
+}
+
+#[tokio::test]
+async fn two_targets_binding_on_one_does_not_leak_plugin_programmes_to_other() {
+    use shared::model::ClusterFlags;
+    use std::collections::HashMap;
+    use tuliprox_core::model::ConfigInput;
+
+    let dir = tempfile::tempdir().unwrap();
+    let host = ScriptedManagedEpgHost::new(shared::model::ManagedChannelsOutput {
+        items: vec![managed_item("m1", "Match", "provider", Some("matchday.1"), "")],
+        programmes: vec![programme("matchday.1", 100, 200, "Exclusive Match")],
+        guide_channels: vec![],
+    });
+    let ctx = managed_epg_test_ctx(dir.path(), host);
+    let input = ConfigInput { name: "provider".intern(), ..ConfigInput::default() };
+    let mut playlists = vec![crate::fetched_playlist::FetchedPlaylist {
+        input: &input,
+        source: MemoryPlaylistSource::new(vec![PlaylistGroup {
+            id: 1,
+            title: "Sports".intern(),
+            xtream_cluster: XtreamCluster::Live,
+            channels: vec![live_channel("Provider", "provider", None)],
+        }])
+        .into_source(),
+        epg: None,
+        managed_epg: crate::fetched_playlist::ManagedEpg::default(),
+    }];
+
+    let mut bound = ConfigTarget::from(&ConfigTargetDto { name: "Bound".into(), ..Default::default() });
+    bound.managed_channels = vec![shared::model::ManagedChannelBinding {
+        plugin: PluginRef::new("bridge").unwrap(),
+        stage: shared::model::ManagedChannelStage::AfterFilter,
+    }];
+    let unbound = ConfigTarget::from(&ConfigTargetDto { name: "Unbound".into(), ..Default::default() });
+
+    let mut stats = HashMap::new();
+    let mut errors = Vec::new();
+    let mut prep_bound = super::super::target::prepare_playlist_for_target(
+        &ctx,
+        &mut playlists,
+        &bound,
+        &mut stats,
+        &mut errors,
+        ClusterFlags::empty(),
+        false,
+        &HashMap::new(),
+        &Arc::default(),
+        &Arc::default(),
+    )
+    .await
+    .expect("bound target");
+
+    let mut prep_unbound = super::super::target::prepare_playlist_for_target(
+        &ctx,
+        &mut playlists,
+        &unbound,
+        &mut stats,
+        &mut errors,
+        ClusterFlags::empty(),
+        true,
+        &HashMap::new(),
+        &Arc::default(),
+        &Arc::default(),
+    )
+    .await
+    .expect("unbound target");
+
+    let bound_epg = finalize_target_epg(&mut prep_bound).expect("bound target has EPG");
+    assert_eq!(bound_epg.children.len(), 1);
+    assert_eq!(bound_epg.children[0].id.as_ref(), "matchday.1");
+    assert!(finalize_target_epg(&mut prep_unbound).is_none());
+}
+
+#[tokio::test]
+async fn target_without_managed_bindings_produces_identical_epg() {
+    use shared::model::ClusterFlags;
+    use std::collections::HashMap;
+    use tuliprox_core::model::ConfigInput;
+
+    let dir = tempfile::tempdir().unwrap();
+    let xml = r#"<tv>
+  <channel id="bbc.one"><display-name>BBC One</display-name></channel>
+  <programme start="20261129120000 +0000" stop="20261129130000 +0000" channel="bbc.one">
+    <title>News</title>
+  </programme>
+</tv>"#;
+    let (epg_cfg, guide) = xmltv_guide(dir.path(), "plain.xml", xml);
+    let host = ScriptedManagedEpgHost::new(shared::model::ManagedChannelsOutput {
+        items: vec![managed_item("m1", "Unused", "provider", Some("unused.1"), "")],
+        programmes: vec![programme("unused.1", 100, 200, "Unused")],
+        guide_channels: vec![],
+    });
+
+    let run = |with_host: bool| {
+        let dir_path = dir.path().to_path_buf();
+        let epg_cfg = epg_cfg.clone();
+        let guide = guide.clone();
+        let host = host.clone();
+        async move {
+            let input = ConfigInput { name: "provider".intern(), epg: Some(epg_cfg), ..ConfigInput::default() };
+            let mut playlists = vec![crate::fetched_playlist::FetchedPlaylist {
+                input: &input,
+                source: MemoryPlaylistSource::new(vec![PlaylistGroup {
+                    id: 1,
+                    title: "News".intern(),
+                    xtream_cluster: XtreamCluster::Live,
+                    channels: vec![live_channel("BBC One", "provider", Some("bbc.one"))],
+                }])
+                .into_source(),
+                epg: Some(guide),
+                managed_epg: crate::fetched_playlist::ManagedEpg::default(),
+            }];
+            let target = ConfigTarget::from(&ConfigTargetDto::default());
+            let mut stats = HashMap::new();
+            let mut errors = Vec::new();
+            let mut prepared = if with_host {
+                let ctx = managed_epg_test_ctx(&dir_path, host);
+                super::super::target::prepare_playlist_for_target(
+                    &ctx,
+                    &mut playlists,
+                    &target,
+                    &mut stats,
+                    &mut errors,
+                    ClusterFlags::empty(),
+                    true,
+                    &HashMap::new(),
+                    &Arc::default(),
+                    &Arc::default(),
+                )
+                .await
+                .unwrap()
+            } else {
+                let ctx = managed_epg_test_ctx(&dir_path, NoPlugins);
+                super::super::target::prepare_playlist_for_target(
+                    &ctx,
+                    &mut playlists,
+                    &target,
+                    &mut stats,
+                    &mut errors,
+                    ClusterFlags::empty(),
+                    true,
+                    &HashMap::new(),
+                    &Arc::default(),
+                    &Arc::default(),
+                )
+                .await
+                .unwrap()
+            };
+            finalize_target_epg(&mut prepared).unwrap()
+        }
+    };
+
+    let baseline = run(false).await;
+    let with_unbound_host = run(true).await;
+    let snapshot = |epg: &tuliprox_core::model::Epg| {
+        epg.children
+            .iter()
+            .map(|c| {
+                (
+                    c.id.clone(),
+                    c.title.clone(),
+                    c.icon.clone(),
+                    c.programmes.iter().map(|p| (p.start, p.stop, p.title.clone())).collect::<Vec<_>>(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(snapshot(&baseline), snapshot(&with_unbound_host));
 }

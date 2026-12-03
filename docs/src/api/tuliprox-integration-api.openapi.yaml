@@ -279,10 +279,89 @@ paths:
                   - ts
                   - hls
                 recording_enabled: true
+                plugin_rpc:
+                  - plugin: matchday
+                    method: get-player-events
         '401':
           $ref: '#/components/responses/UnauthorizedError'
         '403':
           $ref: '#/components/responses/ForbiddenError'
+
+  /api/v1/me/plugins/{id}/rpc/{method}:
+    post:
+      tags:
+        - Player API
+      operationId: postMePluginRpc
+      summary: Call a player plugin function
+      description: |
+        Calls a plugin function that the plugin exports with `audience: player`. The functions the caller may
+        call are listed in `plugin_rpc` of `GET /api/v1/me/capabilities`.
+
+        The body is the function's JSON payload; the host validates it against the function's `input_schema`
+        (64 KiB maximum). The answer is the function's JSON. Every `managed_channel_ref` object in it is
+        replaced by `"channel": {"virtual_id", "name", "logo"}` of the caller's own playlist, with the logo the
+        target's own output publishes for it. A reference that does not resolve for the caller removes its whole
+        array element; outside an array it becomes `"channel": null`. Input names, provider ids and playback URLs
+        never appear.
+
+        **Requirements**: `player_features.plugin_rpc: true` and access to the Live cluster.
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Plugin id.
+          schema:
+            type: string
+          example: matchday
+        - name: method
+          in: path
+          required: true
+          description: Function name from the plugin manifest.
+          schema:
+            type: string
+          example: get-player-events
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+            example:
+              from: '2026-11-30'
+              to: '2026-12-01'
+      responses:
+        '200':
+          description: The function's answer with channel references resolved.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        '400':
+          description: The payload is not JSON.
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          description: '`feature_disabled` (no `plugin_rpc`) or `cluster_disabled` (no Live cluster).'
+        '404':
+          description: '`not_found`: plugins off, unknown plugin, or no player function of that name.'
+        '413':
+          description: The payload exceeds 64 KiB.
+        '422':
+          description: The payload does not match the function input schema.
+        '429':
+          description: >-
+            More than 30 calls in 60 seconds for this user and plugin, or more than 10 calls per second for the
+            plugin in total (burst 20, shared by every caller of the plugin); see `Retry-After`.
+        '500':
+          description: "`failed_reading_channels`: the caller's playlist could not be read."
+        '502':
+          description: The plugin failed, answered invalid JSON, or carried too many or too deeply nested channel references.
+        '503':
+          description: No plugin memory or instance slot is free right now.
 
   /api/v1/me/channels:
     get:
@@ -3285,6 +3364,23 @@ components:
           type: boolean
           description: Whether the DVR subsystem is globally enabled on the server.
           example: true
+        plugin_rpc:
+          type: array
+          description: |
+            Player plugin functions the caller may call now (`POST /api/v1/me/plugins/{id}/rpc/{method}`).
+            Empty when `player_features.plugin_rpc` is off, the Live cluster is not allowed, or plugins are off.
+          items:
+            type: object
+            required:
+              - plugin
+              - method
+            properties:
+              plugin:
+                type: string
+                example: matchday
+              method:
+                type: string
+                example: get-player-events
 
     SplitStreamResponse:
       type: object

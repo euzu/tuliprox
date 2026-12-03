@@ -3,7 +3,7 @@
 //! call.
 //!
 //! Everything the host decides before a guest is touched is a pure function
-//! ([`require_enabled`], [`export_named`], [`admit`]), so the status codes are
+//! ([`require_enabled`], [`export_for`], [`admit`]), so the status codes are
 //! tested without a component. The order of the checks is: plugin known (`404`),
 //! plugin `enabled` (`409`), method in `ui.rpc_exports` (`404`), a `write`
 //! method needs the caller's `SystemWrite` (`403`), payload size (`413`), the
@@ -15,7 +15,7 @@
 use crate::{
     dispatch::HookDispatcher,
     host_fns,
-    manifest::{RpcExport, RpcKind},
+    manifest::{RpcAudience, RpcExport, RpcKind},
     registry::{LoadedPlugin, PluginState, RegistrySnapshot},
     runtime::{call_with_deadline, CallError},
     settings::{redact, unsupported_constructs, validate},
@@ -301,19 +301,26 @@ impl RpcGate {
 
 /// `409` unless the plugin is `enabled`. A plugin whose breaker tripped reads as
 /// `failed` and is refused too, as is every other state.
-fn require_enabled(state: PluginState) -> Result<(), RpcFailure> {
+///
+/// For `audience: player` a plugin that is not enabled answers `404` like an
+/// unknown one, so the player route is no existence oracle.
+fn require_enabled(state: PluginState, audience: RpcAudience) -> Result<(), RpcFailure> {
     if state == PluginState::Enabled {
-        Ok(())
-    } else {
-        Err(failure(StatusCode::CONFLICT, format!("the plugin is {}, not enabled", state.as_str())))
+        return Ok(());
     }
+    if audience == RpcAudience::Player {
+        return Err(failure(StatusCode::NOT_FOUND, "unknown plugin"));
+    }
+    Err(failure(StatusCode::CONFLICT, format!("the plugin is {}, not enabled", state.as_str())))
 }
 
-/// `404` unless `method` is one of the manifest's `ui.rpc_exports`.
-fn export_named<'a>(exports: &'a [RpcExport], method: &str) -> Result<&'a RpcExport, RpcFailure> {
+/// `404` unless `method` is one of the manifest's `ui.rpc_exports` entries for
+/// `audience`. An export of the other audience is indistinguishable from a
+/// missing one, so neither route is an existence oracle for the other.
+fn export_for<'a>(exports: &'a [RpcExport], method: &str, audience: RpcAudience) -> Result<&'a RpcExport, RpcFailure> {
     exports
         .iter()
-        .find(|export| export.name == method)
+        .find(|export| export.name == method && export.audience == audience)
         .ok_or_else(|| failure(StatusCode::NOT_FOUND, "the plugin exports no such rpc method"))
 }
 
@@ -544,14 +551,84 @@ impl PluginSystem {
         may_write: impl FnOnce() -> bool,
         input: Option<RpcInput>,
     ) -> Result<String, RpcFailure> {
+        self.rpc_call(id, method, body, may_write, input, RpcAudience::Admin).await
+    }
+
+    /// Call an `audience: player` method of plugin `id` for a playlist user, at
+    /// `POST /api/v1/me/plugins/{id}/rpc/{method}`.
+    ///
+    /// Same limits, schema check, time budget and result cap as
+    /// [`PluginSystem::api_rpc_call`]; an admin export is refused (`404`) and no
+    /// caller input is ever resolved, so the guest never learns who called.
+    ///
+    /// # Errors
+    /// The same statuses as [`PluginSystem::api_rpc_call`], except that a
+    /// missing, disabled or admin-only method answers `404`.
+    pub async fn api_player_rpc_call(&self, id: &str, method: &str, body: &[u8]) -> Result<String, RpcFailure> {
+        self.rpc_call(id, method, body, || false, None, RpcAudience::Player).await
+    }
+
+    /// Whether `id` is an enabled plugin that exports `method` as an
+    /// `audience: player` function. The player route asks this after the caller's
+    /// feature and cluster checks, so a caller without them gets a `403` for every
+    /// plugin and cannot learn which ones exist.
+    pub fn player_rpc_export(&self, id: &str, method: &str) -> bool {
+        let snapshot = self.registry().snapshot();
+        let Some(record) = snapshot.get(id) else { return false };
+        if record.state() != PluginState::Enabled {
+            return false;
+        }
+        let Some(manifest) = record.manifest.as_deref() else { return false };
+        record.loaded.as_ref().is_some_and(|loaded| loaded.rpc.is_some())
+            && manifest
+                .ui
+                .rpc_exports
+                .iter()
+                .any(|export| export.name == method && export.audience == RpcAudience::Player)
+    }
+
+    /// Every `audience: player` method of an enabled plugin that exports rpc, in
+    /// registry then manifest order. What the capabilities answer offers.
+    pub fn player_rpc_methods(&self) -> Vec<(String, String)> {
+        let snapshot = self.registry().snapshot();
+        let mut methods = Vec::new();
+        for record in &snapshot.plugins {
+            if record.state() != PluginState::Enabled {
+                continue;
+            }
+            let Some(manifest) = record.manifest.as_deref() else { continue };
+            if record.loaded.as_ref().is_none_or(|loaded| loaded.rpc.is_none()) {
+                continue;
+            }
+            methods.extend(
+                manifest
+                    .ui
+                    .rpc_exports
+                    .iter()
+                    .filter(|export| export.audience == RpcAudience::Player)
+                    .map(|export| (record.id.to_string(), export.name.clone())),
+            );
+        }
+        methods
+    }
+
+    async fn rpc_call(
+        &self,
+        id: &str,
+        method: &str,
+        body: &[u8],
+        may_write: impl FnOnce() -> bool,
+        input: Option<RpcInput>,
+        audience: RpcAudience,
+    ) -> Result<String, RpcFailure> {
         let snapshot = self.registry().snapshot();
         let record = snapshot.get(id).ok_or_else(|| failure(StatusCode::NOT_FOUND, "unknown plugin"))?;
-        require_enabled(record.state())?;
+        require_enabled(record.state(), audience)?;
         let manifest = record
             .manifest
             .as_deref()
             .ok_or_else(|| failure(StatusCode::CONFLICT, "the plugin has no readable manifest"))?;
-        let export = export_named(&manifest.ui.rpc_exports, method)?;
+        let export = export_for(&manifest.ui.rpc_exports, method, audience)?;
         let gate = self.runtime().rpc();
         let admitted = admit(gate, id, export, may_write, body, || input_schema(&record.dir, export), input.as_ref())?;
 
@@ -638,6 +715,7 @@ mod tests {
         RpcExport {
             name: "get-fixtures".to_string(),
             kind,
+            audience: RpcAudience::Admin,
             mcp: false,
             description: None,
             input_schema: schema.map(ToString::to_string),
@@ -666,7 +744,8 @@ mod tests {
 
     #[test]
     fn only_an_enabled_plugin_is_called() {
-        assert!(require_enabled(PluginState::Enabled).is_ok());
+        assert!(require_enabled(PluginState::Enabled, RpcAudience::Admin).is_ok());
+        assert!(require_enabled(PluginState::Enabled, RpcAudience::Player).is_ok());
         for state in [
             PluginState::Discovered,
             PluginState::Invalid,
@@ -676,19 +755,42 @@ mod tests {
             PluginState::Disabled,
             PluginState::Failed,
         ] {
-            let refused = require_enabled(state).expect_err(state.as_str());
+            let refused = require_enabled(state, RpcAudience::Admin).expect_err(state.as_str());
             assert_eq!(refused.status, StatusCode::CONFLICT, "{}", state.as_str());
+            // A player learns nothing about a plugin it may not call.
+            let hidden = require_enabled(state, RpcAudience::Player).expect_err(state.as_str());
+            assert_eq!(hidden.status, StatusCode::NOT_FOUND, "{}", state.as_str());
+            assert_eq!(hidden.error, "unknown plugin");
         }
     }
 
     #[test]
     fn an_unknown_method_is_a_404() {
         let exports = [export(RpcKind::Read, None)];
-        assert!(export_named(&exports, "get-fixtures").is_ok());
+        assert!(export_for(&exports, "get-fixtures", RpcAudience::Admin).is_ok());
         for method in ["", "get-fixture", "GET-FIXTURES", "get-fixtures ", "../get-fixtures"] {
-            assert_eq!(export_named(&exports, method).unwrap_err().status, StatusCode::NOT_FOUND, "{method:?}");
+            assert_eq!(
+                export_for(&exports, method, RpcAudience::Admin).unwrap_err().status,
+                StatusCode::NOT_FOUND,
+                "{method:?}"
+            );
         }
-        assert_eq!(export_named(&[], "get-fixtures").unwrap_err().status, StatusCode::NOT_FOUND);
+        assert_eq!(export_for(&[], "get-fixtures", RpcAudience::Admin).unwrap_err().status, StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn an_export_is_only_reachable_by_its_own_audience() {
+        let mut player = export(RpcKind::Read, Some("rpc/in.json"));
+        player.name = "events".to_string();
+        player.audience = RpcAudience::Player;
+        let exports = [export(RpcKind::Read, None), player];
+        assert!(export_for(&exports, "get-fixtures", RpcAudience::Admin).is_ok());
+        assert!(export_for(&exports, "get-fixtures", RpcAudience::Player).is_err());
+        assert!(export_for(&exports, "events", RpcAudience::Player).is_ok());
+        let refused = export_for(&exports, "events", RpcAudience::Admin).unwrap_err();
+        assert_eq!(refused.status, StatusCode::NOT_FOUND);
+        // The same answer as for a method the plugin never declared: no existence oracle.
+        assert_eq!(refused.error, export_for(&exports, "nope", RpcAudience::Admin).unwrap_err().error);
     }
 
     #[test]

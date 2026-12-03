@@ -58,6 +58,7 @@ backend/app/Cargo.lock
 !README.md
 !CHANGELOG.md
 !CONTRIBUTING.md
+!UPSTREAM.md
 
 # Ignore ai documentation files
 # no ai files

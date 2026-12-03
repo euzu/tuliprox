@@ -343,6 +343,7 @@ pub fn PlansView() -> Html {
     let handle_watch_progress_change = make_feature_toggle_handler(&dialog_form, |f, val| f.watch_progress = val);
 
     let handle_event_stream_change = make_feature_toggle_handler(&dialog_form, |f, val| f.event_stream = val);
+    let handle_plugin_rpc_change = make_feature_toggle_handler(&dialog_form, |f, val| f.plugin_rpc = val);
 
     let handle_vesper_sync_change = make_feature_toggle_handler(&dialog_form, |f, val| f.vesper_sync = val);
 
@@ -645,6 +646,14 @@ pub fn PlansView() -> Html {
                                 <ToggleSwitch
                                     value={dialog_form.player_features.as_ref().and_then(|f| f.event_stream).unwrap_or(false)}
                                     on_change={handle_event_stream_change.clone()}
+                                />
+                            }
+                        }) }
+                        { config_field_child!(translate.t("LABEL.PLUGIN_RPC"), "USER_PLAN.PLUGIN_RPC", {
+                            html! {
+                                <ToggleSwitch
+                                    value={dialog_form.player_features.as_ref().and_then(|f| f.plugin_rpc).unwrap_or(false)}
+                                    on_change={handle_plugin_rpc_change.clone()}
                                 />
                             }
                         }) }

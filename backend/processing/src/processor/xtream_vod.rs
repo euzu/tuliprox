@@ -1419,3 +1419,149 @@ mod enrich_metadata_tests {
         assert_eq!(props.effective_year(), Some(1999));
     }
 }
+
+#[cfg(test)]
+mod provider_info_tests {
+    use super::video_properties_from_provider_info;
+    use serde_json::{json, Value};
+    use shared::{
+        model::{
+            PlaylistItemType, PlaylistItemTypeSet, StreamProperties, VirtualId, XtreamCluster, XtreamMappingFlagsSet,
+            XtreamMappingOptions, XtreamPlaylistItem,
+        },
+        utils::Internable,
+    };
+    use std::sync::Arc;
+
+    fn mapping_options() -> XtreamMappingOptions {
+        XtreamMappingOptions {
+            flags: XtreamMappingFlagsSet::new(),
+            force_redirect: None,
+            reverse_item_types: PlaylistItemTypeSet::empty(),
+            resource_proxy_item_types: PlaylistItemTypeSet::empty(),
+            username: "user".to_string(),
+            password: "pass".to_string(),
+            base_url: "http://proxy.example".to_string(),
+            web_ui_request: false,
+            encrypt_secret: [0u8; 16],
+            resource_host_policies: Arc::default(),
+            sampled_container_extensions: Arc::default(),
+            default_container_extensions: Arc::default(),
+            replace_rating: false,
+        }
+    }
+
+    fn video_item(properties: StreamProperties) -> XtreamPlaylistItem {
+        XtreamPlaylistItem {
+            virtual_id: VirtualId::new(4711),
+            provider_id: 813_563,
+            name: "The Movie".intern(),
+            logo: "".intern(),
+            logo_small: "".intern(),
+            group: "".intern(),
+            title: "The Movie".intern(),
+            parent_code: "".intern(),
+            rec: "".intern(),
+            url: Arc::from("http://provider.example/movie/u/p/813563.mp4"),
+            epg_channel_id: None,
+            xtream_cluster: XtreamCluster::Video,
+            additional_properties: Some(properties),
+            item_type: PlaylistItemType::Video,
+            category_id: 3,
+            input_name: "provider".intern(),
+            channel_no: 1,
+            source_ordinal: 0,
+            input_stream_id: "813563".intern(),
+            upstream_user_agent: None,
+            input_url: "".intern(),
+        }
+    }
+
+    /// A provider `get_vod_info` answer. `date_key` names the key the provider uses for the
+    /// release date; the answer always carries an empty `releasedate`, as some providers do.
+    fn provider_vod_info(year: Option<&str>, date_key: Option<&str>) -> String {
+        let mut info = json!({
+            "name": "The Movie",
+            "description": "A movie",
+            "releasedate": "",
+        });
+        if let Some(year) = year {
+            info["year"] = json!(year);
+        }
+        if let Some(key) = date_key {
+            info[key] = json!("2020-01-10");
+        }
+        json!({
+            "info": info,
+            "movie_data": {
+                "stream_id": "813563",
+                "name": "The Movie",
+                "added": "1700000000",
+                "category_id": "3",
+                "container_extension": "mp4",
+            },
+        })
+        .to_string()
+    }
+
+    /// `get_vod_streams` (list) and `get_vod_info` (detail) answers built from a provider answer.
+    fn vod_answers(year: Option<&str>, date_key: Option<&str>) -> (Value, Value) {
+        let properties = video_properties_from_provider_info(&provider_vod_info(year, date_key), None)
+            .expect("provider answer parses into VOD properties");
+        let item = video_item(StreamProperties::Video(Box::new(properties)));
+        let options = mapping_options();
+        let list = serde_json::to_value(item.to_document(&options)).expect("list answer");
+        let detail = serde_json::to_value(item.to_info_document(&options)).expect("info answer");
+        (list, detail)
+    }
+
+    #[test]
+    fn a_provider_year_and_release_date_reach_both_vod_answers() {
+        let (list, detail) = vod_answers(Some("2019"), Some("releasedate"));
+        assert_eq!(list["year"], json!("2019"));
+        assert_eq!(detail["info"]["releasedate"], json!("2020-01-10"));
+    }
+
+    #[test]
+    fn a_provider_year_alone_reaches_the_list_and_leaves_the_detail_release_date_empty() {
+        let (list, detail) = vod_answers(Some("2019"), None);
+        assert_eq!(list["year"], json!("2019"));
+        assert_eq!(detail["info"]["releasedate"], json!(""));
+    }
+
+    #[test]
+    fn a_provider_release_date_alone_becomes_the_list_year_and_the_detail_release_date() {
+        let (list, detail) = vod_answers(None, Some("releasedate"));
+        assert_eq!(list["year"], json!("2020"));
+        assert_eq!(detail["info"]["releasedate"], json!("2020-01-10"));
+    }
+
+    #[test]
+    fn neither_a_provider_year_nor_a_release_date_leaves_the_list_year_absent() {
+        let (list, detail) = vod_answers(None, None);
+        assert_eq!(list.get("year"), None);
+        assert_eq!(detail["info"]["releasedate"], json!(""));
+    }
+
+    #[test]
+    fn the_other_provider_release_date_spellings_reach_the_detail_release_date() {
+        for key in ["release_date", "releaseDate"] {
+            let (list, detail) = vod_answers(None, Some(key));
+            assert_eq!(list["year"], json!("2020"), "{key}");
+            assert_eq!(detail["info"]["releasedate"], json!("2020-01-10"), "{key}");
+        }
+    }
+
+    #[test]
+    fn a_numeric_provider_releasedate_reaches_the_vod_properties() {
+        let content = json!({
+            "info": { "name": "The Movie", "releasedate": 2020 },
+            "movie_data": { "stream_id": "813563" },
+        })
+        .to_string();
+
+        let properties = video_properties_from_provider_info(&content, None).expect("provider answer parses");
+
+        assert_eq!(properties.details.as_ref().and_then(|details| details.release_date.as_deref()), Some("2020"));
+    }
+}

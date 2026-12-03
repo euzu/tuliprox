@@ -1,0 +1,298 @@
+# Matchday
+
+Sports channel management for tuliprox. Matchday keeps the schedules of the
+configured leagues in its KV store, scans the live streams of the configured
+inputs, matches them to the cached events, and returns one numbered managed
+channel per event with a pregame, event and postgame guide.
+
+## What it does
+
+- **`refresh-schedules` task** (suggested schedule: every 30 minutes): fetches
+  the schedule of every configured league for yesterday, today and the next
+  `days_ahead` days, and caches each day separately. Each row in
+  `data/leagues.json` names its provider (ESPN by default; unknown dotted codes
+  route to ESPN soccer). For ESPN leagues, it fetches the scoreboard per day.
+  For OpenLigaDB leagues (`https://api.openligadb.de`, no API key), it sends one
+  season request (`getmatchdata/<shortcut>/<season>`) per league per run, only
+  when a window day or a configured team's schedule is stale (season = start
+  year, July or later -> that year; up to two requests when the window crosses
+  July 1). The task runs only when an administrator adds a `schedules:` entry of
+  type `plugin_task` for it in `config.yml`; the `default_schedule` in
+  `manifest.yml` is a suggestion the host does not apply by itself. A day that
+  is cached and still inside its TTL is skipped, so a run costs only the
+  requests for stale days. The same run caches the team list of every league
+  named by a `teams` entry (24 hours; from `getavailableteams` for OpenLigaDB)
+  and the schedule of every configured team (`team_schedule_days_ahead`, 8-hour
+  TTL; OpenLigaDB team schedules come from the season payload, with no extra
+  request, and an unfinished match 3 hours past kickoff counts as final). Team
+  stats and records are not available for OpenLigaDB leagues (the stats step is
+  ESPN only). When the set of events whose create window opened, or whose
+  delete time passed — or a configured team's game window — changed since the
+  last run, the task asks the host for a playlist update; `busy` and
+  `rate-limited` are normal and never fail the run. A `rate-limited` request is
+  retried by the next run; a `busy` host is taken to have queued the update. The
+  same run sweeps cache entries the read window no longer covers and the
+  `inv:`/`match:`/`plan:` keys of inputs and bindings no run has used for a few
+  generations.
+- **Provider backoff**: an HTTP 429 or 403 from a provider is not retried. A
+  429 on either provider, 403 answers from three different leagues in a row on
+  ESPN, or a single 403 on OpenLigaDB starts one wait for every request to that
+  provider (on ESPN the limit is per IP, where a single league that answers 403
+  is only a failed day; OpenLigaDB shares one host without per-league access
+  rules). The wait is
+  the `Retry-After` value, kept between 1 minute and 6 hours, or without that
+  header 5 minutes, doubled for each repeat up to 6 hours. ESPN stores its wait
+  in KV key `espn:backoff` and OpenLigaDB in `openligadb:backoff`, so a wait
+  outlasts the run and a restart, and a wait of one provider never stops the
+  other. While a wait runs, the task fetches nothing from that provider, keeps
+  the cached days and reports `espn backoff until <time>` or
+  `openligadb backoff until <time>`; a successful answer resets the doubling.
+  Timeouts and 5xx answers are still tried up to three times.
+- **`playlist.loaded` hook**: for the inputs named in `sources`, merges the
+  live channels of the configured groups into a per-input inventory. The host
+  calls the hook once per batch of `plugins.batch_size` channels and commits KV
+  writes after every call, so the inventory and the match report are built
+  across the batches of one load: each batch's streams are matched against the
+  cached events and merged into the stored results, and every record carries the
+  load's pass id. The call that completes the load (every batch index was seen)
+  prunes the records and report rows the load no longer sees; an aborted load
+  prunes nothing and the next complete load replaces its rows. Bounds: up to
+  20,000 merged streams, at most 4,000 matched per call, and a time budget
+  counted from hook entry (a 1 s scan and 3 s of matching). Matching starts at a
+  rotation cursor of the input and batch index and wraps around, so a batch larger than the bound is
+  covered over consecutive calls. The matcher cache generation advances once per
+  load, not per batch, so cached failures and matches age by loads. It never
+  changes the playlist.
+- **`playlist.managed-channels` hook** (`managed-channel-hooks-v1-1`): plans
+  the channels with the lifecycle rules at the host clock, assigns numbers,
+  renders names, groups and logos through the templates, renders the event
+  programme and the pregame/postgame filler, and returns the channels and
+  programmes. The plan is stored per binding for sticky numbers and keep-alive.
+- **Team channels**: one guide channel per configured team, with its schedule
+  rendered through a team template (the team's point of view, `.next` and
+  `.last` games) and pregame, postgame, idle and offseason filler. A `managed`
+  team adds a channel that carries the team's matched game streams inside the
+  game window.
+- **RPC exports**: `get-events`, `get-match-report`, `get-channels`,
+  `get-teams`, `list-aliases`, `set-alias`, `delete-alias`,
+  `set-correction`, `delete-correction`.
+- **Player API**: `get-player-events` is the one export with `audience: player`.
+  A player client calls
+  `POST /api/v1/me/plugins/matchday/rpc/get-player-events` and gets the cached
+  events with a managed channel reference per channel of its own playlist that
+  shows them; the host resolves and drops the references. See the plugin docs.
+
+Every stream of an event can either fold into one channel (`best_only`, the
+default) or become a failover group member (`failover`).
+
+## Setup
+
+1. **Bind the plugin** to a target or an input in `source.yml`. Input binding
+   adds the channels before target processing, so every target using the input
+   sees them; target binding adds them only to that target.
+
+   ```yaml
+   inputs:
+     - name: provider
+       type: m3u
+       url: https://provider.example/playlist.m3u
+       managed_channels:
+         - "plugin:matchday"
+
+   sources:
+     - inputs: [provider]
+       targets:
+         - name: Main TV
+           managed_channels:
+             - plugin: "plugin:matchday"
+               stage: after_filter
+   ```
+
+2. **Configure the sources** in the plugin settings. A source names the tuliprox
+   input and the provider groups to scan:
+
+   ```json
+   {
+     "sources": [
+       { "input": "provider", "groups": ["(?i)live sport|sport"], "leagues": ["nfl", "eng.1"] }
+     ]
+   }
+   ```
+
+3. **Schedule the task.** Add a `schedules:` entry of type `plugin_task` for
+   `refresh-schedules` in `config.yml` (or use the task page). The plugin does
+   not schedule itself: the `default_schedule` in `manifest.yml` is only a
+   suggestion. Run the task once after adding leagues or teams.
+
+4. **Choose the fallback mode.** `fallback_streams: best_only` returns only the
+   best stream of an event. `fallback_streams: failover` returns every matched
+   stream as its own channel with a shared `failover-group` key. The target must
+   have `failover_groups.enabled` for the key to form one group; without it, the
+   extra members appear as separate channels.
+
+5. Enable the plugin. Approving the package grants `network`, `storage`,
+   `playlist_write` and `image_cache`, and binds `playlist.loaded`,
+   `playlist.managed-channels`, `tasks.run` and `rpc.call`.
+
+## Team channels
+
+A `teams` entry names a league and a team. The team may be the provider team id
+or any name the cached team list resolves (display name, short name,
+abbreviation or location). Matchday then publishes an EPG-only guide channel
+with a stable id, `DetroitLions.nfl` by default:
+
+```json
+{
+  "teams": [
+    { "league": "nfl", "team": "Detroit Lions" },
+    { "league": "nfl", "team": "8", "channel_id": "lions-hd", "mode": "managed", "lifecycle": "game_days" }
+  ],
+  "channel_id_format": "{team_name|pascal}.{league_id}",
+  "team_schedule_days_ahead": 30
+}
+```
+
+- **Guide channel**: the id is `channel_id` when set, otherwise rendered from
+  `channel_id_format`. Its name and logo come from a team template (the
+  `template` of the entry, else the starter for the sport: `Default Team
+  (Starter)`, `Soccer Team (Starter)`, `College Team (Starter)`). Its programmes
+  are the team's games of the next 14 days with a 6-hour lookback, plus filler.
+  The guide channel is EPG-only: it appears in the target's XMLTV when a
+  channel of the destination references its id. The programmes are written once
+  per binding (once per input, or once per target).
+- **Managed channel** (`"mode": "managed"`): while the team has a game inside
+  its lifecycle window and the event matcher found a stream for it, Matchday
+  returns a managed channel whose EPG id is the guide id and whose URL is the
+  best matched stream of that game. The channel is not invented outside the
+  window: with no stream there is no channel, and the run reports why (`no game
+  in its lifecycle window`, `in season, but no game window is open`,
+  `off-season`, `the game has no matched stream`). The guide channel stays.
+- **`lifecycle`**: `persistent` (wanted every day), `in_season` (wanted while a
+  game starts inside the team schedule lookahead), `game_days` (wanted only
+  while a game sits inside its event-channel lifecycle window). A tuliprox
+  managed channel needs a URL, so all three shapes still publish the channel
+  only while a game window is open and a stream is matched.
+- **Limits**: at most 200 configured teams; a team guide writes at most 5,000
+  programmes, and the binding stays inside the host limit of 200,000
+  programmes and 10,000 channels. A cut is logged.
+
+## Settings
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `leagues` | empty | League codes to track (`nfl`, `nba`, `eng.1`, `ger.3`, `ger.w.1`) from `data/leagues.json`, or dotted ESPN soccer slugs. Empty tracks nothing. |
+| `days_ahead` | `3` | Days of schedules after today, 1 to 14. |
+| `timezone` | `UTC` | IANA timezone name. It decides which calendar day an event belongs to. |
+| `espn_base_url` | `https://site.api.espn.com/apis/site/v2/sports` | ESPN site API base URL, for a proxy or a test server. |
+| `openligadb_base_url` | `https://api.openligadb.de` | OpenLigaDB REST API base URL, for a proxy or a test server. |
+| `teams` | empty | Team channels: `league`, `team`, optional `channel_id`, `mode` (`guide`/`managed`), `lifecycle` (`persistent`/`in_season`/`game_days`) and `template`. |
+| `team_schedule_days_ahead` | `30` | Days of team schedules to fetch, 1 to 365. |
+| `channel_id_format` | `{team_name\|pascal}.{league_id}` | The id template of a team channel. Tokens: `{team_name\|pascal}`, `{team_name_pascal}`, `{team_name}`, `{team_abbrev}`, `{provider_team_id}`, `{league_id}`, `{league}`, `{sport}`. |
+| `cache_logos` | `true` | Serve every emitted logo (channel logo, guide icon, programme art, league and team logos) through the host image cache. A failed fetch keeps the upstream URL. |
+| `sources` | empty | Inputs to scan: `input`, `groups` (group regexes; empty scans all), `include`/`exclude` (stream-name regexes), optional `leagues` and custom extraction regexes (`teams`, `date`, `month`, `day`, `time`, `league`, `fighters`, `event_name`). |
+| `lifecycle` | see below | `create`/`delete` timing, `pre_buffer_minutes`, `post_buffer_minutes`, `default_duration_hours`, `sport_durations`, `include_final_events`, `create_postponed`, per-league `league_overrides`, `duplicate_mode` (consolidate/separate/ignore), `keywords`, `feed_separation`, `ordering`. |
+| `numbering` | see below | `range_start` (101), `range_end` (open), `stability` (compact/gap/strict), `gap_size`, `order`, `sport_order`, `league_order`, `priority_teams`, `pins`, `reset_enabled`, `reset_time_minutes`, `timezone`. |
+| `channel_group` | `{sport} \| {league}` | The group pattern, a string. Tokens: `{sport}`, `{league}`, `{league_id}`, `{league_abbrev}`, `{exception_keyword}`. |
+| `fallback_streams` | `best_only` | `best_only` or `failover`. |
+| `templates` | built-in starters | `items` (custom templates, replacing a built-in of the same name), `assignments`, `fallback` (default `Default Event (Starter)`), render preferences. |
+| `filler` | all on | `pregame`, `postgame`, `idle` switches and `pregame_minutes`/`postgame_minutes` (0 fills the whole window). |
+| `auto_update` | `true` | Ask the host for a playlist update when a lifecycle window opens or closes. |
+
+Unknown or mistyped values are logged and replaced by their default; a bad
+configuration never aborts the instance. The schema and the Rust defaults are
+kept in step by a unit test.
+
+The `idle` filler register belongs to team channels; event channels only use
+pregame and postgame.
+
+`cache_logos` caches the artwork through the host (`cache-image`, capability
+`image_cache` and `network`). The `refresh-schedules` task fetches every absolute
+(`http`/`https`) logo URL a run can emit and stores the mapping from the upstream URL to the URL this
+server serves in KV (`logos/map`); the reconcile hook reads that mapping and
+publishes the cached URLs. A URL that is not in the mapping — an unfetched
+logo, a failed fetch, or `cache_logos: false` — keeps its upstream URL. The
+first reconcile after a new logo appears therefore publishes the upstream URL
+until the next task run caches it.
+
+## Providers
+
+Each row in `data/leagues.json` names its provider; ESPN (`espn`) stays the
+default, and unknown dotted codes route to ESPN soccer. OpenLigaDB
+(`openligadb`, `https://api.openligadb.de`, no API key) serves two leagues:
+
+| League code | League | OpenLigaDB shortcut |
+| --- | --- | --- |
+| `ger.3` | 3. Liga | `bl3` |
+| `ger.w.1` | Frauen-Bundesliga | `ffb1` |
+
+Team stats and records are not available for OpenLigaDB leagues (the stats step
+is ESPN only). OpenLigaDB is community-maintained, and a league shortcut can
+change between seasons (Frauen-Bundesliga was `fbl1` in 2025 and is `ffb1` in
+2026), so the row is updated when OpenLigaDB renames it.
+
+## RPC
+
+`POST /api/v1/plugins/matchday/rpc/<method>`; the read methods are also MCP
+tools. Every read answer carries a `truncated` flag and, when it was cut, a
+`next_offset`; pass it back as `offset` for the next page (`get-channels` pages one
+channel list across all bindings in order, `get-match-report` pages the streams).
+
+| Method | Kind | Answer |
+| --- | --- | --- |
+| `get-events` | read | cached events for a league and date range |
+| `get-match-report` | read | per input: matched streams with their event, unmatched streams with their reason, counts |
+| `get-channels` | read | the stored plan of one or every known binding |
+| `get-teams` | read | the configured teams with their guide id, template, cached schedule and next game |
+| `list-aliases` | read | the stored team aliases |
+| `set-alias` / `delete-alias` | write | add or remove a team alias |
+| `set-correction` / `delete-correction` | write | pin the stream of an `input` (by `stream_key`) to an event id or to `ignore`, or remove the pin |
+
+`get-player-events` is not on this route: it is the player-audience method at
+`POST /api/v1/me/plugins/matchday/rpc/get-player-events`, reachable with a player
+token whose plan allows `plugin_rpc` (`player_features.plugin_rpc`), and it answers cached events with managed
+channel references of the caller's playlist (see `docs/src/plugins/matchday.md`,
+"Player API").
+
+## UI
+
+The menu page and the source-editor tile live in `ui/` and follow the host
+locale. `ui/locales` holds `ar`, `de`, `en`, `es`, `fr`, `ru` and `tr`; every
+key of `en.json` exists in all of them. The settings form uses the same files:
+each `title` and `description` in `config-schema.json` is a locale key.
+
+## KV state
+
+`events:<league>:<day>` and `team:<league>:<team id>` (schedules),
+`teams:<league>` (team lists), `inv:<input>` (stream inventory),
+`match:<input>` (match results), `match:cursor:<input>:<batch>` (match rotation per batch),
+`match:pass:<input>` (batch progress of the running load), `plan:<binding>`
+(previous plan), `matchcache:<input>` (matcher cache, one per input),
+`match:generation:<input>` (the input's load counter the matcher cache ages by),
+`state:generation` (the registry's run counter for the age of a sweepable key),
+`state:seen` (the last-seen generation of the sweepable keys), `espn:backoff`,
+`openligadb:backoff` (per-provider rate-limit waits), `aliases`, `corrections`,
+`logos/map` (upstream logo URL to cached URL). Values over 1 MiB are split over
+numbered keys with an index. Reading a cache entry never deletes it: an expired
+day stays readable ("stale but present") and only the refresh task's sweep
+removes it.
+
+## Licence
+
+Matchday is a port of [Teamarr](https://github.com/Pharaoh-Labs/teamarr),
+Copyright (C) 2025-2026 Pharaoh Labs and Teamarr contributors, and is licensed
+under AGPL-3.0-only (see `LICENSE` and `NOTICE`). Modifications Copyright (C)
+2026 tuliprox contributors.
+
+OpenLigaDB data is published under the Open Database License (ODbL); see
+[OpenLigaDB](https://www.openligadb.de).
+
+The league table in `data/leagues.json` comes from Teamarr's league seed; the
+default templates come from Teamarr's template seed. The provider, cache TTLs,
+timezone handling, event model, matching, lifecycle, numbering, template and
+filler modules are ports of `teamarr/providers/espn`,
+`teamarr/services/sports_data.py`, `teamarr/utilities/{cache,event_dates}.py`,
+`teamarr/core/types.py`, `teamarr/consumers/matching`, `teamarr/consumers/lifecycle`,
+`teamarr/database/channel_numbers.py`, `teamarr/templates`,
+`teamarr/consumers/filler`, `teamarr/consumers/team_processor.py`,
+`teamarr/consumers/team_epg.py`, `teamarr/services/team_channel_manager.py` and
+`teamarr/database/teams.py`.

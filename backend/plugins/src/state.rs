@@ -11,10 +11,14 @@ use crate::{
     kv::KvStores,
     logs::LogRegistry,
     manifest::Capabilities,
+    playlist_updates::{PlaylistUpdateLimiter, RequestPlaylistUpdate},
     runtime::{POOL_CORE_INSTANCES_PER_SLOT, POOL_TABLES_PER_SLOT},
 };
 use arc_swap::ArcSwapOption;
-use shared::{error::TuliproxError, model::Millis};
+use shared::{
+    error::TuliproxError,
+    model::{Millis, PluginHook},
+};
 use std::{
     collections::HashMap,
     path::PathBuf,
@@ -80,6 +84,9 @@ pub struct PluginServices {
     pub resource_cache: Arc<ArcSwapOption<RwLock<LRUResourceCache>>>,
     pub seal_resource_url: SealResourceUrl,
     pub clock: HostClock,
+    /// The app's `request-playlist-update`: `None` makes the host function
+    /// return `unavailable` (CLI mode, or no update queue).
+    pub request_playlist_update: Option<RequestPlaylistUpdate>,
 }
 
 impl PluginServices {
@@ -93,6 +100,7 @@ impl PluginServices {
             resource_cache: Arc::new(ArcSwapOption::empty()),
             seal_resource_url: Arc::new(|_url: &str| String::new()),
             clock: HostClock::default(),
+            request_playlist_update: None,
         }
     }
 
@@ -112,6 +120,12 @@ impl PluginServices {
         self.clock = clock;
         self
     }
+
+    #[must_use]
+    pub fn with_request_playlist_update(mut self, handler: RequestPlaylistUpdate) -> Self {
+        self.request_playlist_update = Some(handler);
+        self
+    }
 }
 
 /// The services shared by every plugin, built once from [`PluginServices`].
@@ -127,11 +141,15 @@ pub(crate) struct Shared {
     /// One `kv_generation` per plugin id, kept across reloads like the KV
     /// handles ([`PluginEnv::kv_generation`]).
     kv_generations: Mutex<HashMap<Arc<str>, Arc<AtomicU64>>>,
+    pub(crate) request_playlist_update: Option<RequestPlaylistUpdate>,
+    /// Per-plugin request slots, kept across reloads like the KV handles.
+    pub(crate) playlist_updates: Arc<PlaylistUpdateLimiter>,
 }
 
 impl Shared {
     pub(crate) fn new(services: PluginServices) -> Self {
-        let PluginServices { client, data_dir, resource_cache, seal_resource_url, clock } = services;
+        let PluginServices { client, data_dir, resource_cache, seal_resource_url, clock, request_playlist_update } =
+            services;
         Self {
             kv: KvStores::new(data_dir.clone()),
             data_dir,
@@ -140,6 +158,8 @@ impl Shared {
             images: ImageCache::new(resource_cache, seal_resource_url),
             logs: LogRegistry::default(),
             kv_generations: Mutex::new(HashMap::new()),
+            request_playlist_update,
+            playlist_updates: Arc::new(PlaylistUpdateLimiter::new()),
         }
     }
 
@@ -155,6 +175,7 @@ impl Shared {
         &self,
         id: &Arc<str>,
         capabilities: Capabilities,
+        hooks: Arc<[PluginHook]>,
         settings: Arc<str>,
         secrets: Arc<[String]>,
     ) -> Result<Arc<PluginEnv>, TuliproxError> {
@@ -167,8 +188,9 @@ impl Shared {
             settings,
             secrets,
             capabilities,
+            hooks,
             clock: self.clock.clone(),
-            host: PluginHostEnv::new(log, kv),
+            host: PluginHostEnv::new(log, kv, self.request_playlist_update.clone(), Arc::clone(&self.playlist_updates)),
             http,
             images,
             kv_generation: self.kv_generation(id),
@@ -185,6 +207,8 @@ pub(crate) struct PluginEnv {
     /// Resolved secret values, redacted from the plugin's log lines.
     pub(crate) secrets: Arc<[String]>,
     pub(crate) capabilities: Capabilities,
+    /// The manifest `hooks:` the component was loaded for.
+    pub(crate) hooks: Arc<[PluginHook]>,
     pub(crate) clock: HostClock,
     pub(crate) host: PluginHostEnv,
     pub(crate) http: PluginHttp,
@@ -257,7 +281,9 @@ mod tests {
     fn host_state_store_limits_are_configured() {
         let dir = tempfile::tempdir().unwrap();
         let shared = Arc::new(Shared::new(PluginServices::new(reqwest::Client::new(), dir.path().to_path_buf())));
-        let env = shared.env_for(&Arc::from("p"), Capabilities::default(), Arc::from("{}"), Arc::from([])).unwrap();
+        let env = shared
+            .env_for(&Arc::from("p"), Capabilities::default(), Arc::default(), Arc::from("{}"), Arc::from([]))
+            .unwrap();
         let mut state = HostState::new(env, 1024 * 1024);
 
         assert_eq!(state.limits.instances(), 8, "POOL_CORE_INSTANCES_PER_SLOT");
@@ -283,7 +309,9 @@ mod tests {
     fn a_guest_cannot_flood_a_table_past_the_store_limit() {
         let dir = tempfile::tempdir().unwrap();
         let shared = Arc::new(Shared::new(PluginServices::new(reqwest::Client::new(), dir.path().to_path_buf())));
-        let env = shared.env_for(&Arc::from("p"), Capabilities::default(), Arc::from("{}"), Arc::from([])).unwrap();
+        let env = shared
+            .env_for(&Arc::from("p"), Capabilities::default(), Arc::default(), Arc::from("{}"), Arc::from([]))
+            .unwrap();
         let engine = wasmtime::Engine::default();
         let mut store = wasmtime::Store::new(&engine, HostState::new(env, 1024 * 1024));
         store.limiter(|state| &mut state.limits);

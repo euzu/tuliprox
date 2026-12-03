@@ -765,6 +765,7 @@
       "PLAYER_MAX_FREE_SHARED_JOINS": "Aynı anda en fazla ücretsiz paylaşımlı katılım sayısı. Varsayılan: 1. `0` kullanılamaz.\n\nDevral = değeri plandan al; plan yoksa yerleşik varsayılan geçerlidir.",
       "PLAYER_WATCH_PROGRESS": "Oynatıcının film ve bölümlerin oynatma konumunu kaydetmesine ve oradan devam etmesine izin verir.\n\nDevral = değeri plandan al; plan yoksa yerleşik varsayılan geçerlidir.",
       "PLAYER_EVENT_STREAM": "Oynatıcıya yayın, failover ve kayıt değişikliklerini bildiren kişisel olay akışına (WebSocket) izin verir.\n\nDevral = değeri plandan al; plan yoksa yerleşik varsayılan geçerlidir.",
+      "PLAYER_PLUGIN_RPC": "Oynatıcının oynatıcılar için sunulan eklenti işlevlerini çağırmasına izin verir (örneğin kanallarıyla birlikte spor etkinlikleri).\n\nDevral = değeri plandan al; plan yoksa yerleşik varsayılan geçerlidir.",
       "PLAYER_VESPER_SYNC": "Oynatıcının uçtan uca şifrelenmiş VesperTV eşitleme verilerini cihazlar arasında depolamasına ve eşitlemesine izin verir.\n\nDevral = değeri plandan al; plan yoksa yerleşik varsayılan geçerlidir."
     },
     "USER_PLAN": {
@@ -786,6 +787,7 @@
       "MAX_FREE_SHARED_JOINS": "Aynı anda en fazla ücretsiz paylaşımlı katılım sayısı. Varsayılan: 1. `0` kullanılamaz.\n\nBu plandaki kendi değeri olmayan kullanıcılar bu ayarı devralır.",
       "WATCH_PROGRESS": "Oynatıcının film ve bölümlerin oynatma konumunu kaydetmesine ve oradan devam etmesine izin verir.\n\nBu plandaki kendi değeri olmayan kullanıcılar bu ayarı devralır.",
       "EVENT_STREAM": "Oynatıcıya yayın, failover ve kayıt değişikliklerini bildiren kişisel olay akışına (WebSocket) izin verir.\n\nBu plandaki kendi değeri olmayan kullanıcılar bu ayarı devralır.",
+      "PLUGIN_RPC": "Oynatıcının bu plandaki oynatıcılara sunulan eklenti işlevlerini çağırmasına izin verir.\n\nBu plandaki kendi değeri olmayan kullanıcılar bu ayarı devralır.",
       "VESPER_SYNC": "Oynatıcının uçtan uca şifrelenmiş VesperTV eşitleme verilerini cihazlar arasında depolamasına ve eşitlemesine izin verir.\n\nBu plandaki kendi değeri olmayan kullanıcılar bu ayarı devralır."
     },
     "RATE_LIMIT_CONFIG": {
@@ -828,7 +830,9 @@
     "SCHEDULES_CONFIG": {
       "SCHEDULE": "Standard cron expression defining when the task runs (e.g. '0 0 8 * * * *').",
       "TARGETS": "List of target playlists to update during a scheduled PlaylistUpdate task.",
-      "TYPE": "The type of task to perform at the scheduled time (e.g. PlaylistUpdate, LibraryScan)."
+      "TYPE": "The type of task to perform at the scheduled time (e.g. PlaylistUpdate, LibraryScan).",
+      "PLUGIN": "Zamanlanmış görevin ait olduğu yüklü eklenti.",
+      "PLUGIN_TASK": "Seçilen eklentinin manifestinde tanımlanan ve zamanlamaya göre çalıştırılan görev."
     },
     "STAGED_INPUT": {
       "HEADERS": "Custom HTTP headers sent when retrieving this staged configuration.",
@@ -1933,6 +1937,7 @@
     "MAX_RECORDING_RULES": "Maksimum kayıt kuralı",
     "WATCH_PROGRESS": "İzleme ilerlemesi",
     "EVENT_STREAM": "Olay akışı",
+    "PLUGIN_RPC": "Eklenti işlevleri",
     "VESPER_SYNC": "Vesper eşitleme",
     "PLAYER_RECORDING_QUOTA": "Kayıt kotası",
     "INHERIT": "Plandan devral",
@@ -2028,6 +2033,8 @@
     "RELEASES": "Releases",
     "CREDITS": "Credits",
     "CREDITS_CONTENT": "Attributions and third-party notices",
+    "CREDITS_MATCHDAY": "Matchday eklentisi Teamarr'ın bir uyarlamasıdır ve AGPL-3.0-only ile lisanslanmıştır.",
+    "CREDITS_MATCHDAY_SOURCE": "Matchday kaynak kodu",
     "REMOVE_DUPLICATES": "Remove duplicates",
     "CLEAR_INVALID_EPG_IDS": "Clear invalid EPG IDs",
     "RENAME": "Rename",
@@ -2624,6 +2631,7 @@
     "PLUGIN_RPC_EXPORTS": "Çağrılabilir fonksiyonlar",
     "PLUGIN_RPC_READ": "Okuma",
     "PLUGIN_RPC_WRITE": "Yazma",
+    "PLUGIN_RPC_AUDIENCE_PLAYER": "oynatıcı yöntemi",
     "PLUGIN_SECRETS": "Gizli ayarlar",
     "PLUGIN_REPLACES": "Yüklü sürümün yerine geçer",
     "PLUGIN_AUTHOR": "Yazar",
@@ -2778,7 +2786,20 @@
     "PLAYER_TOOLS": "Oynatıcı araçları",
     "PLAYER_TOOLS_OFF": "Kapalı",
     "PLAYER_TOOLS_READ": "Salt okunur",
-    "PLAYER_TOOLS_WRITE": "Okuma ve Yazma"
+    "PLAYER_TOOLS_WRITE": "Okuma ve Yazma",
+    "PLUGIN_SCHEMA_ADD_ITEM": "Öğe ekle",
+    "PLUGIN_SCHEMA_ADD_ENTRY": "Ekle",
+    "PLUGIN_SCHEMA_EMPTY_LIST": "Henüz öğe eklenmedi.",
+    "PLUGIN_TASK": "Eklenti görevi",
+    "PLUGIN_TASK_RUN": "Şimdi çalıştır",
+    "PLUGIN_SELECT_FILE": "Dosya seç",
+    "PLUGIN_NO_FILE_SELECTED": "Dosya seçilmedi",
+    "PLUGIN_IMPORT_STEP_UPLOAD": "Yükle",
+    "PLUGIN_IMPORT_STEP_DOWNLOAD": "İndir",
+    "PLUGIN_IMPORT_STEP_VALIDATE": "Doğrula",
+    "PLUGIN_IMPORT_STEP_COMPILE": "Derle",
+    "PLUGIN_IMPORT_STEP_INSTALL": "Kur",
+    "PLUGIN_IMPORT_STEP_RELOAD": "Yeniden yükle"
   },
   "MESSAGES": {
     "CLIPBOARD_NOT_SUPPORTED": "Clipboard not supported.\nYour browser or current context does not allow clipboard access.\nPlease use HTTPS or localhost.",
@@ -3190,7 +3211,21 @@
     "PLUGIN_BOOT_REPORT_LOAD_FAILED": "Başlangıç raporu yüklenemedi:",
     "PLUGIN_BOOT_BUDGET_EXCEEDED": "Çalıştırma zaman bütçesinde durduruldu; tamamlanmamış eklentiler bir sonraki başlangıçta yeniden denenecek.",
     "PLUGIN_BOOT_RECOVERED_HINT": "Bu eklentiler başlangıçta önceki sürümlerine geri yüklendi.",
-    "PLUGIN_UPDATES_DISABLED": "Eklenti sistemi etkin değil. Güncellemeleri kullanmak için config.yml dosyasına bir `plugins:` bölümü ekleyin."
+    "PLUGIN_UPDATES_DISABLED": "Eklenti sistemi etkin değil. Güncellemeleri kullanmak için config.yml dosyasına bir `plugins:` bölümü ekleyin.",
+    "PLUGIN_SCHEMA_INVALID_JSON_OBJECT": "Geçerli bir JSON nesnesi girin.",
+    "PLUGIN_TASK_RAN": "Görev tamamlandı",
+    "PLUGIN_TASK_FAILED": "Görev başarısız oldu",
+    "PLUGIN_TASK_NOT_SET": "Hem bir eklenti hem de bir görev seçin.",
+    "PLUGIN_IMPORT_UPLOADING": "Eklenti paketi yükleniyor...",
+    "PLUGIN_IMPORT_DOWNLOADING": "Eklenti paketi indiriliyor...",
+    "PLUGIN_IMPORT_EXTRACTING": "Eklenti paketi açılıyor...",
+    "PLUGIN_IMPORT_VALIDATING": "Bildirim ve izinler doğrulanıyor...",
+    "PLUGIN_IMPORT_COMPILING": "WebAssembly modülü derleniyor (bu biraz sürebilir)...",
+    "PLUGIN_IMPORT_INSTALLING": "Eklenti paketi kuruluyor...",
+    "PLUGIN_IMPORT_RELOADING": "Eklentiler yeniden yükleniyor...",
+    "PLUGIN_IMPORT_READY_FOR_REVIEW": "Paket kontrol edildi, incelemeye hazır",
+    "PLUGIN_IMPORT_FINISHED": "Tamamlandı",
+    "PLUGIN_APPROVING": "Eklenti onaylanıyor..."
   },
   "SETUP": {
     "DESC": {

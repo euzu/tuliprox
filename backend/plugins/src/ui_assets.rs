@@ -7,7 +7,7 @@
 //! plugin directory; the route in `app` opens and streams the file.
 
 use crate::{
-    manifest::{hook::HookId, ConfigTabSource, Manifest, RpcKind, Slot, SourceTile},
+    manifest::{hook::HookId, ConfigTabSource, Manifest, RpcAudience, RpcKind, Slot, SourceTile},
     registry::{PluginRecord, PluginState},
     system::PluginSystem,
 };
@@ -15,7 +15,8 @@ use http::{header, HeaderName, HeaderValue};
 use serde_json::Value;
 use shared::model::{
     PluginConfigExtensionDto, PluginConfigTabDto, PluginContributionDto, PluginFormActionDto, PluginFormSectionDto,
-    PluginRpcExportDto, PluginRpcKindDto, PluginSlotDto, PluginSourceTileDto, PluginStateDto, PluginUiDto,
+    PluginRpcAudienceDto, PluginRpcExportDto, PluginRpcKindDto, PluginSlotDto, PluginSourceTileDto, PluginStateDto,
+    PluginUiDto,
 };
 use std::{
     fs,
@@ -256,6 +257,13 @@ const fn rpc_kind_dto(kind: RpcKind) -> PluginRpcKindDto {
     }
 }
 
+const fn rpc_audience_dto(audience: RpcAudience) -> PluginRpcAudienceDto {
+    match audience {
+        RpcAudience::Admin => PluginRpcAudienceDto::Admin,
+        RpcAudience::Player => PluginRpcAudienceDto::Player,
+    }
+}
+
 /// Whether the manifest has anything the web UI would render. An input or
 /// output provider always has: the source editor shows a tile for it, with or
 /// without a `ui:` part.
@@ -399,6 +407,7 @@ fn ui_entry(record: &PluginRecord) -> Option<PluginUiDto> {
                 name: export.name.clone(),
                 kind: rpc_kind_dto(export.kind),
                 mcp: export.mcp,
+                audience: rpc_audience_dto(export.audience),
                 description: export.description.as_deref().map(|text| sanitize_text(text, MAX_DESCRIPTION_CHARS)),
             })
             .collect(),

@@ -12,7 +12,7 @@
 
 #[cfg(feature = "plugins")]
 use super::{
-    plugins_install_api::detached,
+    plugins_install_api::{detached, ImportProgressEmitter},
     plugins_repositories_store::{persist_repositories, written_repositories, RepositoryChange, RepositoryStoreError},
     plugins_settings_api::config_file_path,
 };
@@ -21,13 +21,13 @@ use crate::api::model::AppState;
 use axum::extract::State;
 use axum::{
     extract::{Path, Query},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post, put},
     Json, Router,
 };
 #[cfg(feature = "plugins")]
-use shared::model::{is_valid_plugin_id, PluginOriginDto, PluginUploadErrorDto};
+use shared::model::{is_valid_plugin_id, PluginImportPhase, PluginOriginDto, PluginUploadErrorDto};
 use shared::model::{MarketplaceInstallDto, MarketplaceQueryDto, PluginRepositoryAddDto, PluginRepositoryDto};
 use std::sync::Arc;
 #[cfg(feature = "plugins")]
@@ -39,8 +39,8 @@ use std::{
 use tuliprox_core::model::{marketplace_allow_http, validate_repository, PluginRepository};
 #[cfg(feature = "plugins")]
 use tuliprox_plugins::{
-    browse, fetch_package, has_catalog, probe_source_name, remove_cache, resolve_release, source_info, sync_source,
-    FetchPolicy, MarketplaceExpect, ReleaseLookup, PACKAGE_MAX_BYTES,
+    browse, fetch_package_with_progress, has_catalog, probe_source_name, remove_cache, resolve_release, source_info,
+    sync_source, FetchPolicy, MarketplaceExpect, ReleaseLookup, PACKAGE_MAX_BYTES,
 };
 
 /// The routes that only read; `plugins_api` merges them under `SystemRead`.
@@ -455,28 +455,39 @@ async fn post_repository_sync(State(app_state): State<Arc<AppState>>, Path(id): 
 #[cfg(feature = "plugins")]
 async fn post_marketplace_install(
     State(app_state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Json(body): Json<MarketplaceInstallDto>,
 ) -> Response {
+    let progress = ImportProgressEmitter::from_headers(&app_state, &headers, Some(&body.id));
     let sources = match written_sources(&app_state).await {
         Ok(sources) => sources,
-        Err(response) => return *response,
+        Err(response) => {
+            progress.emit(PluginImportPhase::Failed, Some(&body.id), None, None);
+            return *response;
+        }
     };
     let Some(plugins) = app_state.plugins.as_ref() else {
+        progress.emit(PluginImportPhase::Failed, Some(&body.id), None, None);
         return StatusCode::NOT_FOUND.into_response();
     };
     let Some(source) = sources.iter().find(|source| source.id == body.source && source.enabled) else {
+        progress.emit(PluginImportPhase::Failed, Some(&body.id), None, None);
         return error_response(StatusCode::NOT_FOUND, format!("marketplace source `{}` is not available", body.source));
     };
     let data_dir = plugins.marketplace_data_dir();
     let release = match resolve_release(&data_dir, source, &body.id, &body.version, crate::VERSION).await {
         ReleaseLookup::Found(release) => release,
         ReleaseLookup::NotFound => {
+            progress.emit(PluginImportPhase::Failed, Some(&body.id), None, None);
             return error_response(
                 StatusCode::NOT_FOUND,
                 format!("`{}` {} is not in the catalog of `{}`", body.id, body.version, body.source),
             );
         }
-        ReleaseLookup::Incompatible(reason) => return error_response(StatusCode::CONFLICT, reason),
+        ReleaseLookup::Incompatible(reason) => {
+            progress.emit(PluginImportPhase::Failed, Some(&body.id), None, None);
+            return error_response(StatusCode::CONFLICT, reason);
+        }
     };
     // Download before the install lock, like the upload reads its body first.
     let policy = FetchPolicy::from_env();
@@ -485,9 +496,20 @@ async fn post_marketplace_install(
     } else {
         app_state.http_clients.resource_public_no_redirect.load_full()
     };
-    let package = match fetch_package(&client, policy, &release.package_url, PACKAGE_MAX_BYTES).await {
+    let package = match fetch_package_with_progress(
+        &client,
+        policy,
+        &release.package_url,
+        PACKAGE_MAX_BYTES,
+        Some(progress.callback()),
+    )
+    .await
+    {
         Ok(package) => package,
-        Err(err) => return error_response(err.status(), err.to_string()),
+        Err(err) => {
+            progress.emit(PluginImportPhase::Failed, Some(&body.id), None, None);
+            return error_response(err.status(), err.to_string());
+        }
     };
     let expect = MarketplaceExpect {
         id: body.id,
@@ -495,8 +517,11 @@ async fn post_marketplace_install(
         origin: PluginOriginDto { source: body.source, version: body.version },
     };
     let guard = plugins.install_lock().await;
-    match plugins.api_upload_from_marketplace(&guard, package, expect).await {
-        Ok(review) => Json(review).into_response(),
+    match plugins.api_upload_from_marketplace_with_progress(&guard, package, expect, Some(progress.callback())).await {
+        Ok(review) => {
+            progress.emit(PluginImportPhase::Completed, Some(&review.id), None, None);
+            Json(review).into_response()
+        }
         Err(rejection) => (rejection.status, Json(rejection.body)).into_response(),
     }
 }

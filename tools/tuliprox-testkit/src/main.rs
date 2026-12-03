@@ -116,6 +116,10 @@ enum Command {
         bitrate: u32,
         #[arg(long, value_delimiter = ',', default_value = "17")]
         markers: Vec<u32>,
+        /// JSON catalog entries (`marker`, `name`, `group`, `tvg_id`) advertised by the
+        /// provider M3U; omitted derives `Test channel <marker>`.
+        #[arg(long)]
+        catalog: Option<String>,
         /// Publish these catalog markers as HLS instead of MPEG-TS.
         #[arg(long, value_delimiter = ',')]
         hls_markers: Vec<u32>,
@@ -185,11 +189,48 @@ enum Command {
     },
 }
 
+/// One provider-catalog entry: the marker that routes `/live` and the display metadata
+/// the provider M3U advertises.
+#[derive(Clone, Debug, Serialize, serde::Deserialize)]
+struct CatalogEntry {
+    marker: u32,
+    name: String,
+    #[serde(default)]
+    group: String,
+    #[serde(default)]
+    tvg_id: String,
+}
+
+impl CatalogEntry {
+    fn default_for(marker: u32) -> Self {
+        Self { marker, name: format!("Test channel {marker}"), group: String::new(), tvg_id: format!("test-{marker}") }
+    }
+}
+
+/// The catalog the origin advertises. An explicit JSON catalog declares the markers; otherwise
+/// every `--markers` entry gets the legacy `Test channel <marker>` shape. An empty catalog is a
+/// valid origin without live channels (a VOD-only scenario declares `channels: {}`).
+fn parse_catalog(json: Option<&str>, markers: &mut Vec<u32>) -> Result<Vec<CatalogEntry>, TestkitError> {
+    let Some(json) = json else {
+        markers.sort_unstable();
+        markers.dedup();
+        return Ok(markers.iter().copied().map(CatalogEntry::default_for).collect());
+    };
+    let catalog: Vec<CatalogEntry> = serde_json::from_str(json)
+        .map_err(|error| TestkitError::Configuration(format!("origin catalog is not valid JSON: {error}")))?;
+    let mut declared: Vec<u32> = catalog.iter().map(|entry| entry.marker).collect();
+    declared.sort_unstable();
+    declared.dedup();
+    markers.clone_from(&declared);
+    Ok(catalog)
+}
+
 #[derive(Clone)]
 struct OriginState {
     run_id: RunId,
     bitrate: u32,
     markers: Arc<Vec<u32>>,
+    catalog: Arc<Vec<CatalogEntry>>,
     hls_markers: Arc<HashSet<u32>>,
     hls_profile: Option<Arc<tuliprox_testkit::hls_probe::HlsOriginProfile>>,
     stream_counter: Arc<Mutex<u64>>,
@@ -344,6 +385,7 @@ fn parse_hls_profile(
         .transpose()
 }
 
+#[allow(clippy::too_many_lines)]
 async fn run(cli: Cli) -> Result<RunExit, TestkitError> {
     match cli.command {
         Command::Origin {
@@ -352,6 +394,7 @@ async fn run(cli: Cli) -> Result<RunExit, TestkitError> {
             run_id,
             bitrate,
             mut markers,
+            catalog,
             hls_markers,
             hls_profile,
             account_limit,
@@ -366,6 +409,7 @@ async fn run(cli: Cli) -> Result<RunExit, TestkitError> {
             if markers.is_empty() {
                 return Err(TestkitError::Configuration("origin requires at least one channel marker".to_owned()));
             }
+            let catalog = parse_catalog(catalog.as_deref(), &mut markers)?;
             let hls_profile = parse_hls_profile(hls_profile.as_deref())?;
             let policy = OriginPolicy { account_limit, limit_mode: parse_limit_mode(&limit_mode), connect_latency_ms };
             let tracker = OriginTracker::new(&run_id, policy);
@@ -376,6 +420,7 @@ async fn run(cli: Cli) -> Result<RunExit, TestkitError> {
                     run_id: RunId::new(run_id),
                     bitrate,
                     markers: Arc::new(markers),
+                    catalog: Arc::new(catalog),
                     hls_markers: Arc::new(hls_markers.into_iter().collect()),
                     hls_profile,
                     stream_counter: Arc::new(Mutex::new(0)),
@@ -803,11 +848,14 @@ fn catalog_m3u(
 ) -> String {
     let account_query = account.map_or_else(String::new, |account| format!("&token={account}"));
     let mut catalog = String::from("#EXTM3U\n");
-    for marker in state.markers.iter() {
+    for entry in state.catalog.iter() {
+        let marker = entry.marker;
         let member_id = if failover_member { format!(" xui-id=\"{marker}\"") } else { String::new() };
-        let group_attr = group_title.map_or_else(String::new, |g| format!(" group-title=\"{g}\""));
-        let _ = writeln!(catalog, "#EXTINF:-1 tvg-id=\"test-{marker}\"{member_id}{group_attr},Test channel {marker}");
-        let path = if state.hls_markers.contains(marker) {
+        let group = group_title.or((!entry.group.is_empty()).then_some(entry.group.as_str()));
+        let group_attr = group.map_or_else(String::new, |g| format!(" group-title=\"{g}\""));
+        let tvg_id = if entry.tvg_id.is_empty() { format!("test-{marker}") } else { entry.tvg_id.clone() };
+        let _ = writeln!(catalog, "#EXTINF:-1 tvg-id=\"{tvg_id}\"{member_id}{group_attr},{}", entry.name);
+        let path = if state.hls_markers.contains(&marker) {
             format!("hls/{marker}/index.m3u8")
         } else {
             format!("live/{marker}.ts")
@@ -2439,7 +2487,11 @@ async fn run_controller(
                         .as_ref()
                         .map_or(&[][..], |failover| failover.inputs.as_slice()),
                     failover_runtime: scenario.tuliprox.failover_groups.as_ref().and_then(|failover| failover.runtime),
+                    managed_channels: &scenario.tuliprox.input_managed_channels,
                 },
+                scenario.mock_http.as_ref(),
+                scenario.tuliprox.plugins.as_ref(),
+                scenario.tuliprox.update_on_boot,
             )
             .await
             {
@@ -3604,15 +3656,6 @@ async fn execute_scenario_steps<'a>(
                 if url.contains("{last_playback_url}") {
                     url = url.replace("{last_playback_url}", &last_playback_url);
                 }
-                let mut request_builder = match api_req.method.to_uppercase().as_str() {
-                    "GET" => http_client.get(&url),
-                    "POST" => http_client.post(&url),
-                    "DELETE" => http_client.delete(&url),
-                    "PUT" => http_client.put(&url),
-                    method => return Err(TestkitError::Configuration(format!("unsupported method {method}"))),
-                };
-                request_builder = request_builder.bearer_auth(&token);
-
                 let mut body = api_req.body.clone();
                 if let Some(member_idx) = api_req.member_index {
                     if let Ok(groups) = observer.get_json("failover/groups?target=testkit").await {
@@ -3633,52 +3676,116 @@ async fn execute_scenario_steps<'a>(
                         }
                     }
                 }
-                if let Some(body) = body {
-                    request_builder = request_builder.json(&body);
-                }
-                let response = request_builder
-                    .send()
-                    .await
-                    .map_err(|e| TestkitError::Protocol(format!("api_request failed: {e}")))?;
-                let status = response.status().as_u16();
+                let timeout = Duration::from_millis(api_req.timeout_millis.unwrap_or(0));
+                let deadline = tokio::time::Instant::now() + timeout;
+                let poll_interval =
+                    Duration::from_millis(api_req.poll_interval_millis.unwrap_or(200).max(1));
+                let needs_body = api_req.assert_body_contains.is_some()
+                    || !api_req.assert_body_contains_all.is_empty()
+                    || !api_req.assert_body_not_contains.is_empty()
+                    || path.contains("/split");
                 let expected_status = api_req.expect_status.unwrap_or(200);
-                if status != expected_status {
-                    eprintln!(
-                        "api_request step {} failed: expected status {expected_status}, got {status}",
-                        step.command_id
-                    );
-                    any_failed = true;
-                    events.push((step.command_id.as_str(), "api_status_mismatch"));
-                }
-                if let Some(assert_headers) = &api_req.assert_headers {
-                    for (k, v) in assert_headers {
-                        let actual = response.headers().get(k).and_then(|val| val.to_str().ok());
-                        if actual != Some(v.as_str()) {
-                            eprintln!("api_request header mismatch for {k}: expected {v}, got {actual:?}");
-                            any_failed = true;
-                            events.push((step.command_id.as_str(), "api_header_mismatch"));
+                let accepted = |status: u16| {
+                    if api_req.expect_status_any.is_empty() {
+                        status == expected_status
+                    } else {
+                        api_req.expect_status_any.contains(&status)
+                    }
+                };
+                let mut status;
+                loop {
+                    let mut request_builder = match api_req.method.to_uppercase().as_str() {
+                        "GET" => http_client.get(&url),
+                        "POST" => http_client.post(&url),
+                        "DELETE" => http_client.delete(&url),
+                        "PUT" => http_client.put(&url),
+                        method => {
+                            return Err(TestkitError::Configuration(format!("unsupported method {method}")))
+                        }
+                    };
+                    request_builder = request_builder.bearer_auth(&token);
+                    if let Some(body) = &body {
+                        request_builder = request_builder.json(body);
+                    }
+                    let response = match request_builder.send().await {
+                        Ok(response) => response,
+                        Err(error) => {
+                            // A publishing target may briefly refuse the request; a polling step
+                            // retries, a single-shot step reports the transport failure.
+                            if tokio::time::Instant::now() >= deadline {
+                                return Err(TestkitError::Protocol(format!("api_request failed: {error}")));
+                            }
+                            eprintln!("api_request step {} retrying after a transport error: {error}", step.command_id);
+                            tokio::time::sleep(poll_interval).await;
+                            continue;
+                        }
+                    };
+                    status = response.status().as_u16();
+                    let mut matches = accepted(status);
+                    // A polling step reports only the last attempt, so a transient body does not
+                    // bury the final result under a page of retries.
+                    let mut mismatch = String::new();
+                    let mut last_body = String::new();
+                    if let Some(assert_headers) = &api_req.assert_headers {
+                        for (k, v) in assert_headers {
+                            let actual = response.headers().get(k).and_then(|val| val.to_str().ok());
+                            if actual != Some(v.as_str()) {
+                                mismatch = format!("header mismatch for {k}: expected {v}, got {actual:?}");
+                                matches = false;
+                            }
                         }
                     }
-                }
-                if api_req.assert_body_contains.is_some() || path.contains("/split") {
-                    let text = response.text().await.unwrap_or_default();
-                    if let Some(expected_body) = &api_req.assert_body_contains {
-                        if !text.contains(expected_body) {
-                            eprintln!("api_request body did not contain '{expected_body}': {text}");
+                    if needs_body {
+                        let text = response.text().await.unwrap_or_default();
+                        if let Some(expected_body) = &api_req.assert_body_contains {
+                            if !text.contains(expected_body) {
+                                mismatch = format!("body did not contain '{expected_body}'");
+                                matches = false;
+                            }
+                        }
+                        for expected_body in &api_req.assert_body_contains_all {
+                            if !text.contains(expected_body) {
+                                mismatch = format!("body did not contain '{expected_body}'");
+                                matches = false;
+                            }
+                        }
+                        for forbidden in &api_req.assert_body_not_contains {
+                            if text.contains(forbidden) {
+                                mismatch = format!("body unexpectedly contained '{forbidden}'");
+                                matches = false;
+                            }
+                        }
+                        if let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) {
+                            if let Some(url_str) = json.get("url").and_then(|v| v.as_str()) {
+                                let resolved = if url_str.starts_with('/') {
+                                    format!("{}{url_str}", scenario.tuliprox.base_url.trim_end_matches('/'))
+                                } else {
+                                    url_str.to_owned()
+                                };
+                                resolved.clone_into(&mut last_split_url);
+                            }
+                        }
+                        last_body = text;
+                    }
+                    if matches {
+                        break;
+                    }
+                    if tokio::time::Instant::now() >= deadline {
+                        if accepted(status) {
+                            eprintln!("api_request step {} failed: {mismatch}: {last_body}", step.command_id);
                             any_failed = true;
                             events.push((step.command_id.as_str(), "api_body_mismatch"));
+                        } else {
+                            eprintln!(
+                                "api_request step {} failed: expected status {expected_status}, got {status}: {mismatch} {last_body}",
+                                step.command_id
+                            );
+                            any_failed = true;
+                            events.push((step.command_id.as_str(), "api_status_mismatch"));
                         }
+                        break;
                     }
-                    if let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) {
-                        if let Some(url_str) = json.get("url").and_then(|v| v.as_str()) {
-                            let resolved = if url_str.starts_with('/') {
-                                format!("{}{url_str}", scenario.tuliprox.base_url.trim_end_matches('/'))
-                            } else {
-                                url_str.to_owned()
-                            };
-                            resolved.clone_into(&mut last_split_url);
-                        }
-                    }
+                    tokio::time::sleep(poll_interval).await;
                 }
                 if api_req.method.eq_ignore_ascii_case("DELETE") && path.contains("/me/streams/") && status == 204 {
                     if let Some(oracles) = admission_oracles.as_mut() {
@@ -4659,6 +4766,7 @@ mod tests {
             run_id: RunId::new(run_id),
             bitrate: 64_000,
             markers: Arc::new(vec![17]),
+            catalog: Arc::new(vec![CatalogEntry::default_for(17)]),
             hls_markers: Arc::new(HashSet::new()),
             hls_profile: None,
             stream_counter: Arc::new(Mutex::new(4)),
@@ -4850,10 +4958,25 @@ mod tests {
         assert_eq!(manifest_media_sequence(&state, "acc-b").await, 4, "other accounts keep advancing");
     }
 
+    #[test]
+    fn an_origin_without_markers_or_catalog_has_no_live_channels() {
+        let mut markers = Vec::new();
+        assert_eq!(parse_catalog(None, &mut markers).map(|catalog| catalog.len()).ok(), Some(0));
+        assert_eq!(markers, Vec::<u32>::new());
+        let mut markers = vec![5];
+        assert_eq!(parse_catalog(Some("[]"), &mut markers).map(|catalog| catalog.len()).ok(), Some(0));
+        assert_eq!(markers, Vec::<u32>::new(), "an empty catalog declares no markers");
+        let mut markers = vec![5, 3, 5];
+        let catalog = parse_catalog(None, &mut markers).expect("the legacy markers build a catalog");
+        assert_eq!(catalog.iter().map(|entry| entry.marker).collect::<Vec<_>>(), [3, 5]);
+        assert_eq!(markers, [3, 5]);
+    }
+
     #[tokio::test]
     async fn catalog_exposes_each_configured_marker() {
         let mut state = test_origin_state("catalog-run");
         state.markers = Arc::new(vec![17, 19]);
+        state.catalog = Arc::new(vec![CatalogEntry::default_for(17), CatalogEntry::default_for(19)]);
         let document = catalog_m3u(&state, "127.0.0.1", None, false, None);
         assert!(document.contains("tvg-id=\"test-17\""));
         assert!(document.contains("tvg-id=\"test-19\""));
@@ -4878,6 +5001,7 @@ mod tests {
     async fn hls_catalog_and_segments_preserve_alias_account_tokens() -> Result<(), TestkitError> {
         let mut state = test_origin_state("hls-run");
         state.markers = Arc::new(vec![17, 19]);
+        state.catalog = Arc::new(vec![CatalogEntry::default_for(17), CatalogEntry::default_for(19)]);
         state.hls_markers = Arc::new(HashSet::from([17]));
         let document = catalog_m3u(&state, "127.0.0.1", Some("account-b"), false, None);
         assert!(document.contains("/hls/17/index.m3u8?run=hls-run&token=account-b"));

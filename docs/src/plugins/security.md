@@ -138,6 +138,11 @@ capabilities it granted, and writes the pin
 
 From then on the pin applies: a changed `plugin.wasm` or capability list puts the plugin back to `pending_approval`.
 
+Plugins shipped in the image's bundled directory (`/app/plugins`) are an exception. Once approved, they keep their
+approval when an update only changes `plugin.wasm` or removes capabilities, and the host updates their pin. A new
+capability still waits for approval. Plugins from other directories, uploads and marketplace installs re-approve on
+every change.
+
 The pins live in `<data dir>/approvals.json`. Losing that file is the same as never having approved: trust on first use
 applies again on the next load. Anyone who can delete it can also edit it, so this grants nothing beyond write access to
 the data directory, which you should protect like `config.yml`. An `approvals.json` that exists but cannot be read or

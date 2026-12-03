@@ -51,6 +51,8 @@ struct Host {
     http_log: Vec<Request>,
     process_queue: BTreeMap<String, VecDeque<Result<ProcessOutput, String>>>,
     process_log: Vec<ProcessRun>,
+    playlist_requests: Vec<Vec<String>>,
+    playlist_result: Option<Result<String, String>>,
 }
 
 /// One `host::run-process` call.
@@ -78,6 +80,8 @@ impl Host {
             http_log: Vec::new(),
             process_queue: BTreeMap::new(),
             process_log: Vec::new(),
+            playlist_requests: Vec::new(),
+            playlist_result: None,
         }
     }
 }
@@ -161,6 +165,16 @@ pub fn process_runs() -> Vec<ProcessRun> { with(|host| host.process_log.clone())
 #[must_use]
 pub fn http_requests() -> Vec<Request> { with(|host| host.http_log.clone()) }
 
+/// Sets the result of the next and every later `host-v1-2::request-playlist-update`.
+/// Without one the call succeeds with `mock-run-<n>`.
+pub fn set_playlist_update_result(result: Result<&str, &str>) {
+    with(|host| host.playlist_result = Some(result.map(str::to_string).map_err(str::to_string)));
+}
+
+/// The target lists passed to `host-v1-2::request-playlist-update`, in call order.
+#[must_use]
+pub fn playlist_update_requests() -> Vec<Vec<String>> { with(|host| host.playlist_requests.clone()) }
+
 pub(crate) fn record_log(level: LogLevel, message: &str) {
     with(|host| host.logs.push(LogLine { level, message: message.to_string() }));
 }
@@ -218,6 +232,13 @@ pub(crate) fn cache_image_with_headers(url: &str, headers: &[(String, String)]) 
         host.cached.push(url.to_string());
         host.cached_headers.push((url.to_string(), headers.to_vec()));
         host.images.get(url).cloned().unwrap_or_else(|| Ok(format!("/mock-cache/{url}")))
+    })
+}
+
+pub(crate) fn request_playlist_update(targets: &[String]) -> Result<String, String> {
+    with(|host| {
+        host.playlist_requests.push(targets.to_vec());
+        host.playlist_result.clone().unwrap_or_else(|| Ok(format!("mock-run-{}", host.playlist_requests.len())))
     })
 }
 

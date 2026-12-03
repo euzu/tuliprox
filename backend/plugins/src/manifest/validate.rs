@@ -7,7 +7,7 @@ use super::{
         RawSourceTile, RawTask, RawUi,
     },
     Concurrency, ConfigExtension, ConfigSection, ConfigTab, ConfigTabSource, Contribution, FailMode, FormAction,
-    FormSection, Manifest, Provides, Resources, RpcExport, RpcKind, Scope, Slot, SourceTile, Task, Ui,
+    FormSection, Manifest, Provides, Resources, RpcAudience, RpcExport, RpcKind, Scope, Slot, SourceTile, Task, Ui,
     HOST_API_VERSION,
 };
 use regex::Regex;
@@ -430,16 +430,21 @@ fn check_form_actions(raw: Vec<RawFormAction>, field: &str, errors: &mut Errors)
     actions
 }
 
-/// Every form action names an entry of `ui.rpc_exports`.
+/// Every form action names an admin entry of `ui.rpc_exports`.
 fn check_form_action_rpcs(ui: &Ui, errors: &mut Errors) {
     for (field, sections) in [("ui.input_form", &ui.input_form), ("ui.output_form", &ui.output_form)] {
         for section in sections {
             for action in &section.actions {
-                if !ui.rpc_exports.iter().any(|export| export.name == action.rpc) {
-                    errors.push(format!(
+                match ui.rpc_exports.iter().find(|export| export.name == action.rpc) {
+                    Some(export) if export.audience == RpcAudience::Admin => {}
+                    Some(_) => errors.push(format!(
+                        "{field} `{}` action `{}`: rpc `{}` is exported to players, not to the admin UI",
+                        section.id, action.id, action.rpc
+                    )),
+                    None => errors.push(format!(
                         "{field} `{}` action `{}`: rpc `{}` is not declared in ui.rpc_exports",
                         section.id, action.id, action.rpc
-                    ));
+                    )),
                 }
             }
         }
@@ -572,12 +577,33 @@ fn check_rpc_exports(raw: Vec<RawRpcExport>, errors: &mut Errors) -> Vec<RpcExpo
                 None
             }
         };
+        let audience = match export.audience.as_deref() {
+            None | Some("admin") => Some(RpcAudience::Admin),
+            Some("player") => Some(RpcAudience::Player),
+            Some(other) => {
+                errors.push(format!("{label}: audience `{other}` is not one of admin, player"));
+                None
+            }
+        };
+        let is_player = audience == Some(RpcAudience::Player);
+        if is_player && kind == Some(RpcKind::Write) {
+            errors.push(format!("{label}: `audience: player` requires `kind: read`"));
+        }
+        if is_player && export.mcp {
+            errors.push(format!("{label}: `audience: player` requires `mcp: false`"));
+        }
+        if is_player && export.input_scoped {
+            errors.push(format!("{label}: `audience: player` is not allowed together with `input_scoped`"));
+        }
         let input_schema = non_blank(export.input_schema);
         match input_schema.as_deref() {
             Some(path) => {
                 check_path(&format!("{label}: input_schema"), path, errors);
             }
             None if export.mcp => errors.push(format!("{label}: `input_schema` is required when `mcp: true`")),
+            None if is_player => {
+                errors.push(format!("{label}: `input_schema` is required for `audience: player`"));
+            }
             None => {}
         }
         let output_schema = non_blank(export.output_schema);
@@ -591,6 +617,7 @@ fn check_rpc_exports(raw: Vec<RawRpcExport>, errors: &mut Errors) -> Vec<RpcExpo
             exports.push(RpcExport {
                 name,
                 kind,
+                audience: audience.unwrap_or(RpcAudience::Admin),
                 mcp: export.mcp,
                 description: non_blank(export.description),
                 input_schema,

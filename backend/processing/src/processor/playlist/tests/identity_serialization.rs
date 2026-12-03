@@ -2,7 +2,7 @@ use super::{
     apply_staged_overlay_groups, exec_rename, execute_pipe, map_channel, playlist_update_run_result,
     report_input_job_completion, test_group, InputJobState, PlaylistRunCollectSink,
 };
-use crate::fetched_playlist::FetchedPlaylist;
+use crate::fetched_playlist::{FetchedPlaylist, ManagedEpg};
 use shared::{
     error::TuliproxError,
     foundation::{get_filter, MapperScript},
@@ -199,7 +199,7 @@ async fn execute_pipe_freezes_input_stream_id_without_rename_or_mapper() {
         xtream_cluster: XtreamCluster::Live,
     }])
     .into_source();
-    let mut fetched = FetchedPlaylist { input: &input, source, epg: None };
+    let mut fetched = FetchedPlaylist { input: &input, source, epg: None, managed_epg: ManagedEpg::default() };
     let mut duplicates = HashSet::new();
     let target = ConfigTarget::from(&ConfigTargetDto::default());
 
@@ -390,7 +390,7 @@ async fn execute_pipe_with_mapper_rewriting_url_preserves_input_url() {
         xtream_cluster: XtreamCluster::Live,
     }])
     .into_source();
-    let mut fetched = FetchedPlaylist { input: &input, source, epg: None };
+    let mut fetched = FetchedPlaylist { input: &input, source, epg: None, managed_epg: ManagedEpg::default() };
     let mut duplicates = HashSet::new();
 
     let mapping = CompiledMapping {
@@ -445,7 +445,7 @@ async fn execute_pipe_with_mapper_rewriting_url_for_xtream_leaves_input_url_empt
         xtream_cluster: XtreamCluster::Live,
     }])
     .into_source();
-    let mut fetched = FetchedPlaylist { input: &input, source, epg: None };
+    let mut fetched = FetchedPlaylist { input: &input, source, epg: None, managed_epg: ManagedEpg::default() };
     let mut duplicates = HashSet::new();
 
     let mapping = CompiledMapping {

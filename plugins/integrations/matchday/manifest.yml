@@ -1,0 +1,103 @@
+id: matchday
+name: Matchday
+version: 0.1.0
+api_version: 1
+# managed-channel-hooks-v1-1 and host-v1-2 (request-playlist-update) are new in this release.
+min_tuliprox_version: 3.3.214
+category: automation
+author: tuliprox
+homepage: https://github.com/euzu/tuliprox/tree/develop/plugins/integrations/matchday
+description: >
+  Sports channel management: league schedules from ESPN and OpenLigaDB, streams matched to events,
+  numbered event channels with guide programmes.
+  A port of Teamarr (https://github.com/Pharaoh-Labs/teamarr), licensed AGPL-3.0-only.
+
+capabilities:
+  network: true         # the ESPN and OpenLigaDB APIs
+  storage: true         # the KV cache, inventory, match results and plans
+  playlist_write: true  # managed channels and the playlist-update request
+  image_cache: true     # logos served from this server's resource cache
+
+hooks:
+  - tasks.run             # refresh-schedules
+  - rpc.call              # events, match report, plans, aliases, corrections
+  - playlist.loaded       # per-input stream inventory and matching
+  - playlist.managed-channels  # the event channels and their programmes (managed-channel-hooks-v1-1)
+
+tasks:
+  - id: refresh-schedules
+    title: Refresh league schedules
+    default_schedule: "0 */30 * * * *"
+    max_exec_ms: 600000
+    concurrency: skip
+
+ui:
+  config_section:
+    schema: config-schema.json
+  locales: [ar, de, en, es, fr, ru, tr]
+  contributions:
+    - slot: menu
+      title: Matchday
+      title_key: menu.title
+      icon: Throphy
+      element: ui/menu.html
+    - slot: source-editor-tile
+      title: Matchday
+      title_key: tile.title
+      element: ui/tile.html
+  rpc_exports:
+    - name: get-events
+      kind: read
+      mcp: true
+      description: Cached events for a league and date range.
+      input_schema: rpc/get-events.schema.json
+    - name: get-player-events
+      kind: read
+      audience: player
+      mcp: false
+      description: Sports events with the channels of the caller's playlist that show them.
+      input_schema: rpc/get-player-events.schema.json
+    - name: get-match-report
+      kind: read
+      mcp: true
+      description: Per input, the matched streams with their event and the unmatched streams with their reason.
+      input_schema: rpc/get-match-report.schema.json
+    - name: get-teams
+      kind: read
+      mcp: true
+      description: The configured team channels with their guide id, template, cached schedule and next game.
+      input_schema: rpc/get-teams.schema.json
+    - name: get-channels
+      kind: read
+      mcp: true
+      description: The current managed-channel plan of one or every known binding.
+      input_schema: rpc/get-channels.schema.json
+    - name: list-aliases
+      kind: read
+      mcp: true
+      description: The stored team aliases.
+      input_schema: rpc/list-aliases.schema.json
+    - name: set-alias
+      kind: write
+      description: Add or replace a team alias used by the matcher.
+      input_schema: rpc/set-alias.schema.json
+    - name: delete-alias
+      kind: write
+      description: Remove a team alias.
+      input_schema: rpc/delete-alias.schema.json
+    - name: set-correction
+      kind: write
+      description: Pin the stream of an input to an event id, or to "ignore".
+      input_schema: rpc/set-correction.schema.json
+    - name: delete-correction
+      kind: write
+      description: Remove the correction of the stream of an input.
+      input_schema: rpc/delete-correction.schema.json
+
+# A hook call runs under `plugins.max_exec` (default 5 s); asking for the
+# largest allowed hook deadline means the manifest asks for exactly that clamp.
+resources:
+  max_memory_mb: 64
+  max_exec_ms: 5000
+  max_instances: 4
+  fail_mode: continue

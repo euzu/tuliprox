@@ -253,14 +253,21 @@ pub struct UpdateAllSummary {
 
 /// Applies the eligible, not pinned updates one after the other (a reload cancels running tasks,
 /// so they never overlap). A package that turns out to need a review stays staged.
-pub async fn update_all_eligible(
+pub async fn update_all_eligible_with_progress<F, G>(
     service: Rc<PluginService>,
     candidates: Vec<PluginUpdateCandidateDto>,
-) -> UpdateAllSummary {
+    mut on_start: F,
+    mut on_finish: G,
+) -> UpdateAllSummary
+where
+    F: FnMut(&PluginUpdateCandidateDto) -> String,
+    G: FnMut(&str),
+{
     let mut summary = UpdateAllSummary::default();
     for candidate in candidates.into_iter().filter(is_update_all_candidate) {
+        let operation_id = on_start(&candidate);
         let request = PluginUpdateRequestDto { version: candidate.version.clone(), apply: true };
-        match service.update(&candidate.id, &request).await {
+        match service.update_with_operation(&candidate.id, &request, &operation_id).await {
             Ok(result) => match result.result {
                 PluginUpdateResultKindDto::Applied => summary.applied += 1,
                 PluginUpdateResultKindDto::Staged => summary.staged += 1,
@@ -268,6 +275,7 @@ pub async fn update_all_eligible(
             },
             Err(_) => summary.failed += 1,
         }
+        on_finish(&operation_id);
     }
     summary
 }

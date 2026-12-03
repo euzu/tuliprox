@@ -324,8 +324,12 @@ fn persist_filter_runs_after_after_epg_mapping() {
             }],
             xtream_cluster: XtreamCluster::Live,
         }];
-        let mut playlist =
-            FetchedPlaylist { input: &input, source: MemoryPlaylistSource::new(groups).into_source(), epg: None };
+        let mut playlist = FetchedPlaylist {
+            input: &input,
+            source: MemoryPlaylistSource::new(groups).into_source(),
+            epg: None,
+            managed_epg: crate::fetched_playlist::ManagedEpg::default(),
+        };
         let rename = build_mapping("rename", MappingStage::AfterEpg, r#"@Name = "After""#);
         let mut target = build_target(vec![rename], false);
         target.filter.persist = Some(get_filter(r#"Name = "After""#, None).expect("filter parses"));
@@ -456,6 +460,7 @@ fn prepare_target_applies_after_epg_mapping_before_sampling_stats() {
                     input: &input,
                     source: MemoryPlaylistSource::new(groups).into_source(),
                     epg: Some(tv_guide),
+                    managed_epg: crate::fetched_playlist::ManagedEpg::default(),
                 };
 
                 let rename_from_epg = build_mapping(
@@ -554,6 +559,7 @@ fn clear_invalid_epg_ids_clears_ids_invalidated_by_after_epg_mapping() {
                     input: &input,
                     source: MemoryPlaylistSource::new(groups).into_source(),
                     epg: Some(tv_guide),
+                    managed_epg: crate::fetched_playlist::ManagedEpg::default(),
                 };
 
                 let rewrite_epg =
@@ -616,8 +622,12 @@ async fn after_epg_hook_runs_on_source_already_deduplicated_by_processing_pipe()
 
     let input = ConfigInput::default();
     let channel = make_channel("Alpha");
-    let mut fetched =
-        FetchedPlaylist { input: &input, source: memory_source(vec![channel.clone(), channel]), epg: None };
+    let mut fetched = FetchedPlaylist {
+        input: &input,
+        source: memory_source(vec![channel.clone(), channel]),
+        epg: None,
+        managed_epg: crate::fetched_playlist::ManagedEpg::default(),
+    };
     let mut duplicates = HashSet::new();
     let (mut processed, _outcome) = execute_pipe(
         &target,
@@ -651,8 +661,12 @@ fn prepare_target_deduplicates_virtual_items_created_by_after_epg_mappings() {
         let second = build_mapping("second", MappingStage::AfterEpg, r#"add_favourite("Echo")"#);
         let target = build_target(vec![first, second], true);
         let input = ConfigInput { name: "input".intern(), ..Default::default() };
-        let mut playlist =
-            FetchedPlaylist { input: &input, source: memory_source(vec![make_channel("Alpha")]), epg: None };
+        let mut playlist = FetchedPlaylist {
+            input: &input,
+            source: memory_source(vec![make_channel("Alpha")]),
+            epg: None,
+            managed_epg: crate::fetched_playlist::ManagedEpg::default(),
+        };
         let mut stats =
             HashMap::from([(Arc::clone(&input.name), create_input_stat(1, 1, 0, input.input_type, &input.name, 0))]);
         let mut errors = Vec::new();

@@ -29,7 +29,7 @@ use std::{
 };
 use tuliprox_core::{
     model::{ConfigInput, PersistedEpgSource, PersistedEpgSourceKind},
-    utils::{format_xmltv_time_utc, tmp_path_for, EpgTimeShift},
+    utils::{format_xmltv_time_utc, sanitize_xmltv_text, tmp_path_for, EpgTimeShift},
 };
 use tuliprox_repository::get_input_storage_path;
 
@@ -169,7 +169,7 @@ fn write_atomically(path: &Path, channels: &[(PluginEpgChannel, Vec<EpgProgramme
 
 fn text_element(writer: &mut Writer<Vec<u8>>, name: &str, text: &str) -> IoResult<()> {
     writer.write_event(Event::Start(BytesStart::new(name)))?;
-    writer.write_event(Event::Text(BytesText::new(text)))?;
+    writer.write_event(Event::Text(BytesText::new(&sanitize_xmltv_text(text))))?;
     writer.write_event(Event::End(BytesEnd::new(name)))
 }
 
@@ -180,14 +180,14 @@ fn xmltv_document(channels: &[(PluginEpgChannel, Vec<EpgProgramme>)]) -> IoResul
     writer.write_event(Event::Start(BytesStart::new("tv")))?;
     for (channel, _) in channels {
         let mut start = BytesStart::new("channel");
-        start.push_attribute(("id", channel.id.as_str()));
+        start.push_attribute(("id", sanitize_xmltv_text(channel.id.as_str())));
         writer.write_event(Event::Start(start))?;
         for name in &channel.names {
             text_element(&mut writer, "display-name", name)?;
         }
         if let Some(icon) = channel.icon.as_deref().filter(|icon| !icon.is_empty()) {
             let mut element = BytesStart::new("icon");
-            element.push_attribute(("src", icon));
+            element.push_attribute(("src", sanitize_xmltv_text(icon)));
             writer.write_event(Event::Empty(element))?;
         }
         writer.write_event(Event::End(BytesEnd::new("channel")))?;
@@ -197,9 +197,9 @@ fn xmltv_document(channels: &[(PluginEpgChannel, Vec<EpgProgramme>)]) -> IoResul
             let mut start = BytesStart::new("programme");
             start.push_attribute(("start", format_xmltv_time_utc(programme.start, &EpgTimeShift::None).as_str()));
             start.push_attribute(("stop", format_xmltv_time_utc(programme.stop, &EpgTimeShift::None).as_str()));
-            start.push_attribute(("channel", channel.id.as_str()));
+            start.push_attribute(("channel", sanitize_xmltv_text(channel.id.as_str())));
             if let Some(catchup_id) = programme.catchup_id.as_deref() {
-                start.push_attribute(("catchup-id", catchup_id));
+                start.push_attribute(("catchup-id", sanitize_xmltv_text(catchup_id)));
             }
             writer.write_event(Event::Start(start))?;
             if let Some(title) = programme.title.as_deref() {
@@ -214,24 +214,24 @@ fn xmltv_document(channels: &[(PluginEpgChannel, Vec<EpgProgramme>)]) -> IoResul
             for category in &programme.categories {
                 let mut element = BytesStart::new("category");
                 if let Some(lang) = category.lang.as_deref() {
-                    element.push_attribute(("lang", lang));
+                    element.push_attribute(("lang", sanitize_xmltv_text(lang)));
                 }
                 writer.write_event(Event::Start(element))?;
-                writer.write_event(Event::Text(BytesText::new(&category.value)))?;
+                writer.write_event(Event::Text(BytesText::new(&sanitize_xmltv_text(&category.value))))?;
                 writer.write_event(Event::End(BytesEnd::new("category")))?;
             }
             if let Some(icon) = programme.icon.as_deref() {
                 let mut element = BytesStart::new("icon");
-                element.push_attribute(("src", icon));
+                element.push_attribute(("src", sanitize_xmltv_text(icon)));
                 writer.write_event(Event::Empty(element))?;
             }
             for episode_num in &programme.episode_nums {
                 let mut element = BytesStart::new("episode-num");
                 if let Some(system) = episode_num.system.as_deref() {
-                    element.push_attribute(("system", system));
+                    element.push_attribute(("system", sanitize_xmltv_text(system)));
                 }
                 writer.write_event(Event::Start(element))?;
-                writer.write_event(Event::Text(BytesText::new(&episode_num.value)))?;
+                writer.write_event(Event::Text(BytesText::new(&sanitize_xmltv_text(&episode_num.value))))?;
                 writer.write_event(Event::End(BytesEnd::new("episode-num")))?;
             }
             for (flag, tag) in [
@@ -329,6 +329,53 @@ mod tests {
         assert!(xml.contains("<episode-num>S02E05</episode-num>"), "{xml}");
         assert!(xml.contains("<live/>"));
         assert!(!xml.contains("<new/>"));
+    }
+
+    #[test]
+    fn illegal_xml_characters_are_stripped_from_the_document() {
+        use quick_xml::Reader;
+
+        let mut programme = EpgProgramme::new_all(
+            1_700_000_000,
+            1_700_003_600,
+            "Chan.One".intern(),
+            Some("A\u{1}B".intern()),
+            Some("D\u{0}esc".intern()),
+            Some("cu\u{1}-1".intern()),
+        );
+        programme.sub_title = Some("S\u{8}ub".intern());
+        programme.categories = vec![EpgCategory { value: "C\u{b}at".intern(), lang: Some("e\u{1}n".intern()) }];
+        programme.episode_nums =
+            vec![EpgEpisodeNum { system: Some("sys\u{1}tem".intern()), value: "1\u{1f}.0".intern() }];
+        let channels = vec![(
+            PluginEpgChannel {
+                id: "Chan.One".to_string(),
+                names: vec!["N\u{1}ame".to_string()],
+                icon: Some("http://host/i\u{1}con.png".to_string()),
+            },
+            vec![programme],
+        )];
+
+        let bytes = xmltv_document(&channels).unwrap();
+        let xml = String::from_utf8(bytes.clone()).unwrap();
+
+        assert!(xml.contains("<title>AB</title>"), "{xml}");
+        assert!(xml.contains("<desc>Desc</desc>"), "{xml}");
+        assert!(xml.contains("<sub-title>Sub</sub-title>"), "{xml}");
+        assert!(xml.contains("<category lang=\"en\">Cat</category>"), "{xml}");
+        assert!(xml.contains("<episode-num system=\"system\">1.0</episode-num>"), "{xml}");
+        assert!(xml.contains("<display-name>Name</display-name>"), "{xml}");
+        assert!(xml.contains("<icon src=\"http://host/icon.png\"/>"), "{xml}");
+        assert!(xml.contains(r#"catchup-id="cu-1"#), "{xml}");
+
+        let mut reader = Reader::from_reader(bytes.as_slice());
+        loop {
+            match reader.read_event() {
+                Ok(Event::Eof) => break,
+                Ok(_) => {}
+                Err(err) => panic!("sanitized document must parse: {err}"),
+            }
+        }
     }
 
     #[test]

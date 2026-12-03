@@ -215,6 +215,7 @@ referenced plan, and an unset plan value uses the built-in default (`false` for 
 | `POST`   | `/api/v1/me/streams/{uid}/split`             | Own streams        |
 | `GET`    | `/api/v1/me/channels/{vid}/failover-members` | Failover           |
 | `GET`    | `/api/v1/me/events`                          | Events (WebSocket) |
+| `POST`   | `/api/v1/me/plugins/{id}/rpc/{method}`       | Plugin functions   |
 | `GET`    | `/api/v1/me/progress`                        | Watch progress     |
 | `DELETE` | `/api/v1/me/progress`                        | Watch progress     |
 | `GET`    | `/api/v1/me/progress/{kind}/{item_id}`       | Watch progress     |
@@ -419,7 +420,8 @@ curl -s "$BASE_URL/api/v1/me/capabilities" -H "Authorization: Bearer $TOKEN" | j
   "free_shared_joins_in_use": 0,
   "share_live_streams": true,
   "source_switch_protocols": ["ts", "hls"],
-  "recording_enabled": true
+  "recording_enabled": true,
+  "plugin_rpc": [{ "plugin": "matchday", "method": "get-player-events" }]
 }
 ```
 
@@ -446,6 +448,7 @@ curl -s "$BASE_URL/api/v1/me/capabilities" -H "Authorization: Bearer $TOKEN" | j
 | `share_live_streams`        | bool                             | Live streams of this target are currently shared by the server                                |
 | `source_switch_protocols`   | string array                     | Protocols that support a switch; currently always `["ts", "hls"]`                             |
 | `recording_enabled`         | bool                             | The DVR is enabled globally (`video.recording.enabled`)                                       |
+| `plugin_rpc`                | array of `{plugin, method}`      | Callable player plugin functions; empty when `plugin_rpc` is off or Live is denied            |
 
 Branch on the values rather than on assumptions:
 
@@ -464,6 +467,9 @@ showResume = caps.watch_progress;
 showLiveEvents = caps.event_stream;
 showVesperSync = caps.vesper_sync; // use caps.vesper_sync_path as the base path
 showSplit = caps.stream_split;
+// Only offer a plugin integration (for example sports) when the host lists it.
+const sportsRpc = caps.plugin_rpc.find((entry) => entry.plugin === "matchday");
+showSports = sportsRpc !== undefined;
 
 const atLimit = caps.max_connections > 0 && caps.active_connections >= caps.max_connections;
 const mayFreeJoin = caps.free_shared_joins && caps.free_shared_joins_in_use < caps.max_free_shared_joins;
@@ -1715,7 +1721,121 @@ splits within two seconds, or a failover member switch within two seconds after 
 5. On `429`, wait for `Retry-After` seconds and retry the split once. On `409 split_unsupported_protocol`, keep the
    shared playback instead of falling back to a second connection.
 
-### 4.14 Vesper sync
+### 4.14 Plugin functions
+
+A plugin can offer read-only functions to players. The host decides who calls them and resolves
+every channel itself, so a plugin never learns who is calling and never handles virtual ids.
+
+```bash
+curl -s -X POST "$BASE_URL/api/v1/me/plugins/matchday/rpc/get-player-events" \
+    -H "Authorization: Bearer $TOKEN" \
+    -H "Content-Type: application/json" \
+    -d '{"from":"2026-11-30","to":"2026-12-01","live_only":true}' | jq .
+```
+
+#### Access
+
+A plugin function is reachable only when all of these hold:
+
+1. The caller's plan allows `player_features.plugin_rpc` (default `false`).
+2. The caller's target allows the Live cluster.
+3. Plugins are enabled on the server and the plugin is installed, enabled and loaded.
+4. The plugin's manifest declares the method with `audience: player` (a method written for the admin UI is not
+   callable here).
+
+`GET /api/v1/me/capabilities` lists every callable method under `plugin_rpc`. Show a plugin integration only when its
+entry is present; do not hard-code a plugin id.
+
+| Status | Body                 | Meaning                                                                                                                                                            |
+|:-------|:---------------------|:-------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `200`  | JSON                 | The plugin's answer, with channel references resolved                                                                                                              |
+| `400`  | JSON error           | The payload is not JSON                                                                                                                                            |
+| `403`  | `feature_disabled`   | The plan does not allow `plugin_rpc`                                                                                                                               |
+| `403`  | `cluster_disabled`   | The caller's target does not allow the Live cluster                                                                                                                |
+| `404`  | `not_found`          | Unknown plugin, unknown method or a method not written for players                                                                                                 |
+| `413`  | JSON error           | The payload exceeds 64 KiB                                                                                                                                         |
+| `422`  | JSON error, `fields` | The payload does not match the method's input schema, or the plugin rejected it                                                                                    |
+| `429`  | JSON error           | More than 30 calls per 60 s for this user and plugin, or more than 10 per second for the plugin (burst 20, shared by every caller of it); `Retry-After` in seconds |
+| `500`  | JSON error           | `failed_reading_channels`: the caller's playlist could not be read                                                                                                 |
+| `502`  | JSON error           | Plugin failed or timed out, bad or > 256 KiB answer, too many channel refs                                                                                         |
+| `503`  | JSON error           | No plugin memory or instance slot is free right now                                                                                                                |
+
+The caller's own gates answer first: a caller without `plugin_rpc` or without the Live cluster gets `403` for every
+plugin and method, so the route never tells it which plugins a server offers. Only a caller that passes both gates
+reaches the lookup, where `404` hides unknown plugins, unknown methods and methods written for the admin UI.
+
+#### Channel references
+
+A player function never returns a virtual id it computed itself. Wherever its answer carries a channel, it writes a
+reference object:
+
+```json
+{"managed_channel_ref": {"destination": "target", "name": "Main TV", "id": "matchday-event-401547417"}}
+```
+
+`destination` is `target` (a managed channel the plugin added to the whole target) or `input` (one it added to a
+provider input), `name` is the binding name the plugin reconciled under, and `id` is the managed channel id the plugin
+returned from `reconcile`.
+
+The host walks the answer once (at most 32 levels deep and 2000 references in all) and replaces each reference with
+the channel of the **caller's own playlist**:
+
+```json
+{"channel": {"virtual_id": 120345, "name": "NFL: Lions @ Bears", "logo": "https://…"}}
+```
+
+`logo` is the image URL the target's own output publishes for the channel: a public destination as it is, a private
+one as a link on this server, and none when the output policy blocks it or the channel has no logo. The virtual id is
+the one the caller's Xtream or M3U playlist uses, so the client opens the channel with its normal stream URL. A
+managed channel that sits in a failover group resolves to the group's virtual id: the id players actually see.
+
+A reference resolves only when its binding is the caller's own target or an input that target consumes, the computed
+item id is a live channel of the caller's playlist, and the caller's content filter allows it. Otherwise:
+
+- inside an array (for example an event's `channels` list) the whole element is **removed**;
+- anywhere else `"channel"` becomes `null` and the reference member is gone.
+
+So `"channels": []` means the caller's playlist carries none of the event's channels; it is not an error. Input names,
+provider ids and upstream URLs never appear in the answer.
+
+Channel references are numbers and names of the caller's own playlist only: a reference to another target, another
+plugin's channel or a channel the caller's filter hides is dropped, never resolved to someone else's channel.
+
+#### Sports example
+
+`/api/v1/me/sports` is not a route of its own; a sports plugin that declares `get-player-events` with `audience: player`
+is called as `POST /api/v1/me/plugins/matchday/rpc/get-player-events`:
+
+```json
+{
+  "events": [
+    {
+      "id": "401547417",
+      "league": "nfl",
+      "sport": "football",
+      "name": "Lions at Bears",
+      "start": 1764522000,
+      "end": 1764534600,
+      "status": "live",
+      "period": 2,
+      "clock": "03:12",
+      "home": {"name": "Chicago Bears", "abbreviation": "CHI", "score": 14},
+      "away": {"name": "Detroit Lions", "abbreviation": "DET", "score": 7},
+      "channels": [
+        {"kind": "event", "channel": {"virtual_id": 120345, "name": "NFL: Lions @ Bears", "logo": "https://…"}},
+        {"kind": "team", "channel": {"virtual_id": 7001, "name": "DET Team TV"}}
+      ]
+    }
+  ],
+  "truncated": false
+}
+```
+
+`channels` holds only the channels the caller can play. The Matchday fields (`status` values, racing and tennis fields,
+`updated`) are described in [Matchday: Player API](plugins/matchday.md). `truncated: true` means the plugin capped the list; narrow the
+date range or raise `limit`.
+
+### 4.15 Vesper sync
 
 With `player_features.vesper_sync: true`, tuliprox stores end-to-end encrypted VesperTV sync blobs so a user can link
 any number of devices through one sync code. Blobs and device labels are sealed client-side: the server stores opaque
@@ -2209,6 +2329,8 @@ Bearer `401`/`403` semantics of this API.
 | `500`  | `{"error":"recording_rule_partial_operation"}`         | Rule cancelled future recordings but the rule store failed                   | Re-read the rule list before retrying    |
 | `501`  | `{"error":"recording_disabled"}`                       | DVR switched off                                                             | Hide the DVR UI                          |
 | `502`  | fallback body + `X-Tuliprox-Fallback`                  | Fallback status (default) without a custom video, or a driver failure        | Follow the fallback table                |
+| `502`  | `{"error":"too_many_channel_refs"}`                    | A plugin answer nested too deep or carried more than 2000 channel references | Ask for a smaller answer                 |
+| `502`  | `{"error":"..."}`                                      | A plugin function failed, timed out or answered past its cap                 | Hide the integration, retry later        |
 | `503`  | empty + `X-Tuliprox-Rejection: admission_rejected`     | Admission refused                                                            | Back off and retry later                 |
 | `507`  | `{"error":"recording_disk_full"}` or empty             | Recording or Vesper sync blob does not fit on disk                           | Free space, then retry                   |
 

@@ -182,6 +182,7 @@ export const rpcExport: PluginRpcExportDto = {
   name: "list",
   kind: "read",
   mcp: false,
+  audience: "admin",
   description: "List the guide",
 };
 

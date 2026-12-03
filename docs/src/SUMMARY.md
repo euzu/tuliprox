@@ -49,6 +49,7 @@
   - [Connecting a Media Server](./plugins/media-server-plugins.md)
   - [Packaging & Publishing](./plugins/packaging.md)
   - [YouTube Input](./plugins/youtube-input.md)
+  - [Matchday](./plugins/matchday.md)
   - [Plugin Marketplace](./plugins/marketplace.md)
   - [Publishing a Marketplace](./plugins/marketplace-publishing.md)
   - [Security Model](./plugins/security.md)

@@ -249,11 +249,33 @@ pub(crate) enum RpcKind {
     Write,
 }
 
+/// Who may call an entry of `ui.rpc_exports`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum RpcAudience {
+    /// The admin rpc route, the plugin UI frames and MCP tools.
+    #[default]
+    Admin,
+    /// Playlist users on `POST /api/v1/me/plugins/{id}/rpc/{method}`.
+    Player,
+}
+
+impl RpcAudience {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Admin => "admin",
+            Self::Player => "player",
+        }
+    }
+}
+
 /// An entry of `ui.rpc_exports`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RpcExport {
     pub name: String,
     pub kind: RpcKind,
+    /// The caller population. A player export is never served by the admin
+    /// route or as an MCP tool, and an admin export is never served to a player.
+    pub audience: RpcAudience,
     /// Offered as an MCP tool (still off until the admin enables it).
     pub mcp: bool,
     pub description: Option<String>,

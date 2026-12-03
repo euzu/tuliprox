@@ -1,0 +1,12 @@
+{
+  "type": "object",
+  "title": "set-alias",
+  "description": "Add or replace a team alias the matcher uses.",
+  "properties": {
+    "alias": { "type": "string", "minLength": 1, "description": "The name the stream uses." },
+    "team_name": { "type": "string", "minLength": 1, "description": "The provider's display name for the team." },
+    "league": { "type": ["string", "null"], "description": "The league the team plays in, for example nfl." }
+  },
+  "required": ["alias", "team_name"],
+  "additionalProperties": false
+}
