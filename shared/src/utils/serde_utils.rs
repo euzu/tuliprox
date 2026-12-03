@@ -675,8 +675,58 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::parse_number;
+    use super::{deserialize_coalescing_aliases, parse_number, AliasGroup};
+    use serde::Deserialize;
     use serde_json::Number;
+
+    #[derive(Debug, Deserialize, PartialEq)]
+    struct CoalesceTarget {
+        #[serde(default)]
+        tmdb: Option<u32>,
+        #[serde(default)]
+        release_date: Option<String>,
+    }
+
+    const COALESCE_ALIASES: &[AliasGroup] = &[
+        AliasGroup { canonical: "tmdb", aliases: &["tmdb_id"] },
+        AliasGroup { canonical: "release_date", aliases: &["releaseDate", "releasedate"] },
+    ];
+
+    fn coalesce_target<'de, D>(deserializer: D) -> Result<CoalesceTarget, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserialize_coalescing_aliases(deserializer, COALESCE_ALIASES)
+    }
+
+    #[test]
+    fn coalescing_prefers_canonical_values_regardless_of_alias_order() {
+        let mut deserializer = serde_json::Deserializer::from_str(
+            r#"{"tmdb_id":456,"tmdb":123,"releasedate":"lower","releaseDate":"camel","release_date":"canonical"}"#,
+        );
+        let value = coalesce_target(&mut deserializer).expect("coalesced decode");
+        assert_eq!(value.tmdb, Some(123));
+        assert_eq!(value.release_date.as_deref(), Some("canonical"));
+    }
+
+    #[test]
+    fn coalescing_falls_back_when_canonical_value_is_null_or_empty() {
+        let mut deserializer = serde_json::Deserializer::from_str(
+            r#"{"tmdb":null,"tmdb_id":456,"release_date":"","releasedate":"2020-05-01"}"#,
+        );
+        let value = coalesce_target(&mut deserializer).expect("coalesced decode");
+        assert_eq!(value.tmdb, Some(456));
+        assert_eq!(value.release_date.as_deref(), Some("2020-05-01"));
+    }
+
+    #[test]
+    fn coalescing_skips_null_alias_before_a_valid_alias() {
+        let mut deserializer =
+            serde_json::Deserializer::from_str(r#"{"releaseDate":null,"releasedate":"2020-05-01"}"#);
+        let value = coalesce_target(&mut deserializer).expect("coalesced decode");
+        assert_eq!(value.release_date.as_deref(), Some("2020-05-01"));
+    }
+
 
     /// The stack buffer must hold every number `serde_json` can render. If a future
     /// `serde_json` bump changes the float formatting, this fails instead of silently
