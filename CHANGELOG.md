@@ -1867,6 +1867,11 @@
 
 ## 🐛 Fixes
 
+- **Xtream provider field variants on bulk and detail payloads.** Bulk `get_vod_streams` / `get_series` and detail
+  `get_vod_info` / `get_series_info` responses (including seasons and episode metadata) now accept `tmdb_id` / `tmdb`
+  and `release_date` / `releaseDate` / `releasedate` / `air_date` variants with canonical precedence, blank/null
+  fallback, and unchanged positional B+Tree storage and canonical Xtream output field names.
+
 - **Xtream timeshift error responses for M3U HLS archives.** An expired user or a denied request on an M3U HLS
   archive received the MPEG-TS style error answer, because the HLS decision used the client's `.ts` extension before
   the archive URL was resolved. The archive is now resolved first.

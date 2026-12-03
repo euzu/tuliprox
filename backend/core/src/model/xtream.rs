@@ -1,6 +1,5 @@
 use crate::model::{AppConfig, ConfigTarget, ProxyUserCredentials, XtreamTargetFlags, XtreamTargetOutput};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use shared::{
     error::TuliproxError,
     model::{
@@ -136,27 +135,6 @@ fn default_container_extensions(app_config: &AppConfig) -> Arc<HashMap<Arc<str>,
         }
     }
     Arc::new(configured)
-}
-
-pub fn normalize_release_date(document: &mut serde_json::Map<String, Value>) {
-    // Find the first non-empty release date key
-    let date_value = document
-        .get("release_date")
-        .or_else(|| document.get("releaseDate"))
-        .or_else(|| document.get("releasedate"))
-        .filter(|v| v.as_str().is_some_and(|s| !s.is_empty()))
-        .cloned();
-
-    // Remove unused keys (optional)
-    document.remove("releaseDate");
-    document.remove("releasedate");
-
-    // Insert the normalized release date or null if not found
-    if let Some(date) = date_value {
-        document.insert("release_date".to_string(), date);
-    } else {
-        document.insert("release_date".to_string(), Value::Null);
-    }
 }
 
 #[derive(Deserialize, Serialize, Clone)]

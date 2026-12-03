@@ -12,7 +12,6 @@ use crate::{
 };
 use log::{debug, error, info, log_enabled, trace, warn, Level};
 use parking_lot::Mutex;
-use serde_json::Value;
 use shared::{
     defaults::default_probe_user_priority,
     error::TuliproxError,
@@ -653,6 +652,15 @@ fn check_needs_probe(pli: &PlaylistItem, reasons: &mut ResolveReasonSet) {
         reasons.set(ResolveReason::Probe);
     }
 }
+fn series_properties_from_provider_info(
+    content: &str,
+    canonical_series_id: u32,
+) -> Result<SeriesStreamProperties, String> {
+    let info = serde_json::from_str::<XtreamSeriesInfo>(content)
+        .map_err(|e| format!("failed to parse XtreamSeriesInfo: {e}. Raw response: {content}"))?;
+    Ok(SeriesStreamProperties::from_info_without_existing(&info, canonical_series_id))
+}
+
 /// Updates metadata for a single Series (Info + Episodes Probe) and persists it.
 ///
 /// # Arguments
@@ -783,33 +791,15 @@ pub async fn update_series_metadata<P: PluginHost>(
                 debug!("Series {display_id}: provider returned empty content for info fetch");
             } else {
                 let canonical_series_id = existing_item.as_ref().map_or(series_id, |item| item.get_virtual_id().get());
-                match serde_json::from_str::<Value>(&content) {
-                    Ok(mut json_value) => {
-                        if let Some(info) = json_value.get_mut("info").and_then(|v| v.as_object_mut()) {
-                            tuliprox_core::model::normalize_release_date(info);
-                        }
-
-                        match serde_json::from_value::<XtreamSeriesInfo>(json_value) {
-                            Ok(info) => {
-                                debug!("Series {display_id}: building props from info using canonical series id {canonical_series_id}");
-                                props = Some(SeriesStreamProperties::from_info_without_existing(
-                                    &info,
-                                    canonical_series_id,
-                                ));
-                                fetched_new = true;
-                                properties_updated = true;
-                            }
-                            Err(e) => {
-                                return Err(shared::error::TuliproxError::Config(format!(
-                                    "Series {display_id}: failed to parse XtreamSeriesInfo: {e}. Raw response: {content}"
-                                )));
-                            }
-                        }
+                match series_properties_from_provider_info(&content, canonical_series_id) {
+                    Ok(series_properties) => {
+                        debug!("Series {display_id}: building props from info using canonical series id {canonical_series_id}");
+                        props = Some(series_properties);
+                        fetched_new = true;
+                        properties_updated = true;
                     }
-                    Err(e) => {
-                        return Err(shared::error::TuliproxError::Config(format!(
-                            "Series {display_id}: failed to parse provider response as JSON: {e}. Raw response: {content}"
-                        )));
+                    Err(message) => {
+                        return Err(shared::error::TuliproxError::Config(format!("Series {display_id}: {message}")));
                     }
                 }
             }
@@ -1201,5 +1191,73 @@ mod tests {
         assert_eq!(saved.imdb_votes, Some(50_000));
         assert_eq!(saved.effective_rating, Some(9.0));
         assert_eq!(saved.rating, 8.5);
+    }
+
+    #[test]
+    fn series_properties_from_provider_info_respects_variants_fallback_and_numeric_dates() {
+        for payload in [
+            r#"{
+                "seasons": [{"season_number": 1, "name": "S1", "releaseDate": "2011-04-01"}],
+                "info": {"name": "Show", "tmdb_id": "1399", "release_date": "", "releaseDate": "2011-04-17"},
+                "episodes": {"1": [{"id": 101, "episode_num": 1, "season": 1, "title": "Pilot", "container_extension": "mkv", "info": {"releasedate": "2011-04-17"}}]}
+            }"#,
+            r#"{
+                "seasons": [{"season_number": 1, "name": "S1", "releaseDate": "2011-04-01"}],
+                "info": {"name": "Show", "tmdb_id": "1399", "release_date": "   ", "releasedate": "2011-04-17"},
+                "episodes": {"1": [{"id": 101, "episode_num": 1, "season": 1, "title": "Pilot", "container_extension": "mkv", "info": {"releasedate": "2011-04-17"}}]}
+            }"#,
+        ] {
+            let props = series_properties_from_provider_info(payload, 77).expect("fallback series info parses");
+            assert_eq!(props.tmdb, Some(1399));
+            assert_eq!(props.release_date.as_deref(), Some("2011-04-17"));
+            let details = props.details.expect("details present");
+            assert_eq!(details.year, Some(2011));
+            assert_eq!(details.seasons.expect("seasons")[0].air_date.as_deref(), Some("2011-04-01"));
+            assert_eq!(details.episodes.expect("episodes")[0].release_date.as_ref(), "2011-04-17");
+        }
+
+        let numeric_date = r#"{
+            "info": {"name": "Numeric Show", "release_date": 2020},
+            "episodes": {}
+        }"#;
+        let props = series_properties_from_provider_info(numeric_date, 78).expect("numeric series date parses");
+        assert_eq!(props.release_date.as_deref(), Some("2020"));
+        assert_eq!(props.details.expect("details present").year, Some(2020));
+    }
+
+    #[test]
+    fn series_properties_from_provider_info_handles_non_scalar_release_dates() {
+        let array_fallback = r#"{
+            "info": {"name": "Array Date Show", "release_date": [], "releaseDate": "2022-05-01"},
+            "episodes": {
+                "1": [
+                    {
+                        "id": 201,
+                        "episode_num": 1,
+                        "title": "Ep1",
+                        "container_extension": "mkv",
+                        "info": {"air_date": {}, "releasedate": "2022-05-01"}
+                    }
+                ]
+            }
+        }"#;
+        let props = series_properties_from_provider_info(array_fallback, 79).expect("array date falls back");
+        assert_eq!(props.release_date.as_deref(), Some("2022-05-01"));
+        let details = props.details.expect("details present");
+        let episodes = details.episodes.expect("episodes present");
+        assert_eq!(episodes.len(), 1);
+        assert_eq!(episodes[0].release_date.as_ref(), "2022-05-01");
+
+        for invalid in ["[]", "{}", "false"] {
+            let payload = format!(
+                r#"{{"info": {{"name": "Non-Scalar Show", "release_date": {invalid}}}, "episodes": {{"1": [{{"id": 202, "episode_num": 1, "title": "Ep1", "container_extension": "mkv", "info": {{"air_date": {invalid}}}}}]}}}}"#
+            );
+            let parsed = series_properties_from_provider_info(&payload, 80)
+                .expect("non-scalar release_date without fallback still decodes series");
+            assert_eq!(parsed.release_date.as_deref(), Some(""));
+            let ep = parsed.details.expect("details present").episodes.expect("episodes present");
+            assert_eq!(ep.len(), 1);
+            assert_eq!(ep[0].release_date.as_ref(), "");
+        }
     }
 }

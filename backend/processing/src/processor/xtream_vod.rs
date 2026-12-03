@@ -12,7 +12,6 @@ use crate::{
 use log::{debug, error, info, log_enabled, trace, warn, Level};
 use parking_lot::Mutex;
 use serde::{de::DeserializeOwned, Serialize};
-use serde_json::Value;
 use shared::{
     defaults::default_probe_user_priority,
     error::TuliproxError,
@@ -142,6 +141,18 @@ async fn playlist_resolve_vod_info<E: EventSink + Clone + 'static, M: MetadataUp
     } else {
         process_immediate_vod_info(ctx, fpl, filter, resolve_options, do_probe, resolve_tmdb_enabled).await;
     }
+}
+
+fn video_properties_from_provider_info(
+    content: &str,
+    existing_item: Option<&XtreamPlaylistItem>,
+) -> Result<VideoStreamProperties, serde_json::Error> {
+    let info = serde_json::from_str::<XtreamVideoInfo>(content)?;
+    Ok(if let Some(existing) = existing_item {
+        VideoStreamProperties::from_info(&info, existing)
+    } else {
+        VideoStreamProperties::from_info_without_existing(&info)
+    })
 }
 
 #[allow(clippy::too_many_lines)]
@@ -680,20 +691,10 @@ pub async fn update_vod_metadata<P: PluginHost>(
             match xtream::get_xtream_stream_info_content(app_config, client, &input_source, true).await {
                 Ok(content) => {
                     if !content.is_empty() {
-                        if let Ok(mut json_value) = serde_json::from_str::<Value>(&content) {
-                            if let Some(info) = json_value.get_mut("info").and_then(|v| v.as_object_mut()) {
-                                tuliprox_core::model::normalize_release_date(info);
-                            }
-
-                            if let Ok(info) = serde_json::from_value::<XtreamVideoInfo>(json_value) {
-                                props = Some(if let Some(existing) = &existing_item {
-                                    VideoStreamProperties::from_info(&info, existing)
-                                } else {
-                                    VideoStreamProperties::from_info_without_existing(&info)
-                                });
-                                fetched_new = true;
-                                properties_updated = true;
-                            }
+                        if let Ok(video_props) = video_properties_from_provider_info(&content, existing_item.as_ref()) {
+                            props = Some(video_props);
+                            fetched_new = true;
+                            properties_updated = true;
                         }
                     }
                 }
@@ -1387,5 +1388,34 @@ mod enrich_metadata_tests {
             panic!("expected video properties");
         };
         assert_eq!(saved.year, Some(2020));
+    }
+
+    #[test]
+    fn video_properties_from_provider_info_respects_variants_precedence_and_numeric_dates() {
+        let canonical_wins = r#"{
+            "info": {"name": "Revolutions", "release_date": "2000-01-01", "releasedate": "2003-11-05"},
+            "movie_data": {"stream_id": 3}
+        }"#;
+        let props = video_properties_from_provider_info(canonical_wins, None).expect("canonical wins parses");
+        assert_eq!(props.details.as_ref().and_then(|d| d.release_date.as_deref()), Some("2003-11-05"));
+        assert_eq!(props.effective_year(), Some(2003));
+
+        for payload in [
+            r#"{"info": {"name": "Movie", "release_date": "", "releaseDate": "2020-01-10"}, "movie_data": {"stream_id": 4}}"#,
+            r#"{"info": {"name": "Movie", "releasedate": "   ", "release_date": "2020-01-10"}, "movie_data": {"stream_id": 4}}"#,
+        ] {
+            let props = video_properties_from_provider_info(payload, None).expect("fallback payload parses");
+            assert_eq!(props.details.as_ref().and_then(|d| d.release_date.as_deref()), Some("2020-01-10"));
+            assert_eq!(props.effective_year(), Some(2020));
+        }
+
+        let numeric_and_tmdb = r#"{
+            "info": {"name": "The Matrix", "tmdb": 603, "releasedate": 1999},
+            "movie_data": {"stream_id": 5}
+        }"#;
+        let props = video_properties_from_provider_info(numeric_and_tmdb, None).expect("numeric payload parses");
+        assert_eq!(props.tmdb, Some(603));
+        assert_eq!(props.details.as_ref().and_then(|d| d.release_date.as_deref()), Some("1999"));
+        assert_eq!(props.effective_year(), Some(1999));
     }
 }
