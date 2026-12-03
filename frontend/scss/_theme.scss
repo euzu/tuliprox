@@ -404,6 +404,8 @@ body {
   --theme-brand-brick-input-library: var(--theme-palette-graph-input-library);
   --theme-brand-brick-input-staged: var(--theme-palette-graph-input-staged);
   --theme-brand-brick-input-stalker: var(--theme-palette-graph-input-stalker);
+  // Themes may set --theme-palette-graph-epg-source; until then EPG sources share the library colour.
+  --theme-brand-brick-epg-source: var(--theme-palette-graph-epg-source, var(--theme-palette-graph-input-library));
   --theme-brand-brick-input-jellyfin: var(--theme-palette-graph-input-jellyfin);
   --theme-brand-brick-input-emby: var(--theme-palette-graph-input-emby);
   --theme-brand-brick-input-plex: var(--theme-palette-graph-input-plex);
@@ -739,6 +741,9 @@ body {
   --brick-input-stalker-border-color: color-mix(in srgb, var(--theme-brand-brick-input-stalker) 80%, transparent);
   --brick-input-stalker-background-color: color-mix(in srgb, var(--theme-brand-brick-input-stalker) 53%, transparent);
   --brick-input-stalker-shadow-color: color-mix(in srgb, var(--theme-brand-brick-input-stalker) 50%, transparent);
+  --brick-epg-source-border-color: color-mix(in srgb, var(--theme-brand-brick-epg-source) 80%, transparent);
+  --brick-epg-source-background-color: color-mix(in srgb, var(--theme-brand-brick-epg-source) 35%, transparent);
+  --brick-epg-source-shadow-color: color-mix(in srgb, var(--theme-brand-brick-epg-source) 50%, transparent);
   --brick-input-jellyfin-border-color: color-mix(in srgb, var(--theme-brand-brick-input-jellyfin) 80%, transparent);
   --brick-input-jellyfin-background-color: color-mix(in srgb, var(--theme-brand-brick-input-jellyfin) 53%, transparent);
   --brick-input-jellyfin-shadow-color: color-mix(in srgb, var(--theme-brand-brick-input-jellyfin) 50%, transparent);

@@ -19,9 +19,10 @@ use crate::{
 use gloo_timers::callback::Timeout;
 use shared::{
     model::{
-        permission::Permission, ConfigInputDto, ConfigInputStagedDto, ConfigSourceDto, ConfigTargetDto,
-        HdHomeRunTargetOutputDto, InputType, M3uTargetOutputDto, PluginSlotDto, PluginTargetOutputDto,
-        SourcesConfigDto, StrmTargetOutputDto, TargetOutputDto, XtreamTargetOutputDto,
+        permission::Permission, ConfigEpgSourceDto, ConfigInputDto, ConfigInputStagedDto, ConfigSourceDto,
+        ConfigTargetDto, EpgConfigDto, EpgSourceEntryDto, HdHomeRunTargetOutputDto, InputType, M3uTargetOutputDto,
+        PluginSlotDto, PluginTargetOutputDto, SourcesConfigDto, StrmTargetOutputDto, TargetOutputDto,
+        XtreamTargetOutputDto,
     },
     utils::BATCH_SCHEME_PREFIX,
 };
@@ -393,6 +394,7 @@ fn create_instance(spec: &BlockSpec) -> BlockInstance {
             BlockInstance::Output(Rc::new(TargetOutputDto::HdHomeRun(HdHomeRunTargetOutputDto::default())))
         }
         BlockType::OutputStrm => BlockInstance::Output(Rc::new(TargetOutputDto::Strm(StrmTargetOutputDto::default()))),
+        BlockType::EpgSource => BlockInstance::EpgSource(Rc::new(ConfigEpgSourceDto::default())),
         BlockType::OutputPlugin => BlockInstance::Output(Rc::new(TargetOutputDto::Plugin(PluginTargetOutputDto {
             plugin: spec.plugin.clone().unwrap_or_default(),
             ..PluginTargetOutputDto::default()
@@ -496,6 +498,55 @@ fn output_has_target_curation(state: &EditorState, output_id: BlockId) -> bool {
     })
 }
 
+/// Rewrites each input's `epg.sources` links from the EPG source wires drawn into it.
+///
+/// Inline legacy entries are kept as they are. A link that still has its wire keeps its per-input overrides and
+/// position; a new wire is added as a plain name reference; a link whose wire was removed is dropped.
+fn apply_epg_source_links(
+    editor_state: &EditorState,
+    input_index_by_block_id: &HashMap<BlockId, usize>,
+    gen_inputs: &mut [ConfigInputDto],
+) {
+    let mut wired: HashMap<usize, Vec<std::sync::Arc<str>>> = HashMap::new();
+    for conn in &editor_state.connections {
+        let (Some(from_block), Some(to_block)) = (editor_state.get_block(conn.from), editor_state.get_block(conn.to))
+        else {
+            continue;
+        };
+        let BlockInstance::EpgSource(source) = &from_block.instance else { continue };
+        let Some(input_index) = input_index_by_block_id.get(&to_block.id).copied() else { continue };
+        let name = source.name.trim();
+        if !name.is_empty() {
+            wired.entry(input_index).or_default().push(name.into());
+        }
+    }
+    for (input_index, input) in gen_inputs.iter_mut().enumerate() {
+        let names = wired.remove(&input_index).unwrap_or_default();
+        let existing = input.epg.as_ref().and_then(|epg| epg.sources.clone()).unwrap_or_default();
+        let mut entries: Vec<EpgSourceEntryDto> = existing
+            .into_iter()
+            .filter(|entry| {
+                entry.link_name().is_none_or(|name| names.iter().any(|wired| wired.as_ref() == name.trim()))
+            })
+            .collect();
+        for name in names {
+            if !entries.iter().any(|entry| entry.link_name().is_some_and(|linked| linked.trim() == name.as_ref())) {
+                entries.push(EpgSourceEntryDto::Shorthand(name));
+            }
+        }
+        if entries.is_empty() {
+            if let Some(epg) = input.epg.as_mut() {
+                epg.sources = None;
+                if epg.auto.is_none() && epg.smart_match.is_none() {
+                    input.epg = None;
+                }
+            }
+        } else {
+            input.epg.get_or_insert_with(EpgConfigDto::default).sources = Some(entries);
+        }
+    }
+}
+
 fn editor_state_to_sources_config(base_sources: &SourcesConfigDto, editor_state: &EditorState) -> SourcesConfigDto {
     let mut sources_config = base_sources.clone();
     let mut gen_sources: Vec<ConfigSourceDto> = Vec::new();
@@ -513,6 +564,18 @@ fn editor_state_to_sources_config(base_sources: &SourcesConfigDto, editor_state:
             input_index_by_block_id.insert(block.id, next_index);
         }
     }
+
+    // EPG source blocks are the top-level `epg_sources`; their wires into inputs are the inputs' links.
+    let epg_sources: Vec<ConfigEpgSourceDto> = editor_state
+        .blocks
+        .iter()
+        .filter_map(|block| match &block.instance {
+            BlockInstance::EpgSource(source) => Some(source.as_ref().clone()),
+            _ => None,
+        })
+        .collect();
+    sources_config.epg_sources = if epg_sources.is_empty() { None } else { Some(epg_sources) };
+    apply_epg_source_links(editor_state, &input_index_by_block_id, &mut gen_inputs);
 
     // Staged provider relation is driven by staged-input -> provider-input graph links.
     for conn in &editor_state.connections {
@@ -898,6 +961,43 @@ pub fn SourceEditor(props: &SourceEditorProps) -> Html {
                             }
                         }
 
+                        // Shared EPG sources and their links into inputs.
+                        if let Some(cfg) = app_config.as_ref() {
+                            let mut epg_name_to_id = HashMap::<String, BlockId>::new();
+                            for epg_source in cfg.sources.epg_sources.iter().flatten() {
+                                let id = current_id;
+                                current_id += 1;
+                                epg_name_to_id.insert(epg_source.name.trim().to_string(), id);
+                                gen_blocks.push(create_block(
+                                    id,
+                                    BlockType::EpgSource,
+                                    BlockInstance::EpgSource(Rc::new(epg_source.clone())),
+                                ));
+                            }
+                            let links: Vec<(BlockId, BlockId)> = gen_blocks
+                                .iter()
+                                .filter_map(|block| match &block.instance {
+                                    BlockInstance::Input(input) => Some((block.id, input)),
+                                    _ => None,
+                                })
+                                .flat_map(|(input_id, input)| {
+                                    input
+                                        .epg
+                                        .iter()
+                                        .flat_map(EpgConfigDto::linked_source_names)
+                                        .filter_map(|name| {
+                                            epg_name_to_id.get(name.trim()).map(|epg_id| (*epg_id, input_id))
+                                        })
+                                        .collect::<Vec<_>>()
+                                })
+                                .collect();
+                            for (from, to) in links {
+                                if existing_connections.insert((from, to)) {
+                                    gen_connections.push(Connection { from, to });
+                                }
+                            }
+                        }
+
                         if !gen_blocks.is_empty() {
                             layout(&mut gen_blocks, &gen_connections);
                         }
@@ -1027,6 +1127,15 @@ pub fn SourceEditor(props: &SourceEditorProps) -> Html {
                 })
                 .collect();
 
+            let mut epg_source_names: HashSet<String> = editor_state
+                .blocks
+                .iter()
+                .filter_map(|b| match &b.instance {
+                    BlockInstance::EpgSource(dto) => Some(dto.name.to_string()),
+                    _ => None,
+                })
+                .collect();
+
             let mut old_to_new: HashMap<BlockId, BlockId> = HashMap::new();
             let mut input_rename: HashMap<String, String> = HashMap::new();
             let mut new_blocks: Vec<Block> = Vec::with_capacity(selected.len());
@@ -1066,6 +1175,15 @@ pub fn SourceEditor(props: &SourceEditorProps) -> Html {
                         BlockInstance::Target(Rc::new(cloned))
                     }
                     BlockInstance::Output(dto) => BlockInstance::Output(Rc::new(dto.as_ref().clone())),
+                    BlockInstance::EpgSource(dto) => {
+                        let mut cloned = dto.as_ref().clone();
+                        let new_name = unique_copy_name(&cloned.name, &epg_source_names);
+                        if !new_name.is_empty() {
+                            epg_source_names.insert(new_name.clone());
+                            cloned.name = new_name.into();
+                        }
+                        BlockInstance::EpgSource(Rc::new(cloned))
+                    }
                 };
 
                 new_blocks.push(Block { id: new_id, block_type, position, instance });

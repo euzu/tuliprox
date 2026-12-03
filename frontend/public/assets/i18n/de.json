@@ -2799,7 +2799,26 @@
     "PLUGIN_IMPORT_STEP_VALIDATE": "Prüfen",
     "PLUGIN_IMPORT_STEP_COMPILE": "Kompilieren",
     "PLUGIN_IMPORT_STEP_INSTALL": "Installieren",
-    "PLUGIN_IMPORT_STEP_RELOAD": "Neu laden"
+    "PLUGIN_IMPORT_STEP_RELOAD": "Neu laden",
+    "EPG_UPDATE": "EPG-Aktualisierung",
+    "EPG_SOURCE_ICS": "ICS-Kalender",
+    "EPG_SOURCE_CHANNEL_ID": "Kanal-ID",
+    "EPG_SOURCE_TIME_SHIFT": "Zeitverschiebung (+h[:mm])",
+    "EPG_SOURCE_PAST_RETENTION": "Vergangene Sendungen behalten",
+    "EPG_SOURCE_FUTURE_RETENTION": "Zukünftige Sendungen behalten",
+    "EPG_SOURCE_QUALITY": "Qualitätsprüfung",
+    "EPG_SOURCE_MIN_CHANNELS": "Mindestanzahl Kanäle",
+    "EPG_SOURCE_MIN_CHANNELS_PERCENT": "Mindestanzahl Kanäle (% des letzten)",
+    "EPG_SOURCE_MIN_PROGRAMMES_PERCENT": "Mindestanzahl Sendungen (% des letzten)",
+    "EPG_SOURCE_REQUIRE_FUTURE_PROGRAMMES": "Kommende Sendungen erforderlich",
+    "TEST": "Testen",
+    "REFRESH_NOW": "Jetzt aktualisieren",
+    "FORCE_REFRESH": "Aktualisierung erzwingen",
+    "REFRESH_EPG": "EPG aktualisieren",
+    "FORCE_REFRESH_EPG": "EPG-Aktualisierung erzwingen",
+    "LINKED_EPG_SOURCES": "Verknüpfte EPG-Quellen",
+    "LINKED_EPG_SOURCES_HINT": "Verbinde einen EPG-Quellen-Block mit diesem Input, um ihn zu verknüpfen.",
+    "EPG_AUTO": "Anbieter-EPG (auto)"
   },
   "MESSAGES": {
     "CLIPBOARD_NOT_SUPPORTED": "Clipboard not supported.\nYour browser or current context does not allow clipboard access.\nPlease use HTTPS or localhost.",
@@ -3093,7 +3112,10 @@
     },
     "SOURCE_EDITOR": {
       "NO_EXPIRATION_DATE_RETURNED": "No expiration date returned by provider",
-      "URL_USERNAME_AND_PASSWORD_MANDATORY": "Url, Username and Password are mandatory!"
+      "URL_USERNAME_AND_PASSWORD_MANDATORY": "Url, Username and Password are mandatory!",
+      "EPG_SOURCE_NAME_AND_URL_MANDATORY": "Name und URL sind Pflichtfelder!",
+      "EPG_SOURCE_TEST_OK": "EPG-Quelle OK (Kanäle / Sendungen)",
+      "EPG_SOURCE_TEST_FAILED": "Test der EPG-Quelle fehlgeschlagen"
     },
     "TARGET_NOT_EXISTS": "Target does not exist",
     "USER_DELETED": "User successfully deleted",
@@ -3225,7 +3247,8 @@
     "PLUGIN_IMPORT_RELOADING": "Plugins werden neu geladen...",
     "PLUGIN_IMPORT_READY_FOR_REVIEW": "Paket geprüft, bereit zur Freigabe",
     "PLUGIN_IMPORT_FINISHED": "Abgeschlossen",
-    "PLUGIN_APPROVING": "Plugin wird genehmigt..."
+    "PLUGIN_APPROVING": "Plugin wird genehmigt...",
+    "EPG_UPDATE_STARTED": "EPG-Aktualisierung gestartet"
   },
   "SETUP": {
     "DESC": {
@@ -3313,7 +3336,8 @@
     "PLUGIN_TILE_NONE_OUTPUT": "Kein Output-Plugin installiert. Installiere eines auf der Plugins-Seite.",
     "BRICK_OutputStrm": "STRM",
     "BRICK_OutputXtream": "Xtream",
-    "BRICK_Target": "Target"
+    "BRICK_Target": "Target",
+    "BRICK_EpgSource": "EPG-Quelle"
   },
   "TITLE": {
     "USER_BOUQUET_EDITOR": "Playlist Category Selection"

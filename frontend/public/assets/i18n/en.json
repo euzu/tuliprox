@@ -2799,7 +2799,26 @@
     "PLUGIN_IMPORT_STEP_VALIDATE": "Validate",
     "PLUGIN_IMPORT_STEP_COMPILE": "Compile",
     "PLUGIN_IMPORT_STEP_INSTALL": "Install",
-    "PLUGIN_IMPORT_STEP_RELOAD": "Reload"
+    "PLUGIN_IMPORT_STEP_RELOAD": "Reload",
+    "EPG_UPDATE": "EPG update",
+    "EPG_SOURCE_ICS": "ICS calendar",
+    "EPG_SOURCE_CHANNEL_ID": "Channel id",
+    "EPG_SOURCE_TIME_SHIFT": "Time shift (+h[:mm])",
+    "EPG_SOURCE_PAST_RETENTION": "Keep past programmes",
+    "EPG_SOURCE_FUTURE_RETENTION": "Keep future programmes",
+    "EPG_SOURCE_QUALITY": "Quality gate",
+    "EPG_SOURCE_MIN_CHANNELS": "Minimum channels",
+    "EPG_SOURCE_MIN_CHANNELS_PERCENT": "Minimum channels (% of last)",
+    "EPG_SOURCE_MIN_PROGRAMMES_PERCENT": "Minimum programmes (% of last)",
+    "EPG_SOURCE_REQUIRE_FUTURE_PROGRAMMES": "Require upcoming programmes",
+    "TEST": "Test",
+    "REFRESH_NOW": "Refresh now",
+    "FORCE_REFRESH": "Force refresh",
+    "REFRESH_EPG": "Refresh EPG",
+    "FORCE_REFRESH_EPG": "Force refresh EPG",
+    "LINKED_EPG_SOURCES": "Linked EPG sources",
+    "LINKED_EPG_SOURCES_HINT": "Connect an EPG source block to this input to link it.",
+    "EPG_AUTO": "Provider EPG (auto)"
   },
   "MESSAGES": {
     "CLIPBOARD_NOT_SUPPORTED": "Clipboard not supported.\nYour browser or current context does not allow clipboard access.\nPlease use HTTPS or localhost.",
@@ -3093,7 +3112,10 @@
     },
     "SOURCE_EDITOR": {
       "NO_EXPIRATION_DATE_RETURNED": "No expiration date returned by provider",
-      "URL_USERNAME_AND_PASSWORD_MANDATORY": "Url, Username and Password are mandatory!"
+      "URL_USERNAME_AND_PASSWORD_MANDATORY": "Url, Username and Password are mandatory!",
+      "EPG_SOURCE_NAME_AND_URL_MANDATORY": "Name and URL are mandatory!",
+      "EPG_SOURCE_TEST_OK": "EPG source OK (channels / programmes)",
+      "EPG_SOURCE_TEST_FAILED": "EPG source test failed"
     },
     "TARGET_NOT_EXISTS": "Target does not exist",
     "USER_DELETED": "User successfully deleted",
@@ -3225,7 +3247,8 @@
     "PLUGIN_IMPORT_RELOADING": "Reloading plugins...",
     "PLUGIN_IMPORT_READY_FOR_REVIEW": "Package checked, ready for review",
     "PLUGIN_IMPORT_FINISHED": "Finished",
-    "PLUGIN_APPROVING": "Approving plugin..."
+    "PLUGIN_APPROVING": "Approving plugin...",
+    "EPG_UPDATE_STARTED": "EPG update started"
   },
   "SETUP": {
     "DESC": {
@@ -3313,7 +3336,8 @@
     "PLUGIN_TILE_NONE_OUTPUT": "No output plugin is installed. Install one on the Plugins page.",
     "BRICK_OutputStrm": "STRM",
     "BRICK_OutputXtream": "Xtream",
-    "BRICK_Target": "Target"
+    "BRICK_Target": "Target",
+    "BRICK_EpgSource": "EPG Source"
   },
   "TITLE": {
     "USER_BOUQUET_EDITOR": "Playlist Category Selection"

@@ -1,10 +1,11 @@
 use crate::{
-    app::components::{Card, Chip, NoContent},
+    app::components::{Card, Chip, NoContent, TextButton},
     config_field, config_field_bool, config_field_child, config_field_optional,
+    hooks::use_service_context,
     i18n::use_translation,
 };
-use shared::model::{EpgConfigDto, EpgSmartMatchConfigDto, EpgSourceEntryDto};
-use yew::prelude::*;
+use shared::model::{EpgConfigDto, EpgSmartMatchConfigDto, EpgSourceEntryDto, EpgUpdateRequestDto, InputRefreshPolicy};
+use yew::{platform::spawn_local, prelude::*};
 
 #[derive(Properties, PartialEq, Clone)]
 pub struct EpgConfigViewProps {
@@ -15,6 +16,30 @@ pub struct EpgConfigViewProps {
 #[component]
 pub fn EpgConfigView(props: &EpgConfigViewProps) -> Html {
     let translate = use_translation();
+    let services = use_service_context();
+
+    // Refreshes the shared sources this input links, or every source when it links none.
+    let refresh = |force: bool| {
+        let services = services.clone();
+        let translate = translate.clone();
+        let epg_sources: Vec<String> =
+            props.epg.iter().flat_map(EpgConfigDto::linked_source_names).map(ToString::to_string).collect();
+        Callback::from(move |_| {
+            let request = EpgUpdateRequestDto {
+                epg_sources: epg_sources.clone(),
+                policy: if force { InputRefreshPolicy::FORCE } else { InputRefreshPolicy::REFRESH },
+                ..EpgUpdateRequestDto::default()
+            };
+            let services = services.clone();
+            let translate = translate.clone();
+            spawn_local(async move {
+                match services.playlist.update_epg(&request).await {
+                    Ok(()) => services.toastr.success(translate.t("MESSAGES.EPG_UPDATE_STARTED")),
+                    Err(err) => services.toastr.error(err.to_string()),
+                }
+            });
+        })
+    };
 
     let render_sources = |sources: Option<&Vec<EpgSourceEntryDto>>| {
         let render_empty_sources = || {
@@ -142,6 +167,14 @@ pub fn EpgConfigView(props: &EpgConfigViewProps) -> Html {
 
     html! {
         <div class="tp__epg-config-view tp__config-view-page">
+        if props.epg.is_some() {
+            <div class="tp__form-page__toolbar">
+                <TextButton class="secondary" name="refresh_epg" icon="Refresh"
+                    title={translate.t("LABEL.REFRESH_EPG")} onclick={refresh(false)} />
+                <TextButton class="secondary" name="force_refresh_epg" icon="Refresh"
+                    title={translate.t("LABEL.FORCE_REFRESH_EPG")} onclick={refresh(true)} />
+            </div>
+        }
         {
             if let Some(epg) = &props.epg {
                html! {

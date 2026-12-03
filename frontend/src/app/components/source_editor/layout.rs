@@ -510,7 +510,10 @@ pub fn layout(blocks: &mut [Block], connections: &[Connection]) {
     let mut components = build_connected_components(&input_ids, &target_ids, &maps.adjacency);
     components.sort_by_key(|component| component_sort_key(component, &input_rank, &target_rank));
 
-    let start_x = CANVAS_OFFSET + (max_input_column as f32 + 1.0) * column_stride;
+    // EPG source blocks take the leftmost column; inputs and targets move one column right when there are any.
+    let epg_ids: Vec<BlockId> = blocks.iter().filter(|b| b.block_type.is_epg_source()).map(|b| b.id).collect();
+    let epg_columns = if epg_ids.is_empty() { 0.0 } else { 1.0 };
+    let start_x = CANVAS_OFFSET + (max_input_column as f32 + 1.0 + epg_columns) * column_stride;
     let mut start_y = CANVAS_OFFSET;
 
     for component in components {
@@ -541,11 +544,80 @@ pub fn layout(blocks: &mut [Block], connections: &[Connection]) {
         for input_id in sorted_inputs {
             if let Some(local_y) = component_input_y.get(&input_id) {
                 let column = input_columns.get(&input_id).copied().unwrap_or(0);
-                let x = CANVAS_OFFSET + column as f32 * column_stride;
+                let x = CANVAS_OFFSET + (column as f32 + epg_columns) * column_stride;
                 blocks[input_id as usize - 1].position = (x, start_y + local_y);
             }
         }
 
         start_y += component_height + Y_GAP;
+    }
+
+    place_epg_sources(blocks, connections, &epg_ids, start_y);
+}
+
+/// Puts each EPG source beside the inputs it feeds (at their mean height), keeping the column free of overlaps.
+/// Unconnected sources go below everything else.
+fn place_epg_sources(blocks: &mut [Block], connections: &[Connection], epg_ids: &[BlockId], bottom: f32) {
+    if epg_ids.is_empty() {
+        return;
+    }
+    let mut wanted: Vec<(BlockId, f32)> = epg_ids
+        .iter()
+        .map(|&epg_id| {
+            let ys: Vec<f32> = connections
+                .iter()
+                .filter(|connection| connection.from == epg_id)
+                .filter_map(|connection| blocks.iter().find(|block| block.id == connection.to))
+                .map(|block| block.position.1)
+                .collect();
+            let y = if ys.is_empty() { f32::MAX } else { ys.iter().sum::<f32>() / ys.len() as f32 };
+            (epg_id, y)
+        })
+        .collect();
+    wanted.sort_by(|a, b| a.1.total_cmp(&b.1));
+    let step = INPUT_VERTICAL_STEP_BASE;
+    let mut next_free = CANVAS_OFFSET;
+    let mut unconnected_y = bottom;
+    for (epg_id, y) in wanted {
+        let y = if y == f32::MAX {
+            let placed = unconnected_y;
+            unconnected_y += step;
+            placed
+        } else {
+            y.max(next_free)
+        };
+        next_free = y + step;
+        if let Some(block) = blocks.iter_mut().find(|block| block.id == epg_id) {
+            block.position = (CANVAS_OFFSET, y);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::components::{BlockInstance, BlockType};
+    use shared::model::{ConfigEpgSourceDto, ConfigInputDto, ConfigTargetDto};
+    use std::rc::Rc;
+
+    fn block(id: BlockId, block_type: BlockType) -> Block {
+        let instance = match block_type {
+            BlockType::Target => BlockInstance::Target(Rc::new(ConfigTargetDto::default())),
+            BlockType::EpgSource => BlockInstance::EpgSource(Rc::new(ConfigEpgSourceDto::default())),
+            _ => BlockInstance::Input(Rc::new(ConfigInputDto::default())),
+        };
+        Block { id, block_type, position: (0.0, 0.0), instance }
+    }
+
+    #[test]
+    fn epg_sources_take_the_leftmost_column() {
+        let mut blocks =
+            vec![block(1, BlockType::EpgSource), block(2, BlockType::InputXtream), block(3, BlockType::Target)];
+        let connections = vec![Connection { from: 1, to: 2 }, Connection { from: 2, to: 3 }];
+        layout(&mut blocks, &connections);
+        let x = |id: BlockId| blocks[id as usize - 1].position.0;
+        assert!((x(1) - CANVAS_OFFSET).abs() < f32::EPSILON, "EPG source in column 0");
+        assert!(x(2) > x(1), "inputs move one column right");
+        assert!(x(3) > x(2), "targets stay right of inputs");
     }
 }

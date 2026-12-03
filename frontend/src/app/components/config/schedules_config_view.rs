@@ -78,6 +78,8 @@ pub fn SchedulesConfigView() -> Html {
     let config_view_ctx = use_context::<ConfigViewContext>().expect("ConfigViewContext not found");
     let dialog = use_context::<DialogService>().expect("Dialog service not found");
     let selected_targets = use_state(|| None::<Vec<String>>);
+    // `EpgUpdate` only: the shared EPG sources to refresh; none means all.
+    let selected_epg_sources = use_state(|| None::<Vec<String>>);
     let selected_schedule = use_state(|| None::<String>);
     let selected_type = use_state(|| ScheduleTaskType::PlaylistUpdate);
     let selected_plugin = use_state(|| None::<String>);
@@ -95,6 +97,27 @@ pub fn SchedulesConfigView() -> Html {
             .map(|t| t.name.clone())
             .collect::<Vec<String>>()
     });
+
+    let all_epg_sources = use_memo(config_ctx.config.clone(), move |config| {
+        config
+            .as_ref()
+            .and_then(|c| c.sources.epg_sources.as_ref())
+            .into_iter()
+            .flatten()
+            .map(|source| source.name.to_string())
+            .collect::<Vec<String>>()
+    });
+    let epg_source_options =
+        use_memo(((*selected_epg_sources).clone(), all_epg_sources.clone()), move |(selected, all_epg_sources)| {
+            all_epg_sources
+                .iter()
+                .map(|name| DropDownOption {
+                    id: name.clone(),
+                    label: html! { name.clone() },
+                    selected: selected.as_ref().is_some_and(|names| names.contains(name)),
+                })
+                .collect::<Vec<DropDownOption>>()
+        });
 
     let all_targets_label = translate.t(LABEL_ALL_TARGETS);
     let target_options = use_memo(
@@ -133,6 +156,7 @@ pub fn SchedulesConfigView() -> Html {
         let selected_type = selected_type.clone();
         let selected_plugin = selected_plugin.clone();
         let selected_task = selected_task.clone();
+        let selected_epg_sources = selected_epg_sources.clone();
         let config = config_ctx.config.as_ref().map(|c| c.config.clone());
         use_effect_with((config, *config_view_ctx.edit_mode), move |(cfg, _mode)| {
             if let Some(conf) = cfg {
@@ -144,6 +168,7 @@ pub fn SchedulesConfigView() -> Html {
             editing_index.set(None);
             selected_schedule.set(None);
             selected_targets.set(None);
+            selected_epg_sources.set(None);
             selected_type.set(ScheduleTaskType::PlaylistUpdate);
             selected_plugin.set(None);
             selected_task.set(None);
@@ -210,7 +235,16 @@ pub fn SchedulesConfigView() -> Html {
         })
     };
 
-    let stale_targets = *selected_type == ScheduleTaskType::PlaylistUpdate
+    let handle_epg_source_selection = {
+        let selected_epg_sources = selected_epg_sources.clone();
+        Callback::from(move |(_name, selections): (String, DropDownSelection)| match selections {
+            DropDownSelection::Empty => selected_epg_sources.set(None),
+            DropDownSelection::Single(option) => selected_epg_sources.set(Some(vec![option])),
+            DropDownSelection::Multi(options) => selected_epg_sources.set(Some(options)),
+        })
+    };
+
+    let stale_targets = matches!(*selected_type, ScheduleTaskType::PlaylistUpdate | ScheduleTaskType::EpgUpdate)
         && selected_targets.as_ref().is_some_and(|targets| {
             targets.iter().any(|target| target != ALL_TARGETS_SENTINEL && !all_targets.contains(target))
         });
@@ -223,6 +257,7 @@ pub fn SchedulesConfigView() -> Html {
         let selected_type = selected_type.clone();
         let selected_plugin = selected_plugin.clone();
         let selected_task = selected_task.clone();
+        let selected_epg_sources = selected_epg_sources.clone();
         let editing_index = editing_index.clone();
         Callback::from(move |_| {
             if stale_targets {
@@ -231,10 +266,15 @@ pub fn SchedulesConfigView() -> Html {
             }
             if let Some(schedule) = (*set_selected_schedule).as_ref() {
                 let task_type = *selected_type;
-                let targets = if task_type == ScheduleTaskType::PlaylistUpdate {
+                let targets = if matches!(task_type, ScheduleTaskType::PlaylistUpdate | ScheduleTaskType::EpgUpdate) {
                     (*set_selected_targets).clone().filter(|targets| {
                         !targets.is_empty() && !targets.iter().any(|target| target == ALL_TARGETS_SENTINEL)
                     })
+                } else {
+                    None
+                };
+                let epg_sources = if task_type == ScheduleTaskType::EpgUpdate {
+                    (*selected_epg_sources).clone().filter(|names| !names.is_empty())
                 } else {
                     None
                 };
@@ -255,7 +295,7 @@ pub fn SchedulesConfigView() -> Html {
                             schedule: schedule.clone(),
                             task_type,
                             targets,
-                            epg_sources: None,
+                            epg_sources,
                             plugin,
                             task,
                         };
@@ -335,17 +375,21 @@ pub fn SchedulesConfigView() -> Html {
         let selected_plugin = selected_plugin.clone();
         let selected_task = selected_task.clone();
         let form_state = form_state.clone();
+        let selected_epg_sources = selected_epg_sources.clone();
         Callback::from(move |target_index: usize| {
             if let Some(entry) = form_state.data().schedules.as_ref().and_then(|schedules| schedules.get(target_index))
             {
                 editing_index.set(Some(target_index));
                 selected_schedule.set(Some(entry.schedule.clone()));
                 selected_type.set(entry.task_type);
-                selected_targets.set(if entry.task_type == ScheduleTaskType::PlaylistUpdate {
-                    entry.targets.clone().or_else(|| Some(vec![ALL_TARGETS_SENTINEL.to_string()]))
-                } else {
-                    None
-                });
+                selected_targets.set(
+                    if matches!(entry.task_type, ScheduleTaskType::PlaylistUpdate | ScheduleTaskType::EpgUpdate) {
+                        entry.targets.clone().or_else(|| Some(vec![ALL_TARGETS_SENTINEL.to_string()]))
+                    } else {
+                        None
+                    },
+                );
+                selected_epg_sources.set(entry.epg_sources.clone());
                 if entry.task_type == ScheduleTaskType::PluginTask {
                     selected_plugin.set(entry.plugin.clone());
                     selected_task.set(entry.task.clone());
@@ -358,6 +402,7 @@ pub fn SchedulesConfigView() -> Html {
     };
 
     let handle_cancel_edit = {
+        let selected_epg_sources = selected_epg_sources.clone();
         let editing_index = editing_index.clone();
         let selected_schedule = selected_schedule.clone();
         let selected_targets = selected_targets.clone();
@@ -368,6 +413,7 @@ pub fn SchedulesConfigView() -> Html {
             editing_index.set(None);
             selected_schedule.set(None);
             selected_targets.set(None);
+            selected_epg_sources.set(None);
             selected_type.set(ScheduleTaskType::PlaylistUpdate);
             selected_plugin.set(None);
             selected_task.set(None);
@@ -409,7 +455,7 @@ pub fn SchedulesConfigView() -> Html {
                                         ScheduleTaskType::GeoIpUpdate => "LABEL.GEOIP",
                                         ScheduleTaskType::ImdbRatingsUpdate => "LABEL.IMDB",
                                         ScheduleTaskType::PluginTask => "LABEL.PLUGIN_TASK",
-                                        ScheduleTaskType::EpgUpdate => "LABEL.EPG",
+                                        ScheduleTaskType::EpgUpdate => "LABEL.EPG_UPDATE",
                                     })},
                                     ScheduleColumn::Targets => if entry.task_type == ScheduleTaskType::PluginTask {
                                         let label = match (entry.plugin.as_deref(), entry.task.as_deref()) {
@@ -479,6 +525,11 @@ pub fn SchedulesConfigView() -> Html {
                 label: html! { translate.t("LABEL.IMDB") },
                 selected: *selected_type == ScheduleTaskType::ImdbRatingsUpdate,
             },
+            DropDownOption {
+                id: "EpgUpdate".to_string(),
+                label: html! { translate.t("LABEL.EPG_UPDATE") },
+                selected: *selected_type == ScheduleTaskType::EpgUpdate,
+            },
         ];
         if !plugin_tasks.is_empty() || *selected_type == ScheduleTaskType::PluginTask {
             type_options.push(DropDownOption {
@@ -537,6 +588,7 @@ pub fn SchedulesConfigView() -> Html {
                         "LibraryScan" => set_selected_type.set(ScheduleTaskType::LibraryScan),
                         "GeoIpUpdate" => set_selected_type.set(ScheduleTaskType::GeoIpUpdate),
                         "ImdbRatingsUpdate" => set_selected_type.set(ScheduleTaskType::ImdbRatingsUpdate),
+                        "EpgUpdate" => set_selected_type.set(ScheduleTaskType::EpgUpdate),
                         "PluginTask" => {
                             set_selected_type.set(ScheduleTaskType::PluginTask);
                             if selected_plugin.is_none() {
@@ -612,12 +664,21 @@ pub fn SchedulesConfigView() -> Html {
                       options={types}
                   />
              }})}
-            {html_if!(*selected_type == ScheduleTaskType::PlaylistUpdate, {
+            {html_if!(matches!(*selected_type, ScheduleTaskType::PlaylistUpdate | ScheduleTaskType::EpgUpdate), {
                 config_field_child!(translate.t(LABEL_TARGETS), "SCHEDULES_CONFIG.TARGETS", {
                     html!{ <Select name="target"
                         multi_select={true}
                         on_select={handle_target_selection}
                         options={target_options.clone()}
+                    />
+                }})
+            })}
+            {html_if!(*selected_type == ScheduleTaskType::EpgUpdate && !all_epg_sources.is_empty(), {
+                config_field_child!(translate.t("LABEL.EPG_SOURCES"), "SCHEDULES_CONFIG.EPG_SOURCES", {
+                    html!{ <Select name="schedule_epg_sources"
+                        multi_select={true}
+                        on_select={handle_epg_source_selection.clone()}
+                        options={epg_source_options.clone()}
                     />
                 }})
             })}

@@ -233,6 +233,11 @@ $port-size: 10px;
     background-color: var(--brick-plugin-background-color);
   }
 
+  &-EpgSource {
+    border-color: var(--brick-epg-source-border-color);
+    background-color: var(--brick-epg-source-background-color);
+  }
+
   &-Target {
     border-color: var(--brick-target-border-color);
     background-color: var(--brick-target-background-color);
@@ -363,6 +368,10 @@ $port-size: 10px;
   }
   &-InputPlugin {
     @include brick-handle-input-color(var(--brick-plugin-background-color), var(--brick-plugin-border-color));
+  }
+
+  &-EpgSource {
+    @include brick-handle-input-color(var(--brick-epg-source-background-color), var(--brick-epg-source-border-color));
   }
 
   &-Target {

@@ -1,5 +1,6 @@
 use crate::app::components::{
-    BlockInstance, ConfigInputView, ConfigOutputView, ConfigTargetView, EditMode, PluginInputView, SourceEditorContext,
+    BlockInstance, ConfigEpgSourceView, ConfigInputView, ConfigOutputView, ConfigTargetView, EditMode, PluginInputView,
+    SourceEditorContext,
 };
 use yew::{classes, component, html, use_context, use_effect_with, use_state, Html};
 
@@ -33,6 +34,7 @@ pub fn SourceEditorForm() -> Html {
                         BlockInstance::Input(input) => html! { <ConfigInputView block_id={block.id} input={Some(input.clone())} allow_write={source_editor_ctx.allow_write}></ConfigInputView> },
                         BlockInstance::Target(target) => html! { <ConfigTargetView block_id={block.id} target={Some(target.clone())} allow_write={source_editor_ctx.allow_write}></ConfigTargetView> },
                         BlockInstance::Output(output) => html! { <ConfigOutputView block_id={block.id} output={Some(output.clone())} allow_write={source_editor_ctx.allow_write}></ConfigOutputView> },
+                        BlockInstance::EpgSource(source) => html! { <ConfigEpgSourceView block_id={block.id} source={source.clone()} allow_write={source_editor_ctx.allow_write} /> },
                     }
                 } else {
                     html!{}

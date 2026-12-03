@@ -39,8 +39,9 @@ use shared::{
     model::{
         ConfigInputAliasDto, ConfigInputDto, ConfigInputOptionsDto, ConfigInputStagedDto, ConfigInputUpdateQualityDto,
         ConfigProviderDto, EpgSmartMatchConfigDto, EpgSourceDto, EpgSourceEntryDto, FlussonicHlsCatchup,
-        InputFetchMethod, InputType, MediaServerInputConfigDto, MediaServerLibrarySelector, OnConnectErrorPolicy,
-        PluginSummaryDto, ProviderUrlSelectionPolicy, StagedInputType, StalkerDeviceProfileDto, StalkerInputConfigDto,
+        InputAutoEpgDto, InputFetchMethod, InputType, MediaServerInputConfigDto, MediaServerLibrarySelector,
+        OnConnectErrorPolicy, PluginSummaryDto, ProviderUrlSelectionPolicy, StagedInputType, StalkerDeviceProfileDto,
+        StalkerInputConfigDto,
     },
     utils::{Internable, BATCH_SCHEME_PREFIX},
 };
@@ -505,8 +506,11 @@ pub fn ConfigInputView(props: &ConfigInputViewProps) -> Html {
 
     // State for EPG sources, Aliases, Headers, and Providers
     let epg_sources_state = use_state(Vec::<EpgSourceDto>::new);
-    // Links to top-level `epg_sources`; kept as loaded and written back on save.
+    // Links to top-level `epg_sources`; kept as loaded and written back on save. They are edited by wiring EPG
+    // source blocks to the input in the graph.
     let epg_links_state = use_state(Vec::<EpgSourceEntryDto>::new);
+    // Provider-derived EPG (`epg.auto`), Xtream inputs only.
+    let epg_auto_state = use_state(|| None::<InputAutoEpgDto>);
     let aliases_state = use_state(Vec::<ConfigInputAliasDto>::new);
     let headers_state = use_state(HashMap::<String, String>::new);
     let providers_state = use_state(Vec::<ConfigProviderDto>::new);
@@ -529,6 +533,7 @@ pub fn ConfigInputView(props: &ConfigInputViewProps) -> Html {
         let input_options_state = input_options_state.clone();
         let epg_sources_state = epg_sources_state.clone();
         let epg_links_state = epg_links_state.clone();
+        let epg_auto_state = epg_auto_state.clone();
         let epg_smart_match_state = epg_smart_match_state.clone();
         let aliases_state = aliases_state.clone();
         let headers_state = headers_state.clone();
@@ -571,6 +576,7 @@ pub fn ConfigInputView(props: &ConfigInputViewProps) -> Html {
                         .cloned()
                         .collect(),
                 );
+                epg_auto_state.set(input.epg.as_ref().and_then(|epg| epg.auto.clone()));
 
                 // Load EPG smart match
                 epg_smart_match_state.set(input.epg.as_ref().and_then(|epg| epg.smart_match.clone()));
@@ -608,6 +614,7 @@ pub fn ConfigInputView(props: &ConfigInputViewProps) -> Html {
                 headers_state.set(HashMap::new());
                 epg_sources_state.set(Vec::new());
                 epg_links_state.set(Vec::new());
+                epg_auto_state.set(None);
                 epg_smart_match_state.set(None);
                 aliases_state.set(Vec::new());
                 providers_state.set(Vec::new());
@@ -1256,6 +1263,64 @@ pub fn ConfigInputView(props: &ConfigInputViewProps) -> Html {
                   })
                   }
 
+                  // Shared EPG sources linked by wiring an EPG source block to this input.
+                  { config_field_child!(translate.t("LABEL.LINKED_EPG_SOURCES"), "INPUT_FORM.LINKED_EPG_SOURCES", {
+                      html! {
+                        <div class="tp__form-list">
+                            <div class="tp__form-list__items">
+                            {
+                                for epg_links_state.iter().enumerate().filter_map(|(idx, entry)| entry.as_link().map(|link| (idx, link))).map(|(idx, link)| html! {
+                                    <div class="tp__form-list__item" key={format!("epg-link-{idx}")}>
+                                        <div class="tp__form-list__item-content">
+                                            <span>
+                                                {link.source.to_string()}
+                                                {link.priority.map(|priority| format!(" (priority {priority})")).unwrap_or_default()}
+                                                {link.time_shift.as_ref().map(|shift| format!(" ({shift})")).unwrap_or_default()}
+                                            </span>
+                                        </div>
+                                    </div>
+                                })
+                            }
+                            </div>
+                            if epg_links_state.is_empty() {
+                                <span class="tp__form-field__hint">{translate.t("LABEL.LINKED_EPG_SOURCES_HINT")}</span>
+                            }
+                        </div>
+                      }
+                  })}
+
+                  if input_form_state.form.input_type.is_xtream() {
+                      { config_field_child!(translate.t("LABEL.EPG_AUTO"), "INPUT_FORM.EPG_AUTO", {
+                          let epg_auto = epg_auto_state.clone();
+                          let epg_auto_cache = epg_auto_state.clone();
+                          let auto = (*epg_auto_state).clone();
+                          html! {
+                            <div class="tp__form-list">
+                                <crate::app::components::ToggleSwitch
+                                    value={auto.as_ref().is_some_and(|auto| auto.enabled)}
+                                    readonly={!props.allow_write}
+                                    on_change={Callback::from(move |enabled: bool| {
+                                        epg_auto.set(enabled.then(InputAutoEpgDto::default));
+                                    })}
+                                />
+                                if let Some(auto) = auto.filter(|auto| auto.enabled) {
+                                    <crate::app::components::input::Input
+                                        name="epg_auto_cache_duration"
+                                        label={translate.t("LABEL.CACHE_DURATION")}
+                                        value={auto.cache_duration.clone().unwrap_or_default()}
+                                        readonly={!props.allow_write}
+                                        on_change={Callback::from(move |value: String| {
+                                            let mut next = (*epg_auto_cache).clone().unwrap_or_default();
+                                            next.cache_duration = Some(value).filter(|value| !value.trim().is_empty());
+                                            epg_auto_cache.set(Some(next));
+                                        })}
+                                    />
+                                }
+                            </div>
+                          }
+                      })}
+                  }
+
                   // EPG Smart Match Section
                   { config_field_child!(translate.t(LABEL_EPG_SMART_MATCH), "INPUT_FORM.EPG_SMART_MATCH", {
                       let smart_match = epg_smart_match.clone();
@@ -1329,6 +1394,7 @@ pub fn ConfigInputView(props: &ConfigInputViewProps) -> Html {
         let headers_state = headers_state.clone();
         let epg_sources_state = epg_sources_state.clone();
         let epg_links_state = epg_links_state.clone();
+        let epg_auto_state = epg_auto_state.clone();
         let epg_smart_match_state = epg_smart_match_state.clone();
         let aliases_state = aliases_state.clone();
         let providers_state = providers_state.clone();
@@ -1365,11 +1431,12 @@ pub fn ConfigInputView(props: &ConfigInputViewProps) -> Html {
                 .collect();
             let smart_match = (*epg_smart_match_state).clone();
             let sources_opt = if epg_sources.is_empty() { None } else { Some(epg_sources) };
-            let has_auto = input.epg.as_ref().is_some_and(|epg| epg.auto.is_some());
-            input.epg = if sources_opt.is_some() || smart_match.is_some() || has_auto {
+            let auto = if input.input_type.is_xtream() { (*epg_auto_state).clone() } else { None };
+            input.epg = if sources_opt.is_some() || smart_match.is_some() || auto.is_some() {
                 let mut epg_cfg = input.epg.take().unwrap_or_default();
                 epg_cfg.sources = sources_opt;
                 epg_cfg.smart_match = smart_match;
+                epg_cfg.auto = auto;
                 Some(epg_cfg)
             } else {
                 None

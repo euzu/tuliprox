@@ -2791,7 +2791,26 @@
     "PLUGIN_IMPORT_STEP_VALIDATE": "تحقق",
     "PLUGIN_IMPORT_STEP_COMPILE": "ترجمة",
     "PLUGIN_IMPORT_STEP_INSTALL": "تثبيت",
-    "PLUGIN_IMPORT_STEP_RELOAD": "إعادة تحميل"
+    "PLUGIN_IMPORT_STEP_RELOAD": "إعادة تحميل",
+    "EPG_UPDATE": "تحديث دليل البرامج",
+    "EPG_SOURCE_ICS": "تقويم ICS",
+    "EPG_SOURCE_CHANNEL_ID": "معرّف القناة",
+    "EPG_SOURCE_TIME_SHIFT": "إزاحة الوقت (+س[:دد])",
+    "EPG_SOURCE_PAST_RETENTION": "الاحتفاظ بالبرامج السابقة",
+    "EPG_SOURCE_FUTURE_RETENTION": "الاحتفاظ بالبرامج القادمة",
+    "EPG_SOURCE_QUALITY": "فحص الجودة",
+    "EPG_SOURCE_MIN_CHANNELS": "الحد الأدنى للقنوات",
+    "EPG_SOURCE_MIN_CHANNELS_PERCENT": "الحد الأدنى للقنوات (% من السابق)",
+    "EPG_SOURCE_MIN_PROGRAMMES_PERCENT": "الحد الأدنى للبرامج (% من السابق)",
+    "EPG_SOURCE_REQUIRE_FUTURE_PROGRAMMES": "اشتراط وجود برامج قادمة",
+    "TEST": "اختبار",
+    "REFRESH_NOW": "تحديث الآن",
+    "FORCE_REFRESH": "فرض التحديث",
+    "REFRESH_EPG": "تحديث دليل البرامج",
+    "FORCE_REFRESH_EPG": "فرض تحديث دليل البرامج",
+    "LINKED_EPG_SOURCES": "مصادر دليل البرامج المرتبطة",
+    "LINKED_EPG_SOURCES_HINT": "صِل كتلة مصدر دليل البرامج بهذا الإدخال لربطه.",
+    "EPG_AUTO": "دليل برامج المزود (تلقائي)"
   },
   "MESSAGES": {
     "CLIPBOARD_NOT_SUPPORTED": "الحافظة غير مدعومة.\nمتصفحك أو السياق الحالي لا يسمح بالوصول إلى الحافظة.\nيرجى استخدام HTTPS أو localhost.",
@@ -3085,7 +3104,10 @@
     },
     "SOURCE_EDITOR": {
       "NO_EXPIRATION_DATE_RETURNED": "لم يُرجع المزود تاريخ انتهاء الصلاحية",
-      "URL_USERNAME_AND_PASSWORD_MANDATORY": "URL واسم المستخدم وكلمة المرور مطلوبة!"
+      "URL_USERNAME_AND_PASSWORD_MANDATORY": "URL واسم المستخدم وكلمة المرور مطلوبة!",
+      "EPG_SOURCE_NAME_AND_URL_MANDATORY": "الاسم والرابط إلزاميان!",
+      "EPG_SOURCE_TEST_OK": "مصدر دليل البرامج سليم (القنوات / البرامج)",
+      "EPG_SOURCE_TEST_FAILED": "فشل اختبار مصدر دليل البرامج"
     },
     "TARGET_NOT_EXISTS": "الهدف غير موجود",
     "USER_DELETED": "تم حذف المستخدم بنجاح",
@@ -3217,7 +3239,8 @@
     "PLUGIN_IMPORT_RELOADING": "جارٍ إعادة تحميل الإضافات...",
     "PLUGIN_IMPORT_READY_FOR_REVIEW": "تم فحص الحزمة، جاهزة للمراجعة",
     "PLUGIN_IMPORT_FINISHED": "انتهى",
-    "PLUGIN_APPROVING": "جارٍ اعتماد الإضافة..."
+    "PLUGIN_APPROVING": "جارٍ اعتماد الإضافة...",
+    "EPG_UPDATE_STARTED": "بدأ تحديث دليل البرامج"
   },
   "SETUP": {
     "DESC": {
@@ -3305,7 +3328,8 @@
     "PLUGIN_TILE_NONE_OUTPUT": "لا توجد إضافة مخرجات مثبتة. ثبّت واحدة من صفحة الإضافات.",
     "BRICK_OutputStrm": "STRM",
     "BRICK_OutputXtream": "Xtream",
-    "BRICK_Target": "هدف"
+    "BRICK_Target": "هدف",
+    "BRICK_EpgSource": "مصدر دليل البرامج"
   },
   "TITLE": {
     "USER_BOUQUET_EDITOR": "اختيار فئة قائمة التشغيل"

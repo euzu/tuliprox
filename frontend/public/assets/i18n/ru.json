@@ -2791,7 +2791,26 @@
     "PLUGIN_IMPORT_STEP_VALIDATE": "Проверка",
     "PLUGIN_IMPORT_STEP_COMPILE": "Компиляция",
     "PLUGIN_IMPORT_STEP_INSTALL": "Установка",
-    "PLUGIN_IMPORT_STEP_RELOAD": "Перезагрузка"
+    "PLUGIN_IMPORT_STEP_RELOAD": "Перезагрузка",
+    "EPG_UPDATE": "Обновление EPG",
+    "EPG_SOURCE_ICS": "Календарь ICS",
+    "EPG_SOURCE_CHANNEL_ID": "ID канала",
+    "EPG_SOURCE_TIME_SHIFT": "Сдвиг времени (+ч[:мм])",
+    "EPG_SOURCE_PAST_RETENTION": "Хранить прошедшие передачи",
+    "EPG_SOURCE_FUTURE_RETENTION": "Хранить будущие передачи",
+    "EPG_SOURCE_QUALITY": "Контроль качества",
+    "EPG_SOURCE_MIN_CHANNELS": "Минимум каналов",
+    "EPG_SOURCE_MIN_CHANNELS_PERCENT": "Минимум каналов (% от прошлого)",
+    "EPG_SOURCE_MIN_PROGRAMMES_PERCENT": "Минимум передач (% от прошлого)",
+    "EPG_SOURCE_REQUIRE_FUTURE_PROGRAMMES": "Требовать будущие передачи",
+    "TEST": "Проверить",
+    "REFRESH_NOW": "Обновить сейчас",
+    "FORCE_REFRESH": "Принудительно обновить",
+    "REFRESH_EPG": "Обновить EPG",
+    "FORCE_REFRESH_EPG": "Принудительно обновить EPG",
+    "LINKED_EPG_SOURCES": "Связанные источники EPG",
+    "LINKED_EPG_SOURCES_HINT": "Соедините блок источника EPG с этим входом, чтобы связать его.",
+    "EPG_AUTO": "EPG провайдера (авто)"
   },
   "MESSAGES": {
     "CLIPBOARD_NOT_SUPPORTED": "Буфер обмена не поддерживается.\nВаш браузер или текущий контекст не позволяют доступ к буферу обмена.\nПожалуйста, используйте HTTPS или localhost.",
@@ -3085,7 +3104,10 @@
     },
     "SOURCE_EDITOR": {
       "NO_EXPIRATION_DATE_RETURNED": "Провайдер не вернул дату истечения срока действия",
-      "URL_USERNAME_AND_PASSWORD_MANDATORY": "URL, имя пользователя и пароль обязательны!"
+      "URL_USERNAME_AND_PASSWORD_MANDATORY": "URL, имя пользователя и пароль обязательны!",
+      "EPG_SOURCE_NAME_AND_URL_MANDATORY": "Имя и URL обязательны!",
+      "EPG_SOURCE_TEST_OK": "Источник EPG в порядке (каналы / передачи)",
+      "EPG_SOURCE_TEST_FAILED": "Проверка источника EPG не удалась"
     },
     "TARGET_NOT_EXISTS": "Цель не существует",
     "USER_DELETED": "Пользователь успешно удален",
@@ -3217,7 +3239,8 @@
     "PLUGIN_IMPORT_RELOADING": "Перезагрузка плагинов...",
     "PLUGIN_IMPORT_READY_FOR_REVIEW": "Пакет проверен, ожидает подтверждения",
     "PLUGIN_IMPORT_FINISHED": "Завершено",
-    "PLUGIN_APPROVING": "Одобрение плагина..."
+    "PLUGIN_APPROVING": "Одобрение плагина...",
+    "EPG_UPDATE_STARTED": "Обновление EPG запущено"
   },
   "SETUP": {
     "DESC": {
@@ -3305,7 +3328,8 @@
     "PLUGIN_TILE_NONE_OUTPUT": "Не установлен ни один плагин вывода. Установите его на странице «Плагины».",
     "BRICK_OutputStrm": "STRM",
     "BRICK_OutputXtream": "Xtream",
-    "BRICK_Target": "Цель"
+    "BRICK_Target": "Цель",
+    "BRICK_EpgSource": "Источник EPG"
   },
   "TITLE": {
     "USER_BOUQUET_EDITOR": "Выбор категории плейлиста"

@@ -2791,7 +2791,26 @@
     "PLUGIN_IMPORT_STEP_VALIDATE": "Validar",
     "PLUGIN_IMPORT_STEP_COMPILE": "Compilar",
     "PLUGIN_IMPORT_STEP_INSTALL": "Instalar",
-    "PLUGIN_IMPORT_STEP_RELOAD": "Recargar"
+    "PLUGIN_IMPORT_STEP_RELOAD": "Recargar",
+    "EPG_UPDATE": "Actualización de EPG",
+    "EPG_SOURCE_ICS": "Calendario ICS",
+    "EPG_SOURCE_CHANNEL_ID": "ID de canal",
+    "EPG_SOURCE_TIME_SHIFT": "Desfase horario (+h[:mm])",
+    "EPG_SOURCE_PAST_RETENTION": "Conservar programas pasados",
+    "EPG_SOURCE_FUTURE_RETENTION": "Conservar programas futuros",
+    "EPG_SOURCE_QUALITY": "Control de calidad",
+    "EPG_SOURCE_MIN_CHANNELS": "Mínimo de canales",
+    "EPG_SOURCE_MIN_CHANNELS_PERCENT": "Mínimo de canales (% del anterior)",
+    "EPG_SOURCE_MIN_PROGRAMMES_PERCENT": "Mínimo de programas (% del anterior)",
+    "EPG_SOURCE_REQUIRE_FUTURE_PROGRAMMES": "Exigir programas próximos",
+    "TEST": "Probar",
+    "REFRESH_NOW": "Actualizar ahora",
+    "FORCE_REFRESH": "Forzar actualización",
+    "REFRESH_EPG": "Actualizar EPG",
+    "FORCE_REFRESH_EPG": "Forzar actualización de EPG",
+    "LINKED_EPG_SOURCES": "Fuentes EPG vinculadas",
+    "LINKED_EPG_SOURCES_HINT": "Conecta un bloque de fuente EPG a esta entrada para vincularlo.",
+    "EPG_AUTO": "EPG del proveedor (auto)"
   },
   "MESSAGES": {
     "CLIPBOARD_NOT_SUPPORTED": "Portapapeles no compatible.\nSu navegador o el contexto actual no permite el acceso al portapapeles.\nUtilice HTTPS o localhost.",
@@ -3085,7 +3104,10 @@
     },
     "SOURCE_EDITOR": {
       "NO_EXPIRATION_DATE_RETURNED": "El proveedor no devolvió ninguna fecha de expiración",
-      "URL_USERNAME_AND_PASSWORD_MANDATORY": "¡La URL, el nombre de usuario y la contraseña son obligatorios!"
+      "URL_USERNAME_AND_PASSWORD_MANDATORY": "¡La URL, el nombre de usuario y la contraseña son obligatorios!",
+      "EPG_SOURCE_NAME_AND_URL_MANDATORY": "¡El nombre y la URL son obligatorios!",
+      "EPG_SOURCE_TEST_OK": "Fuente EPG correcta (canales / programas)",
+      "EPG_SOURCE_TEST_FAILED": "La prueba de la fuente EPG falló"
     },
     "TARGET_NOT_EXISTS": "El destino no existe",
     "USER_DELETED": "Usuario eliminado correctamente",
@@ -3217,7 +3239,8 @@
     "PLUGIN_IMPORT_RELOADING": "Recargando complementos...",
     "PLUGIN_IMPORT_READY_FOR_REVIEW": "Paquete verificado, listo para revisar",
     "PLUGIN_IMPORT_FINISHED": "Finalizado",
-    "PLUGIN_APPROVING": "Aprobando complemento..."
+    "PLUGIN_APPROVING": "Aprobando complemento...",
+    "EPG_UPDATE_STARTED": "Actualización de EPG iniciada"
   },
   "SETUP": {
     "DESC": {
@@ -3305,7 +3328,8 @@
     "PLUGIN_TILE_NONE_OUTPUT": "No hay ningún plugin de salida instalado. Instala uno en la página Plugins.",
     "BRICK_OutputStrm": "STRM",
     "BRICK_OutputXtream": "Xtream",
-    "BRICK_Target": "Destino"
+    "BRICK_Target": "Destino",
+    "BRICK_EpgSource": "Fuente EPG"
   },
   "TITLE": {
     "USER_BOUQUET_EDITOR": "Selección de categorías de la lista de reproducción"

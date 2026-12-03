@@ -2799,7 +2799,26 @@
     "PLUGIN_IMPORT_STEP_VALIDATE": "Doğrula",
     "PLUGIN_IMPORT_STEP_COMPILE": "Derle",
     "PLUGIN_IMPORT_STEP_INSTALL": "Kur",
-    "PLUGIN_IMPORT_STEP_RELOAD": "Yeniden yükle"
+    "PLUGIN_IMPORT_STEP_RELOAD": "Yeniden yükle",
+    "EPG_UPDATE": "EPG güncellemesi",
+    "EPG_SOURCE_ICS": "ICS takvimi",
+    "EPG_SOURCE_CHANNEL_ID": "Kanal kimliği",
+    "EPG_SOURCE_TIME_SHIFT": "Zaman kaydırma (+s[:dd])",
+    "EPG_SOURCE_PAST_RETENTION": "Geçmiş programları sakla",
+    "EPG_SOURCE_FUTURE_RETENTION": "Gelecek programları sakla",
+    "EPG_SOURCE_QUALITY": "Kalite kontrolü",
+    "EPG_SOURCE_MIN_CHANNELS": "En az kanal",
+    "EPG_SOURCE_MIN_CHANNELS_PERCENT": "En az kanal (son durumun %'si)",
+    "EPG_SOURCE_MIN_PROGRAMMES_PERCENT": "En az program (son durumun %'si)",
+    "EPG_SOURCE_REQUIRE_FUTURE_PROGRAMMES": "Yaklaşan programlar gerekli",
+    "TEST": "Test et",
+    "REFRESH_NOW": "Şimdi yenile",
+    "FORCE_REFRESH": "Yenilemeyi zorla",
+    "REFRESH_EPG": "EPG'yi yenile",
+    "FORCE_REFRESH_EPG": "EPG yenilemesini zorla",
+    "LINKED_EPG_SOURCES": "Bağlı EPG kaynakları",
+    "LINKED_EPG_SOURCES_HINT": "Bağlamak için bir EPG kaynak bloğunu bu girişe bağlayın.",
+    "EPG_AUTO": "Sağlayıcı EPG'si (otomatik)"
   },
   "MESSAGES": {
     "CLIPBOARD_NOT_SUPPORTED": "Clipboard not supported.\nYour browser or current context does not allow clipboard access.\nPlease use HTTPS or localhost.",
@@ -3093,7 +3112,10 @@
     },
     "SOURCE_EDITOR": {
       "NO_EXPIRATION_DATE_RETURNED": "No expiration date returned by provider",
-      "URL_USERNAME_AND_PASSWORD_MANDATORY": "Url, Username and Password are mandatory!"
+      "URL_USERNAME_AND_PASSWORD_MANDATORY": "Url, Username and Password are mandatory!",
+      "EPG_SOURCE_NAME_AND_URL_MANDATORY": "Ad ve URL zorunludur!",
+      "EPG_SOURCE_TEST_OK": "EPG kaynağı uygun (kanallar / programlar)",
+      "EPG_SOURCE_TEST_FAILED": "EPG kaynağı testi başarısız"
     },
     "TARGET_NOT_EXISTS": "Target does not exist",
     "USER_DELETED": "User successfully deleted",
@@ -3225,7 +3247,8 @@
     "PLUGIN_IMPORT_RELOADING": "Eklentiler yeniden yükleniyor...",
     "PLUGIN_IMPORT_READY_FOR_REVIEW": "Paket kontrol edildi, incelemeye hazır",
     "PLUGIN_IMPORT_FINISHED": "Tamamlandı",
-    "PLUGIN_APPROVING": "Eklenti onaylanıyor..."
+    "PLUGIN_APPROVING": "Eklenti onaylanıyor...",
+    "EPG_UPDATE_STARTED": "EPG güncellemesi başlatıldı"
   },
   "SETUP": {
     "DESC": {
@@ -3313,7 +3336,8 @@
     "PLUGIN_TILE_NONE_OUTPUT": "Yüklü çıktı eklentisi yok. Eklentiler sayfasından bir tane yükleyin.",
     "BRICK_OutputStrm": "STRM",
     "BRICK_OutputXtream": "Xtream",
-    "BRICK_Target": "Target"
+    "BRICK_Target": "Target",
+    "BRICK_EpgSource": "EPG Kaynağı"
   },
   "TITLE": {
     "USER_BOUQUET_EDITOR": "Playlist Category Selection"

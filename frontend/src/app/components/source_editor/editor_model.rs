@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use shared::model::{ConfigInputDto, ConfigTargetDto, InputType, TargetOutputDto};
+use shared::model::{ConfigEpgSourceDto, ConfigInputDto, ConfigTargetDto, InputType, TargetOutputDto};
 use std::{fmt, rc::Rc};
 use yew::{Callback, UseStateHandle};
 
@@ -28,6 +28,8 @@ pub enum BlockType {
     /// A `type: plugin` output: `TargetOutputDto::Plugin`, bound to an installed
     /// plugin that renders it.
     OutputPlugin,
+    /// A reusable top-level `epg_sources` entry, wired to the inputs that use it.
+    EpgSource,
 }
 
 // Define string constants
@@ -49,6 +51,7 @@ impl BlockType {
     pub const OUTPUT_HDHOMERUN: &'static str = "OutputHdHomeRun";
     pub const OUTPUT_STRM: &'static str = "OutputStrm";
     pub const OUTPUT_PLUGIN: &'static str = "OutputPlugin";
+    pub const EPG_SOURCE: &'static str = "EpgSource";
 
     pub fn is_input(&self) -> bool {
         matches!(
@@ -74,14 +77,24 @@ impl BlockType {
 
     pub fn is_chainable_input(&self) -> bool { matches!(self, Self::InputM3u | Self::InputXtream) }
 
+    pub fn is_epg_source(&self) -> bool { matches!(self, Self::EpgSource) }
+
+    /// Inputs that can take EPG sources. Media-server, library and staged inputs cannot: the config rejects or
+    /// ignores EPG on them.
+    pub fn accepts_epg(&self) -> bool {
+        matches!(self, Self::InputXtream | Self::InputM3u | Self::InputStalker | Self::InputPlugin)
+    }
+
     /// A `type: plugin` input or output: the block names the plugin it runs on.
     pub fn is_plugin(&self) -> bool { matches!(self, Self::InputPlugin | Self::OutputPlugin) }
 
     /// Left port — block can receive a connection.
-    pub fn has_input_port(&self) -> bool { self.is_target() || self.is_output() || self.is_chainable_input() }
+    pub fn has_input_port(&self) -> bool {
+        self.is_target() || self.is_output() || self.is_chainable_input() || self.accepts_epg()
+    }
 
     /// Right port — block can be the source of a connection.
-    pub fn has_output_port(&self) -> bool { self.is_target() || self.is_input() }
+    pub fn has_output_port(&self) -> bool { self.is_target() || self.is_input() || self.is_epg_source() }
 }
 
 // Convert from String to BlockType
@@ -105,6 +118,7 @@ impl From<&str> for BlockType {
             BlockType::OUTPUT_HDHOMERUN => BlockType::OutputHdHomeRun,
             BlockType::OUTPUT_STRM => BlockType::OutputStrm,
             BlockType::OUTPUT_PLUGIN => BlockType::OutputPlugin,
+            BlockType::EPG_SOURCE => BlockType::EpgSource,
             _ => BlockType::Target, // fallback
         }
     }
@@ -145,6 +159,7 @@ impl fmt::Display for BlockType {
             BlockType::OutputHdHomeRun => Self::OUTPUT_HDHOMERUN,
             BlockType::OutputStrm => Self::OUTPUT_STRM,
             BlockType::OutputPlugin => Self::OUTPUT_PLUGIN,
+            BlockType::EpgSource => Self::EPG_SOURCE,
         };
         write!(f, "{s}")
     }
@@ -253,6 +268,7 @@ pub enum BlockInstance {
     Input(Rc<ConfigInputDto>),
     Target(Rc<ConfigTargetDto>),
     Output(Rc<TargetOutputDto>),
+    EpgSource(Rc<ConfigEpgSourceDto>),
 }
 
 #[derive(Clone, PartialEq)]
@@ -323,6 +339,22 @@ mod tests {
         assert_eq!(BlockType::from("InputJellyfin"), BlockType::InputMediaServer);
         assert_eq!(BlockType::from("InputSilo"), BlockType::InputMediaServer);
         assert_eq!(BlockType::from("InputPlex"), BlockType::InputMediaServer);
+    }
+
+    #[test]
+    fn epg_source_ports_and_drag_payload() {
+        assert!(BlockType::EpgSource.has_output_port());
+        assert!(!BlockType::EpgSource.has_input_port());
+        assert!(!BlockType::EpgSource.is_input());
+        for epg_input in [BlockType::InputXtream, BlockType::InputM3u, BlockType::InputStalker, BlockType::InputPlugin]
+        {
+            assert!(epg_input.accepts_epg() && epg_input.has_input_port(), "{epg_input}");
+        }
+        for no_epg in [BlockType::InputMediaServer, BlockType::InputLibrary, BlockType::InputStaged] {
+            assert!(!no_epg.accepts_epg(), "{no_epg}");
+        }
+        let spec = BlockSpec::of(BlockType::EpgSource);
+        assert_eq!(BlockSpec::from_drag_data(&spec.to_drag_data()), spec);
     }
 
     #[test]

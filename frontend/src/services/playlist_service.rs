@@ -101,6 +101,9 @@ pub struct PlaylistService {
     overrides_orphans_path: String,
     group_order_path: String,
     imdb_update_api_path: String,
+    epg_update_path: String,
+    epg_source_test_path: String,
+    source_status_path: String,
 }
 impl Default for PlaylistService {
     fn default() -> Self { Self::new() }
@@ -133,6 +136,9 @@ impl PlaylistService {
             overrides_orphans_path: api("overrides/orphans"),
             group_order_path: api(GROUP_ORDER_ENDPOINT),
             imdb_update_api_path: concat_path_leading_slash(base_href, "api/v1/imdb/update"),
+            epg_update_path: concat_path_leading_slash(base_href, "api/v1/epg/update"),
+            epg_source_test_path: concat_path_leading_slash(base_href, "api/v1/epg/source/test"),
+            source_status_path: api("source_status"),
         }
     }
     pub async fn update_targets(&self, targets: &[&str]) -> bool {
@@ -183,6 +189,24 @@ impl PlaylistService {
 
     pub async fn update_imdb_ratings(&self) -> Result<Option<shared::model::ImdbUpdateResponseDto>, Error> {
         request_get(&self.imdb_update_api_path, None, None).await
+    }
+
+    /// Starts a standalone EPG refresh; the outcome arrives as an `EpgUpdate` event.
+    pub async fn update_epg(&self, request: &shared::model::EpgUpdateRequestDto) -> Result<(), Error> {
+        request_post::<_, serde_json::Value>(&self.epg_update_path, request, None, None).await.map(|_| ())
+    }
+
+    /// Fetches a candidate EPG source into a throwaway store on the server and reports what it holds.
+    pub async fn test_epg_source(
+        &self,
+        request: &shared::model::EpgSourceTestRequestDto,
+    ) -> Result<Option<shared::model::EpgSourceTestResultDto>, Error> {
+        request_post(&self.epg_source_test_path, request, None, None).await
+    }
+
+    /// Health of every input and shared EPG source, for the source editor.
+    pub async fn get_source_status(&self) -> Result<Option<shared::model::SourceEditorHealthMapDto>, Error> {
+        request_get(&self.source_status_path, None, None).await
     }
 
     pub async fn get_target_analytics(&self) -> Result<super::ResponseMeta<TargetAnalyticsResponseDto>, Error> {

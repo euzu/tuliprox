@@ -171,6 +171,7 @@ pub fn BlockView(props: &BlockProps) -> Html {
             }),
             BlockInstance::Target(dto) => (dto.name.clone(), true, false),
             BlockInstance::Output(_output) => (type_label.clone(), false, false),
+            BlockInstance::EpgSource(dto) => (dto.name.to_string(), true, false),
         };
         if dto_title.is_empty() {
             (type_label.clone(), false, is_batch)
