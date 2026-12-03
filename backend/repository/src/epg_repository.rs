@@ -358,6 +358,41 @@ async fn map_epg_channels_by_storage_key<T: Send + 'static>(
     .map_err(|e| TuliproxError::RepositoryEpg(format!("epg query task panicked: {e}")))?
 }
 
+/// Outcome of a guide-only target commit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetEpgCommit {
+    /// The guide of every EPG-capable output was replaced.
+    Committed,
+    /// A playlist publication happened after `expected_generation` was read; nothing was written.
+    Stale { current_generation: u64 },
+}
+
+/// Replaces only the guide (`epg.db` + group index) of every EPG-capable output of `target`.
+///
+/// Used by standalone EPG updates. Runs under the target commit lock and only when the target's publication
+/// generation still equals `expected_generation`, so a guide built from channels a newer playlist publication
+/// has replaced is never committed. `playlist` is the target's persisted live view, used for channel titles,
+/// ordering, the group index and catchup projection.
+pub async fn persist_target_epg_only(
+    cfg: &Config,
+    file_locks: &FileLockManager,
+    target: &ConfigTarget,
+    epg: &Epg,
+    playlist: &[PlaylistGroup],
+    expected_generation: u64,
+) -> Result<TargetEpgCommit, TuliproxError> {
+    let target_path = crate::ensure_target_storage_path(cfg, &target.name).await?;
+    let _commit_lock = crate::target_publication::acquire_target_commit_lock(file_locks, &target_path).await;
+    let current_generation = crate::target_publication::read_target_publication_generation(&target_path);
+    if current_generation != expected_generation {
+        return Ok(TargetEpgCommit::Stale { current_generation });
+    }
+    for output in &target.output {
+        epg_write_for_target(cfg, file_locks, target, &target_path, Some(epg), output, Some(playlist)).await?;
+    }
+    Ok(TargetEpgCommit::Committed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

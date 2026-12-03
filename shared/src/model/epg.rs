@@ -203,6 +203,9 @@ pub struct EpgProgramme {
 impl EpgProgramme {
     // the channel_id is only available when read from xml file, reading from db do not return any epg_id
     pub fn get_transient_channel_id(&self) -> &Arc<str> { &self.channel }
+
+    /// Restores the channel id of a programme read back from a store, where it is not serialised.
+    pub fn set_transient_channel_id(&mut self, channel: Arc<str>) { self.channel = channel; }
 }
 
 impl EpgProgramme {

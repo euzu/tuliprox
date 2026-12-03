@@ -161,6 +161,7 @@ where
     let (app_config, target, playlist_state) = (Arc::clone(app_config), target.clone(), playlist_state.cloned());
     match deadline
         .publish_ordinary(move |publication| async move {
+            let _commit_lock = locked.as_ref().ok().map(|locked| Arc::clone(&locked.commit_lock));
             let _mapping_lock = locked.as_ref().ok().map(|locked| Arc::clone(&locked.mapping_lock));
             let mut result = match locked {
                 Ok(locked) => {
@@ -315,6 +316,8 @@ fn build_failover_group_records(
 struct LockedTargetPublication {
     config: Arc<Config>,
     path: PathBuf,
+    /// Held for the whole publication; taken before the mapping lock (see `target_publication`).
+    commit_lock: Arc<FileWriteGuard>,
     mapping: TargetIdMapping,
     mapping_lock: Arc<FileWriteGuard>,
     replacement: Option<TargetReplacement>,
@@ -327,6 +330,12 @@ async fn lock_target_for_publication(
 ) -> Result<LockedTargetPublication, TuliproxError> {
     let config = app_config.config.load_full();
     let path = ensure_target_storage_path(&config, &target.name).await?;
+    let commit_lock = crate::target_publication::acquire_target_commit_lock(&app_config.file_locks, &path).await;
+    // Bumped before anything is written: a concurrent EPG update that snapshotted the old generation must not
+    // commit a guide built from the channels this publication replaces, even if the publication fails midway.
+    if let Err(err) = crate::target_publication::bump_target_publication_generation(&path) {
+        warn!("Failed to advance the publication generation of target {}: {err}", target.name);
+    }
     let (mapping, mapping_lock, replacement) = if replace_target_contents {
         let (mapping, lock, replacement) = TargetReplacement::stage_mapping(app_config, &path, target).await?;
         (mapping, lock, Some(replacement))
@@ -334,7 +343,14 @@ async fn lock_target_for_publication(
         let (mapping, lock) = get_target_id_mapping(app_config, &path, target.use_memory_cache).await?;
         (mapping, lock, None)
     };
-    Ok(LockedTargetPublication { config, path, mapping, mapping_lock: Arc::new(mapping_lock), replacement })
+    Ok(LockedTargetPublication {
+        config,
+        path,
+        commit_lock: Arc::new(commit_lock),
+        mapping,
+        mapping_lock: Arc::new(mapping_lock),
+        replacement,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -393,6 +409,7 @@ async fn persist_locked_playlist_views(
     let LockedTargetPublication {
         config,
         path: target_path,
+        commit_lock: _commit_lock,
         mapping: mut target_id_mapping,
         mapping_lock: file_lock,
         replacement,

@@ -1,6 +1,7 @@
 mod error_macros;
 mod storage;
 mod target_id_mapping;
+pub mod target_publication;
 #[cfg(test)]
 pub(crate) mod test_config;
 // A B+Tree-backed IPv4 lookup and a CLI dumper for the repository's databases.
@@ -12,6 +13,7 @@ mod db_cli;
 mod db_viewer;
 mod epg_group_index;
 mod epg_repository;
+pub mod epg_store;
 pub mod failover_group_repository;
 mod failover_repository;
 mod geoip;
