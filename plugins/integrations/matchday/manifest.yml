@@ -8,12 +8,12 @@ category: automation
 author: tuliprox
 homepage: https://github.com/euzu/tuliprox/tree/develop/plugins/integrations/matchday
 description: >
-  Sports channel management: league schedules from ESPN and OpenLigaDB, streams matched to events,
+  Sports channel management: league schedules from ESPN, OpenLigaDB and Jolpica-F1, streams matched to events,
   numbered event channels with guide programmes.
   A port of Teamarr (https://github.com/Pharaoh-Labs/teamarr), licensed AGPL-3.0-only.
 
 capabilities:
-  network: true         # the ESPN and OpenLigaDB APIs
+  network: true         # the ESPN, OpenLigaDB and Jolpica-F1 APIs
   storage: true         # the KV cache, inventory, match results and plans
   playlist_write: true  # managed channels and the playlist-update request
   image_cache: true     # logos served from this server's resource cache

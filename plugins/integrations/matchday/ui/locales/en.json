@@ -128,6 +128,8 @@
   "settings.espn_base_url.description": "Base URL of the ESPN site API. Change it to go through a proxy or a test server.",
   "settings.openligadb_base_url.title": "OpenLigaDB base URL",
   "settings.openligadb_base_url.description": "Base URL of the OpenLigaDB REST API. Change it to go through a proxy or a test server.",
+  "settings.jolpica_base_url.title": "Jolpica-F1 base URL",
+  "settings.jolpica_base_url.description": "Base URL of the Jolpica-F1 Ergast-compatible API. Change it to go through a proxy or a test server.",
   "settings.sources.title": "Sources",
   "settings.sources.description": "Tuliprox inputs to scan for event streams. A source names the input and the provider groups to read; the filters narrow the scan.",
   "settings.sources.items.input.title": "Input",

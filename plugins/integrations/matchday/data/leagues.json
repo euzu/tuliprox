@@ -1125,6 +1125,18 @@
   "gracenote_category": "Formula 1 Racing"
  },
  {
+  "league_code": "f1-jolpica",
+  "provider": "jolpica",
+  "provider_league_id": "f1",
+  "display_name": "Formula 1 (Jolpica)",
+  "sport": "racing",
+  "logo_url": "https://a.espncdn.com/i/teamlogos/leagues/500/f1.png",
+  "league_alias": "F1",
+  "league_id": "f1",
+  "event_type": "event",
+  "gracenote_category": "Formula 1 Racing"
+ },
+ {
   "league_code": "indycar",
   "provider_league_id": "racing/irl",
   "display_name": "IndyCar Series",

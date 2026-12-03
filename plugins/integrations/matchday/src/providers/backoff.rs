@@ -60,6 +60,10 @@ impl Gate {
     /// per-league access rules, so a single 403 starts the wait).
     pub const OPENLIGADB: Self = Self { key: "openligadb:backoff", label: "openligadb", forbidden_streak_limit: 1 };
 
+    /// The wait shared by every Jolpica-F1 endpoint (one shared API host, so a
+    /// single 403 starts the wait).
+    pub const JOLPICA: Self = Self { key: "jolpica:backoff", label: "jolpica", forbidden_streak_limit: 1 };
+
     /// A gate stored under `key` and named `label` in log messages.
     #[must_use]
     pub const fn new(key: &'static str, label: &'static str) -> Self {
@@ -238,12 +242,18 @@ mod tests {
         assert_eq!(Gate::ESPN.label(), "espn");
         assert_eq!(Gate::ESPN.forbidden_limit(), 3);
         assert_eq!(Gate::OPENLIGADB.forbidden_limit(), 1);
+        assert_eq!(Gate::JOLPICA.key(), "jolpica:backoff");
+        assert_eq!(Gate::JOLPICA.label(), "jolpica");
+        assert_eq!(Gate::JOLPICA.forbidden_limit(), 1);
         assert_eq!(Gate::ESPN.start(NOW, None), NOW + FIRST_WAIT_SECS);
         assert_eq!(Gate::ESPN.active(NOW), Some(NOW + FIRST_WAIT_SECS));
         assert_eq!(other.active(NOW), None, "an espn wait never blocks another provider");
+        assert_eq!(Gate::JOLPICA.active(NOW), None, "an espn wait never blocks jolpica");
 
         assert_eq!(other.record_forbidden("bl3", NOW, None), None);
         Gate::ESPN.reset();
         assert_eq!(other.load().forbidden_routes, ["bl3"], "resetting espn leaves another provider untouched");
+        assert_eq!(Gate::JOLPICA.record_forbidden("2026/races.json", NOW, None), Some(NOW + FIRST_WAIT_SECS));
+        assert_eq!(other.active(NOW), None, "a jolpica wait never blocks openligadb");
     }
 }

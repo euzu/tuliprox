@@ -12,8 +12,11 @@
 //! placeholder competitor: the event itself.
 
 use crate::{
-    model::{Event, RacingResult, RacingSession, Team},
-    providers::espn::{parse, PROVIDER},
+    model::{Event, RacingResult, RacingSession},
+    providers::{
+        espn::{parse, PROVIDER},
+        placeholder_team,
+    },
     time,
 };
 use serde_json::Value;
@@ -60,7 +63,7 @@ pub fn racing_event(payload: &Value, league: &str, sport: &str) -> Option<Event>
     let start_unix = parse::non_empty(payload, "date").and_then(|date| time::rfc3339_unix(&date))?;
     let name = parse::text(payload, "name");
     let short_name = parse::non_empty(payload, "shortName").unwrap_or_else(|| name.clone());
-    let placeholder = placeholder_team(&format!("event_{id}"), &name, &short_name, league, sport);
+    let placeholder = placeholder_team(&format!("event_{id}"), PROVIDER, &name, &short_name, league, sport);
     let circuit_name = payload.get("circuit").and_then(|circuit| parse::non_empty(circuit, "fullName"));
     let mut sessions: Vec<RacingSession> = payload
         .get("competitions")
@@ -169,7 +172,7 @@ pub fn tournament_event(payload: &Value, league: &str, sport: &str) -> Option<Ev
     let start_unix = parse::non_empty(payload, "date").and_then(|date| time::rfc3339_unix(&date))?;
     let name = parse::text(payload, "name");
     let short_name = parse::non_empty(payload, "shortName").unwrap_or_else(|| name.clone());
-    let placeholder = placeholder_team(&format!("tournament_{id}"), &name, &short_name, league, sport);
+    let placeholder = placeholder_team(&format!("tournament_{id}"), PROVIDER, &name, &short_name, league, sport);
 
     Some(Event {
         id,
@@ -184,31 +187,6 @@ pub fn tournament_event(payload: &Value, league: &str, sport: &str) -> Option<Ev
         venue: parse::venue(payload.pointer("/competitions/0/venue")),
         ..Event::default()
     })
-}
-
-/// The placeholder competitor that stands for the event itself.
-fn placeholder_team(id: &str, name: &str, short_name: &str, league: &str, sport: &str) -> Team {
-    Team {
-        id: id.to_string(),
-        provider: PROVIDER.to_string(),
-        name: name.to_string(),
-        short_name: short_name.chars().take(20).collect(),
-        abbreviation: tournament_abbrev(name),
-        league: league.to_string(),
-        sport: sport.to_string(),
-        ..Team::default()
-    }
-}
-
-/// Initials of the significant words of a name, or its first letters when it is
-/// one word.
-fn tournament_abbrev(name: &str) -> String {
-    let words: Vec<&str> = name.split_whitespace().filter(|word| word.chars().count() > 2).collect();
-    if words.len() >= 2 {
-        words.iter().take(4).filter_map(|word| word.chars().next()).flat_map(char::to_uppercase).collect()
-    } else {
-        name.chars().take(6).collect::<String>().to_uppercase()
-    }
 }
 
 #[cfg(test)]
