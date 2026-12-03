@@ -36,6 +36,9 @@ use tuliprox_repository::get_input_storage_path;
 /// The file name in the input's storage directory. Not `*_epg.xml`: that suffix
 /// belongs to the downloaded sources, whose cleanup would delete this file.
 const PLUGIN_EPG_FILE: &str = "plugin-epg.xml";
+/// The parse-once store built from [`PLUGIN_EPG_FILE`]. Not `epg_*`: the input cleanup removes those directories
+/// when no configured source owns them.
+const PLUGIN_EPG_STORE_DIR: &str = "plugin-epg-store";
 
 /// `guide` plus the plugin's own EPG as one more XMLTV source.
 ///
@@ -83,8 +86,10 @@ pub(crate) async fn with_plugin_epg<E: EventSink + Clone + 'static, M: MetadataU
         return guide;
     }
 
+    let store_dir = refresh_plugin_store(ctx, &path).await;
     let mut sources = guide.map(|guide| guide.get_epg_sources().clone()).unwrap_or_default();
     sources.push(PersistedEpgSource {
+        store_dir,
         file_path: path,
         priority: 0,
         logo_override: false,
@@ -95,6 +100,77 @@ pub(crate) async fn with_plugin_epg<E: EventSink + Clone + 'static, M: MetadataU
         ..PersistedEpgSource::default()
     });
     Some(TVGuide::new(sources).with_file_locks(Arc::clone(&ctx.config.file_locks)))
+}
+
+/// Brings the store next to the plugin's XMLTV file up to date with it and returns the store directory, or
+/// `None` (the guide then streams the file) when it cannot be built.
+async fn refresh_plugin_store<E: EventSink + Clone + 'static, M: MetadataUpdateSink, P: PluginHost>(
+    ctx: &PlaylistProcessingContext<E, M, P>,
+    file: &Path,
+) -> Option<PathBuf> {
+    use tuliprox_repository::epg_store::{read_epg_store_meta, write_epg_store_meta, EpgStorePaths};
+    let parent = file.parent()?;
+    let paths = EpgStorePaths::new(parent.join(PLUGIN_EPG_STORE_DIR));
+    let _acquire = ctx.config.file_locks.write_lock(&paths.dir.join(".acquire.lock")).await;
+    let modified = tokio::fs::metadata(file)
+        .await
+        .and_then(|metadata| metadata.modified())
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .and_then(|age| i64::try_from(age.as_secs()).ok())?;
+    let meta = {
+        let paths = paths.clone();
+        tokio::task::spawn_blocking(move || read_epg_store_meta(&paths)).await.ok()?
+    };
+    if paths.is_published() && meta.built_at.is_some_and(|built| built >= modified) {
+        return Some(paths.dir);
+    }
+    let now = i64::try_from(shared::utils::current_time_secs()).unwrap_or(i64::MAX);
+    let window = crate::parser::xmltv::EpgIngestWindow {
+        now,
+        past_secs: shared::model::DEFAULT_EPG_PAST_RETENTION_SECS,
+        future_secs: shared::model::DEFAULT_EPG_FUTURE_RETENTION_SECS,
+    };
+    let candidate = {
+        let _read = ctx.config.file_locks.read_lock(file).await;
+        crate::parser::xmltv::build_epg_store_candidate(
+            file,
+            crate::parser::xmltv::EpgIngestDocument::Xmltv,
+            paths.clone(),
+            window,
+        )
+        .await
+    };
+    let candidate = match candidate {
+        Ok(candidate) => candidate,
+        Err(err) => {
+            warn!("Could not parse the plugin epg {}: {err}", file.display());
+            return None;
+        }
+    };
+    let _store_lock = ctx.config.file_locks.write_lock(&paths.lock_path()).await;
+    let paths_for_task = paths.clone();
+    let published = tokio::task::spawn_blocking(move || {
+        let mut meta = meta;
+        candidate.publish(&mut meta)?;
+        meta.source_name = PLUGIN_EPG_FILE.to_string();
+        meta.last_attempt_at = Some(now);
+        meta.last_successful_update_at = Some(now);
+        meta.status = shared::model::EpgStoreStatus::Ok;
+        write_epg_store_meta(&paths_for_task, &meta)
+    })
+    .await;
+    match published {
+        Ok(Ok(())) => Some(paths.dir),
+        Ok(Err(err)) => {
+            warn!("Could not store the plugin epg {}: {err}", file.display());
+            None
+        }
+        Err(err) => {
+            warn!("Could not store the plugin epg {}: {err}", file.display());
+            None
+        }
+    }
 }
 
 /// A file younger than `cache_duration_seconds` (`0` means never).
