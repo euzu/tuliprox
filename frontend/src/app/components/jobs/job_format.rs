@@ -1,8 +1,10 @@
 //! Words, colours and numbers of the job queue views, kept free of Yew so they can be tested.
 
+use serde::Deserialize;
 use shared::model::{
-    JobDto, JobPriority, JobRejectReason, JobRejectedDto, JobSourceDto, JobSourceKind, JobState, JOB_LANE_GEOIP_UPDATE,
-    JOB_LANE_IMDB_RATINGS_UPDATE, JOB_LANE_LIBRARY_SCAN, JOB_LANE_PLAYLIST_UPDATE,
+    JobDto, JobPriority, JobRejectReason, JobRejectedDto, JobSourceDto, JobSourceKind, JobState, PluginTaskRunDto,
+    JOB_LANE_GEOIP_UPDATE, JOB_LANE_IMDB_RATINGS_UPDATE, JOB_LANE_LIBRARY_SCAN, JOB_LANE_PLAYLIST_UPDATE,
+    JOB_LANE_PLUGIN_TASK,
 };
 
 /// The i18n key of a lane's name; `None` for a lane this Web UI does not know.
@@ -12,6 +14,7 @@ pub fn job_lane_title_key(lane: &str) -> Option<&'static str> {
         JOB_LANE_LIBRARY_SCAN => Some("JOBS.LANE.LIBRARY_SCAN"),
         JOB_LANE_GEOIP_UPDATE => Some("JOBS.LANE.GEOIP_UPDATE"),
         JOB_LANE_IMDB_RATINGS_UPDATE => Some("JOBS.LANE.IMDB_RATINGS_UPDATE"),
+        JOB_LANE_PLUGIN_TASK => Some("JOBS.LANE.PLUGIN_TASK"),
         _ => None,
     }
 }
@@ -23,6 +26,8 @@ pub fn job_lane_title(translate: impl Fn(&str) -> String, lane: &str) -> String 
 
 /// Whether a lane runs one job at a time whatever `max_parallel` says: each maintenance job
 /// works on one database, so a second one beside it would only wait for the first.
+///
+/// The plugin task lane is not serial: different tasks run side by side up to `max_parallel`.
 pub fn job_lane_is_serial(lane: &str) -> bool {
     matches!(lane, JOB_LANE_LIBRARY_SCAN | JOB_LANE_GEOIP_UPDATE | JOB_LANE_IMDB_RATINGS_UPDATE)
 }
@@ -38,15 +43,42 @@ fn job_error_kind_key(kind: &str) -> &'static str {
         "download_failed" => "JOBS.RESULT.ERROR_KIND.DOWNLOAD_FAILED",
         "already_running" => "JOBS.RESULT.ERROR_KIND.ALREADY_RUNNING",
         "scan_failed" => "JOBS.RESULT.ERROR_KIND.SCAN_FAILED",
+        "skipped" => "JOBS.RESULT.ERROR_KIND.SKIPPED",
+        "unknown" => "JOBS.RESULT.ERROR_KIND.UNKNOWN",
         _ => "JOBS.RESULT.ERROR_KIND.FAILED",
     }
 }
 
+/// The `reason` of a job that did not start (`{"error_kind": "skipped", "reason": ...}`).
+fn job_skipped_reason(job: &JobDto) -> Option<&str> {
+    let result = job.result.as_ref()?;
+    if result.get("error_kind").and_then(serde_json::Value::as_str) != Some("skipped") {
+        return None;
+    }
+    result.get("reason").and_then(serde_json::Value::as_str).map(str::trim).filter(|reason| !reason.is_empty())
+}
+
+/// The line of a finished plugin task run: what the task reported, or why it failed when the
+/// job's own error line does not already say so.
+fn plugin_task_run_summary(job: &JobDto, result: &serde_json::Value) -> Option<String> {
+    let run = PluginTaskRunDto::deserialize(result).ok()?;
+    let text = |value: Option<String>| value.filter(|text| !text.trim().is_empty());
+    if let Some(summary) = text(run.summary) {
+        return Some(summary);
+    }
+    let error = text(run.error)?;
+    let shown_below = job.error.as_deref().is_some_and(|job_error| job_error.trim() == error.trim());
+    (!shown_below).then_some(error)
+}
+
 /// What a finished job produced, in a line: the counts of a library scan, the rows of an
-/// `IMDb` update, or why a maintenance job failed. `None` when the job has no result, or
-/// none a person would read.
+/// `IMDb` update, what a plugin task reported, or why a job failed or did not start. `None`
+/// when the job has no result, or none a person would read.
 pub fn job_result_summary(translate: impl Fn(&str) -> String, job: &JobDto) -> Option<String> {
     let result = job.result.as_ref()?;
+    if let Some(reason) = job_skipped_reason(job) {
+        return Some(translate("JOBS.RESULT.SKIPPED_REASON").replace("{reason}", reason));
+    }
     if let Some(kind) = result.get("error_kind").and_then(serde_json::Value::as_str) {
         return Some(translate(job_error_kind_key(kind)));
     }
@@ -70,8 +102,16 @@ pub fn job_result_summary(translate: impl Fn(&str) -> String, job: &JobDto) -> O
         JOB_LANE_IMDB_RATINGS_UPDATE => {
             count("rows").map(|rows| translate("JOBS.RESULT.IMDB_ROWS").replace("{rows}", &rows.to_string()))
         }
+        JOB_LANE_PLUGIN_TASK => plugin_task_run_summary(job, result),
         _ => None,
     }
+}
+
+/// The error line under a job; `None` when there is none, or when the result line already
+/// says why the job did not start.
+pub fn job_error_text(job: &JobDto) -> Option<&str> {
+    let error = job.error.as_deref().map(str::trim).filter(|error| !error.is_empty())?;
+    job_skipped_reason(job).is_none().then_some(error)
 }
 
 /// The i18n key of a job state.
@@ -199,6 +239,7 @@ mod tests {
             "JOBS.RESULT.LIBRARY_SCAN" => "{scanned} scanned, +{added} ~{updated} -{removed}".to_string(),
             "JOBS.RESULT.LIBRARY_SCAN_ERRORS" => "{errors} errors".to_string(),
             "JOBS.RESULT.IMDB_ROWS" => "{rows} rows".to_string(),
+            "JOBS.RESULT.SKIPPED_REASON" => "Skipped: {reason}".to_string(),
             other => other.to_string(),
         }
     }
@@ -244,6 +285,7 @@ mod tests {
         assert!(job_lane_is_serial(JOB_LANE_LIBRARY_SCAN));
         assert!(job_lane_is_serial(JOB_LANE_GEOIP_UPDATE));
         assert!(job_lane_is_serial(JOB_LANE_IMDB_RATINGS_UPDATE));
+        assert!(!job_lane_is_serial(JOB_LANE_PLUGIN_TASK), "different plugin tasks run side by side");
         assert!(!job_lane_is_serial("epg_refresh"));
     }
 
@@ -251,6 +293,10 @@ mod tests {
     fn cancel_is_offered_only_for_unfinished_cancellable_jobs_not_already_stopping() {
         assert!(job_offers_cancel(&job(JOB_LANE_LIBRARY_SCAN, JobState::Queued, None)));
         assert!(job_offers_cancel(&job(JOB_LANE_PLAYLIST_UPDATE, JobState::Running, None)));
+        assert!(
+            job_offers_cancel(&job(JOB_LANE_PLUGIN_TASK, JobState::Running, None)),
+            "a running task can be stopped"
+        );
 
         let scan = JobDto { cancellable: false, ..job(JOB_LANE_LIBRARY_SCAN, JobState::Running, None) };
         assert!(!job_offers_cancel(&scan), "a running scan cannot be stopped midway");
@@ -284,12 +330,81 @@ mod tests {
             ("download_failed", "JOBS.RESULT.ERROR_KIND.DOWNLOAD_FAILED"),
             ("already_running", "JOBS.RESULT.ERROR_KIND.ALREADY_RUNNING"),
             ("scan_failed", "JOBS.RESULT.ERROR_KIND.SCAN_FAILED"),
+            ("skipped", "JOBS.RESULT.ERROR_KIND.SKIPPED"),
+            ("unknown", "JOBS.RESULT.ERROR_KIND.UNKNOWN"),
             ("failed", "JOBS.RESULT.ERROR_KIND.FAILED"),
             ("something_new", "JOBS.RESULT.ERROR_KIND.FAILED"),
         ] {
             let failed = job(JOB_LANE_GEOIP_UPDATE, JobState::Failed, Some(serde_json::json!({ "error_kind": kind })));
             assert_eq!(job_result_summary(keys, &failed).as_deref(), Some(key), "{kind}");
         }
+    }
+
+    fn plugin_run(summary: Option<&str>, error: Option<&str>) -> serde_json::Value {
+        let run = PluginTaskRunDto {
+            plugin: "epg-sync".to_string(),
+            task: "refresh".to_string(),
+            started_at: 1_700_000_000,
+            duration_ms: 420,
+            manual: false,
+            summary: summary.map(str::to_string),
+            error: error.map(str::to_string),
+        };
+        serde_json::to_value(run).unwrap_or_default()
+    }
+
+    #[test]
+    fn a_plugin_task_result_reads_as_what_the_task_reported() {
+        let ran = job(JOB_LANE_PLUGIN_TASK, JobState::Succeeded, Some(plugin_run(Some("12 channels synced"), None)));
+        assert_eq!(job_result_summary(keys, &ran).as_deref(), Some("12 channels synced"));
+
+        let quiet = job(JOB_LANE_PLUGIN_TASK, JobState::Succeeded, Some(plugin_run(Some("  "), None)));
+        assert_eq!(job_result_summary(keys, &quiet), None, "a blank summary is not worth a line");
+    }
+
+    #[test]
+    fn a_failed_plugin_task_shows_its_error_once() {
+        let mut failed = job(JOB_LANE_PLUGIN_TASK, JobState::Failed, Some(plugin_run(None, Some("deadline exceeded"))));
+        assert_eq!(job_result_summary(keys, &failed).as_deref(), Some("deadline exceeded"));
+        assert_eq!(job_error_text(&failed), None);
+
+        // The server also puts the run's error on the job; then the error line alone says it.
+        failed.error = Some("deadline exceeded".to_string());
+        assert_eq!(job_result_summary(keys, &failed), None);
+        assert_eq!(job_error_text(&failed), Some("deadline exceeded"));
+    }
+
+    #[test]
+    fn a_plugin_task_that_did_not_start_says_why() {
+        let result = serde_json::json!({ "error_kind": "skipped", "reason": "the previous run is still going" });
+        let skipped = JobDto {
+            error: Some("Skipped: the previous run is still going".to_string()),
+            ..job(JOB_LANE_PLUGIN_TASK, JobState::Cancelled, Some(result))
+        };
+        assert_eq!(job_result_summary(keys, &skipped).as_deref(), Some("Skipped: the previous run is still going"));
+        assert_eq!(job_error_text(&skipped), None, "the result line already gives the reason");
+
+        let no_reason = JobDto {
+            error: Some("Skipped".to_string()),
+            ..job(JOB_LANE_PLUGIN_TASK, JobState::Cancelled, Some(serde_json::json!({ "error_kind": "skipped" })))
+        };
+        assert_eq!(job_result_summary(keys, &no_reason).as_deref(), Some("JOBS.RESULT.ERROR_KIND.SKIPPED"));
+        assert_eq!(job_error_text(&no_reason), Some("Skipped"));
+
+        let unknown = JobDto {
+            error: Some("no plugin `gone`".to_string()),
+            ..job(JOB_LANE_PLUGIN_TASK, JobState::Failed, Some(serde_json::json!({ "error_kind": "unknown" })))
+        };
+        assert_eq!(job_result_summary(keys, &unknown).as_deref(), Some("JOBS.RESULT.ERROR_KIND.UNKNOWN"));
+        assert_eq!(job_error_text(&unknown), Some("no plugin `gone`"));
+    }
+
+    #[test]
+    fn a_job_error_line_skips_blank_errors() {
+        let blank = JobDto { error: Some("  ".to_string()), ..job(JOB_LANE_GEOIP_UPDATE, JobState::Failed, None) };
+        assert_eq!(job_error_text(&blank), None);
+        let failed = JobDto { error: Some("boom".to_string()), ..job(JOB_LANE_GEOIP_UPDATE, JobState::Failed, None) };
+        assert_eq!(job_error_text(&failed), Some("boom"));
     }
 
     #[test]
@@ -299,6 +414,8 @@ mod tests {
         assert_eq!(job_result_summary(keys, &playlist), None);
         let odd = job(JOB_LANE_LIBRARY_SCAN, JobState::Succeeded, Some(serde_json::json!({ "files": 3 })));
         assert_eq!(job_result_summary(keys, &odd), None);
+        let not_a_run = job(JOB_LANE_PLUGIN_TASK, JobState::Succeeded, Some(serde_json::json!({ "rows": 3 })));
+        assert_eq!(job_result_summary(keys, &not_a_run), None);
     }
 
     fn rejected(reason: JobRejectReason, retry_after_secs: Option<u64>) -> JobRejectedDto {
@@ -400,15 +517,17 @@ mod tests {
             "EXPLANATION.JOB_LANE_CONFIG.MAX_PARALLEL",
             "JOBS.CONFIG.MAX_PARALLEL_INFO",
             "JOBS.CONFIG.SERIAL_LANE_INFO",
+            "JOBS.CONFIG.PLUGIN_TASK_LANE_INFO",
             "JOBS.QUEUE.NOT_CANCELLABLE",
             "JOBS.VIEW.NO_LANES",
             "JOBS.RESULT.LIBRARY_SCAN",
             "JOBS.RESULT.LIBRARY_SCAN_ERRORS",
             "JOBS.RESULT.IMDB_ROWS",
+            "JOBS.RESULT.SKIPPED_REASON",
         ]);
         keys.extend(shared::model::JOB_LANES.into_iter().filter_map(job_lane_title_key));
         keys.extend(
-            ["disabled", "download_failed", "already_running", "scan_failed", "failed"]
+            ["disabled", "download_failed", "already_running", "scan_failed", "skipped", "unknown", "failed"]
                 .into_iter()
                 .map(job_error_kind_key),
         );

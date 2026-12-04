@@ -53,6 +53,18 @@ struct Host {
     process_log: Vec<ProcessRun>,
     playlist_requests: Vec<Vec<String>>,
     playlist_result: Option<Result<String, String>>,
+    job_requests: Vec<JobRequest>,
+    job_results: BTreeMap<String, Result<String, String>>,
+    jobs: BTreeMap<(String, String), crate::jobs::JobInfo>,
+    cancelled_jobs: Vec<(String, String)>,
+}
+
+/// One `host-v1-3::enqueue-job` call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobRequest {
+    pub lane: String,
+    /// The JSON arguments as sent.
+    pub args: String,
 }
 
 /// One `host::run-process` call.
@@ -82,6 +94,10 @@ impl Host {
             process_log: Vec::new(),
             playlist_requests: Vec::new(),
             playlist_result: None,
+            job_requests: Vec::new(),
+            job_results: BTreeMap::new(),
+            jobs: BTreeMap::new(),
+            cancelled_jobs: Vec::new(),
         }
     }
 }
@@ -174,6 +190,63 @@ pub fn set_playlist_update_result(result: Result<&str, &str>) {
 /// The target lists passed to `host-v1-2::request-playlist-update`, in call order.
 #[must_use]
 pub fn playlist_update_requests() -> Vec<Vec<String>> { with(|host| host.playlist_requests.clone()) }
+
+/// Sets the result of every later `host-v1-3::enqueue-job` for `lane`.
+/// Without one the call succeeds with `mock-job-<n>`, and the job reads back as `queued`.
+pub fn set_enqueue_result(lane: &str, result: Result<&str, &str>) {
+    with(|host| host.job_results.insert(lane.to_string(), result.map(str::to_string).map_err(str::to_string)));
+}
+
+/// Every `host-v1-3::enqueue-job` call, in call order.
+#[must_use]
+pub fn job_requests() -> Vec<JobRequest> { with(|host| host.job_requests.clone()) }
+
+/// What `host-v1-3::job-status` answers for this job.
+pub fn set_job(info: crate::jobs::JobInfo) {
+    with(|host| host.jobs.insert((info.lane.clone(), info.id.clone()), info));
+}
+
+/// Every `(lane, id)` passed to `host-v1-3::cancel-job`, in call order.
+#[must_use]
+pub fn cancelled_jobs() -> Vec<(String, String)> { with(|host| host.cancelled_jobs.clone()) }
+
+pub(crate) fn enqueue_job(lane: &str, args: &str) -> Result<String, String> {
+    with(|host| {
+        host.job_requests.push(JobRequest { lane: lane.to_string(), args: args.to_string() });
+        let result =
+            host.job_results.get(lane).cloned().unwrap_or_else(|| Ok(format!("mock-job-{}", host.job_requests.len())));
+        if let Ok(id) = &result {
+            host.jobs.entry((lane.to_string(), id.clone())).or_insert_with(|| crate::jobs::JobInfo {
+                id: id.clone(),
+                lane: lane.to_string(),
+                state: crate::jobs::JobState::Queued,
+                summary: String::new(),
+                position: Some(1),
+                error: None,
+                result: None,
+            });
+        }
+        result
+    })
+}
+
+pub(crate) fn job_status(lane: &str, id: &str) -> Option<crate::jobs::JobInfo> {
+    with(|host| host.jobs.get(&(lane.to_string(), id.to_string())).cloned())
+}
+
+pub(crate) fn cancel_job(lane: &str, id: &str) -> Result<(), String> {
+    with(|host| {
+        host.cancelled_jobs.push((lane.to_string(), id.to_string()));
+        let Some(job) = host.jobs.get_mut(&(lane.to_string(), id.to_string())) else {
+            return Err("not-found".to_string());
+        };
+        if job.state.is_terminal() {
+            return Err("finished".to_string());
+        }
+        job.state = crate::jobs::JobState::Cancelled;
+        Ok(())
+    })
+}
 
 pub(crate) fn record_log(level: LogLevel, message: &str) {
     with(|host| host.logs.push(LogLine { level, message: message.to_string() }));

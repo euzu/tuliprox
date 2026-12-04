@@ -1,7 +1,10 @@
 use crate::{
     api::{
-        model::{job_error_kind, AppState, LibraryScanJob, PlaylistUpdateJob, ScheduleTargets, SystemJobs},
-        tasks::{run_plugin_task, TaskTrigger},
+        model::{
+            job_error_kind, AppState, LibraryScanJob, PlaylistUpdateJob, PluginTaskJob, PluginTaskTrigger,
+            ScheduleTargets, SystemJobs,
+        },
+        tasks::plugin_task_queues_fires,
     },
     model::{AppConfig, ProcessTargets, ScheduleConfig},
     utils::exit,
@@ -252,15 +255,23 @@ fn run_scheduled_maintenance_job(
     });
 }
 
-/// Spawned, not awaited: a task can run for minutes, and the cron loop must
-/// keep its next fire (the task's own `concurrency` policy decides what a
-/// fire during a run does).
+/// Queues the fire as a `plugin_task` job. The task's manifest `concurrency`
+/// decides what a fire while it still waits or runs does; the job itself
+/// publishes `scheduled_task.failed` for a failed run.
 fn run_scheduled_plugin_task(app_state: &Arc<AppState>, plugin: &str, task: &str, at: i64, schedule: &str) {
-    let app_state = Arc::clone(app_state);
-    let (plugin, task, schedule) = (plugin.to_string(), task.to_string(), schedule.to_string());
-    tokio::spawn(async move {
-        let _ = run_plugin_task(&app_state, &plugin, &task, TaskTrigger::Scheduled { at }, Some(&schedule)).await;
-    });
+    let job = PluginTaskJob {
+        plugin: plugin.to_string(),
+        task: task.to_string(),
+        trigger: PluginTaskTrigger::Scheduled { at, schedule: schedule.to_string() },
+    };
+    let queue_fires = plugin_task_queues_fires(app_state, plugin, task);
+    match app_state.system_jobs.submit_plugin_task(schedule_source(schedule), job, queue_fires) {
+        Ok(Some(_)) => {}
+        Ok(None) => log::info!("[plugin:{plugin}] task `{task}` skipped: the previous run is still going"),
+        Err(rejection) => {
+            log::warn!("[plugin:{plugin}] task `{task}` ({schedule}) was not queued: {}", rejection.message());
+        }
+    }
 }
 
 fn run_geoip_update(app_state: &Arc<AppState>, schedule: &str) {

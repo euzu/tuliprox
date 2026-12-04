@@ -584,7 +584,7 @@
     "JOB_LANE_CONFIG": {
       "QUEUE_SIZE": "How many jobs may wait in this lane at once (1–1024, default 16). A request beyond that is refused as \"queue full\" until a slot frees up.",
       "HISTORY_SIZE": "How many finished jobs are kept for the history list and the status endpoint (0–1000, default 30).",
-      "MAX_PARALLEL": "How many jobs of this lane may run at the same time (1–16, default 1). Playlist updates that share a target or an input still run one at a time; values above 1 run updates of unrelated targets concurrently, which needs more memory, CPU and provider connections. The library scan, GeoIP and IMDb lanes always run one job at a time, whatever the value.",
+      "MAX_PARALLEL": "How many jobs of this lane may run at the same time (1–16, default 1; 4 for plugin tasks). Playlist updates that share a target or an input still run one at a time; values above 1 run updates of unrelated targets concurrently, which needs more memory, CPU and provider connections. The library scan, GeoIP and IMDb lanes always run one job at a time, whatever the value. In the plugin task lane, different tasks run side by side, but one task never runs twice at once.",
       "PENDING_TTL_SECS": "Drops a waiting job that has not started after this many seconds. 0 keeps it until it runs.",
       "PER_SOURCE_LIMIT": "How many waiting jobs one source (a plugin, a user, a schedule) may have at once, so a single busy source cannot fill the queue. 0 means no limit; the value must not exceed the queue size.",
       "PERSIST_PENDING": "Saves waiting jobs to disk so they are queued again after a restart."
@@ -3436,7 +3436,8 @@
       "PLAYLIST_UPDATE": "Playlist updates",
       "LIBRARY_SCAN": "Library scans",
       "GEOIP_UPDATE": "GeoIP updates",
-      "IMDB_RATINGS_UPDATE": "IMDb ratings updates"
+      "IMDB_RATINGS_UPDATE": "IMDb ratings updates",
+      "PLUGIN_TASK": "Plugin tasks"
     },
     "CONFIG": {
       "QUEUE_SIZE": "Queue size",
@@ -3449,6 +3450,7 @@
       "NO_LIMIT": "No limit",
       "MAX_PARALLEL_INFO": "Jobs that share a target or an input always run one at a time. A value above 1 lets playlist updates of unrelated targets run concurrently.",
       "SERIAL_LANE_INFO": "This lane always runs one job at a time: all its jobs work on the same database, so Max parallel jobs has no effect here.",
+      "PLUGIN_TASK_LANE_INFO": "Different plugin tasks run side by side, up to Max parallel jobs; one task never runs twice at once.",
       "ZERO_VALUES_INFO": "0 turns the pending expiry and the per-source limit off."
     },
     "QUEUE": {
@@ -3495,11 +3497,14 @@
       "LIBRARY_SCAN": "{scanned} files scanned: {added} added, {updated} updated, {removed} removed",
       "LIBRARY_SCAN_ERRORS": "{errors} errors",
       "IMDB_ROWS": "{rows} ratings loaded",
+      "SKIPPED_REASON": "Skipped: {reason}",
       "ERROR_KIND": {
         "DISABLED": "The feature is turned off.",
         "DOWNLOAD_FAILED": "The download failed.",
         "ALREADY_RUNNING": "Another update was already running.",
         "SCAN_FAILED": "The scan failed.",
+        "SKIPPED": "The job was skipped.",
+        "UNKNOWN": "The plugin or task does not exist, or plugins are off.",
         "FAILED": "The job failed."
       }
     },

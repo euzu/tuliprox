@@ -42,11 +42,12 @@ pub(crate) enum Capability {
     Process,
     HttpRoutes,
     PlaylistWrite,
+    SystemJobs,
 }
 
 impl Capability {
     /// Every capability, in manifest order.
-    pub(crate) const ALL: [Self; 9] = [
+    pub(crate) const ALL: [Self; 10] = [
         Self::Network,
         Self::Storage,
         Self::EpgWrite,
@@ -56,6 +57,7 @@ impl Capability {
         Self::Process,
         Self::HttpRoutes,
         Self::PlaylistWrite,
+        Self::SystemJobs,
     ];
 
     /// The manifest key.
@@ -70,6 +72,7 @@ impl Capability {
             Self::Process => "process",
             Self::HttpRoutes => "http_routes",
             Self::PlaylistWrite => "playlist_write",
+            Self::SystemJobs => "system_jobs",
         }
     }
 }
@@ -88,6 +91,8 @@ pub(crate) struct Capabilities {
     pub process: bool,
     pub http_routes: bool,
     pub playlist_write: bool,
+    /// Queue library scans and `GeoIp` / `IMDb` downloads (`host-v1-3::enqueue-job`).
+    pub system_jobs: bool,
 }
 
 impl Capabilities {
@@ -102,6 +107,7 @@ impl Capabilities {
             Capability::Process => self.process,
             Capability::HttpRoutes => self.http_routes,
             Capability::PlaylistWrite => self.playlist_write,
+            Capability::SystemJobs => self.system_jobs,
         }
     }
 

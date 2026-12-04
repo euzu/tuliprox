@@ -775,3 +775,58 @@ world host-v1-2-plugin {
   include base;
   import host-v1-2;
 }
+
+// Additive ABI 1.x host interface: the background job queue.
+//
+// Work runs as jobs in named lanes, each a queue with its own size, parallel
+// limit, history and metrics: "playlist_update", "library_scan",
+// "geoip_update", "imdb_ratings_update" and "plugin_task". A plugin queues
+// work with `enqueue-job` and follows it with `job-status`; it only ever sees
+// and cancels the jobs it queued itself.
+interface host-v1-3 {
+  record job-info {
+    id: string,
+    lane: string,
+    // queued | running | succeeded | partial | failed | cancelled | expired
+    state: string,
+    summary: string,
+    // 1-based place in the queue while the job waits.
+    position: option<u32>,
+    error: option<string>,
+    // What the job produced, as JSON (scan counts, rows loaded, a task's run).
+    result-json: option<string>,
+  }
+
+  // Queues a job and returns its id. A request for the same work as a job that
+  // is still waiting is folded into that job, and its id is returned.
+  //
+  // `args` is a JSON object per lane:
+  //   playlist_update      {"targets": ["name", ...]}  capability playlist_write. An empty list means every
+  //                        target with a managed-channel binding of this plugin (also needs the
+  //                        playlist.managed-channels hook).
+  //   library_scan         {"force_rescan": bool}      capability system_jobs
+  //   geoip_update         {}                          capability system_jobs
+  //   imdb_ratings_update  {}                          capability system_jobs
+  //   plugin_task          {"task": "<own task id>"}   one of this plugin's own manifest tasks
+  //
+  // Errors: "forbidden", "unknown-lane:<lane>", "invalid-args:<reason>", "unknown-target:<name>",
+  // "unknown-task:<id>", "queue-full", "source-limit" (this plugin already has 4 jobs waiting in the lane,
+  // or the lane's per_source_limit), "unavailable".
+  // Only a live-hook environment may call this: a candidate init or a settings migration answers "forbidden".
+  // Never call this unconditionally from a hook that runs inside the work it queues (for example
+  // events.on-event with job.changed): every finished job would queue the next one.
+  enqueue-job: func(lane: string, args: string) -> result<string, string>;
+
+  // The job as it is now, waiting, running or recently finished. none for an unknown id or a job this
+  // plugin did not queue.
+  job-status: func(lane: string, id: string) -> option<job-info>;
+
+  // Cancels a waiting job this plugin queued, or asks a running one to stop.
+  // Errors: "not-found", "not-cancellable" (it runs and cannot be stopped midway), "finished", "unavailable".
+  cancel-job: func(lane: string, id: string) -> result<_, string>;
+}
+
+world host-v1-3-plugin {
+  include base;
+  import host-v1-3;
+}

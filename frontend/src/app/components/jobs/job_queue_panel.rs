@@ -4,7 +4,7 @@
 
 use super::{
     job_format::{
-        format_duration_ms, format_timestamp_ms, job_lane_title, job_offers_cancel, job_priority_key,
+        format_duration_ms, format_timestamp_ms, job_error_text, job_lane_title, job_offers_cancel, job_priority_key,
         job_result_summary, job_source_label, job_state_key, job_state_modifier, span_ms,
     },
     use_job_refresh::{use_job_refresh, use_ticking_now_ms},
@@ -285,7 +285,7 @@ pub fn JobQueuePanel(props: &JobQueuePanelProps) -> Html {
                     { job_result_summary(|key| translate.t(key), job).map_or_else(Html::default, |summary| html! {
                         <div class="tp__job-queue__result">{summary}</div>
                     }) }
-                    { job.error.as_deref().filter(|error| !error.trim().is_empty()).map_or_else(Html::default, |error| html! {
+                    { job_error_text(job).map_or_else(Html::default, |error| html! {
                         <div class="tp__error-text tp__job-queue__error">{error.to_string()}</div>
                     }) }
                 </div>

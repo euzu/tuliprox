@@ -13,7 +13,7 @@ use crate::{
 use shared::model::PluginHook;
 use std::sync::Arc;
 use tuliprox_core::utils::Clock;
-use tuliprox_plugin_api::bindings::tuliprox::plugin::{host, host_v1_1, host_v1_2, types};
+use tuliprox_plugin_api::bindings::tuliprox::plugin::{host, host_v1_1, host_v1_2, host_v1_3, types};
 
 /// The host-fn side of a [`crate::state::PluginEnv`]: what all instances of one
 /// plugin share.
@@ -25,6 +25,8 @@ pub(crate) struct PluginHostEnv {
     pub(crate) request_playlist_update: Option<RequestPlaylistUpdate>,
     /// The plugin system's per-plugin request slots.
     pub(crate) playlist_updates: Arc<PlaylistUpdateLimiter>,
+    /// The app's job queue (`host-v1-3`); `None` -> `unavailable`.
+    pub(crate) jobs: Option<Arc<dyn crate::jobs::PluginJobs>>,
 }
 
 impl PluginHostEnv {
@@ -33,8 +35,9 @@ impl PluginHostEnv {
         kv: Option<KvHandle>,
         request_playlist_update: Option<RequestPlaylistUpdate>,
         playlist_updates: Arc<PlaylistUpdateLimiter>,
+        jobs: Option<Arc<dyn crate::jobs::PluginJobs>>,
     ) -> Self {
-        Self { log, kv, request_playlist_update, playlist_updates }
+        Self { log, kv, request_playlist_update, playlist_updates, jobs }
     }
 }
 
@@ -164,7 +167,7 @@ const MAX_LOGGED_TARGET_CHARS: usize = 512;
 
 /// Reject a target name longer than [`MAX_TARGET_NAME_BYTES`] and keep at most
 /// [`MAX_REQUEST_TARGETS`] distinct names, compared case-insensitively.
-fn normalize_update_targets(targets: Vec<String>) -> Result<Vec<String>, String> {
+pub(crate) fn normalize_update_targets(targets: Vec<String>) -> Result<Vec<String>, String> {
     let mut normalized: Vec<String> = Vec::with_capacity(targets.len().min(MAX_REQUEST_TARGETS));
     let mut seen = std::collections::HashSet::new();
     for target in targets {
@@ -195,6 +198,52 @@ fn unknown_target(name: &str) -> String {
         bytes += width;
     }
     format!("unknown-target:{truncated}")
+}
+
+fn job_info(job: shared::model::JobDto) -> host_v1_3::JobInfo {
+    host_v1_3::JobInfo {
+        state: serde_json::to_value(job.state)
+            .ok()
+            .and_then(|state| state.as_str().map(str::to_string))
+            .unwrap_or_default(),
+        id: job.id,
+        lane: job.lane,
+        summary: job.summary,
+        position: job.position,
+        error: job.error,
+        result_json: job.result.map(|result| result.to_string()),
+    }
+}
+
+#[allow(clippy::unused_async_trait_impl)]
+impl host_v1_3::Host for HostState {
+    async fn enqueue_job(&mut self, lane: String, args: String) -> Result<String, String> {
+        let env = &self.env;
+        let args = crate::jobs::admit(env.capabilities, &env.hooks, &lane, &args).map_err(|error| error.wire())?;
+        let Some(jobs) = env.host.jobs.clone() else {
+            return Err(crate::jobs::PluginJobError::Unavailable.wire());
+        };
+        let request = crate::jobs::PluginJobRequest { plugin_id: Arc::clone(&env.id), lane: lane.clone(), args };
+        match jobs.enqueue(request) {
+            Ok(id) => {
+                log::info!("plugin `{}` queued job {id} in lane {lane}", env.id);
+                Ok(id)
+            }
+            Err(error) => Err(error.wire()),
+        }
+    }
+
+    async fn job_status(&mut self, lane: String, id: String) -> Option<host_v1_3::JobInfo> {
+        let jobs = self.env.host.jobs.clone()?;
+        jobs.status(&self.env.id, &lane, &id).map(job_info)
+    }
+
+    async fn cancel_job(&mut self, lane: String, id: String) -> Result<(), String> {
+        let Some(jobs) = self.env.host.jobs.clone() else {
+            return Err(crate::jobs::PluginJobError::Unavailable.wire());
+        };
+        jobs.cancel(&self.env.id, &lane, &id).map_err(|error| error.wire())
+    }
 }
 
 /// The accepted targets for the log line, cut to [`MAX_LOGGED_TARGET_CHARS`].

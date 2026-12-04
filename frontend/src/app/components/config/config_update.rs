@@ -404,6 +404,24 @@ mod tests {
         assert!(stored.playlist_update.is_default());
         assert!(stored.library_scan.is_default());
         assert!(stored.geoip_update.is_default());
+        assert!(stored.plugin_task.is_plugin_task_default());
+    }
+
+    #[test]
+    fn update_config_jobs_compares_the_plugin_task_lane_with_its_own_default() {
+        // Four parallel tasks is the plugin task lane's default: nothing to store.
+        let mut config = ConfigDto::default();
+        let defaults = JobsConfigDto {
+            plugin_task: JobLaneConfigDto::default_for(shared::model::JOB_LANE_PLUGIN_TASK),
+            ..JobsConfigDto::default()
+        };
+        update_config(&mut config, vec![ConfigForm::Jobs(true, defaults)]);
+        assert!(config.jobs.is_none(), "the plugin task lane on its own default must be stored as absent");
+
+        // The other lanes' default of one at a time is a change for this lane.
+        let serial = JobsConfigDto { plugin_task: JobLaneConfigDto::default(), ..JobsConfigDto::default() };
+        update_config(&mut config, vec![ConfigForm::Jobs(true, serial.clone())]);
+        assert_eq!(config.jobs, Some(serial));
     }
 
     #[test]

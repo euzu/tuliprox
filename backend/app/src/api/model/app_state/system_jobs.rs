@@ -1,5 +1,9 @@
-//! The maintenance lanes: local library scans, `GeoIp` database updates and
-//! `IMDb` ratings updates.
+//! The maintenance lanes - local library scans, `GeoIp` database updates and
+//! `IMDb` ratings updates - and the plugin task lane.
+//!
+//! The plugin task lane is the exception to what follows: different tasks run
+//! side by side, and a running task can be cancelled (its guest call is
+//! dropped, as a registry reload does).
 //!
 //! Each lane's jobs all touch one database, so a lane runs one job at a time
 //! whatever its `max_parallel`, and an identical waiting request is folded into
@@ -15,6 +19,7 @@ use crate::{
 };
 use shared::model::{
     JobDto, JobSourceDto, JobState, JOB_LANE_GEOIP_UPDATE, JOB_LANE_IMDB_RATINGS_UPDATE, JOB_LANE_LIBRARY_SCAN,
+    JOB_LANE_PLUGIN_TASK,
 };
 use std::sync::{Arc, Weak};
 use tokio::sync::watch;
@@ -202,6 +207,78 @@ pub fn imdb_job_result(job: Option<&JobDto>) -> Result<usize, ImdbUpdateError> {
 }
 
 // ---------------------------------------------------------------------------
+// Plugin tasks
+// ---------------------------------------------------------------------------
+
+/// What started a plugin task run.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PluginTaskTrigger {
+    /// A cron fire at `at` (unix seconds) of `schedule`.
+    Scheduled { at: i64, schedule: String },
+    /// An operator's "run now".
+    Manual,
+    /// The plugin queued its own task through `host-v1-3`.
+    Requested,
+}
+
+/// One run of a plugin's manifest task.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PluginTaskJob {
+    pub plugin: String,
+    pub task: String,
+    pub trigger: PluginTaskTrigger,
+}
+
+impl PluginTaskJob {
+    /// The resource every run of this task holds, so one task never runs twice at once.
+    fn resource(&self) -> String { format!("plugin_task:{}/{}", self.plugin, self.task) }
+}
+
+pub struct PluginTaskExecutor(AppStateBinding);
+
+impl JobExecutor for PluginTaskExecutor {
+    type Payload = PluginTaskJob;
+
+    async fn run(&self, job: PluginTaskJob, ctx: JobContext) -> JobOutcome {
+        use crate::api::tasks::{run_plugin_task, PluginTaskResult, TaskTrigger};
+        let Some(app_state) = self.0.app_state().await else {
+            return JobOutcome::failed("The server is shutting down");
+        };
+        let (trigger, schedule) = match &job.trigger {
+            PluginTaskTrigger::Scheduled { at, schedule } => {
+                (TaskTrigger::Scheduled { at: *at }, Some(schedule.as_str()))
+            }
+            PluginTaskTrigger::Manual | PluginTaskTrigger::Requested => (TaskTrigger::Manual, None),
+        };
+        // A task run ends when its guest call is dropped, the same way a registry reload ends it.
+        let result = tokio::select! {
+            result = run_plugin_task(&app_state, &job.plugin, &job.task, trigger, schedule) => result,
+            () = ctx.cancelled() => return JobOutcome::cancelled(),
+        };
+        match result {
+            PluginTaskResult::Ran(run) => {
+                let value = serde_json::to_value(&run).unwrap_or(serde_json::Value::Null);
+                match run.error {
+                    Some(error) => JobOutcome::failed(error).with_result(value),
+                    None => JobOutcome::succeeded().with_result(value),
+                }
+            }
+            PluginTaskResult::Skipped(reason) => JobOutcome {
+                state: tuliprox_jobs::JobOutcomeState::Cancelled,
+                error: Some(format!("Skipped: {reason}")),
+                result: Some(serde_json::json!({ ERROR_KIND: "skipped", "reason": reason })),
+            },
+            PluginTaskResult::Unknown(reason) => failed(&reason, "unknown"),
+        }
+    }
+
+    fn encode(&self, job: &PluginTaskJob) -> Option<serde_json::Value> { serde_json::to_value(job).ok() }
+
+    fn decode(&self, value: serde_json::Value) -> Option<PluginTaskJob> { serde_json::from_value(value).ok() }
+}
+
+// ---------------------------------------------------------------------------
 // The lanes
 // ---------------------------------------------------------------------------
 
@@ -214,6 +291,7 @@ pub struct SystemJobs {
     library_scan: Option<JobLane<LibraryScanExecutor>>,
     geoip_update: Option<JobLane<GeoIpUpdateExecutor>>,
     imdb_ratings_update: Option<JobLane<ImdbRatingsUpdateExecutor>>,
+    plugin_task: Option<JobLane<PluginTaskExecutor>>,
 }
 
 fn closed() -> JobRejection {
@@ -278,6 +356,16 @@ impl SystemJobs {
                     JOB_LANE_IMDB_RATINGS_UPDATE,
                     ImdbRatingsUpdateExecutor(binding.clone()),
                     settings(&jobs.imdb_ratings_update),
+                    Arc::clone(&events),
+                    Arc::clone(&store),
+                )
+                .await,
+            ),
+            plugin_task: Some(
+                JobLane::start(
+                    JOB_LANE_PLUGIN_TASK,
+                    PluginTaskExecutor(binding.clone()),
+                    settings(&jobs.plugin_task),
                     events,
                     store,
                 )
@@ -295,6 +383,9 @@ impl SystemJobs {
             registry.register(Arc::new(lane.clone()));
         }
         if let Some(lane) = &self.imdb_ratings_update {
+            registry.register(Arc::new(lane.clone()));
+        }
+        if let Some(lane) = &self.plugin_task {
             registry.register(Arc::new(lane.clone()));
         }
     }
@@ -328,12 +419,48 @@ impl SystemJobs {
         submit(self.imdb_ratings_update.as_ref(), request)
     }
 
+    /// Queues a run of a plugin task.
+    ///
+    /// Every run of one task holds the same resource, so it never runs twice
+    /// at once. A scheduled or plugin-requested fire follows the task's
+    /// manifest `concurrency`: `queue` keeps one waiting fire (a later one folds
+    /// into it), `skip` drops a fire while the task waits or runs (`Ok(None)`).
+    /// A manual run always queues, ahead of the fires, and is never folded.
+    pub fn submit_plugin_task(
+        &self,
+        source: JobSourceDto,
+        job: PluginTaskJob,
+        queue_fires: bool,
+    ) -> Result<Option<JobAccepted>, JobRejection> {
+        let Some(lane) = self.plugin_task.as_ref() else {
+            return Err(closed());
+        };
+        let resource = job.resource();
+        let manual = job.trigger == PluginTaskTrigger::Manual;
+        if !manual && !queue_fires {
+            use tuliprox_jobs::LaneHandle;
+            let snapshot = lane.snapshot();
+            if snapshot.queued.iter().chain(&snapshot.running).any(|active| active.resources.contains(&resource)) {
+                return Ok(None);
+            }
+        }
+        let summary = format!("{} / {}", job.plugin, job.task);
+        let mut request = JobRequest::new(job, source, summary).with_resources(JobResources::keys([resource.clone()]));
+        if manual {
+            request = request.with_priority(shared::model::JobPriority::High);
+        } else {
+            request = request.with_dedupe_key(resource);
+        }
+        lane.submit(request).map(Some)
+    }
+
     /// Resolves once the job with this id in the named lane finished.
     pub fn completion(&self, lane: &str, id: &str) -> JobCompletion {
         match lane {
             JOB_LANE_LIBRARY_SCAN => wait(self.library_scan.as_ref(), id),
             JOB_LANE_GEOIP_UPDATE => wait(self.geoip_update.as_ref(), id),
             JOB_LANE_IMDB_RATINGS_UPDATE => wait(self.imdb_ratings_update.as_ref(), id),
+            JOB_LANE_PLUGIN_TASK => wait(self.plugin_task.as_ref(), id),
             _ => Box::pin(std::future::ready(None)),
         }
     }

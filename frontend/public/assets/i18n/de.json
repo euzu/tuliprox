@@ -584,7 +584,7 @@
     "JOB_LANE_CONFIG": {
       "QUEUE_SIZE": "Wie viele Jobs in dieser Warteschlange gleichzeitig warten dürfen (1–1024, Standard 16). Eine weitere Anfrage wird als „Warteschlange voll“ abgelehnt, bis ein Platz frei wird.",
       "HISTORY_SIZE": "Wie viele abgeschlossene Jobs für den Verlauf und den Status-Endpunkt aufbewahrt werden (0–1000, Standard 30).",
-      "MAX_PARALLEL": "Wie viele Jobs dieser Warteschlange gleichzeitig laufen dürfen (1–16, Standard 1). Playlist-Updates, die sich ein Target oder einen Input teilen, laufen weiterhin nacheinander; Werte über 1 führen Updates unabhängiger Targets parallel aus, das braucht mehr Speicher, CPU und Provider-Verbindungen. Bibliotheks-Scan, GeoIP und IMDb führen unabhängig vom Wert immer nur einen Job gleichzeitig aus.",
+      "MAX_PARALLEL": "Wie viele Jobs dieser Warteschlange gleichzeitig laufen dürfen (1–16, Standard 1; 4 für Plugin-Aufgaben). Playlist-Updates, die sich ein Target oder einen Input teilen, laufen weiterhin nacheinander; Werte über 1 führen Updates unabhängiger Targets parallel aus, das braucht mehr Speicher, CPU und Provider-Verbindungen. Bibliotheks-Scan, GeoIP und IMDb führen unabhängig vom Wert immer nur einen Job gleichzeitig aus. Bei Plugin-Aufgaben laufen verschiedene Aufgaben nebeneinander, dieselbe Aufgabe aber nie zweimal gleichzeitig.",
       "PENDING_TTL_SECS": "Verwirft einen wartenden Job, der nach so vielen Sekunden noch nicht gestartet ist. 0 behält ihn, bis er läuft.",
       "PER_SOURCE_LIMIT": "Wie viele wartende Jobs eine einzelne Quelle (ein Plugin, ein Benutzer, ein Zeitplan) gleichzeitig haben darf, damit eine einzelne Quelle die Warteschlange nicht füllt. 0 bedeutet kein Limit; der Wert darf die Warteschlangengröße nicht übersteigen.",
       "PERSIST_PENDING": "Speichert wartende Jobs auf der Festplatte, damit sie nach einem Neustart wieder eingereiht werden."
@@ -3436,7 +3436,8 @@
       "PLAYLIST_UPDATE": "Playlist-Updates",
       "LIBRARY_SCAN": "Bibliotheks-Scans",
       "GEOIP_UPDATE": "GeoIP-Updates",
-      "IMDB_RATINGS_UPDATE": "IMDb-Bewertungs-Updates"
+      "IMDB_RATINGS_UPDATE": "IMDb-Bewertungs-Updates",
+      "PLUGIN_TASK": "Plugin-Aufgaben"
     },
     "CONFIG": {
       "QUEUE_SIZE": "Größe der Warteschlange",
@@ -3449,6 +3450,7 @@
       "NO_LIMIT": "Kein Limit",
       "MAX_PARALLEL_INFO": "Jobs, die sich ein Target oder einen Input teilen, laufen immer nacheinander. Ein Wert über 1 lässt Playlist-Updates unabhängiger Targets parallel laufen.",
       "SERIAL_LANE_INFO": "Diese Warteschlange führt immer nur einen Job gleichzeitig aus: Alle ihre Jobs arbeiten auf derselben Datenbank, daher hat „Max. parallele Jobs“ hier keine Wirkung.",
+      "PLUGIN_TASK_LANE_INFO": "Verschiedene Plugin-Aufgaben laufen bis zu „Max. parallele Jobs“ nebeneinander; dieselbe Aufgabe läuft nie zweimal gleichzeitig.",
       "ZERO_VALUES_INFO": "0 schaltet den Ablauf wartender Jobs und das Limit pro Quelle aus."
     },
     "QUEUE": {
@@ -3495,11 +3497,14 @@
       "LIBRARY_SCAN": "{scanned} Dateien gescannt: {added} hinzugefügt, {updated} aktualisiert, {removed} entfernt",
       "LIBRARY_SCAN_ERRORS": "{errors} Fehler",
       "IMDB_ROWS": "{rows} Bewertungen geladen",
+      "SKIPPED_REASON": "Übersprungen: {reason}",
       "ERROR_KIND": {
         "DISABLED": "Die Funktion ist ausgeschaltet.",
         "DOWNLOAD_FAILED": "Der Download ist fehlgeschlagen.",
         "ALREADY_RUNNING": "Ein anderes Update lief bereits.",
         "SCAN_FAILED": "Der Scan ist fehlgeschlagen.",
+        "SKIPPED": "Der Job wurde übersprungen.",
+        "UNKNOWN": "Das Plugin oder die Aufgabe existiert nicht, oder Plugins sind ausgeschaltet.",
         "FAILED": "Der Job ist fehlgeschlagen."
       }
     },
