@@ -219,12 +219,14 @@ impl ConfigInputDto {
 #[cfg(test)]
 mod tests;
 
+mod account_slot;
 mod aliases;
 mod kind;
 mod options;
 mod prepare;
 mod provider;
 mod stalker;
+pub use account_slot::InputAccountSlotDto;
 pub use aliases::ConfigInputAliasDto;
 pub use kind::{
     ConfigInputStagedDto, InputCapabilities, InputFetchMethod, InputPersistence, InputType, StagedInputType,
