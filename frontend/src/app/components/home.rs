@@ -631,7 +631,7 @@ pub fn Home() -> Html {
                                        { html_if!(can_read_system_status, {
                                        <Panel class="tp__full-width" value={ViewType::Stats.intern()} active={view_page.clone()}>
                                         <ErrorBoundary name={translate.t("LABEL.STATS")}>
-                                          <StatsView show_streams={!show_streams_page}/>
+                                          <StatsView show_streams={!show_streams_page} active={view_page == ViewType::Stats.intern()}/>
                                         </ErrorBoundary>
                                        </Panel>
                                        })}
@@ -708,7 +708,7 @@ pub fn Home() -> Html {
                                        { html_if!(can_write_playlist, {
                                        <Panel class="tp__full-width" value={ViewType::PlaylistUpdate.intern()} active={view_page.clone()}>
                                          <ErrorBoundary name={translate.t("LABEL.UPDATE")}>
-                                           <PlaylistUpdateView/>
+                                           <PlaylistUpdateView active={view_page == ViewType::PlaylistUpdate.intern()}/>
                                          </ErrorBoundary>
                                        </Panel>
                                        })}

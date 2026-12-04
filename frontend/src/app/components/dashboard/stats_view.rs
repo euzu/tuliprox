@@ -24,6 +24,9 @@ struct StatsSparklineData {
 pub struct StatsViewProps {
     #[prop_or_default]
     pub show_streams: bool,
+    /// The stats page is on screen; the job tiles only poll while it is.
+    #[prop_or(true)]
+    pub active: bool,
 }
 
 #[component]
@@ -142,7 +145,7 @@ pub fn StatsView(props: &StatsViewProps) -> Html {
                 <div class="tp__stats__body-group">
                     <Card><PlaylistProgressStatusCard /></Card>
                 </div>
-                <JobMetricsCards header={Some(html! {
+                <JobMetricsCards active={props.active} header={Some(html! {
                     <div class="tp__stats__header">
                         <h1>{ translate.t("LABEL.JOBS")}</h1>
                     </div>
@@ -253,7 +256,7 @@ pub fn StatsView(props: &StatsViewProps) -> Html {
                 <div class="tp__stats__body-group">
                     <Card><PlaylistProgressStatusCard /></Card>
                 </div>
-                <JobMetricsCards />
+                <JobMetricsCards active={props.active} />
                 <PluginMetricCards />
             </div>
           </div>

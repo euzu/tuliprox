@@ -56,6 +56,44 @@ async fn an_identical_waiting_request_is_merged_not_queued_twice() {
 }
 
 #[tokio::test]
+async fn a_request_that_reuses_running_work_joins_the_running_job() {
+    let mut lane = state(settings());
+    let first = submit(&mut lane, request("download", &[]).with_dedupe_key("dl").reusing_running());
+    assert_eq!(started(&mut lane), ["download"]);
+
+    let joined =
+        lane.submit(request("again", &[]).with_dedupe_key("dl").reusing_running(), Instant::now(), 0).unwrap().0;
+    assert!(joined.merged);
+    assert_eq!(joined.id, first.id);
+    let snapshot = lane.snapshot();
+    assert!(snapshot.queued.is_empty(), "nothing waits: the running job answers the request");
+    assert_eq!(snapshot.running[0].merged_requests, 1);
+    assert_eq!(snapshot.metrics.merged, 1);
+}
+
+#[tokio::test]
+async fn a_request_without_the_reuse_flag_queues_behind_a_running_job_with_its_key() {
+    let mut lane = state(settings());
+    submit(&mut lane, request("scan", &[]).with_dedupe_key("scan"));
+    assert_eq!(started(&mut lane), ["scan"]);
+
+    let queued = lane.submit(request("scan-2", &[]).with_dedupe_key("scan"), Instant::now(), 0).unwrap().0;
+    assert!(!queued.merged);
+    assert_eq!(lane.snapshot().queued.len(), 1);
+}
+
+#[tokio::test]
+async fn a_waiting_job_is_preferred_over_a_running_one_when_reusing() {
+    let mut lane = state(settings());
+    submit(&mut lane, request("running", &[]).with_dedupe_key("dl"));
+    assert_eq!(started(&mut lane), ["running"]);
+    let waiting = submit(&mut lane, request("waiting", &[]).with_dedupe_key("dl"));
+
+    let joined = submit(&mut lane, request("third", &[]).with_dedupe_key("dl").reusing_running());
+    assert_eq!(joined.id, waiting.id);
+}
+
+#[tokio::test]
 async fn a_merge_raises_the_waiting_job_to_the_request_priority() {
     let mut lane = state(settings());
     submit(&mut lane, request("normal", &[]).with_priority(JobPriority::Normal));

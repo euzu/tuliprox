@@ -145,13 +145,7 @@ fn apply_response(state: &AppState, target_name: &str) -> ApiResult<OperationRun
         false,
     ) {
         Ok(run_id) => Ok(OperationRunAccepted::playlist_update(run_id)),
-        Err(ManualUpdateEnqueueError::Rejected(rejection)) => {
-            let status = match rejection.reason {
-                shared::model::JobRejectReason::SourceLimit => StatusCode::TOO_MANY_REQUESTS,
-                shared::model::JobRejectReason::Closed => StatusCode::SERVICE_UNAVAILABLE,
-                shared::model::JobRejectReason::QueueFull => StatusCode::CONFLICT,
-            };
-            Err(error_response(status, rejection.message()))
-        }
+        // Same answer as the REST playlist endpoints: a `JobRejectedDto` body and `Retry-After`.
+        Err(rejected @ ManualUpdateEnqueueError::Rejected(_)) => Err(ApiError(Box::new(rejected.into_response()))),
     }
 }

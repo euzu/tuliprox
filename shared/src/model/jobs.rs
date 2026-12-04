@@ -330,6 +330,20 @@ pub struct JobEventDto {
     pub job: JobDto,
 }
 
+impl JobEventDto {
+    /// The event as a plugin may see it: which kind of source asked, but not who (an API
+    /// user name, another plugin's id), and not what the job produced (another plugin's
+    /// task result). Everything else, such as lane, state, timing and summary, stays.
+    #[must_use]
+    pub fn redacted_for_plugins(&self) -> Self {
+        let mut event = self.clone();
+        event.job.source = JobSourceDto::new(event.job.source.kind);
+        event.job.requested_by = event.job.requested_by.iter().map(|source| JobSourceDto::new(source.kind)).collect();
+        event.job.result = None;
+        event
+    }
+}
+
 /// Why a lane refused a request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -723,5 +737,48 @@ mod tests {
     fn people_outrank_automation_and_background_work() {
         assert!(JobSourceKind::Api.default_priority() > JobSourceKind::Plugin.default_priority());
         assert!(JobSourceKind::Plugin.default_priority() > JobSourceKind::Schedule.default_priority());
+    }
+
+    #[test]
+    fn a_plugin_sees_the_kind_of_source_but_not_who_or_what_the_job_produced() {
+        let source = |kind, id: &str| JobSourceDto::with_id(kind, id);
+        let event = JobEventDto {
+            change: JobChange::Finished,
+            job: JobDto {
+                id: "job-1".to_string(),
+                lane: JOB_LANE_PLUGIN_TASK.to_string(),
+                state: JobState::Succeeded,
+                source: source(JobSourceKind::Api, "alice"),
+                priority: JobPriority::Normal,
+                summary: "matchday / import".to_string(),
+                resources: vec!["plugin_task:matchday/import".to_string()],
+                exclusive: false,
+                position: None,
+                queued_at: 1,
+                started_at: Some(2),
+                finished_at: Some(3),
+                expires_at: None,
+                wait_ms: Some(1),
+                run_ms: Some(1),
+                cancel_requested: false,
+                cancellable: false,
+                merged_requests: 1,
+                requested_by: vec![source(JobSourceKind::Plugin, "other-plugin")],
+                progress: None,
+                error: None,
+                result: Some(serde_json::json!({ "secret": "value" })),
+            },
+        };
+        let seen = event.redacted_for_plugins();
+        assert_eq!(seen.job.source, JobSourceDto::new(JobSourceKind::Api));
+        assert_eq!(seen.job.requested_by, vec![JobSourceDto::new(JobSourceKind::Plugin)]);
+        assert_eq!(seen.job.result, None);
+        // What stays is what a plugin needs to follow a job.
+        assert_eq!(
+            (seen.change, seen.job.state, seen.job.lane.as_str()),
+            (JobChange::Finished, JobState::Succeeded, JOB_LANE_PLUGIN_TASK)
+        );
+        assert_eq!(seen.job.summary, event.job.summary);
+        assert_eq!(event.job.source.id.as_deref(), Some("alice"), "the original is untouched");
     }
 }

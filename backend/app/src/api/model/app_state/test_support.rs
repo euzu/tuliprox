@@ -78,36 +78,40 @@ pub fn create_test_plugin_system(root: &std::path::Path) -> tuliprox_plugins::Pl
 /// A `job.changed` event for one waiting playlist update, for tests that need a
 /// sample of every event kind.
 pub fn sample_job_changed_event() -> crate::api::model::EventMessage {
-    use shared::model::{
-        JobChange, JobDto, JobEventDto, JobPriority, JobSourceDto, JobSourceKind, JobState, JOB_LANE_PLAYLIST_UPDATE,
-    };
+    use shared::model::{JobChange, JobEventDto};
     crate::api::model::EventMessage::JobChanged(Arc::new(JobEventDto {
         change: JobChange::Queued,
-        job: JobDto {
-            id: "job-1".to_string(),
-            lane: JOB_LANE_PLAYLIST_UPDATE.to_string(),
-            state: JobState::Queued,
-            source: JobSourceDto::new(JobSourceKind::Api),
-            priority: JobPriority::Normal,
-            summary: "Update news".to_string(),
-            resources: vec!["target:news".to_string()],
-            exclusive: false,
-            position: Some(1),
-            queued_at: 0,
-            started_at: None,
-            finished_at: None,
-            expires_at: None,
-            wait_ms: None,
-            run_ms: None,
-            cancel_requested: false,
-            cancellable: true,
-            merged_requests: 0,
-            requested_by: Vec::new(),
-            progress: None,
-            error: None,
-            result: None,
-        },
+        job: sample_job_changed_event_job(),
     }))
+}
+
+/// One waiting playlist update job, for tests that need a `JobDto`.
+pub fn sample_job_changed_event_job() -> shared::model::JobDto {
+    use shared::model::{JobDto, JobPriority, JobSourceDto, JobSourceKind, JobState, JOB_LANE_PLAYLIST_UPDATE};
+    JobDto {
+        id: "job-1".to_string(),
+        lane: JOB_LANE_PLAYLIST_UPDATE.to_string(),
+        state: JobState::Queued,
+        source: JobSourceDto::new(JobSourceKind::Api),
+        priority: JobPriority::Normal,
+        summary: "Update news".to_string(),
+        resources: vec!["target:news".to_string()],
+        exclusive: false,
+        position: Some(1),
+        queued_at: 0,
+        started_at: None,
+        finished_at: None,
+        expires_at: None,
+        wait_ms: None,
+        run_ms: None,
+        cancel_requested: false,
+        cancellable: true,
+        merged_requests: 0,
+        requested_by: Vec::new(),
+        progress: None,
+        error: None,
+        result: None,
+    }
 }
 
 pub fn create_test_app_state(config: Config) -> Arc<AppState> {

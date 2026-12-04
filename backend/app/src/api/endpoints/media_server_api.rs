@@ -80,15 +80,29 @@ struct ApiError {
     error: String,
     detail: Option<String>,
     provider: Option<&'static str>,
+    /// A complete answer to send as is, instead of building one from the fields above.
+    rejected: Option<Box<Response>>,
 }
 
 impl ApiError {
+    /// The queue refused the work: a `JobRejectedDto` body and `Retry-After`, as the REST
+    /// playlist endpoints answer.
+    fn rejected(error: ManualUpdateEnqueueError) -> Self {
+        Self {
+            status: StatusCode::CONFLICT,
+            error: String::new(),
+            detail: None,
+            provider: None,
+            rejected: Some(Box::new(error.into_response())),
+        }
+    }
+
     fn bad_request(error: impl Into<String>) -> Self {
-        Self { status: StatusCode::BAD_REQUEST, error: error.into(), detail: None, provider: None }
+        Self { status: StatusCode::BAD_REQUEST, error: error.into(), detail: None, provider: None, rejected: None }
     }
 
     fn not_found(error: impl Into<String>) -> Self {
-        Self { status: StatusCode::NOT_FOUND, error: error.into(), detail: None, provider: None }
+        Self { status: StatusCode::NOT_FOUND, error: error.into(), detail: None, provider: None, rejected: None }
     }
 
     fn timeout(input: &str) -> Self {
@@ -100,6 +114,7 @@ impl ApiError {
                 MEDIA_SERVER_CLIENT_TIMEOUT.as_secs()
             )),
             provider: None,
+            rejected: None,
         }
     }
 
@@ -111,6 +126,7 @@ impl ApiError {
             error: media_server_error_code(err.kind).to_string(),
             detail: err.detail_text().map(str::to_string),
             provider: err.provider,
+            rejected: None,
         }
     }
 
@@ -121,12 +137,16 @@ impl ApiError {
             error: "media_server_config".to_string(),
             detail: err.detail_text().map(str::to_string),
             provider: err.provider,
+            rejected: None,
         }
     }
 }
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
+        if let Some(response) = self.rejected {
+            return *response;
+        }
         let mut body = json!({ "error": self.error });
         if let Some(detail) = self.detail {
             body["detail"] = Value::from(detail);
@@ -314,18 +334,9 @@ fn run_refresh(
         false,
     ) {
         Ok(run_id) => Ok(run_id),
-        Err(ManualUpdateEnqueueError::Rejected(rejection)) => {
-            debug!("Media-server refresh not queued: {}", rejection.message());
-            Err(ApiError {
-                status: match rejection.reason {
-                    shared::model::JobRejectReason::SourceLimit => StatusCode::TOO_MANY_REQUESTS,
-                    shared::model::JobRejectReason::Closed => StatusCode::SERVICE_UNAVAILABLE,
-                    shared::model::JobRejectReason::QueueFull => StatusCode::CONFLICT,
-                },
-                error: rejection.message(),
-                detail: None,
-                provider: None,
-            })
+        Err(rejected) => {
+            debug!("Media-server refresh not queued: {rejected:?}");
+            Err(ApiError::rejected(rejected))
         }
     }
 }

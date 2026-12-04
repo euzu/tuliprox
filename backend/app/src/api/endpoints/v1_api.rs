@@ -157,6 +157,10 @@ async fn geoip_update(
     let job = app_state.system_jobs.completion(JOB_LANE_GEOIP_UPDATE, &accepted.id).await;
     match job {
         Some(job) if job.state == JobState::Succeeded => axum::http::StatusCode::OK.into_response(),
+        // Cancelled while waiting, or waited too long: the download did not run.
+        Some(job) if matches!(job.state, JobState::Cancelled | JobState::Expired) => {
+            axum::http::StatusCode::CONFLICT.into_response()
+        }
         Some(job) if matches!(crate::api::model::job_error_kind(&job), Some("disabled" | "download_failed")) => {
             axum::http::StatusCode::BAD_REQUEST.into_response()
         }

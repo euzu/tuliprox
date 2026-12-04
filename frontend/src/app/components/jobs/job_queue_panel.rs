@@ -80,6 +80,10 @@ fn action_feedback(
 #[derive(Properties, Clone, PartialEq, Eq)]
 pub struct JobQueuePanelProps {
     pub lane: &'static str,
+    /// The page that shows the panel is on screen. Pages stay mounted while hidden, so
+    /// without this a hidden page keeps polling the server.
+    #[prop_or(true)]
+    pub active: bool,
 }
 
 #[component]
@@ -131,7 +135,7 @@ pub fn JobQueuePanel(props: &JobQueuePanelProps) -> Html {
         })
     };
 
-    use_job_refresh(Some(lane_name), can_read, reload.clone());
+    use_job_refresh(Some(lane_name), can_read && props.active && !*unavailable, reload.clone());
     let has_live_jobs = lane.as_ref().is_some_and(|lane| !lane.queued.is_empty() || !lane.running.is_empty());
     let now = use_ticking_now_ms(has_live_jobs);
 
