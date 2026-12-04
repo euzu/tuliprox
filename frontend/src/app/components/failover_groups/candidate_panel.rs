@@ -424,8 +424,6 @@ pub fn CandidatePanel(props: &CandidatePanelProps) -> Html {
         let search_value = search_value.clone();
         let filter = filter.clone();
         let page = page.clone();
-        let result = result.clone();
-        let status = status.clone();
         let selection = selection.clone();
         let selection_latest = selection_latest.clone();
         let pinned = pinned.clone();
@@ -458,8 +456,6 @@ pub fn CandidatePanel(props: &CandidatePanelProps) -> Html {
                 let selection_latest = selection_latest.clone();
                 let search_value = search_value.clone();
                 let query = query.clone();
-                let result = result.clone();
-                let status = status.clone();
                 let services = services.clone();
                 let translate = translate.clone();
                 spawn_local(async move {
@@ -500,8 +496,6 @@ pub fn CandidatePanel(props: &CandidatePanelProps) -> Html {
                         },
                         Err(crate::error::Error::Conflict(_)) => {
                             pinned.set(None);
-                            result.set(None);
-                            status.set(FetchStatus::NoCatalog);
                         }
                         Err(err) => {
                             pinned.set(None);
