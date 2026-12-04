@@ -405,6 +405,20 @@ pub fn CandidatePanel(props: &CandidatePanelProps) -> Html {
     }
 
     {
+        // Declared before the focus effect: a target change discards a pending focus lookup of the previous target
+        // and the channels picked there, then the focus effect may start a lookup for the new target.
+        let selection = selection.clone();
+        let pinned = pinned.clone();
+        let focus_generation = focus_generation.clone();
+        use_effect_with(props.target.clone(), move |_| {
+            *focus_generation.borrow_mut() += 1;
+            pinned.set(None);
+            selection.set(Selection::new());
+            || ()
+        });
+    }
+
+    {
         let query = query.clone();
         let regex = regex.clone();
         let search_value = search_value.clone();
