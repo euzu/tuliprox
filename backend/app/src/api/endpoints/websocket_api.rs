@@ -1094,6 +1094,7 @@ mod tests {
                 None,
                 None,
             )),
+            crate::api::model::sample_job_changed_event(),
         ];
         assert_eq!(samples.len(), EventKind::ALL.len(), "add the new variant to this list");
         samples
