@@ -8,11 +8,11 @@
 //! * `POST   /jobs/{lane}/{id}/promote` move a waiting job to the front
 //!
 //! Reading a lane takes [`job_lane_read_permission`], changing it
-//! [`job_lane_write_permission`]. With web auth on, the routes also sit behind
-//! the playlist permission layers, the permissions of the only lane today.
+//! [`job_lane_write_permission`]. With web auth on, the routes require a login
+//! and each handler checks the lane's permission; an unreadable lane answers 404.
 
 use crate::api::{
-    auth_middleware::{effective_permissions, permission_layer, VerifiedClaims},
+    auth_middleware::{effective_permissions, VerifiedClaims},
     model::AppState,
 };
 use axum::{
@@ -27,6 +27,15 @@ use std::sync::Arc;
 use tuliprox_jobs::{JobActionError, LaneHandle};
 
 type Claims = Option<Extension<VerifiedClaims>>;
+
+/// The job source of a REST request: the API, by user name when web auth is on.
+pub(in crate::api) fn api_job_source(claims: Option<&Extension<VerifiedClaims>>) -> shared::model::JobSourceDto {
+    use shared::model::{JobSourceDto, JobSourceKind};
+    claims.map_or_else(
+        || JobSourceDto::new(JobSourceKind::Api),
+        |Extension(VerifiedClaims(claims))| JobSourceDto::with_id(JobSourceKind::Api, claims.username.clone()),
+    )
+}
 
 /// Whether the caller holds `permission`. Without web auth there are no claims and every caller may.
 fn allowed(app_state: &Arc<AppState>, claims: &Claims, permission: Permission) -> bool {
@@ -75,7 +84,32 @@ fn action_error(error: JobActionError, what: &str) -> Response {
             (StatusCode::CONFLICT, Json(json!({"error": format!("Only a waiting job can be {what}"), "job": job})))
                 .into_response()
         }
+        JobActionError::NotCancellable(job) => (
+            StatusCode::CONFLICT,
+            Json(json!({"error": "This job cannot be stopped while it runs; wait for it to finish", "job": job})),
+        )
+            .into_response(),
     }
+}
+
+/// `409` for a full queue, `429` for a used-up source share, `503` while the lane shuts down.
+///
+/// The body is a `JobRejectedDto`, whose `error` field keeps clients that only
+/// read that working; `Retry-After` carries the retry hint.
+pub(in crate::api) fn job_rejection_response(lane: &str, rejection: &tuliprox_jobs::JobRejection) -> Response {
+    use shared::model::JobRejectReason;
+    let status = match rejection.reason {
+        JobRejectReason::QueueFull => StatusCode::CONFLICT,
+        JobRejectReason::SourceLimit => StatusCode::TOO_MANY_REQUESTS,
+        JobRejectReason::Closed => StatusCode::SERVICE_UNAVAILABLE,
+    };
+    let dto = rejection.to_dto(lane);
+    let mut response = (status, Json(&dto)).into_response();
+    if let Some(value) = dto.retry_after_secs.and_then(|secs| axum::http::HeaderValue::from_str(&secs.to_string()).ok())
+    {
+        response.headers_mut().insert(axum::http::header::RETRY_AFTER, value);
+    }
+    response
 }
 
 async fn list_jobs(State(app_state): State<Arc<AppState>>, claims: Claims) -> Response {
@@ -153,9 +187,12 @@ fn write_routes() -> axum::Router<Arc<AppState>> {
 pub(in crate::api::endpoints) fn jobs_api_register_with_permissions(
     app_state: &Arc<AppState>,
 ) -> axum::Router<Arc<AppState>> {
-    read_routes()
-        .layer(permission_layer!(app_state, Permission::PlaylistRead))
-        .merge(write_routes().layer(permission_layer!(app_state, Permission::PlaylistWrite)))
+    // Only the login is checked here: which lanes a caller may read or change
+    // depends on the lane, so each handler checks the lane's own permission.
+    read_routes().merge(write_routes()).layer(axum::middleware::from_fn_with_state(
+        Arc::clone(app_state),
+        crate::api::auth_middleware::validator_authenticated,
+    ))
 }
 
 pub(in crate::api::endpoints) fn jobs_api_register_unprotected() -> axum::Router<Arc<AppState>> {

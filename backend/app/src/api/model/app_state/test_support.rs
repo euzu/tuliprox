@@ -196,6 +196,7 @@ fn create_test_app_state_with_playlist_updates(
         auth: AuthState::for_tests(),
         playlist_updates,
         jobs: tuliprox_jobs::JobRegistry::new(),
+        system_jobs: crate::api::model::SystemJobs::unavailable(),
         overrides: crate::api::model::OverrideState::default(),
         maintenance,
         member_health: Arc::new(tuliprox_session::MemberHealthIndex::default()),

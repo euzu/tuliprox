@@ -20,7 +20,7 @@ use shared::{
     model::{
         job_lane_read_permission, permission::Permission, InputRefreshPolicy, InputUpdateCapabilities, JobRejectedDto,
         LibraryScanProgressEvent, LibraryScanSummaryStatus, LibraryStatus, OperationRunAccepted, PlaylistUpdateRunId,
-        PlaylistUpdateStatusDto, PlaylistUpdateViewSnapshotDto, JOB_LANE_PLAYLIST_UPDATE,
+        PlaylistUpdateStatusDto, PlaylistUpdateViewSnapshotDto, JOB_LANE_LIBRARY_SCAN, JOB_LANE_PLAYLIST_UPDATE,
     },
     utils::current_time_secs,
 };
@@ -148,6 +148,7 @@ pub fn PlaylistUpdateView() -> Html {
     let can_write_playlist = services_ctx.auth.has_permission(Permission::PlaylistWrite);
     let can_write_library = services_ctx.auth.has_permission(Permission::LibraryWrite);
     let can_read_queue = services_ctx.auth.has_permission(job_lane_read_permission(JOB_LANE_PLAYLIST_UPDATE));
+    let can_read_library_queue = services_ctx.auth.has_permission(job_lane_read_permission(JOB_LANE_LIBRARY_SCAN));
     let breadcrumbs = use_state(|| Rc::new(vec![translate.t("LABEL.PLAYLISTS"), translate.t("LABEL.UPDATE")]));
     let bulk_submission = use_reducer(PlaylistUpdateBulkSubmissionState::default);
     let library_progress = use_state(|| None::<LibraryScanProgressEvent>);
@@ -428,6 +429,10 @@ pub fn PlaylistUpdateView() -> Html {
                     Ok(None) => {
                         services.toastr.success(translate.t("MESSAGES.IMDB.SUCCESS").replace("{rows}", "0"));
                     }
+                    // The IMDb lane's queue is full; the update was never queued.
+                    Err(Error::JobRejected(rejected)) => {
+                        services.toastr.warning(job_rejected_message(|key| translate.t(key), &rejected));
+                    }
                     Err(Error::Conflict(_)) => {
                         services.toastr.info(translate.t("MESSAGES.IMDB.ALREADY_RUNNING"));
                     }
@@ -505,6 +510,11 @@ pub fn PlaylistUpdateView() -> Html {
          }}
          {html_if!(can_read_queue, {
              <JobQueuePanel lane={JOB_LANE_PLAYLIST_UPDATE} />
+         })}
+         // Scheduled, API and MCP library scans wait in their own lane; it sits beside the
+         // library input cards, the Web UI's way to rescan the library.
+         {html_if!(library_enabled && can_read_library_queue, {
+             <JobQueuePanel lane={JOB_LANE_LIBRARY_SCAN} />
          })}
          <div class="tp__playlist-update-view__cards">
          <div ref={cards_grid} class="tp__playlist-update-view__cards-grid">

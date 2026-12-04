@@ -1,8 +1,12 @@
-//! Stats tile with one job lane's counters: load now and at its peak, how runs end, how long
-//! jobs wait and run, and when each resource last succeeded.
+//! Stats tiles of the job lanes: one per lane the caller may read, each with the lane's
+//! counters - load now and at its peak, how runs end, how long jobs wait and run, and when
+//! each resource last succeeded.
+//!
+//! [`JobMetricsCards`] reads every lane's metrics with one request and re-reads on any job
+//! event; [`JobMetricsCard`] only draws the numbers it is given.
 
 use super::{
-    job_format::{format_duration_ms, format_success_rate, format_timestamp_ms},
+    job_format::{format_duration_ms, format_success_rate, format_timestamp_ms, job_lane_title},
     use_job_refresh::{now_ms, use_job_refresh},
 };
 use crate::{
@@ -13,7 +17,9 @@ use crate::{
     services::JobService,
 };
 use log::warn;
-use shared::model::{job_lane_read_permission, JobDurationStatsDto, JobLaneMetricsDto, JOB_LANE_PLAYLIST_UPDATE};
+use shared::model::{
+    job_lane_read_permission, JobDurationStatsDto, JobLaneMetricsDto, JobLaneMetricsEntryDto, JOB_LANES,
+};
 use std::rc::Rc;
 use yew::{platform::spawn_local, prelude::*};
 
@@ -36,33 +42,37 @@ fn with_peak(translate: &YewI18n, now: u32, peak: u32) -> String {
     translate.t("JOBS.METRICS.WITH_PEAK").replace("{now}", &now.to_string()).replace("{peak}", &peak.to_string())
 }
 
-fn lane_title_key(lane: &str) -> &'static str {
-    match lane {
-        JOB_LANE_PLAYLIST_UPDATE => "JOBS.METRICS.PLAYLIST_UPDATE_TITLE",
-        _ => "JOBS.METRICS.TITLE",
-    }
+/// The lanes to draw, in [`JOB_LANES`] order; a lane this Web UI does not know goes last.
+///
+/// The server only reports lanes the caller may read, so the list is the answer as it came,
+/// just sorted.
+fn ordered_lanes(mut lanes: Vec<JobLaneMetricsEntryDto>) -> Vec<JobLaneMetricsEntryDto> {
+    lanes.sort_by_key(|entry| JOB_LANES.iter().position(|lane| *lane == entry.lane).unwrap_or(JOB_LANES.len()));
+    lanes
 }
 
-#[derive(Properties, Clone, PartialEq, Eq)]
-pub struct JobMetricsCardProps {
-    pub lane: &'static str,
+#[derive(Properties, Clone, PartialEq)]
+pub struct JobMetricsCardsProps {
+    /// Drawn above the tiles, and only when there is at least one.
+    #[prop_or_default]
+    pub header: Option<Html>,
 }
 
+/// One stats tile per lane the caller may read, inside one `tp__stats__body-group`.
 #[component]
-pub fn JobMetricsCard(props: &JobMetricsCardProps) -> Html {
-    let lane_name = props.lane;
+pub fn JobMetricsCards(props: &JobMetricsCardsProps) -> Html {
     let translate = use_translation();
     let services = use_service_context();
-    let can_read = services.auth.has_permission(job_lane_read_permission(lane_name));
-    let metrics = use_state(|| None::<Rc<JobLaneMetricsDto>>);
+    let can_read_any = JOB_LANES.iter().any(|lane| services.auth.has_permission(job_lane_read_permission(lane)));
+    let lanes = use_state(|| None::<Rc<Vec<JobLaneMetricsEntryDto>>>);
     let unavailable = use_state(|| false);
     let request_generation = use_mut_ref(|| 0_u64);
 
     let reload = {
-        let metrics = metrics.clone();
+        let lanes = lanes.clone();
         let unavailable = unavailable.clone();
         Callback::from(move |()| {
-            let metrics = metrics.clone();
+            let lanes = lanes.clone();
             let unavailable = unavailable.clone();
             let request_generation = request_generation.clone();
             let generation = {
@@ -76,13 +86,11 @@ pub fn JobMetricsCard(props: &JobMetricsCardProps) -> Html {
                     return;
                 }
                 match response {
-                    Ok(all) => match all.lanes.into_iter().find(|entry| entry.lane == lane_name) {
-                        Some(entry) => {
-                            unavailable.set(false);
-                            metrics.set(Some(Rc::new(entry.metrics)));
-                        }
-                        None => unavailable.set(true),
-                    },
+                    Ok(all) => {
+                        unavailable.set(false);
+                        lanes.set(Some(Rc::new(ordered_lanes(all.lanes))));
+                    }
+                    // A server without the job queue: nothing to show.
                     Err(Error::NotFound) => unavailable.set(true),
                     // Keep the last numbers; the next event or poll tries again.
                     Err(err) => warn!("Failed to load job metrics: {err}"),
@@ -91,23 +99,51 @@ pub fn JobMetricsCard(props: &JobMetricsCardProps) -> Html {
         })
     };
 
-    use_job_refresh(Some(lane_name), can_read, reload);
+    // Every lane's tile is on screen, so every lane's events matter.
+    use_job_refresh(None, can_read_any, reload);
 
-    if !can_read || *unavailable {
+    if !can_read_any || *unavailable {
         return Html::default();
     }
 
-    let title = translate.t(lane_title_key(lane_name));
-    let Some(metrics) = metrics.as_ref() else {
-        return html! {
+    let tiles = match lanes.as_ref() {
+        None => html! {
             <Card class="tp__job-metrics-card">
                 <div class="tp__status-card">
-                    <span class="tp__status-card__title"><AppIcon name="Hourglass" />{title}</span>
+                    <span class="tp__status-card__title"><AppIcon name="Hourglass" />{translate.t("LABEL.JOBS")}</span>
                     <div class="tp__status-card__body">{translate.t("LABEL.LOADING")}</div>
                 </div>
             </Card>
-        };
+        },
+        Some(lanes) if lanes.is_empty() => return Html::default(),
+        Some(lanes) => html! {
+            { for lanes.iter().map(|entry| html! {
+                <JobMetricsCard key={entry.lane.clone()} lane={AttrValue::from(entry.lane.clone())}
+                    metrics={Rc::new(entry.metrics.clone())} />
+            }) }
+        },
     };
+
+    html! {
+        <>
+            { props.header.clone().unwrap_or_default() }
+            <div class="tp__stats__body-group tp__job-metrics-cards">{ tiles }</div>
+        </>
+    }
+}
+
+#[derive(Properties, Clone, PartialEq)]
+pub struct JobMetricsCardProps {
+    pub lane: AttrValue,
+    pub metrics: Rc<JobLaneMetricsDto>,
+}
+
+/// The stats tile of one lane.
+#[component]
+pub fn JobMetricsCard(props: &JobMetricsCardProps) -> Html {
+    let translate = use_translation();
+    let title = job_lane_title(|key| translate.t(key), &props.lane);
+    let metrics = &props.metrics;
 
     let now = now_ms();
     let rejected = metrics.rejected_full.saturating_add(metrics.rejected_source_limit);
@@ -166,5 +202,48 @@ pub fn JobMetricsCard(props: &JobMetricsCardProps) -> Html {
                 }
             </div>
         </Card>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ordered_lanes;
+    use shared::model::{
+        JobLaneMetricsDto, JobLaneMetricsEntryDto, JOB_LANE_GEOIP_UPDATE, JOB_LANE_IMDB_RATINGS_UPDATE,
+        JOB_LANE_LIBRARY_SCAN, JOB_LANE_PLAYLIST_UPDATE,
+    };
+
+    fn entry(lane: &str) -> JobLaneMetricsEntryDto {
+        JobLaneMetricsEntryDto { lane: lane.to_string(), metrics: JobLaneMetricsDto::default() }
+    }
+
+    #[test]
+    fn tiles_follow_the_lane_order_with_unknown_lanes_last() {
+        let lanes = ordered_lanes(vec![
+            entry("epg_refresh"),
+            entry(JOB_LANE_IMDB_RATINGS_UPDATE),
+            entry(JOB_LANE_PLAYLIST_UPDATE),
+            entry(JOB_LANE_GEOIP_UPDATE),
+            entry(JOB_LANE_LIBRARY_SCAN),
+        ]);
+        let names: Vec<&str> = lanes.iter().map(|entry| entry.lane.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                JOB_LANE_PLAYLIST_UPDATE,
+                JOB_LANE_LIBRARY_SCAN,
+                JOB_LANE_GEOIP_UPDATE,
+                JOB_LANE_IMDB_RATINGS_UPDATE,
+                "epg_refresh"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_caller_who_reads_only_some_lanes_gets_only_their_tiles() {
+        // The server leaves out unreadable lanes; the order of the rest is kept.
+        let lanes = ordered_lanes(vec![entry(JOB_LANE_GEOIP_UPDATE), entry(JOB_LANE_LIBRARY_SCAN)]);
+        let names: Vec<&str> = lanes.iter().map(|entry| entry.lane.as_str()).collect();
+        assert_eq!(names, [JOB_LANE_LIBRARY_SCAN, JOB_LANE_GEOIP_UPDATE]);
     }
 }

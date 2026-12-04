@@ -21,9 +21,8 @@ use std::{
     fmt::Write as _,
     future::Future,
     pin::Pin,
-    sync::{Arc, Weak},
+    sync::Arc,
 };
-use tokio::sync::watch;
 use tuliprox_jobs::{
     JobAccepted, JobContext, JobExecutor, JobLane, JobOutcome, JobRejection, JobRequest, JobResources,
 };
@@ -245,36 +244,18 @@ fn job_dedupe_key(job: &PlaylistUpdateJob) -> String {
 // ---------------------------------------------------------------------------
 
 /// Runs one playlist update job with the server's state.
-///
-/// The lane is built before the state that owns it, so the state is bound
-/// afterwards; a job that starts first waits for it.
 pub struct PlaylistUpdateExecutor {
-    app: watch::Receiver<Option<Weak<AppState>>>,
-    bind: watch::Sender<Option<Weak<AppState>>>,
+    app: super::AppStateBinding,
     /// The sources revision at startup, which persisted jobs are checked
     /// against before the state is bound.
     startup_revision: String,
 }
 
 impl PlaylistUpdateExecutor {
-    pub fn new(startup_revision: String) -> Self {
-        let (bind, app) = watch::channel(None);
-        Self { app, bind, startup_revision }
-    }
-
-    /// Hands the executor the state its jobs run against.
-    pub fn bind(&self, app_state: &Arc<AppState>) { self.bind.send_replace(Some(Arc::downgrade(app_state))); }
-
-    fn bound(&self) -> Option<Arc<AppState>> { self.app.borrow().as_ref().and_then(Weak::upgrade) }
-
-    async fn app_state(&self) -> Option<Arc<AppState>> {
-        let mut app = self.app.clone();
-        let bound = app.wait_for(Option::is_some).await.ok()?;
-        bound.as_ref().and_then(Weak::upgrade)
-    }
+    pub fn new(app: super::AppStateBinding, startup_revision: String) -> Self { Self { app, startup_revision } }
 
     fn sources_revision(&self) -> String {
-        self.bound().map_or_else(
+        self.app.current().map_or_else(
             || self.startup_revision.clone(),
             |app_state| app_state.app_config.sources.load().playlist_update_scope().revision(),
         )
@@ -302,7 +283,7 @@ impl JobExecutor for PlaylistUpdateExecutor {
     type Payload = PlaylistUpdateJob;
 
     async fn run(&self, job: PlaylistUpdateJob, ctx: JobContext) -> JobOutcome {
-        let Some(app_state) = self.app_state().await else {
+        let Some(app_state) = self.app.app_state().await else {
             return JobOutcome::failed("The server is shutting down");
         };
         run_playlist_update_job(&app_state, job, ctx).await
@@ -404,7 +385,7 @@ async fn run_playlist_update_job(app_state: &Arc<AppState>, job: PlaylistUpdateJ
     )
     .await;
     if outcome.cancelled {
-        return JobOutcome { state: tuliprox_jobs::JobOutcomeState::Cancelled, error: outcome.error };
+        return JobOutcome { state: tuliprox_jobs::JobOutcomeState::Cancelled, error: outcome.error, result: None };
     }
     match outcome.state {
         PlaylistUpdateState::Success => JobOutcome::succeeded(),
@@ -430,6 +411,7 @@ impl tuliprox_jobs::JobEventSink for EventBusJobSink {
 pub async fn start_playlist_update_lane(
     app_config: &Arc<crate::model::AppConfig>,
     event_manager: &Arc<crate::api::model::EventManager>,
+    binding: &super::AppStateBinding,
 ) -> PlaylistUpdateQueue {
     let (settings, store) = {
         let config = app_config.config.load();
@@ -441,7 +423,7 @@ pub async fn start_playlist_update_lane(
     let startup_revision = app_config.sources.load().playlist_update_scope().revision();
     let lane = JobLane::start(
         JOB_LANE_PLAYLIST_UPDATE,
-        PlaylistUpdateExecutor::new(startup_revision),
+        PlaylistUpdateExecutor::new(binding.clone(), startup_revision),
         settings,
         Arc::new(EventBusJobSink(Arc::clone(event_manager))),
         store,

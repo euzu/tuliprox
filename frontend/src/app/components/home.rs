@@ -1,6 +1,7 @@
 use crate::{
     app::{
         components::{
+            can_read_any_job_lane,
             config::{ConfigView, PlansView},
             failover_groups::FailoverGroupsView,
             is_plugin_route,
@@ -8,10 +9,11 @@ use crate::{
             map_sources_to_playlist_rows,
             recording::{RecordingLibraryView, RecordingRulesView},
             theme::Theme,
-            AppIcon, DashboardView, EpgView, ErrorBoundary, HealthBanner, IconButton, LanguagePicker, LogsView,
-            NoAccess, Panel, ParticleFlowBackground, PlaylistExplorerView, PlaylistSettingsView, PlaylistStatsView,
-            PlaylistUpdateView, PluginMenuPage, PluginUiProvider, PluginsView, RbacView, Setup, Sidebar, SourceEditor,
-            StatsView, StreamHistoryView, StreamsView, ThemePicker, ToastrView, UserlistView, WebsocketStatus,
+            AppIcon, DashboardView, EpgView, ErrorBoundary, HealthBanner, IconButton, JobsView, LanguagePicker,
+            LogsView, NoAccess, Panel, ParticleFlowBackground, PlaylistExplorerView, PlaylistSettingsView,
+            PlaylistStatsView, PlaylistUpdateView, PluginMenuPage, PluginUiProvider, PluginsView, RbacView, Setup,
+            Sidebar, SourceEditor, StatsView, StreamHistoryView, StreamsView, ThemePicker, ToastrView, UserlistView,
+            WebsocketStatus,
         },
         context::{ConfigContext, FailoverGroupsNavigation, PlaylistContext, StatusContext},
     },
@@ -60,6 +62,7 @@ struct HomeViewAccess {
     can_read_playlist: bool,
     can_read_epg: bool,
     can_read_recordings: bool,
+    can_read_job_lanes: bool,
     is_admin: bool,
 }
 
@@ -92,6 +95,7 @@ fn is_allowed_home_view(view: ViewType, access: HomeViewAccess) -> bool {
         ViewType::Dashboard => true,
         ViewType::Stats => access.can_read_system_status,
         ViewType::Logs => access.can_read_system_status,
+        ViewType::Jobs => access.can_read_job_lanes,
         ViewType::StreamHistory => access.show_stream_history && access.can_read_system_status,
         ViewType::Streams => access.show_streams_page && access.can_read_system_status,
         ViewType::Users => access.can_read_users || access.can_write_users,
@@ -118,6 +122,7 @@ fn first_allowed_home_view(access: HomeViewAccess) -> ViewType {
         ViewType::Stats,
         ViewType::Streams,
         ViewType::Logs,
+        ViewType::Jobs,
         ViewType::StreamHistory,
         ViewType::Config,
         ViewType::Users,
@@ -290,6 +295,7 @@ pub fn Home() -> Html {
     let can_read_playlist = services.auth.has_permission(Permission::PlaylistRead);
     let can_read_epg = services.auth.has_permission(Permission::EpgRead);
     let can_read_recordings = services.auth.has_permission(Permission::RecordingRead);
+    let can_read_job_lanes = can_read_any_job_lane(&services.auth);
     let is_admin = services.auth.is_admin();
     let _ = use_server_status(status.clone(), system_info.clone(), !setup_mode && can_read_system_status);
 
@@ -363,6 +369,7 @@ pub fn Home() -> Html {
         can_read_playlist,
         can_read_epg,
         can_read_recordings,
+        can_read_job_lanes,
         is_admin,
     };
     let configured_landing_page = config_context.config.as_ref().map(|app_cfg| {
@@ -642,6 +649,14 @@ pub fn Home() -> Html {
                                                 </ErrorBoundary>
                                             </Panel>
                                         })}
+                                        { html_if!(can_read_job_lanes, {
+                                            <Panel class="tp__full-width" value={ViewType::Jobs.intern()} active={view_page.clone()}>
+                                                <ErrorBoundary name={translate.t("LABEL.JOBS")}>
+                                                  // Mounted only while open: every lane panel polls while it is shown.
+                                                  { html_if!(view_page == ViewType::Jobs.intern(), { <JobsView /> }) }
+                                                </ErrorBoundary>
+                                            </Panel>
+                                        })}
                                         { html_if!(can_read_system_status, {
                                             <Panel class="tp__full-width" value={ViewType::Plugins.intern()} active={view_page.clone()}>
                                                 <ErrorBoundary name={translate.t("LABEL.PLUGINS")}>
@@ -791,6 +806,7 @@ mod tests {
             can_read_playlist: true,
             can_read_epg: true,
             can_read_recordings: true,
+            can_read_job_lanes: true,
             is_admin: true,
         }
     }

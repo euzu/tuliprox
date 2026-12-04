@@ -1,10 +1,11 @@
 //! The queue of one job lane: running jobs, waiting jobs and recent history, with cancel and
-//! move-to-front for callers who may change the lane.
+//! move-to-front for callers who may change the lane. Any lane: the title, the cancel rules
+//! and the result line follow the lane and the jobs the server reports.
 
 use super::{
     job_format::{
-        format_duration_ms, format_timestamp_ms, job_priority_key, job_source_label, job_state_key, job_state_modifier,
-        span_ms,
+        format_duration_ms, format_timestamp_ms, job_lane_title, job_offers_cancel, job_priority_key,
+        job_result_summary, job_source_label, job_state_key, job_state_modifier, span_ms,
     },
     use_job_refresh::{use_job_refresh, use_ticking_now_ms},
 };
@@ -18,20 +19,9 @@ use crate::{
     services::{DialogService, JobService},
 };
 use log::warn;
-use shared::model::{
-    job_lane_read_permission, job_lane_write_permission, JobDto, JobLaneDto, JobPriority, JobState,
-    JOB_LANE_PLAYLIST_UPDATE,
-};
+use shared::model::{job_lane_read_permission, job_lane_write_permission, JobDto, JobLaneDto, JobPriority, JobState};
 use std::rc::Rc;
 use yew::{platform::spawn_local, prelude::*};
-
-/// The heading of a lane's queue.
-fn lane_title(translate: &YewI18n, lane: &str) -> String {
-    match lane {
-        JOB_LANE_PLAYLIST_UPDATE => translate.t("JOBS.QUEUE.PLAYLIST_UPDATE_TITLE"),
-        other => other.to_string(),
-    }
-}
 
 /// `N / size queued, M / max running`.
 fn lane_counts(translate: &YewI18n, lane: &JobLaneDto) -> String {
@@ -231,9 +221,13 @@ pub fn JobQueuePanel(props: &JobQueuePanelProps) -> Html {
                         <div class="tp__job-queue__progress" aria-live="polite">{job.progress.clone().unwrap_or_default()}</div>
                     }) }
                 </div>
-                { html_if!(can_write && !job.cancel_requested, {
-                    <div class="tp__job-queue__job-actions">{ action_button(job, false) }</div>
-                }) }
+                { if can_write && job_offers_cancel(job) {
+                    html! { <div class="tp__job-queue__job-actions">{ action_button(job, false) }</div> }
+                } else if can_write && !job.cancel_requested {
+                    html! { <span class="tp__job-queue__not-cancellable">{translate.t("JOBS.QUEUE.NOT_CANCELLABLE")}</span> }
+                } else {
+                    Html::default()
+                } }
             </li>
         }
     };
@@ -264,7 +258,7 @@ pub fn JobQueuePanel(props: &JobQueuePanelProps) -> Html {
                 { html_if!(can_write, {
                     <div class="tp__job-queue__job-actions">
                         { html_if!(job.position.is_some_and(|position| position > 1), { action_button(job, true) }) }
-                        { action_button(job, false) }
+                        { html_if!(job_offers_cancel(job), { action_button(job, false) }) }
                     </div>
                 }) }
             </li>
@@ -288,6 +282,9 @@ pub fn JobQueuePanel(props: &JobQueuePanelProps) -> Html {
                         { job.wait_ms.map_or_else(Html::default, |ms| fact(translate.t("JOBS.QUEUE.WAIT"), format_duration_ms(ms))) }
                         { job.run_ms.map_or_else(Html::default, |ms| fact(translate.t("JOBS.QUEUE.RUN"), format_duration_ms(ms))) }
                     </div>
+                    { job_result_summary(|key| translate.t(key), job).map_or_else(Html::default, |summary| html! {
+                        <div class="tp__job-queue__result">{summary}</div>
+                    }) }
                     { job.error.as_deref().filter(|error| !error.trim().is_empty()).map_or_else(Html::default, |error| html! {
                         <div class="tp__error-text tp__job-queue__error">{error.to_string()}</div>
                     }) }
@@ -308,7 +305,7 @@ pub fn JobQueuePanel(props: &JobQueuePanelProps) -> Html {
         }
     };
 
-    let title = lane_title(&translate, lane_name);
+    let title = job_lane_title(|key| translate.t(key), lane_name);
     let body = lane.as_ref().map_or_else(
         || {
             if *load_failed {

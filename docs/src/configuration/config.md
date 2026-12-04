@@ -749,6 +749,10 @@ schedules:
   *Note: Requires `metadata_update.imdb.enabled: true`.* A daily run is the recommended default.
   See [IMDb Ratings](metadata-update.md#5-imdb-ratings-imdb).
 
+`LibraryScan`, `GeoIpUpdate` and `ImdbRatingsUpdate` fires also queue a job, in the
+`library_scan`, `geoip_update` and `imdb_ratings_update` lanes of the [job queue](./jobs.md).
+A fire while the previous run still waits is folded into it.
+
 ---
 
 ## 5. Messaging (`messaging`)

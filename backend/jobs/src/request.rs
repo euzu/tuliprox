@@ -19,6 +19,8 @@ pub struct JobRequest<P> {
     pub id: Option<String>,
     /// Overrides the lane's `pending_ttl` for this job.
     pub expires_in: Option<Duration>,
+    /// Whether the job can be stopped once it runs. A waiting job can always be cancelled.
+    pub cancellable_while_running: bool,
 }
 
 impl<P> JobRequest<P> {
@@ -32,7 +34,15 @@ impl<P> JobRequest<P> {
             dedupe_key: None,
             id: None,
             expires_in: None,
+            cancellable_while_running: true,
         }
+    }
+
+    /// Marks the job as one that cannot be stopped once it runs.
+    #[must_use]
+    pub fn not_cancellable_while_running(mut self) -> Self {
+        self.cancellable_while_running = false;
+        self
     }
 
     #[must_use]
@@ -122,4 +132,6 @@ pub enum JobActionError {
     AlreadyFinished(Box<JobDto>),
     /// Only a waiting job can be promoted; this one is running.
     NotQueued(Box<JobDto>),
+    /// The job is running and cannot be stopped midway.
+    NotCancellable(Box<JobDto>),
 }

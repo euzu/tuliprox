@@ -22,7 +22,7 @@ use shared::{
     error::TuliproxError,
     model::{
         permission::Permission, InputPlaylistUpdateStatusDto, InputType, InputUpdateAction, InputUpdateCapabilities,
-        InputUpdateRequest, JobSourceDto, JobSourceKind, OperationRunAccepted, PersistedPlaylistUpdateClusterState,
+        InputUpdateRequest, JobSourceDto, OperationRunAccepted, PersistedPlaylistUpdateClusterState,
         PersistedPlaylistUpdateClusterStatusDto, PersistedPlaylistUpdateInputResult, PlaylistUpdateRequestDto,
         PlaylistUpdateRequestPayload, PlaylistUpdateRunId, PlaylistUpdateScopeDto, PlaylistUpdateState,
         PlaylistUpdateStatusDto, PlaylistUpdateViewSnapshotDto, XtreamCluster,
@@ -49,14 +49,6 @@ pub(in crate::api) fn enqueue_manual_playlist_update(
     job.replace_target_contents = replace_target_contents;
     let accepted = queue.submit(source, job)?;
     Ok(PlaylistUpdateRunId::from(accepted.id))
-}
-
-/// The job source of a REST request: the API, by user name when web auth is on.
-pub(in crate::api) fn api_job_source(claims: Option<&VerifiedClaims>) -> JobSourceDto {
-    claims.map_or_else(
-        || JobSourceDto::new(JobSourceKind::Api),
-        |VerifiedClaims(claims)| JobSourceDto::with_id(JobSourceKind::Api, claims.username.clone()),
-    )
 }
 
 pub(super) async fn playlist_update(
@@ -119,7 +111,7 @@ pub(super) async fn playlist_update(
             let valid_targets = Arc::new(valid_targets);
             match enqueue_manual_playlist_update(
                 app_state.playlist_updates.queue.as_ref(),
-                api_job_source(claims.as_ref().map(|axum::Extension(claims)| claims)),
+                crate::api::endpoints::jobs_api::api_job_source(claims.as_ref()),
                 valid_targets,
                 input_action,
                 expected_scope,
@@ -401,6 +393,22 @@ pub(in crate::api) fn imdb_update_result_to_response(
     }
 }
 
-pub(super) async fn imdb_update(axum::extract::State(app_state): axum::extract::State<Arc<AppState>>) -> Response {
-    imdb_update_result_to_response(app_state.update_imdb_ratings().await)
+/// Queues an `IMDb` ratings update and answers once it finished, as before the queue.
+pub(super) async fn imdb_update(
+    axum::extract::State(app_state): axum::extract::State<Arc<AppState>>,
+    claims: Option<axum::Extension<VerifiedClaims>>,
+) -> Response {
+    use shared::model::JOB_LANE_IMDB_RATINGS_UPDATE;
+    if !app_state.app_config.config.load().is_imdb_enabled() {
+        return imdb_update_result_to_response(Err(crate::processing::imdb::ImdbUpdateError::Disabled));
+    }
+    let source = crate::api::endpoints::jobs_api::api_job_source(claims.as_ref());
+    let accepted = match app_state.system_jobs.submit_imdb_update(source) {
+        Ok(accepted) => accepted,
+        Err(rejection) => {
+            return crate::api::endpoints::jobs_api::job_rejection_response(JOB_LANE_IMDB_RATINGS_UPDATE, &rejection)
+        }
+    };
+    let job = app_state.system_jobs.completion(JOB_LANE_IMDB_RATINGS_UPDATE, &accepted.id).await;
+    imdb_update_result_to_response(crate::api::model::imdb_job_result(job.as_ref()))
 }

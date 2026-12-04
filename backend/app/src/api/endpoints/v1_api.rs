@@ -24,7 +24,6 @@ use crate::{
         },
         model::AppState,
     },
-    processing::geoip::GeoIpUpdateError,
     utils::ip_checker::get_ips,
     VERSION,
 };
@@ -141,16 +140,28 @@ async fn streams(
     json_or_bin_response(accept.as_deref(), &streams).into_response()
 }
 
+/// Queues a `GeoIp` database update and answers once it finished, as before the queue.
 async fn geoip_update(
     axum::extract::State(app_state): axum::extract::State<Arc<AppState>>,
+    claims: Option<axum::Extension<crate::api::auth_middleware::VerifiedClaims>>,
 ) -> axum::response::Response {
-    match app_state.update_geoip_db().await {
-        Ok(()) => axum::http::StatusCode::OK.into_response(),
-        Err(GeoIpUpdateError::Disabled | GeoIpUpdateError::DownloadFailed(_)) => {
+    use shared::model::{JobState, JOB_LANE_GEOIP_UPDATE};
+    if !app_state.app_config.config.load().is_geoip_enabled() {
+        return axum::http::StatusCode::BAD_REQUEST.into_response();
+    }
+    let source = super::jobs_api::api_job_source(claims.as_ref());
+    let accepted = match app_state.system_jobs.submit_geoip_update(source) {
+        Ok(accepted) => accepted,
+        Err(rejection) => return super::jobs_api::job_rejection_response(JOB_LANE_GEOIP_UPDATE, &rejection),
+    };
+    let job = app_state.system_jobs.completion(JOB_LANE_GEOIP_UPDATE, &accepted.id).await;
+    match job {
+        Some(job) if job.state == JobState::Succeeded => axum::http::StatusCode::OK.into_response(),
+        Some(job) if matches!(crate::api::model::job_error_kind(&job), Some("disabled" | "download_failed")) => {
             axum::http::StatusCode::BAD_REQUEST.into_response()
         }
-        Err(err) => {
-            log::error!("GeoIp update failed: {err}");
+        job => {
+            log::error!("GeoIp update failed: {}", job.and_then(|job| job.error).unwrap_or_default());
             internal_server_error!()
         }
     }

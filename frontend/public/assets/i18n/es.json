@@ -574,9 +574,9 @@
       "URL_IPV6": "URL dedicada para obtener la dirección IPv6 pública actual."
     },
     "JOB_LANE_CONFIG": {
-      "QUEUE_SIZE": "Cuántas actualizaciones de lista pueden esperar a la vez (1–1024, por defecto 16). Una solicitud adicional se rechaza como «cola llena» hasta que se libere un hueco.",
+      "QUEUE_SIZE": "Cuántas tareas pueden esperar a la vez en esta cola (1–1024, por defecto 16). Una solicitud adicional se rechaza como «cola llena» hasta que se libere un hueco.",
       "HISTORY_SIZE": "Cuántas tareas terminadas se conservan para el historial y el endpoint de estado (0–1000, por defecto 30).",
-      "MAX_PARALLEL": "Cuántas actualizaciones de lista pueden ejecutarse a la vez (1–16, por defecto 1). Las tareas que comparten un destino o una entrada siguen ejecutándose de una en una. Con valores mayores que 1, las actualizaciones de destinos independientes se ejecutan en paralelo, lo que requiere más memoria, CPU y conexiones al proveedor.",
+      "MAX_PARALLEL": "Cuántas tareas de esta cola pueden ejecutarse a la vez (1–16, por defecto 1). Las actualizaciones de lista que comparten un destino o una entrada siguen ejecutándose de una en una; con valores mayores que 1, las actualizaciones de destinos independientes se ejecutan en paralelo, lo que requiere más memoria, CPU y conexiones al proveedor. Las colas de escaneo de la biblioteca, GeoIP e IMDb ejecutan siempre una sola tarea a la vez, sea cual sea el valor.",
       "PENDING_TTL_SECS": "Descarta una tarea en espera que no ha empezado tras este número de segundos. 0 la conserva hasta que se ejecute.",
       "PER_SOURCE_LIMIT": "Cuántas tareas en espera puede tener a la vez una misma fuente (un plugin, un usuario, una programación), para que una fuente muy activa no llene la cola. 0 significa sin límite; el valor no puede superar el tamaño de la cola.",
       "PERSIST_PENDING": "Guarda las tareas en espera en disco para que vuelvan a la cola tras un reinicio."
@@ -2463,6 +2463,7 @@
     "FAILOVER_GROUPS_ALLOW_PROVIDER_GRACE": "Permitir gracia del proveedor",
     "FAILOVER_GROUPS_CONFIG": "Grupos de failover",
     "JOBS_CONFIG": "Tareas",
+    "JOBS": "Tareas",
     "FAILOVER_GROUPS_GLOBAL": "Global",
     "FAILOVER_GROUPS_MATCH_AS_ASCII": "Comparar como ASCII",
     "FAILOVER_GROUPS_STRIP_REGEX": "Quitar del nombre (regex)",
@@ -3431,8 +3432,13 @@
     "AFTER_FILTER": "Después del filtrado"
   },
   "JOBS": {
+    "LANE": {
+      "PLAYLIST_UPDATE": "Actualizaciones de listas",
+      "LIBRARY_SCAN": "Escaneos de la biblioteca",
+      "GEOIP_UPDATE": "Actualizaciones de GeoIP",
+      "IMDB_RATINGS_UPDATE": "Actualizaciones de valoraciones de IMDb"
+    },
     "CONFIG": {
-      "PLAYLIST_UPDATE_QUEUE": "Cola de actualizaciones de lista",
       "QUEUE_SIZE": "Tamaño de la cola",
       "HISTORY_SIZE": "Tamaño del historial",
       "MAX_PARALLEL": "Máx. tareas en paralelo",
@@ -3442,10 +3448,10 @@
       "NEVER": "Nunca",
       "NO_LIMIT": "Sin límite",
       "MAX_PARALLEL_INFO": "Las tareas que comparten un destino o una entrada siempre se ejecutan de una en una. Un valor mayor que 1 permite que las actualizaciones de destinos independientes se ejecuten en paralelo.",
+      "SERIAL_LANE_INFO": "Esta cola siempre ejecuta una sola tarea a la vez: todas sus tareas trabajan sobre la misma base de datos, así que «Máx. tareas en paralelo» no tiene efecto aquí.",
       "ZERO_VALUES_INFO": "0 desactiva la caducidad de las tareas en espera y el límite por fuente."
     },
     "QUEUE": {
-      "PLAYLIST_UPDATE_TITLE": "Cola de actualizaciones",
       "COUNTS": "{queued} / {queue_size} en espera, {running} / {max_parallel} en ejecución",
       "RUNNING": "En ejecución",
       "QUEUED": "En espera",
@@ -3456,6 +3462,7 @@
       "CANCEL": "Cancelar",
       "MOVE_TO_FRONT": "Mover al principio",
       "STOPPING": "Deteniendo…",
+      "NOT_CANCELLABLE": "Se ejecuta hasta el final",
       "SOURCE": "Fuente",
       "STARTED": "Iniciada",
       "ELAPSED": "Transcurrido",
@@ -3466,7 +3473,7 @@
       "FINISHED": "Terminada",
       "WAIT": "Espera",
       "RUN": "Ejecución",
-      "LOAD_FAILED": "No se pudo cargar la cola de actualizaciones.",
+      "LOAD_FAILED": "No se pudo cargar la cola de tareas.",
       "CANCEL_RUNNING_CONFIRM": "¿Detener la tarea en ejecución «{summary}»?",
       "CANCEL_REQUESTED": "Detención solicitada. La tarea terminará en breve.",
       "CANCELLED": "Tarea cancelada.",
@@ -3483,6 +3490,18 @@
       "FAILED": "Fallida",
       "CANCELLED": "Cancelada",
       "EXPIRED": "Caducada"
+    },
+    "RESULT": {
+      "LIBRARY_SCAN": "{scanned} archivos escaneados: {added} añadidos, {updated} actualizados, {removed} eliminados",
+      "LIBRARY_SCAN_ERRORS": "{errors} errores",
+      "IMDB_ROWS": "{rows} valoraciones cargadas",
+      "ERROR_KIND": {
+        "DISABLED": "La función está desactivada.",
+        "DOWNLOAD_FAILED": "La descarga falló.",
+        "ALREADY_RUNNING": "Ya había otra actualización en curso.",
+        "SCAN_FAILED": "El escaneo falló.",
+        "FAILED": "La tarea falló."
+      }
     },
     "PRIORITY": {
       "LOW": "Baja",
@@ -3503,12 +3522,10 @@
     "REJECTED": {
       "QUEUE_FULL": "Cola llena ({queued}/{queue_size}).",
       "SOURCE_LIMIT": "Esta fuente ya tiene el máximo de tareas en espera ({queued}/{queue_size} en cola).",
-      "CLOSED": "La cola de actualizaciones se está cerrando.",
+      "CLOSED": "La cola de tareas se está cerrando.",
       "RETRY_IN": "Vuelve a intentarlo en ~{secs} s."
     },
     "METRICS": {
-      "TITLE": "Cola de tareas",
-      "PLAYLIST_UPDATE_TITLE": "Cola de actualizaciones",
       "HEADLINE": "{queued} en espera · {running} en ejecución",
       "QUEUED": "En espera",
       "RUNNING": "En ejecución",
@@ -3524,6 +3541,9 @@
       "EXPIRED": "Caducadas",
       "CANCELLED": "Canceladas",
       "LAST_SUCCESS": "Último éxito"
+    },
+    "VIEW": {
+      "NO_LANES": "Esta cuenta no puede ver ninguna cola de tareas."
     }
   }
 }

@@ -465,9 +465,17 @@ impl EventMessage {
         }
     }
 
-    /// See [`EventKind::required_permission`].
+    /// The permission a websocket session must hold to receive this event.
+    ///
+    /// The kind decides it ([`EventKind::required_permission`]), except for a job
+    /// change: who may see a job depends on its lane.
     #[must_use]
-    pub const fn required_permission(&self) -> Permission { self.kind().required_permission() }
+    pub fn required_permission(&self) -> Permission {
+        match self {
+            Self::JobChanged(event) => crate::model::job_lane_read_permission(&event.job.lane),
+            _ => self.kind().required_permission(),
+        }
+    }
 
     /// See [`EventKind::is_high_frequency`].
     #[must_use]

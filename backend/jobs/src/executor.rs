@@ -35,26 +35,35 @@ pub enum JobOutcomeState {
     Cancelled,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct JobOutcome {
     pub state: JobOutcomeState,
     pub error: Option<String>,
+    /// What the job produced, reported with the finished job.
+    pub result: Option<serde_json::Value>,
 }
 
 impl JobOutcome {
     #[must_use]
-    pub const fn succeeded() -> Self { Self { state: JobOutcomeState::Succeeded, error: None } }
+    pub const fn succeeded() -> Self { Self { state: JobOutcomeState::Succeeded, error: None, result: None } }
 
     #[must_use]
-    pub fn partial(error: Option<String>) -> Self { Self { state: JobOutcomeState::Partial, error } }
+    pub fn partial(error: Option<String>) -> Self { Self { state: JobOutcomeState::Partial, error, result: None } }
 
     #[must_use]
     pub fn failed(error: impl Into<String>) -> Self {
-        Self { state: JobOutcomeState::Failed, error: Some(error.into()) }
+        Self { state: JobOutcomeState::Failed, error: Some(error.into()), result: None }
     }
 
     #[must_use]
-    pub const fn cancelled() -> Self { Self { state: JobOutcomeState::Cancelled, error: None } }
+    pub const fn cancelled() -> Self { Self { state: JobOutcomeState::Cancelled, error: None, result: None } }
+
+    /// Attaches what the job produced.
+    #[must_use]
+    pub fn with_result(mut self, result: serde_json::Value) -> Self {
+        self.result = Some(result);
+        self
+    }
 }
 
 /// Where a lane takes progress lines from a running job.

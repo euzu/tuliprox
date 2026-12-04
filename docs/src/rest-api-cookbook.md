@@ -1098,7 +1098,7 @@ several of these routes as tools for AI assistants; see the [MCP operator refere
 | `GET`  | `/api/v1/stream-history/summary`              | Aggregated stream history summary                                                                                           |
 | `GET`  | `/api/v1/qos-snapshots`                       | List QoS snapshots                                                                                                          |
 | `GET`  | `/api/v1/qos-snapshots/{stream_identity_key}` | QoS detail for one stream                                                                                                   |
-| `GET`  | `/api/v1/geoip/update`                        | Trigger GeoIP DB update                                                                                                     |
+| `GET`  | `/api/v1/geoip/update`                        | Queue a GeoIP DB update (`geoip_update` job) and answer when it finished                                                     |
 
 ### Maintenance mode
 
@@ -1423,7 +1423,7 @@ recurring recording rule they own.
 | Method | Path                               | Purpose                    |
 |--------|------------------------------------|----------------------------|
 | `GET`  | `/api/v1/library/status`           | Local library status       |
-| `POST` | `/api/v1/library/scan`             | Trigger a library scan     |
+| `POST` | `/api/v1/library/scan`             | Queue a library scan (`library_scan` job); `202` with `job_id` |
 | `GET`  | `/api/v1/library/thumbnail/{uuid}` | Read a generated thumbnail |
 
 ### RBAC management

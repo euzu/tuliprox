@@ -1,24 +1,29 @@
+//! Config > Jobs: one card per job lane, all editing the `jobs:` block of `config.yml`.
+
 use crate::{
     app::{
         components::{
             config::{
                 config_page::{ConfigForm, ConfigPage},
                 config_view_context::ConfigViewContext,
-                use_emit_config_form,
+                use_emit_mapped,
             },
+            job_lane_is_serial, job_lane_title,
+            number_input::NumberInput,
             AppIcon, Card,
         },
         context::ConfigContext,
     },
-    config_field, config_field_bool, config_field_child, edit_field_bool, edit_field_number_u16, edit_field_number_u32,
-    edit_field_number_u8, generate_form_reducer,
+    config_field, config_field_bool, config_field_child, edit_field_bool, generate_form_reducer,
     i18n::use_translation,
     use_default_form_reducer,
 };
-use shared::model::{JobLaneConfigDto, JobsConfigDto, JOB_LANE_PLAYLIST_UPDATE};
+use shared::model::{
+    JobLaneConfigDto, JobsConfigDto, JOB_LANE_GEOIP_UPDATE, JOB_LANE_IMDB_RATINGS_UPDATE, JOB_LANE_LIBRARY_SCAN,
+    JOB_LANE_PLAYLIST_UPDATE,
+};
 use yew::prelude::*;
 
-const LABEL_PLAYLIST_UPDATE_QUEUE: &str = "JOBS.CONFIG.PLAYLIST_UPDATE_QUEUE";
 const LABEL_QUEUE_SIZE: &str = "JOBS.CONFIG.QUEUE_SIZE";
 const LABEL_HISTORY_SIZE: &str = "JOBS.CONFIG.HISTORY_SIZE";
 const LABEL_MAX_PARALLEL: &str = "JOBS.CONFIG.MAX_PARALLEL";
@@ -28,6 +33,7 @@ const LABEL_PERSIST_PENDING: &str = "JOBS.CONFIG.PERSIST_PENDING";
 const LABEL_NEVER: &str = "JOBS.CONFIG.NEVER";
 const LABEL_NO_LIMIT: &str = "JOBS.CONFIG.NO_LIMIT";
 const INFO_MAX_PARALLEL: &str = "JOBS.CONFIG.MAX_PARALLEL_INFO";
+const INFO_SERIAL_LANE: &str = "JOBS.CONFIG.SERIAL_LANE_INFO";
 const INFO_ZERO_VALUES: &str = "JOBS.CONFIG.ZERO_VALUES_INFO";
 
 generate_form_reducer!(
@@ -52,33 +58,76 @@ fn zero_means(value: u64, zero_label: String) -> String {
     }
 }
 
+/// The help line under Max parallel jobs: what parallel runs mean for this lane.
+fn max_parallel_info_key(lane: &str) -> &'static str {
+    if job_lane_is_serial(lane) {
+        INFO_SERIAL_LANE
+    } else {
+        INFO_MAX_PARALLEL
+    }
+}
+
+/// The id of a lane's field, unique on the page so every label points at its own input.
+///
+/// The help button resolves the explanation from the id's suffix, so every lane shares
+/// `EXPLANATION.JOB_LANE_CONFIG.*`.
+fn lane_field_id(lane: &str, field: &str) -> String {
+    format!("{}.JOB_LANE_CONFIG.{}", lane.to_ascii_uppercase(), field.to_ascii_uppercase())
+}
+
+/// A number setting of one lane; values beyond the field's type saturate, so the lane's
+/// validation names the limit instead of the input silently wrapping to 0.
+fn lane_number_field<T>(lane: &'static str, label: String, field: &'static str, value: T, dispatch: Callback<T>) -> Html
+where
+    T: Copy + Into<u64> + TryFrom<i64> + Bounded + 'static,
+{
+    let value: u64 = value.into();
+    html! {
+        <div class="tp__form-field tp__form-field__number">
+            <NumberInput
+                label={label}
+                name={format!("{lane}_{field}")}
+                field_id={Some(lane_field_id(lane, field))}
+                value={i64::try_from(value).unwrap_or(i64::MAX)}
+                on_change={Callback::from(move |value: Option<i64>| {
+                    let value = value.unwrap_or(0).max(0);
+                    dispatch.emit(T::try_from(value).unwrap_or(T::MAX_VALUE));
+                })}
+            />
+        </div>
+    }
+}
+
+/// The largest value of a field type, for saturating an oversized input.
+trait Bounded {
+    const MAX_VALUE: Self;
+}
+
+impl Bounded for u8 {
+    const MAX_VALUE: Self = u8::MAX;
+}
+
+impl Bounded for u16 {
+    const MAX_VALUE: Self = u16::MAX;
+}
+
+impl Bounded for u32 {
+    const MAX_VALUE: Self = u32::MAX;
+}
+
+#[derive(Properties, Clone, PartialEq)]
+struct JobLaneConfigCardProps {
+    lane: &'static str,
+    state: UseReducerHandle<JobLaneConfigFormState>,
+    edit_mode: bool,
+}
+
 #[component]
-pub fn JobsConfigView() -> Html {
+fn JobLaneConfigCard(props: &JobLaneConfigCardProps) -> Html {
     let translate = use_translation();
-    let config_ctx = use_context::<ConfigContext>().expect("ConfigContext not found");
-    let config_view_ctx = use_context::<ConfigViewContext>().expect("ConfigViewContext not found");
-
-    let form_state: UseReducerHandle<JobLaneConfigFormState> =
-        use_default_form_reducer!(JobLaneConfigFormState { form: JobLaneConfigDto::default() });
-
-    {
-        use_emit_config_form(&form_state, config_view_ctx.on_form_change.clone(), |modified, playlist_update| {
-            ConfigForm::Jobs(modified, JobsConfigDto { playlist_update })
-        });
-    }
-
-    {
-        let form_state = form_state.clone();
-        let lane_config =
-            config_ctx.config.as_ref().and_then(|c| c.config.jobs.as_ref()).map(|jobs| jobs.playlist_update.clone());
-
-        use_effect_with((lane_config, *config_view_ctx.edit_mode), move |(lane_cfg, _mode)| {
-            form_state.dispatch(JobLaneConfigFormAction::SetAll(lane_cfg.clone().unwrap_or_default()));
-            || ()
-        });
-    }
-
-    let validation_error = form_state.form.validate(JOB_LANE_PLAYLIST_UPDATE).err();
+    let lane = props.lane;
+    let lane_state = props.state.clone();
+    let title = job_lane_title(|key| translate.t(key), lane);
 
     let render_hint = |key: &str| {
         html! {
@@ -89,14 +138,14 @@ pub fn JobsConfigView() -> Html {
         }
     };
 
-    let render_view_mode = || {
-        let lane_state = form_state.clone();
-        html! {
+    if !props.edit_mode {
+        return html! {
             <Card class="tp__config-view__card">
-                <h1>{translate.t(LABEL_PLAYLIST_UPDATE_QUEUE)}</h1>
+                <h1>{title}</h1>
                 { config_field!(lane_state.form, translate.t(LABEL_QUEUE_SIZE), queue_size) }
                 { config_field!(lane_state.form, translate.t(LABEL_HISTORY_SIZE), history_size) }
                 { config_field!(lane_state.form, translate.t(LABEL_MAX_PARALLEL), max_parallel) }
+                { html_if_serial(lane, render_hint(INFO_SERIAL_LANE)) }
                 { config_field_child!(translate.t(LABEL_PENDING_TTL_SECS), "JOB_LANE_CONFIG.PENDING_TTL_SECS", {
                     html! { <span class="tp__form-field__value">
                         {zero_means(u64::from(lane_state.form.pending_ttl_secs), translate.t(LABEL_NEVER))}
@@ -109,43 +158,113 @@ pub fn JobsConfigView() -> Html {
                 }) }
                 { config_field_bool!(lane_state.form, translate.t(LABEL_PERSIST_PENDING), persist_pending) }
             </Card>
-        }
-    };
+        };
+    }
 
-    let render_edit_mode = || {
-        html! {
-            <Card class="tp__config-view__card">
-                <h1>{translate.t(LABEL_PLAYLIST_UPDATE_QUEUE)}</h1>
-                { edit_field_number_u16!(form_state, translate.t(LABEL_QUEUE_SIZE), queue_size, JobLaneConfigFormAction::QueueSize) }
-                { edit_field_number_u16!(form_state, translate.t(LABEL_HISTORY_SIZE), history_size, JobLaneConfigFormAction::HistorySize) }
-                { edit_field_number_u8!(form_state, translate.t(LABEL_MAX_PARALLEL), max_parallel, JobLaneConfigFormAction::MaxParallel) }
-                { render_hint(INFO_MAX_PARALLEL) }
-                { edit_field_number_u32!(form_state, translate.t(LABEL_PENDING_TTL_SECS), pending_ttl_secs, JobLaneConfigFormAction::PendingTtlSecs) }
-                { edit_field_number_u16!(form_state, translate.t(LABEL_PER_SOURCE_LIMIT), per_source_limit, JobLaneConfigFormAction::PerSourceLimit) }
-                { render_hint(INFO_ZERO_VALUES) }
-                { edit_field_bool!(form_state, translate.t(LABEL_PERSIST_PENDING), persist_pending, JobLaneConfigFormAction::PersistPending) }
-                {
-                    if let Some(error) = validation_error.as_ref() {
-                        html! { <div class="tp__error-text" role="alert">{error.clone()}</div> }
-                    } else {
-                        html! {}
-                    }
+    let dispatch = |action: fn(u16) -> JobLaneConfigFormAction| {
+        let lane_state = lane_state.clone();
+        Callback::from(move |value| lane_state.dispatch(action(value)))
+    };
+    let dispatch_max_parallel = {
+        let lane_state = lane_state.clone();
+        Callback::from(move |value| lane_state.dispatch(JobLaneConfigFormAction::MaxParallel(value)))
+    };
+    let dispatch_pending_ttl = {
+        let lane_state = lane_state.clone();
+        Callback::from(move |value| lane_state.dispatch(JobLaneConfigFormAction::PendingTtlSecs(value)))
+    };
+    let form = &lane_state.form;
+    let validation_error = form.validate(lane).err();
+
+    html! {
+        <Card class="tp__config-view__card">
+            <h1>{title}</h1>
+            { lane_number_field(lane, translate.t(LABEL_QUEUE_SIZE), "queue_size", form.queue_size,
+                dispatch(JobLaneConfigFormAction::QueueSize)) }
+            { lane_number_field(lane, translate.t(LABEL_HISTORY_SIZE), "history_size", form.history_size,
+                dispatch(JobLaneConfigFormAction::HistorySize)) }
+            { lane_number_field(lane, translate.t(LABEL_MAX_PARALLEL), "max_parallel", form.max_parallel,
+                dispatch_max_parallel) }
+            { render_hint(max_parallel_info_key(lane)) }
+            { lane_number_field(lane, translate.t(LABEL_PENDING_TTL_SECS), "pending_ttl_secs", form.pending_ttl_secs,
+                dispatch_pending_ttl) }
+            { lane_number_field(lane, translate.t(LABEL_PER_SOURCE_LIMIT), "per_source_limit", form.per_source_limit,
+                dispatch(JobLaneConfigFormAction::PerSourceLimit)) }
+            { render_hint(INFO_ZERO_VALUES) }
+            { edit_field_bool!(lane_state, translate.t(LABEL_PERSIST_PENDING), persist_pending, JobLaneConfigFormAction::PersistPending) }
+            {
+                if let Some(error) = validation_error.as_ref() {
+                    html! { <div class="tp__error-text" role="alert">{error.clone()}</div> }
+                } else {
+                    html! {}
                 }
-            </Card>
-        }
-    };
+            }
+        </Card>
+    }
+}
 
+/// `content` on a lane that always runs one job at a time, nothing otherwise.
+fn html_if_serial(lane: &str, content: Html) -> Html {
+    if job_lane_is_serial(lane) {
+        content
+    } else {
+        Html::default()
+    }
+}
+
+/// The four lane forms as the `jobs:` block they edit.
+fn jobs_config(lanes: [&JobLaneConfigDto; 4]) -> JobsConfigDto {
+    let [playlist_update, library_scan, geoip_update, imdb_ratings_update] = lanes.map(JobLaneConfigDto::clone);
+    JobsConfigDto { playlist_update, library_scan, geoip_update, imdb_ratings_update }
+}
+
+#[component]
+pub fn JobsConfigView() -> Html {
+    let translate = use_translation();
+    let config_ctx = use_context::<ConfigContext>().expect("ConfigContext not found");
+    let config_view_ctx = use_context::<ConfigViewContext>().expect("ConfigViewContext not found");
+
+    // One reducer per lane, in `JobsConfigDto::lanes()` order. The count is fixed, so the
+    // hooks always run in the same order.
+    let playlist_update = use_default_form_reducer!(JobLaneConfigFormState { form: JobLaneConfigDto::default() });
+    let library_scan = use_default_form_reducer!(JobLaneConfigFormState { form: JobLaneConfigDto::default() });
+    let geoip_update = use_default_form_reducer!(JobLaneConfigFormState { form: JobLaneConfigDto::default() });
+    let imdb_ratings_update = use_default_form_reducer!(JobLaneConfigFormState { form: JobLaneConfigDto::default() });
+    let lanes: [(&'static str, &UseReducerHandle<JobLaneConfigFormState>); 4] = [
+        (JOB_LANE_PLAYLIST_UPDATE, &playlist_update),
+        (JOB_LANE_LIBRARY_SCAN, &library_scan),
+        (JOB_LANE_GEOIP_UPDATE, &geoip_update),
+        (JOB_LANE_IMDB_RATINGS_UPDATE, &imdb_ratings_update),
+    ];
+
+    {
+        let jobs = jobs_config(lanes.map(|(_, state)| &state.form));
+        let modified = lanes.iter().any(|(_, state)| state.modified);
+        use_emit_mapped((jobs, modified), config_view_ctx.on_form_change.clone(), |(jobs, modified)| {
+            ConfigForm::Jobs(modified, jobs)
+        });
+    }
+
+    {
+        let states = lanes.map(|(_, state)| state.clone());
+        let stored = config_ctx.config.as_ref().and_then(|c| c.config.jobs.clone()).unwrap_or_default();
+
+        use_effect_with((stored, *config_view_ctx.edit_mode), move |(stored, _mode)| {
+            for (state, (_, lane_config)) in states.iter().zip(stored.lanes()) {
+                state.dispatch(JobLaneConfigFormAction::SetAll(lane_config.clone()));
+            }
+            || ()
+        });
+    }
+
+    let edit_mode = *config_view_ctx.edit_mode;
     html! {
       <div class="tp__jobs-config-view tp__config-view-page">
         <div class="tp__config-view-page__title">{translate.t(ConfigPage::Jobs.title_key())}</div>
         <div class="tp__jobs-config-view__body tp__config-view-page__body">
-        {
-           if *config_view_ctx.edit_mode {
-              render_edit_mode()
-           } else {
-              render_view_mode()
-           }
-        }
+            { for lanes.iter().map(|(lane, state)| html! {
+                <JobLaneConfigCard key={*lane} lane={*lane} state={(*state).clone()} edit_mode={edit_mode} />
+            }) }
         </div>
       </div>
     }
@@ -153,11 +272,51 @@ pub fn JobsConfigView() -> Html {
 
 #[cfg(test)]
 mod tests {
-    use super::zero_means;
+    use super::{jobs_config, lane_field_id, max_parallel_info_key, zero_means, INFO_MAX_PARALLEL, INFO_SERIAL_LANE};
+    use shared::model::{
+        JobLaneConfigDto, JobsConfigDto, JOB_LANES, JOB_LANE_GEOIP_UPDATE, JOB_LANE_IMDB_RATINGS_UPDATE,
+        JOB_LANE_LIBRARY_SCAN, JOB_LANE_PLAYLIST_UPDATE,
+    };
 
     #[test]
     fn zero_switches_the_limit_off() {
         assert_eq!(zero_means(0, "never".to_string()), "never");
         assert_eq!(zero_means(600, "never".to_string()), "600");
+    }
+
+    #[test]
+    fn the_four_forms_land_in_their_own_lane() {
+        let lane = |queue_size| JobLaneConfigDto { queue_size, ..JobLaneConfigDto::default() };
+        let (playlist, library, geoip, imdb) = (lane(10), lane(20), lane(30), lane(40));
+        let jobs = jobs_config([&playlist, &library, &geoip, &imdb]);
+        assert_eq!(
+            jobs,
+            JobsConfigDto {
+                playlist_update: playlist,
+                library_scan: library,
+                geoip_update: geoip,
+                imdb_ratings_update: imdb
+            }
+        );
+        let order: Vec<&str> = jobs.lanes().into_iter().map(|(name, _)| name).collect();
+        assert_eq!(order, JOB_LANES, "the cards follow the lane order");
+    }
+
+    #[test]
+    fn only_the_playlist_lane_promises_parallel_runs() {
+        assert_eq!(max_parallel_info_key(JOB_LANE_PLAYLIST_UPDATE), INFO_MAX_PARALLEL);
+        for lane in [JOB_LANE_LIBRARY_SCAN, JOB_LANE_GEOIP_UPDATE, JOB_LANE_IMDB_RATINGS_UPDATE] {
+            assert_eq!(max_parallel_info_key(lane), INFO_SERIAL_LANE, "{lane}");
+        }
+    }
+
+    #[test]
+    fn every_lane_field_has_its_own_id_and_the_shared_explanation() {
+        let ids: Vec<String> = JOB_LANES.iter().map(|lane| lane_field_id(lane, "queue_size")).collect();
+        assert_eq!(ids[1], "LIBRARY_SCAN.JOB_LANE_CONFIG.QUEUE_SIZE");
+        for (index, id) in ids.iter().enumerate() {
+            assert!(id.ends_with(".JOB_LANE_CONFIG.QUEUE_SIZE"));
+            assert!(!ids[index + 1..].contains(id), "{id} is used twice");
+        }
     }
 }

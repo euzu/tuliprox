@@ -1,16 +1,13 @@
 use super::stream_display::is_background_transfer_stream;
 use crate::{
     app::components::{
-        use_metrics_history, Card, CollapsePanel, JobMetricsCard, MetricsHistory, PlaylistProgressStatusCard,
+        use_metrics_history, Card, CollapsePanel, JobMetricsCards, MetricsHistory, PlaylistProgressStatusCard,
         PluginMetricCards, Sparkline, SparklineFormat, SparklineSeries, StatusCard, StatusContext, StreamsView,
     },
     i18n::use_translation,
     utils::format_uptime,
 };
-use shared::{
-    model::{XtreamCluster, JOB_LANE_PLAYLIST_UPDATE},
-    utils::human_readable_byte_size,
-};
+use shared::{model::XtreamCluster, utils::human_readable_byte_size};
 use std::rc::Rc;
 use yew::prelude::*;
 
@@ -144,8 +141,12 @@ pub fn StatsView(props: &StatsViewProps) -> Html {
                 </div>
                 <div class="tp__stats__body-group">
                     <Card><PlaylistProgressStatusCard /></Card>
-                    <JobMetricsCard lane={JOB_LANE_PLAYLIST_UPDATE} />
                 </div>
+                <JobMetricsCards header={Some(html! {
+                    <div class="tp__stats__header">
+                        <h1>{ translate.t("LABEL.JOBS")}</h1>
+                    </div>
+                })} />
                 <PluginMetricCards />
             </div>
         </div>
@@ -251,8 +252,8 @@ pub fn StatsView(props: &StatsViewProps) -> Html {
                 </div>
                 <div class="tp__stats__body-group">
                     <Card><PlaylistProgressStatusCard /></Card>
-                    <JobMetricsCard lane={JOB_LANE_PLAYLIST_UPDATE} />
                 </div>
+                <JobMetricsCards />
                 <PluginMetricCards />
             </div>
           </div>

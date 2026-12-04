@@ -328,23 +328,42 @@ fn should_download_initial_imdb(config: &Config) -> bool {
     !exists
 }
 
-/// Starts every job lane and the registry the jobs API reads them from.
+/// Every job lane of the server, before the state that owns them exists.
+struct JobLanes {
+    playlist_update_submit: Arc<dyn PlaylistUpdateSubmit>,
+    system: crate::api::model::SystemJobs,
+    /// Hands the finished state to every lane's executor.
+    system_binding: crate::api::model::AppStateBinding,
+    registry: tuliprox_jobs::JobRegistry,
+}
+
+/// Starts every job lane and the registry the jobs API reads them from, and
+/// queues the initial `IMDb` download when the ratings table is missing.
 async fn start_job_lanes(
     app_config: &Arc<AppConfig>,
     event_manager: &Arc<EventManager>,
-) -> (Arc<crate::api::model::PlaylistUpdateQueue>, Arc<dyn PlaylistUpdateSubmit>, tuliprox_jobs::JobRegistry) {
-    let playlist_update_queue =
-        Arc::new(crate::api::model::start_playlist_update_lane(app_config, event_manager).await);
-    let jobs = tuliprox_jobs::JobRegistry::new();
-    jobs.register(Arc::new(playlist_update_queue.lane().clone()));
-    let submit: Arc<dyn PlaylistUpdateSubmit> = playlist_update_queue.clone();
-    (playlist_update_queue, submit, jobs)
+    download_imdb: bool,
+) -> JobLanes {
+    let system_binding = crate::api::model::AppStateBinding::default();
+    let playlist_update =
+        Arc::new(crate::api::model::start_playlist_update_lane(app_config, event_manager, &system_binding).await);
+    let system = crate::api::model::SystemJobs::start(app_config, event_manager, &system_binding).await;
+    if download_imdb {
+        if let Err(rejection) = system.submit_imdb_update(JobSourceDto::new(JobSourceKind::Boot)) {
+            warn!("The initial IMDb ratings download was not queued: {}", rejection.message());
+        }
+    }
+    let registry = tuliprox_jobs::JobRegistry::new();
+    registry.register(Arc::new(playlist_update.lane().clone()));
+    system.register(&registry);
+    let playlist_update_submit: Arc<dyn PlaylistUpdateSubmit> = playlist_update.clone();
+    JobLanes { playlist_update_submit, system, system_binding, registry }
 }
 
 async fn create_shared_data(
     app_config: &Arc<AppConfig>,
     forced_targets: &Arc<ProcessTargets>,
-) -> Result<(AppState, Arc<crate::api::model::PlaylistUpdateQueue>), TuliproxError> {
+) -> Result<(AppState, crate::api::model::AppStateBinding), TuliproxError> {
     let config = app_config.config.load();
     // Recovery generations live under the backup directory so they survive the
     // loss of the storage volume; the repository reports which it got.
@@ -386,18 +405,11 @@ async fn create_shared_data(
 
     let http_clients = init_http_clients(app_config)?;
 
-    if spawn_imdb_download {
-        crate::processing::imdb::spawn_imdb_ratings_update(
-            Arc::clone(app_config),
-            http_clients.default.load().as_ref().clone(),
-        );
-    }
-
     let tokens = CancelTokens::default();
     let metadata_manager = Arc::new(MetadataUpdateManager::new(tokens.metadata.clone()));
     let cancel_tokens = ArcSwap::from_pointee(tokens);
 
-    let (playlist_update_queue, playlist_update_submit, jobs) = start_job_lanes(app_config, &event_manager).await;
+    let lanes = start_job_lanes(app_config, &event_manager, spawn_imdb_download).await;
     load_persisted_recording_state(&recordings).await?;
     let revocations_path = std::path::PathBuf::from(&config.storage_dir).join("token_revocations.json");
     let token_revocations = TokenRevocations::load(revocations_path).await.map_err(|err| {
@@ -414,9 +426,12 @@ async fn create_shared_data(
     event_manager.bind_member_health(&member_health);
     member_health.set_event_sink(Arc::clone(&event_manager) as Arc<dyn shared::model::EventSink>);
     populate_initial_member_health(std::path::Path::new(&config.storage_dir), &member_health);
-    let plugins =
-        crate::api::model::load_validated_plugins(app_config, Some(&cache), Some(Arc::clone(&playlist_update_submit)))
-            .await;
+    let plugins = crate::api::model::load_validated_plugins(
+        app_config,
+        Some(&cache),
+        Some(Arc::clone(&lanes.playlist_update_submit)),
+    )
+    .await;
 
     let playlists = Arc::new(PlaylistStorageState::new());
     let app_state = AppState {
@@ -447,8 +462,9 @@ async fn create_shared_data(
         geoip,
         metadata_manager,
         auth: AuthState::new(token_revocations),
-        playlist_updates: PlaylistUpdateControl::new(Arc::clone(forced_targets), playlist_update_submit),
-        jobs,
+        playlist_updates: PlaylistUpdateControl::new(Arc::clone(forced_targets), lanes.playlist_update_submit),
+        jobs: lanes.registry,
+        system_jobs: lanes.system,
         overrides: crate::api::model::OverrideState::default(),
         maintenance,
         member_health,
@@ -456,7 +472,7 @@ async fn create_shared_data(
         plugins,
     };
 
-    Ok((app_state, playlist_update_queue))
+    Ok((app_state, lanes.system_binding))
 }
 
 async fn cancel_all_service_tokens(app_state: &Arc<AppState>) {
@@ -635,10 +651,10 @@ pub async fn start_server(app_config: Arc<AppConfig>, targets: Arc<ProcessTarget
     if web_ui_enabled {
         infos.push(format!("Web root: {}", web_dir_path.display()));
     }
-    let (app_shared_data, playlist_update_queue) = create_shared_data(&app_config, &targets).await?;
+    let (app_shared_data, job_lanes) = create_shared_data(&app_config, &targets).await?;
     let app_state = Arc::new(app_shared_data);
     // Jobs restored from disk wait for this before they run.
-    playlist_update_queue.lane().executor().bind(&app_state);
+    job_lanes.bind(&app_state);
 
     // Initialize metadata manager with weak ref to app_state
     // IMPORTANT: clone app_state here to keep it alive for the weak ref, but avoid moving it
@@ -673,13 +689,11 @@ pub async fn start_server(app_config: Arc<AppConfig>, targets: Arc<ProcessTarget
 
     exec_system_usage(&app_state);
 
-    let client = shared_data.http_clients.default.load();
-
     if !exec_update_on_boot(&app_state, &targets) {
         sync_panel_api_exp_dates_on_boot(&app_state).await;
     }
 
-    exec_scheduler(client.as_ref(), &app_state, &cancel_token_scheduler);
+    exec_scheduler(&app_state, &cancel_token_scheduler);
     exec_file_lock_prune(&app_state.app_config);
     exec_interner_prune(&app_state);
     exec_config_watch(&app_state, &cancel_token_file_watch);
@@ -1355,6 +1369,7 @@ mod tests {
                 metadata_manager,
                 auth: crate::api::model::AuthState::for_tests(),
                 jobs: tuliprox_jobs::JobRegistry::new(),
+                system_jobs: crate::api::model::SystemJobs::unavailable(),
                 playlist_updates: crate::api::model::PlaylistUpdateControl::for_tests(),
                 overrides: crate::api::model::OverrideState::default(),
                 maintenance: crate::api::model::create_test_maintenance(""),

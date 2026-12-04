@@ -345,6 +345,8 @@ mod tests {
         let mut config = ConfigDto {
             jobs: Some(JobsConfigDto {
                 playlist_update: JobLaneConfigDto { max_parallel: 4, ..JobLaneConfigDto::default() },
+                library_scan: JobLaneConfigDto { queue_size: 4, ..JobLaneConfigDto::default() },
+                ..JobsConfigDto::default()
             }),
             ..ConfigDto::default()
         };
@@ -374,6 +376,7 @@ mod tests {
                 per_source_limit: 4,
                 persist_pending: true,
             },
+            ..JobsConfigDto::default()
         };
         let mut config = ConfigDto::default();
 
@@ -383,9 +386,32 @@ mod tests {
     }
 
     #[test]
+    fn update_config_jobs_stores_a_change_to_a_maintenance_lane_alone() {
+        let jobs = JobsConfigDto {
+            imdb_ratings_update: JobLaneConfigDto {
+                history_size: 5,
+                pending_ttl_secs: 60,
+                ..JobLaneConfigDto::default()
+            },
+            ..JobsConfigDto::default()
+        };
+        let mut config = ConfigDto::default();
+
+        update_config(&mut config, vec![ConfigForm::Jobs(true, jobs.clone())]);
+
+        assert_eq!(config.jobs, Some(jobs));
+        let stored = config.jobs.unwrap_or_default();
+        assert!(stored.playlist_update.is_default());
+        assert!(stored.library_scan.is_default());
+        assert!(stored.geoip_update.is_default());
+    }
+
+    #[test]
     fn update_config_keeps_existing_jobs_block() {
-        let jobs =
-            JobsConfigDto { playlist_update: JobLaneConfigDto { max_parallel: 3, ..JobLaneConfigDto::default() } };
+        let jobs = JobsConfigDto {
+            geoip_update: JobLaneConfigDto { max_parallel: 3, ..JobLaneConfigDto::default() },
+            ..JobsConfigDto::default()
+        };
         let mut config = ConfigDto { jobs: Some(jobs.clone()), ..ConfigDto::default() };
 
         update_config(&mut config, vec![ConfigForm::Proxy(true, ProxyConfigDto::default())]);
@@ -406,7 +432,7 @@ mod tests {
             let mut config = ConfigDto::default();
             let result = apply_and_prepare_config(
                 &mut config,
-                vec![ConfigForm::Jobs(true, JobsConfigDto { playlist_update: lane })],
+                vec![ConfigForm::Jobs(true, JobsConfigDto { playlist_update: lane, ..JobsConfigDto::default() })],
             );
             let Err(error) = result else {
                 panic!("an invalid `{field}` must be rejected");
@@ -415,8 +441,20 @@ mod tests {
         }
 
         let mut config = ConfigDto::default();
-        let valid =
-            JobsConfigDto { playlist_update: JobLaneConfigDto { max_parallel: 4, ..JobLaneConfigDto::default() } };
+        let bad_scan = JobsConfigDto {
+            library_scan: JobLaneConfigDto { queue_size: 0, ..JobLaneConfigDto::default() },
+            ..JobsConfigDto::default()
+        };
+        let Err(error) = apply_and_prepare_config(&mut config, vec![ConfigForm::Jobs(true, bad_scan)]) else {
+            panic!("an invalid maintenance lane must be rejected too");
+        };
+        assert!(error.to_string().contains("library_scan"), "the error must name the lane: {error}");
+
+        let mut config = ConfigDto::default();
+        let valid = JobsConfigDto {
+            playlist_update: JobLaneConfigDto { max_parallel: 4, ..JobLaneConfigDto::default() },
+            ..JobsConfigDto::default()
+        };
         assert!(apply_and_prepare_config(&mut config, vec![ConfigForm::Jobs(true, valid.clone())]).is_ok());
         assert_eq!(config.jobs, Some(valid));
     }

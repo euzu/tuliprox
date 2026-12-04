@@ -529,7 +529,7 @@ pub(super) static MCP_TOOLS: &[McpTool] = &[
     },
     McpTool {
         name: "update_imdb_ratings",
-        description: "Download the IMDb ratings dataset and rebuild the ratings table. Requires metadata_update.imdb.enabled. Answers {rows}; 409 while a download is running. The new ratings apply on the next playlist update (update_playlists).",
+        description: "Download the IMDb ratings dataset and rebuild the ratings table. Requires metadata_update.imdb.enabled. Queued as an imdb_ratings_update job and answered once it finished: {rows}. A request while one is still waiting is folded into it; 409 means the job queue is full. The new ratings apply on the next playlist update (update_playlists).",
         input_schema: NO_ARGUMENTS,
         method: McpToolMethod::Get,
         path: "/imdb/update",

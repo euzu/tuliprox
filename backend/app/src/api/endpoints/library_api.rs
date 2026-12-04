@@ -1,59 +1,43 @@
 use crate::{
     api::{
-        auth_middleware::permission_layer,
-        model::AppState,
-        tasks::{spawn_library_scan, LibraryScanTaskOptions},
+        auth_middleware::{permission_layer, VerifiedClaims},
+        endpoints::jobs_api::{api_job_source, job_rejection_response},
+        model::{AppState, LibraryScanJob},
     },
     library::{resolve_metadata_storage_path, LibraryProcessor, MetadataStorage},
 };
 use axum::response::IntoResponse;
-use log::{debug, warn};
+use log::debug;
 use serde_json::json;
-use shared::model::{permission::Permission, LibraryScanRequest, LibraryStatus, OperationRunAccepted};
+use shared::model::{
+    permission::Permission, LibraryScanRequest, LibraryStatus, OperationRunAccepted, JOB_LANE_LIBRARY_SCAN,
+};
 use std::sync::Arc;
 
-// Triggers a library scan
+/// Queues a library scan and answers `202` with its job id.
+///
+/// An identical scan that is still waiting absorbs the request, so repeated
+/// clicks queue one scan; a full queue answers `409`.
 async fn scan_library(
     axum::extract::State(app_state): axum::extract::State<Arc<AppState>>,
+    claims: Option<axum::Extension<VerifiedClaims>>,
     axum::Json(request): axum::Json<LibraryScanRequest>,
 ) -> axum::response::Response {
     debug!("Library scan requested (force_rescan: {})", request.force_rescan);
-
-    let Some(permit) = app_state.playlist_updates.update_guard.try_library() else {
-        warn!("Library update already in progress; update skipped.");
+    if !app_state.app_config.config.load().library.as_ref().is_some_and(|library| library.enabled) {
         return (
             axum::http::StatusCode::BAD_REQUEST,
-            axum::Json(json!({"error": "Library update already in progress.".to_string()})),
+            axum::Json(json!({"error": "Library is not enabled".to_string()})),
         )
             .into_response();
-    };
-
-    // Check if Library is enabled
-    let (lib_config, metadata_update_config, storage_dir) = {
-        let config = app_state.app_config.config.load();
-        match config.library.as_ref() {
-            Some(lib) if lib.enabled => (lib.clone(), config.metadata_update.clone(), config.storage_dir.clone()),
-            _ => {
-                return (
-                    axum::http::StatusCode::BAD_REQUEST,
-                    axum::Json(json!({"error": "Library is not enabled".to_string()})),
-                )
-                    .into_response();
-            }
+    }
+    let job = LibraryScanJob { force_rescan: request.force_rescan, message_prefix: String::new() };
+    match app_state.system_jobs.submit_library_scan(api_job_source(claims.as_ref()), job) {
+        Ok(accepted) => {
+            (axum::http::StatusCode::ACCEPTED, axum::Json(OperationRunAccepted::job(accepted.id))).into_response()
         }
-    };
-    let client = app_state.http_clients.default.load_full().as_ref().clone();
-    let event_manager = Arc::clone(&app_state.event_manager);
-    spawn_library_scan(
-        event_manager,
-        lib_config,
-        metadata_update_config,
-        client,
-        LibraryScanTaskOptions { force_rescan: request.force_rescan, message_prefix: "", storage_dir },
-        permit,
-    );
-
-    (axum::http::StatusCode::ACCEPTED, axum::Json(OperationRunAccepted::default())).into_response()
+        Err(rejection) => job_rejection_response(JOB_LANE_LIBRARY_SCAN, &rejection),
+    }
 }
 
 /// Gets Library status

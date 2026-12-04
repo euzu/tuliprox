@@ -255,6 +255,7 @@ fn the_file_store_replaces_and_clears_a_lane() {
         dedupe_key: None,
         queued_at: 1,
         merged_requests: 0,
+        cancellable_while_running: true,
         payload: serde_json::json!({"x": 1}),
     };
     store.save("lane", std::slice::from_ref(&job)).unwrap();
@@ -382,4 +383,27 @@ async fn waiting_for_a_job_resolves_when_it_finishes_and_at_once_when_it_already
     assert_eq!(again.id, "a");
     assert_eq!(lane.wait_for("unknown").await, None);
     lane.shutdown();
+}
+
+#[tokio::test]
+async fn a_job_marked_not_cancellable_can_be_cancelled_while_waiting_but_not_once_it_runs() {
+    let mut lane = state(settings());
+    submit(&mut lane, request("scan", &[]).not_cancellable_while_running());
+    submit(&mut lane, request("next", &[]).not_cancellable_while_running());
+    assert_eq!(started(&mut lane), ["scan"]);
+    let running = lane.snapshot().running.remove(0);
+    assert!(!running.cancellable);
+    assert!(matches!(lane.cancel("scan", 1), Err(JobActionError::NotCancellable(_))));
+    let (waiting, _) = lane.cancel("next", 1).expect("a waiting job is always cancellable");
+    assert_eq!(waiting.state, JobState::Cancelled);
+}
+
+#[tokio::test]
+async fn a_finished_job_carries_its_result() {
+    let mut lane = state(settings());
+    submit(&mut lane, request("rows", &[]));
+    started(&mut lane);
+    let outcome = JobOutcome::succeeded().with_result(serde_json::json!({"rows": 42}));
+    let _ = lane.finish("rows", outcome, Instant::now(), 1);
+    assert_eq!(lane.snapshot().history[0].result, Some(serde_json::json!({"rows": 42})));
 }
