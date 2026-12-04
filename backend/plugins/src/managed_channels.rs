@@ -15,7 +15,7 @@ use shared::{
         EpgProgramme, HookCtx, ManagedChannelsOutput, PlaylistItem, PlaylistItemHeader, PluginAbort, PluginEpgChannel,
         PluginHook, PluginHookStats, PluginRunReport, XtreamCluster, MANAGED_CHANNEL_ID_PREFIX,
     },
-    utils::Internable,
+    utils::{Internable, PROVIDER_SCHEME_PREFIX},
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -218,8 +218,15 @@ fn normalize_channels(
         }
         // `provider://<name>/...` is the URL form of an input bound to a provider
         // profile; the stream path resolves it like any other item of that input.
+        // The resolver matches the lowercase prefix only, while `Url::parse`
+        // lowercases the scheme, so the raw text is checked for that prefix.
         let url = reqwest::Url::parse(&channel.url).map_err(|_| MANAGED_URL_ERROR.to_string())?;
-        if !matches!(url.scheme(), "http" | "https" | "provider") || url.host_str().is_none_or(str::is_empty) {
+        let scheme_ok = match url.scheme() {
+            "http" | "https" => true,
+            "provider" => channel.url.starts_with(PROVIDER_SCHEME_PREFIX),
+            _ => false,
+        };
+        if !scheme_ok || url.host_str().is_none_or(str::is_empty) {
             return Err(format!("{MANAGED_URL_ERROR}, got scheme `{}`", url.scheme()));
         }
         let id =
@@ -723,7 +730,7 @@ mod tests {
             )
             .is_err());
         }
-        for url in ["file:///etc/passwd", "relative", "provider://", "provider:/example/1"] {
+        for url in ["file:///etc/passwd", "relative", "provider://", "provider:/example/1", "PROVIDER://example/1"] {
             assert!(
                 normalize_v1("owner", "target", "target", &allowed, vec![channel("team", "provider", url)]).is_err()
             );
