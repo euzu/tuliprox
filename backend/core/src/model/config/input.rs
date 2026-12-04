@@ -455,11 +455,21 @@ impl StalkerInputConfig {
             (Some(parent), Some(alias)) => Some(parent.with_alias_overrides(alias)),
             (parent, alias) => alias.or(parent),
         };
+        // Enum fields are serde-defaulted, so an alias that does not set them carries the default.
+        // Only a non-default alias value overrides the parent's choice.
         Self {
             device,
-            auth_mode: alias.auth_mode,
-            mag_preset: alias.mag_preset,
-            endpoint_preference: alias.endpoint_preference,
+            auth_mode: if StalkerAuthMode::is_default(&alias.auth_mode) { self.auth_mode } else { alias.auth_mode },
+            mag_preset: if StalkerMagPreset::is_default(&alias.mag_preset) {
+                self.mag_preset
+            } else {
+                alias.mag_preset
+            },
+            endpoint_preference: if StalkerEndpointPreference::is_default(&alias.endpoint_preference) {
+                self.endpoint_preference
+            } else {
+                alias.endpoint_preference
+            },
             size_caps: alias.size_caps.or(self.size_caps),
             catalog_max_pages: alias.catalog_max_pages.or(self.catalog_max_pages),
             username: alias.username.or(self.username),
@@ -2355,6 +2365,42 @@ mod tests {
         let err = input.prepare(&[]).expect_err("prepare must reject root credentials for batch:// xtream-batch URL");
         assert!(err.to_string().contains("with batch:// URL should not define username or password"), "Error: {err}");
         assert!(err.to_string().contains("xtream_batch_root_creds_not_allowed"), "Error: {err}");
+    }
+
+    #[test]
+    fn stalker_alias_with_only_a_device_keeps_parent_presets() {
+        let parent = ConfigInput {
+            input_type: InputType::StalkerBatch,
+            stalker: Some(StalkerInputConfig {
+                auth_mode: StalkerAuthMode::MacOnly,
+                mag_preset: StalkerMagPreset::MinistraModern,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let alias = ConfigInputAlias {
+            id: 1,
+            name: "alias".into(),
+            url: "http://portal.example".to_string(),
+            username: Some("user".to_string()),
+            password: Some("password".to_string()),
+            priority: 0,
+            max_connections: 1,
+            exp_date: None,
+            enabled: true,
+            stalker: Some(StalkerInputConfig {
+                device: Some(StalkerDeviceProfile {
+                    mac_address: Some("00:1A:79:00:00:01".to_string()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+        };
+
+        let stalker = parent.as_input(&alias).stalker.expect("stalker config");
+        assert_eq!(stalker.auth_mode, StalkerAuthMode::MacOnly, "alias left auth_mode at default");
+        assert_eq!(stalker.mag_preset, StalkerMagPreset::MinistraModern, "alias left mag_preset at default");
+        assert_eq!(stalker.device.and_then(|d| d.mac_address), Some("00:1A:79:00:00:01".to_string()));
     }
 
     #[test]
