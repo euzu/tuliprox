@@ -10,7 +10,7 @@ use shared::{
     model::{ConfigInputAliasDto, ConfigInputDto, SortOrder},
     utils::unix_ts_to_str,
 };
-use std::rc::Rc;
+use std::{collections::HashSet, rc::Rc};
 use yew::prelude::*;
 
 crate::app::components::define_table_columns! {
@@ -44,10 +44,33 @@ pub struct InputTableProps {
     pub inputs: Option<Vec<Rc<InputRow>>>,
 }
 
+/// The rows to show: the alias rows of a collapsed input are hidden, and the input's own row stays.
+pub fn visible_input_rows(rows: &[Rc<InputRow>], collapsed: &HashSet<u16>) -> Vec<Rc<InputRow>> {
+    rows.iter()
+        .filter(|row| match row.as_ref() {
+            InputRow::Alias(_, parent) => !collapsed.contains(&parent.id),
+            InputRow::Input(_) => true,
+        })
+        .cloned()
+        .collect()
+}
+
 #[component]
 pub fn InputTable(props: &InputTableProps) -> Html {
     let translate = use_translation();
     let columns = use_memo((), |()| InputColumn::columns());
+    let collapsed = use_state(HashSet::<u16>::new);
+    let toggle_collapse = {
+        let collapsed = collapsed.clone();
+        Callback::from(move |input_id: u16| {
+            let mut next = (*collapsed).clone();
+            if !next.insert(input_id) {
+                next.remove(&input_id);
+            }
+            collapsed.set(next);
+        })
+    };
+    let collapsed_set = (*collapsed).clone();
 
     let render_header_cell = make_translated_header_callback(translate.clone(), |index| {
         InputColumn::from_index(index).map(InputColumn::header_label)
@@ -55,13 +78,39 @@ pub fn InputTable(props: &InputTableProps) -> Html {
 
     let render_data_cell = {
         let translator = translate.clone();
+        let collapsed_set = collapsed_set.clone();
+        let toggle_collapse = toggle_collapse.clone();
         Callback::<(usize, usize, Rc<InputRow>), Html>::from(move |(_row, col, input): (usize, usize, Rc<InputRow>)| {
             match &*input {
                 InputRow::Input(dto) => match InputColumn::from_index(col) {
                     Some(InputColumn::Enabled) => html! { <Chip class={ convert_bool_to_chip_style(dto.enabled) }
                     label={if dto.enabled {translator.t("LABEL.ACTIVE")} else { translator.t("LABEL.DISABLED")} }
                      /> },
-                    Some(InputColumn::Name) => html! { dto.name.as_ref() },
+                    Some(InputColumn::Name) => {
+                        if dto.aliases.as_ref().is_none_or(Vec::is_empty) {
+                            html! { dto.name.as_ref() }
+                        } else {
+                            let input_id = dto.id;
+                            let is_collapsed = collapsed_set.contains(&input_id);
+                            let toggle = toggle_collapse.clone();
+                            let slots: Vec<_> = dto.account_slots().collect();
+                            let enabled_slots = slots.iter().filter(|slot| slot.enabled).count();
+                            html! {
+                                <div class="tp__input-table__pool-header">
+                                    <button type="button" class="tp__input-table__collapse-btn"
+                                        aria-expanded={(!is_collapsed).to_string()}
+                                        onclick={Callback::from(move |event: MouseEvent| {
+                                            event.stop_propagation();
+                                            toggle.emit(input_id);
+                                        })}>
+                                        <AppIcon name={if is_collapsed { "ChevronRight" } else { "ChevronDown" }} />
+                                    </button>
+                                    <span>{ dto.name.as_ref() }</span>
+                                    <Chip class="alias" label={format!("{enabled_slots}/{}", slots.len())} />
+                                </div>
+                            }
+                        }
+                    }
                     Some(InputColumn::InputType) => html! { <InputTypeView input_type={dto.input_type}/> },
                     Some(InputColumn::Url) => html! { if dto.input_type.is_batch() {
                         <RevealContent preview={html!{dto.url.as_str()}}><BatchInputContentView input={ dto.clone() } /></RevealContent>
@@ -114,7 +163,9 @@ pub fn InputTable(props: &InputTableProps) -> Html {
                          label={if alias.enabled {translator.t("LABEL.ALIAS")} else { translator.t("LABEL.DISABLED")} }
                           />
                     },
-                    Some(InputColumn::Name) => html! { alias.name.as_ref() },
+                    Some(InputColumn::Name) => html! {
+                        <span class="tp__input-table__alias-name">{ format!("↳ {}", alias.name) }</span>
+                    },
                     Some(InputColumn::Url) => html! { alias.url.as_str() },
                     Some(InputColumn::Username) => alias.username.as_ref().map_or_else(|| html! {}, |u| html! {u}),
                     Some(InputColumn::Password) => alias
@@ -143,8 +194,8 @@ pub fn InputTable(props: &InputTableProps) -> Html {
 
         let on_sort = on_sort.clone();
 
-        use_memo(props.inputs.clone(), |inputs| {
-            let list = inputs.as_deref().unwrap_or_default();
+        use_memo((props.inputs.clone(), collapsed_set.clone()), |(inputs, collapsed)| {
+            let list = visible_input_rows(inputs.as_deref().unwrap_or_default(), collapsed);
             {
                 Rc::new(TableDefinition::<InputRow> {
                     table_id: "playlist.inputs".into(),
