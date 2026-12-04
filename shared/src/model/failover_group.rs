@@ -39,6 +39,61 @@ pub struct ChannelMemberRefDto {
     pub stream_id: String,
 }
 
+/// One entry of a manual group's `members` or an auto override's `order`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemberSelectorDto {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub input: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name_regex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epg_channel_id: Option<String>,
+}
+
+impl MemberSelectorDto {
+    fn has_other_criteria(&self) -> bool {
+        self.name.is_some()
+            || self.title.is_some()
+            || self.name_regex.is_some()
+            || self.group.is_some()
+            || self.epg_channel_id.is_some()
+    }
+
+    fn has_criteria(&self) -> bool { !self.input.is_empty() || self.stream_id.is_some() || self.has_other_criteria() }
+
+    /// Returns the static member reference when only non-empty `input` and `stream_id` are set.
+    pub fn as_static_ref(&self) -> Option<ChannelMemberRefDto> {
+        if self.input.is_empty() || self.has_other_criteria() {
+            return None;
+        }
+        let stream_id = self.stream_id.as_ref().filter(|s| !s.is_empty())?;
+        Some(ChannelMemberRefDto { input: self.input.clone(), stream_id: stream_id.clone() })
+    }
+
+    /// Returns `true` when the selector carries criteria beyond a static `(input, stream_id)` pair.
+    pub fn is_dynamic(&self) -> bool { self.has_criteria() && self.as_static_ref().is_none() }
+}
+
+impl From<ChannelMemberRefDto> for MemberSelectorDto {
+    fn from(member: ChannelMemberRefDto) -> Self {
+        Self { input: member.input, stream_id: Some(member.stream_id), ..Default::default() }
+    }
+}
+
+/// Compiles a selector regex with a bounded compiled size.
+pub fn compile_selector_regex(pattern: &str) -> Result<regex::Regex, regex::Error> {
+    regex::RegexBuilder::new(pattern).size_limit(1 << 20).build()
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ManualFailoverGroupDto {
     pub id: String,
@@ -51,8 +106,10 @@ pub struct ManualFailoverGroupDto {
     pub playlist_group: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy: Option<FailoverGroupPolicy>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shared: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub members: Vec<ChannelMemberRefDto>,
+    pub members: Vec<MemberSelectorDto>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -64,7 +121,7 @@ pub struct AutoGroupOverrideDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy: Option<FailoverGroupPolicy>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub order: Vec<ChannelMemberRefDto>,
+    pub order: Vec<MemberSelectorDto>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub add: Vec<ChannelMemberRefDto>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -94,6 +151,26 @@ pub struct UnresolvedRefDto {
     pub member_ref: ChannelMemberRefDto,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SelectorStatus {
+    Resolved,
+    Unresolved,
+    Ambiguous,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SelectorReportDto {
+    pub group: String,
+    #[serde(default)]
+    pub manual: bool,
+    pub index: usize,
+    pub selector: MemberSelectorDto,
+    pub status: SelectorStatus,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub matched: Vec<ChannelMemberRefDto>,
+}
+
 /// Diagnostics of one grouping resolution: corrections that had no effect and why.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct FailoverOverrideDiagnosticsDto {
@@ -110,6 +187,8 @@ pub struct FailoverOverrideDiagnosticsDto {
     /// Auto keys dissolved through `disabled`.
     #[serde(default)]
     pub dissolved: Vec<String>,
+    #[serde(default)]
+    pub selector_reports: Vec<SelectorReportDto>,
 }
 
 impl FailoverOverrideDiagnosticsDto {
@@ -119,6 +198,7 @@ impl FailoverOverrideDiagnosticsDto {
             && self.conflicting_refs.is_empty()
             && self.unresolved_refs.is_empty()
             && self.dissolved.is_empty()
+            && !self.selector_reports.iter().any(|report| report.status != SelectorStatus::Resolved)
     }
 }
 
@@ -141,6 +221,24 @@ pub struct TargetFailoverOverridesDto {
     pub excluded: Vec<ChannelMemberRefDto>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SelectorProblem {
+    StreamIdWithoutInput,
+    StreamIdWithOtherFields,
+    InvalidRegex(String),
+}
+
+impl std::fmt::Display for SelectorProblem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::StreamIdWithoutInput => f.write_str("stream_id requires input"),
+            Self::StreamIdWithOtherFields => f.write_str("stream_id cannot be combined with other selector fields"),
+            Self::InvalidRegex(err) => write!(f, "invalid name_regex: {err}"),
+        }
+    }
+}
+
 /// Non-fatal finding of [`TargetFailoverOverridesDto::validate`].
 /// Group related variants carry the manual group id or the auto key of the offending entry.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -156,6 +254,10 @@ pub enum OverrideValidationError {
     InvalidLogo(String),
     /// An auto override `add` ref that is also excluded; the addition wins.
     ExcludedAndAdded(ChannelMemberRefDto),
+    InvalidSelector {
+        group: String,
+        problem: SelectorProblem,
+    },
 }
 
 impl std::fmt::Display for OverrideValidationError {
@@ -180,6 +282,7 @@ impl std::fmt::Display for OverrideValidationError {
                 "channel {}/{} is excluded and added to a group; the addition wins",
                 member.input, member.stream_id
             ),
+            Self::InvalidSelector { group, problem } => write!(f, "selector in '{group}': {problem}"),
         }
     }
 }
@@ -202,6 +305,12 @@ fn trim_opt(value: &mut Option<String>) {
     }
 }
 
+fn clear_if_blank(value: &mut Option<String>) {
+    if value.as_deref().is_some_and(|s| s.trim().is_empty()) {
+        *value = None;
+    }
+}
+
 fn canonicalize_refs(refs: &mut Vec<ChannelMemberRefDto>) {
     for member in refs.iter_mut() {
         trim_in_place(&mut member.input);
@@ -209,6 +318,47 @@ fn canonicalize_refs(refs: &mut Vec<ChannelMemberRefDto>) {
     }
     let mut seen = HashSet::with_capacity(refs.len());
     refs.retain(|member| !member.input.is_empty() && !member.stream_id.is_empty() && seen.insert(member.clone()));
+}
+
+fn canonicalize_selectors(selectors: &mut Vec<MemberSelectorDto>) {
+    for sel in selectors.iter_mut() {
+        trim_in_place(&mut sel.input);
+        trim_opt(&mut sel.stream_id);
+        trim_opt(&mut sel.name);
+        trim_opt(&mut sel.title);
+        clear_if_blank(&mut sel.name_regex);
+        trim_opt(&mut sel.group);
+        trim_opt(&mut sel.epg_channel_id);
+    }
+    let mut seen = HashSet::with_capacity(selectors.len());
+    selectors.retain(|sel| sel.has_criteria() && seen.insert(sel.clone()));
+}
+
+fn validate_selectors(group: &str, selectors: &[MemberSelectorDto], errors: &mut Vec<OverrideValidationError>) {
+    for sel in selectors {
+        if sel.stream_id.is_some() {
+            if sel.input.is_empty() {
+                errors.push(OverrideValidationError::InvalidSelector {
+                    group: group.to_string(),
+                    problem: SelectorProblem::StreamIdWithoutInput,
+                });
+            }
+            if sel.has_other_criteria() {
+                errors.push(OverrideValidationError::InvalidSelector {
+                    group: group.to_string(),
+                    problem: SelectorProblem::StreamIdWithOtherFields,
+                });
+            }
+        }
+        if let Some(pattern) = sel.name_regex.as_deref() {
+            if let Err(err) = compile_selector_regex(pattern) {
+                errors.push(OverrideValidationError::InvalidSelector {
+                    group: group.to_string(),
+                    problem: SelectorProblem::InvalidRegex(err.to_string()),
+                });
+            }
+        }
+    }
 }
 
 fn is_valid_manual_id(id: &str) -> bool {
@@ -232,7 +382,7 @@ impl TargetFailoverOverridesDto {
             trim_opt(&mut group.logo);
             trim_opt(&mut group.epg_channel_id);
             trim_opt(&mut group.playlist_group);
-            canonicalize_refs(&mut group.members);
+            canonicalize_selectors(&mut group.members);
         }
         for auto in &mut self.auto_overrides {
             trim_in_place(&mut auto.auto_key);
@@ -240,7 +390,7 @@ impl TargetFailoverOverridesDto {
             trim_opt(&mut auto.logo);
             trim_opt(&mut auto.epg_channel_id);
             trim_opt(&mut auto.playlist_group);
-            canonicalize_refs(&mut auto.order);
+            canonicalize_selectors(&mut auto.order);
             canonicalize_refs(&mut auto.add);
             canonicalize_refs(&mut auto.remove);
         }
@@ -275,6 +425,7 @@ impl TargetFailoverOverridesDto {
             if !is_valid_logo(group.logo.as_deref()) {
                 errors.push(OverrideValidationError::InvalidLogo(group.id.clone()));
             }
+            validate_selectors(&group.id, &group.members, &mut errors);
         }
 
         let mut auto_keys = HashSet::with_capacity(self.auto_overrides.len());
@@ -285,22 +436,26 @@ impl TargetFailoverOverridesDto {
             if !is_valid_logo(auto.logo.as_deref()) {
                 errors.push(OverrideValidationError::InvalidLogo(auto.auto_key.clone()));
             }
+            validate_selectors(&auto.auto_key, &auto.order, &mut errors);
         }
 
-        // A ref may be claimed by one manual group or one auto `add` list, never by two entries.
-        let manual_claims =
-            self.groups.iter().enumerate().flat_map(|(idx, group)| group.members.iter().map(move |m| (idx, m)));
+        // A static ref may be claimed by multiple manual groups only when every holder is `shared`,
+        // and never alongside an auto `add` list.
+        let manual_claims = self.groups.iter().enumerate().flat_map(|(idx, group)| {
+            group.members.iter().filter_map(MemberSelectorDto::as_static_ref).map(move |m| (idx, group.shared, m))
+        });
         let add_claims = self
             .auto_overrides
             .iter()
             .enumerate()
-            .flat_map(|(idx, auto)| auto.add.iter().map(move |m| (self.groups.len() + idx, m)));
-        let mut owners: HashMap<&ChannelMemberRefDto, usize> = HashMap::new();
-        let mut reported: HashSet<&ChannelMemberRefDto> = HashSet::new();
-        for (owner, member) in manual_claims.chain(add_claims) {
-            let first_owner = *owners.entry(member).or_insert(owner);
-            if first_owner != owner && reported.insert(member) {
-                errors.push(OverrideValidationError::RefInMultipleGroups(member.clone()));
+            .flat_map(|(idx, auto)| auto.add.iter().map(move |m| (self.groups.len() + idx, false, m.clone())));
+        let mut owners: HashMap<ChannelMemberRefDto, (usize, bool)> = HashMap::new();
+        let mut reported: HashSet<ChannelMemberRefDto> = HashSet::new();
+        for (owner, is_shared, member) in manual_claims.chain(add_claims) {
+            let (first_owner, all_shared) = owners.entry(member.clone()).or_insert((owner, is_shared));
+            *all_shared &= is_shared;
+            if *first_owner != owner && !*all_shared && reported.insert(member.clone()) {
+                errors.push(OverrideValidationError::RefInMultipleGroups(member));
             }
         }
 
@@ -495,6 +650,9 @@ pub struct CandidateDto {
     pub has_archive: bool,
     /// Key of the persisted group the channel is a member of.
     pub group_key: Option<String>,
+    /// Every persisted group holding the channel, sorted by group virtual id.
+    #[serde(default)]
+    pub group_keys: Vec<String>,
     pub excluded: bool,
 }
 
@@ -554,18 +712,42 @@ mod tests {
         ChannelMemberRefDto { input: input.to_string(), stream_id: stream_id.to_string() }
     }
 
+    fn sel(input: &str, stream_id: &str) -> MemberSelectorDto { MemberSelectorDto::from(member(input, stream_id)) }
+
     #[test]
     fn override_diagnostics_default_is_empty_and_roundtrips() {
         let mut diagnostics = FailoverOverrideDiagnosticsDto::default();
         assert!(diagnostics.is_empty());
-        diagnostics.unresolved_refs.push(UnresolvedRefDto { group: "zdf".to_string(), member_ref: member("a", "1") });
+        diagnostics.selector_reports.push(SelectorReportDto {
+            group: "sport".to_string(),
+            manual: true,
+            index: 0,
+            selector: MemberSelectorDto { name: Some("Sport 1".to_string()), ..Default::default() },
+            status: SelectorStatus::Resolved,
+            matched: vec![member("a", "1")],
+        });
+        assert!(diagnostics.is_empty(), "resolved selector reports do not count as problems");
+        diagnostics.selector_reports.push(SelectorReportDto {
+            group: "sport".to_string(),
+            manual: true,
+            index: 1,
+            selector: MemberSelectorDto { name: Some("Sport 2".to_string()), ..Default::default() },
+            status: SelectorStatus::Unresolved,
+            matched: Vec::new(),
+        });
         assert!(!diagnostics.is_empty());
+        diagnostics.unresolved_refs.push(UnresolvedRefDto { group: "zdf".to_string(), member_ref: member("a", "1") });
         let json = serde_json::to_string(&diagnostics).expect("serialize");
         assert_eq!(serde_json::from_str::<FailoverOverrideDiagnosticsDto>(&json).expect("deserialize"), diagnostics);
     }
 
     fn manual(id: &str, members: Vec<ChannelMemberRefDto>) -> ManualFailoverGroupDto {
-        ManualFailoverGroupDto { id: id.to_string(), name: format!("Group {id}"), members, ..Default::default() }
+        ManualFailoverGroupDto {
+            id: id.to_string(),
+            name: format!("Group {id}"),
+            members: members.into_iter().map(MemberSelectorDto::from).collect(),
+            ..Default::default()
+        }
     }
 
     #[test]
@@ -576,13 +758,13 @@ mod tests {
             name: " Sport ".to_string(),
             logo: Some("  ".to_string()),
             epg_channel_id: Some(" epg ".to_string()),
-            members: vec![member(" a ", " 1 "), member("a", "1"), member("", "2"), member("b", " ")],
+            members: vec![sel(" a ", " 1 "), sel("a", "1"), sel("", "2"), sel("b", " ")],
             ..Default::default()
         });
         section.auto_overrides.push(AutoGroupOverrideDto {
             auto_key: " zdf ".to_string(),
             name: Some(" ZDF ".to_string()),
-            order: vec![member("a", "1"), member(" a", "1 ")],
+            order: vec![sel("a", "1"), sel(" a", "1 ")],
             add: vec![member("b", "2"), member("b", "2")],
             remove: vec![member(" ", "3")],
             ..Default::default()
@@ -596,11 +778,14 @@ mod tests {
         assert_eq!(group.name, "Sport");
         assert_eq!(group.logo, None);
         assert_eq!(group.epg_channel_id.as_deref(), Some("epg"));
-        assert_eq!(group.members, vec![member("a", "1")]);
+        assert_eq!(
+            group.members,
+            vec![sel("a", "1"), sel("", "2"), MemberSelectorDto { input: "b".to_string(), ..Default::default() }]
+        );
         let auto = &section.auto_overrides[0];
         assert_eq!(auto.auto_key, "zdf");
         assert_eq!(auto.name.as_deref(), Some("ZDF"));
-        assert_eq!(auto.order, vec![member("a", "1")]);
+        assert_eq!(auto.order, vec![sel("a", "1")]);
         assert_eq!(auto.add, vec![member("b", "2")]);
         assert_eq!(auto.remove.len(), 0);
         assert_eq!(section.excluded, vec![member("c", "9")]);
@@ -666,7 +851,7 @@ mod tests {
         section.auto_overrides.push(AutoGroupOverrideDto {
             auto_key: "zdf".to_string(),
             add: vec![member("p", "1")],
-            order: vec![member("p", "1")],
+            order: vec![sel("p", "1")],
             ..Default::default()
         });
         assert_eq!(section.validate().len(), 0);
@@ -803,5 +988,141 @@ mod tests {
         let list: FailoverGroupListDto =
             serde_json::from_str(r#"{"etag":null,"applied_etag":null,"groups":[],"diagnostics":{}}"#).expect("list");
         assert_eq!(list.display_stale.len(), 0);
+        let candidate: CandidateDto = serde_json::from_str(
+            r#"{"member_ref":{"input":"a","stream_id":"1"},"title":"T","logo":"","playlist_group":"G","provider_id":1,"has_archive":false,"group_key":"g","excluded":false}"#,
+        )
+        .expect("candidate");
+        assert_eq!(candidate.group_keys.len(), 0);
+    }
+
+    #[test]
+    fn static_selector_serializes_identical_to_member_ref_and_preserves_old_section_etag() {
+        let member_ref = member("prov-a", "42");
+        let selector = MemberSelectorDto::from(member_ref.clone());
+        assert_eq!(selector.as_static_ref().as_ref(), Some(&member_ref));
+        assert!(!selector.is_dynamic());
+        assert_eq!(serde_json::to_string(&selector).expect("sel"), serde_json::to_string(&member_ref).expect("ref"));
+
+        let old_json = r#"{"target":"Main TV","groups":[{"id":"sport","name":"Sport","members":[{"input":"prov-a","stream_id":"1"},{"input":"prov-b","stream_id":"2"}]}],"auto_overrides":[{"auto_key":"zdf","order":[{"input":"prov-a","stream_id":"3"}],"add":[{"input":"prov-b","stream_id":"4"}]}],"excluded":[{"input":"prov-c","stream_id":"5"}]}"#;
+        let section: TargetFailoverOverridesDto = serde_json::from_str(old_json).expect("parses old section");
+        assert_eq!(serde_json::to_string(&section).expect("serializes"), old_json);
+        let expected_etag = blake3::hash(old_json.as_bytes()).to_hex()[..ETAG_HEX_LEN].to_string();
+        assert_eq!(section.etag(), expected_etag);
+    }
+
+    #[test]
+    fn selector_rejects_unknown_fields_and_canonicalize_keeps_regex_whitespace() {
+        assert!(serde_json::from_str::<MemberSelectorDto>(r#"{"input":"a","nam":"x"}"#).is_err());
+
+        let mut section = TargetFailoverOverridesDto::new("T");
+        let mut group = manual("g", vec![]);
+        group.members = vec![
+            MemberSelectorDto {
+                input: " a ".to_string(),
+                name: Some("  ".to_string()),
+                title: Some(" Title ".to_string()),
+                name_regex: Some(" HD$".to_string()),
+                group: Some(" Sports ".to_string()),
+                epg_channel_id: Some(" id ".to_string()),
+                ..Default::default()
+            },
+            MemberSelectorDto {
+                input: " a ".to_string(),
+                name: None,
+                title: Some("Title".to_string()),
+                name_regex: Some(" HD$".to_string()),
+                group: Some("Sports".to_string()),
+                epg_channel_id: Some("id".to_string()),
+                ..Default::default()
+            },
+            MemberSelectorDto { input: "  ".to_string(), name_regex: Some("   ".to_string()), ..Default::default() },
+        ];
+        section.groups.push(group);
+        section.canonicalize();
+
+        assert_eq!(section.groups[0].members.len(), 1);
+        let kept = &section.groups[0].members[0];
+        assert_eq!(kept.input, "a");
+        assert_eq!(kept.name, None);
+        assert_eq!(kept.title.as_deref(), Some("Title"));
+        assert_eq!(kept.name_regex.as_deref(), Some(" HD$"));
+        assert_eq!(kept.group.as_deref(), Some("Sports"));
+        assert_eq!(kept.epg_channel_id.as_deref(), Some("id"));
+        assert!(kept.is_dynamic());
+        assert_eq!(kept.as_static_ref(), None);
+    }
+
+    #[test]
+    fn validate_reports_selector_problems_for_manual_and_auto() {
+        let mut section = TargetFailoverOverridesDto::new("T");
+        let mut group = manual("sport", vec![]);
+        group.members = vec![
+            MemberSelectorDto { input: String::new(), stream_id: Some("1".to_string()), ..Default::default() },
+            MemberSelectorDto {
+                input: "a".to_string(),
+                stream_id: Some("1".to_string()),
+                name: Some("Ch".to_string()),
+                ..Default::default()
+            },
+        ];
+        section.groups.push(group);
+        section.auto_overrides.push(AutoGroupOverrideDto {
+            auto_key: "zdf".to_string(),
+            order: vec![MemberSelectorDto { name_regex: Some("(".to_string()), ..Default::default() }],
+            ..Default::default()
+        });
+
+        let errors = section.validate();
+        assert_eq!(errors.len(), 3);
+        assert_eq!(
+            errors[0],
+            OverrideValidationError::InvalidSelector {
+                group: "sport".to_string(),
+                problem: SelectorProblem::StreamIdWithoutInput,
+            }
+        );
+        assert_eq!(
+            errors[1],
+            OverrideValidationError::InvalidSelector {
+                group: "sport".to_string(),
+                problem: SelectorProblem::StreamIdWithOtherFields,
+            }
+        );
+        assert!(matches!(
+            &errors[2],
+            OverrideValidationError::InvalidSelector {
+                group,
+                problem: SelectorProblem::InvalidRegex(msg),
+            } if group == "zdf" && !msg.is_empty()
+        ));
+        assert!(errors[0].to_string().contains("stream_id requires input"));
+        assert!(errors[1].to_string().contains("cannot be combined"));
+        assert!(errors[2].to_string().contains("invalid name_regex"));
+    }
+
+    #[test]
+    fn validate_allows_shared_manual_groups_and_flags_non_shared_or_auto_add() {
+        let mut both_shared = TargetFailoverOverridesDto::new("T");
+        both_shared.groups = vec![
+            ManualFailoverGroupDto { shared: true, ..manual("a", vec![member("p", "1")]) },
+            ManualFailoverGroupDto { shared: true, ..manual("b", vec![member("p", "1")]) },
+        ];
+        assert_eq!(both_shared.validate(), Vec::<OverrideValidationError>::new());
+
+        let mut mixed = TargetFailoverOverridesDto::new("T");
+        mixed.groups = vec![
+            ManualFailoverGroupDto { shared: true, ..manual("a", vec![member("p", "1")]) },
+            manual("b", vec![member("p", "1")]),
+        ];
+        assert_eq!(mixed.validate(), vec![OverrideValidationError::RefInMultipleGroups(member("p", "1"))]);
+
+        let mut shared_and_auto = TargetFailoverOverridesDto::new("T");
+        shared_and_auto.groups = vec![ManualFailoverGroupDto { shared: true, ..manual("a", vec![member("p", "1")]) }];
+        shared_and_auto.auto_overrides.push(AutoGroupOverrideDto {
+            auto_key: "zdf".to_string(),
+            add: vec![member("p", "1")],
+            ..Default::default()
+        });
+        assert_eq!(shared_and_auto.validate(), vec![OverrideValidationError::RefInMultipleGroups(member("p", "1"))]);
     }
 }

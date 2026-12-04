@@ -6,7 +6,7 @@ use super::{
     dialogs::NameDialog,
     draft::{random_id_suffix, DraftOp, GroupRef},
     group_detail::GroupDetail,
-    group_list::{build_rows, find_group, GroupFilter, GroupList, RowState},
+    group_list::{build_rows, find_group, GroupFilter, GroupList},
     navigation::{preselected_target, take_unapplied, FailoverGroupsPreselect, NumberedChannel, NumberedPreselect},
     state::{FailoverGroupsEditorAction, FailoverGroupsEditorState},
 };
@@ -380,12 +380,10 @@ fn TargetEditor(props: &TargetEditorProps) -> Html {
     let orphans = sections_in_state(&props.targets, FailoverTargetState::Orphan);
     let disabled = sections_in_state(&props.targets, FailoverTargetState::Disabled);
     let diagnostics = preview.map(|list| list.diagnostics.clone()).unwrap_or_default();
-    let problems = problem_total(
-        &diagnostics,
-        &all_findings,
-        rows.iter().filter(|row| row.problem && row.state == RowState::Active).count(),
-        orphans.len() + disabled.len(),
-    );
+    let selector_reports = preview.map(|list| Rc::new(list.diagnostics.selector_reports.clone()));
+    let groups_with_unresolved =
+        preview.map_or(0, |list| list.groups.iter().filter(|group| !group.unresolved.is_empty()).count());
+    let problems = problem_total(&diagnostics, &all_findings, groups_with_unresolved, orphans.len() + disabled.len());
 
     let on_op = {
         let dispatcher = editor.dispatcher();
@@ -640,10 +638,13 @@ fn TargetEditor(props: &TargetEditorProps) -> Html {
                         }
                         if let Some(group) = selected.clone() {
                             <GroupDetail
+                                target={target.clone()}
                                 group={group}
                                 row={selected_row}
                                 dto={selected_dto.map(Rc::new)}
                                 draft={Rc::new(editor.draft.clone())}
+                                selector_reports={selector_reports.clone()}
+                                membership={membership.clone()}
                                 health={(*health).clone()}
                                 rows={rows.clone()}
                                 read_only={read_only}
@@ -673,6 +674,7 @@ fn TargetEditor(props: &TargetEditorProps) -> Html {
                 on_select_group={on_select}
                 focus={(*candidate_focus).clone()}
                 membership={membership}
+                draft={Rc::new(editor.draft.clone())}
                 excluded={Rc::new(editor.draft.excluded.clone())}
                 read_only={read_only}
                 on_op={on_op}/>

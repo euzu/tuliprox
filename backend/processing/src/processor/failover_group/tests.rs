@@ -1,10 +1,11 @@
 use super::*;
 use shared::{
     model::{
-        AutoGroupOverrideDto, ChannelMemberRefDto, EpgConflictMode, FailoverGroupsConfig,
-        FailoverOverrideDiagnosticsDto, InactiveManualGroupDto, LiveStreamProperties, ManualFailoverGroupDto,
-        PlaylistGroup, PlaylistItem, PlaylistItemHeader, PlaylistItemType, StreamProperties,
-        TargetFailoverOverridesDto, XtreamCluster,
+        AutoGroupOverrideDto, ChannelMemberRefDto, EpgConflictMode, FailoverGroupPolicy, FailoverGroupingMode,
+        FailoverGroupsConfig, FailoverOverrideDiagnosticsDto, InactiveManualGroupDto, LiveStreamProperties,
+        ManualFailoverGroupDto, MemberSelectorDto, PlaylistGroup, PlaylistItem, PlaylistItemHeader, PlaylistItemType,
+        SelectorReportDto, SelectorStatus, StreamProperties, TargetFailoverOverridesDto, UnresolvedRefDto,
+        XtreamCluster,
     },
     utils::Internable,
 };
@@ -44,7 +45,9 @@ fn overrides_with_manual(id: &str, members: &[(&str, &str)]) -> TargetFailoverOv
         name: id.into(),
         members: members
             .iter()
-            .map(|(input, stream_id)| ChannelMemberRefDto { input: (*input).into(), stream_id: (*stream_id).into() })
+            .map(|(input, stream_id)| {
+                ChannelMemberRefDto { input: (*input).into(), stream_id: (*stream_id).into() }.into()
+            })
             .collect(),
         ..Default::default()
     });
@@ -171,7 +174,7 @@ fn auto_override_orders_and_marks_edited() {
     let mut overrides = TargetFailoverOverridesDto::new("T");
     overrides.auto_overrides.push(AutoGroupOverrideDto {
         auto_key: "zdf".into(),
-        order: vec![ChannelMemberRefDto { input: "korath".into(), stream_id: "7".into() }],
+        order: vec![ChannelMemberRefDto { input: "korath".into(), stream_id: "7".into() }.into()],
         ..Default::default()
     });
     let mut playlist = vec![group("News", vec![live("solis", "1", "ZDF HD"), live("korath", "7", "ZDF FHD")])];
@@ -489,7 +492,7 @@ fn stale_auto_override_is_reported() {
 #[test]
 fn unresolved_refs_reported_for_auto_and_manual_groups() {
     let mut zdf = auto_override("zdf");
-    zdf.order = vec![rf("gone", "9"), rf("korath", "7")];
+    zdf.order = vec![rf("gone", "9").into(), rf("korath", "7").into()];
     let mut overrides = overrides_with_manual("ard", &[("solis", "2"), ("veyra", "5"), ("gone", "99")]);
     overrides.auto_overrides.push(zdf);
     let mut playlist = vec![group(
@@ -553,7 +556,7 @@ fn inactive_manual_group_is_reported() {
 #[test]
 fn new_channel_joins_edited_auto_group_after_ordered_members() {
     let mut zdf = auto_override("zdf");
-    zdf.order = vec![rf("korath", "7")];
+    zdf.order = vec![rf("korath", "7").into()];
     let mut overrides = TargetFailoverOverridesDto::new("T");
     overrides.auto_overrides.push(zdf);
     let mut playlist = vec![group(
@@ -604,6 +607,9 @@ fn resolution_works_on_borrowed_catalog_entries() {
             natural_key: Some(key),
             dsl_forced: false,
             epg_channel_id: None,
+            name: key,
+            title: key,
+            playlist_group: "News",
         })
         .collect();
     let resolution = resolve_failover_groups(&cfg(), None, &catalog);
@@ -930,8 +936,8 @@ fn duplicate_manual_group_ids_keep_the_first_group() {
         id: "zdf".into(),
         name: "zdf".into(),
         members: vec![
-            ChannelMemberRefDto { input: "solis".into(), stream_id: "1".into() },
-            ChannelMemberRefDto { input: "korath".into(), stream_id: "7".into() },
+            ChannelMemberRefDto { input: "solis".into(), stream_id: "1".into() }.into(),
+            ChannelMemberRefDto { input: "korath".into(), stream_id: "7".into() }.into(),
         ],
         ..Default::default()
     });
@@ -939,8 +945,8 @@ fn duplicate_manual_group_ids_keep_the_first_group() {
         id: "zdf".into(),
         name: "zdf".into(),
         members: vec![
-            ChannelMemberRefDto { input: "veyra".into(), stream_id: "3".into() },
-            ChannelMemberRefDto { input: "other".into(), stream_id: "4".into() },
+            ChannelMemberRefDto { input: "veyra".into(), stream_id: "3".into() }.into(),
+            ChannelMemberRefDto { input: "other".into(), stream_id: "4".into() }.into(),
         ],
         ..Default::default()
     });
@@ -978,4 +984,811 @@ fn copy_in_a_differently_cased_group_merges_with_the_group_channel() {
         playlist.iter().all(|group| group.title.as_ref() != "news"),
         "a copy in a group that normalizes to the group channel's group must be dropped"
     );
+}
+
+fn entry<'a>(
+    member_ref: &'a ChannelMemberRefDto,
+    name: &'a str,
+    title: &'a str,
+    playlist_group: &'a str,
+    epg_channel_id: Option<&'a str>,
+    natural_key: Option<&'a str>,
+    dsl_forced: bool,
+) -> CatalogEntry<'a> {
+    CatalogEntry { member_ref, natural_key, dsl_forced, epg_channel_id, name, title, playlist_group }
+}
+
+fn dyn_sel() -> MemberSelectorDto { MemberSelectorDto::default() }
+
+fn report(
+    group: &str,
+    manual: bool,
+    index: usize,
+    selector: MemberSelectorDto,
+    status: SelectorStatus,
+    matched: Vec<ChannelMemberRefDto>,
+) -> SelectorReportDto {
+    SelectorReportDto { group: group.into(), manual, index, selector, status, matched }
+}
+
+#[test]
+fn manual_selector_statuses_resolved_unresolved_ambiguous_and_invalid() {
+    let refs = [rf("a", "1"), rf("b", "2"), rf("c", "3")];
+    let catalog = [
+        entry(&refs[0], "Sport 1", "Sport One", "Sports", Some("sport1.de"), None, false),
+        entry(&refs[1], "Sport 2", "Sport Two", "Sports", Some("sport2.de"), None, false),
+        entry(&refs[2], "News 1", "News One", "News", None, None, false),
+    ];
+
+    let mut overrides = TargetFailoverOverridesDto::new("T");
+    let sel_resolved = MemberSelectorDto {
+        input: " a ".into(),
+        name: Some("Sport 1".into()),
+        title: Some("Sport One".into()),
+        group: Some("Sports".into()),
+        epg_channel_id: Some("SPORT1.DE".into()),
+        ..dyn_sel()
+    };
+    let sel_unresolved = MemberSelectorDto { name: Some("Missing".into()), ..dyn_sel() };
+    let sel_ambiguous = MemberSelectorDto { group: Some("Sports".into()), ..dyn_sel() };
+    let sel_no_input = MemberSelectorDto { stream_id: Some("1".into()), ..dyn_sel() };
+    let sel_with_other =
+        MemberSelectorDto { input: "a".into(), stream_id: Some("1".into()), name: Some("Sport 1".into()), ..dyn_sel() };
+    let sel_bad_regex = MemberSelectorDto { name_regex: Some("(".into()), ..dyn_sel() };
+    let sel_empty = dyn_sel();
+    let sel_regex_zero = MemberSelectorDto { name_regex: Some("^Nope".into()), ..dyn_sel() };
+    let sel_news = MemberSelectorDto { name: Some("News 1".into()), ..dyn_sel() };
+
+    overrides.groups.push(ManualFailoverGroupDto {
+        id: "mix".into(),
+        name: "Mix".into(),
+        members: vec![
+            sel_resolved.clone(),
+            sel_unresolved.clone(),
+            sel_ambiguous.clone(),
+            sel_no_input.clone(),
+            sel_with_other.clone(),
+            sel_bad_regex.clone(),
+            sel_empty.clone(),
+            sel_regex_zero.clone(),
+            sel_news.clone(),
+        ],
+        ..Default::default()
+    });
+    // Duplicate manual id must not expand selectors or emit reports.
+    overrides.groups.push(ManualFailoverGroupDto {
+        id: "mix".into(),
+        name: "Mix Dup".into(),
+        members: vec![MemberSelectorDto { name: Some("DuplicateIgnored".into()), ..dyn_sel() }],
+        ..Default::default()
+    });
+
+    let resolution = resolve_failover_groups(&cfg(), Some(&overrides), &catalog);
+    assert_eq!(resolution.candidates.len(), 1);
+    assert_eq!(resolution.candidates[0].entries, vec![0, 2]);
+    assert_eq!(
+        resolution.diagnostics.selector_reports,
+        vec![
+            report("mix", true, 0, sel_resolved, SelectorStatus::Resolved, vec![rf("a", "1")]),
+            report("mix", true, 1, sel_unresolved, SelectorStatus::Unresolved, Vec::new()),
+            report("mix", true, 2, sel_ambiguous, SelectorStatus::Ambiguous, vec![rf("a", "1"), rf("b", "2")]),
+            report("mix", true, 3, sel_no_input, SelectorStatus::Unresolved, Vec::new()),
+            report("mix", true, 4, sel_with_other, SelectorStatus::Unresolved, Vec::new()),
+            report("mix", true, 5, sel_bad_regex, SelectorStatus::Unresolved, Vec::new()),
+            report("mix", true, 6, sel_empty, SelectorStatus::Unresolved, Vec::new()),
+            report("mix", true, 7, sel_regex_zero, SelectorStatus::Unresolved, Vec::new()),
+            report("mix", true, 8, sel_news, SelectorStatus::Resolved, vec![rf("c", "3")]),
+        ]
+    );
+}
+
+#[test]
+fn regex_selector_sorts_by_name_input_stream_id_and_keeps_whitespace() {
+    let refs = [rf("b", "2"), rf("a", "9"), rf("a", "2"), rf("c", "1"), rf("a", "3")];
+    let catalog = [
+        entry(&refs[0], "Alpha", "Alpha", "G", None, None, false),
+        entry(&refs[1], "Alpha", "Alpha", "G", None, None, false),
+        entry(&refs[2], "Alpha", "Alpha", "G", None, None, false),
+        entry(&refs[3], "Beta HD", "Beta HD", "G", None, None, false),
+        entry(&refs[4], "BetaHD", "BetaHD", "G", None, None, false),
+    ];
+
+    let mut overrides = TargetFailoverOverridesDto::new("T");
+    let re_alpha = MemberSelectorDto { name_regex: Some("^Alpha$".into()), ..dyn_sel() };
+    let re_beta_space = MemberSelectorDto { name_regex: Some(" HD$".into()), ..dyn_sel() };
+    overrides.groups.push(ManualFailoverGroupDto {
+        id: "sorted".into(),
+        name: "Sorted".into(),
+        members: vec![re_alpha.clone(), re_beta_space.clone()],
+        ..Default::default()
+    });
+
+    let resolution = resolve_failover_groups(&cfg(), Some(&overrides), &catalog);
+    assert_eq!(resolution.candidates.len(), 1);
+    let member_refs: Vec<_> = resolution.candidates[0].entries.iter().map(|&i| catalog[i].member_ref.clone()).collect();
+    assert_eq!(member_refs, vec![rf("a", "2"), rf("a", "9"), rf("b", "2"), rf("c", "1")]);
+    assert_eq!(resolution.diagnostics.selector_reports[0].matched, vec![rf("a", "2"), rf("a", "9"), rf("b", "2")]);
+    assert_eq!(resolution.diagnostics.selector_reports[1].matched, vec![rf("c", "1")]);
+}
+
+#[test]
+fn excluded_is_skipped_for_dynamic_selectors_but_not_static_refs() {
+    let refs = [rf("p", "1"), rf("p", "2"), rf("p", "3"), rf("p", "4"), rf("p", "5")];
+    let catalog = [
+        entry(&refs[0], "S1", "S1", "G", None, None, false),
+        entry(&refs[1], "S2", "S2", "G", None, None, false),
+        entry(&refs[2], "D Excluded", "D Excluded", "G", None, None, false),
+        entry(&refs[3], "D Keep 1", "D Keep 1", "G", None, None, false),
+        entry(&refs[4], "D Keep 2", "D Keep 2", "G", None, None, false),
+    ];
+
+    let mut overrides = TargetFailoverOverridesDto::new("T");
+    overrides.excluded.push(rf("p", "1"));
+    overrides.excluded.push(rf("p", "3"));
+    overrides.groups.push(ManualFailoverGroupDto {
+        id: "static-grp".into(),
+        name: "Static".into(),
+        members: vec![rf("p", "1").into(), rf("p", "2").into()],
+        ..Default::default()
+    });
+    overrides.groups.push(ManualFailoverGroupDto {
+        id: "dyn-grp".into(),
+        name: "Dyn".into(),
+        members: vec![
+            MemberSelectorDto { name: Some("D Excluded".into()), ..dyn_sel() },
+            MemberSelectorDto { name_regex: Some("^D ".into()), ..dyn_sel() },
+        ],
+        ..Default::default()
+    });
+
+    let resolution = resolve_failover_groups(&cfg(), Some(&overrides), &catalog);
+    assert_eq!(resolution.candidates.len(), 2);
+    assert_eq!(resolution.candidates[0].entries, vec![0, 1]);
+    assert_eq!(resolution.candidates[1].entries, vec![3, 4]);
+    assert_eq!(resolution.diagnostics.selector_reports[0].status, SelectorStatus::Unresolved);
+    assert_eq!(resolution.diagnostics.selector_reports[1].status, SelectorStatus::Resolved);
+    assert_eq!(resolution.diagnostics.selector_reports[1].matched, vec![rf("p", "4"), rf("p", "5")]);
+}
+
+#[test]
+fn duplicate_members_within_manual_group_keep_first_position() {
+    let refs = [rf("p", "1"), rf("p", "2")];
+    let catalog =
+        [entry(&refs[0], "One", "One", "G", None, None, false), entry(&refs[1], "Two", "Two", "G", None, None, false)];
+
+    let mut overrides = TargetFailoverOverridesDto::new("T");
+    overrides.groups.push(ManualFailoverGroupDto {
+        id: "dedup".into(),
+        name: "Dedup".into(),
+        shared: true,
+        members: vec![
+            MemberSelectorDto { name: Some("Two".into()), ..dyn_sel() },
+            rf("p", "2").into(),
+            MemberSelectorDto { name_regex: Some("^(One|Two)$".into()), ..dyn_sel() },
+            rf("p", "1").into(),
+        ],
+        ..Default::default()
+    });
+
+    let resolution = resolve_failover_groups(&cfg(), Some(&overrides), &catalog);
+    assert_eq!(resolution.candidates.len(), 1);
+    assert_eq!(resolution.candidates[0].entries, vec![1, 0]);
+    assert_eq!(resolution.candidates[0].unresolved, Vec::new());
+    assert_eq!(resolution.diagnostics.conflicting_refs, Vec::new());
+    assert_eq!(resolution.diagnostics.unresolved_refs, Vec::new());
+}
+
+#[test]
+fn manual_mode_builds_no_natural_buckets_and_keeps_dsl_forced() {
+    let refs = [rf("a", "1"), rf("b", "2"), rf("a", "3"), rf("b", "4"), rf("a", "5"), rf("b", "6")];
+    let catalog = [
+        entry(&refs[0], "ZDF HD", "ZDF HD", "News", None, Some("zdf"), false),
+        entry(&refs[1], "ZDF FHD", "ZDF FHD", "News", None, Some("zdf"), false),
+        entry(&refs[2], "Forced 1", "Forced 1", "News", None, Some("forced"), true),
+        entry(&refs[3], "Forced 2", "Forced 2", "News", None, Some("forced"), true),
+        entry(&refs[4], "Man 1", "Man 1", "News", None, Some("man"), false),
+        entry(&refs[5], "Man 2", "Man 2", "News", None, Some("man"), false),
+    ];
+
+    let mut overrides = TargetFailoverOverridesDto::new("T");
+    overrides.groups.push(ManualFailoverGroupDto {
+        id: "manual".into(),
+        name: "Manual".into(),
+        members: vec![rf("a", "5").into(), rf("b", "6").into()],
+        ..Default::default()
+    });
+    overrides.auto_overrides.push(AutoGroupOverrideDto {
+        auto_key: "zdf".into(),
+        order: vec![MemberSelectorDto { name: Some("ZDF FHD".into()), ..dyn_sel() }],
+        ..Default::default()
+    });
+
+    let mut config = cfg();
+    config.mode = FailoverGroupingMode::Manual;
+    let resolution = resolve_failover_groups(&config, Some(&overrides), &catalog);
+
+    let keys: Vec<_> = resolution.candidates.iter().map(|c| (c.origin, c.key.as_str())).collect();
+    assert_eq!(keys, vec![(CandidateOrigin::Manual, "manual"), (CandidateOrigin::Auto, "forced")]);
+    assert_eq!(resolution.candidates[1].entries, vec![2, 3]);
+    assert_eq!(resolution.diagnostics.stale_auto_overrides, vec!["zdf".to_string()]);
+    assert_eq!(resolution.diagnostics.selector_reports, Vec::new());
+}
+
+#[test]
+fn shared_manual_groups_share_claims_for_issue_example() {
+    let refs = [rf("p", "a"), rf("p", "b")];
+    let catalog = [
+        entry(&refs[0], "Chan A", "Chan A", "G", None, Some("same"), false),
+        entry(&refs[1], "Chan B", "Chan B", "G", None, Some("same"), false),
+    ];
+
+    let mut overrides = TargetFailoverOverridesDto::new("T");
+    overrides.groups.push(ManualFailoverGroupDto {
+        id: "group-a".into(),
+        name: "Group A".into(),
+        shared: true,
+        members: vec![rf("p", "a").into(), rf("p", "b").into()],
+        ..Default::default()
+    });
+    overrides.groups.push(ManualFailoverGroupDto {
+        id: "group-b".into(),
+        name: "Group B".into(),
+        shared: true,
+        members: vec![rf("p", "b").into(), rf("p", "a").into()],
+        ..Default::default()
+    });
+
+    let resolution = resolve_failover_groups(&cfg(), Some(&overrides), &catalog);
+    assert_eq!(resolution.candidates.len(), 2);
+    assert_eq!(resolution.candidates[0].key, "group-a");
+    assert_eq!(resolution.candidates[0].entries, vec![0, 1]);
+    assert_eq!(resolution.candidates[1].key, "group-b");
+    assert_eq!(resolution.candidates[1].entries, vec![1, 0]);
+    assert!(resolution.diagnostics.is_empty());
+}
+
+#[test]
+fn shared_vs_non_shared_conflict_reports_and_skips_correctly() {
+    let refs = [rf("p", "1"), rf("p", "2"), rf("p", "3"), rf("p", "4"), rf("p", "5")];
+    let catalog = [
+        entry(&refs[0], "One", "One", "G", None, None, false),
+        entry(&refs[1], "Two", "Two", "G", None, None, false),
+        entry(&refs[2], "Three", "Three", "G", None, None, false),
+        entry(&refs[3], "Four", "Four", "G", None, None, false),
+        entry(&refs[4], "Five", "Five", "G", None, None, false),
+    ];
+
+    let mut overrides = TargetFailoverOverridesDto::new("T");
+    overrides.groups.push(ManualFailoverGroupDto {
+        id: "shared-first".into(),
+        name: "Shared".into(),
+        shared: true,
+        members: vec![rf("p", "1").into(), rf("p", "2").into()],
+        ..Default::default()
+    });
+    // Non-shared group tries static (goes to unresolved), single-match dynamic (Resolved report + conflicting_refs),
+    // and regex (silently skips p/1 and p/2, claims p/3 and p/4).
+    let sel_single = MemberSelectorDto { name: Some("One".into()), ..dyn_sel() };
+    let sel_regex = MemberSelectorDto { name_regex: Some("^(One|Three|Four)$".into()), ..dyn_sel() };
+    overrides.groups.push(ManualFailoverGroupDto {
+        id: "exclusive-second".into(),
+        name: "Exclusive".into(),
+        shared: false,
+        members: vec![rf("p", "2").into(), sel_single.clone(), sel_regex.clone()],
+        ..Default::default()
+    });
+    // Exclusive group claims p/5? Wait: let exclusive-third claim p/3 (already exclusive) and check shared cannot take it.
+    overrides.groups.push(ManualFailoverGroupDto {
+        id: "shared-after-exclusive".into(),
+        name: "Shared2".into(),
+        shared: true,
+        members: vec![MemberSelectorDto { name: Some("Three".into()), ..dyn_sel() }, rf("p", "5").into()],
+        ..Default::default()
+    });
+
+    let resolution = resolve_failover_groups(&cfg(), Some(&overrides), &catalog);
+    assert_eq!(resolution.candidates.len(), 2);
+    assert_eq!(resolution.candidates[1].key, "exclusive-second");
+    // "Four" (3) sorts before "Three" (2) by name.
+    assert_eq!(resolution.candidates[1].entries, vec![3, 2]);
+    assert_eq!(resolution.candidates[1].unresolved, vec![rf("p", "2")]);
+
+    assert_eq!(resolution.diagnostics.conflicting_refs, vec![rf("p", "1"), rf("p", "3")]);
+    assert_eq!(
+        resolution.diagnostics.unresolved_refs,
+        vec![UnresolvedRefDto { group: "exclusive-second".into(), member_ref: rf("p", "2") }]
+    );
+    assert_eq!(
+        resolution.diagnostics.inactive_manual_groups,
+        vec![InactiveManualGroupDto { id: "shared-after-exclusive".into(), resolved: 1 }]
+    );
+    assert_eq!(resolution.diagnostics.selector_reports[0].status, SelectorStatus::Resolved);
+    assert_eq!(resolution.diagnostics.selector_reports[0].matched, vec![rf("p", "1")]);
+    assert_eq!(resolution.diagnostics.selector_reports[1].status, SelectorStatus::Resolved);
+    assert_eq!(resolution.diagnostics.selector_reports[1].matched, vec![rf("p", "4"), rf("p", "1"), rf("p", "3")]);
+}
+
+#[test]
+fn inactive_shared_group_releases_only_its_own_claim() {
+    let refs = [rf("p", "1"), rf("p", "2"), rf("p", "3"), rf("p", "4")];
+    let catalog = [
+        entry(&refs[0], "One", "One", "G", None, None, false),
+        entry(&refs[1], "Two", "Two", "G", None, None, false),
+        entry(&refs[2], "Three", "Three", "G", None, None, false),
+        entry(&refs[3], "Four", "Four", "G", None, None, false),
+    ];
+
+    let mut overrides = TargetFailoverOverridesDto::new("T");
+    // Active shared group claims p/1 and p/2 (Shared(1)).
+    overrides.groups.push(ManualFailoverGroupDto {
+        id: "shared-active".into(),
+        name: "Shared Active".into(),
+        shared: true,
+        members: vec![rf("p", "1").into(), rf("p", "2").into()],
+        ..Default::default()
+    });
+    // Inactive shared group claims p/1 (Shared(2)) and p/3 (Shared(1)), Wait: make p/3 missing so only 1 member!
+    overrides.groups.push(ManualFailoverGroupDto {
+        id: "shared-inactive".into(),
+        name: "Shared Inactive".into(),
+        shared: true,
+        members: vec![rf("p", "1").into(), MemberSelectorDto { name: Some("Missing".into()), ..dyn_sel() }],
+        ..Default::default()
+    });
+    // Exclusive group still cannot take p/1 (Shared(1) remains held by shared-active), so it fails and releases p/3.
+    overrides.groups.push(ManualFailoverGroupDto {
+        id: "exclusive-blocked".into(),
+        name: "Exclusive Blocked".into(),
+        shared: false,
+        members: vec![MemberSelectorDto { name: Some("One".into()), ..dyn_sel() }, rf("p", "3").into()],
+        ..Default::default()
+    });
+    // Later group can take p/3 (released by exclusive-blocked) and p/4, and another shared group can still share p/1.
+    overrides.groups.push(ManualFailoverGroupDto {
+        id: "shared-later".into(),
+        name: "Shared Later".into(),
+        shared: true,
+        members: vec![rf("p", "1").into(), rf("p", "3").into(), rf("p", "4").into()],
+        ..Default::default()
+    });
+
+    let resolution = resolve_failover_groups(&cfg(), Some(&overrides), &catalog);
+    assert_eq!(resolution.candidates.len(), 2);
+    assert_eq!(resolution.candidates[0].key, "shared-active");
+    assert_eq!(resolution.candidates[0].entries, vec![0, 1]);
+    assert_eq!(resolution.candidates[1].key, "shared-later");
+    assert_eq!(resolution.candidates[1].entries, vec![0, 2, 3]);
+    assert_eq!(
+        resolution.diagnostics.inactive_manual_groups,
+        vec![
+            InactiveManualGroupDto { id: "shared-inactive".into(), resolved: 1 },
+            InactiveManualGroupDto { id: "exclusive-blocked".into(), resolved: 1 },
+        ]
+    );
+    assert_eq!(resolution.diagnostics.conflicting_refs, vec![rf("p", "1")]);
+}
+
+#[test]
+fn priority_policy_member_order_is_independent_of_catalog_order() {
+    let refs = [rf("b", "2"), rf("a", "1"), rf("c", "3"), rf("a", "4"), rf("d", "5")];
+    let base_catalog = [
+        entry(&refs[0], "Show", "Show B", "G", None, None, false),
+        entry(&refs[1], "Show", "Show A", "G", None, None, false),
+        entry(&refs[2], "First", "First", "G", None, None, false),
+        entry(&refs[3], "Exact", "Exact", "G", None, None, false),
+        entry(&refs[4], "Last", "Last", "G", None, None, false),
+    ];
+
+    let mut overrides = TargetFailoverOverridesDto::new("T");
+    overrides.groups.push(ManualFailoverGroupDto {
+        id: "prio".into(),
+        name: "Priority".into(),
+        policy: Some(FailoverGroupPolicy::Priority),
+        members: vec![
+            rf("c", "3").into(),
+            MemberSelectorDto { name_regex: Some("^Show$".into()), ..dyn_sel() },
+            MemberSelectorDto { title: Some("Exact".into()), ..dyn_sel() },
+            rf("d", "5").into(),
+        ],
+        ..Default::default()
+    });
+
+    let expected = vec![rf("c", "3"), rf("a", "1"), rf("b", "2"), rf("a", "4"), rf("d", "5")];
+    let mut permuted = base_catalog.to_vec();
+    for rot in 0..permuted.len() {
+        let mut rotated = permuted.clone();
+        rotated.rotate_left(rot);
+        let resolution = resolve_failover_groups(&cfg(), Some(&overrides), &rotated);
+        let got: Vec<_> = resolution.candidates[0].entries.iter().map(|&i| rotated[i].member_ref.clone()).collect();
+        assert_eq!(got, expected, "rotation {rot}");
+    }
+    permuted.reverse();
+    let resolution = resolve_failover_groups(&cfg(), Some(&overrides), &permuted);
+    let got: Vec<_> = resolution.candidates[0].entries.iter().map(|&i| permuted[i].member_ref.clone()).collect();
+    assert_eq!(got, expected, "reversed catalog");
+}
+
+#[test]
+fn auto_order_dynamic_selectors_are_scoped_to_bucket_and_report_only_final_pass() {
+    let refs = [
+        rf("a", "1"),
+        rf("b", "2"),
+        rf("c", "3"),
+        rf("d", "4"),
+        rf("e", "5"),
+        rf("a", "9"),
+        rf("b", "8"),
+        rf("a", "10"),
+        rf("b", "11"),
+    ];
+    let catalog = [
+        entry(&refs[0], "ZDF HD", "ZDF HD", "News", None, Some("zdf"), false),
+        entry(&refs[1], "ZDF FHD", "ZDF FHD", "News", None, Some("zdf"), false),
+        entry(&refs[2], "ZDF Plus", "ZDF Plus", "News", None, Some("zdf"), false),
+        entry(&refs[3], "ZDF Extra", "ZDF Extra", "News", None, Some("other"), false),
+        entry(&refs[4], "Extra 2", "Extra 2", "News", None, Some("other2"), false),
+        entry(&refs[5], "ARD HD", "ARD HD", "News", None, Some("ard"), false),
+        entry(&refs[6], "ARD", "ARD", "News", None, Some("ard"), false),
+        entry(&refs[7], "RTL 1", "RTL 1", "News", None, Some("rtl"), false),
+        entry(&refs[8], "RTL 2", "RTL 2", "News", None, Some("rtl"), false),
+    ];
+
+    let mut overrides = TargetFailoverOverridesDto::new("T");
+    // Stale auto override (no bucket) must NOT produce any SelectorReportDto.
+    overrides.auto_overrides.push(AutoGroupOverrideDto {
+        auto_key: "gone".into(),
+        order: vec![MemberSelectorDto { name: Some("ZDF HD".into()), ..dyn_sel() }],
+        ..Default::default()
+    });
+    // Unproductive auto override: claims e/5, removes a/9 and b/8 -> fewer than MIN_GROUP_MEMBERS -> released in final_buckets loop.
+    // Its order selector is reported ONLY once from the final pass (with e/5 released -> Unresolved), not from final_buckets' loop.
+    let ord_ard = MemberSelectorDto { name: Some("Extra 2".into()), ..dyn_sel() };
+    overrides.auto_overrides.push(AutoGroupOverrideDto {
+        auto_key: "ard".into(),
+        remove: vec![rf("a", "9"), rf("b", "8")],
+        add: vec![rf("e", "5")],
+        order: vec![ord_ard.clone()],
+        ..Default::default()
+    });
+    // Disabled auto override must NOT produce any SelectorReportDto.
+    overrides.auto_overrides.push(AutoGroupOverrideDto {
+        auto_key: "rtl".into(),
+        disabled: true,
+        order: vec![MemberSelectorDto { name: Some("RTL 1".into()), ..dyn_sel() }],
+        ..Default::default()
+    });
+    // Effective override for zdf: removes c/3, adds d/4, orders with dynamic selectors scoped to zdf bucket.
+    let ord_other_bucket = MemberSelectorDto { name: Some("ARD HD".into()), ..dyn_sel() };
+    let ord_input = MemberSelectorDto { input: "b".into(), ..dyn_sel() };
+    let ord_regex = MemberSelectorDto { name_regex: Some("^ZDF ".into()), ..dyn_sel() };
+    let ord_removed = MemberSelectorDto { name: Some("ZDF Plus".into()), ..dyn_sel() };
+    overrides.auto_overrides.push(AutoGroupOverrideDto {
+        auto_key: "zdf".into(),
+        remove: vec![rf("c", "3")],
+        add: vec![rf("d", "4")],
+        order: vec![ord_other_bucket.clone(), ord_input.clone(), ord_regex.clone(), ord_removed.clone()],
+        ..Default::default()
+    });
+    // Duplicate auto override for zdf must be ignored (no reports).
+    overrides.auto_overrides.push(AutoGroupOverrideDto {
+        auto_key: "zdf".into(),
+        order: vec![MemberSelectorDto { name: Some("ZDF HD".into()), ..dyn_sel() }],
+        ..Default::default()
+    });
+
+    let resolution = resolve_failover_groups(&cfg(), Some(&overrides), &catalog);
+    let zdf = resolution.candidates.iter().find(|c| c.key == "zdf").expect("zdf");
+    let zdf_refs: Vec<_> = zdf.entries.iter().map(|&i| catalog[i].member_ref.clone()).collect();
+    // ord_input -> b/2 (ZDF FHD); ord_regex -> sorted (ZDF Extra d/4, ZDF FHD b/2 [already used], ZDF HD a/1).
+    assert_eq!(zdf_refs, vec![rf("b", "2"), rf("d", "4"), rf("a", "1")]);
+    assert_eq!(resolution.diagnostics.dissolved, vec!["rtl".to_string()]);
+    assert_eq!(resolution.diagnostics.stale_auto_overrides, vec!["gone".to_string()]);
+
+    assert_eq!(
+        resolution.diagnostics.selector_reports,
+        vec![
+            report("zdf", false, 0, ord_other_bucket, SelectorStatus::Unresolved, Vec::new()),
+            report("zdf", false, 1, ord_input, SelectorStatus::Resolved, vec![rf("b", "2")]),
+            report(
+                "zdf",
+                false,
+                2,
+                ord_regex,
+                SelectorStatus::Resolved,
+                vec![rf("d", "4"), rf("b", "2"), rf("a", "1")]
+            ),
+            report("zdf", false, 3, ord_removed, SelectorStatus::Unresolved, Vec::new()),
+            report("ard", false, 0, ord_ard, SelectorStatus::Unresolved, Vec::new()),
+        ]
+    );
+}
+
+#[test]
+fn shared_manual_groups_issue_example_materialize_distinct_member_uuids() {
+    let a = live("p", "a", "Channel A");
+    let b = live("p", "b", "Channel B");
+    let (orig_a, orig_b) = (a.header.uuid, b.header.uuid);
+
+    let mut overrides = TargetFailoverOverridesDto::new("T");
+    overrides.groups.push(ManualFailoverGroupDto {
+        id: "group-a".into(),
+        name: "Group A".into(),
+        shared: true,
+        members: vec![rf("p", "a").into(), rf("p", "b").into()],
+        ..Default::default()
+    });
+    overrides.groups.push(ManualFailoverGroupDto {
+        id: "group-b".into(),
+        name: "Group B".into(),
+        shared: true,
+        members: vec![rf("p", "b").into(), rf("p", "a").into()],
+        ..Default::default()
+    });
+
+    let mut playlist = vec![group("News", vec![a, b])];
+    let batch = group_playlist(&cfg(), Some(&overrides), "T", &mut playlist);
+
+    assert_eq!(batch.groups.len(), 2);
+    assert_eq!(playlist.len(), 1);
+    let channel_uuids: Vec<_> = playlist[0].channels.iter().map(|c| c.header.uuid).collect();
+    assert_eq!(channel_uuids, vec![batch.groups[0].group_uuid, batch.groups[1].group_uuid]);
+
+    assert_eq!(refs_of(&batch.groups[0]), vec![pair("p", "a"), pair("p", "b")]);
+    assert_eq!(refs_of(&batch.groups[1]), vec![pair("p", "b"), pair("p", "a")]);
+
+    let first_uuids: Vec<_> = batch.groups[0].members.iter().map(|m| m.header.uuid).collect();
+    assert_eq!(first_uuids, vec![orig_a, orig_b]);
+
+    let second_uuids: Vec<_> = batch.groups[1].members.iter().map(|m| m.header.uuid).collect();
+    assert_eq!(
+        second_uuids,
+        vec![
+            shared::utils::create_alias_uuid(&orig_b, "failover-group|group-b"),
+            shared::utils::create_alias_uuid(&orig_a, "failover-group|group-b"),
+        ]
+    );
+
+    let all_member_uuids: std::collections::HashSet<_> = first_uuids.into_iter().chain(second_uuids).collect();
+    assert_eq!(all_member_uuids.len(), 4);
+}
+
+#[test]
+fn shared_manual_groups_with_representative_conflict_append_second_to_same_group() {
+    let a = live("p", "a", "Channel A");
+    let orig_a = a.header.uuid;
+    let mut b = live("p", "b", "Channel B");
+    set_archive(&mut b, 9);
+    let mut c = live("p", "c", "Channel C");
+    set_archive(&mut c, 3);
+
+    let mut overrides = TargetFailoverOverridesDto::new("T");
+    overrides.groups.push(ManualFailoverGroupDto {
+        id: "group-a".into(),
+        name: "Group A".into(),
+        shared: true,
+        members: vec![rf("p", "a").into(), rf("p", "b").into()],
+        ..Default::default()
+    });
+    overrides.groups.push(ManualFailoverGroupDto {
+        id: "group-b".into(),
+        name: "Group B".into(),
+        shared: true,
+        members: vec![rf("p", "a").into(), rf("p", "c").into()],
+        ..Default::default()
+    });
+
+    let mut playlist = vec![group("News", vec![a, b, c])];
+    let batch = group_playlist(&cfg(), Some(&overrides), "T", &mut playlist);
+
+    assert_eq!(batch.groups.len(), 2);
+    assert_eq!(playlist.len(), 1);
+    assert_eq!(playlist[0].title.as_ref(), "News");
+    let channel_uuids: Vec<_> = playlist[0].channels.iter().map(|ch| ch.header.uuid).collect();
+    assert_eq!(channel_uuids, vec![batch.groups[0].group_uuid, batch.groups[1].group_uuid]);
+    let titles: Vec<_> = playlist[0].channels.iter().map(|ch| ch.header.title.as_ref()).collect();
+    assert_eq!(titles, vec!["Group A", "Group B"]);
+    assert_eq!(archive_of(&playlist[0].channels[0]), Some(9));
+    assert_eq!(archive_of(&playlist[0].channels[1]), Some(3));
+    assert_eq!(
+        batch.groups[1].members[0].header.uuid,
+        shared::utils::create_alias_uuid(&orig_a, "failover-group|group-b")
+    );
+}
+
+#[test]
+fn shared_manual_groups_with_playlist_group_override_leave_no_raw_member_rows() {
+    let a = live("p", "a", "Channel A");
+    let b = live("p", "b", "Channel B");
+
+    let mut overrides = TargetFailoverOverridesDto::new("T");
+    overrides.groups.push(ManualFailoverGroupDto {
+        id: "group-a".into(),
+        name: "Group A".into(),
+        shared: true,
+        playlist_group: Some("Custom".into()),
+        members: vec![rf("p", "a").into(), rf("p", "b").into()],
+        ..Default::default()
+    });
+    overrides.groups.push(ManualFailoverGroupDto {
+        id: "group-b".into(),
+        name: "Group B".into(),
+        shared: true,
+        playlist_group: Some("Custom".into()),
+        members: vec![rf("p", "b").into(), rf("p", "a").into()],
+        ..Default::default()
+    });
+
+    let mut playlist = vec![group("News", vec![a, b])];
+    let batch = group_playlist(&cfg(), Some(&overrides), "T", &mut playlist);
+
+    assert_eq!(batch.groups.len(), 2);
+    assert_eq!(playlist.len(), 1);
+    assert_eq!(playlist[0].title.as_ref(), "Custom");
+    assert_eq!(playlist[0].xtream_cluster, XtreamCluster::Live);
+    let channel_uuids: Vec<_> = playlist[0].channels.iter().map(|ch| ch.header.uuid).collect();
+    assert_eq!(channel_uuids, vec![batch.groups[0].group_uuid, batch.groups[1].group_uuid]);
+    assert!(playlist[0].channels.iter().all(|ch| ch.header.failover_group_uuid.is_some()));
+}
+
+#[test]
+fn favourite_copy_of_shared_member_becomes_copy_of_first_group_only() {
+    let a = live("p", "a", "Channel A");
+    let copy_a = mapper_copy(&a, "Favourites");
+    let b = live("p", "b", "Channel B");
+
+    let mut overrides = TargetFailoverOverridesDto::new("T");
+    overrides.groups.push(ManualFailoverGroupDto {
+        id: "group-a".into(),
+        name: "Group A".into(),
+        shared: true,
+        members: vec![rf("p", "a").into(), rf("p", "b").into()],
+        ..Default::default()
+    });
+    overrides.groups.push(ManualFailoverGroupDto {
+        id: "group-b".into(),
+        name: "Group B".into(),
+        shared: true,
+        members: vec![rf("p", "b").into(), rf("p", "a").into()],
+        ..Default::default()
+    });
+
+    let mut playlist = vec![group("News", vec![a, b]), group("Favourites", vec![copy_a])];
+    let batch = group_playlist(&cfg(), Some(&overrides), "T", &mut playlist);
+
+    assert_eq!(batch.groups.len(), 2);
+    assert_eq!(playlist.len(), 2);
+    assert_eq!(playlist[1].title.as_ref(), "Favourites");
+    assert_eq!(playlist[1].channels.len(), 1);
+    let fav_item = &playlist[1].channels[0];
+    assert_eq!(fav_item.header.failover_group_uuid, Some(batch.groups[0].group_uuid));
+    assert_eq!(fav_item.header.uuid, shared::utils::create_alias_uuid(&batch.groups[0].group_uuid, "Favourites"));
+}
+
+#[test]
+fn deferred_placement_does_not_go_into_same_titled_vod_group() {
+    let mut vod_item = live("v", "99", "Movie One");
+    vod_item.header.item_type = PlaylistItemType::Video;
+    vod_item.header.xtream_cluster = XtreamCluster::Video;
+    vod_item.header.group = "Movies".intern();
+    let vod_group = PlaylistGroup {
+        id: 10,
+        title: "Movies".intern(),
+        channels: vec![vod_item],
+        xtream_cluster: XtreamCluster::Video,
+    };
+
+    let live_group = group("News", vec![live("p", "a", "Channel A"), live("p", "b", "Channel B")]);
+    let mut overrides = TargetFailoverOverridesDto::new("T");
+    overrides.groups.push(ManualFailoverGroupDto {
+        id: "live-in-movies".into(),
+        name: "Live In Movies".into(),
+        playlist_group: Some("Movies".into()),
+        members: vec![rf("p", "a").into(), rf("p", "b").into()],
+        ..Default::default()
+    });
+
+    let mut playlist = vec![vod_group, live_group];
+    let batch = group_playlist(&cfg(), Some(&overrides), "T", &mut playlist);
+
+    assert_eq!(batch.groups.len(), 1);
+    assert_eq!(playlist.len(), 2);
+    assert_eq!(playlist[0].xtream_cluster, XtreamCluster::Video);
+    assert_eq!(playlist[0].title.as_ref(), "Movies");
+    assert_eq!(playlist[0].channels.len(), 1);
+    assert_eq!(playlist[0].channels[0].header.id.as_ref(), "99");
+
+    assert_eq!(playlist[1].xtream_cluster, XtreamCluster::Live);
+    assert_eq!(playlist[1].title.as_ref(), "Movies");
+    assert_eq!(playlist[1].channels.len(), 1);
+    assert_eq!(playlist[1].channels[0].header.uuid, batch.groups[0].group_uuid);
+}
+
+#[test]
+fn locked_override_applied_to_both_shared_groups() {
+    use shared::model::{FieldDelta, ItemOverride};
+    use std::sync::Arc;
+
+    let a = live("p", "a", "Channel A");
+    let b = live("p", "b", "Channel B");
+    let c = live("p", "c", "Channel C");
+    let (orig_a, orig_b) = (a.header.uuid, b.header.uuid);
+
+    let mut overrides = TargetFailoverOverridesDto::new("T");
+    overrides.groups.push(ManualFailoverGroupDto {
+        id: "group-a".into(),
+        name: "Group A".into(),
+        shared: true,
+        members: vec![rf("p", "a").into(), rf("p", "b").into()],
+        ..Default::default()
+    });
+    overrides.groups.push(ManualFailoverGroupDto {
+        id: "group-b".into(),
+        name: "Group B".into(),
+        shared: true,
+        members: vec![rf("p", "b").into(), rf("p", "a").into()],
+        ..Default::default()
+    });
+    overrides.groups.push(ManualFailoverGroupDto {
+        id: "group-c".into(),
+        name: "Group C".into(),
+        shared: true,
+        members: vec![rf("p", "a").into(), rf("p", "c").into()],
+        ..Default::default()
+    });
+
+    let mut playlist = vec![group("News", vec![a, b, c])];
+    let batch = group_playlist(&cfg(), Some(&overrides), "T", &mut playlist);
+    assert_eq!(batch.groups.len(), 3);
+
+    let mut locked = std::collections::HashMap::from([
+        (
+            orig_a,
+            Arc::new(ItemOverride {
+                chno: FieldDelta::Set(101),
+                name: FieldDelta::Set("Locked A".into()),
+                ..Default::default()
+            }),
+        ),
+        (
+            orig_b,
+            Arc::new(ItemOverride {
+                chno: FieldDelta::Set(202),
+                name: FieldDelta::Set("Locked B".into()),
+                ..Default::default()
+            }),
+        ),
+    ]);
+
+    crate::processor::lock_group_representatives(&batch.groups, &mut locked);
+    crate::processor::reapply_to_groups(&mut playlist, &locked);
+
+    let find_channel = |group_uuid| {
+        playlist[0].channels.iter().find(|ch| ch.header.uuid == group_uuid).expect("group channel in playlist")
+    };
+    let ch_a = find_channel(batch.groups[0].group_uuid);
+    let ch_b = find_channel(batch.groups[1].group_uuid);
+    let ch_c = find_channel(batch.groups[2].group_uuid);
+    assert_eq!((ch_a.header.chno, ch_a.header.name.as_ref()), (101, "Locked A"));
+    assert_eq!((ch_b.header.chno, ch_b.header.name.as_ref()), (202, "Locked B"));
+    assert_eq!((ch_c.header.chno, ch_c.header.name.as_ref()), (101, "Locked A"));
+}
+
+#[test]
+fn favourite_alias_before_original_keeps_identity_once_in_catalog() {
+    let original = live("p", "42", "Sport 1");
+    let mut fav_alias = original.clone();
+    fav_alias.header.uuid = shared::utils::create_alias_uuid(&original.header.uuid, "Favourites");
+    fav_alias.header.group = "Favourites".intern();
+
+    let mut playlist = vec![group("Favourites", vec![fav_alias]), group("News", vec![original])];
+    let (candidates, _, catalog_from_collect, copies) = collect_group_candidates(&cfg(), None, &playlist);
+    assert!(candidates.is_empty());
+    assert_eq!(copies.len(), 1);
+    assert_eq!(catalog_from_collect.len(), 1);
+    assert_eq!(catalog_from_collect[0].member_ref, rf("p", "42"));
+    assert_eq!(catalog_from_collect[0].playlist_group.as_ref(), "Favourites");
+
+    let batch = group_playlist(&cfg(), None, "T", &mut playlist);
+    assert_eq!(batch.catalog.len(), 1);
+    assert_eq!(batch.catalog[0].member_ref, rf("p", "42"));
 }

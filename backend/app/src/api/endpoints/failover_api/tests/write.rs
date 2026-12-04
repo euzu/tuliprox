@@ -89,7 +89,7 @@ fn pinned_zdf(order: &[(&str, &str)]) -> TargetFailoverOverridesDto {
     let mut section = TargetFailoverOverridesDto::new(TARGET);
     section.auto_overrides.push(AutoGroupOverrideDto {
         auto_key: "zdf".to_string(),
-        order: order.iter().map(|(input, id)| member_ref(input, id)).collect(),
+        order: order.iter().map(|(input, id)| member_ref(input, id).into()).collect(),
         name: Some("ZDF".to_string()),
         logo: Some("http://logo.invalid/zdf.png".to_string()),
         epg_channel_id: Some("zdf.de".to_string()),

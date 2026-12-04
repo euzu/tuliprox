@@ -8,7 +8,8 @@ use crate::{
     i18n::use_translation,
 };
 use shared::model::{
-    ChannelMatchBy, EpgConflictMode, FailoverGroupPolicy, FailoverGroupsConfig, FailoverGroupsTargetConfig,
+    ChannelMatchBy, EpgConflictMode, FailoverGroupPolicy, FailoverGroupingMode, FailoverGroupsConfig,
+    FailoverGroupsTargetConfig,
 };
 use std::{rc::Rc, str::FromStr};
 use yew::{component, html, use_context, Callback, Html, Properties};
@@ -139,6 +140,14 @@ pub(super) fn TargetFailoverGroupsView(props: &TargetFailoverGroupsViewProps) ->
     let config_name = |value: &dyn ToString| value.to_string();
     let rows = html! {
         <>
+            { override_row!(OverrideField::<FailoverGroupingMode> {
+                label: "LABEL.FAILOVER_GROUPS_MODE",
+                field_id: "FAILOVER_GROUPS_CONFIG.MODE",
+                values: FailoverGroupingMode::ALL,
+                get: |config| config.mode,
+                set: |config, value| config.mode = value,
+                global: |global| global.mode,
+            }, |value: FailoverGroupingMode| config_name(&value)) }
             { override_row!(OverrideField::<ChannelMatchBy> {
                 label: "LABEL.FAILOVER_GROUPS_MATCH_BY",
                 field_id: "FAILOVER_GROUPS_CONFIG.MATCH_BY",
@@ -213,7 +222,7 @@ pub(super) fn TargetFailoverGroupsView(props: &TargetFailoverGroupsViewProps) ->
 #[cfg(test)]
 mod tests {
     use super::{edit_failover_groups, parse_override, toggle_failover_groups, GLOBAL};
-    use shared::model::{ChannelMatchBy, FailoverGroupsTargetConfig};
+    use shared::model::{ChannelMatchBy, FailoverGroupingMode, FailoverGroupsTargetConfig};
 
     #[test]
     fn enabling_creates_a_block_without_overrides() {
@@ -256,6 +265,8 @@ mod tests {
     fn global_entry_clears_the_override() {
         assert_eq!(parse_override::<ChannelMatchBy>(GLOBAL), None);
         assert_eq!(parse_override::<ChannelMatchBy>("epg_channel_id"), Some(ChannelMatchBy::EpgChannelId));
+        assert_eq!(parse_override::<FailoverGroupingMode>(GLOBAL), None);
+        assert_eq!(parse_override::<FailoverGroupingMode>("manual"), Some(FailoverGroupingMode::Manual));
         assert_eq!(parse_override::<bool>("false"), Some(false));
     }
 }

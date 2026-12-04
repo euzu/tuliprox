@@ -1,12 +1,15 @@
 use super::resolve::{
     group_uuid, resolve_failover_groups, CandidateOrigin, CatalogEntry, FailoverGroupResolution, ResolvedCandidate,
 };
-use crate::processor::match_key::{extract_normalized_match_key, MatchKeyNormalizer};
+use crate::processor::{
+    match_key::{extract_normalized_match_key, MatchKeyNormalizer},
+    playlist::overrides::resolve_item_uuid,
+};
 use log::{debug, info};
 use shared::{
     model::{
         archive_info, CatchupProperties, ChannelMemberRefDto, FailoverGroupsConfig, FailoverOverrideDiagnosticsDto,
-        LiveStreamProperties, PlaylistGroup, PlaylistItem, PlaylistItemHeader, StreamProperties,
+        LiveStreamProperties, PlaylistGroup, PlaylistItem, PlaylistItemHeader, SelectorStatus, StreamProperties,
         TargetFailoverOverridesDto, UUIDType, XtreamCluster, MANAGED_CHANNEL_ID_PREFIX,
     },
     utils::{create_alias_uuid, deunicode_string, token_quality, Internable},
@@ -186,7 +189,7 @@ pub fn derive_group_metadata<'a>(
 fn build_group_metadata(
     candidate: &GroupCandidate,
     rep_header: &PlaylistItemHeader,
-    slots: &[GroupSlot],
+    snapshot: &HashMap<(usize, usize), PlaylistItem>,
     config: &FailoverGroupsConfig,
     group_uuid: UUIDType,
 ) -> PlaylistItemHeader {
@@ -196,13 +199,7 @@ fn build_group_metadata(
     group_header.failover_group_uuid = Some(group_uuid);
     group_header.chno = 0;
 
-    let member_headers = || {
-        candidate
-            .positions
-            .iter()
-            .filter_map(|&pos| slots.get(pos.0).and_then(|g| g.channels.get(pos.1)).and_then(Option::as_ref))
-            .map(|item| &item.header)
-    };
+    let member_headers = || candidate.positions.iter().filter_map(|pos| snapshot.get(pos)).map(|item| &item.header);
     let derived = derive_group_metadata(
         &candidate.resolved,
         member_headers().map(|header| MemberMetadata {
@@ -219,18 +216,22 @@ fn build_group_metadata(
     group_header.logo = derived.logo.intern();
     group_header.epg_channel_id = derived.epg_channel_id.as_deref().map(Internable::intern);
 
-    apply_archive_metadata(&mut group_header, candidate, slots);
+    apply_archive_metadata(&mut group_header, candidate, snapshot);
     group_header
 }
 
-fn apply_archive_metadata(group_header: &mut PlaylistItemHeader, candidate: &GroupCandidate, slots: &[GroupSlot]) {
+fn apply_archive_metadata(
+    group_header: &mut PlaylistItemHeader,
+    candidate: &GroupCandidate,
+    snapshot: &HashMap<(usize, usize), PlaylistItem>,
+) {
     let mut has_archive = false;
     let mut max_archive_duration: Option<i32> = None;
     let mut first_archive_catchup: Option<CatchupProperties> = None;
     let mut first_archive_timeshift: Option<Arc<str>> = None;
 
-    for &pos in &candidate.positions {
-        if let Some(item) = slots.get(pos.0).and_then(|g| g.channels.get(pos.1)).and_then(Option::as_ref) {
+    for pos in &candidate.positions {
+        if let Some(item) = snapshot.get(pos) {
             let (member_has_archive, member_duration) =
                 archive_info(item.header.additional_properties.as_ref(), item.header.time_shift.as_ref());
 
@@ -355,11 +356,17 @@ pub(in crate::processor) fn collect_group_candidates(
         .iter()
         .zip(&member_refs)
         .zip(&natural_keys)
-        .map(|((&(group_idx, channel_idx), member_ref), (natural_key, dsl_forced))| CatalogEntry {
-            member_ref,
-            natural_key: natural_key.as_deref(),
-            dsl_forced: *dsl_forced,
-            epg_channel_id: playlist[group_idx].channels[channel_idx].header.epg_channel_id.as_deref(),
+        .map(|((&(group_idx, channel_idx), member_ref), (natural_key, dsl_forced))| {
+            let header = &playlist[group_idx].channels[channel_idx].header;
+            CatalogEntry {
+                member_ref,
+                natural_key: natural_key.as_deref(),
+                dsl_forced: *dsl_forced,
+                epg_channel_id: header.epg_channel_id.as_deref(),
+                name: header.name.as_ref(),
+                title: if header.title.is_empty() { header.name.as_ref() } else { header.title.as_ref() },
+                playlist_group: header.group.as_ref(),
+            }
         })
         .collect();
 
@@ -387,19 +394,20 @@ fn log_diagnostics(target_name: &str, diagnostics: &FailoverOverrideDiagnosticsD
         return;
     }
     info!(
-        "Failover group overrides of target '{target_name}': {} stale auto override(s), {} inactive manual group(s), {} conflicting ref(s), {} unresolved ref(s), {} dissolved auto group(s)",
+        "Failover group overrides of target '{target_name}': {} stale auto override(s), {} inactive manual group(s), {} conflicting ref(s), {} unresolved ref(s), {} dissolved auto group(s), {} selector problem(s)",
         diagnostics.stale_auto_overrides.len(),
         diagnostics.inactive_manual_groups.len(),
         diagnostics.conflicting_refs.len(),
         diagnostics.unresolved_refs.len(),
-        diagnostics.dissolved.len()
+        diagnostics.dissolved.len(),
+        diagnostics.selector_reports.iter().filter(|report| report.status != SelectorStatus::Resolved).count()
     );
     debug!("Failover group override diagnostics of target '{target_name}': {diagnostics:?}");
 }
 
 fn rebuild_playlist_from_slots(
     slots: Vec<GroupSlot>,
-    deferred_placements: Vec<(String, PlaylistItem)>,
+    deferred_placements: Vec<(Arc<str>, PlaylistItem)>,
     playlist: &mut Vec<PlaylistGroup>,
 ) {
     for slot in slots {
@@ -410,13 +418,15 @@ fn rebuild_playlist_from_slots(
         playlist.push(PlaylistGroup { id: slot.id, title: slot.title, channels, xtream_cluster: slot.xtream_cluster });
     }
 
-    let mut group_index: HashMap<Arc<str>, usize> = HashMap::with_capacity(playlist.len());
+    // Index by (cluster, title) so deferred live group placements never land in a same-titled VOD/Series group.
+    let mut group_index: HashMap<(XtreamCluster, Arc<str>), usize> = HashMap::with_capacity(playlist.len());
     for (idx, group) in playlist.iter().enumerate() {
-        group_index.entry(Arc::clone(&group.title)).or_insert(idx);
+        group_index.entry((group.xtream_cluster, Arc::clone(&group.title))).or_insert(idx);
     }
 
-    for (pg_override, mut item) in deferred_placements {
-        if let Some(&idx) = group_index.get(pg_override.as_str()) {
+    for (title, mut item) in deferred_placements {
+        let key = (XtreamCluster::Live, Arc::clone(&title));
+        if let Some(&idx) = group_index.get(&key) {
             let g = &mut playlist[idx];
             item.header.category_id = g.id;
             item.header.group = Arc::clone(&g.title);
@@ -424,9 +434,8 @@ fn rebuild_playlist_from_slots(
         } else {
             let next_id = playlist.iter().map(|g| g.id).max().unwrap_or(0) + 1;
             item.header.category_id = next_id;
-            let title: Arc<str> = pg_override.as_str().intern();
             item.header.group = Arc::clone(&title);
-            group_index.insert(Arc::clone(&title), playlist.len());
+            group_index.insert(key, playlist.len());
             playlist.push(PlaylistGroup {
                 id: next_id,
                 title,
@@ -437,72 +446,57 @@ fn rebuild_playlist_from_slots(
     }
 }
 
-fn materialize_groups(
-    candidates: &[GroupCandidate],
-    config: &FailoverGroupsConfig,
-    target_name: &str,
-    mut slots: Vec<GroupSlot>,
-    copies: Vec<ChannelCopy>,
-    playlist: &mut Vec<PlaylistGroup>,
-) -> Vec<PendingFailoverGroup> {
-    let mut deferred_placements = Vec::new();
-    let mut pending_groups = Vec::with_capacity(candidates.len());
-    let mut member_to_group = HashMap::new();
-    let mut group_headers: Vec<PlaylistItemHeader> = Vec::with_capacity(candidates.len());
-    let mut placed_in_groups = HashSet::new();
+type SlotPos = (usize, usize);
 
-    for candidate in candidates {
-        let rep_pos = candidate.positions[0];
-        let Some(rep_item) = slots.get(rep_pos.0).and_then(|g| g.channels.get(rep_pos.1)).and_then(Option::as_ref)
-        else {
-            continue;
-        };
+struct MemberSnapshot {
+    items: HashMap<SlotPos, PlaylistItem>,
+    remaining_uses: HashMap<SlotPos, usize>,
+}
 
-        let group_uuid = group_uuid(target_name, candidate.resolved.origin, &candidate.resolved.key);
-        let group_header = build_group_metadata(candidate, &rep_item.header, &slots, config, group_uuid);
-
-        let dest_group: Arc<str> = candidate
-            .resolved
-            .playlist_group
-            .as_ref()
-            .map_or_else(|| slots[rep_pos.0].title.clone(), |s| s.as_str().intern());
-
-        placed_in_groups.insert((group_uuid, normalized_group_key(&dest_group)));
-
-        let mut members = Vec::with_capacity(candidate.positions.len());
-        for (&catalog_index, &pos) in candidate.resolved.entries.iter().zip(&candidate.positions) {
-            if let Some(item) = slots.get_mut(pos.0).and_then(|g| g.channels.get_mut(pos.1)).and_then(Option::take) {
-                member_to_group.insert(catalog_index, group_headers.len());
-                members.push(item);
+impl MemberSnapshot {
+    fn capture(candidates: &[GroupCandidate], slots: &[GroupSlot]) -> Self {
+        let mut items: HashMap<SlotPos, PlaylistItem> = HashMap::new();
+        let mut remaining_uses: HashMap<SlotPos, usize> = HashMap::new();
+        for candidate in candidates {
+            for &pos in &candidate.positions {
+                *remaining_uses.entry(pos).or_insert(0) += 1;
+                if let std::collections::hash_map::Entry::Vacant(entry) = items.entry(pos) {
+                    if let Some(item) = slots.get(pos.0).and_then(|g| g.channels.get(pos.1)).and_then(Option::as_ref) {
+                        entry.insert(item.clone());
+                    }
+                }
             }
         }
-
-        let mut group_item = PlaylistItem { header: group_header.clone() };
-
-        if let Some(pg_override) = &candidate.resolved.playlist_group {
-            deferred_placements.push((pg_override.clone(), group_item));
-        } else if let Some(slot_group) = slots.get_mut(rep_pos.0) {
-            // The group channel takes the playlist group of the slot it replaces.
-            group_item.header.group = Arc::clone(&slot_group.title);
-            group_item.header.category_id = slot_group.id;
-            if let Some(slot) = slot_group.channels.get_mut(rep_pos.1) {
-                *slot = Some(group_item);
-            }
-        }
-
-        group_headers.push(group_header);
-
-        pending_groups.push(PendingFailoverGroup {
-            group_uuid,
-            key: candidate.resolved.key.as_str().intern(),
-            origin: candidate.resolved.origin.into(),
-            policy: candidate.resolved.policy,
-            members,
-            orphaned: candidate.resolved.unresolved.clone(),
-            epg_split: candidate.resolved.epg_split,
-        });
+        Self { items, remaining_uses }
     }
 
+    fn take_or_clone(&mut self, pos: SlotPos) -> Option<PlaylistItem> {
+        let take_owned = match self.remaining_uses.get_mut(&pos) {
+            Some(count) if *count <= 1 => {
+                *count = 0;
+                true
+            }
+            Some(count) => {
+                *count -= 1;
+                false
+            }
+            None => false,
+        };
+        if take_owned {
+            self.items.remove(&pos)
+        } else {
+            self.items.get(&pos).cloned()
+        }
+    }
+}
+
+fn apply_group_copies(
+    copies: Vec<ChannelCopy>,
+    member_to_group: &HashMap<usize, usize>,
+    group_headers: &[PlaylistItemHeader],
+    placed_in_groups: &mut HashSet<(UUIDType, String)>,
+    slots: &mut [GroupSlot],
+) {
     for copy in copies {
         let Some(&group_idx) = member_to_group.get(&copy.member_ref_index) else {
             // Copies of ungrouped channels stay unchanged.
@@ -532,6 +526,101 @@ fn materialize_groups(
             *slot = Some(PlaylistItem { header: copy_header });
         }
     }
+}
+
+fn materialize_groups(
+    candidates: &[GroupCandidate],
+    config: &FailoverGroupsConfig,
+    target_name: &str,
+    mut slots: Vec<GroupSlot>,
+    copies: Vec<ChannelCopy>,
+    playlist: &mut Vec<PlaylistGroup>,
+) -> Vec<PendingFailoverGroup> {
+    // Snapshot all candidate members before any slot mutation so later shared groups and metadata
+    // derivation read uncorrupted original headers even after earlier groups replace or clear slots.
+    let mut snapshot = MemberSnapshot::capture(candidates, &slots);
+
+    let mut deferred_placements: Vec<(Arc<str>, PlaylistItem)> = Vec::new();
+    let mut pending_groups = Vec::with_capacity(candidates.len());
+    let mut member_to_group = HashMap::new();
+    let mut group_headers: Vec<PlaylistItemHeader> = Vec::with_capacity(candidates.len());
+    let mut placed_in_groups = HashSet::new();
+    let mut used_positions: HashSet<SlotPos> = HashSet::new();
+    let mut replaced_slots: HashSet<SlotPos> = HashSet::new();
+
+    for candidate in candidates {
+        let Some(&rep_pos) = candidate.positions.first() else {
+            continue;
+        };
+        let Some(rep_item) = snapshot.items.get(&rep_pos) else {
+            continue;
+        };
+
+        let group_uuid = group_uuid(target_name, candidate.resolved.origin, &candidate.resolved.key);
+        let group_header = build_group_metadata(candidate, &rep_item.header, &snapshot.items, config, group_uuid);
+
+        let dest_group: Arc<str> = candidate
+            .resolved
+            .playlist_group
+            .as_ref()
+            .map_or_else(|| slots[rep_pos.0].title.clone(), |s| s.as_str().intern());
+
+        placed_in_groups.insert((group_uuid, normalized_group_key(&dest_group)));
+
+        let mut members = Vec::with_capacity(candidate.positions.len());
+        for (&catalog_index, &pos) in candidate.resolved.entries.iter().zip(&candidate.positions) {
+            if let Some(mut item) = snapshot.take_or_clone(pos) {
+                // Only the first group keeps the original member uuid; later shared groups alias it
+                // so every persisted member virtual id maps to a single group.
+                if !used_positions.insert(pos) {
+                    if let Some(base) = resolve_item_uuid(&item) {
+                        item.header.uuid =
+                            create_alias_uuid(&base, &format!("failover-group|{}", candidate.resolved.key));
+                    }
+                }
+                member_to_group.entry(catalog_index).or_insert(group_headers.len());
+                members.push(item);
+            }
+        }
+
+        let mut group_item = PlaylistItem { header: group_header.clone() };
+
+        if let Some(pg_override) = &candidate.resolved.playlist_group {
+            deferred_placements.push((pg_override.as_str().intern(), group_item));
+        } else if replaced_slots.contains(&rep_pos) {
+            deferred_placements.push((Arc::clone(&slots[rep_pos.0].title), group_item));
+        } else if let Some(slot_group) = slots.get_mut(rep_pos.0) {
+            // The group channel takes the playlist group of the slot it replaces.
+            group_item.header.group = Arc::clone(&slot_group.title);
+            group_item.header.category_id = slot_group.id;
+            if let Some(slot) = slot_group.channels.get_mut(rep_pos.1) {
+                *slot = Some(group_item);
+                replaced_slots.insert(rep_pos);
+            }
+        }
+
+        group_headers.push(group_header);
+
+        pending_groups.push(PendingFailoverGroup {
+            group_uuid,
+            key: candidate.resolved.key.as_str().intern(),
+            origin: candidate.resolved.origin.into(),
+            policy: candidate.resolved.policy,
+            members,
+            orphaned: candidate.resolved.unresolved.clone(),
+            epg_split: candidate.resolved.epg_split,
+        });
+    }
+
+    for pos in used_positions {
+        if !replaced_slots.contains(&pos) {
+            if let Some(slot) = slots.get_mut(pos.0).and_then(|g| g.channels.get_mut(pos.1)) {
+                *slot = None;
+            }
+        }
+    }
+
+    apply_group_copies(copies, &member_to_group, &group_headers, &mut placed_in_groups, &mut slots);
 
     rebuild_playlist_from_slots(slots, deferred_placements, playlist);
     pending_groups

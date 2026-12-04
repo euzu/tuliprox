@@ -4,7 +4,8 @@
 //! became empty are removed again.
 
 use shared::model::{
-    AutoGroupOverrideDto, ChannelMemberRefDto, FailoverGroupPolicy, ManualFailoverGroupDto, TargetFailoverOverridesDto,
+    AutoGroupOverrideDto, ChannelMemberRefDto, FailoverGroupPolicy, ManualFailoverGroupDto, MemberSelectorDto,
+    TargetFailoverOverridesDto,
 };
 
 const ID_SLUG_MAX_LEN: usize = 59;
@@ -43,22 +44,22 @@ pub enum DraftOp {
         index: usize,
         current: Vec<ChannelMemberRefDto>,
     },
-    /// Puts several channels into `group` as one step; each is paired with the group that holds it now, if any.
+    /// Puts several channels into `group` as one step; each is paired with all groups that hold it now.
     AddMembers {
         group: GroupRef,
-        members: Vec<(ChannelMemberRefDto, Option<GroupRef>)>,
+        members: Vec<(ChannelMemberRefDto, Vec<GroupRef>)>,
     },
     RemoveMember {
         group: GroupRef,
         member: ChannelMemberRefDto,
     },
     MoveMember {
-        from: GroupRef,
+        from: Vec<GroupRef>,
         to: GroupRef,
         member: ChannelMemberRefDto,
     },
     ExcludeMember {
-        group: Option<GroupRef>,
+        groups: Vec<GroupRef>,
         member: ChannelMemberRefDto,
     },
     /// Deletes a reference from the group's entry without recording a correction (problems view).
@@ -80,15 +81,33 @@ pub enum DraftOp {
     ResetAuto {
         auto_key: String,
     },
-    /// New manual group; every member is first taken out of the group it currently belongs to.
+    /// New manual group; every member is first taken out of all groups it currently belongs to.
     NewGroupFromSelection {
         name: String,
-        members: Vec<(ChannelMemberRefDto, Option<GroupRef>)>,
+        members: Vec<(ChannelMemberRefDto, Vec<GroupRef>)>,
         id_suffix: String,
     },
     ConvertStaleToManual {
         auto_key: String,
         id_suffix: String,
+    },
+    SetSelector {
+        group: String,
+        index: Option<usize>,
+        selector: MemberSelectorDto,
+    },
+    RemoveSelector {
+        group: String,
+        index: usize,
+    },
+    ReorderSelectors {
+        group: String,
+        from: usize,
+        to: usize,
+    },
+    SetShared {
+        group: String,
+        shared: bool,
     },
 }
 
@@ -101,27 +120,52 @@ impl DraftOp {
             Self::AddMembers { group, members } => add_members(section, group, members),
             Self::RemoveMember { group, member } => remove_member(section, group, member),
             Self::MoveMember { from, to, member } => move_member(section, from, to, member),
-            Self::ExcludeMember { group, member } => exclude_member(section, group.as_ref(), member),
+            Self::ExcludeMember { groups, member } => exclude_member(section, groups, member),
             Self::ForgetRef { group, member } => forget_ref(section, group, member),
             Self::SetMeta { group, patch } => set_meta(section, group, patch.clone()),
             Self::SetPolicy { group, policy } => set_policy(section, group, *policy),
             Self::Dissolve { group } => dissolve(section, group),
             Self::ResetAuto { auto_key } => reset_auto(section, auto_key),
             Self::NewGroupFromSelection { name, members, id_suffix } => {
-                for (member, source) in members {
-                    if let Some(source) = source {
-                        remove_member(section, source, member);
+                let mut refs = Vec::with_capacity(members.len());
+                for (member, holders) in members {
+                    if holders.iter().any(|holder| holds_dynamically(section, holder, member)) {
+                        continue;
                     }
+                    for holder in holders {
+                        remove_member(section, holder, member);
+                    }
+                    refs.push(member.clone());
                 }
-                let refs: Vec<ChannelMemberRefDto> = members.iter().map(|(member, _)| member.clone()).collect();
                 let id = create_manual_group(section, name, &refs, id_suffix);
                 return Some(GroupRef::Manual(id));
             }
             Self::ConvertStaleToManual { auto_key, id_suffix } => {
                 return convert_stale_to_manual(section, auto_key, id_suffix).map(GroupRef::Manual);
             }
+            Self::SetSelector { group, index, selector } => set_selector(section, group, *index, selector),
+            Self::RemoveSelector { group, index } => remove_selector(section, group, *index),
+            Self::ReorderSelectors { group, from, to } => reorder_selectors(section, group, *from, *to),
+            Self::SetShared { group, shared } => set_shared(section, group, *shared),
         }
         None
+    }
+}
+
+fn take_selector_ref(list: &mut Vec<MemberSelectorDto>, member: &ChannelMemberRefDto) -> bool {
+    match list.iter().position(|entry| entry.as_static_ref().as_ref() == Some(member)) {
+        Some(index) => {
+            list.remove(index);
+            true
+        }
+        None => false,
+    }
+}
+
+fn push_selector_ref(list: &mut Vec<MemberSelectorDto>, member: &ChannelMemberRefDto) {
+    let selector = MemberSelectorDto::from(member.clone());
+    if !list.contains(&selector) {
+        list.push(selector);
     }
 }
 
@@ -201,12 +245,17 @@ pub fn reorder(
 ) {
     let Some(order) = moved(current, from, to) else { return };
     match group {
-        GroupRef::Auto(key) => edit_auto(section, key, |entry| entry.order = order),
+        GroupRef::Auto(key) => edit_auto(section, key, |entry| {
+            entry.order = order.into_iter().map(MemberSelectorDto::from).collect();
+        }),
         GroupRef::Manual(id) => {
             if let Some(group) = manual_mut(section, id) {
-                group
-                    .members
-                    .sort_by_key(|member| order.iter().position(|entry| entry == member).unwrap_or(usize::MAX));
+                group.members.sort_by_key(|selector| {
+                    selector
+                        .as_static_ref()
+                        .and_then(|member| order.iter().position(|entry| entry == &member))
+                        .unwrap_or(usize::MAX)
+                });
             }
         }
     }
@@ -232,7 +281,7 @@ pub fn add_member(section: &mut TargetFailoverOverridesDto, group: &GroupRef, me
         }),
         GroupRef::Manual(id) => {
             let Some(group) = manual_mut(section, id) else { return };
-            push_ref(&mut group.members, member);
+            push_selector_ref(&mut group.members, member);
         }
     }
     take_ref(&mut section.excluded, member);
@@ -243,55 +292,93 @@ pub fn add_member(section: &mut TargetFailoverOverridesDto, group: &GroupRef, me
 pub fn remove_member(section: &mut TargetFailoverOverridesDto, group: &GroupRef, member: &ChannelMemberRefDto) {
     match group {
         GroupRef::Auto(key) => edit_auto(section, key, |entry| {
-            take_ref(&mut entry.order, member);
+            take_selector_ref(&mut entry.order, member);
             if !take_ref(&mut entry.add, member) {
                 push_ref(&mut entry.remove, member);
             }
         }),
         GroupRef::Manual(id) => {
             if let Some(group) = manual_mut(section, id) {
-                take_ref(&mut group.members, member);
+                take_selector_ref(&mut group.members, member);
             }
         }
     }
 }
 
+fn is_shared_manual(section: &TargetFailoverOverridesDto, group: &GroupRef) -> bool {
+    matches!(
+        group,
+        GroupRef::Manual(id) if section.groups.iter().any(|entry| entry.id == *id && entry.shared)
+    )
+}
+
+fn can_keep_shared(section: &TargetFailoverOverridesDto, holder: &GroupRef, target: &GroupRef) -> bool {
+    is_shared_manual(section, holder) && is_shared_manual(section, target)
+}
+
+/// True when `holder` is an existing manual group in `section` whose selectors contain no static reference equal to `member`.
+pub fn holds_dynamically(
+    section: &TargetFailoverOverridesDto,
+    holder: &GroupRef,
+    member: &ChannelMemberRefDto,
+) -> bool {
+    let GroupRef::Manual(id) = holder else {
+        return false;
+    };
+    section
+        .groups
+        .iter()
+        .find(|entry| entry.id == *id)
+        .is_some_and(|group| !group.members.iter().any(|sel| sel.as_static_ref().as_ref() == Some(member)))
+}
+
+/// Whether `holder` blocks moving `member` into `target` because `holder` would have to be removed while holding
+/// `member` only through a dynamic selector.
+pub fn is_blocking_dynamic_holder(
+    section: &TargetFailoverOverridesDto,
+    holder: &GroupRef,
+    target: &GroupRef,
+    member: &ChannelMemberRefDto,
+) -> bool {
+    holder != target && !can_keep_shared(section, holder, target) && holds_dynamically(section, holder, member)
+}
+
+/// Moves `member` from `from` holders into `to`. A holder keeps the reference only when both holder and target are
+/// shared manual groups. Does nothing if any removable holder holds `member` dynamically.
 pub fn move_member(
     section: &mut TargetFailoverOverridesDto,
-    from: &GroupRef,
+    from: &[GroupRef],
     to: &GroupRef,
     member: &ChannelMemberRefDto,
 ) {
-    if from == to {
+    if from.iter().any(|holder| is_blocking_dynamic_holder(section, holder, to, member)) {
         return;
     }
-    remove_member(section, from, member);
-    add_member(section, to, member);
+    for holder in from {
+        if holder != to && !can_keep_shared(section, holder, to) {
+            remove_member(section, holder, member);
+        }
+    }
+    if !from.contains(to) {
+        add_member(section, to, member);
+    }
 }
 
-/// Puts every channel into `group`: a channel that another group holds is moved, one that already is in `group`
-/// stays untouched, all others are added.
+/// Puts every channel into `group`: each holder keeps the reference only when both holder and `group` are shared
+/// manual groups; all others lose the reference.
 pub fn add_members(
     section: &mut TargetFailoverOverridesDto,
     group: &GroupRef,
-    members: &[(ChannelMemberRefDto, Option<GroupRef>)],
+    members: &[(ChannelMemberRefDto, Vec<GroupRef>)],
 ) {
     for (member, current) in members {
-        match current {
-            Some(current) if current == group => {}
-            Some(current) => move_member(section, current, group, member),
-            None => add_member(section, group, member),
-        }
+        move_member(section, current, group, member);
     }
 }
 
-/// Excludes a channel of the target. `group` is the group it currently belongs to, if any.
-pub fn exclude_member(
-    section: &mut TargetFailoverOverridesDto,
-    group: Option<&GroupRef>,
-    member: &ChannelMemberRefDto,
-) {
-    if let Some(group) = group {
+/// Excludes a channel of the target and removes it from all groups that hold it.
+pub fn exclude_member(section: &mut TargetFailoverOverridesDto, groups: &[GroupRef], member: &ChannelMemberRefDto) {
+    for group in groups {
         remove_member(section, group, member);
     }
     push_ref(&mut section.excluded, member);
@@ -303,7 +390,7 @@ pub fn forget_ref(section: &mut TargetFailoverOverridesDto, group: &GroupRef, me
         GroupRef::Auto(key) => {
             if section.auto_overrides.iter().any(|entry| entry.auto_key == *key) {
                 edit_auto(section, key, |entry| {
-                    take_ref(&mut entry.order, member);
+                    take_selector_ref(&mut entry.order, member);
                     take_ref(&mut entry.add, member);
                     take_ref(&mut entry.remove, member);
                 });
@@ -311,7 +398,7 @@ pub fn forget_ref(section: &mut TargetFailoverOverridesDto, group: &GroupRef, me
         }
         GroupRef::Manual(id) => {
             if let Some(group) = manual_mut(section, id) {
-                take_ref(&mut group.members, member);
+                take_selector_ref(&mut group.members, member);
             }
         }
     }
@@ -414,7 +501,7 @@ pub fn create_manual_group(
     section.groups.push(ManualFailoverGroupDto {
         id: id.clone(),
         name: name.trim().to_string(),
-        members: group_members,
+        members: group_members.into_iter().map(MemberSelectorDto::from).collect(),
         ..Default::default()
     });
     id
@@ -430,9 +517,9 @@ pub fn convert_stale_to_manual(
     let index = section.auto_overrides.iter().position(|entry| entry.auto_key == auto_key)?;
     let entry = section.auto_overrides.remove(index);
     let mut members = Vec::with_capacity(entry.order.len() + entry.add.len());
-    for member in entry.order.iter().chain(&entry.add) {
-        if !entry.remove.contains(member) {
-            push_ref(&mut members, member);
+    for member in entry.order.iter().filter_map(MemberSelectorDto::as_static_ref).chain(entry.add.iter().cloned()) {
+        if !entry.remove.contains(&member) {
+            push_ref(&mut members, &member);
         }
     }
     let name = entry.name.as_deref().unwrap_or(auto_key);
@@ -444,6 +531,83 @@ pub fn convert_stale_to_manual(
         group.policy = entry.policy;
     }
     Some(id)
+}
+
+fn normalize_selector(selector: &MemberSelectorDto) -> Option<MemberSelectorDto> {
+    let norm_opt = |value: &Option<String>| -> Option<String> {
+        value.as_deref().map(str::trim).filter(|text| !text.is_empty()).map(str::to_string)
+    };
+    let normalized = MemberSelectorDto {
+        input: selector.input.trim().to_string(),
+        stream_id: norm_opt(&selector.stream_id),
+        name: norm_opt(&selector.name),
+        title: norm_opt(&selector.title),
+        // Whitespace is meaningful inside a regex pattern; only a blank pattern is cleared.
+        name_regex: selector.name_regex.as_ref().filter(|text| !text.trim().is_empty()).cloned(),
+        group: norm_opt(&selector.group),
+        epg_channel_id: norm_opt(&selector.epg_channel_id),
+    };
+    let has_criteria = !normalized.input.is_empty()
+        || normalized.stream_id.is_some()
+        || normalized.name.is_some()
+        || normalized.title.is_some()
+        || normalized.name_regex.is_some()
+        || normalized.group.is_some()
+        || normalized.epg_channel_id.is_some();
+    has_criteria.then_some(normalized)
+}
+
+/// Appends (`index == None`) or replaces (`index == Some(i)`) a selector in a manual group.
+pub fn set_selector(
+    section: &mut TargetFailoverOverridesDto,
+    group_id: &str,
+    index: Option<usize>,
+    selector: &MemberSelectorDto,
+) {
+    let Some(normalized) = normalize_selector(selector) else { return };
+    let Some(group) = manual_mut(section, group_id) else { return };
+    match index {
+        Some(idx) => {
+            if idx >= group.members.len() {
+                return;
+            }
+            if group.members.iter().enumerate().any(|(other, existing)| other != idx && existing == &normalized) {
+                group.members.remove(idx);
+            } else {
+                group.members[idx] = normalized;
+            }
+        }
+        None => {
+            if !group.members.contains(&normalized) {
+                group.members.push(normalized);
+            }
+        }
+    }
+}
+
+/// Removes the selector at `index` from a manual group.
+pub fn remove_selector(section: &mut TargetFailoverOverridesDto, group_id: &str, index: usize) {
+    let Some(group) = manual_mut(section, group_id) else { return };
+    if index < group.members.len() {
+        group.members.remove(index);
+    }
+}
+
+/// Moves a selector from `from` to `to` within a manual group's rule list.
+pub fn reorder_selectors(section: &mut TargetFailoverOverridesDto, group_id: &str, from: usize, to: usize) {
+    let Some(group) = manual_mut(section, group_id) else { return };
+    if from == to || from >= group.members.len() || to >= group.members.len() {
+        return;
+    }
+    let item = group.members.remove(from);
+    group.members.insert(to, item);
+}
+
+/// Sets whether a manual group may share channels with other shared manual groups.
+pub fn set_shared(section: &mut TargetFailoverOverridesDto, group_id: &str, shared: bool) {
+    if let Some(group) = manual_mut(section, group_id) {
+        group.shared = shared;
+    }
 }
 
 #[cfg(test)]

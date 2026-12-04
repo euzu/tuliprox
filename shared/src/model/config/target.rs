@@ -286,8 +286,8 @@ mod options;
 mod output;
 pub use failover_groups::{
     ChannelMatchBy, ChannelMatchNormalize, EpgConflictMode, FailoverGroupCircuitConfig, FailoverGroupPlayback,
-    FailoverGroupPolicy, FailoverGroupRuntimeConfig, FailoverGroupStartConfig, FailoverGroupsConfig,
-    FailoverGroupsTargetConfig, RuntimeAudioLanguage, MIN_GROUP_MEMBERS,
+    FailoverGroupPolicy, FailoverGroupRuntimeConfig, FailoverGroupStartConfig, FailoverGroupingMode,
+    FailoverGroupsConfig, FailoverGroupsTargetConfig, RuntimeAudioLanguage, MIN_GROUP_MEMBERS,
 };
 mod plugin_ref;
 pub use filter::ConfigTargetFilterDto;

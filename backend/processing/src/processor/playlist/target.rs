@@ -1236,11 +1236,36 @@ pub(crate) fn lock_group_representatives(
     if locked.is_empty() {
         return;
     }
+    // The first group in resolution order keeps each member's original uuid, while later shared
+    // groups replace it with a per-group alias uuid. Record each member's original uuid on first
+    // sight so a later group whose representative was aliased still resolves its lock.
+    let mut original_uuids: HashMap<(&str, &str), UUIDType> = HashMap::new();
     for group in pending {
+        for member in &group.members {
+            let stream_id = member.header.input_stream_id.as_ref();
+            if !stream_id.is_empty() {
+                if let std::collections::hash_map::Entry::Vacant(entry) =
+                    original_uuids.entry((member.header.input_name.as_ref(), stream_id))
+                {
+                    if let Some(uuid) = resolve_item_uuid(member) {
+                        entry.insert(uuid);
+                    }
+                }
+            }
+        }
         let Some(representative) = group.members.first() else {
             continue;
         };
-        let Some(representative_uuid) = resolve_item_uuid(representative) else {
+        let rep_stream_id = representative.header.input_stream_id.as_ref();
+        let representative_uuid = if rep_stream_id.is_empty() {
+            resolve_item_uuid(representative)
+        } else {
+            original_uuids
+                .get(&(representative.header.input_name.as_ref(), rep_stream_id))
+                .copied()
+                .or_else(|| resolve_item_uuid(representative))
+        };
+        let Some(representative_uuid) = representative_uuid else {
             continue;
         };
         if let Some(item_override) = locked.get(&representative_uuid).map(Arc::clone) {

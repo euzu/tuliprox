@@ -24,7 +24,7 @@ fn loaded_state() -> Rc<FailoverGroupsEditorState> {
 fn add_op(auto_key: &str, stream_id: &str) -> FailoverGroupsEditorAction {
     FailoverGroupsEditorAction::Edit(DraftOp::AddMembers {
         group: GroupRef::Auto(auto_key.to_string()),
-        members: vec![(member(stream_id), None)],
+        members: vec![(member(stream_id), Vec::new())],
     })
 }
 
@@ -70,7 +70,7 @@ fn move_member_is_single_undo_step() {
     let state = dispatch(
         state,
         FailoverGroupsEditorAction::Edit(DraftOp::MoveMember {
-            from: GroupRef::Auto("zdf".to_string()),
+            from: vec![GroupRef::Auto("zdf".to_string())],
             to: GroupRef::Auto("ard".to_string()),
             member: member("1"),
         }),
@@ -204,7 +204,7 @@ fn creating_a_group_selects_it_and_dissolving_clears_the_selection() {
         loaded_state(),
         FailoverGroupsEditorAction::Edit(DraftOp::NewGroupFromSelection {
             name: "Sport".to_string(),
-            members: vec![(member("1"), None)],
+            members: vec![(member("1"), Vec::new())],
             id_suffix: "ab12".to_string(),
         }),
     );
@@ -340,9 +340,9 @@ fn adding_several_members_is_one_undo_step() {
         FailoverGroupsEditorAction::Edit(DraftOp::AddMembers {
             group: GroupRef::Auto("zdf".to_string()),
             members: vec![
-                (member("1"), None),
-                (member("2"), None),
-                (member("3"), Some(GroupRef::Auto("ard".to_string()))),
+                (member("1"), Vec::new()),
+                (member("2"), Vec::new()),
+                (member("3"), vec![GroupRef::Auto("ard".to_string())]),
             ],
         }),
     );
@@ -354,4 +354,99 @@ fn adding_several_members_is_one_undo_step() {
     let state = dispatch(state, FailoverGroupsEditorAction::Undo);
     assert!(state.draft.is_empty());
     assert!(!state.dirty);
+}
+
+fn manual_loaded_state() -> Rc<FailoverGroupsEditorState> {
+    let mut overrides = TargetFailoverOverridesDto::new("Main TV");
+    overrides.groups.push(shared::model::ManualFailoverGroupDto {
+        id: "sport".to_string(),
+        name: "Sport".to_string(),
+        ..Default::default()
+    });
+    dispatch(
+        Rc::new(FailoverGroupsEditorState::new("Main TV")),
+        FailoverGroupsEditorAction::Loaded(response("e1", overrides)),
+    )
+}
+
+#[test]
+fn set_shared_is_its_own_undo_step_and_breaks_meta_coalescing() {
+    let state = dispatch(
+        manual_loaded_state(),
+        FailoverGroupsEditorAction::Edit(DraftOp::SetMeta {
+            group: GroupRef::Manual("sport".to_string()),
+            patch: GroupMetaPatch { name: Some("Sport HD".to_string()), ..Default::default() },
+        }),
+    );
+    let state = dispatch(
+        state,
+        FailoverGroupsEditorAction::Edit(DraftOp::SetShared { group: "sport".to_string(), shared: true }),
+    );
+    let state = dispatch(
+        state,
+        FailoverGroupsEditorAction::Edit(DraftOp::SetShared { group: "sport".to_string(), shared: false }),
+    );
+    let state = dispatch(
+        state,
+        FailoverGroupsEditorAction::Edit(DraftOp::SetMeta {
+            group: GroupRef::Manual("sport".to_string()),
+            patch: GroupMetaPatch { name: Some("Sport UHD".to_string()), ..Default::default() },
+        }),
+    );
+    assert_eq!(state.undo.len(), 4);
+    assert_eq!(state.draft.groups[0].name, "Sport UHD");
+    assert!(!state.draft.groups[0].shared);
+
+    let state = dispatch(state, FailoverGroupsEditorAction::Undo);
+    assert_eq!(state.draft.groups[0].name, "Sport HD");
+    assert!(!state.draft.groups[0].shared);
+
+    let state = dispatch(state, FailoverGroupsEditorAction::Undo);
+    assert!(state.draft.groups[0].shared);
+
+    let state = dispatch(state, FailoverGroupsEditorAction::Undo);
+    assert!(!state.draft.groups[0].shared);
+    assert_eq!(state.draft.groups[0].name, "Sport HD");
+
+    let state = dispatch(state, FailoverGroupsEditorAction::Undo);
+    assert_eq!(state.draft.groups[0].name, "Sport");
+    assert!(!state.dirty);
+}
+
+#[test]
+fn selector_ops_record_undo_steps_and_revert_cleanly() {
+    let rule_a = shared::model::MemberSelectorDto { name: Some("Sport 1".to_string()), ..Default::default() };
+    let rule_b = shared::model::MemberSelectorDto { name: Some("Sport 2".to_string()), ..Default::default() };
+
+    let state = dispatch(
+        manual_loaded_state(),
+        FailoverGroupsEditorAction::Edit(DraftOp::SetSelector {
+            group: "sport".to_string(),
+            index: None,
+            selector: rule_a.clone(),
+        }),
+    );
+    let state = dispatch(
+        state,
+        FailoverGroupsEditorAction::Edit(DraftOp::SetSelector {
+            group: "sport".to_string(),
+            index: None,
+            selector: rule_b.clone(),
+        }),
+    );
+    let state = dispatch(
+        state,
+        FailoverGroupsEditorAction::Edit(DraftOp::ReorderSelectors { group: "sport".to_string(), from: 1, to: 0 }),
+    );
+    assert_eq!(state.draft.groups[0].members, vec![rule_b, rule_a.clone()]);
+
+    let state = dispatch(
+        state,
+        FailoverGroupsEditorAction::Edit(DraftOp::RemoveSelector { group: "sport".to_string(), index: 0 }),
+    );
+    assert_eq!(state.draft.groups[0].members, vec![rule_a]);
+    assert_eq!(state.undo.len(), 4);
+
+    let state = dispatch(state, FailoverGroupsEditorAction::Undo);
+    assert_eq!(state.draft.groups[0].members.len(), 2);
 }

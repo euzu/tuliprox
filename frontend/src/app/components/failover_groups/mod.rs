@@ -8,6 +8,7 @@ mod group_list;
 mod health;
 mod member_table;
 mod navigation;
+mod selector_table;
 mod state;
 
 pub use self::{failover_groups_view::FailoverGroupsView, navigation::FailoverGroupsPreselect};

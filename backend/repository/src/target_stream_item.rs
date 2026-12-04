@@ -536,4 +536,155 @@ mod tests {
 
         assert_eq!(ResolvedStreamTarget::Item.group(), None);
     }
+
+    fn shared_groups_fixture() -> (Vec<PlaylistGroup>, FailoverGroupBatch) {
+        let uuid_group_a =
+            shared::utils::create_alias_uuid(&UUIDType::default(), "manual|target-shared-groups|group-a");
+        let uuid_group_b =
+            shared::utils::create_alias_uuid(&UUIDType::default(), "manual|target-shared-groups|group-b");
+        let uuid_a = UUIDType::from_valid_uuid("00000000-0000-4000-8000-000000000101");
+        let uuid_b = UUIDType::from_valid_uuid("00000000-0000-4000-8000-000000000102");
+
+        let make_member = |uuid: UUIDType, input: &str, stream_id: &str, title: &str| PlaylistItem {
+            header: PlaylistItemHeader {
+                uuid,
+                id: stream_id.intern(),
+                input_stream_id: stream_id.intern(),
+                name: title.intern(),
+                title: title.intern(),
+                group: "News".intern(),
+                url: format!("http://{input}/live/{stream_id}").intern(),
+                input_name: input.intern(),
+                item_type: PlaylistItemType::Live,
+                xtream_cluster: XtreamCluster::Live,
+                ..PlaylistItemHeader::default()
+            },
+        };
+        let make_group_channel = |uuid: UUIDType, key: &str, title: &str, input: &str, stream_id: &str| PlaylistItem {
+            header: PlaylistItemHeader {
+                uuid,
+                id: key.intern(),
+                input_stream_id: key.intern(),
+                name: title.intern(),
+                title: title.intern(),
+                group: "News".intern(),
+                url: format!("http://{input}/live/{stream_id}").intern(),
+                input_name: input.intern(),
+                item_type: PlaylistItemType::Live,
+                xtream_cluster: XtreamCluster::Live,
+                failover_group_uuid: Some(uuid),
+                ..PlaylistItemHeader::default()
+            },
+        };
+
+        let playlist = vec![PlaylistGroup {
+            id: 1,
+            title: "News".intern(),
+            channels: vec![
+                make_group_channel(uuid_group_a, "group-a", "Group A", "p1", "a"),
+                make_group_channel(uuid_group_b, "group-b", "Group B", "p2", "b"),
+            ],
+            xtream_cluster: XtreamCluster::Live,
+        }];
+        let pending = FailoverGroupBatch::with_groups(vec![
+            PendingFailoverGroup {
+                group_uuid: uuid_group_a,
+                key: Arc::from("group-a"),
+                origin: FailoverGroupOrigin::Manual,
+                policy: FailoverGroupPolicy::Priority,
+                members: vec![make_member(uuid_a, "p1", "a", "Channel A"), make_member(uuid_b, "p2", "b", "Channel B")],
+                orphaned: vec![],
+                epg_split: false,
+            },
+            PendingFailoverGroup {
+                group_uuid: uuid_group_b,
+                key: Arc::from("group-b"),
+                origin: FailoverGroupOrigin::Manual,
+                policy: FailoverGroupPolicy::Priority,
+                members: vec![
+                    make_member(
+                        shared::utils::create_alias_uuid(&uuid_b, "failover-group|group-b"),
+                        "p2",
+                        "b",
+                        "Channel B",
+                    ),
+                    make_member(
+                        shared::utils::create_alias_uuid(&uuid_a, "failover-group|group-b"),
+                        "p1",
+                        "a",
+                        "Channel A",
+                    ),
+                ],
+                orphaned: vec![],
+                epg_split: false,
+            },
+        ]);
+        (playlist, pending)
+    }
+
+    #[tokio::test]
+    async fn shared_manual_groups_persist_distinct_member_vids_and_classify_independently() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let app_config = test_app_config(dir.path());
+        let playlists = Arc::new(PlaylistStorageState::new());
+        let mut target = ConfigTarget::from(&ConfigTargetDto {
+            name: "target-shared-groups".to_string(),
+            output: vec![TargetOutputDto::M3u(M3uTargetOutputDto {
+                filename: Some("playlist.m3u".to_string()),
+                ..M3uTargetOutputDto::default()
+            })],
+            ..ConfigTargetDto::default()
+        });
+        target.options = Some(shared::model::ConfigTargetOptions {
+            failover_groups: Some(shared::model::FailoverGroupsTargetConfig { enabled: true, ..Default::default() }),
+            ..Default::default()
+        });
+
+        let (mut playlist, mut pending) = shared_groups_fixture();
+        persist_playlist_views_with_groups(
+            &app_config,
+            &mut playlist,
+            None,
+            None,
+            &target,
+            Some(&playlists),
+            TargetPlaylistPersistOptions::default(),
+            &mut pending,
+        )
+        .await
+        .expect("persists");
+
+        let vid_group_a = playlist[0].channels[0].header.virtual_id;
+        let vid_group_b = playlist[0].channels[1].header.virtual_id;
+        assert_ne!(vid_group_a, vid_group_b);
+
+        let path = target_path(&app_config, &target);
+        assert_eq!(FailoverGroupStore::read_all_groups(&path).expect("read groups").len(), 2);
+
+        let rec_a = FailoverGroupStore::read_group(&path, vid_group_a).expect("read a").expect("group a");
+        let rec_b = FailoverGroupStore::read_group(&path, vid_group_b).expect("read b").expect("group b");
+        assert_eq!((rec_a.key.as_ref(), rec_b.key.as_ref()), ("group-a", "group-b"));
+
+        let all_member_vids: std::collections::HashSet<VirtualId> =
+            rec_a.members.iter().chain(&rec_b.members).map(|m| m.member_vid).collect();
+        assert_eq!(all_member_vids.len(), 4, "all four member virtual ids across the two groups must be distinct");
+
+        for expected_vid in [vid_group_a, vid_group_b] {
+            match classify_virtual_id(&app_config, &playlists, &target, expected_vid).await {
+                ResolvedStreamTarget::Group(group) => assert_eq!(group.group_vid, expected_vid),
+                other => panic!("expected group {expected_vid}, got {other:?}"),
+            }
+        }
+        for (expected_group_vid, members) in [(vid_group_a, &rec_a.members), (vid_group_b, &rec_b.members)] {
+            for (expected_idx, member) in members.iter().enumerate() {
+                match classify_virtual_id(&app_config, &playlists, &target, member.member_vid).await {
+                    ResolvedStreamTarget::Member { group, index } => {
+                        assert_eq!(group.group_vid, expected_group_vid);
+                        assert_eq!(index, expected_idx);
+                    }
+                    other => panic!("expected member for vid {}, got {other:?}", member.member_vid),
+                }
+            }
+        }
+    }
 }

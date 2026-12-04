@@ -1,14 +1,20 @@
 //! Detail of the selected group: metadata, policy and the member table.
 
 use super::{
-    dialogs::{PickerDialog, PickerItem},
+    candidate_panel::{holders_with_current, Membership},
+    dialogs::{PickerDialog, PickerItem, RuleDialog},
     draft::{DraftOp, GroupMetaPatch, GroupRef},
     group_list::{origin_chip_class, origin_label_key, GroupRow, RowState},
-    member_table::MemberTable,
+    member_table::{is_dynamic_member, member_reorder_disabled, MemberTable},
+    selector_table::SelectorTable,
 };
 use crate::{
-    app::components::{
-        select::Select, selection_first, Chip, ConfirmDialog, DropDownOption, DropDownSelection, FieldLabel, TextButton,
+    app::{
+        components::{
+            select::Select, selection_first, Chip, ConfirmDialog, DropDownOption, DropDownSelection, FieldLabel,
+            TextButton, ToggleSwitch,
+        },
+        context::ConfigContext,
     },
     edit_field_text_option, generate_form_reducer,
     i18n::use_translation,
@@ -17,9 +23,14 @@ use crate::{
     utils::in_body,
 };
 use shared::model::{
-    ChannelMemberRefDto, FailoverGroupDto, FailoverGroupHealthDto, FailoverGroupPolicy, TargetFailoverOverridesDto,
+    AppConfigDto, ChannelMemberRefDto, FailoverGroupDto, FailoverGroupHealthDto, FailoverGroupPolicy,
+    MemberSelectorDto, SelectorReportDto, TargetFailoverOverridesDto,
 };
-use std::{rc::Rc, str::FromStr};
+use std::{
+    collections::{BTreeSet, HashSet},
+    rc::Rc,
+    str::FromStr,
+};
 use yew::prelude::*;
 
 /// Metadata overrides of a group as the draft stores them; the type name is the prefix of the field ids used for
@@ -168,12 +179,72 @@ fn GroupMetaForm(props: &GroupMetaFormProps) -> Html {
     }
 }
 
+fn collect_known_inputs(
+    target: &str,
+    config: Option<&AppConfigDto>,
+    draft: &TargetFailoverOverridesDto,
+    membership: &Membership,
+    dto: Option<&FailoverGroupDto>,
+) -> Vec<String> {
+    let mut inputs = BTreeSet::new();
+    let mut push = |name: &str| {
+        let trimmed = name.trim();
+        if !trimmed.is_empty() {
+            inputs.insert(trimmed.to_string());
+        }
+    };
+    for member in membership.keys() {
+        push(&member.input);
+    }
+    if let Some(dto) = dto {
+        for member in &dto.members {
+            push(&member.member_ref.input);
+        }
+    }
+    for group in &draft.groups {
+        for sel in &group.members {
+            push(&sel.input);
+        }
+    }
+    for entry in &draft.auto_overrides {
+        for sel in &entry.order {
+            push(&sel.input);
+        }
+        for member in entry.add.iter().chain(&entry.remove) {
+            push(&member.input);
+        }
+    }
+    for member in &draft.excluded {
+        push(&member.input);
+    }
+    if let Some(cfg) = config {
+        for source in &cfg.sources.sources {
+            if source.targets.iter().any(|t| t.name == target) {
+                for input_name in &source.inputs {
+                    push(input_name);
+                    if let Some(input_cfg) = cfg.sources.get_input(input_name) {
+                        if let Some(aliases) = &input_cfg.aliases {
+                            for alias in aliases {
+                                push(&alias.name);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    inputs.into_iter().collect()
+}
+
 #[derive(Properties, PartialEq)]
 pub struct GroupDetailProps {
+    pub target: String,
     pub group: GroupRef,
     pub row: Option<GroupRow>,
     pub dto: Option<Rc<FailoverGroupDto>>,
     pub draft: Rc<TargetFailoverOverridesDto>,
+    pub selector_reports: Option<Rc<Vec<SelectorReportDto>>>,
+    pub membership: Rc<Membership>,
     pub health: Option<Rc<FailoverGroupHealthDto>>,
     /// All rows of the list, the targets of "move to".
     pub rows: Rc<Vec<GroupRow>>,
@@ -186,8 +257,10 @@ pub struct GroupDetailProps {
 #[component]
 pub fn GroupDetail(props: &GroupDetailProps) -> Html {
     let translate = use_translation();
+    let config_ctx = use_context::<ConfigContext>();
     let moving = use_state(|| None::<ChannelMemberRefDto>);
     let confirm_delete = use_state(|| false);
+    let rule_dialog = use_state(|| None::<(Option<usize>, Option<MemberSelectorDto>)>);
     let group = &props.group;
     let is_manual = matches!(group, GroupRef::Manual(_));
     let state = props.row.as_ref().map_or(RowState::Active, |row| row.state);
@@ -274,13 +347,15 @@ pub fn GroupDetail(props: &GroupDetailProps) -> Html {
     let on_move_pick = {
         let moving = moving.clone();
         let on_op = props.on_op.clone();
-        let from = group.clone();
+        let current = group.clone();
+        let membership = props.membership.clone();
         let targets: Vec<GroupRef> = targets.iter().map(|row| row.group.clone()).collect();
         Callback::from(move |index: String| {
             if let (Some(member), Some(to)) =
                 ((*moving).clone(), index.parse::<usize>().ok().and_then(|i| targets.get(i)))
             {
-                on_op.emit(DraftOp::MoveMember { from: from.clone(), to: to.clone(), member });
+                let from = holders_with_current(&membership, &member, &current);
+                on_op.emit(DraftOp::MoveMember { from, to: to.clone(), member });
             }
             moving.set(None);
         })
@@ -292,6 +367,78 @@ pub fn GroupDetail(props: &GroupDetailProps) -> Html {
 
     let members = props.dto.as_ref().map(|dto| Rc::new(dto.members.clone())).unwrap_or_default();
     let unresolved = props.dto.as_ref().map(|dto| dto.unresolved.clone()).unwrap_or_default();
+    let reorder_disabled = member_reorder_disabled(&props.draft, group);
+    let reports_slice = props.selector_reports.as_deref().map_or(&[][..], Vec::as_slice);
+    let dynamic_members = Rc::new(
+        members
+            .iter()
+            .filter(|member| is_dynamic_member(&props.draft, group, &member.member_ref, reports_slice))
+            .map(|member| member.member_ref.clone())
+            .collect::<HashSet<_>>(),
+    );
+
+    let manual_group = match group {
+        GroupRef::Manual(id) => props.draft.groups.iter().find(|entry| entry.id == *id),
+        GroupRef::Auto(_) => None,
+    };
+    let auto_dynamic_order = match group {
+        GroupRef::Auto(key) => props
+            .draft
+            .auto_overrides
+            .iter()
+            .find(|entry| entry.auto_key == *key)
+            .filter(|entry| entry.order.iter().any(MemberSelectorDto::is_dynamic))
+            .map(|entry| Rc::new(entry.order.clone())),
+        GroupRef::Manual(_) => None,
+    };
+
+    let on_shared = {
+        let on_op = props.on_op.clone();
+        let manual_id = match group {
+            GroupRef::Manual(id) => Some(id.clone()),
+            GroupRef::Auto(_) => None,
+        };
+        Callback::from(move |shared: bool| {
+            if let Some(id) = manual_id.as_ref() {
+                on_op.emit(DraftOp::SetShared { group: id.clone(), shared });
+            }
+        })
+    };
+    let on_add_rule = {
+        let rule_dialog = rule_dialog.clone();
+        Callback::from(move |()| rule_dialog.set(Some((None, None))))
+    };
+    let on_edit_rule = {
+        let rule_dialog = rule_dialog.clone();
+        Callback::from(move |(index, selector): (usize, MemberSelectorDto)| {
+            rule_dialog.set(Some((Some(index), Some(selector))));
+        })
+    };
+    let on_rule_save = {
+        let rule_dialog = rule_dialog.clone();
+        let on_op = props.on_op.clone();
+        let manual_id = match group {
+            GroupRef::Manual(id) => Some(id.clone()),
+            GroupRef::Auto(_) => None,
+        };
+        Callback::from(move |selector: MemberSelectorDto| {
+            if let (Some(id), Some((edit_index, _))) = (manual_id.as_ref(), (*rule_dialog).as_ref()) {
+                on_op.emit(DraftOp::SetSelector { group: id.clone(), index: *edit_index, selector });
+            }
+            rule_dialog.set(None);
+        })
+    };
+    let on_rule_cancel = {
+        let rule_dialog = rule_dialog.clone();
+        Callback::from(move |()| rule_dialog.set(None))
+    };
+    let known_inputs = Rc::new(collect_known_inputs(
+        &props.target,
+        config_ctx.as_ref().and_then(|ctx| ctx.config.as_deref()),
+        &props.draft,
+        &props.membership,
+        props.dto.as_deref(),
+    ));
 
     html! {
         <div class="tp__failover-groups__detail">
@@ -335,11 +482,47 @@ pub fn GroupDetail(props: &GroupDetailProps) -> Html {
                             options={policy_options}/>
                     </div>
                 }
+                if let Some(manual) = manual_group {
+                    <div class="tp__form-field tp__form-field__bool">
+                        <ToggleSwitch
+                            value={manual.shared}
+                            readonly={!editable}
+                            input_id={Some("FAILOVER_GROUP_META.SHARED".to_string())}
+                            aria_label={Some(translate.t("LABEL.FAILOVER_GROUPS_SHARED"))}
+                            on_change={on_shared}/>
+                        <FieldLabel label={translate.t("LABEL.FAILOVER_GROUPS_SHARED")}
+                            field_id="FAILOVER_GROUP_META.SHARED"/>
+                    </div>
+                    <SelectorTable
+                        group_key={manual.id.clone()}
+                        manual={true}
+                        selectors={Rc::new(manual.members.clone())}
+                        group_dto={props.dto.clone()}
+                        selector_reports={props.selector_reports.clone()}
+                        read_only={props.read_only}
+                        on_op={props.on_op.clone()}
+                        on_add={on_add_rule}
+                        on_edit={on_edit_rule}/>
+                } else if let (GroupRef::Auto(key), Some(order_selectors)) = (group, auto_dynamic_order) {
+                    <SelectorTable
+                        group_key={key.clone()}
+                        manual={false}
+                        selectors={order_selectors}
+                        group_dto={props.dto.clone()}
+                        selector_reports={props.selector_reports.clone()}
+                        read_only={true}
+                        on_op={Callback::noop()}
+                        on_add={Callback::noop()}
+                        on_edit={Callback::noop()}/>
+                }
                 <MemberTable
                     group={group.clone()}
                     members={members}
+                    membership={props.membership.clone()}
                     health={props.health.clone()}
                     read_only={props.read_only}
+                    reorder_disabled={reorder_disabled}
+                    dynamic_members={dynamic_members}
                     busy={props.busy}
                     on_op={props.on_op.clone()}
                     on_move_to={on_move_to}/>
@@ -383,6 +566,18 @@ pub fn GroupDetail(props: &GroupDetailProps) -> Html {
                         ok_caption="LABEL.FAILOVER_GROUPS_DELETE_GROUP" cancel_caption="LABEL.CANCEL"
                         on_confirm={on_delete_confirmed}/>
                 }) }
+            }
+            if let Some((edit_index, initial)) = (*rule_dialog).clone() {
+                <RuleDialog
+                    title={translate.t(if edit_index.is_some() {
+                        "LABEL.FAILOVER_GROUPS_EDIT_RULE"
+                    } else {
+                        "LABEL.FAILOVER_GROUPS_ADD_RULE"
+                    })}
+                    initial={initial}
+                    inputs={known_inputs}
+                    on_save={on_rule_save}
+                    on_cancel={on_rule_cancel}/>
             }
         </div>
     }

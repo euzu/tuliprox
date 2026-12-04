@@ -12,7 +12,7 @@ use crate::{
 use arc_swap::ArcSwap;
 use shared::model::{
     AutoGroupOverrideDto, ChannelMemberRefDto, FailoverGroupPolicy, FailoverGroupsConfig, FailoverGroupsTargetConfig,
-    ManualFailoverGroupDto, PlaylistItemType, TargetFailoverOverridesDto, VirtualId, XtreamCluster,
+    ManualFailoverGroupDto, MemberSelectorDto, PlaylistItemType, TargetFailoverOverridesDto, VirtualId, XtreamCluster,
 };
 use std::sync::Arc;
 use tuliprox_core::model::TargetOverridesEntry;
@@ -63,7 +63,7 @@ fn member_ref(input: &str, stream_id: &str) -> ChannelMemberRefDto {
 fn auto_override(order: &[(&str, &str)]) -> AutoGroupOverrideDto {
     AutoGroupOverrideDto {
         auto_key: "zdf".to_string(),
-        order: order.iter().map(|(input, id)| member_ref(input, id)).collect(),
+        order: order.iter().map(|(input, id)| member_ref(input, id).into()).collect(),
         ..AutoGroupOverrideDto::default()
     }
 }
@@ -84,7 +84,7 @@ fn manual(members: &[(&str, &str)]) -> ManualFailoverGroupDto {
     ManualFailoverGroupDto {
         id: "sport".to_string(),
         name: "Sport".to_string(),
-        members: members.iter().map(|(input, id)| member_ref(input, id)).collect(),
+        members: members.iter().map(|(input, id)| member_ref(input, id).into()).collect(),
         ..ManualFailoverGroupDto::default()
     }
 }
@@ -628,4 +628,201 @@ async fn pinned_metadata_representative_change_leaves_the_store_not_display_stal
     let stored = FailoverGroupStore::read_group(&env.target_path, GROUP_VID).expect("read").expect("group");
     assert_eq!(stored.members.iter().map(|m| m.member_vid).collect::<Vec<_>>(), vids(&[2, 1, 3]));
     assert_eq!(FailoverGroupStore::read_meta(&env.target_path).expect("meta").display_stale_groups.len(), 0);
+}
+
+fn dynamic_selector(name: &str) -> MemberSelectorDto {
+    MemberSelectorDto { name: Some(name.to_string()), ..Default::default() }
+}
+
+#[test]
+fn manual_group_with_dynamic_selector_needs_reprocessing_when_changed() {
+    let dyn_sel = dynamic_selector("Sport HD");
+    let static_a: MemberSelectorDto = member_ref("a", "1").into();
+    let static_b: MemberSelectorDto = member_ref("b", "2").into();
+    let static_c: MemberSelectorDto = member_ref("c", "3").into();
+
+    let mut dyn_group_old = manual(&[]);
+    dyn_group_old.members = vec![dyn_sel.clone(), static_b.clone(), static_c.clone()];
+    let mut dyn_group_reordered = manual(&[]);
+    dyn_group_reordered.members = vec![static_b.clone(), dyn_sel.clone(), static_c.clone()];
+    let mut dyn_group_policy = dyn_group_old.clone();
+    dyn_group_policy.policy = Some(FailoverGroupPolicy::Priority);
+
+    // Dynamic selector in old or new members when order or policy changes -> NeedsReprocessing.
+    assert_eq!(
+        decide_hot_apply(
+            Some(&manual_section(dyn_group_old.clone())),
+            &manual_section(dyn_group_reordered),
+            &manual_store(),
+            &auto_config(),
+        ),
+        HotApplyDecision::NeedsReprocessing
+    );
+    assert_eq!(
+        decide_hot_apply(
+            Some(&manual_section(dyn_group_old.clone())),
+            &manual_section(dyn_group_policy),
+            &manual_store(),
+            &auto_config(),
+        ),
+        HotApplyDecision::NeedsReprocessing
+    );
+
+    // Replacing a dynamic selector with a static one (or vice versa) also needs reprocessing.
+    let static_group = manual(&[("a", "1"), ("b", "2"), ("c", "3")]);
+    assert_eq!(
+        decide_hot_apply(
+            Some(&manual_section(dyn_group_old.clone())),
+            &manual_section(static_group.clone()),
+            &manual_store(),
+            &auto_config(),
+        ),
+        HotApplyDecision::NeedsReprocessing
+    );
+    assert_eq!(
+        decide_hot_apply(
+            Some(&manual_section(static_group)),
+            &manual_section(dyn_group_old.clone()),
+            &manual_store(),
+            &auto_config(),
+        ),
+        HotApplyDecision::NeedsReprocessing
+    );
+
+    // An unchanged manual group with dynamic selectors does not block another static group from hot applying.
+    let mut static_two = manual(&[("a", "1"), ("b", "2")]);
+    static_two.id = "news".to_string();
+    let mut static_two_reordered = manual(&[("b", "2"), ("a", "1")]);
+    static_two_reordered.id = "news".to_string();
+    let news_record = FailoverGroupRecord {
+        group_vid: VirtualId(101),
+        key: Arc::from("news"),
+        origin: FailoverGroupOrigin::Manual,
+        policy: FailoverGroupPolicy::Auto,
+        members: vec![member(VirtualId(11), "a", "1"), member(VirtualId(12), "b", "2")],
+        orphaned: Vec::new(),
+    };
+    let store = data(vec![record(FailoverGroupOrigin::Manual, "sport", FailoverGroupPolicy::Auto), news_record]);
+    let applied = TargetFailoverOverridesDto {
+        groups: vec![dyn_group_old.clone(), static_two],
+        ..TargetFailoverOverridesDto::new(TARGET)
+    };
+    let next = TargetFailoverOverridesDto {
+        groups: vec![dyn_group_old, static_two_reordered],
+        ..TargetFailoverOverridesDto::new(TARGET)
+    };
+    let plan = plan_of(decide_hot_apply(Some(&applied), &next, &store, &auto_config()));
+    assert_eq!(
+        plan.changes,
+        vec![HotApplyGroupChange {
+            group_vid: VirtualId(101),
+            member_order: vids(&[12, 11]),
+            policy: FailoverGroupPolicy::Auto,
+        }]
+    );
+    let _ = static_a;
+}
+
+#[test]
+fn manual_group_shared_toggle_change_needs_reprocessing() {
+    let applied_unshared = manual(&[("a", "1"), ("b", "2"), ("c", "3")]);
+    let mut next_shared = applied_unshared.clone();
+    next_shared.shared = true;
+
+    assert_eq!(
+        decide_hot_apply(
+            Some(&manual_section(applied_unshared.clone())),
+            &manual_section(next_shared.clone()),
+            &manual_store(),
+            &auto_config(),
+        ),
+        HotApplyDecision::NeedsReprocessing
+    );
+    assert_eq!(
+        decide_hot_apply(
+            Some(&manual_section(next_shared.clone())),
+            &manual_section(applied_unshared),
+            &manual_store(),
+            &auto_config(),
+        ),
+        HotApplyDecision::NeedsReprocessing
+    );
+
+    // Reordering a shared group whose `shared` flag did not change still hot applies.
+    let mut reordered_shared = manual(&[("a", "1"), ("c", "3"), ("b", "2")]);
+    reordered_shared.shared = true;
+    let plan = plan_of(decide_hot_apply(
+        Some(&manual_section(next_shared)),
+        &manual_section(reordered_shared),
+        &manual_store(),
+        &auto_config(),
+    ));
+    assert_eq!(plan.changes, vec![change(&[VirtualId(1), VirtualId(3), VirtualId(2)], FailoverGroupPolicy::Auto)]);
+}
+
+#[test]
+fn auto_override_with_dynamic_order_needs_reprocessing_when_changed() {
+    let dyn_sel = dynamic_selector("ZDF HD");
+    let mut dyn_override = auto_override(&[]);
+    dyn_override.order = vec![dyn_sel.clone(), member_ref("b", "2").into()];
+
+    let static_override = auto_override(&[("a", "1")]);
+
+    // Dynamic selector in new order -> NeedsReprocessing.
+    assert_eq!(
+        decide_hot_apply(
+            Some(&auto_section(static_override.clone())),
+            &auto_section(dyn_override.clone()),
+            &auto_store(),
+            &auto_config(),
+        ),
+        HotApplyDecision::NeedsReprocessing
+    );
+
+    // Dynamic selector in old order -> NeedsReprocessing (both when replaced by static and on policy change).
+    assert_eq!(
+        decide_hot_apply(
+            Some(&auto_section(dyn_override.clone())),
+            &auto_section(static_override),
+            &auto_store(),
+            &auto_config(),
+        ),
+        HotApplyDecision::NeedsReprocessing
+    );
+    let mut dyn_policy = dyn_override.clone();
+    dyn_policy.policy = Some(FailoverGroupPolicy::Priority);
+    assert_eq!(
+        decide_hot_apply(
+            Some(&auto_section(dyn_override.clone())),
+            &auto_section(dyn_policy),
+            &auto_store(),
+            &auto_config(),
+        ),
+        HotApplyDecision::NeedsReprocessing
+    );
+
+    // Unchanged dynamic auto override does not block a static auto override from hot applying.
+    let rtl_record = FailoverGroupRecord {
+        group_vid: VirtualId(101),
+        ..record(FailoverGroupOrigin::AutoEdited, "rtl", FailoverGroupPolicy::Auto)
+    };
+    let store = data(vec![record(FailoverGroupOrigin::AutoEdited, "zdf", FailoverGroupPolicy::Auto), rtl_record]);
+    let rtl = |order: &[(&str, &str)]| AutoGroupOverrideDto { auto_key: "rtl".to_string(), ..auto_override(order) };
+    let applied = TargetFailoverOverridesDto {
+        auto_overrides: vec![dyn_override.clone(), rtl(&[])],
+        ..TargetFailoverOverridesDto::new(TARGET)
+    };
+    let next = TargetFailoverOverridesDto {
+        auto_overrides: vec![dyn_override, rtl(&[("a", "1"), ("c", "3")])],
+        ..TargetFailoverOverridesDto::new(TARGET)
+    };
+    let plan = plan_of(decide_hot_apply(Some(&applied), &next, &store, &auto_config()));
+    assert_eq!(
+        plan.changes,
+        vec![HotApplyGroupChange {
+            group_vid: VirtualId(101),
+            member_order: vids(&[1, 3, 2]),
+            policy: FailoverGroupPolicy::Auto,
+        }]
+    );
 }
