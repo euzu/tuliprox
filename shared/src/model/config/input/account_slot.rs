@@ -3,8 +3,10 @@ use std::sync::Arc;
 
 /// One account of an input: the root account (`is_root`) or one of its aliases.
 ///
-/// `enabled` is the effective state: it already includes the input's own `enabled`,
-/// the root's `account_disabled`, and an alias' own `enabled` flag.
+/// The two flags are kept apart because callers need different questions answered:
+/// - `account_enabled` is the account's own flag only: the root's `!account_disabled`, or an alias' `enabled`.
+/// - `input_enabled` is the owning input's `enabled` flag.
+/// - `enabled` is their conjunction: the account is usable when both hold.
 #[derive(Debug, Clone, Copy)]
 pub struct InputAccountSlotDto<'a> {
     pub id: u16,
@@ -15,6 +17,8 @@ pub struct InputAccountSlotDto<'a> {
     pub priority: i16,
     pub max_connections: u16,
     pub exp_date: Option<i64>,
+    pub account_enabled: bool,
+    pub input_enabled: bool,
     pub enabled: bool,
     pub is_root: bool,
 }
@@ -30,6 +34,8 @@ impl InputAccountSlotDto<'_> {
 impl ConfigInputDto {
     /// The root account first, then every alias in declaration order.
     pub fn account_slots(&self) -> impl Iterator<Item = InputAccountSlotDto<'_>> {
+        let input_enabled = self.enabled;
+        let root_account_enabled = !self.account_disabled;
         let root = InputAccountSlotDto {
             id: self.id,
             name: &self.name,
@@ -39,10 +45,11 @@ impl ConfigInputDto {
             priority: self.priority,
             max_connections: self.max_connections,
             exp_date: self.exp_date,
-            enabled: self.enabled && !self.account_disabled,
+            account_enabled: root_account_enabled,
+            input_enabled,
+            enabled: input_enabled && root_account_enabled,
             is_root: true,
         };
-        let input_enabled = self.enabled;
         let aliases = self.aliases.iter().flatten().map(move |alias: &ConfigInputAliasDto| InputAccountSlotDto {
             id: alias.id,
             name: &alias.name,
@@ -52,6 +59,8 @@ impl ConfigInputDto {
             priority: alias.priority,
             max_connections: alias.max_connections,
             exp_date: alias.exp_date,
+            account_enabled: alias.enabled,
+            input_enabled,
             enabled: input_enabled && alias.enabled,
             is_root: false,
         });
@@ -110,5 +119,26 @@ mod tests {
             ..Default::default()
         };
         assert!(input.account_slots().all(|slot| !slot.enabled));
+    }
+
+    #[test]
+    fn account_flag_and_input_flag_are_reported_separately() {
+        let input = ConfigInputDto {
+            name: Arc::from("input"),
+            enabled: false,
+            account_disabled: true,
+            aliases: Some(vec![ConfigInputAliasDto {
+                name: Arc::from("a1"),
+                url: "http://a".into(),
+                enabled: true,
+                ..Default::default()
+            }]),
+            ..Default::default()
+        };
+        let slots: Vec<_> = input.account_slots().collect();
+        // The input is disabled: every slot is disabled, but the root's own flag is still reported as-is.
+        assert!(!slots[0].account_enabled, "root reports its own account_disabled");
+        assert!(slots[1].account_enabled, "alias reports its own enabled flag");
+        assert!(slots.iter().all(|slot| !slot.input_enabled && !slot.enabled));
     }
 }
