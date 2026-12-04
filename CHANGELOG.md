@@ -298,11 +298,15 @@
   - **Plugins queue jobs (`host-v1-3`).** `enqueue-job(lane, args)`, `job-status(lane, id)` and `cancel-job(lane, id)`
     let a plugin queue playlist updates (`playlist_write`), library scans and GeoIP and IMDb downloads (the new
     `system_jobs` capability) and runs of its own tasks, and follow or cancel the jobs it queued. A plugin may hold at
-    most 4 waiting jobs per lane. The SDK wraps the calls in a `jobs` module with mock-host support. See
+    most `per_plugin_limit` waiting jobs per lane (default 4). The SDK wraps the calls in a `jobs` module with mock-host support. See
     [Queueing jobs](docs/src/plugins/host-api.md#queueing-jobs-host-v1-3).
   - **Plugin tasks as jobs.** Scheduled fires, "run now" and plugin-requested runs share the `plugin_task` lane:
     different tasks run side by side (default 4), one task never twice at once, and the task's manifest
     `concurrency` still decides what a fire while it waits or runs does.
+  - **MCP job tools.** `list_jobs` and `get_job` read the queues; `cancel_job` and `promote_job` (write tools, hidden
+    under `mcp.read_only`) cancel or reorder a job.
+  - Waiting playlist updates recompute which targets and inputs they touch when the sources are reloaded, so a reload
+    while a job waits cannot leave it guarding the wrong targets.
 
 - **Failover groups: manual mode, member selectors and shared groups (#1021).** `failover_groups.mode: manual` (global
   or per target) switches automatic grouping off, so only groups from the failover files and DSL/plugin-forced groups
@@ -3142,7 +3146,8 @@
 - **config.yml (`jobs`)**: one block per lane - `playlist_update`, `library_scan`, `geoip_update`,
   `imdb_ratings_update`, `plugin_task` - each with `queue_size` (default 16, 1-1024), `history_size` (default 30,
   0-1000), `max_parallel` (default 1, `plugin_task` 4, 1-16), `pending_ttl_secs` (default 0 = never expire),
-  `per_source_limit` (default 0 = no limit) and `persist_pending` (default `false`). Changes apply without a
+  `per_source_limit` (default 0 = no limit), `per_plugin_limit` (default 4, 0 = no plugin-specific limit) and
+  `persist_pending` (default `false`). Changes apply without a
   restart. Editable in the Web UI under **Config → Jobs**. See
   [Background Job Queue](docs/src/configuration/jobs.md).
 - **Plugin manifest `capabilities.system_jobs`**: lets a plugin queue library scans and GeoIP and IMDb downloads

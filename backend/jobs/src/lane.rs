@@ -152,6 +152,13 @@ impl<X: JobExecutor> JobLane<X> {
         }
     }
 
+    /// Recomputes the resources of every waiting job, for when what they depend
+    /// on changed. A job whose set shrank may start at once.
+    pub fn refresh_resources(&self, resources: impl Fn(&X::Payload) -> crate::JobResources) {
+        let effects = self.inner.state().refresh_resources(resources);
+        self.inner.apply(effects);
+    }
+
     /// The executor this lane runs, for callers that build payloads from its state.
     #[must_use]
     pub fn executor(&self) -> &X { &self.inner.executor }

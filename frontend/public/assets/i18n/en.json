@@ -587,6 +587,7 @@
       "MAX_PARALLEL": "How many jobs of this lane may run at the same time (1–16, default 1; 4 for plugin tasks). Playlist updates that share a target or an input still run one at a time; values above 1 run updates of unrelated targets concurrently, which needs more memory, CPU and provider connections. The library scan, GeoIP and IMDb lanes always run one job at a time, whatever the value. In the plugin task lane, different tasks run side by side, but one task never runs twice at once.",
       "PENDING_TTL_SECS": "Drops a waiting job that has not started after this many seconds. 0 keeps it until it runs.",
       "PER_SOURCE_LIMIT": "How many waiting jobs one source (a plugin, a user, a schedule) may have at once, so a single busy source cannot fill the queue. 0 means no limit; the value must not exceed the queue size.",
+      "PER_PLUGIN_LIMIT": "How many waiting jobs one plugin may have at once when it queues work itself. 0 means no plugin-specific limit; the per-source limit, when lower, still applies. Must not exceed the queue size.",
       "PERSIST_PENDING": "Saves waiting jobs to disk so they are queued again after a restart."
     },
     "LIBRARY_CONFIG": {
@@ -3445,6 +3446,7 @@
       "MAX_PARALLEL": "Max parallel jobs",
       "PENDING_TTL_SECS": "Pending expiry (seconds)",
       "PER_SOURCE_LIMIT": "Per-source limit",
+      "PER_PLUGIN_LIMIT": "Per-plugin limit",
       "PERSIST_PENDING": "Keep pending jobs across restarts",
       "NEVER": "Never",
       "NO_LIMIT": "No limit",

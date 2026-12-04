@@ -11,6 +11,8 @@ pub struct LaneSettings {
     pub pending_ttl: Option<Duration>,
     /// `None` is no per-source limit.
     pub per_source_limit: Option<usize>,
+    /// Waiting jobs one plugin source may hold; `None` is no plugin-specific limit.
+    pub per_plugin_limit: Option<usize>,
     pub persist_pending: bool,
 }
 
@@ -28,6 +30,7 @@ impl From<&JobLaneConfigDto> for LaneSettings {
             max_parallel: usize::from(config.max_parallel.max(1)),
             pending_ttl: (config.pending_ttl_secs > 0).then(|| Duration::from_secs(u64::from(config.pending_ttl_secs))),
             per_source_limit: (config.per_source_limit > 0).then_some(usize::from(config.per_source_limit)),
+            per_plugin_limit: (config.per_plugin_limit > 0).then_some(usize::from(config.per_plugin_limit)),
             persist_pending: config.persist_pending,
         }
     }
@@ -41,6 +44,7 @@ impl From<&LaneSettings> for JobLaneConfigDto {
             max_parallel: u8::try_from(settings.max_parallel).unwrap_or(u8::MAX),
             pending_ttl_secs: settings.pending_ttl.map_or(0, |ttl| u32::try_from(ttl.as_secs()).unwrap_or(u32::MAX)),
             per_source_limit: settings.per_source_limit.map_or(0, |limit| u16::try_from(limit).unwrap_or(u16::MAX)),
+            per_plugin_limit: settings.per_plugin_limit.map_or(0, |limit| u16::try_from(limit).unwrap_or(u16::MAX)),
             persist_pending: settings.persist_pending,
         }
     }

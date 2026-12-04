@@ -216,7 +216,13 @@ impl<P> LaneState<P> {
             self.metrics.rejected_full += 1;
             return Err(self.rejection(JobRejectReason::QueueFull));
         }
-        if let Some(limit) = self.settings.per_source_limit {
+        let plugin_limit =
+            self.settings.per_plugin_limit.filter(|_| request.source.kind == shared::model::JobSourceKind::Plugin);
+        let limit = match (self.settings.per_source_limit, plugin_limit) {
+            (Some(source), Some(plugin)) => Some(source.min(plugin)),
+            (source, plugin) => source.or(plugin),
+        };
+        if let Some(limit) = limit {
             if self.waiting.iter().filter(|job| job.info.source == request.source).count() >= limit {
                 self.metrics.rejected_source_limit += 1;
                 return Err(self.rejection(JobRejectReason::SourceLimit));
@@ -441,6 +447,21 @@ impl<P> LaneState<P> {
             wake: true,
         };
         Ok((dto, effects))
+    }
+
+    /// Recomputes what every waiting job touches, for when what decided it
+    /// changed (a sources reload). Running jobs keep theirs: they already hold it.
+    pub(crate) fn refresh_resources(&mut self, resources: impl Fn(&P) -> JobResources) -> Effects {
+        let mut changed = false;
+        for job in &mut self.waiting {
+            let fresh = resources(&job.payload);
+            if fresh != job.info.resources {
+                job.info.resources = fresh;
+                changed = true;
+            }
+        }
+        // A narrower set may let a job start that was blocked before.
+        Effects { events: Vec::new(), persist: changed && self.persist_flag(), wake: changed }
     }
 
     pub(crate) fn progress(&mut self, id: &str, progress: String) -> Effects {

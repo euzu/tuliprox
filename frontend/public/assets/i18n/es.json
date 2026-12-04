@@ -579,6 +579,7 @@
       "MAX_PARALLEL": "Cuántas tareas de esta cola pueden ejecutarse a la vez (1–16, por defecto 1; 4 para las tareas de plugins). Las actualizaciones de lista que comparten un destino o una entrada siguen ejecutándose de una en una; con valores mayores que 1, las actualizaciones de destinos independientes se ejecutan en paralelo, lo que requiere más memoria, CPU y conexiones al proveedor. Las colas de escaneo de la biblioteca, GeoIP e IMDb ejecutan siempre una sola tarea a la vez, sea cual sea el valor. En las tareas de plugins, tareas distintas se ejecutan a la vez, pero una misma tarea nunca se ejecuta dos veces simultáneamente.",
       "PENDING_TTL_SECS": "Descarta una tarea en espera que no ha empezado tras este número de segundos. 0 la conserva hasta que se ejecute.",
       "PER_SOURCE_LIMIT": "Cuántas tareas en espera puede tener a la vez una misma fuente (un plugin, un usuario, una programación), para que una fuente muy activa no llene la cola. 0 significa sin límite; el valor no puede superar el tamaño de la cola.",
+      "PER_PLUGIN_LIMIT": "Cuántas tareas en espera puede tener a la vez un mismo plugin cuando pone trabajo en cola por sí mismo. 0 significa sin límite propio para plugins; el límite por fuente, si es menor, se sigue aplicando. No debe superar el tamaño de la cola.",
       "PERSIST_PENDING": "Guarda las tareas en espera en disco para que vuelvan a la cola tras un reinicio."
     },
     "LIBRARY_CONFIG": {
@@ -3445,6 +3446,7 @@
       "MAX_PARALLEL": "Máx. tareas en paralelo",
       "PENDING_TTL_SECS": "Caducidad en espera (segundos)",
       "PER_SOURCE_LIMIT": "Límite por fuente",
+      "PER_PLUGIN_LIMIT": "Límite por plugin",
       "PERSIST_PENDING": "Conservar tareas en espera tras reiniciar",
       "NEVER": "Nunca",
       "NO_LIMIT": "Sin límite",

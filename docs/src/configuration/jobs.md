@@ -41,6 +41,7 @@ jobs:
     max_parallel: 1       # jobs that may run at once
     pending_ttl_secs: 0   # drop a job that waited this long; 0 = never
     per_source_limit: 0   # waiting jobs one source may hold; 0 = no limit
+    per_plugin_limit: 4   # waiting jobs one plugin may hold; 0 = no plugin-specific limit
     persist_pending: false # keep waiting jobs across a restart
   library_scan: {}
   geoip_update: {}
@@ -56,6 +57,7 @@ jobs:
 | `max_parallel`     | Int  | `1`     | 1 – 16    | How many jobs may run at the same time. Jobs that touch the same target or input never run together, whatever this is set to. |
 | `pending_ttl_secs` | Int  | `0`     | ≥ 0       | A job that waits longer than this is dropped and recorded as `expired`. `0` keeps it until it runs. |
 | `per_source_limit` | Int  | `0`     | ≤ `queue_size` | How many waiting jobs one source (one plugin, one user, one schedule) may hold. A request beyond that is refused with `429`. `0` is no limit. |
+| `per_plugin_limit` | Int  | `4`     | ≤ `queue_size` | How many waiting jobs one plugin may hold when it queues work through `host-v1-3::enqueue-job`. `0` is no plugin-specific limit; a lower `per_source_limit` still applies. |
 | `persist_pending`  | Bool | `false` | –         | Save waiting jobs to `<storage_dir>/jobs/<lane>.json` and queue them again at startup. |
 
 The block can also be edited in the Web UI under **Config → Jobs**. Changes
@@ -99,7 +101,7 @@ cancelled: the task's guest call is dropped, as a plugin reload does.
 
 Plugins can queue jobs in any lane through `host-v1-3::enqueue-job`, follow them with `job-status` and
 cancel them with `cancel-job`; see [Queueing jobs](../plugins/host-api.md#queueing-jobs-host-v1-3).
-A plugin sees and cancels only the jobs it queued, may hold at most 4 waiting jobs per lane, and its
+A plugin sees and cancels only the jobs it queued, may hold at most `per_plugin_limit` waiting jobs per lane, and its
 jobs carry the source `plugin` with the plugin id, so `per_source_limit` counts each plugin apart.
 
 ### Running updates in parallel

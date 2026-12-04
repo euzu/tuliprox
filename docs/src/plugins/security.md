@@ -44,7 +44,7 @@ to selected inputs or targets. It cannot delete provider channels through reconc
 
 The `system_jobs` capability lets a plugin queue maintenance work on the [job queue](../configuration/jobs.md)
 through `host-v1-3::enqueue-job`: library scans and GeoIP and IMDb downloads. It cannot change what
-those jobs do, only when they run; each plugin may hold at most 4 waiting jobs per lane, and identical
+those jobs do, only when they run; each plugin may hold at most the lane's `per_plugin_limit` of waiting jobs (default 4), and identical
 waiting requests are folded into one. A plugin can always queue runs of its own tasks.
 
 A hook that needs a capability makes the manifest invalid if the manifest does not request it: `stream.inject-headers`
