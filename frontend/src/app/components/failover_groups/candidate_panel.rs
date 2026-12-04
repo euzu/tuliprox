@@ -21,7 +21,7 @@ use crate::{
 };
 use shared::model::{
     CandidateDto, CandidatePageDto, ChannelMemberRefDto, FailoverCandidateFilter, FailoverGroupListDto,
-    MemberSelectorDto, SearchRequest, TargetFailoverOverridesDto,
+    MemberSelectorDto, SearchRequest, SelectorReportDto, TargetFailoverOverridesDto,
 };
 use std::{collections::HashMap, rc::Rc};
 use wasm_bindgen_futures::spawn_local;
@@ -146,10 +146,11 @@ fn is_blocked_for_new_group(
     draft: &TargetFailoverOverridesDto,
     membership: &Membership,
     member: &ChannelMemberRefDto,
+    reports: &[SelectorReportDto],
 ) -> bool {
     membership
         .get(member)
-        .is_some_and(|groups| groups.iter().any(|(holder, _)| holds_dynamically(draft, holder, member)))
+        .is_some_and(|groups| groups.iter().any(|(holder, _)| holds_dynamically(draft, holder, member, reports)))
 }
 
 /// Whether at least one channel in `members` can move into a new non-shared manual group.
@@ -157,8 +158,9 @@ pub fn has_new_group_member<'a>(
     draft: &TargetFailoverOverridesDto,
     members: impl IntoIterator<Item = &'a ChannelMemberRefDto>,
     membership: &Membership,
+    reports: &[SelectorReportDto],
 ) -> bool {
-    members.into_iter().any(|member| !is_blocked_for_new_group(draft, membership, member))
+    members.into_iter().any(|member| !is_blocked_for_new_group(draft, membership, member, reports))
 }
 
 /// Channels from `members` that may move into a new non-shared manual group, paired with their current holders.
@@ -168,9 +170,10 @@ pub fn new_group_members<'a>(
     draft: &TargetFailoverOverridesDto,
     members: impl IntoIterator<Item = &'a ChannelMemberRefDto>,
     membership: &Membership,
+    reports: &[SelectorReportDto],
 ) -> Vec<(ChannelMemberRefDto, Vec<GroupRef>)> {
     with_current_groups(
-        members.into_iter().filter(|member| !is_blocked_for_new_group(draft, membership, member)),
+        members.into_iter().filter(|member| !is_blocked_for_new_group(draft, membership, member, reports)),
         membership,
     )
 }
@@ -182,9 +185,10 @@ pub fn new_group_from_selection_op<'a>(
     name: String,
     members: impl IntoIterator<Item = &'a ChannelMemberRefDto>,
     membership: &Membership,
+    reports: &[SelectorReportDto],
     id_suffix: String,
 ) -> Option<DraftOp> {
-    let members = new_group_members(draft, members, membership);
+    let members = new_group_members(draft, members, membership, reports);
     (!members.is_empty()).then_some(DraftOp::NewGroupFromSelection { name, members, id_suffix })
 }
 
@@ -204,14 +208,17 @@ pub fn focus_fallback_search_seed(
 }
 
 /// Whether the per-row add/move button is allowed for `member` into `target`.
-/// Disallowed when `target` already holds `member` or any removable holder holds it only via a dynamic selector.
+/// Disallowed when `target` already holds `member` or any removable holder holds it via a dynamic selector.
 pub fn can_add_candidate_row(
     draft: &TargetFailoverOverridesDto,
     holders: &[(GroupRef, String)],
     target: &GroupRef,
     member: &ChannelMemberRefDto,
+    reports: &[SelectorReportDto],
 ) -> bool {
-    !holders.iter().any(|(group, _)| group == target || is_blocking_dynamic_holder(draft, group, target, member))
+    !holders
+        .iter()
+        .any(|(group, _)| group == target || is_blocking_dynamic_holder(draft, group, target, member, reports))
 }
 
 /// Number of pages of `total` matches.
@@ -310,6 +317,7 @@ pub struct CandidatePanelProps {
     pub on_select_group: Callback<GroupRef>,
     pub membership: Rc<Membership>,
     pub draft: Rc<TargetFailoverOverridesDto>,
+    pub selector_reports: Option<Rc<Vec<SelectorReportDto>>>,
     pub excluded: Rc<Vec<ChannelMemberRefDto>>,
     pub read_only: bool,
     pub on_op: Callback<DraftOp>,
@@ -567,10 +575,12 @@ pub fn CandidatePanel(props: &CandidatePanelProps) -> Html {
         let selection = selection.clone();
         let membership = membership.clone();
         let draft = props.draft.clone();
+        let selector_reports = props.selector_reports.clone();
         let show_name_dialog = show_name_dialog.clone();
         Callback::from(move |name: String| {
+            let reports = selector_reports.as_deref().map_or(&[][..], Vec::as_slice);
             if let Some(op) =
-                new_group_from_selection_op(&draft, name, selection.keys(), &membership, random_id_suffix())
+                new_group_from_selection_op(&draft, name, selection.keys(), &membership, reports, random_id_suffix())
             {
                 on_op.emit(op);
                 selection.set(Selection::new());
@@ -593,6 +603,7 @@ pub fn CandidatePanel(props: &CandidatePanelProps) -> Html {
         let add_one = add_one.clone();
         let selected_group = props.selected_group.clone();
         let draft = props.draft.clone();
+        let selector_reports = props.selector_reports.clone();
         let read_only = props.read_only;
         Callback::<(usize, usize, Rc<CandidateRow>), Html>::from(
             move |(_, col, row): (usize, usize, Rc<CandidateRow>)| {
@@ -636,7 +647,8 @@ pub fn CandidatePanel(props: &CandidatePanelProps) -> Html {
                     Some(CandidateColumn::Actions)
                         if !read_only
                             && selected_group.as_ref().is_some_and(|target| {
-                                can_add_candidate_row(&draft, &row.groups, target, &candidate.member_ref)
+                                let reports = selector_reports.as_deref().map_or(&[][..], Vec::as_slice);
+                                can_add_candidate_row(&draft, &row.groups, target, &candidate.member_ref, reports)
                             }) =>
                     {
                         let current: Vec<GroupRef> = row.groups.iter().map(|(group, _)| group.clone()).collect();
@@ -717,7 +729,8 @@ pub fn CandidatePanel(props: &CandidatePanelProps) -> Html {
         Callback::from(move |()| show_name_dialog.set(false))
     };
     let selected_count = selection.len();
-    let can_create_new_group = has_new_group_member(&props.draft, selection.keys(), &membership);
+    let reports = props.selector_reports.as_deref().map_or(&[][..], Vec::as_slice);
+    let can_create_new_group = has_new_group_member(&props.draft, selection.keys(), &membership, reports);
 
     let group_ids = Rc::new(
         props

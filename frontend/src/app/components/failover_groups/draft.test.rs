@@ -830,12 +830,48 @@ fn holds_dynamically_is_false_after_only_dynamic_selector_is_removed() {
         members: vec![dyn_rule],
         ..Default::default()
     });
-    assert!(holds_dynamically(&section, &manual_ref("dyn"), &a));
+    assert!(holds_dynamically(&section, &manual_ref("dyn"), &a, &[]));
 
     DraftOp::RemoveSelector { group: "dyn".to_string(), index: 0 }.apply(&mut section);
-    assert!(!holds_dynamically(&section, &manual_ref("dyn"), &a));
+    assert!(!holds_dynamically(&section, &manual_ref("dyn"), &a, &[]));
 
     // Adding a static ref for a different member still leaves `a` non-dynamically held.
     add_member(&mut section, &manual_ref("dyn"), &b);
-    assert!(!holds_dynamically(&section, &manual_ref("dyn"), &a));
+    assert!(!holds_dynamically(&section, &manual_ref("dyn"), &a, &[]));
+}
+
+#[test]
+fn holds_dynamically_and_blocking_respect_reports_when_static_ref_also_present() {
+    let (a, other) = (member("p", "1"), member("p", "2"));
+    let dyn_rule = MemberSelectorDto { name: Some("Sport".to_string()), ..Default::default() };
+    let mut section = section();
+    section.groups.push(ManualFailoverGroupDto {
+        id: "mixed".to_string(),
+        name: "Mixed".to_string(),
+        members: vec![sel(&a), dyn_rule.clone()],
+        ..Default::default()
+    });
+    section.groups.push(manual("dst", &[]));
+
+    let matching_reports = vec![SelectorReportDto {
+        group: "mixed".to_string(),
+        manual: true,
+        index: 1,
+        selector: dyn_rule.clone(),
+        status: SelectorStatus::Resolved,
+        matched: vec![a.clone()],
+    }];
+    assert!(holds_dynamically(&section, &manual_ref("mixed"), &a, &matching_reports));
+    assert!(is_blocking_dynamic_holder(&section, &manual_ref("mixed"), &manual_ref("dst"), &a, &matching_reports));
+
+    let non_matching_reports = vec![SelectorReportDto {
+        group: "mixed".to_string(),
+        manual: true,
+        index: 1,
+        selector: dyn_rule,
+        status: SelectorStatus::Resolved,
+        matched: vec![other],
+    }];
+    assert!(!holds_dynamically(&section, &manual_ref("mixed"), &a, &non_matching_reports));
+    assert!(!is_blocking_dynamic_holder(&section, &manual_ref("mixed"), &manual_ref("dst"), &a, &non_matching_reports));
 }

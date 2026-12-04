@@ -807,12 +807,12 @@ fn can_add_candidate_row_hides_action_for_blocking_dynamic_manual_holder() {
     let dyn_shared_holder = vec![(GroupRef::Manual("dyn_shared".to_string()), "Dyn Shared".to_string())];
     let static_holder = vec![(GroupRef::Manual("static_excl".to_string()), "Static".to_string())];
 
-    assert!(!can_add_candidate_row(&draft, &dyn_excl_holder, &GroupRef::Manual("target_excl".to_string()), &a));
-    assert!(!can_add_candidate_row(&draft, &dyn_excl_holder, &GroupRef::Manual("target_shared".to_string()), &a));
-    assert!(!can_add_candidate_row(&draft, &dyn_shared_holder, &GroupRef::Manual("target_excl".to_string()), &a));
-    assert!(can_add_candidate_row(&draft, &dyn_shared_holder, &GroupRef::Manual("target_shared".to_string()), &a));
-    assert!(can_add_candidate_row(&draft, &static_holder, &GroupRef::Manual("target_excl".to_string()), &b));
-    assert!(!can_add_candidate_row(&draft, &static_holder, &GroupRef::Manual("static_excl".to_string()), &b));
+    assert!(!can_add_candidate_row(&draft, &dyn_excl_holder, &GroupRef::Manual("target_excl".to_string()), &a, &[]));
+    assert!(!can_add_candidate_row(&draft, &dyn_excl_holder, &GroupRef::Manual("target_shared".to_string()), &a, &[]));
+    assert!(!can_add_candidate_row(&draft, &dyn_shared_holder, &GroupRef::Manual("target_excl".to_string()), &a, &[]));
+    assert!(can_add_candidate_row(&draft, &dyn_shared_holder, &GroupRef::Manual("target_shared".to_string()), &a, &[]));
+    assert!(can_add_candidate_row(&draft, &static_holder, &GroupRef::Manual("target_excl".to_string()), &b, &[]));
+    assert!(!can_add_candidate_row(&draft, &static_holder, &GroupRef::Manual("static_excl".to_string()), &b, &[]));
 }
 
 #[test]
@@ -868,19 +868,26 @@ fn new_group_from_selection_op_excludes_dynamic_holders_and_returns_none_when_al
     membership.insert(b.clone(), vec![(GroupRef::Manual("dyn_shared".to_string()), "Dyn Shared".to_string())]);
     membership.insert(c.clone(), vec![(GroupRef::Manual("static_excl".to_string()), "Static".to_string())]);
 
-    assert!(!has_new_group_member(&draft, [&a, &b], &membership));
-    assert_eq!(new_group_members(&draft, [&a, &b], &membership), Vec::new());
+    assert!(!has_new_group_member(&draft, [&a, &b], &membership, &[]));
+    assert_eq!(new_group_members(&draft, [&a, &b], &membership, &[]), Vec::new());
     assert_eq!(
-        new_group_from_selection_op(&draft, "Empty".to_string(), [&a, &b], &membership, "ab12".to_string()),
+        new_group_from_selection_op(&draft, "Empty".to_string(), [&a, &b], &membership, &[], "ab12".to_string()),
         None
     );
 
     let expected_members =
         vec![(c.clone(), vec![GroupRef::Manual("static_excl".to_string())]), (d.clone(), Vec::new())];
-    assert!(has_new_group_member(&draft, [&a, &b, &c, &d], &membership));
-    assert_eq!(new_group_members(&draft, [&a, &b, &c, &d], &membership), expected_members);
+    assert!(has_new_group_member(&draft, [&a, &b, &c, &d], &membership, &[]));
+    assert_eq!(new_group_members(&draft, [&a, &b, &c, &d], &membership, &[]), expected_members);
     assert_eq!(
-        new_group_from_selection_op(&draft, "Mixed".to_string(), [&a, &b, &c, &d], &membership, "ab12".to_string()),
+        new_group_from_selection_op(
+            &draft,
+            "Mixed".to_string(),
+            [&a, &b, &c, &d],
+            &membership,
+            &[],
+            "ab12".to_string()
+        ),
         Some(DraftOp::NewGroupFromSelection {
             name: "Mixed".to_string(),
             members: expected_members,
@@ -908,7 +915,78 @@ fn can_add_candidate_row_allows_action_after_only_dynamic_selector_is_removed() 
     let stale_holder = vec![(GroupRef::Manual("dyn_excl".to_string()), "Dyn".to_string())];
     let target = GroupRef::Manual("target".to_string());
 
-    assert!(!can_add_candidate_row(&draft, &stale_holder, &target, &a));
+    assert!(!can_add_candidate_row(&draft, &stale_holder, &target, &a, &[]));
     DraftOp::RemoveSelector { group: "dyn_excl".to_string(), index: 0 }.apply(&mut draft);
-    assert!(can_add_candidate_row(&draft, &stale_holder, &target, &a));
+    assert!(can_add_candidate_row(&draft, &stale_holder, &target, &a, &[]));
+}
+
+#[test]
+fn candidate_row_and_new_group_filter_respect_reports_when_static_ref_also_present() {
+    let (a, other) = (member("p", "1"), member("p", "2"));
+    let dyn_rule = MemberSelectorDto { name: Some("Sport".to_string()), ..Default::default() };
+    let mut draft = TargetFailoverOverridesDto::new("T");
+    draft.groups.push(ManualFailoverGroupDto {
+        id: "mixed".to_string(),
+        name: "Mixed".to_string(),
+        members: vec![a.clone().into(), dyn_rule.clone()],
+        ..Default::default()
+    });
+    draft.groups.push(ManualFailoverGroupDto {
+        id: "target".to_string(),
+        name: "Target".to_string(),
+        ..Default::default()
+    });
+
+    let holder = vec![(GroupRef::Manual("mixed".to_string()), "Mixed".to_string())];
+    let target = GroupRef::Manual("target".to_string());
+    let mut membership = Membership::new();
+    membership.insert(a.clone(), holder.clone());
+
+    let matching_reports = vec![SelectorReportDto {
+        group: "mixed".to_string(),
+        manual: true,
+        index: 1,
+        selector: dyn_rule.clone(),
+        status: SelectorStatus::Resolved,
+        matched: vec![a.clone()],
+    }];
+    assert!(!can_add_candidate_row(&draft, &holder, &target, &a, &matching_reports));
+    assert!(!has_new_group_member(&draft, [&a], &membership, &matching_reports));
+    assert_eq!(
+        new_group_from_selection_op(
+            &draft,
+            "Blocked".to_string(),
+            [&a],
+            &membership,
+            &matching_reports,
+            "ab12".to_string()
+        ),
+        None
+    );
+
+    let non_matching_reports = vec![SelectorReportDto {
+        group: "mixed".to_string(),
+        manual: true,
+        index: 1,
+        selector: dyn_rule,
+        status: SelectorStatus::Resolved,
+        matched: vec![other],
+    }];
+    assert!(can_add_candidate_row(&draft, &holder, &target, &a, &non_matching_reports));
+    assert!(has_new_group_member(&draft, [&a], &membership, &non_matching_reports));
+    assert_eq!(
+        new_group_from_selection_op(
+            &draft,
+            "Allowed".to_string(),
+            [&a],
+            &membership,
+            &non_matching_reports,
+            "ab12".to_string()
+        ),
+        Some(DraftOp::NewGroupFromSelection {
+            name: "Allowed".to_string(),
+            members: vec![(a, vec![GroupRef::Manual("mixed".to_string())])],
+            id_suffix: "ab12".to_string(),
+        })
+    );
 }

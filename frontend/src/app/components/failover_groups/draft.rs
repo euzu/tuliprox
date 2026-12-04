@@ -5,7 +5,7 @@
 
 use shared::model::{
     AutoGroupOverrideDto, ChannelMemberRefDto, FailoverGroupPolicy, ManualFailoverGroupDto, MemberSelectorDto,
-    TargetFailoverOverridesDto,
+    SelectorReportDto, SelectorStatus, TargetFailoverOverridesDto,
 };
 
 const ID_SLUG_MAX_LEN: usize = 59;
@@ -129,7 +129,7 @@ impl DraftOp {
             Self::NewGroupFromSelection { name, members, id_suffix } => {
                 let mut refs = Vec::with_capacity(members.len());
                 for (member, holders) in members {
-                    if holders.iter().any(|holder| holds_dynamically(section, holder, member)) {
+                    if holders.iter().any(|holder| holds_dynamically(section, holder, member, &[])) {
                         continue;
                     }
                     for holder in holders {
@@ -319,31 +319,67 @@ fn can_keep_shared(section: &TargetFailoverOverridesDto, holder: &GroupRef, targ
     is_shared_manual(section, holder) && is_shared_manual(section, target)
 }
 
-/// True when `holder` is an existing manual group in `section` with at least one dynamic selector and no static
-/// reference equal to `member`.
+fn dynamic_rule_selects_in_group(
+    group: &ManualFailoverGroupDto,
+    member: &ChannelMemberRefDto,
+    reports: &[SelectorReportDto],
+) -> bool {
+    group.members.iter().enumerate().any(|(idx, selector)| {
+        selector.is_dynamic()
+            && reports.iter().any(|report| {
+                report.manual
+                    && report.group == group.id
+                    && report.index == idx
+                    && report.status == SelectorStatus::Resolved
+                    && report.matched.contains(member)
+            })
+    })
+}
+
+/// True when a dynamic selector on manual group `group_id` has a resolved preview report matching `member`.
+pub fn dynamic_rule_selects(
+    section: &TargetFailoverOverridesDto,
+    group_id: &str,
+    member: &ChannelMemberRefDto,
+    reports: &[SelectorReportDto],
+) -> bool {
+    section
+        .groups
+        .iter()
+        .find(|entry| entry.id == group_id)
+        .is_some_and(|group| dynamic_rule_selects_in_group(group, member, reports))
+}
+
+/// True when `holder` is an existing manual group in `section` that holds `member` through a dynamic selector:
+/// either a resolved selector report matches `member` (even if a static ref also lists it), or `holder` has at
+/// least one dynamic selector and no static reference equal to `member` (fallback when no preview is available).
 pub fn holds_dynamically(
     section: &TargetFailoverOverridesDto,
     holder: &GroupRef,
     member: &ChannelMemberRefDto,
+    reports: &[SelectorReportDto],
 ) -> bool {
     let GroupRef::Manual(id) = holder else {
         return false;
     };
-    section.groups.iter().find(|entry| entry.id == *id).is_some_and(|group| {
-        group.members.iter().any(MemberSelectorDto::is_dynamic)
-            && !group.members.iter().any(|sel| sel.as_static_ref().as_ref() == Some(member))
-    })
+    let Some(group) = section.groups.iter().find(|entry| entry.id == *id) else {
+        return false;
+    };
+    dynamic_rule_selects_in_group(group, member, reports)
+        || (group.members.iter().any(MemberSelectorDto::is_dynamic)
+            && !group.members.iter().any(|sel| sel.as_static_ref().as_ref() == Some(member)))
 }
 
 /// Whether `holder` blocks moving `member` into `target` because `holder` would have to be removed while holding
-/// `member` only through a dynamic selector.
+/// `member` through a dynamic selector.
 pub fn is_blocking_dynamic_holder(
     section: &TargetFailoverOverridesDto,
     holder: &GroupRef,
     target: &GroupRef,
     member: &ChannelMemberRefDto,
+    reports: &[SelectorReportDto],
 ) -> bool {
-    holder != target && !can_keep_shared(section, holder, target) && holds_dynamically(section, holder, member)
+    holder != target && !can_keep_shared(section, holder, target) && holds_dynamically(section, holder, member, reports)
 }
 
 /// Moves `member` from `from` holders into `to`. A holder keeps the reference only when both holder and target are
@@ -354,7 +390,7 @@ pub fn move_member(
     to: &GroupRef,
     member: &ChannelMemberRefDto,
 ) {
-    if from.iter().any(|holder| is_blocking_dynamic_holder(section, holder, to, member)) {
+    if from.iter().any(|holder| is_blocking_dynamic_holder(section, holder, to, member, &[])) {
         return;
     }
     for holder in from {

@@ -2,7 +2,7 @@
 
 use super::{
     candidate_panel::{holders_with_current, Membership},
-    draft::{DraftOp, GroupRef},
+    draft::{dynamic_rule_selects, DraftOp, GroupRef},
     health::{bitrate_label, circuit_label_key, health_class, qos_label, slots_label},
 };
 use crate::{
@@ -14,7 +14,7 @@ use crate::{
 };
 use shared::model::{
     ChannelMemberRefDto, FailoverGroupHealthDto, FailoverGroupMemberDto, MemberHealthDto, MemberSelectorDto,
-    SelectorReportDto, SelectorStatus, TargetFailoverOverridesDto,
+    SelectorReportDto, TargetFailoverOverridesDto,
 };
 use std::{cell::RefCell, collections::HashSet, rc::Rc};
 use yew::prelude::*;
@@ -123,20 +123,8 @@ pub fn is_dynamic_member(
     let Some(manual) = draft.groups.iter().find(|entry| entry.id == *id) else {
         return false;
     };
-    for (idx, selector) in manual.members.iter().enumerate() {
-        if selector.is_dynamic()
-            && reports.iter().any(|report| {
-                report.manual
-                    && report.group == *id
-                    && report.index == idx
-                    && report.status == SelectorStatus::Resolved
-                    && report.matched.contains(member)
-            })
-        {
-            return true;
-        }
-    }
-    !manual.members.iter().any(|selector| selector.as_static_ref().as_ref() == Some(member))
+    dynamic_rule_selects(draft, id, member, reports)
+        || !manual.members.iter().any(|selector| selector.as_static_ref().as_ref() == Some(member))
 }
 
 /// Pairs every visible member with its health entry, when health is known.

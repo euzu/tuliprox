@@ -675,6 +675,7 @@ fn TargetEditor(props: &TargetEditorProps) -> Html {
                 focus={(*candidate_focus).clone()}
                 membership={membership}
                 draft={Rc::new(editor.draft.clone())}
+                selector_reports={selector_reports}
                 excluded={Rc::new(editor.draft.excluded.clone())}
                 read_only={read_only}
                 on_op={on_op}/>
