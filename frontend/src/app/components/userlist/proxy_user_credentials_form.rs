@@ -781,6 +781,14 @@ pub fn ProxyUserCredentialsForm(props: &ProxyUserCredentialsFormProps) -> Html {
         });
     });
 
+    let form_state_private_recordings = form_state.clone();
+    let on_select_private_recordings = Callback::from(move |(_, selections): (String, DropDownSelection)| {
+        let val = parse_tri_state_selection(&selections);
+        update_user_player_features(&form_state_private_recordings, move |f| {
+            f.private_recordings = val;
+        });
+    });
+
     let api_enabled_options = use_memo(
         (form_state.data().player_features.as_ref().and_then(|f| f.api_enabled), translate.clone()),
         |(val, t)| build_tri_state_options(*val, &t.t("LABEL.INHERIT"), &t.t("LABEL.ENABLED"), &t.t("LABEL.DISABLED")),
@@ -818,6 +826,11 @@ pub fn ProxyUserCredentialsForm(props: &ProxyUserCredentialsFormProps) -> Html {
 
     let vesper_sync_options = use_memo(
         (form_state.data().player_features.as_ref().and_then(|f| f.vesper_sync), translate.clone()),
+        |(val, t)| build_tri_state_options(*val, &t.t("LABEL.INHERIT"), &t.t("LABEL.ENABLED"), &t.t("LABEL.DISABLED")),
+    );
+
+    let private_recordings_options = use_memo(
+        (form_state.data().player_features.as_ref().and_then(|f| f.private_recordings), translate.clone()),
         |(val, t)| build_tri_state_options(*val, &t.t("LABEL.INHERIT"), &t.t("LABEL.ENABLED"), &t.t("LABEL.DISABLED")),
     );
 
@@ -1163,6 +1176,21 @@ pub fn ProxyUserCredentialsForm(props: &ProxyUserCredentialsFormProps) -> Html {
                     name: "player_recording",
                     options: user_recording_options.clone(),
                     on_select: on_select_recording.clone(),
+                },
+                &|k| translate.t(k),
+            ) }
+            { render_player_feature_field(
+                translate.t("LABEL.PRIVATE_RECORDINGS"),
+                plan_feature_hint(
+                    plan_features.and_then(|f| f.private_recordings),
+                    user_features.and_then(|f| f.private_recordings),
+                    |v| translate.t(if v { "LABEL.ENABLED" } else { "LABEL.DISABLED" }),
+                ),
+                PlayerFeatureControl::Select {
+                    field_id: "PROXY_USER_CREDENTIALS.PLAYER_PRIVATE_RECORDINGS",
+                    name: "player_private_recordings",
+                    options: private_recordings_options.clone(),
+                    on_select: on_select_private_recordings.clone(),
                 },
                 &|k| translate.t(k),
             ) }
@@ -1520,5 +1548,36 @@ mod tests {
             Some(("enabled".to_string(), false))
         );
         assert_eq!(plan_feature_hint(None, user.player_features.as_ref().and_then(|f| f.vesper_sync), to_label), None);
+    }
+
+    #[test]
+    fn user_player_features_private_recordings_retained_and_plan_hint() {
+        let mut user = ProxyUserCredentialsDto {
+            username: "testuser".to_string(),
+            password: "testpass".to_string(),
+            player_features: Some(PlayerFeaturesDto { private_recordings: Some(false), ..Default::default() }),
+            ..ProxyUserCredentialsDto::default()
+        };
+        assert!(user.prepare().is_ok());
+        assert_eq!(user.player_features.as_ref().and_then(|f| f.private_recordings), Some(false));
+
+        let to_label = |v: bool| String::from(if v { "enabled" } else { "disabled" });
+        let plan_feat = PlayerFeaturesDto { private_recordings: Some(false), ..Default::default() };
+        assert_eq!(
+            plan_feature_hint(plan_feat.private_recordings, None, to_label),
+            Some(("disabled".to_string(), true))
+        );
+        assert_eq!(
+            plan_feature_hint(
+                plan_feat.private_recordings,
+                user.player_features.as_ref().and_then(|f| f.private_recordings),
+                to_label
+            ),
+            Some(("disabled".to_string(), false))
+        );
+        assert_eq!(
+            plan_feature_hint(None, user.player_features.as_ref().and_then(|f| f.private_recordings), to_label),
+            None
+        );
     }
 }

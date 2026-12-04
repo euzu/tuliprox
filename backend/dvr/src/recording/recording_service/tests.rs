@@ -468,5 +468,6 @@ mod http;
 mod lifecycle;
 mod playlist;
 mod policy;
+mod private_recordings;
 mod storage;
 mod transport;

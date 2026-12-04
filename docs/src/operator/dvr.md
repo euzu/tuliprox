@@ -458,16 +458,21 @@ behaviour they cover is asserted portably by the no-clobber tests.
 
 ## 8. Authorization matrix
 
-| Operation                  | Private recording                     | Shared recording                       | Orphan                          |
-|:---------------------------|:--------------------------------------|:---------------------------------------|:--------------------------------|
-| Read / Playback / Download | owner with `recording.read`           | anyone with `recording.read`           | admin only                      |
-| Create private             | user with `recording.create`          | n/a                                    | n/a                             |
-| Create shared              | rejected (admin or `recording.share`) | admin or user with `recording.share`   | n/a                             |
-| Edit / Cancel              | owner + `recording.manage`            | admin or owner with `recording.manage` | n/a                             |
-| Delete                     | owner + `recording.delete`            | admin or owner with `recording.delete` | n/a                             |
-| Manage recurring rule      | owner + `recording.manage`            | admin + `recording.manage`             | admin only                      |
-| `SystemRetentionDelete`    | ownership bypassed; state-gated       | ownership bypassed; state-gated        | ownership bypassed; state-gated |
-| Orphan catalog             | n/a                                   | n/a                                    | n/a                             |
+| Operation                  | Private recording                                                  | Shared recording                       | Orphan                          |
+|:---------------------------|:-------------------------------------------------------------------|:---------------------------------------|:--------------------------------|
+| Read / Playback / Download | owner with `recording.read`                                        | anyone with `recording.read`           | admin only                      |
+| Create private             | user with `recording.create` (and `private_recordings` enabled)    | n/a                                    | n/a                             |
+| Create shared              | rejected (admin or `recording.share`)                              | admin or user with `recording.share`   | n/a                             |
+| Edit / Cancel              | owner + `recording.manage`                                         | admin or owner with `recording.manage` | n/a                             |
+| Delete                     | owner + `recording.delete`                                         | admin or owner with `recording.delete` | n/a                             |
+| Manage recurring rule      | owner + `recording.manage`; enabled needs `private_recordings`     | admin + `recording.manage`             | admin only                      |
+| `SystemRetentionDelete`    | ownership bypassed; state-gated                                    | ownership bypassed; state-gated        | ownership bypassed; state-gated |
+| Orphan catalog             | n/a                                                                | n/a                                    | n/a                             |
+
+For API proxy users, `player_features.private_recordings` defaults to `true`. Setting `private_recordings: false`
+denies creating private recordings and any rule create or edit that leaves an enabled private recurring rule (`403`).
+Existing private recordings remain readable, cancellable, and deletable by their owner. Existing private rules produce
+no new recordings and can still be disabled, switched to shared, or deleted.
 
 Administrators **do not** implicitly receive another regular user's private recording content. The
 private owner is the only non-administrator allowed to read it. Administrative access is read-only
@@ -489,6 +494,12 @@ Playlist proxy users configure DVR capabilities through `player_features.recordi
 | `read`    | `recording.read`                                                             | View visible recordings in the WebSocket snapshot, stream playback, and download media.                   |
 | `private` | `recording.read`, `recording.create`, `recording.manage`, `recording.delete` | Additionally schedule private recordings, edit padding/intervals, cancel, and delete own library entries. |
 | `shared`  | all above + `recording.share`                                                | Additionally create shared recordings accessible to other users with `recording.read`.                    |
+
+The optional `player_features.private_recordings` flag (default `true`) controls private creation independently of the
+level: when set to `false`, the user cannot create private recordings (live or VOD/media) or create or enable private
+recurring rules, even at level `private` or `shared` (so `recording: shared` with `private_recordings: false` grants
+shared recording creation only). Existing private recordings remain readable, cancellable, and deletable by the owner;
+existing private rules can be disabled, switched to shared, or deleted.
 
 Effective permissions for API users (`api:<username>`) are computed dynamically from live configuration on every request and
 WebSocket snapshot dispatch. Updating a user's plan or features takes effect immediately without re-authenticating or issuing new JWTs.

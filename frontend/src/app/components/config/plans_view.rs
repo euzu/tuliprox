@@ -110,16 +110,32 @@ where
     dialog_form.set(form);
 }
 
-fn make_feature_toggle_handler(
+const fn resolve_plan_feature_toggle(checked: bool, default_value: bool) -> Option<bool> {
+    if checked == default_value {
+        None
+    } else {
+        Some(checked)
+    }
+}
+
+fn make_feature_toggle_handler_with_default(
     dialog_form: &UseStateHandle<UserPlanDto>,
+    default_value: bool,
     setter: fn(&mut PlayerFeaturesDto, Option<bool>),
 ) -> Callback<bool> {
     let dialog_form = dialog_form.clone();
     Callback::from(move |checked: bool| {
         update_plan_features(&dialog_form, move |f| {
-            setter(f, if checked { Some(true) } else { None });
+            setter(f, resolve_plan_feature_toggle(checked, default_value));
         });
     })
+}
+
+fn make_feature_toggle_handler(
+    dialog_form: &UseStateHandle<UserPlanDto>,
+    setter: fn(&mut PlayerFeaturesDto, Option<bool>),
+) -> Callback<bool> {
+    make_feature_toggle_handler_with_default(dialog_form, false, setter)
 }
 
 fn make_field_handler<F>(dialog_form: &UseStateHandle<UserPlanDto>, updater: F) -> Callback<String>
@@ -346,6 +362,9 @@ pub fn PlansView() -> Html {
     let handle_plugin_rpc_change = make_feature_toggle_handler(&dialog_form, |f, val| f.plugin_rpc = val);
 
     let handle_vesper_sync_change = make_feature_toggle_handler(&dialog_form, |f, val| f.vesper_sync = val);
+
+    let handle_private_recordings_change =
+        make_feature_toggle_handler_with_default(&dialog_form, true, |f, val| f.private_recordings = val);
 
     let handle_max_free_shared_joins_change = {
         let dialog_form = dialog_form.clone();
@@ -597,6 +616,14 @@ pub fn PlansView() -> Html {
                                 />
                             }
                         }) }
+                        { config_field_child!(translate.t("LABEL.PRIVATE_RECORDINGS"), "USER_PLAN.PRIVATE_RECORDINGS", {
+                            html! {
+                                <ToggleSwitch
+                                    value={dialog_form.player_features.as_ref().and_then(|f| f.private_recordings).unwrap_or(true)}
+                                    on_change={handle_private_recordings_change.clone()}
+                                />
+                            }
+                        }) }
                         <Input
                             name="plan_recording_quota"
                             field_id={Some("USER_PLAN.RECORDING_QUOTA".to_string())}
@@ -823,5 +850,24 @@ mod tests {
         };
         assert!(plan.prepare().is_ok());
         assert_eq!(plan.player_features.unwrap().vesper_sync, Some(true));
+    }
+
+    #[test]
+    fn plan_player_features_private_recordings_retained() {
+        let mut plan = UserPlanDto {
+            name: "plan_private_recordings".to_string(),
+            player_features: Some(PlayerFeaturesDto { private_recordings: Some(false), ..Default::default() }),
+            ..Default::default()
+        };
+        assert!(plan.prepare().is_ok());
+        assert_eq!(plan.player_features.unwrap().private_recordings, Some(false));
+    }
+
+    #[test]
+    fn resolve_plan_feature_toggle_maps_defaults() {
+        assert_eq!(resolve_plan_feature_toggle(true, false), Some(true));
+        assert_eq!(resolve_plan_feature_toggle(false, false), None);
+        assert_eq!(resolve_plan_feature_toggle(false, true), Some(false));
+        assert_eq!(resolve_plan_feature_toggle(true, true), None);
     }
 }

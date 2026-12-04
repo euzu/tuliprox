@@ -318,6 +318,18 @@ impl AppConfig {
         self.api_proxy.load().as_ref().as_ref().and_then(|api_proxy| api_proxy.get_user_credentials(username))
     }
 
+    /// Whether `owner` may own new private recordings and enabled private rules.
+    ///
+    /// Web users are governed by their role permissions alone. An API user additionally needs the
+    /// `private_recordings` player feature, read from the live configuration; an API user who is no
+    /// longer configured is denied.
+    pub fn private_recordings_allowed(&self, owner: &shared::model::UserId) -> bool {
+        let Some(username) = owner.api_username() else {
+            return true;
+        };
+        self.get_user_credentials(&username).is_some_and(|user| user.player_features.private_recordings)
+    }
+
     pub fn live_api_user_recording_quotas(&self) -> HashMap<shared::model::UserId, u64> {
         let mut map = HashMap::new();
         if let Some(api_proxy) = self.api_proxy.load().as_ref() {

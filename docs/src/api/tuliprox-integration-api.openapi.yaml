@@ -279,6 +279,7 @@ paths:
                   - ts
                   - hls
                 recording_enabled: true
+                private_recordings: true
                 plugin_rpc:
                   - plugin: matchday
                     method: get-player-events
@@ -1766,6 +1767,7 @@ paths:
 
         **Requirements & Constraints**:
         - Requires `player_features.recording` set to `private` (for private recordings) or `shared` (for shared recordings).
+        - Private recordings also require `player_features.private_recordings` to be `true` (default).
         - Source channel must belong to the user's target and pass their content filter.
         - Personal storage quota (`recording_quota`) and concurrent recording limits (`max_concurrent_recordings`)
           are verified upon admission.
@@ -2048,6 +2050,7 @@ paths:
 
         **Requirements**:
         - Requires recording level `private` or `shared` (`recording.create` and `recording.manage`).
+        - `visibility: private` requires `player_features.private_recordings` to be `true` (default).
         - `visibility: shared` additionally requires `recording.share`.
         - The owner's rule count must stay below `player_features.max_recording_rules`, otherwise
           `400 recording_rule_limit_exceeded`.
@@ -3270,6 +3273,7 @@ components:
         - share_live_streams
         - source_switch_protocols
         - recording_enabled
+        - private_recordings
       properties:
         source_switch:
           type: boolean
@@ -3363,6 +3367,10 @@ components:
         recording_enabled:
           type: boolean
           description: Whether the DVR subsystem is globally enabled on the server.
+          example: true
+        private_recordings:
+          type: boolean
+          description: Whether private recordings and private recurring rules may be created (`player_features.private_recordings`, default `true`).
           example: true
         plugin_rpc:
           type: array

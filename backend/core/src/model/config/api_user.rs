@@ -110,6 +110,8 @@ pub struct PlayerFeatures {
     pub plugin_rpc: bool,
     pub vesper_sync: bool,
     pub api_enabled: Option<bool>,
+    /// Whether the user may create private recordings and private rules.
+    pub private_recordings: bool,
 }
 
 impl Default for PlayerFeatures {
@@ -128,6 +130,7 @@ impl Default for PlayerFeatures {
             plugin_rpc: false,
             vesper_sync: false,
             api_enabled: None,
+            private_recordings: true,
         }
     }
 }
@@ -326,6 +329,7 @@ fn resolve_player_features(
     let plugin_rpc = pick!(plugin_rpc).unwrap_or(default.plugin_rpc);
     let vesper_sync = pick!(vesper_sync).unwrap_or(default.vesper_sync);
     let api_enabled = pick!(api_enabled);
+    let private_recordings = pick!(private_recordings).unwrap_or(default.private_recordings);
 
     PlayerFeatures {
         source_switch,
@@ -341,6 +345,7 @@ fn resolve_player_features(
         plugin_rpc,
         vesper_sync,
         api_enabled,
+        private_recordings,
     }
 }
 
@@ -644,6 +649,7 @@ mod tests {
                 plugin_rpc: Some(false),
                 vesper_sync: Some(false),
                 api_enabled: None,
+                private_recordings: Some(true),
             }),
             ..Default::default()
         };
@@ -668,6 +674,7 @@ mod tests {
                 plugin_rpc: Some(true),
                 vesper_sync: Some(true),
                 api_enabled: None,
+                private_recordings: Some(true),
             }),
             ..Default::default()
         };
@@ -689,6 +696,7 @@ mod tests {
                 plugin_rpc: true,
                 vesper_sync: true,
                 api_enabled: None,
+                private_recordings: true,
             }
         );
     }
@@ -711,6 +719,7 @@ mod tests {
                 plugin_rpc: Some(true),
                 vesper_sync: Some(true),
                 api_enabled: None,
+                private_recordings: Some(true),
             }),
             ..Default::default()
         };
@@ -742,6 +751,7 @@ mod tests {
                 plugin_rpc: true,
                 vesper_sync: true,
                 api_enabled: None,
+                private_recordings: true,
             }
         );
     }
@@ -777,6 +787,7 @@ mod tests {
                 plugin_rpc: false,
                 vesper_sync: false,
                 api_enabled: None,
+                private_recordings: true,
             }
         );
         assert_eq!(user.player_features, PlayerFeatures::default());
@@ -996,5 +1007,64 @@ mod tests {
             assert_eq!(user.player_features.api_enabled, expected_feature);
             assert_eq!(user.player_api_enabled(), expected_effective);
         }
+    }
+    #[test]
+    fn player_features_private_recordings_defaults_on() {
+        assert!(PlayerFeatures::default().private_recordings);
+
+        let mut user = ProxyUserCredentials::from(&ProxyUserCredentialsDto {
+            username: "u_private_default".to_string(),
+            password: "p".to_string(),
+            ..Default::default()
+        });
+        user.resolve_plan(&HashMap::new());
+        assert!(user.player_features.private_recordings);
+    }
+
+    #[test]
+    fn player_features_private_recordings_inherits_plan_false() {
+        let plan_dto = UserPlanDto {
+            name: "plan_private".to_string(),
+            player_features: Some(PlayerFeaturesDto { private_recordings: Some(false), ..Default::default() }),
+            ..Default::default()
+        };
+        let mut plans = HashMap::new();
+        plans.insert("plan_private".to_string(), Arc::new(UserPlan::from(&plan_dto)));
+
+        let mut inheriting = ProxyUserCredentials::from(&ProxyUserCredentialsDto {
+            username: "u_private_inherit".to_string(),
+            password: "p".to_string(),
+            plan: Some("plan_private".to_string()),
+            ..Default::default()
+        });
+        inheriting.resolve_plan(&plans);
+        assert!(!inheriting.player_features.private_recordings);
+
+        let mut overriding = ProxyUserCredentials::from(&ProxyUserCredentialsDto {
+            username: "u_private_override".to_string(),
+            password: "p".to_string(),
+            plan: Some("plan_private".to_string()),
+            player_features: Some(PlayerFeaturesDto { private_recordings: Some(true), ..Default::default() }),
+            ..Default::default()
+        });
+        overriding.resolve_plan(&plans);
+        assert!(overriding.player_features.private_recordings, "user true overrides plan false");
+    }
+
+    #[test]
+    fn player_features_private_recordings_user_false_overrides_unset_plan() {
+        let plan_dto = UserPlanDto { name: "plan_private_unset".to_string(), ..Default::default() };
+        let mut plans = HashMap::new();
+        plans.insert("plan_private_unset".to_string(), Arc::new(UserPlan::from(&plan_dto)));
+
+        let mut user = ProxyUserCredentials::from(&ProxyUserCredentialsDto {
+            username: "u_private_denied".to_string(),
+            password: "p".to_string(),
+            plan: Some("plan_private_unset".to_string()),
+            player_features: Some(PlayerFeaturesDto { private_recordings: Some(false), ..Default::default() }),
+            ..Default::default()
+        });
+        user.resolve_plan(&plans);
+        assert!(!user.player_features.private_recordings, "user false overrides an unset plan");
     }
 }

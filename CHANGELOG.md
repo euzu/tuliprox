@@ -233,6 +233,15 @@
 
 ## 🌟 New Features
 
+- **Shared-only DVR via `player_features.private_recordings`.** Added the optional boolean `player_features.private_recordings`
+  (default `true`, configurable on plans and proxy users with field-by-field user override, exposed in
+  `GET /api/v1/me/capabilities` as `private_recordings`, and editable in the Web UI plan and user forms). Setting
+  `private_recordings: false` with `recording: shared` lets an operator grant shared recording creation without
+  allowing private recordings or enabled private recurring rules (`403` on a private create and on a rule create or edit
+  that leaves an enabled private rule; existing private rules produce no new recordings). Existing private recordings
+  remain readable, cancellable and deletable by their owner; existing private rules can still be disabled, switched to
+  shared or deleted.
+
 - **Failover groups: manual mode, member selectors and shared groups (#1021).** `failover_groups.mode: manual` (global
   or per target) switches automatic grouping off, so only groups from the failover files and DSL/plugin-forced groups
   are created. Manual group `members` and correction `order` accept selectors (`name`, `title`, `name_regex`,

@@ -765,7 +765,8 @@
       "PLAYER_WATCH_PROGRESS": "Permite al reproductor guardar y reanudar la posición de reproducción de películas y episodios.\n\nHeredar = usar el valor del plan; sin plan se aplica el valor predeterminado integrado.",
       "PLAYER_EVENT_STREAM": "Permite el flujo de eventos personal (WebSocket) que informa al reproductor de cambios en streams, failover y grabaciones.\n\nHeredar = usar el valor del plan; sin plan se aplica el valor predeterminado integrado.",
       "PLAYER_PLUGIN_RPC": "Permite al reproductor llamar a las funciones de plugin ofrecidas a los reproductores (por ejemplo, eventos deportivos con sus canales).\n\nHeredar = usar el valor del plan; sin plan se aplica el valor predeterminado integrado.",
-      "PLAYER_VESPER_SYNC": "Permite al reproductor almacenar y sincronizar entre dispositivos los datos de sincronización de VesperTV cifrados de extremo a extremo.\n\nHeredar = usar el valor del plan; sin plan se aplica el valor predeterminado integrado."
+      "PLAYER_VESPER_SYNC": "Permite al reproductor almacenar y sincronizar entre dispositivos los datos de sincronización de VesperTV cifrados de extremo a extremo.\n\nHeredar = usar el valor del plan; sin plan se aplica el valor predeterminado integrado.",
+      "PLAYER_PRIVATE_RECORDINGS": "Permite al reproductor crear grabaciones privadas y reglas recurrentes privadas (predeterminado: activado). Con `false` y nivel de grabación `shared`, solo se pueden crear grabaciones compartidas; las grabaciones privadas existentes siguen pudiendo leerse, cancelarse y eliminarse.\n\nHeredar = usar el valor del plan; sin plan se aplica el valor predeterminado integrado."
     },
     "USER_PLAN": {
       "NAME": "Nombre de plan único. Los usuarios lo referencian mediante su campo Plan para heredar esta configuración.",
@@ -787,7 +788,8 @@
       "WATCH_PROGRESS": "Permite al reproductor guardar y reanudar la posición de reproducción de películas y episodios.\n\nLos usuarios de este plan sin valor propio heredan este ajuste.",
       "EVENT_STREAM": "Permite el flujo de eventos personal (WebSocket) que informa al reproductor de cambios en streams, failover y grabaciones.\n\nLos usuarios de este plan sin valor propio heredan este ajuste.",
       "PLUGIN_RPC": "Permite al reproductor llamar a funciones de plugins ofrecidas a los reproductores de este plan.\n\nLos usuarios de este plan sin valor propio heredan este ajuste.",
-      "VESPER_SYNC": "Permite al reproductor almacenar y sincronizar entre dispositivos los datos de sincronización de VesperTV cifrados de extremo a extremo.\n\nLos usuarios de este plan sin valor propio heredan este ajuste."
+      "VESPER_SYNC": "Permite al reproductor almacenar y sincronizar entre dispositivos los datos de sincronización de VesperTV cifrados de extremo a extremo.\n\nLos usuarios de este plan sin valor propio heredan este ajuste.",
+      "PRIVATE_RECORDINGS": "Permite al reproductor crear grabaciones privadas y reglas recurrentes privadas (predeterminado: activado). Con `false` y nivel de grabación `shared`, solo se pueden crear grabaciones compartidas; las grabaciones privadas existentes siguen pudiendo leerse, cancelarse y eliminarse.\n\nLos usuarios de este plan sin valor propio heredan este ajuste."
     },
     "RATE_LIMIT_CONFIG": {
       "BURST_SIZE": "Define el número inicial de conexiones disponibles antes de que se aplique la limitación (p. ej. 10).",
@@ -1942,6 +1944,7 @@
     "EVENT_STREAM": "Flujo de eventos",
     "PLUGIN_RPC": "Funciones de plugins",
     "VESPER_SYNC": "Sincronización Vesper",
+    "PRIVATE_RECORDINGS": "Grabaciones privadas",
     "PLAYER_RECORDING_QUOTA": "Cuota de grabación",
     "INHERIT": "Heredar del plan",
     "PLAYER_RECORDING_NONE": "Ninguno",

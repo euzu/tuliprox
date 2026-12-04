@@ -38,6 +38,10 @@ pub struct PlayerCapabilitiesDto {
     pub share_live_streams: bool,
     pub source_switch_protocols: Vec<String>,
     pub recording_enabled: bool,
+    /// `false` when the user may not create private recordings or private rules; existing private
+    /// recordings stay readable and can still be cancelled and deleted by their owner.
+    #[serde(default = "crate::defaults::default_as_true")]
+    pub private_recordings: bool,
     /// Every callable player plugin method; empty when the `plugin_rpc` feature is
     /// off, no plugin is loaded or the plugins host is disabled.
     #[serde(default)]
@@ -72,6 +76,7 @@ mod tests {
             share_live_streams: true,
             source_switch_protocols: vec!["ts".to_string(), "hls".to_string()],
             recording_enabled: true,
+            private_recordings: false,
             plugin_rpc: vec![PluginRpcCapabilityDto {
                 plugin: "matchday".to_string(),
                 method: "get-player-events".to_string(),
@@ -85,6 +90,7 @@ mod tests {
         assert!(json.contains("\"plugin_rpc\":[{\"plugin\":\"matchday\",\"method\":\"get-player-events\"}]"));
         assert!(json.contains("\"vesper_sync\":true"));
         assert!(json.contains("\"vesper_sync_path\":\"/api/v1/me/vesper-sync\""));
+        assert!(json.contains("\"private_recordings\":false"));
         let deserialized: PlayerCapabilitiesDto = serde_json::from_str(&json).expect("deserialize should succeed");
         assert_eq!(dto, deserialized);
 
@@ -120,5 +126,6 @@ mod tests {
         let dto: PlayerCapabilitiesDto = serde_json::from_str(legacy_json).expect("legacy payload should deserialize");
         assert!(!dto.vesper_sync);
         assert_eq!(dto.vesper_sync_path, None);
+        assert!(dto.private_recordings, "missing private_recordings defaults to true");
     }
 }

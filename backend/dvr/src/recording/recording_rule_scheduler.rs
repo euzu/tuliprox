@@ -236,6 +236,13 @@ fn resolve_candidate_api_user<E: EventSink + Clone + 'static>(
         );
         return None;
     }
+    if candidate.rule_visibility == RuleVisibility::Private && !user.player_features.private_recordings {
+        debug!(
+            "Skipping rule materialization for {}: private recordings are disabled for this user",
+            candidate.rule_owner_id
+        );
+        return None;
+    }
     if !ctx.app_config.sources.load().target_ref_is(&target, &candidate.source.target_id) {
         debug!(
             "Skipping rule materialization for {}: rule target {} is no longer user target",
@@ -713,6 +720,49 @@ mod tests {
 
         let tasks = reconcilable_tasks(&ctx).await;
         assert_eq!(tasks.len(), 0, "downgraded API user rule must not materialize");
+    }
+
+    #[tokio::test]
+    async fn scheduler_skips_private_rule_when_private_recordings_disabled() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = RecordingRuleRepository::new(dir.path());
+        let now = chrono::Utc::now();
+
+        let mut private_rule = upcoming_weekly_rule(UserId::api("alice"), now);
+        private_rule.id = "r-private-off".into();
+        repo.create(private_rule).await.expect("save private rule");
+        let mut shared_rule = upcoming_weekly_rule(UserId::api("alice"), now);
+        shared_rule.id = "r-shared-on".into();
+        shared_rule.visibility = RuleVisibility::Shared;
+        repo.create(shared_rule).await.expect("save shared rule");
+
+        let api_proxy_dto = shared::model::ApiProxyConfigDto {
+            user: vec![shared::model::TargetUserDto {
+                target: "tgt".to_string(),
+                credentials: vec![shared::model::ProxyUserCredentialsDto {
+                    username: "alice".to_string(),
+                    password: "pass".to_string(),
+                    ui_enabled: true,
+                    player_features: Some(shared::model::PlayerFeaturesDto {
+                        recording: Some(shared::model::PlayerRecordingLevel::Shared),
+                        private_recordings: Some(false),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }],
+            }],
+            ..Default::default()
+        };
+
+        let ctx = test_ctx(dir.path(), &api_proxy_dto);
+        assert!(materialize_due_rules_at(&ctx, now.timestamp()).await.is_ok());
+
+        let tasks = reconcilable_tasks(&ctx).await;
+        assert_eq!(tasks.len(), 1, "only the shared rule should materialize");
+        let scheduled = ctx.recordings.scheduled.read().await;
+        assert_eq!(scheduled.len(), 1);
+        assert_eq!(scheduled[0].recording.visibility, RecordingVisibility::Shared);
+        assert_eq!(scheduled[0].recording.provenance.rule_id.as_deref(), Some("r-shared-on"));
     }
 
     #[tokio::test]

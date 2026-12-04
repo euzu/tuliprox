@@ -195,8 +195,9 @@ user:
 ```
 
 `player_features` is resolved field by field: an explicit user value wins, an unset user value inherits from the
-referenced plan, and an unset plan value uses the built-in default (`false` for the booleans, `none` for `recording`,
-`1` for `max_free_shared_joins`, `10` for `max_recording_rules`). Setting a numeric field to `0` is rejected while the configuration loads.
+referenced plan, and an unset plan value uses the built-in default (`false` for the booleans except
+`private_recordings`, which defaults to `true`; `none` for `recording`; `1` for `max_free_shared_joins`; `10` for
+`max_recording_rules`). Setting a numeric field to `0` is rejected while the configuration loads.
 
 ### Endpoint map
 
@@ -421,6 +422,7 @@ curl -s "$BASE_URL/api/v1/me/capabilities" -H "Authorization: Bearer $TOKEN" | j
   "share_live_streams": true,
   "source_switch_protocols": ["ts", "hls"],
   "recording_enabled": true,
+  "private_recordings": true,
   "plugin_rpc": [{ "plugin": "matchday", "method": "get-player-events" }]
 }
 ```
@@ -448,6 +450,7 @@ curl -s "$BASE_URL/api/v1/me/capabilities" -H "Authorization: Bearer $TOKEN" | j
 | `share_live_streams`        | bool                             | Live streams of this target are currently shared by the server                                |
 | `source_switch_protocols`   | string array                     | Protocols that support a switch; currently always `["ts", "hls"]`                             |
 | `recording_enabled`         | bool                             | The DVR is enabled globally (`video.recording.enabled`)                                       |
+| `private_recordings`        | bool                             | Private recordings and private rules allowed (default `true`)                                 |
 | `plugin_rpc`                | array of `{plugin, method}`      | Callable player plugin functions; empty when `plugin_rpc` is off or Live is denied            |
 
 Branch on the values rather than on assumptions:
@@ -460,6 +463,7 @@ showJoinable = caps.joinable_streams;
 
 const dvrVisible = caps.recording_enabled && caps.recording !== "none";
 const canCreate = caps.effective_permissions.includes("recording.create");
+const canCreatePrivate = canCreate && caps.private_recordings;
 const canShare = caps.effective_permissions.includes("recording.share");
 const canUseRules = dvrVisible && caps.max_recording_rules !== undefined;
 
@@ -949,6 +953,12 @@ Each level includes the previous one. `none` makes `/me/capabilities` report `re
 `effective_permissions: []`, and the WebSocket answers with error code `recording_forbidden`
 (`{"RecordingWsError": {"code": "recording_forbidden"}}`).
 
+`player_features.private_recordings` (default `true`) controls private creation separately: when `false`, creating
+private recordings (live or VOD/media) and any rule create or edit that leaves an enabled private recurring rule are
+denied (`403`, rule error code `recording_rule_private_not_allowed`), even at level `private` or `shared` (so `recording: shared`
+with `private_recordings: false` allows shared creation only). Existing private recordings stay readable, cancellable,
+and deletable by their owner; existing private rules can be disabled, switched to shared, or deleted.
+
 #### Quota and concurrency
 
 Two independent limits apply when a recording is admitted:
@@ -1422,12 +1432,12 @@ The weekly body is `{"kind":"weekly_timeslot","weekday":3,"local_start_time":"20
 
 Rules are limited per user by `player_features.max_recording_rules` (default `10`, counting private and shared rules).
 The N+1st create answers `400 recording_rule_limit_exceeded`. Only users with recording level `private` or `shared`
-can create rules at all.
+can create rules at all; creating or updating a `private` rule also requires `player_features.private_recordings: true`.
 
 The scheduler re-checks the owner before each materialization: a disabled, banned, pending, or expired account, a
-recording level below `private`, or a rule whose target is no longer the user's target is skipped silently. The rule
-stays stored and resumes when the user is active again. Deleting a playlist user removes every rule they own, together
-with their watch progress.
+recording level below `private`, `private_recordings: false` on a `private` rule, or a rule whose target is no longer
+the user's target produces no new recordings. The rule stays stored and resumes when the user is active again. Deleting
+a playlist user removes every rule they own, together with their watch progress.
 
 #### Edit a rule
 
@@ -1466,6 +1476,7 @@ occurrences and removes the rule. A missing parameter answers `400 recording_rul
 | `400`  | `recording_rule_new_episode_unsupported` | `new_episode` body is not implemented              |
 | `403`  | `recording_forbidden`                    | Recording level `none` or no `recording.manage`    |
 | `403`  | `recording_rule_not_owner`               | The rule belongs to another user                   |
+| `403`  | `recording_rule_private_not_allowed`     | Enabled private rule, `private_recordings` off     |
 | `403`  | `recording_shared_not_administrator`     | Shared visibility without `recording.share`        |
 | `404`  | `recording_rule_unknown`                 | Rule id does not exist                             |
 | `500`  | `recording_persistence_failed`           | Rule store could not be written                    |
@@ -2306,6 +2317,7 @@ Bearer `401`/`403` semantics of this API.
 | `403`  | `recording_forbidden` / `recording_missing_permission` | No DVR permission for this action                                            | Hide the action                          |
 | `403`  | `recording_shared_not_administrator`                   | Shared visibility without `recording.share`                                  | Offer `private` instead                  |
 | `403`  | `recording_rule_not_owner`                             | The rule belongs to another user                                             | Hide the action                          |
+| `403`  | `recording_rule_private_not_allowed`                   | Enabled private rule while `private_recordings` is off                       | Offer `shared` instead                   |
 | `404`  | empty or `stream not found` / `channel_not_found`      | Unknown, foreign, filtered, not a group, or unknown/expired Vesper sync      | Refresh lists                            |
 | `404`  | `{"error":"recording_not_found"}`                      | Unknown recording id                                                         | Re-read the snapshot                     |
 | `404`  | `{"error":"recording_rule_unknown"}`                   | Unknown recording rule id                                                    | Re-read the rule list                    |
