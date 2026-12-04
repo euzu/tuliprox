@@ -1087,7 +1087,7 @@ several of these routes as tools for AI assistants; see the [MCP operator refere
 ### System and diagnostics
 
 | Method | Path                                          | Purpose                                                                                                                     |
-|--------|-----------------------------------------------|-----------------------------------------------------------------------------------------------------------------------------|
+| ------ | --------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
 | `GET`  | `/healthcheck`                                | Liveness probe — 200 while the process is running. Used by Docker via the `--healthcheck` CLI flag.                         |
 | `GET`  | `/ready`                                      | Readiness probe — 200 when at least one input group has spare connection capacity; 503 when every input group is exhausted. |
 | `GET`  | `/api/v1/status`                              | Server status, version, active users, provider connections, cache state                                                     |
@@ -1098,7 +1098,7 @@ several of these routes as tools for AI assistants; see the [MCP operator refere
 | `GET`  | `/api/v1/stream-history/summary`              | Aggregated stream history summary                                                                                           |
 | `GET`  | `/api/v1/qos-snapshots`                       | List QoS snapshots                                                                                                          |
 | `GET`  | `/api/v1/qos-snapshots/{stream_identity_key}` | QoS detail for one stream                                                                                                   |
-| `GET`  | `/api/v1/geoip/update`                        | Queue a GeoIP DB update (`geoip_update` job) and answer when it finished                                                     |
+| `GET`  | `/api/v1/geoip/update`                        | Queue a GeoIP DB update (`geoip_update` job) and answer when it finished                                                    |
 
 ### Maintenance mode
 
@@ -1196,27 +1196,27 @@ form's scheduled interval, never as a hard block.
 
 ### Playlist and web-player helpers
 
-| Method | Path                                                      | Purpose                                                                                             |
-|--------|-----------------------------------------------------------|-----------------------------------------------------------------------------------------------------|
-| `POST` | `/api/v1/playlist/live`                                   | Query live playlist content for the Web UI, including Stalker inputs                                |
-| `POST` | `/api/v1/playlist/vod`                                    | Query VOD playlist content                                                                          |
-| `POST` | `/api/v1/playlist/series`                                 | Query series playlist content                                                                       |
-| `POST` | `/api/v1/playlist/resolve_url`                            | Resolve provider-backed stream URLs                                                                 |
-| `POST` | `/api/v1/playlist/update`                                 | Queue a target update; `409` when the queue is full, `429` when your share is used ([Job Queue](configuration/jobs.md)) |
-| `GET`  | `/api/v1/jobs`                                            | Job queues: waiting and running jobs, history and metrics (`playlist.read`)                          |
-| `DELETE` | `/api/v1/jobs/{lane}/{id}`                              | Cancel a waiting or running job (`playlist.write`)                                                  |
-| `POST` | `/api/v1/jobs/{lane}/{id}/promote`                        | Move a waiting job to the front (`playlist.write`)                                                  |
-| `POST` | `/api/v1/playlist/epg`                                    | Query EPG data for the Web UI                                                                       |
-| `GET`  | `/api/v1/playlist/sources`                                | Targets and inputs whose stored playlists can be inspected, with EPG availability (`playlist.read`) |
-| `GET`  | `/api/v1/playlist/items`                                  | Paged, filtered stored records of one target or input (`playlist.read`)                             |
-| `GET`  | `/api/v1/playlist/epg/channels`                           | Paged EPG channels of a target with issue filters (`playlist.read`)                                 |
-| `GET`  | `/api/v1/playlist/epg/channel`                            | Programmes of one EPG channel of a target (`playlist.read`)                                         |
-| `GET`  | `/api/v1/playlist/analytics`                              | Target content and EPG analytics with next scheduled runs (`playlist.read`)                         |
-| `GET`  | `/api/v1/playlist/analytics/{target_id}/unmapped.csv`     | Export unmapped live channels for a target as CSV (`playlist.read`)                                 |
-| `POST` | `/api/v1/playlist/series_info/{virtual_id}/{provider_id}` | Series metadata lookup                                                                              |
-| `POST` | `/api/v1/playlist/series/episode/{virtual_id}`            | Episode item lookup                                                                                 |
-| `POST` | `/api/v1/playlist/filter/preview`                         | Dry-run a filter DSL expression against a target's stored playlist                                  |
-| `GET`  | `/api/v1/playlist/resource/{resource}`                    | Public resource access for playlist-related assets                                                  |
+| Method   | Path                                                      | Purpose                                                                                                                 |
+| -------- | --------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------- |
+| `POST`   | `/api/v1/playlist/live`                                   | Query live playlist content for the Web UI, including Stalker inputs                                                    |
+| `POST`   | `/api/v1/playlist/vod`                                    | Query VOD playlist content                                                                                              |
+| `POST`   | `/api/v1/playlist/series`                                 | Query series playlist content                                                                                           |
+| `POST`   | `/api/v1/playlist/resolve_url`                            | Resolve provider-backed stream URLs                                                                                     |
+| `POST`   | `/api/v1/playlist/update`                                 | Queue a target update; `409` when the queue is full, `429` when your share is used ([Job Queue](configuration/jobs.md)) |
+| `GET`    | `/api/v1/jobs`                                            | Job queues: waiting and running jobs, history and metrics (`playlist.read`)                                             |
+| `DELETE` | `/api/v1/jobs/{lane}/{id}`                                | Cancel a waiting or running job (`playlist.write`)                                                                      |
+| `POST`   | `/api/v1/jobs/{lane}/{id}/promote`                        | Move a waiting job to the front (`playlist.write`)                                                                      |
+| `POST`   | `/api/v1/playlist/epg`                                    | Query EPG data for the Web UI                                                                                           |
+| `GET`    | `/api/v1/playlist/sources`                                | Targets and inputs whose stored playlists can be inspected, with EPG availability (`playlist.read`)                     |
+| `GET`    | `/api/v1/playlist/items`                                  | Paged, filtered stored records of one target or input (`playlist.read`)                                                 |
+| `GET`    | `/api/v1/playlist/epg/channels`                           | Paged EPG channels of a target with issue filters (`playlist.read`)                                                     |
+| `GET`    | `/api/v1/playlist/epg/channel`                            | Programmes of one EPG channel of a target (`playlist.read`)                                                             |
+| `GET`    | `/api/v1/playlist/analytics`                              | Target content and EPG analytics with next scheduled runs (`playlist.read`)                                             |
+| `GET`    | `/api/v1/playlist/analytics/{target_id}/unmapped.csv`     | Export unmapped live channels for a target as CSV (`playlist.read`)                                                     |
+| `POST`   | `/api/v1/playlist/series_info/{virtual_id}/{provider_id}` | Series metadata lookup                                                                                                  |
+| `POST`   | `/api/v1/playlist/series/episode/{virtual_id}`            | Episode item lookup                                                                                                     |
+| `POST`   | `/api/v1/playlist/filter/preview`                         | Dry-run a filter DSL expression against a target's stored playlist                                                      |
+| `GET`    | `/api/v1/playlist/resource/{resource}`                    | Public resource access for playlist-related assets                                                                      |
 
 ### Media-server inputs
 
@@ -1420,11 +1420,11 @@ recurring recording rule they own.
 
 ### Library
 
-| Method | Path                               | Purpose                    |
-|--------|------------------------------------|----------------------------|
-| `GET`  | `/api/v1/library/status`           | Local library status       |
+| Method | Path                               | Purpose                                                        |
+| ------ | ---------------------------------- | -------------------------------------------------------------- |
+| `GET`  | `/api/v1/library/status`           | Local library status                                           |
 | `POST` | `/api/v1/library/scan`             | Queue a library scan (`library_scan` job); `202` with `job_id` |
-| `GET`  | `/api/v1/library/thumbnail/{uuid}` | Read a generated thumbnail |
+| `GET`  | `/api/v1/library/thumbnail/{uuid}` | Read a generated thumbnail                                     |
 
 ### RBAC management
 
