@@ -11,10 +11,10 @@ use shared::{
     model::{
         ClusterFlags, ConfigInputAliasDto, ConfigInputDto, ConfigInputOptionsDto, ConfigInputStagedDto,
         ContainerExtensionSamplingDto, EpgConfigDto, EpgSourceTypeDto, FlussonicHlsCatchup, InputFetchMethod,
-        ProviderPoolStrategy,
         InputPersistence, InputType, MediaServerCatalogConfigDto, MediaServerInputConfigDto,
-        MediaServerLibrarySelector, PluginHook, PluginHost, ProviderAccountIdentity, StagedInputType, StalkerAuthMode,
-        StalkerDeviceProfileDto, StalkerEndpointPreference, StalkerInputConfigDto, StalkerMagPreset,
+        MediaServerLibrarySelector, PluginHook, PluginHost, ProviderAccountIdentity, ProviderPoolStrategy,
+        StagedInputType, StalkerAuthMode, StalkerDeviceProfileDto, StalkerEndpointPreference, StalkerInputConfigDto,
+        StalkerMagPreset,
     },
     utils::{
         get_credentials_from_url, get_credentials_from_url_str, is_non_blank_optional_string,
@@ -1137,6 +1137,7 @@ impl ConfigInput {
     /// Every account of this input (root first, then aliases), with its effective enabled state.
     pub fn account_slots(&self) -> impl Iterator<Item = shared::model::InputAccountSlotDto<'_>> {
         let input_enabled = self.enabled;
+        let root_account_enabled = !self.account_disabled;
         let root = shared::model::InputAccountSlotDto {
             id: self.id,
             name: &self.name,
@@ -1146,7 +1147,9 @@ impl ConfigInput {
             priority: self.priority,
             max_connections: self.max_connections,
             exp_date: self.exp_date,
-            enabled: input_enabled && !self.account_disabled,
+            account_enabled: root_account_enabled,
+            input_enabled,
+            enabled: input_enabled && root_account_enabled,
             is_root: true,
         };
         let aliases = self.aliases.iter().flatten().map(move |alias| shared::model::InputAccountSlotDto {
@@ -1158,6 +1161,8 @@ impl ConfigInput {
             priority: alias.priority,
             max_connections: alias.max_connections,
             exp_date: alias.exp_date,
+            account_enabled: alias.enabled,
+            input_enabled,
             enabled: input_enabled && alias.enabled,
             is_root: false,
         });
@@ -1171,14 +1176,15 @@ impl ConfigInput {
     /// Accounts usable for playlist downloads, in the order they are tried: the root unless it is excluded or
     /// expired, then every enabled alias that has not expired.
     pub fn playlist_accounts(&self) -> impl Iterator<Item = Cow<'_, ConfigInput>> {
-        let root = (!self.account_disabled && !is_input_expired(self.exp_date)).then_some(Cow::Borrowed(self));
-        let aliases = self
-            .aliases
-            .iter()
-            .flatten()
-            .filter(|alias| alias.enabled && !is_input_expired(alias.exp_date))
-            .map(|alias| Cow::Owned(self.as_input(alias)));
-        root.into_iter().chain(aliases)
+        self.account_slots().filter(|slot| slot.account_enabled && !is_input_expired(slot.exp_date)).filter_map(
+            |slot| {
+                if slot.is_root {
+                    Some(Cow::Borrowed(self))
+                } else {
+                    self.alias_by_name(slot.name).map(|alias| Cow::Owned(self.as_input(alias)))
+                }
+            },
+        )
     }
 
     /// The alias with the given name, enabled or not.
@@ -2126,6 +2132,33 @@ mod tests {
         input.account_disabled = true;
         input.aliases = Some(vec![alias(1, "disabled", false)]);
         assert!(input.playlist_account().is_none());
+    }
+
+    #[test]
+    fn playlist_accounts_follow_each_account_flag_not_the_input_flag() {
+        let alias = ConfigInputAlias {
+            id: 2,
+            name: "alias".into(),
+            url: "http://alias.example.com/playlist.m3u".to_string(),
+            username: None,
+            password: None,
+            priority: 0,
+            max_connections: 0,
+            exp_date: None,
+            enabled: true,
+            stalker: None,
+        };
+        let input = ConfigInput {
+            name: "root".into(),
+            input_type: InputType::M3u,
+            url: "http://example.com/playlist.m3u".to_string(),
+            enabled: false,
+            aliases: Some(vec![alias]),
+            ..Default::default()
+        };
+        // Pinned behavior: a disabled input does not hide its own accounts from playlist downloads.
+        let names: Vec<_> = input.playlist_accounts().map(|account| account.name.to_string()).collect();
+        assert_eq!(names, vec!["root", "alias"]);
     }
 
     #[test]
