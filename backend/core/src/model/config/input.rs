@@ -1097,7 +1097,7 @@ impl ConfigInput {
             method: self.method,
             staged_type: self.staged_type,
             staged: None,
-            exp_date: None,
+            exp_date: alias.exp_date,
             t_batch_url: None,
             inline_batch: false,
             panel_api: self.panel_api.clone(),
@@ -1118,6 +1118,36 @@ impl ConfigInput {
 
     pub fn account_identity(&self) -> ProviderAccountIdentity {
         ProviderAccountIdentity::new(&self.url, self.username.as_deref(), self.password.as_deref())
+    }
+
+    /// Every account of this input (root first, then aliases), with its effective enabled state.
+    pub fn account_slots(&self) -> impl Iterator<Item = shared::model::InputAccountSlotDto<'_>> {
+        let input_enabled = self.enabled;
+        let root = shared::model::InputAccountSlotDto {
+            id: self.id,
+            name: &self.name,
+            url: &self.url,
+            username: self.username.as_deref(),
+            password: self.password.as_deref(),
+            priority: self.priority,
+            max_connections: self.max_connections,
+            exp_date: self.exp_date,
+            enabled: input_enabled && !self.account_disabled,
+            is_root: true,
+        };
+        let aliases = self.aliases.iter().flatten().map(move |alias| shared::model::InputAccountSlotDto {
+            id: alias.id,
+            name: &alias.name,
+            url: &alias.url,
+            username: alias.username.as_deref(),
+            password: alias.password.as_deref(),
+            priority: alias.priority,
+            max_connections: alias.max_connections,
+            exp_date: alias.exp_date,
+            enabled: input_enabled && alias.enabled,
+            is_root: false,
+        });
+        std::iter::once(root).chain(aliases)
     }
 
     /// Account used for playlist downloads: the root, or the first usable alias
@@ -2014,6 +2044,43 @@ mod tests {
 
         let err = input.prepare(&[]).unwrap_err();
         assert!(err.to_string().contains("Malformed provider URL"));
+    }
+
+    #[test]
+    fn alias_input_keeps_its_own_expiry_and_slots_list_root_first() {
+        let alias = ConfigInputAlias {
+            id: 7,
+            name: "alias".into(),
+            url: "http://alias.example.com/playlist.m3u".to_string(),
+            username: Some("u".to_string()),
+            password: Some("p".to_string()),
+            priority: 3,
+            max_connections: 2,
+            exp_date: Some(4_102_444_800),
+            enabled: true,
+            stalker: None,
+        };
+        let input = ConfigInput {
+            id: 1,
+            name: "root".into(),
+            input_type: InputType::M3u,
+            url: "http://example.com/playlist.m3u".to_string(),
+            enabled: true,
+            exp_date: Some(1),
+            aliases: Some(vec![alias.clone()]),
+            ..Default::default()
+        };
+
+        let as_alias = input.as_input(&alias);
+        assert_eq!(as_alias.exp_date, Some(4_102_444_800), "alias expiry must not be dropped");
+        assert!(!as_alias.account_disabled);
+
+        let slots: Vec<_> = input.account_slots().collect();
+        assert_eq!(slots.len(), 2);
+        assert!(slots[0].is_root);
+        assert_eq!(slots[1].name.as_ref(), "alias");
+        assert!(!slots[1].is_root && slots[1].enabled);
+        assert_eq!(slots[1].exp_date, Some(4_102_444_800));
     }
 
     #[test]
