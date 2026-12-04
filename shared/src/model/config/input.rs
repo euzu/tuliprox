@@ -233,7 +233,7 @@ pub use kind::{
 };
 pub use options::{
     default_flussonic_hls_catchup_max_duration_secs, ConfigInputOptionsDto, ContainerExtensionSamplingDto,
-    FlussonicHlsCatchup, DEFAULT_CONTAINER_EXTENSION_SAMPLING_MAX_CALLS,
+    FlussonicHlsCatchup, ProviderPoolStrategy, DEFAULT_CONTAINER_EXTENSION_SAMPLING_MAX_CALLS,
     DEFAULT_CONTAINER_EXTENSION_SAMPLING_MIN_INTERVAL_SECS, DEFAULT_CONTAINER_EXTENSION_SAMPLING_STOP_AFTER_REFUSALS,
     MAX_CONTAINER_EXTENSION_SAMPLING_CALLS,
 };
