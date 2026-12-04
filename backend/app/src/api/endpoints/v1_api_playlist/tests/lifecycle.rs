@@ -14,8 +14,8 @@ use tokio::sync::mpsc;
 pub(in crate::api::endpoints::v1_api_playlist::tests) fn manual_update_request(
     input_id: u16,
     policy: InputRefreshPolicy,
-) -> crate::api::model::ManualPlaylistUpdateRequest {
-    crate::api::model::ManualPlaylistUpdateRequest {
+) -> crate::api::model::PlaylistUpdateJob {
+    crate::api::model::PlaylistUpdateJob {
         run_id: PlaylistUpdateRunId::generate(),
         targets: Arc::new(crate::model::ProcessTargets {
             enabled: true,
@@ -29,6 +29,8 @@ pub(in crate::api::endpoints::v1_api_playlist::tests) fn manual_update_request(
         }),
         expected_scope: None,
         replace_target_contents: false,
+        pre_processed_inputs: None,
+        resolve_on_start: None,
     }
 }
 

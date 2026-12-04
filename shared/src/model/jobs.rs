@@ -1,0 +1,462 @@
+//! Wire types of the background job queue.
+//!
+//! A *lane* is one named queue (`playlist_update` today). Every lane reports the
+//! same shapes, so the Web UI, the REST API, MCP and plugins read any lane the
+//! same way: [`JobDto`] for one job, [`JobLaneDto`] for a lane's queue, running
+//! jobs, history and metrics, and [`JobEventDto`] for a change pushed over the
+//! event bus.
+
+use crate::model::Permission;
+use serde::{Deserialize, Serialize};
+
+/// Name of the playlist update lane.
+pub const JOB_LANE_PLAYLIST_UPDATE: &str = "playlist_update";
+
+/// The permission that lets a caller see a lane's jobs.
+///
+/// A lane's jobs describe the work of the feature behind it, so seeing them is
+/// the same question as seeing that feature. Unknown lanes fall back to the
+/// system-wide read.
+#[must_use]
+pub fn job_lane_read_permission(lane: &str) -> Permission {
+    match lane {
+        JOB_LANE_PLAYLIST_UPDATE => Permission::PlaylistRead,
+        _ => Permission::SystemRead,
+    }
+}
+
+/// The permission that lets a caller cancel or reorder a lane's jobs.
+#[must_use]
+pub fn job_lane_write_permission(lane: &str) -> Permission {
+    match lane {
+        JOB_LANE_PLAYLIST_UPDATE => Permission::PlaylistWrite,
+        _ => Permission::SystemWrite,
+    }
+}
+
+/// Where a job is in its life.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobState {
+    /// Waiting for a free slot.
+    Queued,
+    /// Its executor is running.
+    Running,
+    Succeeded,
+    /// Finished, but only part of the work landed.
+    Partial,
+    Failed,
+    /// Cancelled while waiting, or stopped while running.
+    Cancelled,
+    /// Waited longer than the lane's `pending_ttl_secs` and was dropped.
+    Expired,
+}
+
+impl JobState {
+    /// Whether the job is finished and will not change again.
+    #[must_use]
+    pub const fn is_terminal(self) -> bool { !matches!(self, Self::Queued | Self::Running) }
+}
+
+/// Who asked for a job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobSourceKind {
+    /// The REST API, which is also what the Web UI calls.
+    Api,
+    Mcp,
+    MediaServer,
+    Failover,
+    Plugin,
+    Schedule,
+    Boot,
+    /// A playlist update started because background metadata resolution finished.
+    MetadataTrigger,
+    System,
+}
+
+impl JobSourceKind {
+    /// The priority a job from this source gets when the caller does not choose one.
+    ///
+    /// A person waiting on a result goes first, automation second, and the
+    /// background refreshes nobody is watching last.
+    #[must_use]
+    pub const fn default_priority(self) -> JobPriority {
+        match self {
+            Self::Api | Self::Mcp | Self::MediaServer | Self::Failover => JobPriority::High,
+            Self::Plugin => JobPriority::Normal,
+            Self::Schedule | Self::Boot | Self::MetadataTrigger | Self::System => JobPriority::Low,
+        }
+    }
+}
+
+impl std::fmt::Display for JobSourceKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Api => "api",
+            Self::Mcp => "mcp",
+            Self::MediaServer => "media_server",
+            Self::Failover => "failover",
+            Self::Plugin => "plugin",
+            Self::Schedule => "schedule",
+            Self::Boot => "boot",
+            Self::MetadataTrigger => "metadata_trigger",
+            Self::System => "system",
+        })
+    }
+}
+
+/// Who asked for a job, down to the plugin id, schedule or user where there is one.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct JobSourceDto {
+    pub kind: JobSourceKind,
+    /// The plugin id, the user name, the schedule expression - whatever tells
+    /// two sources of the same kind apart. Per-source limits count by kind and id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+}
+
+impl JobSourceDto {
+    #[must_use]
+    pub const fn new(kind: JobSourceKind) -> Self { Self { kind, id: None } }
+
+    #[must_use]
+    pub fn with_id(kind: JobSourceKind, id: impl Into<String>) -> Self { Self { kind, id: Some(id.into()) } }
+}
+
+impl std::fmt::Display for JobSourceDto {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.id {
+            Some(id) => write!(f, "{}:{id}", self.kind),
+            None => write!(f, "{}", self.kind),
+        }
+    }
+}
+
+/// Order among waiting jobs. Higher runs first; equal priorities run in arrival order.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobPriority {
+    Low,
+    #[default]
+    Normal,
+    High,
+}
+
+/// One job, waiting, running or finished.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct JobDto {
+    pub id: String,
+    pub lane: String,
+    pub state: JobState,
+    pub source: JobSourceDto,
+    pub priority: JobPriority,
+    /// What the job does, in a line.
+    pub summary: String,
+    /// What the job touches (`target:<name>`, `input:<name>`). Two jobs that share
+    /// one never run at the same time.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resources: Vec<String>,
+    /// Runs alone: nothing else in the lane runs beside it.
+    #[serde(default)]
+    pub exclusive: bool,
+    /// 1-based place in the queue; only for waiting jobs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position: Option<u32>,
+    /// Unix milliseconds.
+    pub queued_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<i64>,
+    /// When a waiting job is dropped unless it starts first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<i64>,
+    /// Time spent waiting; set once the job left the queue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_ms: Option<u64>,
+    /// Time spent running; set once the job finished.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_ms: Option<u64>,
+    /// A running job was asked to stop and has not stopped yet.
+    #[serde(default)]
+    pub cancel_requested: bool,
+    /// Identical requests folded into this job while it waited.
+    #[serde(default)]
+    pub merged_requests: u32,
+    /// Latest progress line reported by the executor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Count, mean, 95th percentile and maximum of a duration, in milliseconds.
+///
+/// Computed over the lane's most recent samples, not over its whole life.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct JobDurationStatsDto {
+    pub samples: u32,
+    pub avg_ms: u64,
+    pub p95_ms: u64,
+    pub max_ms: u64,
+}
+
+/// When a resource last had a job succeed on it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobResourceSuccessDto {
+    pub resource: String,
+    /// Unix milliseconds.
+    pub at: i64,
+}
+
+/// A lane's counters since the process started.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct JobLaneMetricsDto {
+    /// Every request, accepted or not.
+    pub submitted: u64,
+    pub accepted: u64,
+    /// Folded into a waiting job with the same work.
+    pub merged: u64,
+    /// Turned away because the queue was full.
+    pub rejected_full: u64,
+    /// Turned away because their source already had its share of the queue.
+    pub rejected_source_limit: u64,
+    pub started: u64,
+    pub succeeded: u64,
+    pub partial: u64,
+    pub failed: u64,
+    pub cancelled: u64,
+    pub expired: u64,
+    /// Restored from disk at startup.
+    pub restored: u64,
+    pub queued: u32,
+    pub running: u32,
+    pub peak_queued: u32,
+    pub peak_running: u32,
+    pub wait: JobDurationStatsDto,
+    pub run: JobDurationStatsDto,
+    /// Share of finished runs that succeeded, partial counting as half; `None` before the first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub success_rate: Option<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub last_success: Vec<JobResourceSuccessDto>,
+}
+
+/// Everything about one lane: settings, queue, running jobs, recent history and metrics.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct JobLaneDto {
+    pub lane: String,
+    pub settings: JobLaneConfigDto,
+    /// In the order they will start.
+    pub queued: Vec<JobDto>,
+    pub running: Vec<JobDto>,
+    /// Newest first.
+    pub history: Vec<JobDto>,
+    pub metrics: JobLaneMetricsDto,
+}
+
+/// Every lane.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct JobsSnapshotDto {
+    pub lanes: Vec<JobLaneDto>,
+}
+
+/// Just the metrics of every lane.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct JobsMetricsDto {
+    pub lanes: Vec<JobLaneMetricsEntryDto>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct JobLaneMetricsEntryDto {
+    pub lane: String,
+    pub metrics: JobLaneMetricsDto,
+}
+
+/// What happened to a job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobChange {
+    Queued,
+    /// An identical request was folded into this waiting job.
+    Merged,
+    /// Moved to the front of the queue.
+    Promoted,
+    Started,
+    Progress,
+    /// A running job was asked to stop.
+    CancelRequested,
+    /// Reached a terminal state; see the job's `state`.
+    Finished,
+}
+
+/// A change to one job, as pushed over the event bus (`job.changed`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct JobEventDto {
+    pub change: JobChange,
+    pub job: JobDto,
+}
+
+/// Why a lane refused a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobRejectReason {
+    QueueFull,
+    SourceLimit,
+    /// The lane is shutting down.
+    Closed,
+}
+
+/// The body of a refused request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobRejectedDto {
+    pub error: String,
+    pub reason: JobRejectReason,
+    pub lane: String,
+    /// Jobs waiting when the request was refused.
+    pub queued: u32,
+    pub queue_size: u32,
+    /// A hint for when to try again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after_secs: Option<u64>,
+}
+
+// ---------------------------------------------------------------------------
+// Configuration
+// ---------------------------------------------------------------------------
+
+pub const DEFAULT_JOB_QUEUE_SIZE: u16 = 16;
+pub const DEFAULT_JOB_HISTORY_SIZE: u16 = 30;
+pub const DEFAULT_JOB_MAX_PARALLEL: u8 = 1;
+pub const MAX_JOB_QUEUE_SIZE: u16 = 1024;
+pub const MAX_JOB_HISTORY_SIZE: u16 = 1000;
+pub const MAX_JOB_PARALLEL: u8 = 16;
+
+const fn default_job_queue_size() -> u16 { DEFAULT_JOB_QUEUE_SIZE }
+const fn default_job_history_size() -> u16 { DEFAULT_JOB_HISTORY_SIZE }
+const fn default_job_max_parallel() -> u8 { DEFAULT_JOB_MAX_PARALLEL }
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_default_job_queue_size(value: &u16) -> bool { *value == DEFAULT_JOB_QUEUE_SIZE }
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_default_job_history_size(value: &u16) -> bool { *value == DEFAULT_JOB_HISTORY_SIZE }
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_default_job_max_parallel(value: &u8) -> bool { *value == DEFAULT_JOB_MAX_PARALLEL }
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_zero_u16(value: &u16) -> bool { *value == 0 }
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_zero_u32(value: &u32) -> bool { *value == 0 }
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_false(value: &bool) -> bool { !*value }
+
+/// Settings of one lane.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JobLaneConfigDto {
+    /// Jobs that may wait at once; one more is refused.
+    #[serde(default = "default_job_queue_size", skip_serializing_if = "is_default_job_queue_size")]
+    pub queue_size: u16,
+    /// Finished jobs kept for the history view and the status endpoint.
+    #[serde(default = "default_job_history_size", skip_serializing_if = "is_default_job_history_size")]
+    pub history_size: u16,
+    /// Jobs that may run at once. Jobs that share a target or input still run one after the other.
+    #[serde(default = "default_job_max_parallel", skip_serializing_if = "is_default_job_max_parallel")]
+    pub max_parallel: u8,
+    /// Drop a job that waited this long without starting; `0` keeps it until it runs.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub pending_ttl_secs: u32,
+    /// Jobs one source (a plugin, a user, a schedule) may have waiting; `0` is no limit.
+    #[serde(default, skip_serializing_if = "is_zero_u16")]
+    pub per_source_limit: u16,
+    /// Keep waiting jobs across a restart.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub persist_pending: bool,
+}
+
+impl Default for JobLaneConfigDto {
+    fn default() -> Self {
+        Self {
+            queue_size: DEFAULT_JOB_QUEUE_SIZE,
+            history_size: DEFAULT_JOB_HISTORY_SIZE,
+            max_parallel: DEFAULT_JOB_MAX_PARALLEL,
+            pending_ttl_secs: 0,
+            per_source_limit: 0,
+            persist_pending: false,
+        }
+    }
+}
+
+impl JobLaneConfigDto {
+    /// Rejects values the queue cannot honour.
+    pub fn validate(&self, lane: &str) -> Result<(), String> {
+        if self.queue_size == 0 || self.queue_size > MAX_JOB_QUEUE_SIZE {
+            return Err(format!("`jobs.{lane}.queue_size` must be between 1 and {MAX_JOB_QUEUE_SIZE}"));
+        }
+        if self.history_size > MAX_JOB_HISTORY_SIZE {
+            return Err(format!("`jobs.{lane}.history_size` must be at most {MAX_JOB_HISTORY_SIZE}"));
+        }
+        if self.max_parallel == 0 || self.max_parallel > MAX_JOB_PARALLEL {
+            return Err(format!("`jobs.{lane}.max_parallel` must be between 1 and {MAX_JOB_PARALLEL}"));
+        }
+        if self.per_source_limit > self.queue_size {
+            return Err(format!("`jobs.{lane}.per_source_limit` must not exceed `queue_size`"));
+        }
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn is_default(&self) -> bool { *self == Self::default() }
+}
+
+/// The `jobs:` block of `config.yml`: one entry per lane.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JobsConfigDto {
+    #[serde(default, skip_serializing_if = "JobLaneConfigDto::is_default")]
+    pub playlist_update: JobLaneConfigDto,
+}
+
+impl JobsConfigDto {
+    pub fn validate(&self) -> Result<(), String> { self.playlist_update.validate(JOB_LANE_PLAYLIST_UPDATE) }
+
+    #[must_use]
+    pub fn is_default(&self) -> bool { *self == Self::default() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_empty_block_takes_the_defaults() {
+        let config: JobsConfigDto = serde_json::from_str("{}").unwrap();
+        assert_eq!(config.playlist_update.queue_size, 16);
+        assert_eq!(config.playlist_update.history_size, 30);
+        assert_eq!(config.playlist_update.max_parallel, 1);
+        assert!(config.is_default());
+        assert_eq!(serde_json::to_string(&config).unwrap(), "{}");
+    }
+
+    #[test]
+    fn validation_bounds_every_limit() {
+        let lane = |change: fn(&mut JobLaneConfigDto)| {
+            let mut config = JobLaneConfigDto::default();
+            change(&mut config);
+            config.validate("x")
+        };
+        assert!(lane(|_| {}).is_ok());
+        assert!(lane(|c| c.queue_size = 0).is_err());
+        assert!(lane(|c| c.queue_size = MAX_JOB_QUEUE_SIZE + 1).is_err());
+        assert!(lane(|c| c.max_parallel = 0).is_err());
+        assert!(lane(|c| c.max_parallel = MAX_JOB_PARALLEL + 1).is_err());
+        assert!(lane(|c| c.history_size = MAX_JOB_HISTORY_SIZE + 1).is_err());
+        assert!(lane(|c| c.per_source_limit = 17).is_err());
+        assert!(lane(|c| c.history_size = 0).is_ok());
+    }
+
+    #[test]
+    fn people_outrank_automation_and_background_work() {
+        assert!(JobSourceKind::Api.default_priority() > JobSourceKind::Plugin.default_priority());
+        assert!(JobSourceKind::Plugin.default_priority() > JobSourceKind::Schedule.default_priority());
+    }
+}

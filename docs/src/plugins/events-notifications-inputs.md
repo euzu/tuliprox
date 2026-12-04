@@ -15,7 +15,7 @@ events:
 
 From `plugins/examples/matrix-notifier/manifest.yml`.
 
-The names are the wire names of `EventKind` in `shared/src/model/event/kind.rs`. There are 43 kinds. Any of them can be
+The names are the wire names of `EventKind` in `shared/src/model/event/kind.rs`. There are 54 kinds. Any of them can be
 subscribed to. These are some of them:
 
 | Wire name | Meaning |
@@ -27,6 +27,7 @@ subscribed to. These are some of them:
 | `recording.changed` | A recording changed |
 | `recording.rules.changed` | Recording rules changed |
 | `scheduled_task.failed` | A scheduled task failed |
+| `job.changed` | A background job was queued, started, finished, cancelled or moved; see [Job Queue](../configuration/jobs.md#events) |
 
 An unknown name makes the manifest invalid: the plugin is refused at upload, or marked `invalid` at load, with
 `events lists unknown event names: ...` (`backend/plugins/src/manifest/validate.rs`). The retired name

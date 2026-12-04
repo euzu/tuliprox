@@ -8,7 +8,6 @@ use crate::api::{
     api_utils::failover_group_hot_apply::try_hot_apply,
     endpoints::v1_api_playlist::{
         enqueue_manual_playlist_update, resolve_manual_playlist_update_targets, ManualUpdateEnqueueError,
-        QUEUE_BUSY_MESSAGE,
     },
     model::{AppState, EventMessage},
 };
@@ -136,14 +135,22 @@ fn apply_response(state: &AppState, target_name: &str) -> ApiResult<OperationRun
     let targets = resolve_manual_playlist_update_targets(&state.app_config.sources.load(), &request)
         .map_err(|err| error_response(StatusCode::BAD_REQUEST, err))?;
     match enqueue_manual_playlist_update(
-        &state.playlist_updates.manual_update_sender,
+        state.playlist_updates.queue.as_ref(),
+        shared::model::JobSourceDto::with_id(shared::model::JobSourceKind::Failover, target_name),
         Arc::new(targets),
         None,
         None,
         false,
     ) {
         Ok(run_id) => Ok(OperationRunAccepted::playlist_update(run_id)),
-        Err(ManualUpdateEnqueueError::Busy) => Err(error_response(StatusCode::CONFLICT, QUEUE_BUSY_MESSAGE)),
+        Err(ManualUpdateEnqueueError::Rejected(rejection)) => {
+            let status = if rejection.reason == shared::model::JobRejectReason::SourceLimit {
+                StatusCode::TOO_MANY_REQUESTS
+            } else {
+                StatusCode::CONFLICT
+            };
+            Err(error_response(status, rejection.message()))
+        }
         Err(ManualUpdateEnqueueError::Unavailable) => {
             Err(error_response(StatusCode::SERVICE_UNAVAILABLE, "Playlist update worker is not available"))
         }

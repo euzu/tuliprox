@@ -1,0 +1,132 @@
+# ⏳ Background Job Queue (`jobs`)
+
+Long-running background work goes through a job queue. Each kind of work has
+its own **lane**: a queue with its own size, parallel limit, history and
+metrics. Today there is one lane, `playlist_update`. Every playlist update goes
+through it, whoever starts it:
+
+| Source             | Started by                                                    | Default priority |
+|:-------------------|:--------------------------------------------------------------|:-----------------|
+| `api`              | The Web UI or `POST /api/v1/playlist/update`                   | high             |
+| `mcp`              | An MCP client                                                 | high             |
+| `media_server`     | A media-server input refresh                                  | high             |
+| `failover`         | Applying failover group changes                               | high             |
+| `plugin`           | A plugin's `request-playlist-update`                          | normal           |
+| `schedule`         | A `PlaylistUpdate` schedule                                   | low              |
+| `boot`             | `update_on_boot`                                              | low              |
+| `metadata_trigger` | Background metadata resolution finishing for a target's input | low              |
+
+## Configuration
+
+```yaml
+jobs:
+  playlist_update:
+    queue_size: 16        # jobs that may wait at once
+    history_size: 30      # finished jobs kept for the history view
+    max_parallel: 1       # jobs that may run at once
+    pending_ttl_secs: 0   # drop a job that waited this long; 0 = never
+    per_source_limit: 0   # waiting jobs one source may hold; 0 = no limit
+    persist_pending: false # keep waiting jobs across a restart
+```
+
+| Key                | Type | Default | Range     | Description |
+|:-------------------|:-----|:--------|:----------|:------------|
+| `queue_size`       | Int  | `16`    | 1 – 1024  | How many jobs may wait. A request beyond that is refused with `409`. |
+| `history_size`     | Int  | `30`    | 0 – 1000  | Finished jobs kept in memory for the history view and the API. |
+| `max_parallel`     | Int  | `1`     | 1 – 16    | How many jobs may run at the same time. Jobs that touch the same target or input never run together, whatever this is set to. |
+| `pending_ttl_secs` | Int  | `0`     | ≥ 0       | A job that waits longer than this is dropped and recorded as `expired`. `0` keeps it until it runs. |
+| `per_source_limit` | Int  | `0`     | ≤ `queue_size` | How many waiting jobs one source (one plugin, one user, one schedule) may hold. A request beyond that is refused with `429`. `0` is no limit. |
+| `persist_pending`  | Bool | `false` | –         | Save waiting jobs to `<storage_dir>/jobs/<lane>.json` and queue them again at startup. |
+
+The block can also be edited in the Web UI under **Config → Jobs**. Changes
+apply at once: raising `max_parallel` starts waiting jobs straight away, and
+lowering `queue_size` refuses new requests but drops nothing already waiting.
+
+### Running updates in parallel
+
+With `max_parallel` above 1, playlist updates of unrelated targets run at the
+same time. Each job names the targets it updates and the inputs those targets
+read (`target:<name>`, `input:<name>`). Two jobs that share any of them run one
+after the other, and a job waiting on a shared target or input is never
+overtaken by a later job that needs the same one. An update of every target
+touches everything, so it always runs alone.
+
+Parallel updates also share the provider connections and the machine's CPU and
+disk. Start with `2` and watch provider limits before going higher.
+
+### Persisting waiting jobs
+
+A persisted job keeps the target and input ids it was resolved to, pinned to
+the sources configuration it was queued against. If the sources changed before
+the restart, the job is dropped with a warning rather than updating whatever
+now owns those ids. A scheduled job names its targets and resolves them when it
+starts, so it survives such a change.
+
+## Queue behaviour
+
+* **Order:** higher priority first, then arrival order. **Move to front** puts
+  a waiting job ahead of everything else.
+* **Duplicates:** a request for exactly the same work as a job that is still
+  waiting is folded into that job. The request gets the waiting job's run id,
+  and the job's `merged_requests` count goes up. A schedule that fires while
+  its previous job is still waiting is merged the same way. Jobs already
+  running are never merged into, because they may have started before the
+  change that prompted the new request.
+* **Cancelling** a waiting job removes it. Cancelling a running playlist update
+  stops it the way the one-hour update deadline does: work still preparing is
+  abandoned, targets already being written finish, and the job ends `cancelled`.
+* **Shutdown:** the queue stops starting jobs. Waiting jobs are saved if
+  `persist_pending` is on.
+
+## REST API
+
+All paths are under `{web_ui_path}/api/v1`. Reading a lane needs the lane's
+read permission (`playlist.read` for `playlist_update`); cancelling and
+reordering need its write permission (`playlist.write`).
+
+| Method   | Path                          | Answer |
+|:---------|:------------------------------|:-------|
+| `GET`    | `/jobs`                       | Every lane you may read: settings, queued and running jobs, history, metrics. |
+| `GET`    | `/jobs/metrics`               | Only the metrics of each lane. |
+| `GET`    | `/jobs/{lane}`                | One lane. `404` for an unknown lane. |
+| `GET`    | `/jobs/{lane}/{id}`           | One job, waiting, running or in the history. |
+| `DELETE` | `/jobs/{lane}/{id}`           | Cancel. A waiting job comes back `cancelled`; a running one comes back with `cancel_requested: true` and finishes later. `409` if it already finished. |
+| `POST`   | `/jobs/{lane}/{id}/promote`   | Move a waiting job to the front. `409` if it is not waiting. |
+
+`POST /api/v1/playlist/update` answers `202` with the run id, which is also the
+job id. When the queue refuses a request, the body is:
+
+```json
+{
+  "error": "The job queue is full (16/16 waiting); retry this request later",
+  "reason": "queue_full",
+  "lane": "playlist_update",
+  "queued": 16,
+  "queue_size": 16,
+  "retry_after_secs": 42
+}
+```
+
+with status `409` for `queue_full`, `429` for `source_limit`, and a
+`Retry-After` header. The retry hint is the lane's recent mean run time divided
+by `max_parallel`, or 30 seconds before the first job has finished.
+
+### Metrics
+
+Each lane reports, since the process started:
+
+* request counts: `submitted`, `accepted`, `merged`, `rejected_full`, `rejected_source_limit`
+* job counts: `started`, `succeeded`, `partial`, `failed`, `cancelled`, `expired`, `restored`
+* `queued` and `running` now, plus `peak_queued` and `peak_running`
+* `wait` and `run` durations (`samples`, `avg_ms`, `p95_ms`, `max_ms`) over the most recent 256 jobs
+* `success_rate`: partial runs count as half; cancelled and expired jobs are left out
+* `last_success`: when each target and input last had a job succeed
+
+## Events
+
+Every change to a job is published as `job.changed`. Its payload is
+`{ "change": ..., "job": { ... } }`, where `change` is one of `queued`,
+`merged`, `promoted`, `started`, `progress`, `cancel_requested` or `finished`.
+The Web UI receives it over the websocket, and plugins can subscribe to it like
+any other event. It is not a notification: a playlist update already notifies
+`playlist.update` itself.

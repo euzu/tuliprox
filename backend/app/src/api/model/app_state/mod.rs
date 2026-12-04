@@ -70,6 +70,8 @@ pub struct AppState {
     pub metadata_manager: Arc<MetadataUpdateManager>,
     pub auth: AuthState,
     pub playlist_updates: PlaylistUpdateControl,
+    /// Every background job lane, for the jobs API.
+    pub jobs: tuliprox_jobs::JobRegistry,
     /// Manual override files and the applied-revision store, shared by every request.
     pub overrides: OverrideState,
     /// Inputs taken out of service; read on every new stream request.

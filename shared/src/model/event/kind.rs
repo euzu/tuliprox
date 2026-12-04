@@ -77,6 +77,8 @@ pub enum EventKind {
     StreamEnded,
     /// Progress of a plugin upload, download, validation, compilation, or install.
     PluginImportProgress,
+    /// A background job was queued, started, finished, cancelled or reordered.
+    JobChanged,
 }
 
 impl EventKind {
@@ -84,7 +86,7 @@ impl EventKind {
     ///
     /// The mask type below indexes into this, so the order is load-bearing:
     /// it is the bit order, not just a listing.
-    pub const ALL: [Self; 53] = [
+    pub const ALL: [Self; 54] = [
         Self::ServerError,
         Self::ServerStarted,
         Self::ServerShutdown,
@@ -138,6 +140,7 @@ impl EventKind {
         Self::PluginUpdateFailed,
         Self::StreamEnded,
         Self::PluginImportProgress,
+        Self::JobChanged,
     ];
 
     /// This kind's bit position.
@@ -214,6 +217,9 @@ impl EventKind {
             // The failover files back the failover group editor, which is a playlist view.
             Self::FailoverOverridesChanged => Permission::PlaylistRead,
             Self::PluginImportProgress => Permission::SystemWrite,
+            // The only lane today is the playlist update queue, and its jobs are
+            // a view of the playlist page; see `job_lane_read_permission`.
+            Self::JobChanged => Permission::PlaylistRead,
         }
     }
 
@@ -327,6 +333,7 @@ impl EventKind {
             Self::PluginUpdateFailed => "plugin.update.failed",
             Self::StreamEnded => "stream.ended",
             Self::PluginImportProgress => "plugin.import.progress",
+            Self::JobChanged => "job.changed",
         }
     }
 

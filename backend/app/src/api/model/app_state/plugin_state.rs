@@ -4,7 +4,7 @@
 use super::create_plugin_http_client_no_redirect;
 #[cfg(feature = "plugins")]
 use crate::model::{ProcessTargets, SourcesConfig};
-use crate::{api::model::ManualPlaylistUpdateRequest, model::AppConfig};
+use crate::{api::model::PlaylistUpdateSubmit, model::AppConfig};
 use arc_swap::ArcSwapOption;
 use std::sync::Arc;
 use tokio::sync::RwLock;
@@ -181,12 +181,12 @@ fn warn_crash_knob() {
 /// and enqueue one manual update.
 #[cfg(feature = "plugins")]
 fn playlist_update_handler(
-    sender: tokio::sync::mpsc::Sender<ManualPlaylistUpdateRequest>,
+    queue: Arc<dyn PlaylistUpdateSubmit>,
     app_config: Arc<AppConfig>,
 ) -> tuliprox_plugins::RequestPlaylistUpdate {
     Arc::new(move |request: tuliprox_plugins::PlaylistUpdateRequest| {
         let sources = app_config.sources.load_full();
-        enqueue_plugin_playlist_update(&sources, &sender, &request)
+        enqueue_plugin_playlist_update(&sources, queue.as_ref(), &request)
     })
 }
 
@@ -197,15 +197,17 @@ fn playlist_update_handler(
 #[cfg(feature = "plugins")]
 fn enqueue_plugin_playlist_update(
     sources: &SourcesConfig,
-    sender: &tokio::sync::mpsc::Sender<ManualPlaylistUpdateRequest>,
+    queue: &dyn PlaylistUpdateSubmit,
     request: &tuliprox_plugins::PlaylistUpdateRequest,
 ) -> Result<String, tuliprox_plugins::PlaylistUpdateRequestError> {
     use crate::api::endpoints::v1_api_playlist::{enqueue_manual_playlist_update, ManualUpdateEnqueueError};
     let targets = resolve_plugin_update_targets(sources, &request.plugin_id, &request.targets)?;
-    enqueue_manual_playlist_update(sender, Arc::new(targets), None, Some(sources.playlist_update_scope()), false)
+    let source = shared::model::JobSourceDto::with_id(shared::model::JobSourceKind::Plugin, request.plugin_id.as_ref());
+    enqueue_manual_playlist_update(queue, source, Arc::new(targets), None, Some(sources.playlist_update_scope()), false)
         .map(|run_id| run_id.to_string())
         .map_err(|error| match error {
-            ManualUpdateEnqueueError::Busy => tuliprox_plugins::PlaylistUpdateRequestError::Busy,
+            // A full queue and a used-up plugin share both mean "try again later".
+            ManualUpdateEnqueueError::Rejected(_) => tuliprox_plugins::PlaylistUpdateRequestError::Busy,
             ManualUpdateEnqueueError::Unavailable => tuliprox_plugins::PlaylistUpdateRequestError::Unavailable,
         })
 }
@@ -347,14 +349,14 @@ fn managed_binding_targets(
 /// kill are recovered ([`tuliprox_plugins::recover_activations`]).
 ///
 /// `resource_cache` is the server's resource cache; the CLI passes `None`, and
-/// `cache-image` then returns `Err`. `manual_update_sender` is the server's
+/// `cache-image` then returns `Err`. `playlist_update_queue` is the server's
 /// manual playlist update queue; `None` (a CLI run) makes
 /// `request-playlist-update` return `unavailable`.
 #[cfg(feature = "plugins")]
 pub async fn load_plugins(
     app_config: &Arc<AppConfig>,
     resource_cache: Option<&ResourceCacheHandle>,
-    manual_update_sender: Option<tokio::sync::mpsc::Sender<ManualPlaylistUpdateRequest>>,
+    playlist_update_queue: Option<Arc<dyn PlaylistUpdateSubmit>>,
 ) -> AppPlugins {
     let config = app_config.plugins.load_full()?;
     let config = (*config).clone();
@@ -380,8 +382,8 @@ pub async fn load_plugins(
         });
         services = services.with_resource_cache(Arc::clone(cache), seal);
     }
-    if let Some(sender) = manual_update_sender {
-        services = services.with_request_playlist_update(playlist_update_handler(sender, Arc::clone(app_config)));
+    if let Some(queue) = playlist_update_queue {
+        services = services.with_request_playlist_update(playlist_update_handler(queue, Arc::clone(app_config)));
     }
     if tuliprox_core::model::marketplace_allow_http() {
         log::warn!(
@@ -423,7 +425,7 @@ pub async fn load_plugins(
 pub async fn load_plugins(
     _app_config: &Arc<AppConfig>,
     _resource_cache: Option<&ResourceCacheHandle>,
-    _manual_update_sender: Option<tokio::sync::mpsc::Sender<ManualPlaylistUpdateRequest>>,
+    _playlist_update_queue: Option<Arc<dyn PlaylistUpdateSubmit>>,
 ) -> AppPlugins {
     shared::model::NoPlugins
 }
@@ -466,9 +468,9 @@ pub async fn reload_plugins(_plugins: &AppPlugins, _app_config: &AppConfig) {}
 pub async fn load_validated_plugins(
     app_config: &Arc<AppConfig>,
     resource_cache: Option<&ResourceCacheHandle>,
-    manual_update_sender: Option<tokio::sync::mpsc::Sender<ManualPlaylistUpdateRequest>>,
+    playlist_update_queue: Option<Arc<dyn PlaylistUpdateSubmit>>,
 ) -> AppPlugins {
-    let plugins = load_plugins(app_config, resource_cache, manual_update_sender).await;
+    let plugins = load_plugins(app_config, resource_cache, playlist_update_queue).await;
     report_unsatisfied_plugin_refs(
         &plugins,
         app_config.sources.load().as_ref(),
@@ -808,7 +810,8 @@ mod tests {
         let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
         let request = tuliprox_plugins::PlaylistUpdateRequest { plugin_id: "sports".into(), targets: vec![] };
 
-        let run_id = enqueue_plugin_playlist_update(&sources, &sender, &request).expect("binding resolves");
+        let queue = crate::api::model::ChannelSubmit(sender);
+        let run_id = enqueue_plugin_playlist_update(&sources, &queue, &request).expect("binding resolves");
         let queued = receiver.recv().await.expect("request queued");
 
         assert_eq!(queued.targets.targets, [1]);

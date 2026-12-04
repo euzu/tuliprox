@@ -14,7 +14,6 @@ use crate::{
         auth_middleware::permission_layer,
         endpoints::v1_api_playlist::{
             enqueue_manual_playlist_update, resolve_manual_playlist_update_targets, ManualUpdateEnqueueError,
-            QUEUE_BUSY_MESSAGE,
         },
         model::AppState,
     },
@@ -306,18 +305,23 @@ fn run_refresh(
         .map_err(|err| ApiError::bad_request(err.to_string()))?;
     let input_action = InputUpdateRequest { input_id: input.id, action: InputUpdateAction::Provider(policy) };
     match enqueue_manual_playlist_update(
-        &app_state.playlist_updates.manual_update_sender,
+        app_state.playlist_updates.queue.as_ref(),
+        shared::model::JobSourceDto::with_id(shared::model::JobSourceKind::MediaServer, input_name),
         Arc::new(process_targets),
         Some(input_action),
         None,
         false,
     ) {
         Ok(run_id) => Ok(run_id),
-        Err(ManualUpdateEnqueueError::Busy) => {
-            debug!("Media-server refresh rejected: another update is already queued");
+        Err(ManualUpdateEnqueueError::Rejected(rejection)) => {
+            debug!("Media-server refresh not queued: {}", rejection.message());
             Err(ApiError {
-                status: StatusCode::CONFLICT,
-                error: QUEUE_BUSY_MESSAGE.to_string(),
+                status: if rejection.reason == shared::model::JobRejectReason::SourceLimit {
+                    StatusCode::TOO_MANY_REQUESTS
+                } else {
+                    StatusCode::CONFLICT
+                },
+                error: rejection.message(),
                 detail: None,
                 provider: None,
             })

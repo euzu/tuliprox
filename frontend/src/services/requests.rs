@@ -5,7 +5,10 @@ use gloo_storage::{LocalStorage, Storage};
 use log::{error, warn};
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::Value;
-use shared::utils::{bin_deserialize, bin_serialize, CONTENT_TYPE_CBOR, CONTENT_TYPE_JSON};
+use shared::{
+    model::JobRejectedDto,
+    utils::{bin_deserialize, bin_serialize, CONTENT_TYPE_CBOR, CONTENT_TYPE_JSON},
+};
 use std::{cell::RefCell, collections::HashMap, rc::Rc, sync::OnceLock};
 use wasm_bindgen::{closure::Closure, JsCast};
 use web_sys::{window, FormData, ProgressEvent, XmlHttpRequest};
@@ -161,6 +164,22 @@ fn unexpected_response_error(message: String) -> Error {
     } else {
         Error::HttpResponse(message)
     }
+}
+
+/// The error of a `409` or `429` answer.
+///
+/// A job queue lane that refuses work answers with a [`JobRejectedDto`]; that body becomes
+/// [`Error::JobRejected`] so the caller can say why and when to retry. The `Retry-After`
+/// header fills in the hint when the body has none. Any other body maps like every other status.
+fn refusal_error(status: u16, body: &str, retry_after: Option<&str>) -> Error {
+    if let Ok(mut rejected) = serde_json::from_str::<JobRejectedDto>(body) {
+        if rejected.retry_after_secs.is_none() {
+            rejected.retry_after_secs = retry_after.and_then(|value| value.trim().parse::<u64>().ok());
+        }
+        return Error::JobRejected(rejected);
+    }
+    let message = serde_json::from_str::<ErrorInfo>(body).map_or_else(|_| body.trim().to_string(), |info| info.error);
+    status_error(status, &message).unwrap_or_else(|| unexpected_response_error(message))
 }
 
 /// Maps a non-success HTTP status onto the shared [`Error`] vocabulary.
@@ -331,6 +350,18 @@ where
                     } else {
                         Err(Error::DeserializeError)
                     }
+                }
+                409 | 429
+                    if !matches!(
+                        encoding_from_content_type(
+                            &response.headers().get("content-type").unwrap_or_default().to_ascii_lowercase()
+                        ),
+                        Some(Encoding::Cbor)
+                    ) =>
+                {
+                    let retry_after = response.headers().get("retry-after");
+                    let body = response.text().await.unwrap_or_default();
+                    Err(refusal_error(status, &body, retry_after.as_deref()))
                 }
                 _ => {
                     let message =
@@ -823,8 +854,40 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::{reject_unauthorized, should_decode_success_body, unexpected_response_error};
+    use super::{refusal_error, reject_unauthorized, should_decode_success_body, unexpected_response_error};
     use crate::error::Error;
+    use shared::model::{JobRejectReason, JobRejectedDto};
+
+    fn rejected(retry_after_secs: Option<u64>) -> JobRejectedDto {
+        JobRejectedDto {
+            error: "queue full".to_string(),
+            reason: JobRejectReason::QueueFull,
+            lane: "playlist_update".to_string(),
+            queued: 16,
+            queue_size: 16,
+            retry_after_secs,
+        }
+    }
+
+    #[test]
+    fn a_job_rejection_body_becomes_a_typed_error() {
+        let body = serde_json::to_string(&rejected(Some(30))).unwrap();
+        assert_eq!(refusal_error(409, &body, Some("99")), Error::JobRejected(rejected(Some(30))));
+    }
+
+    #[test]
+    fn the_retry_after_header_fills_a_missing_hint() {
+        let body = serde_json::to_string(&rejected(None)).unwrap();
+        assert_eq!(refusal_error(429, &body, Some(" 12 ")), Error::JobRejected(rejected(Some(12))));
+        assert_eq!(refusal_error(429, &body, Some("soon")), Error::JobRejected(rejected(None)));
+    }
+
+    #[test]
+    fn other_refusals_keep_their_usual_mapping() {
+        assert_eq!(refusal_error(409, r#"{"error":"busy"}"#, None), Error::Conflict("busy".to_string()));
+        assert_eq!(refusal_error(409, "", None), Error::Conflict("Configuration conflict (409)".to_string()));
+        assert_eq!(refusal_error(429, r#"{"error":"slow down"}"#, None), Error::HttpResponse("slow down".to_string()));
+    }
 
     #[test]
     fn accepted_json_response_with_body_is_decoded() {

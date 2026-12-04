@@ -106,6 +106,7 @@ instead of your mount point.
 | `reverse_proxy`   | Streaming buffers, rate limits, caching.                                          | [See Reverse Proxy](./reverse-proxy.md)              |
 | `metadata_update` | TMDB matching, FFprobe processing, Job Queues.                                    | [See Metadata Update](./metadata-update.md)          |
 | `failover_groups` | Matching, source selection and failover of failover groups.                       | [See Failover Groups](./failover-groups-settings.md) |
+| `jobs`            | Background job queues: queue size, parallel updates, history, persistence.        | [See Job Queue](./jobs.md)                           |
 
 *(Note: The advanced topics **Local Library**, **Reverse Proxy** and **Metadata Update** are extremely extensive and
 have their own
@@ -737,6 +738,8 @@ schedules:
 
 * **`PlaylistUpdate`**: Triggers the processing pipeline for your target playlists.
   It downloads provider data, applies filters/maps, and updates the local databases.
+  Each fire queues a job in the [playlist update queue](./jobs.md); a fire while the
+  schedule's previous job is still waiting is merged into it.
 * **`LibraryScan`**: Initiates a scan of the local media library.
   *Note: This requires the `library` configuration to be enabled.*
 * **`GeoIpUpdate`**: Downloads the latest MaxMind/Geo-IP database and rebuilds

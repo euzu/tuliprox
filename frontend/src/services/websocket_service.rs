@@ -13,6 +13,7 @@ use std::{
     collections::VecDeque,
     ops::Deref,
     rc::Rc,
+    sync::Arc,
 };
 use wasm_bindgen::{closure::Closure, JsCast};
 use web_sys::{
@@ -553,6 +554,9 @@ impl WebSocketService {
             }
             ProtocolMessage::PluginImportProgressResponse(progress) => {
                 event_service.broadcast(EventMessage::PluginImportProgress(progress));
+            }
+            ProtocolMessage::JobChangedResponse(event) => {
+                event_service.broadcast(EventMessage::JobChanged(Arc::new(event)));
             }
         }
         None

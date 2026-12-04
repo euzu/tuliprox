@@ -299,7 +299,8 @@ pub fn to_notification(message: &EventMessage) -> Option<NotificationEvent> {
         | EventMessage::FailoverOverridesChanged { .. }
         | EventMessage::StreamEnded { .. }
         | EventMessage::RecordingFinished { .. }
-        | EventMessage::PluginImportProgress(_) => None,
+        | EventMessage::PluginImportProgress(_)
+        | EventMessage::JobChanged(_) => None,
     }
 }
 

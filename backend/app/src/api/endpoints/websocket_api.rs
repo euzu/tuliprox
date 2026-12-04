@@ -545,6 +545,7 @@ fn to_protocol_message(event: EventMessage) -> Option<(ProtocolMessage, &'static
         EventMessage::PluginImportProgress(progress) => {
             (ProtocolMessage::PluginImportProgressResponse(progress), "Plugin import progress event")
         }
+        EventMessage::JobChanged(event) => (ProtocolMessage::JobChangedResponse(unwrap_or_clone(event)), "Job changed event"),
 
         // Handled by `handle_event_message`, not translatable here:
         // `RecordingChanged` needs a per-session snapshot re-fetch, and the
