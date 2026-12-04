@@ -188,6 +188,10 @@
     }
   }
 
+  &__provider--member {
+    padding-inline-start: 1.25rem;
+  }
+
   &__provider {
     display: grid;
     grid-template-columns: 8px minmax(0, 1fr) 42px auto;

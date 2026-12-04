@@ -62,6 +62,73 @@ struct ProviderRow {
     signal: Signal,
 }
 
+/// One input's pool: its accounts are judged together, so one saturated alias with free capacity
+/// elsewhere in the pool does not raise a warning.
+struct ProviderGroupRow {
+    name: Arc<str>,
+    current: usize,
+    max: u32,
+    unlimited: bool,
+    signal: Signal,
+    /// The active accounts of a pool with more than one member; empty for a single-account input.
+    members: Vec<ProviderRow>,
+}
+
+/// Groups the active account rows by pool. The capacity of a pool sums every enabled member, including
+/// idle ones, so the pool's share reflects what it can carry.
+fn group_provider_rows(
+    provider_rows: &[ProviderRow],
+    capacity_lookup: &HashMap<Arc<str>, u16>,
+    group_lookup: &HashMap<Arc<str>, Arc<str>>,
+) -> Vec<ProviderGroupRow> {
+    let group_of = |name: &Arc<str>| group_lookup.get(name).cloned().unwrap_or_else(|| name.clone());
+    let mut keys: Vec<Arc<str>> = Vec::new();
+    for row in provider_rows {
+        let key = group_of(&row.name);
+        if !keys.contains(&key) {
+            keys.push(key);
+        }
+    }
+
+    keys.into_iter()
+        .map(|key| {
+            let members: Vec<&ProviderRow> = provider_rows.iter().filter(|row| group_of(&row.name) == key).collect();
+            let mut capacity: Vec<u16> =
+                capacity_lookup.iter().filter(|(name, _)| group_of(name) == key).map(|(_, max)| *max).collect();
+            if capacity.is_empty() {
+                // Not in the capacity lookup (e.g. its input was reloaded): judge the pool by its active members.
+                capacity = members.iter().map(|row| row.max).collect();
+            }
+            let unlimited = capacity.contains(&0);
+            let max: u32 = capacity.iter().map(|max| u32::from(*max)).sum();
+            let current: usize = members.iter().map(|row| row.current).sum();
+            let signal = if unlimited {
+                Signal::Ok
+            } else if current >= max as usize {
+                Signal::Bad
+            } else if current * 10 >= max as usize * 8 {
+                Signal::Warn
+            } else {
+                Signal::Ok
+            };
+            let members = if capacity.len() > 1 {
+                members
+                    .into_iter()
+                    .map(|row| ProviderRow {
+                        name: row.name.clone(),
+                        current: row.current,
+                        max: row.max,
+                        signal: row.signal,
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            ProviderGroupRow { name: key, current, max, unlimited, signal, members }
+        })
+        .collect()
+}
+
 /// Slots are built from the configured enabled members, not from the live
 /// connection rows: an idle fallback still offers capacity and must keep its
 /// group from being marked saturated.
@@ -381,33 +448,48 @@ pub fn HealthBanner() -> Html {
         None => translate.t("LABEL.HEALTH_UNKNOWN"),
     };
 
+    let group_rows = group_provider_rows(&provider_rows, &max_lookup, &group_lookup);
     let providers_summary = if !has_status {
         translate.t("LABEL.HEALTH_UNKNOWN")
-    } else if provider_rows.is_empty() {
+    } else if group_rows.is_empty() {
         translate.t("LABEL.HEALTH_PROVIDERS_NONE")
     } else {
-        let warn_count = provider_rows.iter().filter(|p| p.signal != Signal::Ok).count();
+        let warn_count = group_rows.iter().filter(|group| group.signal != Signal::Ok).count();
         if warn_count == 0 {
             translate.t("LABEL.HEALTH_PROVIDERS_OK")
         } else {
-            format!("{warn_count}/{}", provider_rows.len())
+            format!("{warn_count}/{}", group_rows.len())
         }
     };
 
-    let provider_detail = provider_rows
+    let provider_line = |name: &Arc<str>, current: usize, max: u32, unlimited: bool, signal: Signal, member: bool| {
+        let ratio = if unlimited || max == 0 { 0.0 } else { (current as f64 / f64::from(max)).clamp(0.0, 1.0) };
+        let value = if unlimited { format!("{current} / ∞") } else { format!("{current} / {max}") };
+        let class = if member {
+            "tp__health-banner__provider tp__health-banner__provider--member"
+        } else {
+            "tp__health-banner__provider"
+        };
+        html! {
+            <div class={class}>
+                <span class={classes!("tp__health-banner__signal", signal.modifier())} aria-hidden="true" />
+                <span class="tp__health-banner__provider-name">{ name.to_string() }</span>
+                <progress class={classes!("tp__health-banner__bar", signal.modifier())}
+                    aria-hidden="true" max="1" value={ratio.to_string()} />
+                <bdi class="tp__health-banner__provider-value" dir="ltr">{ value }</bdi>
+            </div>
+        }
+    };
+    let provider_detail = group_rows
         .iter()
-        .map(|row| {
-            let ratio = if row.max == 0 { 0.0 } else { (row.current as f64 / f64::from(row.max)).clamp(0.0, 1.0) };
-            let value =
-                if row.max == 0 { format!("{} / ∞", row.current) } else { format!("{} / {}", row.current, row.max) };
+        .map(|group| {
             html! {
-                <div class="tp__health-banner__provider">
-                    <span class={classes!("tp__health-banner__signal", row.signal.modifier())} aria-hidden="true" />
-                    <span class="tp__health-banner__provider-name">{ row.name.to_string() }</span>
-                    <progress class={classes!("tp__health-banner__bar", row.signal.modifier())}
-                        aria-hidden="true" max="1" value={ratio.to_string()} />
-                    <bdi class="tp__health-banner__provider-value" dir="ltr">{ value }</bdi>
-                </div>
+                <>
+                    { provider_line(&group.name, group.current, group.max, group.unlimited, group.signal, false) }
+                    { for group.members.iter().map(|row| {
+                        provider_line(&row.name, row.current, u32::from(row.max), row.max == 0, row.signal, true)
+                    }) }
+                </>
             }
         })
         .collect::<Html>();
@@ -532,6 +614,38 @@ mod tests {
     #[test]
     fn compute_health_primary_busy_with_available_fallback_is_healthy() {
         assert_eq!(compute_health(Some(true), true, true, false), Health::Healthy);
+    }
+
+    #[test]
+    fn saturated_alias_with_free_pool_capacity_is_not_a_pool_warning() {
+        use super::{group_provider_rows, ProviderRow, Signal};
+        use std::sync::Arc;
+        let name = |text: &str| -> Arc<str> { Arc::from(text) };
+        let capacity = std::collections::HashMap::from([(name("pool"), 5_u16), (name("pool_alias"), 1_u16)]);
+        let group_lookup =
+            std::collections::HashMap::from([(name("pool"), name("pool")), (name("pool_alias"), name("pool"))]);
+        let rows = vec![ProviderRow { name: name("pool_alias"), current: 1, max: 1, signal: Signal::Bad }];
+
+        let groups = group_provider_rows(&rows, &capacity, &group_lookup);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].current, 1);
+        assert_eq!(groups[0].max, 6, "the pool sums every enabled member, idle ones included");
+        assert!(matches!(groups[0].signal, Signal::Ok), "1 of 6 in use is not a pool warning");
+        assert_eq!(groups[0].members.len(), 1, "members are listed for a multi-account pool");
+    }
+
+    #[test]
+    fn single_account_input_has_no_member_rows() {
+        use super::{group_provider_rows, ProviderRow, Signal};
+        use std::sync::Arc;
+        let name: Arc<str> = Arc::from("solo");
+        let capacity = std::collections::HashMap::from([(name.clone(), 2_u16)]);
+        let group_lookup = std::collections::HashMap::from([(name.clone(), name.clone())]);
+        let rows = vec![ProviderRow { name: name.clone(), current: 2, max: 2, signal: Signal::Bad }];
+
+        let groups = group_provider_rows(&rows, &capacity, &group_lookup);
+        assert!(matches!(groups[0].signal, Signal::Bad), "2 of 2 in use is saturated");
+        assert!(groups[0].members.is_empty());
     }
 
     #[test]
