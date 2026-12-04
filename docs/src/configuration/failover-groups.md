@@ -67,7 +67,12 @@ sorted order. A locked number or name of the first member (playlist explorer ove
 
 ### Manual groups and corrections
 
-Automatic grouping is only the base. You can correct an automatic group (order, members, name, logo, policy), dissolve
+Automatic grouping is only the base. With `mode: manual` (in `config.yml` or per target, see
+[settings](failover-groups-settings.md#mode)) it is switched off: only your own groups and groups forced by the DSL
+(`@failover_group = "key"`) or by plugins are created, and channels with equal names no longer form groups on their
+own. Automatic grouping is the default.
+
+You can correct an automatic group (order, members, name, logo, policy), dissolve
 it, or build your own groups, either in the [Failover groups editor](#editor-web-ui) or by editing YAML files. The
 files only hold your deviations from the automatic result; see
 [Corrections and own groups (failover files)](#corrections-and-own-groups-failover-files).
@@ -317,8 +322,10 @@ targets:
     groups: []
 ```
 
-`version` must be `1` and `target` must be the name of a target from `source.yml`. Channels are always referenced by
-**input name** and **provider stream id** (`input`, `stream_id`).
+`version` must be `1` and `target` must be the name of a target from `source.yml`. Channels in `add`, `remove` and
+`excluded` are referenced by **input name** and **provider stream id** (`input`, `stream_id`). `members` of manual
+groups and `order` of corrections also accept [member selectors](#member-selectors) that find channels by name,
+title, regular expression, playlist group or EPG id.
 
 **Manual groups** (`groups`)
 
@@ -330,14 +337,15 @@ targets:
 | `epg_channel_id` | String | No       | EPG id of the group.                                                                                                      |
 | `playlist_group` | String | No       | Playlist group (category) the group appears in.                                                                           |
 | `policy`         | Enum   | No       | `auto` or `priority`; without it the setting of the target or `config.yml` applies.                                       |
-| `members`        | List   | No       | Channels of the group, in the order that `policy: priority` uses.                                                         |
+| `members`        | List   | No       | Channels or [member selectors](#member-selectors) of the group, in the order that `policy: priority` uses.                |
+| `shared`         | Bool   | No       | `true` lets the group use channels that other `shared` groups also use. See [Shared groups](#shared-groups).              |
 
 **Corrections of automatic groups** (`auto_overrides`)
 
 | Parameter                                          | Type   | Description                                                                                                                                                                |
 | :------------------------------------------------- | :----- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `auto_key`                                         | String | Identifies the automatic group: its match key. A group that was split by EPG id has the form `key\|epg`, for example `rtl\|rtl.de`. Unique within the target.              |
-| `order`                                            | List   | Members that go first, in this order. Other members follow in their natural order.                                                                                         |
+| `order`                                            | List   | Members that go first, in this order. Other members follow in their natural order. Member selectors only look at the members of this group and may match several of them.  |
 | `add`                                              | List   | Channels that join the group although their own key is different.                                                                                                          |
 | `remove`                                           | List   | Channels that leave the group.                                                                                                                                             |
 | `policy`                                           | Enum   | `auto` or `priority` for this group.                                                                                                                                       |
@@ -349,12 +357,81 @@ as `key` of every group.
 
 **Excluded channels** (`excluded`) are skipped when automatic groups are built. They can still be members of manual
 groups or be added to an automatic group explicitly.
+Member selectors with name, title, regular expression, group or EPG id skip excluded channels; a channel listed with
+`input` and `stream_id` is used even when it is excluded.
+
+### Member selectors
+
+A member is either a fixed channel (`input` + `stream_id`) or a selector that is resolved again on every playlist
+update. Selectors keep a group working when the provider changes its stream ids.
+
+```yaml
+members:
+  - { input: prov-a, name: "Sports Channel A" }        # exact name in one input
+  - { input: prov-b, title: "Sports Channel A UHD" }   # exact title
+  - { input: prov-c, name_regex: "^Sports A( HD)?$" }  # every match, see below
+  - { group: "Sport", epg_channel_id: "sports-a.de" }  # criteria are combined
+  - { input: prov-d, stream_id: "123" }                # fixed channel, as before
+```
+
+| Field            | Matches                                                                                          |
+| :--------------- | :----------------------------------------------------------------------------------------------- |
+| `input`          | Input name. Required together with `stream_id`.                                                  |
+| `stream_id`      | Provider stream id. Cannot be combined with the other fields except `input`.                     |
+| `name`           | Exact channel name (`tvg-name` / Xtream name) as the target outputs it.                          |
+| `title`          | Exact display title (the name when the channel has no title).                                    |
+| `name_regex`     | Regular expression on the channel name. Spaces at the start or end are part of the pattern.      |
+| `group`          | Exact playlist group of the channel.                                                             |
+| `epg_channel_id` | EPG id, compared without case.                                                                   |
+
+All fields of one selector must match. A selector without `name_regex` must find **exactly one** channel; if it finds
+none it is reported as unresolved, if it finds several it is reported as ambiguous, and in both cases it adds no
+member. Add `input` or `group` to make it unique. A selector with `name_regex` adds every channel it matches, sorted
+by name, input and stream id, so the order does not depend on the playlist order. With `policy: priority` the order of
+the selectors is the order in which members are tried.
+
+Selectors use the channels as grouping sees them: only live channels, one row per channel (the first row in playlist
+order when the mapper copied it). The editor shows for every selector how many channels it found.
+
+### Shared groups
+
+Normally a channel belongs to at most one group. A manual group with `shared: true` may use channels that other
+`shared: true` groups also use. Each group keeps its own id, name, logo, EPG id and member order:
+
+```yaml
+groups:
+  - id: sports-a
+    name: Sports Channel A
+    shared: true
+    policy: priority
+    members:
+      - { input: prov-a, name: "Sports Channel A" }
+      - { input: prov-a, name: "Sports Channel B" }
+  - id: sports-b
+    name: Sports Channel B
+    shared: true
+    policy: priority
+    members:
+      - { input: prov-a, name: "Sports Channel B" }
+      - { input: prov-a, name: "Sports Channel A" }
+```
+
+Both group channels appear in the playlist; each prefers its own feed and falls back to the other one.
+
+- The circuit state, the failure history and the connection limits of a channel are shared by every group that uses
+  it, because they belong to the provider stream.
+- Each group gets its own member ids. The first group (in file order) keeps the original id of the channel, so an old
+  favourite of the channel plays that group. Reordering or removing that group gives the id to the next shared group.
+- For channels without a numeric provider id (most M3U inputs) the reliability history is kept per group.
+- Copies of the channel that the mapper made (favourites) become copies of the first group only.
+- A group without `shared` stays exclusive: it neither takes channels of shared groups nor gives its channels to them.
 
 ### Precedence
 
 A channel is a member of **at most one** group. If several rules claim it, the first of these wins:
 
-1. a manual group (the first manual group in the file wins when two list the same channel),
+1. a manual group (the first manual group in the file wins when two list the same channel, unless both are
+   [shared](#shared-groups)),
 2. `add` of an automatic correction,
 3. `excluded`,
 4. its natural automatic group.
@@ -370,16 +447,18 @@ and releases its channels again.
 Nothing is dropped silently. Every playlist update logs a summary per target, and the Web UI shows the details in the
 [problems view](#editor-web-ui):
 
-| Problem                      | Meaning                                                                                                                                                                    |
-| :--------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Outdated correction (stale)  | An `auto_overrides` entry whose `auto_key` matches no automatic group any more, for example because the provider or the match settings changed. It has no effect.          |
-| Inactive manual group        | A manual group with fewer than two resolvable members.                                                                                                                     |
-| Conflicting channel          | A channel claimed by more than one group; only the first claim counts.                                                                                                     |
-| Unresolved channel           | A reference in `order`, `add`, `remove` or `members` that matches no channel of the playlist (for example the provider dropped it). The group keeps working with the rest. |
-| Dissolved group              | An automatic group switched off with `disabled`.                                                                                                                           |
-| Validation finding           | Invalid `id`, empty or too long `name`, invalid `logo`, duplicate `id` or `auto_key`, a channel in two manual groups or in a manual group and an `add` list.               |
-| Section of an unknown target | The `target` name matches no target, for example after renaming a target.                                                                                                  |
-| Section of a disabled target | The target exists, but failover groups are disabled for it. The section has no effect until you enable failover groups for the target.                                     |
+| Problem                      | Meaning                                                                                                                                                                                                                                                                                        |
+| :--------------------------- | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Outdated correction (stale)  | An `auto_overrides` entry whose `auto_key` matches no automatic group any more, for example because the provider or the match settings changed. It has no effect.                                                                                                                              |
+| Inactive manual group        | A manual group with fewer than two resolvable members.                                                                                                                                                                                                                                         |
+| Conflicting channel          | A channel claimed by more than one group; only the first claim counts.                                                                                                                                                                                                                         |
+| Unresolved channel           | A reference in `order`, `add`, `remove` or `members` that matches no channel of the playlist (for example the provider dropped it). The group keeps working with the rest.                                                                                                                     |
+| Unresolved selector          | A [member selector](#member-selectors) that matches no channel.                                                                                                                                                                                                                                |
+| Ambiguous selector           | A member selector without `name_regex` that matches more than one channel. It adds no member until you make it unique.                                                                                                                                                                         |
+| Dissolved group              | An automatic group switched off with `disabled`.                                                                                                                                                                                                                                               |
+| Validation finding           | Invalid `id`, empty or too long `name`, invalid `logo`, duplicate `id` or `auto_key`, a channel in two manual groups (that are not both `shared`) or in a manual group and an `add` list, an invalid member selector (`stream_id` without `input` or with other fields, invalid `name_regex`). |
+| Section of an unknown target | The `target` name matches no target, for example after renaming a target.                                                                                                                                                                                                                      |
+| Section of a disabled target | The target exists, but failover groups are disabled for it. The section has no effect until you enable failover groups for the target.                                                                                                                                                         |
 
 Sections are never deleted automatically, so a renamed target does not lose its corrections. The Web UI offers
 **Assign to target…** for such a section, which only rewrites its `target:` field.
@@ -401,7 +480,8 @@ With `config_hot_reload: true` in `config.yml`, Tuliprox watches the failover fi
   category and the other fields taken from the first member) refreshes with the next playlist update. Until then the
   editor shows a hint next to **Apply**, unless the group has `name` (automatic groups), `logo`, `epg_channel_id` and
   `playlist_group` set explicitly in the file. Removing a correction that only held the policy is such a change as
-  well; removing an `order` correction needs a playlist update, because the natural order is not stored.
+  well; removing an `order` correction needs a playlist update, because the natural order is not stored. Changes
+  to groups or corrections that use member selectors, and switching `shared`, always need a playlist update.
 - **Structural** changes (members, metadata, new or dissolved groups, exclusions) need a playlist update, just like
   changes to `mapping.yml`. Run it with **Apply** in the editor, with `POST /api/v1/playlist/update` or with the next
   scheduled update. Until then the editor shows "saved, apply pending".
@@ -456,12 +536,24 @@ contacted while you edit.
   current value; **Reset to automatic** for edited automatic groups; **Dissolve group** for automatic groups and
   **Delete group** for manual groups.
 - **Member table.** Members in their effective order. Reorder by drag and drop or with the row actions *Move up*,
-  *Move down*, *Move to first place*, *Move to…* another group, *Remove from group* and *Exclude*. The columns show
+  *Move down*, *Move to first place*, *Move to…* another group, *Remove from group* and *Exclude*. When the group's
+  order comes from member selectors, the member table cannot be reordered and channels found by a selector can only
+  be excluded; edit the rules instead. The columns show
   input, title, resolution, codec, bitrate, QoS (24 h / 7 d), the status of the member (including pauses of
   the [circuit breaker](#how-a-source-is-selected)) and the used and maximum connections of its input. They are loaded
   from in-memory data for the selected group only.
+- **Member rules** (manual groups). The configured members as a list of rules: fixed channels and
+  [member selectors](#member-selectors) with their result (*resolved*, *unresolved*, *ambiguous*). Add, edit, remove
+  and reorder rules here; the order of the rules is the source order. The **Shared** switch turns on
+  [shared groups](#shared-groups) for the group. For a corrected automatic group whose `order` uses selectors, the
+  rules are shown read-only; edit them in the file.
 - **Candidate panel** (own tab *Add channels* next to *Groups*). Search all channels of the target (plain text, or a
-  regular expression with the **Regexp** button) and filter them by *Ungrouped*, *Grouped* or *Excluded*.
+  regular expression with the **Regexp** button) and filter them by *Ungrouped*, *Grouped* or *Excluded*. Plain text
+  matches the title and the name of a channel, and an exact stream id; exact title or name matches are listed first.
+  A channel in several shared groups shows the first group and the number of the others.
+  **Add to failover group…** in the playlist explorer opens this panel with the channel pinned above the results and
+  ticked. It finds the channel by input and stream id, not by its title. If the channel is not in the catalog (no
+  playlist update since it appeared, or not a live channel), a message says so.
   The **Target group** field at the top picks the group that receives channels. Its list has the common search field (plain text or
   **Regexp**) and shares the selection with the *Groups* tab. **Enter** in
   the search field picks the first matching group. The button of a row adds that one channel to the target group, or moves it there

@@ -8,7 +8,8 @@ use crate::{
     i18n::use_translation,
 };
 use shared::model::{
-    FailoverGroupDto, FailoverGroupListDto, FailoverGroupOrigin, SearchRequest, TargetFailoverOverridesDto,
+    FailoverGroupDto, FailoverGroupListDto, FailoverGroupOrigin, FailoverOverrideDiagnosticsDto, SearchRequest,
+    SelectorStatus, TargetFailoverOverridesDto,
 };
 use std::rc::Rc;
 use yew::prelude::*;
@@ -99,6 +100,17 @@ pub fn find_group<'a>(list: &'a FailoverGroupListDto, group: &GroupRef) -> Optio
     list.groups.iter().find(|candidate| &group_ref_of(candidate) == group)
 }
 
+fn has_selector_problem(diagnostics: &FailoverOverrideDiagnosticsDto, group: &GroupRef) -> bool {
+    let (manual, key) = match group {
+        GroupRef::Manual(id) => (true, id.as_str()),
+        GroupRef::Auto(key) => (false, key.as_str()),
+    };
+    diagnostics
+        .selector_reports
+        .iter()
+        .any(|report| report.status != SelectorStatus::Resolved && report.manual == manual && report.group == key)
+}
+
 /// One row per resolved group, followed by the manual groups that could not be formed and the dissolved
 /// automatic groups.
 pub fn build_rows(preview: Option<&FailoverGroupListDto>, draft: &TargetFailoverOverridesDto) -> Vec<GroupRow> {
@@ -107,14 +119,18 @@ pub fn build_rows(preview: Option<&FailoverGroupListDto>, draft: &TargetFailover
     let mut rows: Vec<GroupRow> = preview
         .groups
         .iter()
-        .map(|group| GroupRow {
-            group: group_ref_of(group),
-            name: group.name.clone(),
-            origin: group.origin,
-            member_count: group.members.len(),
-            state: RowState::Active,
-            problem: !group.unresolved.is_empty(),
-            display_stale: preview.display_stale.contains(&group.key),
+        .map(|group| {
+            let group_ref = group_ref_of(group);
+            let problem = !group.unresolved.is_empty() || has_selector_problem(diagnostics, &group_ref);
+            GroupRow {
+                group: group_ref,
+                name: group.name.clone(),
+                origin: group.origin,
+                member_count: group.members.len(),
+                state: RowState::Active,
+                problem,
+                display_stale: preview.display_stale.contains(&group.key),
+            }
         })
         .collect();
     rows.extend(diagnostics.inactive_manual_groups.iter().map(|inactive| {

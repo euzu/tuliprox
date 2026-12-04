@@ -233,6 +233,16 @@
 
 ## 🌟 New Features
 
+- **Failover groups: manual mode, member selectors and shared groups (#1021).** `failover_groups.mode: manual` (global
+  or per target) switches automatic grouping off, so only groups from the failover files and DSL/plugin-forced groups
+  are created. Manual group `members` and correction `order` accept selectors (`name`, `title`, `name_regex`,
+  `group`, `epg_channel_id`, combined with `input`) that are resolved on every playlist update; unresolved and
+  ambiguous selectors are reported instead of picking a channel. `name_regex` adds every match in a fixed order, so
+  `policy: priority` follows the configured order independent of playlist order and stream ids. Manual groups with
+  `shared: true` can use the same channels with their own member order, metadata and member ids. The editor shows
+  the rules with their result, a **Shared** switch and the mode setting. Existing `input`/`stream_id` entries are
+  unchanged.
+
 - **French (`fr`) Web UI localization.** Added complete French (`fr`) translations across all 3,050 keys of the core
   frontend (`frontend/public/assets/i18n/fr.json`), registered `{ "code": "fr", "label": "Français", "dir": "ltr" }` in
   `frontend/public/assets/i18n/index.json` and `frontend/src/i18n.rs`, and added `fr` plugin locale support to
@@ -1975,6 +1985,12 @@
 
 ## 🐛 Fixes
 
+- **Failover groups: channels missing in "Add channels" (#1020).** **Add to failover group…** searched the candidate
+  catalog by the channel title and ticked the channel only on the first result page, so channels with common or empty
+  titles were not shown. It now looks the channel up by input and stream id, pins it above the results and reports
+  when the channel is not in the catalog. The candidate search also matches the channel name and the exact stream id
+  and lists exact title or name matches first.
+
 - **Matchday pauses ESPN requests when ESPN asks for it.** An HTTP 429 was retried at once up to three times per URL,
   for every URL of a refresh run. Now a 429, or 403 answers from three different leagues in a row, starts one
   plugin-wide wait (the `Retry-After` value, or 5 minutes doubling up to 6 hours); one league that answers 403 no
@@ -3051,6 +3067,11 @@
   episodes are unchanged: their properties carry no provider URL at that layer.
 
 ## ⚙️ New Settings
+
+- **config.yml / source.yml (`failover_groups.mode`)**: `automatic` (default) or `manual`; the target option overrides
+  the global value.
+- **failover files**: manual groups accept `shared: true`; `members` and auto override `order` accept member selectors
+  (`name`, `title`, `name_regex`, `group`, `epg_channel_id`).
 
 - **config.yml (`failover_groups`)**:
   - Added the global failover group settings: `match_by`, `match_as_ascii`, `match_normalize`, `epg_conflict`,

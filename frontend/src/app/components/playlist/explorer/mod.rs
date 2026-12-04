@@ -182,6 +182,14 @@ pub fn can_show_failover_group_actions(
         && selected_channel.is_some_and(|item| item.cluster == XtreamCluster::Live && !item.input_stream_id.is_empty())
 }
 
+fn channel_preselect_title<'a>(title: &'a str, name: &'a str) -> &'a str {
+    if title.trim().is_empty() {
+        name
+    } else {
+        title
+    }
+}
+
 #[derive(Clone, PartialEq, Debug)]
 pub enum ExplorerLevel {
     Browser,
@@ -884,14 +892,15 @@ pub fn PlaylistExplorer(props: &PlaylistExplorerProps) -> Html {
                         let sources = config.as_ref().map(|app_config| &app_config.sources);
                         let Some(target) = failover_group_target(request, sources, &dto.input_name) else { return };
                         let preselect = FailoverGroupsPreselect::for_target(&target);
+                        let title = channel_preselect_title(&dto.title, &dto.plugin_context.name);
                         navigation.open(if action == ExplorerAction::OpenFailoverGroup {
-                            preselect.with_group_search(&dto.title)
+                            preselect.with_group_search(title)
                         } else {
                             let member = ChannelMemberRefDto {
                                 input: dto.input_name.clone(),
                                 stream_id: dto.input_stream_id.clone(),
                             };
-                            preselect.with_channel(member, &dto.title)
+                            preselect.with_channel(member, title)
                         });
                     }
                     ExplorerAction::CopyLinkTuliproxVirtualId => {
@@ -2503,6 +2512,13 @@ mod tests {
         }
 
         assert!(missing.is_empty(), "Found missing i18n keys in explorer sources:\n{}", missing.join("\n"));
+    }
+
+    #[test]
+    fn channel_preselect_title_falls_back_to_name_when_title_is_empty() {
+        assert_eq!(channel_preselect_title("Sport 1 HD", "Sport 1"), "Sport 1 HD");
+        assert_eq!(channel_preselect_title("", "Sport 1"), "Sport 1");
+        assert_eq!(channel_preselect_title("   ", "Sport 1"), "Sport 1");
     }
 
     #[test]

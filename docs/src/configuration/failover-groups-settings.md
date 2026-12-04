@@ -19,6 +19,7 @@ A complete global block with all defaults:
 
 ```yaml
 failover_groups:
+  mode: automatic
   match_by: caption
   match_as_ascii: false
   match_normalize:
@@ -58,6 +59,19 @@ failover_groups:
 Grouping decides which channels become one channel. It runs during the playlist update, after the target's filters,
 renames and mappings, so it sees the channel names as the target outputs them. Changes take effect with the next
 playlist update.
+
+### `mode`
+
+Whether channels with the same match key form groups by themselves.
+
+| Value       | Behavior                                                                                                             |
+|:------------|:---------------------------------------------------------------------------------------------------------------------|
+| `automatic` | Channels with the same match key form groups; your own groups and corrections come on top.                           |
+| `manual`    | Only your own groups from the failover files and groups forced by the DSL (`@failover_group = "key"`) or by plugins. |
+
+**Default:** `automatic`. **Can be overridden per target.** To switch failover groups off for a target, set
+`enabled: false`. In `manual` mode the match settings below only apply to DSL-forced keys, and corrections of
+automatic groups only apply to groups with a forced key; the others are reported as outdated.
 
 ### How two channels are found equal
 
@@ -196,10 +210,10 @@ The group takes name, logo and EPG id of its first channel; this setting changes
 
 The order in which the channels of a group ("members") are tried.
 
-| Value      | Order                                                                                                         |
-|:-----------|:--------------------------------------------------------------------------------------------------------------|
-| `auto`     | By score: 60 % reliability history, 30 % picture quality, 10 % position in the playlist. Paused members last. |
-| `priority` | By position in the playlist (or the order in the overrides file). Paused members last.                        |
+| Value      | Order                                                                                                             |
+|:-----------|:------------------------------------------------------------------------------------------------------------------|
+| `auto`     | By score: 60 % reliability history, 30 % picture quality, 10 % position in the playlist. Paused members last.     |
+| `priority` | By position in the playlist (or the order of the members or selectors in the failover file). Paused members last. |
 
 **Default:** `auto`. **Can be overridden per target.**
 
@@ -410,6 +424,7 @@ missing one uses the global value. In the Web UI each override offers "Global (*
 | Key                    | Overrides                                       |
 |:-----------------------|:------------------------------------------------|
 | `enabled`              | – (target only, default `false`)                |
+| `mode`                 | [`mode`](#mode)                                 |
 | `match_by`             | [`match_by`](#match_by)                         |
 | `match_as_ascii`       | [`match_as_ascii`](#match_as_ascii)             |
 | `epg_conflict`         | [`epg_conflict`](#epg_conflict)                 |

@@ -25,7 +25,7 @@ fn section(target: &str, group_id: &str) -> TargetFailoverOverridesDto {
     dto.groups.push(ManualFailoverGroupDto {
         id: group_id.to_string(),
         name: format!("Group {group_id}"),
-        members: vec![member("prov-a", "1")],
+        members: vec![member("prov-a", "1").into()],
         ..ManualFailoverGroupDto::default()
     });
     dto

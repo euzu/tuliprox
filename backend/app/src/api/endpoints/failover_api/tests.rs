@@ -370,7 +370,7 @@ async fn preview_reflects_draft_and_writes_nothing() {
     draft.groups.push(ManualFailoverGroupDto {
         id: "mine".to_string(),
         name: "Mine".to_string(),
-        members: vec![member_ref("p1", "3"), member_ref("p2", "2")],
+        members: vec![member_ref("p1", "3").into(), member_ref("p2", "2").into()],
         ..Default::default()
     });
     let body = serde_json::to_string(&draft).unwrap();
@@ -405,7 +405,7 @@ async fn preview_reports_diagnostics_of_the_draft() {
     draft.groups.push(ManualFailoverGroupDto {
         id: "lonely".to_string(),
         name: "Lonely".to_string(),
-        members: vec![member_ref("p1", "3"), member_ref("p9", "9")],
+        members: vec![member_ref("p1", "3").into(), member_ref("p9", "9").into()],
         ..Default::default()
     });
     let body = serde_json::to_string(&draft).unwrap();
@@ -712,6 +712,182 @@ async fn read_routes_require_playlist_read() -> Result<(), Box<dyn std::error::E
         assert_ne!(allowed.status(), StatusCode::UNAUTHORIZED, "{method} {uri}");
     }
     Ok(())
+}
+
+#[tokio::test]
+async fn candidates_identity_lookup_finds_channel_across_pages_and_validates_params() {
+    let env = env();
+    let records: Vec<CatalogRecord> = (1..=150)
+        .map(|idx| {
+            let mut rec = catalog_record("p1", &idx.to_string(), &format!("Sport 1 {idx:03}"), "sport", 100 + idx);
+            if idx == 150 {
+                rec.playlist_group = "Favourites".into();
+            }
+            rec
+        })
+        .collect();
+    // Make sure record 150 is at the end (beyond default page limit 100).
+    let target_ref = records[149].member_ref.clone();
+    FailoverGroupStore::write(
+        &env.storage,
+        &[],
+        &[],
+        Some(FailoverGroupSideFiles { catalog: &records, meta: &FailoverGroupMeta::default() }),
+    )
+    .unwrap();
+    env.state.playlists.bump_failover_group_generation(TARGET);
+    let mut section = TargetFailoverOverridesDto::new(TARGET);
+    section.excluded.push(target_ref.clone());
+    store_snapshot(&env, vec![section_entry(section, Path::new("failover.yml"), Vec::new())]);
+
+    let router = router(&env);
+
+    // Text search for "Sport 1" returns 100 on the first page; channel 150 is not on page 1.
+    let page1: CandidatePageDto = get_json(&router, "/failover/candidates?target=Main&q=Sport%201").await;
+    assert_eq!(page1.total, 150);
+    assert_eq!(page1.items.len(), 100);
+    assert!(!page1.items.iter().any(|item| item.member_ref == target_ref));
+
+    // Identity lookup returns the exact channel regardless of q (even invalid regex), filter, or offset.
+    let found: CandidatePageDto = get_json(
+        &router,
+        "/failover/candidates?target=Main&input=p1&stream_id=150&q=%28&regex=true&filter=grouped&offset=99",
+    )
+    .await;
+    assert_eq!(found.total, 1);
+    assert_eq!(found.items.len(), 1);
+    assert_eq!(found.items[0].member_ref, target_ref);
+    assert_eq!(found.items[0].playlist_group, "Favourites");
+    assert!(found.items[0].excluded);
+
+    // Non-existent identity returns an empty page.
+    let missing: CandidatePageDto = get_json(&router, "/failover/candidates?target=Main&input=p1&stream_id=999").await;
+    assert_eq!(missing.total, 0);
+    assert_eq!(missing.items.len(), 0);
+
+    // Setting only one of input / stream_id yields 400 with an error message.
+    for uri in [
+        "/failover/candidates?target=Main&input=p1",
+        "/failover/candidates?target=Main&stream_id=150",
+        "/failover/candidates?target=Main&input=p1&stream_id=",
+    ] {
+        let (status, body) = call(&router, "GET", uri, None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}");
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(!value["error"].as_str().unwrap_or_default().is_empty(), "{uri}");
+    }
+    let _ = records.len();
+}
+
+#[tokio::test]
+async fn candidates_search_matches_name_stream_id_ranks_exact_first_and_limits_regex_size() {
+    let env = env();
+    let mut rec_partial = catalog_record("p1", "10", "Sport 1 Extra", "s1", 10);
+    rec_partial.name = "UK: Sport 1 Extra".into();
+    let mut rec_other = catalog_record("p1", "20", "Sport 10", "s2", 20);
+    rec_other.name = "Sport 10 Raw".into();
+    let mut rec_diff_name = catalog_record("p1", "30", "Premier League HD", "s3", 30);
+    rec_diff_name.name = "UK: Sky Sports Main".into();
+    let mut rec_exact_name = catalog_record("p1", "40", "Sport 1 HD", "s4", 40);
+    rec_exact_name.name = "Sport 1".into();
+    let mut rec_exact_title = catalog_record("p1", "50", "Sport 1", "s5", 50);
+    rec_exact_title.name = "DE: Sport 1".into();
+
+    let records = vec![rec_partial, rec_other, rec_diff_name, rec_exact_name, rec_exact_title];
+    FailoverGroupStore::write(
+        &env.storage,
+        &[],
+        &[],
+        Some(FailoverGroupSideFiles { catalog: &records, meta: &FailoverGroupMeta::default() }),
+    )
+    .unwrap();
+    env.state.playlists.bump_failover_group_generation(TARGET);
+    let router = router(&env);
+
+    // Search by raw `name` when `title` differs.
+    let by_name: CandidatePageDto = get_json(&router, "/failover/candidates?target=Main&q=Sky%20Sports").await;
+    assert_eq!(by_name.total, 1);
+    assert_eq!(by_name.items[0].member_ref, member_ref("p1", "30"));
+
+    // Regex search also matches raw `name`.
+    let by_name_regex: CandidatePageDto =
+        get_json(&router, "/failover/candidates?target=Main&regex=true&q=%5EUK:%20Sky").await;
+    assert_eq!(by_name_regex.total, 1);
+    assert_eq!(by_name_regex.items[0].member_ref, member_ref("p1", "30"));
+
+    // Search by exact `stream_id` (trimmed), without matching partial stream_id "10" for q="1".
+    let by_id: CandidatePageDto = get_json(&router, "/failover/candidates?target=Main&q=%2030%20").await;
+    assert_eq!(by_id.total, 1);
+    assert_eq!(by_id.items[0].member_ref, member_ref("p1", "30"));
+
+    // Exact case-insensitive title or name matches come first, then substring matches, both in catalog order.
+    let ranked: CandidatePageDto = get_json(&router, "/failover/candidates?target=Main&q=sport%201").await;
+    assert_eq!(ranked.total, 4);
+    let ranked_ids: Vec<&str> = ranked.items.iter().map(|item| item.member_ref.stream_id.as_str()).collect();
+    assert_eq!(ranked_ids, vec!["40", "50", "10", "20"]);
+
+    // Paging applies to the ranked list while keeping `total` unchanged.
+    let page: CandidatePageDto =
+        get_json(&router, "/failover/candidates?target=Main&q=sport%201&offset=1&limit=2").await;
+    assert_eq!(page.total, 4);
+    let page_ids: Vec<&str> = page.items.iter().map(|item| item.member_ref.stream_id.as_str()).collect();
+    assert_eq!(page_ids, vec!["50", "10"]);
+
+    // Regex exceeding the size limit is rejected with 400.
+    let (status, _) =
+        call(&router, "GET", "/failover/candidates?target=Main&regex=true&q=a%7B1000%7D%7B1000%7D", None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn candidates_report_all_groups_sorted_by_group_vid_and_shared_circuit_state() {
+    let env = env();
+    // Group vid 2000 ("beta") and 1000 ("alpha") both hold ("p1", "1"), inserted in reverse vid order.
+    let mut g_beta = group_record(
+        2000,
+        "beta",
+        vec![group_member("p2", "1", "ZDF", 201, 2001), group_member("p1", "1", "ZDF HD", 101, 2002)],
+    );
+    g_beta.origin = FailoverGroupOrigin::Manual;
+    let mut g_alpha = group_record(
+        1000,
+        "alpha",
+        vec![group_member("p1", "1", "ZDF HD", 101, 1001), group_member("p2", "1", "ZDF", 201, 1002)],
+    );
+    g_alpha.origin = FailoverGroupOrigin::Manual;
+
+    publish(&env, &[g_beta, g_alpha], &FailoverGroupMeta::default());
+    let router = router(&env);
+
+    let all: CandidatePageDto = get_json(&router, "/failover/candidates?target=Main").await;
+    let first = &all.items[0];
+    assert_eq!(first.member_ref, member_ref("p1", "1"));
+    assert_eq!(first.group_key.as_deref(), Some("alpha"));
+    assert_eq!(first.group_keys, vec!["alpha".to_string(), "beta".to_string()]);
+
+    let grouped: CandidatePageDto = get_json(&router, "/failover/candidates?target=Main&filter=grouped").await;
+    assert_eq!(grouped.total, 2);
+    let ungrouped: CandidatePageDto = get_json(&router, "/failover/candidates?target=Main&filter=ungrouped").await;
+    assert_eq!(ungrouped.total, 3);
+
+    // Identity lookup also returns sorted group_keys.
+    let by_identity: CandidatePageDto =
+        get_json(&router, "/failover/candidates?target=Main&input=p1&stream_id=1").await;
+    assert_eq!(by_identity.items[0].group_key.as_deref(), Some("alpha"));
+    assert_eq!(by_identity.items[0].group_keys, vec!["alpha".to_string(), "beta".to_string()]);
+
+    // Circuit state is keyed by (input, stream_id), so opening ("p1", "1") affects both shared groups.
+    let health = &env.state.member_health;
+    health.set_policy(CircuitPolicy::new(1, Duration::from_secs(60), Duration::from_secs(60)));
+    health.record_failure(&(Arc::from("p1"), Arc::from("1")), Instant::now());
+
+    for (group_vid, member_vid) in [(1000, VirtualId::new(1001)), (2000, VirtualId::new(2002))] {
+        let report: FailoverGroupHealthDto =
+            get_json(&router, &format!("/failover/health?target=Main&group={group_vid}")).await;
+        let shared_member = report.members.iter().find(|m| m.member_vid == member_vid).expect("shared member in group");
+        assert_eq!(shared_member.circuit, "open");
+        assert!(shared_member.score.demoted);
+    }
 }
 
 mod write;

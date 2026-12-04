@@ -75,7 +75,7 @@ async fn publish_archive_group(
         policy: Some(FailoverGroupPolicy::Priority),
         members: ["100", "200"]
             .into_iter()
-            .map(|stream| ChannelMemberRefDto { input: input_name.to_owned(), stream_id: stream.into() })
+            .map(|stream| ChannelMemberRefDto { input: input_name.to_owned(), stream_id: stream.into() }.into())
             .collect(),
         ..Default::default()
     });

@@ -44,6 +44,12 @@ macro_rules! config_enum {
     };
 }
 
+config_enum!(
+    /// How failover groups are formed: `automatic` buckets matching channels and applies manual overrides,
+    /// `manual` creates only manual groups and DSL/plugin-forced groups.
+    FailoverGroupingMode, "mode" { Automatic => "automatic", Manual => "manual" }
+);
+
 config_enum!(ChannelMatchBy, "match_by" {
     Caption => "caption",
     Name => "name",
@@ -193,6 +199,7 @@ impl Default for FailoverGroupCircuitConfig {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct FailoverGroupsConfig {
+    pub mode: FailoverGroupingMode,
     pub match_by: ChannelMatchBy,
     pub match_as_ascii: bool,
     #[serde(skip_serializing_if = "ChannelMatchNormalize::is_empty")]
@@ -210,6 +217,7 @@ pub struct FailoverGroupsConfig {
 impl Default for FailoverGroupsConfig {
     fn default() -> Self {
         Self {
+            mode: FailoverGroupingMode::default(),
             match_by: ChannelMatchBy::default(),
             match_as_ascii: false,
             match_normalize: ChannelMatchNormalize::default(),
@@ -262,6 +270,7 @@ impl FailoverGroupsConfig {
     #[must_use]
     pub fn for_target(&self, target: &FailoverGroupsTargetConfig) -> Self {
         let mut config = self.clone();
+        config.mode = target.mode.unwrap_or(config.mode);
         config.match_by = target.match_by.unwrap_or(config.match_by);
         config.match_as_ascii = target.match_as_ascii.unwrap_or(config.match_as_ascii);
         config.epg_conflict = target.epg_conflict.unwrap_or(config.epg_conflict);
@@ -292,6 +301,8 @@ impl FailoverGroupsConfig {
 #[serde(deny_unknown_fields, default)]
 pub struct FailoverGroupsTargetConfig {
     pub enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<FailoverGroupingMode>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub match_by: Option<ChannelMatchBy>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -328,9 +339,33 @@ mod tests {
     }
 
     #[test]
+    fn mode_round_trips_defaults_and_overrides_target() {
+        for &mode in FailoverGroupingMode::ALL {
+            let name = mode.to_string();
+            assert_eq!(name.parse::<FailoverGroupingMode>().expect("known mode"), mode);
+            assert_eq!(serde_json::to_string(&mode).expect("serializes"), format!("\"{name}\""));
+        }
+        assert!("disabled".parse::<FailoverGroupingMode>().is_err());
+
+        let global = FailoverGroupsConfig::default();
+        assert_eq!(global.mode, FailoverGroupingMode::Automatic);
+
+        let unset = FailoverGroupsTargetConfig { enabled: true, ..FailoverGroupsTargetConfig::default() };
+        assert_eq!(global.for_target(&unset).mode, FailoverGroupingMode::Automatic);
+        assert_eq!(serde_json::to_string(&unset).expect("serializes"), r#"{"enabled":true}"#);
+
+        let target: FailoverGroupsTargetConfig =
+            serde_json::from_str(r#"{"enabled":true,"mode":"manual"}"#).expect("parses");
+        assert_eq!(target.mode, Some(FailoverGroupingMode::Manual));
+        assert_eq!(global.for_target(&target).mode, FailoverGroupingMode::Manual);
+        assert_eq!(serde_json::to_string(&target).expect("serializes"), r#"{"enabled":true,"mode":"manual"}"#);
+    }
+
+    #[test]
     fn defaults_match_design() {
         let cfg: FailoverGroupsConfig = serde_json::from_str("{}").expect("parses");
         assert_eq!(cfg, FailoverGroupsConfig::default());
+        assert_eq!(cfg.mode, FailoverGroupingMode::Automatic);
         assert_eq!(cfg.match_by, ChannelMatchBy::Caption);
         assert_eq!(cfg.policy, FailoverGroupPolicy::Auto);
         assert!(cfg.allow_provider_grace);

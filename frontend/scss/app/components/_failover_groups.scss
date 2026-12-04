@@ -336,6 +336,40 @@
     }
   }
 
+  &__rules {
+    display: flex;
+    flex-flow: column;
+    gap: var(--gap-default);
+    min-width: 0;
+
+    &-header {
+      display: flex;
+      flex-flow: row wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: var(--gap-default);
+
+      h4 {
+        margin: 0;
+        font-size: var(--font-size-md);
+      }
+    }
+  }
+
+  &__rule-status {
+    &--ok {
+      color: var(--failover-group-health-ok);
+    }
+
+    &--warn {
+      color: var(--warn-color);
+    }
+
+    &--error {
+      color: var(--failover-group-problem);
+    }
+  }
+
   &__cell {
     display: block;
     min-height: 1.5rem;

@@ -10,7 +10,7 @@ use crate::{
 };
 use log::warn;
 use shared::model::{
-    AutoGroupOverrideDto, ChannelMemberRefDto, FailoverGroupPolicy, FailoverGroupsConfig, ManualFailoverGroupDto,
+    AutoGroupOverrideDto, FailoverGroupPolicy, FailoverGroupsConfig, ManualFailoverGroupDto, MemberSelectorDto,
     TargetFailoverOverridesDto, VirtualId,
 };
 use std::{
@@ -62,8 +62,9 @@ fn find_record<'a>(
 }
 
 /// New order of a manual group: the `members` list order, which must cover the stored members.
-fn manual_order(record: &FailoverGroupRecord, members: &[ChannelMemberRefDto]) -> Option<Vec<VirtualId>> {
-    let order: Vec<VirtualId> = members.iter().filter_map(|member| record.member_vid(member)).collect();
+fn manual_order(record: &FailoverGroupRecord, members: &[MemberSelectorDto]) -> Option<Vec<VirtualId>> {
+    let order: Vec<VirtualId> =
+        members.iter().filter_map(|sel| sel.as_static_ref().and_then(|member| record.member_vid(&member))).collect();
     (order.len() == record.members.len()).then_some(order)
 }
 
@@ -72,21 +73,25 @@ fn manual_order(record: &FailoverGroupRecord, members: &[ChannelMemberRefDto]) -
 /// section, so a rest member that the applied `order` placed explicitly forces a playlist update.
 fn auto_order(
     record: &FailoverGroupRecord,
-    applied_order: &[ChannelMemberRefDto],
-    next_order: &[ChannelMemberRefDto],
+    applied_order: &[MemberSelectorDto],
+    next_order: &[MemberSelectorDto],
 ) -> Option<Vec<VirtualId>> {
     let mut order: Vec<VirtualId> = Vec::with_capacity(record.members.len());
     let mut used: HashSet<VirtualId> = HashSet::with_capacity(record.members.len());
-    for member in next_order {
-        if let Some(vid) = record.member_vid(member) {
-            if used.insert(vid) {
-                order.push(vid);
+    for sel in next_order {
+        if let Some(member) = sel.as_static_ref() {
+            if let Some(vid) = record.member_vid(&member) {
+                if used.insert(vid) {
+                    order.push(vid);
+                }
             }
         }
     }
 
-    let previously_ordered: HashSet<VirtualId> =
-        applied_order.iter().filter_map(|member| record.member_vid(member)).collect();
+    let previously_ordered: HashSet<VirtualId> = applied_order
+        .iter()
+        .filter_map(|sel| sel.as_static_ref().and_then(|member| record.member_vid(&member)))
+        .collect();
     for member in &record.members {
         if used.contains(&member.member_vid) {
             continue;
@@ -106,6 +111,7 @@ fn manual_content_equal(applied: &ManualFailoverGroupDto, next: &ManualFailoverG
         && applied.logo == next.logo
         && applied.epg_channel_id == next.epg_channel_id
         && applied.playlist_group == next.playlist_group
+        && applied.shared == next.shared
         && same_set(&applied.members, &next.members)
 }
 
@@ -179,6 +185,11 @@ fn plan_hot_apply(
         if !order_changed && old.policy.unwrap_or(config.policy) == policy {
             continue;
         }
+        if old.members.iter().any(MemberSelectorDto::is_dynamic)
+            || new.members.iter().any(MemberSelectorDto::is_dynamic)
+        {
+            return None;
+        }
         let record = find_record(groups, true, &new.id)?;
         let order = if order_changed { manual_order(record, &new.members)? } else { current_order(record) };
         let pinned = new.logo.is_some() && new.epg_channel_id.is_some() && new.playlist_group.is_some();
@@ -200,6 +211,9 @@ fn plan_hot_apply(
         let order_changed = old.order != new.order;
         if !order_changed && old.policy.unwrap_or(config.policy) == policy {
             continue;
+        }
+        if old.order.iter().any(MemberSelectorDto::is_dynamic) || new.order.iter().any(MemberSelectorDto::is_dynamic) {
+            return None;
         }
         let record = find_record(groups, false, key)?;
         let order = if order_changed { auto_order(record, &old.order, &new.order)? } else { current_order(record) };

@@ -76,9 +76,8 @@ impl FailoverService {
         concat_path_leading_slash(base_href.trim_end_matches('/'), "api/v1/failover")
     }
 
-    /// `endpoint` below the failover routes with the given query parameters, values URL-encoded.
-    fn url(endpoint: &str, params: &[(&str, &str)]) -> String {
-        let collection = Self::collection_url_from_base(&get_base_href());
+    fn url_from_base(base_href: &str, endpoint: &str, params: &[(&str, &str)]) -> String {
+        let collection = Self::collection_url_from_base(base_href);
         let mut url = concat_path_leading_slash(&collection, endpoint);
         for (index, (key, value)) in params.iter().enumerate() {
             url.push(if index == 0 { '?' } else { '&' });
@@ -87,6 +86,11 @@ impl FailoverService {
             url.push_str(&encoding_for_query(value));
         }
         url
+    }
+
+    /// `endpoint` below the failover routes with the given query parameters, values URL-encoded.
+    fn url(endpoint: &str, params: &[(&str, &str)]) -> String {
+        Self::url_from_base(&get_base_href(), endpoint, params)
     }
 
     async fn get<T>(url: &str) -> Result<T, Error>
@@ -120,6 +124,34 @@ impl FailoverService {
         .ok_or(Error::NotFound)
     }
 
+    fn candidates_params(
+        target: &str,
+        query: &str,
+        regex: bool,
+        filter: FailoverCandidateFilter,
+        offset: usize,
+        limit: usize,
+        identity: Option<(&str, &str)>,
+    ) -> Vec<(&'static str, String)> {
+        let filter = serde_json::to_value(filter)
+            .ok()
+            .and_then(|value| value.as_str().map(str::to_string))
+            .unwrap_or_else(|| "all".to_string());
+        let mut params = vec![
+            ("target", target.to_string()),
+            ("q", query.to_string()),
+            ("regex", if regex { "true" } else { "false" }.to_string()),
+            ("filter", filter),
+            ("offset", offset.to_string()),
+            ("limit", limit.to_string()),
+        ];
+        if let Some((input, stream_id)) = identity {
+            params.push(("input", input.to_string()));
+            params.push(("stream_id", stream_id.to_string()));
+        }
+        params
+    }
+
     pub async fn search_candidates(
         target: &str,
         query: &str,
@@ -127,22 +159,11 @@ impl FailoverService {
         filter: FailoverCandidateFilter,
         offset: usize,
         limit: usize,
+        identity: Option<(&str, &str)>,
     ) -> Result<CandidatePageDto, Error> {
-        let filter = serde_json::to_value(filter).ok().and_then(|value| value.as_str().map(str::to_string));
-        let offset = offset.to_string();
-        let limit = limit.to_string();
-        let url = Self::url(
-            "candidates",
-            &[
-                ("target", target),
-                ("q", query),
-                ("regex", if regex { "true" } else { "false" }),
-                ("filter", filter.as_deref().unwrap_or("all")),
-                ("offset", &offset),
-                ("limit", &limit),
-            ],
-        );
-        Self::get(&url).await
+        let owned = Self::candidates_params(target, query, regex, filter, offset, limit, identity);
+        let params: Vec<(&str, &str)> = owned.iter().map(|(key, value)| (*key, value.as_str())).collect();
+        Self::get(&Self::url("candidates", &params)).await
     }
 
     pub async fn fetch_health(target: &str, group_vid: VirtualId) -> Result<FailoverGroupHealthDto, Error> {
@@ -199,6 +220,53 @@ mod tests {
     fn collection_url_never_becomes_protocol_relative() {
         assert_eq!(FailoverService::collection_url_from_base("/"), "/api/v1/failover");
         assert_eq!(FailoverService::collection_url_from_base("/tuliprox/"), "/tuliprox/api/v1/failover");
+    }
+
+    #[test]
+    fn candidates_params_include_identity_only_when_requested() {
+        let plain = FailoverService::candidates_params(
+            "Main TV",
+            "Sport",
+            false,
+            FailoverCandidateFilter::Ungrouped,
+            0,
+            100,
+            None,
+        );
+        assert_eq!(
+            plain,
+            vec![
+                ("target", "Main TV".to_string()),
+                ("q", "Sport".to_string()),
+                ("regex", "false".to_string()),
+                ("filter", "ungrouped".to_string()),
+                ("offset", "0".to_string()),
+                ("limit", "100".to_string()),
+            ]
+        );
+
+        let by_id = FailoverService::candidates_params(
+            "Main TV",
+            "",
+            false,
+            FailoverCandidateFilter::All,
+            0,
+            1,
+            Some(("prov a", "42")),
+        );
+        assert_eq!(
+            by_id,
+            vec![
+                ("target", "Main TV".to_string()),
+                ("q", String::new()),
+                ("regex", "false".to_string()),
+                ("filter", "all".to_string()),
+                ("offset", "0".to_string()),
+                ("limit", "1".to_string()),
+                ("input", "prov a".to_string()),
+                ("stream_id", "42".to_string()),
+            ]
+        );
     }
 
     #[test]

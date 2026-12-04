@@ -4,6 +4,7 @@
 use super::{
     dialogs::{PickerDialog, PickerItem},
     draft::{random_id_suffix, DraftOp, GroupRef},
+    selector_table::{format_rule_status, format_selector_summary, RuleStatus},
 };
 use crate::{
     app::components::{AppIcon, TextButton},
@@ -11,7 +12,7 @@ use crate::{
 };
 use shared::model::{
     ChannelMemberRefDto, FailoverGroupTargetStatusDto, FailoverOverrideDiagnosticsDto, OverrideValidationError,
-    TargetFailoverOverridesDto,
+    SelectorReportDto, SelectorStatus, TargetFailoverOverridesDto,
 };
 use std::rc::Rc;
 use yew::prelude::*;
@@ -21,7 +22,7 @@ pub fn holders(draft: &TargetFailoverOverridesDto, member: &ChannelMemberRefDto)
     draft
         .groups
         .iter()
-        .filter(|group| group.members.contains(member))
+        .filter(|group| group.members.iter().any(|sel| sel.as_static_ref().as_ref() == Some(member)))
         .map(|group| GroupRef::Manual(group.id.clone()))
         .chain(
             draft
@@ -42,6 +43,20 @@ pub fn group_ref_for_key(draft: &TargetFailoverOverridesDto, key: &str) -> Group
     }
 }
 
+/// The group a selector report points at: `manual` chooses `Manual(id)` vs `Auto(key)`.
+pub fn selector_report_group_ref(report: &SelectorReportDto) -> GroupRef {
+    if report.manual {
+        GroupRef::Manual(report.group.clone())
+    } else {
+        GroupRef::Auto(report.group.clone())
+    }
+}
+
+/// Number of selector reports that failed to resolve cleanly (`Unresolved` or `Ambiguous`).
+pub fn selector_problem_count(diagnostics: &FailoverOverrideDiagnosticsDto) -> usize {
+    diagnostics.selector_reports.iter().filter(|report| report.status != SelectorStatus::Resolved).count()
+}
+
 /// Number of entries the problems view lists for the open target and the sections of unknown or disabled targets.
 pub fn problem_total(
     diagnostics: &FailoverOverrideDiagnosticsDto,
@@ -54,7 +69,25 @@ pub fn problem_total(
         + diagnostics.inactive_manual_groups.len()
         + diagnostics.conflicting_refs.len()
         + groups_with_unresolved
+        + selector_problem_count(diagnostics)
         + sections
+}
+
+fn selector_group_name(draft: &TargetFailoverOverridesDto, report: &SelectorReportDto) -> String {
+    if report.manual {
+        draft
+            .groups
+            .iter()
+            .find(|group| group.id == report.group)
+            .map_or_else(|| report.group.clone(), |g| g.name.clone())
+    } else {
+        draft
+            .auto_overrides
+            .iter()
+            .find(|entry| entry.auto_key == report.group)
+            .and_then(|entry| entry.name.clone())
+            .unwrap_or_else(|| report.group.clone())
+    }
 }
 
 fn member_label(member: &ChannelMemberRefDto) -> String { format!("{}/{}", member.input, member.stream_id) }
@@ -132,11 +165,15 @@ pub fn DiagnosticsPanel(props: &DiagnosticsPanelProps) -> Html {
         }
     };
 
+    let rule_problems: Vec<&SelectorReportDto> =
+        diagnostics.selector_reports.iter().filter(|report| report.status != SelectorStatus::Resolved).collect();
+
     let no_problems = props.findings.is_empty()
         && diagnostics.stale_auto_overrides.is_empty()
         && diagnostics.inactive_manual_groups.is_empty()
         && diagnostics.conflicting_refs.is_empty()
         && diagnostics.unresolved_refs.is_empty()
+        && rule_problems.is_empty()
         && props.orphans.is_empty()
         && props.disabled.is_empty();
 
@@ -243,6 +280,36 @@ pub fn DiagnosticsPanel(props: &DiagnosticsPanelProps) -> Html {
                                 </span>
                                 { op_button("remove", "LABEL.FAILOVER_GROUPS_REMOVE_REFERENCE", "Delete",
                                     DraftOp::ForgetRef { group, member: unresolved.member_ref.clone() }) }
+                            </li>
+                        }
+                    }) }
+                </ul>
+            }
+            if !rule_problems.is_empty() {
+                <h3>{ translate.t("LABEL.FAILOVER_GROUPS_RULE_PROBLEMS") }</h3>
+                <p class="tp__failover-groups__hint">{ translate.t("MESSAGES.FAILOVER_GROUPS_RULE_PROBLEMS_HINT") }</p>
+                <ul class="tp__failover-groups__problem-list">
+                    { for rule_problems.into_iter().map(|report| {
+                        let group = selector_report_group_ref(report);
+                        let group_name = selector_group_name(&props.draft, report);
+                        let summary = format_selector_summary(&report.selector, &translate);
+                        let status = format_rule_status(
+                            Some(match report.status {
+                                SelectorStatus::Resolved => RuleStatus::Resolved(report.matched.len()),
+                                SelectorStatus::Unresolved => RuleStatus::Unresolved,
+                                SelectorStatus::Ambiguous => RuleStatus::Ambiguous(report.matched.len()),
+                            }),
+                            &translate,
+                        );
+                        let on_select = props.on_select.clone();
+                        let edit = Callback::from(move |_: String| on_select.emit(group.clone()));
+                        html! {
+                            <li key={format!("{}:{}:{}", report.manual, report.group, report.index)}>
+                                <span class="tp__failover-groups__problem-name">
+                                    { format!("{group_name}: {summary} ({status})") }
+                                </span>
+                                <TextButton name="edit_rule" icon="Edit" class="tertiary"
+                                    title={translate.t("LABEL.FAILOVER_GROUPS_EDIT_RULE")} onclick={edit}/>
                             </li>
                         }
                     }) }

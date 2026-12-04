@@ -8,13 +8,13 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use regex::Regex;
 use serde::Serialize;
 use shared::model::{
-    permission::Permission, CandidateDto, CandidatePageDto, ChannelMemberRefDto, FailoverCandidateFilter,
-    FailoverGroupDto, FailoverGroupHealthDto, FailoverGroupListDto, FailoverGroupMemberDto, FailoverGroupOrigin,
-    FailoverGroupTargetStatusDto, FailoverGroupTargetsDto, FailoverGroupsConfig, FailoverTargetState, GroupCapacityDto,
-    MemberHealthDto, OverrideValidationError, TargetFailoverOverridesDto, TargetOverridesResponseDto, VirtualId,
+    compile_selector_regex, permission::Permission, CandidateDto, CandidatePageDto, ChannelMemberRefDto,
+    FailoverCandidateFilter, FailoverGroupDto, FailoverGroupHealthDto, FailoverGroupListDto, FailoverGroupMemberDto,
+    FailoverGroupOrigin, FailoverGroupTargetStatusDto, FailoverGroupTargetsDto, FailoverGroupsConfig,
+    FailoverTargetState, GroupCapacityDto, MemberHealthDto, OverrideValidationError, TargetFailoverOverridesDto,
+    TargetOverridesResponseDto, VirtualId,
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -75,6 +75,8 @@ struct CandidateQuery {
     filter: FailoverCandidateFilter,
     offset: Option<usize>,
     limit: Option<usize>,
+    input: Option<String>,
+    stream_id: Option<String>,
 }
 
 #[derive(serde::Deserialize)]
@@ -288,6 +290,9 @@ fn resolve_group_list(
             natural_key: record.natural_key.as_deref(),
             dsl_forced: record.dsl_forced,
             epg_channel_id: record.epg_channel_id.as_deref(),
+            name: record.name.as_ref(),
+            title: record.title.as_ref(),
+            playlist_group: record.playlist_group.as_ref(),
         })
         .collect();
     let FailoverGroupResolution { candidates, diagnostics } = resolve_failover_groups(config, overrides, &entries);
@@ -357,28 +362,124 @@ fn contains_ignore_case(haystack: &str, needle_lower: &str) -> bool {
     haystack.to_lowercase().contains(needle_lower)
 }
 
-/// Title test of a candidate search.
+/// Case-insensitive equality test; `needle_lower` is already lowercase.
+fn equals_ignore_case(haystack: &str, needle_lower: &str) -> bool {
+    if haystack.is_ascii() && needle_lower.is_ascii() {
+        return haystack.eq_ignore_ascii_case(needle_lower);
+    }
+    haystack.to_lowercase() == needle_lower
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CandidateMatch {
+    Exact,
+    Other,
+}
+
+/// Search matcher for candidate catalog records.
 enum TitleMatcher {
-    /// Case-insensitive substring; the needle is already lowercase.
-    Text(String),
-    Regex(Regex),
+    /// Case-insensitive substring on `title`/`name` or exact trimmed `stream_id`.
+    Text {
+        trimmed: String,
+        lower: String,
+    },
+    Regex(regex::Regex),
 }
 
 impl TitleMatcher {
     fn new(query: &str, regex: bool) -> Result<Self, regex::Error> {
         if regex && !query.is_empty() {
-            Regex::new(query).map(Self::Regex)
+            compile_selector_regex(query).map(Self::Regex)
         } else {
-            Ok(Self::Text(query.trim().to_lowercase()))
+            let trimmed = query.trim().to_string();
+            let lower = trimmed.to_lowercase();
+            Ok(Self::Text { trimmed, lower })
         }
     }
 
-    fn matches(&self, title: &str) -> bool {
+    fn classify(&self, record: &CatalogRecord) -> Option<CandidateMatch> {
         match self {
-            Self::Text(needle) => contains_ignore_case(title, needle),
-            Self::Regex(regex) => regex.is_match(title),
+            Self::Text { trimmed, lower } => {
+                if lower.is_empty() {
+                    return Some(CandidateMatch::Other);
+                }
+                if equals_ignore_case(&record.title, lower) || equals_ignore_case(&record.name, lower) {
+                    return Some(CandidateMatch::Exact);
+                }
+                if contains_ignore_case(&record.title, lower)
+                    || contains_ignore_case(&record.name, lower)
+                    || record.member_ref.stream_id == *trimmed
+                {
+                    return Some(CandidateMatch::Other);
+                }
+                None
+            }
+            Self::Regex(regex) => {
+                (regex.is_match(&record.title) || regex.is_match(&record.name)).then_some(CandidateMatch::Other)
+            }
         }
     }
+}
+
+fn sorted_groups(stored: &FailoverGroupTargetData) -> Vec<&FailoverGroupRecord> {
+    let mut groups: Vec<&FailoverGroupRecord> = stored.groups.values().map(AsRef::as_ref).collect();
+    groups.sort_unstable_by_key(|group| group.group_vid);
+    groups
+}
+
+fn build_group_of(stored: &FailoverGroupTargetData) -> HashMap<(&str, &str), Vec<&str>> {
+    let member_count: usize = stored.groups.values().map(|g| g.members.len()).sum();
+    let mut group_of: HashMap<(&str, &str), Vec<&str>> = HashMap::with_capacity(member_count);
+    for group in sorted_groups(stored) {
+        let key = group.key.as_ref();
+        for member in &group.members {
+            let keys = group_of.entry((member.input_name.as_ref(), member.input_stream_id.as_ref())).or_default();
+            if !keys.contains(&key) {
+                keys.push(key);
+            }
+        }
+    }
+    group_of
+}
+
+fn to_candidate_dto(record: &CatalogRecord, group_keys: &[&str], excluded: bool) -> CandidateDto {
+    CandidateDto {
+        member_ref: record.member_ref.clone(),
+        title: record.title.to_string(),
+        logo: record.logo.to_string(),
+        playlist_group: record.playlist_group.to_string(),
+        provider_id: record.provider_id,
+        has_archive: record.has_archive,
+        group_key: group_keys.first().map(|key| (*key).to_string()),
+        group_keys: group_keys.iter().map(|key| (*key).to_string()).collect(),
+        excluded,
+    }
+}
+
+fn lookup_candidate(
+    catalog: &[CatalogRecord],
+    stored: &FailoverGroupTargetData,
+    excluded: &[ChannelMemberRefDto],
+    input: &str,
+    stream_id: &str,
+) -> CandidatePageDto {
+    let Some(record) =
+        catalog.iter().find(|record| record.member_ref.input == input && record.member_ref.stream_id == stream_id)
+    else {
+        return CandidatePageDto::default();
+    };
+    let group_keys: Vec<&str> = sorted_groups(stored)
+        .into_iter()
+        .filter(|group| {
+            group
+                .members
+                .iter()
+                .any(|member| member.input_name.as_ref() == input && member.input_stream_id.as_ref() == stream_id)
+        })
+        .map(|group| group.key.as_ref())
+        .collect();
+    let is_excluded = excluded.iter().any(|item| item == &record.member_ref);
+    CandidatePageDto { total: 1, items: vec![to_candidate_dto(record, &group_keys, is_excluded)] }
 }
 
 fn search_catalog(
@@ -390,43 +491,38 @@ fn search_catalog(
     (offset, limit): (usize, usize),
 ) -> CandidatePageDto {
     let excluded: HashSet<&ChannelMemberRefDto> = excluded.iter().collect();
-    let member_count: usize = stored.groups.values().map(|g| g.members.len()).sum();
-    let mut group_of: HashMap<(&str, &str), &str> = HashMap::with_capacity(member_count);
-    for group in stored.groups.values() {
-        for member in &group.members {
-            group_of.insert((member.input_name.as_ref(), member.input_stream_id.as_ref()), group.key.as_ref());
-        }
-    }
+    let group_of = build_group_of(stored);
 
-    let mut total = 0;
-    let mut items = Vec::with_capacity(limit.min(catalog.len()));
+    let mut exact = Vec::new();
+    let mut rest = Vec::new();
     for record in catalog {
-        let group_key =
-            group_of.get(&(record.member_ref.input.as_str(), record.member_ref.stream_id.as_str())).copied();
+        let group_keys = group_of
+            .get(&(record.member_ref.input.as_str(), record.member_ref.stream_id.as_str()))
+            .map_or(&[][..], Vec::as_slice);
         let is_excluded = excluded.contains(&record.member_ref);
         let selected = match filter {
             FailoverCandidateFilter::All => true,
-            FailoverCandidateFilter::Ungrouped => group_key.is_none(),
-            FailoverCandidateFilter::Grouped => group_key.is_some(),
+            FailoverCandidateFilter::Ungrouped => group_keys.is_empty(),
+            FailoverCandidateFilter::Grouped => !group_keys.is_empty(),
             FailoverCandidateFilter::Excluded => is_excluded,
         };
-        if !selected || !matcher.matches(&record.title) {
+        if !selected {
             continue;
         }
-        if total >= offset && items.len() < limit {
-            items.push(CandidateDto {
-                member_ref: record.member_ref.clone(),
-                title: record.title.to_string(),
-                logo: record.logo.to_string(),
-                playlist_group: record.playlist_group.to_string(),
-                provider_id: record.provider_id,
-                has_archive: record.has_archive,
-                group_key: group_key.map(str::to_string),
-                excluded: is_excluded,
-            });
+        match matcher.classify(record) {
+            Some(CandidateMatch::Exact) => exact.push((record, group_keys, is_excluded)),
+            Some(CandidateMatch::Other) => rest.push((record, group_keys, is_excluded)),
+            None => {}
         }
-        total += 1;
     }
+    let total = exact.len() + rest.len();
+    let items = exact
+        .into_iter()
+        .chain(rest)
+        .skip(offset)
+        .take(limit)
+        .map(|(record, group_keys, is_excluded)| to_candidate_dto(record, group_keys, is_excluded))
+        .collect();
     CandidatePageDto { total, items }
 }
 
@@ -437,9 +533,25 @@ async fn get_candidates(State(state): State<Arc<AppState>>, Query(query): Query<
 /// Channels of the catalog with their persisted group; `excluded` reflects the current failover files.
 async fn candidates_response(state: &AppState, query: CandidateQuery) -> ApiResult<CandidatePageDto> {
     let (target, _) = enabled_target(state, &query.target)?;
+    let input = query.input.as_deref().map(str::trim).filter(|value| !value.is_empty()).map(str::to_owned);
+    let stream_id = query.stream_id.as_deref().map(str::trim).filter(|value| !value.is_empty()).map(str::to_owned);
+    let identity = match (input, stream_id) {
+        (Some(input), Some(stream_id)) => Some((input, stream_id)),
+        (None, None) => None,
+        _ => return Err(error_response(StatusCode::BAD_REQUEST, "input and stream_id must both be provided")),
+    };
+
     let catalog = load_catalog(state, &target).await?;
     let stored = load_stored(state, &target).await;
     let section = state.app_config.failover_section(&target.name);
+    if let Some((input, stream_id)) = identity {
+        return run_off_runtime(move || {
+            let excluded = section.as_ref().map_or(&[][..], |entry| entry.overrides.excluded.as_slice());
+            lookup_candidate(&catalog, &stored, excluded, &input, &stream_id)
+        })
+        .await;
+    }
+
     let window = page_window(query.offset, query.limit);
     let matcher = TitleMatcher::new(query.q.as_deref().unwrap_or_default(), query.regex)
         .map_err(|err| error_response(StatusCode::BAD_REQUEST, format!("Invalid regular expression: {err}")))?;

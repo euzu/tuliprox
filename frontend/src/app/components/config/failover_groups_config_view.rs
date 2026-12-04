@@ -19,8 +19,8 @@ use crate::{
     use_default_form_reducer,
 };
 use shared::model::{
-    ChannelMatchBy, ChannelMatchNormalize, EpgConflictMode, FailoverGroupPolicy, FailoverGroupsConfig,
-    RuntimeAudioLanguage,
+    ChannelMatchBy, ChannelMatchNormalize, EpgConflictMode, FailoverGroupPolicy, FailoverGroupingMode,
+    FailoverGroupsConfig, RuntimeAudioLanguage,
 };
 use std::{collections::HashMap, rc::Rc, str::FromStr};
 use yew::prelude::*;
@@ -253,6 +253,8 @@ pub fn FailoverGroupsConfigView() -> Html {
             <div class="tp__failover-groups-config-view__body tp__config-view-page__body">
                 <Card class="tp__config-view__card">
                     <h1>{ translate.t(LABEL_GROUPING) }</h1>
+                    { enum_select!("LABEL.FAILOVER_GROUPS_MODE", "FAILOVER_GROUPS_CONFIG.MODE", FailoverGroupingMode,
+                        config.mode, |config, value| config.mode = value) }
                     { enum_select!("LABEL.FAILOVER_GROUPS_MATCH_BY", "FAILOVER_GROUPS_CONFIG.MATCH_BY", ChannelMatchBy,
                         config.match_by, |config, value| config.match_by = value) }
                     { toggle("LABEL.FAILOVER_GROUPS_MATCH_AS_ASCII", "FAILOVER_GROUPS_CONFIG.MATCH_AS_ASCII",

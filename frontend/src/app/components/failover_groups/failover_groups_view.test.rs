@@ -1,16 +1,22 @@
 use super::*;
 use crate::app::components::failover_groups::{
-    candidate_panel::{add_members_op, membership_of, page_count, with_current_groups, Membership},
-    diagnostics_panel::{group_ref_for_key, holders, problem_total},
+    candidate_panel::{
+        add_members_op, can_add_candidate_row, focus_fallback_search_seed, has_new_group_member, membership_cell_text,
+        membership_of, new_group_from_selection_op, new_group_members, page_count, with_current_groups, Membership,
+    },
+    diagnostics_panel::{group_ref_for_key, holders, problem_total, selector_report_group_ref},
+    dialogs::{can_save_rule, rule_regex_error},
     group_detail::{meta_of, policy_of, FailoverGroupMeta},
     group_list::{origin_chip_class, origin_label_key, visible_rows, GroupFilter, GroupRow, RowState},
-    member_table::{member_action_op, member_rows, MemberAction},
+    member_table::{is_dynamic_member, member_action_op, member_reorder_disabled, member_rows, MemberAction},
+    navigation::ChannelPreselect,
+    selector_table::{rule_editable, rule_status, RuleStatus, SelectorKind},
 };
 use shared::model::{
     AutoGroupOverrideDto, ChannelMemberRefDto, FailoverGroupDto, FailoverGroupListDto, FailoverGroupMemberDto,
     FailoverGroupOrigin, FailoverGroupPolicy, FailoverOverrideDiagnosticsDto, FailoverTargetState,
-    InactiveManualGroupDto, ManualFailoverGroupDto, MemberHealthDto, ScoreBreakdown, SearchRequest,
-    TargetFailoverOverridesDto, UnresolvedRefDto, VirtualId,
+    InactiveManualGroupDto, ManualFailoverGroupDto, MemberHealthDto, MemberSelectorDto, ScoreBreakdown, SearchRequest,
+    SelectorReportDto, SelectorStatus, TargetFailoverOverridesDto, UnresolvedRefDto, VirtualId,
 };
 
 fn member(input: &str, stream_id: &str) -> ChannelMemberRefDto {
@@ -218,37 +224,45 @@ fn rows_list_groups_then_inactive_manual_groups_then_dissolved_keys() {
 fn member_actions_become_draft_operations() {
     let refs = vec![member("p", "1"), member("p", "2"), member("p", "3")];
     let group = GroupRef::Auto("zdf".to_string());
+    let mut membership = Membership::new();
+    membership.insert(
+        member("p", "2"),
+        vec![(GroupRef::Manual("s1".to_string()), "S1".to_string()), (group.clone(), "ZDF".to_string())],
+    );
 
     assert_eq!(
-        member_action_op(&group, &refs, 1, MemberAction::Up),
+        member_action_op(&group, &refs, 1, MemberAction::Up, &membership),
         Some(DraftOp::Reorder { group: group.clone(), from: 1, to: 0, current: refs.clone() })
     );
-    assert_eq!(member_action_op(&group, &refs, 0, MemberAction::Up), None);
+    assert_eq!(member_action_op(&group, &refs, 0, MemberAction::Up, &membership), None);
     assert_eq!(
-        member_action_op(&group, &refs, 1, MemberAction::Down),
+        member_action_op(&group, &refs, 1, MemberAction::Down, &membership),
         Some(DraftOp::Reorder { group: group.clone(), from: 1, to: 2, current: refs.clone() })
     );
-    assert_eq!(member_action_op(&group, &refs, 2, MemberAction::Down), None);
+    assert_eq!(member_action_op(&group, &refs, 2, MemberAction::Down, &membership), None);
     assert_eq!(
-        member_action_op(&group, &refs, 2, MemberAction::First),
+        member_action_op(&group, &refs, 2, MemberAction::First, &membership),
         Some(DraftOp::MoveFirst { group: group.clone(), index: 2, current: refs.clone() })
     );
-    assert_eq!(member_action_op(&group, &refs, 0, MemberAction::First), None);
+    assert_eq!(member_action_op(&group, &refs, 0, MemberAction::First, &membership), None);
     assert_eq!(
-        member_action_op(&group, &refs, 0, MemberAction::MoveTo(2)),
+        member_action_op(&group, &refs, 0, MemberAction::MoveTo(2), &membership),
         Some(DraftOp::Reorder { group: group.clone(), from: 0, to: 2, current: refs.clone() })
     );
-    assert_eq!(member_action_op(&group, &refs, 0, MemberAction::MoveTo(0)), None);
-    assert_eq!(member_action_op(&group, &refs, 0, MemberAction::MoveTo(9)), None);
+    assert_eq!(member_action_op(&group, &refs, 0, MemberAction::MoveTo(0), &membership), None);
+    assert_eq!(member_action_op(&group, &refs, 0, MemberAction::MoveTo(9), &membership), None);
     assert_eq!(
-        member_action_op(&group, &refs, 1, MemberAction::Remove),
+        member_action_op(&group, &refs, 1, MemberAction::Remove, &membership),
         Some(DraftOp::RemoveMember { group: group.clone(), member: member("p", "2") })
     );
     assert_eq!(
-        member_action_op(&group, &refs, 1, MemberAction::Exclude),
-        Some(DraftOp::ExcludeMember { group: Some(group.clone()), member: member("p", "2") })
+        member_action_op(&group, &refs, 1, MemberAction::Exclude, &membership),
+        Some(DraftOp::ExcludeMember {
+            groups: vec![GroupRef::Manual("s1".to_string()), group.clone()],
+            member: member("p", "2"),
+        })
     );
-    assert_eq!(member_action_op(&group, &refs, 5, MemberAction::Remove), None);
+    assert_eq!(member_action_op(&group, &refs, 5, MemberAction::Remove, &membership), None);
 }
 
 #[test]
@@ -284,22 +298,23 @@ fn member_rows_pair_health_by_reference() {
 }
 
 #[test]
-fn selected_candidates_become_one_operation_with_their_current_groups() {
+fn selected_candidates_become_one_operation_with_all_current_holders() {
     let target = GroupRef::Manual("sport".to_string());
-    let other = GroupRef::Auto("zdf".to_string());
+    let s1 = GroupRef::Manual("s1".to_string());
+    let s2 = GroupRef::Manual("s2".to_string());
     let (free, held) = (member("p", "1"), member("p", "2"));
     let mut membership = Membership::new();
-    membership.insert(held.clone(), (other.clone(), "ZDF".to_string()));
+    membership.insert(held.clone(), vec![(s1.clone(), "S1".to_string()), (s2.clone(), "S2".to_string())]);
 
     assert_eq!(
         with_current_groups([&free, &held], &membership),
-        vec![(free.clone(), None), (held.clone(), Some(other.clone()))]
+        vec![(free.clone(), Vec::new()), (held.clone(), vec![s1.clone(), s2.clone()])]
     );
     assert_eq!(
         add_members_op(&target, [&free, &held], &membership),
         Some(DraftOp::AddMembers {
             group: target.clone(),
-            members: vec![(free.clone(), None), (held.clone(), Some(other))],
+            members: vec![(free.clone(), Vec::new()), (held.clone(), vec![s1, s2])],
         })
     );
     assert_eq!(add_members_op(&target, [], &membership), None);
@@ -315,18 +330,38 @@ fn pages_round_up_and_never_drop_below_one() {
 }
 
 #[test]
-fn membership_maps_every_resolved_member_to_its_group() {
+fn membership_maps_every_resolved_member_to_its_groups() {
     let preview = FailoverGroupListDto {
         groups: vec![
             dto_group("zdf", FailoverGroupOrigin::Auto, &[dto_member("a", "1"), dto_member("b", "2")]),
             dto_group("sport", FailoverGroupOrigin::Manual, &[dto_member("c", "3")]),
+            dto_group("news", FailoverGroupOrigin::Manual, &[dto_member("c", "3")]),
         ],
         ..Default::default()
     };
-    let membership = membership_of(Some(&preview), &TargetFailoverOverridesDto::new("T"));
+    let mut draft = TargetFailoverOverridesDto::new("T");
+    draft.groups.push(ManualFailoverGroupDto {
+        id: "sport".to_string(),
+        name: "SPORT".to_string(),
+        members: vec![MemberSelectorDto { name: Some("Sport".to_string()), ..Default::default() }],
+        ..Default::default()
+    });
+    draft.groups.push(ManualFailoverGroupDto {
+        id: "news".to_string(),
+        name: "NEWS".to_string(),
+        members: vec![MemberSelectorDto { name: Some("News".to_string()), ..Default::default() }],
+        ..Default::default()
+    });
+    let membership = membership_of(Some(&preview), &draft);
     assert_eq!(membership.len(), 3);
-    assert_eq!(membership[&member("b", "2")], (GroupRef::Auto("zdf".to_string()), "ZDF".to_string()));
-    assert_eq!(membership[&member("c", "3")].0, GroupRef::Manual("sport".to_string()));
+    assert_eq!(membership[&member("b", "2")], vec![(GroupRef::Auto("zdf".to_string()), "ZDF".to_string())]);
+    assert_eq!(
+        membership[&member("c", "3")],
+        vec![
+            (GroupRef::Manual("sport".to_string()), "SPORT".to_string()),
+            (GroupRef::Manual("news".to_string()), "NEWS".to_string()),
+        ]
+    );
     assert!(!membership.contains_key(&member("x", "9")));
     assert!(membership_of(None, &TargetFailoverOverridesDto::new("T")).is_empty());
 }
@@ -337,16 +372,19 @@ fn membership_sees_members_of_manual_groups_the_preview_does_not_list() {
     draft.groups.push(ManualFailoverGroupDto {
         id: "inactive".to_string(),
         name: "Too small".to_string(),
-        members: vec![member("a", "1")],
+        members: vec![member("a", "1").into()],
         ..Default::default()
     });
     let membership = membership_of(Some(&FailoverGroupListDto::default()), &draft);
-    assert_eq!(membership[&member("a", "1")], (GroupRef::Manual("inactive".to_string()), "Too small".to_string()));
+    assert_eq!(
+        membership[&member("a", "1")],
+        vec![(GroupRef::Manual("inactive".to_string()), "Too small".to_string())]
+    );
     assert_eq!(membership_of(None, &draft).len(), 1, "the draft alone is enough");
 }
 
 #[test]
-fn membership_prefers_the_draft_over_the_preview_and_manual_over_add() {
+fn membership_collects_draft_and_preview_holders_without_duplicates() {
     let preview = FailoverGroupListDto {
         groups: vec![dto_group("zdf", FailoverGroupOrigin::Auto, &[dto_member("a", "1"), dto_member("b", "2")])],
         ..Default::default()
@@ -355,7 +393,7 @@ fn membership_prefers_the_draft_over_the_preview_and_manual_over_add() {
     draft.groups.push(ManualFailoverGroupDto {
         id: "sport".to_string(),
         name: "Sport".to_string(),
-        members: vec![member("a", "1"), member("c", "3")],
+        members: vec![member("a", "1").into(), member("c", "3").into()],
         ..Default::default()
     });
     draft.auto_overrides.push(AutoGroupOverrideDto {
@@ -370,11 +408,38 @@ fn membership_prefers_the_draft_over_the_preview_and_manual_over_add() {
         ..Default::default()
     });
     let membership = membership_of(Some(&preview), &draft);
-    assert_eq!(membership[&member("a", "1")].0, GroupRef::Manual("sport".to_string()));
-    assert_eq!(membership[&member("b", "2")].0, GroupRef::Auto("zdf".to_string()));
-    assert_eq!(membership[&member("c", "3")].0, GroupRef::Manual("sport".to_string()), "manual wins over add");
-    assert_eq!(membership[&member("d", "4")], (GroupRef::Auto("zdf".to_string()), "ZDF".to_string()));
-    assert_eq!(membership[&member("e", "5")], (GroupRef::Auto("new".to_string()), "New name".to_string()));
+    assert_eq!(membership[&member("a", "1")][0].0, GroupRef::Manual("sport".to_string()));
+    assert_eq!(membership[&member("b", "2")], vec![(GroupRef::Auto("zdf".to_string()), "ZDF".to_string())]);
+    assert_eq!(
+        membership[&member("c", "3")],
+        vec![
+            (GroupRef::Manual("sport".to_string()), "Sport".to_string()),
+            (GroupRef::Auto("zdf".to_string()), "ZDF".to_string()),
+        ]
+    );
+    assert_eq!(membership[&member("d", "4")], vec![(GroupRef::Auto("zdf".to_string()), "ZDF".to_string())]);
+    assert_eq!(membership[&member("e", "5")], vec![(GroupRef::Auto("new".to_string()), "New name".to_string())]);
+}
+
+#[test]
+fn membership_cell_text_formats_empty_single_and_multi_holder_labels() {
+    assert_eq!(membership_cell_text(&[]), "\u{2014}");
+    assert_eq!(membership_cell_text(&[(GroupRef::Manual("a".to_string()), "Sport".to_string())]), "Sport");
+    assert_eq!(
+        membership_cell_text(&[
+            (GroupRef::Manual("a".to_string()), "Sport".to_string()),
+            (GroupRef::Manual("b".to_string()), "News".to_string()),
+        ]),
+        "Sport +1"
+    );
+    assert_eq!(
+        membership_cell_text(&[
+            (GroupRef::Manual("a".to_string()), "Sport".to_string()),
+            (GroupRef::Manual("b".to_string()), "News".to_string()),
+            (GroupRef::Manual("c".to_string()), "Kids".to_string()),
+        ]),
+        "Sport +2"
+    );
 }
 
 #[test]
@@ -384,7 +449,7 @@ fn holders_and_keys_point_at_the_draft_entries() {
     draft.groups.push(ManualFailoverGroupDto {
         id: "sport".to_string(),
         name: "Sport".to_string(),
-        members: vec![channel.clone()],
+        members: vec![channel.clone().into()],
         ..Default::default()
     });
     draft.auto_overrides.push(AutoGroupOverrideDto {
@@ -394,7 +459,7 @@ fn holders_and_keys_point_at_the_draft_entries() {
     });
     draft.auto_overrides.push(AutoGroupOverrideDto {
         auto_key: "rtl".to_string(),
-        order: vec![channel.clone()],
+        order: vec![channel.clone().into()],
         ..Default::default()
     });
     assert_eq!(
@@ -413,6 +478,7 @@ fn problem_total_adds_every_kind_of_problem() {
         conflicting_refs: vec![member("p", "1"), member("p", "2")],
         unresolved_refs: vec![UnresolvedRefDto { group: "c".to_string(), member_ref: member("p", "3") }],
         dissolved: vec!["d".to_string()],
+        ..Default::default()
     };
     let findings = vec![OverrideValidationError::EmptyManualId];
     assert_eq!(problem_total(&diagnostics, &findings, 3, 2), 1 + 1 + 1 + 2 + 3 + 2);
@@ -473,4 +539,454 @@ fn a_finished_playlist_update_publishes_changes_for_its_processed_targets_only()
         assert!(!update_publishes_changes(&PlaylistUpdateRunStateEvent::uncorrelated(state), "main"));
     }
     assert!(!update_publishes_changes(&run(PlaylistUpdateState::Failure), "main"));
+}
+
+#[test]
+fn rule_status_maps_resolved_unresolved_ambiguous_and_static_selectors() {
+    let static_ok = MemberSelectorDto::from(member("p", "1"));
+    let static_missing = MemberSelectorDto::from(member("p", "99"));
+    let dyn_resolved = MemberSelectorDto { name_regex: Some("Sport".to_string()), ..Default::default() };
+    let dyn_unresolved = MemberSelectorDto { name: Some("Missing".to_string()), ..Default::default() };
+    let dyn_ambiguous = MemberSelectorDto { title: Some("News".to_string()), ..Default::default() };
+
+    let group_dto = dto_group("sport", FailoverGroupOrigin::Manual, &[dto_member("p", "1"), dto_member("p", "2")]);
+    let reports = vec![
+        SelectorReportDto {
+            group: "sport".to_string(),
+            manual: true,
+            index: 2,
+            selector: dyn_resolved.clone(),
+            status: SelectorStatus::Resolved,
+            matched: vec![member("p", "2"), member("p", "3")],
+        },
+        SelectorReportDto {
+            group: "sport".to_string(),
+            manual: true,
+            index: 3,
+            selector: dyn_unresolved.clone(),
+            status: SelectorStatus::Unresolved,
+            matched: Vec::new(),
+        },
+        SelectorReportDto {
+            group: "sport".to_string(),
+            manual: true,
+            index: 4,
+            selector: dyn_ambiguous.clone(),
+            status: SelectorStatus::Ambiguous,
+            matched: vec![member("p", "4"), member("p", "5"), member("p", "6")],
+        },
+        SelectorReportDto {
+            group: "zdf".to_string(),
+            manual: false,
+            index: 0,
+            selector: dyn_unresolved.clone(),
+            status: SelectorStatus::Unresolved,
+            matched: Vec::new(),
+        },
+    ];
+
+    let preview = Some((reports.as_slice(), Some(&group_dto)));
+    assert_eq!(rule_status(preview, true, "sport", 0, &static_ok), Some(RuleStatus::Resolved(1)));
+    assert_eq!(rule_status(preview, true, "sport", 1, &static_missing), Some(RuleStatus::Unresolved));
+    assert_eq!(rule_status(preview, true, "sport", 2, &dyn_resolved), Some(RuleStatus::Resolved(2)));
+    assert_eq!(rule_status(preview, true, "sport", 3, &dyn_unresolved), Some(RuleStatus::Unresolved));
+    assert_eq!(rule_status(preview, true, "sport", 4, &dyn_ambiguous), Some(RuleStatus::Ambiguous(3)));
+    // Manual vs auto namespace separation.
+    assert_eq!(rule_status(preview, false, "sport", 2, &dyn_resolved), None);
+    assert_eq!(rule_status(preview, false, "zdf", 0, &dyn_unresolved), Some(RuleStatus::Unresolved));
+    assert_eq!(rule_status(preview, true, "zdf", 0, &dyn_unresolved), None);
+    // No preview loaded yet.
+    assert_eq!(rule_status(None, true, "sport", 0, &static_ok), None);
+}
+
+#[test]
+fn problem_total_and_group_rows_count_unresolved_and_ambiguous_selector_reports() {
+    let dyn_ok = MemberSelectorDto { name: Some("OK".to_string()), ..Default::default() };
+    let dyn_bad = MemberSelectorDto { name: Some("Bad".to_string()), ..Default::default() };
+    let dyn_ambig = MemberSelectorDto { title: Some("Dup".to_string()), ..Default::default() };
+
+    let diagnostics = FailoverOverrideDiagnosticsDto {
+        selector_reports: vec![
+            SelectorReportDto {
+                group: "sport".to_string(),
+                manual: true,
+                index: 0,
+                selector: dyn_ok,
+                status: SelectorStatus::Resolved,
+                matched: vec![member("p", "1")],
+            },
+            SelectorReportDto {
+                group: "sport".to_string(),
+                manual: true,
+                index: 1,
+                selector: dyn_bad.clone(),
+                status: SelectorStatus::Unresolved,
+                matched: Vec::new(),
+            },
+            SelectorReportDto {
+                group: "zdf".to_string(),
+                manual: false,
+                index: 0,
+                selector: dyn_ambig,
+                status: SelectorStatus::Ambiguous,
+                matched: vec![member("p", "2"), member("p", "3")],
+            },
+        ],
+        ..Default::default()
+    };
+
+    // Resolved report is not counted; Unresolved + Ambiguous = 2.
+    assert_eq!(problem_total(&diagnostics, &[], 0, 0), 2);
+    assert_eq!(selector_report_group_ref(&diagnostics.selector_reports[1]), GroupRef::Manual("sport".to_string()));
+    assert_eq!(selector_report_group_ref(&diagnostics.selector_reports[2]), GroupRef::Auto("zdf".to_string()));
+
+    let preview = FailoverGroupListDto {
+        groups: vec![
+            dto_group("sport", FailoverGroupOrigin::Manual, &[dto_member("p", "1")]),
+            dto_group("zdf", FailoverGroupOrigin::AutoEdited, &[dto_member("p", "2")]),
+            dto_group("ard", FailoverGroupOrigin::Auto, &[dto_member("p", "4")]),
+        ],
+        diagnostics,
+        ..Default::default()
+    };
+    let rows = build_rows(Some(&preview), &TargetFailoverOverridesDto::new("T"));
+    assert!(rows[0].problem, "manual group with Unresolved selector report is marked");
+    assert!(rows[1].problem, "auto group with Ambiguous selector report is marked");
+    assert!(!rows[2].problem, "auto group without problems stays clean");
+}
+
+#[test]
+fn member_reorder_disabled_and_dynamic_member_predicates() {
+    let mut draft = TargetFailoverOverridesDto::new("T");
+    draft.groups.push(ManualFailoverGroupDto {
+        id: "static-only".to_string(),
+        name: "Static".to_string(),
+        members: vec![member("p", "1").into(), member("p", "2").into()],
+        ..Default::default()
+    });
+    draft.groups.push(ManualFailoverGroupDto {
+        id: "mixed".to_string(),
+        name: "Mixed".to_string(),
+        members: vec![
+            member("p", "1").into(),
+            MemberSelectorDto { name_regex: Some("HD".to_string()), ..Default::default() },
+            member("p", "3").into(),
+        ],
+        ..Default::default()
+    });
+    draft.auto_overrides.push(AutoGroupOverrideDto {
+        auto_key: "zdf".to_string(),
+        order: vec![member("p", "3").into()],
+        ..Default::default()
+    });
+    draft.auto_overrides.push(AutoGroupOverrideDto {
+        auto_key: "rtl".to_string(),
+        order: vec![MemberSelectorDto { title: Some("RTL HD".to_string()), ..Default::default() }],
+        ..Default::default()
+    });
+
+    assert!(!member_reorder_disabled(&draft, &GroupRef::Manual("static-only".to_string())));
+    assert!(member_reorder_disabled(&draft, &GroupRef::Manual("mixed".to_string())));
+    assert!(!member_reorder_disabled(&draft, &GroupRef::Auto("zdf".to_string())));
+    assert!(!member_reorder_disabled(&draft, &GroupRef::Auto("ard".to_string())));
+    assert!(member_reorder_disabled(&draft, &GroupRef::Auto("rtl".to_string())));
+
+    let reports = vec![SelectorReportDto {
+        group: "mixed".to_string(),
+        manual: true,
+        index: 1,
+        selector: draft.groups[1].members[1].clone(),
+        status: SelectorStatus::Resolved,
+        matched: vec![member("p", "2"), member("p", "1")],
+    }];
+    // p/1 is matched by static selector at index 0 AND dynamic selector at index 1.
+    assert!(is_dynamic_member(&draft, &GroupRef::Manual("mixed".to_string()), &member("p", "1"), &reports));
+    // p/2 is produced by dynamic selector at index 1.
+    assert!(is_dynamic_member(&draft, &GroupRef::Manual("mixed".to_string()), &member("p", "2"), &reports));
+    // p/3 is static-only in `mixed`, not matched by the dynamic rule.
+    assert!(!is_dynamic_member(&draft, &GroupRef::Manual("mixed".to_string()), &member("p", "3"), &reports));
+    // Static-only group members are never dynamic.
+    assert!(!is_dynamic_member(&draft, &GroupRef::Manual("static-only".to_string()), &member("p", "1"), &reports));
+    // Auto group members can always be moved/removed.
+    assert!(!is_dynamic_member(&draft, &GroupRef::Auto("rtl".to_string()), &member("p", "2"), &reports));
+}
+
+#[test]
+fn rule_dialog_validation_checks_stream_id_and_regex() {
+    assert!(!can_save_rule(SelectorKind::StreamId, "", "42"));
+    assert!(!can_save_rule(SelectorKind::StreamId, "prov", ""));
+    assert!(can_save_rule(SelectorKind::StreamId, "prov", "42"));
+
+    assert!(can_save_rule(SelectorKind::Name, "", "Sport 1"));
+    assert!(!can_save_rule(SelectorKind::Name, "prov", "   "));
+
+    assert!(rule_regex_error(SelectorKind::NameRegex, "^Sport.*HD$").is_none());
+    assert!(can_save_rule(SelectorKind::NameRegex, "", "^Sport.*HD$"));
+    assert!(rule_regex_error(SelectorKind::NameRegex, "[unclosed").is_some());
+    assert!(!can_save_rule(SelectorKind::NameRegex, "", "[unclosed"));
+}
+
+#[test]
+fn membership_skips_deleted_manual_groups_from_stale_preview() {
+    let preview = FailoverGroupListDto {
+        groups: vec![
+            dto_group("zdf", FailoverGroupOrigin::Auto, &[dto_member("a", "1")]),
+            dto_group("deleted", FailoverGroupOrigin::Manual, &[dto_member("b", "2")]),
+            dto_group("kept", FailoverGroupOrigin::Manual, &[dto_member("c", "3")]),
+        ],
+        ..Default::default()
+    };
+    let mut draft = TargetFailoverOverridesDto::new("T");
+    draft.groups.push(ManualFailoverGroupDto {
+        id: "kept".to_string(),
+        name: "KEPT".to_string(),
+        members: vec![MemberSelectorDto { name: Some("C".to_string()), ..Default::default() }],
+        ..Default::default()
+    });
+    let membership = membership_of(Some(&preview), &draft);
+    assert_eq!(membership.len(), 2);
+    assert_eq!(membership[&member("a", "1")], vec![(GroupRef::Auto("zdf".to_string()), "ZDF".to_string())]);
+    assert_eq!(membership[&member("c", "3")], vec![(GroupRef::Manual("kept".to_string()), "KEPT".to_string())]);
+    assert!(!membership.contains_key(&member("b", "2")));
+}
+
+#[test]
+fn rule_editable_allows_at_most_one_criterion() {
+    let one_criterion =
+        MemberSelectorDto { input: "p1".to_string(), name: Some("Sport".to_string()), ..Default::default() };
+    let static_ref = MemberSelectorDto::from(member("p1", "42"));
+    let two_criteria = MemberSelectorDto {
+        input: "p1".to_string(),
+        name: Some("Sport".to_string()),
+        group: Some("Live".to_string()),
+        ..Default::default()
+    };
+
+    assert!(rule_editable(&one_criterion));
+    assert!(rule_editable(&static_ref));
+    assert!(!rule_editable(&two_criteria));
+}
+
+#[test]
+fn can_add_candidate_row_hides_action_for_blocking_dynamic_manual_holder() {
+    let dyn_rule = MemberSelectorDto { name: Some("Sport".to_string()), ..Default::default() };
+    let (a, b) = (member("p", "1"), member("p", "2"));
+    let mut draft = TargetFailoverOverridesDto::new("T");
+    draft.groups.push(ManualFailoverGroupDto {
+        id: "dyn_excl".to_string(),
+        name: "Dyn".to_string(),
+        members: vec![dyn_rule.clone()],
+        ..Default::default()
+    });
+    draft.groups.push(ManualFailoverGroupDto {
+        id: "dyn_shared".to_string(),
+        name: "Dyn Shared".to_string(),
+        shared: true,
+        members: vec![dyn_rule],
+        ..Default::default()
+    });
+    draft.groups.push(ManualFailoverGroupDto {
+        id: "static_excl".to_string(),
+        name: "Static".to_string(),
+        members: vec![b.clone().into()],
+        ..Default::default()
+    });
+    draft.groups.push(ManualFailoverGroupDto {
+        id: "target_excl".to_string(),
+        name: "Target Excl".to_string(),
+        ..Default::default()
+    });
+    draft.groups.push(ManualFailoverGroupDto {
+        id: "target_shared".to_string(),
+        name: "Target Shared".to_string(),
+        shared: true,
+        ..Default::default()
+    });
+
+    let dyn_excl_holder = vec![(GroupRef::Manual("dyn_excl".to_string()), "Dyn".to_string())];
+    let dyn_shared_holder = vec![(GroupRef::Manual("dyn_shared".to_string()), "Dyn Shared".to_string())];
+    let static_holder = vec![(GroupRef::Manual("static_excl".to_string()), "Static".to_string())];
+
+    assert!(!can_add_candidate_row(&draft, &dyn_excl_holder, &GroupRef::Manual("target_excl".to_string()), &a, &[]));
+    assert!(!can_add_candidate_row(&draft, &dyn_excl_holder, &GroupRef::Manual("target_shared".to_string()), &a, &[]));
+    assert!(!can_add_candidate_row(&draft, &dyn_shared_holder, &GroupRef::Manual("target_excl".to_string()), &a, &[]));
+    assert!(can_add_candidate_row(&draft, &dyn_shared_holder, &GroupRef::Manual("target_shared".to_string()), &a, &[]));
+    assert!(can_add_candidate_row(&draft, &static_holder, &GroupRef::Manual("target_excl".to_string()), &b, &[]));
+    assert!(!can_add_candidate_row(&draft, &static_holder, &GroupRef::Manual("static_excl".to_string()), &b, &[]));
+}
+
+#[test]
+fn focus_fallback_search_seed_skips_when_user_edited_search_during_lookup() {
+    let empty_focus = ChannelPreselect { member_ref: member("p", "1"), title: String::new() };
+    let titled_focus = ChannelPreselect { member_ref: member("p", "1"), title: "Preset".to_string() };
+    let found = shared::model::CandidateDto {
+        member_ref: member("p", "1"),
+        title: "  Catalog Title ".to_string(),
+        logo: String::new(),
+        playlist_group: "Group".to_string(),
+        provider_id: 1,
+        has_archive: false,
+        group_key: None,
+        group_keys: Vec::new(),
+        excluded: false,
+    };
+    let blank_found = shared::model::CandidateDto { title: "   ".to_string(), ..found.clone() };
+
+    assert_eq!(focus_fallback_search_seed(&empty_focus, &found, 3, 3), Some("Catalog Title".to_string()));
+    assert_eq!(focus_fallback_search_seed(&empty_focus, &found, 3, 4), None);
+    assert_eq!(focus_fallback_search_seed(&titled_focus, &found, 3, 3), None);
+    assert_eq!(focus_fallback_search_seed(&empty_focus, &blank_found, 3, 3), None);
+}
+
+#[test]
+fn new_group_from_selection_op_excludes_dynamic_holders_and_returns_none_when_all_blocked() {
+    let dyn_rule = MemberSelectorDto { name: Some("Sport".to_string()), ..Default::default() };
+    let (a, b, c, d) = (member("p", "1"), member("p", "2"), member("p", "3"), member("p", "4"));
+    let mut draft = TargetFailoverOverridesDto::new("T");
+    draft.groups.push(ManualFailoverGroupDto {
+        id: "dyn_excl".to_string(),
+        name: "Dyn".to_string(),
+        members: vec![dyn_rule.clone()],
+        ..Default::default()
+    });
+    draft.groups.push(ManualFailoverGroupDto {
+        id: "dyn_shared".to_string(),
+        name: "Dyn Shared".to_string(),
+        shared: true,
+        members: vec![dyn_rule],
+        ..Default::default()
+    });
+    draft.groups.push(ManualFailoverGroupDto {
+        id: "static_excl".to_string(),
+        name: "Static".to_string(),
+        members: vec![c.clone().into()],
+        ..Default::default()
+    });
+
+    let mut membership = Membership::new();
+    membership.insert(a.clone(), vec![(GroupRef::Manual("dyn_excl".to_string()), "Dyn".to_string())]);
+    membership.insert(b.clone(), vec![(GroupRef::Manual("dyn_shared".to_string()), "Dyn Shared".to_string())]);
+    membership.insert(c.clone(), vec![(GroupRef::Manual("static_excl".to_string()), "Static".to_string())]);
+
+    assert!(!has_new_group_member(&draft, [&a, &b], &membership, &[]));
+    assert_eq!(new_group_members(&draft, [&a, &b], &membership, &[]), Vec::new());
+    assert_eq!(
+        new_group_from_selection_op(&draft, "Empty".to_string(), [&a, &b], &membership, &[], "ab12".to_string()),
+        None
+    );
+
+    let expected_members =
+        vec![(c.clone(), vec![GroupRef::Manual("static_excl".to_string())]), (d.clone(), Vec::new())];
+    assert!(has_new_group_member(&draft, [&a, &b, &c, &d], &membership, &[]));
+    assert_eq!(new_group_members(&draft, [&a, &b, &c, &d], &membership, &[]), expected_members);
+    assert_eq!(
+        new_group_from_selection_op(
+            &draft,
+            "Mixed".to_string(),
+            [&a, &b, &c, &d],
+            &membership,
+            &[],
+            "ab12".to_string()
+        ),
+        Some(DraftOp::NewGroupFromSelection {
+            name: "Mixed".to_string(),
+            members: expected_members,
+            id_suffix: "ab12".to_string(),
+        })
+    );
+}
+
+#[test]
+fn can_add_candidate_row_allows_action_after_only_dynamic_selector_is_removed() {
+    let a = member("p", "1");
+    let dyn_rule = MemberSelectorDto { name: Some("Sport".to_string()), ..Default::default() };
+    let mut draft = TargetFailoverOverridesDto::new("T");
+    draft.groups.push(ManualFailoverGroupDto {
+        id: "dyn_excl".to_string(),
+        name: "Dyn".to_string(),
+        members: vec![dyn_rule],
+        ..Default::default()
+    });
+    draft.groups.push(ManualFailoverGroupDto {
+        id: "target".to_string(),
+        name: "Target".to_string(),
+        ..Default::default()
+    });
+    let stale_holder = vec![(GroupRef::Manual("dyn_excl".to_string()), "Dyn".to_string())];
+    let target = GroupRef::Manual("target".to_string());
+
+    assert!(!can_add_candidate_row(&draft, &stale_holder, &target, &a, &[]));
+    DraftOp::RemoveSelector { group: "dyn_excl".to_string(), index: 0 }.apply(&mut draft);
+    assert!(can_add_candidate_row(&draft, &stale_holder, &target, &a, &[]));
+}
+
+#[test]
+fn candidate_row_and_new_group_filter_respect_reports_when_static_ref_also_present() {
+    let (a, other) = (member("p", "1"), member("p", "2"));
+    let dyn_rule = MemberSelectorDto { name: Some("Sport".to_string()), ..Default::default() };
+    let mut draft = TargetFailoverOverridesDto::new("T");
+    draft.groups.push(ManualFailoverGroupDto {
+        id: "mixed".to_string(),
+        name: "Mixed".to_string(),
+        members: vec![a.clone().into(), dyn_rule.clone()],
+        ..Default::default()
+    });
+    draft.groups.push(ManualFailoverGroupDto {
+        id: "target".to_string(),
+        name: "Target".to_string(),
+        ..Default::default()
+    });
+
+    let holder = vec![(GroupRef::Manual("mixed".to_string()), "Mixed".to_string())];
+    let target = GroupRef::Manual("target".to_string());
+    let mut membership = Membership::new();
+    membership.insert(a.clone(), holder.clone());
+
+    let matching_reports = vec![SelectorReportDto {
+        group: "mixed".to_string(),
+        manual: true,
+        index: 1,
+        selector: dyn_rule.clone(),
+        status: SelectorStatus::Resolved,
+        matched: vec![a.clone()],
+    }];
+    assert!(!can_add_candidate_row(&draft, &holder, &target, &a, &matching_reports));
+    assert!(!has_new_group_member(&draft, [&a], &membership, &matching_reports));
+    assert_eq!(
+        new_group_from_selection_op(
+            &draft,
+            "Blocked".to_string(),
+            [&a],
+            &membership,
+            &matching_reports,
+            "ab12".to_string()
+        ),
+        None
+    );
+
+    let non_matching_reports = vec![SelectorReportDto {
+        group: "mixed".to_string(),
+        manual: true,
+        index: 1,
+        selector: dyn_rule,
+        status: SelectorStatus::Resolved,
+        matched: vec![other],
+    }];
+    assert!(can_add_candidate_row(&draft, &holder, &target, &a, &non_matching_reports));
+    assert!(has_new_group_member(&draft, [&a], &membership, &non_matching_reports));
+    assert_eq!(
+        new_group_from_selection_op(
+            &draft,
+            "Allowed".to_string(),
+            [&a],
+            &membership,
+            &non_matching_reports,
+            "ab12".to_string()
+        ),
+        Some(DraftOp::NewGroupFromSelection {
+            name: "Allowed".to_string(),
+            members: vec![(a, vec![GroupRef::Manual("mixed".to_string())])],
+            id_suffix: "ab12".to_string(),
+        })
+    );
 }
