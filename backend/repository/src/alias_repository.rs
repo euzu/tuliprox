@@ -31,6 +31,60 @@ use uuid::Uuid;
 
 const CSV_SEPARATOR: char = ';';
 const HEADER_PREFIX: char = '#';
+
+/// Appends one batch CSV field. A field that contains the separator or a double quote is wrapped in
+/// double quotes with inner quotes doubled (RFC 4180), so passwords and URLs may contain `;` or `"`.
+/// Line breaks are not supported in batch CSV values and are written as-is, as before.
+fn push_csv_field(content: &mut String, field: &str) {
+    if field.contains(CSV_SEPARATOR) || field.contains('"') {
+        content.push('"');
+        for ch in field.chars() {
+            if ch == '"' {
+                content.push('"');
+            }
+            content.push(ch);
+        }
+        content.push('"');
+    } else {
+        content.push_str(field);
+    }
+}
+
+/// Splits one batch CSV row into its unescaped fields.
+///
+/// A quote opens a quoted field only at the start of a field, and `""` inside quotes is a literal quote.
+/// A row with an unterminated quote is split as plain text, so rows written before quoting existed still load.
+fn split_csv_line(line: &str) -> Vec<String> {
+    let mut fields = Vec::new();
+    let mut current = String::new();
+    let mut chars = line.chars().peekable();
+    let mut in_quotes = false;
+    while let Some(ch) = chars.next() {
+        if in_quotes {
+            if ch == '"' {
+                if chars.peek() == Some(&'"') {
+                    current.push('"');
+                    chars.next();
+                } else {
+                    in_quotes = false;
+                }
+            } else {
+                current.push(ch);
+            }
+        } else if ch == '"' && current.is_empty() {
+            in_quotes = true;
+        } else if ch == CSV_SEPARATOR {
+            fields.push(std::mem::take(&mut current));
+        } else {
+            current.push(ch);
+        }
+    }
+    if in_quotes {
+        return line.split(CSV_SEPARATOR).map(ToString::to_string).collect();
+    }
+    fields.push(current);
+    fields
+}
 const FIELD_MAX_CON: &str = "max_connections";
 const FIELD_PRIO: &str = "priority";
 const FIELD_URL: &str = "url";
@@ -290,9 +344,9 @@ pub fn csv_read_inputs_from_reader(
             stalker: None,
         };
 
-        let columns: Vec<&str> = line.split(CSV_SEPARATOR).collect();
+        let columns = split_csv_line(&line);
         let mut invalid = false;
-        for (&header, &value) in default_columns.iter().zip(columns.iter()) {
+        for (&header, value) in default_columns.iter().zip(columns.iter()) {
             if let Err(err) = csv_assign_config_input_column(&mut config_input, input_type, header, value) {
                 error!("Could not parse input line: {} err: {err}", line_idx + 1);
                 invalid = true;
@@ -383,18 +437,20 @@ fn csv_render_aliases(aliases: &[ConfigInputAliasDto]) -> String {
     content.push('\n');
 
     for alias in aliases {
-        content.push_str(&alias.name);
+        push_csv_field(&mut content, &alias.name);
         content.push(CSV_SEPARATOR);
-        content.push_str(alias.username.as_deref().unwrap_or(""));
+        push_csv_field(&mut content, alias.username.as_deref().unwrap_or(""));
         content.push(CSV_SEPARATOR);
-        content.push_str(alias.password.as_deref().unwrap_or(""));
+        push_csv_field(&mut content, alias.password.as_deref().unwrap_or(""));
         content.push(CSV_SEPARATOR);
-        content.push_str(&alias.url);
+        push_csv_field(&mut content, &alias.url);
         content.push(CSV_SEPARATOR);
         if write_stalker_fields {
             if let Some(stalker) = alias.stalker.as_ref() {
-                content
-                    .push_str(stalker.device.as_ref().and_then(|device| device.mac_address.as_deref()).unwrap_or(""));
+                push_csv_field(
+                    &mut content,
+                    stalker.device.as_ref().and_then(|device| device.mac_address.as_deref()).unwrap_or(""),
+                );
                 content.push(CSV_SEPARATOR);
                 content.push_str(stalker.auth_mode.as_ref());
                 content.push(CSV_SEPARATOR);
@@ -802,7 +858,7 @@ pub async fn csv_patch_batch_update_account_states(
         let name_index = columns.iter().position(|column| column == FIELD_NAME);
         let exp_index = columns.iter().position(|column| column == FIELD_EXP_DATE);
         let enabled_index = columns.iter().position(|column| column == FIELD_ENABLED);
-        let mut values = line.split(CSV_SEPARATOR).map(ToString::to_string).collect::<Vec<_>>();
+        let mut values = split_csv_line(line);
         if header_extended && values.len() < columns.len() {
             values.resize(columns.len(), String::new());
         }
@@ -850,10 +906,10 @@ pub async fn csv_patch_batch_update_account_states(
 
 fn push_csv_row(content: &mut String, values: &[String]) {
     if let Some((first, remaining)) = values.split_first() {
-        content.push_str(first);
+        push_csv_field(content, first);
         for value in remaining {
             content.push(CSV_SEPARATOR);
-            content.push_str(value);
+            push_csv_field(content, value);
         }
     }
 }
@@ -1011,6 +1067,40 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
     use std::{io::Cursor, path::PathBuf, sync::Arc};
     use tuliprox_core::utils::file_reader;
+
+    #[test]
+    fn split_csv_line_keeps_quoted_separators_and_unescapes_quotes() {
+        assert_eq!(super::split_csv_line(r#"a;"p;w""d";"x""y""#), vec!["a", r#"p;w"d"#, r#"x"y"#]);
+        assert_eq!(super::split_csv_line("a;b;"), vec!["a", "b", ""]);
+    }
+
+    #[test]
+    fn split_csv_line_falls_back_to_plain_split_on_unterminated_quote() {
+        assert_eq!(super::split_csv_line(r#"a;"b;c"#), vec!["a", "\"b", "c"]);
+    }
+
+    #[test]
+    fn batch_csv_round_trips_values_with_separators_and_quotes() -> Result<(), Box<dyn std::error::Error>> {
+        let alias = shared::model::ConfigInputAliasDto {
+            id: 0,
+            name: "tricky".into(),
+            url: "http://h.example:8080".to_string(),
+            username: Some("u;1".to_string()),
+            password: Some("p\"w;d".to_string()),
+            priority: 0,
+            max_connections: 2,
+            exp_date: None,
+            enabled: true,
+            stalker: None,
+        };
+        let content = super::csv_render_aliases(std::slice::from_ref(&alias));
+        let read = csv_read_inputs_from_reader(InputType::XtreamBatch, Cursor::new(content))?;
+        assert_eq!(read.len(), 1);
+        assert_eq!(read[0].username, alias.username);
+        assert_eq!(read[0].password, alias.password);
+        assert_eq!(read[0].url, alias.url);
+        Ok(())
+    }
 
     const M3U_BATCH: &str = r"
 #url;name;max_connections;priority
