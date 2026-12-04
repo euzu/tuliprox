@@ -189,6 +189,7 @@ impl RecordingService {
 
         // Shared creation requires admin.
         authorize_create_recording(claims, &owner_id, input.visibility)?;
+        self.authorize_private_creation(claims, input.visibility)?;
 
         // The layout is fixed when the task is built, so the group has to be
         // known first.
@@ -243,6 +244,7 @@ impl RecordingService {
         };
         let url = self.recording_url(&input.source).ok_or(ServiceError::InvalidSource)?;
         authorize_create_recording(claims, &owner_id, input.visibility)?;
+        self.authorize_private_creation(claims, input.visibility)?;
 
         let source = RecordingSource::new(
             input.source.target_id.clone(),

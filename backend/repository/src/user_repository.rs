@@ -792,6 +792,38 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn store_and_load_api_user_preserves_private_recordings_false() {
+        let dir = tempdir().expect("tempdir should succeed");
+        let cfg = app_config_from(
+            Config::default(),
+            ConfigPaths {
+                config_path: dir.path().to_string_lossy().to_string(),
+                storage_path: dir.path().to_string_lossy().to_string(),
+                ..empty_paths()
+            },
+            None,
+        );
+
+        let mut cred = ProxyUserCredentials::default();
+        cred.username = "private_off".to_string();
+        cred.password = "secret".to_string();
+        cred.raw_player_features =
+            Some(shared::model::PlayerFeaturesDto { private_recordings: Some(false), ..Default::default() });
+
+        let user = TargetUser { target: "main".to_string(), credentials: vec![Arc::new(cred)] };
+
+        store_api_user(&cfg, &[user]).await.expect("user must be stored");
+
+        let loaded = load_api_user(&cfg).await.expect("loading must succeed");
+        let creds = loaded[0].credentials.first().expect("credential must exist");
+        assert_eq!(
+            creds.raw_player_features.as_ref().and_then(|f| f.private_recordings),
+            Some(false),
+            "the stored flag must survive the keyed player feature map"
+        );
+    }
+
     /// Startup migration runs before the config is read, so it can only ever
     /// use the config directory. If the runtime looked anywhere else, a
     /// migration's export would land where nothing reads it.

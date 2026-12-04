@@ -247,7 +247,10 @@ impl RecordingError {
             "recording_invalid_source" => Self::InvalidSource,
             "recording_invalid_path" => Self::InvalidPath,
             "recording_shared_not_administrator" => Self::SharedCreationNotAdministrator,
-            "recording_forbidden" | "recording_rule_forbidden" | "recording_rule_not_owner" => Self::Forbidden,
+            "recording_forbidden"
+            | "recording_rule_forbidden"
+            | "recording_rule_not_owner"
+            | "recording_rule_private_not_allowed" => Self::Forbidden,
             "recording_invalid_state" => Self::InvalidState,
             "recording_invalid_interval" => Self::InvalidInterval,
             "recording_invalid_padding" | "recording_padding_limit_exceeded" => Self::PaddingLimitExceeded,

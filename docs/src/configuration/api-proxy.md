@@ -686,6 +686,7 @@ api_proxy:
         source_switch: true            # Allow manual failover source switching (MPEG-TS and HLS)
         joinable_streams: true         # Allow discovering running shared streams on the target
         recording: private             # none | read | private | shared
+        private_recordings: true       # Allow private recordings and private rules (default true)
         recording_quota: 20GB   # 20 GiB personal DVR quota (optional, > 0)
         max_concurrent_recordings: 1   # Max concurrent overlapping recordings (optional, > 0)
         max_recording_rules: 10        # Max active recording rules for private/shared DVR (optional, > 0)
@@ -712,6 +713,7 @@ api_proxy:
 | `source_switch`             | Bool     | `false` | Enables `/api/v1/me/channels/{vid}/failover-members`, `/me/streams/{uid}/failover-members`, and manual switching via `POST /me/streams/{uid}/failover-switch` (TS & HLS).                                         |
 | `joinable_streams`          | Bool     | `false` | Enables `GET /api/v1/me/streams/joinable`, listing running shared streams on the user's target that can be joined without consuming an extra provider connection.                                                 |
 | `recording`                 | Enum     | `none`  | DVR capability tier: `none` (disabled), `read` (view, stream, download), `private` (create/manage own private recordings), `shared` (also create shared recordings).                                              |
+| `private_recordings`        | Bool     | `true`  | Allows private recordings and enabled private rules; user overrides plan. `false` denies them (`403`), so `recording: shared` grants shared only. Existing private recordings stay manageable.                    |
 | `recording_quota`           | ByteSize | `None`  | Personal storage quota for private recordings (e.g. `20GB` or `500MB`). Must be `> 0` when set. Evaluated between `quota.per_user` and global `default_private`.                                                  |
 | `max_concurrent_recordings` | Int      | `None`  | Maximum overlapping active recordings for this user within the padded window. Must be `> 0` when set. Attached entries/clips do not consume slots or count toward this.                                           |
 | `max_recording_rules`       | Int      | `10`    | Maximum recording rules per user, enforced on `POST /api/v1/recording/rules`. Only effective at recording level `private` or `shared`; `/api/v1/me/capabilities` omits the field at `none`/`read`. Must be `> 0`. |

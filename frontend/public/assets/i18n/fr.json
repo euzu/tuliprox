@@ -773,7 +773,8 @@
       "PLAYER_WATCH_PROGRESS": "Permet au lecteur d'enregistrer et de reprendre la position de lecture des films et des épisodes.\n\nHériter = prendre la valeur du forfait ; sans forfait, la valeur par défaut intégrée s'applique.",
       "PLAYER_EVENT_STREAM": "Autorise le flux d'événements personnel (WebSocket) qui signale au lecteur les changements de flux, de basculement et d'enregistrement.\n\nHériter = prendre la valeur du forfait ; sans forfait, la valeur par défaut intégrée s'applique.",
       "PLAYER_PLUGIN_RPC": "Permet au lecteur d'appeler les fonctions de plugin proposées aux lecteurs (par exemple les événements sportifs avec leurs chaînes).\n\nHériter = prendre la valeur du forfait ; sans forfait, la valeur par défaut intégrée s'applique.",
-      "PLAYER_VESPER_SYNC": "Permet au lecteur de stocker et synchroniser les données de synchronisation VesperTV chiffrées de bout en bout entre les appareils.\n\nHériter = prendre la valeur du forfait ; sans forfait, la valeur par défaut intégrée s'applique."
+      "PLAYER_VESPER_SYNC": "Permet au lecteur de stocker et synchroniser les données de synchronisation VesperTV chiffrées de bout en bout entre les appareils.\n\nHériter = prendre la valeur du forfait ; sans forfait, la valeur par défaut intégrée s'applique.",
+      "PLAYER_PRIVATE_RECORDINGS": "Permet au lecteur de créer des enregistrements privés et des règles récurrentes privées (par défaut : activé). Avec `false` et le niveau d'enregistrement `shared`, seuls des enregistrements partagés peuvent être créés ; les enregistrements privés existants restent lisibles, annulables et supprimables.\n\nHériter = prendre la valeur du forfait ; sans forfait, la valeur par défaut intégrée s'applique."
     },
     "USER_PLAN": {
       "NAME": "Nom unique du forfait. Les utilisateurs y font référence via leur champ Forfait pour hériter de ces paramètres.",
@@ -795,7 +796,8 @@
       "WATCH_PROGRESS": "Permet au lecteur d'enregistrer et de reprendre la position de lecture des films et des épisodes.\n\nLes utilisateurs de ce forfait sans valeur propre héritent de ce paramètre.",
       "EVENT_STREAM": "Autorise le flux d'événements personnel (WebSocket) qui signale au lecteur les changements de flux, de basculement et d'enregistrement.\n\nLes utilisateurs de ce forfait sans valeur propre héritent de ce paramètre.",
       "PLUGIN_RPC": "Permet au lecteur d'appeler les fonctions de plugin proposées aux lecteurs de ce forfait.\n\nLes utilisateurs de ce forfait sans valeur propre héritent de ce paramètre.",
-      "VESPER_SYNC": "Permet au lecteur de stocker et synchroniser les données de synchronisation VesperTV chiffrées de bout en bout entre les appareils.\n\nLes utilisateurs de ce forfait sans valeur propre héritent de ce paramètre."
+      "VESPER_SYNC": "Permet au lecteur de stocker et synchroniser les données de synchronisation VesperTV chiffrées de bout en bout entre les appareils.\n\nLes utilisateurs de ce forfait sans valeur propre héritent de ce paramètre.",
+      "PRIVATE_RECORDINGS": "Permet au lecteur de créer des enregistrements privés et des règles récurrentes privées (par défaut : activé). Avec `false` et le niveau d'enregistrement `shared`, seuls des enregistrements partagés peuvent être créés ; les enregistrements privés existants restent lisibles, annulables et supprimables.\n\nLes utilisateurs de ce forfait sans valeur propre héritent de ce paramètre."
     },
     "RATE_LIMIT_CONFIG": {
       "BURST_SIZE": "Définit le nombre initial de connexions disponibles avant que la limitation ne s'applique (par ex. 10).",
@@ -1953,6 +1955,7 @@
     "EVENT_STREAM": "Flux d'événements",
     "PLUGIN_RPC": "Fonctions de plugin",
     "VESPER_SYNC": "Synchronisation Vesper",
+    "PRIVATE_RECORDINGS": "Enregistrements privés",
     "PLAYER_RECORDING_QUOTA": "Quota d'enregistrement",
     "INHERIT": "Hériter du forfait",
     "PLAYER_RECORDING_NONE": "Aucun",

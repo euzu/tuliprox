@@ -650,7 +650,8 @@ Example response:
   "free_shared_joins_in_use": 0,
   "share_live_streams": true,
   "source_switch_protocols": ["ts", "hls"],
-  "recording_enabled": true
+  "recording_enabled": true,
+  "private_recordings": true
 }
 ```
 

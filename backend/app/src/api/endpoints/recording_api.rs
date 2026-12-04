@@ -706,7 +706,8 @@ fn rule_error_response(err: &crate::api::model::recording_rule_service::RuleServ
     let status = match err {
         RuleServiceError::Forbidden
         | RuleServiceError::SharedManagementNotAdministrator
-        | RuleServiceError::NotOwner => StatusCode::FORBIDDEN,
+        | RuleServiceError::NotOwner
+        | RuleServiceError::PrivateNotAllowed => StatusCode::FORBIDDEN,
         RuleServiceError::InvalidRule
         | RuleServiceError::InvalidFuture
         | RuleServiceError::LimitExceeded
@@ -724,6 +725,19 @@ fn recording_rule_repo(app_state: &AppState) -> RecordingRuleRepository {
 }
 
 fn can_write_rules(claims: &shared::model::Claims) -> bool { claims.permissions.contains(Permission::RecordingManage) }
+
+/// A rule owned by an API user whose `private_recordings` player feature is off may not end a create
+/// or an edit as an enabled private rule, whoever edits it. Disabling, switching to shared and
+/// deleting stay allowed.
+fn ensure_private_rule_allowed(app_state: &AppState, rule: &RecordingRule) -> Result<(), RuleServiceError> {
+    if rule.visibility != RuleVisibility::Private
+        || !rule.enabled
+        || app_state.app_config.private_recordings_allowed(&rule.owner_id)
+    {
+        return Ok(());
+    }
+    Err(RuleServiceError::PrivateNotAllowed)
+}
 
 fn is_admin(claims: &shared::model::Claims) -> bool { claims.is_admin() }
 
@@ -1226,6 +1240,10 @@ pub async fn create_recording_rule(
         return rule_error_response(&err);
     }
 
+    if let Err(err) = ensure_private_rule_allowed(&app_state, &rule) {
+        return rule_error_response(&err);
+    }
+
     if let Err(err) = crate::api::model::recording_rule_service::validate_rule(&rule).and_then(|()| {
         crate::api::model::recording_rule_service::authorize_rule_action(
             can_write_rules(&claims),
@@ -1327,6 +1345,9 @@ pub async fn edit_recording_rule(
             }
             EditRuleError::Rule(err) => rule_error_response(&err),
         };
+    }
+    if let Err(err) = ensure_private_rule_allowed(&app_state, &rule) {
+        return rule_error_response(&err);
     }
     if channel_id_changed {
         if claims.subject_id.as_ref().is_some_and(shared::model::UserId::is_api) {
@@ -2515,6 +2536,198 @@ mod tests {
             axum::extract::Query(DeleteRuleParams { future: Some("retain".to_string()) }),
             State(Arc::clone(&state)),
             AuthClaims(claims_shared.clone()),
+        )
+        .await
+        .into_response();
+        assert_eq!(res.status(), StatusCode::NO_CONTENT);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn api_user_without_private_recordings_rule_matrix() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let state = live_request_state(dir.path(), shared::model::TargetType::Xtream).await?;
+
+        let user = |name: &str, private_recordings: Option<bool>| shared::model::ProxyUserCredentialsDto {
+            username: name.to_string(),
+            password: "pass".to_string(),
+            ui_enabled: true,
+            player_features: Some(shared::model::PlayerFeaturesDto {
+                recording: Some(shared::model::PlayerRecordingLevel::Shared),
+                private_recordings,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let api_proxy_dto = shared::model::ApiProxyConfigDto {
+            user: vec![shared::model::TargetUserDto {
+                target: "1".to_string(),
+                credentials: vec![user("user_off", Some(false)), user("user_on", None)],
+            }],
+            ..Default::default()
+        };
+        state.app_config.api_proxy.store(Some(Arc::new(tuliprox_core::model::ApiProxyConfig::from(&api_proxy_dto))));
+
+        let permissions = Permission::RecordingRead
+            | Permission::RecordingCreate
+            | Permission::RecordingManage
+            | Permission::RecordingDelete
+            | Permission::RecordingShare;
+        let claims_off = test_api_claims("user_off", permissions);
+        let claims_on = test_api_claims("user_on", permissions);
+
+        let make_rule_body = |vis: RuleVisibility| CreateRecordingRuleBody {
+            target_id: None,
+            virtual_id: "42".to_string(),
+            input_name: String::new(),
+            channel_id: None,
+            visibility: Some(vis),
+            body: RuleBody::WeeklyTimeslot {
+                weekday: 3,
+                local_start_time: "20:00".to_string(),
+                duration_secs: 3600,
+                timezone: "UTC".to_string(),
+            },
+            pre_roll_secs: 0,
+            post_roll_secs: 0,
+        };
+
+        // 1. Private create is refused with the stable code.
+        let res = create_recording_rule(
+            State(Arc::clone(&state)),
+            AuthClaims(claims_off.clone()),
+            Json(make_rule_body(RuleVisibility::Private)),
+        )
+        .await
+        .into_response();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+        let bytes = axum::body::to_bytes(res.into_body(), usize::MAX).await?;
+        let json: serde_json::Value = serde_json::from_slice(&bytes)?;
+        assert_eq!(json["error"], "recording_rule_private_not_allowed");
+
+        // 1b. Omitting the visibility creates a private rule and is refused as well.
+        let res = create_recording_rule(
+            State(Arc::clone(&state)),
+            AuthClaims(claims_off.clone()),
+            Json(CreateRecordingRuleBody { visibility: None, ..make_rule_body(RuleVisibility::Private) }),
+        )
+        .await
+        .into_response();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+
+        // 2. Shared create stays allowed for the same user.
+        let res = create_recording_rule(
+            State(Arc::clone(&state)),
+            AuthClaims(claims_off.clone()),
+            Json(make_rule_body(RuleVisibility::Shared)),
+        )
+        .await
+        .into_response();
+        assert_eq!(res.status(), StatusCode::OK);
+
+        // 3. Private create is allowed with the flag on.
+        let res = create_recording_rule(
+            State(Arc::clone(&state)),
+            AuthClaims(claims_on),
+            Json(make_rule_body(RuleVisibility::Private)),
+        )
+        .await
+        .into_response();
+        assert_eq!(res.status(), StatusCode::OK);
+
+        // An existing private rule of the same user, created while the flag was on.
+        let repo = tuliprox_repository::recording_rule_repository::RecordingRuleRepository::new(dir.path());
+        repo.create(shared::model::recording_rule::RecordingRule {
+            id: "r-private-existing".into(),
+            owner_id: shared::model::UserId::api("user_off"),
+            visibility: RuleVisibility::Private,
+            enabled: true,
+            source: shared::model::recording_rule::RuleSource::new("1", "42", "input"),
+            channel_id: None,
+            body: RuleBody::WeeklyTimeslot {
+                weekday: 3,
+                local_start_time: "20:00".to_string(),
+                duration_secs: 3600,
+                timezone: "UTC".to_string(),
+            },
+            pre_roll_secs: 0,
+            post_roll_secs: 0,
+            created_at: 1,
+            updated_at: 1,
+        })
+        .await?;
+
+        // 4. Updating the private rule is refused while it stays private.
+        let res = edit_recording_rule(
+            axum::extract::Path("r-private-existing".to_string()),
+            State(Arc::clone(&state)),
+            AuthClaims(claims_off.clone()),
+            Json(EditRecordingRuleBody { pre_roll_secs: Some(60), ..Default::default() }),
+        )
+        .await
+        .into_response();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+        let bytes = axum::body::to_bytes(res.into_body(), usize::MAX).await?;
+        let json: serde_json::Value = serde_json::from_slice(&bytes)?;
+        assert_eq!(json["error"], "recording_rule_private_not_allowed");
+
+        // 5. Disabling the private rule is allowed.
+        let res = edit_recording_rule(
+            axum::extract::Path("r-private-existing".to_string()),
+            State(Arc::clone(&state)),
+            AuthClaims(claims_off.clone()),
+            Json(EditRecordingRuleBody { enabled: Some(false), ..Default::default() }),
+        )
+        .await
+        .into_response();
+        assert_eq!(res.status(), StatusCode::OK);
+
+        // 6a. An administrator cannot re-enable it either: the owner's flag decides.
+        let admin_claims = shared::model::Claims {
+            roles: shared::model::Role::Admin.into(),
+            subject_id: Some(UserId::builtin_admin()),
+            ..test_api_claims("admin", permissions)
+        };
+        let res = edit_recording_rule(
+            axum::extract::Path("r-private-existing".to_string()),
+            State(Arc::clone(&state)),
+            AuthClaims(admin_claims),
+            Json(EditRecordingRuleBody { enabled: Some(true), ..Default::default() }),
+        )
+        .await
+        .into_response();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+
+        // 6. Re-enabling it while it stays private is refused.
+        let res = edit_recording_rule(
+            axum::extract::Path("r-private-existing".to_string()),
+            State(Arc::clone(&state)),
+            AuthClaims(claims_off.clone()),
+            Json(EditRecordingRuleBody { enabled: Some(true), ..Default::default() }),
+        )
+        .await
+        .into_response();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+
+        // 7. Switching the rule to shared is allowed.
+        let res = edit_recording_rule(
+            axum::extract::Path("r-private-existing".to_string()),
+            State(Arc::clone(&state)),
+            AuthClaims(claims_off.clone()),
+            Json(EditRecordingRuleBody { visibility: Some(RuleVisibility::Shared), ..Default::default() }),
+        )
+        .await
+        .into_response();
+        assert_eq!(res.status(), StatusCode::OK);
+
+        // 8. Deleting the rule stays allowed.
+        let res = delete_recording_rule(
+            axum::extract::Path("r-private-existing".to_string()),
+            axum::extract::Query(DeleteRuleParams { future: Some("retain".to_string()) }),
+            State(Arc::clone(&state)),
+            AuthClaims(claims_off),
         )
         .await
         .into_response();
@@ -3966,6 +4179,24 @@ mod tests {
     async fn test_edit_recording_rule_source_resolution_behavior() -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;
         let state = live_request_state(dir.path(), shared::model::TargetType::Xtream).await?;
+        // Alice must exist as an active API user; the private flag is read from her live record.
+        let api_proxy_dto = shared::model::ApiProxyConfigDto {
+            user: vec![shared::model::TargetUserDto {
+                target: "1".to_string(),
+                credentials: vec![shared::model::ProxyUserCredentialsDto {
+                    username: "alice".to_string(),
+                    password: "pass".to_string(),
+                    ui_enabled: true,
+                    player_features: Some(shared::model::PlayerFeaturesDto {
+                        recording: Some(shared::model::PlayerRecordingLevel::Private),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }],
+            }],
+            ..Default::default()
+        };
+        state.app_config.api_proxy.store(Some(Arc::new(tuliprox_core::model::ApiProxyConfig::from(&api_proxy_dto))));
         let repo = recording_rule_repo(&state);
 
         let rule = RecordingRule {

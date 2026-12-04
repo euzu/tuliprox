@@ -53,6 +53,9 @@ pub enum RuleServiceError {
     PartialOperation { primary: String, secondary: String },
     /// The owner has reached their maximum recording rule limit.
     LimitExceeded,
+    /// An API user whose `private_recordings` player feature is off tried to create or
+    /// update a private rule. Existing private rules stay deletable.
+    PrivateNotAllowed,
     /// The rule uses a feature the server knows about but does not
     /// currently implement. The stable code names the feature so the
     /// frontend can render a localized, feature-specific message.
@@ -71,6 +74,7 @@ impl RuleServiceError {
             Self::PersistenceFailed => "recording_persistence_failed",
             Self::PartialOperation { .. } => "recording_rule_partial_operation",
             Self::LimitExceeded => "recording_rule_limit_exceeded",
+            Self::PrivateNotAllowed => "recording_rule_private_not_allowed",
             Self::Unsupported { feature } => match *feature {
                 "new_episode_rule" => "recording_rule_new_episode_unsupported",
                 _ => "recording_rule_unsupported",
@@ -356,5 +360,6 @@ mod tests {
             RuleServiceError::PartialOperation { primary: "rule".into(), secondary: "tombstone".into() }.code(),
             "recording_rule_partial_operation"
         );
+        assert_eq!(RuleServiceError::PrivateNotAllowed.code(), "recording_rule_private_not_allowed");
     }
 }

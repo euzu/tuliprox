@@ -13,6 +13,20 @@ use shared::model::{recording::RecordingVisibility, RecordingKind, UserId};
 use tuliprox_auth::{authorize, RecordingAction, RecordingDecision, RecordingSubject, TerminalState};
 
 impl RecordingService {
+    /// Rejects a private creation for an API user whose `private_recordings` feature is off.
+    pub(super) fn authorize_private_creation(
+        &self,
+        claims: &shared::model::Claims,
+        visibility: RecordingVisibility,
+    ) -> Result<(), ServiceError> {
+        if visibility == RecordingVisibility::Private
+            && !claims.subject_id.as_ref().is_some_and(|owner| self.app_config.private_recordings_allowed(owner))
+        {
+            return Err(ServiceError::Forbidden);
+        }
+        Ok(())
+    }
+
     /// Cancel an in-flight or scheduled recording.
     ///
     /// An active recording is asked to stop, not marked stopped: the worker

@@ -766,7 +766,8 @@
       "PLAYER_WATCH_PROGRESS": "Oynatıcının film ve bölümlerin oynatma konumunu kaydetmesine ve oradan devam etmesine izin verir.\n\nDevral = değeri plandan al; plan yoksa yerleşik varsayılan geçerlidir.",
       "PLAYER_EVENT_STREAM": "Oynatıcıya yayın, failover ve kayıt değişikliklerini bildiren kişisel olay akışına (WebSocket) izin verir.\n\nDevral = değeri plandan al; plan yoksa yerleşik varsayılan geçerlidir.",
       "PLAYER_PLUGIN_RPC": "Oynatıcının oynatıcılar için sunulan eklenti işlevlerini çağırmasına izin verir (örneğin kanallarıyla birlikte spor etkinlikleri).\n\nDevral = değeri plandan al; plan yoksa yerleşik varsayılan geçerlidir.",
-      "PLAYER_VESPER_SYNC": "Oynatıcının uçtan uca şifrelenmiş VesperTV eşitleme verilerini cihazlar arasında depolamasına ve eşitlemesine izin verir.\n\nDevral = değeri plandan al; plan yoksa yerleşik varsayılan geçerlidir."
+      "PLAYER_VESPER_SYNC": "Oynatıcının uçtan uca şifrelenmiş VesperTV eşitleme verilerini cihazlar arasında depolamasına ve eşitlemesine izin verir.\n\nDevral = değeri plandan al; plan yoksa yerleşik varsayılan geçerlidir.",
+      "PLAYER_PRIVATE_RECORDINGS": "Oynatıcının özel kayıtlar ve özel yinelenen kurallar oluşturmasına izin verir (varsayılan: etkin). `false` ve kayıt seviyesi `shared` olduğunda yalnızca paylaşılan kayıtlar oluşturulabilir; mevcut özel kayıtlar okunabilir, iptal edilebilir ve silinebilir kalır.\n\nDevral = değeri plandan al; plan yoksa yerleşik varsayılan geçerlidir."
     },
     "USER_PLAN": {
       "NAME": "Unique plan name. Users reference it via their Plan field to inherit these settings.",
@@ -788,7 +789,8 @@
       "WATCH_PROGRESS": "Oynatıcının film ve bölümlerin oynatma konumunu kaydetmesine ve oradan devam etmesine izin verir.\n\nBu plandaki kendi değeri olmayan kullanıcılar bu ayarı devralır.",
       "EVENT_STREAM": "Oynatıcıya yayın, failover ve kayıt değişikliklerini bildiren kişisel olay akışına (WebSocket) izin verir.\n\nBu plandaki kendi değeri olmayan kullanıcılar bu ayarı devralır.",
       "PLUGIN_RPC": "Oynatıcının bu plandaki oynatıcılara sunulan eklenti işlevlerini çağırmasına izin verir.\n\nBu plandaki kendi değeri olmayan kullanıcılar bu ayarı devralır.",
-      "VESPER_SYNC": "Oynatıcının uçtan uca şifrelenmiş VesperTV eşitleme verilerini cihazlar arasında depolamasına ve eşitlemesine izin verir.\n\nBu plandaki kendi değeri olmayan kullanıcılar bu ayarı devralır."
+      "VESPER_SYNC": "Oynatıcının uçtan uca şifrelenmiş VesperTV eşitleme verilerini cihazlar arasında depolamasına ve eşitlemesine izin verir.\n\nBu plandaki kendi değeri olmayan kullanıcılar bu ayarı devralır.",
+      "PRIVATE_RECORDINGS": "Oynatıcının özel kayıtlar ve özel yinelenen kurallar oluşturmasına izin verir (varsayılan: etkin). `false` ve kayıt seviyesi `shared` olduğunda yalnızca paylaşılan kayıtlar oluşturulabilir; mevcut özel kayıtlar okunabilir, iptal edilebilir ve silinebilir kalır.\n\nBu plandaki kendi değeri olmayan kullanıcılar bu ayarı devralır."
     },
     "RATE_LIMIT_CONFIG": {
       "BURST_SIZE": "Defines the initial number of available connections before throttling applies (e.g. 10).",
@@ -1946,6 +1948,7 @@
     "EVENT_STREAM": "Olay akışı",
     "PLUGIN_RPC": "Eklenti işlevleri",
     "VESPER_SYNC": "Vesper eşitleme",
+    "PRIVATE_RECORDINGS": "Özel kayıtlar",
     "PLAYER_RECORDING_QUOTA": "Kayıt kotası",
     "INHERIT": "Plandan devral",
     "PLAYER_RECORDING_NONE": "Yok",

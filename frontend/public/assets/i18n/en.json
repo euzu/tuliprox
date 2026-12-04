@@ -773,7 +773,8 @@
       "PLAYER_WATCH_PROGRESS": "Allows the player to store and resume the playback position of movies and episodes.\n\nInherit = take the value from the plan; without a plan, the built-in default applies.",
       "PLAYER_EVENT_STREAM": "Allows the personal event stream (WebSocket) that reports stream, failover and recording changes to the player.\n\nInherit = take the value from the plan; without a plan, the built-in default applies.",
       "PLAYER_PLUGIN_RPC": "Allows the player to call the plugin functions offered to players (for example sports events with their channels).\n\nInherit = take the value from the plan; without a plan, the built-in default applies.",
-      "PLAYER_VESPER_SYNC": "Allows the player to store and synchronize end-to-end encrypted VesperTV sync data across devices.\n\nInherit = take the value from the plan; without a plan, the built-in default applies."
+      "PLAYER_VESPER_SYNC": "Allows the player to store and synchronize end-to-end encrypted VesperTV sync data across devices.\n\nInherit = take the value from the plan; without a plan, the built-in default applies.",
+      "PLAYER_PRIVATE_RECORDINGS": "Allows the player to create private recordings and private recurring rules (default: enabled). With `false` and recording level `shared`, only shared recordings can be created; existing private recordings stay readable, cancellable and deletable.\n\nInherit = take the value from the plan; without a plan, the built-in default applies."
     },
     "USER_PLAN": {
       "NAME": "Unique plan name. Users reference it via their Plan field to inherit these settings.",
@@ -795,7 +796,8 @@
       "WATCH_PROGRESS": "Allows the player to store and resume the playback position of movies and episodes.\n\nUsers of this plan without an own value inherit this setting.",
       "EVENT_STREAM": "Allows the personal event stream (WebSocket) that reports stream, failover and recording changes to the player.\n\nUsers of this plan without an own value inherit this setting.",
       "PLUGIN_RPC": "Allows the player to call plugin functions that are offered to players of this plan.\n\nUsers of this plan without an own value inherit this setting.",
-      "VESPER_SYNC": "Allows the player to store and synchronize end-to-end encrypted VesperTV sync data across devices.\n\nUsers of this plan without an own value inherit this setting."
+      "VESPER_SYNC": "Allows the player to store and synchronize end-to-end encrypted VesperTV sync data across devices.\n\nUsers of this plan without an own value inherit this setting.",
+      "PRIVATE_RECORDINGS": "Allows the player to create private recordings and private recurring rules (default: enabled). With `false` and recording level `shared`, only shared recordings can be created; existing private recordings stay readable, cancellable and deletable.\n\nUsers of this plan without an own value inherit this setting."
     },
     "RATE_LIMIT_CONFIG": {
       "BURST_SIZE": "Defines the initial number of available connections before throttling applies (e.g. 10).",
@@ -1953,6 +1955,7 @@
     "EVENT_STREAM": "Event stream",
     "PLUGIN_RPC": "Plugin functions",
     "VESPER_SYNC": "Vesper sync",
+    "PRIVATE_RECORDINGS": "Private recordings",
     "PLAYER_RECORDING_QUOTA": "Recording quota",
     "INHERIT": "Inherit from plan",
     "PLAYER_RECORDING_NONE": "None",
