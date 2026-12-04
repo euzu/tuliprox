@@ -164,6 +164,7 @@ impl SourcesConfigDto {
             }
         }
 
+        check_unique_account_names(&self.inputs)?;
         self.validate_staged_providers()?;
 
         for source in &mut self.sources {
@@ -262,6 +263,24 @@ impl SourcesConfigDto {
     }
 
     pub fn get_input(&self, name: &Arc<str>) -> Option<&ConfigInputDto> { self.inputs.iter().find(|i| &i.name == name) }
+}
+
+/// Rejects two accounts (an input's root account or one of its aliases) that share a name across all inputs.
+/// Connection counters and health are keyed by account name, so duplicates would silently share state.
+fn check_unique_account_names(inputs: &[ConfigInputDto]) -> Result<(), TuliproxError> {
+    let mut owners: HashMap<&str, &str> = HashMap::new();
+    for input in inputs {
+        for slot in input.account_slots() {
+            let name = slot.name.trim();
+            if let Some(owner) = owners.insert(name, input.name.as_ref()) {
+                return Err(TuliproxError::ConfigSource(format!(
+                    "Duplicate input or alias name '{name}' in inputs '{owner}' and '{}'; all input and alias names must be globally unique",
+                    input.name
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -425,6 +444,25 @@ sources: []
         assert!(warning.contains("URLs: '***' and '***'"), "Warning: {warning}");
         assert!(warning.contains("username: '***', password: '***'"), "Warning: {warning}");
         assert!(!warning.contains("provider://"), "Warning must not expose either URL: {warning}");
+    }
+
+    #[test]
+    fn duplicate_account_names_across_inputs_are_rejected() {
+        let input = |name: &str, aliases: &[&str]| ConfigInputDto {
+            name: name.into(),
+            enabled: true,
+            aliases: Some(
+                aliases
+                    .iter()
+                    .map(|alias| crate::model::ConfigInputAliasDto { name: (*alias).into(), url: "http://a".into(), ..Default::default() })
+                    .collect(),
+            ),
+            ..Default::default()
+        };
+
+        assert!(check_unique_account_names(&[input("a", &["a_1"]), input("b", &["b_1"])]).is_ok());
+        assert!(check_unique_account_names(&[input("a", &["shared"]), input("b", &["shared"])]).is_err());
+        assert!(check_unique_account_names(&[input("a", &["a"])]).is_err(), "alias may not reuse its input's name");
     }
 
     #[test]
