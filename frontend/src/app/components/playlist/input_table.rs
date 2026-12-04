@@ -204,7 +204,7 @@ pub fn InputTable(props: &InputTableProps) -> Html {
                         InputRow::Input(input) => format!("input:{}", input.id).into(),
                         InputRow::Alias(alias, _) => format!("alias:{}", alias.id).into(),
                     }),
-                    items: if list.is_empty() { None } else { Some(Rc::new(list.to_vec())) },
+                    items: if list.is_empty() { None } else { Some(Rc::new(list.clone())) },
 
                     on_sort,
                     render_header_cell: render_header_cell_cb,

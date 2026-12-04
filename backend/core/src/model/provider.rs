@@ -220,9 +220,8 @@ impl ProviderConfigConnection {
     pub fn record_transient_failure(&mut self, now: Instant) {
         self.transient_failures = self.transient_failures.saturating_add(1);
         let shift = self.transient_failures.saturating_sub(1).min(16);
-        let delay = Self::TRANSIENT_COOLDOWN_BASE
-            .saturating_mul(1_u32 << shift.min(31))
-            .min(Self::TRANSIENT_COOLDOWN_MAX);
+        let delay =
+            Self::TRANSIENT_COOLDOWN_BASE.saturating_mul(1_u32 << shift.min(31)).min(Self::TRANSIENT_COOLDOWN_MAX);
         self.cooldown_until = Some(now + delay);
     }
 
