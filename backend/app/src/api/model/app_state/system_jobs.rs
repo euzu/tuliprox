@@ -322,20 +322,24 @@ impl SystemJobs {
         event_manager: &Arc<EventManager>,
         binding: &AppStateBinding,
     ) -> Self {
-        let (jobs, storage_dir) = {
-            let config = app_config.config.load();
-            (config.jobs.clone(), config.storage_dir.clone())
+        let (config, jobs, storage_dir) = {
+            let config = app_config.config.load_full();
+            let jobs = config.jobs.clone();
+            let storage_dir = config.storage_dir.clone();
+            (config, jobs, storage_dir)
         };
         let store: Arc<dyn tuliprox_jobs::JobStore> =
             Arc::new(tuliprox_jobs::FileJobStore::new(std::path::Path::new(&storage_dir).join("jobs")));
         let events: Arc<dyn tuliprox_jobs::JobEventSink> = Arc::new(EventBusJobSink(Arc::clone(event_manager)));
-        let settings = |config: &shared::model::JobLaneConfigDto| tuliprox_jobs::LaneSettings::from(config);
+        let settings = |lane: &str, lane_config: &shared::model::JobLaneConfigDto| {
+            super::effective_lane_settings(&config, lane, lane_config)
+        };
         Self {
             library_scan: Some(
                 JobLane::start(
                     JOB_LANE_LIBRARY_SCAN,
                     LibraryScanExecutor(binding.clone()),
-                    settings(&jobs.library_scan),
+                    settings(JOB_LANE_LIBRARY_SCAN, &jobs.library_scan),
                     Arc::clone(&events),
                     Arc::clone(&store),
                 )
@@ -345,7 +349,7 @@ impl SystemJobs {
                 JobLane::start(
                     JOB_LANE_GEOIP_UPDATE,
                     GeoIpUpdateExecutor(binding.clone()),
-                    settings(&jobs.geoip_update),
+                    settings(JOB_LANE_GEOIP_UPDATE, &jobs.geoip_update),
                     Arc::clone(&events),
                     Arc::clone(&store),
                 )
@@ -355,7 +359,7 @@ impl SystemJobs {
                 JobLane::start(
                     JOB_LANE_IMDB_RATINGS_UPDATE,
                     ImdbRatingsUpdateExecutor(binding.clone()),
-                    settings(&jobs.imdb_ratings_update),
+                    settings(JOB_LANE_IMDB_RATINGS_UPDATE, &jobs.imdb_ratings_update),
                     Arc::clone(&events),
                     Arc::clone(&store),
                 )
@@ -365,7 +369,7 @@ impl SystemJobs {
                 JobLane::start(
                     JOB_LANE_PLUGIN_TASK,
                     PluginTaskExecutor(binding.clone()),
-                    settings(&jobs.plugin_task),
+                    settings(JOB_LANE_PLUGIN_TASK, &jobs.plugin_task),
                     events,
                     store,
                 )

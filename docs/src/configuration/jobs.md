@@ -106,15 +106,34 @@ jobs carry the source `plugin` with the plugin id, so `per_source_limit` counts 
 
 ### Running updates in parallel
 
-With `max_parallel` above 1, playlist updates of unrelated targets run at the
-same time. Each job names the targets it updates and the inputs those targets
-read (`target:<name>`, `input:<name>`). Two jobs that share any of them run one
-after the other, and a job waiting on a shared target or input is never
-overtaken by a later job that needs the same one. An update of every target
-touches everything, so it always runs alone.
+`process_parallel` in `config.yml` is the one switch for update concurrency.
+While it is off, updates are fully sequential - inputs and targets in
+configured order within a run, and one run at a time - so the playlist queue
+runs one update at a time whatever `jobs.playlist_update.max_parallel` says (the
+server logs a warning, and Config → Jobs shows a notice). With it on,
+`max_parallel` is how many updates may run at once.
+
+What keeps concurrent runs correct is the update itself, not the queue. Every
+run takes its locks process-wide, in a fixed order, and releases each with its
+phase:
+
+1. the input's `sequential_group`, if it has one: inputs sharing a group never
+   refresh at the same time, in one run or across runs;
+2. the input itself (a staged overlay nests inside its provider input): two runs
+   never refresh or write the same input at once;
+3. the target commit lock: two runs never publish the same target at once.
+
+The queue knows the same resources - the targets a job updates, the inputs those
+targets read, and those inputs' sequential groups (`target:<name>`,
+`input:<name>`, `sequential_group:<id>`) - and does not start a job that would
+only wait on one of them. Two jobs that share any of them run one after the
+other, and a job waiting on a shared resource is never overtaken by a later job
+that needs the same one. An update of every target touches everything, so it
+always runs alone.
 
 Parallel updates also share the provider connections and the machine's CPU and
-disk. Start with `2` and watch provider limits before going higher.
+disk. Give inputs on one provider account a common `sequential_group`, start
+with `max_parallel: 2` and watch provider limits before going higher.
 
 ### Persisting waiting jobs
 

@@ -1228,7 +1228,6 @@ mod tests {
                 disabled_headers: base.disabled_headers,
                 processed_inputs: base.processed_inputs,
                 input_completions: base.input_completions,
-                input_locks: base.input_locks,
                 epg_downloads: base.epg_downloads,
                 provider_manager: base.provider_manager,
                 metadata_manager: base.metadata_manager,

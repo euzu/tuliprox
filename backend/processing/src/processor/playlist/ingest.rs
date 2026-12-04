@@ -126,8 +126,6 @@ pub struct PlaylistProcessingContext<E: EventSink, M: MetadataUpdateSink = NoopM
     /// Completion precedence for this context's `run_id`, keyed by stable input ID.
     /// Fresh for every `exec_processing`; clones for parallel sources share it.
     pub(super) input_completions: Arc<Mutex<HashMap<u16, PlaylistUpdateState>>>,
-    #[allow(clippy::type_complexity)]
-    pub input_locks: Arc<Mutex<HashMap<Arc<str>, Weak<RwLock<()>>>>>,
     /// Completed EPG downloads in this run keyed by a hash of source type, configured source URL,
     /// request method, request headers and ICS byte limit; the resolved request target is not part of the key.
     pub epg_downloads: Arc<Mutex<HashMap<Arc<str>, PathBuf>>>,
@@ -175,7 +173,6 @@ impl PlaylistProcessingContext<shared::model::NoopSink> {
             disabled_headers: None,
             processed_inputs: Arc::default(),
             input_completions: Arc::default(),
-            input_locks: Arc::default(),
             epg_downloads: Arc::default(),
             provider_manager: None,
             metadata_manager: None,

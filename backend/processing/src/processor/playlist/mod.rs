@@ -42,11 +42,11 @@ use std::{
     collections::{HashMap, HashSet},
     future::Future,
     path::PathBuf,
-    sync::{atomic::AtomicU64, Arc, Weak},
+    sync::{atomic::AtomicU64, Arc},
     time::{Duration, Instant},
 };
 use tokio::{
-    sync::{watch, Mutex, RwLock},
+    sync::{watch, Mutex},
     task::JoinSet,
 };
 use tuliprox_core::{
@@ -90,10 +90,11 @@ use manual_update::LibraryUpdateMode;
 pub(crate) mod overrides;
 mod plugin_epg;
 mod plugin_output;
+mod resources;
 mod target;
 mod transform;
 
-pub use self::{analytics::*, ingest::*, overrides::*, target::*, transform::*};
+pub use self::{analytics::*, ingest::*, overrides::*, resources::*, target::*, transform::*};
 
 /// Work the composition root runs once the playlist lock is held, before the
 /// update proper starts.
@@ -578,7 +579,6 @@ pub async fn exec_processing<
         playlist_state: playlist_state.clone(),
         processed_inputs: Arc::default(),
         input_completions: Arc::new(Mutex::new(HashMap::new())),
-        input_locks: Arc::new(Mutex::new(HashMap::new())),
         epg_downloads: Arc::default(),
         disabled_headers,
         provider_manager,

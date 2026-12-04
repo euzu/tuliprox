@@ -3453,6 +3453,7 @@
       "MAX_PARALLEL_INFO": "Les tâches qui partagent une cible ou une entrée s'exécutent toujours l'une après l'autre. Une valeur supérieure à 1 permet aux mises à jour de cibles indépendantes de s'exécuter en parallèle.",
       "SERIAL_LANE_INFO": "Cette file exécute toujours une seule tâche à la fois : toutes ses tâches travaillent sur la même base de données, donc « Tâches parallèles max. » n'a ici aucun effet.",
       "PLUGIN_TASK_LANE_INFO": "Des tâches de plugin différentes s'exécutent côte à côte, jusqu'à « Tâches parallèles max. » ; une même tâche ne s'exécute jamais deux fois en même temps.",
+      "PARALLEL_MODE_OFF_INFO": "Le mode parallèle (process_parallel dans les paramètres principaux) est désactivé : les mises à jour des playlists s'exécutent une par une et cette valeur n'a aucun effet. Activez le mode parallèle pour exécuter côte à côte les mises à jour de cibles indépendantes.",
       "ZERO_VALUES_INFO": "0 désactive l'expiration des tâches en attente et la limite par source."
     },
     "QUEUE": {

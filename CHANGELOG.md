@@ -273,9 +273,16 @@
   `plugin_task`. Every source of that work goes through it: the Web UI and REST API, MCP, media-server refreshes,
   failover, plugins, schedules, startup and metadata-triggered updates. See
   [Background Job Queue](docs/src/configuration/jobs.md).
-  - **Parallel playlist updates.** `jobs.playlist_update.max_parallel` (default 1) runs updates of unrelated targets
-    at the same time. Two jobs that share a target or an input never run together, and a waiting job is never
-    overtaken by a later one that needs the same target or input. An update of every target runs alone.
+  - **Parallel playlist updates.** With `process_parallel: true`, `jobs.playlist_update.max_parallel` (default 1)
+    runs updates of unrelated targets at the same time; `process_parallel` stays the one switch for update
+    concurrency, so while it is off updates run one at a time (with a warning when `max_parallel` is above 1). Each
+    run takes its `sequential_group`, input and target commit locks process-wide in a fixed order, so concurrent
+    runs never refresh the same input, overlap inputs of one `sequential_group` or publish the same target at once,
+    however they were started. The queue knows the same resources (targets, the inputs they read, those inputs'
+    sequential groups, defined once in the processing crate) and does not start a job that would only wait on one;
+    a waiting job is never overtaken by a later one needing the same resource. An update of every target runs alone.
+  - **`sequential_group` holds without `process_parallel` too.** Inputs sharing a group never refresh at the same
+    time across concurrent updates either; a fully sequential update never contends for it.
   - **Queue behaviour.** Waiting jobs start by priority: people first (Web UI/API, MCP, media server, failover), then
     plugins, then schedules, startup and metadata triggers. **Move to front** reorders by hand. An identical waiting
     request is merged instead of queued twice. Waiting jobs can be cancelled, expire after `pending_ttl_secs`, and
@@ -3145,7 +3152,8 @@
 
 - **config.yml (`jobs`)**: one block per lane - `playlist_update`, `library_scan`, `geoip_update`,
   `imdb_ratings_update`, `plugin_task` - each with `queue_size` (default 16, 1-1024), `history_size` (default 30,
-  0-1000), `max_parallel` (default 1, `plugin_task` 4, 1-16), `pending_ttl_secs` (default 0 = never expire),
+  0-1000), `max_parallel` (default 1, `plugin_task` 4, 1-16; for `playlist_update` only with `process_parallel: true`),
+  `pending_ttl_secs` (default 0 = never expire),
   `per_source_limit` (default 0 = no limit), `per_plugin_limit` (default 4, 0 = no plugin-specific limit) and
   `persist_pending` (default `false`). Changes apply without a
   restart. Editable in the Web UI under **Config → Jobs**. See
