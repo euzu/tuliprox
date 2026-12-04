@@ -1452,6 +1452,7 @@
     "EDIT": "Modifier",
     "EMPTY": "",
     "ENABLED": "Activé",
+    "ACCOUNT_DISABLED": "Compte désactivé",
     "EPG": "EPG",
     "EPG_GROUPS": "Groupes",
     "EDIT_EPG_SMART_MATCH": "Modifier la correspondance intelligente EPG",
