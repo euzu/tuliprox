@@ -264,6 +264,7 @@ mod tests {
             cancel_requested: false,
             cancellable: true,
             merged_requests: 0,
+            requested_by: Vec::new(),
             progress: None,
             error: None,
             result,

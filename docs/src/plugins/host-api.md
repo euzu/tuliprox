@@ -89,7 +89,8 @@ Only the plugin's live-hook environment may call this: the throwaway environment
 
 Errors:
 
-- `busy`: the [playlist update queue](../configuration/jobs.md) is full. A request for the same work
+- `busy`: the [playlist update queue](../configuration/jobs.md) is full, or this plugin already has the lane's
+  `per_plugin_limit` of updates waiting (default 4), whichever way it queued them. A request for the same work
   as an update that is still waiting is folded into it instead and returns that update's run id; a
   request during a running update is accepted and runs after it.
 - `rate-limited`: the plugin already had an accepted request in the last 60 seconds.
@@ -149,14 +150,16 @@ Errors of `enqueue-job`:
   `per_plugin_limit` of jobs waiting (default 4), or the lane's `per_source_limit` is reached.
 - `unavailable`: no job queue (CLI mode, or the server is shutting down).
 
-`job-status` returns `none` for an unknown id and for any job the plugin did not queue. `job-info`
+`job-status` returns `none` for an unknown id and for any job the plugin did not ask for; a job its request was
+folded into counts as its own (`requested_by` lists every requester). `job-info`
 holds the `id`, `lane`, `state` (`queued`, `running`, `succeeded`, `partial`, `failed`, `cancelled` or
 `expired`), `summary`, the queue `position` while waiting, `error`, and `result-json`: what the job
 produced (scan counts, rows loaded, a task's run). Finished jobs stay readable while they are in the
 lane's history (`history_size`).
 
 `cancel-job` removes a waiting job or asks a running one to stop. Errors: `not-found` (also for a job
-of another plugin), `not-cancellable` (a library scan or a database download cannot stop midway),
+of another plugin), `not-cancellable` (a library scan or a database download cannot stop midway, or another plugin, a user or a
+schedule waits on the job too because its identical request was folded into it),
 `finished`, `unavailable`.
 
 The host logs every queued job at info level with the plugin id, lane and job id.

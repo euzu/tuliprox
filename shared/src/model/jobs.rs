@@ -208,6 +208,9 @@ pub struct JobDto {
     /// Identical requests folded into this job while it waited.
     #[serde(default)]
     pub merged_requests: u32,
+    /// Other sources whose request this job also answers (merged or reused), besides `source`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requested_by: Vec<JobSourceDto>,
     /// Latest progress line reported by the executor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub progress: Option<String>,
@@ -442,9 +445,9 @@ impl JobLaneConfigDto {
         if self.per_source_limit > self.queue_size {
             return Err(format!("`jobs.{lane}.per_source_limit` must not exceed `queue_size`"));
         }
-        if self.per_plugin_limit > self.queue_size {
-            return Err(format!("`jobs.{lane}.per_plugin_limit` must not exceed `queue_size`"));
-        }
+        // `per_plugin_limit` may exceed `queue_size`: the queue fills first, so a
+        // larger plugin limit is simply not reached. Rejecting it would make a small
+        // queue fail validation on the plugin limit's default alone.
         Ok(())
     }
 
@@ -473,18 +476,40 @@ impl JobLaneConfigDto {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct JobsConfigDto {
-    #[serde(default, skip_serializing_if = "JobLaneConfigDto::is_default")]
+    #[serde(
+        default,
+        skip_serializing_if = "JobLaneConfigDto::is_default",
+        serialize_with = "lane_serde::serialize_generic",
+        deserialize_with = "lane_serde::deserialize_generic"
+    )]
     pub playlist_update: JobLaneConfigDto,
-    #[serde(default, skip_serializing_if = "JobLaneConfigDto::is_default")]
+    #[serde(
+        default,
+        skip_serializing_if = "JobLaneConfigDto::is_default",
+        serialize_with = "lane_serde::serialize_generic",
+        deserialize_with = "lane_serde::deserialize_generic"
+    )]
     pub library_scan: JobLaneConfigDto,
-    #[serde(default, skip_serializing_if = "JobLaneConfigDto::is_default")]
+    #[serde(
+        default,
+        skip_serializing_if = "JobLaneConfigDto::is_default",
+        serialize_with = "lane_serde::serialize_generic",
+        deserialize_with = "lane_serde::deserialize_generic"
+    )]
     pub geoip_update: JobLaneConfigDto,
-    #[serde(default, skip_serializing_if = "JobLaneConfigDto::is_default")]
+    #[serde(
+        default,
+        skip_serializing_if = "JobLaneConfigDto::is_default",
+        serialize_with = "lane_serde::serialize_generic",
+        deserialize_with = "lane_serde::deserialize_generic"
+    )]
     pub imdb_ratings_update: JobLaneConfigDto,
     /// Different tasks run side by side (default 4); one task never runs twice at once.
     #[serde(
         default = "JobLaneConfigDto::plugin_task_default",
-        skip_serializing_if = "JobLaneConfigDto::is_plugin_task_default"
+        skip_serializing_if = "JobLaneConfigDto::is_plugin_task_default",
+        serialize_with = "lane_serde::serialize_plugin_task",
+        deserialize_with = "lane_serde::deserialize_plugin_task"
     )]
     pub plugin_task: JobLaneConfigDto,
 }
@@ -528,6 +553,97 @@ impl JobsConfigDto {
     pub fn is_default(&self) -> bool { *self == Self::default() }
 }
 
+/// The `jobs:` lanes in `config.yml` read and write against their own lane's defaults.
+///
+/// `JobLaneConfigDto`'s derived serde compares every field with the generic
+/// defaults. The `plugin_task` lane has its own `max_parallel` default (4), so
+/// with the derive a partial `plugin_task: { history_size: 50 }` would load
+/// `max_parallel` as 1, and an explicit `max_parallel: 1` would be dropped on
+/// save and come back as 4. Here every missing field takes the lane's default,
+/// and only fields that differ from it are written.
+mod lane_serde {
+    use super::JobLaneConfigDto;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    #[derive(Default, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct LaneFields {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        queue_size: Option<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        history_size: Option<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_parallel: Option<u8>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pending_ttl_secs: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        per_source_limit: Option<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        per_plugin_limit: Option<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        persist_pending: Option<bool>,
+    }
+
+    fn read<'de, D: Deserializer<'de>>(
+        deserializer: D,
+        defaults: JobLaneConfigDto,
+    ) -> Result<JobLaneConfigDto, D::Error> {
+        let fields = LaneFields::deserialize(deserializer)?;
+        Ok(JobLaneConfigDto {
+            queue_size: fields.queue_size.unwrap_or(defaults.queue_size),
+            history_size: fields.history_size.unwrap_or(defaults.history_size),
+            max_parallel: fields.max_parallel.unwrap_or(defaults.max_parallel),
+            pending_ttl_secs: fields.pending_ttl_secs.unwrap_or(defaults.pending_ttl_secs),
+            per_source_limit: fields.per_source_limit.unwrap_or(defaults.per_source_limit),
+            per_plugin_limit: fields.per_plugin_limit.unwrap_or(defaults.per_plugin_limit),
+            persist_pending: fields.persist_pending.unwrap_or(defaults.persist_pending),
+        })
+    }
+
+    /// The value when it differs from the lane's default; a default is not written.
+    fn differs<T: PartialEq>(value: T, default: T) -> Option<T> { (value != default).then_some(value) }
+
+    fn write<S: Serializer>(
+        lane: &JobLaneConfigDto,
+        defaults: &JobLaneConfigDto,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        LaneFields {
+            queue_size: differs(lane.queue_size, defaults.queue_size),
+            history_size: differs(lane.history_size, defaults.history_size),
+            max_parallel: differs(lane.max_parallel, defaults.max_parallel),
+            pending_ttl_secs: differs(lane.pending_ttl_secs, defaults.pending_ttl_secs),
+            per_source_limit: differs(lane.per_source_limit, defaults.per_source_limit),
+            per_plugin_limit: differs(lane.per_plugin_limit, defaults.per_plugin_limit),
+            persist_pending: differs(lane.persist_pending, defaults.persist_pending),
+        }
+        .serialize(serializer)
+    }
+
+    pub(super) fn deserialize_generic<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<JobLaneConfigDto, D::Error> {
+        read(deserializer, JobLaneConfigDto::default())
+    }
+
+    pub(super) fn deserialize_plugin_task<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<JobLaneConfigDto, D::Error> {
+        read(deserializer, JobLaneConfigDto::plugin_task_default())
+    }
+
+    pub(super) fn serialize_generic<S: Serializer>(lane: &JobLaneConfigDto, serializer: S) -> Result<S::Ok, S::Error> {
+        write(lane, &JobLaneConfigDto::default(), serializer)
+    }
+
+    pub(super) fn serialize_plugin_task<S: Serializer>(
+        lane: &JobLaneConfigDto,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        write(lane, &JobLaneConfigDto::plugin_task_default(), serializer)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -556,9 +672,35 @@ mod tests {
         assert!(lane(|c| c.max_parallel = MAX_JOB_PARALLEL + 1).is_err());
         assert!(lane(|c| c.history_size = MAX_JOB_HISTORY_SIZE + 1).is_err());
         assert!(lane(|c| c.per_source_limit = 17).is_err());
-        assert!(lane(|c| c.per_plugin_limit = 17).is_err());
+        assert!(lane(|c| c.per_plugin_limit = 17).is_ok(), "a plugin limit above the queue size is never reached");
+        assert!(lane(|c| c.queue_size = 2).is_ok(), "a small queue must not fail on the plugin limit's default");
         assert!(lane(|c| c.per_plugin_limit = 0).is_ok());
         assert!(lane(|c| c.history_size = 0).is_ok());
+    }
+
+    #[test]
+    fn a_partial_plugin_task_block_keeps_its_own_parallel_default() {
+        let partial: JobsConfigDto = serde_json::from_str(r#"{"plugin_task":{"history_size":50}}"#).unwrap();
+        assert_eq!(partial.plugin_task.max_parallel, DEFAULT_PLUGIN_TASK_MAX_PARALLEL);
+        assert_eq!(partial.plugin_task.history_size, 50);
+        let empty: JobsConfigDto = serde_json::from_str(r#"{"plugin_task":{}}"#).unwrap();
+        assert_eq!(empty.plugin_task, JobLaneConfigDto::plugin_task_default());
+        assert_eq!(serde_json::to_string(&empty).unwrap(), "{}");
+    }
+
+    #[test]
+    fn an_explicit_value_equal_to_the_generic_default_survives_a_round_trip() {
+        let mut config = JobsConfigDto::default();
+        config.plugin_task.max_parallel = 1;
+        let saved = serde_json::to_string(&config).unwrap();
+        assert_eq!(saved, r#"{"plugin_task":{"max_parallel":1}}"#);
+        let reloaded: JobsConfigDto = serde_json::from_str(&saved).unwrap();
+        assert_eq!(reloaded.plugin_task.max_parallel, 1);
+
+        config.playlist_update.max_parallel = 3;
+        let reloaded: JobsConfigDto = serde_json::from_str(&serde_json::to_string(&config).unwrap()).unwrap();
+        assert_eq!(reloaded, config);
+        assert!(serde_json::from_str::<JobsConfigDto>(r#"{"library_scan":{"nope":1}}"#).is_err());
     }
 
     #[test]

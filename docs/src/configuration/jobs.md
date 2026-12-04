@@ -50,15 +50,15 @@ jobs:
     max_parallel: 4       # the one lane whose default is not 1
 ```
 
-| Key                | Type | Default | Range          | Description                                                                                                                                                                |
-| :----------------- | :--- | :------ | :------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `queue_size`       | Int  | `16`    | 1 – 1024       | How many jobs may wait. A request beyond that is refused with `409`.                                                                                                       |
-| `history_size`     | Int  | `30`    | 0 – 1000       | Finished jobs kept in memory for the history view and the API.                                                                                                             |
-| `max_parallel`     | Int  | `1`     | 1 – 16         | How many jobs may run at the same time. Jobs that touch the same target or input never run together, whatever this is set to.                                              |
-| `pending_ttl_secs` | Int  | `0`     | ≥ 0            | A job that waits longer than this is dropped and recorded as `expired`. `0` keeps it until it runs.                                                                        |
-| `per_source_limit` | Int  | `0`     | ≤ `queue_size` | How many waiting jobs one source (one plugin, one user, one schedule) may hold. A request beyond that is refused with `429`. `0` is no limit.                              |
-| `per_plugin_limit` | Int  | `4`     | ≤ `queue_size` | How many waiting jobs one plugin may hold when it queues work through `host-v1-3::enqueue-job`. `0` is no plugin-specific limit; a lower `per_source_limit` still applies. |
-| `persist_pending`  | Bool | `false` | –              | Save waiting jobs to `<storage_dir>/jobs/<lane>.json` and queue them again at startup.                                                                                     |
+| Key                | Type | Default | Range          | Description                                                                                                                                                                                                                                |
+| :----------------- | :--- | :------ | :------------- | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `queue_size`       | Int  | `16`    | 1 – 1024       | How many jobs may wait. A request beyond that is refused with `409`.                                                                                                                                                                       |
+| `history_size`     | Int  | `30`    | 0 – 1000       | Finished jobs kept in memory for the history view and the API.                                                                                                                                                                             |
+| `max_parallel`     | Int  | `1`     | 1 – 16         | How many jobs may run at the same time. Jobs that touch the same target or input never run together, whatever this is set to.                                                                                                              |
+| `pending_ttl_secs` | Int  | `0`     | ≥ 0            | A job that waits longer than this is dropped and recorded as `expired`. `0` keeps it until it runs.                                                                                                                                        |
+| `per_source_limit` | Int  | `0`     | ≤ `queue_size` | How many waiting jobs one source (one plugin, one user, one schedule) may hold. A request beyond that is refused with `429`. `0` is no limit.                                                                                              |
+| `per_plugin_limit` | Int  | `4`     | ≥ 0            | How many waiting jobs one plugin may hold when it queues work through `host-v1-3::enqueue-job`. `0` is no plugin-specific limit; a lower `per_source_limit` still applies. A value above `queue_size` is allowed and simply never reached. |
+| `persist_pending`  | Bool | `false` | –              | Save waiting jobs to `<storage_dir>/jobs/<lane>.json` and queue them again at startup.                                                                                                                                                     |
 
 The block can also be edited in the Web UI under **Config → Jobs**. Changes
 apply at once: raising `max_parallel` starts waiting jobs straight away, and
@@ -127,9 +127,24 @@ The queue knows the same resources - the targets a job updates, the inputs those
 targets read, and those inputs' sequential groups (`target:<name>`,
 `input:<name>`, `sequential_group:<id>`) - and does not start a job that would
 only wait on one of them. Two jobs that share any of them run one after the
-other, and a job waiting on a shared resource is never overtaken by a later job
-that needs the same one. An update of every target touches everything, so it
-always runs alone.
+other. A job waiting on a shared resource is never overtaken by a job behind it
+in queue order (priority, then arrival), so a busy lane cannot starve it; **Move
+to front** is the exception you choose: it puts a job ahead of every earlier one,
+including ones that share its resources. An update of every target touches
+everything, so it always runs alone.
+
+The queue works out a job's resources from the sources it will run against,
+each time it considers starting it: a reload while the job waits, or a restart
+with persisted jobs, cannot leave it holding the wrong targets or inputs. The
+run then reads exactly that sources snapshot, so what it reserved and what it
+touches always agree. A job's targets are resolved at that moment too:
+
+* a scheduled update resolves its target names, and fails if one no longer
+  exists rather than updating every target;
+* an update queued with target ids keeps them while the sources are unchanged;
+  after a change it is resolved again by target name. One that pins more than
+  names - an input action, a contents replacement, or an `If-Match` scope -
+  fails instead, and asks to be requested again.
 
 Parallel updates also share the provider connections and the machine's CPU and
 disk. Give inputs on one provider account a common `sequential_group`, start
@@ -137,11 +152,11 @@ with `max_parallel: 2` and watch provider limits before going higher.
 
 ### Persisting waiting jobs
 
-A persisted job keeps the target and input ids it was resolved to, pinned to
-the sources configuration it was queued against. If the sources changed before
-the restart, the job is dropped with a warning rather than updating whatever
-now owns those ids. A scheduled job names its targets and resolves them when it
-starts, so it survives such a change.
+A persisted job keeps the target and input ids it was resolved to and the
+sources revision they were resolved against. If the sources changed before the
+restart, the job is resolved again when it is about to start, as described
+above: by target name, or it fails when it pinned an input action, a contents
+replacement or a scope. It never updates whatever now owns its old ids.
 
 ## Queue behaviour
 

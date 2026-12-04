@@ -25,7 +25,7 @@ fn submit(state: &mut LaneState<u32>, request: JobRequest<u32>) -> crate::JobAcc
 }
 
 fn started(state: &mut LaneState<u32>) -> Vec<String> {
-    let (starts, _) = state.take_startable(Instant::now(), 0);
+    let (starts, _) = state.take_startable(Instant::now(), 0, &mut |_| None);
     starts.into_iter().map(|start| start.id).collect()
 }
 
@@ -69,8 +69,9 @@ async fn a_merge_raises_the_waiting_job_to_the_request_priority() {
 async fn higher_priority_starts_first_and_equal_priority_keeps_arrival_order() {
     let mut lane = state(settings());
     submit(&mut lane, request("low", &[]).with_priority(JobPriority::Low));
-    submit(&mut lane, request("normal-1", &[]));
-    submit(&mut lane, request("normal-2", &[]));
+    // `request` is an API request, which defaults to high; these two must be normal.
+    submit(&mut lane, request("normal-1", &[]).with_priority(JobPriority::Normal));
+    submit(&mut lane, request("normal-2", &[]).with_priority(JobPriority::Normal));
     submit(&mut lane, request("high", &[]).with_priority(JobPriority::High));
     let order: Vec<_> = lane.snapshot().queued.into_iter().map(|job| job.id).collect();
     assert_eq!(order, ["high", "normal-1", "normal-2", "low"]);
@@ -138,7 +139,7 @@ async fn refreshed_resources_apply_to_waiting_jobs_and_can_unblock_them() {
         JobRequest::new(2, api(), "moved").with_id("moved").with_resources(JobResources::keys(["target:1"])),
     );
     assert_eq!(started(&mut lane).len(), 0);
-    let effects = lane.refresh_resources(|payload| JobResources::keys([format!("target:{payload}")]));
+    let effects = lane.refresh_resources(|payload| Some(JobResources::keys([format!("target:{payload}")])));
     assert!(effects.wake);
     assert_eq!(lane.snapshot().queued[0].resources, ["target:2"]);
     assert_eq!(started(&mut lane), ["moved"]);
@@ -198,7 +199,7 @@ async fn cancelling_a_waiting_job_removes_it_and_a_running_job_is_asked_to_stop(
     let mut lane = state(settings());
     submit(&mut lane, request("run", &[]));
     submit(&mut lane, request("wait", &[]));
-    let (starts, _) = lane.take_startable(Instant::now(), 0);
+    let (starts, _) = lane.take_startable(Instant::now(), 0, &mut |_| None);
     let token = starts[0].cancel.clone();
 
     let (waiting, _) = lane.cancel("wait", 5).unwrap();
@@ -294,6 +295,7 @@ fn the_file_store_replaces_and_clears_a_lane() {
         queued_at: 1,
         merged_requests: 0,
         cancellable_while_running: true,
+        requested_by: Vec::new(),
         payload: serde_json::json!({"x": 1}),
     };
     store.save("lane", std::slice::from_ref(&job)).unwrap();
@@ -444,4 +446,32 @@ async fn a_finished_job_carries_its_result() {
     let outcome = JobOutcome::succeeded().with_result(serde_json::json!({"rows": 42}));
     let _ = lane.finish("rows", outcome, Instant::now(), 1);
     assert_eq!(lane.snapshot().history[0].result, Some(serde_json::json!({"rows": 42})));
+}
+
+#[tokio::test]
+async fn prepare_at_dispatch_replaces_the_resources_a_job_was_queued_with() {
+    let mut lane = state(LaneSettings { max_parallel: 2, ..settings() });
+    submit(&mut lane, request("running", &["input:y"]));
+    assert_eq!(started(&mut lane), ["running"]);
+    // Queued against input:x; by the time it may start, its target reads input:y.
+    submit(&mut lane, request("moved", &["input:x"]));
+    let (starts, _) = lane.take_startable(Instant::now(), 0, &mut |_| Some(JobResources::keys(["input:y"])));
+    assert_eq!(starts.len(), 0, "the fresh reservation conflicts with the running job");
+    assert_eq!(lane.snapshot().queued[0].resources, ["input:y"]);
+}
+
+#[tokio::test]
+async fn a_merged_request_and_a_reused_job_record_their_requester() {
+    let plugin = |id: &str| JobSourceDto::with_id(JobSourceKind::Plugin, id);
+    let mut lane = state(settings());
+    submit(&mut lane, JobRequest::new(0, plugin("a"), "geoip").with_id("geoip").with_dedupe_key("geoip"));
+    let merged = submit(&mut lane, JobRequest::new(0, plugin("b"), "geoip").with_dedupe_key("geoip"));
+    assert!(merged.merged);
+    assert_eq!(lane.snapshot().queued[0].requested_by, [plugin("b")]);
+    // The original requester and repeated merges are not listed twice.
+    submit(&mut lane, JobRequest::new(0, plugin("a"), "geoip").with_dedupe_key("geoip"));
+    submit(&mut lane, JobRequest::new(0, plugin("b"), "geoip").with_dedupe_key("geoip"));
+    assert_eq!(lane.snapshot().queued[0].requested_by, [plugin("b")]);
+    assert_eq!(lane.add_requester("geoip", &plugin("c")).unwrap().requested_by, [plugin("b"), plugin("c")]);
+    assert!(lane.add_requester("missing", &plugin("c")).is_none());
 }

@@ -308,6 +308,7 @@ fn run_refresh(
         app_state.playlist_updates.queue.as_ref(),
         shared::model::JobSourceDto::with_id(shared::model::JobSourceKind::MediaServer, input_name),
         Arc::new(process_targets),
+        &sources,
         Some(input_action),
         None,
         false,
@@ -316,22 +317,16 @@ fn run_refresh(
         Err(ManualUpdateEnqueueError::Rejected(rejection)) => {
             debug!("Media-server refresh not queued: {}", rejection.message());
             Err(ApiError {
-                status: if rejection.reason == shared::model::JobRejectReason::SourceLimit {
-                    StatusCode::TOO_MANY_REQUESTS
-                } else {
-                    StatusCode::CONFLICT
+                status: match rejection.reason {
+                    shared::model::JobRejectReason::SourceLimit => StatusCode::TOO_MANY_REQUESTS,
+                    shared::model::JobRejectReason::Closed => StatusCode::SERVICE_UNAVAILABLE,
+                    shared::model::JobRejectReason::QueueFull => StatusCode::CONFLICT,
                 },
                 error: rejection.message(),
                 detail: None,
                 provider: None,
             })
         }
-        Err(ManualUpdateEnqueueError::Unavailable) => Err(ApiError {
-            status: StatusCode::SERVICE_UNAVAILABLE,
-            error: "playlist_update_unavailable".to_string(),
-            detail: None,
-            provider: None,
-        }),
     }
 }
 

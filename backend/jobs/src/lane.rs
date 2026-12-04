@@ -28,6 +28,9 @@ pub trait LaneHandle: Send + Sync {
     /// Moves a waiting job to the front of the queue.
     fn promote(&self, id: &str) -> Result<JobDto, JobActionError>;
     fn settings(&self) -> LaneSettings;
+    /// Records that `source` waits on this waiting or running job too (a merged
+    /// or reused request), so it can read the job as its own.
+    fn add_requester(&self, id: &str, source: &shared::model::JobSourceDto) -> Option<JobDto>;
     /// Applies new settings at once; a higher `max_parallel` starts waiting jobs straight away.
     fn reconfigure(&self, settings: LaneSettings);
     /// Refuses new jobs and stops starting waiting ones. Running jobs are left to finish.
@@ -155,7 +158,15 @@ impl<X: JobExecutor> JobLane<X> {
     /// Recomputes the resources of every waiting job, for when what they depend
     /// on changed. A job whose set shrank may start at once.
     pub fn refresh_resources(&self, resources: impl Fn(&X::Payload) -> crate::JobResources) {
-        let effects = self.inner.state().refresh_resources(resources);
+        let effects = self.inner.state().refresh_resources(|payload| Some(resources(payload)));
+        self.inner.apply(effects);
+    }
+
+    /// Re-runs the executor's [`JobExecutor::prepare`] for every waiting job, for
+    /// when what it depends on changed; a job whose set shrank may start at once.
+    pub fn refresh(&self) {
+        let executor = &self.inner.executor;
+        let effects = self.inner.state().refresh_resources(|payload| executor.prepare(payload));
         self.inner.apply(effects);
     }
 
@@ -224,7 +235,8 @@ async fn dispatch<X: JobExecutor>(inner: Arc<LaneInner<X>>) {
             let at = now_ms();
             let mut state = inner.state();
             let mut effects = state.expire(now, at);
-            let (starts, started) = state.take_startable(now, at);
+            let executor = &inner.executor;
+            let (starts, started) = state.take_startable(now, at, &mut |payload| executor.prepare(payload));
             effects.merge(started);
             // Waking ourselves would spin; the loop re-checks before waiting anyway.
             effects.wake = false;
@@ -320,6 +332,10 @@ impl<X: JobExecutor> LaneHandle for JobLane<X> {
     }
 
     fn settings(&self) -> LaneSettings { self.inner.state().settings().clone() }
+
+    fn add_requester(&self, id: &str, source: &shared::model::JobSourceDto) -> Option<JobDto> {
+        self.inner.state().add_requester(id, source)
+    }
 
     fn reconfigure(&self, settings: LaneSettings) {
         let effects = self.inner.state().reconfigure(settings);

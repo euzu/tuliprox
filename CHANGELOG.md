@@ -281,6 +281,13 @@
     however they were started. The queue knows the same resources (targets, the inputs they read, those inputs'
     sequential groups, defined once in the processing crate) and does not start a job that would only wait on one;
     a waiting job is never overtaken by a later one needing the same resource. An update of every target runs alone.
+  - **Reservations follow the sources a job runs against.** The queue resolves a job's targets and resources each
+    time it considers starting it, and the run reads exactly that sources snapshot. A scheduled update whose named
+    target is gone fails instead of updating every target; an update queued with ids is resolved again by name
+    after a reload or a restart with persisted jobs, and fails when it pinned an input action, a contents
+    replacement or a scope. A cancelled update also stops while it is still setting up.
+  - **Merged requests stay with every requester.** `requested_by` lists each source whose request a job answers; a
+    plugin can follow such a job with `job-status`, but not cancel it while others wait on it.
   - **`sequential_group` holds without `process_parallel` too.** Inputs sharing a group never refresh at the same
     time across concurrent updates either; a fully sequential update never contends for it.
   - **Queue behaviour.** Waiting jobs start by priority: people first (Web UI/API, MCP, media server, failover), then

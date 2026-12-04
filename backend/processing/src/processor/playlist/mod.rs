@@ -193,6 +193,8 @@ pub struct ProcessingRun<
     expected_scope: Option<PlaylistUpdateScopeDto>,
     replace_target_contents: bool,
     cancellation: Option<tokio_util::sync::CancellationToken>,
+    /// The sources the run reads; `None` reads the current ones when it starts.
+    sources: Option<Arc<tuliprox_core::model::SourcesConfig>>,
 }
 
 /// How a playlist update run ended, for the caller that queued it.
@@ -211,6 +213,19 @@ impl PlaylistRunOutcome {
     fn of(summary: &PlaylistUpdateSummary) -> Self {
         Self { state: summary.state, error: summary.error.clone(), cancelled: false }
     }
+}
+
+/// Publishes the summary of a run that was cancelled before it processed anything.
+fn conclude_cancelled<E: EventSink>(
+    events: &E,
+    run_id: PlaylistUpdateRunId,
+    execution_order: PlaylistUpdateRunOrder,
+) -> PlaylistRunOutcome {
+    let mut summary = PlaylistUpdateSummary::for_run(run_id, execution_order, PlaylistUpdateState::Failure);
+    summary.error = Some("Playlist update cancelled".to_string());
+    let mut outcome = conclude(events, summary);
+    outcome.cancelled = true;
+    outcome
 }
 
 /// Publishes a run's terminal summary and returns it as the run's outcome.
@@ -256,6 +271,7 @@ impl<E: EventSink + Clone + 'static> ProcessingRun<E, NoBootstrap, NoopMetadataS
             expected_scope: None,
             replace_target_contents: false,
             cancellation: None,
+            sources: None,
         }
     }
 }
@@ -291,6 +307,7 @@ impl<E: EventSink + Clone + 'static, B: UpdateBootstrap, M: MetadataUpdateSink, 
             expected_scope: self.expected_scope,
             replace_target_contents: self.replace_target_contents,
             cancellation: self.cancellation,
+            sources: self.sources,
         }
     }
 
@@ -356,6 +373,7 @@ impl<E: EventSink + Clone + 'static, B: UpdateBootstrap, M: MetadataUpdateSink, 
             expected_scope: self.expected_scope,
             replace_target_contents: self.replace_target_contents,
             cancellation: self.cancellation,
+            sources: self.sources,
         }
     }
 
@@ -386,6 +404,7 @@ impl<E: EventSink + Clone + 'static, B: UpdateBootstrap, M: MetadataUpdateSink, 
             expected_scope: self.expected_scope,
             replace_target_contents: self.replace_target_contents,
             cancellation: self.cancellation,
+            sources: self.sources,
         }
     }
 
@@ -456,6 +475,15 @@ impl<E: EventSink + Clone + 'static, B: UpdateBootstrap, M: MetadataUpdateSink, 
         self.cancellation = token.into();
         self
     }
+
+    /// Reads exactly these sources instead of the ones current when the run
+    /// starts: the snapshot a scheduler reserved the run's resources against,
+    /// so a reload in between cannot make the run touch inputs it did not reserve.
+    #[must_use]
+    pub fn with_sources(mut self, sources: impl Into<Option<Arc<tuliprox_core::model::SourcesConfig>>>) -> Self {
+        self.sources = sources.into();
+        self
+    }
 }
 
 #[allow(clippy::too_many_lines)]
@@ -489,6 +517,7 @@ pub async fn exec_processing<
         expected_scope,
         replace_target_contents,
         cancellation,
+        sources: pinned_sources,
     } = run;
     let mut events =
         ScopedUpdateEvents { sink: events, revision: expected_scope.as_ref().map(PlaylistUpdateScopeDto::revision) };
@@ -512,32 +541,55 @@ pub async fn exec_processing<
     };
     let execution_order = next_playlist_update_run_order();
 
+    // Cancellation is observed from here on: during the setup waits below and,
+    // once processing starts, through the publication deadline.
+    let cancelled = || {
+        let token = cancellation.clone();
+        async move {
+            match token {
+                Some(token) => token.cancelled_owned().await,
+                None => std::future::pending().await,
+            }
+        }
+    };
+
     if playlist_guard.is_some() {
         if let Some(bootstrap) = bootstrap.as_ref() {
-            if tokio::time::timeout(max_update_duration, bootstrap.run()).await.is_err() {
-                error!(
-                    "Playlist update bootstrap timed out after {PLAYLIST_UPDATE_MAX_DURATION_SECS} secs while holding playlist lock",
-                );
-                return conclude(
-                    &events,
-                    PlaylistUpdateSummary::for_run(
-                        run_id,
-                        execution_order,
-                        shared::model::PlaylistUpdateState::Failure,
-                    ),
-                );
+            let bootstrapped = tokio::select! {
+                result = tokio::time::timeout(max_update_duration, bootstrap.run()) => Some(result),
+                () = cancelled() => None,
+            };
+            match bootstrapped {
+                None => return conclude_cancelled(&events, run_id, execution_order),
+                Some(Err(_)) => {
+                    error!(
+                        "Playlist update bootstrap timed out after {PLAYLIST_UPDATE_MAX_DURATION_SECS} secs while holding playlist lock",
+                    );
+                    return conclude(
+                        &events,
+                        PlaylistUpdateSummary::for_run(
+                            run_id,
+                            execution_order,
+                            shared::model::PlaylistUpdateState::Failure,
+                        ),
+                    );
+                }
+                Some(Ok(())) => {}
             }
         }
     }
 
     // Pause background metadata/probe tasks for the full update lifecycle.
     let _background_pause_guard = if let Some(manager) = metadata_manager.as_ref() {
-        Some(manager.acquire_update_pause_guard().await)
+        tokio::select! {
+            guard = manager.acquire_update_pause_guard() => Some(guard),
+            () = cancelled() => return conclude_cancelled(&events, run_id, execution_order),
+        }
     } else {
         None
     };
 
-    let sources = app_config.sources.load_full();
+    let sources = pinned_sources.unwrap_or_else(|| app_config.sources.load_full());
     let scope = sources.playlist_update_scope();
     if expected_scope.is_some_and(|expected| scope != expected) {
         let reason = "Playlist update scope changed while the request was queued";
@@ -606,15 +658,7 @@ pub async fn exec_processing<
     let start_time = Instant::now();
     let operation =
         std::panic::AssertUnwindSafe(manual_update::process_manual_update(&ctx, update_guard.as_ref())).catch_unwind();
-    let stop = {
-        let cancellation = cancellation.clone();
-        async move {
-            match cancellation {
-                Some(token) => token.cancelled_owned().await,
-                None => std::future::pending().await,
-            }
-        }
-    };
+    let stop = cancelled();
     let process_result = publication_deadline.run_until(operation, stop).await;
     if replace_target_contents && process_result.is_ok() {
         target::report_target_replacement_details(&ctx, None);
@@ -717,8 +761,14 @@ pub async fn exec_processing<
         update_finished_message.clone(),
     )));
     // Updates can run in parallel; sweep the interner only when this run is the
-    // last one out, the same check the periodic sweep makes.
-    if update_guard.as_ref().is_none_or(|guard| guard.try_playlist().is_some()) {
+    // last one out, and hold the exclusive permit for the whole sweep so no
+    // update starts in the middle of it. Without a guard (CLI) there is no one
+    // to exclude.
+    let sweep = match update_guard.as_ref() {
+        None => Some(None),
+        Some(guard) => guard.try_playlist().map(Some),
+    };
+    if let Some(_sweep_permit) = sweep {
         log_memory_snapshot("exec_processing before_interner_gc");
         debug!("StringInterner GC removed {} strings", interner_gc());
         log_memory_snapshot("exec_processing after_interner_gc");

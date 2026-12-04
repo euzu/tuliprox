@@ -241,6 +241,13 @@
     text-overflow: ellipsis;
     white-space: nowrap;
   }
+
+  &__load-error {
+    display: flex;
+    flex-flow: row wrap;
+    align-items: center;
+    gap: var(--gap-default);
+  }
 }
 
 .tp__jobs-config-view__hint {

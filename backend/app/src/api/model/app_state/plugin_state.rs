@@ -200,16 +200,41 @@ pub(super) fn enqueue_plugin_playlist_update(
     queue: &dyn PlaylistUpdateSubmit,
     request: &tuliprox_plugins::PlaylistUpdateRequest,
 ) -> Result<String, tuliprox_plugins::PlaylistUpdateRequestError> {
+    // `request-playlist-update` (host-v1-2) has one answer for every refusal of
+    // the queue: a full queue and a used-up plugin share both mean "try again later".
+    submit_plugin_playlist_update(sources, queue, request).map_err(|error| match error {
+        PluginPlaylistUpdateError::Resolve(error) => error,
+        PluginPlaylistUpdateError::Queue(rejection) if rejection.reason == shared::model::JobRejectReason::Closed => {
+            tuliprox_plugins::PlaylistUpdateRequestError::Unavailable
+        }
+        PluginPlaylistUpdateError::Queue(_) => tuliprox_plugins::PlaylistUpdateRequestError::Busy,
+    })
+}
+
+/// Why a plugin's playlist update was not queued.
+#[cfg(feature = "plugins")]
+pub(super) enum PluginPlaylistUpdateError {
+    /// The targets did not resolve, or the plugin may not update them.
+    Resolve(tuliprox_plugins::PlaylistUpdateRequestError),
+    /// The queue refused it; `host-v1-3` reports the reason as is.
+    Queue(tuliprox_jobs::JobRejection),
+}
+
+/// Resolves a plugin's playlist update against one sources snapshot and queues it pinned to that snapshot.
+#[cfg(feature = "plugins")]
+pub(super) fn submit_plugin_playlist_update(
+    sources: &SourcesConfig,
+    queue: &dyn PlaylistUpdateSubmit,
+    request: &tuliprox_plugins::PlaylistUpdateRequest,
+) -> Result<String, PluginPlaylistUpdateError> {
     use crate::api::endpoints::v1_api_playlist::{enqueue_manual_playlist_update, ManualUpdateEnqueueError};
-    let targets = resolve_plugin_update_targets(sources, &request.plugin_id, &request.targets)?;
+    let targets = resolve_plugin_update_targets(sources, &request.plugin_id, &request.targets)
+        .map_err(PluginPlaylistUpdateError::Resolve)?;
     let source = shared::model::JobSourceDto::with_id(shared::model::JobSourceKind::Plugin, request.plugin_id.as_ref());
-    enqueue_manual_playlist_update(queue, source, Arc::new(targets), None, Some(sources.playlist_update_scope()), false)
+    let scope = Some(sources.playlist_update_scope());
+    enqueue_manual_playlist_update(queue, source, Arc::new(targets), sources, None, scope, false)
         .map(|run_id| run_id.to_string())
-        .map_err(|error| match error {
-            // A full queue and a used-up plugin share both mean "try again later".
-            ManualUpdateEnqueueError::Rejected(_) => tuliprox_plugins::PlaylistUpdateRequestError::Busy,
-            ManualUpdateEnqueueError::Unavailable => tuliprox_plugins::PlaylistUpdateRequestError::Unavailable,
-        })
+        .map_err(|ManualUpdateEnqueueError::Rejected(rejection)| PluginPlaylistUpdateError::Queue(rejection))
 }
 
 /// Named targets go through the manual-update resolver; an empty list resolves

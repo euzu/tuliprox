@@ -34,6 +34,23 @@ pub struct PlaylistUpdateJob {
     /// Re-resolve `targets` when the job starts, from the then-current sources:
     /// a schedule names targets, and their ids may change while the job waits.
     pub resolve_on_start: Option<ScheduleTargets>,
+    /// The sources revision `targets` was resolved against. A job whose sources
+    /// changed before it starts is re-resolved by target name, or fails when it
+    /// pins more than names (an input action, a contents replacement, a scope).
+    pub sources_revision: Option<String>,
+    /// What the job will run against, fixed by the queue each time it considers
+    /// starting the job ([`JobExecutor::prepare`]): the reservation and the run
+    /// read the same sources snapshot. Never persisted.
+    pub prepared: Option<PreparedRun>,
+}
+
+/// The sources snapshot a job's reservation was computed from, and the targets
+/// resolved against it (or why they could not be).
+#[derive(Clone, Debug)]
+pub struct PreparedRun {
+    pub sources: Arc<SourcesConfig>,
+    pub targets: Result<Arc<ProcessTargets>, String>,
+    resources: std::collections::BTreeSet<String>,
 }
 
 /// The targets a scheduled update names; `None` is every target.
@@ -51,7 +68,16 @@ impl PlaylistUpdateJob {
             replace_target_contents: false,
             pre_processed_inputs: None,
             resolve_on_start: None,
+            sources_revision: None,
+            prepared: None,
         }
+    }
+
+    /// Records the sources revision `targets` was resolved against.
+    #[must_use]
+    pub fn resolved_against(mut self, sources: &SourcesConfig) -> Self {
+        self.sources_revision = Some(sources.playlist_update_scope().revision());
+        self
     }
 }
 
@@ -72,16 +98,17 @@ pub trait PlaylistUpdateSubmit: Send + Sync {
 
 /// What starts, serializes and narrows playlist updates.
 pub struct PlaylistUpdateControl {
-    /// Targets forced by program arguments.
-    pub forced_targets: ArcSwap<ProcessTargets>,
+    /// Targets forced by program arguments. Shared with the queue's executor,
+    /// which narrows scheduled jobs to them when they start.
+    pub forced_targets: Arc<ArcSwap<ProcessTargets>>,
     pub update_guard: UpdateGuard,
     /// Every playlist update is submitted here.
     pub queue: Arc<dyn PlaylistUpdateSubmit>,
 }
 
 impl PlaylistUpdateControl {
-    pub fn new(forced_targets: Arc<ProcessTargets>, queue: Arc<dyn PlaylistUpdateSubmit>) -> Self {
-        Self { forced_targets: ArcSwap::new(forced_targets), update_guard: UpdateGuard::new(), queue }
+    pub fn new(forced_targets: Arc<ArcSwap<ProcessTargets>>, queue: Arc<dyn PlaylistUpdateSubmit>) -> Self {
+        Self { forced_targets, update_guard: UpdateGuard::new(), queue }
     }
 
     /// No forced targets and a queue whose receiver is already dropped.
@@ -95,12 +122,12 @@ impl PlaylistUpdateControl {
     #[cfg(test)]
     pub(crate) fn for_tests_with_sender(sender: tokio::sync::mpsc::Sender<PlaylistUpdateJob>) -> Self {
         Self::new(
-            Arc::new(ProcessTargets {
+            Arc::new(ArcSwap::from_pointee(ProcessTargets {
                 enabled: false,
                 inputs: Vec::new(),
                 targets: Vec::new(),
                 target_names: Vec::new(),
-            }),
+            })),
             Arc::new(ChannelSubmit(sender)),
         )
     }
@@ -145,8 +172,13 @@ impl PlaylistUpdateQueue {
 }
 
 impl PlaylistUpdateSubmit for PlaylistUpdateQueue {
-    fn submit(&self, source: JobSourceDto, job: PlaylistUpdateJob) -> Result<JobAccepted, JobRejection> {
+    fn submit(&self, source: JobSourceDto, mut job: PlaylistUpdateJob) -> Result<JobAccepted, JobRejection> {
         let sources = self.app_config.sources.load();
+        if job.resolve_on_start.is_none() && job.sources_revision.is_none() {
+            // A caller that resolved its ids without saying against what resolved
+            // them against the sources current a moment ago.
+            job.sources_revision = Some(sources.playlist_update_scope().revision());
+        }
         let resources = job_resources(&sources, &job);
         let summary = job_summary(&job);
         let dedupe_key = job_dedupe_key(&job);
@@ -158,10 +190,7 @@ impl PlaylistUpdateSubmit for PlaylistUpdateQueue {
 
     fn completion(&self, id: &str) -> JobCompletion { Box::pin(self.lane.wait_for(id)) }
 
-    fn sources_changed(&self) {
-        let sources = self.app_config.sources.load();
-        self.lane.refresh_resources(|job| job_resources(&sources, job));
-    }
+    fn sources_changed(&self) { self.lane.refresh(); }
 }
 
 /// What a job touches: its targets, the inputs they read and those inputs'
@@ -235,20 +264,85 @@ fn job_dedupe_key(job: &PlaylistUpdateJob) -> String {
 /// Runs one playlist update job with the server's state.
 pub struct PlaylistUpdateExecutor {
     app: super::AppStateBinding,
-    /// The sources revision at startup, which persisted jobs are checked
-    /// against before the state is bound.
-    startup_revision: String,
+    app_config: Arc<crate::model::AppConfig>,
+    forced_targets: Arc<ArcSwap<ProcessTargets>>,
 }
 
 impl PlaylistUpdateExecutor {
-    pub fn new(app: super::AppStateBinding, startup_revision: String) -> Self { Self { app, startup_revision } }
-
-    fn sources_revision(&self) -> String {
-        self.app.current().map_or_else(
-            || self.startup_revision.clone(),
-            |app_state| app_state.app_config.sources.load().playlist_update_scope().revision(),
-        )
+    pub fn new(
+        app: super::AppStateBinding,
+        app_config: Arc<crate::model::AppConfig>,
+        forced_targets: Arc<ArcSwap<ProcessTargets>>,
+    ) -> Self {
+        Self { app, app_config, forced_targets }
     }
+
+    /// Resolves the job against `sources`: what it will update, and so what it holds.
+    fn prepare_against(&self, job: &PlaylistUpdateJob, sources: Arc<SourcesConfig>) -> PreparedRun {
+        let targets = resolve_targets(&sources, &self.forced_targets.load(), job).map(Arc::new);
+        let resources = match &targets {
+            Ok(targets) => crate::processing::processor::playlist_update_resources(
+                &sources,
+                crate::processing::processor::UpdateSelection::Targets(targets),
+            ),
+            // A job that cannot run touches nothing; it fails as soon as it starts.
+            Err(_) => std::collections::BTreeSet::new(),
+        };
+        PreparedRun { sources, targets, resources }
+    }
+}
+
+/// The targets a job updates when it starts against `sources`.
+///
+/// A scheduled job resolves its names now and fails when one no longer exists,
+/// rather than widening to every target. A job with resolved ids keeps them
+/// while the sources are the ones they were resolved against. After a change
+/// it is re-resolved by target name; an input action, a contents replacement
+/// or a pinned scope cannot be re-resolved, so that job fails.
+fn resolve_targets(
+    sources: &SourcesConfig,
+    forced: &ProcessTargets,
+    job: &PlaylistUpdateJob,
+) -> Result<ProcessTargets, String> {
+    if let Some(ScheduleTargets(names)) = &job.resolve_on_start {
+        return resolve_schedule_targets(sources, forced, names.as_ref());
+    }
+    let revision = sources.playlist_update_scope().revision();
+    if job.sources_revision.as_deref().is_none_or(|resolved| resolved == revision) {
+        return Ok((*job.targets).clone());
+    }
+    if job.input_action.is_some() || job.replace_target_contents || job.expected_scope.is_some() {
+        return Err("The sources changed while this update waited; request it again".to_string());
+    }
+    if !job.targets.enabled {
+        return sources.validate_targets(None).map_err(|err| err.to_string());
+    }
+    sources
+        .validate_targets(Some(&job.targets.target_names))
+        .map_err(|err| format!("The sources changed while this update waited and its targets no longer resolve: {err}"))
+}
+
+/// A schedule's targets against `sources`, narrowed to the targets forced on
+/// the command line. A named target that no longer exists fails the job.
+fn resolve_schedule_targets(
+    sources: &SourcesConfig,
+    forced: &ProcessTargets,
+    names: Option<&Vec<String>>,
+) -> Result<ProcessTargets, String> {
+    let resolved =
+        sources.validate_targets(names).map_err(|err| format!("A scheduled target no longer exists: {err}"))?;
+    if !resolved.enabled {
+        // The schedule names no targets: every target, or the forced ones.
+        return Ok(if forced.enabled { forced.clone() } else { resolved });
+    }
+    if !forced.enabled {
+        return Ok(resolved);
+    }
+    // Forced targets narrow the schedule's targets; its inputs stay as resolved.
+    let targets: Vec<u16> = resolved.targets.iter().filter(|id| forced.targets.contains(id)).copied().collect();
+    let target_names =
+        resolved.target_names.iter().filter(|name| forced.target_names.contains(name)).cloned().collect();
+    Ok(ProcessTargets { enabled: true, inputs: resolved.inputs, targets, target_names })
 }
 
 /// What persists of a waiting job. The resolved ids are pinned to the sources
@@ -265,17 +359,32 @@ struct PersistedPlaylistUpdateJob {
     replace_target_contents: bool,
     pre_processed_inputs: Option<Vec<String>>,
     resolve_on_start: Option<ScheduleTargets>,
-    revision: String,
+    /// The revision the ids were resolved against.
+    #[serde(default, alias = "revision")]
+    sources_revision: Option<String>,
 }
 
 impl JobExecutor for PlaylistUpdateExecutor {
     type Payload = PlaylistUpdateJob;
 
-    async fn run(&self, job: PlaylistUpdateJob, ctx: JobContext) -> JobOutcome {
+    async fn run(&self, mut job: PlaylistUpdateJob, ctx: JobContext) -> JobOutcome {
         let Some(app_state) = self.app.app_state().await else {
             return JobOutcome::failed("The server is shutting down");
         };
-        run_playlist_update_job(&app_state, job, ctx).await
+        // Always prepared by the lane before it starts; a job started otherwise
+        // resolves against the sources current now.
+        let prepared =
+            job.prepared.take().unwrap_or_else(|| self.prepare_against(&job, self.app_config.sources.load_full()));
+        run_playlist_update_job(&app_state, job, prepared, ctx).await
+    }
+
+    fn prepare(&self, job: &mut PlaylistUpdateJob) -> Option<JobResources> {
+        let sources = self.app_config.sources.load_full();
+        let current = job.prepared.as_ref().is_some_and(|prepared| Arc::ptr_eq(&prepared.sources, &sources));
+        if !current {
+            job.prepared = Some(self.prepare_against(job, sources));
+        }
+        job.prepared.as_ref().map(|prepared| JobResources::Shared(prepared.resources.clone()))
     }
 
     fn encode(&self, job: &PlaylistUpdateJob) -> Option<serde_json::Value> {
@@ -293,22 +402,16 @@ impl JobExecutor for PlaylistUpdateExecutor {
                 .as_ref()
                 .map(|inputs| inputs.iter().map(ToString::to_string).collect()),
             resolve_on_start: job.resolve_on_start.clone(),
-            revision: self.sources_revision(),
+            sources_revision: job.sources_revision.clone(),
         })
         .ok()
     }
 
     fn decode(&self, value: serde_json::Value) -> Option<PlaylistUpdateJob> {
         let persisted: PersistedPlaylistUpdateJob = serde_json::from_value(value).ok()?;
-        // Ids resolved against other sources would update whatever owns them now.
-        // A scheduled job re-resolves by name when it starts, so it survives a change.
-        if persisted.resolve_on_start.is_none() && persisted.revision != self.sources_revision() {
-            log::warn!(
-                "Dropping persisted playlist update {}: the sources changed since it was queued",
-                persisted.run_id
-            );
-            return None;
-        }
+        // Sources that changed while the server was down are handled when the job
+        // is prepared to start, like a change while it waits: re-resolved by name,
+        // or failed when it pins more than names.
         Some(PlaylistUpdateJob {
             run_id: PlaylistUpdateRunId::from(persisted.run_id),
             targets: Arc::new(ProcessTargets {
@@ -324,20 +427,34 @@ impl JobExecutor for PlaylistUpdateExecutor {
                 .pre_processed_inputs
                 .map(|inputs| inputs.into_iter().map(|input| Arc::from(input.as_str())).collect()),
             resolve_on_start: persisted.resolve_on_start,
+            sources_revision: persisted.sources_revision,
+            prepared: None,
         })
     }
 }
 
-async fn run_playlist_update_job(app_state: &Arc<AppState>, job: PlaylistUpdateJob, ctx: JobContext) -> JobOutcome {
-    use crate::processing::processor::{exec_processing, ProcessingRun};
+async fn run_playlist_update_job(
+    app_state: &Arc<AppState>,
+    job: PlaylistUpdateJob,
+    prepared: PreparedRun,
+    ctx: JobContext,
+) -> JobOutcome {
+    use crate::processing::processor::{exec_processing, next_playlist_update_run_order, ProcessingRun};
 
-    let targets = match &job.resolve_on_start {
-        Some(ScheduleTargets(names)) => crate::api::tasks::get_process_targets(
-            &app_state.app_config,
-            &app_state.playlist_updates.forced_targets.load(),
-            names.as_ref(),
-        ),
-        None => job.targets,
+    let targets = match prepared.targets {
+        Ok(targets) => targets,
+        Err(reason) => {
+            log::warn!("Playlist update {} not run: {reason}", job.run_id);
+            // The run never starts, so its outcome is published here: the Web UI follows runs by id.
+            let mut summary = shared::model::PlaylistUpdateSummary::for_run(
+                job.run_id,
+                next_playlist_update_run_order(),
+                PlaylistUpdateState::Failure,
+            );
+            summary.error = Some(reason.clone());
+            app_state.event_manager.send_event(shared::model::EventMessage::PlaylistUpdate(summary));
+            return JobOutcome::failed(reason);
+        }
     };
     let update_guard = app_state.playlist_updates.update_guard.clone();
     let permit = update_guard.acquire_playlist_lock().await;
@@ -370,6 +487,7 @@ async fn run_playlist_update_job(app_state: &Arc<AppState>, job: PlaylistUpdateJ
         .with_plugins(crate::api::model::share_plugins(&app_state.plugins))
         .with_override_status(app_state.override_status_store())
         .with_cancellation(ctx.cancellation().clone())
+        .with_sources(prepared.sources)
         .with_acquired_permit(permit),
     )
     .await;
@@ -423,6 +541,7 @@ pub async fn start_playlist_update_lane(
     app_config: &Arc<crate::model::AppConfig>,
     event_manager: &Arc<crate::api::model::EventManager>,
     binding: &super::AppStateBinding,
+    forced_targets: &Arc<ArcSwap<ProcessTargets>>,
 ) -> PlaylistUpdateQueue {
     let (settings, store) = {
         let config = app_config.config.load();
@@ -431,10 +550,9 @@ pub async fn start_playlist_update_lane(
             Arc::new(tuliprox_jobs::FileJobStore::new(std::path::Path::new(&config.storage_dir).join("jobs"))),
         )
     };
-    let startup_revision = app_config.sources.load().playlist_update_scope().revision();
     let lane = JobLane::start(
         JOB_LANE_PLAYLIST_UPDATE,
-        PlaylistUpdateExecutor::new(binding.clone(), startup_revision),
+        PlaylistUpdateExecutor::new(binding.clone(), Arc::clone(app_config), Arc::clone(forced_targets)),
         settings,
         Arc::new(EventBusJobSink(Arc::clone(event_manager))),
         store,
@@ -457,5 +575,69 @@ mod lane_settings_tests {
         assert_eq!(effective_lane_settings(&parallel, JOB_LANE_PLAYLIST_UPDATE, &lane).max_parallel, 3);
         // Other lanes are not playlist updates and keep their own limit.
         assert_eq!(effective_lane_settings(&sequential, JOB_LANE_PLUGIN_TASK, &lane).max_parallel, 3);
+    }
+}
+
+#[cfg(test)]
+mod resolve_tests {
+    use super::{resolve_schedule_targets, resolve_targets, PlaylistUpdateJob, ScheduleTargets};
+    use crate::model::{ConfigSource, ConfigTarget, ProcessTargets, SourcesConfig};
+    use shared::utils::Internable;
+    use std::sync::Arc;
+
+    fn sources(targets: &[(u16, &str)]) -> SourcesConfig {
+        let target = |(id, name): &(u16, &str)| {
+            Arc::new(ConfigTarget::from(&shared::model::ConfigTargetDto {
+                id: *id,
+                name: (*name).to_string(),
+                ..Default::default()
+            }))
+        };
+        SourcesConfig {
+            sources: vec![ConfigSource { inputs: vec!["in".intern()], targets: targets.iter().map(target).collect() }],
+            ..SourcesConfig::default()
+        }
+    }
+
+    fn unforced() -> ProcessTargets {
+        ProcessTargets { enabled: false, inputs: vec![], targets: vec![], target_names: vec![] }
+    }
+
+    #[test]
+    fn a_schedule_naming_a_removed_target_fails_instead_of_updating_everything() {
+        let after = sources(&[(2, "b")]);
+        let names = vec!["a".to_string()];
+        assert!(resolve_schedule_targets(&after, &unforced(), Some(&names)).is_err());
+        let all = resolve_schedule_targets(&after, &unforced(), None).unwrap();
+        assert!(!all.enabled, "a schedule without names still means every target");
+    }
+
+    #[test]
+    fn a_pinned_job_keeps_its_ids_until_the_sources_change_then_resolves_by_name() {
+        let before = sources(&[(1, "a"), (2, "b")]);
+        let targets = before.validate_targets(Some(&vec!["a".to_string()])).unwrap();
+        let job = PlaylistUpdateJob::new(Arc::new(targets)).resolved_against(&before);
+        assert_eq!(resolve_targets(&before, &unforced(), &job).unwrap().targets, [1]);
+
+        // A reload gives `a` a new id; the waiting job follows the name.
+        let after = sources(&[(7, "a"), (2, "b")]);
+        assert_eq!(resolve_targets(&after, &unforced(), &job).unwrap().targets, [7]);
+
+        let mut action = job.clone();
+        action.replace_target_contents = true;
+        assert!(resolve_targets(&after, &unforced(), &action).is_err(), "a contents replacement pins its ids");
+
+        let gone = sources(&[(2, "b")]);
+        assert!(resolve_targets(&gone, &unforced(), &job).is_err());
+    }
+
+    #[test]
+    fn a_schedule_is_narrowed_to_the_forced_targets() {
+        let config = sources(&[(1, "a"), (2, "b")]);
+        let forced = config.validate_targets(Some(&vec!["b".to_string()])).unwrap();
+        let both = vec!["a".to_string(), "b".to_string()];
+        let narrowed = resolve_schedule_targets(&config, &forced, Some(&both)).unwrap();
+        assert_eq!(narrowed.targets, [2]);
+        let _ = ScheduleTargets(None);
     }
 }

@@ -7,7 +7,7 @@ use super::{
         format_duration_ms, format_timestamp_ms, job_error_text, job_lane_title, job_offers_cancel, job_priority_key,
         job_result_summary, job_source_label, job_state_key, job_state_modifier, span_ms,
     },
-    use_job_refresh::{use_job_refresh, use_ticking_now_ms},
+    use_job_refresh::{use_job_refresh, use_ticking_now_ms, ReloadOrder},
 };
 use crate::{
     app::components::{Card, CollapsePanel, TextButton},
@@ -95,7 +95,7 @@ pub fn JobQueuePanel(props: &JobQueuePanelProps) -> Html {
     let load_failed = use_state(|| false);
     let unavailable = use_state(|| false);
     let busy_job = use_state(|| None::<String>);
-    let request_generation = use_mut_ref(|| 0_u64);
+    let reload_order = use_mut_ref(ReloadOrder::default);
 
     let reload = {
         let lane = lane.clone();
@@ -105,15 +105,13 @@ pub fn JobQueuePanel(props: &JobQueuePanelProps) -> Html {
             let lane = lane.clone();
             let load_failed = load_failed.clone();
             let unavailable = unavailable.clone();
-            let request_generation = request_generation.clone();
-            let generation = {
-                let mut current = request_generation.borrow_mut();
-                *current = current.wrapping_add(1);
-                *current
-            };
+            let reload_order = reload_order.clone();
+            let generation = reload_order.borrow_mut().issue();
             spawn_local(async move {
                 let response = JobService::fetch_lane(lane_name).await;
-                if generation != *request_generation.borrow() {
+                // Event bursts start reloads faster than a slow fetch answers; show every
+                // answer that is newer than the one on screen, not only the latest request's.
+                if !reload_order.borrow_mut().accept(generation) {
                     return;
                 }
                 match response {

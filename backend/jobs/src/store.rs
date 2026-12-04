@@ -24,6 +24,8 @@ pub struct PersistedJob {
     pub merged_requests: u32,
     #[serde(default = "default_true")]
     pub cancellable_while_running: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requested_by: Vec<JobSourceDto>,
     /// The executor's own encoding of the payload.
     pub payload: serde_json::Value,
 }
