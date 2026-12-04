@@ -3,7 +3,7 @@ use arc_swap::ArcSwap;
 use dashmap::DashMap;
 use log::{debug, log_enabled};
 use shared::{
-    model::{EventMessage, ProviderPoolEntry, ProviderPoolExhausted, ProviderPriorityFallback},
+    model::{EventMessage, ProviderPoolEntry, ProviderPoolExhausted, ProviderPoolStrategy, ProviderPriorityFallback},
     utils::{display_vec, sanitize_sensitive_info},
 };
 use std::{
@@ -58,6 +58,22 @@ macro_rules! gen_provider_search {
             None
         }
     };
+}
+
+/// Connections in use and the connection limit, for `LeastConnections`. An unlimited account (limit 0)
+/// counts as idle, so it is tried before limited accounts that are already loaded.
+fn connection_share(provider: &ProviderConfigWrapper) -> (usize, usize) {
+    let max = provider.max_connections();
+    if max == 0 {
+        (0, 1)
+    } else {
+        (provider.get_current_connections(), max)
+    }
+}
+
+/// Orders two `(in use, limit)` shares by their fraction, exactly, without floating point.
+fn compare_connection_share(a: (usize, usize), b: (usize, usize)) -> std::cmp::Ordering {
+    (a.0 as u128 * b.1 as u128).cmp(&(b.0 as u128 * a.1 as u128))
 }
 
 /// Adds an account's live connections under the account's own name. Accounts with no
@@ -252,6 +268,7 @@ impl fmt::Display for ProviderPriorityGroup {
 struct MultiProviderLineup {
     name: Arc<str>,
     providers: Vec<ProviderPriorityGroup>,
+    pool_strategy: ProviderPoolStrategy,
 }
 
 impl MultiProviderLineup {
@@ -295,7 +312,8 @@ impl MultiProviderLineup {
             })
             .collect();
 
-        Self { name: cfg_input.name.clone(), providers }
+        let pool_strategy = cfg_input.options.as_ref().map_or_else(ProviderPoolStrategy::default, |o| o.pool_strategy);
+        Self { name: cfg_input.name.clone(), providers, pool_strategy }
     }
 
     fn provider_names(&self) -> Vec<Arc<str>> {
@@ -311,11 +329,13 @@ impl MultiProviderLineup {
         names
     }
 
-    /// Attempts to acquire the next available provider from a priority group in round-robin order.
+    /// Attempts to acquire the next available provider from a priority group. Round-robin rotates through the
+    /// group; the other strategies order the group's accounts before trying them in turn.
     fn acquire_next_provider_from_group(
         priority_group: &ProviderPriorityGroup,
         grace: bool,
         grace_period_timeout_secs: u64,
+        strategy: ProviderPoolStrategy,
         excluded_providers: &std::collections::HashSet<Arc<str>>,
     ) -> ProviderAllocation {
         match priority_group {
@@ -336,6 +356,29 @@ impl MultiProviderLineup {
                             continue;
                         }
                         let result = p.try_allocate(true, grace_period_timeout_secs);
+                        if !matches!(result, ProviderAllocation::Exhausted) {
+                            return result;
+                        }
+                    }
+                    return ProviderAllocation::Exhausted;
+                }
+
+                if strategy != ProviderPoolStrategy::RoundRobin {
+                    let mut order: Vec<&ProviderConfigWrapper> = pg.iter().collect();
+                    match strategy {
+                        ProviderPoolStrategy::LeastConnections => {
+                            order.sort_by(|a, b| compare_connection_share(connection_share(a), connection_share(b)));
+                        }
+                        ProviderPoolStrategy::EarliestExpiryFirst => {
+                            order.sort_by_key(|p| p.exp_date().unwrap_or(i64::MAX));
+                        }
+                        ProviderPoolStrategy::RoundRobin => {}
+                    }
+                    for p in order {
+                        if excluded_providers.contains(&p.name) {
+                            continue;
+                        }
+                        let result = p.try_allocate(false, grace_period_timeout_secs);
                         if !matches!(result, ProviderAllocation::Exhausted) {
                             return result;
                         }
@@ -508,6 +551,7 @@ impl MultiProviderLineup {
                 priority_group,
                 grace,
                 grace_period_timeout_secs,
+                self.pool_strategy,
                 excluded_providers,
             );
             (!matches!(allocation, ProviderAllocation::Exhausted)).then_some(allocation)
@@ -556,6 +600,24 @@ impl MultiProviderLineup {
                             pc.release();
                             return;
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Calls `action` for every account of this pool that has the given name.
+    fn for_each_account_named(&self, provider_name: &str, action: &impl Fn(&ProviderConfigWrapper)) {
+        for group in &self.providers {
+            match group {
+                ProviderPriorityGroup::SingleProviderGroup(provider) => {
+                    if provider.name.as_ref() == provider_name {
+                        action(provider);
+                    }
+                }
+                ProviderPriorityGroup::MultiProviderGroup(_, providers) => {
+                    for provider in providers.iter().filter(|p| p.name.as_ref() == provider_name) {
+                        action(provider);
                     }
                 }
             }
@@ -1198,6 +1260,31 @@ impl ProviderLineupManager {
             .map_or_else(Vec::new, |(lineup, _)| lineup.provider_names())
     }
 
+    /// A stream open on the named account was refused for a transient reason (HTTP 401/403/429/502 at open).
+    /// The account takes no new streams for a growing cooldown, so requests fail over to the rest of the pool.
+    pub fn report_provider_transient_failure(&self, provider_name: &str) {
+        self.for_each_account_named(provider_name, |account| account.report_transient_failure());
+    }
+
+    /// A stream opened successfully on the named account; any cooldown on it ends.
+    pub fn report_provider_stream_success(&self, provider_name: &str) {
+        self.for_each_account_named(provider_name, |account| account.clear_transient_failures());
+    }
+
+    fn for_each_account_named(&self, provider_name: &str, action: impl Fn(&ProviderConfigWrapper)) {
+        let snapshot = self.snapshot.load_full();
+        for lineup in &snapshot.providers {
+            match lineup {
+                ProviderLineup::Single(provider_lineup) => {
+                    if provider_lineup.provider.name.as_ref() == provider_name {
+                        action(&provider_lineup.provider);
+                    }
+                }
+                ProviderLineup::Multi(provider_lineup) => provider_lineup.for_each_account_named(provider_name, &action),
+            }
+        }
+    }
+
     /// Live connections keyed by each account's own name (root or alias), matching the
     /// names that WebSocket `ActiveProvider` events and the readiness check use.
     pub fn active_connections(&self) -> Option<HashMap<Arc<str>, usize>> {
@@ -1550,6 +1637,56 @@ mod tests {
     }
 
     // Test provider when there are multiple aliases, all with distinct priorities
+    #[test]
+    fn transient_failure_moves_new_streams_to_the_next_account_until_success() {
+        let mut input = create_config_input(1, &"provider_root".intern(), 0, 5);
+        input.aliases = Some(vec![create_config_input_alias(2, "http://alias.example.com", 0, 5)]);
+        let change_callback: ProviderConnectionChangeCallback = Arc::new(dummy_callback);
+        let provider_connections: DashMap<Arc<str>, Arc<std::sync::RwLock<ProviderConfigConnection>>> = DashMap::new();
+        let lineup = MultiProviderLineup::new(&input, &provider_connections, &change_callback);
+
+        // The root is first in round-robin order; once it is cooling down, the alias takes the stream.
+        lineup.for_each_account_named("provider_root", &|account| account.report_transient_failure());
+        match lineup.acquire(false, 5) {
+            ProviderAllocation::Available(provider) => assert_eq!(provider.id, 2),
+            _ => panic!("expected the alias while the root is cooling down"),
+        }
+        lineup.for_each_account_named("provider_root", &|account| account.clear_transient_failures());
+    }
+
+    #[test]
+    fn least_connections_compares_shares_of_the_limit() {
+        use std::cmp::Ordering::{Equal, Less};
+        // 1/4 is less loaded than 1/2, and an idle unlimited account beats a loaded one.
+        assert_eq!(compare_connection_share((1, 4), (1, 2)), Less);
+        assert_eq!(compare_connection_share((2, 4), (1, 2)), Equal);
+        assert_eq!(compare_connection_share((0, 1), (1, 5)), Less);
+    }
+
+    #[test]
+    fn earliest_expiry_strategy_allocates_the_soonest_expiring_account_first() {
+        let mut input = create_config_input(1, &"provider_root".intern(), 0, 5);
+        let mut alias = create_config_input_alias(2, "http://alias.example.com", 0, 5);
+        // Both accounts are usable; the alias expires first, the root never does.
+        alias.exp_date = Some(4_102_444_800);
+        input.aliases = Some(vec![alias]);
+        input.options = Some(tuliprox_core::model::ConfigInputOptions {
+            pool_strategy: shared::model::ProviderPoolStrategy::EarliestExpiryFirst,
+            ..tuliprox_core::model::ConfigInputOptions::defaults().clone()
+        });
+        let change_callback: ProviderConnectionChangeCallback = Arc::new(dummy_callback);
+        let provider_connections: DashMap<Arc<str>, Arc<std::sync::RwLock<ProviderConfigConnection>>> = DashMap::new();
+        let lineup = MultiProviderLineup::new(&input, &provider_connections, &change_callback);
+        assert_eq!(lineup.pool_strategy, shared::model::ProviderPoolStrategy::EarliestExpiryFirst);
+        assert_eq!(lineup.providers.len(), 1, "root and alias share one priority group");
+
+        // Round-robin would start with the root (id 1); the expiring alias must be tried first instead.
+        match lineup.acquire(false, 5) {
+            ProviderAllocation::Available(provider) => assert_eq!(provider.id, 2),
+            _ => panic!("expected the expiring alias to be allocated"),
+        }
+    }
+
     #[test]
     fn active_connections_are_keyed_by_each_account_name() {
         let mut input = create_config_input(1, &"provider3_1".intern(), 1, 1);

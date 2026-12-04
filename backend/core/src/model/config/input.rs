@@ -11,6 +11,7 @@ use shared::{
     model::{
         ClusterFlags, ConfigInputAliasDto, ConfigInputDto, ConfigInputOptionsDto, ConfigInputStagedDto,
         ContainerExtensionSamplingDto, EpgConfigDto, EpgSourceTypeDto, FlussonicHlsCatchup, InputFetchMethod,
+        ProviderPoolStrategy,
         InputPersistence, InputType, MediaServerCatalogConfigDto, MediaServerInputConfigDto,
         MediaServerLibrarySelector, PluginHook, PluginHost, ProviderAccountIdentity, StagedInputType, StalkerAuthMode,
         StalkerDeviceProfileDto, StalkerEndpointPreference, StalkerInputConfigDto, StalkerMagPreset,
@@ -78,6 +79,8 @@ pub struct ConfigInputOptions {
     /// container extension. Runs in the background after a playlist update; see
     /// `ConfigInput::container_extension_sampling`.
     pub container_extension_sampling: ContainerExtensionSamplingDto,
+    /// Account choice for a multi-account input's new streams. See [`ProviderPoolStrategy`].
+    pub pool_strategy: ProviderPoolStrategy,
 }
 
 macros::from_impl!(ConfigInputOptions);
@@ -129,6 +132,7 @@ impl From<&ConfigInputOptionsDto> for ConfigInputOptions {
             probe_filter: dto.t_probe_filter.clone(),
             default_container_extension: dto.default_container_extension.clone(),
             container_extension_sampling: dto.container_extension_sampling,
+            pool_strategy: dto.pool_strategy,
         }
     }
 }
