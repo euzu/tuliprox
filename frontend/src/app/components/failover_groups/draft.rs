@@ -330,6 +330,7 @@ fn dynamic_rule_selects_in_group(
                 report.manual
                     && report.group == group.id
                     && report.index == idx
+                    && report.selector == *selector
                     && report.status == SelectorStatus::Resolved
                     && report.matched.contains(member)
             })

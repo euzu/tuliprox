@@ -874,4 +874,15 @@ fn holds_dynamically_and_blocking_respect_reports_when_static_ref_also_present()
     }];
     assert!(!holds_dynamically(&section, &manual_ref("mixed"), &a, &non_matching_reports));
     assert!(!is_blocking_dynamic_holder(&section, &manual_ref("mixed"), &manual_ref("dst"), &a, &non_matching_reports));
+
+    // A report of a rule that was edited since the preview (different selector at the same index) is ignored.
+    let stale_reports = vec![SelectorReportDto {
+        group: "mixed".to_string(),
+        manual: true,
+        index: 1,
+        selector: MemberSelectorDto { name: Some("Old".to_string()), ..Default::default() },
+        status: SelectorStatus::Resolved,
+        matched: vec![a.clone()],
+    }];
+    assert!(!holds_dynamically(&section, &manual_ref("mixed"), &a, &stale_reports));
 }

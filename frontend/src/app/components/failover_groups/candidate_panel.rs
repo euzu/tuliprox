@@ -730,7 +730,10 @@ pub fn CandidatePanel(props: &CandidatePanelProps) -> Html {
     };
     let selected_count = selection.len();
     let reports = props.selector_reports.as_deref().map_or(&[][..], Vec::as_slice);
-    let can_create_new_group = has_new_group_member(&props.draft, selection.keys(), &membership, reports);
+    // Dynamic rules decide membership only through the preview; wait for it before offering a new group.
+    let preview_needed = props.draft.groups.iter().any(|group| group.members.iter().any(MemberSelectorDto::is_dynamic));
+    let can_create_new_group = (!preview_needed || props.selector_reports.is_some())
+        && has_new_group_member(&props.draft, selection.keys(), &membership, reports);
 
     let group_ids = Rc::new(
         props
