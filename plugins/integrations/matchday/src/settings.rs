@@ -1271,15 +1271,22 @@ pub fn defaults_json() -> Value {
 // SETTINGS ACCESSORS
 // =============================================================================
 
+/// `text` as a league code: trimmed and lowercased, `None` when it is empty,
+/// longer than 41 bytes or holds a character other than ASCII letters, digits,
+/// `.`, `_` and `-` (ESPN codes such as `ger.dfb_pokal` carry underscores).
+pub(crate) fn league_code(text: &str) -> Option<String> {
+    let code = text.trim().to_ascii_lowercase();
+    let valid = !code.is_empty()
+        && code.len() <= 41
+        && code.chars().all(|character| character.is_ascii_alphanumeric() || matches!(character, '.' | '_' | '-'));
+    valid.then_some(code)
+}
+
 /// Trims, lowercases, validates and deduplicates league codes, keeping order.
 fn normalize_codes(raw: &[String]) -> Vec<String> {
     let mut codes: Vec<String> = Vec::new();
-    for value in raw {
-        let code = value.trim().to_ascii_lowercase();
-        let valid = !code.is_empty()
-            && code.len() <= 41
-            && code.chars().all(|character| character.is_ascii_alphanumeric() || character == '.' || character == '-');
-        if valid && !codes.contains(&code) {
+    for code in raw.iter().filter_map(|value| league_code(value)) {
+        if !codes.contains(&code) {
             codes.push(code);
         }
     }
@@ -1440,6 +1447,44 @@ mod tests {
 
     fn parse(json: &str) -> Settings { Settings::parse(json).expect("the test settings parse") }
 
+    /// Every value a schema field offers in `x-options` passes the field's own
+    /// `pattern`, so the settings form never rejects an offered choice.
+    #[test]
+    fn offered_options_match_their_pattern() {
+        fn walk(node: &Value, path: &str, checked: &mut usize) {
+            match node {
+                Value::Object(map) => {
+                    if let Some(options) = map.get("x-options").and_then(Value::as_array) {
+                        let pattern = map
+                            .get("pattern")
+                            .or_else(|| map.get("items").and_then(|items| items.get("pattern")))
+                            .and_then(Value::as_str);
+                        if let Some(pattern) = pattern {
+                            let regex = fancy_regex::Regex::new(pattern).expect("the schema pattern compiles");
+                            for option in options {
+                                let value = option["value"].as_str().expect("an option value is a string");
+                                assert!(
+                                    regex.is_match(value).expect("the pattern runs"),
+                                    "`{path}` offers `{value}`, which fails `{pattern}`"
+                                );
+                                *checked += 1;
+                            }
+                        }
+                    }
+                    for (key, child) in map {
+                        walk(child, &format!("{path}/{key}"), checked);
+                    }
+                }
+                Value::Array(items) => items.iter().for_each(|child| walk(child, path, checked)),
+                _ => {}
+            }
+        }
+        let schema: Value = serde_json::from_str(include_str!("../config-schema.json")).expect("the schema is json");
+        let mut checked = 0;
+        walk(&schema, "", &mut checked);
+        assert!(checked > 0, "the schema offers patterned options");
+    }
+
     #[test]
     fn the_defaults_match_the_schema() {
         let schema: Value = serde_json::from_str(include_str!("../config-schema.json")).expect("the schema is json");
@@ -1525,8 +1570,10 @@ mod tests {
 
     #[test]
     fn league_codes_are_normalized_deduplicated_and_bounded() {
-        let settings = parse(r#"{"leagues":[" NFL ","nfl","eng.1","bad code","","nba","eng.1","uefa.champions"]}"#);
-        assert_eq!(settings.league_codes(), ["nfl", "eng.1", "nba", "uefa.champions"]);
+        let settings = parse(
+            r#"{"leagues":[" NFL ","nfl","eng.1","bad code","","nba","eng.1","uefa.champions","Ger.DFB_Pokal"]}"#,
+        );
+        assert_eq!(settings.league_codes(), ["nfl", "eng.1", "nba", "uefa.champions", "ger.dfb_pokal"]);
 
         mock::reset();
         let many: Vec<String> = (0..50).map(|index| format!("\"l{index}\"")).collect();

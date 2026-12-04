@@ -2001,6 +2001,19 @@
 
 ## 🐛 Fixes
 
+- **Managed channels of inputs with `provider://` URLs were rejected.** The host accepted only `http`/`https` stream URLs
+  from managed-channel plugins, so Matchday failed with `managed channel URL must be HTTP(S)` on every input that uses
+  a `provider://<name>` URL and its channels never reached the playlist. `provider://` URLs with a provider name are
+  now accepted and resolve like every other item of the input. The error names the rejected scheme.
+
+- **Matchday leagues with an underscore in the code could not be saved.** The settings form offers ESPN leagues such
+  as `eng.league_cup`, `ger.dfb_pokal` or `esp.copa_del_rey`, but the settings schema allowed only letters, digits,
+  `.` and `-` and rejected them (`must match the pattern`). The plugin dropped such codes as well, from `leagues`,
+  `sources[].leagues` and the `league` parameter of its RPC calls. Underscores are now accepted everywhere.
+
+- **Matchday league filter unreadable in dark themes.** The open list of the league select in the Matchday report
+  used the browser's white popup with the theme's light text. The options now use the theme's page colour and text.
+
 - **Failover groups: channels missing in "Add channels" (#1020).** **Add to failover group…** searched the candidate
   catalog by the channel title and ticked the channel only on the first result page, so channels with common or empty
   titles were not shown. It now looks the channel up by input and stream id, pins it above the results and reports

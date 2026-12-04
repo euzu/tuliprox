@@ -38,6 +38,7 @@ use tuliprox_plugin_api::bindings::{
 };
 
 const MAX_CHANNELS: usize = 10_000;
+const MANAGED_URL_ERROR: &str = "managed channel URL must be HTTP(S) or provider://";
 const MAX_PROGRAMMES: usize = 200_000;
 const MAX_GUIDE_CHANNELS: usize = 10_000;
 const MAX_SNAPSHOT_BYTES_V1: usize = 16 * 1024 * 1024;
@@ -215,9 +216,11 @@ fn normalize_channels(
         {
             return Err("managed channels currently support live streams only".into());
         }
-        let url = reqwest::Url::parse(&channel.url).map_err(|_| "managed channel URL must be HTTP(S)".to_string())?;
-        if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
-            return Err("managed channel URL must be HTTP(S)".into());
+        // `provider://<name>/...` is the URL form of an input bound to a provider
+        // profile; the stream path resolves it like any other item of that input.
+        let url = reqwest::Url::parse(&channel.url).map_err(|_| MANAGED_URL_ERROR.to_string())?;
+        if !matches!(url.scheme(), "http" | "https" | "provider") || url.host_str().is_none_or(str::is_empty) {
+            return Err(format!("{MANAGED_URL_ERROR}, got scheme `{}`", url.scheme()));
         }
         let id =
             managed_item_id(owner, destination, name, &managed.id).ok_or("managed identity serialization failed")?;
@@ -695,6 +698,19 @@ mod tests {
     }
 
     #[test]
+    fn provider_scheme_urls_are_accepted() {
+        // A source input bound to a `provider://` profile hands out such URLs; a
+        // managed channel copies them and the stream resolves them like any item
+        // of that input.
+        let allowed = vec!["provider".to_string()];
+        let url = "provider://mirror/live/user/pass/1.ts";
+        let items =
+            normalize_v1("owner", "target", "target", &allowed, vec![channel("team", "provider", url)]).unwrap().items;
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].header.url.as_ref(), url);
+    }
+
+    #[test]
     fn invalid_snapshots_are_rejected_in_full() {
         let allowed = vec!["provider".to_string()];
         for id in ["", " ", " team", "team\n"] {
@@ -707,7 +723,7 @@ mod tests {
             )
             .is_err());
         }
-        for url in ["file:///etc/passwd", "relative", "provider://example"] {
+        for url in ["file:///etc/passwd", "relative", "provider://", "provider:/example/1"] {
             assert!(
                 normalize_v1("owner", "target", "target", &allowed, vec![channel("team", "provider", url)]).is_err()
             );
