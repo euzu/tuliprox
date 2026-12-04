@@ -1281,7 +1281,7 @@ impl ProviderLineupManager {
                     }
                 }
                 ProviderLineup::Multi(provider_lineup) => {
-                    provider_lineup.for_each_account_named(provider_name, &action)
+                    provider_lineup.for_each_account_named(provider_name, &action);
                 }
             }
         }
