@@ -751,7 +751,7 @@ async fn candidates_identity_lookup_finds_channel_across_pages_and_validates_par
     // Identity lookup returns the exact channel regardless of q (even invalid regex), filter, or offset.
     let found: CandidatePageDto = get_json(
         &router,
-        "/failover/candidates?target=Main&input=p1&stream_id=150&q=%28&regex=true&filter=ungrouped&offset=99",
+        "/failover/candidates?target=Main&input=p1&stream_id=150&q=%28&regex=true&filter=grouped&offset=99",
     )
     .await;
     assert_eq!(found.total, 1);

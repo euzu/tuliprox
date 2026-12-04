@@ -1,14 +1,15 @@
 use super::*;
 use crate::app::components::failover_groups::{
     candidate_panel::{
-        add_members_op, can_add_candidate_row, membership_cell_text, membership_of, page_count, with_current_groups,
-        Membership,
+        add_members_op, can_add_candidate_row, focus_fallback_search_seed, has_new_group_member, membership_cell_text,
+        membership_of, new_group_from_selection_op, new_group_members, page_count, with_current_groups, Membership,
     },
     diagnostics_panel::{group_ref_for_key, holders, problem_total, selector_report_group_ref},
     dialogs::{can_save_rule, rule_regex_error},
     group_detail::{meta_of, policy_of, FailoverGroupMeta},
     group_list::{origin_chip_class, origin_label_key, visible_rows, GroupFilter, GroupRow, RowState},
     member_table::{is_dynamic_member, member_action_op, member_reorder_disabled, member_rows, MemberAction},
+    navigation::ChannelPreselect,
     selector_table::{rule_editable, rule_status, RuleStatus, SelectorKind},
 };
 use shared::model::{
@@ -669,6 +670,7 @@ fn member_reorder_disabled_and_dynamic_member_predicates() {
         members: vec![
             member("p", "1").into(),
             MemberSelectorDto { name_regex: Some("HD".to_string()), ..Default::default() },
+            member("p", "3").into(),
         ],
         ..Default::default()
     });
@@ -697,10 +699,14 @@ fn member_reorder_disabled_and_dynamic_member_predicates() {
         status: SelectorStatus::Resolved,
         matched: vec![member("p", "2"), member("p", "1")],
     }];
-    // p/1 is matched by static selector at index 0 before dynamic index 1.
-    assert!(!is_dynamic_member(&draft, &GroupRef::Manual("mixed".to_string()), &member("p", "1"), &reports));
+    // p/1 is matched by static selector at index 0 AND dynamic selector at index 1.
+    assert!(is_dynamic_member(&draft, &GroupRef::Manual("mixed".to_string()), &member("p", "1"), &reports));
     // p/2 is produced by dynamic selector at index 1.
     assert!(is_dynamic_member(&draft, &GroupRef::Manual("mixed".to_string()), &member("p", "2"), &reports));
+    // p/3 is static-only in `mixed`, not matched by the dynamic rule.
+    assert!(!is_dynamic_member(&draft, &GroupRef::Manual("mixed".to_string()), &member("p", "3"), &reports));
+    // Static-only group members are never dynamic.
+    assert!(!is_dynamic_member(&draft, &GroupRef::Manual("static-only".to_string()), &member("p", "1"), &reports));
     // Auto group members can always be moved/removed.
     assert!(!is_dynamic_member(&draft, &GroupRef::Auto("rtl".to_string()), &member("p", "2"), &reports));
 }
@@ -807,4 +813,102 @@ fn can_add_candidate_row_hides_action_for_blocking_dynamic_manual_holder() {
     assert!(can_add_candidate_row(&draft, &dyn_shared_holder, &GroupRef::Manual("target_shared".to_string()), &a));
     assert!(can_add_candidate_row(&draft, &static_holder, &GroupRef::Manual("target_excl".to_string()), &b));
     assert!(!can_add_candidate_row(&draft, &static_holder, &GroupRef::Manual("static_excl".to_string()), &b));
+}
+
+#[test]
+fn focus_fallback_search_seed_skips_when_user_edited_search_during_lookup() {
+    let empty_focus = ChannelPreselect { member_ref: member("p", "1"), title: String::new() };
+    let titled_focus = ChannelPreselect { member_ref: member("p", "1"), title: "Preset".to_string() };
+    let found = shared::model::CandidateDto {
+        member_ref: member("p", "1"),
+        title: "  Catalog Title ".to_string(),
+        logo: String::new(),
+        playlist_group: "Group".to_string(),
+        provider_id: 1,
+        has_archive: false,
+        group_key: None,
+        group_keys: Vec::new(),
+        excluded: false,
+    };
+    let blank_found = shared::model::CandidateDto { title: "   ".to_string(), ..found.clone() };
+
+    assert_eq!(focus_fallback_search_seed(&empty_focus, &found, 3, 3), Some("Catalog Title".to_string()));
+    assert_eq!(focus_fallback_search_seed(&empty_focus, &found, 3, 4), None);
+    assert_eq!(focus_fallback_search_seed(&titled_focus, &found, 3, 3), None);
+    assert_eq!(focus_fallback_search_seed(&empty_focus, &blank_found, 3, 3), None);
+}
+
+#[test]
+fn new_group_from_selection_op_excludes_dynamic_holders_and_returns_none_when_all_blocked() {
+    let dyn_rule = MemberSelectorDto { name: Some("Sport".to_string()), ..Default::default() };
+    let (a, b, c, d) = (member("p", "1"), member("p", "2"), member("p", "3"), member("p", "4"));
+    let mut draft = TargetFailoverOverridesDto::new("T");
+    draft.groups.push(ManualFailoverGroupDto {
+        id: "dyn_excl".to_string(),
+        name: "Dyn".to_string(),
+        members: vec![dyn_rule.clone()],
+        ..Default::default()
+    });
+    draft.groups.push(ManualFailoverGroupDto {
+        id: "dyn_shared".to_string(),
+        name: "Dyn Shared".to_string(),
+        shared: true,
+        members: vec![dyn_rule],
+        ..Default::default()
+    });
+    draft.groups.push(ManualFailoverGroupDto {
+        id: "static_excl".to_string(),
+        name: "Static".to_string(),
+        members: vec![c.clone().into()],
+        ..Default::default()
+    });
+
+    let mut membership = Membership::new();
+    membership.insert(a.clone(), vec![(GroupRef::Manual("dyn_excl".to_string()), "Dyn".to_string())]);
+    membership.insert(b.clone(), vec![(GroupRef::Manual("dyn_shared".to_string()), "Dyn Shared".to_string())]);
+    membership.insert(c.clone(), vec![(GroupRef::Manual("static_excl".to_string()), "Static".to_string())]);
+
+    assert!(!has_new_group_member(&draft, [&a, &b], &membership));
+    assert_eq!(new_group_members(&draft, [&a, &b], &membership), Vec::new());
+    assert_eq!(
+        new_group_from_selection_op(&draft, "Empty".to_string(), [&a, &b], &membership, "ab12".to_string()),
+        None
+    );
+
+    let expected_members =
+        vec![(c.clone(), vec![GroupRef::Manual("static_excl".to_string())]), (d.clone(), Vec::new())];
+    assert!(has_new_group_member(&draft, [&a, &b, &c, &d], &membership));
+    assert_eq!(new_group_members(&draft, [&a, &b, &c, &d], &membership), expected_members);
+    assert_eq!(
+        new_group_from_selection_op(&draft, "Mixed".to_string(), [&a, &b, &c, &d], &membership, "ab12".to_string()),
+        Some(DraftOp::NewGroupFromSelection {
+            name: "Mixed".to_string(),
+            members: expected_members,
+            id_suffix: "ab12".to_string(),
+        })
+    );
+}
+
+#[test]
+fn can_add_candidate_row_allows_action_after_only_dynamic_selector_is_removed() {
+    let a = member("p", "1");
+    let dyn_rule = MemberSelectorDto { name: Some("Sport".to_string()), ..Default::default() };
+    let mut draft = TargetFailoverOverridesDto::new("T");
+    draft.groups.push(ManualFailoverGroupDto {
+        id: "dyn_excl".to_string(),
+        name: "Dyn".to_string(),
+        members: vec![dyn_rule],
+        ..Default::default()
+    });
+    draft.groups.push(ManualFailoverGroupDto {
+        id: "target".to_string(),
+        name: "Target".to_string(),
+        ..Default::default()
+    });
+    let stale_holder = vec![(GroupRef::Manual("dyn_excl".to_string()), "Dyn".to_string())];
+    let target = GroupRef::Manual("target".to_string());
+
+    assert!(!can_add_candidate_row(&draft, &stale_holder, &target, &a));
+    DraftOp::RemoveSelector { group: "dyn_excl".to_string(), index: 0 }.apply(&mut draft);
+    assert!(can_add_candidate_row(&draft, &stale_holder, &target, &a));
 }

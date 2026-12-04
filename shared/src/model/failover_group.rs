@@ -321,17 +321,23 @@ fn canonicalize_refs(refs: &mut Vec<ChannelMemberRefDto>) {
 }
 
 fn canonicalize_selectors(selectors: &mut Vec<MemberSelectorDto>) {
-    for sel in selectors.iter_mut() {
+    let mut seen = HashSet::with_capacity(selectors.len());
+    selectors.retain_mut(|sel| {
         trim_in_place(&mut sel.input);
-        trim_opt(&mut sel.stream_id);
         trim_opt(&mut sel.name);
         trim_opt(&mut sel.title);
         clear_if_blank(&mut sel.name_regex);
         trim_opt(&mut sel.group);
         trim_opt(&mut sel.epg_channel_id);
-    }
-    let mut seen = HashSet::with_capacity(selectors.len());
-    selectors.retain(|sel| sel.has_criteria() && seen.insert(sel.clone()));
+        // Legacy rows with blank `stream_id` and no dynamic criteria were dropped before selectors existed;
+        // clearing `stream_id` here would silently turn them into input-only selectors.
+        let blank_stream_id = sel.stream_id.as_deref().is_some_and(|s| s.trim().is_empty());
+        if blank_stream_id && !sel.has_other_criteria() {
+            return false;
+        }
+        trim_opt(&mut sel.stream_id);
+        sel.has_criteria() && seen.insert(sel.clone())
+    });
 }
 
 fn validate_selectors(group: &str, selectors: &[MemberSelectorDto], errors: &mut Vec<OverrideValidationError>) {
@@ -778,10 +784,7 @@ mod tests {
         assert_eq!(group.name, "Sport");
         assert_eq!(group.logo, None);
         assert_eq!(group.epg_channel_id.as_deref(), Some("epg"));
-        assert_eq!(
-            group.members,
-            vec![sel("a", "1"), sel("", "2"), MemberSelectorDto { input: "b".to_string(), ..Default::default() }]
-        );
+        assert_eq!(group.members, vec![sel("a", "1"), sel("", "2")]);
         let auto = &section.auto_overrides[0];
         assert_eq!(auto.auto_key, "zdf");
         assert_eq!(auto.name.as_deref(), Some("ZDF"));
@@ -1050,6 +1053,40 @@ mod tests {
         assert_eq!(kept.epg_channel_id.as_deref(), Some("id"));
         assert!(kept.is_dynamic());
         assert_eq!(kept.as_static_ref(), None);
+    }
+
+    #[test]
+    fn canonicalize_drops_blank_stream_id_legacy_refs_without_other_criteria() {
+        let mut dropped_section = TargetFailoverOverridesDto::new("T");
+        let mut dropped_group = manual("legacy", vec![]);
+        dropped_group.members = serde_json::from_str(r#"[{"input":"backup","stream_id":" "}]"#).expect("deserialize");
+        dropped_section.groups.push(dropped_group);
+        dropped_section.canonicalize();
+        assert_eq!(dropped_section.groups[0].members, Vec::<MemberSelectorDto>::new());
+
+        let mut section = TargetFailoverOverridesDto::new("T");
+        let mut group = manual("g", vec![]);
+        group.members = serde_json::from_str(
+            r#"[
+                {"input":"legacy","stream_id":" "},
+                {"input":"legacy2","stream_id":" ","name":"  "},
+                {"input":"backup"},
+                {"input":"a","stream_id":"1"},
+                {"input":"a","stream_id":" ","name":"X"}
+            ]"#,
+        )
+        .expect("deserialize selectors");
+        section.groups.push(group);
+        section.canonicalize();
+
+        assert_eq!(
+            section.groups[0].members,
+            vec![
+                MemberSelectorDto { input: "backup".to_string(), ..Default::default() },
+                MemberSelectorDto { input: "a".to_string(), stream_id: Some("1".to_string()), ..Default::default() },
+                MemberSelectorDto { input: "a".to_string(), name: Some("X".to_string()), ..Default::default() },
+            ]
+        );
     }
 
     #[test]

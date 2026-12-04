@@ -137,6 +137,9 @@ impl DraftOp {
                     }
                     refs.push(member.clone());
                 }
+                if !members.is_empty() && refs.is_empty() {
+                    return None;
+                }
                 let id = create_manual_group(section, name, &refs, id_suffix);
                 return Some(GroupRef::Manual(id));
             }
@@ -316,7 +319,8 @@ fn can_keep_shared(section: &TargetFailoverOverridesDto, holder: &GroupRef, targ
     is_shared_manual(section, holder) && is_shared_manual(section, target)
 }
 
-/// True when `holder` is an existing manual group in `section` whose selectors contain no static reference equal to `member`.
+/// True when `holder` is an existing manual group in `section` with at least one dynamic selector and no static
+/// reference equal to `member`.
 pub fn holds_dynamically(
     section: &TargetFailoverOverridesDto,
     holder: &GroupRef,
@@ -325,11 +329,10 @@ pub fn holds_dynamically(
     let GroupRef::Manual(id) = holder else {
         return false;
     };
-    section
-        .groups
-        .iter()
-        .find(|entry| entry.id == *id)
-        .is_some_and(|group| !group.members.iter().any(|sel| sel.as_static_ref().as_ref() == Some(member)))
+    section.groups.iter().find(|entry| entry.id == *id).is_some_and(|group| {
+        group.members.iter().any(MemberSelectorDto::is_dynamic)
+            && !group.members.iter().any(|sel| sel.as_static_ref().as_ref() == Some(member))
+    })
 }
 
 /// Whether `holder` blocks moving `member` into `target` because `holder` would have to be removed while holding

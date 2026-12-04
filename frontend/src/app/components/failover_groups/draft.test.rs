@@ -779,3 +779,63 @@ fn set_selector_edit_to_existing_rule_removes_edited_index_instead_of_duplicatin
     DraftOp::SetSelector { group: "sport".to_string(), index: Some(0), selector: s1.clone() }.apply(&mut section);
     assert_eq!(section.groups[0].members, vec![s1, s2]);
 }
+
+#[test]
+fn new_group_from_selection_with_all_blocked_members_is_a_noop() {
+    let a = member("p", "1");
+    let dyn_rule = MemberSelectorDto { name: Some("Sport".to_string()), ..Default::default() };
+    let mut section = section();
+    section.groups.push(ManualFailoverGroupDto {
+        id: "dyn_src".to_string(),
+        name: "Dyn".to_string(),
+        members: vec![dyn_rule],
+        ..Default::default()
+    });
+    let before = section.clone();
+
+    let created = DraftOp::NewGroupFromSelection {
+        name: "Blocked".to_string(),
+        members: vec![(a, vec![manual_ref("dyn_src")])],
+        id_suffix: "ab12".to_string(),
+    }
+    .apply(&mut section);
+
+    assert_eq!(created, None);
+    assert_eq!(section, before);
+}
+
+#[test]
+fn new_group_from_selection_with_empty_members_still_creates_blank_group() {
+    let mut section = section();
+    let created = DraftOp::NewGroupFromSelection {
+        name: "Blank".to_string(),
+        members: Vec::new(),
+        id_suffix: "ab12".to_string(),
+    }
+    .apply(&mut section);
+
+    assert_eq!(created, Some(manual_ref("blank-ab12")));
+    assert_eq!(section.groups.len(), 1);
+    assert_eq!(section.groups[0].members, Vec::new());
+}
+
+#[test]
+fn holds_dynamically_is_false_after_only_dynamic_selector_is_removed() {
+    let (a, b) = (member("p", "1"), member("p", "2"));
+    let dyn_rule = MemberSelectorDto { name: Some("Sport".to_string()), ..Default::default() };
+    let mut section = section();
+    section.groups.push(ManualFailoverGroupDto {
+        id: "dyn".to_string(),
+        name: "Dyn".to_string(),
+        members: vec![dyn_rule],
+        ..Default::default()
+    });
+    assert!(holds_dynamically(&section, &manual_ref("dyn"), &a));
+
+    DraftOp::RemoveSelector { group: "dyn".to_string(), index: 0 }.apply(&mut section);
+    assert!(!holds_dynamically(&section, &manual_ref("dyn"), &a));
+
+    // Adding a static ref for a different member still leaves `a` non-dynamically held.
+    add_member(&mut section, &manual_ref("dyn"), &b);
+    assert!(!holds_dynamically(&section, &manual_ref("dyn"), &a));
+}

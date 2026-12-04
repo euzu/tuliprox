@@ -109,7 +109,7 @@ pub fn member_reorder_disabled(draft: &TargetFailoverOverridesDto, group: &Group
     }
 }
 
-/// Whether `member` in `group` was produced by a dynamic selector rather than a static reference.
+/// Whether `member` in `group` is selected by a dynamic selector (even if a static reference also lists it).
 /// Auto-group members can always be moved or removed via `add`/`remove`, so this returns `false` for auto groups.
 pub fn is_dynamic_member(
     draft: &TargetFailoverOverridesDto,
@@ -124,9 +124,6 @@ pub fn is_dynamic_member(
         return false;
     };
     for (idx, selector) in manual.members.iter().enumerate() {
-        if selector.as_static_ref().as_ref() == Some(member) {
-            return false;
-        }
         if selector.is_dynamic()
             && reports.iter().any(|report| {
                 report.manual

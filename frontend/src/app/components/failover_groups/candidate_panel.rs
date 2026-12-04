@@ -2,11 +2,11 @@
 
 use super::{
     dialogs::NameDialog,
-    draft::{is_blocking_dynamic_holder, random_id_suffix, DraftOp, GroupRef},
+    draft::{holds_dynamically, is_blocking_dynamic_holder, random_id_suffix, DraftOp, GroupRef},
     group_list::{find_group, group_ref_of, GroupRow, RowState},
     navigation::{
-        focus_search_seed, merge_pinned_candidates, resolve_focus_lookup, take_channel_focus, FocusLookupOutcome,
-        NumberedChannel,
+        focus_search_seed, merge_pinned_candidates, resolve_focus_lookup, take_channel_focus, ChannelPreselect,
+        FocusLookupOutcome, NumberedChannel,
     },
 };
 use crate::{
@@ -142,6 +142,67 @@ pub fn add_members_op<'a>(
     (!members.is_empty()).then(|| DraftOp::AddMembers { group: target.clone(), members })
 }
 
+fn is_blocked_for_new_group(
+    draft: &TargetFailoverOverridesDto,
+    membership: &Membership,
+    member: &ChannelMemberRefDto,
+) -> bool {
+    membership
+        .get(member)
+        .is_some_and(|groups| groups.iter().any(|(holder, _)| holds_dynamically(draft, holder, member)))
+}
+
+/// Whether at least one channel in `members` can move into a new non-shared manual group.
+pub fn has_new_group_member<'a>(
+    draft: &TargetFailoverOverridesDto,
+    members: impl IntoIterator<Item = &'a ChannelMemberRefDto>,
+    membership: &Membership,
+) -> bool {
+    members.into_iter().any(|member| !is_blocked_for_new_group(draft, membership, member))
+}
+
+/// Channels from `members` that may move into a new non-shared manual group, paired with their current holders.
+/// Channels held dynamically by any manual group are excluded using `is_blocking_dynamic_holder` semantics for a new
+/// non-shared group (which is distinct from all existing holders and never shared).
+pub fn new_group_members<'a>(
+    draft: &TargetFailoverOverridesDto,
+    members: impl IntoIterator<Item = &'a ChannelMemberRefDto>,
+    membership: &Membership,
+) -> Vec<(ChannelMemberRefDto, Vec<GroupRef>)> {
+    with_current_groups(
+        members.into_iter().filter(|member| !is_blocked_for_new_group(draft, membership, member)),
+        membership,
+    )
+}
+
+/// The single operation that creates a new manual group from `members`, excluding channels blocked by a dynamic
+/// holder; `None` when no movable channel remains.
+pub fn new_group_from_selection_op<'a>(
+    draft: &TargetFailoverOverridesDto,
+    name: String,
+    members: impl IntoIterator<Item = &'a ChannelMemberRefDto>,
+    membership: &Membership,
+    id_suffix: String,
+) -> Option<DraftOp> {
+    let members = new_group_members(draft, members, membership);
+    (!members.is_empty()).then_some(DraftOp::NewGroupFromSelection { name, members, id_suffix })
+}
+
+/// Fallback search text to apply after an identity lookup resolves, or `None` when the preselect already supplied a
+/// query, the user edited the search while the lookup was in flight, or the catalog entry has no title.
+pub fn focus_fallback_search_seed(
+    channel: &ChannelPreselect,
+    found: &CandidateDto,
+    search_at_dispatch: u64,
+    search_now: u64,
+) -> Option<String> {
+    if search_now != search_at_dispatch || !channel.query().is_empty() {
+        return None;
+    }
+    let seeded = focus_search_seed(channel, Some(found));
+    (!seeded.is_empty()).then_some(seeded)
+}
+
 /// Whether the per-row add/move button is allowed for `member` into `target`.
 /// Disallowed when `target` already holds `member` or any removable holder holds it only via a dynamic selector.
 pub fn can_add_candidate_row(
@@ -267,6 +328,7 @@ pub fn CandidatePanel(props: &CandidatePanelProps) -> Html {
     let last_applied_focus = use_mut_ref(|| None::<u32>);
     let pinned = use_state(|| None::<CandidateDto>);
     let focus_generation = use_mut_ref(|| 0_u64);
+    let search_generation = use_mut_ref(|| 0_u64);
     let filter = use_state(|| FailoverCandidateFilter::Ungrouped);
     let page = use_state(|| 1_u32);
     let page_size = use_state(|| DEFAULT_PAGE_SIZE);
@@ -347,6 +409,7 @@ pub fn CandidatePanel(props: &CandidatePanelProps) -> Html {
         let pinned = pinned.clone();
         let last_applied_focus = last_applied_focus.clone();
         let focus_generation = focus_generation.clone();
+        let search_generation = search_generation.clone();
         let services = services.clone();
         let translate = translate.clone();
         use_effect_with((props.target.clone(), props.focus.clone()), move |(target, focus)| {
@@ -356,6 +419,7 @@ pub fn CandidatePanel(props: &CandidatePanelProps) -> Html {
                     *current += 1;
                     *current
                 };
+                let search_ticket = *search_generation.borrow();
                 let seed = focus_search_seed(&channel, None);
                 pinned.set(None);
                 search_value.set(Some(seed.clone()));
@@ -366,6 +430,7 @@ pub fn CandidatePanel(props: &CandidatePanelProps) -> Html {
 
                 let target = target.clone();
                 let focus_generation = focus_generation.clone();
+                let search_generation = search_generation.clone();
                 let pinned = pinned.clone();
                 let selection = selection.clone();
                 let selection_latest = selection_latest.clone();
@@ -392,12 +457,14 @@ pub fn CandidatePanel(props: &CandidatePanelProps) -> Html {
                     match outcome {
                         Ok(found) => match resolve_focus_lookup(found, &channel.member_ref) {
                             FocusLookupOutcome::Found(candidate) => {
-                                if channel.query().is_empty() {
-                                    let seeded = focus_search_seed(&channel, Some(&candidate));
-                                    if !seeded.is_empty() {
-                                        search_value.set(Some(seeded.clone()));
-                                        query.set(seeded);
-                                    }
+                                if let Some(seeded) = focus_fallback_search_seed(
+                                    &channel,
+                                    &candidate,
+                                    search_ticket,
+                                    *search_generation.borrow(),
+                                ) {
+                                    search_value.set(Some(seeded.clone()));
+                                    query.set(seeded);
                                 }
                                 pinned.set(Some(candidate.clone()));
                                 let mut next = selection_latest.borrow().clone();
@@ -431,12 +498,16 @@ pub fn CandidatePanel(props: &CandidatePanelProps) -> Html {
         let query = query.clone();
         let regex = regex.clone();
         let page = page.clone();
+        let search_value = search_value.clone();
+        let search_generation = search_generation.clone();
         Callback::from(move |request: SearchRequest| {
+            *search_generation.borrow_mut() += 1;
             let (text, is_regex) = match request {
                 SearchRequest::Clear => (String::new(), false),
                 SearchRequest::Text(text, _) => (text.trim().to_string(), false),
                 SearchRequest::Regexp(pattern, _) => (pattern, true),
             };
+            search_value.set(None);
             query.set(text);
             regex.set(is_regex);
             page.set(1);
@@ -495,11 +566,15 @@ pub fn CandidatePanel(props: &CandidatePanelProps) -> Html {
         let on_op = props.on_op.clone();
         let selection = selection.clone();
         let membership = membership.clone();
+        let draft = props.draft.clone();
         let show_name_dialog = show_name_dialog.clone();
         Callback::from(move |name: String| {
-            let members = with_current_groups(selection.keys(), &membership);
-            on_op.emit(DraftOp::NewGroupFromSelection { name, members, id_suffix: random_id_suffix() });
-            selection.set(Selection::new());
+            if let Some(op) =
+                new_group_from_selection_op(&draft, name, selection.keys(), &membership, random_id_suffix())
+            {
+                on_op.emit(op);
+                selection.set(Selection::new());
+            }
             show_name_dialog.set(false);
         })
     };
@@ -642,6 +717,7 @@ pub fn CandidatePanel(props: &CandidatePanelProps) -> Html {
         Callback::from(move |()| show_name_dialog.set(false))
     };
     let selected_count = selection.len();
+    let can_create_new_group = has_new_group_member(&props.draft, selection.keys(), &membership);
 
     let group_ids = Rc::new(
         props
@@ -696,7 +772,7 @@ pub fn CandidatePanel(props: &CandidatePanelProps) -> Html {
                         disabled={!can_add || selected_count == 0} onclick={add_selected}/>
                     <TextButton name="new_group" icon="Group" class="tertiary"
                         title={translate.t("LABEL.FAILOVER_GROUPS_NEW_FROM_SELECTION")}
-                        disabled={selected_count == 0} onclick={on_new_group_open}/>
+                        disabled={!can_create_new_group} onclick={on_new_group_open}/>
                 }
             </div>
             {
