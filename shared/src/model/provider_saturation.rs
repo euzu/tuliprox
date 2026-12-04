@@ -33,7 +33,8 @@ impl CapacityGroup for ConfigInputDto {
     fn name(&self) -> &Arc<str> { &self.name }
     fn enabled(&self) -> bool { self.enabled }
     fn alias_names(&self) -> impl Iterator<Item = &Arc<str>> {
-        self.aliases.iter().flatten().filter(|alias| alias.enabled).map(|alias| &alias.name)
+        // Queried only for enabled inputs (`build_group_lookup`), so this lists exactly the enabled aliases.
+        self.account_slots().filter(|slot| !slot.is_root && slot.enabled).map(|slot| slot.name)
     }
 }
 

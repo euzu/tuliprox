@@ -105,12 +105,8 @@ fn build_provider_capacity_lookup(config_ctx: &Option<ConfigContext>) -> HashMap
                     continue;
                 }
                 map.insert(input.name.clone(), input.max_connections);
-                if let Some(aliases) = &input.aliases {
-                    for alias in aliases {
-                        if alias.enabled {
-                            map.insert(alias.name.clone(), alias.max_connections);
-                        }
-                    }
+                for slot in input.account_slots().filter(|slot| !slot.is_root && slot.enabled) {
+                    map.insert(slot.name.clone(), slot.max_connections);
                 }
             }
             map
