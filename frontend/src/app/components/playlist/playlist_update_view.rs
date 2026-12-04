@@ -140,8 +140,15 @@ fn playlist_update_card_status_action(
     }
 }
 
+#[derive(Properties, Clone, PartialEq, Eq)]
+pub struct PlaylistUpdateViewProps {
+    /// The update page is on screen; the queue panels only poll while it is.
+    #[prop_or(true)]
+    pub active: bool,
+}
+
 #[component]
-pub fn PlaylistUpdateView() -> Html {
+pub fn PlaylistUpdateView(props: &PlaylistUpdateViewProps) -> Html {
     let translate = use_translation();
     let config_ctx = use_context::<ConfigContext>().expect("Config context not found");
     let services_ctx = use_service_context();
@@ -509,12 +516,12 @@ pub fn PlaylistUpdateView() -> Html {
              Html::default()
          }}
          {html_if!(can_read_queue, {
-             <JobQueuePanel lane={JOB_LANE_PLAYLIST_UPDATE} />
+             <JobQueuePanel lane={JOB_LANE_PLAYLIST_UPDATE} active={props.active} />
          })}
          // Scheduled, API and MCP library scans wait in their own lane; it sits beside the
          // library input cards, the Web UI's way to rescan the library.
          {html_if!(library_enabled && can_read_library_queue, {
-             <JobQueuePanel lane={JOB_LANE_LIBRARY_SCAN} />
+             <JobQueuePanel lane={JOB_LANE_LIBRARY_SCAN} active={props.active} />
          })}
          <div class="tp__playlist-update-view__cards">
          <div ref={cards_grid} class="tp__playlist-update-view__cards-grid">

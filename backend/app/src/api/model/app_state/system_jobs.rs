@@ -197,6 +197,11 @@ pub fn imdb_job_result(job: Option<&JobDto>) -> Result<usize, ImdbUpdateError> {
         let rows = job.result.as_ref().and_then(|result| result.get("rows")).and_then(serde_json::Value::as_u64);
         return Ok(rows.and_then(|rows| usize::try_from(rows).ok()).unwrap_or_default());
     }
+    // Someone cancelled the waiting job, or it waited too long: the download did not run,
+    // which the caller sees as the update being busy, not as a failure of the download.
+    if matches!(job.state, JobState::Cancelled | JobState::Expired) {
+        return Err(ImdbUpdateError::AlreadyRunning);
+    }
     let error = job.error.clone().unwrap_or_else(|| format!("The update ended {:?}", job.state));
     Err(match job_error_kind(job) {
         Some("disabled") => ImdbUpdateError::Disabled,
@@ -405,20 +410,22 @@ impl SystemJobs {
         submit(self.library_scan.as_ref(), request)
     }
 
-    /// Queues a `GeoIp` database download; a waiting one absorbs it.
+    /// Queues a `GeoIp` database download; a waiting or running one answers it too.
     pub fn submit_geoip_update(&self, source: JobSourceDto) -> Result<JobAccepted, JobRejection> {
         let request = JobRequest::new((), source, "GeoIp database update")
             .with_resources(JobResources::Exclusive)
             .with_dedupe_key("geoip")
+            .reusing_running()
             .not_cancellable_while_running();
         submit(self.geoip_update.as_ref(), request)
     }
 
-    /// Queues an `IMDb` ratings download; a waiting one absorbs it.
+    /// Queues an `IMDb` ratings download; a waiting or running one answers it too.
     pub fn submit_imdb_update(&self, source: JobSourceDto) -> Result<JobAccepted, JobRejection> {
         let request = JobRequest::new((), source, "IMDb ratings update")
             .with_resources(JobResources::Exclusive)
             .with_dedupe_key("imdb")
+            .reusing_running()
             .not_cancellable_while_running();
         submit(self.imdb_ratings_update.as_ref(), request)
     }
@@ -467,5 +474,28 @@ impl SystemJobs {
             JOB_LANE_PLUGIN_TASK => wait(self.plugin_task.as_ref(), id),
             _ => Box::pin(std::future::ready(None)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn finished(state: JobState) -> JobDto {
+        let mut dto = crate::api::model::sample_job_changed_event_job();
+        dto.state = state;
+        dto
+    }
+
+    #[test]
+    fn a_cancelled_or_expired_imdb_job_is_busy_not_a_failure() {
+        for state in [JobState::Cancelled, JobState::Expired] {
+            assert!(
+                matches!(imdb_job_result(Some(&finished(state))), Err(ImdbUpdateError::AlreadyRunning)),
+                "{state:?}"
+            );
+        }
+        assert!(matches!(imdb_job_result(Some(&finished(JobState::Failed))), Err(ImdbUpdateError::ProcessFailed(_))));
+        assert!(matches!(imdb_job_result(None), Err(ImdbUpdateError::ProcessFailed(_))));
     }
 }

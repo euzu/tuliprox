@@ -12,9 +12,13 @@ pub struct JobRequest<P> {
     pub summary: String,
     pub resources: JobResources,
     /// Requests with the same key are the same work: a new one is folded into a
-    /// waiting one instead of queueing twice. Never matched against running jobs,
-    /// which may have started before whatever prompted the new request.
+    /// waiting one instead of queueing twice. A running job is matched only when
+    /// `reuse_running` is set: it may have started before whatever prompted the new request.
     pub dedupe_key: Option<String>,
+    /// With a `dedupe_key`, a running job with that key answers the request too, when
+    /// no waiting job does. For work whose result does not depend on when it started,
+    /// like downloading a file that was just downloaded.
+    pub reuse_running: bool,
     /// Use this id instead of generating one; it must be unique in the lane.
     pub id: Option<String>,
     /// Overrides the lane's `pending_ttl` for this job.
@@ -32,6 +36,7 @@ impl<P> JobRequest<P> {
             summary: summary.into(),
             resources: JobResources::default(),
             dedupe_key: None,
+            reuse_running: false,
             id: None,
             expires_in: None,
             cancellable_while_running: true,
@@ -69,6 +74,13 @@ impl<P> JobRequest<P> {
         self
     }
 
+    /// A running job with the same dedupe key answers this request too; see [`JobRequest::reuse_running`].
+    #[must_use]
+    pub const fn reusing_running(mut self) -> Self {
+        self.reuse_running = true;
+        self
+    }
+
     #[must_use]
     pub fn with_expiry(mut self, expires_in: Duration) -> Self {
         self.expires_in = Some(expires_in);
@@ -83,7 +95,8 @@ pub struct JobAccepted {
     pub id: String,
     /// 1-based place in the queue right after submitting.
     pub position: u32,
-    /// Folded into a waiting job with the same `dedupe_key`.
+    /// Folded into a waiting job with the same `dedupe_key`, or into the running one
+    /// for a request that reuses it (then `position` is `0`).
     pub merged: bool,
 }
 

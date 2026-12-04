@@ -56,6 +56,10 @@ pub struct JobMetricsCardsProps {
     /// Drawn above the tiles, and only when there is at least one.
     #[prop_or_default]
     pub header: Option<Html>,
+    /// The page that shows the tiles is on screen. Pages stay mounted while hidden, so
+    /// without this a hidden page keeps polling the server.
+    #[prop_or(true)]
+    pub active: bool,
 }
 
 /// One stats tile per lane the caller may read, inside one `tp__stats__body-group`.
@@ -106,7 +110,7 @@ pub fn JobMetricsCards(props: &JobMetricsCardsProps) -> Html {
     };
 
     // Every lane's tile is on screen, so every lane's events matter.
-    use_job_refresh(None, can_read_any, reload.clone());
+    use_job_refresh(None, can_read_any && props.active && !*unavailable, reload.clone());
 
     if !can_read_any || *unavailable {
         return Html::default();

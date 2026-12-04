@@ -222,6 +222,11 @@ impl<P> LaneState<P> {
             if let Some(index) = self.waiting.iter().position(|job| job.info.dedupe_key.as_deref() == Some(key)) {
                 return Ok(self.merge_into(index, priority, &request.source));
             }
+            if request.reuse_running {
+                if let Some(index) = self.running.iter().position(|job| job.info.dedupe_key.as_deref() == Some(key)) {
+                    return Ok(self.reuse(index, &request.source));
+                }
+            }
         }
 
         if self.waiting.len() >= self.settings.queue_size {
@@ -269,6 +274,17 @@ impl<P> LaneState<P> {
             JobAccepted { id, position: u32::try_from(index + 1).unwrap_or(u32::MAX), merged: false },
             Effects { events: vec![event], persist: self.persist_flag(), wake: true },
         ))
+    }
+
+    /// Answers a request with the running job `index` that does the same work.
+    fn reuse(&mut self, index: usize, source: &JobSourceDto) -> (JobAccepted, Effects) {
+        self.metrics.merged += 1;
+        let job = &mut self.running[index];
+        job.info.merged_requests = job.info.merged_requests.saturating_add(1);
+        job.info.add_requester(source);
+        let (id, dto) = (job.info.id.clone(), job.dto(&self.lane));
+        let event = self.event(JobChange::Merged, dto);
+        (JobAccepted { id, position: 0, merged: true }, Effects { events: vec![event], ..Effects::default() })
     }
 
     /// Folds a request into the waiting job at `index`, raising its priority if the request ranks higher.

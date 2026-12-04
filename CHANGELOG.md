@@ -13,12 +13,17 @@
     keep working.
   - `POST /api/v1/library/scan` no longer answers `400` while a scan runs: the request is queued, or merged into a
     waiting scan, and the `202` body carries the `job_id`.
-  - The IMDb ratings update endpoint no longer answers `409` while a download runs: it queues behind it and answers
-    when its own run finished. `409` now means the queue is full. The GeoIP update endpoint likewise waits for its
-    job.
+  - A request to the IMDb ratings or GeoIP update endpoint while that download runs joins the running download and
+    answers when it finished, instead of answering `409` or starting a second download. `409` now means the queue is
+    full, or the queued request was cancelled or expired before it ran.
   - `POST /api/v1/plugins/{id}/tasks/{task}/run` waits for a run of the same task that is already going, then runs
     ahead of waiting scheduled fires, instead of answering `409`.
   - The plugin call `request-playlist-update` answers `busy` only when the queue is full.
+  - A scheduled update that names a target which no longer exists now fails. Before, it fell back to the forced
+    targets, or to every target without `-t`.
+  - The failover-group apply endpoint and the media-server refresh endpoint answer a refused request with the same
+    `JobRejectedDto` body and `Retry-After` header as `POST /api/v1/playlist/update`.
+  - Plugins subscribed to `job.changed` receive the event without `source.id`, `requested_by` ids and `result`.
 - **Plugins built with this SDK need this tuliprox version.** The SDK's generated world now imports the new
   `host-v1-3` interface, so a plugin built against it does not load on an older server. Plugins built with an older
   SDK keep loading unchanged.

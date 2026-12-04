@@ -83,7 +83,9 @@ maintenance job.
 
 `POST /api/v1/library/scan` answers `202` with the job's `job_id`. The GeoIP and
 IMDb update endpoints queue their job and answer when it finished, with the
-same status codes as before.
+same status codes as before. A queued request that is cancelled or expires
+before it runs answers `409`: the download did not
+happen.
 
 ### The plugin task lane
 
@@ -165,9 +167,12 @@ replacement or a scope. It never updates whatever now owns its old ids.
 * **Duplicates:** a request for exactly the same work as a job that is still
   waiting is folded into that job. The request gets the waiting job's run id,
   and the job's `merged_requests` count goes up. A schedule that fires while
-  its previous job is still waiting is merged the same way. Jobs already
-  running are never merged into, because they may have started before the
-  change that prompted the new request.
+  its previous job is still waiting is merged the same way. Playlist updates
+  and library scans never merge into a running job, because it may have
+  started before the change that prompted the new request. GeoIP and IMDb
+  downloads do: a request while a download runs gets that download's job id
+  and result, because a second download straight after one would fetch the
+  same file.
 * **Cancelling** a waiting job removes it. Cancelling a running playlist update
   stops it the way the one-hour update deadline does: work still preparing is
   abandoned, targets already being written finish, and the job ends `cancelled`.
@@ -225,5 +230,7 @@ Every change to a job is published as `job.changed`. Its payload is
 `{ "change": ..., "job": { ... } }`, where `change` is one of `queued`,
 `merged`, `promoted`, `started`, `progress`, `cancel_requested` or `finished`.
 The Web UI receives it over the websocket - a session only gets the jobs of
-lanes it may read - and plugins can subscribe to it like any other event. It is not a notification: a playlist update already notifies
+lanes it may read - and plugins can subscribe to it like any other event. Plugins get the event
+without who asked (`source.id` and `requested_by` ids, such as API user names or other plugins)
+and without the job's `result`; the kind of source stays. It is not a notification: a playlist update already notifies
 `playlist.update` itself.
