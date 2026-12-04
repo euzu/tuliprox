@@ -454,7 +454,11 @@ sources: []
             aliases: Some(
                 aliases
                     .iter()
-                    .map(|alias| crate::model::ConfigInputAliasDto { name: (*alias).into(), url: "http://a".into(), ..Default::default() })
+                    .map(|alias| crate::model::ConfigInputAliasDto {
+                        name: (*alias).into(),
+                        url: "http://a".into(),
+                        ..Default::default()
+                    })
                     .collect(),
             ),
             ..Default::default()
