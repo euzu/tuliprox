@@ -22,9 +22,13 @@ pub struct PersistedJob {
     pub queued_at: i64,
     #[serde(default)]
     pub merged_requests: u32,
+    #[serde(default = "default_true")]
+    pub cancellable_while_running: bool,
     /// The executor's own encoding of the payload.
     pub payload: serde_json::Value,
 }
+
+const fn default_true() -> bool { true }
 
 /// Where a lane keeps its waiting jobs.
 ///

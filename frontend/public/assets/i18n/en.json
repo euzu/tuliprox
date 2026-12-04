@@ -582,9 +582,9 @@
       "URL_IPV6": "Dedicated URL to fetch the current public IPv6 address."
     },
     "JOB_LANE_CONFIG": {
-      "QUEUE_SIZE": "How many playlist updates may wait at once (1–1024, default 16). A request beyond that is refused as \"queue full\" until a slot frees up.",
+      "QUEUE_SIZE": "How many jobs may wait in this lane at once (1–1024, default 16). A request beyond that is refused as \"queue full\" until a slot frees up.",
       "HISTORY_SIZE": "How many finished jobs are kept for the history list and the status endpoint (0–1000, default 30).",
-      "MAX_PARALLEL": "How many playlist updates may run at the same time (1–16, default 1). Jobs that share a target or an input still run one at a time. Values above 1 run updates of unrelated targets concurrently, which needs more memory, CPU and provider connections.",
+      "MAX_PARALLEL": "How many jobs of this lane may run at the same time (1–16, default 1). Playlist updates that share a target or an input still run one at a time; values above 1 run updates of unrelated targets concurrently, which needs more memory, CPU and provider connections. The library scan, GeoIP and IMDb lanes always run one job at a time, whatever the value.",
       "PENDING_TTL_SECS": "Drops a waiting job that has not started after this many seconds. 0 keeps it until it runs.",
       "PER_SOURCE_LIMIT": "How many waiting jobs one source (a plugin, a user, a schedule) may have at once, so a single busy source cannot fill the queue. 0 means no limit; the value must not exceed the queue size.",
       "PERSIST_PENDING": "Saves waiting jobs to disk so they are queued again after a restart."
@@ -2474,6 +2474,7 @@
     "FAILOVER_GROUPS_ALLOW_PROVIDER_GRACE": "Allow provider grace",
     "FAILOVER_GROUPS_CONFIG": "Failover groups",
     "JOBS_CONFIG": "Jobs",
+    "JOBS": "Jobs",
     "FAILOVER_GROUPS_GLOBAL": "Global",
     "FAILOVER_GROUPS_MATCH_AS_ASCII": "Compare as ASCII",
     "FAILOVER_GROUPS_STRIP_REGEX": "Remove from name (regex)",
@@ -3431,8 +3432,13 @@
     "duplicate_group_name": "Duplicate group name"
   },
   "JOBS": {
+    "LANE": {
+      "PLAYLIST_UPDATE": "Playlist updates",
+      "LIBRARY_SCAN": "Library scans",
+      "GEOIP_UPDATE": "GeoIP updates",
+      "IMDB_RATINGS_UPDATE": "IMDb ratings updates"
+    },
     "CONFIG": {
-      "PLAYLIST_UPDATE_QUEUE": "Playlist update queue",
       "QUEUE_SIZE": "Queue size",
       "HISTORY_SIZE": "History size",
       "MAX_PARALLEL": "Max parallel jobs",
@@ -3442,10 +3448,10 @@
       "NEVER": "Never",
       "NO_LIMIT": "No limit",
       "MAX_PARALLEL_INFO": "Jobs that share a target or an input always run one at a time. A value above 1 lets playlist updates of unrelated targets run concurrently.",
+      "SERIAL_LANE_INFO": "This lane always runs one job at a time: all its jobs work on the same database, so Max parallel jobs has no effect here.",
       "ZERO_VALUES_INFO": "0 turns the pending expiry and the per-source limit off."
     },
     "QUEUE": {
-      "PLAYLIST_UPDATE_TITLE": "Update queue",
       "COUNTS": "{queued} / {queue_size} queued, {running} / {max_parallel} running",
       "RUNNING": "Running",
       "QUEUED": "Waiting",
@@ -3456,6 +3462,7 @@
       "CANCEL": "Cancel",
       "MOVE_TO_FRONT": "Move to front",
       "STOPPING": "Stopping…",
+      "NOT_CANCELLABLE": "Runs to completion",
       "SOURCE": "Source",
       "STARTED": "Started",
       "ELAPSED": "Elapsed",
@@ -3466,7 +3473,7 @@
       "FINISHED": "Finished",
       "WAIT": "Wait",
       "RUN": "Run",
-      "LOAD_FAILED": "The update queue could not be loaded.",
+      "LOAD_FAILED": "The job queue could not be loaded.",
       "CANCEL_RUNNING_CONFIRM": "Stop the running job \"{summary}\"?",
       "CANCEL_REQUESTED": "Stop requested. The job ends shortly.",
       "CANCELLED": "Job cancelled.",
@@ -3483,6 +3490,18 @@
       "FAILED": "Failed",
       "CANCELLED": "Cancelled",
       "EXPIRED": "Expired"
+    },
+    "RESULT": {
+      "LIBRARY_SCAN": "{scanned} files scanned: {added} added, {updated} updated, {removed} removed",
+      "LIBRARY_SCAN_ERRORS": "{errors} errors",
+      "IMDB_ROWS": "{rows} ratings loaded",
+      "ERROR_KIND": {
+        "DISABLED": "The feature is turned off.",
+        "DOWNLOAD_FAILED": "The download failed.",
+        "ALREADY_RUNNING": "Another update was already running.",
+        "SCAN_FAILED": "The scan failed.",
+        "FAILED": "The job failed."
+      }
     },
     "PRIORITY": {
       "LOW": "Low",
@@ -3503,12 +3522,10 @@
     "REJECTED": {
       "QUEUE_FULL": "Queue full ({queued}/{queue_size}).",
       "SOURCE_LIMIT": "This source already has its maximum of waiting jobs ({queued}/{queue_size} queued).",
-      "CLOSED": "The update queue is shutting down.",
+      "CLOSED": "The job queue is shutting down.",
       "RETRY_IN": "Retry in ~{secs} s."
     },
     "METRICS": {
-      "TITLE": "Job queue",
-      "PLAYLIST_UPDATE_TITLE": "Update queue",
       "HEADLINE": "{queued} waiting · {running} running",
       "QUEUED": "Waiting",
       "RUNNING": "Running",
@@ -3524,6 +3541,9 @@
       "EXPIRED": "Expired",
       "CANCELLED": "Cancelled",
       "LAST_SUCCESS": "Last success"
+    },
+    "VIEW": {
+      "NO_LANES": "This account may not see any job queue."
     }
   }
 }

@@ -29,6 +29,7 @@ mod plugin_state;
 mod recording_state;
 mod reload;
 mod resource_cache;
+mod system_jobs;
 #[cfg(test)]
 mod test_support;
 #[cfg(test)]
@@ -44,7 +45,8 @@ pub use self::test_support::{
 };
 pub use self::{
     auth_state::*, cancel_tokens::*, hls_state::*, http_clients::*, override_state::*, player_rpc_windows::*,
-    playlist_update_control::*, plugin_state::*, recording_state::*, reload::*, resource_cache::*, view::*,
+    playlist_update_control::*, plugin_state::*, recording_state::*, reload::*, resource_cache::*, system_jobs::*,
+    view::*,
 };
 
 /// Root server state. It always lives behind one `Arc<AppState>` and is never
@@ -72,6 +74,8 @@ pub struct AppState {
     pub playlist_updates: PlaylistUpdateControl,
     /// Every background job lane, for the jobs API.
     pub jobs: tuliprox_jobs::JobRegistry,
+    /// The library scan, `GeoIp` and `IMDb` lanes.
+    pub system_jobs: SystemJobs,
     /// Manual override files and the applied-revision store, shared by every request.
     pub overrides: OverrideState,
     /// Inputs taken out of service; read on every new stream request.

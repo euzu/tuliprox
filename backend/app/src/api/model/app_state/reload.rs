@@ -9,7 +9,6 @@ use crate::{
         tasks::{exec_config_watch, exec_scheduler},
     },
     model::{Config, ProcessTargets, SourcesConfig},
-    processing::imdb::spawn_imdb_ratings_update,
     repository::{get_geoip_path, get_imdb_ratings_path, GeoIp},
     utils::reload_logger,
 };
@@ -75,11 +74,13 @@ pub async fn update_app_state_config(app_state: &Arc<AppState>, config: Config) 
 /// new ones, and no waiting or running job is dropped.
 fn apply_job_settings(app_state: &AppState) {
     let jobs = app_state.app_config.config.load().jobs.clone();
-    if let Some(lane) = app_state.jobs.lane(shared::model::JOB_LANE_PLAYLIST_UPDATE) {
-        let settings = tuliprox_jobs::LaneSettings::from(&jobs.playlist_update);
-        if lane.settings() != settings {
-            log::info!("Applying new settings to the playlist update queue: {settings:?}");
-            lane.reconfigure(settings);
+    for (name, config) in jobs.lanes() {
+        if let Some(lane) = app_state.jobs.lane(name) {
+            let settings = tuliprox_jobs::LaneSettings::from(config);
+            if lane.settings() != settings {
+                log::info!("Applying new settings to job lane {name}: {settings:?}");
+                lane.reconfigure(settings);
+            }
         }
     }
 }
@@ -162,11 +163,7 @@ fn start_services(app_state: &Arc<AppState>, changes: &UpdateChanges) {
         return;
     }
     if changes.flags.contains(UpdateChangesFlags::Scheduler) {
-        exec_scheduler(
-            &Arc::clone(&app_state.http_clients.default.load()),
-            app_state,
-            &app_state.cancel_tokens.load().scheduler,
-        );
+        exec_scheduler(app_state, &app_state.cancel_tokens.load().scheduler);
     }
 
     if changes.flags.contains(UpdateChangesFlags::Hdhomerun) && app_state.app_config.api_proxy.load().is_some() {
@@ -363,6 +360,9 @@ impl AppState {
             }
             info!("No stored IMDb ratings table; starting a download");
         }
-        spawn_imdb_ratings_update(Arc::clone(&self.app_config), self.http_clients.default.load().as_ref().clone());
+        let source = shared::model::JobSourceDto::new(shared::model::JobSourceKind::System);
+        if let Err(rejection) = self.system_jobs.submit_imdb_update(source) {
+            log::warn!("The IMDb ratings download was not queued: {}", rejection.message());
+        }
     }
 }

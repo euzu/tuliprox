@@ -1,7 +1,28 @@
-// Background job queue: the queue panel of a lane on its feature page, the
-// lane's stats tile, and the help lines of the Jobs config page. State pills
-// reuse `.tp__task-status`; buttons, cards and the history disclosure reuse
-// their own components.
+// Background job queue: the queue panel of a lane on its feature page and on
+// the Jobs page, the lanes' stats tiles, and the help lines of the Jobs config
+// page. State pills reuse `.tp__task-status`; buttons, cards and the history
+// disclosure reuse their own components.
+
+.tp__jobs-view {
+  display: flex;
+  flex-flow: column;
+  box-sizing: border-box;
+  width: 100%;
+  gap: var(--gap-default);
+  padding-bottom: var(--padding-default);
+
+  &__header {
+    display: flex;
+    flex-flow: row nowrap;
+    align-items: center;
+  }
+
+  &__body {
+    display: flex;
+    flex-flow: column;
+    gap: var(--gap-default);
+  }
+}
 
 .tp__job-queue {
   flex: none;
@@ -137,9 +158,21 @@
     overflow-wrap: anywhere;
   }
 
+  &__result {
+    color: var(--text-color);
+    font-size: var(--font-size-sm);
+    overflow-wrap: anywhere;
+  }
+
   &__error {
     font-size: var(--font-size-sm);
     overflow-wrap: anywhere;
+  }
+
+  &__not-cancellable {
+    color: var(--modest-text-color);
+    font-size: var(--font-size-sm);
+    font-style: italic;
   }
 
   &__job-actions {

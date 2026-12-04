@@ -1,16 +1,18 @@
 use crate::{
     api::{
-        model::{AppState, PlaylistUpdateJob, ScheduleTargets},
-        tasks::{run_plugin_task, spawn_library_scan, LibraryScanTaskOptions, TaskTrigger},
+        model::{job_error_kind, AppState, LibraryScanJob, PlaylistUpdateJob, ScheduleTargets, SystemJobs},
+        tasks::{run_plugin_task, TaskTrigger},
     },
     model::{AppConfig, ProcessTargets, ScheduleConfig},
-    processing::{geoip::GeoIpUpdateError, imdb::ImdbUpdateError},
     utils::exit,
 };
 use chrono::{DateTime, Local, TimeZone};
 use cron::Schedule;
 use shared::{
-    model::{EventMessage, JobSourceDto, JobSourceKind, ScheduleTaskType, ScheduledTaskFailure},
+    model::{
+        EventMessage, JobSourceDto, JobSourceKind, JobState, ScheduleTaskType, ScheduledTaskFailure,
+        JOB_LANE_GEOIP_UPDATE, JOB_LANE_IMDB_RATINGS_UPDATE,
+    },
     utils::{interner_gc, interner_len},
 };
 use std::{
@@ -40,7 +42,7 @@ pub fn next_schedule_run<Z: TimeZone>(schedule: &Schedule, now: &DateTime<Z>) ->
     schedule.after(now).find(|next| next > now)
 }
 
-pub fn exec_scheduler(client: &reqwest::Client, app_state: &Arc<AppState>, cancel: &CancellationToken) {
+pub fn exec_scheduler(app_state: &Arc<AppState>, cancel: &CancellationToken) {
     let cfg = &app_state.app_config;
     let config = cfg.config.load();
     let schedules: Vec<ScheduleConfig> =
@@ -76,7 +78,6 @@ pub fn exec_scheduler(client: &reqwest::Client, app_state: &Arc<AppState>, cance
         // re-resolve against current sources at each execution.
         let schedule_target_names: Option<Vec<String>> = schedule.targets.clone();
         let app_state_clone = Arc::clone(app_state);
-        let http_client = client.clone();
         let cancel_token = cancel.clone();
         let plugin_task = schedule.plugin.clone().zip(schedule.task.clone());
 
@@ -94,15 +95,7 @@ pub fn exec_scheduler(client: &reqwest::Client, app_state: &Arc<AppState>, cance
             | ScheduleTaskType::ImdbRatingsUpdate
             | ScheduleTaskType::PluginTask => {
                 tokio::spawn(async move {
-                    start_scheduler(
-                        http_client,
-                        expression.as_str(),
-                        task_type,
-                        plugin_task,
-                        app_state_clone,
-                        cancel_token,
-                    )
-                    .await;
+                    start_scheduler(expression.as_str(), task_type, plugin_task, app_state_clone, cancel_token).await;
                 });
             }
         }
@@ -156,7 +149,6 @@ fn queue_scheduled_playlist_update(app_state: &Arc<AppState>, expression: &str, 
 }
 
 async fn start_scheduler(
-    client: reqwest::Client,
     expression: &str,
     task_type: ScheduleTaskType,
     plugin_task: Option<(String, String)>,
@@ -173,7 +165,7 @@ async fn start_scheduler(
                     match task_type {
                         ScheduleTaskType::PlaylistUpdate => unreachable!("handled by channel-based path"),
                         ScheduleTaskType::LibraryScan => {
-                            run_library_scan(&client, &app_state);
+                            run_library_scan(&app_state, expression);
                         }
                         ScheduleTaskType::GeoIpUpdate => {
                             run_geoip_update(&app_state, expression);
@@ -210,27 +202,54 @@ fn parse_schedule(expression: &str, task_type: ScheduleTaskType) -> Option<Sched
     }
 }
 
-fn run_library_scan(client: &reqwest::Client, app_state: &Arc<AppState>) {
-    let config = app_state.app_config.config.load();
-    if let Some(lib_config) = config.library.as_ref() {
-        if lib_config.enabled {
-            if let Some(permit) = app_state.playlist_updates.update_guard.try_library() {
-                let event_manager = Arc::clone(&app_state.event_manager);
-                spawn_library_scan(
-                    event_manager,
-                    lib_config.clone(),
-                    config.metadata_update.clone(),
-                    client.clone(),
-                    LibraryScanTaskOptions {
-                        force_rescan: false,
-                        message_prefix: "Scheduled ",
-                        storage_dir: config.storage_dir.clone(),
-                    },
-                    permit,
-                );
-            }
-        }
+fn run_library_scan(app_state: &Arc<AppState>, schedule: &str) {
+    if !app_state.app_config.config.load().library.as_ref().is_some_and(|library| library.enabled) {
+        return;
     }
+    let job = LibraryScanJob { force_rescan: false, message_prefix: "Scheduled ".to_string() };
+    // The scan reports its own outcome as a `LibraryScanProgress` event.
+    if let Err(rejection) = app_state.system_jobs.submit_library_scan(schedule_source(schedule), job) {
+        log::warn!("Scheduled library scan ({schedule}) was not queued: {}", rejection.message());
+    }
+}
+
+fn schedule_source(schedule: &str) -> JobSourceDto { JobSourceDto::with_id(JobSourceKind::Schedule, schedule) }
+
+/// Queues a maintenance job and reports a failed run as `ScheduledTaskFailed`.
+///
+/// Spawned, so the cron loop keeps its next fire while the job waits or runs.
+fn run_scheduled_maintenance_job(
+    app_state: &Arc<AppState>,
+    schedule: &str,
+    task: ScheduleTaskType,
+    lane: &'static str,
+    submit: impl FnOnce(&SystemJobs, JobSourceDto) -> Result<tuliprox_jobs::JobAccepted, tuliprox_jobs::JobRejection>,
+) {
+    let accepted = match submit(&app_state.system_jobs, schedule_source(schedule)) {
+        Ok(accepted) => accepted,
+        Err(rejection) => {
+            log::warn!("Scheduled {lane} ({schedule}) was not queued: {}", rejection.message());
+            return;
+        }
+    };
+    let completion = app_state.system_jobs.completion(lane, &accepted.id);
+    let app_state = Arc::clone(app_state);
+    let schedule = schedule.to_string();
+    tokio::spawn(async move {
+        let Some(job) = completion.await else {
+            return;
+        };
+        // A disabled feature or a run already in progress is not a failure:
+        // the task found nothing to do, which is what the config asked for.
+        let quiet = matches!(job_error_kind(&job), Some("disabled" | "already_running"));
+        if matches!(job.state, JobState::Failed) && !quiet {
+            let error = job.error.unwrap_or_else(|| "The job failed".to_string());
+            log::error!("Scheduled {lane} failed: {error}");
+            let _ = app_state.event_manager.send_event(EventMessage::ScheduledTaskFailed(
+                ScheduledTaskFailure::new(task, error).with_schedule(schedule),
+            ));
+        }
+    });
 }
 
 /// Spawned, not awaited: a task can run for minutes, and the cron loop must
@@ -245,41 +264,23 @@ fn run_scheduled_plugin_task(app_state: &Arc<AppState>, plugin: &str, task: &str
 }
 
 fn run_geoip_update(app_state: &Arc<AppState>, schedule: &str) {
-    let app_state = Arc::clone(app_state);
-    let schedule = schedule.to_string();
-    tokio::spawn(async move {
-        if let Err(err) = app_state.update_geoip_db().await {
-            // `Disabled` is not a failure - the task ran and found nothing to
-            // do, which is what the config asked for.
-            if !matches!(err, GeoIpUpdateError::Disabled) {
-                log::error!("Scheduled GeoIp update failed: {err}");
-                // The playlist update and the library scan both report their
-                // own outcomes. This one had no terminal event of its own, so
-                // an operator running on a stale database never found out.
-                let _ = app_state.event_manager.send_event(EventMessage::ScheduledTaskFailed(
-                    ScheduledTaskFailure::new(ScheduleTaskType::GeoIpUpdate, err.to_string()).with_schedule(schedule),
-                ));
-            }
-        }
-    });
+    run_scheduled_maintenance_job(
+        app_state,
+        schedule,
+        ScheduleTaskType::GeoIpUpdate,
+        JOB_LANE_GEOIP_UPDATE,
+        SystemJobs::submit_geoip_update,
+    );
 }
 
 fn run_imdb_ratings_update(app_state: &Arc<AppState>, schedule: &str) {
-    let app_state = Arc::clone(app_state);
-    let schedule = schedule.to_string();
-    tokio::spawn(async move {
-        if let Err(err) = app_state.update_imdb_ratings().await {
-            // `Disabled` and `AlreadyRunning` are not failures - the task found
-            // nothing to do or coalesced into a concurrent run.
-            if !matches!(err, ImdbUpdateError::Disabled | ImdbUpdateError::AlreadyRunning) {
-                log::error!("Scheduled IMDb ratings update failed: {err}");
-                let _ = app_state.event_manager.send_event(EventMessage::ScheduledTaskFailed(
-                    ScheduledTaskFailure::new(ScheduleTaskType::ImdbRatingsUpdate, err.to_string())
-                        .with_schedule(schedule),
-                ));
-            }
-        }
-    });
+    run_scheduled_maintenance_job(
+        app_state,
+        schedule,
+        ScheduleTaskType::ImdbRatingsUpdate,
+        JOB_LANE_IMDB_RATINGS_UPDATE,
+        SystemJobs::submit_imdb_update,
+    );
 }
 
 pub fn get_process_targets(

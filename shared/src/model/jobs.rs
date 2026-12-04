@@ -1,6 +1,7 @@
 //! Wire types of the background job queue.
 //!
-//! A *lane* is one named queue (`playlist_update` today). Every lane reports the
+//! A *lane* is one named queue: `playlist_update`, `library_scan`,
+//! `geoip_update` and `imdb_ratings_update`. Every lane reports the
 //! same shapes, so the Web UI, the REST API, MCP and plugins read any lane the
 //! same way: [`JobDto`] for one job, [`JobLaneDto`] for a lane's queue, running
 //! jobs, history and metrics, and [`JobEventDto`] for a change pushed over the
@@ -11,6 +12,16 @@ use serde::{Deserialize, Serialize};
 
 /// Name of the playlist update lane.
 pub const JOB_LANE_PLAYLIST_UPDATE: &str = "playlist_update";
+/// Name of the local library scan lane.
+pub const JOB_LANE_LIBRARY_SCAN: &str = "library_scan";
+/// Name of the `GeoIp` database update lane.
+pub const JOB_LANE_GEOIP_UPDATE: &str = "geoip_update";
+/// Name of the `IMDb` ratings update lane.
+pub const JOB_LANE_IMDB_RATINGS_UPDATE: &str = "imdb_ratings_update";
+
+/// Every lane, in the order the API and the Web UI list them.
+pub const JOB_LANES: [&str; 4] =
+    [JOB_LANE_PLAYLIST_UPDATE, JOB_LANE_LIBRARY_SCAN, JOB_LANE_GEOIP_UPDATE, JOB_LANE_IMDB_RATINGS_UPDATE];
 
 /// The permission that lets a caller see a lane's jobs.
 ///
@@ -21,6 +32,7 @@ pub const JOB_LANE_PLAYLIST_UPDATE: &str = "playlist_update";
 pub fn job_lane_read_permission(lane: &str) -> Permission {
     match lane {
         JOB_LANE_PLAYLIST_UPDATE => Permission::PlaylistRead,
+        JOB_LANE_LIBRARY_SCAN => Permission::LibraryRead,
         _ => Permission::SystemRead,
     }
 }
@@ -30,6 +42,7 @@ pub fn job_lane_read_permission(lane: &str) -> Permission {
 pub fn job_lane_write_permission(lane: &str) -> Permission {
     match lane {
         JOB_LANE_PLAYLIST_UPDATE => Permission::PlaylistWrite,
+        JOB_LANE_LIBRARY_SCAN => Permission::LibraryWrite,
         _ => Permission::SystemWrite,
     }
 }
@@ -181,6 +194,10 @@ pub struct JobDto {
     /// A running job was asked to stop and has not stopped yet.
     #[serde(default)]
     pub cancel_requested: bool,
+    /// Whether the job can still be cancelled. A waiting job always can; some
+    /// running jobs (a library scan, a database download) cannot be stopped midway.
+    #[serde(default = "default_true")]
+    pub cancellable: bool,
     /// Identical requests folded into this job while it waited.
     #[serde(default)]
     pub merged_requests: u32,
@@ -189,7 +206,12 @@ pub struct JobDto {
     pub progress: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// What the job produced, in the executor's own shape (scan counts, rows loaded).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<serde_json::Value>,
 }
+
+const fn default_true() -> bool { true }
 
 /// Count, mean, 95th percentile and maximum of a duration, in milliseconds.
 ///
@@ -414,10 +436,35 @@ impl JobLaneConfigDto {
 pub struct JobsConfigDto {
     #[serde(default, skip_serializing_if = "JobLaneConfigDto::is_default")]
     pub playlist_update: JobLaneConfigDto,
+    #[serde(default, skip_serializing_if = "JobLaneConfigDto::is_default")]
+    pub library_scan: JobLaneConfigDto,
+    #[serde(default, skip_serializing_if = "JobLaneConfigDto::is_default")]
+    pub geoip_update: JobLaneConfigDto,
+    #[serde(default, skip_serializing_if = "JobLaneConfigDto::is_default")]
+    pub imdb_ratings_update: JobLaneConfigDto,
 }
 
 impl JobsConfigDto {
-    pub fn validate(&self) -> Result<(), String> { self.playlist_update.validate(JOB_LANE_PLAYLIST_UPDATE) }
+    /// Every lane's settings with its name, in [`JOB_LANES`] order.
+    #[must_use]
+    pub fn lanes(&self) -> [(&'static str, &JobLaneConfigDto); 4] {
+        [
+            (JOB_LANE_PLAYLIST_UPDATE, &self.playlist_update),
+            (JOB_LANE_LIBRARY_SCAN, &self.library_scan),
+            (JOB_LANE_GEOIP_UPDATE, &self.geoip_update),
+            (JOB_LANE_IMDB_RATINGS_UPDATE, &self.imdb_ratings_update),
+        ]
+    }
+
+    /// The settings of the named lane.
+    #[must_use]
+    pub fn lane(&self, name: &str) -> Option<&JobLaneConfigDto> {
+        self.lanes().into_iter().find(|(lane, _)| *lane == name).map(|(_, config)| config)
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        self.lanes().into_iter().try_for_each(|(lane, config)| config.validate(lane))
+    }
 
     #[must_use]
     pub fn is_default(&self) -> bool { *self == Self::default() }
@@ -452,6 +499,18 @@ mod tests {
         assert!(lane(|c| c.history_size = MAX_JOB_HISTORY_SIZE + 1).is_err());
         assert!(lane(|c| c.per_source_limit = 17).is_err());
         assert!(lane(|c| c.history_size = 0).is_ok());
+    }
+
+    #[test]
+    fn every_lane_is_listed_with_its_settings() {
+        let config = JobsConfigDto::default();
+        let names: Vec<&str> = config.lanes().into_iter().map(|(name, _)| name).collect();
+        assert_eq!(names, JOB_LANES);
+        assert!(config.lane(JOB_LANE_LIBRARY_SCAN).is_some());
+        assert!(config.lane("nope").is_none());
+        let mut bad = JobsConfigDto::default();
+        bad.imdb_ratings_update.queue_size = 0;
+        assert!(bad.validate().unwrap_err().contains("imdb_ratings_update"));
     }
 
     #[test]

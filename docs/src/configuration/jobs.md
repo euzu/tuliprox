@@ -2,8 +2,16 @@
 
 Long-running background work goes through a job queue. Each kind of work has
 its own **lane**: a queue with its own size, parallel limit, history and
-metrics. Today there is one lane, `playlist_update`. Every playlist update goes
-through it, whoever starts it:
+metrics.
+
+| Lane                  | Work                                  | Read / change permission         |
+|:----------------------|:--------------------------------------|:---------------------------------|
+| `playlist_update`     | Playlist updates                      | `playlist.read` / `playlist.write` |
+| `library_scan`        | Local library scans                   | `library.read` / `library.write` |
+| `geoip_update`        | GeoIP database downloads              | `system.read` / `system.write`   |
+| `imdb_ratings_update` | IMDb ratings downloads                | `system.read` / `system.write`   |
+
+Every playlist update goes through `playlist_update`, whoever starts it:
 
 | Source             | Started by                                                    | Default priority |
 |:-------------------|:--------------------------------------------------------------|:-----------------|
@@ -16,7 +24,13 @@ through it, whoever starts it:
 | `boot`             | `update_on_boot`                                              | low              |
 | `metadata_trigger` | Background metadata resolution finishing for a target's input | low              |
 
+Library scans, GeoIP and IMDb downloads come from their schedules, the Web UI
+and REST API, MCP, and startup (an IMDb download when the ratings table is
+missing or its URL changed).
+
 ## Configuration
+
+Every lane takes the same keys. A lane left out takes the defaults.
 
 ```yaml
 jobs:
@@ -27,6 +41,9 @@ jobs:
     pending_ttl_secs: 0   # drop a job that waited this long; 0 = never
     per_source_limit: 0   # waiting jobs one source may hold; 0 = no limit
     persist_pending: false # keep waiting jobs across a restart
+  library_scan: {}
+  geoip_update: {}
+  imdb_ratings_update: {}
 ```
 
 | Key                | Type | Default | Range     | Description |
@@ -41,6 +58,27 @@ jobs:
 The block can also be edited in the Web UI under **Config → Jobs**. Changes
 apply at once: raising `max_parallel` starts waiting jobs straight away, and
 lowering `queue_size` refuses new requests but drops nothing already waiting.
+
+### The maintenance lanes
+
+`library_scan`, `geoip_update` and `imdb_ratings_update` each write one
+database, so each runs one job at a time whatever `max_parallel` says. A
+request while an identical one is still waiting is folded into it, so repeated
+clicks or overlapping schedules queue one run. These jobs cannot be stopped
+once they run - a scan or a download stopped midway would leave its store half
+written - so `cancellable` is `false` for a running one and cancelling it
+answers `409`. A waiting one can always be cancelled.
+
+A library scan holds the library gate while it runs, so a playlist update's
+library rescan skips rather than overlaps it.
+
+What a finished job produced is in its `result`: the scan counts of a library
+scan, `{"rows": n}` for an IMDb update, and `{"error_kind": ...}` for a failed
+maintenance job.
+
+`POST /api/v1/library/scan` answers `202` with the job's `job_id`. The GeoIP and
+IMDb update endpoints queue their job and answer when it finished, with the
+same status codes as before.
 
 ### Running updates in parallel
 
@@ -80,9 +118,10 @@ starts, so it survives such a change.
 
 ## REST API
 
-All paths are under `{web_ui_path}/api/v1`. Reading a lane needs the lane's
-read permission (`playlist.read` for `playlist_update`); cancelling and
-reordering need its write permission (`playlist.write`).
+All paths are under `{web_ui_path}/api/v1`. The routes need a login; reading a
+lane then needs the lane's read permission and cancelling or reordering its
+write permission (see the table above). A lane you may not read answers `404`
+and is left out of `GET /jobs`.
 
 | Method   | Path                          | Answer |
 |:---------|:------------------------------|:-------|
@@ -90,7 +129,7 @@ reordering need its write permission (`playlist.write`).
 | `GET`    | `/jobs/metrics`               | Only the metrics of each lane. |
 | `GET`    | `/jobs/{lane}`                | One lane. `404` for an unknown lane. |
 | `GET`    | `/jobs/{lane}/{id}`           | One job, waiting, running or in the history. |
-| `DELETE` | `/jobs/{lane}/{id}`           | Cancel. A waiting job comes back `cancelled`; a running one comes back with `cancel_requested: true` and finishes later. `409` if it already finished. |
+| `DELETE` | `/jobs/{lane}/{id}`           | Cancel. A waiting job comes back `cancelled`; a running one comes back with `cancel_requested: true` and finishes later. `409` if it already finished or cannot be stopped while running. |
 | `POST`   | `/jobs/{lane}/{id}/promote`   | Move a waiting job to the front. `409` if it is not waiting. |
 
 `POST /api/v1/playlist/update` answers `202` with the run id, which is also the
@@ -127,6 +166,6 @@ Each lane reports, since the process started:
 Every change to a job is published as `job.changed`. Its payload is
 `{ "change": ..., "job": { ... } }`, where `change` is one of `queued`,
 `merged`, `promoted`, `started`, `progress`, `cancel_requested` or `finished`.
-The Web UI receives it over the websocket, and plugins can subscribe to it like
-any other event. It is not a notification: a playlist update already notifies
+The Web UI receives it over the websocket - a session only gets the jobs of
+lanes it may read - and plugins can subscribe to it like any other event. It is not a notification: a playlist update already notifies
 `playlist.update` itself.

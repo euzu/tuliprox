@@ -561,6 +561,7 @@ mod tests {
 
         let parallel = shared::model::JobsConfigDto {
             playlist_update: shared::model::JobLaneConfigDto { max_parallel: 2, ..Default::default() },
+            ..Default::default()
         };
         let mut form_state = crate::app::components::setup::SetupConfigFormState::default();
         form_state.update_form(ConfigForm::Jobs(true, parallel.clone()));

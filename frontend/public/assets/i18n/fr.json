@@ -582,9 +582,9 @@
       "URL_IPV6": "URL dédiée pour récupérer l'adresse IPv6 publique actuelle."
     },
     "JOB_LANE_CONFIG": {
-      "QUEUE_SIZE": "Nombre de mises à jour de playlist pouvant attendre en même temps (1–1024, par défaut 16). Une demande supplémentaire est refusée (« file pleine ») jusqu'à ce qu'une place se libère.",
+      "QUEUE_SIZE": "Nombre de tâches pouvant attendre en même temps dans cette file (1–1024, par défaut 16). Une demande supplémentaire est refusée (« file pleine ») jusqu'à ce qu'une place se libère.",
       "HISTORY_SIZE": "Nombre de tâches terminées conservées pour l'historique et le point d'accès de statut (0–1000, par défaut 30).",
-      "MAX_PARALLEL": "Nombre de mises à jour de playlist pouvant s'exécuter en même temps (1–16, par défaut 1). Les tâches qui partagent une cible ou une entrée s'exécutent toujours l'une après l'autre. Une valeur supérieure à 1 exécute en parallèle les mises à jour de cibles indépendantes, ce qui demande plus de mémoire, de CPU et de connexions au fournisseur.",
+      "MAX_PARALLEL": "Nombre de tâches de cette file pouvant s'exécuter en même temps (1–16, par défaut 1). Les mises à jour de playlist qui partagent une cible ou une entrée s'exécutent toujours l'une après l'autre ; une valeur supérieure à 1 exécute en parallèle les mises à jour de cibles indépendantes, ce qui demande plus de mémoire, de CPU et de connexions au fournisseur. Les files d'analyse de la bibliothèque, GeoIP et IMDb exécutent toujours une seule tâche à la fois, quelle que soit la valeur.",
       "PENDING_TTL_SECS": "Abandonne une tâche en attente qui n'a pas démarré après ce nombre de secondes. 0 la garde jusqu'à son exécution.",
       "PER_SOURCE_LIMIT": "Nombre de tâches en attente qu'une même source (un plugin, un utilisateur, une planification) peut avoir à la fois, pour qu'une source très active ne remplisse pas la file. 0 signifie aucune limite ; la valeur ne doit pas dépasser la taille de la file.",
       "PERSIST_PENDING": "Enregistre les tâches en attente sur le disque afin qu'elles soient remises en file après un redémarrage."
@@ -2474,6 +2474,7 @@
     "FAILOVER_GROUPS_ALLOW_PROVIDER_GRACE": "Autoriser la période de grâce du fournisseur",
     "FAILOVER_GROUPS_CONFIG": "Groupes de basculement",
     "JOBS_CONFIG": "Tâches",
+    "JOBS": "Tâches",
     "FAILOVER_GROUPS_GLOBAL": "Global",
     "FAILOVER_GROUPS_MATCH_AS_ASCII": "Comparer en ASCII",
     "FAILOVER_GROUPS_STRIP_REGEX": "Retirer du nom (regex)",
@@ -3431,8 +3432,13 @@
     "duplicate_group_name": "Nom de groupe en double"
   },
   "JOBS": {
+    "LANE": {
+      "PLAYLIST_UPDATE": "Mises à jour de playlist",
+      "LIBRARY_SCAN": "Analyses de la bibliothèque",
+      "GEOIP_UPDATE": "Mises à jour GeoIP",
+      "IMDB_RATINGS_UPDATE": "Mises à jour des notes IMDb"
+    },
     "CONFIG": {
-      "PLAYLIST_UPDATE_QUEUE": "File des mises à jour de playlist",
       "QUEUE_SIZE": "Taille de la file",
       "HISTORY_SIZE": "Taille de l'historique",
       "MAX_PARALLEL": "Tâches parallèles max.",
@@ -3442,10 +3448,10 @@
       "NEVER": "Jamais",
       "NO_LIMIT": "Aucune limite",
       "MAX_PARALLEL_INFO": "Les tâches qui partagent une cible ou une entrée s'exécutent toujours l'une après l'autre. Une valeur supérieure à 1 permet aux mises à jour de cibles indépendantes de s'exécuter en parallèle.",
+      "SERIAL_LANE_INFO": "Cette file exécute toujours une seule tâche à la fois : toutes ses tâches travaillent sur la même base de données, donc « Tâches parallèles max. » n'a ici aucun effet.",
       "ZERO_VALUES_INFO": "0 désactive l'expiration des tâches en attente et la limite par source."
     },
     "QUEUE": {
-      "PLAYLIST_UPDATE_TITLE": "File des mises à jour",
       "COUNTS": "{queued} / {queue_size} en attente, {running} / {max_parallel} en cours",
       "RUNNING": "En cours",
       "QUEUED": "En attente",
@@ -3456,6 +3462,7 @@
       "CANCEL": "Annuler",
       "MOVE_TO_FRONT": "Passer en tête",
       "STOPPING": "Arrêt en cours…",
+      "NOT_CANCELLABLE": "S'exécute jusqu'au bout",
       "SOURCE": "Source",
       "STARTED": "Démarrée",
       "ELAPSED": "Écoulé",
@@ -3466,7 +3473,7 @@
       "FINISHED": "Terminée",
       "WAIT": "Attente",
       "RUN": "Exécution",
-      "LOAD_FAILED": "La file des mises à jour n'a pas pu être chargée.",
+      "LOAD_FAILED": "La file des tâches n'a pas pu être chargée.",
       "CANCEL_RUNNING_CONFIRM": "Arrêter la tâche en cours « {summary} » ?",
       "CANCEL_REQUESTED": "Arrêt demandé. La tâche va s'arrêter sous peu.",
       "CANCELLED": "Tâche annulée.",
@@ -3483,6 +3490,18 @@
       "FAILED": "Échouée",
       "CANCELLED": "Annulée",
       "EXPIRED": "Expirée"
+    },
+    "RESULT": {
+      "LIBRARY_SCAN": "{scanned} fichiers analysés : {added} ajoutés, {updated} mis à jour, {removed} supprimés",
+      "LIBRARY_SCAN_ERRORS": "{errors} erreurs",
+      "IMDB_ROWS": "{rows} notes chargées",
+      "ERROR_KIND": {
+        "DISABLED": "La fonction est désactivée.",
+        "DOWNLOAD_FAILED": "Le téléchargement a échoué.",
+        "ALREADY_RUNNING": "Une autre mise à jour était déjà en cours.",
+        "SCAN_FAILED": "L'analyse a échoué.",
+        "FAILED": "La tâche a échoué."
+      }
     },
     "PRIORITY": {
       "LOW": "Basse",
@@ -3503,12 +3522,10 @@
     "REJECTED": {
       "QUEUE_FULL": "File pleine ({queued}/{queue_size}).",
       "SOURCE_LIMIT": "Cette source a déjà atteint son maximum de tâches en attente ({queued}/{queue_size} en file).",
-      "CLOSED": "La file des mises à jour est en cours d'arrêt.",
+      "CLOSED": "La file des tâches est en cours d'arrêt.",
       "RETRY_IN": "Réessayez dans ~{secs} s."
     },
     "METRICS": {
-      "TITLE": "File des tâches",
-      "PLAYLIST_UPDATE_TITLE": "File des mises à jour",
       "HEADLINE": "{queued} en attente · {running} en cours",
       "QUEUED": "En attente",
       "RUNNING": "En cours",
@@ -3524,6 +3541,9 @@
       "EXPIRED": "Expirées",
       "CANCELLED": "Annulées",
       "LAST_SUCCESS": "Dernière réussite"
+    },
+    "VIEW": {
+      "NO_LANES": "Ce compte ne peut voir aucune file de tâches."
     }
   }
 }

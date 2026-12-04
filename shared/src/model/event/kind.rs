@@ -217,9 +217,9 @@ impl EventKind {
             // The failover files back the failover group editor, which is a playlist view.
             Self::FailoverOverridesChanged => Permission::PlaylistRead,
             Self::PluginImportProgress => Permission::SystemWrite,
-            // The only lane today is the playlist update queue, and its jobs are
-            // a view of the playlist page; see `job_lane_read_permission`.
-            Self::JobChanged => Permission::PlaylistRead,
+            // The real check is per lane (`EventMessage::required_permission`);
+            // the kind alone answers with the system-wide read.
+            Self::JobChanged => Permission::SystemRead,
         }
     }
 

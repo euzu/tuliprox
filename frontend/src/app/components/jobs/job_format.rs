@@ -1,6 +1,78 @@
 //! Words, colours and numbers of the job queue views, kept free of Yew so they can be tested.
 
-use shared::model::{JobPriority, JobRejectReason, JobRejectedDto, JobSourceDto, JobSourceKind, JobState};
+use shared::model::{
+    JobDto, JobPriority, JobRejectReason, JobRejectedDto, JobSourceDto, JobSourceKind, JobState, JOB_LANE_GEOIP_UPDATE,
+    JOB_LANE_IMDB_RATINGS_UPDATE, JOB_LANE_LIBRARY_SCAN, JOB_LANE_PLAYLIST_UPDATE,
+};
+
+/// The i18n key of a lane's name; `None` for a lane this Web UI does not know.
+pub fn job_lane_title_key(lane: &str) -> Option<&'static str> {
+    match lane {
+        JOB_LANE_PLAYLIST_UPDATE => Some("JOBS.LANE.PLAYLIST_UPDATE"),
+        JOB_LANE_LIBRARY_SCAN => Some("JOBS.LANE.LIBRARY_SCAN"),
+        JOB_LANE_GEOIP_UPDATE => Some("JOBS.LANE.GEOIP_UPDATE"),
+        JOB_LANE_IMDB_RATINGS_UPDATE => Some("JOBS.LANE.IMDB_RATINGS_UPDATE"),
+        _ => None,
+    }
+}
+
+/// A lane's name in the reader's language; an unknown lane keeps its wire name.
+pub fn job_lane_title(translate: impl Fn(&str) -> String, lane: &str) -> String {
+    job_lane_title_key(lane).map_or_else(|| lane.to_string(), translate)
+}
+
+/// Whether a lane runs one job at a time whatever `max_parallel` says: each maintenance job
+/// works on one database, so a second one beside it would only wait for the first.
+pub fn job_lane_is_serial(lane: &str) -> bool {
+    matches!(lane, JOB_LANE_LIBRARY_SCAN | JOB_LANE_GEOIP_UPDATE | JOB_LANE_IMDB_RATINGS_UPDATE)
+}
+
+/// Whether the Web UI should offer Cancel for a job: it has not finished, the server says it
+/// can still be stopped, and nobody has asked it to stop yet.
+pub fn job_offers_cancel(job: &JobDto) -> bool { job.cancellable && !job.cancel_requested && !job.state.is_terminal() }
+
+/// The i18n key of why a maintenance job failed (`{"error_kind": ...}` in its result).
+fn job_error_kind_key(kind: &str) -> &'static str {
+    match kind {
+        "disabled" => "JOBS.RESULT.ERROR_KIND.DISABLED",
+        "download_failed" => "JOBS.RESULT.ERROR_KIND.DOWNLOAD_FAILED",
+        "already_running" => "JOBS.RESULT.ERROR_KIND.ALREADY_RUNNING",
+        "scan_failed" => "JOBS.RESULT.ERROR_KIND.SCAN_FAILED",
+        _ => "JOBS.RESULT.ERROR_KIND.FAILED",
+    }
+}
+
+/// What a finished job produced, in a line: the counts of a library scan, the rows of an
+/// `IMDb` update, or why a maintenance job failed. `None` when the job has no result, or
+/// none a person would read.
+pub fn job_result_summary(translate: impl Fn(&str) -> String, job: &JobDto) -> Option<String> {
+    let result = job.result.as_ref()?;
+    if let Some(kind) = result.get("error_kind").and_then(serde_json::Value::as_str) {
+        return Some(translate(job_error_kind_key(kind)));
+    }
+    let count = |name: &str| result.get(name).and_then(serde_json::Value::as_u64);
+    match job.lane.as_str() {
+        JOB_LANE_LIBRARY_SCAN => {
+            let scanned = count("files_scanned")?;
+            let summary = translate("JOBS.RESULT.LIBRARY_SCAN")
+                .replace("{scanned}", &scanned.to_string())
+                .replace("{added}", &count("files_added").unwrap_or(0).to_string())
+                .replace("{updated}", &count("files_updated").unwrap_or(0).to_string())
+                .replace("{removed}", &count("files_removed").unwrap_or(0).to_string());
+            Some(match count("errors").filter(|errors| *errors > 0) {
+                Some(errors) => format!(
+                    "{summary} \u{b7} {}",
+                    translate("JOBS.RESULT.LIBRARY_SCAN_ERRORS").replace("{errors}", &errors.to_string())
+                ),
+                None => summary,
+            })
+        }
+        JOB_LANE_IMDB_RATINGS_UPDATE => {
+            count("rows").map(|rows| translate("JOBS.RESULT.IMDB_ROWS").replace("{rows}", &rows.to_string()))
+        }
+        _ => None,
+    }
+}
 
 /// The i18n key of a job state.
 pub const fn job_state_key(state: JobState) -> &'static str {
@@ -124,8 +196,109 @@ mod tests {
             "JOBS.REJECTED.SOURCE_LIMIT" => "Source limit ({queued}/{queue_size}).".to_string(),
             "JOBS.REJECTED.CLOSED" => "Closing.".to_string(),
             "JOBS.REJECTED.RETRY_IN" => "Retry in ~{secs} s.".to_string(),
+            "JOBS.RESULT.LIBRARY_SCAN" => "{scanned} scanned, +{added} ~{updated} -{removed}".to_string(),
+            "JOBS.RESULT.LIBRARY_SCAN_ERRORS" => "{errors} errors".to_string(),
+            "JOBS.RESULT.IMDB_ROWS" => "{rows} rows".to_string(),
             other => other.to_string(),
         }
+    }
+
+    fn job(lane: &str, state: JobState, result: Option<serde_json::Value>) -> JobDto {
+        JobDto {
+            id: "job-1".to_string(),
+            lane: lane.to_string(),
+            state,
+            source: JobSourceDto::new(JobSourceKind::Api),
+            priority: JobPriority::High,
+            summary: "work".to_string(),
+            resources: Vec::new(),
+            exclusive: false,
+            position: None,
+            queued_at: 0,
+            started_at: None,
+            finished_at: None,
+            expires_at: None,
+            wait_ms: None,
+            run_ms: None,
+            cancel_requested: false,
+            cancellable: true,
+            merged_requests: 0,
+            progress: None,
+            error: None,
+            result,
+        }
+    }
+
+    #[test]
+    fn every_lane_has_a_title_and_unknown_lanes_keep_their_name() {
+        for lane in shared::model::JOB_LANES {
+            assert!(job_lane_title_key(lane).is_some_and(|key| key.starts_with("JOBS.LANE.")), "{lane}");
+        }
+        assert_eq!(job_lane_title(keys, JOB_LANE_LIBRARY_SCAN), "JOBS.LANE.LIBRARY_SCAN");
+        assert_eq!(job_lane_title(keys, "epg_refresh"), "epg_refresh");
+    }
+
+    #[test]
+    fn only_the_maintenance_lanes_run_one_job_at_a_time() {
+        assert!(!job_lane_is_serial(JOB_LANE_PLAYLIST_UPDATE));
+        assert!(job_lane_is_serial(JOB_LANE_LIBRARY_SCAN));
+        assert!(job_lane_is_serial(JOB_LANE_GEOIP_UPDATE));
+        assert!(job_lane_is_serial(JOB_LANE_IMDB_RATINGS_UPDATE));
+        assert!(!job_lane_is_serial("epg_refresh"));
+    }
+
+    #[test]
+    fn cancel_is_offered_only_for_unfinished_cancellable_jobs_not_already_stopping() {
+        assert!(job_offers_cancel(&job(JOB_LANE_LIBRARY_SCAN, JobState::Queued, None)));
+        assert!(job_offers_cancel(&job(JOB_LANE_PLAYLIST_UPDATE, JobState::Running, None)));
+
+        let scan = JobDto { cancellable: false, ..job(JOB_LANE_LIBRARY_SCAN, JobState::Running, None) };
+        assert!(!job_offers_cancel(&scan), "a running scan cannot be stopped midway");
+
+        let stopping = JobDto { cancel_requested: true, ..job(JOB_LANE_PLAYLIST_UPDATE, JobState::Running, None) };
+        assert!(!job_offers_cancel(&stopping));
+        assert!(!job_offers_cancel(&job(JOB_LANE_PLAYLIST_UPDATE, JobState::Succeeded, None)));
+    }
+
+    #[test]
+    fn a_library_scan_result_reads_as_file_counts() {
+        let result = serde_json::json!({
+            "files_scanned": 120, "groups_scanned": 4, "files_added": 3,
+            "files_updated": 2, "files_removed": 1, "errors": 0
+        });
+        let scan = job(JOB_LANE_LIBRARY_SCAN, JobState::Succeeded, Some(result));
+        assert_eq!(job_result_summary(keys, &scan).as_deref(), Some("120 scanned, +3 ~2 -1"));
+
+        let result = serde_json::json!({ "files_scanned": 9, "files_added": 0, "errors": 2 });
+        let scan = job(JOB_LANE_LIBRARY_SCAN, JobState::Partial, Some(result));
+        assert_eq!(job_result_summary(keys, &scan).as_deref(), Some("9 scanned, +0 ~0 -0 \u{b7} 2 errors"));
+    }
+
+    #[test]
+    fn an_imdb_result_reads_as_rows_and_a_failure_as_its_kind() {
+        let imdb = job(JOB_LANE_IMDB_RATINGS_UPDATE, JobState::Succeeded, Some(serde_json::json!({ "rows": 1_500 })));
+        assert_eq!(job_result_summary(keys, &imdb).as_deref(), Some("1500 rows"));
+
+        for (kind, key) in [
+            ("disabled", "JOBS.RESULT.ERROR_KIND.DISABLED"),
+            ("download_failed", "JOBS.RESULT.ERROR_KIND.DOWNLOAD_FAILED"),
+            ("already_running", "JOBS.RESULT.ERROR_KIND.ALREADY_RUNNING"),
+            ("scan_failed", "JOBS.RESULT.ERROR_KIND.SCAN_FAILED"),
+            ("failed", "JOBS.RESULT.ERROR_KIND.FAILED"),
+            ("something_new", "JOBS.RESULT.ERROR_KIND.FAILED"),
+        ] {
+            let failed = job(JOB_LANE_GEOIP_UPDATE, JobState::Failed, Some(serde_json::json!({ "error_kind": kind })));
+            assert_eq!(job_result_summary(keys, &failed).as_deref(), Some(key), "{kind}");
+        }
+    }
+
+    #[test]
+    fn a_job_without_a_readable_result_has_no_summary() {
+        assert_eq!(job_result_summary(keys, &job(JOB_LANE_GEOIP_UPDATE, JobState::Succeeded, None)), None);
+        let playlist = job(JOB_LANE_PLAYLIST_UPDATE, JobState::Succeeded, Some(serde_json::json!({ "rows": 3 })));
+        assert_eq!(job_result_summary(keys, &playlist), None);
+        let odd = job(JOB_LANE_LIBRARY_SCAN, JobState::Succeeded, Some(serde_json::json!({ "files": 3 })));
+        assert_eq!(job_result_summary(keys, &odd), None);
     }
 
     fn rejected(reason: JobRejectReason, retry_after_secs: Option<u64>) -> JobRejectedDto {
@@ -223,9 +396,22 @@ mod tests {
             "JOBS.REJECTED.CLOSED",
             "JOBS.REJECTED.RETRY_IN",
             "LABEL.JOBS_CONFIG",
+            "LABEL.JOBS",
             "EXPLANATION.JOB_LANE_CONFIG.MAX_PARALLEL",
             "JOBS.CONFIG.MAX_PARALLEL_INFO",
+            "JOBS.CONFIG.SERIAL_LANE_INFO",
+            "JOBS.QUEUE.NOT_CANCELLABLE",
+            "JOBS.VIEW.NO_LANES",
+            "JOBS.RESULT.LIBRARY_SCAN",
+            "JOBS.RESULT.LIBRARY_SCAN_ERRORS",
+            "JOBS.RESULT.IMDB_ROWS",
         ]);
+        keys.extend(shared::model::JOB_LANES.into_iter().filter_map(job_lane_title_key));
+        keys.extend(
+            ["disabled", "download_failed", "already_running", "scan_failed", "failed"]
+                .into_iter()
+                .map(job_error_kind_key),
+        );
 
         for (locale, source) in locales {
             let translations: serde_json::Value = serde_json::from_str(source)?;

@@ -1,7 +1,6 @@
 use axum::{
-    http::{header::RETRY_AFTER, HeaderValue, StatusCode},
+    http::StatusCode,
     response::{IntoResponse, Response},
-    Json,
 };
 use shared::model::{JobRejectReason, JOB_LANE_PLAYLIST_UPDATE};
 use tuliprox_jobs::JobRejection;
@@ -33,18 +32,7 @@ impl ManualUpdateEnqueueError {
     pub(in crate::api) fn into_response(self) -> Response {
         match self {
             Self::Rejected(rejection) => {
-                let status = match rejection.reason {
-                    JobRejectReason::SourceLimit => StatusCode::TOO_MANY_REQUESTS,
-                    JobRejectReason::QueueFull | JobRejectReason::Closed => StatusCode::CONFLICT,
-                };
-                let dto = rejection.to_dto(JOB_LANE_PLAYLIST_UPDATE);
-                let mut response = (status, Json(&dto)).into_response();
-                if let Some(secs) = dto.retry_after_secs {
-                    if let Ok(value) = HeaderValue::from_str(&secs.to_string()) {
-                        response.headers_mut().insert(RETRY_AFTER, value);
-                    }
-                }
-                response
+                crate::api::endpoints::jobs_api::job_rejection_response(JOB_LANE_PLAYLIST_UPDATE, &rejection)
             }
             Self::Unavailable => StatusCode::SERVICE_UNAVAILABLE.into_response(),
         }

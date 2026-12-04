@@ -38,6 +38,16 @@ impl UpdateGuard {
     /// Whether a playlist update - or exclusive work - currently holds the gate.
     pub fn is_playlist_update_running(&self) -> bool { self.playlist.try_write().is_err() }
 
+    /// Waits for the library gate. A library scan job holds it while it runs, so a
+    /// playlist update's library rescan (which only tries) skips rather than overlaps.
+    pub async fn acquire_library_lock(&self) -> Option<UpdateGuardPermit> {
+        Arc::clone(&self.library)
+            .acquire_owned()
+            .await
+            .ok()
+            .map(|permit| UpdateGuardPermit::from(Permit::Library(permit)))
+    }
+
     pub fn try_library(&self) -> Option<UpdateGuardPermit> {
         Arc::clone(&self.library)
             .try_acquire_owned()

@@ -582,9 +582,9 @@
       "URL_IPV6": "Dedicated URL to fetch the current public IPv6 address."
     },
     "JOB_LANE_CONFIG": {
-      "QUEUE_SIZE": "Wie viele Playlist-Updates gleichzeitig warten dürfen (1–1024, Standard 16). Eine weitere Anfrage wird als „Warteschlange voll“ abgelehnt, bis ein Platz frei wird.",
+      "QUEUE_SIZE": "Wie viele Jobs in dieser Warteschlange gleichzeitig warten dürfen (1–1024, Standard 16). Eine weitere Anfrage wird als „Warteschlange voll“ abgelehnt, bis ein Platz frei wird.",
       "HISTORY_SIZE": "Wie viele abgeschlossene Jobs für den Verlauf und den Status-Endpunkt aufbewahrt werden (0–1000, Standard 30).",
-      "MAX_PARALLEL": "Wie viele Playlist-Updates gleichzeitig laufen dürfen (1–16, Standard 1). Jobs, die sich ein Target oder einen Input teilen, laufen weiterhin nacheinander. Werte über 1 führen Updates unabhängiger Targets parallel aus; das braucht mehr Speicher, CPU und Provider-Verbindungen.",
+      "MAX_PARALLEL": "Wie viele Jobs dieser Warteschlange gleichzeitig laufen dürfen (1–16, Standard 1). Playlist-Updates, die sich ein Target oder einen Input teilen, laufen weiterhin nacheinander; Werte über 1 führen Updates unabhängiger Targets parallel aus, das braucht mehr Speicher, CPU und Provider-Verbindungen. Bibliotheks-Scan, GeoIP und IMDb führen unabhängig vom Wert immer nur einen Job gleichzeitig aus.",
       "PENDING_TTL_SECS": "Verwirft einen wartenden Job, der nach so vielen Sekunden noch nicht gestartet ist. 0 behält ihn, bis er läuft.",
       "PER_SOURCE_LIMIT": "Wie viele wartende Jobs eine einzelne Quelle (ein Plugin, ein Benutzer, ein Zeitplan) gleichzeitig haben darf, damit eine einzelne Quelle die Warteschlange nicht füllt. 0 bedeutet kein Limit; der Wert darf die Warteschlangengröße nicht übersteigen.",
       "PERSIST_PENDING": "Speichert wartende Jobs auf der Festplatte, damit sie nach einem Neustart wieder eingereiht werden."
@@ -2466,6 +2466,7 @@
     "FAILOVER_GROUPS_ALLOW_PROVIDER_GRACE": "Provider-Kulanz erlauben",
     "FAILOVER_GROUPS_CONFIG": "Failover-Gruppen",
     "JOBS_CONFIG": "Jobs",
+    "JOBS": "Jobs",
     "FAILOVER_GROUPS_GLOBAL": "Global",
     "FAILOVER_GROUPS_MATCH_AS_ASCII": "Akzente ignorieren (ASCII)",
     "FAILOVER_GROUPS_STRIP_REGEX": "Aus Namen entfernen (Regex)",
@@ -3431,8 +3432,13 @@
     "duplicate_group_name": "Doppelter Gruppenname"
   },
   "JOBS": {
+    "LANE": {
+      "PLAYLIST_UPDATE": "Playlist-Updates",
+      "LIBRARY_SCAN": "Bibliotheks-Scans",
+      "GEOIP_UPDATE": "GeoIP-Updates",
+      "IMDB_RATINGS_UPDATE": "IMDb-Bewertungs-Updates"
+    },
     "CONFIG": {
-      "PLAYLIST_UPDATE_QUEUE": "Warteschlange für Playlist-Updates",
       "QUEUE_SIZE": "Größe der Warteschlange",
       "HISTORY_SIZE": "Größe des Verlaufs",
       "MAX_PARALLEL": "Max. parallele Jobs",
@@ -3442,10 +3448,10 @@
       "NEVER": "Nie",
       "NO_LIMIT": "Kein Limit",
       "MAX_PARALLEL_INFO": "Jobs, die sich ein Target oder einen Input teilen, laufen immer nacheinander. Ein Wert über 1 lässt Playlist-Updates unabhängiger Targets parallel laufen.",
+      "SERIAL_LANE_INFO": "Diese Warteschlange führt immer nur einen Job gleichzeitig aus: Alle ihre Jobs arbeiten auf derselben Datenbank, daher hat „Max. parallele Jobs“ hier keine Wirkung.",
       "ZERO_VALUES_INFO": "0 schaltet den Ablauf wartender Jobs und das Limit pro Quelle aus."
     },
     "QUEUE": {
-      "PLAYLIST_UPDATE_TITLE": "Update-Warteschlange",
       "COUNTS": "{queued} / {queue_size} wartend, {running} / {max_parallel} laufend",
       "RUNNING": "Laufend",
       "QUEUED": "Wartend",
@@ -3456,6 +3462,7 @@
       "CANCEL": "Abbrechen",
       "MOVE_TO_FRONT": "An den Anfang",
       "STOPPING": "Wird gestoppt…",
+      "NOT_CANCELLABLE": "Läuft bis zum Ende",
       "SOURCE": "Quelle",
       "STARTED": "Gestartet",
       "ELAPSED": "Laufzeit",
@@ -3466,7 +3473,7 @@
       "FINISHED": "Beendet",
       "WAIT": "Wartezeit",
       "RUN": "Laufzeit",
-      "LOAD_FAILED": "Die Update-Warteschlange konnte nicht geladen werden.",
+      "LOAD_FAILED": "Die Job-Warteschlange konnte nicht geladen werden.",
       "CANCEL_RUNNING_CONFIRM": "Den laufenden Job „{summary}“ stoppen?",
       "CANCEL_REQUESTED": "Stopp angefordert. Der Job endet in Kürze.",
       "CANCELLED": "Job abgebrochen.",
@@ -3483,6 +3490,18 @@
       "FAILED": "Fehlgeschlagen",
       "CANCELLED": "Abgebrochen",
       "EXPIRED": "Abgelaufen"
+    },
+    "RESULT": {
+      "LIBRARY_SCAN": "{scanned} Dateien gescannt: {added} hinzugefügt, {updated} aktualisiert, {removed} entfernt",
+      "LIBRARY_SCAN_ERRORS": "{errors} Fehler",
+      "IMDB_ROWS": "{rows} Bewertungen geladen",
+      "ERROR_KIND": {
+        "DISABLED": "Die Funktion ist ausgeschaltet.",
+        "DOWNLOAD_FAILED": "Der Download ist fehlgeschlagen.",
+        "ALREADY_RUNNING": "Ein anderes Update lief bereits.",
+        "SCAN_FAILED": "Der Scan ist fehlgeschlagen.",
+        "FAILED": "Der Job ist fehlgeschlagen."
+      }
     },
     "PRIORITY": {
       "LOW": "Niedrig",
@@ -3503,12 +3522,10 @@
     "REJECTED": {
       "QUEUE_FULL": "Warteschlange voll ({queued}/{queue_size}).",
       "SOURCE_LIMIT": "Diese Quelle hat bereits die maximale Zahl wartender Jobs ({queued}/{queue_size} wartend).",
-      "CLOSED": "Die Update-Warteschlange wird heruntergefahren.",
+      "CLOSED": "Die Job-Warteschlange wird heruntergefahren.",
       "RETRY_IN": "Erneut versuchen in ~{secs} s."
     },
     "METRICS": {
-      "TITLE": "Job-Warteschlange",
-      "PLAYLIST_UPDATE_TITLE": "Update-Warteschlange",
       "HEADLINE": "{queued} wartend · {running} laufend",
       "QUEUED": "Wartend",
       "RUNNING": "Laufend",
@@ -3524,6 +3541,9 @@
       "EXPIRED": "Abgelaufen",
       "CANCELLED": "Abgebrochen",
       "LAST_SUCCESS": "Letzter Erfolg"
+    },
+    "VIEW": {
+      "NO_LANES": "Für dieses Konto ist keine Job-Warteschlange sichtbar."
     }
   }
 }

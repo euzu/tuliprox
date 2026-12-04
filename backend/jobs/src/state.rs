@@ -29,6 +29,7 @@ pub(crate) struct JobInfo {
     pub(crate) dedupe_key: Option<String>,
     pub(crate) queued_at: i64,
     pub(crate) merged_requests: u32,
+    pub(crate) cancellable_while_running: bool,
 }
 
 impl JobInfo {
@@ -50,9 +51,11 @@ impl JobInfo {
             wait_ms: None,
             run_ms: None,
             cancel_requested: false,
+            cancellable: true,
             merged_requests: self.merged_requests,
             progress: None,
             error: None,
+            result: None,
         }
     }
 }
@@ -93,6 +96,7 @@ impl Running {
         dto.started_at = Some(self.started_at);
         dto.wait_ms = Some(self.wait_ms);
         dto.cancel_requested = self.cancel_requested;
+        dto.cancellable = self.info.cancellable_while_running && !self.cancel_requested;
         dto.progress.clone_from(&self.progress);
         dto
     }
@@ -232,6 +236,7 @@ impl<P> LaneState<P> {
                 dedupe_key: request.dedupe_key,
                 queued_at: now_ms,
                 merged_requests: 0,
+                cancellable_while_running: request.cancellable_while_running,
             },
             rank,
             enqueued: now,
@@ -276,6 +281,7 @@ impl<P> LaneState<P> {
                 let job = self.waiting.remove(index);
                 self.metrics.expired += 1;
                 let mut dto = job.info.dto(&self.lane, JobState::Expired);
+                dto.cancellable = false;
                 dto.finished_at = Some(now_ms);
                 dto.expires_at = job.expires.map(|(_, at)| at);
                 dto.error = Some("Waited longer than the queue's expiry".to_string());
@@ -373,9 +379,11 @@ impl<P> LaneState<P> {
         let mut dto = job.dto(&self.lane);
         dto.state = state;
         dto.cancel_requested = false;
+        dto.cancellable = false;
         dto.finished_at = Some(now_ms);
         dto.run_ms = Some(run_ms);
         dto.error = outcome.error;
+        dto.result = outcome.result;
         self.record_history(dto.clone());
         Effects { events: vec![self.event(JobChange::Finished, dto)], persist: false, wake: true }
     }
@@ -386,6 +394,7 @@ impl<P> LaneState<P> {
             let job = self.waiting.remove(index);
             self.metrics.cancelled += 1;
             let mut dto = job.info.dto(&self.lane, JobState::Cancelled);
+            dto.cancellable = false;
             dto.finished_at = Some(now_ms);
             self.record_history(dto.clone());
             let effects = Effects {
@@ -397,6 +406,9 @@ impl<P> LaneState<P> {
             return Ok((dto, effects));
         }
         if let Some(job) = self.running.iter_mut().find(|job| job.info.id == id) {
+            if !job.info.cancellable_while_running {
+                return Err(JobActionError::NotCancellable(Box::new(job.dto(&self.lane))));
+            }
             job.cancel_requested = true;
             job.cancel.cancel();
             let dto = job.dto(&self.lane);
@@ -495,6 +507,7 @@ impl<P> LaneState<P> {
                     dedupe_key: job.info.dedupe_key.clone(),
                     queued_at: job.info.queued_at,
                     merged_requests: job.info.merged_requests,
+                    cancellable_while_running: job.info.cancellable_while_running,
                     payload: encode(&job.payload)?,
                 })
             })
@@ -532,6 +545,7 @@ impl<P> LaneState<P> {
                     dedupe_key: job.dedupe_key,
                     queued_at: job.queued_at,
                     merged_requests: job.merged_requests,
+                    cancellable_while_running: job.cancellable_while_running,
                 },
                 rank,
                 enqueued: now,
