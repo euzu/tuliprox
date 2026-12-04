@@ -33,8 +33,8 @@ use std::{
 };
 use tuliprox_core::{
     model::{
-        AppConfig, ConfigInput, ConfigInputFlags, ConfigTarget, InputSource, ProviderHandle, ProviderIdType,
-        ResolveReason, ResolveReasonSet, UpdateTask,
+        AppConfig, ConfigInput, ConfigInputFlags, ConfigTarget, InputSource, MetadataUpdateConfig, ProviderHandle,
+        ProviderIdType, ResolveReason, ResolveReasonSet, UpdateTask,
     },
     utils::{
         debug_if_enabled,
@@ -135,11 +135,30 @@ async fn playlist_resolve_vod_info<E: EventSink + Clone + 'static, M: MetadataUp
     };
 
     let resolve_tmdb_enabled = fpl.input.has_flag(ConfigInputFlags::ResolveTmdb);
+    let resolve_tmdb_rating = resolve_tmdb_enabled
+        && ctx.config.config.load().metadata_update.as_ref().is_some_and(MetadataUpdateConfig::resolves_tmdb_rating);
 
     if resolve_options.has_flag(ResolveOptionsFlags::Background) && ctx.metadata_manager.is_some() {
-        queue_background_vod_info(ctx, fpl, filter, &resolve_options, do_probe, resolve_tmdb_enabled);
+        queue_background_vod_info(
+            ctx,
+            fpl,
+            filter,
+            &resolve_options,
+            do_probe,
+            resolve_tmdb_enabled,
+            resolve_tmdb_rating,
+        );
     } else {
-        process_immediate_vod_info(ctx, fpl, filter, resolve_options, do_probe, resolve_tmdb_enabled).await;
+        process_immediate_vod_info(
+            ctx,
+            fpl,
+            filter,
+            resolve_options,
+            do_probe,
+            resolve_tmdb_enabled,
+            resolve_tmdb_rating,
+        )
+        .await;
     }
 }
 
@@ -163,6 +182,7 @@ async fn process_immediate_vod_info<E: EventSink + Clone + 'static, M: MetadataU
     resolve_options: ResolveOptions,
     do_probe: bool,
     resolve_tmdb_enabled: bool,
+    resolve_tmdb_rating: bool,
 ) {
     let input = fpl.input;
     let storage_dir = &ctx.config.config.load().storage_dir;
@@ -201,7 +221,7 @@ async fn process_immediate_vod_info<E: EventSink + Clone + 'static, M: MetadataU
             ProviderIdType::from(&*pli.header.id)
         };
 
-        let reasons = check_resolve_reasons(&resolve_options, do_probe, resolve_tmdb_enabled, pli);
+        let reasons = check_resolve_reasons(&resolve_options, do_probe, resolve_tmdb_enabled, resolve_tmdb_rating, pli);
 
         if !reasons.is_empty() {
             // Path 2: Internal Update (Inline)
@@ -319,7 +339,9 @@ async fn process_immediate_vod_info<E: EventSink + Clone + 'static, M: MetadataU
             retry_batch_max_len: RETRY_BATCH_MAX_SIZE,
             processed_count: processed_count,
             query_error_context: "VOD retry",
-            reasons: |retry_pli| check_resolve_reasons(&resolve_options, do_probe, resolve_tmdb_enabled, retry_pli),
+            reasons: |retry_pli| {
+                check_resolve_reasons(&resolve_options, do_probe, resolve_tmdb_enabled, resolve_tmdb_rating, retry_pli)
+            },
             update: |active_provider, retry_pli, provider_id, reasons, db_query_ref| update_vod_info_immediate(
                 ctx,
                 active_provider,
@@ -380,6 +402,7 @@ fn check_resolve_reasons(
     resolve_options: &ResolveOptions,
     do_probe: bool,
     resolve_tmdb_enabled: bool,
+    resolve_tmdb_rating: bool,
     pli: &PlaylistItem,
 ) -> ResolveReasonSet {
     // Check if we need to do anything for this item
@@ -387,7 +410,7 @@ fn check_resolve_reasons(
 
     check_needs_info(resolve_options, pli, &mut reasons);
     // TMDB check
-    check_resolve_tmdb(resolve_options, resolve_tmdb_enabled, pli, &mut reasons);
+    check_resolve_tmdb(resolve_options, resolve_tmdb_enabled, resolve_tmdb_rating, pli, &mut reasons);
 
     // Probe check (independent of resolve info fetch; we still probe when A/V details are missing)
     if do_probe {
@@ -424,6 +447,7 @@ fn check_needs_info(resolve_options: &ResolveOptions, pli: &PlaylistItem, reason
 fn check_resolve_tmdb(
     resolve_options: &ResolveOptions,
     resolve_tmdb_enabled: bool,
+    resolve_tmdb_rating: bool,
     pli: &PlaylistItem,
     reasons: &mut ResolveReasonSet,
 ) {
@@ -431,13 +455,14 @@ fn check_resolve_tmdb(
         if let Some(StreamProperties::Video(video_stream_props)) = pli.header.additional_properties.as_ref() {
             let has_tmdb = video_stream_props.tmdb.is_some();
             let has_date = video_stream_props.details.as_ref().and_then(|d| d.release_date.as_ref()).is_some();
-            if !has_tmdb || !has_date {
-                if !has_tmdb {
-                    reasons.set(ResolveReason::Tmdb);
-                }
-                if !has_date {
-                    reasons.set(ResolveReason::Date);
-                }
+            if !has_tmdb {
+                reasons.set(ResolveReason::Tmdb);
+            }
+            if !has_date {
+                reasons.set(ResolveReason::Date);
+            }
+            if resolve_tmdb_rating && video_stream_props.tmdb_rating.is_none() {
+                reasons.set(ResolveReason::TmdbRating);
             }
         }
     }
@@ -450,6 +475,7 @@ fn queue_background_vod_info<E: EventSink + Clone + 'static, M: MetadataUpdateSi
     resolve_options: &ResolveOptions,
     do_probe: bool,
     resolve_tmdb_enabled: bool,
+    resolve_tmdb_rating: bool,
 ) {
     let Some(mgr) = ctx.metadata_manager.as_ref() else {
         return;
@@ -485,7 +511,7 @@ fn queue_background_vod_info<E: EventSink + Clone + 'static, M: MetadataUpdateSi
             ProviderIdType::from(&*pli.header.id)
         };
 
-        let reasons = check_resolve_reasons(resolve_options, do_probe, resolve_tmdb_enabled, pli);
+        let reasons = check_resolve_reasons(resolve_options, do_probe, resolve_tmdb_enabled, resolve_tmdb_rating, pli);
 
         if !reasons.is_empty() {
             let task = UpdateTask::ResolveVod {
@@ -543,6 +569,7 @@ async fn update_vod_info_immediate<E: EventSink + Clone + 'static, M: MetadataUp
     let fetch_info = reasons.contains(ResolveReason::Info);
     let resolve_missing_facts =
         fetch_info || reasons.contains(ResolveReason::Tmdb) || reasons.contains(ResolveReason::Date);
+    let resolve_tmdb_rating = reasons.contains(ResolveReason::TmdbRating);
 
     update_vod_metadata(
         &ctx.plugins,
@@ -556,6 +583,7 @@ async fn update_vod_info_immediate<E: EventSink + Clone + 'static, M: MetadataUp
         false,
         fetch_info,
         resolve_missing_facts,
+        resolve_tmdb_rating,
         reasons.contains(ResolveReason::Probe),
         db_query,
         None,
@@ -589,6 +617,7 @@ pub async fn update_vod_metadata<P: PluginHost>(
     save: bool,
     fetch_info: bool,
     resolve_missing_facts: bool,
+    resolve_tmdb_rating: bool,
     do_probe: bool,
     db_query: Option<Arc<Mutex<BPlusTreeQuery<u32, XtreamPlaylistItem>>>>,
     tmdb_resolved_out: Option<&AtomicBool>,
@@ -732,15 +761,16 @@ pub async fn update_vod_metadata<P: PluginHost>(
     };
 
     // Xtream's legacy ResolveTmdb input flag currently gates missing identity/temporal fact enrichment.
-    let missing_fact_policy = MissingFactEnrichmentPolicy::fill_missing(
-        resolve_missing_facts && input.has_flag(ConfigInputFlags::ResolveTmdb),
-    );
+    let has_resolve_tmdb = input.has_flag(ConfigInputFlags::ResolveTmdb);
+    let missing_fact_policy = MissingFactEnrichmentPolicy::fill_missing(resolve_missing_facts && has_resolve_tmdb)
+        .with_tmdb_rating(resolve_tmdb_rating && has_resolve_tmdb);
 
-    // 2. Resolve missing TMDB/date facts if allowed for this input
+    // 2. Resolve missing TMDB/date/rating facts if allowed for this input
     let missing_tmdb = properties.tmdb.is_none();
     let missing_date = properties.details.as_ref().and_then(|d| d.release_date.as_ref()).is_none();
+    let missing_tmdb_rating = properties.tmdb_rating.is_none();
 
-    if missing_fact_policy.should_resolve_missing_facts(missing_tmdb, missing_date) {
+    if missing_fact_policy.should_resolve_missing_facts(missing_tmdb, missing_date, missing_tmdb_rating) {
         // Try local parsing first
         if missing_fact_policy.should_try_parsed_title_supplier(missing_date) {
             let local_patch = {
@@ -764,7 +794,7 @@ pub async fn update_vod_metadata<P: PluginHost>(
         // Re-check missing date after local parse
         let still_missing_date = properties.details.as_ref().and_then(|d| d.release_date.as_ref()).is_none();
 
-        if missing_fact_policy.should_try_tmdb_supplier(missing_tmdb, still_missing_date) {
+        if missing_fact_policy.should_try_tmdb_supplier(missing_tmdb, still_missing_date, missing_tmdb_rating) {
             let config = app_config.config.load();
             let library_config = config.library.as_ref();
             let metadata_update_config = config.metadata_update.as_ref();
@@ -814,11 +844,12 @@ pub async fn update_vod_metadata<P: PluginHost>(
     if let Some(out) = tmdb_resolved_out {
         let has_tmdb = properties.tmdb.is_some();
         let has_date = properties.details.as_ref().and_then(|d| d.release_date.as_ref()).is_some();
-        out.store(has_tmdb && has_date, Ordering::Relaxed);
+        let has_rating = !resolve_tmdb_rating || properties.tmdb_rating.is_some();
+        out.store(has_tmdb && has_date && has_rating, Ordering::Relaxed);
     }
 
     // 3. `enrich-metadata` plugins, over the resolved info. A probe-only pass keeps what an earlier pass settled.
-    if fetch_info || resolve_missing_facts {
+    if fetch_info || resolve_missing_facts || resolve_tmdb_rating {
         let item = metadata_hook_item(input, XtreamCluster::Video, &id, &display_title, existing_item.as_ref());
         if enrich_resolved_metadata(plugins, &input.name, &item, &mut properties).await {
             properties_updated = true;
@@ -1417,6 +1448,64 @@ mod enrich_metadata_tests {
         assert_eq!(props.tmdb, Some(603));
         assert_eq!(props.details.as_ref().and_then(|d| d.release_date.as_deref()), Some("1999"));
         assert_eq!(props.effective_year(), Some(1999));
+    }
+
+    #[test]
+    fn check_resolve_tmdb_queues_tmdb_rating_only_when_enabled_and_missing() {
+        let mut opts = ResolveOptions::default();
+        opts.flags.set(ResolveOptionsFlags::TmdbMissing);
+
+        let item_missing_rating = PlaylistItem {
+            header: PlaylistItemHeader {
+                title: "The Matrix".intern(),
+                xtream_cluster: XtreamCluster::Video,
+                item_type: PlaylistItemType::Video,
+                additional_properties: Some(StreamProperties::Video(Box::new(VideoStreamProperties {
+                    tmdb: Some(603),
+                    details: Some(VideoStreamDetailProperties {
+                        release_date: Some("1999-03-31".into()),
+                        ..Default::default()
+                    }),
+                    tmdb_rating: None,
+                    ..Default::default()
+                }))),
+                ..Default::default()
+            },
+        };
+
+        // When resolve_tmdb_rating is true and tmdb+date exist, TmdbRating is queued alone.
+        let mut reasons = ResolveReasonSet::default();
+        check_resolve_tmdb(&opts, true, true, &item_missing_rating, &mut reasons);
+        assert!(!reasons.contains(ResolveReason::Tmdb));
+        assert!(!reasons.contains(ResolveReason::Date));
+        assert!(reasons.contains(ResolveReason::TmdbRating));
+
+        // When resolve_tmdb_rating is false (e.g. rating source does not use TMDB), TmdbRating is not queued.
+        let mut reasons_disabled = ResolveReasonSet::default();
+        check_resolve_tmdb(&opts, true, false, &item_missing_rating, &mut reasons_disabled);
+        assert!(reasons_disabled.is_empty());
+
+        // When tmdb_rating is already stored, TmdbRating is not queued.
+        let item_with_rating = PlaylistItem {
+            header: PlaylistItemHeader {
+                title: "The Matrix".intern(),
+                xtream_cluster: XtreamCluster::Video,
+                item_type: PlaylistItemType::Video,
+                additional_properties: Some(StreamProperties::Video(Box::new(VideoStreamProperties {
+                    tmdb: Some(603),
+                    details: Some(VideoStreamDetailProperties {
+                        release_date: Some("1999-03-31".into()),
+                        ..Default::default()
+                    }),
+                    tmdb_rating: Some(8.2),
+                    ..Default::default()
+                }))),
+                ..Default::default()
+            },
+        };
+        let mut reasons_present = ResolveReasonSet::default();
+        check_resolve_tmdb(&opts, true, true, &item_with_rating, &mut reasons_present);
+        assert!(reasons_present.is_empty());
     }
 }
 

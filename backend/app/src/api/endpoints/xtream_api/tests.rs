@@ -576,6 +576,7 @@ fn create_test_vod_item(url: &str, container_extension: &str, item_type: Playlis
             imdb_votes: None,
             effective_rating: None,
             year: None,
+            tmdb_rating: None,
             category_id: 0,
             stream_id: 813_563,
             stream_icon: "".intern(),

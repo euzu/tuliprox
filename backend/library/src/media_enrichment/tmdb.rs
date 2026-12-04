@@ -1,5 +1,5 @@
 use crate::{
-    library::MediaMetadata,
+    library::{MediaMetadata, MetadataSource},
     media_enrichment::facts::{MediaItemKind, SuppliedMediaFacts},
 };
 use shared::utils::parse_imdb_id;
@@ -7,7 +7,8 @@ use shared::utils::parse_imdb_id;
 pub fn supplied_facts_from_metadata(metadata: &MediaMetadata) -> SuppliedMediaFacts {
     let kind = if metadata.is_movie() { MediaItemKind::Movie } else { MediaItemKind::Series };
     let imdb_id = metadata.imdb_id().and_then(parse_imdb_id);
-    SuppliedMediaFacts::new(kind, metadata.tmdb_id(), imdb_id, None, metadata.year())
+    let tmdb_rating = (*metadata.source() == MetadataSource::Tmdb).then(|| metadata.rating()).flatten();
+    SuppliedMediaFacts::new(kind, metadata.tmdb_id(), imdb_id, None, metadata.year()).with_tmdb_rating(tmdb_rating)
 }
 
 #[cfg(test)]
@@ -69,5 +70,36 @@ mod tests {
         assert_eq!(supplied.kind, MediaItemKind::Series);
         assert_eq!(supplied.tmdb_id, Some(1396));
         assert_eq!(supplied.release_year, Some(2008));
+    }
+
+    #[test]
+    fn maps_tmdb_rating_only_for_tmdb_source_and_valid_range() {
+        let valid = MediaMetadata::Movie(MovieMetadata {
+            tmdb_id: Some(603),
+            rating: Some(8.7),
+            source: MetadataSource::Tmdb,
+            ..MovieMetadata::default()
+        });
+        assert_eq!(supplied_facts_from_metadata(&valid).tmdb_rating, Some(8.7));
+
+        for ignored in [Some(0.0), Some(-1.0), Some(10.1), Some(f64::NAN), None] {
+            let meta = MediaMetadata::Series(SeriesMetadata {
+                tmdb_id: Some(1396),
+                rating: ignored,
+                source: MetadataSource::Tmdb,
+                ..SeriesMetadata::default()
+            });
+            assert_eq!(supplied_facts_from_metadata(&meta).tmdb_rating, None);
+        }
+
+        for non_tmdb in [MetadataSource::KodiNfo, MetadataSource::FilenameParsed, MetadataSource::Manual] {
+            let meta = MediaMetadata::Movie(MovieMetadata {
+                tmdb_id: Some(603),
+                rating: Some(8.7),
+                source: non_tmdb,
+                ..MovieMetadata::default()
+            });
+            assert_eq!(supplied_facts_from_metadata(&meta).tmdb_rating, None);
+        }
     }
 }

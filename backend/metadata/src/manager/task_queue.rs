@@ -621,8 +621,7 @@ impl InputWorker {
             UpdateTask::ResolveVod { reason, .. } | UpdateTask::ResolveSeries { reason, .. } => {
                 reason.contains(ResolveReason::Probe)
                     && !reason.contains(ResolveReason::Info)
-                    && !reason.contains(ResolveReason::Tmdb)
-                    && !reason.contains(ResolveReason::Date)
+                    && !reason.has_tmdb_reason()
             }
             _ => false,
         }
@@ -647,7 +646,7 @@ impl InputWorker {
     pub(super) fn task_has_tmdb_reason(task: &UpdateTask) -> bool {
         match task {
             UpdateTask::ResolveVod { reason, .. } | UpdateTask::ResolveSeries { reason, .. } => {
-                reason.contains(ResolveReason::Tmdb) || reason.contains(ResolveReason::Date)
+                reason.has_tmdb_reason()
             }
             _ => false,
         }
@@ -666,8 +665,7 @@ impl InputWorker {
         match task {
             UpdateTask::ResolveVod { id, reason, delay, source_last_modified } => {
                 let mut next_reason = *reason;
-                next_reason.unset(ResolveReason::Tmdb);
-                next_reason.unset(ResolveReason::Date);
+                next_reason.unset_tmdb_reasons();
                 if next_reason.is_empty() {
                     None
                 } else {
@@ -681,8 +679,7 @@ impl InputWorker {
             }
             UpdateTask::ResolveSeries { id, reason, delay, source_last_modified } => {
                 let mut next_reason = *reason;
-                next_reason.unset(ResolveReason::Tmdb);
-                next_reason.unset(ResolveReason::Date);
+                next_reason.unset_tmdb_reasons();
                 if next_reason.is_empty() {
                     None
                 } else {

@@ -40,6 +40,7 @@ fn create_test_item(
         imdb_rating: None,
         imdb_votes: None,
         rating_origin,
+        tmdb_rating: None,
     })
 }
 
@@ -314,6 +315,7 @@ fn rating_filter_uses_selected_threshold_only_when_active() {
 fn test_effective_rating_display_helper() {
     let mock_translator = |key: &str| match key {
         "LABEL.RATING_TOOLTIP_IMDB" => "IMDb {rating} · {votes} votes".to_string(),
+        "LABEL.RATING_TOOLTIP_TMDB" => "TMDB {rating}".to_string(),
         "LABEL.RATING_TOOLTIP_PROVIDER" => "Provider {rating}".to_string(),
         _ => key.to_string(),
     };
@@ -330,7 +332,20 @@ fn test_effective_rating_display_helper() {
     let display = effective_rating_display(&imdb_item, &mock_translator);
     assert_eq!(display, Some(("★ 4,2".to_string(), "IMDb 4,2 · 12,345 votes".to_string())));
 
-    // 2. Provider tooltip
+    // 2. TMDB tooltip
+    let tmdb_item = UiPlaylistItem {
+        rating: 5.0,
+        effective_rating: Some(7.4),
+        tmdb_rating: Some(7.4),
+        rating_origin: Some(UiRatingOrigin::Tmdb),
+        ..Default::default()
+    };
+    assert_eq!(
+        effective_rating_display(&tmdb_item, &mock_translator),
+        Some(("★ 7,4".to_string(), "TMDB 7,4".to_string()))
+    );
+
+    // 3. Provider tooltip
     let provider_item = UiPlaylistItem {
         rating: 6.8,
         effective_rating: Some(6.8),

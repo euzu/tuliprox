@@ -208,8 +208,14 @@ pub const fn is_default_imdb_rating_source(source: &ImdbRatingSource) -> bool {
 pub enum ImdbRatingSource {
     #[default]
     ImdbThenProvider,
+    ImdbThenTmdbThenProvider,
     Imdb,
     Provider,
+}
+
+impl ImdbRatingSource {
+    #[must_use]
+    pub const fn uses_tmdb(self) -> bool { matches!(self, Self::ImdbThenTmdbThenProvider) }
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]

@@ -128,6 +128,9 @@ pub struct VideoStreamProperties {
     /// Release year from the catalog. Kept last: stored positionally, older records decode to `None`.
     #[serde(default, deserialize_with = "deserialize_opt_year")]
     pub year: Option<u32>,
+    /// `TMDB` `vote_average` rating, populated by `TMDB` enrichment. Kept last: stored positionally, older records decode to `None`.
+    #[serde(default, deserialize_with = "deserialize_number_from_string")]
+    pub tmdb_rating: Option<f32>,
 }
 
 crate::impl_coalesced_serde!(VideoStreamProperties, VIDEO_ALIAS_GROUPS);
@@ -149,6 +152,10 @@ impl VideoStreamProperties {
         self.imdb_rating = other.imdb_rating;
         self.imdb_votes = other.imdb_votes;
         self.effective_rating = other.effective_rating;
+        // A TMDB score belongs to its TMDB id: it is kept only when this record has the same id.
+        if self.tmdb_rating.is_none() && self.tmdb.is_some() && self.tmdb == other.tmdb {
+            self.tmdb_rating = other.tmdb_rating;
+        }
     }
 
     pub(super) fn from_info_base(info: &XtreamVideoInfo) -> VideoStreamProperties {
@@ -160,6 +167,7 @@ impl VideoStreamProperties {
             imdb_votes: None,
             effective_rating: None,
             year: info.info.year.and_then(validate_year),
+            tmdb_rating: None,
             category_id: info.movie_data.category_id,
             stream_id: info.movie_data.stream_id,
             stream_icon: info.info.movie_image.as_ref().map_or_else(|| "".intern(), Clone::clone),

@@ -233,6 +233,13 @@
 
 ## 🌟 New Features
 
+- **TMDB fallback rating source (`imdb_then_tmdb_then_provider`).** Added the `imdb_then_tmdb_then_provider` option to
+  `metadata_update.imdb.rating_source` (config, Web UI selector across all locales, and explorer rating origin/detail
+  view). It selects the effective rating in the order IMDb (with votes >= `min_votes`), then TMDB `vote_average` stored
+  on VOD and series items during TMDB enrichment (ignoring `0.0` / out-of-range values), then the provider rating. When
+  active with `metadata_update.tmdb.enabled` and input `resolve_tmdb`, items that already have a TMDB id and release
+  date are queued to backfill a missing TMDB rating.
+
 - **Shared-only DVR via `player_features.private_recordings`.** Added the optional boolean `player_features.private_recordings`
   (default `true`, configurable on plans and proxy users with field-by-field user override, exposed in
   `GET /api/v1/me/capabilities` as `private_recordings`, and editable in the Web UI plan and user forms). Setting

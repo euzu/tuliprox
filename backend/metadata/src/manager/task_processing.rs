@@ -265,8 +265,7 @@ impl InputWorker {
                 };
                 let tmdb_pending = match task {
                     UpdateTask::ResolveVod { reason, .. } | UpdateTask::ResolveSeries { reason, .. } => {
-                        (reason.contains(ResolveReason::Tmdb) || reason.contains(ResolveReason::Date))
-                            && !tmdb_and_date_present
+                        reason.has_tmdb_reason() && !tmdb_and_date_present
                     }
                     UpdateTask::ProbeLive { .. } | UpdateTask::ProbeStream { .. } => false,
                 };
@@ -352,6 +351,7 @@ impl InputWorker {
                 let fetch_info = reason.contains(ResolveReason::Info);
                 let resolve_tmdb =
                     fetch_info || reason.contains(ResolveReason::Tmdb) || reason.contains(ResolveReason::Date);
+                let resolve_tmdb_rating = reason.contains(ResolveReason::TmdbRating);
                 let will_probe = reason.contains(ResolveReason::Probe);
 
                 // If we are going to probe, release the cached handle to avoid holding a READ lock
@@ -381,6 +381,7 @@ impl InputWorker {
                     false, // Batch collect
                     fetch_info,
                     resolve_tmdb,
+                    resolve_tmdb_rating,
                     will_probe,
                     query_opt,
                     Some(&tmdb_and_date_present),
@@ -401,6 +402,7 @@ impl InputWorker {
             UpdateTask::ResolveSeries { id, reason, .. } => {
                 let fetch_info = reason.contains(ResolveReason::Info);
                 let resolve_tmdb = reason.contains(ResolveReason::Tmdb) || reason.contains(ResolveReason::Date);
+                let resolve_tmdb_rating = reason.contains(ResolveReason::TmdbRating);
                 let will_probe = reason.contains(ResolveReason::Probe);
                 let series_probe_settings = {
                     let config = ctx.app_config.config.load();
@@ -432,6 +434,7 @@ impl InputWorker {
                     false, // Batch collect
                     fetch_info,
                     resolve_tmdb,
+                    resolve_tmdb_rating,
                     will_probe,
                     series_probe_settings,
                     query_opt,

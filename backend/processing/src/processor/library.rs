@@ -338,6 +338,7 @@ pub fn metadata_cache_entry_to_xtream_movie_info(
         imdb_votes: None,
         effective_rating: None,
         year: movie.year.and_then(shared::utils::validate_year),
+        tmdb_rating: None,
         category_id: 0,
         stream_id: 0,
         stream_icon: poster.unwrap_or("").to_owned().into(),
@@ -501,6 +502,7 @@ pub fn metadata_cache_entry_to_xtream_series_info(
         imdb_rating: None,
         imdb_votes: None,
         effective_rating: None,
+        tmdb_rating: None,
         category_id: 0,
         series_id: 0,
         backdrop_path: series

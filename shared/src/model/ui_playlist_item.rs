@@ -61,6 +61,7 @@ pub struct UiItemExplorerMeta {
 #[serde(rename_all = "snake_case")]
 pub enum UiRatingOrigin {
     Imdb,
+    Tmdb,
     Provider,
 }
 
@@ -87,6 +88,7 @@ pub struct UiPlaylistItem {
     pub imdb_rating: Option<f32>,
     pub imdb_votes: Option<u32>,
     pub rating_origin: Option<UiRatingOrigin>,
+    pub tmdb_rating: Option<f32>,
 }
 
 impl UiPlaylistItem {
@@ -106,7 +108,9 @@ impl Serialize for UiPlaylistItem {
             || self.imdb_rating.is_some()
             || self.imdb_votes.is_some()
             || self.rating_origin.is_some();
-        let len = if has_ratings {
+        let len = if self.tmdb_rating.is_some() {
+            20
+        } else if has_ratings {
             19
         } else if self.explorer_meta.is_some() {
             15
@@ -141,11 +145,14 @@ impl Serialize for UiPlaylistItem {
                 None => s.serialize_field(&Option::<&UiItemExplorerMeta>::None)?,
             }
         }
-        if len == 19 {
+        if len >= 19 {
             s.serialize_field(&self.effective_rating)?;
             s.serialize_field(&self.imdb_rating)?;
             s.serialize_field(&self.imdb_votes)?;
             s.serialize_field(&self.rating_origin)?;
+        }
+        if len == 20 {
+            s.serialize_field(&self.tmdb_rating)?;
         }
         s.end()
     }
@@ -170,7 +177,7 @@ impl<'de> Deserialize<'de> for UiPlaylistItem {
             type Value = UiPlaylistItem;
 
             fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
-                formatter.write_str("a tuple struct UiPlaylistItem with 13 to 19 elements")
+                formatter.write_str("a tuple struct UiPlaylistItem with 13 to 20 elements")
             }
 
             fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
@@ -205,6 +212,7 @@ impl<'de> Deserialize<'de> for UiPlaylistItem {
                 let imdb_rating = seq.next_element::<Option<f32>>()?.flatten();
                 let imdb_votes = seq.next_element::<Option<u32>>()?.flatten();
                 let rating_origin = seq.next_element::<Option<UiRatingOrigin>>()?.flatten();
+                let tmdb_rating = seq.next_element::<Option<f32>>()?.flatten();
 
                 while let Some(serde::de::IgnoredAny) = seq.next_element()? {}
 
@@ -228,6 +236,7 @@ impl<'de> Deserialize<'de> for UiPlaylistItem {
                     imdb_rating,
                     imdb_votes,
                     rating_origin,
+                    tmdb_rating,
                 })
             }
         }
@@ -286,6 +295,7 @@ impl UiPlaylistItem {
     /// Semantics:
     /// - `Provider`: provider value is effective, origin `Provider` (also when it equals the `IMDb` value);
     /// - `ImdbThenProvider`: keep an `Imdb` origin, otherwise provider value is effective with origin `Provider`;
+    /// - `ImdbThenTmdbThenProvider`: keep an `Imdb` or `Tmdb` origin, otherwise provider value is effective with origin `Provider`;
     /// - `Imdb`: store `rating` only.
     pub fn set_provider_rating(&mut self, rating: Option<f64>, source: ImdbRatingSource) {
         // `None` and `0` clear the provider rating; another value outside the 0-10 scale is ignored and keeps the stored one.
@@ -297,6 +307,9 @@ impl UiPlaylistItem {
         let keeps_effective = match source {
             ImdbRatingSource::Imdb => true,
             ImdbRatingSource::ImdbThenProvider => self.rating_origin == Some(UiRatingOrigin::Imdb),
+            ImdbRatingSource::ImdbThenTmdbThenProvider => {
+                matches!(self.rating_origin, Some(UiRatingOrigin::Imdb | UiRatingOrigin::Tmdb))
+            }
             ImdbRatingSource::Provider => false,
         };
         if keeps_effective {
@@ -309,7 +322,9 @@ impl UiPlaylistItem {
     }
 }
 
-/// Fallback origin without a rating policy: `Imdb` when `effective_rating` equals `imdb_rating`.
+/// Fallback origin without a rating policy: `Imdb` when `effective_rating` equals `imdb_rating`. Without the
+/// configured source a `TMDB` value cannot be told apart from an equal provider value, so callers that know the
+/// policy recompute the origin with [`compute_policy_rating_origin`].
 #[inline]
 pub fn compute_rating_origin(effective_rating: Option<f32>, imdb_rating: Option<f32>) -> Option<UiRatingOrigin> {
     effective_rating.map(|eff| if imdb_rating == Some(eff) { UiRatingOrigin::Imdb } else { UiRatingOrigin::Provider })
@@ -322,30 +337,46 @@ pub fn compute_policy_rating_origin(
     effective_rating: Option<f32>,
     imdb_rating: Option<f32>,
     imdb_votes: Option<u32>,
+    tmdb_rating: Option<f32>,
     source: Option<ImdbRatingSource>,
     min_votes: u32,
 ) -> Option<UiRatingOrigin> {
     effective_rating?;
     let imdb_selected = match source {
         None | Some(ImdbRatingSource::Provider) => false,
-        Some(ImdbRatingSource::Imdb | ImdbRatingSource::ImdbThenProvider) => {
-            imdb_rating.is_some() && imdb_votes.is_some_and(|votes| votes >= min_votes)
-        }
+        Some(
+            ImdbRatingSource::Imdb | ImdbRatingSource::ImdbThenProvider | ImdbRatingSource::ImdbThenTmdbThenProvider,
+        ) => imdb_rating.is_some() && imdb_votes.is_some_and(|votes| votes >= min_votes),
     };
-    Some(if imdb_selected { UiRatingOrigin::Imdb } else { UiRatingOrigin::Provider })
+    if imdb_selected {
+        return Some(UiRatingOrigin::Imdb);
+    }
+    if matches!(source, Some(ImdbRatingSource::ImdbThenTmdbThenProvider))
+        && tmdb_rating.is_some_and(is_valid_provider_rating)
+        && tmdb_rating == effective_rating
+    {
+        return Some(UiRatingOrigin::Tmdb);
+    }
+    Some(UiRatingOrigin::Provider)
+}
+
+struct ExtractedRatings {
+    effective_rating: Option<f32>,
+    imdb_rating: Option<f32>,
+    imdb_votes: Option<u32>,
+    rating_origin: Option<UiRatingOrigin>,
+    tmdb_rating: Option<f32>,
 }
 
 #[inline]
-fn extract_ratings(
-    props: Option<&StreamProperties>,
-) -> (Option<f32>, Option<f32>, Option<u32>, Option<UiRatingOrigin>) {
-    let (effective_rating, imdb_rating, imdb_votes) = match props {
-        Some(StreamProperties::Video(v)) => (v.effective_rating, v.imdb_rating, v.imdb_votes),
-        Some(StreamProperties::Series(s)) => (s.effective_rating, s.imdb_rating, s.imdb_votes),
-        _ => (None, None, None),
+fn extract_ratings(props: Option<&StreamProperties>) -> ExtractedRatings {
+    let (effective_rating, imdb_rating, imdb_votes, tmdb_rating) = match props {
+        Some(StreamProperties::Video(v)) => (v.effective_rating, v.imdb_rating, v.imdb_votes, v.tmdb_rating),
+        Some(StreamProperties::Series(s)) => (s.effective_rating, s.imdb_rating, s.imdb_votes, s.tmdb_rating),
+        _ => (None, None, None, None),
     };
     let rating_origin = compute_rating_origin(effective_rating, imdb_rating);
-    (effective_rating, imdb_rating, imdb_votes, rating_origin)
+    ExtractedRatings { effective_rating, imdb_rating, imdb_votes, rating_origin, tmdb_rating }
 }
 
 /// Helper to extract added and `last_modified` timestamps as unix seconds from `StreamProperties`.
@@ -387,7 +418,7 @@ fn explorer_meta_for(props: Option<&StreamProperties>, chno: u32) -> UiItemExplo
 impl UiPlaylistItem {
     pub fn from_common(item: &CommonPlaylistItem, explorer: bool) -> Self {
         let explorer_meta = explorer.then(|| explorer_meta_for(item.additional_properties.as_ref(), item.chno));
-        let (effective_rating, imdb_rating, imdb_votes, rating_origin) =
+        let ExtractedRatings { effective_rating, imdb_rating, imdb_votes, rating_origin, tmdb_rating } =
             extract_ratings(item.additional_properties.as_ref());
         Self {
             virtual_id: item.virtual_id.get(),
@@ -409,6 +440,7 @@ impl UiPlaylistItem {
             imdb_rating,
             imdb_votes,
             rating_origin,
+            tmdb_rating,
         }
     }
 
@@ -419,7 +451,7 @@ impl UiPlaylistItem {
             meta.override_source_url = (!item.input_url.is_empty()).then(|| Arc::clone(&item.input_url));
             meta
         });
-        let (effective_rating, imdb_rating, imdb_votes, rating_origin) =
+        let ExtractedRatings { effective_rating, imdb_rating, imdb_votes, rating_origin, tmdb_rating } =
             extract_ratings(item.additional_properties.as_ref());
         Self {
             virtual_id: item.virtual_id.get(),
@@ -441,6 +473,7 @@ impl UiPlaylistItem {
             imdb_rating,
             imdb_votes,
             rating_origin,
+            tmdb_rating,
         }
     }
 
@@ -451,7 +484,7 @@ impl UiPlaylistItem {
             meta.override_source_url = (!item.input_url.is_empty()).then(|| Arc::clone(&item.input_url));
             meta
         });
-        let (effective_rating, imdb_rating, imdb_votes, rating_origin) =
+        let ExtractedRatings { effective_rating, imdb_rating, imdb_votes, rating_origin, tmdb_rating } =
             extract_ratings(item.additional_properties.as_ref());
         let rating = provider_rating(item.additional_properties.as_ref());
         Self {
@@ -474,13 +507,14 @@ impl UiPlaylistItem {
             imdb_rating,
             imdb_votes,
             rating_origin,
+            tmdb_rating,
         }
     }
 
     pub fn from_playlist_item(item: &PlaylistItem, explorer: bool) -> Self {
         let header = &item.header;
         let explorer_meta = explorer.then(|| explorer_meta_for(header.additional_properties.as_ref(), header.chno));
-        let (effective_rating, imdb_rating, imdb_votes, rating_origin) =
+        let ExtractedRatings { effective_rating, imdb_rating, imdb_votes, rating_origin, tmdb_rating } =
             extract_ratings(header.additional_properties.as_ref());
         Self {
             virtual_id: header.virtual_id.get(),
@@ -502,6 +536,7 @@ impl UiPlaylistItem {
             imdb_rating,
             imdb_votes,
             rating_origin,
+            tmdb_rating,
         }
     }
 }
@@ -548,6 +583,7 @@ mod tests {
             imdb_rating: None,
             imdb_votes: None,
             rating_origin: None,
+            tmdb_rating: None,
         }
     }
 
@@ -897,6 +933,19 @@ mod tests {
         assert_eq!(item_m3u_video.imdb_rating, Some(4.2));
         assert_eq!(item_m3u_video.imdb_votes, Some(12345));
         assert_eq!(item_m3u_video.rating_origin, Some(UiRatingOrigin::Imdb));
+
+        // 7. TMDB value is carried; without the rating policy an equal provider value is not told apart -> Provider
+        let video_tmdb = StreamProperties::Video(Box::new(VideoStreamProperties {
+            rating: Some(5.5),
+            tmdb_rating: Some(7.3),
+            effective_rating: Some(7.3),
+            ..Default::default()
+        }));
+        let common_tmdb = CommonPlaylistItem { additional_properties: Some(video_tmdb), ..common_imdb };
+        let item_tmdb = UiPlaylistItem::from_common(&common_tmdb, false);
+        assert_eq!(item_tmdb.effective_rating, Some(7.3));
+        assert_eq!(item_tmdb.tmdb_rating, Some(7.3));
+        assert_eq!(item_tmdb.rating_origin, Some(UiRatingOrigin::Provider));
     }
 
     #[test]
@@ -944,6 +993,34 @@ mod tests {
         let cbor_prov = bin_serialize(&item_prov).expect("serialize item_prov to CBOR");
         let back_cbor_prov: UiPlaylistItem = bin_deserialize(&cbor_prov).expect("deserialize CBOR");
         assert_eq!(back_cbor_prov, item_prov);
+
+        // TMDB rating case (20 elements)
+        let item_tmdb = UiPlaylistItem {
+            effective_rating: Some(7.5),
+            imdb_rating: None,
+            imdb_votes: None,
+            rating_origin: Some(UiRatingOrigin::Tmdb),
+            tmdb_rating: Some(7.5),
+            ..base_item()
+        };
+        let json_tmdb = serde_json::to_string(&item_tmdb).expect("serialize item_tmdb to JSON");
+        let val_tmdb: serde_json::Value = serde_json::from_str(&json_tmdb).expect("parse JSON value");
+        let arr_tmdb = val_tmdb.as_array().expect("array");
+        assert_eq!(arr_tmdb.len(), 20);
+        assert_eq!(arr_tmdb[18].as_str(), Some("tmdb"));
+        assert_eq!(arr_tmdb[19].as_f64(), Some(f64::from(7.5_f32)));
+        let back_json_tmdb: UiPlaylistItem = serde_json::from_str(&json_tmdb).expect("deserialize JSON");
+        assert_eq!(back_json_tmdb, item_tmdb);
+        let cbor_tmdb = bin_serialize(&item_tmdb).expect("serialize item_tmdb to CBOR");
+        let back_cbor_tmdb: UiPlaylistItem = bin_deserialize(&cbor_tmdb).expect("deserialize CBOR");
+        assert_eq!(back_cbor_tmdb, item_tmdb);
+
+        // Legacy 19-element payload without tmdb_rating decodes to tmdb_rating == None.
+        let legacy_19_json = serde_json::to_string(&arr_tmdb[..19]).expect("serialize 19-element slice");
+        let back_legacy_19: UiPlaylistItem =
+            serde_json::from_str(&legacy_19_json).expect("deserialize 19-element JSON");
+        assert_eq!(back_legacy_19.tmdb_rating, None);
+        assert_eq!(back_legacy_19.rating_origin, Some(UiRatingOrigin::Tmdb));
     }
 
     #[test]
@@ -971,6 +1048,28 @@ mod tests {
         assert_eq!(item_then.rating, 9.0);
         assert_eq!(item_then.effective_rating, Some(8.0));
         assert_eq!(item_then.rating_origin, Some(UiRatingOrigin::Imdb));
+
+        // ImdbThenTmdbThenProvider source: preserves Imdb and Tmdb origins, updates Provider
+        let mut item_tmdb = UiPlaylistItem {
+            effective_rating: Some(7.3),
+            tmdb_rating: Some(7.3),
+            rating_origin: Some(UiRatingOrigin::Tmdb),
+            ..base_item()
+        };
+        item_tmdb.set_provider_rating(Some(9.0), ImdbRatingSource::ImdbThenTmdbThenProvider);
+        assert_eq!(item_tmdb.rating, 9.0);
+        assert_eq!(item_tmdb.effective_rating, Some(7.3));
+        assert_eq!(item_tmdb.rating_origin, Some(UiRatingOrigin::Tmdb));
+
+        let mut item_tmdb_imdb = UiPlaylistItem {
+            effective_rating: Some(8.0),
+            imdb_rating: Some(8.0),
+            rating_origin: Some(UiRatingOrigin::Imdb),
+            ..base_item()
+        };
+        item_tmdb_imdb.set_provider_rating(Some(9.0), ImdbRatingSource::ImdbThenTmdbThenProvider);
+        assert_eq!(item_tmdb_imdb.effective_rating, Some(8.0));
+        assert_eq!(item_tmdb_imdb.rating_origin, Some(UiRatingOrigin::Imdb));
 
         // ImdbThenProvider source: updates when origin is not Imdb
         let mut item_prov = UiPlaylistItem {
@@ -1000,28 +1099,35 @@ mod tests {
     #[test]
     fn compute_policy_rating_origin_cases() {
         // When effective is None, origin is always None
-        assert_eq!(compute_policy_rating_origin(None, Some(8.0), Some(500), None, 100), None);
+        assert_eq!(compute_policy_rating_origin(None, Some(8.0), Some(500), Some(7.5), None, 100), None);
 
         // Disabled or None config -> Provider when effective is Some
         assert_eq!(
-            compute_policy_rating_origin(Some(7.0), Some(7.0), Some(500), None, 100),
+            compute_policy_rating_origin(Some(7.0), Some(7.0), Some(500), Some(7.0), None, 100),
             Some(UiRatingOrigin::Provider)
         );
 
         // Provider source -> Provider even if equals imdb
         assert_eq!(
-            compute_policy_rating_origin(Some(7.0), Some(7.0), Some(500), Some(ImdbRatingSource::Provider), 100),
+            compute_policy_rating_origin(
+                Some(7.0),
+                Some(7.0),
+                Some(500),
+                Some(7.0),
+                Some(ImdbRatingSource::Provider),
+                100
+            ),
             Some(UiRatingOrigin::Provider)
         );
 
         // Imdb source -> Imdb when a qualifying IMDb rating exists
         assert_eq!(
-            compute_policy_rating_origin(Some(7.0), Some(7.0), Some(100), Some(ImdbRatingSource::Imdb), 100),
+            compute_policy_rating_origin(Some(7.0), Some(7.0), Some(100), None, Some(ImdbRatingSource::Imdb), 100),
             Some(UiRatingOrigin::Imdb)
         );
         // Imdb source with stale provider data from an older config -> Provider
         assert_eq!(
-            compute_policy_rating_origin(Some(7.0), None, None, Some(ImdbRatingSource::Imdb), 100),
+            compute_policy_rating_origin(Some(7.0), None, None, None, Some(ImdbRatingSource::Imdb), 100),
             Some(UiRatingOrigin::Provider)
         );
 
@@ -1031,21 +1137,83 @@ mod tests {
                 Some(7.0),
                 Some(7.0),
                 Some(100),
+                Some(7.5),
                 Some(ImdbRatingSource::ImdbThenProvider),
                 100
             ),
             Some(UiRatingOrigin::Imdb)
         );
         assert_eq!(
-            compute_policy_rating_origin(Some(7.0), Some(7.0), Some(0), Some(ImdbRatingSource::ImdbThenProvider), 0),
+            compute_policy_rating_origin(
+                Some(7.0),
+                Some(7.0),
+                Some(0),
+                None,
+                Some(ImdbRatingSource::ImdbThenProvider),
+                0
+            ),
             Some(UiRatingOrigin::Imdb)
         );
         assert_eq!(
-            compute_policy_rating_origin(Some(7.0), Some(7.0), Some(99), Some(ImdbRatingSource::ImdbThenProvider), 100),
+            compute_policy_rating_origin(
+                Some(7.0),
+                Some(7.0),
+                Some(99),
+                Some(7.5),
+                Some(ImdbRatingSource::ImdbThenProvider),
+                100
+            ),
             Some(UiRatingOrigin::Provider)
         );
         assert_eq!(
-            compute_policy_rating_origin(Some(7.0), None, None, Some(ImdbRatingSource::ImdbThenProvider), 100),
+            compute_policy_rating_origin(Some(7.0), None, None, None, Some(ImdbRatingSource::ImdbThenProvider), 100),
+            Some(UiRatingOrigin::Provider)
+        );
+
+        // ImdbThenTmdbThenProvider -> Imdb -> Tmdb -> Provider
+        assert_eq!(
+            compute_policy_rating_origin(
+                Some(8.0),
+                Some(8.0),
+                Some(100),
+                Some(7.5),
+                Some(ImdbRatingSource::ImdbThenTmdbThenProvider),
+                100
+            ),
+            Some(UiRatingOrigin::Imdb)
+        );
+        assert_eq!(
+            compute_policy_rating_origin(
+                Some(7.5),
+                Some(8.0),
+                Some(99),
+                Some(7.5),
+                Some(ImdbRatingSource::ImdbThenTmdbThenProvider),
+                100
+            ),
+            Some(UiRatingOrigin::Tmdb)
+        );
+        assert_eq!(
+            compute_policy_rating_origin(
+                Some(6.0),
+                None,
+                None,
+                None,
+                Some(ImdbRatingSource::ImdbThenTmdbThenProvider),
+                100
+            ),
+            Some(UiRatingOrigin::Provider)
+        );
+        // A kept provider value is not labelled TMDB only because a TMDB rating exists.
+        assert_eq!(
+            compute_policy_rating_origin(
+                Some(6.0),
+                None,
+                None,
+                Some(7.5),
+                Some(ImdbRatingSource::ImdbThenTmdbThenProvider),
+                100
+            ),
             Some(UiRatingOrigin::Provider)
         );
     }
