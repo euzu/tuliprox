@@ -18,10 +18,17 @@ pub const JOB_LANE_LIBRARY_SCAN: &str = "library_scan";
 pub const JOB_LANE_GEOIP_UPDATE: &str = "geoip_update";
 /// Name of the `IMDb` ratings update lane.
 pub const JOB_LANE_IMDB_RATINGS_UPDATE: &str = "imdb_ratings_update";
+/// Name of the plugin task lane: scheduled, manual and plugin-requested task runs.
+pub const JOB_LANE_PLUGIN_TASK: &str = "plugin_task";
 
 /// Every lane, in the order the API and the Web UI list them.
-pub const JOB_LANES: [&str; 4] =
-    [JOB_LANE_PLAYLIST_UPDATE, JOB_LANE_LIBRARY_SCAN, JOB_LANE_GEOIP_UPDATE, JOB_LANE_IMDB_RATINGS_UPDATE];
+pub const JOB_LANES: [&str; 5] = [
+    JOB_LANE_PLAYLIST_UPDATE,
+    JOB_LANE_LIBRARY_SCAN,
+    JOB_LANE_GEOIP_UPDATE,
+    JOB_LANE_IMDB_RATINGS_UPDATE,
+    JOB_LANE_PLUGIN_TASK,
+];
 
 /// The permission that lets a caller see a lane's jobs.
 ///
@@ -354,6 +361,8 @@ pub const DEFAULT_JOB_MAX_PARALLEL: u8 = 1;
 pub const MAX_JOB_QUEUE_SIZE: u16 = 1024;
 pub const MAX_JOB_HISTORY_SIZE: u16 = 1000;
 pub const MAX_JOB_PARALLEL: u8 = 16;
+/// Plugin tasks of different plugins ran side by side before the queue; the lane keeps that.
+pub const DEFAULT_PLUGIN_TASK_MAX_PARALLEL: u8 = 4;
 
 const fn default_job_queue_size() -> u16 { DEFAULT_JOB_QUEUE_SIZE }
 const fn default_job_history_size() -> u16 { DEFAULT_JOB_HISTORY_SIZE }
@@ -428,10 +437,27 @@ impl JobLaneConfigDto {
 
     #[must_use]
     pub fn is_default(&self) -> bool { *self == Self::default() }
+
+    /// The defaults of the `plugin_task` lane: four tasks may run at once.
+    #[must_use]
+    pub fn plugin_task_default() -> Self { Self { max_parallel: DEFAULT_PLUGIN_TASK_MAX_PARALLEL, ..Self::default() } }
+
+    #[must_use]
+    pub fn is_plugin_task_default(&self) -> bool { *self == Self::plugin_task_default() }
+
+    /// The defaults of the named lane.
+    #[must_use]
+    pub fn default_for(lane: &str) -> Self {
+        if lane == JOB_LANE_PLUGIN_TASK {
+            Self::plugin_task_default()
+        } else {
+            Self::default()
+        }
+    }
 }
 
 /// The `jobs:` block of `config.yml`: one entry per lane.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct JobsConfigDto {
     #[serde(default, skip_serializing_if = "JobLaneConfigDto::is_default")]
@@ -442,17 +468,36 @@ pub struct JobsConfigDto {
     pub geoip_update: JobLaneConfigDto,
     #[serde(default, skip_serializing_if = "JobLaneConfigDto::is_default")]
     pub imdb_ratings_update: JobLaneConfigDto,
+    /// Different tasks run side by side (default 4); one task never runs twice at once.
+    #[serde(
+        default = "JobLaneConfigDto::plugin_task_default",
+        skip_serializing_if = "JobLaneConfigDto::is_plugin_task_default"
+    )]
+    pub plugin_task: JobLaneConfigDto,
+}
+
+impl Default for JobsConfigDto {
+    fn default() -> Self {
+        Self {
+            playlist_update: JobLaneConfigDto::default(),
+            library_scan: JobLaneConfigDto::default(),
+            geoip_update: JobLaneConfigDto::default(),
+            imdb_ratings_update: JobLaneConfigDto::default(),
+            plugin_task: JobLaneConfigDto::plugin_task_default(),
+        }
+    }
 }
 
 impl JobsConfigDto {
     /// Every lane's settings with its name, in [`JOB_LANES`] order.
     #[must_use]
-    pub fn lanes(&self) -> [(&'static str, &JobLaneConfigDto); 4] {
+    pub fn lanes(&self) -> [(&'static str, &JobLaneConfigDto); 5] {
         [
             (JOB_LANE_PLAYLIST_UPDATE, &self.playlist_update),
             (JOB_LANE_LIBRARY_SCAN, &self.library_scan),
             (JOB_LANE_GEOIP_UPDATE, &self.geoip_update),
             (JOB_LANE_IMDB_RATINGS_UPDATE, &self.imdb_ratings_update),
+            (JOB_LANE_PLUGIN_TASK, &self.plugin_task),
         ]
     }
 
@@ -507,6 +552,10 @@ mod tests {
         let names: Vec<&str> = config.lanes().into_iter().map(|(name, _)| name).collect();
         assert_eq!(names, JOB_LANES);
         assert!(config.lane(JOB_LANE_LIBRARY_SCAN).is_some());
+        assert_eq!(config.plugin_task.max_parallel, DEFAULT_PLUGIN_TASK_MAX_PARALLEL);
+        assert_eq!(serde_json::to_string(&config).unwrap(), "{}");
+        let plugin_task: JobsConfigDto = serde_json::from_str("{}").unwrap();
+        assert_eq!(plugin_task, config);
         assert!(config.lane("nope").is_none());
         let mut bad = JobsConfigDto::default();
         bad.imdb_ratings_update.queue_size = 0;

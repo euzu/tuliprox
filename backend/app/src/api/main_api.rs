@@ -430,6 +430,7 @@ async fn create_shared_data(
         app_config,
         Some(&cache),
         Some(Arc::clone(&lanes.playlist_update_submit)),
+        Some(&lanes.system_binding),
     )
     .await;
 

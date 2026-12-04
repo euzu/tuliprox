@@ -226,6 +226,7 @@ fn world_module(exports: &[Export]) -> TokenStream {
         ("tuliprox:plugin/host@1.0.0", quote!(#sdk::bindings::tuliprox::plugin::host)),
         ("tuliprox:plugin/host-v1-1@1.0.0", quote!(#sdk::bindings::tuliprox::plugin::host_v1_1)),
         ("tuliprox:plugin/host-v1-2@1.0.0", quote!(#sdk::bindings::tuliprox::plugin::host_v1_2)),
+        ("tuliprox:plugin/host-v1-3@1.0.0", quote!(#sdk::bindings::tuliprox::plugin::host_v1_3)),
         ("wasi:io/poll@0.2.12", quote!(#sdk::bindings::wasi::io::poll)),
         ("wasi:io/error@0.2.12", quote!(#sdk::bindings::wasi::io::error)),
         ("wasi:io/streams@0.2.12", quote!(#sdk::bindings::wasi::io::streams)),
@@ -269,7 +270,8 @@ fn world_module(exports: &[Export]) -> TokenStream {
     let wit = LitStr::new(
         &format!(
             "package tuliprox:guest;\nworld plugin {{\n  include tuliprox:plugin/base@1.0.0;\n  import \
-             tuliprox:plugin/host-v1-1@1.0.0;\n  import tuliprox:plugin/host-v1-2@1.0.0;\n{world_exports}}}\n"
+             tuliprox:plugin/host-v1-1@1.0.0;\n  import tuliprox:plugin/host-v1-2@1.0.0;\n  import \
+             tuliprox:plugin/host-v1-3@1.0.0;\n{world_exports}}}\n"
         ),
         Span::call_site(),
     );

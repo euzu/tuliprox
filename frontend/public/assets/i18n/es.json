@@ -576,7 +576,7 @@
     "JOB_LANE_CONFIG": {
       "QUEUE_SIZE": "Cuántas tareas pueden esperar a la vez en esta cola (1–1024, por defecto 16). Una solicitud adicional se rechaza como «cola llena» hasta que se libere un hueco.",
       "HISTORY_SIZE": "Cuántas tareas terminadas se conservan para el historial y el endpoint de estado (0–1000, por defecto 30).",
-      "MAX_PARALLEL": "Cuántas tareas de esta cola pueden ejecutarse a la vez (1–16, por defecto 1). Las actualizaciones de lista que comparten un destino o una entrada siguen ejecutándose de una en una; con valores mayores que 1, las actualizaciones de destinos independientes se ejecutan en paralelo, lo que requiere más memoria, CPU y conexiones al proveedor. Las colas de escaneo de la biblioteca, GeoIP e IMDb ejecutan siempre una sola tarea a la vez, sea cual sea el valor.",
+      "MAX_PARALLEL": "Cuántas tareas de esta cola pueden ejecutarse a la vez (1–16, por defecto 1; 4 para las tareas de plugins). Las actualizaciones de lista que comparten un destino o una entrada siguen ejecutándose de una en una; con valores mayores que 1, las actualizaciones de destinos independientes se ejecutan en paralelo, lo que requiere más memoria, CPU y conexiones al proveedor. Las colas de escaneo de la biblioteca, GeoIP e IMDb ejecutan siempre una sola tarea a la vez, sea cual sea el valor. En las tareas de plugins, tareas distintas se ejecutan a la vez, pero una misma tarea nunca se ejecuta dos veces simultáneamente.",
       "PENDING_TTL_SECS": "Descarta una tarea en espera que no ha empezado tras este número de segundos. 0 la conserva hasta que se ejecute.",
       "PER_SOURCE_LIMIT": "Cuántas tareas en espera puede tener a la vez una misma fuente (un plugin, un usuario, una programación), para que una fuente muy activa no llene la cola. 0 significa sin límite; el valor no puede superar el tamaño de la cola.",
       "PERSIST_PENDING": "Guarda las tareas en espera en disco para que vuelvan a la cola tras un reinicio."
@@ -3436,7 +3436,8 @@
       "PLAYLIST_UPDATE": "Actualizaciones de listas",
       "LIBRARY_SCAN": "Escaneos de la biblioteca",
       "GEOIP_UPDATE": "Actualizaciones de GeoIP",
-      "IMDB_RATINGS_UPDATE": "Actualizaciones de valoraciones de IMDb"
+      "IMDB_RATINGS_UPDATE": "Actualizaciones de valoraciones de IMDb",
+      "PLUGIN_TASK": "Tareas de plugins"
     },
     "CONFIG": {
       "QUEUE_SIZE": "Tamaño de la cola",
@@ -3449,6 +3450,7 @@
       "NO_LIMIT": "Sin límite",
       "MAX_PARALLEL_INFO": "Las tareas que comparten un destino o una entrada siempre se ejecutan de una en una. Un valor mayor que 1 permite que las actualizaciones de destinos independientes se ejecuten en paralelo.",
       "SERIAL_LANE_INFO": "Esta cola siempre ejecuta una sola tarea a la vez: todas sus tareas trabajan sobre la misma base de datos, así que «Máx. tareas en paralelo» no tiene efecto aquí.",
+      "PLUGIN_TASK_LANE_INFO": "Las tareas de plugins distintas se ejecutan a la vez, hasta «Máx. tareas en paralelo»; una misma tarea nunca se ejecuta dos veces simultáneamente.",
       "ZERO_VALUES_INFO": "0 desactiva la caducidad de las tareas en espera y el límite por fuente."
     },
     "QUEUE": {
@@ -3495,11 +3497,14 @@
       "LIBRARY_SCAN": "{scanned} archivos escaneados: {added} añadidos, {updated} actualizados, {removed} eliminados",
       "LIBRARY_SCAN_ERRORS": "{errors} errores",
       "IMDB_ROWS": "{rows} valoraciones cargadas",
+      "SKIPPED_REASON": "Omitida: {reason}",
       "ERROR_KIND": {
         "DISABLED": "La función está desactivada.",
         "DOWNLOAD_FAILED": "La descarga falló.",
         "ALREADY_RUNNING": "Ya había otra actualización en curso.",
         "SCAN_FAILED": "El escaneo falló.",
+        "SKIPPED": "La tarea se omitió.",
+        "UNKNOWN": "El plugin o la tarea no existe, o los plugins están desactivados.",
         "FAILED": "La tarea falló."
       }
     },

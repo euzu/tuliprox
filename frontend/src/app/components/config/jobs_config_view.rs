@@ -20,7 +20,7 @@ use crate::{
 };
 use shared::model::{
     JobLaneConfigDto, JobsConfigDto, JOB_LANE_GEOIP_UPDATE, JOB_LANE_IMDB_RATINGS_UPDATE, JOB_LANE_LIBRARY_SCAN,
-    JOB_LANE_PLAYLIST_UPDATE,
+    JOB_LANE_PLAYLIST_UPDATE, JOB_LANE_PLUGIN_TASK,
 };
 use yew::prelude::*;
 
@@ -34,6 +34,7 @@ const LABEL_NEVER: &str = "JOBS.CONFIG.NEVER";
 const LABEL_NO_LIMIT: &str = "JOBS.CONFIG.NO_LIMIT";
 const INFO_MAX_PARALLEL: &str = "JOBS.CONFIG.MAX_PARALLEL_INFO";
 const INFO_SERIAL_LANE: &str = "JOBS.CONFIG.SERIAL_LANE_INFO";
+const INFO_PLUGIN_TASK_LANE: &str = "JOBS.CONFIG.PLUGIN_TASK_LANE_INFO";
 const INFO_ZERO_VALUES: &str = "JOBS.CONFIG.ZERO_VALUES_INFO";
 
 generate_form_reducer!(
@@ -59,11 +60,18 @@ fn zero_means(value: u64, zero_label: String) -> String {
 }
 
 /// The help line under Max parallel jobs: what parallel runs mean for this lane.
-fn max_parallel_info_key(lane: &str) -> &'static str {
+fn max_parallel_info_key(lane: &str) -> &'static str { lane_rule_info_key(lane).unwrap_or(INFO_MAX_PARALLEL) }
+
+/// The help line of a lane whose parallel runs follow a rule of their own, shown in read mode
+/// too: a maintenance lane runs one job at a time, the plugin task lane never runs one task
+/// twice at once.
+fn lane_rule_info_key(lane: &str) -> Option<&'static str> {
     if job_lane_is_serial(lane) {
-        INFO_SERIAL_LANE
+        Some(INFO_SERIAL_LANE)
+    } else if lane == JOB_LANE_PLUGIN_TASK {
+        Some(INFO_PLUGIN_TASK_LANE)
     } else {
-        INFO_MAX_PARALLEL
+        None
     }
 }
 
@@ -145,7 +153,7 @@ fn JobLaneConfigCard(props: &JobLaneConfigCardProps) -> Html {
                 { config_field!(lane_state.form, translate.t(LABEL_QUEUE_SIZE), queue_size) }
                 { config_field!(lane_state.form, translate.t(LABEL_HISTORY_SIZE), history_size) }
                 { config_field!(lane_state.form, translate.t(LABEL_MAX_PARALLEL), max_parallel) }
-                { html_if_serial(lane, render_hint(INFO_SERIAL_LANE)) }
+                { lane_rule_info_key(lane).map_or_else(Html::default, render_hint) }
                 { config_field_child!(translate.t(LABEL_PENDING_TTL_SECS), "JOB_LANE_CONFIG.PENDING_TTL_SECS", {
                     html! { <span class="tp__form-field__value">
                         {zero_means(u64::from(lane_state.form.pending_ttl_secs), translate.t(LABEL_NEVER))}
@@ -203,19 +211,11 @@ fn JobLaneConfigCard(props: &JobLaneConfigCardProps) -> Html {
     }
 }
 
-/// `content` on a lane that always runs one job at a time, nothing otherwise.
-fn html_if_serial(lane: &str, content: Html) -> Html {
-    if job_lane_is_serial(lane) {
-        content
-    } else {
-        Html::default()
-    }
-}
-
-/// The four lane forms as the `jobs:` block they edit.
-fn jobs_config(lanes: [&JobLaneConfigDto; 4]) -> JobsConfigDto {
-    let [playlist_update, library_scan, geoip_update, imdb_ratings_update] = lanes.map(JobLaneConfigDto::clone);
-    JobsConfigDto { playlist_update, library_scan, geoip_update, imdb_ratings_update }
+/// The five lane forms, in `JobsConfigDto::lanes()` order, as the `jobs:` block they edit.
+fn jobs_config(lanes: [&JobLaneConfigDto; 5]) -> JobsConfigDto {
+    let [playlist_update, library_scan, geoip_update, imdb_ratings_update, plugin_task] =
+        lanes.map(JobLaneConfigDto::clone);
+    JobsConfigDto { playlist_update, library_scan, geoip_update, imdb_ratings_update, plugin_task }
 }
 
 #[component]
@@ -225,16 +225,28 @@ pub fn JobsConfigView() -> Html {
     let config_view_ctx = use_context::<ConfigViewContext>().expect("ConfigViewContext not found");
 
     // One reducer per lane, in `JobsConfigDto::lanes()` order. The count is fixed, so the
-    // hooks always run in the same order.
-    let playlist_update = use_default_form_reducer!(JobLaneConfigFormState { form: JobLaneConfigDto::default() });
-    let library_scan = use_default_form_reducer!(JobLaneConfigFormState { form: JobLaneConfigDto::default() });
-    let geoip_update = use_default_form_reducer!(JobLaneConfigFormState { form: JobLaneConfigDto::default() });
-    let imdb_ratings_update = use_default_form_reducer!(JobLaneConfigFormState { form: JobLaneConfigDto::default() });
-    let lanes: [(&'static str, &UseReducerHandle<JobLaneConfigFormState>); 4] = [
+    // hooks always run in the same order. Each starts on its own lane's defaults: the plugin
+    // task lane runs more jobs at once than the others.
+    let playlist_update = use_default_form_reducer!(JobLaneConfigFormState {
+        form: JobLaneConfigDto::default_for(JOB_LANE_PLAYLIST_UPDATE)
+    });
+    let library_scan = use_default_form_reducer!(JobLaneConfigFormState {
+        form: JobLaneConfigDto::default_for(JOB_LANE_LIBRARY_SCAN)
+    });
+    let geoip_update = use_default_form_reducer!(JobLaneConfigFormState {
+        form: JobLaneConfigDto::default_for(JOB_LANE_GEOIP_UPDATE)
+    });
+    let imdb_ratings_update = use_default_form_reducer!(JobLaneConfigFormState {
+        form: JobLaneConfigDto::default_for(JOB_LANE_IMDB_RATINGS_UPDATE)
+    });
+    let plugin_task =
+        use_default_form_reducer!(JobLaneConfigFormState { form: JobLaneConfigDto::default_for(JOB_LANE_PLUGIN_TASK) });
+    let lanes: [(&'static str, &UseReducerHandle<JobLaneConfigFormState>); 5] = [
         (JOB_LANE_PLAYLIST_UPDATE, &playlist_update),
         (JOB_LANE_LIBRARY_SCAN, &library_scan),
         (JOB_LANE_GEOIP_UPDATE, &geoip_update),
         (JOB_LANE_IMDB_RATINGS_UPDATE, &imdb_ratings_update),
+        (JOB_LANE_PLUGIN_TASK, &plugin_task),
     ];
 
     {
@@ -247,6 +259,7 @@ pub fn JobsConfigView() -> Html {
 
     {
         let states = lanes.map(|(_, state)| state.clone());
+        // An absent block is every lane on its own defaults, the plugin task lane included.
         let stored = config_ctx.config.as_ref().and_then(|c| c.config.jobs.clone()).unwrap_or_default();
 
         use_effect_with((stored, *config_view_ctx.edit_mode), move |(stored, _mode)| {
@@ -272,10 +285,13 @@ pub fn JobsConfigView() -> Html {
 
 #[cfg(test)]
 mod tests {
-    use super::{jobs_config, lane_field_id, max_parallel_info_key, zero_means, INFO_MAX_PARALLEL, INFO_SERIAL_LANE};
+    use super::{
+        jobs_config, lane_field_id, lane_rule_info_key, max_parallel_info_key, zero_means, INFO_MAX_PARALLEL,
+        INFO_PLUGIN_TASK_LANE, INFO_SERIAL_LANE,
+    };
     use shared::model::{
-        JobLaneConfigDto, JobsConfigDto, JOB_LANES, JOB_LANE_GEOIP_UPDATE, JOB_LANE_IMDB_RATINGS_UPDATE,
-        JOB_LANE_LIBRARY_SCAN, JOB_LANE_PLAYLIST_UPDATE,
+        JobLaneConfigDto, JobsConfigDto, DEFAULT_PLUGIN_TASK_MAX_PARALLEL, JOB_LANES, JOB_LANE_GEOIP_UPDATE,
+        JOB_LANE_IMDB_RATINGS_UPDATE, JOB_LANE_LIBRARY_SCAN, JOB_LANE_PLAYLIST_UPDATE, JOB_LANE_PLUGIN_TASK,
     };
 
     #[test]
@@ -285,17 +301,18 @@ mod tests {
     }
 
     #[test]
-    fn the_four_forms_land_in_their_own_lane() {
+    fn the_five_forms_land_in_their_own_lane() {
         let lane = |queue_size| JobLaneConfigDto { queue_size, ..JobLaneConfigDto::default() };
-        let (playlist, library, geoip, imdb) = (lane(10), lane(20), lane(30), lane(40));
-        let jobs = jobs_config([&playlist, &library, &geoip, &imdb]);
+        let (playlist, library, geoip, imdb, plugin) = (lane(10), lane(20), lane(30), lane(40), lane(50));
+        let jobs = jobs_config([&playlist, &library, &geoip, &imdb, &plugin]);
         assert_eq!(
             jobs,
             JobsConfigDto {
                 playlist_update: playlist,
                 library_scan: library,
                 geoip_update: geoip,
-                imdb_ratings_update: imdb
+                imdb_ratings_update: imdb,
+                plugin_task: plugin,
             }
         );
         let order: Vec<&str> = jobs.lanes().into_iter().map(|(name, _)| name).collect();
@@ -303,17 +320,36 @@ mod tests {
     }
 
     #[test]
-    fn only_the_playlist_lane_promises_parallel_runs() {
+    fn forms_on_each_lanes_own_defaults_are_the_default_block() {
+        let defaults = JOB_LANES.map(JobLaneConfigDto::default_for);
+        let jobs = jobs_config(defaults.each_ref());
+        assert!(jobs.is_default(), "untouched forms must store no `jobs:` block");
+        assert_eq!(jobs.plugin_task.max_parallel, DEFAULT_PLUGIN_TASK_MAX_PARALLEL);
+
+        // The generic default is a change for the plugin task lane, so it must be stored.
+        let serial_plugin =
+            jobs_config([&defaults[0], &defaults[1], &defaults[2], &defaults[3], &JobLaneConfigDto::default()]);
+        assert!(!serial_plugin.is_default());
+        assert!(!serial_plugin.plugin_task.is_plugin_task_default());
+    }
+
+    #[test]
+    fn only_the_playlist_lane_promises_parallel_runs_without_a_rule_of_its_own() {
         assert_eq!(max_parallel_info_key(JOB_LANE_PLAYLIST_UPDATE), INFO_MAX_PARALLEL);
+        assert_eq!(lane_rule_info_key(JOB_LANE_PLAYLIST_UPDATE), None);
         for lane in [JOB_LANE_LIBRARY_SCAN, JOB_LANE_GEOIP_UPDATE, JOB_LANE_IMDB_RATINGS_UPDATE] {
             assert_eq!(max_parallel_info_key(lane), INFO_SERIAL_LANE, "{lane}");
+            assert_eq!(lane_rule_info_key(lane), Some(INFO_SERIAL_LANE), "{lane}");
         }
+        assert_eq!(max_parallel_info_key(JOB_LANE_PLUGIN_TASK), INFO_PLUGIN_TASK_LANE);
+        assert_eq!(lane_rule_info_key(JOB_LANE_PLUGIN_TASK), Some(INFO_PLUGIN_TASK_LANE));
     }
 
     #[test]
     fn every_lane_field_has_its_own_id_and_the_shared_explanation() {
         let ids: Vec<String> = JOB_LANES.iter().map(|lane| lane_field_id(lane, "queue_size")).collect();
         assert_eq!(ids[1], "LIBRARY_SCAN.JOB_LANE_CONFIG.QUEUE_SIZE");
+        assert_eq!(ids[4], "PLUGIN_TASK.JOB_LANE_CONFIG.QUEUE_SIZE");
         for (index, id) in ids.iter().enumerate() {
             assert!(id.ends_with(".JOB_LANE_CONFIG.QUEUE_SIZE"));
             assert!(!ids[index + 1..].contains(id), "{id} is used twice");

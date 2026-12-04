@@ -25,6 +25,8 @@ mod network_access;
 mod override_state;
 mod player_rpc_windows;
 mod playlist_update_control;
+#[cfg(feature = "plugins")]
+mod plugin_jobs;
 mod plugin_state;
 mod recording_state;
 mod reload;
@@ -36,6 +38,8 @@ mod test_support;
 mod tests;
 mod view;
 
+#[cfg(feature = "plugins")]
+pub use self::plugin_jobs::AppPluginJobs;
 #[cfg(all(test, feature = "plugins"))]
 pub use self::test_support::create_test_plugin_system;
 #[cfg(test)]

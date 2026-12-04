@@ -584,7 +584,7 @@
     "JOB_LANE_CONFIG": {
       "QUEUE_SIZE": "Nombre de tâches pouvant attendre en même temps dans cette file (1–1024, par défaut 16). Une demande supplémentaire est refusée (« file pleine ») jusqu'à ce qu'une place se libère.",
       "HISTORY_SIZE": "Nombre de tâches terminées conservées pour l'historique et le point d'accès de statut (0–1000, par défaut 30).",
-      "MAX_PARALLEL": "Nombre de tâches de cette file pouvant s'exécuter en même temps (1–16, par défaut 1). Les mises à jour de playlist qui partagent une cible ou une entrée s'exécutent toujours l'une après l'autre ; une valeur supérieure à 1 exécute en parallèle les mises à jour de cibles indépendantes, ce qui demande plus de mémoire, de CPU et de connexions au fournisseur. Les files d'analyse de la bibliothèque, GeoIP et IMDb exécutent toujours une seule tâche à la fois, quelle que soit la valeur.",
+      "MAX_PARALLEL": "Nombre de tâches de cette file pouvant s'exécuter en même temps (1–16, par défaut 1 ; 4 pour les tâches de plugin). Les mises à jour de playlist qui partagent une cible ou une entrée s'exécutent toujours l'une après l'autre ; une valeur supérieure à 1 exécute en parallèle les mises à jour de cibles indépendantes, ce qui demande plus de mémoire, de CPU et de connexions au fournisseur. Les files d'analyse de la bibliothèque, GeoIP et IMDb exécutent toujours une seule tâche à la fois, quelle que soit la valeur. Pour les tâches de plugin, des tâches différentes s'exécutent côte à côte, mais une même tâche ne s'exécute jamais deux fois en même temps.",
       "PENDING_TTL_SECS": "Abandonne une tâche en attente qui n'a pas démarré après ce nombre de secondes. 0 la garde jusqu'à son exécution.",
       "PER_SOURCE_LIMIT": "Nombre de tâches en attente qu'une même source (un plugin, un utilisateur, une planification) peut avoir à la fois, pour qu'une source très active ne remplisse pas la file. 0 signifie aucune limite ; la valeur ne doit pas dépasser la taille de la file.",
       "PERSIST_PENDING": "Enregistre les tâches en attente sur le disque afin qu'elles soient remises en file après un redémarrage."
@@ -3436,7 +3436,8 @@
       "PLAYLIST_UPDATE": "Mises à jour de playlist",
       "LIBRARY_SCAN": "Analyses de la bibliothèque",
       "GEOIP_UPDATE": "Mises à jour GeoIP",
-      "IMDB_RATINGS_UPDATE": "Mises à jour des notes IMDb"
+      "IMDB_RATINGS_UPDATE": "Mises à jour des notes IMDb",
+      "PLUGIN_TASK": "Tâches de plugin"
     },
     "CONFIG": {
       "QUEUE_SIZE": "Taille de la file",
@@ -3449,6 +3450,7 @@
       "NO_LIMIT": "Aucune limite",
       "MAX_PARALLEL_INFO": "Les tâches qui partagent une cible ou une entrée s'exécutent toujours l'une après l'autre. Une valeur supérieure à 1 permet aux mises à jour de cibles indépendantes de s'exécuter en parallèle.",
       "SERIAL_LANE_INFO": "Cette file exécute toujours une seule tâche à la fois : toutes ses tâches travaillent sur la même base de données, donc « Tâches parallèles max. » n'a ici aucun effet.",
+      "PLUGIN_TASK_LANE_INFO": "Des tâches de plugin différentes s'exécutent côte à côte, jusqu'à « Tâches parallèles max. » ; une même tâche ne s'exécute jamais deux fois en même temps.",
       "ZERO_VALUES_INFO": "0 désactive l'expiration des tâches en attente et la limite par source."
     },
     "QUEUE": {
@@ -3495,11 +3497,14 @@
       "LIBRARY_SCAN": "{scanned} fichiers analysés : {added} ajoutés, {updated} mis à jour, {removed} supprimés",
       "LIBRARY_SCAN_ERRORS": "{errors} erreurs",
       "IMDB_ROWS": "{rows} notes chargées",
+      "SKIPPED_REASON": "Ignorée : {reason}",
       "ERROR_KIND": {
         "DISABLED": "La fonction est désactivée.",
         "DOWNLOAD_FAILED": "Le téléchargement a échoué.",
         "ALREADY_RUNNING": "Une autre mise à jour était déjà en cours.",
         "SCAN_FAILED": "L'analyse a échoué.",
+        "SKIPPED": "La tâche a été ignorée.",
+        "UNKNOWN": "Le plugin ou la tâche n'existe pas, ou les plugins sont désactivés.",
         "FAILED": "La tâche a échoué."
       }
     },

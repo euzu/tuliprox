@@ -210,7 +210,7 @@ mod tests {
     use super::ordered_lanes;
     use shared::model::{
         JobLaneMetricsDto, JobLaneMetricsEntryDto, JOB_LANE_GEOIP_UPDATE, JOB_LANE_IMDB_RATINGS_UPDATE,
-        JOB_LANE_LIBRARY_SCAN, JOB_LANE_PLAYLIST_UPDATE,
+        JOB_LANE_LIBRARY_SCAN, JOB_LANE_PLAYLIST_UPDATE, JOB_LANE_PLUGIN_TASK,
     };
 
     fn entry(lane: &str) -> JobLaneMetricsEntryDto {
@@ -221,6 +221,7 @@ mod tests {
     fn tiles_follow_the_lane_order_with_unknown_lanes_last() {
         let lanes = ordered_lanes(vec![
             entry("epg_refresh"),
+            entry(JOB_LANE_PLUGIN_TASK),
             entry(JOB_LANE_IMDB_RATINGS_UPDATE),
             entry(JOB_LANE_PLAYLIST_UPDATE),
             entry(JOB_LANE_GEOIP_UPDATE),
@@ -234,6 +235,7 @@ mod tests {
                 JOB_LANE_LIBRARY_SCAN,
                 JOB_LANE_GEOIP_UPDATE,
                 JOB_LANE_IMDB_RATINGS_UPDATE,
+                JOB_LANE_PLUGIN_TASK,
                 "epg_refresh"
             ]
         );
@@ -242,8 +244,12 @@ mod tests {
     #[test]
     fn a_caller_who_reads_only_some_lanes_gets_only_their_tiles() {
         // The server leaves out unreadable lanes; the order of the rest is kept.
-        let lanes = ordered_lanes(vec![entry(JOB_LANE_GEOIP_UPDATE), entry(JOB_LANE_LIBRARY_SCAN)]);
+        let lanes = ordered_lanes(vec![
+            entry(JOB_LANE_PLUGIN_TASK),
+            entry(JOB_LANE_GEOIP_UPDATE),
+            entry(JOB_LANE_LIBRARY_SCAN),
+        ]);
         let names: Vec<&str> = lanes.iter().map(|entry| entry.lane.as_str()).collect();
-        assert_eq!(names, [JOB_LANE_LIBRARY_SCAN, JOB_LANE_GEOIP_UPDATE]);
+        assert_eq!(names, [JOB_LANE_LIBRARY_SCAN, JOB_LANE_GEOIP_UPDATE, JOB_LANE_PLUGIN_TASK]);
     }
 }

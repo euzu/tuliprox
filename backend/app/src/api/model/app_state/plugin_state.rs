@@ -195,7 +195,7 @@ fn playlist_update_handler(
 /// The scope pin makes a config reload between resolution and the run reject the run instead of
 /// updating the targets that now own the resolved ids.
 #[cfg(feature = "plugins")]
-fn enqueue_plugin_playlist_update(
+pub(super) fn enqueue_plugin_playlist_update(
     sources: &SourcesConfig,
     queue: &dyn PlaylistUpdateSubmit,
     request: &tuliprox_plugins::PlaylistUpdateRequest,
@@ -351,12 +351,14 @@ fn managed_binding_targets(
 /// `resource_cache` is the server's resource cache; the CLI passes `None`, and
 /// `cache-image` then returns `Err`. `playlist_update_queue` is the server's
 /// manual playlist update queue; `None` (a CLI run) makes
-/// `request-playlist-update` return `unavailable`.
+/// `request-playlist-update` return `unavailable`. `jobs` hands the job lanes to
+/// `host-v1-3`; `None` makes its calls `unavailable` too.
 #[cfg(feature = "plugins")]
 pub async fn load_plugins(
     app_config: &Arc<AppConfig>,
     resource_cache: Option<&ResourceCacheHandle>,
     playlist_update_queue: Option<Arc<dyn PlaylistUpdateSubmit>>,
+    jobs: Option<&super::AppStateBinding>,
 ) -> AppPlugins {
     let config = app_config.plugins.load_full()?;
     let config = (*config).clone();
@@ -384,6 +386,9 @@ pub async fn load_plugins(
     }
     if let Some(queue) = playlist_update_queue {
         services = services.with_request_playlist_update(playlist_update_handler(queue, Arc::clone(app_config)));
+    }
+    if let Some(binding) = jobs {
+        services = services.with_jobs(Arc::new(super::AppPluginJobs::new(binding.clone())));
     }
     if tuliprox_core::model::marketplace_allow_http() {
         log::warn!(
@@ -426,6 +431,7 @@ pub async fn load_plugins(
     _app_config: &Arc<AppConfig>,
     _resource_cache: Option<&ResourceCacheHandle>,
     _playlist_update_queue: Option<Arc<dyn PlaylistUpdateSubmit>>,
+    _jobs: Option<&super::AppStateBinding>,
 ) -> AppPlugins {
     shared::model::NoPlugins
 }
@@ -469,8 +475,9 @@ pub async fn load_validated_plugins(
     app_config: &Arc<AppConfig>,
     resource_cache: Option<&ResourceCacheHandle>,
     playlist_update_queue: Option<Arc<dyn PlaylistUpdateSubmit>>,
+    jobs: Option<&super::AppStateBinding>,
 ) -> AppPlugins {
-    let plugins = load_plugins(app_config, resource_cache, playlist_update_queue).await;
+    let plugins = load_plugins(app_config, resource_cache, playlist_update_queue, jobs).await;
     report_unsatisfied_plugin_refs(
         &plugins,
         app_config.sources.load().as_ref(),

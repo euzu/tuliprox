@@ -10,6 +10,7 @@ metrics.
 | `library_scan`        | Local library scans                   | `library.read` / `library.write` |
 | `geoip_update`        | GeoIP database downloads              | `system.read` / `system.write`   |
 | `imdb_ratings_update` | IMDb ratings downloads                | `system.read` / `system.write`   |
+| `plugin_task`         | Plugin task runs                      | `system.read` / `system.write`   |
 
 Every playlist update goes through `playlist_update`, whoever starts it:
 
@@ -44,6 +45,8 @@ jobs:
   library_scan: {}
   geoip_update: {}
   imdb_ratings_update: {}
+  plugin_task:
+    max_parallel: 4       # the one lane whose default is not 1
 ```
 
 | Key                | Type | Default | Range     | Description |
@@ -79,6 +82,25 @@ maintenance job.
 `POST /api/v1/library/scan` answers `202` with the job's `job_id`. The GeoIP and
 IMDb update endpoints queue their job and answer when it finished, with the
 same status codes as before.
+
+### The plugin task lane
+
+Every run of a plugin's manifest task is a `plugin_task` job: a scheduled fire, an operator's "run
+now" (`POST /api/v1/plugins/{id}/tasks/{task}/run`), and a run the plugin queued itself. Different
+tasks run side by side, up to `max_parallel` (default 4); one task never runs twice at once.
+
+A scheduled or plugin-queued fire follows the task's manifest `concurrency`: with `queue` one fire
+waits behind a running run and later fires fold into it, with `skip` a fire while the task still
+waits or runs is dropped. A manual run always queues, ahead of waiting fires, and its request answers
+once the run ended, with the same body and status codes as before. A running task job can be
+cancelled: the task's guest call is dropped, as a plugin reload does.
+
+### Plugins queueing jobs
+
+Plugins can queue jobs in any lane through `host-v1-3::enqueue-job`, follow them with `job-status` and
+cancel them with `cancel-job`; see [Queueing jobs](../plugins/host-api.md#queueing-jobs-host-v1-3).
+A plugin sees and cancels only the jobs it queued, may hold at most 4 waiting jobs per lane, and its
+jobs carry the source `plugin` with the plugin id, so `per_source_limit` counts each plugin apart.
 
 ### Running updates in parallel
 
