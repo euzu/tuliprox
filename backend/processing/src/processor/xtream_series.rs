@@ -692,10 +692,10 @@ fn series_properties_from_provider_info(
 }
 
 fn merge_existing_series_facts(target: &mut SeriesStreamProperties, prev: &SeriesStreamProperties) {
-    target.copy_imdb_fields_from(prev);
     if target.tmdb.is_none() {
         target.tmdb = prev.tmdb;
     }
+    target.copy_imdb_fields_from(prev);
     if target.release_date.as_deref().is_none_or(str::is_empty)
         && prev.release_date.as_deref().is_some_and(|d| !d.is_empty())
     {

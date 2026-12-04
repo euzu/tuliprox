@@ -906,9 +906,13 @@ fn old_video_and_series_properties_without_tmdb_rating_decode_to_none() -> Resul
     assert_eq!(decoded_series.effective_rating, Some(9.5));
     assert_eq!(decoded_series.tmdb_rating, None);
 
-    // copy_imdb_fields_from keeps newer non-None tmdb_rating and falls back to older when None.
-    let mut kept_old = VideoStreamProperties { tmdb_rating: None, ..Default::default() };
-    kept_old.copy_imdb_fields_from(&VideoStreamProperties { tmdb_rating: Some(7.1), ..Default::default() });
+    // copy_imdb_fields_from keeps newer non-None tmdb_rating and falls back to older when None (same TMDB id).
+    let mut kept_old = VideoStreamProperties { tmdb: Some(603), tmdb_rating: None, ..Default::default() };
+    kept_old.copy_imdb_fields_from(&VideoStreamProperties {
+        tmdb: Some(603),
+        tmdb_rating: Some(7.1),
+        ..Default::default()
+    });
     assert_eq!(kept_old.tmdb_rating, Some(7.1));
 
     let mut kept_new = VideoStreamProperties { tmdb_rating: Some(8.4), ..Default::default() };
@@ -963,7 +967,7 @@ fn copy_imdb_fields_keeps_tmdb_rating_only_for_a_compatible_tmdb_id() {
 
     let mut without_id = VideoStreamProperties::default();
     without_id.copy_imdb_fields_from(&previous);
-    assert_eq!(without_id.tmdb_rating, Some(8.4));
+    assert_eq!(without_id.tmdb_rating, None);
 
     let mut changed = VideoStreamProperties { tmdb: Some(200), ..VideoStreamProperties::default() };
     changed.copy_imdb_fields_from(&previous);

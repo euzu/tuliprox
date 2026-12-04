@@ -101,6 +101,8 @@ pub fn apply_fact_patch_to_video(properties: &mut VideoStreamProperties, patch: 
     if properties.tmdb.is_none_or(|id| id == 0) {
         if let Some(tmdb_id) = patch.tmdb_id {
             properties.tmdb = Some(tmdb_id);
+            // A rating of an earlier id does not belong to the new one.
+            properties.tmdb_rating = None;
             changed = true;
         }
     }
@@ -146,6 +148,8 @@ pub fn apply_fact_patch_to_series(properties: &mut SeriesStreamProperties, patch
     if properties.tmdb.is_none_or(|id| id == 0) {
         if let Some(tmdb_id) = patch.tmdb_id {
             properties.tmdb = Some(tmdb_id);
+            // A rating of an earlier id does not belong to the new one.
+            properties.tmdb_rating = None;
             changed = true;
         }
     }
@@ -460,5 +464,21 @@ mod tests {
         assert!(apply_fact_patch_to_series(&mut series, &patch));
         assert_eq!(series.tmdb, Some(1396));
         assert_eq!(series.tmdb_rating, Some(9.3));
+    }
+
+    #[test]
+    fn new_tmdb_id_without_rating_drops_the_previous_rating() {
+        let mut video =
+            VideoStreamProperties { tmdb: Some(0), tmdb_rating: Some(8.4), ..VideoStreamProperties::default() };
+        let patch = MediaFactPatch { tmdb_id: Some(603), imdb_id: None, release_date: None, tmdb_rating: None };
+        assert!(apply_fact_patch_to_video(&mut video, &patch));
+        assert_eq!(video.tmdb, Some(603));
+        assert_eq!(video.tmdb_rating, None);
+
+        let mut series = SeriesStreamProperties { tmdb_rating: Some(8.4), ..SeriesStreamProperties::default() };
+        let patch = MediaFactPatch { tmdb_id: Some(1396), imdb_id: None, release_date: None, tmdb_rating: None };
+        assert!(apply_fact_patch_to_series(&mut series, &patch));
+        assert_eq!(series.tmdb, Some(1396));
+        assert_eq!(series.tmdb_rating, None);
     }
 }
