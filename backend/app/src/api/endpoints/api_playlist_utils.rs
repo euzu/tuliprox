@@ -208,13 +208,26 @@ pub(crate) fn apply_raw_item_effective_rating(
     if item.effective_rating.is_some_and(|value| !is_valid_provider_rating(value)) {
         item.effective_rating = None;
     }
-    if is_valid_provider_rating(item.rating) && item.effective_rating.is_none() {
-        item.set_provider_rating(Some(item.rating), imdb_rating_source(imdb_config));
+    if item.effective_rating.is_none() {
+        // The `TMDB` tier applies only below a qualifying `IMDb` rating, the same order `apply_imdb_ratings` uses.
+        let tmdb_rating = enabled_config
+            .filter(|cfg| {
+                cfg.rating_source.uses_tmdb()
+                    && !(item.imdb_rating.is_some() && item.imdb_votes.is_some_and(|votes| votes >= cfg.min_votes))
+            })
+            .and(item.tmdb_rating)
+            .filter(|&value| is_valid_provider_rating(value));
+        if let Some(tmdb) = tmdb_rating {
+            item.effective_rating = Some(tmdb);
+        } else if is_valid_provider_rating(item.rating) {
+            item.set_provider_rating(Some(item.rating), imdb_rating_source(imdb_config));
+        }
     }
     item.rating_origin = shared::model::compute_policy_rating_origin(
         item.effective_rating,
         item.imdb_rating,
         item.imdb_votes,
+        item.tmdb_rating,
         enabled_config.map(|cfg| cfg.rating_source),
         enabled_config.map_or(0, |cfg| cfg.min_votes),
     );
@@ -754,5 +767,50 @@ mod tests {
         stale_item.effective_rating = Some(85.0);
         let stale_item = super::apply_raw_item_effective_rating(stale_item, None);
         assert_eq!(stale_item.effective_rating, Some(7.0));
+    }
+
+    #[test]
+    fn raw_item_effective_rating_with_tmdb_fallback_uses_tmdb_before_provider() {
+        let imdb_config = super::ImdbConfig {
+            enabled: true,
+            rating_source: super::ImdbRatingSource::ImdbThenTmdbThenProvider,
+            ..Default::default()
+        };
+
+        let mut with_tmdb = sample_item("");
+        with_tmdb.rating = 5.5;
+        with_tmdb.tmdb_rating = Some(7.4);
+        let with_tmdb = super::apply_raw_item_effective_rating(with_tmdb, Some(&imdb_config));
+        assert_eq!(with_tmdb.effective_rating, Some(7.4));
+        assert_eq!(with_tmdb.rating_origin, Some(shared::model::UiRatingOrigin::Tmdb));
+
+        let mut without_tmdb = sample_item("");
+        without_tmdb.rating = 5.5;
+        without_tmdb.tmdb_rating = None;
+        let without_tmdb = super::apply_raw_item_effective_rating(without_tmdb, Some(&imdb_config));
+        assert_eq!(without_tmdb.effective_rating, Some(5.5));
+        assert_eq!(without_tmdb.rating_origin, Some(shared::model::UiRatingOrigin::Provider));
+
+        // A qualifying IMDb rating ranks above TMDB, so TMDB does not fill a cleared effective rating.
+        let mut imdb_qualifies = sample_item("");
+        imdb_qualifies.rating = 5.5;
+        imdb_qualifies.imdb_rating = Some(8.0);
+        imdb_qualifies.imdb_votes = Some(imdb_config.min_votes);
+        imdb_qualifies.tmdb_rating = Some(7.4);
+        let imdb_qualifies = super::apply_raw_item_effective_rating(imdb_qualifies, Some(&imdb_config));
+        assert_ne!(imdb_qualifies.effective_rating, Some(7.4));
+
+        // Without a TMDB rating source the stored TMDB value is ignored.
+        let provider_config = super::ImdbConfig {
+            enabled: true,
+            rating_source: super::ImdbRatingSource::ImdbThenProvider,
+            ..Default::default()
+        };
+        let mut other_source = sample_item("");
+        other_source.rating = 5.5;
+        other_source.tmdb_rating = Some(7.4);
+        let other_source = super::apply_raw_item_effective_rating(other_source, Some(&provider_config));
+        assert_eq!(other_source.effective_rating, Some(5.5));
+        assert_eq!(other_source.rating_origin, Some(shared::model::UiRatingOrigin::Provider));
     }
 }

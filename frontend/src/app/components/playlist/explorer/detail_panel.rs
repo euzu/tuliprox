@@ -283,6 +283,40 @@ pub fn ExplorerDetailPanel(props: &ExplorerDetailPanelProps) -> Html {
                     }
 
                     {
+                        if let Some(tmdb_rating) = item.tmdb_rating.filter(|r| r.is_finite() && *r > 0.001) {
+                            let is_effective = item.rating_origin == Some(UiRatingOrigin::Tmdb);
+                            let eff_title = if is_effective {
+                                effective_rating_display(item, &translate).map(|(_, tip)| tip)
+                            } else {
+                                None
+                            };
+                            let rating_str = format!("★ {}", format_float_localized(f64::from(tmdb_rating), 1, false));
+                            html! {
+                                { config_field_child!(
+                                    translate.t("LABEL.TMDB_RATING"),
+                                    "TMDB_CONFIG.RATING",
+                                    {
+                                        html! {
+                                            <span class="tp__form-field__value"><div class="tp__explorer-rating-value" title={eff_title}>
+                                                <span class="det-rating">{ rating_str }</span>
+                                                {
+                                                    if is_effective {
+                                                        html! { <Chip label={translate.t("LABEL.EFFECTIVE")} class={Some("active".to_string())} /> }
+                                                    } else {
+                                                        html! {}
+                                                    }
+                                                }
+                                            </div></span>
+                                        }
+                                    }
+                                ) }
+                            }
+                        } else {
+                            html! {}
+                        }
+                    }
+
+                    {
                         if item.xtream_cluster == XtreamCluster::Series && props.on_open_series.is_some() {
                             let on_open = props.on_open_series.clone();
                             let item_rc = item.clone().into_inner();

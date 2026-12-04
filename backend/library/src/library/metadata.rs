@@ -252,6 +252,13 @@ impl MediaMetadata {
         }
     }
 
+    pub fn rating(&self) -> Option<f64> {
+        match self {
+            MediaMetadata::Movie(m) => m.rating,
+            MediaMetadata::Series(s) => s.rating,
+        }
+    }
+
     pub fn poster(&self) -> Option<&str> {
         match self {
             MediaMetadata::Movie(m) => m.poster.as_deref().or(m.fanart.as_deref()),

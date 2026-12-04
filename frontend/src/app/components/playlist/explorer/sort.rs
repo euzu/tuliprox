@@ -126,6 +126,7 @@ pub fn effective_rating_display(item: &UiPlaylistItem, translate: &impl Translat
             let votes_str = item.imdb_votes.map(|v| format_number(v as usize)).unwrap_or_default();
             t_fmt(translate, "LABEL.RATING_TOOLTIP_IMDB", &[("rating", &rating_str), ("votes", &votes_str)])
         }
+        Some(UiRatingOrigin::Tmdb) => t_fmt(translate, "LABEL.RATING_TOOLTIP_TMDB", &[("rating", &rating_str)]),
         Some(UiRatingOrigin::Provider) | None => {
             t_fmt(translate, "LABEL.RATING_TOOLTIP_PROVIDER", &[("rating", &rating_str)])
         }

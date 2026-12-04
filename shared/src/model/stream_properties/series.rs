@@ -245,6 +245,9 @@ pub struct SeriesStreamProperties {
     /// Rating after the configured rating source and minimum votes, set by processing, read by the `Rating` filter.
     #[serde(default, deserialize_with = "deserialize_number_from_string")]
     pub effective_rating: Option<f32>,
+    /// `TMDB` `vote_average` rating, populated by `TMDB` enrichment. Kept last: stored positionally, older records decode to `None`.
+    #[serde(default, deserialize_with = "deserialize_number_from_string")]
+    pub tmdb_rating: Option<f32>,
 }
 
 crate::impl_coalesced_serde!(SeriesStreamProperties, SERIES_ALIAS_GROUPS);
@@ -342,6 +345,7 @@ impl SeriesStreamProperties {
         self.imdb_rating = other.imdb_rating;
         self.imdb_votes = other.imdb_votes;
         self.effective_rating = other.effective_rating;
+        self.tmdb_rating = self.tmdb_rating.or(other.tmdb_rating);
     }
 
     pub(super) fn from_info_base(info: &XtreamSeriesInfo, series_id: u32) -> SeriesStreamProperties {
@@ -352,6 +356,7 @@ impl SeriesStreamProperties {
             imdb_rating: None,
             imdb_votes: None,
             effective_rating: None,
+            tmdb_rating: None,
             category_id: info.info.category_id,
             series_id,
             backdrop_path: info.info.backdrop_path.clone(),
@@ -446,6 +451,7 @@ impl SeriesStreamProperties {
             imdb_rating: None,
             imdb_votes: None,
             effective_rating: None,
+            tmdb_rating: None,
             category_id: info.info.category_id.parse::<u32>().unwrap_or_else(|_| {
                 warn!("Failed to parse category_id {}", info.info.category_id);
                 0

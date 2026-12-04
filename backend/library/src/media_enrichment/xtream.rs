@@ -128,6 +128,13 @@ pub fn apply_fact_patch_to_video(properties: &mut VideoStreamProperties, patch: 
         }
     }
 
+    if let Some(tmdb_rating) = patch.tmdb_rating {
+        if properties.tmdb_rating != Some(tmdb_rating) {
+            properties.tmdb_rating = Some(tmdb_rating);
+            changed = true;
+        }
+    }
+
     changed
 }
 
@@ -151,6 +158,13 @@ pub fn apply_fact_patch_to_series(properties: &mut SeriesStreamProperties, patch
     if properties.release_date.is_none() {
         if let Some(release_date) = patch.release_date.as_deref() {
             properties.release_date = Some(Arc::<str>::from(release_date));
+            changed = true;
+        }
+    }
+
+    if let Some(tmdb_rating) = patch.tmdb_rating {
+        if properties.tmdb_rating != Some(tmdb_rating) {
+            properties.tmdb_rating = Some(tmdb_rating);
             changed = true;
         }
     }
@@ -184,7 +198,12 @@ mod tests {
             }),
             ..VideoStreamProperties::default()
         };
-        let patch = MediaFactPatch { tmdb_id: Some(999), imdb_id: None, release_date: Some("2000-01-01".to_string()) };
+        let patch = MediaFactPatch {
+            tmdb_id: Some(999),
+            imdb_id: None,
+            release_date: Some("2000-01-01".to_string()),
+            tmdb_rating: None,
+        };
 
         assert!(!apply_fact_patch_to_video(&mut properties, &patch));
         assert_eq!(properties.tmdb, Some(603));
@@ -247,7 +266,12 @@ mod tests {
     #[test]
     fn applies_video_patch_to_missing_facts() {
         let mut properties = VideoStreamProperties::default();
-        let patch = MediaFactPatch { tmdb_id: Some(603), imdb_id: None, release_date: Some("1999-01-01".to_string()) };
+        let patch = MediaFactPatch {
+            tmdb_id: Some(603),
+            imdb_id: None,
+            release_date: Some("1999-01-01".to_string()),
+            tmdb_rating: None,
+        };
 
         assert!(apply_fact_patch_to_video(&mut properties, &patch));
         assert_eq!(properties.tmdb, Some(603));
@@ -261,7 +285,12 @@ mod tests {
             release_date: Some("2008-01-20".into()),
             ..SeriesStreamProperties::default()
         };
-        let patch = MediaFactPatch { tmdb_id: Some(999), imdb_id: None, release_date: Some("2009-01-01".to_string()) };
+        let patch = MediaFactPatch {
+            tmdb_id: Some(999),
+            imdb_id: None,
+            release_date: Some("2009-01-01".to_string()),
+            tmdb_rating: None,
+        };
 
         assert!(!apply_fact_patch_to_series(&mut properties, &patch));
         assert_eq!(properties.tmdb, Some(1396));
@@ -309,7 +338,8 @@ mod tests {
     #[test]
     fn applies_imdb_id_from_a_metadata_patch() {
         let mut video = VideoStreamProperties::default();
-        let patch = MediaFactPatch { tmdb_id: Some(603), imdb_id: Some(133_093), release_date: None };
+        let patch =
+            MediaFactPatch { tmdb_id: Some(603), imdb_id: Some(133_093), release_date: None, tmdb_rating: None };
         assert!(apply_fact_patch_to_video(&mut video, &patch));
         assert_eq!(video.imdb, Some(133_093));
 
@@ -339,10 +369,79 @@ mod tests {
     #[test]
     fn applies_series_patch_to_missing_facts() {
         let mut properties = SeriesStreamProperties::default();
-        let patch = MediaFactPatch { tmdb_id: Some(1396), imdb_id: None, release_date: Some("2008-01-01".to_string()) };
+        let patch = MediaFactPatch {
+            tmdb_id: Some(1396),
+            imdb_id: None,
+            release_date: Some("2008-01-01".to_string()),
+            tmdb_rating: None,
+        };
 
         assert!(apply_fact_patch_to_series(&mut properties, &patch));
         assert_eq!(properties.tmdb, Some(1396));
         assert_eq!(properties.release_date.as_deref(), Some("2008-01-01"));
+    }
+
+    #[test]
+    fn tmdb_rating_fact_patch_stores_valid_ignores_zero_and_replaces_existing() {
+        let mut video = VideoStreamProperties { tmdb: Some(603), ..VideoStreamProperties::default() };
+        let initial = crate::library::MediaMetadata::Movie(crate::library::MovieMetadata {
+            tmdb_id: Some(603),
+            rating: Some(8.2),
+            source: crate::library::MetadataSource::Tmdb,
+            ..crate::library::MovieMetadata::default()
+        });
+        let patch = video_fact_patch_from_metadata(&video, &initial);
+        assert_eq!(patch.tmdb_rating, Some(8.2));
+        assert!(apply_fact_patch_to_video(&mut video, &patch));
+        assert_eq!(video.tmdb_rating, Some(8.2));
+
+        // Identical value reports no change.
+        assert!(!apply_fact_patch_to_video(&mut video, &patch));
+
+        // Zero rating is ignored and keeps the stored value.
+        let zero = crate::library::MediaMetadata::Movie(crate::library::MovieMetadata {
+            tmdb_id: Some(603),
+            rating: Some(0.0),
+            source: crate::library::MetadataSource::Tmdb,
+            ..crate::library::MovieMetadata::default()
+        });
+        let zero_patch = video_fact_patch_from_metadata(&video, &zero);
+        assert_eq!(zero_patch.tmdb_rating, None);
+        assert!(!apply_fact_patch_to_video(&mut video, &zero_patch));
+        assert_eq!(video.tmdb_rating, Some(8.2));
+
+        // Fresh TMDB rating replaces the stored one.
+        let fresher = crate::library::MediaMetadata::Movie(crate::library::MovieMetadata {
+            tmdb_id: Some(603),
+            rating: Some(8.7),
+            source: crate::library::MetadataSource::Tmdb,
+            ..crate::library::MovieMetadata::default()
+        });
+        let fresher_patch = video_fact_patch_from_metadata(&video, &fresher);
+        assert!(apply_fact_patch_to_video(&mut video, &fresher_patch));
+        assert_eq!(video.tmdb_rating, Some(8.7));
+
+        // Non-TMDB source never writes tmdb_rating.
+        let mut series = SeriesStreamProperties { tmdb: Some(1396), ..SeriesStreamProperties::default() };
+        let nfo = crate::library::MediaMetadata::Series(crate::library::SeriesMetadata {
+            tmdb_id: Some(1396),
+            rating: Some(9.5),
+            source: crate::library::MetadataSource::KodiNfo,
+            ..crate::library::SeriesMetadata::default()
+        });
+        let nfo_patch = series_fact_patch_from_metadata(&series, &nfo);
+        assert_eq!(nfo_patch.tmdb_rating, None);
+        assert!(!apply_fact_patch_to_series(&mut series, &nfo_patch));
+        assert_eq!(series.tmdb_rating, None);
+
+        let tmdb_series = crate::library::MediaMetadata::Series(crate::library::SeriesMetadata {
+            tmdb_id: Some(1396),
+            rating: Some(9.3),
+            source: crate::library::MetadataSource::Tmdb,
+            ..crate::library::SeriesMetadata::default()
+        });
+        let series_patch = series_fact_patch_from_metadata(&series, &tmdb_series);
+        assert!(apply_fact_patch_to_series(&mut series, &series_patch));
+        assert_eq!(series.tmdb_rating, Some(9.3));
     }
 }

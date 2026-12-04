@@ -164,7 +164,7 @@ metadata_update:
 | `enabled`        | Bool   | `false`                                            | Master switch for the IMDb ratings. When disabled, the table is never read.                                      |
 | `url`            | String | `https://datasets.imdbws.com/title.ratings.tsv.gz` | Download source of the dataset. An empty value uses the default URL.                                             |
 | `min_votes`      | Int    | `1000`                                             | IMDb ratings with fewer votes are ignored. `0` keeps all ratings.                                                |
-| `rating_source`  | String | `"imdb_then_provider"`                             | Selects the effective rating: `imdb_then_provider`, `imdb` or `provider`. See [Rating Sources](#rating-sources). |
+| `rating_source`  | String | `"imdb_then_provider"`                             | Selects the effective rating; the values are listed in [Rating Sources](#rating-sources).                        |
 | `replace_rating` | Bool   | `false`                                            | `true` writes the effective rating to the Xtream output fields `rating` and `rating_5based`.                     |
 
 ### Download & Storage
@@ -204,7 +204,13 @@ The result of the rating lookup is the **effective rating**:
 
 * `imdb_then_provider` (default): the IMDb rating when its votes reach `min_votes`, else the item's own rating (the
   provider rating; for local library items the NFO or TMDB rating), else no rating. This is the same approach as the
-  Jellyfin IMDb rating updater. Xtream and M3U items do not receive a TMDB rating.
+  Jellyfin IMDb rating updater.
+* `imdb_then_tmdb_then_provider`: the IMDb rating when its votes reach `min_votes`, else the TMDB `vote_average` rating
+  stored during TMDB enrichment (for VOD and series items when `metadata_update.tmdb.enabled` is `true` and the input
+  enables `resolve_tmdb`), else the provider rating, else no rating. Items that already have a TMDB id and release date
+  are also queued for TMDB enrichment when their TMDB rating is still missing. With background resolving, an item that
+  TMDB cannot rate is retried only after the TMDB cooldown or when its source changes; without it, every update
+  looks it up again. Ratings outside `(0, 10]` (such as TMDB `0.0` for unvoted titles) are treated as missing.
 * `imdb`: only IMDb ratings that pass `min_votes`; every other item stays unrated. Use `Rating IS EMPTY` in a filter
   to find these items.
 * `provider`: the provider rating only. The filter fields still work.

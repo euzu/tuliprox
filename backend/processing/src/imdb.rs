@@ -328,6 +328,7 @@ pub fn apply_imdb_ratings(items: &mut [PlaylistItem], mut lookup: Option<&mut Im
                     imdb_rating: &mut video.imdb_rating,
                     imdb_votes: &mut video.imdb_votes,
                     effective_rating: &mut video.effective_rating,
+                    tmdb_rating: video.tmdb_rating,
                 },
                 valid_provider_rating(video.rating),
                 title,
@@ -341,6 +342,7 @@ pub fn apply_imdb_ratings(items: &mut [PlaylistItem], mut lookup: Option<&mut Im
                     imdb_rating: &mut series.imdb_rating,
                     imdb_votes: &mut series.imdb_votes,
                     effective_rating: &mut series.effective_rating,
+                    tmdb_rating: series.tmdb_rating,
                 },
                 valid_provider_rating(Some(series.rating)),
                 title,
@@ -370,6 +372,7 @@ struct RatingFields<'a> {
     imdb_rating: &'a mut Option<f32>,
     imdb_votes: &'a mut Option<u32>,
     effective_rating: &'a mut Option<f32>,
+    tmdb_rating: Option<f32>,
 }
 
 fn apply_rating_fields(
@@ -395,9 +398,13 @@ fn apply_rating_fields(
     *fields.imdb_rating = found.map(|rating| rating.rating);
     *fields.imdb_votes = found.map(|rating| rating.votes);
 
+    let tmdb_rating = fields.tmdb_rating.filter(|&value| is_valid_provider_rating(value));
     *fields.effective_rating = if cfg.enabled {
         match cfg.rating_source {
             ImdbRatingSource::ImdbThenProvider => imdb_effective_rating(found, cfg.min_votes).or(provider_rating),
+            ImdbRatingSource::ImdbThenTmdbThenProvider => {
+                imdb_effective_rating(found, cfg.min_votes).or(tmdb_rating).or(provider_rating)
+            }
             ImdbRatingSource::Imdb => imdb_effective_rating(found, cfg.min_votes),
             ImdbRatingSource::Provider => provider_rating,
         }
@@ -600,6 +607,61 @@ mod tests {
         apply_imdb_ratings(&mut items, Some(&mut lookup), &enabled_config(1_000, ImdbRatingSource::ImdbThenProvider));
 
         assert_eq!(video_props(&items[0]).effective_rating, None);
+    }
+
+    #[test]
+    fn imdb_then_tmdb_then_provider_matrix() {
+        let mut lookup = test_lookup(&[(1_111_111, 82, 5_000), (2_222_222, 91, 40)]);
+
+        let vod_tmdb = |title: &str, tmdb_rating: Option<f32>, provider_rating: Option<f64>| {
+            let mut item = video_item(title, provider_rating);
+            if let Some(StreamProperties::Video(video)) = item.header.additional_properties.as_mut() {
+                video.tmdb_rating = tmdb_rating;
+            }
+            item
+        };
+        let mut series_tmdb = series_item("Series [tt2222222]", 5.5);
+        if let Some(StreamProperties::Series(series)) = series_tmdb.header.additional_properties.as_mut() {
+            series.tmdb_rating = Some(7.4);
+        }
+
+        let mut items = [
+            // IMDb above min_votes wins over TMDB and provider.
+            vod_tmdb("A [tt1111111]", Some(7.1), Some(6.0)),
+            // IMDb below min_votes -> TMDB wins over provider.
+            vod_tmdb("B [tt2222222]", Some(7.1), Some(6.0)),
+            // No TMDB rating -> provider wins.
+            vod_tmdb("C [tt2222222]", None, Some(6.0)),
+            // Zero TMDB rating is ignored -> provider wins.
+            vod_tmdb("D [tt2222222]", Some(0.0), Some(6.0)),
+            // Neither qualifying IMDb, nor TMDB, nor provider -> None.
+            vod_tmdb("E [tt2222222]", None, None),
+            // Series also uses TMDB fallback when IMDb is below min_votes.
+            series_tmdb,
+        ];
+
+        apply_imdb_ratings(
+            &mut items,
+            Some(&mut lookup),
+            &enabled_config(1_000, ImdbRatingSource::ImdbThenTmdbThenProvider),
+        );
+
+        assert_eq!(video_props(&items[0]).effective_rating, Some(8.2));
+        assert_eq!(video_props(&items[1]).effective_rating, Some(7.1));
+        assert_eq!(video_props(&items[2]).effective_rating, Some(6.0));
+        assert_eq!(video_props(&items[3]).effective_rating, Some(6.0));
+        assert_eq!(video_props(&items[4]).effective_rating, None);
+        assert_eq!(series_props(&items[5]).effective_rating, Some(7.4));
+
+        // Disabled IMDb ignores TMDB and keeps provider rating.
+        let mut disabled_items = [vod_tmdb("A [tt1111111]", Some(7.1), Some(6.0))];
+        let disabled = ImdbConfig {
+            enabled: false,
+            rating_source: ImdbRatingSource::ImdbThenTmdbThenProvider,
+            ..Default::default()
+        };
+        apply_imdb_ratings(&mut disabled_items, Some(&mut lookup), &disabled);
+        assert_eq!(video_props(&disabled_items[0]).effective_rating, Some(6.0));
     }
 
     #[test]

@@ -159,6 +159,14 @@ impl Default for MetadataUpdateConfig {
     fn default() -> Self { Self::from(&MetadataUpdateConfigDto::default()) }
 }
 
+impl MetadataUpdateConfig {
+    /// Returns `true` when `TMDB` enrichment and an effective rating source that uses `TMDB` are both enabled.
+    #[must_use]
+    pub const fn resolves_tmdb_rating(&self) -> bool {
+        self.tmdb.enabled && self.imdb.enabled && self.imdb.rating_source.uses_tmdb()
+    }
+}
+
 macros::from_impl!(MetadataUpdateConfig);
 
 fn parse_duration_or_default(value: &str, default_value: &str, require_unit: bool) -> u64 {

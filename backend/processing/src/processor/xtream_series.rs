@@ -130,11 +130,30 @@ async fn playlist_resolve_series_info<E: EventSink + Clone + 'static, M: Metadat
         && !resolve_options.has_flag(ResolveOptionsFlags::TmdbMissing);
 
     let resolve_tmdb_enabled = fpl.input.has_flag(ConfigInputFlags::ResolveTmdb);
+    let resolve_tmdb_rating = resolve_tmdb_enabled
+        && ctx.config.config.load().metadata_update.as_ref().is_some_and(MetadataUpdateConfig::resolves_tmdb_rating);
 
     let groups_to_add = if resolve_options.has_flag(ResolveOptionsFlags::Background) && ctx.metadata_manager.is_some() {
-        queue_background_series_info(ctx, fpl, filter, &resolve_options, skip_resolve, resolve_tmdb_enabled)
+        queue_background_series_info(
+            ctx,
+            fpl,
+            filter,
+            &resolve_options,
+            skip_resolve,
+            resolve_tmdb_enabled,
+            resolve_tmdb_rating,
+        )
     } else {
-        process_immediate_series_info(ctx, fpl, filter, &resolve_options, skip_resolve, resolve_tmdb_enabled).await
+        process_immediate_series_info(
+            ctx,
+            fpl,
+            filter,
+            &resolve_options,
+            skip_resolve,
+            resolve_tmdb_enabled,
+            resolve_tmdb_rating,
+        )
+        .await
     };
 
     // Apply pipe transformations to new groups. No stage hooks here; filter
@@ -179,6 +198,7 @@ fn queue_background_series_info<E: EventSink + Clone + 'static, M: MetadataUpdat
     resolve_options: &ResolveOptions,
     skip_resolve: bool,
     resolve_tmdb_enabled: bool,
+    resolve_tmdb_rating: bool,
 ) -> Vec<PlaylistGroup> {
     let mut groups_to_add = Vec::new();
     let Some(mgr) = ctx.metadata_manager.as_ref() else {
@@ -219,7 +239,7 @@ fn queue_background_series_info<E: EventSink + Clone + 'static, M: MetadataUpdat
         };
 
         if !skip_resolve {
-            let reasons = check_resolve_reasons(resolve_options, resolve_tmdb_enabled, pli);
+            let reasons = check_resolve_reasons(resolve_options, resolve_tmdb_enabled, resolve_tmdb_rating, pli);
 
             if !reasons.is_empty() {
                 let task = UpdateTask::ResolveSeries {
@@ -271,6 +291,7 @@ async fn process_immediate_series_info<E: EventSink + Clone + 'static, M: Metada
     resolve_options: &ResolveOptions,
     skip_resolve: bool,
     resolve_tmdb_enabled: bool,
+    resolve_tmdb_rating: bool,
 ) -> Vec<PlaylistGroup> {
     let input = fpl.input;
     let storage_dir = &ctx.config.config.load().storage_dir;
@@ -321,7 +342,7 @@ async fn process_immediate_series_info<E: EventSink + Clone + 'static, M: Metada
         let mut defer_expand = false;
 
         if !skip_resolve {
-            let reasons = check_resolve_reasons(resolve_options, resolve_tmdb_enabled, pli);
+            let reasons = check_resolve_reasons(resolve_options, resolve_tmdb_enabled, resolve_tmdb_rating, pli);
 
             if !reasons.is_empty() {
                 if let Some(active_provider) = ctx.provider_manager.as_ref() {
@@ -455,7 +476,7 @@ async fn process_immediate_series_info<E: EventSink + Clone + 'static, M: Metada
                 if skip_resolve {
                     ResolveReasonSet::new()
                 } else {
-                    check_resolve_reasons(resolve_options, resolve_tmdb_enabled, retry_pli)
+                    check_resolve_reasons(resolve_options, resolve_tmdb_enabled, resolve_tmdb_rating, retry_pli)
                 }
             },
             update: |active_provider, retry_pli, provider_id, reasons, db_query_ref| update_series_info_immediate(
@@ -561,6 +582,7 @@ async fn update_series_info_immediate<E: EventSink + Clone + 'static, M: Metadat
 ) -> Result<Option<SeriesStreamProperties>, TuliproxError> {
     let fetch_info = reasons.contains(ResolveReason::Info);
     let resolve_missing_facts = reasons.contains(ResolveReason::Tmdb) || reasons.contains(ResolveReason::Date);
+    let resolve_tmdb_rating = reasons.contains(ResolveReason::TmdbRating);
 
     update_series_metadata(
         &ctx.plugins,
@@ -574,6 +596,7 @@ async fn update_series_info_immediate<E: EventSink + Clone + 'static, M: Metadat
         false, // save (we batch in caller)
         fetch_info,
         resolve_missing_facts,
+        resolve_tmdb_rating,
         reasons.contains(ResolveReason::Probe),
         probe_settings,
         db_query,
@@ -586,12 +609,13 @@ async fn update_series_info_immediate<E: EventSink + Clone + 'static, M: Metadat
 fn check_resolve_reasons(
     resolve_options: &ResolveOptions,
     resolve_tmdb_enabled: bool,
+    resolve_tmdb_rating: bool,
     pli: &PlaylistItem,
 ) -> ResolveReasonSet {
     let mut reasons = ResolveReasonSet::new();
 
     check_needs_info(resolve_options, pli, &mut reasons);
-    check_resolve_tmdb(resolve_options, resolve_tmdb_enabled, pli, &mut reasons);
+    check_resolve_tmdb(resolve_options, resolve_tmdb_enabled, resolve_tmdb_rating, pli, &mut reasons);
 
     if resolve_options.has_flag(ResolveOptionsFlags::Probe) {
         check_needs_probe(pli, &mut reasons);
@@ -609,26 +633,31 @@ fn check_needs_info(resolve_options: &ResolveOptions, pli: &PlaylistItem, reason
 fn check_resolve_tmdb(
     resolve_options: &ResolveOptions,
     resolve_tmdb_enabled: bool,
+    resolve_tmdb_rating: bool,
     pli: &PlaylistItem,
     reasons: &mut ResolveReasonSet,
 ) {
     if resolve_tmdb_enabled && resolve_options.has_flag(ResolveOptionsFlags::TmdbMissing) {
-        let (has_tmdb, has_date, title_present) = match pli.header.additional_properties.as_ref() {
+        let (has_tmdb, has_date, has_tmdb_rating, title_present) = match pli.header.additional_properties.as_ref() {
             Some(StreamProperties::Series(series_stream_props)) => (
                 series_stream_props.tmdb.is_some(),
                 series_stream_props.release_date.is_some(),
+                series_stream_props.tmdb_rating.is_some(),
                 !series_stream_props.name.is_empty() || !pli.header.title.is_empty(),
             ),
-            None => (false, false, !pli.header.title.is_empty()),
+            None => (false, false, false, !pli.header.title.is_empty()),
             _ => return,
         };
 
-        if title_present && (!has_tmdb || !has_date) {
+        if title_present {
             if !has_tmdb {
                 reasons.set(ResolveReason::Tmdb);
             }
             if !has_date {
                 reasons.set(ResolveReason::Date);
+            }
+            if resolve_tmdb_rating && !has_tmdb_rating {
+                reasons.set(ResolveReason::TmdbRating);
             }
         }
     }
@@ -662,6 +691,18 @@ fn series_properties_from_provider_info(
     Ok(SeriesStreamProperties::from_info_without_existing(&info, canonical_series_id))
 }
 
+fn merge_existing_series_facts(target: &mut SeriesStreamProperties, prev: &SeriesStreamProperties) {
+    target.copy_imdb_fields_from(prev);
+    if target.tmdb.is_none() {
+        target.tmdb = prev.tmdb;
+    }
+    if target.release_date.as_deref().is_none_or(str::is_empty)
+        && prev.release_date.as_deref().is_some_and(|d| !d.is_empty())
+    {
+        target.release_date.clone_from(&prev.release_date);
+    }
+}
+
 /// Updates metadata for a single Series (Info + Episodes Probe) and persists it.
 ///
 /// # Arguments
@@ -687,6 +728,7 @@ pub async fn update_series_metadata<P: PluginHost>(
     save: bool,
     fetch_info: bool,
     resolve_missing_facts: bool,
+    resolve_tmdb_rating: bool,
     do_probe: bool,
     probe_settings: SeriesProbeSettings,
     db_query: Option<Arc<Mutex<BPlusTreeQuery<u32, XtreamPlaylistItem>>>>,
@@ -793,7 +835,10 @@ pub async fn update_series_metadata<P: PluginHost>(
             } else {
                 let canonical_series_id = existing_item.as_ref().map_or(series_id, |item| item.get_virtual_id().get());
                 match series_properties_from_provider_info(&content, canonical_series_id) {
-                    Ok(series_properties) => {
+                    Ok(mut series_properties) => {
+                        if let Some(prev) = props.as_ref() {
+                            merge_existing_series_facts(&mut series_properties, prev);
+                        }
                         debug!("Series {display_id}: building props from info using canonical series id {canonical_series_id}");
                         props = Some(series_properties);
                         fetched_new = true;
@@ -830,19 +875,22 @@ pub async fn update_series_metadata<P: PluginHost>(
     })?;
 
     // Xtream's legacy ResolveTmdb input flag currently gates missing identity/temporal fact enrichment.
-    let missing_fact_policy = MissingFactEnrichmentPolicy::fill_missing(
-        resolve_missing_facts && input.has_flag(ConfigInputFlags::ResolveTmdb),
-    );
+    let has_resolve_tmdb = input.has_flag(ConfigInputFlags::ResolveTmdb);
+    let missing_fact_policy = MissingFactEnrichmentPolicy::fill_missing(resolve_missing_facts && has_resolve_tmdb)
+        .with_tmdb_rating(resolve_tmdb_rating && has_resolve_tmdb);
 
-    // 2. Resolve missing TMDB/date facts if allowed for this input
+    // 2. Resolve missing TMDB/date/rating facts if allowed for this input
     let title_candidate = playlist_title.or_else(|| existing_item.as_ref().map(|i| i.title.as_ref()));
     let has_title_candidate = title_candidate.is_some_and(|title| !title.is_empty()) || !properties.name.is_empty();
+    let missing_tmdb = properties.tmdb.is_none();
+    let missing_date = properties.release_date.is_none();
+    let missing_tmdb_rating = properties.tmdb_rating.is_none();
 
-    if missing_fact_policy.should_resolve_missing_facts(properties.tmdb.is_none(), properties.release_date.is_none())
+    if missing_fact_policy.should_resolve_missing_facts(missing_tmdb, missing_date, missing_tmdb_rating)
         && has_title_candidate
     {
         // Try extracting year locally first
-        if missing_fact_policy.should_try_parsed_title_supplier(properties.release_date.is_none()) {
+        if missing_fact_policy.should_try_parsed_title_supplier(missing_date) {
             let local_patch = {
                 let candidates = [title_candidate, (!properties.name.is_empty()).then_some(properties.name.as_ref())];
                 series_fact_patch_from_title_candidates(&properties, candidates.into_iter().flatten())
@@ -855,7 +903,8 @@ pub async fn update_series_metadata<P: PluginHost>(
             }
         }
 
-        if missing_fact_policy.should_try_tmdb_supplier(properties.tmdb.is_none(), properties.release_date.is_none()) {
+        let still_missing_date = properties.release_date.is_none();
+        if missing_fact_policy.should_try_tmdb_supplier(missing_tmdb, still_missing_date, missing_tmdb_rating) {
             let config = app_config.config.load();
             let library_config = config.library.as_ref();
             let metadata_update_config = config.metadata_update.as_ref();
@@ -903,11 +952,12 @@ pub async fn update_series_metadata<P: PluginHost>(
     if let Some(out) = tmdb_and_date_present_out {
         let has_tmdb = properties.tmdb.is_some();
         let has_date = properties.release_date.is_some();
-        out.store(has_tmdb && has_date, Ordering::Relaxed);
+        let has_rating = !resolve_tmdb_rating || properties.tmdb_rating.is_some();
+        out.store(has_tmdb && has_date && has_rating, Ordering::Relaxed);
     }
 
     // 3. `enrich-metadata` plugins, over the resolved info. A probe-only pass keeps what an earlier pass settled.
-    if fetch_info || resolve_missing_facts {
+    if fetch_info || resolve_missing_facts || resolve_tmdb_rating {
         let title = playlist_title.map_or_else(|| properties.name.to_string(), ToString::to_string);
         let item = metadata_hook_item(input, XtreamCluster::Series, &id, &title, existing_item.as_ref());
         if enrich_resolved_metadata(plugins, &input.name, &item, &mut properties).await {
@@ -1314,5 +1364,71 @@ mod tests {
             assert_eq!(ep.len(), 1);
             assert_eq!(ep[0].release_date.as_ref(), "");
         }
+    }
+
+    #[test]
+    fn check_resolve_tmdb_queues_tmdb_rating_only_when_enabled_and_missing() {
+        let mut opts = ResolveOptions::default();
+        opts.flags.set(ResolveOptionsFlags::TmdbMissing);
+
+        let make_series_item = |tmdb_rating: Option<f32>| PlaylistItem {
+            header: shared::model::PlaylistItemHeader {
+                title: "Breaking Bad".into(),
+                xtream_cluster: XtreamCluster::Series,
+                item_type: shared::model::PlaylistItemType::SeriesInfo,
+                additional_properties: Some(StreamProperties::Series(Box::new(SeriesStreamProperties {
+                    name: "Breaking Bad".into(),
+                    tmdb: Some(1396),
+                    release_date: Some("2008-01-20".into()),
+                    tmdb_rating,
+                    ..Default::default()
+                }))),
+                ..Default::default()
+            },
+        };
+
+        let item_missing = make_series_item(None);
+        let mut reasons = ResolveReasonSet::new();
+        check_resolve_tmdb(&opts, true, true, &item_missing, &mut reasons);
+        assert!(!reasons.contains(ResolveReason::Tmdb));
+        assert!(!reasons.contains(ResolveReason::Date));
+        assert!(reasons.contains(ResolveReason::TmdbRating));
+
+        let mut reasons_disabled = ResolveReasonSet::new();
+        check_resolve_tmdb(&opts, true, false, &item_missing, &mut reasons_disabled);
+        assert!(reasons_disabled.is_empty());
+
+        let item_present = make_series_item(Some(8.9));
+        let mut reasons_present = ResolveReasonSet::new();
+        check_resolve_tmdb(&opts, true, true, &item_present, &mut reasons_present);
+        assert!(reasons_present.is_empty());
+    }
+
+    #[test]
+    fn merge_existing_series_facts_preserves_tmdb_rating_and_missing_facts() {
+        let prev = SeriesStreamProperties {
+            imdb: Some(903_747),
+            imdb_rating: Some(9.5),
+            imdb_votes: Some(2_300_000),
+            effective_rating: Some(9.5),
+            tmdb: Some(1396),
+            release_date: Some("2008-01-20".into()),
+            tmdb_rating: Some(8.9),
+            ..Default::default()
+        };
+        let mut fetched = SeriesStreamProperties {
+            name: "Breaking Bad".into(),
+            series_id: 77,
+            release_date: Some("".into()),
+            ..Default::default()
+        };
+
+        merge_existing_series_facts(&mut fetched, &prev);
+
+        assert_eq!(fetched.tmdb_rating, Some(8.9));
+        assert_eq!(fetched.tmdb, Some(1396));
+        assert_eq!(fetched.release_date.as_deref(), Some("2008-01-20"));
+        assert_eq!(fetched.imdb, Some(903_747));
+        assert_eq!(fetched.effective_rating, Some(9.5));
     }
 }

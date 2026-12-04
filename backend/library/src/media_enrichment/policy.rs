@@ -2,34 +2,47 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MissingFactEnrichmentPolicy {
     missing_facts_enabled: bool,
-    parsed_title_supplier_enabled: bool,
-    tmdb_supplier_enabled: bool,
+    tmdb_rating_enabled: bool,
 }
 
 impl MissingFactEnrichmentPolicy {
     /// Builds a missing-fact policy from an already translated boundary decision.
-    // TODO Presa this doesnt makes sense, why do we set all three booleans. This means we only need one
-    pub fn fill_missing(enabled: bool) -> Self {
-        Self { missing_facts_enabled: enabled, parsed_title_supplier_enabled: enabled, tmdb_supplier_enabled: enabled }
+    pub fn fill_missing(enabled: bool) -> Self { Self { missing_facts_enabled: enabled, tmdb_rating_enabled: false } }
+
+    /// Enables TMDB lookups for a missing `TMDB` rating even when id and release date exist.
+    pub fn with_tmdb_rating(mut self, enabled: bool) -> Self {
+        self.tmdb_rating_enabled = enabled;
+        self
     }
 
     /// Returns true when at least one supported fact family is missing and the policy is enabled.
-    pub fn should_resolve_missing_facts(&self, missing_tmdb_id: bool, missing_release_date: bool) -> bool {
-        self.missing_facts_enabled && (missing_tmdb_id || missing_release_date)
+    pub fn should_resolve_missing_facts(
+        &self,
+        missing_tmdb_id: bool,
+        missing_release_date: bool,
+        missing_tmdb_rating: bool,
+    ) -> bool {
+        (self.missing_facts_enabled && (missing_tmdb_id || missing_release_date))
+            || (self.tmdb_rating_enabled && missing_tmdb_rating)
     }
 
     /// Returns true when the local parsed-title supplier may contribute temporal facts.
     pub fn should_try_parsed_title_supplier(&self, missing_release_date: bool) -> bool {
-        self.parsed_title_supplier_enabled && missing_release_date
+        self.missing_facts_enabled && missing_release_date
     }
 
-    /// Returns true when the TMDB supplier may contribute identity or temporal facts.
-    pub fn should_try_tmdb_supplier(&self, missing_tmdb_id: bool, missing_release_date: bool) -> bool {
-        self.tmdb_supplier_enabled && (missing_tmdb_id || missing_release_date)
+    /// Returns true when the TMDB supplier may contribute identity, temporal, or rating facts.
+    pub fn should_try_tmdb_supplier(
+        &self,
+        missing_tmdb_id: bool,
+        missing_release_date: bool,
+        missing_tmdb_rating: bool,
+    ) -> bool {
+        self.should_resolve_missing_facts(missing_tmdb_id, missing_release_date, missing_tmdb_rating)
     }
 
     /// Returns whether calls to the TMDB supplier are allowed by the policy.
-    pub fn tmdb_supplier_enabled(&self) -> bool { self.tmdb_supplier_enabled }
+    pub fn tmdb_supplier_enabled(&self) -> bool { self.missing_facts_enabled || self.tmdb_rating_enabled }
 }
 
 #[cfg(test)]
@@ -40,22 +53,29 @@ mod tests {
     fn disables_missing_fact_resolution_when_policy_is_off() {
         let policy = MissingFactEnrichmentPolicy::fill_missing(false);
 
-        assert!(!policy.should_resolve_missing_facts(true, true));
+        assert!(!policy.should_resolve_missing_facts(true, true, true));
         assert!(!policy.should_try_parsed_title_supplier(true));
-        assert!(!policy.should_try_tmdb_supplier(true, true));
+        assert!(!policy.should_try_tmdb_supplier(true, true, true));
     }
 
     #[test]
     fn allows_suppliers_only_for_missing_fact_families() {
         let policy = MissingFactEnrichmentPolicy::fill_missing(true);
 
-        assert!(policy.should_resolve_missing_facts(true, false));
-        assert!(policy.should_resolve_missing_facts(false, true));
-        assert!(!policy.should_resolve_missing_facts(false, false));
+        assert!(policy.should_resolve_missing_facts(true, false, false));
+        assert!(policy.should_resolve_missing_facts(false, true, false));
+        assert!(!policy.should_resolve_missing_facts(false, false, true));
         assert!(policy.should_try_parsed_title_supplier(true));
         assert!(!policy.should_try_parsed_title_supplier(false));
-        assert!(policy.should_try_tmdb_supplier(true, false));
-        assert!(policy.should_try_tmdb_supplier(false, true));
-        assert!(!policy.should_try_tmdb_supplier(false, false));
+        assert!(policy.should_try_tmdb_supplier(true, false, false));
+        assert!(policy.should_try_tmdb_supplier(false, true, false));
+        assert!(!policy.should_try_tmdb_supplier(false, false, true));
+
+        let with_rating = MissingFactEnrichmentPolicy::fill_missing(false).with_tmdb_rating(true);
+        assert!(with_rating.should_resolve_missing_facts(false, false, true));
+        assert!(!with_rating.should_resolve_missing_facts(true, true, false));
+        assert!(!with_rating.should_try_parsed_title_supplier(true));
+        assert!(with_rating.should_try_tmdb_supplier(false, false, true));
+        assert!(!with_rating.should_try_tmdb_supplier(false, false, false));
     }
 }

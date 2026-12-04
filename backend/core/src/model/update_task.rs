@@ -7,7 +7,26 @@
 use shared::{create_bitset, model::PlaylistItemType};
 use std::sync::Arc;
 
-create_bitset!(u8, ResolveReason, Info, Tmdb, Date, Probe, MissingDetails);
+create_bitset!(u8, ResolveReason, Info, Tmdb, Date, Probe, MissingDetails, TmdbRating);
+
+impl ResolveReasonSet {
+    /// Returns `true` when any `TMDB`-backed reason (`Tmdb`, `Date`, or `TmdbRating`) is set.
+    #[inline]
+    #[must_use]
+    pub fn has_tmdb_reason(self) -> bool {
+        self.contains(ResolveReason::Tmdb)
+            || self.contains(ResolveReason::Date)
+            || self.contains(ResolveReason::TmdbRating)
+    }
+
+    /// Clears all `TMDB`-backed reasons (`Tmdb`, `Date`, `TmdbRating`).
+    #[inline]
+    pub fn unset_tmdb_reasons(&mut self) {
+        self.unset(ResolveReason::Tmdb);
+        self.unset(ResolveReason::Date);
+        self.unset(ResolveReason::TmdbRating);
+    }
+}
 
 /// `PlaylistItemIdType` ID can be either a String (M3U) or u32 (Xtream/TargetDB)
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

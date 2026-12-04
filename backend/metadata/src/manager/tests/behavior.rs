@@ -682,6 +682,43 @@ fn strip_tmdb_reasons_keeps_non_tmdb_reasons() {
 }
 
 #[test]
+fn tmdb_rating_reason_is_treated_as_tmdb_reason_for_strip_enqueue_and_probe_check() {
+    let probe_and_rating = UpdateTask::ResolveVod {
+        id: ProviderIdType::Id(101),
+        reason: ResolveReason::TmdbRating | ResolveReason::Probe,
+        delay: 5,
+        source_last_modified: Some(555),
+    };
+    assert!(InputWorker::task_has_tmdb_reason(&probe_and_rating));
+    assert!(!InputWorker::is_probe_only_resolve_task(&probe_and_rating));
+
+    let stripped = InputWorker::strip_tmdb_reasons(&probe_and_rating).expect("probe reason should remain");
+    match &stripped {
+        UpdateTask::ResolveVod { reason, .. } => {
+            assert!(!reason.contains(ResolveReason::TmdbRating));
+            assert!(reason.contains(ResolveReason::Probe));
+        }
+        other => panic!("unexpected task type after strip: {other:?}"),
+    }
+    assert!(!InputWorker::task_has_tmdb_reason(&stripped));
+    assert!(InputWorker::is_probe_only_resolve_task(&stripped));
+
+    let rating_only = UpdateTask::ResolveSeries {
+        id: ProviderIdType::Id(102),
+        reason: ResolveReason::TmdbRating.into(),
+        delay: 5,
+        source_last_modified: Some(777),
+    };
+    assert!(InputWorker::strip_tmdb_reasons(&rating_only).is_none());
+
+    let manager = MetadataUpdateManager::new(CancellationToken::new());
+    let input_name = "input_tmdb_rating_marker";
+    let scoped_key = ScopedTaskKey::new(Arc::from(input_name), TaskKey::from_task(&rating_only));
+    manager.tmdb_source_markers.insert(scoped_key, 777);
+    assert!(manager.strip_tmdb_reasons_for_enqueue(input_name, rating_only).is_none());
+}
+
+#[test]
 fn merge_task_payload_resolve_vod_unknown_last_modified_wins() {
     let mut existing = UpdateTask::ResolveVod {
         id: ProviderIdType::Id(7),

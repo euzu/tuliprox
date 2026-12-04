@@ -136,6 +136,7 @@ fn imdb_rating_source_serde_names() {
 
     let sources = [
         (ImdbRatingSource::ImdbThenProvider, "\"imdb_then_provider\""),
+        (ImdbRatingSource::ImdbThenTmdbThenProvider, "\"imdb_then_tmdb_then_provider\""),
         (ImdbRatingSource::Imdb, "\"imdb\""),
         (ImdbRatingSource::Provider, "\"provider\""),
     ];

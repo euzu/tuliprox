@@ -605,7 +605,7 @@ fn btree_msgpack_and_ciborium_compatibility_for_alias_aware_types() {
     let series_compact = rmp_serde::to_vec(&series).expect("series compact msgpack");
     let series_array: Vec<serde_json::Value> =
         rmp_serde::from_slice(&series_compact).expect("series compact encodes as positional array");
-    assert_eq!(series_array.len(), 22, "SeriesStreamProperties positional arity must stay 22");
+    assert_eq!(series_array.len(), 23, "SeriesStreamProperties positional arity must stay 23");
 
     for bytes in [series_compact, rmp_serde::to_vec_named(&series).expect("series named msgpack")] {
         let decoded: SeriesStreamProperties = rmp_serde::from_slice(&bytes).expect("series msgpack decode");
@@ -615,7 +615,7 @@ fn btree_msgpack_and_ciborium_compatibility_for_alias_aware_types() {
     let video_compact = rmp_serde::to_vec(&video).expect("video compact msgpack");
     let video_array: Vec<serde_json::Value> =
         rmp_serde::from_slice(&video_compact).expect("video compact encodes as positional array");
-    assert_eq!(video_array.len(), 21, "VideoStreamProperties positional arity must stay 21");
+    assert_eq!(video_array.len(), 22, "VideoStreamProperties positional arity must stay 22");
 
     for bytes in [video_compact, rmp_serde::to_vec_named(&video).expect("video named msgpack")] {
         let decoded: VideoStreamProperties = rmp_serde::from_slice(&bytes).expect("video msgpack decode");
@@ -794,6 +794,126 @@ fn old_video_stream_properties_without_year_decodes_to_none() -> Result<(), Box<
     assert_eq!(decoded.name.as_ref(), "Movie");
     assert_eq!(decoded.effective_rating, Some(8.7));
     assert_eq!(decoded.year, None);
+    assert_eq!(decoded.tmdb_rating, None);
+    Ok(())
+}
+
+#[test]
+fn old_video_and_series_properties_without_tmdb_rating_decode_to_none() -> Result<(), Box<dyn std::error::Error>> {
+    #[derive(serde::Serialize)]
+    struct LegacyVideoWithYear {
+        name: Arc<str>,
+        category_id: u32,
+        stream_id: u32,
+        stream_icon: Arc<str>,
+        direct_source: Arc<str>,
+        custom_sid: Option<Arc<str>>,
+        added: Arc<str>,
+        container_extension: Arc<str>,
+        rating: Option<f64>,
+        rating_5based: Option<f64>,
+        stream_type: Option<Arc<str>>,
+        trailer: Option<Arc<str>>,
+        tmdb: Option<u32>,
+        is_adult: i32,
+        details: Option<VideoStreamDetailProperties>,
+        plugin_fingerprint: Option<Arc<str>>,
+        imdb: Option<u32>,
+        imdb_rating: Option<f32>,
+        imdb_votes: Option<u32>,
+        effective_rating: Option<f32>,
+        year: Option<u32>,
+    }
+
+    #[derive(serde::Serialize)]
+    struct LegacySeriesWithoutTmdbRating {
+        name: Arc<str>,
+        category_id: u32,
+        series_id: u32,
+        backdrop_path: Option<Vec<Arc<str>>>,
+        cast: Arc<str>,
+        cover: Arc<str>,
+        director: Arc<str>,
+        episode_run_time: Option<Arc<str>>,
+        genre: Option<Arc<str>>,
+        last_modified: Option<Arc<str>>,
+        plot: Option<Arc<str>>,
+        rating: f64,
+        rating_5based: f64,
+        release_date: Option<Arc<str>>,
+        youtube_trailer: Arc<str>,
+        tmdb: Option<u32>,
+        details: Option<SeriesStreamDetailProperties>,
+        plugin_fingerprint: Option<Arc<str>>,
+        imdb: Option<u32>,
+        imdb_rating: Option<f32>,
+        imdb_votes: Option<u32>,
+        effective_rating: Option<f32>,
+    }
+
+    let legacy_video = LegacyVideoWithYear {
+        name: "Movie".into(),
+        category_id: 1,
+        stream_id: 10,
+        stream_icon: "".into(),
+        direct_source: "".into(),
+        custom_sid: None,
+        added: "".into(),
+        container_extension: "mp4".into(),
+        rating: Some(7.5),
+        rating_5based: None,
+        stream_type: None,
+        trailer: None,
+        tmdb: Some(603),
+        is_adult: 0,
+        details: None,
+        plugin_fingerprint: None,
+        imdb: Some(133_093),
+        imdb_rating: Some(8.7),
+        imdb_votes: Some(2_000_000),
+        effective_rating: Some(8.7),
+        year: Some(1999),
+    };
+    let decoded_video: VideoStreamProperties = rmp_serde::from_slice(&rmp_serde::to_vec(&legacy_video)?)?;
+    assert_eq!(decoded_video.year, Some(1999));
+    assert_eq!(decoded_video.tmdb_rating, None);
+
+    let legacy_series = LegacySeriesWithoutTmdbRating {
+        name: "Show".into(),
+        category_id: 2,
+        series_id: 20,
+        backdrop_path: None,
+        cast: "".into(),
+        cover: "".into(),
+        director: "".into(),
+        episode_run_time: None,
+        genre: None,
+        last_modified: None,
+        plot: None,
+        rating: 8.1,
+        rating_5based: 4.0,
+        release_date: Some("2008-01-20".into()),
+        youtube_trailer: "".into(),
+        tmdb: Some(1396),
+        details: None,
+        plugin_fingerprint: None,
+        imdb: Some(903_747),
+        imdb_rating: Some(9.5),
+        imdb_votes: Some(2_300_000),
+        effective_rating: Some(9.5),
+    };
+    let decoded_series: SeriesStreamProperties = rmp_serde::from_slice(&rmp_serde::to_vec(&legacy_series)?)?;
+    assert_eq!(decoded_series.effective_rating, Some(9.5));
+    assert_eq!(decoded_series.tmdb_rating, None);
+
+    // copy_imdb_fields_from keeps newer non-None tmdb_rating and falls back to older when None.
+    let mut kept_old = VideoStreamProperties { tmdb_rating: None, ..Default::default() };
+    kept_old.copy_imdb_fields_from(&VideoStreamProperties { tmdb_rating: Some(7.1), ..Default::default() });
+    assert_eq!(kept_old.tmdb_rating, Some(7.1));
+
+    let mut kept_new = VideoStreamProperties { tmdb_rating: Some(8.4), ..Default::default() };
+    kept_new.copy_imdb_fields_from(&VideoStreamProperties { tmdb_rating: Some(7.1), ..Default::default() });
+    assert_eq!(kept_new.tmdb_rating, Some(8.4));
     Ok(())
 }
 

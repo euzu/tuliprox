@@ -71,6 +71,8 @@ const LABEL_IMDB_URL: &str = "LABEL.IMDB_URL";
 const LABEL_IMDB_MIN_VOTES: &str = "LABEL.IMDB_MIN_VOTES";
 const LABEL_IMDB_RATING_SOURCE: &str = "LABEL.IMDB_RATING_SOURCE";
 const LABEL_IMDB_RATING_SOURCE_IMDB_THEN_PROVIDER: &str = "LABEL.IMDB_RATING_SOURCE_IMDB_THEN_PROVIDER";
+const LABEL_IMDB_RATING_SOURCE_IMDB_THEN_TMDB_THEN_PROVIDER: &str =
+    "LABEL.IMDB_RATING_SOURCE_IMDB_THEN_TMDB_THEN_PROVIDER";
 const LABEL_IMDB_RATING_SOURCE_IMDB: &str = "LABEL.IMDB_RATING_SOURCE_IMDB";
 const LABEL_IMDB_RATING_SOURCE_PROVIDER: &str = "LABEL.IMDB_RATING_SOURCE_PROVIDER";
 const LABEL_IMDB_REPLACE_RATING: &str = "LABEL.IMDB_REPLACE_RATING";
@@ -79,6 +81,7 @@ const BACKOFF_JITTER_PERCENT_VALIDATION_KEY: &str = "BACKOFF_JITTER_PERCENT_VALI
 fn imdb_rating_source_id(source: ImdbRatingSource) -> &'static str {
     match source {
         ImdbRatingSource::ImdbThenProvider => "imdb_then_provider",
+        ImdbRatingSource::ImdbThenTmdbThenProvider => "imdb_then_tmdb_then_provider",
         ImdbRatingSource::Imdb => "imdb",
         ImdbRatingSource::Provider => "provider",
     }
@@ -87,6 +90,7 @@ fn imdb_rating_source_id(source: ImdbRatingSource) -> &'static str {
 fn imdb_rating_source_from_id(id: &str) -> Option<ImdbRatingSource> {
     match id {
         "imdb_then_provider" => Some(ImdbRatingSource::ImdbThenProvider),
+        "imdb_then_tmdb_then_provider" => Some(ImdbRatingSource::ImdbThenTmdbThenProvider),
         "imdb" => Some(ImdbRatingSource::Imdb),
         "provider" => Some(ImdbRatingSource::Provider),
         _ => None,
@@ -96,6 +100,7 @@ fn imdb_rating_source_from_id(id: &str) -> Option<ImdbRatingSource> {
 fn imdb_rating_source_label_key(source: ImdbRatingSource) -> &'static str {
     match source {
         ImdbRatingSource::ImdbThenProvider => LABEL_IMDB_RATING_SOURCE_IMDB_THEN_PROVIDER,
+        ImdbRatingSource::ImdbThenTmdbThenProvider => LABEL_IMDB_RATING_SOURCE_IMDB_THEN_TMDB_THEN_PROVIDER,
         ImdbRatingSource::Imdb => LABEL_IMDB_RATING_SOURCE_IMDB,
         ImdbRatingSource::Provider => LABEL_IMDB_RATING_SOURCE_PROVIDER,
     }
@@ -387,6 +392,11 @@ pub fn MetadataUpdateConfigView() -> Html {
                 imdb_rating_source_id(ImdbRatingSource::ImdbThenProvider),
                 html! { translate.t(LABEL_IMDB_RATING_SOURCE_IMDB_THEN_PROVIDER) },
                 imdb_state.form.rating_source == ImdbRatingSource::ImdbThenProvider,
+            ),
+            DropDownOption::new(
+                imdb_rating_source_id(ImdbRatingSource::ImdbThenTmdbThenProvider),
+                html! { translate.t(LABEL_IMDB_RATING_SOURCE_IMDB_THEN_TMDB_THEN_PROVIDER) },
+                imdb_state.form.rating_source == ImdbRatingSource::ImdbThenTmdbThenProvider,
             ),
             DropDownOption::new(
                 imdb_rating_source_id(ImdbRatingSource::Imdb),

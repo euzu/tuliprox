@@ -33,13 +33,14 @@ impl MediaItemFacts {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SuppliedMediaFacts {
     pub kind: MediaItemKind,
     pub tmdb_id: Option<u32>,
     pub imdb_id: Option<u32>,
     pub release_date: Option<String>,
     pub release_year: Option<u32>,
+    pub tmdb_rating: Option<f32>,
 }
 
 impl SuppliedMediaFacts {
@@ -56,7 +57,13 @@ impl SuppliedMediaFacts {
             imdb_id: valid_imdb_id(imdb_id),
             release_date,
             release_year: valid_year(release_year),
+            tmdb_rating: None,
         }
+    }
+
+    pub fn with_tmdb_rating(mut self, rating: Option<f64>) -> Self {
+        self.tmdb_rating = valid_tmdb_rating(rating);
+        self
     }
 
     pub fn from_release_year(kind: MediaItemKind, year: u32) -> Self { Self::new(kind, None, None, None, Some(year)) }
@@ -66,15 +73,18 @@ impl SuppliedMediaFacts {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct MediaFactPatch {
     pub tmdb_id: Option<u32>,
     pub imdb_id: Option<u32>,
     pub release_date: Option<String>,
+    pub tmdb_rating: Option<f32>,
 }
 
 impl MediaFactPatch {
-    pub fn is_empty(&self) -> bool { self.tmdb_id.is_none() && self.imdb_id.is_none() && self.release_date.is_none() }
+    pub fn is_empty(&self) -> bool {
+        self.tmdb_id.is_none() && self.imdb_id.is_none() && self.release_date.is_none() && self.tmdb_rating.is_none()
+    }
 }
 
 pub fn build_missing_fact_patch(current: &MediaItemFacts, supplied: &SuppliedMediaFacts) -> MediaFactPatch {
@@ -86,6 +96,7 @@ pub fn build_missing_fact_patch(current: &MediaItemFacts, supplied: &SuppliedMed
         tmdb_id: current.tmdb_id.is_none().then_some(supplied.tmdb_id).flatten(),
         imdb_id: current.imdb_id.is_none().then_some(supplied.imdb_id).flatten(),
         release_date: current.release_date.is_none().then(|| supplied.resolved_release_date()).flatten(),
+        tmdb_rating: supplied.tmdb_rating,
     }
 }
 
@@ -96,6 +107,11 @@ fn valid_tmdb_id(tmdb_id: Option<u32>) -> Option<u32> { tmdb_id.filter(|id| *id 
 fn valid_imdb_id(imdb_id: Option<u32>) -> Option<u32> { imdb_id.filter(|id| *id > 0) }
 
 fn valid_year(year: Option<u32>) -> Option<u32> { year.filter(|year| (1..=9999).contains(year)) }
+
+#[allow(clippy::cast_possible_truncation)]
+fn valid_tmdb_rating(rating: Option<f64>) -> Option<f32> {
+    rating.filter(|&value| shared::utils::is_valid_provider_rating(value)).map(|value| value as f32)
+}
 
 #[cfg(test)]
 mod tests {
