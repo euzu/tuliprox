@@ -16,13 +16,7 @@ use shared::model::{
     InputUpdateRequest, JobDto, JobSourceDto, PlaylistUpdateRunId, PlaylistUpdateScopeDto, PlaylistUpdateState,
     JOB_LANE_PLAYLIST_UPDATE,
 };
-use std::{
-    collections::{BTreeSet, HashSet},
-    fmt::Write as _,
-    future::Future,
-    pin::Pin,
-    sync::Arc,
-};
+use std::{collections::HashSet, fmt::Write as _, future::Future, pin::Pin, sync::Arc};
 use tuliprox_jobs::{
     JobAccepted, JobContext, JobExecutor, JobLane, JobOutcome, JobRejection, JobRequest, JobResources,
 };
@@ -170,39 +164,23 @@ impl PlaylistUpdateSubmit for PlaylistUpdateQueue {
     }
 }
 
-/// The targets a job updates and the inputs those targets read, as `target:` and `input:` keys.
+/// What a job touches: its targets, the inputs they read and those inputs'
+/// sequential groups, as defined once by the processing crate
+/// ([`crate::processing::processor::playlist_update_resources`]).
 ///
-/// Two jobs that share any of them never run at the same time. A job for every
-/// target lists every target and input, so it runs alone. Computed when the job
+/// Processing's own locks keep concurrent runs safe; these keys only keep the
+/// queue from starting a run that would just wait on one of them. A job for
+/// every target holds everything, so it runs alone. Computed when the job
 /// is queued and again for every waiting job when the sources reload
 /// ([`PlaylistUpdateSubmit::sources_changed`]), so a reload while a job waits
 /// cannot leave it guarding the wrong targets.
 fn job_resources(sources: &SourcesConfig, job: &PlaylistUpdateJob) -> JobResources {
-    let mut keys = BTreeSet::new();
-    let schedule_names = job.resolve_on_start.as_ref().map(|targets| targets.0.as_ref());
-    for source in &sources.sources {
-        let mut selected = false;
-        for target in &source.targets {
-            let wanted = match schedule_names {
-                Some(Some(names)) => names.iter().any(|name| name.eq_ignore_ascii_case(&target.name)),
-                Some(None) => true,
-                None => job.targets.has_target(target.id),
-            };
-            if wanted {
-                selected = true;
-                keys.insert(format!("target:{}", target.name));
-            }
-        }
-        if selected {
-            for name in &source.inputs {
-                let input = sources.inputs.iter().find(|input| &input.name == name);
-                if input.is_none_or(|input| schedule_names.is_some() || job.targets.has_input(input.id)) {
-                    keys.insert(format!("input:{name}"));
-                }
-            }
-        }
-    }
-    JobResources::Shared(keys)
+    use crate::processing::processor::{playlist_update_resources, UpdateSelection};
+    let selection = match &job.resolve_on_start {
+        Some(ScheduleTargets(names)) => UpdateSelection::Named(names.as_deref()),
+        None => UpdateSelection::Targets(&job.targets),
+    };
+    JobResources::Shared(playlist_update_resources(sources, selection))
 }
 
 fn job_summary(job: &PlaylistUpdateJob) -> String {
@@ -416,6 +394,28 @@ impl tuliprox_jobs::JobEventSink for EventBusJobSink {
     }
 }
 
+/// The settings a lane runs with: its `jobs:` block, with one rule on top.
+///
+/// `process_parallel` is the one switch for update concurrency. While it is off
+/// updates are fully sequential, within a run and across runs, so the playlist
+/// update lane runs one job at a time whatever its `max_parallel` says.
+pub fn effective_lane_settings(
+    config: &crate::model::Config,
+    lane: &str,
+    lane_config: &shared::model::JobLaneConfigDto,
+) -> tuliprox_jobs::LaneSettings {
+    let mut settings = tuliprox_jobs::LaneSettings::from(lane_config);
+    if lane == JOB_LANE_PLAYLIST_UPDATE && !config.process_parallel && settings.max_parallel > 1 {
+        log::warn!(
+            "jobs.playlist_update.max_parallel is {} but process_parallel is off: playlist updates run one at a time; \
+             set process_parallel: true to run them in parallel",
+            settings.max_parallel
+        );
+        settings.max_parallel = 1;
+    }
+    settings
+}
+
 /// Starts the playlist update lane with the configured settings.
 ///
 /// Waiting jobs are kept under `<storage_dir>/jobs` when the lane persists them.
@@ -427,7 +427,7 @@ pub async fn start_playlist_update_lane(
     let (settings, store) = {
         let config = app_config.config.load();
         (
-            tuliprox_jobs::LaneSettings::from(&config.jobs.playlist_update),
+            effective_lane_settings(&config, JOB_LANE_PLAYLIST_UPDATE, &config.jobs.playlist_update),
             Arc::new(tuliprox_jobs::FileJobStore::new(std::path::Path::new(&config.storage_dir).join("jobs"))),
         )
     };
@@ -441,4 +441,21 @@ pub async fn start_playlist_update_lane(
     )
     .await;
     PlaylistUpdateQueue::new(lane, Arc::clone(app_config))
+}
+
+#[cfg(test)]
+mod lane_settings_tests {
+    use super::effective_lane_settings;
+    use shared::model::{JobLaneConfigDto, JOB_LANE_PLAYLIST_UPDATE, JOB_LANE_PLUGIN_TASK};
+
+    #[test]
+    fn process_parallel_is_the_switch_for_parallel_playlist_updates() {
+        let lane = JobLaneConfigDto { max_parallel: 3, ..JobLaneConfigDto::default() };
+        let sequential = crate::model::Config { process_parallel: false, ..crate::model::Config::default() };
+        let parallel = crate::model::Config { process_parallel: true, ..crate::model::Config::default() };
+        assert_eq!(effective_lane_settings(&sequential, JOB_LANE_PLAYLIST_UPDATE, &lane).max_parallel, 1);
+        assert_eq!(effective_lane_settings(&parallel, JOB_LANE_PLAYLIST_UPDATE, &lane).max_parallel, 3);
+        // Other lanes are not playlist updates and keep their own limit.
+        assert_eq!(effective_lane_settings(&sequential, JOB_LANE_PLUGIN_TASK, &lane).max_parallel, 3);
+    }
 }

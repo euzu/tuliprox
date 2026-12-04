@@ -3453,6 +3453,7 @@
       "MAX_PARALLEL_INFO": "Jobs that share a target or an input always run one at a time. A value above 1 lets playlist updates of unrelated targets run concurrently.",
       "SERIAL_LANE_INFO": "This lane always runs one job at a time: all its jobs work on the same database, so Max parallel jobs has no effect here.",
       "PLUGIN_TASK_LANE_INFO": "Different plugin tasks run side by side, up to Max parallel jobs; one task never runs twice at once.",
+      "PARALLEL_MODE_OFF_INFO": "Parallel mode (process_parallel in the main settings) is off, so playlist updates run one at a time and this value has no effect. Turn parallel mode on to run updates of unrelated targets side by side.",
       "ZERO_VALUES_INFO": "0 turns the pending expiry and the per-source limit off."
     },
     "QUEUE": {

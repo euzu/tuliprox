@@ -3453,6 +3453,7 @@
       "MAX_PARALLEL_INFO": "Jobs, die sich ein Target oder einen Input teilen, laufen immer nacheinander. Ein Wert über 1 lässt Playlist-Updates unabhängiger Targets parallel laufen.",
       "SERIAL_LANE_INFO": "Diese Warteschlange führt immer nur einen Job gleichzeitig aus: Alle ihre Jobs arbeiten auf derselben Datenbank, daher hat „Max. parallele Jobs“ hier keine Wirkung.",
       "PLUGIN_TASK_LANE_INFO": "Verschiedene Plugin-Aufgaben laufen bis zu „Max. parallele Jobs“ nebeneinander; dieselbe Aufgabe läuft nie zweimal gleichzeitig.",
+      "PARALLEL_MODE_OFF_INFO": "Der Parallelmodus (process_parallel in den Haupteinstellungen) ist aus, daher laufen Playlist-Aktualisierungen nacheinander und dieser Wert hat keine Wirkung. Schalte den Parallelmodus ein, um Aktualisierungen unabhängiger Ziele gleichzeitig auszuführen.",
       "ZERO_VALUES_INFO": "0 schaltet den Ablauf wartender Jobs und das Limit pro Quelle aus."
     },
     "QUEUE": {

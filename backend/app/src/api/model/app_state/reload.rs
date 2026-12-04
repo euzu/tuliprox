@@ -73,10 +73,10 @@ pub async fn update_app_state_config(app_state: &Arc<AppState>, config: Config) 
 /// once: a higher parallel limit starts waiting jobs, a smaller queue refuses
 /// new ones, and no waiting or running job is dropped.
 fn apply_job_settings(app_state: &AppState) {
-    let jobs = app_state.app_config.config.load().jobs.clone();
-    for (name, config) in jobs.lanes() {
+    let config = app_state.app_config.config.load_full();
+    for (name, lane_config) in config.jobs.lanes() {
         if let Some(lane) = app_state.jobs.lane(name) {
-            let settings = tuliprox_jobs::LaneSettings::from(config);
+            let settings = super::effective_lane_settings(&config, name, lane_config);
             if lane.settings() != settings {
                 log::info!("Applying new settings to job lane {name}: {settings:?}");
                 lane.reconfigure(settings);

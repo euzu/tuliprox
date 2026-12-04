@@ -37,6 +37,7 @@ const INFO_MAX_PARALLEL: &str = "JOBS.CONFIG.MAX_PARALLEL_INFO";
 const INFO_SERIAL_LANE: &str = "JOBS.CONFIG.SERIAL_LANE_INFO";
 const INFO_PLUGIN_TASK_LANE: &str = "JOBS.CONFIG.PLUGIN_TASK_LANE_INFO";
 const INFO_ZERO_VALUES: &str = "JOBS.CONFIG.ZERO_VALUES_INFO";
+const INFO_PARALLEL_MODE_OFF: &str = "JOBS.CONFIG.PARALLEL_MODE_OFF_INFO";
 
 generate_form_reducer!(
     state: JobLaneConfigFormState { form: JobLaneConfigDto },
@@ -130,7 +131,12 @@ struct JobLaneConfigCardProps {
     lane: &'static str,
     state: UseReducerHandle<JobLaneConfigFormState>,
     edit_mode: bool,
+    /// The main config's `process_parallel`: without it playlist updates run one at a time.
+    parallel_mode: bool,
 }
+
+/// Whether the lane's `max_parallel` has no effect because parallel mode (`process_parallel`) is off.
+fn parallel_mode_blocks(lane: &str, parallel_mode: bool) -> bool { lane == JOB_LANE_PLAYLIST_UPDATE && !parallel_mode }
 
 #[component]
 fn JobLaneConfigCard(props: &JobLaneConfigCardProps) -> Html {
@@ -148,6 +154,12 @@ fn JobLaneConfigCard(props: &JobLaneConfigCardProps) -> Html {
         }
     };
 
+    let parallel_mode_hint = if parallel_mode_blocks(lane, props.parallel_mode) {
+        render_hint(INFO_PARALLEL_MODE_OFF)
+    } else {
+        Html::default()
+    };
+
     if !props.edit_mode {
         return html! {
             <Card class="tp__config-view__card">
@@ -155,6 +167,7 @@ fn JobLaneConfigCard(props: &JobLaneConfigCardProps) -> Html {
                 { config_field!(lane_state.form, translate.t(LABEL_QUEUE_SIZE), queue_size) }
                 { config_field!(lane_state.form, translate.t(LABEL_HISTORY_SIZE), history_size) }
                 { config_field!(lane_state.form, translate.t(LABEL_MAX_PARALLEL), max_parallel) }
+                { parallel_mode_hint.clone() }
                 { lane_rule_info_key(lane).map_or_else(Html::default, render_hint) }
                 { config_field_child!(translate.t(LABEL_PENDING_TTL_SECS), "JOB_LANE_CONFIG.PENDING_TTL_SECS", {
                     html! { <span class="tp__form-field__value">
@@ -201,6 +214,7 @@ fn JobLaneConfigCard(props: &JobLaneConfigCardProps) -> Html {
             { lane_number_field(lane, translate.t(LABEL_MAX_PARALLEL), "max_parallel", form.max_parallel,
                 dispatch_max_parallel) }
             { render_hint(max_parallel_info_key(lane)) }
+            { parallel_mode_hint }
             { lane_number_field(lane, translate.t(LABEL_PENDING_TTL_SECS), "pending_ttl_secs", form.pending_ttl_secs,
                 dispatch_pending_ttl) }
             { lane_number_field(lane, translate.t(LABEL_PER_SOURCE_LIMIT), "per_source_limit", form.per_source_limit,
@@ -250,6 +264,8 @@ pub fn JobsConfigView() -> Html {
     });
     let plugin_task =
         use_default_form_reducer!(JobLaneConfigFormState { form: JobLaneConfigDto::default_for(JOB_LANE_PLUGIN_TASK) });
+    // Parallel playlist updates need parallel mode; the card says so while it is off.
+    let parallel_mode = config_ctx.config.as_ref().is_some_and(|cfg| cfg.config.process_parallel);
     let lanes: [(&'static str, &UseReducerHandle<JobLaneConfigFormState>); 5] = [
         (JOB_LANE_PLAYLIST_UPDATE, &playlist_update),
         (JOB_LANE_LIBRARY_SCAN, &library_scan),
@@ -285,10 +301,23 @@ pub fn JobsConfigView() -> Html {
         <div class="tp__config-view-page__title">{translate.t(ConfigPage::Jobs.title_key())}</div>
         <div class="tp__jobs-config-view__body tp__config-view-page__body">
             { for lanes.iter().map(|(lane, state)| html! {
-                <JobLaneConfigCard key={*lane} lane={*lane} state={(*state).clone()} edit_mode={edit_mode} />
+                <JobLaneConfigCard key={*lane} lane={*lane} state={(*state).clone()} edit_mode={edit_mode} parallel_mode={parallel_mode} />
             }) }
         </div>
       </div>
+    }
+}
+
+#[cfg(test)]
+mod parallel_mode_tests {
+    use super::parallel_mode_blocks;
+    use shared::model::{JOB_LANE_PLAYLIST_UPDATE, JOB_LANE_PLUGIN_TASK};
+
+    #[test]
+    fn only_the_playlist_lane_waits_for_parallel_mode() {
+        assert!(parallel_mode_blocks(JOB_LANE_PLAYLIST_UPDATE, false));
+        assert!(!parallel_mode_blocks(JOB_LANE_PLAYLIST_UPDATE, true));
+        assert!(!parallel_mode_blocks(JOB_LANE_PLUGIN_TASK, false));
     }
 }
 

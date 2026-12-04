@@ -16,16 +16,8 @@ use shared::{
     },
     utils::sanitize_sensitive_info,
 };
-use std::{
-    collections::HashMap,
-    path::PathBuf,
-    sync::{Arc, Weak},
-    time::Instant,
-};
-use tokio::{
-    sync::{OwnedRwLockWriteGuard, RwLock},
-    task::JoinSet,
-};
+use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Instant};
+use tokio::task::JoinSet;
 use tuliprox_core::{
     model::{ClusterUpdateRejection, ConfigInput},
     utils::{debug_if_enabled, log_memory_snapshot, StepMeasureCallback},
@@ -139,15 +131,9 @@ pub(crate) async fn process_input_job<E: EventSink + Clone + 'static, M: Metadat
     index: usize,
     ctx: &PlaylistProcessingContext<E, M, P>,
     input: &Arc<ConfigInput>,
-    process_parallel: bool,
 ) -> InputJobResult {
-    with_sequential_group(
-        &ctx.config.file_locks,
-        input.sequential_group,
-        process_parallel,
-        process_input_job_inner(index, ctx, input),
-    )
-    .await
+    with_sequential_group(&ctx.config.file_locks, input.sequential_group, process_input_job_inner(index, ctx, input))
+        .await
 }
 
 pub(crate) async fn process_input_job_inner<E: EventSink + Clone + 'static, M: MetadataUpdateSink, P: PluginHost>(
@@ -328,7 +314,7 @@ pub(crate) async fn process_source<E: EventSink + Clone + 'static, M: MetadataUp
         if process_parallel {
             let mut jobs = futures::stream::FuturesUnordered::new();
             for &(index, input) in &enabled_inputs {
-                let job = std::panic::AssertUnwindSafe(process_input_job(index, &ctx, input, true)).catch_unwind();
+                let job = std::panic::AssertUnwindSafe(process_input_job(index, &ctx, input)).catch_unwind();
                 jobs.push(async move {
                     match job.await {
                         Ok(result) => result,
@@ -341,7 +327,7 @@ pub(crate) async fn process_source<E: EventSink + Clone + 'static, M: MetadataUp
             }
         } else {
             for &(index, input) in &enabled_inputs {
-                job_results.push(process_input_job(index, &ctx, input, false).await);
+                job_results.push(process_input_job(index, &ctx, input).await);
             }
         }
         job_results.sort_by_key(|result| result.index);
@@ -550,7 +536,6 @@ impl<E: EventSink + Clone, M: MetadataUpdateSink, P: PluginHost> Clone for Playl
             disabled_headers: self.disabled_headers.clone(),
             processed_inputs: Arc::clone(&self.processed_inputs),
             input_completions: Arc::clone(&self.input_completions),
-            input_locks: Arc::clone(&self.input_locks),
             epg_downloads: Arc::clone(&self.epg_downloads),
             provider_manager: self.provider_manager.clone(),
             metadata_manager: self.metadata_manager.clone(),
@@ -624,20 +609,15 @@ impl<E: EventSink + Clone + 'static, M: MetadataUpdateSink, P: PluginHost> Playl
         processed.entry(input_name).or_insert(InputRunOutcome::Failed(error));
     }
 
-    pub async fn get_input_lock(&self, input_name: &Arc<str>) -> OwnedRwLockWriteGuard<()> {
-        let mut locks = self.input_locks.lock().await;
-        // Try to upgrade the existing weak reference
-        let lock = locks.get(input_name).and_then(Weak::upgrade).unwrap_or_else(|| {
-            let new_lock = Arc::new(RwLock::new(()));
-            locks.insert(input_name.clone(), Arc::downgrade(&new_lock));
-            new_lock
-        });
-
-        // Clean up stale references periodically
-        locks.retain(|_, weak| weak.strong_count() > 0);
-
-        drop(locks); // Release mutex before awaiting write lock
-        lock.write_owned().await
+    /// The lock on one input's stored data (or one EPG download key), held while
+    /// it is refreshed or its status is rewritten.
+    ///
+    /// Process-wide: concurrent update runs never refresh or write the same input
+    /// at once, however they were started. Lock order is `sequential_group`, then
+    /// input (a staged overlay's own lock nests inside its provider's), then the
+    /// target commit lock; each is released with its phase, so runs cannot deadlock.
+    pub async fn get_input_lock(&self, input_name: &Arc<str>) -> tuliprox_core::utils::FileWriteGuard {
+        self.config.file_locks.write_lock_str(&format!("input_update:{input_name}")).await
     }
 }
 

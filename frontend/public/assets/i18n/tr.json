@@ -3453,6 +3453,7 @@
       "MAX_PARALLEL_INFO": "Aynı hedefi veya girdiyi paylaşan işler her zaman sırayla çalışır. 1'den büyük bir değer, bağımsız hedeflerin oynatma listesi güncellemelerinin paralel çalışmasını sağlar.",
       "SERIAL_LANE_INFO": "Bu kuyruk her zaman tek seferde bir iş çalıştırır: tüm işleri aynı veritabanı üzerinde çalışır, bu yüzden \"En fazla paralel iş\" burada etkisizdir.",
       "PLUGIN_TASK_LANE_INFO": "Farklı eklenti görevleri \"En fazla paralel iş\" sınırına kadar yan yana çalışır; aynı görev hiçbir zaman aynı anda iki kez çalışmaz.",
+      "PARALLEL_MODE_OFF_INFO": "Paralel mod (ana ayarlardaki process_parallel) kapalı; bu yüzden çalma listesi güncellemeleri tek tek çalışır ve bu değerin etkisi yoktur. Birbirinden bağımsız hedeflerin güncellemelerini aynı anda çalıştırmak için paralel modu açın.",
       "ZERO_VALUES_INFO": "0, bekleme süresi sınırını ve kaynak başına sınırı kapatır."
     },
     "QUEUE": {

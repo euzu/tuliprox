@@ -117,7 +117,6 @@ fn context(
                 .collect::<HashMap<_, _>>(),
         )),
         input_completions: Arc::default(),
-        input_locks: Arc::default(),
         epg_downloads: Arc::default(),
         provider_manager: None::<Arc<ActiveProviderManager>>,
         metadata_manager: Some(Arc::new(sink)),

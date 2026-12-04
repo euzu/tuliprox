@@ -3453,6 +3453,7 @@
       "MAX_PARALLEL_INFO": "Las tareas que comparten un destino o una entrada siempre se ejecutan de una en una. Un valor mayor que 1 permite que las actualizaciones de destinos independientes se ejecuten en paralelo.",
       "SERIAL_LANE_INFO": "Esta cola siempre ejecuta una sola tarea a la vez: todas sus tareas trabajan sobre la misma base de datos, así que «Máx. tareas en paralelo» no tiene efecto aquí.",
       "PLUGIN_TASK_LANE_INFO": "Las tareas de plugins distintas se ejecutan a la vez, hasta «Máx. tareas en paralelo»; una misma tarea nunca se ejecuta dos veces simultáneamente.",
+      "PARALLEL_MODE_OFF_INFO": "El modo paralelo (process_parallel en la configuración principal) está desactivado, así que las actualizaciones de listas se ejecutan de una en una y este valor no tiene efecto. Activa el modo paralelo para ejecutar a la vez las actualizaciones de destinos independientes.",
       "ZERO_VALUES_INFO": "0 desactiva la caducidad de las tareas en espera y el límite por fuente."
     },
     "QUEUE": {
