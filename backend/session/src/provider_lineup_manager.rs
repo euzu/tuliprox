@@ -60,6 +60,15 @@ macro_rules! gen_provider_search {
     };
 }
 
+/// Adds an account's live connections under the account's own name. Accounts with no
+/// connections are skipped so the map only lists active accounts.
+fn add_account_connections(result: &mut HashMap<Arc<str>, usize>, provider: &ProviderConfigWrapper) {
+    let count = provider.get_current_connections();
+    if count > 0 {
+        *result.entry(Arc::clone(&provider.name)).or_insert(0) += count;
+    }
+}
+
 fn get_or_create_provider_connection(
     provider_connections: &DashMap<Arc<str>, Arc<std::sync::RwLock<ProviderConfigConnection>>>,
     provider_name: &Arc<str>,
@@ -547,6 +556,20 @@ impl MultiProviderLineup {
                             pc.release();
                             return;
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Adds each account's live connections under that account's own name.
+    fn collect_active_connections(&self, result: &mut HashMap<Arc<str>, usize>) {
+        for group in &self.providers {
+            match group {
+                ProviderPriorityGroup::SingleProviderGroup(provider) => add_account_connections(result, provider),
+                ProviderPriorityGroup::MultiProviderGroup(_, providers) => {
+                    for provider in providers {
+                        add_account_connections(result, provider);
                     }
                 }
             }
@@ -1173,24 +1196,17 @@ impl ProviderLineupManager {
             .map_or_else(Vec::new, |(lineup, _)| lineup.provider_names())
     }
 
+    /// Live connections keyed by each account's own name (root or alias), matching the
+    /// names that WebSocket `ActiveProvider` events and the readiness check use.
     pub fn active_connections(&self) -> Option<HashMap<Arc<str>, usize>> {
         let mut result = HashMap::<Arc<str>, usize>::new();
-        let mut add_provider = |name: &Arc<str>, count: usize| {
-            if count > 0 {
-                result.insert(name.clone(), count);
-            }
-        };
         let snapshot = self.snapshot.load_full();
         for lineup in &snapshot.providers {
             match lineup {
                 ProviderLineup::Single(provider_lineup) => {
-                    let connections = provider_lineup.provider.get_current_connections();
-                    add_provider(&provider_lineup.provider.name, connections);
+                    add_account_connections(&mut result, &provider_lineup.provider);
                 }
-                ProviderLineup::Multi(provider_lineup) => {
-                    let connections = provider_lineup.get_total_connections();
-                    add_provider(&provider_lineup.name, connections);
-                }
+                ProviderLineup::Multi(provider_lineup) => provider_lineup.collect_active_connections(&mut result),
             }
         }
         if result.is_empty() {
@@ -1532,6 +1548,30 @@ mod tests {
     }
 
     // Test provider when there are multiple aliases, all with distinct priorities
+    #[test]
+    fn active_connections_are_keyed_by_each_account_name() {
+        let mut input = create_config_input(1, &"provider3_1".intern(), 1, 1);
+        let alias1 = create_config_input_alias(2, "http://alias1.com", 1, 2);
+        let alias2 = create_config_input_alias(3, "http://alias2.com", 0, 1);
+        input.aliases = Some(vec![alias1, alias2]);
+        let change_callback: ProviderConnectionChangeCallback = Arc::new(dummy_callback);
+        let provider_connections: DashMap<Arc<str>, Arc<std::sync::RwLock<ProviderConfigConnection>>> = DashMap::new();
+        let lineup = MultiProviderLineup::new(&input, &provider_connections, &change_callback);
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async move {
+            // Alias 3 has one slot, so the second allocation falls through to the root (id 1).
+            should_available!(lineup, 3, 5);
+            should_available!(lineup, 1, 5);
+
+            let mut active = HashMap::<Arc<str>, usize>::new();
+            lineup.collect_active_connections(&mut active);
+            assert_eq!(active.len(), 2, "each account is reported under its own name: {active:?}");
+            assert_eq!(active.get("alias_3").copied(), Some(1));
+            assert_eq!(active.get("provider3_1").copied(), Some(1));
+            assert_eq!(active.values().sum::<usize>(), lineup.get_total_connections());
+        });
+    }
+
     #[test]
     fn test_provider_with_multiple_aliases() {
         let mut input = create_config_input(1, &"provider3_1".intern(), 1, 1);
