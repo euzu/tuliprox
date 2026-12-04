@@ -112,8 +112,8 @@ fallback. Keep the stream type stable for a managed ID: native runtime identity 
 
 Errors, traps, timeouts, resource exhaustion, invalid results and failed snapshot writes retain
 the previous successful contribution. Without a prior success, a failure contributes nothing.
-Duplicate IDs, whitespace/control characters in IDs, invalid origins and non-HTTP(S) URLs are
-rejected before any replacement. IDs are at most 256 bytes. Only live, live-unknown, live-hls and
+Duplicate IDs, whitespace/control characters in IDs, invalid origins and URLs other than
+`http(s)://` or `provider://<name>/...` are rejected before any replacement. IDs are at most 256 bytes. Only live, live-unknown, live-hls and
 live-dash streams in the live cluster are supported.
 
 The host atomically persists snapshots under

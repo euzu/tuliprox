@@ -9,7 +9,7 @@
       "description": "settings.leagues.description",
       "items": {
         "type": "string",
-        "pattern": "^[a-z0-9][a-z0-9.-]*$"
+        "pattern": "^[a-z0-9][a-z0-9._-]*$"
       },
       "default": [],
       "maxItems": 40,
@@ -490,7 +490,7 @@
           "league": {
             "type": "string",
             "description": "settings.teams.items.league.description",
-            "pattern": "^[a-z0-9][a-z0-9.-]*$",
+            "pattern": "^[a-z0-9][a-z0-9._-]*$",
             "x-options": [
               {
                 "value": "nfl",

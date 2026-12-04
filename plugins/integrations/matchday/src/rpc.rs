@@ -1588,15 +1588,7 @@ fn parse_day(text: &str) -> Result<NaiveDate, String> {
 
 /// A league code as it may appear in a cache key.
 fn league_code(text: &str) -> Result<String, String> {
-    let code = text.trim().to_ascii_lowercase();
-    let valid = !code.is_empty()
-        && code.len() <= 41
-        && code.chars().all(|character| character.is_ascii_alphanumeric() || character == '.' || character == '-');
-    if valid {
-        Ok(code)
-    } else {
-        Err(format!("`{text}` is not a league code"))
-    }
+    crate::settings::league_code(text).ok_or_else(|| format!("`{text}` is not a league code"))
 }
 
 #[cfg(test)]
@@ -1668,6 +1660,13 @@ mod tests {
     fn query(settings: &Settings, json: &str) -> serde_json::Value {
         let request: GetEvents = serde_json::from_str(json).expect("the request is json");
         serde_json::to_value(get_events(settings, &request).expect("the call succeeds")).expect("the answer is json")
+    }
+
+    #[test]
+    fn league_codes_accept_underscores() {
+        assert_eq!(league_code(" Ger.DFB_Pokal ").as_deref(), Ok("ger.dfb_pokal"));
+        assert!(league_code("bad code").is_err());
+        assert!(league_code("").is_err());
     }
 
     #[test]

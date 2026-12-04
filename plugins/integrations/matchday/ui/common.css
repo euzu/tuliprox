@@ -48,6 +48,7 @@
   --md-fs-sm: var(--font-size-sm, 0.85rem);
   --md-fs-norm: var(--font-size-norm, 1rem);
   --md-radius: var(--border-radius, 8px);
+  --md-page: var(--theme-brand-page, #ffffff);
 }
 
 html,
@@ -201,6 +202,14 @@ button {
   border: 1px solid var(--md-border);
   border-radius: var(--md-radius);
   background: var(--md-input);
+}
+
+/* The open list of a native select is drawn by the browser on its own surface: it does not see the
+   transparent frame or the translucent input colour, so without an opaque option colour a dark theme
+   shows light text on the browser's white list. */
+select option {
+  color: var(--md-text);
+  background-color: var(--md-page);
 }
 
 select:focus-visible,
