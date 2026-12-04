@@ -152,7 +152,10 @@ impl VideoStreamProperties {
         self.imdb_rating = other.imdb_rating;
         self.imdb_votes = other.imdb_votes;
         self.effective_rating = other.effective_rating;
-        self.tmdb_rating = self.tmdb_rating.or(other.tmdb_rating);
+        // A TMDB score belongs to its TMDB id: it is kept only when this record has no id or the same one.
+        if self.tmdb_rating.is_none() && (self.tmdb.is_none() || self.tmdb == other.tmdb) {
+            self.tmdb_rating = other.tmdb_rating;
+        }
     }
 
     pub(super) fn from_info_base(info: &XtreamVideoInfo) -> VideoStreamProperties {

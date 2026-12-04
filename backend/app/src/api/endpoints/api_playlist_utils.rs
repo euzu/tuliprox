@@ -209,16 +209,19 @@ pub(crate) fn apply_raw_item_effective_rating(
         item.effective_rating = None;
     }
     if item.effective_rating.is_none() {
-        // The `TMDB` tier applies only below a qualifying `IMDb` rating, the same order `apply_imdb_ratings` uses.
-        let tmdb_rating = enabled_config
+        // Same tier order as `apply_imdb_ratings`: a qualifying `IMDb` rating, then `TMDB`, then the provider rating.
+        let imdb_rating = enabled_config
             .filter(|cfg| {
-                cfg.rating_source.uses_tmdb()
-                    && !(item.imdb_rating.is_some() && item.imdb_votes.is_some_and(|votes| votes >= cfg.min_votes))
+                cfg.rating_source != ImdbRatingSource::Provider
+                    && item.imdb_votes.is_some_and(|votes| votes >= cfg.min_votes)
             })
+            .and(item.imdb_rating);
+        let tmdb_rating = enabled_config
+            .filter(|cfg| cfg.rating_source.uses_tmdb())
             .and(item.tmdb_rating)
             .filter(|&value| is_valid_provider_rating(value));
-        if let Some(tmdb) = tmdb_rating {
-            item.effective_rating = Some(tmdb);
+        if let Some(value) = imdb_rating.or(tmdb_rating) {
+            item.effective_rating = Some(value);
         } else if is_valid_provider_rating(item.rating) {
             item.set_provider_rating(Some(item.rating), imdb_rating_source(imdb_config));
         }
@@ -791,14 +794,15 @@ mod tests {
         assert_eq!(without_tmdb.effective_rating, Some(5.5));
         assert_eq!(without_tmdb.rating_origin, Some(shared::model::UiRatingOrigin::Provider));
 
-        // A qualifying IMDb rating ranks above TMDB, so TMDB does not fill a cleared effective rating.
+        // A qualifying IMDb rating ranks above TMDB and fills a missing effective rating.
         let mut imdb_qualifies = sample_item("");
         imdb_qualifies.rating = 5.5;
         imdb_qualifies.imdb_rating = Some(8.0);
         imdb_qualifies.imdb_votes = Some(imdb_config.min_votes);
         imdb_qualifies.tmdb_rating = Some(7.4);
         let imdb_qualifies = super::apply_raw_item_effective_rating(imdb_qualifies, Some(&imdb_config));
-        assert_ne!(imdb_qualifies.effective_rating, Some(7.4));
+        assert_eq!(imdb_qualifies.effective_rating, Some(8.0));
+        assert_eq!(imdb_qualifies.rating_origin, Some(shared::model::UiRatingOrigin::Imdb));
 
         // Without a TMDB rating source the stored TMDB value is ignored.
         let provider_config = super::ImdbConfig {

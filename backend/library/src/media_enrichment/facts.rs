@@ -96,7 +96,9 @@ pub fn build_missing_fact_patch(current: &MediaItemFacts, supplied: &SuppliedMed
         tmdb_id: current.tmdb_id.is_none().then_some(supplied.tmdb_id).flatten(),
         imdb_id: current.imdb_id.is_none().then_some(supplied.imdb_id).flatten(),
         release_date: current.release_date.is_none().then(|| supplied.resolved_release_date()).flatten(),
-        tmdb_rating: supplied.tmdb_rating,
+        // A rating belongs to the TMDB id that supplied it; it is kept only when the item has no TMDB id yet or the
+        // same one.
+        tmdb_rating: supplied.tmdb_rating.filter(|_| current.tmdb_id.is_none() || current.tmdb_id == supplied.tmdb_id),
     }
 }
 
@@ -116,6 +118,27 @@ fn valid_tmdb_rating(rating: Option<f64>) -> Option<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_fact_patch_keeps_tmdb_rating_only_for_the_same_tmdb_id() {
+        let supplied =
+            SuppliedMediaFacts::new(MediaItemKind::Movie, Some(603), None, None, None).with_tmdb_rating(Some(8.2));
+
+        let same = build_missing_fact_patch(&MediaItemFacts::movie(Some(603), None, None), &supplied);
+        assert_eq!(same.tmdb_rating, Some(8.2));
+
+        let missing = build_missing_fact_patch(&MediaItemFacts::movie(None, None, None), &supplied);
+        assert_eq!(missing.tmdb_id, Some(603));
+        assert_eq!(missing.tmdb_rating, Some(8.2));
+
+        let zero = build_missing_fact_patch(&MediaItemFacts::movie(Some(0), None, None), &supplied);
+        assert_eq!(zero.tmdb_id, Some(603));
+        assert_eq!(zero.tmdb_rating, Some(8.2));
+
+        let other = build_missing_fact_patch(&MediaItemFacts::movie(Some(604), None, None), &supplied);
+        assert_eq!(other.tmdb_id, None);
+        assert_eq!(other.tmdb_rating, None);
+    }
 
     #[test]
     fn missing_fact_patch_fills_tmdb_and_synthetic_release_date() {

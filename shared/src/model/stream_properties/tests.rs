@@ -951,3 +951,27 @@ fn video_from_info_uses_info_year_and_preserves_list_year_when_info_lacks_it() {
     let overridden_by_info = VideoStreamProperties::from_info(&info_with_year, &existing);
     assert_eq!(overridden_by_info.year, Some(2021));
 }
+
+#[test]
+fn copy_imdb_fields_keeps_tmdb_rating_only_for_a_compatible_tmdb_id() {
+    let previous =
+        VideoStreamProperties { tmdb: Some(100), tmdb_rating: Some(8.4), ..VideoStreamProperties::default() };
+
+    let mut same = VideoStreamProperties { tmdb: Some(100), ..VideoStreamProperties::default() };
+    same.copy_imdb_fields_from(&previous);
+    assert_eq!(same.tmdb_rating, Some(8.4));
+
+    let mut without_id = VideoStreamProperties::default();
+    without_id.copy_imdb_fields_from(&previous);
+    assert_eq!(without_id.tmdb_rating, Some(8.4));
+
+    let mut changed = VideoStreamProperties { tmdb: Some(200), ..VideoStreamProperties::default() };
+    changed.copy_imdb_fields_from(&previous);
+    assert_eq!(changed.tmdb_rating, None);
+
+    let previous_series =
+        SeriesStreamProperties { tmdb: Some(100), tmdb_rating: Some(8.4), ..SeriesStreamProperties::default() };
+    let mut changed_series = SeriesStreamProperties { tmdb: Some(200), ..SeriesStreamProperties::default() };
+    changed_series.copy_imdb_fields_from(&previous_series);
+    assert_eq!(changed_series.tmdb_rating, None);
+}

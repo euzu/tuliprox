@@ -353,6 +353,7 @@ pub fn compute_policy_rating_origin(
     }
     if matches!(source, Some(ImdbRatingSource::ImdbThenTmdbThenProvider))
         && tmdb_rating.is_some_and(is_valid_provider_rating)
+        && tmdb_rating == effective_rating
     {
         return Some(UiRatingOrigin::Tmdb);
     }
@@ -1198,6 +1199,18 @@ mod tests {
                 None,
                 None,
                 None,
+                Some(ImdbRatingSource::ImdbThenTmdbThenProvider),
+                100
+            ),
+            Some(UiRatingOrigin::Provider)
+        );
+        // A kept provider value is not labelled TMDB only because a TMDB rating exists.
+        assert_eq!(
+            compute_policy_rating_origin(
+                Some(6.0),
+                None,
+                None,
+                Some(7.5),
                 Some(ImdbRatingSource::ImdbThenTmdbThenProvider),
                 100
             ),

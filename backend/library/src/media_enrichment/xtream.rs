@@ -97,7 +97,8 @@ where
 pub fn apply_fact_patch_to_video(properties: &mut VideoStreamProperties, patch: &MediaFactPatch) -> bool {
     let mut changed = false;
 
-    if properties.tmdb.is_none() {
+    // `0` is no TMDB id (the TMDB client treats it as missing).
+    if properties.tmdb.is_none_or(|id| id == 0) {
         if let Some(tmdb_id) = patch.tmdb_id {
             properties.tmdb = Some(tmdb_id);
             changed = true;
@@ -141,7 +142,8 @@ pub fn apply_fact_patch_to_video(properties: &mut VideoStreamProperties, patch: 
 pub fn apply_fact_patch_to_series(properties: &mut SeriesStreamProperties, patch: &MediaFactPatch) -> bool {
     let mut changed = false;
 
-    if properties.tmdb.is_none() {
+    // `0` is no TMDB id (the TMDB client treats it as missing).
+    if properties.tmdb.is_none_or(|id| id == 0) {
         if let Some(tmdb_id) = patch.tmdb_id {
             properties.tmdb = Some(tmdb_id);
             changed = true;
@@ -442,6 +444,21 @@ mod tests {
         });
         let series_patch = series_fact_patch_from_metadata(&series, &tmdb_series);
         assert!(apply_fact_patch_to_series(&mut series, &series_patch));
+        assert_eq!(series.tmdb_rating, Some(9.3));
+    }
+
+    #[test]
+    fn zero_tmdb_id_is_replaced_together_with_its_rating() {
+        let mut video = VideoStreamProperties { tmdb: Some(0), ..VideoStreamProperties::default() };
+        let patch = MediaFactPatch { tmdb_id: Some(603), imdb_id: None, release_date: None, tmdb_rating: Some(8.2) };
+        assert!(apply_fact_patch_to_video(&mut video, &patch));
+        assert_eq!(video.tmdb, Some(603));
+        assert_eq!(video.tmdb_rating, Some(8.2));
+
+        let mut series = SeriesStreamProperties { tmdb: Some(0), ..SeriesStreamProperties::default() };
+        let patch = MediaFactPatch { tmdb_id: Some(1396), imdb_id: None, release_date: None, tmdb_rating: Some(9.3) };
+        assert!(apply_fact_patch_to_series(&mut series, &patch));
+        assert_eq!(series.tmdb, Some(1396));
         assert_eq!(series.tmdb_rating, Some(9.3));
     }
 }
