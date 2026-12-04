@@ -822,7 +822,9 @@ interface host-v1-3 {
   job-status: func(lane: string, id: string) -> option<job-info>;
 
   // Cancels a waiting job this plugin queued, or asks a running one to stop.
-  // Errors: "not-found", "not-cancellable" (it runs and cannot be stopped midway), "finished", "unavailable".
+  // Errors: "not-found", "not-cancellable" (it runs and cannot be stopped midway, or others - another plugin,
+  // a user, a schedule - wait on it too because their identical request was folded into it), "finished",
+  // "unavailable". A plugin whose request was folded into a job reads that job with job-status as its own.
   cancel-job: func(lane: string, id: string) -> result<_, string>;
 }
 

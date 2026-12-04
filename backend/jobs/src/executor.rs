@@ -12,6 +12,19 @@ pub trait JobExecutor: Send + Sync + 'static {
 
     fn run(&self, payload: Self::Payload, ctx: JobContext) -> impl Future<Output = JobOutcome> + Send;
 
+    /// Called for a waiting job each time the lane considers starting it, with
+    /// the lane's lock held: return what the job will touch if it starts now, or
+    /// `None` to keep the resources it was queued with.
+    ///
+    /// An executor whose resources depend on state that can change while the job
+    /// waits (a playlist update reads the then-current sources) resolves that
+    /// state here and keeps it in the payload, so the reservation the lane makes
+    /// and the work the job does agree. Must be quick and must not block.
+    fn prepare(&self, payload: &mut Self::Payload) -> Option<crate::JobResources> {
+        let _ = payload;
+        None
+    }
+
     /// The payload in a form that survives a restart, or `None` if this job
     /// must not be kept. Called only when the lane persists waiting jobs.
     fn encode(&self, payload: &Self::Payload) -> Option<serde_json::Value> {

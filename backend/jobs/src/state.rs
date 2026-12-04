@@ -30,9 +30,20 @@ pub(crate) struct JobInfo {
     pub(crate) queued_at: i64,
     pub(crate) merged_requests: u32,
     pub(crate) cancellable_while_running: bool,
+    /// Other sources this job also answers, besides `source`.
+    pub(crate) requested_by: Vec<JobSourceDto>,
 }
 
 impl JobInfo {
+    /// Records that `source` is waiting on this job too; `false` if it already was.
+    fn add_requester(&mut self, source: &JobSourceDto) -> bool {
+        if &self.source == source || self.requested_by.contains(source) {
+            return false;
+        }
+        self.requested_by.push(source.clone());
+        true
+    }
+
     fn dto(&self, lane: &str, state: JobState) -> JobDto {
         JobDto {
             id: self.id.clone(),
@@ -53,6 +64,7 @@ impl JobInfo {
             cancel_requested: false,
             cancellable: true,
             merged_requests: self.merged_requests,
+            requested_by: self.requested_by.clone(),
             progress: None,
             error: None,
             result: None,
@@ -208,7 +220,7 @@ impl<P> LaneState<P> {
 
         if let Some(key) = request.dedupe_key.as_deref() {
             if let Some(index) = self.waiting.iter().position(|job| job.info.dedupe_key.as_deref() == Some(key)) {
-                return Ok(self.merge_into(index, priority));
+                return Ok(self.merge_into(index, priority, &request.source));
             }
         }
 
@@ -243,6 +255,7 @@ impl<P> LaneState<P> {
                 queued_at: now_ms,
                 merged_requests: 0,
                 cancellable_while_running: request.cancellable_while_running,
+                requested_by: Vec::new(),
             },
             rank,
             enqueued: now,
@@ -259,10 +272,11 @@ impl<P> LaneState<P> {
     }
 
     /// Folds a request into the waiting job at `index`, raising its priority if the request ranks higher.
-    fn merge_into(&mut self, index: usize, priority: JobPriority) -> (JobAccepted, Effects) {
+    fn merge_into(&mut self, index: usize, priority: JobPriority, source: &JobSourceDto) -> (JobAccepted, Effects) {
         self.metrics.merged += 1;
         let mut job = self.waiting.remove(index);
         job.info.merged_requests = job.info.merged_requests.saturating_add(1);
+        job.info.add_requester(source);
         job.info.priority = job.info.priority.max(priority);
         let id = job.info.id.clone();
         let index = self.insert_waiting(job);
@@ -311,7 +325,16 @@ impl<P> LaneState<P> {
     /// Walks the queue in order. A job that conflicts with a running job, or with
     /// an earlier job that is itself waiting on a conflict, stays: its resources
     /// join the blocked set, so no later job sharing them can overtake it.
-    pub(crate) fn take_startable(&mut self, now: Instant, now_ms: i64) -> (Vec<Start<P>>, Effects) {
+    ///
+    /// `prepare` (the executor's [`crate::JobExecutor::prepare`]) refreshes each
+    /// considered job's resources first, so a job is checked against what it
+    /// will touch now, not what it touched when it was queued.
+    pub(crate) fn take_startable(
+        &mut self,
+        now: Instant,
+        now_ms: i64,
+        prepare: &mut dyn FnMut(&mut P) -> Option<JobResources>,
+    ) -> (Vec<Start<P>>, Effects) {
         let mut starts = Vec::new();
         let mut effects = Effects::default();
         if self.closed {
@@ -320,6 +343,9 @@ impl<P> LaneState<P> {
         let mut blocked: Vec<JobResources> = self.running.iter().map(|job| job.info.resources.clone()).collect();
         let mut index = 0;
         while index < self.waiting.len() && self.running.len() < self.settings.max_parallel {
+            if let Some(fresh) = prepare(&mut self.waiting[index].payload) {
+                self.waiting[index].info.resources = fresh;
+            }
             let resources = &self.waiting[index].info.resources;
             if blocked.iter().any(|held| held.conflicts_with(resources)) {
                 blocked.push(resources.clone());
@@ -451,10 +477,12 @@ impl<P> LaneState<P> {
 
     /// Recomputes what every waiting job touches, for when what decided it
     /// changed (a sources reload). Running jobs keep theirs: they already hold it.
-    pub(crate) fn refresh_resources(&mut self, resources: impl Fn(&P) -> JobResources) -> Effects {
+    pub(crate) fn refresh_resources(&mut self, mut resources: impl FnMut(&mut P) -> Option<JobResources>) -> Effects {
         let mut changed = false;
         for job in &mut self.waiting {
-            let fresh = resources(&job.payload);
+            let Some(fresh) = resources(&mut job.payload) else {
+                continue;
+            };
             if fresh != job.info.resources {
                 job.info.resources = fresh;
                 changed = true;
@@ -462,6 +490,18 @@ impl<P> LaneState<P> {
         }
         // A narrower set may let a job start that was blocked before.
         Effects { events: Vec::new(), persist: changed && self.persist_flag(), wake: changed }
+    }
+
+    /// Records that `source` waits on this waiting or running job too, so it can
+    /// read the job as its own. `None` for a job that is not waiting or running.
+    pub(crate) fn add_requester(&mut self, id: &str, source: &JobSourceDto) -> Option<JobDto> {
+        if let Some(index) = self.waiting.iter().position(|job| job.info.id == id) {
+            self.waiting[index].info.add_requester(source);
+            return Some(self.waiting[index].dto(&self.lane, index));
+        }
+        let job = self.running.iter_mut().find(|job| job.info.id == id)?;
+        job.info.add_requester(source);
+        Some(job.dto(&self.lane))
     }
 
     pub(crate) fn progress(&mut self, id: &str, progress: String) -> Effects {
@@ -529,6 +569,7 @@ impl<P> LaneState<P> {
                     queued_at: job.info.queued_at,
                     merged_requests: job.info.merged_requests,
                     cancellable_while_running: job.info.cancellable_while_running,
+                    requested_by: job.info.requested_by.clone(),
                     payload: encode(&job.payload)?,
                 })
             })
@@ -567,6 +608,7 @@ impl<P> LaneState<P> {
                     queued_at: job.queued_at,
                     merged_requests: job.merged_requests,
                     cancellable_while_running: job.cancellable_while_running,
+                    requested_by: job.requested_by,
                 },
                 rank,
                 enqueued: now,

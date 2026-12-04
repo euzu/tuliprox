@@ -588,7 +588,7 @@
       "PENDING_TTL_SECS": "Drops a waiting job that has not started after this many seconds. 0 keeps it until it runs.",
       "PER_SOURCE_LIMIT": "How many waiting jobs one source (a plugin, a user, a schedule) may have at once, so a single busy source cannot fill the queue. 0 means no limit; the value must not exceed the queue size.",
       "PER_PLUGIN_LIMIT": "How many waiting jobs one plugin may have at once when it queues work itself. 0 means no plugin-specific limit; the per-source limit, when lower, still applies. Must not exceed the queue size.",
-      "PERSIST_PENDING": "Saves waiting jobs to disk so they are queued again after a restart."
+      "PERSIST_PENDING": "Saves waiting jobs to disk so they are queued again after a restart. A playlist update whose sources changed meanwhile is resolved again by target name when it starts; one that pinned an input action, a contents replacement or a scope fails instead."
     },
     "LIBRARY_CONFIG": {
       "ENABLED": "Globally enables or disables the local media library feature.",
@@ -3548,7 +3548,8 @@
       "REJECTED_DETAIL": "{total} (full {full} · source limit {source})",
       "EXPIRED": "Expired",
       "CANCELLED": "Cancelled",
-      "LAST_SUCCESS": "Last success"
+      "LAST_SUCCESS": "Last success",
+      "LOAD_FAILED": "The job metrics could not be loaded."
     },
     "VIEW": {
       "NO_LANES": "This account may not see any job queue."

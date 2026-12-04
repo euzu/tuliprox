@@ -588,7 +588,7 @@
       "PENDING_TTL_SECS": "Abandonne une tâche en attente qui n'a pas démarré après ce nombre de secondes. 0 la garde jusqu'à son exécution.",
       "PER_SOURCE_LIMIT": "Nombre de tâches en attente qu'une même source (un plugin, un utilisateur, une planification) peut avoir à la fois, pour qu'une source très active ne remplisse pas la file. 0 signifie aucune limite ; la valeur ne doit pas dépasser la taille de la file.",
       "PER_PLUGIN_LIMIT": "Nombre de tâches en attente qu'un même plugin peut avoir à la fois lorsqu'il met lui-même du travail en file. 0 signifie aucune limite propre aux plugins ; la limite par source, si elle est plus basse, s'applique toujours. Ne doit pas dépasser la taille de la file.",
-      "PERSIST_PENDING": "Enregistre les tâches en attente sur le disque afin qu'elles soient remises en file après un redémarrage."
+      "PERSIST_PENDING": "Enregistre les tâches en attente sur le disque afin qu'elles soient remises en file après un redémarrage. Une mise à jour de playlist dont les sources ont changé entre-temps est résolue à nouveau par nom de cible au démarrage ; une mise à jour qui fixait une action d'entrée, un remplacement du contenu ou une portée échoue à la place."
     },
     "LIBRARY_CONFIG": {
       "ENABLED": "Active ou désactive globalement la fonctionnalité de bibliothèque multimédia locale.",
@@ -3548,7 +3548,8 @@
       "REJECTED_DETAIL": "{total} (file pleine {full} · limite de source {source})",
       "EXPIRED": "Expirées",
       "CANCELLED": "Annulées",
-      "LAST_SUCCESS": "Dernière réussite"
+      "LAST_SUCCESS": "Dernière réussite",
+      "LOAD_FAILED": "Les métriques des tâches n'ont pas pu être chargées."
     },
     "VIEW": {
       "NO_LANES": "Ce compte ne peut voir aucune file de tâches."

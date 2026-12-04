@@ -37,10 +37,17 @@ fn rejection(rejection: &JobRejection) -> PluginJobError {
     }
 }
 
-/// The job, if this plugin queued it.
+/// The job, if this plugin asked for it: queued it, or had its request folded into it.
 fn own_job(app_state: &AppState, plugin_id: &str, lane: &str, id: &str) -> Option<JobDto> {
     let job = app_state.jobs.lane(lane)?.job(id)?;
-    (job.source == plugin_source(plugin_id)).then_some(job)
+    let source = plugin_source(plugin_id);
+    (job.source == source || job.requested_by.contains(&source)).then_some(job)
+}
+
+/// Whether anyone but this plugin waits on the job; such a job is not the plugin's to cancel.
+fn shared_with_others(job: &JobDto, plugin_id: &str) -> bool {
+    let source = plugin_source(plugin_id);
+    job.source != source || job.requested_by.iter().any(|requester| requester != &source)
 }
 
 fn bool_arg(args: &serde_json::Map<String, serde_json::Value>, name: &str) -> Result<bool, PluginJobError> {
@@ -60,20 +67,19 @@ fn enqueue_in(app_state: &Arc<AppState>, request: &PluginJobRequest) -> Result<S
             let request =
                 tuliprox_plugins::PlaylistUpdateRequest { plugin_id: Arc::clone(&request.plugin_id), targets };
             let sources = app_state.app_config.sources.load_full();
-            return super::enqueue_plugin_playlist_update(
-                &sources,
-                app_state.playlist_updates.queue.as_ref(),
-                &request,
-            )
-            .map_err(|error| match error {
-                tuliprox_plugins::PlaylistUpdateRequestError::Busy => PluginJobError::QueueFull,
-                tuliprox_plugins::PlaylistUpdateRequestError::UnknownTarget(name) => {
-                    PluginJobError::UnknownTarget(name)
-                }
-                tuliprox_plugins::PlaylistUpdateRequestError::Unavailable => PluginJobError::Unavailable,
-                tuliprox_plugins::PlaylistUpdateRequestError::Forbidden
-                | tuliprox_plugins::PlaylistUpdateRequestError::RateLimited => PluginJobError::Forbidden,
-            });
+            return super::submit_plugin_playlist_update(&sources, app_state.playlist_updates.queue.as_ref(), &request)
+                .map_err(|error| match error {
+                    super::PluginPlaylistUpdateError::Queue(refused) => rejection(&refused),
+                    super::PluginPlaylistUpdateError::Resolve(error) => match error {
+                        tuliprox_plugins::PlaylistUpdateRequestError::UnknownTarget(name) => {
+                            PluginJobError::UnknownTarget(name)
+                        }
+                        tuliprox_plugins::PlaylistUpdateRequestError::Unavailable => PluginJobError::Unavailable,
+                        tuliprox_plugins::PlaylistUpdateRequestError::Busy => PluginJobError::QueueFull,
+                        tuliprox_plugins::PlaylistUpdateRequestError::Forbidden
+                        | tuliprox_plugins::PlaylistUpdateRequestError::RateLimited => PluginJobError::Forbidden,
+                    },
+                });
         }
         JOB_LANE_LIBRARY_SCAN => {
             if !app_state.app_config.config.load().library.as_ref().is_some_and(|library| library.enabled) {
@@ -112,9 +118,16 @@ fn enqueue_in(app_state: &Arc<AppState>, request: &PluginJobRequest) -> Result<S
                 trigger: PluginTaskTrigger::Requested,
             };
             // A `skip` task that already waits or runs: hand back the run that covers this request.
-            return match app_state.system_jobs.submit_plugin_task(source, job, queue_fires) {
+            // The plugin then waits on that run too, so it can read it as its own.
+            return match app_state.system_jobs.submit_plugin_task(source.clone(), job, queue_fires) {
                 Ok(Some(accepted)) => Ok(accepted.id),
-                Ok(None) => active_task_job(app_state, &request.plugin_id, task).ok_or(PluginJobError::QueueFull),
+                Ok(None) => {
+                    let id = active_task_job(app_state, &request.plugin_id, task).ok_or(PluginJobError::QueueFull)?;
+                    if let Some(lane) = app_state.jobs.lane(JOB_LANE_PLUGIN_TASK) {
+                        lane.add_requester(&id, &source);
+                    }
+                    Ok(id)
+                }
                 Err(error) => Err(rejection(&error)),
             };
         }
@@ -149,8 +162,10 @@ impl PluginJobs for AppPluginJobs {
 
     fn cancel(&self, plugin_id: &str, lane: &str, id: &str) -> Result<(), PluginJobError> {
         let app_state = self.app_state()?;
-        if own_job(&app_state, plugin_id, lane, id).is_none() {
-            return Err(PluginJobError::NotFound);
+        let job = own_job(&app_state, plugin_id, lane, id).ok_or(PluginJobError::NotFound)?;
+        // Another plugin, a user or a schedule waits on this job as well.
+        if shared_with_others(&job, plugin_id) && !job.state.is_terminal() {
+            return Err(PluginJobError::NotCancellable);
         }
         let handle = app_state.jobs.lane(lane).ok_or(PluginJobError::NotFound)?;
         handle.cancel(id).map(|_| ()).map_err(|error| match error {

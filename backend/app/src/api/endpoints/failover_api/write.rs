@@ -132,27 +132,26 @@ async fn post_apply(State(state): State<Arc<AppState>>, Query(query): Query<Targ
 fn apply_response(state: &AppState, target_name: &str) -> ApiResult<OperationRunAccepted> {
     let (target, _) = enabled_target(state, target_name)?;
     let request = PlaylistUpdateRequestDto { targets: vec![target.name.clone()], ..Default::default() };
-    let targets = resolve_manual_playlist_update_targets(&state.app_config.sources.load(), &request)
+    let sources = state.app_config.sources.load_full();
+    let targets = resolve_manual_playlist_update_targets(&sources, &request)
         .map_err(|err| error_response(StatusCode::BAD_REQUEST, err))?;
     match enqueue_manual_playlist_update(
         state.playlist_updates.queue.as_ref(),
         shared::model::JobSourceDto::with_id(shared::model::JobSourceKind::Failover, target_name),
         Arc::new(targets),
+        &sources,
         None,
         None,
         false,
     ) {
         Ok(run_id) => Ok(OperationRunAccepted::playlist_update(run_id)),
         Err(ManualUpdateEnqueueError::Rejected(rejection)) => {
-            let status = if rejection.reason == shared::model::JobRejectReason::SourceLimit {
-                StatusCode::TOO_MANY_REQUESTS
-            } else {
-                StatusCode::CONFLICT
+            let status = match rejection.reason {
+                shared::model::JobRejectReason::SourceLimit => StatusCode::TOO_MANY_REQUESTS,
+                shared::model::JobRejectReason::Closed => StatusCode::SERVICE_UNAVAILABLE,
+                shared::model::JobRejectReason::QueueFull => StatusCode::CONFLICT,
             };
             Err(error_response(status, rejection.message()))
-        }
-        Err(ManualUpdateEnqueueError::Unavailable) => {
-            Err(error_response(StatusCode::SERVICE_UNAVAILABLE, "Playlist update worker is not available"))
         }
     }
 }

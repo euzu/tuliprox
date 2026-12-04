@@ -20,11 +20,43 @@ pub fn event_concerns_lane(message: &EventMessage, lane: Option<&str>) -> bool {
     }
 }
 
+/// Orders the answers of overlapping reloads of one view.
+///
+/// Every reload is numbered when it starts. An answer is shown unless the answer to a newer
+/// reload was shown already, so a slow answer still lands while newer reloads are in flight,
+/// and an old answer (success or failure) never replaces a newer one. Dropping every answer
+/// but the latest one would starve the view while events keep arriving faster than a fetch.
+#[derive(Debug, Default)]
+pub struct ReloadOrder {
+    /// Number of the newest reload started.
+    issued: u64,
+    /// Number of the newest reload whose answer was shown; `0` before the first.
+    applied: u64,
+}
+
+impl ReloadOrder {
+    /// Numbers a reload that is about to start.
+    pub fn issue(&mut self) -> u64 {
+        self.issued = self.issued.saturating_add(1);
+        self.issued
+    }
+
+    /// Whether the answer to reload `generation` may be shown; records it as shown if so.
+    pub fn accept(&mut self, generation: u64) -> bool {
+        if generation <= self.applied {
+            return false;
+        }
+        self.applied = generation;
+        true
+    }
+}
+
 /// Calls `reload` once on mount, after every burst of job events for `lane` (or any lane),
 /// when the socket reconnects, and every few seconds while the tab is visible.
 ///
 /// The views re-read the server's snapshot instead of patching state from events, so a
-/// missed or reordered event can never leave them wrong for longer than one poll.
+/// missed or reordered event can never leave them wrong for longer than one poll. Views
+/// order the answers with [`ReloadOrder`] so overlapping reloads keep that promise.
 #[hook]
 pub fn use_job_refresh(lane: Option<&'static str>, enabled: bool, reload: Callback<()>) {
     let services = use_service_context();
@@ -101,3 +133,31 @@ pub fn use_ticking_now_ms(ticking: bool) -> i64 {
 /// The browser clock in Unix milliseconds.
 #[allow(clippy::cast_possible_truncation)]
 pub fn now_ms() -> i64 { js_sys::Date::now() as i64 }
+
+#[cfg(test)]
+mod tests {
+    use super::ReloadOrder;
+
+    #[test]
+    fn a_slow_answer_still_lands_while_newer_reloads_are_in_flight() {
+        let mut order = ReloadOrder::default();
+        let first = order.issue();
+        let second = order.issue();
+        let third = order.issue();
+        assert!(order.accept(first));
+        assert!(order.accept(third));
+        assert!(!order.accept(second));
+    }
+
+    #[test]
+    fn an_old_answer_never_replaces_a_newer_one() {
+        let mut order = ReloadOrder::default();
+        let old = order.issue();
+        let new = order.issue();
+        assert!(order.accept(new));
+        assert!(!order.accept(old));
+        assert!(!order.accept(new));
+        let next = order.issue();
+        assert!(order.accept(next));
+    }
+}

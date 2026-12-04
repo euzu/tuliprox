@@ -39,11 +39,12 @@ pub(in crate::api) fn enqueue_manual_playlist_update(
     queue: &dyn PlaylistUpdateSubmit,
     source: JobSourceDto,
     targets: Arc<ProcessTargets>,
+    resolved_from: &SourcesConfig,
     input_action: Option<InputUpdateRequest>,
     expected_scope: Option<PlaylistUpdateScopeDto>,
     replace_target_contents: bool,
 ) -> Result<PlaylistUpdateRunId, ManualUpdateEnqueueError> {
-    let mut job = PlaylistUpdateJob::new(targets);
+    let mut job = PlaylistUpdateJob::new(targets).resolved_against(resolved_from);
     job.input_action = input_action;
     job.expected_scope = expected_scope;
     job.replace_target_contents = replace_target_contents;
@@ -113,6 +114,7 @@ pub(super) async fn playlist_update(
                 app_state.playlist_updates.queue.as_ref(),
                 crate::api::endpoints::jobs_api::api_job_source(claims.as_ref()),
                 valid_targets,
+                &sources,
                 input_action,
                 expected_scope,
                 request.replace_target_contents,

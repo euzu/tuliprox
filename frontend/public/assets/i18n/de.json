@@ -588,7 +588,7 @@
       "PENDING_TTL_SECS": "Verwirft einen wartenden Job, der nach so vielen Sekunden noch nicht gestartet ist. 0 behält ihn, bis er läuft.",
       "PER_SOURCE_LIMIT": "Wie viele wartende Jobs eine einzelne Quelle (ein Plugin, ein Benutzer, ein Zeitplan) gleichzeitig haben darf, damit eine einzelne Quelle die Warteschlange nicht füllt. 0 bedeutet kein Limit; der Wert darf die Warteschlangengröße nicht übersteigen.",
       "PER_PLUGIN_LIMIT": "Wie viele wartende Jobs ein einzelnes Plugin gleichzeitig haben darf, wenn es selbst Arbeit einreiht. 0 bedeutet kein eigenes Plugin-Limit; ein niedrigeres Limit pro Quelle gilt weiterhin. Darf die Warteschlangengröße nicht überschreiten.",
-      "PERSIST_PENDING": "Speichert wartende Jobs auf der Festplatte, damit sie nach einem Neustart wieder eingereiht werden."
+      "PERSIST_PENDING": "Speichert wartende Jobs auf der Festplatte, damit sie nach einem Neustart wieder eingereiht werden. Eine Playlist-Aktualisierung, deren Quellen sich inzwischen geändert haben, wird beim Start erneut über die Zielnamen aufgelöst; eine, die eine Input-Aktion, ein Ersetzen der Inhalte oder einen Scope festgelegt hat, schlägt stattdessen fehl."
     },
     "LIBRARY_CONFIG": {
       "ENABLED": "Globally enables or disables the local media library feature.",
@@ -3548,7 +3548,8 @@
       "REJECTED_DETAIL": "{total} (voll {full} · Quellenlimit {source})",
       "EXPIRED": "Abgelaufen",
       "CANCELLED": "Abgebrochen",
-      "LAST_SUCCESS": "Letzter Erfolg"
+      "LAST_SUCCESS": "Letzter Erfolg",
+      "LOAD_FAILED": "Die Job-Kennzahlen konnten nicht geladen werden."
     },
     "VIEW": {
       "NO_LANES": "Für dieses Konto ist keine Job-Warteschlange sichtbar."

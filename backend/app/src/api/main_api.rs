@@ -146,9 +146,9 @@ fn spawn_metadata_trigger_update(
             info!("Triggering playlist update for targets due to metadata change completion: {current_targets:?}");
             let targets_set: HashSet<String> = current_targets.iter().cloned().collect();
 
-            let (proc_targets, pre_processed_inputs) = {
-                let sources = app_config.sources.load();
-                match sources.validate_targets(Some(&current_targets)) {
+            let (proc_targets, pre_processed_inputs, sources) = {
+                let sources = app_config.sources.load_full();
+                let resolved = match sources.validate_targets(Some(&current_targets)) {
                     Ok(process_targets) => {
                         let mut pre_processed_inputs: HashSet<Arc<str>> = HashSet::new();
                         for source in &sources.sources {
@@ -163,24 +163,17 @@ fn spawn_metadata_trigger_update(
                         (Some(Arc::new(process_targets)), Some(pre_processed_inputs))
                     }
                     Err(_) => (None, None),
-                }
+                };
+                (resolved.0, resolved.1, sources)
             };
 
             if let Some(proc_targets) = proc_targets {
                 // The queue orders this behind any update already running for
                 // these targets; waiting for it keeps follow-up triggers from
                 // stacking while it is in flight.
-                let mut job = PlaylistUpdateJob::new(proc_targets);
+                let mut job = PlaylistUpdateJob::new(proc_targets).resolved_against(&sources);
                 job.pre_processed_inputs = pre_processed_inputs;
-                let queue = &app_state_clone.playlist_updates.queue;
-                match queue.submit(JobSourceDto::new(JobSourceKind::MetadataTrigger), job) {
-                    Ok(accepted) => {
-                        let _ = queue.completion(&accepted.id).await;
-                    }
-                    Err(rejection) => {
-                        warn!("Metadata-triggered update was not queued: {}", rejection.message());
-                    }
-                }
+                submit_metadata_triggered_update(&app_state_clone, job).await;
             } else {
                 warn!("Failed to validate targets for triggered update: {current_targets:?}");
             }
@@ -192,6 +185,44 @@ fn spawn_metadata_trigger_update(
             );
         }
     });
+}
+
+/// How often a refused metadata-triggered update is offered again, and the longest wait between tries.
+const METADATA_TRIGGER_RETRIES: u32 = 30;
+const METADATA_TRIGGER_MAX_BACKOFF: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Queues a metadata-triggered update and waits for it to finish.
+///
+/// A full queue or a used-up share is temporary: the update is offered again
+/// after the queue's retry hint (or a doubling backoff), up to
+/// [`METADATA_TRIGGER_RETRIES`] times, about half an hour at most - as long as
+/// the old path waited for the playlist lock. A closed queue (shutdown) ends it.
+async fn submit_metadata_triggered_update(app_state: &Arc<AppState>, job: PlaylistUpdateJob) {
+    let queue = &app_state.playlist_updates.queue;
+    let mut backoff = std::time::Duration::from_secs(5);
+    for attempt in 1..=METADATA_TRIGGER_RETRIES {
+        match queue.submit(JobSourceDto::new(JobSourceKind::MetadataTrigger), job.clone()) {
+            Ok(accepted) => {
+                let _ = queue.completion(&accepted.id).await;
+                return;
+            }
+            Err(rejection) if rejection.reason == shared::model::JobRejectReason::Closed => {
+                debug!("Metadata-triggered update dropped: the queue is shutting down");
+                return;
+            }
+            Err(rejection) => {
+                let wait = rejection.retry_after.unwrap_or(backoff).min(METADATA_TRIGGER_MAX_BACKOFF);
+                debug!(
+                    "Metadata-triggered update not queued ({}); try {attempt}/{METADATA_TRIGGER_RETRIES} again in {}s",
+                    rejection.message(),
+                    wait.as_secs()
+                );
+                tokio::time::sleep(wait).await;
+                backoff = (backoff * 2).min(METADATA_TRIGGER_MAX_BACKOFF);
+            }
+        }
+    }
+    warn!("Metadata-triggered update abandoned after {METADATA_TRIGGER_RETRIES} refusals by a full queue");
 }
 
 fn get_web_dir_path(web_ui_enabled: bool, web_root: &str) -> Result<PathBuf, TuliproxError> {
@@ -342,11 +373,13 @@ struct JobLanes {
 async fn start_job_lanes(
     app_config: &Arc<AppConfig>,
     event_manager: &Arc<EventManager>,
+    forced_targets: &Arc<ArcSwap<ProcessTargets>>,
     download_imdb: bool,
 ) -> JobLanes {
     let system_binding = crate::api::model::AppStateBinding::default();
-    let playlist_update =
-        Arc::new(crate::api::model::start_playlist_update_lane(app_config, event_manager, &system_binding).await);
+    let playlist_update = Arc::new(
+        crate::api::model::start_playlist_update_lane(app_config, event_manager, &system_binding, forced_targets).await,
+    );
     let system = crate::api::model::SystemJobs::start(app_config, event_manager, &system_binding).await;
     if download_imdb {
         if let Err(rejection) = system.submit_imdb_update(JobSourceDto::new(JobSourceKind::Boot)) {
@@ -409,7 +442,10 @@ async fn create_shared_data(
     let metadata_manager = Arc::new(MetadataUpdateManager::new(tokens.metadata.clone()));
     let cancel_tokens = ArcSwap::from_pointee(tokens);
 
-    let lanes = start_job_lanes(app_config, &event_manager, spawn_imdb_download).await;
+    // One handle for the targets forced on the command line: the playlist queue
+    // narrows scheduled jobs to them, and a sources reload refreshes them.
+    let forced_targets = Arc::new(ArcSwap::new(Arc::clone(forced_targets)));
+    let lanes = start_job_lanes(app_config, &event_manager, &forced_targets, spawn_imdb_download).await;
     load_persisted_recording_state(&recordings).await?;
     let revocations_path = std::path::PathBuf::from(&config.storage_dir).join("token_revocations.json");
     let token_revocations = TokenRevocations::load(revocations_path).await.map_err(|err| {
@@ -463,7 +499,7 @@ async fn create_shared_data(
         geoip,
         metadata_manager,
         auth: AuthState::new(token_revocations),
-        playlist_updates: PlaylistUpdateControl::new(Arc::clone(forced_targets), lanes.playlist_update_submit),
+        playlist_updates: PlaylistUpdateControl::new(forced_targets, lanes.playlist_update_submit),
         jobs: lanes.registry,
         system_jobs: lanes.system,
         overrides: crate::api::model::OverrideState::default(),
@@ -522,7 +558,7 @@ fn exec_update_on_boot(app_state: &Arc<AppState>, targets: &Arc<ProcessTargets>)
     if !app_state.app_config.config.load().update_on_boot {
         return false;
     }
-    let job = PlaylistUpdateJob::new(Arc::clone(targets));
+    let job = PlaylistUpdateJob::new(Arc::clone(targets)).resolved_against(&app_state.app_config.sources.load());
     if let Err(rejection) = app_state.playlist_updates.queue.submit(JobSourceDto::new(JobSourceKind::Boot), job) {
         warn!("The boot playlist update was not queued: {}", rejection.message());
     }

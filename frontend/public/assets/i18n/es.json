@@ -580,7 +580,7 @@
       "PENDING_TTL_SECS": "Descarta una tarea en espera que no ha empezado tras este número de segundos. 0 la conserva hasta que se ejecute.",
       "PER_SOURCE_LIMIT": "Cuántas tareas en espera puede tener a la vez una misma fuente (un plugin, un usuario, una programación), para que una fuente muy activa no llene la cola. 0 significa sin límite; el valor no puede superar el tamaño de la cola.",
       "PER_PLUGIN_LIMIT": "Cuántas tareas en espera puede tener a la vez un mismo plugin cuando pone trabajo en cola por sí mismo. 0 significa sin límite propio para plugins; el límite por fuente, si es menor, se sigue aplicando. No debe superar el tamaño de la cola.",
-      "PERSIST_PENDING": "Guarda las tareas en espera en disco para que vuelvan a la cola tras un reinicio."
+      "PERSIST_PENDING": "Guarda las tareas en espera en disco para que vuelvan a la cola tras un reinicio. Una actualización de lista cuyas fuentes cambiaron mientras tanto se vuelve a resolver por nombre de destino al empezar; una que fijaba una acción de entrada, un reemplazo de contenido o un ámbito falla en su lugar."
     },
     "LIBRARY_CONFIG": {
       "ENABLED": "Habilita o deshabilita globalmente la función de biblioteca multimedia local.",
@@ -3548,7 +3548,8 @@
       "REJECTED_DETAIL": "{total} (cola llena {full} · límite de fuente {source})",
       "EXPIRED": "Caducadas",
       "CANCELLED": "Canceladas",
-      "LAST_SUCCESS": "Último éxito"
+      "LAST_SUCCESS": "Último éxito",
+      "LOAD_FAILED": "No se pudieron cargar las métricas de las tareas."
     },
     "VIEW": {
       "NO_LANES": "Esta cuenta no puede ver ninguna cola de tareas."

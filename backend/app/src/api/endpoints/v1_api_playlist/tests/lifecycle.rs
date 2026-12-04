@@ -31,6 +31,8 @@ pub(in crate::api::endpoints::v1_api_playlist::tests) fn manual_update_request(
         replace_target_contents: false,
         pre_processed_inputs: None,
         resolve_on_start: None,
+        sources_revision: None,
+        prepared: None,
     }
 }
 

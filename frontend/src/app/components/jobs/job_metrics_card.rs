@@ -7,10 +7,10 @@
 
 use super::{
     job_format::{format_duration_ms, format_success_rate, format_timestamp_ms, job_lane_title},
-    use_job_refresh::{now_ms, use_job_refresh},
+    use_job_refresh::{now_ms, use_job_refresh, ReloadOrder},
 };
 use crate::{
-    app::components::{AppIcon, Card},
+    app::components::{AppIcon, Card, TextButton},
     error::Error,
     hooks::use_service_context,
     i18n::{use_translation, YewI18n},
@@ -66,47 +66,65 @@ pub fn JobMetricsCards(props: &JobMetricsCardsProps) -> Html {
     let can_read_any = JOB_LANES.iter().any(|lane| services.auth.has_permission(job_lane_read_permission(lane)));
     let lanes = use_state(|| None::<Rc<Vec<JobLaneMetricsEntryDto>>>);
     let unavailable = use_state(|| false);
-    let request_generation = use_mut_ref(|| 0_u64);
+    let load_failed = use_state(|| false);
+    let reload_order = use_mut_ref(ReloadOrder::default);
 
     let reload = {
         let lanes = lanes.clone();
         let unavailable = unavailable.clone();
+        let load_failed = load_failed.clone();
         Callback::from(move |()| {
             let lanes = lanes.clone();
             let unavailable = unavailable.clone();
-            let request_generation = request_generation.clone();
-            let generation = {
-                let mut current = request_generation.borrow_mut();
-                *current = current.wrapping_add(1);
-                *current
-            };
+            let load_failed = load_failed.clone();
+            let reload_order = reload_order.clone();
+            let generation = reload_order.borrow_mut().issue();
             spawn_local(async move {
                 let response = JobService::fetch_metrics().await;
-                if generation != *request_generation.borrow() {
+                // Event bursts start reloads faster than a slow fetch answers; show every
+                // answer that is newer than the one on screen, not only the latest request's.
+                if !reload_order.borrow_mut().accept(generation) {
                     return;
                 }
                 match response {
                     Ok(all) => {
+                        load_failed.set(false);
                         unavailable.set(false);
                         lanes.set(Some(Rc::new(ordered_lanes(all.lanes))));
                     }
                     // A server without the job queue: nothing to show.
                     Err(Error::NotFound) => unavailable.set(true),
-                    // Keep the last numbers; the next event or poll tries again.
-                    Err(err) => warn!("Failed to load job metrics: {err}"),
+                    // Shown only before the first numbers arrive; later the last numbers stay
+                    // and the next event or poll tries again.
+                    Err(err) => {
+                        warn!("Failed to load job metrics: {err}");
+                        load_failed.set(true);
+                    }
                 }
             });
         })
     };
 
     // Every lane's tile is on screen, so every lane's events matter.
-    use_job_refresh(None, can_read_any, reload);
+    use_job_refresh(None, can_read_any, reload.clone());
 
     if !can_read_any || *unavailable {
         return Html::default();
     }
 
     let tiles = match lanes.as_ref() {
+        None if *load_failed => html! {
+            <Card class="tp__job-metrics-card">
+                <div class="tp__status-card">
+                    <span class="tp__status-card__title"><AppIcon name="Hourglass" />{translate.t("LABEL.JOBS")}</span>
+                    <div class="tp__status-card__body tp__job-metrics-card__load-error" role="alert">
+                        <span class="tp__error-text">{translate.t("JOBS.METRICS.LOAD_FAILED")}</span>
+                        <TextButton name="retry_job_metrics" icon="Refresh" title={translate.t("LABEL.RETRY")}
+                            onclick={reload.reform(|_: String| ())} />
+                    </div>
+                </div>
+            </Card>
+        },
         None => html! {
             <Card class="tp__job-metrics-card">
                 <div class="tp__status-card">

@@ -166,9 +166,10 @@ fn unexpected_response_error(message: String) -> Error {
     }
 }
 
-/// The error of a `409` or `429` answer.
+/// The error of a `409`, `429` or `503` answer.
 ///
-/// A job queue lane that refuses work answers with a [`JobRejectedDto`]; that body becomes
+/// A job queue lane that refuses work answers with a [`JobRejectedDto`] (`503` when the queue
+/// is closing for shutdown); that body becomes
 /// [`Error::JobRejected`] so the caller can say why and when to retry. The `Retry-After`
 /// header fills in the hint when the body has none. Any other body maps like every other status.
 fn refusal_error(status: u16, body: &str, retry_after: Option<&str>) -> Error {
@@ -351,7 +352,7 @@ where
                         Err(Error::DeserializeError)
                     }
                 }
-                409 | 429
+                409 | 429 | 503
                     if !matches!(
                         encoding_from_content_type(
                             &response.headers().get("content-type").unwrap_or_default().to_ascii_lowercase()
@@ -887,6 +888,33 @@ mod tests {
         assert_eq!(refusal_error(409, r#"{"error":"busy"}"#, None), Error::Conflict("busy".to_string()));
         assert_eq!(refusal_error(409, "", None), Error::Conflict("Configuration conflict (409)".to_string()));
         assert_eq!(refusal_error(429, r#"{"error":"slow down"}"#, None), Error::HttpResponse("slow down".to_string()));
+    }
+
+    #[test]
+    fn a_closing_queue_answers_503_with_a_typed_rejection() {
+        let closed = JobRejectedDto {
+            error: "job queue is closed".to_string(),
+            reason: JobRejectReason::Closed,
+            lane: "playlist_update".to_string(),
+            queued: 0,
+            queue_size: 16,
+            retry_after_secs: None,
+        };
+        let body = serde_json::to_string(&closed).unwrap();
+        assert_eq!(refusal_error(503, &body, None), Error::JobRejected(closed));
+    }
+
+    #[test]
+    fn other_503_answers_keep_their_usual_mapping() {
+        assert_eq!(
+            refusal_error(503, r#"{"error":"maintenance"}"#, None),
+            Error::HttpResponse("maintenance".to_string())
+        );
+        assert_eq!(
+            refusal_error(503, " Service Unavailable ", None),
+            Error::HttpResponse("Service Unavailable".to_string())
+        );
+        assert_eq!(refusal_error(503, "", None), Error::RequestError);
     }
 
     #[test]
