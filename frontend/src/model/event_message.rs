@@ -1,6 +1,6 @@
 use crate::model::BusyStatus;
 use shared::model::{
-    ActiveUserConnectionChange, ConfigType, LibraryScanProgressEvent, PlaylistUpdateProgressEvent,
+    ActiveUserConnectionChange, ConfigType, JobEventDto, LibraryScanProgressEvent, PlaylistUpdateProgressEvent,
     PlaylistUpdateRunStateEvent, PluginImportProgressEvent, RecordingTaskDto, StatusCheck, StreamMeterEntry,
     SystemInfo,
 };
@@ -40,4 +40,7 @@ pub enum EventMessage {
         code: String,
     },
     PluginImportProgress(PluginImportProgressEvent),
+    /// A background job was queued, merged, promoted, started, reported progress,
+    /// was asked to stop, or finished.
+    JobChanged(Arc<JobEventDto>),
 }

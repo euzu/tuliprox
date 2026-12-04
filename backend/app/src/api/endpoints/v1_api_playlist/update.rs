@@ -1,11 +1,11 @@
-use super::{error::QUEUE_BUSY_MESSAGE, ManualUpdateEnqueueError, PLAYLIST_UPDATE_STATUS_READ_CONCURRENCY};
+use super::{ManualUpdateEnqueueError, PLAYLIST_UPDATE_STATUS_READ_CONCURRENCY};
 use crate::{
     api::{
         auth_middleware::{
             authenticate, check_permission, effective_permissions, rejection_for, validate_api_user, ApiUserAccess,
             VerifiedClaims,
         },
-        model::AppState,
+        model::{AppState, PlaylistUpdateJob, PlaylistUpdateSubmit},
     },
     auth::{AuthBearer, Fingerprint},
     model::{ProcessTargets, SourcesConfig},
@@ -22,7 +22,7 @@ use shared::{
     error::TuliproxError,
     model::{
         permission::Permission, InputPlaylistUpdateStatusDto, InputType, InputUpdateAction, InputUpdateCapabilities,
-        InputUpdateRequest, OperationRunAccepted, PersistedPlaylistUpdateClusterState,
+        InputUpdateRequest, JobSourceDto, JobSourceKind, OperationRunAccepted, PersistedPlaylistUpdateClusterState,
         PersistedPlaylistUpdateClusterStatusDto, PersistedPlaylistUpdateInputResult, PlaylistUpdateRequestDto,
         PlaylistUpdateRequestPayload, PlaylistUpdateRunId, PlaylistUpdateScopeDto, PlaylistUpdateState,
         PlaylistUpdateStatusDto, PlaylistUpdateViewSnapshotDto, XtreamCluster,
@@ -31,26 +31,32 @@ use shared::{
 };
 use std::sync::Arc;
 
+/// Queues one playlist update and returns its run id.
+///
+/// When an identical update is already waiting, the request is folded into it
+/// and that update's run id is returned instead.
 pub(in crate::api) fn enqueue_manual_playlist_update(
-    sender: &tokio::sync::mpsc::Sender<crate::api::model::ManualPlaylistUpdateRequest>,
+    queue: &dyn PlaylistUpdateSubmit,
+    source: JobSourceDto,
     targets: Arc<ProcessTargets>,
     input_action: Option<InputUpdateRequest>,
     expected_scope: Option<PlaylistUpdateScopeDto>,
     replace_target_contents: bool,
 ) -> Result<PlaylistUpdateRunId, ManualUpdateEnqueueError> {
-    let permit = sender.try_reserve().map_err(|error| match error {
-        tokio::sync::mpsc::error::TrySendError::Full(()) => ManualUpdateEnqueueError::Busy,
-        tokio::sync::mpsc::error::TrySendError::Closed(()) => ManualUpdateEnqueueError::Unavailable,
-    })?;
-    let run_id = PlaylistUpdateRunId::generate();
-    permit.send(crate::api::model::ManualPlaylistUpdateRequest {
-        run_id: run_id.clone(),
-        targets,
-        input_action,
-        expected_scope,
-        replace_target_contents,
-    });
-    Ok(run_id)
+    let mut job = PlaylistUpdateJob::new(targets);
+    job.input_action = input_action;
+    job.expected_scope = expected_scope;
+    job.replace_target_contents = replace_target_contents;
+    let accepted = queue.submit(source, job)?;
+    Ok(PlaylistUpdateRunId::from(accepted.id))
+}
+
+/// The job source of a REST request: the API, by user name when web auth is on.
+pub(in crate::api) fn api_job_source(claims: Option<&VerifiedClaims>) -> JobSourceDto {
+    claims.map_or_else(
+        || JobSourceDto::new(JobSourceKind::Api),
+        |VerifiedClaims(claims)| JobSourceDto::with_id(JobSourceKind::Api, claims.username.clone()),
+    )
 }
 
 pub(super) async fn playlist_update(
@@ -73,10 +79,10 @@ pub(super) async fn playlist_update(
                 .into_response();
         }
         if config.web_ui.as_ref().and_then(|web| web.auth.as_ref()).is_some() {
-            let Some(axum::Extension(VerifiedClaims(claims))) = claims else {
+            let Some(axum::Extension(VerifiedClaims(claims))) = &claims else {
                 return axum::http::StatusCode::UNAUTHORIZED.into_response();
             };
-            if check_permission::<{ Permission::LibraryWrite as u32 }>(&app_state, &claims, None).is_err() {
+            if check_permission::<{ Permission::LibraryWrite as u32 }>(&app_state, claims, None).is_err() {
                 return axum::http::StatusCode::FORBIDDEN.into_response();
             }
         }
@@ -112,7 +118,8 @@ pub(super) async fn playlist_update(
         Ok(valid_targets) => {
             let valid_targets = Arc::new(valid_targets);
             match enqueue_manual_playlist_update(
-                &app_state.playlist_updates.manual_update_sender,
+                app_state.playlist_updates.queue.as_ref(),
+                api_job_source(claims.as_ref().map(|axum::Extension(claims)| claims)),
                 valid_targets,
                 input_action,
                 expected_scope,
@@ -122,13 +129,9 @@ pub(super) async fn playlist_update(
                     (axum::http::StatusCode::ACCEPTED, axum::Json(OperationRunAccepted::playlist_update(run_id)))
                         .into_response()
                 }
-                Err(ManualUpdateEnqueueError::Busy) => {
-                    debug!("Manual playlist update rejected: another update is already queued");
-                    (axum::http::StatusCode::CONFLICT, axum::Json(json!({"error": QUEUE_BUSY_MESSAGE}))).into_response()
-                }
-                Err(ManualUpdateEnqueueError::Unavailable) => {
-                    debug!("Manual playlist update rejected: worker channel closed (server shutting down)");
-                    axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response()
+                Err(error) => {
+                    debug!("Manual playlist update not queued: {error:?}");
+                    error.into_response()
                 }
             }
         }

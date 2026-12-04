@@ -581,6 +581,14 @@
       "URL_IPV4": "Dedicated URL to fetch the current public IPv4 address (e.g. https://ipinfo.io/ip).",
       "URL_IPV6": "Dedicated URL to fetch the current public IPv6 address."
     },
+    "JOB_LANE_CONFIG": {
+      "QUEUE_SIZE": "Aynı anda kaç oynatma listesi güncellemesinin bekleyebileceği (1–1024, varsayılan 16). Bundan sonraki istek, bir yer boşalana kadar \"kuyruk dolu\" olarak reddedilir.",
+      "HISTORY_SIZE": "Geçmiş listesi ve durum uç noktası için kaç tamamlanmış işin saklanacağı (0–1000, varsayılan 30).",
+      "MAX_PARALLEL": "Aynı anda kaç oynatma listesi güncellemesinin çalışabileceği (1–16, varsayılan 1). Aynı hedefi veya girdiyi paylaşan işler yine sırayla çalışır. 1'den büyük değerler birbirinden bağımsız hedeflerin güncellemelerini paralel çalıştırır; bu daha fazla bellek, CPU ve sağlayıcı bağlantısı gerektirir.",
+      "PENDING_TTL_SECS": "Bu kadar saniye sonra hâlâ başlamamış bekleyen bir işi düşürür. 0, iş çalışana kadar onu tutar.",
+      "PER_SOURCE_LIMIT": "Tek bir kaynağın (bir eklenti, bir kullanıcı, bir zamanlama) aynı anda kaç bekleyen işi olabileceği; böylece yoğun tek bir kaynak kuyruğu dolduramaz. 0 sınırsız demektir; değer kuyruk boyutunu aşamaz.",
+      "PERSIST_PENDING": "Bekleyen işleri diske kaydeder, böylece yeniden başlatmadan sonra tekrar kuyruğa alınırlar."
+    },
     "LIBRARY_CONFIG": {
       "ENABLED": "Globally enables or disables the local media library feature.",
       "FORMATS": "List of metadata formats to write (e.g. 'nfo' for Kodi-compatible sidecars).",
@@ -2457,6 +2465,7 @@
     "FAILOVER_GROUPS_MATCH_BY": "Göre eşleştir",
     "FAILOVER_GROUPS_ALLOW_PROVIDER_GRACE": "Sağlayıcı grace bağlantısına izin ver",
     "FAILOVER_GROUPS_CONFIG": "Failover grupları",
+    "JOBS_CONFIG": "İşler",
     "FAILOVER_GROUPS_GLOBAL": "Genel",
     "FAILOVER_GROUPS_MATCH_AS_ASCII": "Aksanları yoksay (ASCII)",
     "FAILOVER_GROUPS_STRIP_REGEX": "Addan kaldır (regex)",
@@ -3029,6 +3038,7 @@
       "INPUT_BUSY": "Another update is already running or queued. {action} for {input} was not started.",
       "INPUT_DISABLED": "This input is disabled in configuration and cannot be updated.",
       "INPUT_FAILED": "{action} for {input} could not be started.",
+      "INPUT_REJECTED": "{input} için {action} başlatılmadı.",
       "LIBRARY_DESCRIPTION": "Rescan the local library and rebuild the selected targets with all required input data.",
       "LIBRARY_CATALOG": "Library catalog",
       "LIBRARY_MOVIES": "Movies",
@@ -3419,5 +3429,101 @@
     "too_many_groups": "Sıra listesinde çok fazla grup var",
     "empty_group_name": "Grup adı boş olamaz",
     "duplicate_group_name": "Yinelenen grup adı"
+  },
+  "JOBS": {
+    "CONFIG": {
+      "PLAYLIST_UPDATE_QUEUE": "Oynatma listesi güncelleme kuyruğu",
+      "QUEUE_SIZE": "Kuyruk boyutu",
+      "HISTORY_SIZE": "Geçmiş boyutu",
+      "MAX_PARALLEL": "En fazla paralel iş",
+      "PENDING_TTL_SECS": "Bekleme süresi sınırı (saniye)",
+      "PER_SOURCE_LIMIT": "Kaynak başına sınır",
+      "PERSIST_PENDING": "Bekleyen işleri yeniden başlatmalarda koru",
+      "NEVER": "Asla",
+      "NO_LIMIT": "Sınırsız",
+      "MAX_PARALLEL_INFO": "Aynı hedefi veya girdiyi paylaşan işler her zaman sırayla çalışır. 1'den büyük bir değer, bağımsız hedeflerin oynatma listesi güncellemelerinin paralel çalışmasını sağlar.",
+      "ZERO_VALUES_INFO": "0, bekleme süresi sınırını ve kaynak başına sınırı kapatır."
+    },
+    "QUEUE": {
+      "PLAYLIST_UPDATE_TITLE": "Güncelleme kuyruğu",
+      "COUNTS": "{queued} / {queue_size} bekliyor, {running} / {max_parallel} çalışıyor",
+      "RUNNING": "Çalışıyor",
+      "QUEUED": "Bekliyor",
+      "HISTORY": "Geçmiş ({count})",
+      "EMPTY_RUNNING": "Çalışan bir şey yok.",
+      "EMPTY_QUEUED": "Bekleyen iş yok.",
+      "EMPTY_HISTORY": "Henüz tamamlanmış iş yok.",
+      "CANCEL": "İptal et",
+      "MOVE_TO_FRONT": "Başa taşı",
+      "STOPPING": "Durduruluyor…",
+      "SOURCE": "Kaynak",
+      "STARTED": "Başladı",
+      "ELAPSED": "Geçen süre",
+      "WAITED": "Bekleme süresi",
+      "EXPIRES_IN": "Süresi doluyor",
+      "MERGED": "+{count} birleştirildi",
+      "QUEUED_AT": "Kuyruğa alındı",
+      "FINISHED": "Bitti",
+      "WAIT": "Bekleme",
+      "RUN": "Çalışma",
+      "LOAD_FAILED": "Güncelleme kuyruğu yüklenemedi.",
+      "CANCEL_RUNNING_CONFIRM": "Çalışan \"{summary}\" işi durdurulsun mu?",
+      "CANCEL_REQUESTED": "Durdurma istendi. İş birazdan sona erecek.",
+      "CANCELLED": "İş iptal edildi.",
+      "PROMOTED": "İş kuyruğun başına taşındı.",
+      "JOB_GONE": "İş artık mevcut değil.",
+      "JOB_MOVED_ON": "İşin durumu zaten değişti; kuyruk yenilendi.",
+      "ACTION_FAILED": "İşlem başarısız oldu: {error}"
+    },
+    "STATE": {
+      "QUEUED": "Kuyrukta",
+      "RUNNING": "Çalışıyor",
+      "SUCCEEDED": "Başarılı",
+      "PARTIAL": "Kısmi",
+      "FAILED": "Başarısız",
+      "CANCELLED": "İptal edildi",
+      "EXPIRED": "Süresi doldu"
+    },
+    "PRIORITY": {
+      "LOW": "Düşük",
+      "NORMAL": "Normal",
+      "HIGH": "Yüksek"
+    },
+    "SOURCE": {
+      "API": "Web arayüzü / API",
+      "MCP": "MCP",
+      "MEDIA_SERVER": "Medya sunucusu",
+      "FAILOVER": "Yedekleme (failover)",
+      "PLUGIN": "Eklenti",
+      "SCHEDULE": "Zamanlama",
+      "BOOT": "Başlangıç",
+      "METADATA_TRIGGER": "Meta veri güncellemesi",
+      "SYSTEM": "Sistem"
+    },
+    "REJECTED": {
+      "QUEUE_FULL": "Kuyruk dolu ({queued}/{queue_size}).",
+      "SOURCE_LIMIT": "Bu kaynağın zaten en fazla sayıda bekleyen işi var ({queued}/{queue_size} kuyrukta).",
+      "CLOSED": "Güncelleme kuyruğu kapanıyor.",
+      "RETRY_IN": "~{secs} sn sonra yeniden deneyin."
+    },
+    "METRICS": {
+      "TITLE": "İş kuyruğu",
+      "PLAYLIST_UPDATE_TITLE": "Güncelleme kuyruğu",
+      "HEADLINE": "{queued} bekliyor · {running} çalışıyor",
+      "QUEUED": "Bekliyor",
+      "RUNNING": "Çalışıyor",
+      "WITH_PEAK": "{now} (en yüksek {peak})",
+      "SUCCESS_RATE": "Başarı oranı",
+      "WAIT": "Bekleme",
+      "RUN": "Çalışma",
+      "AVG_P95": "ort. {avg} · p95 {p95}",
+      "ACCEPTED": "Kabul edildi",
+      "MERGED": "Birleştirildi",
+      "REJECTED": "Reddedildi",
+      "REJECTED_DETAIL": "{total} (kuyruk dolu {full} · kaynak sınırı {source})",
+      "EXPIRED": "Süresi doldu",
+      "CANCELLED": "İptal edildi",
+      "LAST_SUCCESS": "Son başarı"
+    }
   }
 }

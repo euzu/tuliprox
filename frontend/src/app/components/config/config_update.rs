@@ -3,8 +3,8 @@ use shared::{
     defaults::is_default_supported_library_extensions,
     error::TuliproxError,
     model::{
-        ConfigDto, HdHomeRunConfigDto, LibraryConfigDto, LibraryMetadataConfigDto, LibraryPlaylistConfigDto,
-        McpConfigDto, ThumbnailConfigDto, WebUiConfigDto,
+        ConfigDto, HdHomeRunConfigDto, JobsConfigDto, LibraryConfigDto, LibraryMetadataConfigDto,
+        LibraryPlaylistConfigDto, McpConfigDto, ThumbnailConfigDto, WebUiConfigDto,
     },
 };
 
@@ -38,6 +38,11 @@ fn update_hdhomerun_field(config: &mut ConfigDto, mut hdhr_cfg: HdHomeRunConfigD
 
 pub(crate) fn update_mcp_field(config: &mut ConfigDto, mcp_cfg: McpConfigDto) {
     config.mcp = if mcp_cfg == McpConfigDto::default() { None } else { Some(mcp_cfg) };
+}
+
+/// Stores the job queue settings; a form left on every default is stored as absent.
+pub(crate) fn update_jobs_field(config: &mut ConfigDto, jobs_cfg: JobsConfigDto) {
+    config.jobs = if jobs_cfg.is_default() { None } else { Some(jobs_cfg) };
 }
 
 fn update_library_field(config: &mut ConfigDto, mut library_cfg: LibraryConfigDto) {
@@ -155,6 +160,7 @@ pub fn update_config(config: &mut ConfigDto, forms: Vec<ConfigForm>) {
             ConfigForm::FailoverGroups(_, failover_groups_cfg) => {
                 config.failover_groups = (!failover_groups_cfg.is_default()).then_some(failover_groups_cfg);
             }
+            ConfigForm::Jobs(_, jobs_cfg) => update_jobs_field(config, jobs_cfg),
             ConfigForm::Panel(..) => {}
             ConfigForm::ApiProxy(_, _) => {}
         }
@@ -172,10 +178,10 @@ mod tests {
     use crate::app::components::config::config_page::ConfigForm;
     use shared::model::{
         view_type::ViewType, ConfigDto, ContentSecurityPolicyConfigDto, DiskAlertConfigDto, HdHomeRunConfigDto,
-        HdHomeRunDeviceConfigDto, LibraryConfigDto, LibraryScanDirectoryDto, McpConfigDto, MessagingConfigDto,
-        MetadataUpdateConfigDto, ProxyConfigDto, RecordingConfigDto, RecordingDiskConfigDto,
-        RecordingNotificationConfigDto, RecordingQuotaConfigDto, RecordingRetentionConfigDto, StreamInfoConfigDto,
-        VideoConfigDto, WebAuthConfigDto, WebUiConfigDto,
+        HdHomeRunDeviceConfigDto, JobLaneConfigDto, JobsConfigDto, LibraryConfigDto, LibraryScanDirectoryDto,
+        McpConfigDto, MessagingConfigDto, MetadataUpdateConfigDto, ProxyConfigDto, RecordingConfigDto,
+        RecordingDiskConfigDto, RecordingNotificationConfigDto, RecordingQuotaConfigDto, RecordingRetentionConfigDto,
+        StreamInfoConfigDto, VideoConfigDto, WebAuthConfigDto, WebUiConfigDto,
     };
 
     #[test]
@@ -332,6 +338,87 @@ mod tests {
         assert!(result.is_err(), "a limit below the minimum must be rejected");
         let Err(error) = result else { return };
         assert!(error.to_string().contains("max_response_bytes"));
+    }
+
+    #[test]
+    fn update_config_jobs_default_form_clears_block() {
+        let mut config = ConfigDto {
+            jobs: Some(JobsConfigDto {
+                playlist_update: JobLaneConfigDto { max_parallel: 4, ..JobLaneConfigDto::default() },
+            }),
+            ..ConfigDto::default()
+        };
+
+        update_config(&mut config, vec![ConfigForm::Jobs(true, JobsConfigDto::default())]);
+
+        assert!(config.jobs.is_none(), "a form left on the defaults must be stored as absent");
+    }
+
+    #[test]
+    fn update_config_jobs_default_form_keeps_absent_block_absent() {
+        let mut config = ConfigDto::default();
+
+        update_config(&mut config, vec![ConfigForm::Jobs(true, JobsConfigDto::default())]);
+
+        assert!(config.jobs.is_none());
+    }
+
+    #[test]
+    fn update_config_jobs_changed_form_is_stored() {
+        let jobs = JobsConfigDto {
+            playlist_update: JobLaneConfigDto {
+                queue_size: 32,
+                history_size: 50,
+                max_parallel: 2,
+                pending_ttl_secs: 600,
+                per_source_limit: 4,
+                persist_pending: true,
+            },
+        };
+        let mut config = ConfigDto::default();
+
+        update_config(&mut config, vec![ConfigForm::Jobs(true, jobs.clone())]);
+
+        assert_eq!(config.jobs, Some(jobs));
+    }
+
+    #[test]
+    fn update_config_keeps_existing_jobs_block() {
+        let jobs =
+            JobsConfigDto { playlist_update: JobLaneConfigDto { max_parallel: 3, ..JobLaneConfigDto::default() } };
+        let mut config = ConfigDto { jobs: Some(jobs.clone()), ..ConfigDto::default() };
+
+        update_config(&mut config, vec![ConfigForm::Proxy(true, ProxyConfigDto::default())]);
+
+        assert_eq!(config.jobs, Some(jobs));
+    }
+
+    #[test]
+    fn apply_and_prepare_config_rejects_invalid_job_lane_settings() {
+        for (lane, field) in [
+            (JobLaneConfigDto { max_parallel: 0, ..JobLaneConfigDto::default() }, "max_parallel"),
+            (JobLaneConfigDto { queue_size: 0, ..JobLaneConfigDto::default() }, "queue_size"),
+            (
+                JobLaneConfigDto { queue_size: 4, per_source_limit: 5, ..JobLaneConfigDto::default() },
+                "per_source_limit",
+            ),
+        ] {
+            let mut config = ConfigDto::default();
+            let result = apply_and_prepare_config(
+                &mut config,
+                vec![ConfigForm::Jobs(true, JobsConfigDto { playlist_update: lane })],
+            );
+            let Err(error) = result else {
+                panic!("an invalid `{field}` must be rejected");
+            };
+            assert!(error.to_string().contains(field), "the error must name `{field}`: {error}");
+        }
+
+        let mut config = ConfigDto::default();
+        let valid =
+            JobsConfigDto { playlist_update: JobLaneConfigDto { max_parallel: 4, ..JobLaneConfigDto::default() } };
+        assert!(apply_and_prepare_config(&mut config, vec![ConfigForm::Jobs(true, valid.clone())]).is_ok());
+        assert_eq!(config.jobs, Some(valid));
     }
 
     #[test]

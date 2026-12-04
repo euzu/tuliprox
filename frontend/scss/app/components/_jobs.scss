@@ -1,0 +1,230 @@
+// Background job queue: the queue panel of a lane on its feature page, the
+// lane's stats tile, and the help lines of the Jobs config page. State pills
+// reuse `.tp__task-status`; buttons, cards and the history disclosure reuse
+// their own components.
+
+.tp__job-queue {
+  flex: none;
+  box-sizing: border-box;
+  width: 100%;
+
+  &__header {
+    display: flex;
+    flex-flow: row wrap;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: var(--gap-default);
+
+    h2 {
+      margin: 0;
+      font-size: var(--font-size-lg);
+    }
+  }
+
+  &__counts {
+    color: var(--modest-text-color);
+    font-size: var(--font-size-sm);
+  }
+
+  &__load-error {
+    display: flex;
+    flex-flow: row wrap;
+    align-items: center;
+    gap: var(--gap-default);
+  }
+
+  &__section {
+    display: flex;
+    flex-flow: column;
+    gap: var(--gap-small);
+    min-width: 0;
+
+    h3 {
+      margin: 0;
+      font-size: var(--font-size-base);
+      color: var(--modest-text-color);
+    }
+  }
+
+  &__list {
+    display: flex;
+    flex-flow: column;
+    gap: var(--gap-small);
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+
+  &__job {
+    display: flex;
+    flex-flow: row wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--gap-default);
+    padding: var(--padding-small) var(--padding-default);
+    border: 1px solid var(--border-color);
+    border-radius: var(--border-radius-small);
+    background-color: var(--background-color);
+    min-width: 0;
+  }
+
+  &__job-main {
+    display: flex;
+    flex-flow: column;
+    gap: var(--gap-mini);
+    flex: 1 1 18rem;
+    min-width: 0;
+  }
+
+  &__job-title {
+    display: flex;
+    flex-flow: row wrap;
+    align-items: center;
+    gap: var(--gap-small);
+    min-width: 0;
+  }
+
+  &__summary {
+    color: var(--text-color);
+    font-weight: bold;
+    overflow-wrap: anywhere;
+  }
+
+  &__position {
+    color: var(--modest-text-color);
+    font-variant-numeric: tabular-nums;
+  }
+
+  &__priority {
+    padding: var(--padding-micro) var(--padding-mini);
+    border: 1px solid var(--border-color);
+    border-radius: var(--tag-border-radius);
+    color: var(--modest-text-color);
+    font-size: var(--font-size-sm);
+
+    &--high {
+      color: var(--warn-color);
+      border-color: var(--warn-color);
+    }
+  }
+
+  &__facts {
+    display: flex;
+    flex-flow: row wrap;
+    gap: var(--gap-small) var(--gap-default);
+    color: var(--modest-text-color);
+    font-size: var(--font-size-sm);
+  }
+
+  &__fact {
+    display: inline-flex;
+    gap: var(--gap-micro);
+    white-space: nowrap;
+  }
+
+  &__fact-value {
+    color: var(--text-color);
+    font-variant-numeric: tabular-nums;
+  }
+
+  &__merged {
+    color: var(--tag-active-color);
+  }
+
+  &__progress {
+    color: var(--modest-text-color);
+    font-size: var(--font-size-sm);
+    overflow-wrap: anywhere;
+  }
+
+  &__error {
+    font-size: var(--font-size-sm);
+    overflow-wrap: anywhere;
+  }
+
+  &__job-actions {
+    display: flex;
+    flex-flow: row wrap;
+    gap: var(--gap-small);
+  }
+
+  &__empty {
+    margin: 0;
+    color: var(--modest-text-color);
+    font-size: var(--font-size-sm);
+  }
+
+  &__history .tp__collapse-panel__body {
+    padding-top: var(--padding-small);
+  }
+}
+
+.tp__job-metrics-card {
+  min-width: 260px;
+  flex: 1 1 320px;
+
+  &__grid {
+    display: grid;
+    grid-template-columns: max-content minmax(0, 1fr);
+    gap: var(--gap-micro) var(--gap-default);
+    margin: 0;
+    font-size: var(--font-size-sm);
+
+    dt {
+      color: var(--modest-text-color);
+    }
+
+    dd {
+      margin: 0;
+      color: var(--text-color);
+      font-variant-numeric: tabular-nums;
+    }
+  }
+
+  &__last-success {
+    display: flex;
+    flex-flow: column;
+    gap: var(--gap-micro);
+    font-size: var(--font-size-sm);
+
+    ul {
+      display: flex;
+      flex-flow: column;
+      gap: var(--gap-micro);
+      margin: 0;
+      padding: 0;
+      list-style: none;
+    }
+
+    li {
+      display: flex;
+      justify-content: space-between;
+      gap: var(--gap-default);
+    }
+  }
+
+  &__resource {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+}
+
+.tp__jobs-config-view__hint {
+  display: flex;
+  flex-flow: row nowrap;
+  align-items: flex-start;
+  gap: var(--gap-small);
+  color: var(--modest-text-color);
+  fill: currentColor;
+  font-size: var(--font-size-sm);
+
+  svg {
+    flex: none;
+    width: 1rem;
+  }
+
+  span {
+    white-space: normal;
+  }
+}

@@ -149,6 +149,8 @@ pub enum EventMessage {
     },
     /// Progress of a plugin upload, download, validation, compilation, or install.
     PluginImportProgress(PluginImportProgressEvent),
+    /// A background job changed. Lifecycle only; a lane's metrics are read on demand.
+    JobChanged(Arc<crate::model::JobEventDto>),
 }
 
 impl EventMessage {
@@ -235,6 +237,7 @@ impl EventMessage {
                 RecordingFinishedState::Failed => EventKind::RecordingFailed,
             },
             Self::PluginImportProgress(_) => EventKind::PluginImportProgress,
+            Self::JobChanged(_) => EventKind::JobChanged,
         }
     }
 
@@ -347,7 +350,10 @@ impl EventMessage {
             | Self::FailoverOverridesChanged { .. }
             | Self::StreamEnded { .. }
             | Self::RecordingFinished { .. }
-            | Self::PluginImportProgress(_) => return None,
+            | Self::PluginImportProgress(_)
+            // A job's outcome is already notified by the work it ran (a playlist
+            // update notifies `playlist.update`); a second notice per job is noise.
+            | Self::JobChanged(_) => return None,
         })
     }
 
@@ -404,6 +410,7 @@ impl EventMessage {
             Self::ScheduledTaskFailed(failure) => encode(failure),
             Self::PluginUpdate(event) => encode(event),
             Self::AuthAudit(event) => encode(event),
+            Self::JobChanged(event) => encode(event.as_ref()),
             Self::FailoverGroupMemberSelected { target_id, group_vid, member_vid, tier } => {
                 serde_json::json!({
                     "target_id": target_id,

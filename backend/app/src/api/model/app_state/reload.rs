@@ -65,8 +65,23 @@ async fn update_target_caches(app_state: &Arc<AppState>, target_changes: Option<
 
 pub async fn update_app_state_config(app_state: &Arc<AppState>, config: Config) -> Result<(), TuliproxError> {
     let updates = app_state.set_config(config).await?;
+    apply_job_settings(app_state);
     restart_services(app_state, &updates);
     Ok(())
+}
+
+/// Hands every job lane its settings from the current config. Takes effect at
+/// once: a higher parallel limit starts waiting jobs, a smaller queue refuses
+/// new ones, and no waiting or running job is dropped.
+fn apply_job_settings(app_state: &AppState) {
+    let jobs = app_state.app_config.config.load().jobs.clone();
+    if let Some(lane) = app_state.jobs.lane(shared::model::JOB_LANE_PLAYLIST_UPDATE) {
+        let settings = tuliprox_jobs::LaneSettings::from(&jobs.playlist_update);
+        if lane.settings() != settings {
+            log::info!("Applying new settings to the playlist update queue: {settings:?}");
+            lane.reconfigure(settings);
+        }
+    }
 }
 
 pub async fn update_app_state_sources(

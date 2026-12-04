@@ -581,6 +581,14 @@
       "URL_IPV4": "Dedicated URL to fetch the current public IPv4 address (e.g. https://ipinfo.io/ip).",
       "URL_IPV6": "Dedicated URL to fetch the current public IPv6 address."
     },
+    "JOB_LANE_CONFIG": {
+      "QUEUE_SIZE": "How many playlist updates may wait at once (1–1024, default 16). A request beyond that is refused as \"queue full\" until a slot frees up.",
+      "HISTORY_SIZE": "How many finished jobs are kept for the history list and the status endpoint (0–1000, default 30).",
+      "MAX_PARALLEL": "How many playlist updates may run at the same time (1–16, default 1). Jobs that share a target or an input still run one at a time. Values above 1 run updates of unrelated targets concurrently, which needs more memory, CPU and provider connections.",
+      "PENDING_TTL_SECS": "Drops a waiting job that has not started after this many seconds. 0 keeps it until it runs.",
+      "PER_SOURCE_LIMIT": "How many waiting jobs one source (a plugin, a user, a schedule) may have at once, so a single busy source cannot fill the queue. 0 means no limit; the value must not exceed the queue size.",
+      "PERSIST_PENDING": "Saves waiting jobs to disk so they are queued again after a restart."
+    },
     "LIBRARY_CONFIG": {
       "ENABLED": "Globally enables or disables the local media library feature.",
       "FORMATS": "List of metadata formats to write (e.g. 'nfo' for Kodi-compatible sidecars).",
@@ -2465,6 +2473,7 @@
     "FAILOVER_GROUPS_MATCH_BY": "Match by",
     "FAILOVER_GROUPS_ALLOW_PROVIDER_GRACE": "Allow provider grace",
     "FAILOVER_GROUPS_CONFIG": "Failover groups",
+    "JOBS_CONFIG": "Jobs",
     "FAILOVER_GROUPS_GLOBAL": "Global",
     "FAILOVER_GROUPS_MATCH_AS_ASCII": "Compare as ASCII",
     "FAILOVER_GROUPS_STRIP_REGEX": "Remove from name (regex)",
@@ -3029,6 +3038,7 @@
       "INPUT_BUSY": "Another update is already running or queued. {action} for {input} was not started.",
       "INPUT_DISABLED": "This input is disabled in configuration and cannot be updated.",
       "INPUT_FAILED": "{action} for {input} could not be started.",
+      "INPUT_REJECTED": "{action} for {input} was not started.",
       "LIBRARY_DESCRIPTION": "Rescan the local library and rebuild the selected targets with all required input data.",
       "LIBRARY_CATALOG": "Library catalog",
       "LIBRARY_MOVIES": "Movies",
@@ -3419,5 +3429,101 @@
     "too_many_groups": "Too many groups in order list",
     "empty_group_name": "Group name cannot be empty",
     "duplicate_group_name": "Duplicate group name"
+  },
+  "JOBS": {
+    "CONFIG": {
+      "PLAYLIST_UPDATE_QUEUE": "Playlist update queue",
+      "QUEUE_SIZE": "Queue size",
+      "HISTORY_SIZE": "History size",
+      "MAX_PARALLEL": "Max parallel jobs",
+      "PENDING_TTL_SECS": "Pending expiry (seconds)",
+      "PER_SOURCE_LIMIT": "Per-source limit",
+      "PERSIST_PENDING": "Keep pending jobs across restarts",
+      "NEVER": "Never",
+      "NO_LIMIT": "No limit",
+      "MAX_PARALLEL_INFO": "Jobs that share a target or an input always run one at a time. A value above 1 lets playlist updates of unrelated targets run concurrently.",
+      "ZERO_VALUES_INFO": "0 turns the pending expiry and the per-source limit off."
+    },
+    "QUEUE": {
+      "PLAYLIST_UPDATE_TITLE": "Update queue",
+      "COUNTS": "{queued} / {queue_size} queued, {running} / {max_parallel} running",
+      "RUNNING": "Running",
+      "QUEUED": "Waiting",
+      "HISTORY": "History ({count})",
+      "EMPTY_RUNNING": "Nothing is running.",
+      "EMPTY_QUEUED": "No jobs are waiting.",
+      "EMPTY_HISTORY": "No finished jobs yet.",
+      "CANCEL": "Cancel",
+      "MOVE_TO_FRONT": "Move to front",
+      "STOPPING": "Stopping…",
+      "SOURCE": "Source",
+      "STARTED": "Started",
+      "ELAPSED": "Elapsed",
+      "WAITED": "Waiting for",
+      "EXPIRES_IN": "Expires in",
+      "MERGED": "+{count} merged",
+      "QUEUED_AT": "Queued",
+      "FINISHED": "Finished",
+      "WAIT": "Wait",
+      "RUN": "Run",
+      "LOAD_FAILED": "The update queue could not be loaded.",
+      "CANCEL_RUNNING_CONFIRM": "Stop the running job \"{summary}\"?",
+      "CANCEL_REQUESTED": "Stop requested. The job ends shortly.",
+      "CANCELLED": "Job cancelled.",
+      "PROMOTED": "Job moved to the front of the queue.",
+      "JOB_GONE": "The job no longer exists.",
+      "JOB_MOVED_ON": "The job has already moved on; the queue was refreshed.",
+      "ACTION_FAILED": "The action failed: {error}"
+    },
+    "STATE": {
+      "QUEUED": "Queued",
+      "RUNNING": "Running",
+      "SUCCEEDED": "Succeeded",
+      "PARTIAL": "Partial",
+      "FAILED": "Failed",
+      "CANCELLED": "Cancelled",
+      "EXPIRED": "Expired"
+    },
+    "PRIORITY": {
+      "LOW": "Low",
+      "NORMAL": "Normal",
+      "HIGH": "High"
+    },
+    "SOURCE": {
+      "API": "Web UI / API",
+      "MCP": "MCP",
+      "MEDIA_SERVER": "Media server",
+      "FAILOVER": "Failover",
+      "PLUGIN": "Plugin",
+      "SCHEDULE": "Schedule",
+      "BOOT": "Startup",
+      "METADATA_TRIGGER": "Metadata update",
+      "SYSTEM": "System"
+    },
+    "REJECTED": {
+      "QUEUE_FULL": "Queue full ({queued}/{queue_size}).",
+      "SOURCE_LIMIT": "This source already has its maximum of waiting jobs ({queued}/{queue_size} queued).",
+      "CLOSED": "The update queue is shutting down.",
+      "RETRY_IN": "Retry in ~{secs} s."
+    },
+    "METRICS": {
+      "TITLE": "Job queue",
+      "PLAYLIST_UPDATE_TITLE": "Update queue",
+      "HEADLINE": "{queued} waiting · {running} running",
+      "QUEUED": "Waiting",
+      "RUNNING": "Running",
+      "WITH_PEAK": "{now} (peak {peak})",
+      "SUCCESS_RATE": "Success rate",
+      "WAIT": "Wait",
+      "RUN": "Run",
+      "AVG_P95": "avg {avg} · p95 {p95}",
+      "ACCEPTED": "Accepted",
+      "MERGED": "Merged",
+      "REJECTED": "Rejected",
+      "REJECTED_DETAIL": "{total} (full {full} · source limit {source})",
+      "EXPIRED": "Expired",
+      "CANCELLED": "Cancelled",
+      "LAST_SUCCESS": "Last success"
+    }
   }
 }

@@ -581,6 +581,14 @@
       "URL_IPV4": "Dedicated URL to fetch the current public IPv4 address (e.g. https://ipinfo.io/ip).",
       "URL_IPV6": "Dedicated URL to fetch the current public IPv6 address."
     },
+    "JOB_LANE_CONFIG": {
+      "QUEUE_SIZE": "Wie viele Playlist-Updates gleichzeitig warten dürfen (1–1024, Standard 16). Eine weitere Anfrage wird als „Warteschlange voll“ abgelehnt, bis ein Platz frei wird.",
+      "HISTORY_SIZE": "Wie viele abgeschlossene Jobs für den Verlauf und den Status-Endpunkt aufbewahrt werden (0–1000, Standard 30).",
+      "MAX_PARALLEL": "Wie viele Playlist-Updates gleichzeitig laufen dürfen (1–16, Standard 1). Jobs, die sich ein Target oder einen Input teilen, laufen weiterhin nacheinander. Werte über 1 führen Updates unabhängiger Targets parallel aus; das braucht mehr Speicher, CPU und Provider-Verbindungen.",
+      "PENDING_TTL_SECS": "Verwirft einen wartenden Job, der nach so vielen Sekunden noch nicht gestartet ist. 0 behält ihn, bis er läuft.",
+      "PER_SOURCE_LIMIT": "Wie viele wartende Jobs eine einzelne Quelle (ein Plugin, ein Benutzer, ein Zeitplan) gleichzeitig haben darf, damit eine einzelne Quelle die Warteschlange nicht füllt. 0 bedeutet kein Limit; der Wert darf die Warteschlangengröße nicht übersteigen.",
+      "PERSIST_PENDING": "Speichert wartende Jobs auf der Festplatte, damit sie nach einem Neustart wieder eingereiht werden."
+    },
     "LIBRARY_CONFIG": {
       "ENABLED": "Globally enables or disables the local media library feature.",
       "FORMATS": "List of metadata formats to write (e.g. 'nfo' for Kodi-compatible sidecars).",
@@ -2457,6 +2465,7 @@
     "FAILOVER_GROUPS_MATCH_BY": "Vergleichen nach",
     "FAILOVER_GROUPS_ALLOW_PROVIDER_GRACE": "Provider-Kulanz erlauben",
     "FAILOVER_GROUPS_CONFIG": "Failover-Gruppen",
+    "JOBS_CONFIG": "Jobs",
     "FAILOVER_GROUPS_GLOBAL": "Global",
     "FAILOVER_GROUPS_MATCH_AS_ASCII": "Akzente ignorieren (ASCII)",
     "FAILOVER_GROUPS_STRIP_REGEX": "Aus Namen entfernen (Regex)",
@@ -3029,6 +3038,7 @@
       "INPUT_BUSY": "Another update is already running or queued. {action} for {input} was not started.",
       "INPUT_DISABLED": "This input is disabled in configuration and cannot be updated.",
       "INPUT_FAILED": "{action} for {input} could not be started.",
+      "INPUT_REJECTED": "{action} für {input} wurde nicht gestartet.",
       "LIBRARY_DESCRIPTION": "Rescan the local library and rebuild the selected targets with all required input data.",
       "LIBRARY_CATALOG": "Library catalog",
       "LIBRARY_MOVIES": "Movies",
@@ -3419,5 +3429,101 @@
     "too_many_groups": "Zu viele Gruppen in der Reihenfolgeliste",
     "empty_group_name": "Gruppenname darf nicht leer sein",
     "duplicate_group_name": "Doppelter Gruppenname"
+  },
+  "JOBS": {
+    "CONFIG": {
+      "PLAYLIST_UPDATE_QUEUE": "Warteschlange für Playlist-Updates",
+      "QUEUE_SIZE": "Größe der Warteschlange",
+      "HISTORY_SIZE": "Größe des Verlaufs",
+      "MAX_PARALLEL": "Max. parallele Jobs",
+      "PENDING_TTL_SECS": "Ablauf wartender Jobs (Sekunden)",
+      "PER_SOURCE_LIMIT": "Limit pro Quelle",
+      "PERSIST_PENDING": "Wartende Jobs über Neustarts behalten",
+      "NEVER": "Nie",
+      "NO_LIMIT": "Kein Limit",
+      "MAX_PARALLEL_INFO": "Jobs, die sich ein Target oder einen Input teilen, laufen immer nacheinander. Ein Wert über 1 lässt Playlist-Updates unabhängiger Targets parallel laufen.",
+      "ZERO_VALUES_INFO": "0 schaltet den Ablauf wartender Jobs und das Limit pro Quelle aus."
+    },
+    "QUEUE": {
+      "PLAYLIST_UPDATE_TITLE": "Update-Warteschlange",
+      "COUNTS": "{queued} / {queue_size} wartend, {running} / {max_parallel} laufend",
+      "RUNNING": "Laufend",
+      "QUEUED": "Wartend",
+      "HISTORY": "Verlauf ({count})",
+      "EMPTY_RUNNING": "Es läuft nichts.",
+      "EMPTY_QUEUED": "Keine wartenden Jobs.",
+      "EMPTY_HISTORY": "Noch keine abgeschlossenen Jobs.",
+      "CANCEL": "Abbrechen",
+      "MOVE_TO_FRONT": "An den Anfang",
+      "STOPPING": "Wird gestoppt…",
+      "SOURCE": "Quelle",
+      "STARTED": "Gestartet",
+      "ELAPSED": "Laufzeit",
+      "WAITED": "Wartet seit",
+      "EXPIRES_IN": "Läuft ab in",
+      "MERGED": "+{count} zusammengeführt",
+      "QUEUED_AT": "Eingereiht",
+      "FINISHED": "Beendet",
+      "WAIT": "Wartezeit",
+      "RUN": "Laufzeit",
+      "LOAD_FAILED": "Die Update-Warteschlange konnte nicht geladen werden.",
+      "CANCEL_RUNNING_CONFIRM": "Den laufenden Job „{summary}“ stoppen?",
+      "CANCEL_REQUESTED": "Stopp angefordert. Der Job endet in Kürze.",
+      "CANCELLED": "Job abgebrochen.",
+      "PROMOTED": "Job an den Anfang der Warteschlange verschoben.",
+      "JOB_GONE": "Der Job existiert nicht mehr.",
+      "JOB_MOVED_ON": "Der Job ist bereits weiter; die Warteschlange wurde aktualisiert.",
+      "ACTION_FAILED": "Die Aktion ist fehlgeschlagen: {error}"
+    },
+    "STATE": {
+      "QUEUED": "Wartend",
+      "RUNNING": "Laufend",
+      "SUCCEEDED": "Erfolgreich",
+      "PARTIAL": "Teilweise",
+      "FAILED": "Fehlgeschlagen",
+      "CANCELLED": "Abgebrochen",
+      "EXPIRED": "Abgelaufen"
+    },
+    "PRIORITY": {
+      "LOW": "Niedrig",
+      "NORMAL": "Normal",
+      "HIGH": "Hoch"
+    },
+    "SOURCE": {
+      "API": "Web-UI / API",
+      "MCP": "MCP",
+      "MEDIA_SERVER": "Medienserver",
+      "FAILOVER": "Failover",
+      "PLUGIN": "Plugin",
+      "SCHEDULE": "Zeitplan",
+      "BOOT": "Start",
+      "METADATA_TRIGGER": "Metadaten-Update",
+      "SYSTEM": "System"
+    },
+    "REJECTED": {
+      "QUEUE_FULL": "Warteschlange voll ({queued}/{queue_size}).",
+      "SOURCE_LIMIT": "Diese Quelle hat bereits die maximale Zahl wartender Jobs ({queued}/{queue_size} wartend).",
+      "CLOSED": "Die Update-Warteschlange wird heruntergefahren.",
+      "RETRY_IN": "Erneut versuchen in ~{secs} s."
+    },
+    "METRICS": {
+      "TITLE": "Job-Warteschlange",
+      "PLAYLIST_UPDATE_TITLE": "Update-Warteschlange",
+      "HEADLINE": "{queued} wartend · {running} laufend",
+      "QUEUED": "Wartend",
+      "RUNNING": "Laufend",
+      "WITH_PEAK": "{now} (Spitze {peak})",
+      "SUCCESS_RATE": "Erfolgsquote",
+      "WAIT": "Wartezeit",
+      "RUN": "Laufzeit",
+      "AVG_P95": "Ø {avg} · p95 {p95}",
+      "ACCEPTED": "Angenommen",
+      "MERGED": "Zusammengeführt",
+      "REJECTED": "Abgelehnt",
+      "REJECTED_DETAIL": "{total} (voll {full} · Quellenlimit {source})",
+      "EXPIRED": "Abgelaufen",
+      "CANCELLED": "Abgebrochen",
+      "LAST_SUCCESS": "Letzter Erfolg"
+    }
   }
 }

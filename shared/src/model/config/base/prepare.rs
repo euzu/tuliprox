@@ -77,6 +77,13 @@ impl ConfigDto {
             ipcheck.prepare()?;
         }
 
+        if let Some(jobs) = self.jobs.as_ref() {
+            jobs.validate().map_err(TuliproxError::ConfigBase)?;
+        }
+        if self.jobs.as_ref().is_some_and(crate::model::JobsConfigDto::is_default) {
+            self.jobs = None;
+        }
+
         if let Some(mcp) = self.mcp.as_mut() {
             mcp.prepare()?;
         }

@@ -305,7 +305,7 @@ pub(super) static MCP_TOOLS: &[McpTool] = &[
     },
     McpTool {
         name: "refresh_media_server_input",
-        description: "Queue a playlist update for ONE media-server input (plex, emby, jellyfin or silo; name from list_playlist_sources). action normal reuses a valid cached catalog when possible, refresh bypasses the cache and fetches from the server. Answers 202 with a run id; 409 while another playlist update is queued. Only queues the update: no server traffic happens during this call, and progress is read with get_playlist_update_status.",
+        description: "Queue a playlist update for ONE media-server input (plex, emby, jellyfin or silo; name from list_playlist_sources). action normal reuses a valid cached catalog when possible, refresh bypasses the cache and fetches from the server. Answers 202 with a run id (an identical waiting update is reused); 409 when the update queue is full, 429 when this caller already has its share waiting. Only queues the update: no server traffic happens during this call, and progress is read with get_playlist_update_status.",
         input_schema: r#"{"type":"object","properties":{"input":{"type":"string","description":"Media-server input name (from list_playlist_sources)."},"action":{"type":"string","enum":["normal","refresh"],"description":"normal = reuse a valid cached catalog when possible; refresh = bypass the cache and fetch from the media server."}},"required":["input","action"],"additionalProperties":false}"#,
         method: McpToolMethod::Post,
         path: "/media-server/{input}/refresh",
@@ -433,7 +433,7 @@ pub(super) static MCP_TOOLS: &[McpTool] = &[
     },
     McpTool {
         name: "update_playlists",
-        description: "Queue a playlist update. Answers 202 with a run id; a second request while one is queued answers 409.",
+        description: "Queue a playlist update. Answers 202 with a run id; an identical update that is still waiting is reused and its run id returned. 409 means the update queue is full and 429 that this caller already has its share waiting; both carry retry_after_secs.",
         input_schema: r#"{"type":"object","properties":{"targets":{"type":"array","items":{"type":"string"},"description":"Target names to update. Omit or leave empty to update all targets."}},"additionalProperties":false}"#,
         method: McpToolMethod::Post,
         path: "/playlist/update",

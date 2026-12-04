@@ -1,20 +1,16 @@
 use crate::{
     api::{
-        model::AppState,
+        model::{AppState, PlaylistUpdateJob, ScheduleTargets},
         tasks::{run_plugin_task, spawn_library_scan, LibraryScanTaskOptions, TaskTrigger},
     },
     model::{AppConfig, ProcessTargets, ScheduleConfig},
-    processing::{
-        geoip::GeoIpUpdateError,
-        imdb::ImdbUpdateError,
-        processor::{exec_processing, ProcessingRun},
-    },
+    processing::{geoip::GeoIpUpdateError, imdb::ImdbUpdateError},
     utils::exit,
 };
 use chrono::{DateTime, Local, TimeZone};
 use cron::Schedule;
 use shared::{
-    model::{EventMessage, ScheduleTaskType, ScheduledTaskFailure},
+    model::{EventMessage, JobSourceDto, JobSourceKind, ScheduleTaskType, ScheduledTaskFailure},
     utils::{interner_gc, interner_len},
 };
 use std::{
@@ -22,7 +18,6 @@ use std::{
     sync::Arc,
     time::{Duration, Instant, SystemTime},
 };
-use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 pub fn datetime_to_instant<Z: TimeZone>(datetime: DateTime<Z>) -> Instant {
@@ -87,31 +82,11 @@ pub fn exec_scheduler(client: &reqwest::Client, app_state: &Arc<AppState>, cance
 
         match task_type {
             ScheduleTaskType::PlaylistUpdate => {
-                // Bounded channel with capacity 1: if an update is already pending or
-                // running and the scheduler fires again, the extra signal is dropped
-                // (deduplicated).  This prevents redundant runs from piling up when
-                // updates are slow or blocked waiting for the playlist lock.
-                let (tx, rx) = mpsc::channel::<()>(1);
-
-                // Cron trigger: fires at scheduled times and notifies the worker.
-                let trigger_cancel = cancel_token.clone();
+                // Each fire queues one job. A fire while this schedule's previous
+                // job still waits folds into it, so slow updates never pile up.
                 tokio::spawn(async move {
-                    start_playlist_trigger(expression.as_str(), trigger_cancel, tx).await;
-                });
-
-                // Worker: processes triggers one at a time, blocking on the playlist
-                // lock when another update is active.  Cancels cleanly on shutdown.
-                let worker_client = http_client;
-                let worker_state = app_state_clone;
-                tokio::spawn(async move {
-                    Box::pin(run_playlist_update_worker(
-                        worker_client,
-                        worker_state,
-                        schedule_target_names,
-                        rx,
-                        cancel_token,
-                    ))
-                    .await;
+                    start_playlist_trigger(expression.as_str(), cancel_token, &app_state_clone, schedule_target_names)
+                        .await;
                 });
             }
             ScheduleTaskType::LibraryScan
@@ -134,111 +109,50 @@ pub fn exec_scheduler(client: &reqwest::Client, app_state: &Arc<AppState>, cance
     }
 }
 
-/// Cron trigger for playlist updates.  Fires at each scheduled time and sends a
-/// unit signal to the worker via a bounded channel.  If the channel is already
-/// full (one update is pending), `try_send` silently drops the signal —
-/// deduplication at zero cost.
-async fn start_playlist_trigger(expression: &str, cancel: CancellationToken, tx: mpsc::Sender<()>) {
+/// Cron trigger for playlist updates: queues one job per fire.
+///
+/// The job names the schedule's targets and resolves them against the sources
+/// current when it starts, so a hot reload while it waits is picked up. A fire
+/// while the previous one still waits is folded into it by the queue.
+async fn start_playlist_trigger(
+    expression: &str,
+    cancel: CancellationToken,
+    app_state: &Arc<AppState>,
+    schedule_target_names: Option<Vec<String>>,
+) {
     match Schedule::from_str(expression) {
-        Ok(schedule) => {
-            loop {
-                if let Some(datetime) = next_schedule_run(&schedule, &Local::now()) {
-                    tokio::select! {
-                        biased;
-                        () = cancel.cancelled() => break,
-                        () = tokio::time::sleep_until(tokio::time::Instant::from(datetime_to_instant(datetime))) => {
-                            // If the channel is full, there is already one pending run queued.
-                            // This fire is covered by that pending run; drop it.
-                            let _ = tx.try_send(());
-                        }
+        Ok(schedule) => loop {
+            if let Some(datetime) = next_schedule_run(&schedule, &Local::now()) {
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => break,
+                    () = tokio::time::sleep_until(tokio::time::Instant::from(datetime_to_instant(datetime))) => {
+                        queue_scheduled_playlist_update(app_state, expression, schedule_target_names.clone());
                     }
                 }
             }
-        }
+        },
         Err(err) => exit!("Failed to start scheduler: {err}"),
     }
 }
 
-/// Worker for playlist updates.  Waits for trigger signals from the cron trigger
-/// and runs updates one at a time.  Blocks on `acquire_playlist_lock` while
-/// another update source (manual trigger, metadata update, another schedule) holds
-/// the lock — the worker resumes automatically once the lock is released.
-async fn run_playlist_update_worker(
-    client: reqwest::Client,
-    app_state: Arc<AppState>,
-    schedule_target_names: Option<Vec<String>>,
-    mut rx: mpsc::Receiver<()>,
-    cancel: CancellationToken,
-) {
-    loop {
-        tokio::select! {
-            biased;
-            () = cancel.cancelled() => break,
-            msg = rx.recv() => {
-                if msg.is_none() {
-                    break; // Sender dropped (scheduler task exited)
-                }
-                run_playlist_update_inner(&client, &app_state, schedule_target_names.as_ref()).await;
-                if !drain_pending_playlist_triggers(&mut rx) {
-                    break;
-                }
-            }
+fn queue_scheduled_playlist_update(app_state: &Arc<AppState>, expression: &str, targets: Option<Vec<String>>) {
+    let mut job = PlaylistUpdateJob::new(Arc::clone(&app_state.playlist_updates.forced_targets.load()));
+    job.resolve_on_start = Some(ScheduleTargets(targets));
+    let source = JobSourceDto::with_id(JobSourceKind::Schedule, expression);
+    match app_state.playlist_updates.queue.submit(source, job) {
+        Ok(accepted) if accepted.merged => {
+            log::debug!("Scheduled playlist update ({expression}) folded into waiting job {}", accepted.id);
+        }
+        Ok(_) => {}
+        Err(rejection) => {
+            log::warn!("Scheduled playlist update ({expression}) was not queued: {}", rejection.message());
+            let _ = app_state.event_manager.send_event(EventMessage::ScheduledTaskFailed(
+                ScheduledTaskFailure::new(ScheduleTaskType::PlaylistUpdate, rejection.message())
+                    .with_schedule(expression.to_string()),
+            ));
         }
     }
-}
-
-pub fn drain_pending_playlist_triggers(rx: &mut mpsc::Receiver<()>) -> bool {
-    loop {
-        match rx.try_recv() {
-            Ok(()) => {
-                log::debug!("Scheduled playlist update coalesced with an already-completed update");
-            }
-            Err(mpsc::error::TryRecvError::Empty) => return true,
-            Err(mpsc::error::TryRecvError::Disconnected) => return false,
-        }
-    }
-}
-
-async fn run_playlist_update_inner(
-    client: &reqwest::Client,
-    app_state: &Arc<AppState>,
-    schedule_target_names: Option<&Vec<String>>,
-) {
-    let Some(permit) = app_state.playlist_updates.update_guard.acquire_playlist_lock().await else {
-        return;
-    };
-    // Re-resolve targets from the CURRENT sources and forced_targets each time,
-    // so that input/target ID changes from hot-reloads are picked up.
-    let targets = get_process_targets(
-        &app_state.app_config,
-        &app_state.playlist_updates.forced_targets.load(),
-        schedule_target_names,
-    );
-    exec_processing(
-        ProcessingRun::new(
-            client.clone(),
-            Arc::clone(&app_state.app_config),
-            targets,
-            Arc::clone(&app_state.event_manager),
-        )
-        .with_bootstrap({
-            let state = Arc::clone(app_state);
-            move || {
-                let state = Arc::clone(&state);
-                async move { crate::api::sync_panel_api_exp_dates(&state).await }
-            }
-        })
-        .with_playlist_state(app_state.playlists.clone())
-        .with_update_guard(app_state.playlist_updates.update_guard.clone())
-        .with_disabled_headers(app_state.get_disabled_headers())
-        .with_provider_manager(Arc::clone(&app_state.active_provider))
-        .with_maintenance(Arc::clone(&app_state.maintenance))
-        .with_metadata_manager(Arc::clone(&app_state.metadata_manager))
-        .with_plugins(crate::api::model::share_plugins(&app_state.plugins))
-        .with_override_status(app_state.override_status_store())
-        .with_acquired_permit(permit),
-    )
-    .await;
 }
 
 async fn start_scheduler(
@@ -435,7 +349,7 @@ pub fn exec_interner_prune(app_state: &Arc<AppState>) {
 #[cfg(test)]
 mod tests {
     use super::parse_schedule;
-    use crate::api::tasks::{datetime_to_instant, drain_pending_playlist_triggers, next_schedule_run};
+    use crate::api::tasks::{datetime_to_instant, next_schedule_run};
     use chrono::{DateTime, FixedOffset, Local};
     use cron::Schedule;
     use shared::model::ScheduleTaskType;
@@ -443,27 +357,12 @@ mod tests {
         str::FromStr,
         sync::atomic::{AtomicU8, Ordering},
     };
-    use tokio::sync::mpsc;
 
     #[test]
     fn an_invalid_plugin_task_schedule_is_skipped_instead_of_ending_the_process() {
         assert!(parse_schedule("not a cron", ScheduleTaskType::PluginTask).is_none());
         assert!(parse_schedule("0 0 4 * * * *", ScheduleTaskType::PluginTask).is_some());
         assert!(parse_schedule("0 0 4 * * * *", ScheduleTaskType::LibraryScan).is_some());
-    }
-
-    #[tokio::test]
-    async fn drops_triggers_accumulated_during_update() {
-        let (tx, mut rx) = mpsc::channel(1);
-        tx.send(()).await.expect("initial trigger");
-        assert!(rx.recv().await.is_some());
-        assert!(tx.try_send(()).is_ok());
-
-        assert!(drain_pending_playlist_triggers(&mut rx));
-        assert!(matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
-
-        assert!(tx.try_send(()).is_ok());
-        assert!(rx.recv().await.is_some());
     }
 
     #[tokio::test]

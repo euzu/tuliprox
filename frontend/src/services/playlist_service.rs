@@ -135,9 +135,10 @@ impl PlaylistService {
             imdb_update_api_path: concat_path_leading_slash(base_href, "api/v1/imdb/update"),
         }
     }
-    pub async fn update_targets(&self, targets: &[&str]) -> bool {
+    /// Queues an update of the named targets; a refusing queue answers with `Error::JobRejected`.
+    pub async fn update_targets(&self, targets: &[&str]) -> Result<OperationRunAccepted, Error> {
         let request = build_playlist_update_request(targets);
-        self.submit_update_request(&request).await.is_ok()
+        self.submit_update_request(&request).await
     }
 
     pub async fn update_target_ids(

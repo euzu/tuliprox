@@ -28,8 +28,8 @@ struct RecordingSink {
 }
 
 impl MetadataUpdateSink for RecordingSink {
-    async fn acquire_update_pause_guard(&self) -> tokio::sync::OwnedRwLockWriteGuard<()> {
-        Arc::new(tokio::sync::RwLock::new(())).write_owned().await
+    async fn acquire_update_pause_guard(&self) -> crate::metadata_sink::UpdatePauseGuard {
+        Arc::new(Arc::new(tokio::sync::RwLock::new(())).write_owned().await)
     }
 
     async fn prepare_enqueue_state(&self, _input_name: Arc<str>) {}

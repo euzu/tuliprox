@@ -13,8 +13,8 @@ use super::{
 use crate::{
     app::{
         components::{
-            select::Select, selection_first, Chip, ConfirmDialog, DropDownOption, FieldLabel, LoadingIndicator,
-            NoContent, SplitPane, TabItem, TabSet, TextButton,
+            job_rejected_message, select::Select, selection_first, Chip, ConfirmDialog, DropDownOption, FieldLabel,
+            LoadingIndicator, NoContent, SplitPane, TabItem, TabSet, TextButton,
         },
         context::FailoverGroupsNavigation,
     },
@@ -440,6 +440,9 @@ fn TargetEditor(props: &TargetEditorProps) -> Html {
                                 Err(Error::Conflict(_)) => {
                                     services.toastr.warning(translate.t("MESSAGES.FAILOVER_GROUPS_APPLY_BUSY"));
                                 }
+                                Err(Error::JobRejected(rejected)) => {
+                                    services.toastr.warning(job_rejected_message(|key| translate.t(key), &rejected));
+                                }
                                 Err(err) => services.toastr.error(err.to_string()),
                             }
                         } else {
@@ -488,6 +491,9 @@ fn TargetEditor(props: &TargetEditorProps) -> Html {
                     Ok(_) => services.toastr.success(translate.t("MESSAGES.FAILOVER_GROUPS_APPLY_QUEUED")),
                     Err(Error::Conflict(_)) => {
                         services.toastr.warning(translate.t("MESSAGES.FAILOVER_GROUPS_APPLY_BUSY"));
+                    }
+                    Err(Error::JobRejected(rejected)) => {
+                        services.toastr.warning(job_rejected_message(|key| translate.t(key), &rejected));
                     }
                     Err(err) => services.toastr.error(err.to_string()),
                 }

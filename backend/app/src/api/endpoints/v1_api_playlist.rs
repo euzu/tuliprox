@@ -114,7 +114,7 @@ use self::{
     webplayer::{build_playlist_webplayer_url, playlist_webplayer, playlist_webplayer_stream},
 };
 pub(in crate::api) use self::{
-    error::{ManualUpdateEnqueueError, QUEUE_BUSY_MESSAGE},
+    error::ManualUpdateEnqueueError,
     recording::{
         build_webplayer_recording_url, resolve_target_live_recording_source_by_epg_channel,
         resolve_target_recording_source,

@@ -191,6 +191,32 @@ pub struct ProcessingRun<
     override_status: Option<Arc<tuliprox_repository::OverrideStatusStore>>,
     expected_scope: Option<PlaylistUpdateScopeDto>,
     replace_target_contents: bool,
+    cancellation: Option<tokio_util::sync::CancellationToken>,
+}
+
+/// How a playlist update run ended, for the caller that queued it.
+///
+/// The same outcome also goes out as the run's `PlaylistUpdate` event; this is
+/// the copy for the job queue, which records it against the job.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlaylistRunOutcome {
+    pub state: PlaylistUpdateState,
+    pub error: Option<String>,
+    /// The run was stopped through [`ProcessingRun::with_cancellation`].
+    pub cancelled: bool,
+}
+
+impl PlaylistRunOutcome {
+    fn of(summary: &PlaylistUpdateSummary) -> Self {
+        Self { state: summary.state, error: summary.error.clone(), cancelled: false }
+    }
+}
+
+/// Publishes a run's terminal summary and returns it as the run's outcome.
+fn conclude<E: EventSink>(events: &E, summary: PlaylistUpdateSummary) -> PlaylistRunOutcome {
+    let outcome = PlaylistRunOutcome::of(&summary);
+    events.emit(EventMessage::PlaylistUpdate(summary));
+    outcome
 }
 
 impl<E: EventSink + Clone + 'static> ProcessingRun<E, NoBootstrap, NoopMetadataSink> {
@@ -228,6 +254,7 @@ impl<E: EventSink + Clone + 'static> ProcessingRun<E, NoBootstrap, NoopMetadataS
             override_status: None,
             expected_scope: None,
             replace_target_contents: false,
+            cancellation: None,
         }
     }
 }
@@ -262,6 +289,7 @@ impl<E: EventSink + Clone + 'static, B: UpdateBootstrap, M: MetadataUpdateSink, 
             override_status: self.override_status,
             expected_scope: self.expected_scope,
             replace_target_contents: self.replace_target_contents,
+            cancellation: self.cancellation,
         }
     }
 
@@ -326,6 +354,7 @@ impl<E: EventSink + Clone + 'static, B: UpdateBootstrap, M: MetadataUpdateSink, 
             override_status: self.override_status,
             expected_scope: self.expected_scope,
             replace_target_contents: self.replace_target_contents,
+            cancellation: self.cancellation,
         }
     }
 
@@ -355,6 +384,7 @@ impl<E: EventSink + Clone + 'static, B: UpdateBootstrap, M: MetadataUpdateSink, 
             override_status: self.override_status,
             expected_scope: self.expected_scope,
             replace_target_contents: self.replace_target_contents,
+            cancellation: self.cancellation,
         }
     }
 
@@ -416,6 +446,15 @@ impl<E: EventSink + Clone + 'static, B: UpdateBootstrap, M: MetadataUpdateSink, 
         self.expected_scope = expected_scope;
         self
     }
+
+    /// Stops the run when `token` is cancelled, the same way the run deadline
+    /// does: work still preparing is abandoned, publications already writing
+    /// finish, and the run reports what was published by then.
+    #[must_use]
+    pub fn with_cancellation(mut self, token: impl Into<Option<tokio_util::sync::CancellationToken>>) -> Self {
+        self.cancellation = token.into();
+        self
+    }
 }
 
 #[allow(clippy::too_many_lines)]
@@ -426,7 +465,7 @@ pub async fn exec_processing<
     P: PluginHost,
 >(
     run: ProcessingRun<E, B, M, P>,
-) {
+) -> PlaylistRunOutcome {
     let ProcessingRun {
         client,
         run_id,
@@ -448,6 +487,7 @@ pub async fn exec_processing<
         override_status,
         expected_scope,
         replace_target_contents,
+        cancellation,
     } = run;
     let mut events =
         ScopedUpdateEvents { sink: events, revision: expected_scope.as_ref().map(PlaylistUpdateScopeDto::revision) };
@@ -461,12 +501,10 @@ pub async fn exec_processing<
         } else {
             warn!("Playlist update lock is closed; update skipped.");
             let execution_order = next_playlist_update_run_order();
-            events.emit(EventMessage::PlaylistUpdate(PlaylistUpdateSummary::for_run(
-                run_id,
-                execution_order,
-                shared::model::PlaylistUpdateState::Failure,
-            )));
-            return;
+            return conclude(
+                &events,
+                PlaylistUpdateSummary::for_run(run_id, execution_order, shared::model::PlaylistUpdateState::Failure),
+            );
         }
     } else {
         None
@@ -479,12 +517,14 @@ pub async fn exec_processing<
                 error!(
                     "Playlist update bootstrap timed out after {PLAYLIST_UPDATE_MAX_DURATION_SECS} secs while holding playlist lock",
                 );
-                events.emit(EventMessage::PlaylistUpdate(PlaylistUpdateSummary::for_run(
-                    run_id,
-                    execution_order,
-                    shared::model::PlaylistUpdateState::Failure,
-                )));
-                return;
+                return conclude(
+                    &events,
+                    PlaylistUpdateSummary::for_run(
+                        run_id,
+                        execution_order,
+                        shared::model::PlaylistUpdateState::Failure,
+                    ),
+                );
             }
         }
     }
@@ -504,8 +544,7 @@ pub async fn exec_processing<
         let mut summary =
             PlaylistUpdateSummary::for_run(run_id, execution_order, shared::model::PlaylistUpdateState::Failure);
         summary.error = Some(reason.to_string());
-        events.emit(EventMessage::PlaylistUpdate(summary));
-        return;
+        return conclude(&events, summary);
     }
     events.revision = Some(scope.revision());
     // Progress and writes share the source snapshot for the life of the run.
@@ -567,7 +606,16 @@ pub async fn exec_processing<
     let start_time = Instant::now();
     let operation =
         std::panic::AssertUnwindSafe(manual_update::process_manual_update(&ctx, update_guard.as_ref())).catch_unwind();
-    let process_result = publication_deadline.run(operation).await;
+    let stop = {
+        let cancellation = cancellation.clone();
+        async move {
+            match cancellation {
+                Some(token) => token.cancelled_owned().await,
+                None => std::future::pending().await,
+            }
+        }
+    };
+    let process_result = publication_deadline.run_until(operation, stop).await;
     if replace_target_contents && process_result.is_ok() {
         target::report_target_replacement_details(&ctx, None);
     }
@@ -575,27 +623,36 @@ pub async fn exec_processing<
         Ok(Ok((stats, errors))) => (stats, errors),
         Ok(Err(_)) => {
             error!("Playlist processing panicked");
-            events.emit(EventMessage::PlaylistUpdate(PlaylistUpdateSummary::for_run(
-                run_id,
-                execution_order,
-                shared::model::PlaylistUpdateState::Failure,
-            )));
-            return;
+            let mut summary =
+                PlaylistUpdateSummary::for_run(run_id, execution_order, shared::model::PlaylistUpdateState::Failure);
+            summary.error = Some("Playlist processing panicked".to_string());
+            return conclude(&events, summary);
         }
-        Err(published_targets) => {
-            let reason = format!("Playlist processing timed out after {PLAYLIST_UPDATE_MAX_DURATION_SECS} secs");
-            error!("{reason} while holding playlist lock");
+        Err(tuliprox_repository::Interrupted { published: published_targets, stopped }) => {
+            let reason = if stopped {
+                "Playlist update cancelled".to_string()
+            } else {
+                format!("Playlist processing timed out after {PLAYLIST_UPDATE_MAX_DURATION_SECS} secs")
+            };
+            if stopped {
+                warn!("{reason}; {} target(s) were already published", published_targets.len());
+            } else {
+                error!("{reason} while holding playlist lock");
+            }
             let state =
                 if published_targets.is_empty() { PlaylistUpdateState::Failure } else { PlaylistUpdateState::Partial };
             let mut summary = PlaylistUpdateSummary::for_run(run_id, execution_order, state);
             if replace_target_contents {
                 target::report_target_replacement_details(&ctx, Some((&published_targets, &reason)));
-                summary.error = Some(reason);
                 summary.stats = published_targets_by_source(&app_config, &published_targets);
             }
+            if replace_target_contents || stopped {
+                summary.error = Some(reason);
+            }
             drop(playlist_guard);
-            events.emit(EventMessage::PlaylistUpdate(summary));
-            return;
+            let mut outcome = conclude(&events, summary);
+            outcome.cancelled = stopped;
+            return outcome;
         }
     };
     log_memory_snapshot("exec_processing after_process_sources");
@@ -636,14 +693,17 @@ pub async fn exec_processing<
     } else {
         outcome
     };
-    events.emit(EventMessage::PlaylistUpdate(PlaylistUpdateSummary {
-        run_id: Some(run_id.clone()),
-        execution_order: Some(execution_order),
-        scope_revision: None,
-        state: outcome,
-        stats,
-        error,
-    }));
+    let outcome = conclude(
+        &events,
+        PlaylistUpdateSummary {
+            run_id: Some(run_id.clone()),
+            execution_order: Some(execution_order),
+            scope_revision: None,
+            state: outcome,
+            stats,
+            error,
+        },
+    );
 
     queue_container_extension_sampling(&ctx).await;
 
@@ -656,12 +716,17 @@ pub async fn exec_processing<
         "Playlist Update",
         update_finished_message.clone(),
     )));
-    log_memory_snapshot("exec_processing before_interner_gc");
-    debug!("StringInterner GC removed {} strings", interner_gc());
-    log_memory_snapshot("exec_processing after_interner_gc");
+    // Updates can run in parallel; sweep the interner only when this run is the
+    // last one out, the same check the periodic sweep makes.
+    if update_guard.as_ref().is_none_or(|guard| guard.try_playlist().is_some()) {
+        log_memory_snapshot("exec_processing before_interner_gc");
+        debug!("StringInterner GC removed {} strings", interner_gc());
+        log_memory_snapshot("exec_processing after_interner_gc");
+    }
     //trim_allocator_after_update();
 
     info!("{update_finished_message}");
+    outcome
 }
 
 /// Hands every input that opted into container-extension sampling to the background worker.

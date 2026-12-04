@@ -1,6 +1,6 @@
 use crate::app::{
     components::{
-        config::{update_mcp_field, ConfigForm},
+        config::{update_jobs_field, update_mcp_field, ConfigForm},
         SetupConfigFormState, SetupContext, SetupStep,
     },
     ConfigContext,
@@ -198,6 +198,7 @@ fn apply_setup_config_forms(config: &mut shared::model::ConfigDto, forms: Vec<Co
             ConfigForm::Proxy(_, proxy_cfg) => config.proxy = Some(proxy_cfg),
             ConfigForm::IpCheck(_, ipcheck_cfg) => config.ipcheck = Some(ipcheck_cfg),
             ConfigForm::Mcp(_, mcp_cfg) => update_mcp_field(config, mcp_cfg),
+            ConfigForm::Jobs(_, jobs_cfg) => update_jobs_field(config, jobs_cfg),
             ConfigForm::Library(_, library_cfg) => apply_setup_library_form(config, library_cfg),
             ConfigForm::FailoverGroups(_, failover_groups_cfg) => {
                 config.failover_groups = (!failover_groups_cfg.is_default()).then_some(failover_groups_cfg);
@@ -547,6 +548,24 @@ mod tests {
         form_state.update_form(ConfigForm::Mcp(true, enabled.clone()));
         let app_cfg = build_setup_app_config(&config_ctx, &form_state, SourcesConfigDto::default());
         assert_eq!(app_cfg.config.mcp, Some(enabled));
+    }
+
+    #[test]
+    fn setup_jobs_form_is_stored_only_when_it_differs_from_the_default() {
+        let config_ctx = ConfigContext { config: Some(Rc::new(AppConfigDto::default())), api_proxy: None };
+
+        let mut form_state = crate::app::components::setup::SetupConfigFormState::default();
+        form_state.update_form(ConfigForm::Jobs(true, shared::model::JobsConfigDto::default()));
+        let app_cfg = build_setup_app_config(&config_ctx, &form_state, SourcesConfigDto::default());
+        assert_eq!(app_cfg.config.jobs, None);
+
+        let parallel = shared::model::JobsConfigDto {
+            playlist_update: shared::model::JobLaneConfigDto { max_parallel: 2, ..Default::default() },
+        };
+        let mut form_state = crate::app::components::setup::SetupConfigFormState::default();
+        form_state.update_form(ConfigForm::Jobs(true, parallel.clone()));
+        let app_cfg = build_setup_app_config(&config_ctx, &form_state, SourcesConfigDto::default());
+        assert_eq!(app_cfg.config.jobs, Some(parallel));
     }
 
     #[test]

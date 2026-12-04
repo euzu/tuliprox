@@ -115,6 +115,9 @@ pub struct ConfigDto {
     pub mcp: Option<McpConfigDto>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plugins: Option<PluginsConfigDto>,
+    /// Background job queues; absent means every lane takes its defaults.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jobs: Option<crate::model::JobsConfigDto>,
 }
 
 impl Default for ConfigDto {
@@ -157,6 +160,7 @@ impl Default for ConfigDto {
             failover_groups: None,
             mcp: None,
             plugins: None,
+            jobs: None,
         }
     }
 }
@@ -241,6 +245,8 @@ impl<'de> serde::Deserialize<'de> for ConfigDto {
             mcp: Option<McpConfigDto>,
             #[serde(default)]
             plugins: Option<PluginsConfigDto>,
+            #[serde(default)]
+            jobs: Option<crate::model::JobsConfigDto>,
         }
 
         let raw = Raw::deserialize(deserializer)?;
@@ -283,6 +289,7 @@ impl<'de> serde::Deserialize<'de> for ConfigDto {
             failover_groups: raw.failover_groups,
             mcp: raw.mcp,
             plugins: raw.plugins,
+            jobs: raw.jobs,
         })
     }
 }

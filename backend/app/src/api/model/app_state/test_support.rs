@@ -90,7 +90,7 @@ pub fn create_test_app_state_with_plugins(config: Config, plugins: super::AppPlu
 /// Like [`create_test_app_state`], with a manual update channel whose receiver the test keeps.
 pub fn create_test_app_state_with_manual_update_sender(
     config: Config,
-    manual_update_sender: tokio::sync::mpsc::Sender<super::ManualPlaylistUpdateRequest>,
+    manual_update_sender: tokio::sync::mpsc::Sender<super::PlaylistUpdateJob>,
 ) -> Arc<AppState> {
     create_test_app_state_with_playlist_updates(
         config,
@@ -195,6 +195,7 @@ fn create_test_app_state_with_playlist_updates(
         metadata_manager,
         auth: AuthState::for_tests(),
         playlist_updates,
+        jobs: tuliprox_jobs::JobRegistry::new(),
         overrides: crate::api::model::OverrideState::default(),
         maintenance,
         member_health: Arc::new(tuliprox_session::MemberHealthIndex::default()),
