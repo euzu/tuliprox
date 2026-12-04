@@ -587,6 +587,7 @@
       "MAX_PARALLEL": "Wie viele Jobs dieser Warteschlange gleichzeitig laufen dürfen (1–16, Standard 1; 4 für Plugin-Aufgaben). Playlist-Updates, die sich ein Target oder einen Input teilen, laufen weiterhin nacheinander; Werte über 1 führen Updates unabhängiger Targets parallel aus, das braucht mehr Speicher, CPU und Provider-Verbindungen. Bibliotheks-Scan, GeoIP und IMDb führen unabhängig vom Wert immer nur einen Job gleichzeitig aus. Bei Plugin-Aufgaben laufen verschiedene Aufgaben nebeneinander, dieselbe Aufgabe aber nie zweimal gleichzeitig.",
       "PENDING_TTL_SECS": "Verwirft einen wartenden Job, der nach so vielen Sekunden noch nicht gestartet ist. 0 behält ihn, bis er läuft.",
       "PER_SOURCE_LIMIT": "Wie viele wartende Jobs eine einzelne Quelle (ein Plugin, ein Benutzer, ein Zeitplan) gleichzeitig haben darf, damit eine einzelne Quelle die Warteschlange nicht füllt. 0 bedeutet kein Limit; der Wert darf die Warteschlangengröße nicht übersteigen.",
+      "PER_PLUGIN_LIMIT": "Wie viele wartende Jobs ein einzelnes Plugin gleichzeitig haben darf, wenn es selbst Arbeit einreiht. 0 bedeutet kein eigenes Plugin-Limit; ein niedrigeres Limit pro Quelle gilt weiterhin. Darf die Warteschlangengröße nicht überschreiten.",
       "PERSIST_PENDING": "Speichert wartende Jobs auf der Festplatte, damit sie nach einem Neustart wieder eingereiht werden."
     },
     "LIBRARY_CONFIG": {
@@ -3445,6 +3446,7 @@
       "MAX_PARALLEL": "Max. parallele Jobs",
       "PENDING_TTL_SECS": "Ablauf wartender Jobs (Sekunden)",
       "PER_SOURCE_LIMIT": "Limit pro Quelle",
+      "PER_PLUGIN_LIMIT": "Limit pro Plugin",
       "PERSIST_PENDING": "Wartende Jobs über Neustarts behalten",
       "NEVER": "Nie",
       "NO_LIMIT": "Kein Limit",

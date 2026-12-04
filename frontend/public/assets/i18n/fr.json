@@ -587,6 +587,7 @@
       "MAX_PARALLEL": "Nombre de tâches de cette file pouvant s'exécuter en même temps (1–16, par défaut 1 ; 4 pour les tâches de plugin). Les mises à jour de playlist qui partagent une cible ou une entrée s'exécutent toujours l'une après l'autre ; une valeur supérieure à 1 exécute en parallèle les mises à jour de cibles indépendantes, ce qui demande plus de mémoire, de CPU et de connexions au fournisseur. Les files d'analyse de la bibliothèque, GeoIP et IMDb exécutent toujours une seule tâche à la fois, quelle que soit la valeur. Pour les tâches de plugin, des tâches différentes s'exécutent côte à côte, mais une même tâche ne s'exécute jamais deux fois en même temps.",
       "PENDING_TTL_SECS": "Abandonne une tâche en attente qui n'a pas démarré après ce nombre de secondes. 0 la garde jusqu'à son exécution.",
       "PER_SOURCE_LIMIT": "Nombre de tâches en attente qu'une même source (un plugin, un utilisateur, une planification) peut avoir à la fois, pour qu'une source très active ne remplisse pas la file. 0 signifie aucune limite ; la valeur ne doit pas dépasser la taille de la file.",
+      "PER_PLUGIN_LIMIT": "Nombre de tâches en attente qu'un même plugin peut avoir à la fois lorsqu'il met lui-même du travail en file. 0 signifie aucune limite propre aux plugins ; la limite par source, si elle est plus basse, s'applique toujours. Ne doit pas dépasser la taille de la file.",
       "PERSIST_PENDING": "Enregistre les tâches en attente sur le disque afin qu'elles soient remises en file après un redémarrage."
     },
     "LIBRARY_CONFIG": {
@@ -3445,6 +3446,7 @@
       "MAX_PARALLEL": "Tâches parallèles max.",
       "PENDING_TTL_SECS": "Expiration en attente (secondes)",
       "PER_SOURCE_LIMIT": "Limite par source",
+      "PER_PLUGIN_LIMIT": "Limite par plugin",
       "PERSIST_PENDING": "Conserver les tâches en attente après un redémarrage",
       "NEVER": "Jamais",
       "NO_LIMIT": "Aucune limite",

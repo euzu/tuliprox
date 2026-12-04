@@ -71,6 +71,9 @@ pub trait PlaylistUpdateSubmit: Send + Sync {
 
     /// Resolves once the job with this id finished.
     fn completion(&self, id: &str) -> JobCompletion;
+
+    /// The sources were reloaded: waiting jobs recompute which targets and inputs they touch.
+    fn sources_changed(&self) {}
 }
 
 /// What starts, serializes and narrows playlist updates.
@@ -160,12 +163,20 @@ impl PlaylistUpdateSubmit for PlaylistUpdateQueue {
     }
 
     fn completion(&self, id: &str) -> JobCompletion { Box::pin(self.lane.wait_for(id)) }
+
+    fn sources_changed(&self) {
+        let sources = self.app_config.sources.load();
+        self.lane.refresh_resources(|job| job_resources(&sources, job));
+    }
 }
 
 /// The targets a job updates and the inputs those targets read, as `target:` and `input:` keys.
 ///
 /// Two jobs that share any of them never run at the same time. A job for every
-/// target lists every target and input, so it runs alone.
+/// target lists every target and input, so it runs alone. Computed when the job
+/// is queued and again for every waiting job when the sources reload
+/// ([`PlaylistUpdateSubmit::sources_changed`]), so a reload while a job waits
+/// cannot leave it guarding the wrong targets.
 fn job_resources(sources: &SourcesConfig, job: &PlaylistUpdateJob) -> JobResources {
     let mut keys = BTreeSet::new();
     let schedule_names = job.resolve_on_start.as_ref().map(|targets| targets.0.as_ref());

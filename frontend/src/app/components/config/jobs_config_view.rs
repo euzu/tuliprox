@@ -29,6 +29,7 @@ const LABEL_HISTORY_SIZE: &str = "JOBS.CONFIG.HISTORY_SIZE";
 const LABEL_MAX_PARALLEL: &str = "JOBS.CONFIG.MAX_PARALLEL";
 const LABEL_PENDING_TTL_SECS: &str = "JOBS.CONFIG.PENDING_TTL_SECS";
 const LABEL_PER_SOURCE_LIMIT: &str = "JOBS.CONFIG.PER_SOURCE_LIMIT";
+const LABEL_PER_PLUGIN_LIMIT: &str = "JOBS.CONFIG.PER_PLUGIN_LIMIT";
 const LABEL_PERSIST_PENDING: &str = "JOBS.CONFIG.PERSIST_PENDING";
 const LABEL_NEVER: &str = "JOBS.CONFIG.NEVER";
 const LABEL_NO_LIMIT: &str = "JOBS.CONFIG.NO_LIMIT";
@@ -46,6 +47,7 @@ generate_form_reducer!(
         MaxParallel => max_parallel: u8,
         PendingTtlSecs => pending_ttl_secs: u32,
         PerSourceLimit => per_source_limit: u16,
+        PerPluginLimit => per_plugin_limit: u16,
         PersistPending => persist_pending: bool,
     }
 );
@@ -164,6 +166,11 @@ fn JobLaneConfigCard(props: &JobLaneConfigCardProps) -> Html {
                         {zero_means(u64::from(lane_state.form.per_source_limit), translate.t(LABEL_NO_LIMIT))}
                     </span> }
                 }) }
+                { config_field_child!(translate.t(LABEL_PER_PLUGIN_LIMIT), "JOB_LANE_CONFIG.PER_PLUGIN_LIMIT", {
+                    html! { <span class="tp__form-field__value">
+                        {zero_means(u64::from(lane_state.form.per_plugin_limit), translate.t(LABEL_NO_LIMIT))}
+                    </span> }
+                }) }
                 { config_field_bool!(lane_state.form, translate.t(LABEL_PERSIST_PENDING), persist_pending) }
             </Card>
         };
@@ -198,6 +205,8 @@ fn JobLaneConfigCard(props: &JobLaneConfigCardProps) -> Html {
                 dispatch_pending_ttl) }
             { lane_number_field(lane, translate.t(LABEL_PER_SOURCE_LIMIT), "per_source_limit", form.per_source_limit,
                 dispatch(JobLaneConfigFormAction::PerSourceLimit)) }
+            { lane_number_field(lane, translate.t(LABEL_PER_PLUGIN_LIMIT), "per_plugin_limit", form.per_plugin_limit,
+                dispatch(JobLaneConfigFormAction::PerPluginLimit)) }
             { render_hint(INFO_ZERO_VALUES) }
             { edit_field_bool!(lane_state, translate.t(LABEL_PERSIST_PENDING), persist_pending, JobLaneConfigFormAction::PersistPending) }
             {

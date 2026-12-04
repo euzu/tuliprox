@@ -587,6 +587,7 @@
       "MAX_PARALLEL": "Bu kuyruktaki kaç işin aynı anda çalışabileceği (1–16, varsayılan 1; eklenti görevleri için 4). Aynı hedefi veya girdiyi paylaşan oynatma listesi güncellemeleri yine sırayla çalışır; 1'den büyük değerler birbirinden bağımsız hedeflerin güncellemelerini paralel çalıştırır, bu daha fazla bellek, CPU ve sağlayıcı bağlantısı gerektirir. Kütüphane taraması, GeoIP ve IMDb kuyrukları değer ne olursa olsun her zaman tek seferde bir iş çalıştırır. Eklenti görevlerinde farklı görevler yan yana çalışır, ancak aynı görev hiçbir zaman aynı anda iki kez çalışmaz.",
       "PENDING_TTL_SECS": "Bu kadar saniye sonra hâlâ başlamamış bekleyen bir işi düşürür. 0, iş çalışana kadar onu tutar.",
       "PER_SOURCE_LIMIT": "Tek bir kaynağın (bir eklenti, bir kullanıcı, bir zamanlama) aynı anda kaç bekleyen işi olabileceği; böylece yoğun tek bir kaynak kuyruğu dolduramaz. 0 sınırsız demektir; değer kuyruk boyutunu aşamaz.",
+      "PER_PLUGIN_LIMIT": "Bir eklentinin kendisi iş kuyruğa eklediğinde aynı anda kaç bekleyen işi olabileceği. 0, eklentiye özel sınır yok demektir; daha düşükse kaynak başına sınır yine geçerlidir. Kuyruk boyutunu aşmamalıdır.",
       "PERSIST_PENDING": "Bekleyen işleri diske kaydeder, böylece yeniden başlatmadan sonra tekrar kuyruğa alınırlar."
     },
     "LIBRARY_CONFIG": {
@@ -3445,6 +3446,7 @@
       "MAX_PARALLEL": "En fazla paralel iş",
       "PENDING_TTL_SECS": "Bekleme süresi sınırı (saniye)",
       "PER_SOURCE_LIMIT": "Kaynak başına sınır",
+      "PER_PLUGIN_LIMIT": "Eklenti başına sınır",
       "PERSIST_PENDING": "Bekleyen işleri yeniden başlatmalarda koru",
       "NEVER": "Asla",
       "NO_LIMIT": "Sınırsız",

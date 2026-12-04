@@ -374,6 +374,7 @@ mod tests {
                 max_parallel: 2,
                 pending_ttl_secs: 600,
                 per_source_limit: 4,
+                per_plugin_limit: 2,
                 persist_pending: true,
             },
             ..JobsConfigDto::default()

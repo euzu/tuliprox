@@ -810,8 +810,8 @@ interface host-v1-3 {
   //   plugin_task          {"task": "<own task id>"}   one of this plugin's own manifest tasks
   //
   // Errors: "forbidden", "unknown-lane:<lane>", "invalid-args:<reason>", "unknown-target:<name>",
-  // "unknown-task:<id>", "queue-full", "source-limit" (this plugin already has 4 jobs waiting in the lane,
-  // or the lane's per_source_limit), "unavailable".
+  // "unknown-task:<id>", "queue-full", "source-limit" (this plugin already has the lane's per_plugin_limit
+  // of jobs waiting, default 4, or its per_source_limit), "unavailable".
   // Only a live-hook environment may call this: a candidate init or a settings migration answers "forbidden".
   // Never call this unconditionally from a hook that runs inside the work it queues (for example
   // events.on-event with job.changed): every finished job would queue the next one.

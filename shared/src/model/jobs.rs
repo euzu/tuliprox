@@ -358,6 +358,8 @@ pub struct JobRejectedDto {
 pub const DEFAULT_JOB_QUEUE_SIZE: u16 = 16;
 pub const DEFAULT_JOB_HISTORY_SIZE: u16 = 30;
 pub const DEFAULT_JOB_MAX_PARALLEL: u8 = 1;
+/// Waiting jobs one plugin may hold in a lane unless configured otherwise.
+pub const DEFAULT_JOB_PER_PLUGIN_LIMIT: u16 = 4;
 pub const MAX_JOB_QUEUE_SIZE: u16 = 1024;
 pub const MAX_JOB_HISTORY_SIZE: u16 = 1000;
 pub const MAX_JOB_PARALLEL: u8 = 16;
@@ -367,6 +369,9 @@ pub const DEFAULT_PLUGIN_TASK_MAX_PARALLEL: u8 = 4;
 const fn default_job_queue_size() -> u16 { DEFAULT_JOB_QUEUE_SIZE }
 const fn default_job_history_size() -> u16 { DEFAULT_JOB_HISTORY_SIZE }
 const fn default_job_max_parallel() -> u8 { DEFAULT_JOB_MAX_PARALLEL }
+const fn default_job_per_plugin_limit() -> u16 { DEFAULT_JOB_PER_PLUGIN_LIMIT }
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_default_job_per_plugin_limit(value: &u16) -> bool { *value == DEFAULT_JOB_PER_PLUGIN_LIMIT }
 #[allow(clippy::trivially_copy_pass_by_ref)]
 const fn is_default_job_queue_size(value: &u16) -> bool { *value == DEFAULT_JOB_QUEUE_SIZE }
 #[allow(clippy::trivially_copy_pass_by_ref)]
@@ -399,6 +404,10 @@ pub struct JobLaneConfigDto {
     /// Jobs one source (a plugin, a user, a schedule) may have waiting; `0` is no limit.
     #[serde(default, skip_serializing_if = "is_zero_u16")]
     pub per_source_limit: u16,
+    /// Jobs one plugin may have waiting (`host-v1-3::enqueue-job`); `0` is no plugin-specific limit.
+    /// `per_source_limit`, when lower, applies to plugins as well.
+    #[serde(default = "default_job_per_plugin_limit", skip_serializing_if = "is_default_job_per_plugin_limit")]
+    pub per_plugin_limit: u16,
     /// Keep waiting jobs across a restart.
     #[serde(default, skip_serializing_if = "is_false")]
     pub persist_pending: bool,
@@ -412,6 +421,7 @@ impl Default for JobLaneConfigDto {
             max_parallel: DEFAULT_JOB_MAX_PARALLEL,
             pending_ttl_secs: 0,
             per_source_limit: 0,
+            per_plugin_limit: DEFAULT_JOB_PER_PLUGIN_LIMIT,
             persist_pending: false,
         }
     }
@@ -431,6 +441,9 @@ impl JobLaneConfigDto {
         }
         if self.per_source_limit > self.queue_size {
             return Err(format!("`jobs.{lane}.per_source_limit` must not exceed `queue_size`"));
+        }
+        if self.per_plugin_limit > self.queue_size {
+            return Err(format!("`jobs.{lane}.per_plugin_limit` must not exceed `queue_size`"));
         }
         Ok(())
     }
@@ -543,6 +556,8 @@ mod tests {
         assert!(lane(|c| c.max_parallel = MAX_JOB_PARALLEL + 1).is_err());
         assert!(lane(|c| c.history_size = MAX_JOB_HISTORY_SIZE + 1).is_err());
         assert!(lane(|c| c.per_source_limit = 17).is_err());
+        assert!(lane(|c| c.per_plugin_limit = 17).is_err());
+        assert!(lane(|c| c.per_plugin_limit = 0).is_ok());
         assert!(lane(|c| c.history_size = 0).is_ok());
     }
 

@@ -145,8 +145,8 @@ Errors of `enqueue-job`:
   settings migration.
 - `unknown-lane:<lane>`, `invalid-args:<reason>` (also: the lane's feature is disabled, such as the
   local library), `unknown-target:<name>`, `unknown-task:<id>`.
-- `queue-full`: the lane's queue is full. `source-limit`: this plugin already has 4 jobs waiting in the
-  lane, or the lane's own `per_source_limit` is reached.
+- `queue-full`: the lane's queue is full. `source-limit`: this plugin already has the lane's
+  `per_plugin_limit` of jobs waiting (default 4), or the lane's `per_source_limit` is reached.
 - `unavailable`: no job queue (CLI mode, or the server is shutting down).
 
 `job-status` returns `none` for an unknown id and for any job the plugin did not queue. `job-info`

@@ -15,10 +15,6 @@ pub const LANE_GEOIP_UPDATE: &str = shared::model::JOB_LANE_GEOIP_UPDATE;
 pub const LANE_IMDB_RATINGS_UPDATE: &str = shared::model::JOB_LANE_IMDB_RATINGS_UPDATE;
 pub const LANE_PLUGIN_TASK: &str = shared::model::JOB_LANE_PLUGIN_TASK;
 
-/// How many waiting jobs one plugin may hold in one lane. A lane's own
-/// `per_source_limit`, when lower, applies as well.
-pub const MAX_WAITING_JOBS_PER_PLUGIN: usize = 4;
-
 /// One `enqueue-job` call that passed the host's checks.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PluginJobRequest {

@@ -2,8 +2,8 @@
 //!
 //! The plugin host already checked the plugin's capabilities and hooks
 //! (`tuliprox_plugins::jobs::admit`). This resolves the work against the
-//! current sources and config, keeps each plugin to its own jobs, and caps how
-//! many jobs one plugin may have waiting in a lane.
+//! current sources and config and keeps each plugin to its own jobs. How many
+//! jobs one plugin may have waiting is each lane's `per_plugin_limit`.
 
 use super::{AppState, AppStateBinding, LibraryScanJob, PluginTaskJob, PluginTaskTrigger};
 use shared::model::{
@@ -12,10 +12,7 @@ use shared::model::{
 };
 use std::sync::Arc;
 use tuliprox_jobs::{JobActionError, JobRejection};
-use tuliprox_plugins::{
-    jobs::{playlist_targets, MAX_WAITING_JOBS_PER_PLUGIN},
-    PluginJobError, PluginJobRequest, PluginJobs,
-};
+use tuliprox_plugins::{jobs::playlist_targets, PluginJobError, PluginJobRequest, PluginJobs};
 
 /// The job queue as `host-v1-3` sees it; answers `unavailable` until the server state is bound.
 pub struct AppPluginJobs {
@@ -140,14 +137,8 @@ fn active_task_job(app_state: &AppState, plugin: &str, task: &str) -> Option<Str
 
 impl PluginJobs for AppPluginJobs {
     fn enqueue(&self, request: PluginJobRequest) -> Result<String, PluginJobError> {
+        // Each lane's `per_plugin_limit` caps how many jobs this plugin may have waiting.
         let app_state = self.app_state()?;
-        if let Some(lane) = app_state.jobs.lane(&request.lane) {
-            let source = plugin_source(&request.plugin_id);
-            let waiting = lane.snapshot().queued.iter().filter(|job| job.source == source).count();
-            if waiting >= MAX_WAITING_JOBS_PER_PLUGIN {
-                return Err(PluginJobError::SourceLimit);
-            }
-        }
         enqueue_in(&app_state, &request)
     }
 

@@ -108,6 +108,44 @@ async fn a_source_limit_counts_waiting_jobs_of_that_source_only() {
 }
 
 #[tokio::test]
+async fn plugins_have_their_own_waiting_limit_and_the_lower_limit_wins() {
+    let plugin = |id: &str| JobRequest::new(0, JobSourceDto::with_id(JobSourceKind::Plugin, "p1"), id).with_id(id);
+    let mut lane = state(LaneSettings { per_plugin_limit: Some(2), ..settings() });
+    submit(&mut lane, plugin("a"));
+    submit(&mut lane, plugin("b"));
+    assert_eq!(lane.submit(plugin("c"), Instant::now(), 0).unwrap_err().reason, JobRejectReason::SourceLimit);
+    submit(&mut lane, request("ui", &[]));
+    submit(&mut lane, request("ui-2", &[]));
+
+    let mut strict = state(LaneSettings { per_plugin_limit: Some(3), per_source_limit: Some(1), ..settings() });
+    submit(&mut strict, plugin("a"));
+    assert_eq!(strict.submit(plugin("b"), Instant::now(), 0).unwrap_err().reason, JobRejectReason::SourceLimit);
+
+    let mut open = state(LaneSettings { per_plugin_limit: None, ..settings() });
+    for id in ["a", "b", "c", "d"] {
+        submit(&mut open, plugin(id));
+    }
+}
+
+#[tokio::test]
+async fn refreshed_resources_apply_to_waiting_jobs_and_can_unblock_them() {
+    let mut lane = state(LaneSettings { max_parallel: 2, ..settings() });
+    submit(&mut lane, request("running", &["target:1"]));
+    assert_eq!(started(&mut lane), ["running"]);
+    // `moved` was queued while target:1 was its target; after a reload it updates target:2.
+    submit(
+        &mut lane,
+        JobRequest::new(2, api(), "moved").with_id("moved").with_resources(JobResources::keys(["target:1"])),
+    );
+    assert_eq!(started(&mut lane).len(), 0);
+    let effects = lane.refresh_resources(|payload| JobResources::keys([format!("target:{payload}")]));
+    assert!(effects.wake);
+    assert_eq!(lane.snapshot().queued[0].resources, ["target:2"]);
+    assert_eq!(started(&mut lane), ["moved"]);
+    assert_eq!(lane.snapshot().running[0].resources, ["target:1"], "running jobs keep what they hold");
+}
+
+#[tokio::test]
 async fn parallel_slots_run_disjoint_jobs_together() {
     let mut lane = state(LaneSettings { max_parallel: 2, ..settings() });
     submit(&mut lane, request("a", &["target:1"]));

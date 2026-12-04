@@ -101,6 +101,7 @@ pub async fn update_app_state_sources(
     };
     app_state.playlist_updates.forced_targets.store(targets);
     let updates = app_state.set_sources(sources)?;
+    app_state.playlist_updates.queue.sources_changed();
     let known = app_state.known_input_names();
     let known: Vec<&str> = known.iter().map(AsRef::as_ref).collect();
     if let Err(err) = app_state.publish_maintenance(app_state.maintenance.retain_known(&known).await) {
