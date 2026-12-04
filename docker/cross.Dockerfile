@@ -34,6 +34,7 @@ COPY backend/curation/Cargo.toml ./backend/curation/
 COPY backend/dvr/Cargo.toml ./backend/dvr/
 COPY backend/hls/Cargo.toml ./backend/hls/
 COPY backend/iptv/Cargo.toml ./backend/iptv/
+COPY backend/jobs/Cargo.toml ./backend/jobs/
 COPY backend/library/Cargo.toml ./backend/library/
 COPY backend/media-server/Cargo.toml ./backend/media-server/
 COPY backend/metadata/Cargo.toml ./backend/metadata/
@@ -53,7 +54,7 @@ RUN mkdir -p frontend/src backend/app/src/tools tools/tuliprox-testkit/src && \
     printf 'fn main() {}\n' > backend/app/src/tools/flags_builder.rs && \
     printf '\n' > tools/tuliprox-testkit/src/lib.rs && \
     printf 'fn main() {}\n' > tools/tuliprox-testkit/src/main.rs && \
-    for crate in auth btree config-loader core curation dvr hls iptv library media-server metadata messaging mpegts parser plugins processing repository scripting session; do \
+    for crate in auth btree config-loader core curation dvr hls iptv jobs library media-server metadata messaging mpegts parser plugins processing repository scripting session; do \
       mkdir -p "backend/${crate}/src"; \
       printf '\n' > "backend/${crate}/src/lib.rs"; \
     done && \

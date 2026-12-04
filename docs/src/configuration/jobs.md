@@ -4,19 +4,19 @@ Long-running background work goes through a job queue. Each kind of work has
 its own **lane**: a queue with its own size, parallel limit, history and
 metrics.
 
-| Lane                  | Work                                  | Read / change permission         |
-|:----------------------|:--------------------------------------|:---------------------------------|
-| `playlist_update`     | Playlist updates                      | `playlist.read` / `playlist.write` |
-| `library_scan`        | Local library scans                   | `library.read` / `library.write` |
-| `geoip_update`        | GeoIP database downloads              | `system.read` / `system.write`   |
-| `imdb_ratings_update` | IMDb ratings downloads                | `system.read` / `system.write`   |
-| `plugin_task`         | Plugin task runs                      | `system.read` / `system.write`   |
+| Lane                  | Work                     | Read / change permission           |
+| :-------------------- | :----------------------- | :--------------------------------- |
+| `playlist_update`     | Playlist updates         | `playlist.read` / `playlist.write` |
+| `library_scan`        | Local library scans      | `library.read` / `library.write`   |
+| `geoip_update`        | GeoIP database downloads | `system.read` / `system.write`     |
+| `imdb_ratings_update` | IMDb ratings downloads   | `system.read` / `system.write`     |
+| `plugin_task`         | Plugin task runs         | `system.read` / `system.write`     |
 
 Every playlist update goes through `playlist_update`, whoever starts it:
 
 | Source             | Started by                                                    | Default priority |
-|:-------------------|:--------------------------------------------------------------|:-----------------|
-| `api`              | The Web UI or `POST /api/v1/playlist/update`                   | high             |
+| :----------------- | :------------------------------------------------------------ | :--------------- |
+| `api`              | The Web UI or `POST /api/v1/playlist/update`                  | high             |
 | `mcp`              | An MCP client                                                 | high             |
 | `media_server`     | A media-server input refresh                                  | high             |
 | `failover`         | Applying failover group changes                               | high             |
@@ -50,15 +50,15 @@ jobs:
     max_parallel: 4       # the one lane whose default is not 1
 ```
 
-| Key                | Type | Default | Range     | Description |
-|:-------------------|:-----|:--------|:----------|:------------|
-| `queue_size`       | Int  | `16`    | 1 – 1024  | How many jobs may wait. A request beyond that is refused with `409`. |
-| `history_size`     | Int  | `30`    | 0 – 1000  | Finished jobs kept in memory for the history view and the API. |
-| `max_parallel`     | Int  | `1`     | 1 – 16    | How many jobs may run at the same time. Jobs that touch the same target or input never run together, whatever this is set to. |
-| `pending_ttl_secs` | Int  | `0`     | ≥ 0       | A job that waits longer than this is dropped and recorded as `expired`. `0` keeps it until it runs. |
-| `per_source_limit` | Int  | `0`     | ≤ `queue_size` | How many waiting jobs one source (one plugin, one user, one schedule) may hold. A request beyond that is refused with `429`. `0` is no limit. |
+| Key                | Type | Default | Range          | Description                                                                                                                                                                |
+| :----------------- | :--- | :------ | :------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `queue_size`       | Int  | `16`    | 1 – 1024       | How many jobs may wait. A request beyond that is refused with `409`.                                                                                                       |
+| `history_size`     | Int  | `30`    | 0 – 1000       | Finished jobs kept in memory for the history view and the API.                                                                                                             |
+| `max_parallel`     | Int  | `1`     | 1 – 16         | How many jobs may run at the same time. Jobs that touch the same target or input never run together, whatever this is set to.                                              |
+| `pending_ttl_secs` | Int  | `0`     | ≥ 0            | A job that waits longer than this is dropped and recorded as `expired`. `0` keeps it until it runs.                                                                        |
+| `per_source_limit` | Int  | `0`     | ≤ `queue_size` | How many waiting jobs one source (one plugin, one user, one schedule) may hold. A request beyond that is refused with `429`. `0` is no limit.                              |
 | `per_plugin_limit` | Int  | `4`     | ≤ `queue_size` | How many waiting jobs one plugin may hold when it queues work through `host-v1-3::enqueue-job`. `0` is no plugin-specific limit; a lower `per_source_limit` still applies. |
-| `persist_pending`  | Bool | `false` | –         | Save waiting jobs to `<storage_dir>/jobs/<lane>.json` and queue them again at startup. |
+| `persist_pending`  | Bool | `false` | –              | Save waiting jobs to `<storage_dir>/jobs/<lane>.json` and queue them again at startup.                                                                                     |
 
 The block can also be edited in the Web UI under **Config → Jobs**. Changes
 apply at once: raising `max_parallel` starts waiting jobs straight away, and
@@ -147,14 +147,14 @@ lane then needs the lane's read permission and cancelling or reordering its
 write permission (see the table above). A lane you may not read answers `404`
 and is left out of `GET /jobs`.
 
-| Method   | Path                          | Answer |
-|:---------|:------------------------------|:-------|
-| `GET`    | `/jobs`                       | Every lane you may read: settings, queued and running jobs, history, metrics. |
-| `GET`    | `/jobs/metrics`               | Only the metrics of each lane. |
-| `GET`    | `/jobs/{lane}`                | One lane. `404` for an unknown lane. |
-| `GET`    | `/jobs/{lane}/{id}`           | One job, waiting, running or in the history. |
-| `DELETE` | `/jobs/{lane}/{id}`           | Cancel. A waiting job comes back `cancelled`; a running one comes back with `cancel_requested: true` and finishes later. `409` if it already finished or cannot be stopped while running. |
-| `POST`   | `/jobs/{lane}/{id}/promote`   | Move a waiting job to the front. `409` if it is not waiting. |
+| Method   | Path                        | Answer                                                                                                                                                                                    |
+| :------- | :-------------------------- | :---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `GET`    | `/jobs`                     | Every lane you may read: settings, queued and running jobs, history, metrics.                                                                                                             |
+| `GET`    | `/jobs/metrics`             | Only the metrics of each lane.                                                                                                                                                            |
+| `GET`    | `/jobs/{lane}`              | One lane. `404` for an unknown lane.                                                                                                                                                      |
+| `GET`    | `/jobs/{lane}/{id}`         | One job, waiting, running or in the history.                                                                                                                                              |
+| `DELETE` | `/jobs/{lane}/{id}`         | Cancel. A waiting job comes back `cancelled`; a running one comes back with `cancel_requested: true` and finishes later. `409` if it already finished or cannot be stopped while running. |
+| `POST`   | `/jobs/{lane}/{id}/promote` | Move a waiting job to the front. `409` if it is not waiting.                                                                                                                              |
 
 `POST /api/v1/playlist/update` answers `202` with the run id, which is also the
 job id. When the queue refuses a request, the body is:
