@@ -36,7 +36,7 @@ const HEADER_PREFIX: char = '#';
 /// double quotes with inner quotes doubled (RFC 4180), so passwords and URLs may contain `;` or `"`.
 /// Line breaks are not supported in batch CSV values and are written as-is, as before.
 fn push_csv_field(content: &mut String, field: &str) {
-    if field.contains(CSV_SEPARATOR) || field.contains('"') {
+    if field.contains(CSV_SEPARATOR) || field.contains('"') || field.starts_with(HEADER_PREFIX) {
         content.push('"');
         for ch in field.chars() {
             if ch == '"' {
@@ -1067,6 +1067,14 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
     use std::{io::Cursor, path::PathBuf, sync::Arc};
     use tuliprox_core::utils::file_reader;
+
+    #[test]
+    fn field_starting_with_the_comment_prefix_is_quoted_and_survives_a_reload() {
+        let mut row = String::new();
+        super::push_csv_field(&mut row, "#acct");
+        assert_eq!(row, "\"#acct\"");
+        assert_eq!(super::split_csv_line(&row), vec!["#acct".to_string()]);
+    }
 
     #[test]
     fn split_csv_line_keeps_quoted_separators_and_unescapes_quotes() {

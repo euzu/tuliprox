@@ -837,6 +837,10 @@ impl ProviderLineupManager {
         credentials_changed || (reenabled && !self.has_pending_health(name))
     }
 
+    fn pool_strategy_of(input: &ConfigInput) -> ProviderPoolStrategy {
+        input.options.as_ref().map_or_else(ProviderPoolStrategy::default, |o| o.pool_strategy)
+    }
+
     fn inputs_differ(a: &ConfigInput, b: &ConfigInput) -> bool {
         if a.account_disabled != b.account_disabled
             || a.enabled != b.enabled
@@ -848,6 +852,7 @@ impl ProviderLineupManager {
             || a.url != b.url
             || a.exp_date != b.exp_date
             || a.stalker != b.stalker
+            || Self::pool_strategy_of(a) != Self::pool_strategy_of(b)
         {
             return true;
         }
@@ -1674,6 +1679,17 @@ mod tests {
             _ => panic!("expected the alias while the root is cooling down"),
         }
         lineup.for_each_account_named("provider_root", &|account| account.clear_transient_failures());
+    }
+
+    #[test]
+    fn changing_only_the_pool_strategy_counts_as_a_changed_input() {
+        let a = create_config_input(1, &"root".intern(), 0, 5);
+        let mut b = a.clone();
+        b.options = Some(tuliprox_core::model::ConfigInputOptions {
+            pool_strategy: shared::model::ProviderPoolStrategy::LeastConnections,
+            ..tuliprox_core::model::ConfigInputOptions::defaults().clone()
+        });
+        assert!(ProviderLineupManager::inputs_differ(&a, &b));
     }
 
     #[test]

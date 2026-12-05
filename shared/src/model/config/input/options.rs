@@ -271,6 +271,7 @@ impl ConfigInputOptionsDto {
             && !self.skip_vod
             && !self.skip_series
             && self.update_quality.is_empty()
+            && self.pool_strategy == ProviderPoolStrategy::default()
             && self.xtream_live_stream_use_prefix
             && !self.xtream_live_stream_without_extension
             && !self.disable_hls_streaming
@@ -358,5 +359,18 @@ impl Prepare for ConfigInputOptionsDto {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod pool_strategy_tests {
+    use super::*;
+
+    #[test]
+    fn a_non_default_pool_strategy_makes_options_non_empty() {
+        let mut options = ConfigInputOptionsDto::default();
+        assert!(options.is_empty());
+        options.pool_strategy = ProviderPoolStrategy::EarliestExpiryFirst;
+        assert!(!options.is_empty());
     }
 }
