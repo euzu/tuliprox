@@ -129,6 +129,7 @@ mod tests {
                 ConfigSource { inputs: vec!["provider-a".intern()], targets: vec![target(10, "news")] },
                 ConfigSource { inputs: vec!["overlay".intern()], targets: vec![target(11, "sports")] },
                 ConfigSource { inputs: vec!["solo".intern()], targets: vec![target(12, "kids")] },
+                ConfigSource { inputs: vec!["provider-b".intern()], targets: vec![target(13, "movies")] },
             ],
             ..SourcesConfig::default()
         }
@@ -158,12 +159,13 @@ mod tests {
     #[test]
     fn every_target_holds_everything_and_resolved_ids_narrow_the_inputs() {
         // Three targets, four inputs (the overlay's provider among them), one group.
-        assert_eq!(keys(UpdateSelection::Named(None)).len(), 8);
+        assert_eq!(keys(UpdateSelection::Named(None)).len(), 9);
         let targets = ProcessTargets { enabled: true, inputs: vec![3], targets: vec![12], target_names: Vec::new() };
         assert_eq!(keys(UpdateSelection::Targets(&targets)), ["input:solo", "target:kids"]);
     }
 
-    /// Two runs may start together exactly when their keys are disjoint; the lane applies that rule.
+    /// Two runs may start together when their keys are disjoint. The lane applies that rule;
+    /// `app_state::playlist_update_control` tests start real jobs through the lane.
     fn run_together(a: &[&str], b: &[&str]) -> bool {
         let keys = |names: &[&str]| {
             keys(UpdateSelection::Named(Some(&names.iter().map(|n| (*n).to_string()).collect::<Vec<_>>())))
@@ -185,11 +187,17 @@ mod tests {
     }
 
     #[test]
-    fn updates_sharing_a_target_or_a_staged_provider_never_run_together() {
+    fn updates_sharing_a_target_never_run_together() {
         assert!(!run_together(&["news"], &["news"]));
-        // The overlay writes into provider-b, so a run reading provider-b directly conflicts with it.
-        let sources = sources();
-        let overlay = playlist_update_resources(&sources, UpdateSelection::Named(Some(&["sports".to_string()])));
-        assert!(overlay.contains("input:provider-b"));
+    }
+
+    #[test]
+    fn an_update_of_a_staged_overlay_conflicts_with_one_reading_its_provider() {
+        // `sports` reads only the overlay, which writes into provider-b; `movies` reads provider-b itself.
+        let overlay = playlist_update_resources(&sources(), UpdateSelection::Named(Some(&["sports".to_string()])));
+        let reader = playlist_update_resources(&sources(), UpdateSelection::Named(Some(&["movies".to_string()])));
+        let shared: Vec<_> = overlay.intersection(&reader).map(String::as_str).collect();
+        assert!(shared.contains(&"input:provider-b"), "the staged provider itself is the conflict: {shared:?}");
+        assert!(!run_together(&["sports"], &["movies"]));
     }
 }

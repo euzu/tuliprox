@@ -136,7 +136,8 @@ cancel-job: func(lane: string, id: string) -> result<_, string>;
 | `plugin_task` | `{"task": "<task id>"}` | Nothing: one of the plugin's own manifest `tasks` |
 
 The result is the job id. A request for the same work as a job that is still waiting is folded into
-that job and returns its id, so asking twice queues once. A `plugin_task` request follows the task's
+that job and returns its id, so asking twice queues once; for `geoip_update` and `imdb_ratings_update`
+a running download answers the request too. A `plugin_task` request follows the task's
 manifest `concurrency`: with `queue` one request waits behind a running run, with `skip` a request
 while the task waits or runs returns the id of that run.
 

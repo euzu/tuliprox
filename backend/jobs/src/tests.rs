@@ -94,6 +94,23 @@ async fn a_waiting_job_is_preferred_over_a_running_one_when_reusing() {
 }
 
 #[tokio::test]
+async fn a_request_that_skips_when_active_queues_nothing_while_a_job_holds_its_resource() {
+    let mut lane = state(settings());
+    let queue = |lane: &mut LaneState<u32>, summary: &str, keys: &[&str]| {
+        lane.submit_unless_active(request(summary, keys), Instant::now(), 0).unwrap().map(|(accepted, _)| accepted)
+    };
+    // Nothing holds the resource yet: it queues.
+    assert!(queue(&mut lane, "first", &["task:a"]).is_some());
+    // Waiting, then running: both skip.
+    assert!(queue(&mut lane, "while-waiting", &["task:a"]).is_none());
+    assert_eq!(started(&mut lane), ["first"]);
+    assert!(queue(&mut lane, "while-running", &["task:a"]).is_none());
+    // Another resource is not held.
+    assert!(queue(&mut lane, "other", &["task:b"]).is_some());
+    assert_eq!(lane.snapshot().queued.len(), 1);
+}
+
+#[tokio::test]
 async fn a_merge_raises_the_waiting_job_to_the_request_priority() {
     let mut lane = state(settings());
     submit(&mut lane, request("normal", &[]).with_priority(JobPriority::Normal));

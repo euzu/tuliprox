@@ -206,6 +206,28 @@ impl<P> LaneState<P> {
 
     fn persist_flag(&self) -> bool { self.settings.persist_pending }
 
+    /// Like [`Self::submit`], but `Ok(None)` and nothing queued when a waiting or running job
+    /// already holds a resource of the request. Checked and queued in one step, so no job
+    /// can appear between the check and the submit.
+    pub(crate) fn submit_unless_active(
+        &mut self,
+        request: JobRequest<P>,
+        now: Instant,
+        now_ms: i64,
+    ) -> Result<Option<(JobAccepted, Effects)>, JobRejection> {
+        let active = self
+            .waiting
+            .iter()
+            .map(|job| &job.info)
+            .chain(self.running.iter().map(|job| &job.info))
+            .any(|info| info.resources.conflicts_with(&request.resources));
+        if active && !self.closed {
+            self.metrics.submitted += 1;
+            return Ok(None);
+        }
+        self.submit(request, now, now_ms).map(Some)
+    }
+
     pub(crate) fn submit(
         &mut self,
         request: JobRequest<P>,

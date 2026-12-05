@@ -89,10 +89,11 @@ pub struct LibraryScanExecutor(AppStateBinding);
 impl JobExecutor for LibraryScanExecutor {
     type Payload = LibraryScanJob;
 
-    async fn run(&self, job: LibraryScanJob, _ctx: JobContext) -> JobOutcome {
+    async fn run(&self, job: LibraryScanJob, ctx: JobContext) -> JobOutcome {
         let Some(app_state) = self.0.app_state().await else {
             return JobOutcome::failed("The server is shutting down");
         };
+        ctx.report_progress(if job.force_rescan { "Rescanning the whole library" } else { "Scanning the library" });
         let (lib_config, metadata_update, storage_dir) = {
             let config = app_state.app_config.config.load();
             match config.library.as_ref() {
@@ -144,10 +145,11 @@ pub struct GeoIpUpdateExecutor(AppStateBinding);
 impl JobExecutor for GeoIpUpdateExecutor {
     type Payload = ();
 
-    async fn run(&self, (): (), _ctx: JobContext) -> JobOutcome {
+    async fn run(&self, (): (), ctx: JobContext) -> JobOutcome {
         let Some(app_state) = self.0.app_state().await else {
             return JobOutcome::failed("The server is shutting down");
         };
+        ctx.report_progress("Downloading the GeoIP database");
         match app_state.update_geoip_db().await {
             Ok(()) => JobOutcome::succeeded(),
             Err(error @ GeoIpUpdateError::Disabled) => failed(&error, "disabled"),
@@ -170,10 +172,11 @@ pub struct ImdbRatingsUpdateExecutor(AppStateBinding);
 impl JobExecutor for ImdbRatingsUpdateExecutor {
     type Payload = ();
 
-    async fn run(&self, (): (), _ctx: JobContext) -> JobOutcome {
+    async fn run(&self, (): (), ctx: JobContext) -> JobOutcome {
         let Some(app_state) = self.0.app_state().await else {
             return JobOutcome::failed("The server is shutting down");
         };
+        ctx.report_progress("Downloading the IMDb ratings");
         match app_state.update_imdb_ratings().await {
             Ok(rows) => JobOutcome::succeeded().with_result(serde_json::json!({ "rows": rows })),
             Err(error @ ImdbUpdateError::Disabled) => failed(&error, "disabled"),
@@ -256,6 +259,7 @@ impl JobExecutor for PluginTaskExecutor {
             }
             PluginTaskTrigger::Manual | PluginTaskTrigger::Requested => (TaskTrigger::Manual, None),
         };
+        ctx.report_progress(format!("Running {} / {}", job.plugin, job.task));
         // A task run ends when its guest call is dropped, the same way a registry reload ends it.
         let result = tokio::select! {
             result = run_plugin_task(&app_state, &job.plugin, &job.task, trigger, schedule) => result,
@@ -448,13 +452,7 @@ impl SystemJobs {
         };
         let resource = job.resource();
         let manual = job.trigger == PluginTaskTrigger::Manual;
-        if !manual && !queue_fires {
-            use tuliprox_jobs::LaneHandle;
-            let snapshot = lane.snapshot();
-            if snapshot.queued.iter().chain(&snapshot.running).any(|active| active.resources.contains(&resource)) {
-                return Ok(None);
-            }
-        }
+        let skip_if_active = !manual && !queue_fires;
         let summary = format!("{} / {}", job.plugin, job.task);
         let mut request = JobRequest::new(job, source, summary).with_resources(JobResources::keys([resource.clone()]));
         if manual {
@@ -462,7 +460,12 @@ impl SystemJobs {
         } else {
             request = request.with_dedupe_key(resource);
         }
-        lane.submit(request).map(Some)
+        if skip_if_active {
+            // Checked inside the lane's lock: a run queued meanwhile cannot slip past the check.
+            lane.submit_unless_active(request)
+        } else {
+            lane.submit(request).map(Some)
+        }
     }
 
     /// Resolves once the job with this id in the named lane finished.

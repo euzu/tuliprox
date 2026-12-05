@@ -456,6 +456,11 @@ async fn run_playlist_update_job(
             return JobOutcome::failed(reason);
         }
     };
+    ctx.report_progress(if targets.target_names.is_empty() {
+        "Updating all targets".to_string()
+    } else {
+        format!("Updating {}", targets.target_names.join(", "))
+    });
     let update_guard = app_state.playlist_updates.update_guard.clone();
     let permit = update_guard.acquire_playlist_lock().await;
     let client = app_state.http_clients.default.load().as_ref().clone();
@@ -641,3 +646,6 @@ mod resolve_tests {
         let _ = ScheduleTargets(None);
     }
 }
+
+#[cfg(test)]
+mod lane_tests;

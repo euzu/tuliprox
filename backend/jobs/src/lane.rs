@@ -155,6 +155,26 @@ impl<X: JobExecutor> JobLane<X> {
         }
     }
 
+    /// Queues a job unless a waiting or running job already holds one of its resources:
+    /// then nothing is queued and the answer is `Ok(None)`.
+    ///
+    /// The check and the queueing happen under one lock, so a job queued meanwhile
+    /// by someone else cannot slip in between.
+    pub fn submit_unless_active(&self, request: JobRequest<X::Payload>) -> Result<Option<JobAccepted>, JobRejection> {
+        let result = self.inner.state().submit_unless_active(request, Instant::now(), now_ms());
+        match result {
+            Ok(Some((accepted, effects))) => {
+                self.inner.apply(effects);
+                Ok(Some(accepted))
+            }
+            Ok(None) => Ok(None),
+            Err(rejection) => {
+                debug!("Lane {} refused a job: {}", self.inner.name, rejection.message());
+                Err(rejection)
+            }
+        }
+    }
+
     /// Recomputes the resources of every waiting job, for when what they depend
     /// on changed. A job whose set shrank may start at once.
     pub fn refresh_resources(&self, resources: impl Fn(&X::Payload) -> crate::JobResources) {
