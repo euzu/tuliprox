@@ -110,6 +110,16 @@ pub fn JobMetricsCards(props: &JobMetricsCardsProps) -> Html {
     };
 
     // Every lane's tile is on screen, so every lane's events matter.
+    // A 404 stops the polling; opening the page again tries once more, for a server that
+    // gained the job queue since.
+    {
+        let unavailable = unavailable.clone();
+        use_effect_with(props.active, move |&active| {
+            if active && *unavailable {
+                unavailable.set(false);
+            }
+        });
+    }
     use_job_refresh(None, can_read_any && props.active && !*unavailable, reload.clone());
 
     if !can_read_any || *unavailable {

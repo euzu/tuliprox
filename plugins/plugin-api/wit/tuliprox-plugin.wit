@@ -809,6 +809,9 @@ interface host-v1-3 {
   //   imdb_ratings_update  {}                          capability system_jobs
   //   plugin_task          {"task": "<own task id>"}   one of this plugin's own manifest tasks
   //
+  // An identical request is merged: into the waiting job with the same work, and for "geoip_update" and
+  // "imdb_ratings_update" also into the running one, whose id and result then answer it.
+  //
   // Errors: "forbidden", "unknown-lane:<lane>", "invalid-args:<reason>", "unknown-target:<name>",
   // "unknown-task:<id>", "queue-full", "source-limit" (this plugin already has the lane's per_plugin_limit
   // of jobs waiting, default 4, or its per_source_limit), "unavailable".
