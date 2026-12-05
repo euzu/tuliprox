@@ -1,4 +1,8 @@
-use crate::{metadata_sink::MetadataUpdateSink, parser::xmltv::TVGuide, processor::PlaylistProcessingContext};
+use crate::{
+    metadata_sink::MetadataUpdateSink,
+    parser::xmltv::TVGuide,
+    processor::{EpgDownload, PlaylistProcessingContext},
+};
 use log::{debug, warn};
 use shared::{
     concat_string,
@@ -116,7 +120,10 @@ async fn download_epg_file<E: EventSink + Clone + 'static, M: MetadataUpdateSink
 
     let cached_path = {
         let downloads = ctx.epg_downloads.lock().await;
-        downloads.get(&download_key).cloned()
+        downloads
+            .get(&download_key)
+            .filter(|download| download.reusable_by(&ctx.run_id))
+            .map(|download| download.path.clone())
     };
 
     if let Some(downloaded_path) = cached_path {
@@ -147,8 +154,11 @@ async fn download_epg_file<E: EventSink + Clone + 'static, M: MetadataUpdateSink
 
     {
         let mut downloads = ctx.epg_downloads.lock().await;
-        downloads.retain(|k, v| k == &download_key || v != &path);
-        downloads.insert(download_key, path.clone());
+        downloads.retain(|k, v| k == &download_key || v.path != path);
+        downloads.insert(
+            download_key,
+            EpgDownload { path: path.clone(), run_id: ctx.run_id.clone(), at: std::time::Instant::now() },
+        );
     }
     Ok(path)
 }
@@ -1314,5 +1324,22 @@ mod tests {
         assert_eq!(server.request_count(), 3, "Input C must trigger its own download");
         assert_eq!(bytes_c, body_a.as_bytes(), "Input C must receive content A");
         assert_ne!(bytes_c, body_b.as_bytes(), "Input C must never receive content B");
+    }
+
+    #[test]
+    fn a_download_is_shared_with_other_runs_only_while_it_is_recent() {
+        use crate::processor::EPG_DOWNLOAD_SHARE_WINDOW;
+        use shared::model::PlaylistUpdateRunId;
+        let download = |age: std::time::Duration| EpgDownload {
+            path: std::path::PathBuf::from("epg.xml"),
+            run_id: PlaylistUpdateRunId::from("first"),
+            at: std::time::Instant::now().checked_sub(age).expect("an instant in the past"),
+        };
+        let (own, other) = (PlaylistUpdateRunId::from("first"), PlaylistUpdateRunId::from("second"));
+        let fresh = download(std::time::Duration::ZERO);
+        assert!(fresh.reusable_by(&own) && fresh.reusable_by(&other), "a parallel run reuses the download");
+        let old = download(EPG_DOWNLOAD_SHARE_WINDOW + std::time::Duration::from_secs(1));
+        assert!(old.reusable_by(&own), "a run keeps its own download for its whole run");
+        assert!(!old.reusable_by(&other), "a later run fetches its own copy, never a stale one");
     }
 }

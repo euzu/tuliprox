@@ -125,6 +125,11 @@ phase:
    never refresh or write the same input at once;
 3. the target commit lock: two runs never publish the same target at once.
 
+Runs that read the same EPG URL also share its download: a run reuses a copy
+that another run fetched in the last two minutes, so parallel updates download
+it once. A later run fetches its own, and a run always keeps its own copy for
+its whole length.
+
 The queue knows the same resources - the targets a job updates, the inputs those
 targets read, and those inputs' sequential groups (`target:<name>`,
 `input:<name>`, `sequential_group:<id>`) - and does not start a job that would

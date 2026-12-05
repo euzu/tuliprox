@@ -293,6 +293,8 @@
     replacement or a scope. A cancelled update also stops while it is still setting up.
   - **Merged requests stay with every requester.** `requested_by` lists each source whose request a job answers; a
     plugin can follow such a job with `job-status`, but not cancel it while others wait on it.
+  - **Parallel updates share EPG downloads.** Runs that read the same EPG URL (same request method and headers)
+    download it once when they start within two minutes of each other, instead of once per run.
   - **`sequential_group` holds without `process_parallel` too.** Inputs sharing a group never refresh at the same
     time across concurrent updates either; a fully sequential update never contends for it.
   - **Queue behaviour.** Waiting jobs start by priority: people first (Web UI/API, MCP, media server, failover), then

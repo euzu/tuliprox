@@ -167,6 +167,38 @@ pub async fn create_test_app_state_with_system_jobs(config: Config) -> Arc<AppSt
     app_state
 }
 
+/// A test state whose playlist update lane really runs updates: `sources` are the configured
+/// sources, and the lane starts with the settings of `config.jobs.playlist_update`. Returns the
+/// lane's queue too, for tests that cancel or inspect jobs.
+pub async fn create_test_app_state_with_playlist_lane(
+    config: Config,
+    sources: SourcesConfig,
+) -> (Arc<AppState>, Arc<super::PlaylistUpdateQueue>) {
+    disable_temp_dir_override();
+    let app_config = test_app_config(config);
+    app_config.sources.store(Arc::new(sources));
+    let event_manager = Arc::new(EventManager::new());
+    let binding = super::AppStateBinding::default();
+    let forced_targets = Arc::new(ArcSwap::from_pointee(tuliprox_core::model::ProcessTargets {
+        enabled: false,
+        inputs: Vec::new(),
+        targets: Vec::new(),
+        target_names: Vec::new(),
+    }));
+    let queue =
+        Arc::new(super::start_playlist_update_lane(&app_config, &event_manager, &binding, &forced_targets).await);
+    let submit: Arc<dyn super::PlaylistUpdateSubmit> = queue.clone();
+    let app_state = build_test_app_state(
+        app_config,
+        event_manager,
+        PlaylistUpdateControl::new(forced_targets, submit),
+        super::AppPlugins::default(),
+        super::SystemJobs::unavailable(),
+    );
+    binding.bind(&app_state);
+    (app_state, queue)
+}
+
 fn create_test_app_state_with_playlist_updates(
     config: Config,
     playlist_updates: PlaylistUpdateControl,
