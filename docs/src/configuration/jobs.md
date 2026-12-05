@@ -127,8 +127,8 @@ phase:
 
 Runs that read the same EPG URL also share its download: a run reuses a copy
 that another run fetched in the last two minutes, so parallel updates download
-it once. A later run fetches its own, and a run always keeps its own copy for
-its whole length.
+it once. A later run fetches its own. Within one run, an EPG URL is downloaded
+at most once.
 
 The queue knows the same resources - the targets a job updates, the inputs those
 targets read, and those inputs' sequential groups (`target:<name>`,

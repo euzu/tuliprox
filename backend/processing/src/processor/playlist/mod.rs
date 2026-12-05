@@ -631,7 +631,7 @@ pub async fn exec_processing<
         playlist_state: playlist_state.clone(),
         processed_inputs: Arc::default(),
         input_completions: Arc::new(Mutex::new(HashMap::new())),
-        epg_downloads: process_wide_epg_downloads(),
+        epg_downloads: Arc::default(),
         disabled_headers,
         provider_manager,
         metadata_manager,
