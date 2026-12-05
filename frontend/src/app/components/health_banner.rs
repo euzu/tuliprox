@@ -171,8 +171,8 @@ fn build_provider_capacity_lookup(config_ctx: &Option<ConfigContext>) -> HashMap
                 if !input.enabled {
                     continue;
                 }
-                map.insert(input.name.clone(), input.max_connections);
-                for slot in input.account_slots().filter(|slot| !slot.is_root && slot.enabled) {
+                // An account-disabled root takes no streams, so it adds no capacity to the pool.
+                for slot in input.account_slots().filter(|slot| slot.enabled) {
                     map.insert(slot.name.clone(), slot.max_connections);
                 }
             }

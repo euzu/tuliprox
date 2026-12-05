@@ -309,6 +309,7 @@ async fn provider_stream_request(
                         status: StatusCode::BAD_GATEWAY,
                         provider_error_class: "unexpected_content_type",
                         serve_channel_unavailable: true,
+                        upstream_status: None,
                     });
                 }
                 let response = prepare_provider_stream_response_for_request(response, stream_options).await;
@@ -320,6 +321,7 @@ async fn provider_stream_request(
                             status: StatusCode::BAD_GATEWAY,
                             provider_error_class,
                             serve_channel_unavailable: true,
+                            upstream_status: None,
                         });
                     }
                 };
@@ -366,11 +368,13 @@ async fn provider_stream_request(
                         status,
                         provider_error_class: classify_provider_status_error(status),
                         serve_channel_unavailable: true,
+                        upstream_status: Some(status),
                     }),
                     _ => Err(ProviderStreamRequestFailure::Status {
                         status,
                         provider_error_class: classify_provider_status_error(status),
                         serve_channel_unavailable: false,
+                        upstream_status: Some(status),
                     }),
                 };
             }
@@ -384,11 +388,13 @@ async fn provider_stream_request(
                         status,
                         provider_error_class: classify_provider_status_error(status),
                         serve_channel_unavailable: true,
+                        upstream_status: Some(status),
                     }),
                     _ => Err(ProviderStreamRequestFailure::Status {
                         status,
                         provider_error_class: classify_provider_status_error(status),
                         serve_channel_unavailable: false,
+                        upstream_status: Some(status),
                     }),
                 };
             }
@@ -396,6 +402,7 @@ async fn provider_stream_request(
                 status,
                 provider_error_class: classify_provider_status_error(status),
                 serve_channel_unavailable: false,
+                upstream_status: Some(status),
             })
         }
         Err(err) => {
@@ -410,6 +417,8 @@ async fn provider_stream_request(
                 status: StatusCode::SERVICE_UNAVAILABLE,
                 provider_error_class: classify_provider_io_error(&err),
                 serve_channel_unavailable: true,
+                // Plain streams get no HTTP error response from the transport, only its message.
+                upstream_status: crate::utils::request::request_failed_status(&err.to_string()),
             })
         }
     }
@@ -488,6 +497,7 @@ pub(super) async fn get_provider_stream(
                         status: StatusCode::BAD_GATEWAY,
                         provider_error_class: "cancelled",
                         serve_channel_unavailable: false,
+                upstream_status: None,
                     });
                 }
                 res = request_future => res,
@@ -513,13 +523,15 @@ pub(super) async fn get_provider_stream(
                 if matches!(failure.status(), StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
                     request_provider_account_probe(ctx, stream_options);
                 }
-                if matches!(
-                    failure.status(),
-                    StatusCode::UNAUTHORIZED
-                        | StatusCode::FORBIDDEN
-                        | StatusCode::TOO_MANY_REQUESTS
-                        | StatusCode::BAD_GATEWAY
-                ) {
+                if failure.upstream_status().is_some_and(|status| {
+                    matches!(
+                        status,
+                        StatusCode::UNAUTHORIZED
+                            | StatusCode::FORBIDDEN
+                            | StatusCode::TOO_MANY_REQUESTS
+                            | StatusCode::BAD_GATEWAY
+                    )
+                }) {
                     report_transient_account_failure(ctx, stream_options);
                 }
                 if stream_options.flags.contains(ProviderStreamFactoryFlags::HlsResource)
@@ -589,6 +601,7 @@ pub(super) async fn get_provider_stream(
         status: StatusCode::SERVICE_UNAVAILABLE,
         provider_error_class: "service_unavailable",
         serve_channel_unavailable: true,
+        upstream_status: None,
     })
 }
 

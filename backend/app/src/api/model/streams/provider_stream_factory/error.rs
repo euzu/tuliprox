@@ -68,8 +68,17 @@ pub(super) fn should_reject_success_response_content_type(
 
 #[derive(Debug)]
 pub(super) enum ProviderStreamRequestFailure {
-    HlsStatus { status: StatusCode, headers: Vec<(String, String)> },
-    Status { status: StatusCode, provider_error_class: &'static str, serve_channel_unavailable: bool },
+    HlsStatus {
+        status: StatusCode,
+        headers: Vec<(String, String)>,
+    },
+    Status {
+        status: StatusCode,
+        provider_error_class: &'static str,
+        serve_channel_unavailable: bool,
+        /// The status the provider itself answered with, when the failure is a provider refusal rather than a local one.
+        upstream_status: Option<StatusCode>,
+    },
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -103,6 +112,15 @@ impl ProviderStreamRequestFailure {
     pub(super) fn status(&self) -> StatusCode {
         match self {
             Self::Status { status, .. } | Self::HlsStatus { status, .. } => *status,
+        }
+    }
+
+    /// The provider's own HTTP status for this failure; `None` for local failures (bad content type, response
+    /// preparation, cancellation) and transport errors, which must not count against the account.
+    pub(super) fn upstream_status(&self) -> Option<StatusCode> {
+        match self {
+            Self::Status { upstream_status, .. } => *upstream_status,
+            Self::HlsStatus { status, .. } => Some(*status),
         }
     }
 
