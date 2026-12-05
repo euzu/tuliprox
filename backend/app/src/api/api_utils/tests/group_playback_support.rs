@@ -1117,6 +1117,7 @@ impl GroupPlaybackEnvBuilder {
                         auth_mode: shared::model::StalkerAuthMode::Auto,
                         mag_preset: shared::model::StalkerMagPreset::GenericSafe,
                         endpoint_preference: shared::model::StalkerEndpointPreference::ServerLoad,
+                        explicit_presets: shared::model::StalkerExplicitPresetsDto::default(),
                         size_caps: None,
                         catalog_max_pages: None,
                         username: None,

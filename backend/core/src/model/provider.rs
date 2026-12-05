@@ -202,6 +202,33 @@ pub struct ProviderConfigConnection {
     pub pending_health: Option<ProviderAccountObservation>,
     /// Set after an authorization failure; the expiry worker checks the account within its own throttle.
     pub probe_requested: bool,
+    /// Consecutive stream-open failures that were not a status change (HTTP 401/403/429/502 at open).
+    pub transient_failures: u32,
+    /// While set and in the future, the account takes no new streams. Cleared by a successful stream open.
+    pub cooldown_until: Option<Instant>,
+}
+
+impl ProviderConfigConnection {
+    /// Cooldown after the first transient failure; doubled per further failure up to [`TRANSIENT_COOLDOWN_MAX`].
+    pub const TRANSIENT_COOLDOWN_BASE: std::time::Duration = std::time::Duration::from_secs(15);
+    pub const TRANSIENT_COOLDOWN_MAX: std::time::Duration = std::time::Duration::from_secs(300);
+
+    #[must_use]
+    pub fn is_in_cooldown(&self, now: Instant) -> bool { self.cooldown_until.is_some_and(|until| now < until) }
+
+    /// Records one transient failure and starts the next, longer cooldown.
+    pub fn record_transient_failure(&mut self, now: Instant) {
+        self.transient_failures = self.transient_failures.saturating_add(1);
+        let shift = self.transient_failures.saturating_sub(1).min(16);
+        let delay =
+            Self::TRANSIENT_COOLDOWN_BASE.saturating_mul(1_u32 << shift.min(31)).min(Self::TRANSIENT_COOLDOWN_MAX);
+        self.cooldown_until = Some(now + delay);
+    }
+
+    pub fn clear_transient_failures(&mut self) {
+        self.transient_failures = 0;
+        self.cooldown_until = None;
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -310,9 +337,22 @@ impl ProviderConfig {
 
     pub fn is_account_blocked(&self) -> bool { self.is_account_blocked_with_connection(&self.read_connection()) }
 
+    /// Puts this account into a growing cooldown after a stream open was refused for a transient reason.
+    pub fn report_transient_failure(&self) {
+        let mut guard = self.write_connection();
+        guard.record_transient_failure(Instant::now());
+    }
+
+    /// Ends any cooldown after a stream opened successfully on this account.
+    pub fn clear_transient_failures(&self) {
+        let mut guard = self.write_connection();
+        guard.clear_transient_failures();
+    }
+
     fn is_account_blocked_with_connection(&self, connection: &ProviderConfigConnection) -> bool {
         self.account_disabled
             || is_input_expired(self.exp_date)
+            || connection.is_in_cooldown(Instant::now())
             || connection
                 .health_status
                 .as_ref()
@@ -416,6 +456,10 @@ impl ProviderConfig {
 
     #[inline]
     pub fn is_unlimited(&self) -> bool { self.max_connections == 0 }
+
+    /// Whether the account itself can take streams: not disabled and not expired. Cooldowns and health
+    /// are transient and not part of this.
+    pub fn is_usable(&self) -> bool { !self.account_disabled && !is_input_expired(self.exp_date) }
 
     #[inline]
     pub fn exp_date(&self) -> Option<i64> { self.exp_date }
@@ -766,6 +810,31 @@ mod tests {
         assert!(provider.read_connection().grace_started_at.is_none());
         assert!(matches!(provider.try_allocate(true, 10), ProviderConfigAllocation::GracePeriod));
     }
+    #[test]
+    fn transient_failures_back_off_up_to_the_cap_and_clear() {
+        use std::time::Duration;
+        let mut conn = ProviderConfigConnection::default();
+        let now = Instant::now();
+
+        conn.record_transient_failure(now);
+        assert!(conn.is_in_cooldown(now + Duration::from_secs(14)));
+        assert!(!conn.is_in_cooldown(now + Duration::from_secs(15)));
+
+        conn.record_transient_failure(now);
+        assert!(conn.is_in_cooldown(now + Duration::from_secs(29)));
+        assert!(!conn.is_in_cooldown(now + Duration::from_secs(30)));
+
+        for _ in 0..20 {
+            conn.record_transient_failure(now);
+        }
+        assert!(conn.is_in_cooldown(now + Duration::from_secs(299)));
+        assert!(!conn.is_in_cooldown(now + Duration::from_secs(300)), "cooldown is capped at 300s");
+
+        conn.clear_transient_failures();
+        assert_eq!(conn.transient_failures, 0);
+        assert!(!conn.is_in_cooldown(now));
+    }
+
     #[test]
     fn unlimited_account_is_unavailable_when_banned() {
         let provider = build_test_config(0);

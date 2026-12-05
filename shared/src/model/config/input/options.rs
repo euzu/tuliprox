@@ -134,9 +134,29 @@ impl ContainerExtensionSamplingDto {
     }
 }
 
+/// How a multi-account input picks the next account for a new stream.
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderPoolStrategy {
+    /// Rotate through the accounts of each priority group.
+    #[default]
+    RoundRobin,
+    /// Prefer the account with the lowest share of its connection limit in use.
+    LeastConnections,
+    /// Prefer the account that expires soonest, so trial accounts drain first.
+    EarliestExpiryFirst,
+}
+
+impl ProviderPoolStrategy {
+    #[inline]
+    pub fn is_default(value: &ProviderPoolStrategy) -> bool { *value == Self::RoundRobin }
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct ConfigInputOptionsDto {
+    #[serde(default, skip_serializing_if = "ProviderPoolStrategy::is_default")]
+    pub pool_strategy: ProviderPoolStrategy,
     #[serde(default, alias = "xtream_skip_live", alias = "stalker_skip_live", skip_serializing_if = "is_false")]
     pub skip_live: bool,
     #[serde(default, alias = "xtream_skip_vod", alias = "stalker_skip_vod", skip_serializing_if = "is_false")]
@@ -212,6 +232,7 @@ pub struct ConfigInputOptionsDto {
 impl Default for ConfigInputOptionsDto {
     fn default() -> Self {
         ConfigInputOptionsDto {
+            pool_strategy: ProviderPoolStrategy::default(),
             skip_live: false,
             skip_vod: false,
             skip_series: false,
@@ -250,6 +271,7 @@ impl ConfigInputOptionsDto {
             && !self.skip_vod
             && !self.skip_series
             && self.update_quality.is_empty()
+            && self.pool_strategy == ProviderPoolStrategy::default()
             && self.xtream_live_stream_use_prefix
             && !self.xtream_live_stream_without_extension
             && !self.disable_hls_streaming
@@ -337,5 +359,18 @@ impl Prepare for ConfigInputOptionsDto {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod pool_strategy_tests {
+    use super::*;
+
+    #[test]
+    fn a_non_default_pool_strategy_makes_options_non_empty() {
+        let mut options = ConfigInputOptionsDto::default();
+        assert!(options.is_empty());
+        options.pool_strategy = ProviderPoolStrategy::EarliestExpiryFirst;
+        assert!(!options.is_empty());
     }
 }

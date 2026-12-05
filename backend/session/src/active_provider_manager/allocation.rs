@@ -986,6 +986,16 @@ impl ActiveProviderManager {
 
     pub fn get_provider_connections_count(&self) -> usize { self.providers.active_connection_count() }
 
+    /// A stream open on the named account was refused for a transient reason; see the lineup manager.
+    pub fn report_provider_transient_failure(&self, provider_name: &str) {
+        self.providers.report_provider_transient_failure(provider_name);
+    }
+
+    /// A stream opened successfully on the named account; any cooldown on it ends.
+    pub fn report_provider_stream_success(&self, provider_name: &str) {
+        self.providers.report_provider_stream_success(provider_name);
+    }
+
     pub fn provider_capacities_for_input(&self, input_name: &Arc<str>) -> Vec<(Arc<str>, usize, usize)> {
         let mut result = Vec::new();
         for provider_name in self.providers.provider_names_for_input(input_name) {

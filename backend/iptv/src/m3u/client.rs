@@ -1,3 +1,4 @@
+use log::warn;
 use shared::{error::TuliproxError, model::PlaylistGroup};
 use std::sync::Arc;
 use tuliprox_core::{
@@ -51,14 +52,32 @@ async fn download_reader(
     explicit_source: Option<InputSource>,
 ) -> Result<request::DynReader, TuliproxError> {
     let storage_dir = &cfg.storage_dir;
-    let input_source: InputSource = match explicit_source {
-        Some(source) => source,
-        None => input
-            .playlist_account()
-            .ok_or_else(|| TuliproxError::ConfigInput(format!("No available provider account for {}", input.name)))?
-            .as_ref()
-            .into(),
-    };
     let persist_file_path = prepare_file_path(input.persist.as_deref(), storage_dir, "");
-    request::get_input_text_content_as_stream(app_config, client, &input_source, storage_dir, persist_file_path).await
+    if let Some(source) = explicit_source {
+        return request::get_input_text_content_as_stream(app_config, client, &source, storage_dir, persist_file_path)
+            .await;
+    }
+
+    // A failing account (blocked, rate limited, timed out) hands over to the next usable account of the input.
+    let mut last_err = None;
+    for account in input.playlist_accounts() {
+        let source: InputSource = account.as_ref().into();
+        match request::get_input_text_content_as_stream(
+            app_config,
+            client,
+            &source,
+            storage_dir,
+            persist_file_path.clone(),
+        )
+        .await
+        {
+            Ok(reader) => return Ok(reader),
+            Err(err) => {
+                warn!("M3U download failed on account '{}', trying next usable account: {err}", account.name);
+                last_err = Some(err);
+            }
+        }
+    }
+    Err(last_err
+        .unwrap_or_else(|| TuliproxError::ConfigInput(format!("No available provider account for {}", input.name))))
 }

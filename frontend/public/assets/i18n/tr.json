@@ -1447,6 +1447,7 @@
     "EDIT": "Edit",
     "EMPTY": "",
     "ENABLED": "Enabled",
+    "ACCOUNT_DISABLED": "Hesap devre dışı",
     "EPG": "Epg",
     "EPG_GROUPS": "Groups",
     "EDIT_EPG_SMART_MATCH": "Edit EPG Smart Match",

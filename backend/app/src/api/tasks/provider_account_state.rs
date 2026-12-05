@@ -132,25 +132,15 @@ fn resolve_account<'a>(
     batch: Option<&str>,
 ) -> Option<ResolvedAccount<'a>> {
     let input = find_owner(sources, &observation.name)?;
-    let account = if input.name == observation.name {
-        ResolvedAccount {
-            input,
-            url: &input.url,
-            username: input.username.as_deref(),
-            password: input.password.as_deref(),
-            exp_date: input.exp_date,
-            disabled: input.account_disabled,
-        }
-    } else {
-        let alias = input.aliases.iter().flatten().find(|alias| alias.name == observation.name)?;
-        ResolvedAccount {
-            input,
-            url: &alias.url,
-            username: alias.username.as_deref(),
-            password: alias.password.as_deref(),
-            exp_date: alias.exp_date,
-            disabled: !alias.enabled,
-        }
+    // `disabled` is the account's own flag, not the input's: a disabled input keeps recording its root as enabled.
+    let slot = input.account_slots().find(|slot| *slot.name == observation.name)?;
+    let account = ResolvedAccount {
+        input,
+        url: slot.url,
+        username: slot.username,
+        password: slot.password,
+        exp_date: slot.exp_date,
+        disabled: !slot.account_enabled,
     };
     let identity = shared::model::ProviderAccountIdentity::new(account.url, account.username, account.password);
     (input.t_batch_url.as_deref() == batch && identity == observation.identity).then_some(account)

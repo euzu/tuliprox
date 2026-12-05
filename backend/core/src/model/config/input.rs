@@ -12,8 +12,9 @@ use shared::{
         ClusterFlags, ConfigInputAliasDto, ConfigInputDto, ConfigInputOptionsDto, ConfigInputStagedDto,
         ContainerExtensionSamplingDto, EpgConfigDto, EpgSourceTypeDto, FlussonicHlsCatchup, InputFetchMethod,
         InputPersistence, InputType, MediaServerCatalogConfigDto, MediaServerInputConfigDto,
-        MediaServerLibrarySelector, PluginHook, PluginHost, ProviderAccountIdentity, StagedInputType, StalkerAuthMode,
-        StalkerDeviceProfileDto, StalkerEndpointPreference, StalkerInputConfigDto, StalkerMagPreset,
+        MediaServerLibrarySelector, PluginHook, PluginHost, ProviderAccountIdentity, ProviderPoolStrategy,
+        StagedInputType, StalkerAuthMode, StalkerDeviceProfileDto, StalkerEndpointPreference, StalkerInputConfigDto,
+        StalkerMagPreset,
     },
     utils::{
         get_credentials_from_url, get_credentials_from_url_str, is_non_blank_optional_string,
@@ -78,6 +79,8 @@ pub struct ConfigInputOptions {
     /// container extension. Runs in the background after a playlist update; see
     /// `ConfigInput::container_extension_sampling`.
     pub container_extension_sampling: ContainerExtensionSamplingDto,
+    /// Account choice for a multi-account input's new streams. See [`ProviderPoolStrategy`].
+    pub pool_strategy: ProviderPoolStrategy,
 }
 
 macros::from_impl!(ConfigInputOptions);
@@ -129,6 +132,7 @@ impl From<&ConfigInputOptionsDto> for ConfigInputOptions {
             probe_filter: dto.t_probe_filter.clone(),
             default_container_extension: dto.default_container_extension.clone(),
             container_extension_sampling: dto.container_extension_sampling,
+            pool_strategy: dto.pool_strategy,
         }
     }
 }
@@ -441,6 +445,8 @@ pub struct StalkerInputConfig {
     pub auth_mode: StalkerAuthMode,
     pub mag_preset: StalkerMagPreset,
     pub endpoint_preference: StalkerEndpointPreference,
+    /// Presets an alias set on purpose, so that an explicit default still overrides a non-default parent.
+    pub explicit_presets: shared::model::StalkerExplicitPresetsDto,
     pub size_caps: Option<StalkerSizeCaps>,
     pub catalog_max_pages: Option<u32>,
     /// Portal account username (from the input/alias `username` field).
@@ -455,11 +461,29 @@ impl StalkerInputConfig {
             (Some(parent), Some(alias)) => Some(parent.with_alias_overrides(alias)),
             (parent, alias) => alias.or(parent),
         };
+        // Enum fields are serde-defaulted, so an alias that does not set them carries the default.
+        // An alias value overrides the parent's choice when it is non-default or was set explicitly.
+        let explicit = alias.explicit_presets;
         Self {
             device,
-            auth_mode: alias.auth_mode,
-            mag_preset: alias.mag_preset,
-            endpoint_preference: alias.endpoint_preference,
+            auth_mode: if explicit.auth_mode || !StalkerAuthMode::is_default(&alias.auth_mode) {
+                alias.auth_mode
+            } else {
+                self.auth_mode
+            },
+            mag_preset: if explicit.mag_preset || !StalkerMagPreset::is_default(&alias.mag_preset) {
+                alias.mag_preset
+            } else {
+                self.mag_preset
+            },
+            endpoint_preference: if explicit.endpoint_preference
+                || !StalkerEndpointPreference::is_default(&alias.endpoint_preference)
+            {
+                alias.endpoint_preference
+            } else {
+                self.endpoint_preference
+            },
+            explicit_presets: self.explicit_presets,
             size_caps: alias.size_caps.or(self.size_caps),
             catalog_max_pages: alias.catalog_max_pages.or(self.catalog_max_pages),
             username: alias.username.or(self.username),
@@ -485,6 +509,7 @@ impl std::fmt::Debug for StalkerInputConfig {
             .field("auth_mode", &self.auth_mode)
             .field("mag_preset", &self.mag_preset)
             .field("endpoint_preference", &self.endpoint_preference)
+            .field("explicit_presets", &self.explicit_presets)
             .field("size_caps", &self.size_caps)
             .field("catalog_max_pages", &self.catalog_max_pages)
             .field("username", &self.username.as_ref().map(|_| "[redacted]"))
@@ -559,6 +584,7 @@ impl From<&StalkerInputConfigDto> for StalkerInputConfig {
             auth_mode: dto.auth_mode,
             mag_preset: dto.mag_preset,
             endpoint_preference: dto.endpoint_preference,
+            explicit_presets: dto.explicit_presets,
             size_caps: dto.size_caps.as_ref().map(|caps| StalkerSizeCaps {
                 create_link_kb: caps.create_link_kb,
                 ordered_list_mb: caps.ordered_list_mb,
@@ -1097,7 +1123,7 @@ impl ConfigInput {
             method: self.method,
             staged_type: self.staged_type,
             staged: None,
-            exp_date: None,
+            exp_date: alias.exp_date,
             t_batch_url: None,
             inline_batch: false,
             panel_api: self.panel_api.clone(),
@@ -1120,6 +1146,41 @@ impl ConfigInput {
         ProviderAccountIdentity::new(&self.url, self.username.as_deref(), self.password.as_deref())
     }
 
+    /// Every account of this input (root first, then aliases), with its effective enabled state.
+    pub fn account_slots(&self) -> impl Iterator<Item = shared::model::InputAccountSlotDto<'_>> {
+        let input_enabled = self.enabled;
+        let root_account_enabled = !self.account_disabled;
+        let root = shared::model::InputAccountSlotDto {
+            id: self.id,
+            name: &self.name,
+            url: &self.url,
+            username: self.username.as_deref(),
+            password: self.password.as_deref(),
+            priority: self.priority,
+            max_connections: self.max_connections,
+            exp_date: self.exp_date,
+            account_enabled: root_account_enabled,
+            input_enabled,
+            enabled: input_enabled && root_account_enabled,
+            is_root: true,
+        };
+        let aliases = self.aliases.iter().flatten().map(move |alias| shared::model::InputAccountSlotDto {
+            id: alias.id,
+            name: &alias.name,
+            url: &alias.url,
+            username: alias.username.as_deref(),
+            password: alias.password.as_deref(),
+            priority: alias.priority,
+            max_connections: alias.max_connections,
+            exp_date: alias.exp_date,
+            account_enabled: alias.enabled,
+            input_enabled,
+            enabled: input_enabled && alias.enabled,
+            is_root: false,
+        });
+        std::iter::once(root).chain(aliases)
+    }
+
     /// Account used for playlist downloads: the root, or the first usable alias
     /// when the root is excluded or expired.
     pub fn playlist_account(&self) -> Option<Cow<'_, ConfigInput>> { self.playlist_accounts().next() }
@@ -1127,14 +1188,15 @@ impl ConfigInput {
     /// Accounts usable for playlist downloads, in the order they are tried: the root unless it is excluded or
     /// expired, then every enabled alias that has not expired.
     pub fn playlist_accounts(&self) -> impl Iterator<Item = Cow<'_, ConfigInput>> {
-        let root = (!self.account_disabled && !is_input_expired(self.exp_date)).then_some(Cow::Borrowed(self));
-        let aliases = self
-            .aliases
-            .iter()
-            .flatten()
-            .filter(|alias| alias.enabled && !is_input_expired(alias.exp_date))
-            .map(|alias| Cow::Owned(self.as_input(alias)));
-        root.into_iter().chain(aliases)
+        self.account_slots().filter(|slot| slot.account_enabled && !is_input_expired(slot.exp_date)).filter_map(
+            |slot| {
+                if slot.is_root {
+                    Some(Cow::Borrowed(self))
+                } else {
+                    self.alias_by_name(slot.name).map(|alias| Cow::Owned(self.as_input(alias)))
+                }
+            },
+        )
     }
 
     /// The alias with the given name, enabled or not.
@@ -2017,6 +2079,43 @@ mod tests {
     }
 
     #[test]
+    fn alias_input_keeps_its_own_expiry_and_slots_list_root_first() {
+        let alias = ConfigInputAlias {
+            id: 7,
+            name: "alias".into(),
+            url: "http://alias.example.com/playlist.m3u".to_string(),
+            username: Some("u".to_string()),
+            password: Some("p".to_string()),
+            priority: 3,
+            max_connections: 2,
+            exp_date: Some(4_102_444_800),
+            enabled: true,
+            stalker: None,
+        };
+        let input = ConfigInput {
+            id: 1,
+            name: "root".into(),
+            input_type: InputType::M3u,
+            url: "http://example.com/playlist.m3u".to_string(),
+            enabled: true,
+            exp_date: Some(1),
+            aliases: Some(vec![alias.clone()]),
+            ..Default::default()
+        };
+
+        let as_alias = input.as_input(&alias);
+        assert_eq!(as_alias.exp_date, Some(4_102_444_800), "alias expiry must not be dropped");
+        assert!(!as_alias.account_disabled);
+
+        let slots: Vec<_> = input.account_slots().collect();
+        assert_eq!(slots.len(), 2);
+        assert!(slots[0].is_root);
+        assert_eq!(slots[1].name.as_ref(), "alias");
+        assert!(!slots[1].is_root && slots[1].enabled);
+        assert_eq!(slots[1].exp_date, Some(4_102_444_800));
+    }
+
+    #[test]
     fn playlist_account_falls_back_to_first_usable_alias() {
         let alias = |id, name: &str, enabled| ConfigInputAlias {
             id,
@@ -2045,6 +2144,33 @@ mod tests {
         input.account_disabled = true;
         input.aliases = Some(vec![alias(1, "disabled", false)]);
         assert!(input.playlist_account().is_none());
+    }
+
+    #[test]
+    fn playlist_accounts_follow_each_account_flag_not_the_input_flag() {
+        let alias = ConfigInputAlias {
+            id: 2,
+            name: "alias".into(),
+            url: "http://alias.example.com/playlist.m3u".to_string(),
+            username: None,
+            password: None,
+            priority: 0,
+            max_connections: 0,
+            exp_date: None,
+            enabled: true,
+            stalker: None,
+        };
+        let input = ConfigInput {
+            name: "root".into(),
+            input_type: InputType::M3u,
+            url: "http://example.com/playlist.m3u".to_string(),
+            enabled: false,
+            aliases: Some(vec![alias]),
+            ..Default::default()
+        };
+        // Pinned behavior: a disabled input does not hide its own accounts from playlist downloads.
+        let names: Vec<_> = input.playlist_accounts().map(|account| account.name.to_string()).collect();
+        assert_eq!(names, vec!["root", "alias"]);
     }
 
     #[test]
@@ -2288,6 +2414,69 @@ mod tests {
         let err = input.prepare(&[]).expect_err("prepare must reject root credentials for batch:// xtream-batch URL");
         assert!(err.to_string().contains("with batch:// URL should not define username or password"), "Error: {err}");
         assert!(err.to_string().contains("xtream_batch_root_creds_not_allowed"), "Error: {err}");
+    }
+
+    #[test]
+    fn stalker_alias_explicit_default_preset_overrides_a_non_default_parent() {
+        let parent = ConfigInput {
+            input_type: InputType::StalkerBatch,
+            stalker: Some(StalkerInputConfig { mag_preset: StalkerMagPreset::MinistraModern, ..Default::default() }),
+            ..Default::default()
+        };
+        let alias = ConfigInputAlias {
+            id: 1,
+            name: "alias".into(),
+            url: "http://portal.example".to_string(),
+            username: Some("user".to_string()),
+            password: Some("password".to_string()),
+            priority: 0,
+            max_connections: 1,
+            exp_date: None,
+            enabled: true,
+            stalker: Some(StalkerInputConfig {
+                mag_preset: StalkerMagPreset::default(),
+                explicit_presets: shared::model::StalkerExplicitPresetsDto { mag_preset: true, ..Default::default() },
+                ..Default::default()
+            }),
+        };
+        let stalker = parent.as_input(&alias).stalker.expect("stalker config");
+        assert_eq!(stalker.mag_preset, StalkerMagPreset::default(), "explicit default wins over the parent");
+    }
+
+    #[test]
+    fn stalker_alias_with_only_a_device_keeps_parent_presets() {
+        let parent = ConfigInput {
+            input_type: InputType::StalkerBatch,
+            stalker: Some(StalkerInputConfig {
+                auth_mode: StalkerAuthMode::MacOnly,
+                mag_preset: StalkerMagPreset::MinistraModern,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let alias = ConfigInputAlias {
+            id: 1,
+            name: "alias".into(),
+            url: "http://portal.example".to_string(),
+            username: Some("user".to_string()),
+            password: Some("password".to_string()),
+            priority: 0,
+            max_connections: 1,
+            exp_date: None,
+            enabled: true,
+            stalker: Some(StalkerInputConfig {
+                device: Some(StalkerDeviceProfile {
+                    mac_address: Some("00:1A:79:00:00:01".to_string()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+        };
+
+        let stalker = parent.as_input(&alias).stalker.expect("stalker config");
+        assert_eq!(stalker.auth_mode, StalkerAuthMode::MacOnly, "alias left auth_mode at default");
+        assert_eq!(stalker.mag_preset, StalkerMagPreset::MinistraModern, "alias left mag_preset at default");
+        assert_eq!(stalker.device.and_then(|d| d.mac_address), Some("00:1A:79:00:00:01".to_string()));
     }
 
     #[test]
