@@ -162,4 +162,34 @@ mod tests {
         let targets = ProcessTargets { enabled: true, inputs: vec![3], targets: vec![12], target_names: Vec::new() };
         assert_eq!(keys(UpdateSelection::Targets(&targets)), ["input:solo", "target:kids"]);
     }
+
+    /// Two runs may start together exactly when their keys are disjoint; the lane applies that rule.
+    fn run_together(a: &[&str], b: &[&str]) -> bool {
+        let keys = |names: &[&str]| {
+            keys(UpdateSelection::Named(Some(&names.iter().map(|n| (*n).to_string()).collect::<Vec<_>>())))
+        };
+        let (a, b) = (keys(a), keys(b));
+        a.iter().all(|key| !b.contains(key))
+    }
+
+    #[test]
+    fn updates_of_disjoint_inputs_may_run_in_parallel() {
+        // `news` reads provider-a (group 7); `kids` reads `solo`, which is in no group.
+        assert!(run_together(&["news"], &["kids"]));
+    }
+
+    #[test]
+    fn updates_of_inputs_in_one_sequential_group_never_run_together() {
+        // `sports` reads only the overlay, but its provider-b shares group 7 with news's provider-a.
+        assert!(!run_together(&["news"], &["sports"]));
+    }
+
+    #[test]
+    fn updates_sharing_a_target_or_a_staged_provider_never_run_together() {
+        assert!(!run_together(&["news"], &["news"]));
+        // The overlay writes into provider-b, so a run reading provider-b directly conflicts with it.
+        let sources = sources();
+        let overlay = playlist_update_resources(&sources, UpdateSelection::Named(Some(&["sports".to_string()])));
+        assert!(overlay.contains("input:provider-b"));
+    }
 }

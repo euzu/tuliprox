@@ -135,6 +135,16 @@ pub fn JobQueuePanel(props: &JobQueuePanelProps) -> Html {
         })
     };
 
+    // A 404 stops the polling; opening the page again tries once more, for a server that
+    // gained the job queue since.
+    {
+        let unavailable = unavailable.clone();
+        use_effect_with(props.active, move |&active| {
+            if active && *unavailable {
+                unavailable.set(false);
+            }
+        });
+    }
     use_job_refresh(Some(lane_name), can_read && props.active && !*unavailable, reload.clone());
     let has_live_jobs = lane.as_ref().is_some_and(|lane| !lane.queued.is_empty() || !lane.running.is_empty());
     let now = use_ticking_now_ms(has_live_jobs);

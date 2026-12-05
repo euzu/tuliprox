@@ -75,38 +75,25 @@ pub fn media_server_api_register_with_permissions(
 }
 
 #[derive(Debug)]
-struct ApiError {
-    status: StatusCode,
-    error: String,
-    detail: Option<String>,
-    provider: Option<&'static str>,
-    /// A complete answer to send as is, instead of building one from the fields above.
-    rejected: Option<Box<Response>>,
+enum ApiError {
+    /// An error answer built from these fields.
+    Fields { status: StatusCode, error: String, detail: Option<String>, provider: Option<&'static str> },
+    /// The queue refused the work: a `JobRejectedDto` body and `Retry-After`, as the REST
+    /// playlist endpoints answer.
+    Rejected(ManualUpdateEnqueueError),
 }
 
 impl ApiError {
-    /// The queue refused the work: a `JobRejectedDto` body and `Retry-After`, as the REST
-    /// playlist endpoints answer.
-    fn rejected(error: ManualUpdateEnqueueError) -> Self {
-        Self {
-            status: StatusCode::CONFLICT,
-            error: String::new(),
-            detail: None,
-            provider: None,
-            rejected: Some(Box::new(error.into_response())),
-        }
+    fn fields(status: StatusCode, error: impl Into<String>) -> Self {
+        Self::Fields { status, error: error.into(), detail: None, provider: None }
     }
 
-    fn bad_request(error: impl Into<String>) -> Self {
-        Self { status: StatusCode::BAD_REQUEST, error: error.into(), detail: None, provider: None, rejected: None }
-    }
+    fn bad_request(error: impl Into<String>) -> Self { Self::fields(StatusCode::BAD_REQUEST, error) }
 
-    fn not_found(error: impl Into<String>) -> Self {
-        Self { status: StatusCode::NOT_FOUND, error: error.into(), detail: None, provider: None, rejected: None }
-    }
+    fn not_found(error: impl Into<String>) -> Self { Self::fields(StatusCode::NOT_FOUND, error) }
 
     fn timeout(input: &str) -> Self {
-        Self {
+        Self::Fields {
             status: StatusCode::GATEWAY_TIMEOUT,
             error: "media_server_timeout".to_string(),
             detail: Some(format!(
@@ -114,47 +101,45 @@ impl ApiError {
                 MEDIA_SERVER_CLIENT_TIMEOUT.as_secs()
             )),
             provider: None,
-            rejected: None,
         }
     }
 
     /// A failed client call, with the stable error kind and the redacted detail
     /// the media-server layer already produced.
     fn media_server(err: &MediaServerError) -> Self {
-        Self {
+        Self::Fields {
             status: StatusCode::BAD_GATEWAY,
             error: media_server_error_code(err.kind).to_string(),
             detail: err.detail_text().map(str::to_string),
             provider: err.provider,
-            rejected: None,
         }
     }
 
     /// A client that cannot even be built from the input configuration.
     fn config(err: &MediaServerError) -> Self {
-        Self {
+        Self::Fields {
             status: StatusCode::BAD_REQUEST,
             error: "media_server_config".to_string(),
             detail: err.detail_text().map(str::to_string),
             provider: err.provider,
-            rejected: None,
         }
     }
 }
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        if let Some(response) = self.rejected {
-            return *response;
-        }
-        let mut body = json!({ "error": self.error });
-        if let Some(detail) = self.detail {
+        let (status, error, detail, provider) = match self {
+            Self::Rejected(rejected) => return rejected.into_response(),
+            Self::Fields { status, error, detail, provider } => (status, error, detail, provider),
+        };
+        let mut body = json!({ "error": error });
+        if let Some(detail) = detail {
             body["detail"] = Value::from(detail);
         }
-        if let Some(provider) = self.provider {
+        if let Some(provider) = provider {
             body["provider"] = Value::from(provider);
         }
-        (self.status, Json(body)).into_response()
+        (status, Json(body)).into_response()
     }
 }
 
@@ -336,7 +321,7 @@ fn run_refresh(
         Ok(run_id) => Ok(run_id),
         Err(rejected) => {
             debug!("Media-server refresh not queued: {rejected:?}");
-            Err(ApiError::rejected(rejected))
+            Err(ApiError::Rejected(rejected))
         }
     }
 }
