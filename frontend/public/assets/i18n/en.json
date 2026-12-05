@@ -581,6 +581,15 @@
       "URL_IPV4": "Dedicated URL to fetch the current public IPv4 address (e.g. https://ipinfo.io/ip).",
       "URL_IPV6": "Dedicated URL to fetch the current public IPv6 address."
     },
+    "JOB_LANE_CONFIG": {
+      "QUEUE_SIZE": "How many jobs may wait in this lane at once (1–1024, default 16). A request beyond that is refused as \"queue full\" until a slot frees up.",
+      "HISTORY_SIZE": "How many finished jobs are kept for the history list and the status endpoint (0–1000, default 30).",
+      "MAX_PARALLEL": "How many jobs of this lane may run at the same time (1–16, default 1; 4 for plugin tasks). Playlist updates that share a target or an input still run one at a time; values above 1 run updates of unrelated targets concurrently, which needs more memory, CPU and provider connections. The library scan, GeoIP and IMDb lanes always run one job at a time, whatever the value. In the plugin task lane, different tasks run side by side, but one task never runs twice at once.",
+      "PENDING_TTL_SECS": "Drops a waiting job that has not started after this many seconds. 0 keeps it until it runs.",
+      "PER_SOURCE_LIMIT": "How many waiting jobs one source (a plugin, a user, a schedule) may have at once, so a single busy source cannot fill the queue. 0 means no limit; the value must not exceed the queue size.",
+      "PER_PLUGIN_LIMIT": "How many waiting jobs one plugin may have at once when it queues work itself. 0 means no plugin-specific limit; the per-source limit, when lower, still applies. Must not exceed the queue size.",
+      "PERSIST_PENDING": "Saves waiting jobs to disk so they are queued again after a restart. A playlist update whose sources changed meanwhile is resolved again by target name when it starts; one that pinned an input action, a contents replacement or a scope fails instead."
+    },
     "LIBRARY_CONFIG": {
       "ENABLED": "Globally enables or disables the local media library feature.",
       "FORMATS": "List of metadata formats to write (e.g. 'nfo' for Kodi-compatible sidecars).",
@@ -2465,6 +2474,8 @@
     "FAILOVER_GROUPS_MATCH_BY": "Match by",
     "FAILOVER_GROUPS_ALLOW_PROVIDER_GRACE": "Allow provider grace",
     "FAILOVER_GROUPS_CONFIG": "Failover groups",
+    "JOBS_CONFIG": "Jobs",
+    "JOBS": "Jobs",
     "FAILOVER_GROUPS_GLOBAL": "Global",
     "FAILOVER_GROUPS_MATCH_AS_ASCII": "Compare as ASCII",
     "FAILOVER_GROUPS_STRIP_REGEX": "Remove from name (regex)",
@@ -3029,6 +3040,7 @@
       "INPUT_BUSY": "Another update is already running or queued. {action} for {input} was not started.",
       "INPUT_DISABLED": "This input is disabled in configuration and cannot be updated.",
       "INPUT_FAILED": "{action} for {input} could not be started.",
+      "INPUT_REJECTED": "{action} for {input} was not started.",
       "LIBRARY_DESCRIPTION": "Rescan the local library and rebuild the selected targets with all required input data.",
       "LIBRARY_CATALOG": "Library catalog",
       "LIBRARY_MOVIES": "Movies",
@@ -3419,5 +3431,128 @@
     "too_many_groups": "Too many groups in order list",
     "empty_group_name": "Group name cannot be empty",
     "duplicate_group_name": "Duplicate group name"
+  },
+  "JOBS": {
+    "LANE": {
+      "PLAYLIST_UPDATE": "Playlist updates",
+      "LIBRARY_SCAN": "Library scans",
+      "GEOIP_UPDATE": "GeoIP updates",
+      "IMDB_RATINGS_UPDATE": "IMDb ratings updates",
+      "PLUGIN_TASK": "Plugin tasks"
+    },
+    "CONFIG": {
+      "QUEUE_SIZE": "Queue size",
+      "HISTORY_SIZE": "History size",
+      "MAX_PARALLEL": "Max parallel jobs",
+      "PENDING_TTL_SECS": "Pending expiry (seconds)",
+      "PER_SOURCE_LIMIT": "Per-source limit",
+      "PER_PLUGIN_LIMIT": "Per-plugin limit",
+      "PERSIST_PENDING": "Keep pending jobs across restarts",
+      "NEVER": "Never",
+      "NO_LIMIT": "No limit",
+      "MAX_PARALLEL_INFO": "Jobs that share a target or an input always run one at a time. A value above 1 lets playlist updates of unrelated targets run concurrently.",
+      "SERIAL_LANE_INFO": "This lane always runs one job at a time: all its jobs work on the same database, so Max parallel jobs has no effect here.",
+      "PLUGIN_TASK_LANE_INFO": "Different plugin tasks run side by side, up to Max parallel jobs; one task never runs twice at once.",
+      "PARALLEL_MODE_OFF_INFO": "Parallel mode (process_parallel in the main settings) is off, so playlist updates run one at a time and this value has no effect. Turn parallel mode on to run updates of unrelated targets side by side.",
+      "ZERO_VALUES_INFO": "0 turns the pending expiry and the per-source limit off."
+    },
+    "QUEUE": {
+      "COUNTS": "{queued} / {queue_size} queued, {running} / {max_parallel} running",
+      "RUNNING": "Running",
+      "QUEUED": "Waiting",
+      "HISTORY": "History ({count})",
+      "EMPTY_RUNNING": "Nothing is running.",
+      "EMPTY_QUEUED": "No jobs are waiting.",
+      "EMPTY_HISTORY": "No finished jobs yet.",
+      "CANCEL": "Cancel",
+      "MOVE_TO_FRONT": "Move to front",
+      "STOPPING": "Stopping…",
+      "NOT_CANCELLABLE": "Runs to completion",
+      "SOURCE": "Source",
+      "STARTED": "Started",
+      "ELAPSED": "Elapsed",
+      "WAITED": "Waiting for",
+      "EXPIRES_IN": "Expires in",
+      "MERGED": "+{count} merged",
+      "QUEUED_AT": "Queued",
+      "FINISHED": "Finished",
+      "WAIT": "Wait",
+      "RUN": "Run",
+      "LOAD_FAILED": "The job queue could not be loaded.",
+      "CANCEL_RUNNING_CONFIRM": "Stop the running job \"{summary}\"?",
+      "CANCEL_REQUESTED": "Stop requested. The job ends shortly.",
+      "CANCELLED": "Job cancelled.",
+      "PROMOTED": "Job moved to the front of the queue.",
+      "JOB_GONE": "The job no longer exists.",
+      "JOB_MOVED_ON": "The job has already moved on; the queue was refreshed.",
+      "ACTION_FAILED": "The action failed: {error}"
+    },
+    "STATE": {
+      "QUEUED": "Queued",
+      "RUNNING": "Running",
+      "SUCCEEDED": "Succeeded",
+      "PARTIAL": "Partial",
+      "FAILED": "Failed",
+      "CANCELLED": "Cancelled",
+      "EXPIRED": "Expired"
+    },
+    "RESULT": {
+      "LIBRARY_SCAN": "{scanned} files scanned: {added} added, {updated} updated, {removed} removed",
+      "LIBRARY_SCAN_ERRORS": "{errors} errors",
+      "IMDB_ROWS": "{rows} ratings loaded",
+      "SKIPPED_REASON": "Skipped: {reason}",
+      "ERROR_KIND": {
+        "DISABLED": "The feature is turned off.",
+        "DOWNLOAD_FAILED": "The download failed.",
+        "ALREADY_RUNNING": "Another update was already running.",
+        "SCAN_FAILED": "The scan failed.",
+        "SKIPPED": "The job was skipped.",
+        "UNKNOWN": "The plugin or task does not exist, or plugins are off.",
+        "FAILED": "The job failed."
+      }
+    },
+    "PRIORITY": {
+      "LOW": "Low",
+      "NORMAL": "Normal",
+      "HIGH": "High"
+    },
+    "SOURCE": {
+      "API": "Web UI / API",
+      "MCP": "MCP",
+      "MEDIA_SERVER": "Media server",
+      "FAILOVER": "Failover",
+      "PLUGIN": "Plugin",
+      "SCHEDULE": "Schedule",
+      "BOOT": "Startup",
+      "METADATA_TRIGGER": "Metadata update",
+      "SYSTEM": "System"
+    },
+    "REJECTED": {
+      "QUEUE_FULL": "Queue full ({queued}/{queue_size}).",
+      "SOURCE_LIMIT": "This source already has its maximum of waiting jobs ({queued}/{queue_size} queued).",
+      "CLOSED": "The job queue is shutting down.",
+      "RETRY_IN": "Retry in ~{secs} s."
+    },
+    "METRICS": {
+      "HEADLINE": "{queued} waiting · {running} running",
+      "QUEUED": "Waiting",
+      "RUNNING": "Running",
+      "WITH_PEAK": "{now} (peak {peak})",
+      "SUCCESS_RATE": "Success rate",
+      "WAIT": "Wait",
+      "RUN": "Run",
+      "AVG_P95": "avg {avg} · p95 {p95}",
+      "ACCEPTED": "Accepted",
+      "MERGED": "Merged",
+      "REJECTED": "Rejected",
+      "REJECTED_DETAIL": "{total} (full {full} · source limit {source})",
+      "EXPIRED": "Expired",
+      "CANCELLED": "Cancelled",
+      "LAST_SUCCESS": "Last success",
+      "LOAD_FAILED": "The job metrics could not be loaded."
+    },
+    "VIEW": {
+      "NO_LANES": "This account may not see any job queue."
+    }
   }
 }

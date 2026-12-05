@@ -5229,6 +5229,7 @@ dependencies = [
  "tuliprox-dvr",
  "tuliprox-hls",
  "tuliprox-iptv",
+ "tuliprox-jobs",
  "tuliprox-library",
  "tuliprox-media-server",
  "tuliprox-messaging",
@@ -5468,6 +5469,20 @@ dependencies = [
  "tuliprox-parser",
  "tuliprox-repository",
  "url",
+]
+
+[[package]]
+name = "tuliprox-jobs"
+version = "3.3.221"
+dependencies = [
+ "fastrand 2.5.0",
+ "log",
+ "serde",
+ "serde_json",
+ "shared",
+ "tempfile",
+ "tokio",
+ "tokio-util",
 ]
 
 [[package]]

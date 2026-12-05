@@ -1,20 +1,21 @@
 use crate::{
     api::{
-        model::AppState,
-        tasks::{run_plugin_task, spawn_library_scan, LibraryScanTaskOptions, TaskTrigger},
+        model::{
+            job_error_kind, AppState, LibraryScanJob, PlaylistUpdateJob, PluginTaskJob, PluginTaskTrigger,
+            ScheduleTargets, SystemJobs,
+        },
+        tasks::plugin_task_queues_fires,
     },
-    model::{AppConfig, ProcessTargets, ScheduleConfig},
-    processing::{
-        geoip::GeoIpUpdateError,
-        imdb::ImdbUpdateError,
-        processor::{exec_processing, ProcessingRun},
-    },
+    model::ScheduleConfig,
     utils::exit,
 };
 use chrono::{DateTime, Local, TimeZone};
 use cron::Schedule;
 use shared::{
-    model::{EventMessage, ScheduleTaskType, ScheduledTaskFailure},
+    model::{
+        EventMessage, JobSourceDto, JobSourceKind, JobState, ScheduleTaskType, ScheduledTaskFailure,
+        JOB_LANE_GEOIP_UPDATE, JOB_LANE_IMDB_RATINGS_UPDATE,
+    },
     utils::{interner_gc, interner_len},
 };
 use std::{
@@ -22,7 +23,6 @@ use std::{
     sync::Arc,
     time::{Duration, Instant, SystemTime},
 };
-use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 pub fn datetime_to_instant<Z: TimeZone>(datetime: DateTime<Z>) -> Instant {
@@ -45,7 +45,7 @@ pub fn next_schedule_run<Z: TimeZone>(schedule: &Schedule, now: &DateTime<Z>) ->
     schedule.after(now).find(|next| next > now)
 }
 
-pub fn exec_scheduler(client: &reqwest::Client, app_state: &Arc<AppState>, cancel: &CancellationToken) {
+pub fn exec_scheduler(app_state: &Arc<AppState>, cancel: &CancellationToken) {
     let cfg = &app_state.app_config;
     let config = cfg.config.load();
     let schedules: Vec<ScheduleConfig> =
@@ -81,37 +81,16 @@ pub fn exec_scheduler(client: &reqwest::Client, app_state: &Arc<AppState>, cance
         // re-resolve against current sources at each execution.
         let schedule_target_names: Option<Vec<String>> = schedule.targets.clone();
         let app_state_clone = Arc::clone(app_state);
-        let http_client = client.clone();
         let cancel_token = cancel.clone();
         let plugin_task = schedule.plugin.clone().zip(schedule.task.clone());
 
         match task_type {
             ScheduleTaskType::PlaylistUpdate => {
-                // Bounded channel with capacity 1: if an update is already pending or
-                // running and the scheduler fires again, the extra signal is dropped
-                // (deduplicated).  This prevents redundant runs from piling up when
-                // updates are slow or blocked waiting for the playlist lock.
-                let (tx, rx) = mpsc::channel::<()>(1);
-
-                // Cron trigger: fires at scheduled times and notifies the worker.
-                let trigger_cancel = cancel_token.clone();
+                // Each fire queues one job. A fire while this schedule's previous
+                // job still waits folds into it, so slow updates never pile up.
                 tokio::spawn(async move {
-                    start_playlist_trigger(expression.as_str(), trigger_cancel, tx).await;
-                });
-
-                // Worker: processes triggers one at a time, blocking on the playlist
-                // lock when another update is active.  Cancels cleanly on shutdown.
-                let worker_client = http_client;
-                let worker_state = app_state_clone;
-                tokio::spawn(async move {
-                    Box::pin(run_playlist_update_worker(
-                        worker_client,
-                        worker_state,
-                        schedule_target_names,
-                        rx,
-                        cancel_token,
-                    ))
-                    .await;
+                    start_playlist_trigger(expression.as_str(), cancel_token, &app_state_clone, schedule_target_names)
+                        .await;
                 });
             }
             ScheduleTaskType::LibraryScan
@@ -119,130 +98,60 @@ pub fn exec_scheduler(client: &reqwest::Client, app_state: &Arc<AppState>, cance
             | ScheduleTaskType::ImdbRatingsUpdate
             | ScheduleTaskType::PluginTask => {
                 tokio::spawn(async move {
-                    start_scheduler(
-                        http_client,
-                        expression.as_str(),
-                        task_type,
-                        plugin_task,
-                        app_state_clone,
-                        cancel_token,
-                    )
-                    .await;
+                    start_scheduler(expression.as_str(), task_type, plugin_task, app_state_clone, cancel_token).await;
                 });
             }
         }
     }
 }
 
-/// Cron trigger for playlist updates.  Fires at each scheduled time and sends a
-/// unit signal to the worker via a bounded channel.  If the channel is already
-/// full (one update is pending), `try_send` silently drops the signal —
-/// deduplication at zero cost.
-async fn start_playlist_trigger(expression: &str, cancel: CancellationToken, tx: mpsc::Sender<()>) {
+/// Cron trigger for playlist updates: queues one job per fire.
+///
+/// The job names the schedule's targets and resolves them against the sources
+/// current when it starts, so a hot reload while it waits is picked up. A fire
+/// while the previous one still waits is folded into it by the queue.
+async fn start_playlist_trigger(
+    expression: &str,
+    cancel: CancellationToken,
+    app_state: &Arc<AppState>,
+    schedule_target_names: Option<Vec<String>>,
+) {
     match Schedule::from_str(expression) {
-        Ok(schedule) => {
-            loop {
-                if let Some(datetime) = next_schedule_run(&schedule, &Local::now()) {
-                    tokio::select! {
-                        biased;
-                        () = cancel.cancelled() => break,
-                        () = tokio::time::sleep_until(tokio::time::Instant::from(datetime_to_instant(datetime))) => {
-                            // If the channel is full, there is already one pending run queued.
-                            // This fire is covered by that pending run; drop it.
-                            let _ = tx.try_send(());
-                        }
+        Ok(schedule) => loop {
+            if let Some(datetime) = next_schedule_run(&schedule, &Local::now()) {
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => break,
+                    () = tokio::time::sleep_until(tokio::time::Instant::from(datetime_to_instant(datetime))) => {
+                        queue_scheduled_playlist_update(app_state, expression, schedule_target_names.clone());
                     }
                 }
             }
-        }
+        },
         Err(err) => exit!("Failed to start scheduler: {err}"),
     }
 }
 
-/// Worker for playlist updates.  Waits for trigger signals from the cron trigger
-/// and runs updates one at a time.  Blocks on `acquire_playlist_lock` while
-/// another update source (manual trigger, metadata update, another schedule) holds
-/// the lock — the worker resumes automatically once the lock is released.
-async fn run_playlist_update_worker(
-    client: reqwest::Client,
-    app_state: Arc<AppState>,
-    schedule_target_names: Option<Vec<String>>,
-    mut rx: mpsc::Receiver<()>,
-    cancel: CancellationToken,
-) {
-    loop {
-        tokio::select! {
-            biased;
-            () = cancel.cancelled() => break,
-            msg = rx.recv() => {
-                if msg.is_none() {
-                    break; // Sender dropped (scheduler task exited)
-                }
-                run_playlist_update_inner(&client, &app_state, schedule_target_names.as_ref()).await;
-                if !drain_pending_playlist_triggers(&mut rx) {
-                    break;
-                }
-            }
+fn queue_scheduled_playlist_update(app_state: &Arc<AppState>, expression: &str, targets: Option<Vec<String>>) {
+    let mut job = PlaylistUpdateJob::new(Arc::clone(&app_state.playlist_updates.forced_targets.load()));
+    job.resolve_on_start = Some(ScheduleTargets(targets));
+    let source = JobSourceDto::with_id(JobSourceKind::Schedule, expression);
+    match app_state.playlist_updates.queue.submit(source, job) {
+        Ok(accepted) if accepted.merged => {
+            log::debug!("Scheduled playlist update ({expression}) folded into waiting job {}", accepted.id);
+        }
+        Ok(_) => {}
+        Err(rejection) => {
+            log::warn!("Scheduled playlist update ({expression}) was not queued: {}", rejection.message());
+            let _ = app_state.event_manager.send_event(EventMessage::ScheduledTaskFailed(
+                ScheduledTaskFailure::new(ScheduleTaskType::PlaylistUpdate, rejection.message())
+                    .with_schedule(expression.to_string()),
+            ));
         }
     }
-}
-
-pub fn drain_pending_playlist_triggers(rx: &mut mpsc::Receiver<()>) -> bool {
-    loop {
-        match rx.try_recv() {
-            Ok(()) => {
-                log::debug!("Scheduled playlist update coalesced with an already-completed update");
-            }
-            Err(mpsc::error::TryRecvError::Empty) => return true,
-            Err(mpsc::error::TryRecvError::Disconnected) => return false,
-        }
-    }
-}
-
-async fn run_playlist_update_inner(
-    client: &reqwest::Client,
-    app_state: &Arc<AppState>,
-    schedule_target_names: Option<&Vec<String>>,
-) {
-    let Some(permit) = app_state.playlist_updates.update_guard.acquire_playlist_lock().await else {
-        return;
-    };
-    // Re-resolve targets from the CURRENT sources and forced_targets each time,
-    // so that input/target ID changes from hot-reloads are picked up.
-    let targets = get_process_targets(
-        &app_state.app_config,
-        &app_state.playlist_updates.forced_targets.load(),
-        schedule_target_names,
-    );
-    exec_processing(
-        ProcessingRun::new(
-            client.clone(),
-            Arc::clone(&app_state.app_config),
-            targets,
-            Arc::clone(&app_state.event_manager),
-        )
-        .with_bootstrap({
-            let state = Arc::clone(app_state);
-            move || {
-                let state = Arc::clone(&state);
-                async move { crate::api::sync_panel_api_exp_dates(&state).await }
-            }
-        })
-        .with_playlist_state(app_state.playlists.clone())
-        .with_update_guard(app_state.playlist_updates.update_guard.clone())
-        .with_disabled_headers(app_state.get_disabled_headers())
-        .with_provider_manager(Arc::clone(&app_state.active_provider))
-        .with_maintenance(Arc::clone(&app_state.maintenance))
-        .with_metadata_manager(Arc::clone(&app_state.metadata_manager))
-        .with_plugins(crate::api::model::share_plugins(&app_state.plugins))
-        .with_override_status(app_state.override_status_store())
-        .with_acquired_permit(permit),
-    )
-    .await;
 }
 
 async fn start_scheduler(
-    client: reqwest::Client,
     expression: &str,
     task_type: ScheduleTaskType,
     plugin_task: Option<(String, String)>,
@@ -259,7 +168,7 @@ async fn start_scheduler(
                     match task_type {
                         ScheduleTaskType::PlaylistUpdate => unreachable!("handled by channel-based path"),
                         ScheduleTaskType::LibraryScan => {
-                            run_library_scan(&client, &app_state);
+                            run_library_scan(&app_state, expression);
                         }
                         ScheduleTaskType::GeoIpUpdate => {
                             run_geoip_update(&app_state, expression);
@@ -296,111 +205,93 @@ fn parse_schedule(expression: &str, task_type: ScheduleTaskType) -> Option<Sched
     }
 }
 
-fn run_library_scan(client: &reqwest::Client, app_state: &Arc<AppState>) {
-    let config = app_state.app_config.config.load();
-    if let Some(lib_config) = config.library.as_ref() {
-        if lib_config.enabled {
-            if let Some(permit) = app_state.playlist_updates.update_guard.try_library() {
-                let event_manager = Arc::clone(&app_state.event_manager);
-                spawn_library_scan(
-                    event_manager,
-                    lib_config.clone(),
-                    config.metadata_update.clone(),
-                    client.clone(),
-                    LibraryScanTaskOptions {
-                        force_rescan: false,
-                        message_prefix: "Scheduled ",
-                        storage_dir: config.storage_dir.clone(),
-                    },
-                    permit,
-                );
-            }
-        }
+fn run_library_scan(app_state: &Arc<AppState>, schedule: &str) {
+    if !app_state.app_config.config.load().library.as_ref().is_some_and(|library| library.enabled) {
+        return;
+    }
+    let job = LibraryScanJob { force_rescan: false, message_prefix: "Scheduled ".to_string() };
+    // The scan reports its own outcome as a `LibraryScanProgress` event.
+    if let Err(rejection) = app_state.system_jobs.submit_library_scan(schedule_source(schedule), job) {
+        log::warn!("Scheduled library scan ({schedule}) was not queued: {}", rejection.message());
     }
 }
 
-/// Spawned, not awaited: a task can run for minutes, and the cron loop must
-/// keep its next fire (the task's own `concurrency` policy decides what a
-/// fire during a run does).
-fn run_scheduled_plugin_task(app_state: &Arc<AppState>, plugin: &str, task: &str, at: i64, schedule: &str) {
+fn schedule_source(schedule: &str) -> JobSourceDto { JobSourceDto::with_id(JobSourceKind::Schedule, schedule) }
+
+/// Queues a maintenance job and reports a failed run as `ScheduledTaskFailed`.
+///
+/// Spawned, so the cron loop keeps its next fire while the job waits or runs.
+fn run_scheduled_maintenance_job(
+    app_state: &Arc<AppState>,
+    schedule: &str,
+    task: ScheduleTaskType,
+    lane: &'static str,
+    submit: impl FnOnce(&SystemJobs, JobSourceDto) -> Result<tuliprox_jobs::JobAccepted, tuliprox_jobs::JobRejection>,
+) {
+    let accepted = match submit(&app_state.system_jobs, schedule_source(schedule)) {
+        Ok(accepted) => accepted,
+        Err(rejection) => {
+            log::warn!("Scheduled {lane} ({schedule}) was not queued: {}", rejection.message());
+            return;
+        }
+    };
+    let completion = app_state.system_jobs.completion(lane, &accepted.id);
     let app_state = Arc::clone(app_state);
-    let (plugin, task, schedule) = (plugin.to_string(), task.to_string(), schedule.to_string());
+    let schedule = schedule.to_string();
     tokio::spawn(async move {
-        let _ = run_plugin_task(&app_state, &plugin, &task, TaskTrigger::Scheduled { at }, Some(&schedule)).await;
+        let Some(job) = completion.await else {
+            return;
+        };
+        // A disabled feature or a run already in progress is not a failure:
+        // the task found nothing to do, which is what the config asked for.
+        let quiet = matches!(job_error_kind(&job), Some("disabled" | "already_running"));
+        if matches!(job.state, JobState::Failed) && !quiet {
+            let error = job.error.unwrap_or_else(|| "The job failed".to_string());
+            log::error!("Scheduled {lane} failed: {error}");
+            let _ = app_state.event_manager.send_event(EventMessage::ScheduledTaskFailed(
+                ScheduledTaskFailure::new(task, error).with_schedule(schedule),
+            ));
+        }
     });
+}
+
+/// Queues the fire as a `plugin_task` job. The task's manifest `concurrency`
+/// decides what a fire while it still waits or runs does; the job itself
+/// publishes `scheduled_task.failed` for a failed run.
+fn run_scheduled_plugin_task(app_state: &Arc<AppState>, plugin: &str, task: &str, at: i64, schedule: &str) {
+    let job = PluginTaskJob {
+        plugin: plugin.to_string(),
+        task: task.to_string(),
+        trigger: PluginTaskTrigger::Scheduled { at, schedule: schedule.to_string() },
+    };
+    let queue_fires = plugin_task_queues_fires(app_state, plugin, task);
+    match app_state.system_jobs.submit_plugin_task(schedule_source(schedule), job, queue_fires) {
+        Ok(Some(_)) => {}
+        Ok(None) => log::info!("[plugin:{plugin}] task `{task}` skipped: the previous run is still going"),
+        Err(rejection) => {
+            log::warn!("[plugin:{plugin}] task `{task}` ({schedule}) was not queued: {}", rejection.message());
+        }
+    }
 }
 
 fn run_geoip_update(app_state: &Arc<AppState>, schedule: &str) {
-    let app_state = Arc::clone(app_state);
-    let schedule = schedule.to_string();
-    tokio::spawn(async move {
-        if let Err(err) = app_state.update_geoip_db().await {
-            // `Disabled` is not a failure - the task ran and found nothing to
-            // do, which is what the config asked for.
-            if !matches!(err, GeoIpUpdateError::Disabled) {
-                log::error!("Scheduled GeoIp update failed: {err}");
-                // The playlist update and the library scan both report their
-                // own outcomes. This one had no terminal event of its own, so
-                // an operator running on a stale database never found out.
-                let _ = app_state.event_manager.send_event(EventMessage::ScheduledTaskFailed(
-                    ScheduledTaskFailure::new(ScheduleTaskType::GeoIpUpdate, err.to_string()).with_schedule(schedule),
-                ));
-            }
-        }
-    });
+    run_scheduled_maintenance_job(
+        app_state,
+        schedule,
+        ScheduleTaskType::GeoIpUpdate,
+        JOB_LANE_GEOIP_UPDATE,
+        SystemJobs::submit_geoip_update,
+    );
 }
 
 fn run_imdb_ratings_update(app_state: &Arc<AppState>, schedule: &str) {
-    let app_state = Arc::clone(app_state);
-    let schedule = schedule.to_string();
-    tokio::spawn(async move {
-        if let Err(err) = app_state.update_imdb_ratings().await {
-            // `Disabled` and `AlreadyRunning` are not failures - the task found
-            // nothing to do or coalesced into a concurrent run.
-            if !matches!(err, ImdbUpdateError::Disabled | ImdbUpdateError::AlreadyRunning) {
-                log::error!("Scheduled IMDb ratings update failed: {err}");
-                let _ = app_state.event_manager.send_event(EventMessage::ScheduledTaskFailed(
-                    ScheduledTaskFailure::new(ScheduleTaskType::ImdbRatingsUpdate, err.to_string())
-                        .with_schedule(schedule),
-                ));
-            }
-        }
-    });
-}
-
-pub fn get_process_targets(
-    cfg: &Arc<AppConfig>,
-    process_targets: &Arc<ProcessTargets>,
-    exec_targets: Option<&Vec<String>>,
-) -> Arc<ProcessTargets> {
-    let sources = cfg.sources.load();
-    if let Ok(user_targets) = sources.validate_targets(exec_targets) {
-        if user_targets.enabled {
-            if !process_targets.enabled {
-                // No CLI filters in place, use schedule's targets directly
-                return Arc::new(user_targets);
-            }
-
-            // CLI filters (-t flag) are in place, filter targets only
-            // Do NOT filter inputs, they come from the schedule's validate_targets result
-            let targets: Vec<u16> =
-                user_targets.targets.iter().filter(|&id| process_targets.targets.contains(id)).copied().collect();
-            let target_names: Vec<String> = user_targets
-                .target_names
-                .iter()
-                .filter(|&name| process_targets.target_names.contains(name))
-                .cloned()
-                .collect();
-
-            return Arc::new(ProcessTargets {
-                enabled: user_targets.enabled,
-                inputs: user_targets.inputs, // preserve from validate_targets, no filtering
-                targets,
-                target_names,
-            });
-        }
-    }
-    Arc::clone(process_targets)
+    run_scheduled_maintenance_job(
+        app_state,
+        schedule,
+        ScheduleTaskType::ImdbRatingsUpdate,
+        JOB_LANE_IMDB_RATINGS_UPDATE,
+        SystemJobs::submit_imdb_update,
+    );
 }
 
 pub fn exec_interner_prune(app_state: &Arc<AppState>) {
@@ -435,7 +326,7 @@ pub fn exec_interner_prune(app_state: &Arc<AppState>) {
 #[cfg(test)]
 mod tests {
     use super::parse_schedule;
-    use crate::api::tasks::{datetime_to_instant, drain_pending_playlist_triggers, next_schedule_run};
+    use crate::api::tasks::{datetime_to_instant, next_schedule_run};
     use chrono::{DateTime, FixedOffset, Local};
     use cron::Schedule;
     use shared::model::ScheduleTaskType;
@@ -443,27 +334,12 @@ mod tests {
         str::FromStr,
         sync::atomic::{AtomicU8, Ordering},
     };
-    use tokio::sync::mpsc;
 
     #[test]
     fn an_invalid_plugin_task_schedule_is_skipped_instead_of_ending_the_process() {
         assert!(parse_schedule("not a cron", ScheduleTaskType::PluginTask).is_none());
         assert!(parse_schedule("0 0 4 * * * *", ScheduleTaskType::PluginTask).is_some());
         assert!(parse_schedule("0 0 4 * * * *", ScheduleTaskType::LibraryScan).is_some());
-    }
-
-    #[tokio::test]
-    async fn drops_triggers_accumulated_during_update() {
-        let (tx, mut rx) = mpsc::channel(1);
-        tx.send(()).await.expect("initial trigger");
-        assert!(rx.recv().await.is_some());
-        assert!(tx.try_send(()).is_ok());
-
-        assert!(drain_pending_playlist_triggers(&mut rx));
-        assert!(matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
-
-        assert!(tx.try_send(()).is_ok());
-        assert!(rx.recv().await.is_some());
     }
 
     #[tokio::test]
@@ -533,23 +409,5 @@ mod tests {
         let next = next_schedule_run(&schedule, &now).expect("next run");
         assert!(next > now, "next run {next} must not lie before {now}");
         assert_eq!(next.with_timezone(&chrono::Utc).to_rfc3339(), "2026-10-25T01:45:00+00:00");
-    }
-
-    #[test]
-    fn test_get_process_targets_preserves_inputs_from_schedule() {
-        // Documents the expected behavior for the hot-reload silent failure scenario:
-        //
-        // 1. Server starts without `-t` CLI flag
-        //    -> forced_targets = ProcessTargets { enabled: false, inputs: [], targets: [] }
-        //
-        // 2. Schedule has targets: ["my-target"]
-        //    -> validate_targets returns: ProcessTargets { enabled: true, inputs: [1,2,3], targets: [100] }
-        //
-        // 3. get_process_targets(cfg, &forced_targets, Some(&["my-target"]))
-        //    should return: ProcessTargets { enabled: true, inputs: [1,2,3], targets: [100] }
-        //    NOT: ProcessTargets { enabled: true, inputs: [], targets: [100] }
-        //         (which would have been produced by the old code filtering inputs against forced_targets.inputs)
-        //
-        // A full integration test requires an AppConfig populated with sources and targets.
     }
 }

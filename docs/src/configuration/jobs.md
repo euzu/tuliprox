@@ -1,0 +1,241 @@
+# ⏳ Background Job Queue (`jobs`)
+
+Long-running background work goes through a job queue. Each kind of work has
+its own **lane**: a queue with its own size, parallel limit, history and
+metrics.
+
+| Lane                  | Work                     | Read / change permission           |
+| :-------------------- | :----------------------- | :--------------------------------- |
+| `playlist_update`     | Playlist updates         | `playlist.read` / `playlist.write` |
+| `library_scan`        | Local library scans      | `library.read` / `library.write`   |
+| `geoip_update`        | GeoIP database downloads | `system.read` / `system.write`     |
+| `imdb_ratings_update` | IMDb ratings downloads   | `system.read` / `system.write`     |
+| `plugin_task`         | Plugin task runs         | `system.read` / `system.write`     |
+
+Every playlist update goes through `playlist_update`, whoever starts it:
+
+| Source             | Started by                                                    | Default priority |
+| :----------------- | :------------------------------------------------------------ | :--------------- |
+| `api`              | The Web UI or `POST /api/v1/playlist/update`                  | high             |
+| `mcp`              | An MCP client                                                 | high             |
+| `media_server`     | A media-server input refresh                                  | high             |
+| `failover`         | Applying failover group changes                               | high             |
+| `plugin`           | A plugin's `request-playlist-update`                          | normal           |
+| `schedule`         | A `PlaylistUpdate` schedule                                   | low              |
+| `boot`             | `update_on_boot`                                              | low              |
+| `metadata_trigger` | Background metadata resolution finishing for a target's input | low              |
+
+Library scans, GeoIP and IMDb downloads come from their schedules, the Web UI
+and REST API, MCP, and startup (an IMDb download when the ratings table is
+missing or its URL changed).
+
+## Configuration
+
+Every lane takes the same keys. A lane left out takes the defaults.
+
+```yaml
+jobs:
+  playlist_update:
+    queue_size: 16        # jobs that may wait at once
+    history_size: 30      # finished jobs kept for the history view
+    max_parallel: 1       # jobs that may run at once
+    pending_ttl_secs: 0   # drop a job that waited this long; 0 = never
+    per_source_limit: 0   # waiting jobs one source may hold; 0 = no limit
+    per_plugin_limit: 4   # waiting jobs one plugin may hold; 0 = no plugin-specific limit
+    persist_pending: false # keep waiting jobs across a restart
+  library_scan: {}
+  geoip_update: {}
+  imdb_ratings_update: {}
+  plugin_task:
+    max_parallel: 4       # the one lane whose default is not 1
+```
+
+| Key                | Type | Default | Range          | Description                                                                                                                                                                                                                                |
+| :----------------- | :--- | :------ | :------------- | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `queue_size`       | Int  | `16`    | 1 – 1024       | How many jobs may wait. A request beyond that is refused with `409`.                                                                                                                                                                       |
+| `history_size`     | Int  | `30`    | 0 – 1000       | Finished jobs kept in memory for the history view and the API.                                                                                                                                                                             |
+| `max_parallel`     | Int  | `1`     | 1 – 16         | How many jobs may run at the same time. Jobs that touch the same target or input never run together, whatever this is set to.                                                                                                              |
+| `pending_ttl_secs` | Int  | `0`     | ≥ 0            | A job that waits longer than this is dropped and recorded as `expired`. `0` keeps it until it runs.                                                                                                                                        |
+| `per_source_limit` | Int  | `0`     | ≤ `queue_size` | How many waiting jobs one source (one plugin, one user, one schedule) may hold. A request beyond that is refused with `429`. `0` is no limit.                                                                                              |
+| `per_plugin_limit` | Int  | `4`     | ≥ 0            | How many waiting jobs one plugin may hold when it queues work through `host-v1-3::enqueue-job`. `0` is no plugin-specific limit; a lower `per_source_limit` still applies. A value above `queue_size` is allowed and simply never reached. |
+| `persist_pending`  | Bool | `false` | –              | Save waiting jobs to `<storage_dir>/jobs/<lane>.json` and queue them again at startup.                                                                                                                                                     |
+
+The block can also be edited in the Web UI under **Config → Jobs**. Changes
+apply at once: raising `max_parallel` starts waiting jobs straight away, and
+lowering `queue_size` refuses new requests but drops nothing already waiting.
+
+### The maintenance lanes
+
+`library_scan`, `geoip_update` and `imdb_ratings_update` each write one
+database, so each runs one job at a time whatever `max_parallel` says. A
+request while an identical one is still waiting is folded into it, so repeated
+clicks or overlapping schedules queue one run. These jobs cannot be stopped
+once they run - a scan or a download stopped midway would leave its store half
+written - so `cancellable` is `false` for a running one and cancelling it
+answers `409`. A waiting one can always be cancelled.
+
+A library scan holds the library gate while it runs, so a playlist update's
+library rescan skips rather than overlaps it.
+
+What a finished job produced is in its `result`: the scan counts of a library
+scan, `{"rows": n}` for an IMDb update, and `{"error_kind": ...}` for a failed
+maintenance job.
+
+`POST /api/v1/library/scan` answers `202` with the job's `job_id`. The GeoIP and
+IMDb update endpoints queue their job and answer when it finished, with the
+same status codes as before. A queued request that is cancelled or expires
+before it runs answers `409`: the download did not
+happen.
+
+### The plugin task lane
+
+Every run of a plugin's manifest task is a `plugin_task` job: a scheduled fire, an operator's "run
+now" (`POST /api/v1/plugins/{id}/tasks/{task}/run`), and a run the plugin queued itself. Different
+tasks run side by side, up to `max_parallel` (default 4); one task never runs twice at once.
+
+A scheduled or plugin-queued fire follows the task's manifest `concurrency`: with `queue` one fire
+waits behind a running run and later fires fold into it, with `skip` a fire while the task still
+waits or runs is dropped. A manual run always queues, ahead of waiting fires, and its request answers
+once the run ended, with the same body and status codes as before. A running task job can be
+cancelled: the task's guest call is dropped, as a plugin reload does.
+
+### Plugins queueing jobs
+
+Plugins can queue jobs in any lane through `host-v1-3::enqueue-job`, follow them with `job-status` and
+cancel them with `cancel-job`; see [Queueing jobs](../plugins/host-api.md#queueing-jobs-host-v1-3).
+A plugin sees and cancels only the jobs it queued, may hold at most `per_plugin_limit` waiting jobs per lane, and its
+jobs carry the source `plugin` with the plugin id, so `per_source_limit` counts each plugin apart.
+
+### Running updates in parallel
+
+`process_parallel` in `config.yml` is the one switch for update concurrency.
+While it is off, updates are fully sequential - inputs and targets in
+configured order within a run, and one run at a time - so the playlist queue
+runs one update at a time whatever `jobs.playlist_update.max_parallel` says (the
+server logs a warning, and Config → Jobs shows a notice). With it on,
+`max_parallel` is how many updates may run at once.
+
+What keeps concurrent runs correct is the update itself, not the queue. Every
+run takes its locks process-wide, in a fixed order, and releases each with its
+phase:
+
+1. the input's `sequential_group`, if it has one: inputs sharing a group never
+   refresh at the same time, in one run or across runs;
+2. the input itself (a staged overlay nests inside its provider input): two runs
+   never refresh or write the same input at once;
+3. the target commit lock: two runs never publish the same target at once.
+
+Runs that read the same EPG URL also share its download: a run reuses a copy
+that another run fetched in the last two minutes, so parallel updates download
+it once. A later run fetches its own. Within one run, an EPG URL is downloaded
+at most once.
+
+The queue knows the same resources - the targets a job updates, the inputs those
+targets read, and those inputs' sequential groups (`target:<name>`,
+`input:<name>`, `sequential_group:<id>`) - and does not start a job that would
+only wait on one of them. Two jobs that share any of them run one after the
+other. A job waiting on a shared resource is never overtaken by a job behind it
+in queue order (priority, then arrival), so a busy lane cannot starve it; **Move
+to front** is the exception you choose: it puts a job ahead of every earlier one,
+including ones that share its resources. An update of every target touches
+everything, so it always runs alone.
+
+The queue works out a job's resources from the sources it will run against,
+each time it considers starting it: a reload while the job waits, or a restart
+with persisted jobs, cannot leave it holding the wrong targets or inputs. The
+run then reads exactly that sources snapshot, so what it reserved and what it
+touches always agree. A job's targets are resolved at that moment too:
+
+* a scheduled update resolves its target names, and fails if one no longer
+  exists rather than updating every target;
+* an update queued with target ids keeps them while the sources are unchanged;
+  after a change it is resolved again by target name. One that pins more than
+  names - an input action, a contents replacement, or an `If-Match` scope -
+  fails instead, and asks to be requested again.
+
+Parallel updates also share the provider connections and the machine's CPU and
+disk. Give inputs on one provider account a common `sequential_group`, start
+with `max_parallel: 2` and watch provider limits before going higher.
+
+### Persisting waiting jobs
+
+A persisted job keeps the target and input ids it was resolved to and the
+sources revision they were resolved against. If the sources changed before the
+restart, the job is resolved again when it is about to start, as described
+above: by target name, or it fails when it pinned an input action, a contents
+replacement or a scope. It never updates whatever now owns its old ids.
+
+## Queue behaviour
+
+* **Order:** higher priority first, then arrival order. **Move to front** puts
+  a waiting job ahead of everything else.
+* **Duplicates:** a request for exactly the same work as a job that is still
+  waiting is folded into that job. The request gets the waiting job's run id,
+  and the job's `merged_requests` count goes up. A schedule that fires while
+  its previous job is still waiting is merged the same way. Playlist updates
+  and library scans never merge into a running job, because it may have
+  started before the change that prompted the new request. GeoIP and IMDb
+  downloads do: a request while a download runs gets that download's job id
+  and result, because a second download straight after one would fetch the
+  same file.
+* **Cancelling** a waiting job removes it. Cancelling a running playlist update
+  stops it the way the one-hour update deadline does: work still preparing is
+  abandoned, targets already being written finish, and the job ends `cancelled`.
+* **Shutdown:** the queue stops starting jobs. Waiting jobs are saved if
+  `persist_pending` is on.
+
+## REST API
+
+All paths are under `{web_ui_path}/api/v1`. The routes need a login; reading a
+lane then needs the lane's read permission and cancelling or reordering its
+write permission (see the table above). A lane you may not read answers `404`
+and is left out of `GET /jobs`.
+
+| Method   | Path                        | Answer                                                                                                                                                                                    |
+| :------- | :-------------------------- | :---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `GET`    | `/jobs`                     | Every lane you may read: settings, queued and running jobs, history, metrics.                                                                                                             |
+| `GET`    | `/jobs/metrics`             | Only the metrics of each lane.                                                                                                                                                            |
+| `GET`    | `/jobs/{lane}`              | One lane. `404` for an unknown lane.                                                                                                                                                      |
+| `GET`    | `/jobs/{lane}/{id}`         | One job, waiting, running or in the history.                                                                                                                                              |
+| `DELETE` | `/jobs/{lane}/{id}`         | Cancel. A waiting job comes back `cancelled`; a running one comes back with `cancel_requested: true` and finishes later. `409` if it already finished or cannot be stopped while running. |
+| `POST`   | `/jobs/{lane}/{id}/promote` | Move a waiting job to the front. `409` if it is not waiting.                                                                                                                              |
+
+`POST /api/v1/playlist/update` answers `202` with the run id, which is also the
+job id. When the queue refuses a request, the body is:
+
+```json
+{
+  "error": "The job queue is full (16/16 waiting); retry this request later",
+  "reason": "queue_full",
+  "lane": "playlist_update",
+  "queued": 16,
+  "queue_size": 16,
+  "retry_after_secs": 42
+}
+```
+
+with status `409` for `queue_full`, `429` for `source_limit`, and a
+`Retry-After` header. The retry hint is the lane's recent mean run time divided
+by `max_parallel`, or 30 seconds before the first job has finished.
+
+### Metrics
+
+Each lane reports, since the process started:
+
+* request counts: `submitted`, `accepted`, `merged`, `rejected_full`, `rejected_source_limit`
+* job counts: `started`, `succeeded`, `partial`, `failed`, `cancelled`, `expired`, `restored`
+* `queued` and `running` now, plus `peak_queued` and `peak_running`
+* `wait` and `run` durations (`samples`, `avg_ms`, `p95_ms`, `max_ms`) over the most recent 256 jobs
+* `success_rate`: partial runs count as half; cancelled and expired jobs are left out
+* `last_success`: when each target and input last had a job succeed
+
+## Events
+
+Every change to a job is published as `job.changed`. Its payload is
+`{ "change": ..., "job": { ... } }`, where `change` is one of `queued`,
+`merged`, `promoted`, `started`, `progress`, `cancel_requested` or `finished`.
+The Web UI receives it over the websocket - a session only gets the jobs of
+lanes it may read - and plugins can subscribe to it like any other event. Plugins get the event
+without who asked (`source.id` and `requested_by` ids, such as API user names or other plugins)
+and without the job's `result`; the kind of source stays. It is not a notification: a playlist update already notifies
+`playlist.update` itself.

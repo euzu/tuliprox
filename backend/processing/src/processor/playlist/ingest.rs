@@ -100,6 +100,45 @@ struct InputCompletionFacts {
     had_quality_rejections: bool,
 }
 
+/// The EPG downloads of one run, keyed like [`RecentEpgDownloads`]. A run always reuses its own.
+pub type EpgDownloads = Arc<Mutex<HashMap<Arc<str>, PathBuf>>>;
+
+/// How long a download of another run may still answer a request for the same EPG.
+///
+/// Parallel runs that read one EPG start close together; a run that starts later
+/// downloads its own copy so it never works from a stale file.
+pub const EPG_DOWNLOAD_SHARE_WINDOW: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// The EPG downloads of every run of the process within [`EPG_DOWNLOAD_SHARE_WINDOW`],
+/// so parallel runs reading one EPG URL download it once.
+#[derive(Debug, Default)]
+pub struct RecentEpgDownloads(HashMap<Arc<str>, (PathBuf, std::time::Instant)>);
+
+impl RecentEpgDownloads {
+    /// The process-wide instance.
+    #[must_use]
+    pub fn shared() -> &'static Mutex<Self> {
+        static SHARED: std::sync::OnceLock<Mutex<RecentEpgDownloads>> = std::sync::OnceLock::new();
+        SHARED.get_or_init(Mutex::default)
+    }
+
+    /// The path of a download of `key` that is still within the window.
+    #[must_use]
+    pub fn get(&self, key: &str) -> Option<PathBuf> {
+        self.0.get(key).filter(|(_, at)| at.elapsed() < EPG_DOWNLOAD_SHARE_WINDOW).map(|(path, _)| path.clone())
+    }
+
+    /// Records a download that finished `at`, and drops every entry outside the window
+    /// and every other key that pointed at the same file.
+    pub fn insert(&mut self, key: Arc<str>, path: PathBuf, at: std::time::Instant) {
+        self.0.retain(|k, (p, t)| *k != key && *p != path && t.elapsed() < EPG_DOWNLOAD_SHARE_WINDOW);
+        self.0.insert(key, (path, at));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn entry_count(&self) -> usize { self.0.len() }
+}
+
 pub struct PlaylistProcessingContext<E: EventSink, M: MetadataUpdateSink = NoopMetadataSink, P: PluginHost = NoPlugins>
 {
     pub client: reqwest::Client,
@@ -126,11 +165,10 @@ pub struct PlaylistProcessingContext<E: EventSink, M: MetadataUpdateSink = NoopM
     /// Completion precedence for this context's `run_id`, keyed by stable input ID.
     /// Fresh for every `exec_processing`; clones for parallel sources share it.
     pub(super) input_completions: Arc<Mutex<HashMap<u16, PlaylistUpdateState>>>,
-    #[allow(clippy::type_complexity)]
-    pub input_locks: Arc<Mutex<HashMap<Arc<str>, Weak<RwLock<()>>>>>,
     /// Completed EPG downloads in this run keyed by a hash of source type, configured source URL,
     /// request method, request headers and ICS byte limit; the resolved request target is not part of the key.
-    pub epg_downloads: Arc<Mutex<HashMap<Arc<str>, PathBuf>>>,
+    /// Downloads of other runs are shared through [`RecentEpgDownloads`].
+    pub epg_downloads: EpgDownloads,
 
     // New field for STRM probes & background updates
     pub provider_manager: Option<Arc<ActiveProviderManager>>,
@@ -175,7 +213,6 @@ impl PlaylistProcessingContext<shared::model::NoopSink> {
             disabled_headers: None,
             processed_inputs: Arc::default(),
             input_completions: Arc::default(),
-            input_locks: Arc::default(),
             epg_downloads: Arc::default(),
             provider_manager: None,
             metadata_manager: None,

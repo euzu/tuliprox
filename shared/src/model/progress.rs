@@ -81,11 +81,21 @@ pub struct PlaylistUpdateInputTelemetry {
 pub struct OperationRunAccepted {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_id: Option<PlaylistUpdateRunId>,
+    /// The queued job, for work that runs as a background job (`GET /jobs/{lane}/{job_id}`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_id: Option<String>,
 }
 
 impl OperationRunAccepted {
     #[must_use]
-    pub fn playlist_update(run_id: PlaylistUpdateRunId) -> Self { Self { run_id: Some(run_id) } }
+    pub fn playlist_update(run_id: PlaylistUpdateRunId) -> Self {
+        let job_id = Some(run_id.to_string());
+        Self { run_id: Some(run_id), job_id }
+    }
+
+    /// A background job that is not a playlist update.
+    #[must_use]
+    pub fn job(job_id: impl Into<String>) -> Self { Self { run_id: None, job_id: Some(job_id.into()) } }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]

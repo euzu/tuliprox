@@ -13,7 +13,7 @@ use crate::{
 use shared::model::PluginHook;
 use std::sync::Arc;
 use tuliprox_core::utils::Clock;
-use tuliprox_plugin_api::bindings::tuliprox::plugin::{host, host_v1_1, host_v1_2, types};
+use tuliprox_plugin_api::bindings::tuliprox::plugin::{host, host_v1_1, host_v1_2, host_v1_3, types};
 
 /// The host-fn side of a [`crate::state::PluginEnv`]: what all instances of one
 /// plugin share.
@@ -25,6 +25,8 @@ pub(crate) struct PluginHostEnv {
     pub(crate) request_playlist_update: Option<RequestPlaylistUpdate>,
     /// The plugin system's per-plugin request slots.
     pub(crate) playlist_updates: Arc<PlaylistUpdateLimiter>,
+    /// The app's job queue (`host-v1-3`); `None` -> `unavailable`.
+    pub(crate) jobs: Option<Arc<dyn crate::jobs::PluginJobs>>,
 }
 
 impl PluginHostEnv {
@@ -33,8 +35,9 @@ impl PluginHostEnv {
         kv: Option<KvHandle>,
         request_playlist_update: Option<RequestPlaylistUpdate>,
         playlist_updates: Arc<PlaylistUpdateLimiter>,
+        jobs: Option<Arc<dyn crate::jobs::PluginJobs>>,
     ) -> Self {
-        Self { log, kv, request_playlist_update, playlist_updates }
+        Self { log, kv, request_playlist_update, playlist_updates, jobs }
     }
 }
 
@@ -164,7 +167,7 @@ const MAX_LOGGED_TARGET_CHARS: usize = 512;
 
 /// Reject a target name longer than [`MAX_TARGET_NAME_BYTES`] and keep at most
 /// [`MAX_REQUEST_TARGETS`] distinct names, compared case-insensitively.
-fn normalize_update_targets(targets: Vec<String>) -> Result<Vec<String>, String> {
+pub(crate) fn normalize_update_targets(targets: Vec<String>) -> Result<Vec<String>, String> {
     let mut normalized: Vec<String> = Vec::with_capacity(targets.len().min(MAX_REQUEST_TARGETS));
     let mut seen = std::collections::HashSet::new();
     for target in targets {
@@ -195,6 +198,52 @@ fn unknown_target(name: &str) -> String {
         bytes += width;
     }
     format!("unknown-target:{truncated}")
+}
+
+fn job_info(job: shared::model::JobDto) -> host_v1_3::JobInfo {
+    host_v1_3::JobInfo {
+        state: serde_json::to_value(job.state)
+            .ok()
+            .and_then(|state| state.as_str().map(str::to_string))
+            .unwrap_or_default(),
+        id: job.id,
+        lane: job.lane,
+        summary: job.summary,
+        position: job.position,
+        error: job.error,
+        result_json: job.result.map(|result| result.to_string()),
+    }
+}
+
+#[allow(clippy::unused_async_trait_impl)]
+impl host_v1_3::Host for HostState {
+    async fn enqueue_job(&mut self, lane: String, args: String) -> Result<String, String> {
+        let env = &self.env;
+        let args = crate::jobs::admit(env.capabilities, &env.hooks, &lane, &args).map_err(|error| error.wire())?;
+        let Some(jobs) = env.host.jobs.clone() else {
+            return Err(crate::jobs::PluginJobError::Unavailable.wire());
+        };
+        let request = crate::jobs::PluginJobRequest { plugin_id: Arc::clone(&env.id), lane: lane.clone(), args };
+        match jobs.enqueue(request) {
+            Ok(id) => {
+                log::info!("plugin `{}` queued job {id} in lane {lane}", env.id);
+                Ok(id)
+            }
+            Err(error) => Err(error.wire()),
+        }
+    }
+
+    async fn job_status(&mut self, lane: String, id: String) -> Option<host_v1_3::JobInfo> {
+        let jobs = self.env.host.jobs.clone()?;
+        jobs.status(&self.env.id, &lane, &id).map(job_info)
+    }
+
+    async fn cancel_job(&mut self, lane: String, id: String) -> Result<(), String> {
+        let Some(jobs) = self.env.host.jobs.clone() else {
+            return Err(crate::jobs::PluginJobError::Unavailable.wire());
+        };
+        jobs.cancel(&self.env.id, &lane, &id).map_err(|error| error.wire())
+    }
 }
 
 /// The accepted targets for the log line, cut to [`MAX_LOGGED_TARGET_CHARS`].
@@ -267,6 +316,7 @@ mod tests {
     };
     use host::Host;
     use host_v1_2::Host as _;
+    use host_v1_3::Host as _;
     use std::path::Path;
 
     fn env(dir: &Path) -> Arc<PluginEnv> {
@@ -492,5 +542,173 @@ mod tests {
 
         end_call(&mut second).await;
         assert_eq!(reader.kv_get("second".to_string()).await.expect("get"), Some(vec![2]));
+    }
+
+    /// A job bridge that remembers what the guest asked for and answers from a script.
+    #[derive(Default)]
+    struct FakeJobs {
+        enqueued: std::sync::Mutex<Vec<crate::jobs::PluginJobRequest>>,
+        enqueue_result: std::sync::Mutex<Option<Result<String, crate::jobs::PluginJobError>>>,
+        status_of: std::sync::Mutex<Vec<(String, String)>>,
+        job: std::sync::Mutex<Option<shared::model::JobDto>>,
+        cancel_result: std::sync::Mutex<Option<Result<(), crate::jobs::PluginJobError>>>,
+    }
+
+    impl crate::jobs::PluginJobs for FakeJobs {
+        fn enqueue(&self, request: crate::jobs::PluginJobRequest) -> Result<String, crate::jobs::PluginJobError> {
+            self.enqueued.lock().unwrap().push(request);
+            self.enqueue_result.lock().unwrap().clone().unwrap_or_else(|| Ok("job-1".to_string()))
+        }
+
+        fn status(&self, plugin_id: &str, lane: &str, _id: &str) -> Option<shared::model::JobDto> {
+            self.status_of.lock().unwrap().push((plugin_id.to_string(), lane.to_string()));
+            self.job.lock().unwrap().clone()
+        }
+
+        fn cancel(&self, _plugin_id: &str, _lane: &str, _id: &str) -> Result<(), crate::jobs::PluginJobError> {
+            self.cancel_result.lock().unwrap().clone().unwrap_or(Ok(()))
+        }
+    }
+
+    fn job_env(
+        dir: &Path,
+        capabilities: Capabilities,
+        hooks: Vec<PluginHook>,
+        jobs: Option<Arc<FakeJobs>>,
+    ) -> Arc<PluginEnv> {
+        let mut services = PluginServices::new(reqwest::Client::new(), dir.to_path_buf());
+        if let Some(jobs) = jobs {
+            services = services.with_jobs(jobs);
+        }
+        Shared::new(services)
+            .env_for(&Arc::from("sports"), capabilities, Arc::from(hooks), Arc::from("{}"), Arc::from([]))
+            .expect("env")
+    }
+
+    fn finished_job() -> shared::model::JobDto {
+        use shared::model::{JobDto, JobPriority, JobSourceDto, JobSourceKind, JobState};
+        JobDto {
+            id: "job-1".to_string(),
+            lane: shared::model::JOB_LANE_IMDB_RATINGS_UPDATE.to_string(),
+            state: JobState::Succeeded,
+            source: JobSourceDto::with_id(JobSourceKind::Plugin, "sports"),
+            priority: JobPriority::Normal,
+            summary: "IMDb ratings update".to_string(),
+            resources: Vec::new(),
+            exclusive: true,
+            position: None,
+            queued_at: 0,
+            started_at: Some(1),
+            finished_at: Some(2),
+            expires_at: None,
+            wait_ms: Some(1),
+            run_ms: Some(1),
+            cancel_requested: false,
+            cancellable: false,
+            merged_requests: 0,
+            requested_by: Vec::new(),
+            progress: None,
+            error: None,
+            result: Some(serde_json::json!({ "rows": 3 })),
+        }
+    }
+
+    #[tokio::test]
+    async fn enqueue_job_passes_the_plugin_and_the_checked_args_to_the_queue() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let jobs = Arc::new(FakeJobs::default());
+        let capabilities = Capabilities { system_jobs: true, ..Capabilities::default() };
+        let mut state = HostState::new(
+            job_env(dir.path(), capabilities, vec![PluginHook::ManagedChannels], Some(Arc::clone(&jobs))),
+            1 << 20,
+        );
+        assert_eq!(
+            state.enqueue_job("imdb_ratings_update".to_string(), "{}".to_string()).await,
+            Ok("job-1".to_string())
+        );
+        let sent = jobs.enqueued.lock().unwrap().clone();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(&*sent[0].plugin_id, "sports");
+        assert_eq!(sent[0].lane, "imdb_ratings_update");
+    }
+
+    #[tokio::test]
+    async fn enqueue_job_checks_before_it_reaches_the_queue_and_maps_the_queues_errors() {
+        use crate::jobs::PluginJobError;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let hooks = vec![PluginHook::ManagedChannels];
+
+        // No capability, no hook (a candidate init), unknown lane: refused without calling the queue.
+        let jobs = Arc::new(FakeJobs::default());
+        let mut no_capability = HostState::new(
+            job_env(dir.path(), Capabilities::default(), hooks.clone(), Some(Arc::clone(&jobs))),
+            1 << 20,
+        );
+        assert_eq!(
+            no_capability.enqueue_job("geoip_update".to_string(), "{}".to_string()).await,
+            Err("forbidden".to_string())
+        );
+        let capabilities = Capabilities { system_jobs: true, ..Capabilities::default() };
+        let mut candidate =
+            HostState::new(job_env(dir.path(), capabilities, Vec::new(), Some(Arc::clone(&jobs))), 1 << 20);
+        assert_eq!(
+            candidate.enqueue_job("geoip_update".to_string(), "{}".to_string()).await,
+            Err("forbidden".to_string())
+        );
+        let mut state =
+            HostState::new(job_env(dir.path(), capabilities, hooks.clone(), Some(Arc::clone(&jobs))), 1 << 20);
+        assert_eq!(state.enqueue_job("nope".to_string(), "{}".to_string()).await, Err("unknown-lane:nope".to_string()));
+        assert!(jobs.enqueued.lock().unwrap().is_empty());
+
+        // The queue's own refusals reach the guest as their wire strings.
+        for (error, wire) in [
+            (PluginJobError::QueueFull, "queue-full"),
+            (PluginJobError::SourceLimit, "source-limit"),
+            (PluginJobError::Unavailable, "unavailable"),
+        ] {
+            *jobs.enqueue_result.lock().unwrap() = Some(Err(error));
+            assert_eq!(state.enqueue_job("geoip_update".to_string(), "{}".to_string()).await, Err(wire.to_string()));
+        }
+
+        // No queue at all (CLI mode).
+        let mut no_queue = HostState::new(job_env(dir.path(), capabilities, hooks, None), 1 << 20);
+        assert_eq!(
+            no_queue.enqueue_job("geoip_update".to_string(), "{}".to_string()).await,
+            Err("unavailable".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn job_status_and_cancel_ask_the_queue_as_this_plugin() {
+        use crate::jobs::PluginJobError;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let jobs = Arc::new(FakeJobs::default());
+        let mut state = HostState::new(
+            job_env(dir.path(), Capabilities::default(), vec![PluginHook::ManagedChannels], Some(Arc::clone(&jobs))),
+            1 << 20,
+        );
+        assert!(state.job_status("imdb_ratings_update".to_string(), "job-1".to_string()).await.is_none());
+        *jobs.job.lock().unwrap() = Some(finished_job());
+        let info = state.job_status("imdb_ratings_update".to_string(), "job-1".to_string()).await.expect("known job");
+        assert_eq!((info.state.as_str(), info.id.as_str()), ("succeeded", "job-1"));
+        assert_eq!(info.result_json.as_deref(), Some(r#"{"rows":3}"#));
+        assert_eq!(jobs.status_of.lock().unwrap()[1], ("sports".to_string(), "imdb_ratings_update".to_string()));
+
+        assert_eq!(state.cancel_job("imdb_ratings_update".to_string(), "job-1".to_string()).await, Ok(()));
+        *jobs.cancel_result.lock().unwrap() = Some(Err(PluginJobError::NotCancellable));
+        assert_eq!(
+            state.cancel_job("imdb_ratings_update".to_string(), "job-1".to_string()).await,
+            Err("not-cancellable".to_string())
+        );
+
+        let mut no_queue = HostState::new(
+            job_env(dir.path(), Capabilities::default(), vec![PluginHook::ManagedChannels], None),
+            1 << 20,
+        );
+        assert!(no_queue.job_status("geoip_update".to_string(), "x".to_string()).await.is_none());
+        assert_eq!(
+            no_queue.cancel_job("geoip_update".to_string(), "x".to_string()).await,
+            Err("unavailable".to_string())
+        );
     }
 }

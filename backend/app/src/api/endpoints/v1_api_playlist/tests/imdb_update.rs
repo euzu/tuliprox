@@ -4,7 +4,7 @@ use crate::{
             imdb_update_result_to_response,
             routes::{v1_api_playlist_register_protected, v1_api_playlist_register_with_permissions},
         },
-        model::create_test_app_state,
+        model::{create_test_app_state, create_test_app_state_with_system_jobs},
     },
     auth::create_jwt_web_user,
     processing::imdb::ImdbUpdateError,
@@ -107,7 +107,7 @@ async fn test_imdb_update_already_running_returns_409() {
     let temp = tempfile::tempdir().expect("tempdir");
     let storage_dir = temp.path().to_str().expect("path");
     let config = make_config(storage_dir, "https://example.com/ratings.tsv.gz", true);
-    let app_state = create_test_app_state(config);
+    let app_state = create_test_app_state_with_system_jobs(config).await;
     let path = get_imdb_ratings_path(storage_dir);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).expect("create storage dir");
@@ -136,7 +136,7 @@ tt0000003\t7.0\t3000
     let temp = tempfile::tempdir().expect("tempdir");
     let storage_dir = temp.path().to_str().expect("path");
     let config = make_config(storage_dir, &format!("{server_url}/ratings.tsv.gz"), true);
-    let app_state = create_test_app_state(config);
+    let app_state = create_test_app_state_with_system_jobs(config).await;
 
     let router = v1_api_playlist_register_protected(Router::new()).with_state(app_state);
     let req = Request::builder().uri("/imdb/update").method("GET").body(Body::empty()).expect("request");

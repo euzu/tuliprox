@@ -22,20 +22,19 @@ pub(crate) fn is_input_enabled(input: &ConfigInput, user_targets: &ProcessTarget
     input.enabled && (!user_targets.enabled || user_targets.has_input(input.id))
 }
 
+/// Runs `future` holding the input's `sequential_group`, if it has one.
+///
+/// Process-wide and taken whatever `process_parallel` says: inputs that share a
+/// group never refresh at the same time, neither within one update run nor
+/// across concurrent runs. A fully sequential run never contends for it.
 pub(crate) async fn with_sequential_group<T>(
     file_locks: &tuliprox_core::utils::FileLockManager,
     group: Option<u32>,
-    process_parallel: bool,
     future: impl std::future::Future<Output = T>,
 ) -> T {
-    let _guard = if process_parallel {
-        if let Some(group) = group {
-            Some(file_locks.write_lock_str(&format!("sequential_group:{group}")).await)
-        } else {
-            None
-        }
-    } else {
-        None
+    let _guard = match group {
+        Some(group) => Some(file_locks.write_lock_str(&format!("sequential_group:{group}")).await),
+        None => None,
     };
     future.await
 }

@@ -1,5 +1,5 @@
 use super::*;
-use crate::api::model::{create_test_app_state_with_manual_update_sender, EventMessage, ManualPlaylistUpdateRequest};
+use crate::api::model::{create_test_app_state_with_manual_update_sender, EventMessage, PlaylistUpdateJob};
 use shared::model::{
     AutoGroupOverrideDto, FailoverFileDto, FailoverGroupConflictDto, FailoverGroupSaveResultDto, OperationRunAccepted,
     ReassignOverridesRequestDto, SaveOverridesRequestDto,
@@ -10,7 +10,7 @@ use tuliprox_repository::load_failover_overrides;
 struct WriteEnv {
     env: Env,
     failover_file: PathBuf,
-    updates: mpsc::Receiver<ManualPlaylistUpdateRequest>,
+    updates: mpsc::Receiver<PlaylistUpdateJob>,
 }
 
 impl WriteEnv {

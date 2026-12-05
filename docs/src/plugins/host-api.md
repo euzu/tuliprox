@@ -17,6 +17,9 @@ the SDK offers is built on those imports. The component has no file system or so
 | `cache-image` | `cache-image(url) -> result<string, string>` | Needs capabilities `image_cache` and `network`. Returns a URL served by this server |
 | `cache-image-with-headers` | `cache-image-with-headers(url, headers) -> result<string, string>` | In `host-v1-1`. Needs `image_cache` and `network`. Returns a URL served by this server |
 | `request-playlist-update` | `request-playlist-update(targets) -> result<string, string>` | In `host-v1-2`. Needs capabilities `playlist_write` and hook `playlist.managed-channels`. See [Requesting a playlist update](#requesting-a-playlist-update-host-v1-2) |
+| `enqueue-job` | `enqueue-job(lane, args) -> result<string, string>` | In `host-v1-3`. Queues a job on the [job queue](../configuration/jobs.md); the capability depends on the lane. See [Queueing jobs](#queueing-jobs-host-v1-3) |
+| `job-status` | `job-status(lane, id) -> option<job-info>` | In `host-v1-3`. Only for jobs this plugin queued |
+| `cancel-job` | `cancel-job(lane, id) -> result<_, string>` | In `host-v1-3`. Only for jobs this plugin queued |
 | `run-process` | `run-process(program, args, env, stdin, timeout-secs) -> result<process-output, string>` | Needs capability `process`. Starts a local program and waits. See [Running programs](./security.md#running-programs) |
 
 The `kv-error` cases are `quota-exceeded`, `key-too-large`, `value-too-large`, and `unavailable(string)`.
@@ -86,8 +89,10 @@ Only the plugin's live-hook environment may call this: the throwaway environment
 
 Errors:
 
-- `busy`: an update request is already queued. The queue has one slot and the enqueue is
-  non-blocking (`try_reserve`); a request during a running update is accepted and runs after it.
+- `busy`: the [playlist update queue](../configuration/jobs.md) is full, or this plugin already has the lane's
+  `per_plugin_limit` of updates waiting (default 4), whichever way it queued them. A request for the same work
+  as an update that is still waiting is folded into it instead and returns that update's run id; a
+  request during a running update is accepted and runs after it.
 - `rate-limited`: the plugin already had an accepted request in the last 60 seconds.
 - `forbidden`: the capability or hook is missing, or an empty target list resolved to no binding.
 - `unknown-target:<name>`: a named target does not exist or is disabled.
@@ -105,7 +110,69 @@ event arrives after an update finishes). Each call queues the next update, so th
 to back forever. If you react to update events, compare the event's run id (or a time stamp/state you
 keep in KV) and skip the request for your own run.
 
-The SDK wraps it as `playlist::request_update(&targets)`.
+The SDK wraps it as `playlist::request_update(&targets)`. New plugins should prefer
+`enqueue-job` with lane `playlist_update` (below): it has no 60-second rate limit, and the plugin
+can follow and cancel the update it queued.
+
+## Queueing jobs (`host-v1-3`)
+
+Long-running work runs as jobs on the host's [job queue](../configuration/jobs.md). A plugin can queue
+work there, follow it and cancel it:
+
+```wit
+enqueue-job: func(lane: string, args: string) -> result<string, string>;
+job-status: func(lane: string, id: string) -> option<job-info>;
+cancel-job: func(lane: string, id: string) -> result<_, string>;
+```
+
+`args` is a JSON object; what it holds and what the plugin needs depends on the lane:
+
+| Lane | `args` | Needs |
+| --- | --- | --- |
+| `playlist_update` | `{"targets": ["name", ...]}` | Capability `playlist_write`. An empty list means every target with a managed-channel binding of this plugin, and also needs the hook `playlist.managed-channels` |
+| `library_scan` | `{"force_rescan": bool}` | Capability `system_jobs` |
+| `geoip_update` | `{}` | Capability `system_jobs` |
+| `imdb_ratings_update` | `{}` | Capability `system_jobs` |
+| `plugin_task` | `{"task": "<task id>"}` | Nothing: one of the plugin's own manifest `tasks` |
+
+The result is the job id. A request for the same work as a job that is still waiting is folded into
+that job and returns its id, so asking twice queues once; for `geoip_update` and `imdb_ratings_update`
+a running download answers the request too. A `plugin_task` request follows the task's
+manifest `concurrency`: with `queue` one request waits behind a running run, with `skip` a request
+while the task waits or runs returns the id of that run.
+
+Errors of `enqueue-job`:
+
+- `forbidden`: the capability or hook is missing, or the call came from a candidate `init` or a
+  settings migration.
+- `unknown-lane:<lane>`, `invalid-args:<reason>` (also: the lane's feature is disabled, such as the
+  local library), `unknown-target:<name>`, `unknown-task:<id>`.
+- `queue-full`: the lane's queue is full. `source-limit`: this plugin already has the lane's
+  `per_plugin_limit` of jobs waiting (default 4), or the lane's `per_source_limit` is reached.
+- `unavailable`: no job queue (CLI mode, or the server is shutting down).
+
+`job-status` returns `none` for an unknown id and for any job the plugin did not ask for; a job its request was
+folded into counts as its own (`requested_by` lists every requester). `job-info`
+holds the `id`, `lane`, `state` (`queued`, `running`, `succeeded`, `partial`, `failed`, `cancelled` or
+`expired`), `summary`, the queue `position` while waiting, `error`, and `result-json`: what the job
+produced (scan counts, rows loaded, a task's run). Finished jobs stay readable while they are in the
+lane's history (`history_size`).
+
+`cancel-job` removes a waiting job or asks a running one to stop. Errors: `not-found` (also for a job
+of another plugin), `not-cancellable` (a library scan or a database download cannot stop midway, or another plugin, a user or a
+schedule waits on the job too because its identical request was folded into it),
+`finished`, `unavailable`.
+
+The host logs every queued job at info level with the plugin id, lane and job id.
+
+**Loop warning:** as with `request-playlist-update`, never queue unconditionally from a hook that runs
+inside the queued work, or from `events.on-event` with `job.changed` or `playlist.update`: every
+finished job would queue the next.
+
+The SDK wraps it in `jobs`: `queue_playlist_update(&targets)`, `queue_library_scan(force)`,
+`queue_geoip_update()`, `queue_imdb_ratings_update()`, `queue_task(task_id)`, the general
+`enqueue(lane, &args)`, `status(lane, id)` and `cancel(lane, id)`. Tests use `mock::set_enqueue_result`,
+`mock::job_requests`, `mock::set_job` and `mock::cancelled_jobs`.
 
 ## Playlist loaded batches (`source-hooks-v1-1`)
 

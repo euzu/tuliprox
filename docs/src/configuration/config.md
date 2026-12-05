@@ -49,7 +49,7 @@ failover_groups:
 
 | Parameter                             | Type   | Required | Default                | Technical Impact & Background                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
 | :------------------------------------ | :----- | :------: | :--------------------- | :---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `process_parallel`                    | Bool   | No       | `false`                | Enables dependency-aware parallel updates. Inputs from the same source and independent sources may download concurrently. A source's targets start as soon as all of its enabled inputs are ready; disjoint target outputs may then finalize concurrently. With `false`, inputs and targets keep configured sequential order. Use `inputs[].sequential_group` to serialize credentials that must never overlap.                                                                                                         |
+| `process_parallel`                    | Bool   | No       | `false`                | Enables dependency-aware parallel updates. Inputs from the same source and independent sources may download concurrently. A source's targets start as soon as all of its enabled inputs are ready; disjoint target outputs may then finalize concurrently. With `false`, inputs and targets keep configured order and updates run one at a time, whatever `jobs.playlist_update.max_parallel` says ([Job Queue](./jobs.md)). Use `inputs[].sequential_group` to serialize credentials that must never overlap.          |
 | `disk_based_processing`               | Bool   | No       | `false`                | **Tradeoff Guidance:** Normally, Tuliprox loads playlists into RAM. With `true`, every chunk is manipulated directly on disk (using a B+Tree database). **Use this on low-end hardware (e.g., Raspberry Pi) or with massive playlists (>500k streams)** to prevent Out-Of-Memory crashes. It significantly increases Disk I/O load, so it is slower but much safer for tight memory footprints.                                                                                                                         |
 | `storage_dir`                         | String | No       | `./data`               | Root directory for all runtime data (B+Tree databases, downloads, caches). Relative paths are resolved against the Tuliprox Home Directory. Be aware that different configurations (e.g. user bouquets) alongside the playlists are stored in this directory.                                                                                                                                                                                                                                                           |
 | `default_user_agent`                  | String | No       | `Tuliprox/...`         | Fallback HTTP `User-Agent` used for upstream provider requests if the input definition or client request does not explicitly provide one.                                                                                                                                                                                                                                                                                                                                                                               |
@@ -106,6 +106,7 @@ instead of your mount point.
 | `reverse_proxy`   | Streaming buffers, rate limits, caching.                                          | [See Reverse Proxy](./reverse-proxy.md)              |
 | `metadata_update` | TMDB matching, FFprobe processing, Job Queues.                                    | [See Metadata Update](./metadata-update.md)          |
 | `failover_groups` | Matching, source selection and failover of failover groups.                       | [See Failover Groups](./failover-groups-settings.md) |
+| `jobs`            | Background job queues: queue size, parallel updates, history, persistence.        | [See Job Queue](./jobs.md)                           |
 
 *(Note: The advanced topics **Local Library**, **Reverse Proxy** and **Metadata Update** are extremely extensive and
 have their own
@@ -737,6 +738,8 @@ schedules:
 
 * **`PlaylistUpdate`**: Triggers the processing pipeline for your target playlists.
   It downloads provider data, applies filters/maps, and updates the local databases.
+  Each fire queues a job in the [playlist update queue](./jobs.md); a fire while the
+  schedule's previous job is still waiting is merged into it.
 * **`LibraryScan`**: Initiates a scan of the local media library.
   *Note: This requires the `library` configuration to be enabled.*
 * **`GeoIpUpdate`**: Downloads the latest MaxMind/Geo-IP database and rebuilds
@@ -745,6 +748,10 @@ schedules:
   The aliases `imdb_ratings_update` and `imdb` are accepted.
   *Note: Requires `metadata_update.imdb.enabled: true`.* A daily run is the recommended default.
   See [IMDb Ratings](metadata-update.md#5-imdb-ratings-imdb).
+
+`LibraryScan`, `GeoIpUpdate` and `ImdbRatingsUpdate` fires also queue a job, in the
+`library_scan`, `geoip_update` and `imdb_ratings_update` lanes of the [job queue](./jobs.md).
+A fire while the previous run still waits is folded into it.
 
 ---
 

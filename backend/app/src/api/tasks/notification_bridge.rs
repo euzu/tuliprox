@@ -299,7 +299,8 @@ pub fn to_notification(message: &EventMessage) -> Option<NotificationEvent> {
         | EventMessage::FailoverOverridesChanged { .. }
         | EventMessage::StreamEnded { .. }
         | EventMessage::RecordingFinished { .. }
-        | EventMessage::PluginImportProgress(_) => None,
+        | EventMessage::PluginImportProgress(_)
+        | EventMessage::JobChanged(_) => None,
     }
 }
 
@@ -712,6 +713,7 @@ mod tests {
                 None,
                 None,
             )),
+            crate::api::model::sample_job_changed_event(),
         ];
         assert_eq!(samples.len(), EventKind::ALL.len(), "add the new variant to this list");
         samples

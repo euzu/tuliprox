@@ -78,6 +78,7 @@ pub mod bindings {
                 include tuliprox:plugin/source-plugin-v1-1@1.0.0;
                 include tuliprox:plugin/host-v1-1-plugin@1.0.0;
                 include tuliprox:plugin/host-v1-2-plugin@1.0.0;
+                include tuliprox:plugin/host-v1-3-plugin@1.0.0;
             }
         ",
         world: "tuliprox:sdk/union",
@@ -94,6 +95,7 @@ pub mod events;
 pub mod hooks;
 pub mod http;
 pub mod images;
+pub mod jobs;
 pub mod kv;
 pub mod log;
 pub mod media;
@@ -143,7 +145,7 @@ pub mod prelude {
         events::{EventExt, TypedEvent},
         hooks::*,
         http::{self, Client as HttpClient},
-        images, info, kv, log,
+        images, info, jobs, kv, log,
         media::*,
         metrics, notify, playlist, process, rpc,
         settings::{Migrations, PluginSettings, Secret},

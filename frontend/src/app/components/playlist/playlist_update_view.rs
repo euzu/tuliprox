@@ -1,6 +1,6 @@
 use crate::{
     app::{
-        components::{Breadcrumbs, InputUpdateCard, TextButton},
+        components::{job_rejected_message, Breadcrumbs, InputUpdateCard, JobQueuePanel, TextButton},
         ConfigContext,
     },
     error::Error,
@@ -18,9 +18,9 @@ use gloo_timers::callback::Interval;
 use log::warn;
 use shared::{
     model::{
-        permission::Permission, InputRefreshPolicy, InputUpdateCapabilities, LibraryScanProgressEvent,
-        LibraryScanSummaryStatus, LibraryStatus, OperationRunAccepted, PlaylistUpdateRunId, PlaylistUpdateStatusDto,
-        PlaylistUpdateViewSnapshotDto,
+        job_lane_read_permission, permission::Permission, InputRefreshPolicy, InputUpdateCapabilities, JobRejectedDto,
+        LibraryScanProgressEvent, LibraryScanSummaryStatus, LibraryStatus, OperationRunAccepted, PlaylistUpdateRunId,
+        PlaylistUpdateStatusDto, PlaylistUpdateViewSnapshotDto, JOB_LANE_LIBRARY_SCAN, JOB_LANE_PLAYLIST_UPDATE,
     },
     utils::current_time_secs,
 };
@@ -32,8 +32,13 @@ mod update_card_layout;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum PlaylistUpdateBulkOutcome {
-    Accepted { run_id: Option<PlaylistUpdateRunId>, input_ids: Vec<u16> },
+    Accepted {
+        run_id: Option<PlaylistUpdateRunId>,
+        input_ids: Vec<u16>,
+    },
     Conflict,
+    /// The update queue refused the request; says why and when to retry.
+    Rejected(JobRejectedDto),
     Failed,
 }
 
@@ -90,6 +95,7 @@ fn classify_bulk_outcome(
     match result {
         Ok(accepted) => PlaylistUpdateBulkOutcome::Accepted { run_id: accepted.run_id, input_ids },
         Err(Error::Conflict(_)) => PlaylistUpdateBulkOutcome::Conflict,
+        Err(Error::JobRejected(rejected)) => PlaylistUpdateBulkOutcome::Rejected(rejected),
         Err(_) => PlaylistUpdateBulkOutcome::Failed,
     }
 }
@@ -134,13 +140,22 @@ fn playlist_update_card_status_action(
     }
 }
 
+#[derive(Properties, Clone, PartialEq, Eq)]
+pub struct PlaylistUpdateViewProps {
+    /// The update page is on screen; the queue panels only poll while it is.
+    #[prop_or(true)]
+    pub active: bool,
+}
+
 #[component]
-pub fn PlaylistUpdateView() -> Html {
+pub fn PlaylistUpdateView(props: &PlaylistUpdateViewProps) -> Html {
     let translate = use_translation();
     let config_ctx = use_context::<ConfigContext>().expect("Config context not found");
     let services_ctx = use_service_context();
     let can_write_playlist = services_ctx.auth.has_permission(Permission::PlaylistWrite);
     let can_write_library = services_ctx.auth.has_permission(Permission::LibraryWrite);
+    let can_read_queue = services_ctx.auth.has_permission(job_lane_read_permission(JOB_LANE_PLAYLIST_UPDATE));
+    let can_read_library_queue = services_ctx.auth.has_permission(job_lane_read_permission(JOB_LANE_LIBRARY_SCAN));
     let breadcrumbs = use_state(|| Rc::new(vec![translate.t("LABEL.PLAYLISTS"), translate.t("LABEL.UPDATE")]));
     let bulk_submission = use_reducer(PlaylistUpdateBulkSubmissionState::default);
     let library_progress = use_state(|| None::<LibraryScanProgressEvent>);
@@ -387,6 +402,9 @@ pub fn PlaylistUpdateView() -> Html {
                     PlaylistUpdateBulkOutcome::Conflict => {
                         services.toastr.warning(translate.t("MESSAGES.PLAYLIST_UPDATE.BULK_BUSY"));
                     }
+                    PlaylistUpdateBulkOutcome::Rejected(rejected) => {
+                        services.toastr.warning(job_rejected_message(|key| translate.t(key), &rejected));
+                    }
                     PlaylistUpdateBulkOutcome::Failed => {
                         services.toastr.error(translate.t("MESSAGES.PLAYLIST_UPDATE.FAIL"));
                     }
@@ -417,6 +435,10 @@ pub fn PlaylistUpdateView() -> Html {
                     }
                     Ok(None) => {
                         services.toastr.success(translate.t("MESSAGES.IMDB.SUCCESS").replace("{rows}", "0"));
+                    }
+                    // The IMDb lane's queue is full; the update was never queued.
+                    Err(Error::JobRejected(rejected)) => {
+                        services.toastr.warning(job_rejected_message(|key| translate.t(key), &rejected));
                     }
                     Err(Error::Conflict(_)) => {
                         services.toastr.info(translate.t("MESSAGES.IMDB.ALREADY_RUNNING"));
@@ -493,6 +515,14 @@ pub fn PlaylistUpdateView() -> Html {
          } else {
              Html::default()
          }}
+         {html_if!(can_read_queue, {
+             <JobQueuePanel lane={JOB_LANE_PLAYLIST_UPDATE} active={props.active} />
+         })}
+         // Scheduled, API and MCP library scans wait in their own lane; it sits beside the
+         // library input cards, the Web UI's way to rescan the library.
+         {html_if!(library_enabled && can_read_library_queue, {
+             <JobQueuePanel lane={JOB_LANE_LIBRARY_SCAN} active={props.active} />
+         })}
          <div class="tp__playlist-update-view__cards">
          <div ref={cards_grid} class="tp__playlist-update-view__cards-grid">
             {for input_update_run_views.into_iter().map(|view| view.with_library_catalog(library_catalog.as_ref())).filter_map(|view| {
@@ -621,9 +651,19 @@ mod tests {
     fn playlist_update_bulk_conflict_and_failure_never_return_a_queued_card_scope() {
         let conflict = classify_bulk_outcome(Err(Error::Conflict("busy".to_string())), vec![1, 2]);
         let failure = classify_bulk_outcome(Err(Error::RequestError), vec![1, 2]);
+        let rejected = shared::model::JobRejectedDto {
+            error: "queue full".to_string(),
+            reason: shared::model::JobRejectReason::QueueFull,
+            lane: shared::model::JOB_LANE_PLAYLIST_UPDATE.to_string(),
+            queued: 16,
+            queue_size: 16,
+            retry_after_secs: Some(30),
+        };
+        let refused = classify_bulk_outcome(Err(Error::JobRejected(rejected.clone())), vec![1, 2]);
 
         assert_eq!(conflict, PlaylistUpdateBulkOutcome::Conflict);
         assert_eq!(failure, PlaylistUpdateBulkOutcome::Failed);
+        assert_eq!(refused, PlaylistUpdateBulkOutcome::Rejected(rejected));
     }
 
     #[test]

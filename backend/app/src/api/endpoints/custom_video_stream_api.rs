@@ -755,6 +755,8 @@ mod tests {
             geoip,
             metadata_manager,
             auth: crate::api::model::AuthState::for_tests(),
+            jobs: tuliprox_jobs::JobRegistry::new(),
+            system_jobs: crate::api::model::SystemJobs::unavailable(),
             playlist_updates: crate::api::model::PlaylistUpdateControl::for_tests(),
             overrides: crate::api::model::OverrideState::default(),
             maintenance: crate::api::model::create_test_maintenance(""),

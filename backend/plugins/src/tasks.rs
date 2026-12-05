@@ -250,6 +250,20 @@ impl PluginSystem {
         }
     }
 
+    /// Whether a fire that arrives while this task waits or runs is kept for
+    /// later (manifest `concurrency: queue`) rather than dropped (`skip`).
+    /// `None` for an unknown plugin or task.
+    #[must_use]
+    pub fn task_queues_fires(&self, plugin: &str, task: &str) -> Option<bool> {
+        let snapshot = self.registry().snapshot();
+        let manifest = snapshot.get(plugin)?.manifest.as_deref()?;
+        manifest
+            .tasks
+            .iter()
+            .find(|candidate| candidate.id == task)
+            .map(|candidate| candidate.concurrency == crate::manifest::Concurrency::Queue)
+    }
+
     /// Whether a scheduled fire of this task is skipped during maintenance
     /// (manifest `respect_maintenance`, default `true`). `None` for an unknown
     /// plugin or task.

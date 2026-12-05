@@ -140,6 +140,8 @@ pub enum ProtocolMessage {
     },
     /// Progress update of a plugin upload, download, validation, compilation, or install.
     PluginImportProgressResponse(PluginImportProgressEvent),
+    /// A background job was queued, started, finished, cancelled or reordered.
+    JobChangedResponse(crate::model::JobEventDto),
 }
 
 impl ProtocolMessage {
