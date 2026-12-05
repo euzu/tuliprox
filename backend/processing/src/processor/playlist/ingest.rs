@@ -100,16 +100,8 @@ struct InputCompletionFacts {
     had_quality_rejections: bool,
 }
 
-/// One finished EPG download, as kept for reuse.
-#[derive(Debug, Clone)]
-pub struct EpgDownload {
-    pub path: PathBuf,
-    /// The run that downloaded it.
-    pub run_id: PlaylistUpdateRunId,
-    pub at: std::time::Instant,
-}
-
-pub type EpgDownloads = Arc<Mutex<HashMap<Arc<str>, EpgDownload>>>;
+/// The EPG downloads of one run, keyed like [`RecentEpgDownloads`]. A run always reuses its own.
+pub type EpgDownloads = Arc<Mutex<HashMap<Arc<str>, PathBuf>>>;
 
 /// How long a download of another run may still answer a request for the same EPG.
 ///
@@ -117,23 +109,34 @@ pub type EpgDownloads = Arc<Mutex<HashMap<Arc<str>, EpgDownload>>>;
 /// downloads its own copy so it never works from a stale file.
 pub const EPG_DOWNLOAD_SHARE_WINDOW: std::time::Duration = std::time::Duration::from_secs(120);
 
-impl EpgDownload {
-    /// Whether `run_id` may use this download instead of fetching the EPG again: its own
-    /// always, another run's while it is recent.
-    #[must_use]
-    pub fn reusable_by(&self, run_id: &PlaylistUpdateRunId) -> bool {
-        &self.run_id == run_id || self.at.elapsed() < EPG_DOWNLOAD_SHARE_WINDOW
-    }
-}
+/// The EPG downloads of every run of the process within [`EPG_DOWNLOAD_SHARE_WINDOW`],
+/// so parallel runs reading one EPG URL download it once.
+#[derive(Debug, Default)]
+pub struct RecentEpgDownloads(HashMap<Arc<str>, (PathBuf, std::time::Instant)>);
 
-/// The download map every run of the process shares, so parallel runs reading one EPG URL download it once.
-///
-/// A run always reuses its own downloads; another run's only within
-/// [`EPG_DOWNLOAD_SHARE_WINDOW`].
-#[must_use]
-pub fn process_wide_epg_downloads() -> EpgDownloads {
-    static SHARED: std::sync::OnceLock<EpgDownloads> = std::sync::OnceLock::new();
-    Arc::clone(SHARED.get_or_init(EpgDownloads::default))
+impl RecentEpgDownloads {
+    /// The process-wide instance.
+    #[must_use]
+    pub fn shared() -> &'static Mutex<Self> {
+        static SHARED: std::sync::OnceLock<Mutex<RecentEpgDownloads>> = std::sync::OnceLock::new();
+        SHARED.get_or_init(Mutex::default)
+    }
+
+    /// The path of a download of `key` that is still within the window.
+    #[must_use]
+    pub fn get(&self, key: &str) -> Option<PathBuf> {
+        self.0.get(key).filter(|(_, at)| at.elapsed() < EPG_DOWNLOAD_SHARE_WINDOW).map(|(path, _)| path.clone())
+    }
+
+    /// Records a download that finished `at`, and drops every entry outside the window
+    /// and every other key that pointed at the same file.
+    pub fn insert(&mut self, key: Arc<str>, path: PathBuf, at: std::time::Instant) {
+        self.0.retain(|k, (p, t)| *k != key && *p != path && t.elapsed() < EPG_DOWNLOAD_SHARE_WINDOW);
+        self.0.insert(key, (path, at));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn entry_count(&self) -> usize { self.0.len() }
 }
 
 pub struct PlaylistProcessingContext<E: EventSink, M: MetadataUpdateSink = NoopMetadataSink, P: PluginHost = NoPlugins>
@@ -162,9 +165,9 @@ pub struct PlaylistProcessingContext<E: EventSink, M: MetadataUpdateSink = NoopM
     /// Completion precedence for this context's `run_id`, keyed by stable input ID.
     /// Fresh for every `exec_processing`; clones for parallel sources share it.
     pub(super) input_completions: Arc<Mutex<HashMap<u16, PlaylistUpdateState>>>,
-    /// Completed EPG downloads keyed by a hash of source type, configured source URL,
+    /// Completed EPG downloads in this run keyed by a hash of source type, configured source URL,
     /// request method, request headers and ICS byte limit; the resolved request target is not part of the key.
-    /// The map of a real run is process-wide, see [`process_wide_epg_downloads`].
+    /// Downloads of other runs are shared through [`RecentEpgDownloads`].
     pub epg_downloads: EpgDownloads,
 
     // New field for STRM probes & background updates

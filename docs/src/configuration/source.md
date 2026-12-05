@@ -631,6 +631,10 @@ type, request method, headers and ICS size limit (for example one EPG service co
 hard link of the downloaded file in their own cache directory, or a copy when a hard link is not possible. The input
 `cache_duration` still applies first: an input with a fresh cached file does not download it again.
 
+Parallel playlist updates share EPG downloads too: a run reuses a download of the same EPG source that another run
+finished in the last two minutes. An input with `cache_duration: 0` can therefore get an EPG file that is up to two
+minutes old.
+
 #### XMLTV Sources
 
 XMLTV is the default source type. Existing configurations remain valid and do not need to be changed.

@@ -1,7 +1,7 @@
 use crate::{
     metadata_sink::MetadataUpdateSink,
     parser::xmltv::TVGuide,
-    processor::{EpgDownload, PlaylistProcessingContext},
+    processor::{PlaylistProcessingContext, RecentEpgDownloads},
 };
 use log::{debug, warn};
 use shared::{
@@ -118,12 +118,11 @@ async fn download_epg_file<E: EventSink + Clone + 'static, M: MetadataUpdateSink
     let download_key = epg_download_key(epg_source, ctx, input, headers);
     let _download_lock = ctx.get_input_lock(&download_key).await;
 
-    let cached_path = {
-        let downloads = ctx.epg_downloads.lock().await;
-        downloads
-            .get(&download_key)
-            .filter(|download| download.reusable_by(&ctx.run_id))
-            .map(|download| download.path.clone())
+    // This run's own download first, then a recent one of a parallel run.
+    let own_path = ctx.epg_downloads.lock().await.get(&download_key).cloned();
+    let cached_path = match own_path {
+        Some(path) => Some(path),
+        None => RecentEpgDownloads::shared().lock().await.get(&download_key),
     };
 
     if let Some(downloaded_path) = cached_path {
@@ -154,11 +153,11 @@ async fn download_epg_file<E: EventSink + Clone + 'static, M: MetadataUpdateSink
 
     {
         let mut downloads = ctx.epg_downloads.lock().await;
-        downloads.retain(|k, v| k == &download_key || v.path != path);
-        downloads.insert(
-            download_key,
-            EpgDownload { path: path.clone(), run_id: ctx.run_id.clone(), at: std::time::Instant::now() },
-        );
+        downloads.retain(|k, v| k == &download_key || v != &path);
+        downloads.insert(Arc::clone(&download_key), path.clone());
+    }
+    {
+        RecentEpgDownloads::shared().lock().await.insert(download_key, path.clone(), std::time::Instant::now());
     }
     Ok(path)
 }
@@ -1327,19 +1326,22 @@ mod tests {
     }
 
     #[test]
-    fn a_download_is_shared_with_other_runs_only_while_it_is_recent() {
+    fn a_download_is_shared_only_while_it_is_recent_and_old_entries_are_dropped() {
         use crate::processor::EPG_DOWNLOAD_SHARE_WINDOW;
-        use shared::model::PlaylistUpdateRunId;
-        let download = |age: std::time::Duration| EpgDownload {
-            path: std::path::PathBuf::from("epg.xml"),
-            run_id: PlaylistUpdateRunId::from("first"),
-            at: std::time::Instant::now().checked_sub(age).expect("an instant in the past"),
+        use std::{
+            path::PathBuf,
+            sync::Arc,
+            time::{Duration, Instant},
         };
-        let (own, other) = (PlaylistUpdateRunId::from("first"), PlaylistUpdateRunId::from("second"));
-        let fresh = download(std::time::Duration::ZERO);
-        assert!(fresh.reusable_by(&own) && fresh.reusable_by(&other), "a parallel run reuses the download");
-        let old = download(EPG_DOWNLOAD_SHARE_WINDOW + std::time::Duration::from_secs(1));
-        assert!(old.reusable_by(&own), "a run keeps its own download for its whole run");
-        assert!(!old.reusable_by(&other), "a later run fetches its own copy, never a stale one");
+        let old = Instant::now().checked_sub(EPG_DOWNLOAD_SHARE_WINDOW + Duration::from_secs(1)).expect("past");
+        let mut recent = RecentEpgDownloads::default();
+        recent.insert(Arc::from("stale"), PathBuf::from("stale.xml"), old);
+        assert_eq!(recent.get("stale"), None, "a later run fetches its own copy, never a stale one");
+        recent.insert(Arc::from("fresh"), PathBuf::from("fresh.xml"), Instant::now());
+        assert_eq!(recent.get("fresh"), Some(PathBuf::from("fresh.xml")), "a parallel run reuses the download");
+        assert_eq!(recent.entry_count(), 1, "an insert drops the entries outside the window");
+        // Another key for the same file replaces the old key.
+        recent.insert(Arc::from("moved"), PathBuf::from("fresh.xml"), Instant::now());
+        assert_eq!((recent.get("fresh"), recent.entry_count()), (None, 1));
     }
 }
