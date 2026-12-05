@@ -445,6 +445,8 @@ pub struct StalkerInputConfig {
     pub auth_mode: StalkerAuthMode,
     pub mag_preset: StalkerMagPreset,
     pub endpoint_preference: StalkerEndpointPreference,
+    /// Presets an alias set on purpose, so that an explicit default still overrides a non-default parent.
+    pub explicit_presets: shared::model::StalkerExplicitPresetsDto,
     pub size_caps: Option<StalkerSizeCaps>,
     pub catalog_max_pages: Option<u32>,
     /// Portal account username (from the input/alias `username` field).
@@ -460,20 +462,28 @@ impl StalkerInputConfig {
             (parent, alias) => alias.or(parent),
         };
         // Enum fields are serde-defaulted, so an alias that does not set them carries the default.
-        // Only a non-default alias value overrides the parent's choice.
+        // An alias value overrides the parent's choice when it is non-default or was set explicitly.
+        let explicit = alias.explicit_presets;
         Self {
             device,
-            auth_mode: if StalkerAuthMode::is_default(&alias.auth_mode) { self.auth_mode } else { alias.auth_mode },
-            mag_preset: if StalkerMagPreset::is_default(&alias.mag_preset) {
-                self.mag_preset
+            auth_mode: if explicit.auth_mode || !StalkerAuthMode::is_default(&alias.auth_mode) {
+                alias.auth_mode
             } else {
+                self.auth_mode
+            },
+            mag_preset: if explicit.mag_preset || !StalkerMagPreset::is_default(&alias.mag_preset) {
                 alias.mag_preset
-            },
-            endpoint_preference: if StalkerEndpointPreference::is_default(&alias.endpoint_preference) {
-                self.endpoint_preference
             } else {
-                alias.endpoint_preference
+                self.mag_preset
             },
+            endpoint_preference: if explicit.endpoint_preference
+                || !StalkerEndpointPreference::is_default(&alias.endpoint_preference)
+            {
+                alias.endpoint_preference
+            } else {
+                self.endpoint_preference
+            },
+            explicit_presets: self.explicit_presets,
             size_caps: alias.size_caps.or(self.size_caps),
             catalog_max_pages: alias.catalog_max_pages.or(self.catalog_max_pages),
             username: alias.username.or(self.username),
@@ -499,6 +509,7 @@ impl std::fmt::Debug for StalkerInputConfig {
             .field("auth_mode", &self.auth_mode)
             .field("mag_preset", &self.mag_preset)
             .field("endpoint_preference", &self.endpoint_preference)
+            .field("explicit_presets", &self.explicit_presets)
             .field("size_caps", &self.size_caps)
             .field("catalog_max_pages", &self.catalog_max_pages)
             .field("username", &self.username.as_ref().map(|_| "[redacted]"))
@@ -573,6 +584,7 @@ impl From<&StalkerInputConfigDto> for StalkerInputConfig {
             auth_mode: dto.auth_mode,
             mag_preset: dto.mag_preset,
             endpoint_preference: dto.endpoint_preference,
+            explicit_presets: dto.explicit_presets,
             size_caps: dto.size_caps.as_ref().map(|caps| StalkerSizeCaps {
                 create_link_kb: caps.create_link_kb,
                 ordered_list_mb: caps.ordered_list_mb,
@@ -2402,6 +2414,33 @@ mod tests {
         let err = input.prepare(&[]).expect_err("prepare must reject root credentials for batch:// xtream-batch URL");
         assert!(err.to_string().contains("with batch:// URL should not define username or password"), "Error: {err}");
         assert!(err.to_string().contains("xtream_batch_root_creds_not_allowed"), "Error: {err}");
+    }
+
+    #[test]
+    fn stalker_alias_explicit_default_preset_overrides_a_non_default_parent() {
+        let parent = ConfigInput {
+            input_type: InputType::StalkerBatch,
+            stalker: Some(StalkerInputConfig { mag_preset: StalkerMagPreset::MinistraModern, ..Default::default() }),
+            ..Default::default()
+        };
+        let alias = ConfigInputAlias {
+            id: 1,
+            name: "alias".into(),
+            url: "http://portal.example".to_string(),
+            username: Some("user".to_string()),
+            password: Some("password".to_string()),
+            priority: 0,
+            max_connections: 1,
+            exp_date: None,
+            enabled: true,
+            stalker: Some(StalkerInputConfig {
+                mag_preset: StalkerMagPreset::default(),
+                explicit_presets: shared::model::StalkerExplicitPresetsDto { mag_preset: true, ..Default::default() },
+                ..Default::default()
+            }),
+        };
+        let stalker = parent.as_input(&alias).stalker.expect("stalker config");
+        assert_eq!(stalker.mag_preset, StalkerMagPreset::default(), "explicit default wins over the parent");
     }
 
     #[test]

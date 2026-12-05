@@ -457,6 +457,10 @@ impl ProviderConfig {
     #[inline]
     pub fn is_unlimited(&self) -> bool { self.max_connections == 0 }
 
+    /// Whether the account itself can take streams: not disabled and not expired. Cooldowns and health
+    /// are transient and not part of this.
+    pub fn is_usable(&self) -> bool { !self.account_disabled && !is_input_expired(self.exp_date) }
+
     #[inline]
     pub fn exp_date(&self) -> Option<i64> { self.exp_date }
 

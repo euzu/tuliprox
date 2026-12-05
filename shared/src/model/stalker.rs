@@ -254,6 +254,24 @@ impl StalkerDeviceProfileDto {
     }
 }
 
+/// Which of an alias's presets were set on purpose. An alias inherits its parent's preset unless it
+/// sets one; a value equal to the default (`auto`, `generic_safe`) is otherwise indistinguishable from
+/// "not set", so an explicit default is recorded here to keep overriding a non-default parent.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(deny_unknown_fields)]
+pub struct StalkerExplicitPresetsDto {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auth_mode: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mag_preset: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub endpoint_preference: bool,
+}
+
+impl StalkerExplicitPresetsDto {
+    pub fn is_empty(&self) -> bool { !self.auth_mode && !self.mag_preset && !self.endpoint_preference }
+}
+
 /// Top-level Stalker input configuration block.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(deny_unknown_fields)]
@@ -270,6 +288,9 @@ pub struct StalkerInputConfigDto {
     /// Endpoint preference override.
     #[serde(default, skip_serializing_if = "StalkerEndpointPreference::is_default")]
     pub endpoint_preference: StalkerEndpointPreference,
+    /// Presets an alias set explicitly, even to their default value. Only meaningful on an alias block.
+    #[serde(default, skip_serializing_if = "StalkerExplicitPresetsDto::is_empty")]
+    pub explicit_presets: StalkerExplicitPresetsDto,
     /// Optional body-size caps. `None` => use library defaults.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size_caps: Option<StalkerActionSizeCapDto>,
@@ -284,6 +305,7 @@ impl StalkerInputConfigDto {
             && StalkerAuthMode::is_default(&self.auth_mode)
             && StalkerMagPreset::is_default(&self.mag_preset)
             && StalkerEndpointPreference::is_default(&self.endpoint_preference)
+            && self.explicit_presets.is_empty()
             && self.size_caps.as_ref().is_none_or(StalkerActionSizeCapDto::is_default)
             && self.catalog_max_pages.is_none()
     }
@@ -295,6 +317,7 @@ impl StalkerInputConfigDto {
         self.auth_mode = StalkerAuthMode::default();
         self.mag_preset = StalkerMagPreset::default();
         self.endpoint_preference = StalkerEndpointPreference::default();
+        self.explicit_presets = StalkerExplicitPresetsDto::default();
         self.size_caps = None;
         self.catalog_max_pages = None;
     }
@@ -465,6 +488,7 @@ mod tests {
             auth_mode: StalkerAuthMode::MacOnly,
             mag_preset: StalkerMagPreset::Mag254Strict,
             endpoint_preference: StalkerEndpointPreference::Portal,
+            explicit_presets: StalkerExplicitPresetsDto { auth_mode: true, ..Default::default() },
             size_caps: Some(StalkerActionSizeCapDto::default()),
             catalog_max_pages: Some(256),
         };

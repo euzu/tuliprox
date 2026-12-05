@@ -95,13 +95,20 @@ fn group_provider_rows(
             let members: Vec<&ProviderRow> = provider_rows.iter().filter(|row| group_of(&row.name) == key).collect();
             let mut capacity: Vec<u16> =
                 capacity_lookup.iter().filter(|(name, _)| group_of(name) == key).map(|(_, max)| *max).collect();
+            let uses_lookup = !capacity.is_empty();
             if capacity.is_empty() {
                 // Not in the capacity lookup (e.g. its input was reloaded): judge the pool by its active members.
                 capacity = members.iter().map(|row| row.max).collect();
             }
             let unlimited = capacity.contains(&0);
             let max: u32 = capacity.iter().map(|max| u32::from(*max)).sum();
-            let current: usize = members.iter().map(|row| row.current).sum();
+            // Connections still draining on an account that no longer offers capacity (a root disabled while
+            // streaming) are not part of the pool's utilization; they stay visible as member rows.
+            let current: usize = members
+                .iter()
+                .filter(|row| !uses_lookup || capacity_lookup.contains_key(&row.name))
+                .map(|row| row.current)
+                .sum();
             let signal = if unlimited {
                 Signal::Ok
             } else if current >= max as usize {
@@ -632,6 +639,23 @@ mod tests {
         assert_eq!(groups[0].max, 6, "the pool sums every enabled member, idle ones included");
         assert!(matches!(groups[0].signal, Signal::Ok), "1 of 6 in use is not a pool warning");
         assert_eq!(groups[0].members.len(), 1, "members are listed for a multi-account pool");
+    }
+
+    #[test]
+    fn draining_connections_of_a_disabled_root_do_not_count_against_the_pool() {
+        use super::{group_provider_rows, ProviderRow, Signal};
+        use std::sync::Arc;
+        let name = |text: &str| -> Arc<str> { Arc::from(text) };
+        // The root is account-disabled: no capacity entry, but two streams are still draining on it.
+        let capacity = std::collections::HashMap::from([(name("pool_alias"), 1_u16)]);
+        let group_lookup =
+            std::collections::HashMap::from([(name("pool"), name("pool")), (name("pool_alias"), name("pool"))]);
+        let rows = vec![ProviderRow { name: name("pool"), current: 2, max: 5, signal: Signal::Ok }];
+
+        let groups = group_provider_rows(&rows, &capacity, &group_lookup);
+        assert_eq!(groups[0].current, 0, "draining root streams are not pool utilization");
+        assert_eq!(groups[0].max, 1);
+        assert!(matches!(groups[0].signal, Signal::Ok), "the idle alias is available");
     }
 
     #[test]

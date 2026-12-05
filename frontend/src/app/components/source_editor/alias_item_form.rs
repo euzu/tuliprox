@@ -297,7 +297,10 @@ pub fn AliasItemForm(props: &AliasItemFormProps) -> Html {
                             "STALKER_INPUT_CONFIG.AUTH_MODE",
                             translate.t("LABEL.STALKER_AUTH_MODE"),
                             effective_stalker_auth_mode,
-                            |config, value| config.auth_mode = value,
+                            |config, value| {
+                                config.auth_mode = value;
+                                config.explicit_presets.auth_mode = true;
+                            },
                         ) }
                         { stalker_alias_choice::<StalkerMagPreset, _>(
                             &form_state,
@@ -305,7 +308,10 @@ pub fn AliasItemForm(props: &AliasItemFormProps) -> Html {
                             "STALKER_INPUT_CONFIG.MAG_PRESET",
                             translate.t("LABEL.STALKER_MAG_PRESET"),
                             stalker_config.mag_preset,
-                            |config, value| config.mag_preset = value,
+                            |config, value| {
+                                config.mag_preset = value;
+                                config.explicit_presets.mag_preset = true;
+                            },
                         ) }
                         { stalker_alias_choice::<StalkerEndpointPreference, _>(
                             &form_state,
@@ -313,7 +319,10 @@ pub fn AliasItemForm(props: &AliasItemFormProps) -> Html {
                             "STALKER_INPUT_CONFIG.ENDPOINT_PREFERENCE",
                             translate.t("LABEL.STALKER_ENDPOINT_PREFERENCE"),
                             stalker_config.endpoint_preference,
-                            |config, value| config.endpoint_preference = value,
+                            |config, value| {
+                                config.endpoint_preference = value;
+                                config.explicit_presets.endpoint_preference = true;
+                            },
                         ) }
                     }
                 </div>
