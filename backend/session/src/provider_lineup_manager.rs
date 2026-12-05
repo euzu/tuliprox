@@ -606,12 +606,15 @@ impl MultiProviderLineup {
         }
     }
 
-    fn account_count(&self) -> usize {
+    /// Accounts that can take streams: a disabled or expired account cannot take over from one in cooldown.
+    fn usable_account_count(&self) -> usize {
         self.providers
             .iter()
             .map(|group| match group {
-                ProviderPriorityGroup::SingleProviderGroup(_) => 1,
-                ProviderPriorityGroup::MultiProviderGroup(_, providers) => providers.len(),
+                ProviderPriorityGroup::SingleProviderGroup(provider) => usize::from(provider.is_usable()),
+                ProviderPriorityGroup::MultiProviderGroup(_, providers) => {
+                    providers.iter().filter(|provider| provider.is_usable()).count()
+                }
             })
             .sum()
     }
@@ -1277,13 +1280,14 @@ impl ProviderLineupManager {
 
     /// A stream open on the named account was refused for a transient reason (HTTP 401/403/429/502 at open).
     /// The account takes no new streams for a growing cooldown, so requests fail over to the rest of the pool.
-    /// An input with a single account has nobody to fail over to, so it is never put into cooldown:
+    /// An input with a single usable account (a disabled or expired root beside one alias counts as one) has
+    /// nobody to fail over to, so it is never put into cooldown:
     /// that would turn one refused request into a refusal of every request for the whole input.
     pub fn report_provider_transient_failure(&self, provider_name: &str) {
         let snapshot = self.snapshot.load_full();
         for lineup in &snapshot.providers {
             if let ProviderLineup::Multi(provider_lineup) = lineup {
-                if provider_lineup.account_count() > 1 {
+                if provider_lineup.usable_account_count() > 1 {
                     provider_lineup
                         .for_each_account_named(provider_name, &|account| account.report_transient_failure());
                 }
@@ -1690,6 +1694,18 @@ mod tests {
             ..tuliprox_core::model::ConfigInputOptions::defaults().clone()
         });
         assert!(ProviderLineupManager::inputs_differ(&a, &b));
+    }
+
+    #[test]
+    fn alias_beside_a_disabled_root_is_never_put_into_cooldown() {
+        let mut input = create_config_input(1, &"root".intern(), 0, 5);
+        input.account_disabled = true;
+        input.aliases = Some(vec![create_config_input_alias(2, "http://alias", 0, 5)]);
+        let events = Arc::new(EventManager::new());
+        let lineup = ProviderLineupManager::new(vec![Arc::new(input)], GracePeriodOptions::default(), &events);
+        lineup.report_provider_transient_failure("alias_2");
+        let allocation = lineup.acquire_connection_with_grace_override(&"root".intern(), false);
+        assert_eq!(allocation.get_provider_id(), Some(2), "the only usable account must keep serving");
     }
 
     #[test]

@@ -31,12 +31,20 @@ use uuid::Uuid;
 
 const CSV_SEPARATOR: char = ';';
 const HEADER_PREFIX: char = '#';
+/// First line of a batch file whose fields may be double-quoted (RFC 4180). A file without it is read
+/// and patched as plain `;`-separated text, so quotes in older files stay literal characters. Writing
+/// the whole file always adds the marker, which migrates an older file to the quoted format.
+const QUOTED_FIELDS_MARKER: &str = "#!quoted-fields";
+
+fn has_quoted_fields_marker(line: &str) -> bool { line.trim_end() == QUOTED_FIELDS_MARKER }
 
 /// Appends one batch CSV field. A field that contains the separator or a double quote is wrapped in
 /// double quotes with inner quotes doubled (RFC 4180), so passwords and URLs may contain `;` or `"`.
 /// Line breaks are not supported in batch CSV values and are written as-is, as before.
-fn push_csv_field(content: &mut String, field: &str) {
-    if field.contains(CSV_SEPARATOR) || field.contains('"') || field.starts_with(HEADER_PREFIX) {
+fn push_csv_field(content: &mut String, field: &str, quoted: bool) {
+    if !quoted {
+        content.push_str(field);
+    } else if field.contains(CSV_SEPARATOR) || field.contains('"') || field.starts_with(HEADER_PREFIX) {
         content.push('"');
         for ch in field.chars() {
             if ch == '"' {
@@ -54,7 +62,10 @@ fn push_csv_field(content: &mut String, field: &str) {
 ///
 /// A quote opens a quoted field only at the start of a field, and `""` inside quotes is a literal quote.
 /// A row with an unterminated quote is split as plain text, so rows written before quoting existed still load.
-fn split_csv_line(line: &str) -> Vec<String> {
+fn split_csv_line(line: &str, quoted: bool) -> Vec<String> {
+    if !quoted {
+        return line.split(CSV_SEPARATOR).map(ToString::to_string).collect();
+    }
     let mut fields = Vec::new();
     let mut current = String::new();
     let mut chars = line.chars().peekable();
@@ -261,16 +272,21 @@ fn csv_assign_config_input_column(
             }
             FIELD_STALKER_AUTH_MODE if input_type == InputType::StalkerBatch => {
                 let auth_mode = value.parse::<StalkerAuthMode>().map_err(to_io_error)?;
-                config_input.stalker.get_or_insert_with(StalkerInputConfigDto::default).auth_mode = auth_mode;
+                let stalker = config_input.stalker.get_or_insert_with(StalkerInputConfigDto::default);
+                stalker.auth_mode = auth_mode;
+                stalker.explicit_presets.auth_mode = true;
             }
             FIELD_STALKER_MAG_PRESET if input_type == InputType::StalkerBatch => {
                 let mag_preset = value.parse::<StalkerMagPreset>().map_err(to_io_error)?;
-                config_input.stalker.get_or_insert_with(StalkerInputConfigDto::default).mag_preset = mag_preset;
+                let stalker = config_input.stalker.get_or_insert_with(StalkerInputConfigDto::default);
+                stalker.mag_preset = mag_preset;
+                stalker.explicit_presets.mag_preset = true;
             }
             FIELD_STALKER_ENDPOINT_PREFERENCE if input_type == InputType::StalkerBatch => {
                 let endpoint_preference = value.parse::<StalkerEndpointPreference>().map_err(to_io_error)?;
-                config_input.stalker.get_or_insert_with(StalkerInputConfigDto::default).endpoint_preference =
-                    endpoint_preference;
+                let stalker = config_input.stalker.get_or_insert_with(StalkerInputConfigDto::default);
+                stalker.endpoint_preference = endpoint_preference;
+                stalker.explicit_presets.endpoint_preference = true;
             }
             _ => {}
         }
@@ -298,9 +314,14 @@ pub fn csv_read_inputs_from_reader(
     let mut default_columns = vec![];
     default_columns.extend_from_slice(DEFAULT_COLUMNS);
     let mut header_defined = false;
+    let mut quoted = false;
     for (line_idx, line) in reader.lines().enumerate() {
         let line = line?;
         if line.is_empty() {
+            continue;
+        }
+        if has_quoted_fields_marker(&line) {
+            quoted = true;
             continue;
         }
         if line.starts_with(HEADER_PREFIX) {
@@ -344,7 +365,7 @@ pub fn csv_read_inputs_from_reader(
             stalker: None,
         };
 
-        let columns = split_csv_line(&line);
+        let columns = split_csv_line(&line, quoted);
         let mut invalid = false;
         for (&header, value) in default_columns.iter().zip(columns.iter()) {
             if let Err(err) = csv_assign_config_input_column(&mut config_input, input_type, header, value) {
@@ -408,6 +429,8 @@ async fn csv_write_input_to_path(file_path: &Path, aliases: &[ConfigInputAliasDt
 fn csv_render_aliases(aliases: &[ConfigInputAliasDto]) -> String {
     let write_stalker_fields = aliases.iter().any(|alias| alias.stalker.is_some());
     let mut content = String::new();
+    content.push_str(QUOTED_FIELDS_MARKER);
+    content.push('\n');
     content.push(HEADER_PREFIX);
     content.push_str(FIELD_NAME);
     content.push(CSV_SEPARATOR);
@@ -437,26 +460,36 @@ fn csv_render_aliases(aliases: &[ConfigInputAliasDto]) -> String {
     content.push('\n');
 
     for alias in aliases {
-        push_csv_field(&mut content, &alias.name);
+        push_csv_field(&mut content, &alias.name, true);
         content.push(CSV_SEPARATOR);
-        push_csv_field(&mut content, alias.username.as_deref().unwrap_or(""));
+        push_csv_field(&mut content, alias.username.as_deref().unwrap_or(""), true);
         content.push(CSV_SEPARATOR);
-        push_csv_field(&mut content, alias.password.as_deref().unwrap_or(""));
+        push_csv_field(&mut content, alias.password.as_deref().unwrap_or(""), true);
         content.push(CSV_SEPARATOR);
-        push_csv_field(&mut content, &alias.url);
+        push_csv_field(&mut content, &alias.url, true);
         content.push(CSV_SEPARATOR);
         if write_stalker_fields {
             if let Some(stalker) = alias.stalker.as_ref() {
                 push_csv_field(
                     &mut content,
                     stalker.device.as_ref().and_then(|device| device.mac_address.as_deref()).unwrap_or(""),
+                    true,
                 );
                 content.push(CSV_SEPARATOR);
-                content.push_str(stalker.auth_mode.as_ref());
+                // Presets the alias did not set stay empty, so reading the file back keeps them inherited.
+                let explicit = stalker.explicit_presets;
+                if explicit.auth_mode || !StalkerAuthMode::is_default(&stalker.auth_mode) {
+                    content.push_str(stalker.auth_mode.as_ref());
+                }
                 content.push(CSV_SEPARATOR);
-                content.push_str(stalker.mag_preset.as_ref());
+                if explicit.mag_preset || !StalkerMagPreset::is_default(&stalker.mag_preset) {
+                    content.push_str(stalker.mag_preset.as_ref());
+                }
                 content.push(CSV_SEPARATOR);
-                content.push_str(stalker.endpoint_preference.as_ref());
+                if explicit.endpoint_preference || !StalkerEndpointPreference::is_default(&stalker.endpoint_preference)
+                {
+                    content.push_str(stalker.endpoint_preference.as_ref());
+                }
             } else {
                 content.push_str(";;;");
             }
@@ -823,6 +856,7 @@ pub async fn csv_patch_batch_update_account_states(
     let mut matched = Vec::new();
     let mut changed = false;
     let mut patched = String::with_capacity(content.len());
+    let quoted = content.lines().any(has_quoted_fields_marker);
     for raw_line in content.split_inclusive('\n') {
         let has_newline = raw_line.ends_with('\n');
         let line_with_cr = raw_line.strip_suffix('\n').unwrap_or(raw_line);
@@ -843,7 +877,7 @@ pub async fn csv_patch_batch_update_account_states(
             }
             if is_header && header_extended {
                 patched.push(HEADER_PREFIX);
-                push_csv_row(&mut patched, &columns);
+                push_csv_row(&mut patched, &columns, quoted);
                 push_line_ending(&mut patched, has_newline, has_carriage_return);
             } else {
                 patched.push_str(raw_line);
@@ -858,7 +892,7 @@ pub async fn csv_patch_batch_update_account_states(
         let name_index = columns.iter().position(|column| column == FIELD_NAME);
         let exp_index = columns.iter().position(|column| column == FIELD_EXP_DATE);
         let enabled_index = columns.iter().position(|column| column == FIELD_ENABLED);
-        let mut values = split_csv_line(line);
+        let mut values = split_csv_line(line, quoted);
         if header_extended && values.len() < columns.len() {
             values.resize(columns.len(), String::new());
         }
@@ -892,7 +926,7 @@ pub async fn csv_patch_batch_update_account_states(
             }
         }
         if update.is_some() || header_extended {
-            push_csv_row(&mut patched, &values);
+            push_csv_row(&mut patched, &values, quoted);
             push_line_ending(&mut patched, has_newline, has_carriage_return);
         } else {
             patched.push_str(raw_line);
@@ -904,12 +938,12 @@ pub async fn csv_patch_batch_update_account_states(
     Ok(CsvAccountPatchResult { changed, matched })
 }
 
-fn push_csv_row(content: &mut String, values: &[String]) {
+fn push_csv_row(content: &mut String, values: &[String], quoted: bool) {
     if let Some((first, remaining)) = values.split_first() {
-        push_csv_field(content, first);
+        push_csv_field(content, first, quoted);
         for value in remaining {
             content.push(CSV_SEPARATOR);
-            push_csv_field(content, value);
+            push_csv_field(content, value, quoted);
         }
     }
 }
@@ -1071,20 +1105,38 @@ mod tests {
     #[test]
     fn field_starting_with_the_comment_prefix_is_quoted_and_survives_a_reload() {
         let mut row = String::new();
-        super::push_csv_field(&mut row, "#acct");
+        super::push_csv_field(&mut row, "#acct", true);
         assert_eq!(row, "\"#acct\"");
-        assert_eq!(super::split_csv_line(&row), vec!["#acct".to_string()]);
+        assert_eq!(super::split_csv_line(&row, true), vec!["#acct".to_string()]);
     }
 
     #[test]
     fn split_csv_line_keeps_quoted_separators_and_unescapes_quotes() {
-        assert_eq!(super::split_csv_line(r#"a;"p;w""d";"x""y""#), vec!["a", r#"p;w"d"#, r#"x"y"#]);
-        assert_eq!(super::split_csv_line("a;b;"), vec!["a", "b", ""]);
+        assert_eq!(super::split_csv_line(r#"a;"p;w""d";"x""y""#, true), vec!["a", r#"p;w"d"#, r#"x"y"#]);
+        assert_eq!(super::split_csv_line("a;b;", true), vec!["a", "b", ""]);
+    }
+
+    #[test]
+    fn file_without_the_quoted_fields_marker_keeps_quotes_literal() {
+        let legacy = "#name;username;password;url\nacct;user;\"abc\";http://p.example/get.php\n";
+        let aliases = csv_read_inputs_from_reader(InputType::XtreamBatch, legacy.as_bytes()).unwrap();
+        assert_eq!(aliases[0].password.as_deref(), Some("\"abc\""), "legacy quotes are part of the password");
+
+        let marked = format!("{}\n{legacy}", super::QUOTED_FIELDS_MARKER);
+        let aliases = csv_read_inputs_from_reader(InputType::XtreamBatch, marked.as_bytes()).unwrap();
+        assert_eq!(aliases[0].password.as_deref(), Some("abc"), "a marked file reads quotes as CSV quoting");
+
+        // Rewriting a legacy file migrates it: the literal quotes survive a round trip through the marked format.
+        let legacy_aliases = csv_read_inputs_from_reader(InputType::XtreamBatch, legacy.as_bytes()).unwrap();
+        let rendered = super::csv_render_aliases(&legacy_aliases);
+        assert!(rendered.starts_with(super::QUOTED_FIELDS_MARKER));
+        let reread = csv_read_inputs_from_reader(InputType::XtreamBatch, rendered.as_bytes()).unwrap();
+        assert_eq!(reread[0].password.as_deref(), Some("\"abc\""));
     }
 
     #[test]
     fn split_csv_line_falls_back_to_plain_split_on_unterminated_quote() {
-        assert_eq!(super::split_csv_line(r#"a;"b;c"#), vec!["a", "\"b", "c"]);
+        assert_eq!(super::split_csv_line(r#"a;"b;c"#, true), vec!["a", "\"b", "c"]);
     }
 
     #[test]

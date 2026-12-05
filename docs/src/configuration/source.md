@@ -1132,6 +1132,13 @@ For managing dozens or hundreds of accounts, Tuliprox supports offloading alias 
 Batch files use a semicolon (`;`) as a separator. Unlike standard YAML config, the default for `max_connections` in CSV
 files is **1**.
 
+Fields that contain `;`, `"` or start with `#` can be written in double quotes (RFC 4180, `""` for a literal quote),
+but only in a file whose first line is `#!quoted-fields`. A file without that line is read as plain text, so quote
+characters in older files stay part of the value. Tuliprox adds the line whenever it rewrites a whole batch file,
+which converts an older file to the quoted format without changing any value. Stalker alias presets
+(`auth_mode`, `mag_preset`, `endpoint_preference`) left empty are inherited from the input; a value, even the default
+one, overrides it.
+
 ##### `XtreamBatch`
 
 Used for Xtream Codes API accounts.
