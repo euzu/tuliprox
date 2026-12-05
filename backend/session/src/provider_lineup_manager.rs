@@ -606,6 +606,16 @@ impl MultiProviderLineup {
         }
     }
 
+    fn account_count(&self) -> usize {
+        self.providers
+            .iter()
+            .map(|group| match group {
+                ProviderPriorityGroup::SingleProviderGroup(_) => 1,
+                ProviderPriorityGroup::MultiProviderGroup(_, providers) => providers.len(),
+            })
+            .sum()
+    }
+
     /// Calls `action` for every account of this pool that has the given name.
     fn for_each_account_named(&self, provider_name: &str, action: &impl Fn(&ProviderConfigWrapper)) {
         for group in &self.providers {
@@ -1262,8 +1272,18 @@ impl ProviderLineupManager {
 
     /// A stream open on the named account was refused for a transient reason (HTTP 401/403/429/502 at open).
     /// The account takes no new streams for a growing cooldown, so requests fail over to the rest of the pool.
+    /// An input with a single account has nobody to fail over to, so it is never put into cooldown:
+    /// that would turn one refused request into a refusal of every request for the whole input.
     pub fn report_provider_transient_failure(&self, provider_name: &str) {
-        self.for_each_account_named(provider_name, |account| account.report_transient_failure());
+        let snapshot = self.snapshot.load_full();
+        for lineup in &snapshot.providers {
+            if let ProviderLineup::Multi(provider_lineup) = lineup {
+                if provider_lineup.account_count() > 1 {
+                    provider_lineup
+                        .for_each_account_named(provider_name, &|account| account.report_transient_failure());
+                }
+            }
+        }
     }
 
     /// A stream opened successfully on the named account; any cooldown on it ends.
@@ -1654,6 +1674,16 @@ mod tests {
             _ => panic!("expected the alias while the root is cooling down"),
         }
         lineup.for_each_account_named("provider_root", &|account| account.clear_transient_failures());
+    }
+
+    #[test]
+    fn single_account_input_is_never_put_into_cooldown() {
+        let input = create_config_input(1, &"solo".intern(), 0, 5);
+        let events = Arc::new(EventManager::new());
+        let lineup = ProviderLineupManager::new(vec![Arc::new(input)], GracePeriodOptions::default(), &events);
+        lineup.report_provider_transient_failure("solo");
+        let allocation = lineup.acquire_connection_with_grace_override(&"solo".intern(), false);
+        assert_eq!(allocation.get_provider_id(), Some(1), "no other account to fail over to, so no cooldown");
     }
 
     #[test]
