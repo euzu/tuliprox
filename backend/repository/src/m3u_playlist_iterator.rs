@@ -1,6 +1,7 @@
 use crate::{
     ensure_target_storage_path, get_file_path_for_db_index, m3u_get_file_path_for_db, m3u_get_item_for_stream_id,
-    open_playlist_reader, storage_const, user_get_m3u_bouquet_filter, LockedReceiverStream, PlaylistStorageState,
+    open_playlist_reader, storage_const, user_get_bouquet_filter, LockedReceiverStream, PlaylistStorageState,
+    UserBouquetFilter,
 };
 use futures::{Stream, StreamExt};
 use log::error;
@@ -15,7 +16,7 @@ use shared::{
 };
 use std::{
     borrow::Cow,
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
@@ -288,7 +289,7 @@ async fn rewrite_player_resources_for_output(item: &mut M3uPlaylistItem, ctx: &U
 /// The playlist iterators and the single-item lookup below have to answer with the same item for
 /// the same user, so the per-item checks and the URL rewrite live here and both use them.
 struct M3uItemPipeline {
-    filter: Option<HashSet<String>>,
+    filter: Option<UserBouquetFilter>,
     user_filter: Option<Arc<shared::foundation::Filter>>,
     output_clusters: ClusterFlags,
     base_url: String,
@@ -308,7 +309,7 @@ impl M3uItemPipeline {
             TuliproxError::Config(format!("Unexpected failure, missing m3u target output for target {}", target.name))
         })?;
         let config = cfg.config.load();
-        let filter = user_get_m3u_bouquet_filter(&config, &user.username, XtreamCluster::Live).await;
+        let filter = user_get_bouquet_filter(&config, &user.username, TargetType::M3u, XtreamCluster::Live).await;
         let mut flags = M3uPlaylistIteratorFlagsSet::new();
         if m3u_output.include_type_in_url {
             flags.set(M3uPlaylistIteratorFlags::IncludeTypeInUrl);
@@ -347,10 +348,8 @@ impl M3uItemPipeline {
             return None;
         }
 
-        if let Some(set) = &self.filter {
-            if !set.contains(item.group.as_ref()) {
-                return None;
-            }
+        if self.filter.as_ref().is_some_and(|filter| !filter.allows(&item.group)) {
+            return None;
         }
 
         // per-user content filter (plan AND user), applied post-cache

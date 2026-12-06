@@ -23,6 +23,7 @@ That makes it usable both for IPTV players and for media-server-oriented workflo
 
 - filter channels and groups
 - manage target-specific group bouquets in whitelist or blacklist mode from the Source Editor
+- let users pick their own groups in the Web UI, as whitelist or as blacklist that shows new groups by default
 - rename or normalize entries
 - apply mappings and templates
 - sort and regroup outputs

@@ -9,7 +9,10 @@ use crate::{
 };
 use shared::{
     error::TuliproxError,
-    model::{PlaylistBouquetDto, PlaylistCategoriesDto, PlaylistClusterBouquetDto, PlaylistClusterCategoriesDto},
+    model::{
+        PlaylistBouquetDto, PlaylistCategoriesDto, PlaylistClusterBouquetDto, PlaylistClusterCategoriesDto,
+        TargetBouquetMode,
+    },
     utils::Internable,
 };
 use std::{
@@ -81,25 +84,38 @@ fn selected_categories_or_none(map: &HashMap<String, bool>, available: Option<&V
     }
 }
 
+type PageSelection = (TargetBouquetMode, Rc<RefCell<BouquetSelection>>);
+
+/// The stored bouquet of one page. A whitelist without a restriction is `None`; a blacklist
+/// keeps its (possibly empty) exclusions so that the mode is retained.
 fn to_playlist_cluster(
     categories: Option<&PlaylistClusterCategoriesDto>,
-    bouquet: Option<&Rc<RefCell<BouquetSelection>>>,
-) -> Option<PlaylistClusterBouquetDto> {
-    if let Some(bouq) = bouquet {
-        let selections = bouq.borrow();
-        let live = selected_categories_or_none(&selections.live, categories.and_then(|value| value.live.as_ref()));
-        let vod = selected_categories_or_none(&selections.vod, categories.and_then(|value| value.vod.as_ref()));
-        let series =
-            selected_categories_or_none(&selections.series, categories.and_then(|value| value.series.as_ref()));
+    bouquet: Option<&PageSelection>,
+) -> (TargetBouquetMode, Option<PlaylistClusterBouquetDto>) {
+    let Some((mode, bouq)) = bouquet else {
+        return (TargetBouquetMode::Whitelist, None);
+    };
+    if *mode == TargetBouquetMode::Blacklist {
+        let groups =
+            bouq.borrow().to_target_dto(&categories.cloned().unwrap_or_default(), TargetBouquetMode::Blacklist);
+        return (TargetBouquetMode::Blacklist, Some(groups));
+    }
+    (TargetBouquetMode::Whitelist, to_whitelist_cluster(categories, &bouq.borrow()))
+}
 
-        // if all three are None, return None
-        if live.is_none() && vod.is_none() && series.is_none() {
-            None
-        } else {
-            Some(PlaylistClusterBouquetDto { live, vod, series })
-        }
-    } else {
+fn to_whitelist_cluster(
+    categories: Option<&PlaylistClusterCategoriesDto>,
+    selections: &BouquetSelection,
+) -> Option<PlaylistClusterBouquetDto> {
+    let live = selected_categories_or_none(&selections.live, categories.and_then(|value| value.live.as_ref()));
+    let vod = selected_categories_or_none(&selections.vod, categories.and_then(|value| value.vod.as_ref()));
+    let series = selected_categories_or_none(&selections.series, categories.and_then(|value| value.series.as_ref()));
+
+    // if all three are None, return None
+    if live.is_none() && vod.is_none() && series.is_none() {
         None
+    } else {
+        Some(PlaylistClusterBouquetDto { live, vod, series })
     }
 }
 
@@ -115,7 +131,7 @@ pub fn ApiUserPlaylist() -> Html {
     });
 
     // Selection reference
-    let selections = use_mut_ref(HashMap::<ApiUserPlaylistPage, Rc<RefCell<BouquetSelection>>>::new);
+    let selections = use_mut_ref(HashMap::<ApiUserPlaylistPage, PageSelection>::new);
 
     let handle_tab_select = {
         let active_tab_clone = active_tab.clone();
@@ -169,6 +185,11 @@ pub fn ApiUserPlaylist() -> Html {
         let categories = categories.clone();
 
         Callback::from(move |_| {
+            // Without loaded categories the editor holds no selection; saving would clear the
+            // stored bouquets.
+            if categories.is_none() {
+                return;
+            }
             let selections = selections.clone();
             let services = services.clone();
             let translate = translate.clone();
@@ -179,13 +200,11 @@ pub fn ApiUserPlaylist() -> Html {
                 services.event.broadcast(EventMessage::Busy(BusyStatus::Show));
                 let result = {
                     let selects = selections.borrow();
-                    PlaylistBouquetDto {
-                        xtream: to_playlist_cluster(
-                            xtream_categories.as_ref(),
-                            selects.get(&ApiUserPlaylistPage::Xtream),
-                        ),
-                        m3u: to_playlist_cluster(m3u_categories.as_ref(), selects.get(&ApiUserPlaylistPage::M3u)),
-                    }
+                    let (xtream_mode, xtream) =
+                        to_playlist_cluster(xtream_categories.as_ref(), selects.get(&ApiUserPlaylistPage::Xtream));
+                    let (m3u_mode, m3u) =
+                        to_playlist_cluster(m3u_categories.as_ref(), selects.get(&ApiUserPlaylistPage::M3u));
+                    PlaylistBouquetDto { xtream, m3u, xtream_mode, m3u_mode }
                 };
 
                 match services.user_api.save_playlist_bouquet(&result).await {
@@ -200,14 +219,14 @@ pub fn ApiUserPlaylist() -> Html {
 
     let handle_m3u_change = {
         let selections = selections.clone();
-        Callback::from(move |selection: Rc<RefCell<BouquetSelection>>| {
+        Callback::from(move |selection: PageSelection| {
             selections.borrow_mut().insert(ApiUserPlaylistPage::M3u, selection);
         })
     };
 
     let handle_xtream_change = {
         let selections = selections.clone();
-        Callback::from(move |selection: Rc<RefCell<BouquetSelection>>| {
+        Callback::from(move |selection: PageSelection| {
             selections.borrow_mut().insert(ApiUserPlaylistPage::Xtream, selection);
         })
     };
@@ -238,6 +257,7 @@ pub fn ApiUserPlaylist() -> Html {
                         <UserTargetPlaylist
                             categories={categories.as_ref().and_then(|c| c.xtream.clone())}
                             bouquet={bouquets.as_ref().and_then(|b| b.xtream.clone())}
+                            mode={bouquets.as_ref().map(|b| b.xtream_mode).unwrap_or_default()}
                             on_change={handle_xtream_change.clone()}
                             ></UserTargetPlaylist>
                     </Panel>
@@ -245,6 +265,7 @@ pub fn ApiUserPlaylist() -> Html {
                        <UserTargetPlaylist
                             categories={categories.as_ref().and_then(|c| c.m3u.clone())}
                             bouquet={bouquets.as_ref().and_then(|b| b.m3u.clone())}
+                            mode={bouquets.as_ref().map(|b| b.m3u_mode).unwrap_or_default()}
                             on_change={handle_m3u_change.clone()}
                             ></UserTargetPlaylist>
                     </Panel>

@@ -3510,7 +3510,7 @@ async fn xtream_categories_bouquet_survives_category_absence_and_rejects_foreign
 
     let bouquet = PlaylistBouquetDto {
         xtream: Some(PlaylistClusterBouquetDto { live: Some(vec!["A".to_string()]), ..Default::default() }),
-        m3u: None,
+        ..Default::default()
     };
     save_user_bouquet(&state.app_config, &target.name, "alice", &bouquet).await.expect("save bouquet");
 
@@ -3539,4 +3539,60 @@ async fn xtream_categories_bouquet_survives_category_absence_and_rejects_foreign
     assert_eq!(categories[0]["category_id"].as_str(), Some(new_a_id.to_string().as_str()));
 
     assert_eq!(fetch_live_categories(&state, &target, Some(b_id), &user).await, Vec::<serde_json::Value>::new());
+}
+
+#[tokio::test]
+async fn xtream_categories_blacklist_bouquet_hides_listed_groups_and_shows_new_groups() {
+    use crate::repository::{persist_playlist, save_user_bouquet, TargetPlaylistPersistOptions};
+    use shared::model::{
+        PlaylistBouquetDto, PlaylistClusterBouquetDto, PlaylistGroup, PlaylistItem, PlaylistItemHeader,
+        TargetBouquetMode,
+    };
+
+    let directory = tempdir().expect("tempdir");
+    let state = create_test_app_state(Config {
+        storage_dir: directory.path().join("storage").to_string_lossy().into_owned(),
+        user_config_dir: Some(directory.path().join("users").to_string_lossy().into_owned()),
+        ..Default::default()
+    });
+    let target = ConfigTarget { use_memory_cache: false, ..short_epg_target() };
+    let group = |name: &str, id: u32| {
+        let name = name.intern();
+        let mut header = PlaylistItemHeader {
+            id: id.to_string().intern(),
+            name: format!("Channel {name}").intern(),
+            title: format!("Channel {name}").intern(),
+            group: name.clone(),
+            item_type: PlaylistItemType::Live,
+            xtream_cluster: XtreamCluster::Live,
+            url: format!("http://fixture.invalid/live/{id}").intern(),
+            ..Default::default()
+        };
+        header.gen_uuid();
+        PlaylistGroup { id, title: name, channels: vec![PlaylistItem { header }], xtream_cluster: XtreamCluster::Live }
+    };
+
+    let opts = TargetPlaylistPersistOptions::default();
+    persist_playlist(&state.app_config, &mut [group("A", 1), group("B", 2)], None, &target, None, opts.clone())
+        .await
+        .expect("initial publish");
+    let bouquet = PlaylistBouquetDto {
+        xtream: Some(PlaylistClusterBouquetDto { live: Some(vec!["A".to_string()]), ..Default::default() }),
+        xtream_mode: TargetBouquetMode::Blacklist,
+        ..Default::default()
+    };
+    save_user_bouquet(&state.app_config, &target.name, "alice", &bouquet).await.expect("save bouquet");
+    persist_playlist(&state.app_config, &mut [group("A", 1), group("B", 2), group("C", 3)], None, &target, None, opts)
+        .await
+        .expect("publish with a new group");
+
+    let mut user = ProxyUserCredentials::default();
+    user.username = "alice".to_string();
+    user.output_clusters = ClusterFlags::all();
+
+    let categories = fetch_live_categories(&state, &target, None, &user).await;
+    let mut category_names: Vec<&str> =
+        categories.iter().map(|c| c["category_name"].as_str().expect("category_name")).collect();
+    category_names.sort_unstable();
+    assert_eq!(category_names, vec!["B", "C"]);
 }

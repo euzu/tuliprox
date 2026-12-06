@@ -54,6 +54,16 @@
   }
 }
 
+.tp__api-user-target-playlist-mode {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--gap-small);
+  margin-bottom: var(--gap-small);
+  color: var(--text-color);
+  font-size: var(--font-size-s);
+}
+
 .tp__api-user-target-playlist {
   display: flex;
   flex-flow: column;

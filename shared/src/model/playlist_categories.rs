@@ -1,3 +1,5 @@
+use crate::model::TargetBouquetMode;
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, Default, PartialEq)]
 pub struct PlaylistClusterCategoriesDto {
     #[serde(default)]
@@ -63,4 +65,9 @@ pub struct PlaylistBouquetDto {
     pub xtream: Option<PlaylistClusterBouquetDto>,
     #[serde(default)]
     pub m3u: Option<PlaylistClusterBouquetDto>,
+    /// Whitelist shows only the listed groups; blacklist hides them and shows every other group.
+    #[serde(default)]
+    pub xtream_mode: TargetBouquetMode,
+    #[serde(default)]
+    pub m3u_mode: TargetBouquetMode,
 }

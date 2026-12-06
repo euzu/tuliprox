@@ -4020,12 +4020,27 @@ components:
 
     PlaylistBouquetDto:
       type: object
-      description: User bouquet filter configuration.
+      description: >-
+        User bouquet filter configuration. In whitelist mode only the listed groups are visible (an empty or missing
+        list means unrestricted); in blacklist mode the listed groups are hidden and every other group, including
+        groups the target publishes later, is visible.
       properties:
         xtream:
           $ref: '#/components/schemas/PlaylistClusterBouquetDto'
         m3u:
           $ref: '#/components/schemas/PlaylistClusterBouquetDto'
+        xtream_mode:
+          $ref: '#/components/schemas/UserBouquetMode'
+        m3u_mode:
+          $ref: '#/components/schemas/UserBouquetMode'
+
+    UserBouquetMode:
+      type: string
+      description: Whether the listed groups are shown (`whitelist`) or hidden (`blacklist`).
+      enum:
+        - whitelist
+        - blacklist
+      default: whitelist
 
     XtreamCluster:
       type: string

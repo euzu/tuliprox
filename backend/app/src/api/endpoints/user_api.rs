@@ -6,9 +6,7 @@ use crate::{
     },
     auth::AuthBearer,
     model::{AppConfig, ConfigTarget, PlaylistXtreamCategory},
-    repository::{
-        iter_raw_m3u_target_playlist, load_user_bouquet_as_json, save_user_bouquet, xtream_get_playlist_categories,
-    },
+    repository::{iter_raw_m3u_target_playlist, load_user_bouquet, save_user_bouquet, xtream_get_playlist_categories},
 };
 use axum::response::IntoResponse;
 use bytes::Bytes;
@@ -183,16 +181,15 @@ async fn playlist_bouquet(
                 return axum::http::StatusCode::FORBIDDEN.into_response();
             }
             let config = &app_state.app_config.config.load();
-            let xtream = load_user_bouquet_as_json(config, &username, TargetType::Xtream).await;
-            let m3u = load_user_bouquet_as_json(config, &username, TargetType::M3u).await;
-            return try_unwrap_body!(axum::response::Response::builder()
-                .status(axum::http::StatusCode::OK)
-                .header("Content-Type", mime::APPLICATION_JSON.to_string())
-                .body(axum::body::Body::from(format!(
-                    r#"{{"xtream": {}, "m3u": {} }}"#,
-                    xtream.unwrap_or("null".to_string()),
-                    m3u.unwrap_or("null".to_string())
-                ))));
+            let (xtream_mode, xtream) = load_user_bouquet(config, &username, TargetType::Xtream).await.unzip();
+            let (m3u_mode, m3u) = load_user_bouquet(config, &username, TargetType::M3u).await.unzip();
+            return axum::Json(PlaylistBouquetDto {
+                xtream,
+                m3u,
+                xtream_mode: xtream_mode.unwrap_or_default(),
+                m3u_mode: m3u_mode.unwrap_or_default(),
+            })
+            .into_response();
         }
     }
     try_unwrap_body!(axum::response::Response::builder()

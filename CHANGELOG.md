@@ -233,6 +233,13 @@
 
 ## 🌟 New Features
 
+- **User bouquet blacklist mode.** The user bouquet editor in the Web UI offers whitelist (show only the selected
+  groups) and blacklist (hide the selected groups) per Xtream and M3U output. In blacklist mode a group that the
+  target publishes later is visible without editing the bouquet. Switching the mode keeps the visible groups. Existing
+  bouquets stay whitelists. Blacklists are stored in separate `*_bouquet_exclude.json` files in the user directory, so
+  an older version ignores them and shows all groups. The `/api/v1/user/playlist/bouquet` payload has the new fields
+  `xtream_mode` and `m3u_mode` (`whitelist` or `blacklist`, default `whitelist`).
+
 - **TMDB fallback rating source (`imdb_then_tmdb_then_provider`).** Added the `imdb_then_tmdb_then_provider` option to
   `metadata_update.imdb.rating_source` (config, Web UI selector across all locales, and explorer rating origin/detail
   view). It selects the effective rating in the order IMDb (with votes >= `min_votes`), then TMDB `vote_average` stored
@@ -2008,6 +2015,10 @@
   `encrypted_media` lifecycle test. Six more places that kept a lock guard alive while waiting for another lock
   (HLS manifest admission, segment repair, segment watchdog stats, DVR recording control, recording queue check,
   Plex connection cache) now release it first.
+- **Saving the user bouquet no longer clears the bouquet of the other output tab.** The Web UI sent an unrestricted
+  bouquet for an Xtream or M3U tab the user had not opened or changed, which removed the stored selection of that tab.
+  Save also does nothing until the categories have loaded.
+
 - **Manual redirects now re-select cookies on every hop.** Manual redirect loops in core HTTP downloads, HLS manifest
   fetches, and HLS resource fetches previously kept the entry `Cookie` header unchanged on same-origin redirects and
   ignored `Set-Cookie` headers on redirect responses. Each request now maintains an origin-bound redirect cookie jar
