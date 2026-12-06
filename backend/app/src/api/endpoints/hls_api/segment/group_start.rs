@@ -34,11 +34,24 @@ pub(super) fn variant_probe_headers<'a>(
     master_url: &Url,
     master_response_headers: &HeaderMap,
     variant_source: &mut InputSource,
-) -> Cow<'a, HeaderMap> {
+    session_cookies: Option<&ProviderSessionCookieStore>,
+) -> (Cow<'a, HeaderMap>, Option<Arc<ProviderSessionCookieStore>>) {
+    let master_cookies = extract_hls_provider_session_headers(master_response_headers);
     let mut store = ProviderSessionCookieStore::default();
-    store.update(master_url, &extract_hls_provider_session_headers(master_response_headers));
-    let Some(session_headers) = store.headers_for(&variant_source.url) else {
-        return Cow::Borrowed(headers);
+    store.update(master_url, &master_cookies);
+    let session_headers = store.headers_for(&variant_source.url).map(Cow::into_owned);
+    // The redirect jar of the variant request knows the session cookies `headers` may carry as well
+    // as the master cookies, so it can drop either one on a hop whose path they do not cover.
+    let seed = match session_cookies {
+        Some(session_cookies) => {
+            let mut seed = session_cookies.clone();
+            seed.update(master_url, &master_cookies);
+            Some(Arc::new(seed))
+        }
+        None => (!store.is_empty()).then(|| Arc::new(store)),
+    };
+    let Some(session_headers) = session_headers else {
+        return (Cow::Borrowed(headers), seed);
     };
     let mut master_cookie = HeaderMap::new();
     super::append_user_session_provider_headers(&mut master_cookie, &session_headers);
@@ -62,7 +75,7 @@ pub(super) fn variant_probe_headers<'a>(
     {
         variant_headers.insert(header::COOKIE, cookie);
     }
-    Cow::Owned(variant_headers)
+    (Cow::Owned(variant_headers), seed)
 }
 
 /// Probed manifest result: stores the content and response metadata of the verified manifest.
@@ -378,11 +391,16 @@ pub(in crate::api::endpoints::hls_api) async fn probe_selected_manifest(
 
                 let mut variant_source = InputSource::for_request_url(input, variant_url);
                 variant_source.headers.retain(|name, _| !name.eq_ignore_ascii_case("user-agent"));
-                let variant_headers = variant_probe_headers(&headers, &base, &response_headers, &mut variant_source);
-                let (variant_content, _, _) =
-                    super::legacy::download_legacy_hls_manifest(app_state, &variant_source, &variant_headers)
-                        .await
-                        .map_err(|err| classify_hls_download_error(&err))?;
+                let (variant_headers, cookie_store) =
+                    variant_probe_headers(&headers, &base, &response_headers, &mut variant_source, None);
+                let (variant_content, _, _) = super::legacy::download_legacy_hls_manifest_with_cookie_store(
+                    app_state,
+                    &variant_source,
+                    &variant_headers,
+                    cookie_store,
+                )
+                .await
+                .map_err(|err| classify_hls_download_error(&err))?;
 
                 if classify_hls_playlist(&variant_content) == HlsPlaylistKind::Media
                     && media_playlist_has_segments(&variant_content)
@@ -655,8 +673,10 @@ mod tests {
         let master = Url::parse("http://origin.example/live/master.m3u8").expect("master url");
         let headers = base_headers();
         let mut source = variant_source("http://origin.example/live/v.m3u8", None);
-        let variant = variant_probe_headers(&headers, &master, &master_response_with_cookie(), &mut source);
+        let (variant, seed) =
+            variant_probe_headers(&headers, &master, &master_response_with_cookie(), &mut source, None);
         assert_eq!(cookie_of(&variant), Some("tok=abc"));
+        assert!(seed.is_some());
         assert_eq!(variant.get(header::USER_AGENT), headers.get(header::USER_AGENT));
         assert!(source.headers.contains_key("Authorization"));
     }
@@ -666,8 +686,10 @@ mod tests {
         let master = Url::parse("http://origin.example/live/master.m3u8").expect("master url");
         let headers = base_headers();
         let mut source = variant_source("http://origin.example/live/v.m3u8", Some("cfg=1; tok=old"));
-        let variant = variant_probe_headers(&headers, &master, &master_response_with_cookie(), &mut source);
+        let (variant, seed) =
+            variant_probe_headers(&headers, &master, &master_response_with_cookie(), &mut source, None);
         assert_eq!(cookie_of(&variant), Some("cfg=1; tok=abc"));
+        assert!(seed.is_some());
         assert!(!source.headers.keys().any(|name| name.eq_ignore_ascii_case("cookie")));
         assert!(source.headers.contains_key("Authorization"));
     }
@@ -677,8 +699,10 @@ mod tests {
         let master = Url::parse("http://origin.example/live/master.m3u8").expect("master url");
         let headers = base_headers();
         let mut source = variant_source("http://cdn.example/live/v.m3u8", Some("cfg=1"));
-        let variant = variant_probe_headers(&headers, &master, &master_response_with_cookie(), &mut source);
+        let (variant, seed) =
+            variant_probe_headers(&headers, &master, &master_response_with_cookie(), &mut source, None);
         assert!(matches!(variant, Cow::Borrowed(_)));
+        assert!(seed.is_some());
         assert!(cookie_of(&variant).is_none());
         assert_eq!(source.headers.get("Cookie").map(String::as_str), Some("cfg=1"));
     }
@@ -688,8 +712,29 @@ mod tests {
         let master = Url::parse("http://origin.example/live/master.m3u8").expect("master url");
         let headers = base_headers();
         let mut source = variant_source("http://origin.example/live/v.m3u8", Some("cfg=1"));
-        let variant = variant_probe_headers(&headers, &master, &HeaderMap::new(), &mut source);
+        let (variant, seed) = variant_probe_headers(&headers, &master, &HeaderMap::new(), &mut source, None);
         assert!(matches!(variant, Cow::Borrowed(_)));
+        assert!(seed.is_none());
         assert_eq!(source.headers.get("Cookie").map(String::as_str), Some("cfg=1"));
+    }
+    #[test]
+    fn variant_probe_seed_holds_session_and_master_cookies() {
+        let master = Url::parse("http://origin.example/live/master.m3u8").expect("master url");
+        let mut session_response = HeaderMap::new();
+        session_response.insert(axum::http::header::SET_COOKIE, "sid=only-a; Path=/a".parse().expect("set-cookie"));
+        let mut session = ProviderSessionCookieStore::default();
+        session.update(&master, &extract_hls_provider_session_headers(&session_response));
+        let headers = base_headers();
+        let mut source = variant_source("http://origin.example/live/v.m3u8", None);
+        let (_, seed) =
+            variant_probe_headers(&headers, &master, &master_response_with_cookie(), &mut source, Some(&session));
+        let seed = seed.expect("seed");
+        let jar = tuliprox_core::utils::request::RedirectCookieJar::new(Some(&seed));
+        // The session cookie of `/a` is dropped on a hop to `/live`, the master cookie is selected for it.
+        assert_eq!(
+            jar.rebind(Some("sid=only-a"), &Url::parse("http://origin.example/live/v2.m3u8").expect("hop url")),
+            Some("tok=abc".to_string())
+        );
+        assert!(!session.is_empty(), "the session store itself stays unchanged");
     }
 }

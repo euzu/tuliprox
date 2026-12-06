@@ -1,19 +1,27 @@
 use super::{
     get_local_file_content, is_retryable_text_response_status, perform_backoff, read_text_response_with_body_options,
-    send_input_with_retry_and_provider_policy_with_manual_redirects_and_options_result, should_retry_text_body_error,
-    sleep_before_text_body_retry, text_body_retry_values, text_response_status_error, RequestFetchOptions,
-    TextContentFetchOptions,
+    send_input_with_retry_and_provider_policy_with_manual_redirects_and_cookie_store_result,
+    should_retry_text_body_error, sleep_before_text_body_retry, text_body_retry_values, text_response_status_error,
+    RequestFetchOptions, TextContentFetchOptions,
 };
 use crate::{
     model::{AppConfig, InputSource},
-    utils::persist_file,
+    utils::{
+        cookie_store::{
+            origin_key, parse_cookie_for_source, ProviderSessionCookieStore, ProviderSessionHeaders,
+            MAX_COOKIES_PER_ORIGIN, MAX_ORIGINS,
+        },
+        persist_file,
+    },
 };
 use log::log_enabled;
 use regex::Regex;
-use reqwest::header::HeaderMap;
+use reqwest::header::{HeaderMap, HeaderValue, COOKIE};
 use shared::{error::string_to_io_error, model::format_elapsed_time, utils::sanitize_sensitive_info};
 use std::{
-    collections::HashMap,
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+    hash::BuildHasher,
     io::{Error, ErrorKind},
     path::PathBuf,
     sync::Arc,
@@ -62,7 +70,7 @@ async fn get_remote_content_with_manual_redirects_and_headers_and_options(
 
     // Manual redirects retain their own credential-scrubbing loop inside each caller-owned logical attempt.
     for attempt in 0..max_attempts {
-        let response = match send_input_with_retry_and_provider_policy_with_manual_redirects_and_options_result(
+        let response = match send_input_with_retry_and_provider_policy_with_manual_redirects_and_cookie_store_result(
             app_config,
             client,
             input,
@@ -70,6 +78,7 @@ async fn get_remote_content_with_manual_redirects_and_headers_and_options(
             url,
             max_redirects,
             attempt_options,
+            options.cookie_store.as_deref(),
         )
         .await
         {
@@ -144,6 +153,159 @@ pub fn is_safe_cross_origin_redirect_header(key: &str) -> bool {
 pub(super) fn strip_sensitive_headers_for_cross_origin_redirect(headers: &mut HashMap<String, String>) {
     headers.retain(|key, _| is_safe_cross_origin_redirect_header(key));
 }
+
+/// Request header container whose `Cookie` header can be read and replaced on manual redirect hops.
+pub trait RedirectCookieHeaders {
+    fn cookie_header(&self) -> Option<Cow<'_, str>>;
+    fn set_cookie_header(&mut self, value: Option<String>);
+}
+
+impl RedirectCookieHeaders for HeaderMap {
+    fn cookie_header(&self) -> Option<Cow<'_, str>> {
+        let mut values = self.get_all(COOKIE).iter().filter_map(|value| value.to_str().ok()).filter(|v| !v.is_empty());
+        let first = values.next()?;
+        let Some(second) = values.next() else {
+            return Some(Cow::Borrowed(first));
+        };
+        let mut joined = format!("{first}; {second}");
+        for rest in values {
+            joined.push_str("; ");
+            joined.push_str(rest);
+        }
+        Some(Cow::Owned(joined))
+    }
+
+    fn set_cookie_header(&mut self, value: Option<String>) {
+        match value.and_then(|raw| HeaderValue::from_str(&raw).ok()) {
+            Some(header_value) => {
+                self.insert(COOKIE, header_value);
+            }
+            None => {
+                self.remove(COOKIE);
+            }
+        }
+    }
+}
+
+impl<S: BuildHasher> RedirectCookieHeaders for HashMap<String, String, S> {
+    fn cookie_header(&self) -> Option<Cow<'_, str>> {
+        if let Some(value) = self.get("cookie") {
+            return (!value.is_empty()).then_some(Cow::Borrowed(value.as_str()));
+        }
+        self.iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case("cookie"))
+            .and_then(|(_, value)| (!value.is_empty()).then_some(Cow::Borrowed(value.as_str())))
+    }
+
+    fn set_cookie_header(&mut self, value: Option<String>) {
+        self.retain(|key, _| !key.eq_ignore_ascii_case("cookie"));
+        if let Some(cookie) = value {
+            self.insert("cookie".to_string(), cookie);
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct RedirectCookieJarInner {
+    store: ProviderSessionCookieStore,
+    observed_names: HashMap<String, HashSet<String>>,
+}
+
+/// Per-request cookie jar for manual redirect loops.
+///
+/// Clones an optional session store copy-on-write, records `Set-Cookie` headers from redirect
+/// responses, and re-selects the `Cookie` header for each hop without mutating caller state.
+#[derive(Clone, Debug, Default)]
+pub struct RedirectCookieJar {
+    inner: Option<Box<RedirectCookieJarInner>>,
+}
+
+impl RedirectCookieJar {
+    pub fn new(seed: Option<&ProviderSessionCookieStore>) -> Self {
+        // Seed names count as jar-managed even after they expire, so an expired session cookie that
+        // is still in the request header is dropped instead of being taken for a configured cookie.
+        let inner = seed.filter(|store| !store.is_empty()).map(|store| {
+            let observed_names = store
+                .cookie_names_by_origin()
+                .map(|(origin, names)| (origin.to_string(), names.map(str::to_string).collect()))
+                .collect();
+            Box::new(RedirectCookieJarInner { store: store.clone(), observed_names })
+        });
+        Self { inner }
+    }
+
+    pub fn observe_redirect(&mut self, response_url: &Url, response_headers: &HeaderMap) {
+        let response = ProviderSessionHeaders::from_response(response_headers, HashMap::new());
+        if response.cookies.is_empty() {
+            return;
+        }
+        let inner = self.inner.get_or_insert_with(Box::default);
+        if let Some(origin) = origin_key(response_url) {
+            for raw in &response.cookies {
+                let Some(cookie) = parse_cookie_for_source(response_url, raw) else {
+                    continue;
+                };
+                if !inner.observed_names.contains_key(&origin) && inner.observed_names.len() >= MAX_ORIGINS {
+                    break;
+                }
+                let names = inner.observed_names.entry(origin.clone()).or_default();
+                if names.len() < MAX_COOKIES_PER_ORIGIN || names.contains(cookie.name()) {
+                    names.insert(cookie.name().to_string());
+                }
+            }
+        }
+        inner.store.update(response_url, &response);
+    }
+
+    pub fn rebind(&self, cookie_header: Option<&str>, next_url: &Url) -> Option<String> {
+        let Some(inner) = self.inner.as_deref() else {
+            let pairs: Vec<&str> = cookie_header
+                .into_iter()
+                .flat_map(|raw| raw.split(';'))
+                .map(str::trim)
+                .filter(|pair| !pair.is_empty())
+                .collect();
+            return (!pairs.is_empty()).then(|| pairs.join("; "));
+        };
+
+        let (store_names, jar_pairs) = inner.store.cookie_names_and_pairs_for(next_url);
+        let observed = origin_key(next_url).and_then(|origin| inner.observed_names.get(&origin));
+
+        let mut pairs: Vec<Cow<'_, str>> = Vec::new();
+        if let Some(raw_header) = cookie_header {
+            for pair in raw_header.split(';').map(str::trim).filter(|pair| !pair.is_empty()) {
+                let name = cookie_pair_name(pair);
+                let managed_by_jar = store_names.contains(&name) || observed.is_some_and(|names| names.contains(name));
+                if !managed_by_jar {
+                    pairs.push(Cow::Borrowed(pair));
+                }
+            }
+        }
+        pairs.extend(jar_pairs.into_iter().map(Cow::Owned));
+        (!pairs.is_empty()).then(|| pairs.join("; "))
+    }
+
+    pub fn apply_redirect_hop<H: RedirectCookieHeaders>(
+        &mut self,
+        response_url: &Url,
+        response_headers: &HeaderMap,
+        next_url: &Url,
+        request_headers: &mut H,
+    ) {
+        self.observe_redirect(response_url, response_headers);
+        if self.inner.is_none() {
+            // No jar cookies: the request headers already hold the configured cookies for this hop.
+            return;
+        }
+        let rebound = {
+            let current = request_headers.cookie_header();
+            self.rebind(current.as_deref(), next_url)
+        };
+        request_headers.set_cookie_header(rebound);
+    }
+}
+
+fn cookie_pair_name(pair: &str) -> &str { pair.split_once('=').map_or(pair, |(name, _)| name).trim() }
 
 pub async fn download_text_content_with_manual_redirects(
     app_config: &Arc<AppConfig>,
@@ -342,5 +504,105 @@ mod tests {
     fn an_upgrade_is_allowed_even_when_downgrades_are_rejected() {
         let options = RequestFetchOptions::default().with_reject_https_downgrade(true);
         assert!(reject_https_downgrade(&url("http://a.example/"), &url("https://a.example/"), options).is_ok());
+    }
+
+    fn set_cookie_headers(values: &[&str]) -> reqwest::header::HeaderMap {
+        let mut headers = reqwest::header::HeaderMap::new();
+        for value in values {
+            headers.append(
+                reqwest::header::SET_COOKIE,
+                reqwest::header::HeaderValue::from_str(value).expect("valid set-cookie header"),
+            );
+        }
+        headers
+    }
+
+    #[test]
+    fn redirect_cookie_jar_keeps_absent_header_when_jar_is_empty() {
+        let jar = super::RedirectCookieJar::new(None);
+        assert_eq!(jar.rebind(None, &url("https://origin.example/b")), None);
+        assert_eq!(jar.rebind(Some("  ;  "), &url("https://origin.example/b")), None);
+    }
+
+    #[test]
+    fn redirect_cookie_jar_drops_seeded_cookie_on_path_mismatch_and_keeps_configured_cookie() {
+        let mut seed = crate::utils::ProviderSessionCookieStore::default();
+        let entry = url("https://origin.example/a/master.m3u8");
+        seed.update(
+            &entry,
+            &crate::utils::ProviderSessionHeaders::from_response(
+                &set_cookie_headers(&["sid=only-a; Path=/a"]),
+                std::collections::HashMap::new(),
+            ),
+        );
+
+        let jar = super::RedirectCookieJar::new(Some(&seed));
+        assert_eq!(jar.rebind(Some("sid=only-a"), &url("https://origin.example/b/media.m3u8")), None);
+        assert_eq!(
+            jar.rebind(Some("cfg=1; sid=only-a"), &url("https://origin.example/b/media.m3u8")),
+            Some("cfg=1".to_string())
+        );
+        assert_eq!(
+            jar.rebind(Some("cfg=1; sid=only-a"), &url("https://origin.example/a/sub/media.m3u8")),
+            Some("cfg=1; sid=only-a".to_string())
+        );
+    }
+
+    #[test]
+    fn redirect_cookie_jar_drops_seeded_cookie_that_expired_before_the_hop() {
+        let entry = url("https://origin.example/a/master.m3u8");
+        let mut expired = crate::utils::ProviderSessionCookieStore::default();
+        expired.update(
+            &entry,
+            &crate::utils::ProviderSessionHeaders::from_response(
+                &set_cookie_headers(&["sid=stale; Path=/; Max-Age=60", "keep=1; Path=/"]),
+                std::collections::HashMap::new(),
+            ),
+        );
+        expired.expire_cookie_for_test(&entry, "sid");
+        let jar = super::RedirectCookieJar::new(Some(&expired));
+        assert_eq!(
+            jar.rebind(Some("cfg=1; sid=stale; keep=1"), &url("https://origin.example/b")),
+            Some("cfg=1; keep=1".to_string())
+        );
+    }
+
+    #[test]
+    fn redirect_cookie_jar_applies_redirect_set_cookie_and_honors_max_age_zero_and_malformed_values() {
+        let mut jar = super::RedirectCookieJar::new(None);
+        let hop1 = url("https://origin.example/login");
+        let hop2 = url("https://origin.example/app/start.m3u8");
+        let hop3 = url("https://origin.example/app/final.m3u8");
+
+        jar.observe_redirect(
+            &hop1,
+            &set_cookie_headers(&[
+                "sid=established; Path=/app",
+                "=missing-name; Path=/",
+                "foreign=bad; Domain=other.example; Path=/",
+            ]),
+        );
+        assert_eq!(jar.rebind(Some("cfg=1"), &hop2), Some("cfg=1; sid=established".to_string()));
+        assert_eq!(jar.rebind(None, &url("https://origin.example/other/start.m3u8")), None);
+
+        jar.observe_redirect(&hop2, &set_cookie_headers(&["sid=gone; Path=/app; Max-Age=0"]));
+        assert_eq!(jar.rebind(Some("cfg=1; sid=established"), &hop3), Some("cfg=1".to_string()));
+        assert_eq!(jar.rebind(Some("sid=established"), &hop3), None);
+    }
+
+    #[test]
+    fn redirect_cookie_jar_isolates_origins_and_blocks_secure_cookie_on_http_downgrade() {
+        let mut jar = super::RedirectCookieJar::new(None);
+        let secure_entry = url("https://origin.example/entry.m3u8");
+        jar.observe_redirect(&secure_entry, &set_cookie_headers(&["sid=secure-only; Secure; Path=/"]));
+
+        // Cross-origin and scheme-downgrade targets never receive origin.example's HTTPS cookie.
+        assert_eq!(jar.rebind(None, &url("https://cdn.example/target.m3u8")), None);
+        assert_eq!(jar.rebind(None, &url("http://origin.example/target.m3u8")), None);
+
+        // Even if an HTTP redirect attempts to set a Secure cookie on plain HTTP, it is not sent over HTTP.
+        let plain_entry = url("http://origin.example/entry.m3u8");
+        jar.observe_redirect(&plain_entry, &set_cookie_headers(&["sid=secure-http; Secure; Path=/"]));
+        assert_eq!(jar.rebind(None, &url("http://origin.example/target.m3u8")), None);
     }
 }

@@ -21,7 +21,6 @@ arc-swap.workspace = true
 axum = { workspace = true, features = ["macros", "default", "ws"] }
 bytes.workspace = true
 chrono.workspace = true
-cookie.workspace = true
 dashmap.workspace = true
 futures.workspace = true
 jsonwebtoken = { workspace = true, features = ["aws_lc_rs"] }

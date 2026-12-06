@@ -1,8 +1,9 @@
 use super::{
     classify_resource_destination, download_text_content, download_text_content_with_headers_and_options,
-    get_remote_content_as_stream, identity_fetch_options, is_safe_cross_origin_redirect_header, make_epg_test_client,
-    make_provider_with_dns, make_test_app_config, preview_request_target_for_logging, request_header_value,
-    resolve_attempt_target, resolve_resource_socket_addrs, response_with_body,
+    download_text_content_with_manual_redirects_and_headers_and_options, get_remote_content_as_stream,
+    identity_fetch_options, is_safe_cross_origin_redirect_header, make_epg_test_client, make_provider_with_dns,
+    make_test_app_config, preview_request_target_for_logging, request_header_value, resolve_attempt_target,
+    resolve_resource_socket_addrs, response_with_body,
     send_input_with_retry_and_provider_policy_with_manual_redirects_and_options_result,
     send_input_with_retry_and_provider_policy_with_options_result, start_plain_http_server_with_body,
     start_plain_http_server_with_response, start_recording_http_byte_server, start_recording_http_server,
@@ -664,4 +665,83 @@ fn request_failed_status_round_trips_producer_messages_and_rejects_malformed() {
     for malformed in ["timeout", "Request failed (abc)", ""] {
         assert_eq!(request_failed_status(malformed), None, "expected None for {malformed:?}");
     }
+}
+
+#[tokio::test]
+async fn manual_redirect_forwards_set_cookie_to_target_hop() {
+    let redirect = concat!(
+        "HTTP/1.1 302 Found\r\n",
+        "Set-Cookie: sid=from-redirect; Path=/b\r\n",
+        "Location: /b/final.m3u8\r\n",
+        "Content-Length: 0\r\n",
+        "Connection: close\r\n\r\n"
+    );
+    let (addr, requests, handle) =
+        start_recording_http_server(vec![redirect.to_string(), response_with_body("200 OK", "#EXTM3U\n")])
+            .await
+            .expect("recording origin should start");
+    let url = Url::parse(&format!("http://{addr}/a/entry.m3u8")).expect("origin URL");
+    let mut input = test_input_source(url.to_string(), None);
+    input.headers.insert("Cookie".to_string(), "cfg=1".to_string());
+
+    send_input_with_retry_and_provider_policy_with_manual_redirects_and_options_result(
+        &test_retry_config(1),
+        &make_epg_test_client(),
+        &input,
+        None,
+        &url,
+        2,
+        identity_fetch_options(),
+    )
+    .await
+    .expect("manual redirect should succeed");
+
+    let captured = requests.lock().await;
+    assert_eq!(captured.len(), 2);
+    assert_eq!(request_header_value(&captured[0], "cookie"), Some("cfg=1"));
+    assert_eq!(request_header_value(&captured[1], "cookie"), Some("cfg=1; sid=from-redirect"));
+    handle.abort();
+}
+
+#[tokio::test]
+async fn manual_redirect_drops_seeded_cookie_when_target_path_mismatches() {
+    let redirect = "HTTP/1.1 302 Found\r\nLocation: /b/final.m3u8\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    let (addr, requests, handle) =
+        start_recording_http_server(vec![redirect.to_string(), response_with_body("200 OK", "#EXTM3U\n")])
+            .await
+            .expect("recording origin should start");
+    let entry_url = Url::parse(&format!("http://{addr}/a/entry.m3u8")).expect("entry URL");
+    let input = test_input_source(entry_url.to_string(), None);
+
+    let mut seed_headers = HeaderMap::new();
+    seed_headers.insert(reqwest::header::SET_COOKIE, HeaderValue::from_static("sid=only-a; Path=/a"));
+    let mut seed = crate::utils::ProviderSessionCookieStore::default();
+    seed.update(&entry_url, &crate::utils::ProviderSessionHeaders::from_response(&seed_headers, HashMap::new()));
+
+    let mut request_headers = HeaderMap::new();
+    request_headers.insert(COOKIE, HeaderValue::from_static("cfg=1; sid=only-a"));
+    let options = TextContentFetchOptions::new(
+        identity_fetch_options(),
+        TextContentBodyOptions::hls_manifest(1024, Duration::from_secs(1)),
+    )
+    .with_cookie_store(Some(Arc::new(seed)));
+
+    let (body, _, _) = download_text_content_with_manual_redirects_and_headers_and_options(
+        &test_retry_config(1),
+        &make_epg_test_client(),
+        &input,
+        Some(&request_headers),
+        false,
+        2,
+        options,
+    )
+    .await
+    .expect("manual redirect text download should succeed");
+    assert_eq!(body, "#EXTM3U\n");
+
+    let captured = requests.lock().await;
+    assert_eq!(captured.len(), 2);
+    assert_eq!(request_header_value(&captured[0], "cookie"), Some("cfg=1; sid=only-a"));
+    assert_eq!(request_header_value(&captured[1], "cookie"), Some("cfg=1"));
+    handle.abort();
 }

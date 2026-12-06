@@ -2001,6 +2001,12 @@
 
 ## 🐛 Fixes
 
+- **Manual redirects now re-select cookies on every hop.** Manual redirect loops in core HTTP downloads, HLS manifest
+  fetches, and HLS resource fetches previously kept the entry `Cookie` header unchanged on same-origin redirects and
+  ignored `Set-Cookie` headers on redirect responses. Each request now maintains an origin-bound redirect cookie jar
+  that records redirect `Set-Cookie` headers, re-evaluates cookie path, expiry, and `Secure` rules for the target URL,
+  and preserves configured cookies across same-origin hops.
+
 - **Managed channels of inputs with `provider://` URLs were rejected.** The host accepted only `http`/`https` stream URLs
   from managed-channel plugins, so Matchday failed with `managed channel URL must be HTTP(S)` on every input that uses
   a `provider://<name>` URL and its channels never reached the playlist. `provider://` URLs with a provider name are

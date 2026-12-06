@@ -710,6 +710,7 @@ where
                         &target,
                         &clients,
                         Duration::from_millis(timeout.effective_ms),
+                        None,
                     )
                     .await
                     {
@@ -805,7 +806,16 @@ async fn fetch_hls_origin_resource_response(
     target: &HlsOriginResourceFetchTarget,
     clients: &HlsOriginResourceClients,
 ) -> Result<reqwest::Response, HlsOriginResourceFetchError> {
-    fetch_hls_origin_resource_response_with_timeout(target, clients, Duration::from_secs(10))
+    fetch_hls_origin_resource_response_with_cookie_store(target, clients, None).await
+}
+
+#[cfg(test)]
+async fn fetch_hls_origin_resource_response_with_cookie_store(
+    target: &HlsOriginResourceFetchTarget,
+    clients: &HlsOriginResourceClients,
+    cookie_store: Option<&tuliprox_core::utils::ProviderSessionCookieStore>,
+) -> Result<reqwest::Response, HlsOriginResourceFetchError> {
+    fetch_hls_origin_resource_response_with_timeout(target, clients, Duration::from_secs(10), cookie_store)
         .await
         .map(|(response, _)| response)
 }
@@ -814,9 +824,11 @@ async fn fetch_hls_origin_resource_response_with_timeout(
     target: &HlsOriginResourceFetchTarget,
     clients: &HlsOriginResourceClients,
     timeout: Duration,
+    cookie_store: Option<&tuliprox_core::utils::ProviderSessionCookieStore>,
 ) -> Result<(reqwest::Response, HlsOriginResourceBodyDeadline), HlsOriginResourceFetchError> {
     let mut url = Url::parse(&target.origin_url).map_err(|_| HlsOriginResourceFetchError::InvalidOriginUrl)?;
     let mut headers = target.headers.clone();
+    let mut cookie_jar = tuliprox_core::utils::request::RedirectCookieJar::new(cookie_store);
     let mut deadline = None;
     let mut remaining_redirects = MAX_MANUAL_REDIRECTS;
     let client = if clients.use_manual_redirects { &clients.no_redirect_client } else { &clients.client };
@@ -862,6 +874,7 @@ async fn fetch_hls_origin_resource_response_with_timeout(
         if !same_origin(&response_url, &next_url) {
             strip_sensitive_headers_for_cross_origin_redirect(&mut headers);
         }
+        cookie_jar.apply_redirect_hop(&response_url, response.headers(), &next_url, &mut headers);
         url = next_url;
         remaining_redirects = remaining_redirects.saturating_sub(1);
     }
@@ -1202,7 +1215,8 @@ mod tests {
     mod retry_work;
     use super::{
         build_hls_origin_resource_headers, build_hls_origin_resource_headers_with_client_range,
-        fetch_hls_origin_resource_response, run_hls_origin_resource_retry_loop_with_attempt_classification,
+        fetch_hls_origin_resource_response, fetch_hls_origin_resource_response_with_cookie_store,
+        run_hls_origin_resource_retry_loop_with_attempt_classification,
         run_hls_origin_resource_retry_loop_with_attempt_prepare, HlsCacheCommitFailure, HlsContentCodingFailure,
         HlsOriginByteRangeExpectation, HlsOriginResourceBodyDeadline, HlsOriginResourceClients,
         HlsOriginResourceFetchError, HlsOriginResourceFetchTarget, HlsResourceFetchAttempt, HlsResourceFetchKind,
@@ -1412,6 +1426,94 @@ mod tests {
             assert!(request.contains("accept-encoding: identity\r\n"));
             assert!(!request.contains("accept-encoding: gzip\r\n"));
         }
+    }
+
+    fn captured_request_header<'a>(request: &'a str, name: &str) -> Option<&'a str> {
+        request.lines().skip(1).find_map(|line| {
+            let (header_name, value) = line.split_once(':')?;
+            header_name.eq_ignore_ascii_case(name).then(|| value.trim())
+        })
+    }
+
+    #[tokio::test]
+    async fn manual_redirect_forwards_set_cookie_to_target_resource_hop() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind local server");
+        let address = listener.local_addr().expect("local address");
+        let server = tokio::spawn(async move {
+            let mut requests = Vec::new();
+            for response in [
+                concat!(
+                    "HTTP/1.1 302 Found\r\n",
+                    "Set-Cookie: sid=resource-hop; Path=/b\r\n",
+                    "Location: /b/segment.ts\r\n",
+                    "Content-Length: 0\r\n",
+                    "Connection: close\r\n\r\n"
+                ),
+                "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            ] {
+                let (mut stream, _) = listener.accept().await.expect("accept request");
+                requests.push(read_request(&mut stream).await);
+                stream.write_all(response.as_bytes()).await.expect("write response");
+            }
+            requests
+        });
+
+        let target = fetch_target(format!("http://{address}/a/segment.ts"));
+        let response = fetch_hls_origin_resource_response(&target, &fetch_clients(true))
+            .await
+            .expect("redirected origin response");
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let requests = server.await.expect("server task");
+        assert_eq!(requests.len(), 2);
+        assert_eq!(captured_request_header(&requests[0], "cookie"), None);
+        assert_eq!(captured_request_header(&requests[1], "cookie"), Some("sid=resource-hop"));
+    }
+
+    #[tokio::test]
+    async fn manual_redirect_drops_seeded_cookie_when_resource_target_path_mismatches() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind local server");
+        let address = listener.local_addr().expect("local address");
+        let server = tokio::spawn(async move {
+            let mut requests = Vec::new();
+            for response in [
+                "HTTP/1.1 302 Found\r\nLocation: /b/segment.ts\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            ] {
+                let (mut stream, _) = listener.accept().await.expect("accept request");
+                requests.push(read_request(&mut stream).await);
+                stream.write_all(response.as_bytes()).await.expect("write response");
+            }
+            requests
+        });
+
+        let entry_url = url::Url::parse(&format!("http://{address}/a/segment.ts")).expect("entry URL");
+        let mut seed_response = HeaderMap::new();
+        seed_response.insert(header::SET_COOKIE, HeaderValue::from_static("sid=only-a; Path=/a"));
+        let mut seed = tuliprox_core::utils::ProviderSessionCookieStore::default();
+        seed.update(
+            &entry_url,
+            &tuliprox_core::utils::ProviderSessionHeaders::from_response(
+                &seed_response,
+                std::collections::HashMap::new(),
+            ),
+        );
+
+        let mut provider_headers = HeaderMap::new();
+        provider_headers.insert(header::COOKIE, HeaderValue::from_static("sid=only-a"));
+        let mut target = fetch_target(entry_url.to_string());
+        target.headers =
+            build_hls_origin_resource_headers(&HeaderMap::new(), &provider_headers, None).expect("resource headers");
+
+        let response = fetch_hls_origin_resource_response_with_cookie_store(&target, &fetch_clients(true), Some(&seed))
+            .await
+            .expect("redirected origin response");
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let requests = server.await.expect("server task");
+        assert_eq!(requests.len(), 2);
+        assert_eq!(captured_request_header(&requests[0], "cookie"), Some("sid=only-a"));
+        assert_eq!(captured_request_header(&requests[1], "cookie"), None);
     }
 
     #[tokio::test]
@@ -2053,6 +2155,7 @@ mod tests {
                 &fetch_target(format!("http://{address}/first")),
                 &fetch_clients(manual),
                 Duration::from_millis(450),
+                None,
             )
             .await;
             assert!(matches!(result, Err(HlsOriginResourceFetchError::Timeout)), "manual={manual}: {result:?}");

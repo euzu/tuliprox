@@ -26,10 +26,14 @@ use std::{io, sync::Arc, time::Duration};
 use tokio::time::timeout;
 use tuliprox_core::{
     model::{resolve_provider_scheme_url_with_provider_index, InputSource},
-    utils::content_coding::{
-        apply_outbound_content_coding_policy, content_decoding_error_from_io, decode_response_to_identity,
-        is_http_body_transport_error, read_utf8_limited, ContentBodyReadError, ContentCodingDetection,
-        ContentCodingError, OutboundContentCodingPolicy,
+    utils::{
+        content_coding::{
+            apply_outbound_content_coding_policy, content_decoding_error_from_io, decode_response_to_identity,
+            is_http_body_transport_error, read_utf8_limited, ContentBodyReadError, ContentCodingDetection,
+            ContentCodingError, OutboundContentCodingPolicy,
+        },
+        request::RedirectCookieJar,
+        ProviderSessionCookieStore,
     },
 };
 use url::Url;
@@ -46,14 +50,15 @@ pub(super) async fn fetch_origin_manifest_once(
     timing: Option<Arc<ManifestTiming>>,
 ) -> Result<FetchedOriginManifest, OriginManifestFetchError> {
     if use_manual_redirects {
-        fetch_origin_manifest_with_manual_redirects(
+        Box::pin(fetch_origin_manifest_with_manual_redirects(
             entry_url,
             headers,
             no_redirect_client,
             provider_url_index,
             origin_manifest_timeout_ms,
             timing,
-        )
+            None,
+        ))
         .await
     } else {
         let mut request_headers = headers.clone();
@@ -75,16 +80,18 @@ pub(super) async fn fetch_origin_manifest_once(
     }
 }
 
-async fn fetch_origin_manifest_with_manual_redirects(
+pub(super) async fn fetch_origin_manifest_with_manual_redirects(
     entry_url: &Url,
     headers: &HeaderMap,
     client: &Client,
     provider_url_index: Option<usize>,
     origin_manifest_timeout_ms: u64,
     timing: Option<Arc<ManifestTiming>>,
+    cookie_store: Option<&ProviderSessionCookieStore>,
 ) -> Result<FetchedOriginManifest, OriginManifestFetchError> {
     let mut current_url = entry_url.clone();
     let mut current_headers = headers.clone();
+    let mut cookie_jar = RedirectCookieJar::new(cookie_store);
     let mut remaining_redirects = MAX_MANUAL_REDIRECTS;
 
     loop {
@@ -123,6 +130,7 @@ async fn fetch_origin_manifest_with_manual_redirects(
         if !same_origin(&response_url, &next_url) {
             strip_sensitive_headers_for_cross_origin_redirect(&mut current_headers);
         }
+        cookie_jar.apply_redirect_hop(&response_url, response.headers(), &next_url, &mut current_headers);
         current_url = next_url;
         remaining_redirects = remaining_redirects.saturating_sub(1);
     }

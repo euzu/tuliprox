@@ -1,11 +1,11 @@
 use super::{
     append_user_session_provider_headers, build_hls_manifest_request_headers, build_hls_origin_resolution,
     build_hls_origin_source_for_playback, create_hls_cache_entry_master_playlist_response_with_key_and_playback_id,
-    create_hls_cache_entry_master_playlist_response_with_playback_id, download_legacy_hls_manifest,
-    ensure_hls_manifest_extension, hls_cache_enabled_for_user, hls_custom_video_manifest_response,
-    hls_entry_user_session_token, hls_media_playlist_wrap_enabled, hls_panel_provisioning_or_status_response,
-    hls_playback_kind, hls_response, m3u_archive_epg_reference_ts, m3u_catchup_epg_reference_from_session_token,
-    normalize_xtream_live_hls_url, release_prepared_hls_manifest_session, stalker_hls_stream, stalker_manifest_url,
+    create_hls_cache_entry_master_playlist_response_with_playback_id, ensure_hls_manifest_extension,
+    hls_cache_enabled_for_user, hls_custom_video_manifest_response, hls_entry_user_session_token,
+    hls_media_playlist_wrap_enabled, hls_panel_provisioning_or_status_response, hls_playback_kind, hls_response,
+    m3u_archive_epg_reference_ts, m3u_catchup_epg_reference_from_session_token, normalize_xtream_live_hls_url,
+    release_prepared_hls_manifest_session, stalker_hls_stream, stalker_manifest_url,
     terminate_failed_hls_manifest_session, try_reserve_hls_entry_origin_account_for_redirect, wrap_media_playlist,
     HlsEntryStreamContext, HlsMediaPlaylistWrap, HlsOriginEntryUrl, HlsRequestStage, StalkerManifestUrl,
 };
@@ -434,6 +434,7 @@ pub(in crate::api) async fn handle_hls_stream_request(
 
     // Set when the session cookie for the pinned URL's host replaced the request cookie; holds the prior value.
     let mut replaced_cookie: Option<Option<axum::http::HeaderValue>> = None;
+    let mut session_cookie_store: Option<Arc<tuliprox_session::ProviderSessionCookieStore>> = None;
     // `pinned_stalker_stream` is set when a pinned refresh resolved its Stalker link; a rejected playlist then
     // forces one fresh `create_link` for the same account.
     let (
@@ -595,9 +596,14 @@ pub(in crate::api) async fn handle_hls_stream_request(
             return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
         };
         // A session that ended or switched accounts meanwhile must not be rebound.
-        let session_headers = app_state
+        let (session_headers, pinned_session_cookies) = app_state
             .active_users
-            .provider_headers_for_session_identity(&user.username, &session.token, session.identity(), &stream_url)
+            .provider_headers_and_cookie_store_for_session_identity(
+                &user.username,
+                &session.token,
+                session.identity(),
+                &stream_url,
+            )
             .await;
         if session_headers == tuliprox_session::SessionProviderHeaders::NoSession {
             debug_if_enabled!(
@@ -608,6 +614,7 @@ pub(in crate::api) async fn handle_hls_stream_request(
             return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
         }
         if session.provider.as_ref() == selected_provider_config.name.as_ref() {
+            session_cookie_store = pinned_session_cookies;
             if let tuliprox_session::SessionProviderHeaders::Headers(session_headers) = session_headers {
                 replaced_cookie = Some(headers.get(axum::http::header::COOKIE).cloned());
                 append_user_session_provider_headers(&mut headers, &session_headers);
@@ -1010,7 +1017,14 @@ pub(in crate::api) async fn handle_hls_stream_request(
     let mut download_result = if let Some(probed) = probed_manifest {
         Ok((probed.content, probed.response_url, probed.response_headers, probed.playlist_kind))
     } else {
-        download_classified_hls_manifest(app_state, effective_input, &request_url, &headers).await
+        download_classified_hls_manifest(
+            app_state,
+            effective_input,
+            &request_url,
+            &headers,
+            session_cookie_store.clone(),
+        )
+        .await
     };
     // A cached Stalker link the portal no longer honors: resolve a fresh one for the pinned account, retry once.
     if let (true, Some((provider_id, kind)), Some(provider)) =
@@ -1034,25 +1048,41 @@ pub(in crate::api) async fn handle_hls_stream_request(
                         session_identity = None;
                     }
                 }
+                // Headers and cookie store come from one read, so both belong to the same session.
+                let (fresh_headers, fresh_cookies) = match (session_token.as_deref(), session_identity) {
+                    (Some(token), Some(identity)) => {
+                        app_state
+                            .active_users
+                            .provider_headers_and_cookie_store_for_session_identity(
+                                &user.username,
+                                token,
+                                identity,
+                                &request_url,
+                            )
+                            .await
+                    }
+                    _ => (tuliprox_session::SessionProviderHeaders::NoSession, None),
+                };
+                // Only a request that already carries the session's cookies seeds its redirect jar with them.
+                if session_cookie_store.is_some() || replaced_cookie.is_some() {
+                    session_cookie_store = fresh_cookies;
+                }
                 // The session cookie was chosen for the old URL's host; re-read it for the fresh URL.
                 if let Some(prior_cookie) = replaced_cookie.take() {
-                    let fresh_headers = match (session_token.as_deref(), session_identity) {
-                        (Some(token), Some(identity)) => {
-                            app_state
-                                .active_users
-                                .provider_headers_for_session_identity(&user.username, token, identity, &request_url)
-                                .await
-                        }
-                        _ => tuliprox_session::SessionProviderHeaders::NoSession,
-                    };
                     let fresh_headers = match &fresh_headers {
                         tuliprox_session::SessionProviderHeaders::Headers(headers) => Some(headers),
                         _ => None,
                     };
                     rebind_session_cookie(&mut headers, prior_cookie, fresh_headers);
                 }
-                download_result =
-                    download_classified_hls_manifest(app_state, effective_input, &request_url, &headers).await;
+                download_result = download_classified_hls_manifest(
+                    app_state,
+                    effective_input,
+                    &request_url,
+                    &headers,
+                    session_cookie_store.clone(),
+                )
+                .await;
             }
         }
     }
@@ -1087,6 +1117,7 @@ pub(in crate::api) async fn handle_hls_stream_request(
                 response_url,
                 response_headers,
                 &headers,
+                session_cookie_store.as_deref(),
                 target_bandwidth,
             )
             .await
@@ -2036,10 +2067,12 @@ async fn download_classified_hls_manifest(
     input: &ConfigInput,
     request_url: &str,
     headers: &HeaderMap,
+    cookie_store: Option<Arc<tuliprox_session::ProviderSessionCookieStore>>,
 ) -> Result<ClassifiedHlsManifest, std::io::Error> {
     let input_source = InputSource::for_request_url(input, request_url.to_string());
     let (content, response_url, response_headers) =
-        download_legacy_hls_manifest(app_state, &input_source, headers).await?;
+        super::legacy::download_legacy_hls_manifest_with_cookie_store(app_state, &input_source, headers, cookie_store)
+            .await?;
     let playlist_kind = classify_hls_playlist(&content);
     Ok((content, response_url, response_headers, playlist_kind))
 }

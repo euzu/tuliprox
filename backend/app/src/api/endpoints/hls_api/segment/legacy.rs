@@ -133,11 +133,20 @@ pub(in crate::api::endpoints::hls_api) async fn download_legacy_hls_manifest(
     input: &InputSource,
     headers: &HeaderMap,
 ) -> Result<(String, String, HeaderMap), std::io::Error> {
+    download_legacy_hls_manifest_with_cookie_store(app_state, input, headers, None).await
+}
+
+pub(in crate::api::endpoints::hls_api) async fn download_legacy_hls_manifest_with_cookie_store(
+    app_state: &Arc<AppState>,
+    input: &InputSource,
+    headers: &HeaderMap,
+    cookie_store: Option<Arc<tuliprox_session::ProviderSessionCookieStore>>,
+) -> Result<(String, String, HeaderMap), std::io::Error> {
     let deadline = Duration::from_millis(app_state.hls.proxy.origin_manifest_timeout_ms().max(1));
     let fetch_options = request::RequestFetchOptions::with_attempt_idle_timeout(deadline)
         .with_content_coding(OutboundContentCodingPolicy::Identity);
     let body_options = request::TextContentBodyOptions::hls_manifest(MAX_HLS_MANIFEST_BYTES, deadline);
-    let options = request::TextContentFetchOptions::new(fetch_options, body_options);
+    let options = request::TextContentFetchOptions::new(fetch_options, body_options).with_cookie_store(cookie_store);
 
     if app_state.should_use_manual_redirects() {
         request::download_text_content_with_manual_redirects_and_headers_and_options(
@@ -289,6 +298,7 @@ pub(in crate::api::endpoints::hls_api) fn merge_master_response_cookies(
 /// When a stale child manifest request for a switched group session re-resolves the bound member's
 /// entry URL and receives a master playlist, this selects the best variant, downloads that child
 /// playlist and returns it as a classified manifest.
+#[allow(clippy::too_many_arguments)]
 pub(in crate::api::endpoints::hls_api) async fn resolve_stale_child_master_variant(
     app_state: &Arc<AppState>,
     input: &ConfigInput,
@@ -296,6 +306,7 @@ pub(in crate::api::endpoints::hls_api) async fn resolve_stale_child_master_varia
     master_response_url: &str,
     master_response_headers: &HeaderMap,
     headers: &HeaderMap,
+    session_cookies: Option<&tuliprox_session::ProviderSessionCookieStore>,
     target_bandwidth: Option<u64>,
 ) -> Result<ClassifiedHlsManifest, std::io::Error> {
     let Some(variant_ref) = select_master_variant_uri(master_content, target_bandwidth) else {
@@ -310,10 +321,16 @@ pub(in crate::api::endpoints::hls_api) async fn resolve_stale_child_master_varia
 
     let mut variant_source = InputSource::for_request_url(input, variant_url);
     variant_source.headers.retain(|name, _| !name.eq_ignore_ascii_case("user-agent"));
-    let variant_headers =
-        super::group_start::variant_probe_headers(headers, &base_url, master_response_headers, &mut variant_source);
+    let (variant_headers, cookie_store) = super::group_start::variant_probe_headers(
+        headers,
+        &base_url,
+        master_response_headers,
+        &mut variant_source,
+        session_cookies,
+    );
     let (content, response_url, response_headers) =
-        download_legacy_hls_manifest(app_state, &variant_source, &variant_headers).await?;
+        download_legacy_hls_manifest_with_cookie_store(app_state, &variant_source, &variant_headers, cookie_store)
+            .await?;
     let playlist_kind = classify_hls_playlist(&content);
     if playlist_kind == HlsPlaylistKind::Invalid {
         return Err(std::io::Error::new(

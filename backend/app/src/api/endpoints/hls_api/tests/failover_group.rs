@@ -448,6 +448,104 @@ async fn hls_entry_master_cookie_is_forwarded_to_same_origin_variant_probe() {
 }
 
 #[tokio::test]
+async fn variant_probe_manual_redirect_rebinds_master_and_redirect_cookies() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind origin");
+    let addr = listener.local_addr().expect("origin addr");
+    let captured = Arc::new(tokio::sync::Mutex::new(Vec::<(String, Option<String>)>::new()));
+    let captured_task = Arc::clone(&captured);
+    let server = tokio::spawn(async move {
+        for _ in 0..3 {
+            let Ok((mut socket, _)) = listener.accept().await else { break };
+            let mut raw = Vec::new();
+            while !raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                let mut buf = [0u8; 1024];
+                let Ok(n) = socket.read(&mut buf).await else { break };
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+            }
+            let text = String::from_utf8_lossy(&raw);
+            let path = text.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("/").to_string();
+            let cookie = text.lines().skip(1).find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("cookie").then(|| value.trim().to_string())
+            });
+            captured_task.lock().await.push((path.clone(), cookie));
+
+            let response = match path.as_str() {
+                "/a/master.m3u8" => {
+                    let body = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1280000\nchild.m3u8\n";
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nSet-Cookie: tok=only-a; Path=/a\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                }
+                "/a/child.m3u8" => concat!(
+                    "HTTP/1.1 302 Found\r\n",
+                    "Set-Cookie: hop=child; Path=/b\r\n",
+                    "Location: /b/media.m3u8\r\n",
+                    "Content-Length: 0\r\n",
+                    "Connection: close\r\n\r\n"
+                )
+                .to_string(),
+                _ => {
+                    let body = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:10\n#EXTINF:10.0,\nseg1.ts\n";
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                }
+            };
+            let _ = socket.write_all(response.as_bytes()).await;
+            let _ = socket.shutdown().await;
+        }
+    });
+
+    let env = GroupPlaybackEnv::builder(&["solis", "korath"]).hls().m3u("solis").build().await;
+    env.app_state.http_clients.no_redirect.store(Arc::new(
+        reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("no-redirect client"),
+    ));
+    let mut cfg = (*env.app_state.app_config.config.load_full()).clone();
+    cfg.proxy = Some(crate::model::ProxyConfig {
+        url: "http://proxy.invalid:8080".to_string(),
+        username: None,
+        password: None,
+    });
+    env.app_state.app_config.config.store(Arc::new(cfg));
+    assert!(env.app_state.should_use_manual_redirects());
+
+    let target_path =
+        crate::repository::get_target_storage_path(&env.app_state.app_config.config.load(), &env.target.name)
+            .expect("target storage path");
+    let mut group = (*env.group_record).clone();
+    group.members[0].url = Arc::from(format!("http://{addr}/a/master.m3u8"));
+    tuliprox_repository::FailoverGroupStore::write(&target_path, &[group], &[], None)
+        .expect("write group with master url");
+    env.app_state.playlists.bump_failover_group_generation(&env.target.name);
+
+    let response = env.get_hls_manifest(env.group_vid).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    server.abort();
+
+    let requests = captured.lock().await;
+    assert_eq!(
+        requests.as_slice(),
+        &[
+            ("/a/master.m3u8".to_string(), None),
+            ("/a/child.m3u8".to_string(), Some("tok=only-a".to_string())),
+            ("/b/media.m3u8".to_string(), Some("hop=child".to_string())),
+        ]
+    );
+}
+
+#[tokio::test]
 async fn hls_entry_master_with_failing_child_fails_over() {
     let (addr, _task) = spawn_mock_master_origin(StatusCode::NOT_FOUND).await;
     let env = GroupPlaybackEnv::builder(&["solis", "korath"]).hls().m3u("solis").build().await;

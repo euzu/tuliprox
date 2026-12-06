@@ -6,7 +6,10 @@ pub use super::DynReader;
 /// re-exports it so both sides cannot drift apart.
 pub const STREAM_IDLE_TIMEOUT: u64 = 60;
 
-use crate::utils::content_coding::{ContentCodingDetection, OutboundContentCodingPolicy};
+use crate::utils::{
+    content_coding::{ContentCodingDetection, OutboundContentCodingPolicy},
+    cookie_store::ProviderSessionCookieStore,
+};
 use reqwest::header::HeaderMap;
 use std::{
     path::Path,
@@ -134,10 +137,11 @@ pub struct TextContentBodyOptions {
 }
 
 /// Groups request-boundary and decoded-text-consumer options for one text fetch.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct TextContentFetchOptions {
     request: RequestFetchOptions,
     body: TextContentBodyOptions,
+    cookie_store: Option<Arc<ProviderSessionCookieStore>>,
 }
 
 #[cfg(test)]
@@ -182,8 +186,9 @@ use self::{
         is_failover_redirect, reject_https_downgrade, same_origin, strip_sensitive_headers_for_cross_origin_redirect,
     },
     retry::{
-        is_retryable_text_response_status, perform_backoff, provider_start_index, should_retry_text_body_error,
-        sleep_before_text_body_retry, text_body_retry_values,
+        is_retryable_text_response_status, perform_backoff, provider_start_index,
+        send_input_with_retry_and_provider_policy_with_manual_redirects_and_cookie_store_result,
+        should_retry_text_body_error, sleep_before_text_body_retry, text_body_retry_values,
     },
 };
 pub use self::{
@@ -223,6 +228,7 @@ pub use self::{
         download_text_content_with_manual_redirects, download_text_content_with_manual_redirects_and_headers,
         download_text_content_with_manual_redirects_and_headers_and_options,
         download_text_content_with_manual_redirects_and_options, is_safe_cross_origin_redirect_header,
+        RedirectCookieHeaders, RedirectCookieJar,
     },
     retry::{
         calculate_retry_backoff, calculate_retry_backoff_with_jitter,

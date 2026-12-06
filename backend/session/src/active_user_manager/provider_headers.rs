@@ -28,6 +28,30 @@ impl ActiveUserManager {
             })
     }
 
+    /// Like [`Self::provider_headers_for_session_identity`], plus a snapshot of the session's
+    /// origin-scoped cookie store, both read under one lock so they belong to the same session.
+    /// The store is `None` when the session is gone or holds no cookies.
+    pub async fn provider_headers_and_cookie_store_for_session_identity(
+        &self,
+        username: &str,
+        token: &str,
+        identity: SessionIdentity,
+        target_url: &str,
+    ) -> (SessionProviderHeaders, Option<Arc<crate::ProviderSessionCookieStore>>) {
+        let users = self.connections.read().await;
+        users
+            .by_key
+            .get(username)
+            .and_then(|data| {
+                data.sessions.iter().find(|session| session.token == token && session.identity() == identity)
+            })
+            .map_or((SessionProviderHeaders::NoSession, None), |session| {
+                let cookies = (!session.provider_session_cookies.is_empty())
+                    .then(|| Arc::clone(&session.provider_session_cookies));
+                (SessionProviderHeaders::for_target(session, target_url), cookies)
+            })
+    }
+
     /// Provider session headers currently valid for `target_url`, read at send time so cookies
     /// rotated or expired while the request waited are honored.
     pub async fn current_session_provider_headers(
