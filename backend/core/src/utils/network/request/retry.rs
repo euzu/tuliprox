@@ -4,7 +4,7 @@ use super::{
     jitter::{JitterSource, JitterStrategy},
     prepare_input_request_headers, prepare_physical_request_attempt, reject_https_downgrade, request_failed_message,
     resolve_attempt_target_at_provider_index, same_origin, strip_sensitive_headers_for_cross_origin_redirect,
-    text_response_error_log_label, AttemptTarget, ProviderFailoverResponse, RequestFetchOptions,
+    text_response_error_log_label, AttemptTarget, ProviderFailoverResponse, RedirectCookieJar, RequestFetchOptions,
     TextContentBodyOptions, TextContentRetryOwner,
 };
 use crate::{
@@ -740,7 +740,7 @@ pub async fn send_input_with_retry_and_provider_policy_with_options_result(
     .await
 }
 
-#[allow(clippy::too_many_arguments, clippy::too_many_lines, clippy::implicit_hasher)]
+#[allow(clippy::too_many_arguments)]
 pub async fn send_input_with_retry_and_provider_policy_with_manual_redirects_and_options_result(
     app_config: &Arc<AppConfig>,
     client: &reqwest::Client,
@@ -750,7 +750,33 @@ pub async fn send_input_with_retry_and_provider_policy_with_manual_redirects_and
     max_redirects: usize,
     options: RequestFetchOptions,
 ) -> Result<ProviderFailoverResponse, Error> {
+    Box::pin(send_input_with_retry_and_provider_policy_with_manual_redirects_and_cookie_store_result(
+        app_config,
+        client,
+        input,
+        headers,
+        url,
+        max_redirects,
+        options,
+        None,
+    ))
+    .await
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines, clippy::implicit_hasher)]
+pub(super) async fn send_input_with_retry_and_provider_policy_with_manual_redirects_and_cookie_store_result(
+    app_config: &Arc<AppConfig>,
+    client: &reqwest::Client,
+    input: &InputSource,
+    headers: Option<&HeaderMap>,
+    url: &Url,
+    max_redirects: usize,
+    options: RequestFetchOptions,
+    cookie_store: Option<&crate::utils::ProviderSessionCookieStore>,
+) -> Result<ProviderFailoverResponse, Error> {
     let config = app_config.config.load();
+    // A disabled `Cookie` header stays disabled on redirect hops: the jar must not add one back.
+    let cookies_disabled = config.get_disabled_headers().is_some_and(|disabled| disabled.should_remove("cookie"));
     let (configured_max_attempts, backoff_ms, backoff_multiplier, failover_patterns) =
         config.reverse_proxy.as_ref().map_or_else(
             || {
@@ -780,6 +806,7 @@ pub async fn send_input_with_retry_and_provider_policy_with_manual_redirects_and
         'attempt_loop: for attempt in 0..max_attempts {
             let mut current_url = url.clone();
             let mut current_headers = base_headers.clone();
+            let mut cookie_jar = RedirectCookieJar::new(cookie_store);
             let mut remaining_redirects = max_redirects;
             let mut attempted_dns_ips = HashSet::new();
 
@@ -891,6 +918,14 @@ pub async fn send_input_with_retry_and_provider_policy_with_manual_redirects_and
                                     reject_https_downgrade(&response_base_url, &next_url, options)?;
                                     if !same_origin(&response_base_url, &next_url) {
                                         strip_sensitive_headers_for_cross_origin_redirect(&mut current_headers);
+                                    }
+                                    if !cookies_disabled {
+                                        cookie_jar.apply_redirect_hop(
+                                            &response_base_url,
+                                            response.headers(),
+                                            &next_url,
+                                            &mut current_headers,
+                                        );
                                     }
                                     current_url = next_url;
                                     remaining_redirects = remaining_redirects.saturating_sub(1);

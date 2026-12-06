@@ -15,8 +15,8 @@ use super::{
         deterministic_timeline_conflict_from_rejection, HlsManifestCandidateFingerprint,
     },
     http::{
-        fetch_origin_manifest_once, origin_manifest_content_coding_error, origin_manifest_fetch_error_from_io_error,
-        origin_manifest_fetch_error_from_request_error,
+        fetch_origin_manifest_once, fetch_origin_manifest_with_manual_redirects, origin_manifest_content_coding_error,
+        origin_manifest_fetch_error_from_io_error, origin_manifest_fetch_error_from_request_error,
     },
     recovery::{acceptance_attempt_may_start, attempt_limit_for_started_requalification, selected_manifest_candidate},
     selection_log::ManifestRetryLogKind,
@@ -355,6 +355,7 @@ async fn spawn_test_origin(response: TestOriginResponse) -> (Url, oneshot::Recei
 
 struct PathOriginServer {
     base_url: String,
+    requests: Arc<tokio::sync::Mutex<Vec<String>>>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -368,12 +369,15 @@ async fn spawn_path_origin(handler: impl Fn(&str) -> TestOriginResponse + Send +
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind path origin");
     let address = listener.local_addr().expect("path origin address");
     let handler = Arc::new(handler);
+    let requests = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let captured_requests = Arc::clone(&requests);
     let task = tokio::spawn(async move {
         loop {
             let Ok((mut socket, _)) = listener.accept().await else {
                 break;
             };
             let handler = Arc::clone(&handler);
+            let captured_requests = Arc::clone(&captured_requests);
             tokio::spawn(async move {
                 let mut request = Vec::new();
                 let mut buffer = [0_u8; 1024];
@@ -386,9 +390,11 @@ async fn spawn_path_origin(handler: impl Fn(&str) -> TestOriginResponse + Send +
                     }
                     request.extend_from_slice(&buffer[..count]);
                 }
-                let request = String::from_utf8_lossy(&request);
-                let path = request.lines().next().and_then(|line| line.split_whitespace().nth(1)).unwrap_or("/");
-                let response = handler(path);
+                let request = String::from_utf8_lossy(&request).into_owned();
+                let path =
+                    request.lines().next().and_then(|line| line.split_whitespace().nth(1)).unwrap_or("/").to_string();
+                captured_requests.lock().await.push(request);
+                let response = handler(&path);
                 let mut head = format!(
                     "HTTP/1.1 {}\r\nConnection: close\r\nContent-Length: {}\r\n",
                     response.status,
@@ -406,7 +412,7 @@ async fn spawn_path_origin(handler: impl Fn(&str) -> TestOriginResponse + Send +
             });
         }
     });
-    PathOriginServer { base_url: format!("http://{address}"), task }
+    PathOriginServer { base_url: format!("http://{address}"), requests, task }
 }
 
 fn test_app_config() -> Arc<AppConfig> {
@@ -981,4 +987,87 @@ async fn live_single_variant_master_resolves_relative_variant_against_redirected
     assert_eq!(fetched.body.as_bytes(), TEST_MANIFEST);
     assert_eq!(fetched.final_manifest_url, format!("{}/cdn/live/child.m3u8?token=abc", master.base_url));
     assert_eq!(fetched.resolved_request_url, entry_url);
+}
+
+#[tokio::test]
+async fn manual_redirect_forwards_set_cookie_to_target_manifest_hop() {
+    let origin = spawn_path_origin(|path| {
+        if path == "/b/index.m3u8" {
+            TestOriginResponse::ok(TEST_MANIFEST.to_vec())
+        } else {
+            TestOriginResponse {
+                status: "302 Found",
+                headers: vec![
+                    ("Set-Cookie", "sid=manifest-hop; Path=/b".to_string()),
+                    ("Location", "/b/index.m3u8".to_string()),
+                ],
+                body: Vec::new(),
+                body_delay: Duration::ZERO,
+            }
+        }
+    })
+    .await;
+    let entry_url = Url::parse(&format!("{}/a/entry.m3u8", origin.base_url)).expect("entry URL");
+    let (client, no_redirect_client) = test_clients();
+    let mut headers = HeaderMap::new();
+    headers.insert(header::COOKIE, HeaderValue::from_static("cfg=1"));
+
+    let fetched =
+        fetch_origin_manifest_once(&entry_url, &headers, &client, &no_redirect_client, true, None, 1_000, None)
+            .await
+            .expect("follow manual manifest redirect");
+    assert_eq!(fetched.body.as_bytes(), TEST_MANIFEST);
+
+    let requests = origin.requests.lock().await;
+    assert_eq!(requests.len(), 2);
+    assert_eq!(captured_header(&requests[0], "cookie"), Some("cfg=1"));
+    assert_eq!(captured_header(&requests[1], "cookie"), Some("cfg=1; sid=manifest-hop"));
+}
+
+#[tokio::test]
+async fn manual_redirect_drops_seeded_cookie_when_manifest_target_path_mismatches() {
+    let origin = spawn_path_origin(|path| {
+        if path == "/b/index.m3u8" {
+            TestOriginResponse::ok(TEST_MANIFEST.to_vec())
+        } else {
+            TestOriginResponse {
+                status: "302 Found",
+                headers: vec![("Location", "/b/index.m3u8".to_string())],
+                body: Vec::new(),
+                body_delay: Duration::ZERO,
+            }
+        }
+    })
+    .await;
+    let entry_url = Url::parse(&format!("{}/a/entry.m3u8", origin.base_url)).expect("entry URL");
+    let (_client, no_redirect_client) = test_clients();
+
+    let mut seed_response = HeaderMap::new();
+    seed_response.insert(header::SET_COOKIE, HeaderValue::from_static("sid=only-a; Path=/a"));
+    let mut seed = tuliprox_core::utils::ProviderSessionCookieStore::default();
+    seed.update(
+        &entry_url,
+        &tuliprox_core::utils::ProviderSessionHeaders::from_response(&seed_response, std::collections::HashMap::new()),
+    );
+
+    let mut headers = HeaderMap::new();
+    headers.insert(header::COOKIE, HeaderValue::from_static("sid=only-a"));
+
+    let fetched = fetch_origin_manifest_with_manual_redirects(
+        &entry_url,
+        &headers,
+        &no_redirect_client,
+        None,
+        1_000,
+        None,
+        Some(&seed),
+    )
+    .await
+    .expect("follow manual manifest redirect");
+    assert_eq!(fetched.body.as_bytes(), TEST_MANIFEST);
+
+    let requests = origin.requests.lock().await;
+    assert_eq!(requests.len(), 2);
+    assert_eq!(captured_header(&requests[0], "cookie"), Some("sid=only-a"));
+    assert_eq!(captured_header(&requests[1], "cookie"), None);
 }

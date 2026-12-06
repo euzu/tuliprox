@@ -403,10 +403,21 @@ impl TextContentBodyOptions {
 }
 
 impl TextContentFetchOptions {
-    pub const fn new(request: RequestFetchOptions, body: TextContentBodyOptions) -> Self { Self { request, body } }
+    pub const fn new(request: RequestFetchOptions, body: TextContentBodyOptions) -> Self {
+        Self { request, body, cookie_store: None }
+    }
+
+    pub fn with_cookie_store(mut self, cookie_store: Option<Arc<crate::utils::ProviderSessionCookieStore>>) -> Self {
+        self.cookie_store = cookie_store;
+        self
+    }
 
     pub(super) fn with_request_options(request: RequestFetchOptions) -> Self {
-        Self { body: TextContentBodyOptions::legacy_text_with_deadline(request.attempt_idle_timeout), request }
+        Self {
+            body: TextContentBodyOptions::legacy_text_with_deadline(request.attempt_idle_timeout),
+            request,
+            cookie_store: None,
+        }
     }
 }
 

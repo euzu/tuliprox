@@ -24,6 +24,7 @@ blake3.workspace = true
 bytes.workspace = true
 chrono.workspace = true
 chrono-tz.workspace = true
+cookie.workspace = true
 ctr.workspace = true
 env_filter = "2"
 env_logger.workspace = true
