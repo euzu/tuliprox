@@ -3149,7 +3149,8 @@
       "SUCCESS": "IMDb puanları başarıyla güncellendi ({rows} satır)"
     },
     "USER_BOUQUET": {
-      "FAIL": "Failed to download user bouquets!"
+      "FAIL": "Failed to download user bouquets!",
+      "WHITELIST_HIDES_CLUSTER": "Beyaz liste bir kategorinin tüm gruplarını gizleyemez. En az bir grubu görünür bırakın, ardından beyaz listeye geçin."
     },
     "FAILOVER_GROUPS_APPLY_BUSY": "Bu hedef için zaten bir çalma listesi güncellemesi sırada bekliyor.",
     "FAILOVER_GROUPS_APPLY_HINT": "Uygula bir çalma listesi güncellemesi başlatır; girdi önbelleği dikkate alınır.",

@@ -4023,7 +4023,8 @@ components:
       description: >-
         User bouquet filter configuration. In whitelist mode only the listed groups are visible (an empty or missing
         list means unrestricted); in blacklist mode the listed groups are hidden and every other group, including
-        groups the target publishes later, is visible.
+        groups the target publishes later, is visible. For `m3u` only `live` is used: the M3U category list
+        holds the groups of all item types.
       properties:
         xtream:
           $ref: '#/components/schemas/PlaylistClusterBouquetDto'

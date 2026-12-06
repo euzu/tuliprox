@@ -1,6 +1,7 @@
 pub use crate::app::components::bouquet_editor::BouquetSelection;
 use crate::{
     app::components::{bouquet_editor::BouquetEditor, RadioButtonGroup},
+    hooks::use_service_context,
     i18n::use_translation,
 };
 use shared::model::{PlaylistClusterBouquetDto, PlaylistClusterCategoriesDto, TargetBouquetMode};
@@ -34,6 +35,20 @@ fn invert_selection(
     }
 }
 
+/// A whitelist cannot store "hide every group of a cluster": an empty whitelist list means
+/// unrestricted. Such a selection must stay a blacklist.
+fn hides_a_whole_cluster(
+    whitelist: &PlaylistClusterBouquetDto,
+    categories: Option<&PlaylistClusterCategoriesDto>,
+) -> bool {
+    let hides = |selected: Option<&Vec<String>>, available: Option<&Vec<String>>| {
+        available.is_some_and(|available| !available.is_empty()) && selected.is_some_and(Vec::is_empty)
+    };
+    hides(whitelist.live.as_ref(), categories.and_then(|c| c.live.as_ref()))
+        || hides(whitelist.vod.as_ref(), categories.and_then(|c| c.vod.as_ref()))
+        || hides(whitelist.series.as_ref(), categories.and_then(|c| c.series.as_ref()))
+}
+
 fn selection_from(bouquet: &PlaylistClusterBouquetDto) -> BouquetSelection {
     let selected = |groups: Option<&Vec<String>>| {
         groups.map(|groups| groups.iter().map(|group| (group.clone(), true)).collect()).unwrap_or_default()
@@ -60,11 +75,14 @@ struct ModeSwitch {
     loaded: Option<(TargetBouquetMode, Option<PlaylistClusterBouquetDto>)>,
     mode: Option<TargetBouquetMode>,
     bouquet: Option<PlaylistClusterBouquetDto>,
+    /// Remounts the mode radio after a refused switch, so that it shows the kept mode again.
+    refused: u32,
 }
 
 #[component]
 pub fn UserTargetPlaylist(props: &UserTargetPlaylistProps) -> Html {
     let translate = use_translation();
+    let services = use_service_context();
     let force_update = use_force_update();
     let mode_switch = use_mut_ref(ModeSwitch::default);
     let mode_ref = use_mut_ref(|| props.mode);
@@ -76,7 +94,7 @@ pub fn UserTargetPlaylist(props: &UserTargetPlaylistProps) -> Html {
         let mut switch = mode_switch.borrow_mut();
         let loaded = (props.mode, props.bouquet.clone());
         if switch.loaded.as_ref() != Some(&loaded) {
-            *switch = ModeSwitch { loaded: Some(loaded), mode: None, bouquet: None };
+            *switch = ModeSwitch { loaded: Some(loaded), ..ModeSwitch::default() };
         }
         (switch.mode.unwrap_or(props.mode), switch.bouquet.clone().or_else(|| props.bouquet.clone()))
     };
@@ -98,6 +116,7 @@ pub fn UserTargetPlaylist(props: &UserTargetPlaylistProps) -> Html {
         let current_selection = current_selection.clone();
         let categories = props.categories.clone();
         let on_change = props.on_change.clone();
+        let translate = translate.clone();
         Callback::from(move |selected: Rc<Vec<String>>| {
             let new_mode = match selected.first().map(String::as_str) {
                 Some(BLACKLIST) => TargetBouquetMode::Blacklist,
@@ -107,6 +126,12 @@ pub fn UserTargetPlaylist(props: &UserTargetPlaylistProps) -> Html {
                 return;
             }
             let inverted = invert_selection(&current_selection.borrow(), categories.as_ref());
+            if new_mode == TargetBouquetMode::Whitelist && hides_a_whole_cluster(&inverted, categories.as_ref()) {
+                mode_switch.borrow_mut().refused += 1;
+                services.toastr.warning(translate.t("MESSAGES.USER_BOUQUET.WHITELIST_HIDES_CLUSTER"));
+                force_update.force_update();
+                return;
+            }
             let selection = selection_from(&inverted);
             {
                 let mut switch = mode_switch.borrow_mut();
@@ -130,6 +155,7 @@ pub fn UserTargetPlaylist(props: &UserTargetPlaylistProps) -> Html {
             <div class="tp__api-user-target-playlist-mode">
                 <strong>{ translate.t("LABEL.SELECTION_MODE") }</strong>
                 <RadioButtonGroup
+                    key={mode_switch.borrow().refused}
                     multi_select={false}
                     none_allowed={false}
                     on_select={on_mode_change}
@@ -155,6 +181,17 @@ pub fn UserTargetPlaylist(props: &UserTargetPlaylistProps) -> Html {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_whitelist_that_hides_a_whole_cluster_is_detected() {
+        let categories =
+            PlaylistClusterCategoriesDto { live: Some(vec!["News".to_string()]), vod: Some(Vec::new()), series: None };
+        let hides_live = PlaylistClusterBouquetDto { live: Some(Vec::new()), vod: Some(Vec::new()), series: None };
+        let keeps_live =
+            PlaylistClusterBouquetDto { live: Some(vec!["News".to_string()]), vod: Some(Vec::new()), series: None };
+        assert!(hides_a_whole_cluster(&hides_live, Some(&categories)));
+        assert!(!hides_a_whole_cluster(&keeps_live, Some(&categories)));
+    }
 
     #[test]
     fn inverting_keeps_the_visible_groups() {

@@ -181,8 +181,19 @@ async fn playlist_bouquet(
                 return axum::http::StatusCode::FORBIDDEN.into_response();
             }
             let config = &app_state.app_config.config.load();
-            let (xtream_mode, xtream) = load_user_bouquet(config, &username, TargetType::Xtream).await.unzip();
-            let (m3u_mode, m3u) = load_user_bouquet(config, &username, TargetType::M3u).await.unzip();
+            let loaded = match (
+                load_user_bouquet(config, &username, TargetType::Xtream).await,
+                load_user_bouquet(config, &username, TargetType::M3u).await,
+            ) {
+                (Ok(xtream), Ok(m3u)) => (xtream, m3u),
+                (Err(err), _) | (_, Err(err)) => {
+                    // The editor must not offer a selection that would overwrite an unreadable file.
+                    error!("Loading bouquet for {username} failed: {err}");
+                    return axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                }
+            };
+            let (xtream_mode, xtream) = loaded.0.unzip();
+            let (m3u_mode, m3u) = loaded.1.unzip();
             return axum::Json(PlaylistBouquetDto {
                 xtream,
                 m3u,

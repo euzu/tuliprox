@@ -3141,7 +3141,8 @@
       "SUCCESS": "Valoraciones de IMDb actualizadas con éxito ({rows} filas)"
     },
     "USER_BOUQUET": {
-      "FAIL": "¡No se pudieron descargar los bouquets de usuario!"
+      "FAIL": "¡No se pudieron descargar los bouquets de usuario!",
+      "WHITELIST_HIDES_CLUSTER": "Una lista blanca no puede ocultar todos los grupos de una categoría. Deja al menos un grupo visible y cambia después a lista blanca."
     },
     "FAILOVER_GROUPS_APPLY_BUSY": "Ya hay una actualización de lista en cola para este destino.",
     "FAILOVER_GROUPS_APPLY_HINT": "Aplicar inicia una actualización de lista; se respeta la caché de entrada.",

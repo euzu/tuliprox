@@ -15,7 +15,7 @@ use tokio::task;
 use tuliprox_core::{
     model::{AppConfig, Config, NetworkAccess, PlaylistXtreamCategory, ProxyUserCredentials, TargetUser},
     utils,
-    utils::json_write_documents_to_file,
+    utils::write_json_atomic,
 };
 
 // V8 (current): added player_features. V1-V7 are migrated to V8 at startup
@@ -322,21 +322,17 @@ fn ensure_user_storage_path(cfg: &Config, username: &str) -> Option<PathBuf> {
     }
 }
 
-fn user_get_bouquet_path(
-    user_storage_path: &Path,
-    target: TargetType,
-    cluster: XtreamCluster,
-    mode: TargetBouquetMode,
-) -> PathBuf {
-    let file_name = match (mode, cluster) {
-        (TargetBouquetMode::Whitelist, XtreamCluster::Live) => storage_const::USER_LIVE_BOUQUET,
-        (TargetBouquetMode::Whitelist, XtreamCluster::Video) => storage_const::USER_VOD_BOUQUET,
-        (TargetBouquetMode::Whitelist, XtreamCluster::Series) => storage_const::USER_SERIES_BOUQUET,
-        (TargetBouquetMode::Blacklist, XtreamCluster::Live) => storage_const::USER_LIVE_BOUQUET_EXCLUDE,
-        (TargetBouquetMode::Blacklist, XtreamCluster::Video) => storage_const::USER_VOD_BOUQUET_EXCLUDE,
-        (TargetBouquetMode::Blacklist, XtreamCluster::Series) => storage_const::USER_SERIES_BOUQUET_EXCLUDE,
+fn user_get_whitelist_path(user_storage_path: &Path, target: TargetType, cluster: XtreamCluster) -> PathBuf {
+    let file_name = match cluster {
+        XtreamCluster::Live => storage_const::USER_LIVE_BOUQUET,
+        XtreamCluster::Video => storage_const::USER_VOD_BOUQUET,
+        XtreamCluster::Series => storage_const::USER_SERIES_BOUQUET,
     };
     user_storage_path.join(format!("{}_{file_name}", target.to_string().to_lowercase()))
+}
+
+fn user_get_blacklist_path(user_storage_path: &Path, target: TargetType) -> PathBuf {
+    user_storage_path.join(format!("{}_{}", target.to_string().to_lowercase(), storage_const::USER_BOUQUET_EXCLUDE))
 }
 
 const USER_BOUQUET_CLUSTERS: [XtreamCluster; 3] = [XtreamCluster::Live, XtreamCluster::Video, XtreamCluster::Series];
@@ -349,6 +345,14 @@ const fn cluster_bouquet(bouquet: &PlaylistClusterBouquetDto, cluster: XtreamClu
     }
 }
 
+fn set_cluster_bouquet(bouquet: &mut PlaylistClusterBouquetDto, cluster: XtreamCluster, names: Vec<String>) {
+    match cluster {
+        XtreamCluster::Live => bouquet.live = Some(names),
+        XtreamCluster::Video => bouquet.vod = Some(names),
+        XtreamCluster::Series => bouquet.series = Some(names),
+    }
+}
+
 async fn remove_file_if_exists(path: &Path) -> Result<(), Error> {
     match tokio::fs::remove_file(path).await {
         Err(err) if err.kind() != std::io::ErrorKind::NotFound => Err(err),
@@ -356,45 +360,51 @@ async fn remove_file_if_exists(path: &Path) -> Result<(), Error> {
     }
 }
 
-/// Writes the whitelist file of one cluster. Xtream keeps the category objects of the
-/// published target, M3U the plain group names. An empty selection removes the file
-/// and leaves the cluster unrestricted.
+async fn write_json_file_atomic<T: serde::Serialize>(path: &Path, value: &T) -> Result<(), Error> {
+    let content = serde_json::to_vec(value).map_err(Error::other)?;
+    write_json_atomic(path, &content).await
+}
+
+/// Writes the whitelist file of one cluster. Xtream files hold category objects; the id
+/// comes from the published target when it is known and is informational only, because
+/// readers match by name. M3U files hold plain group names. An empty selection removes the
+/// file and leaves the cluster unrestricted.
 async fn save_user_whitelist_cluster(
     app_config: &AppConfig,
     target_name: &str,
-    bouquet_path: &Path,
+    storage_path: &Path,
     target: TargetType,
     cluster: XtreamCluster,
     selection: Option<&Vec<String>>,
 ) -> Result<(), Error> {
-    let Some(selection) = selection else {
-        return remove_file_if_exists(bouquet_path).await;
+    let path = user_get_whitelist_path(storage_path, target, cluster);
+    let Some(selection) = selection.filter(|selection| !selection.is_empty()) else {
+        return remove_file_if_exists(&path).await;
     };
     if target == TargetType::Xtream {
-        let Some(xtream_categories) = xtream_get_playlist_categories(app_config, target_name, cluster).await else {
-            return Ok(());
-        };
-        let filtered: Vec<PlaylistXtreamCategory> =
-            xtream_categories.iter().filter(|p| selection.contains(&p.name)).cloned().collect();
-        if filtered.is_empty() {
-            return remove_file_if_exists(bouquet_path).await;
-        }
-        json_write_documents_to_file(bouquet_path, &filtered)
+        let category_ids: HashMap<String, u32> = xtream_get_playlist_categories(app_config, target_name, cluster)
             .await
-            .map_err(|err| Error::other(format!("Failed to write xtream bouquet file: {err}")))
-    } else if selection.is_empty() {
-        remove_file_if_exists(bouquet_path).await
+            .map(|categories| categories.into_iter().map(|category| (category.name, category.id)).collect())
+            .unwrap_or_default();
+        let categories: Vec<PlaylistXtreamCategory> = selection
+            .iter()
+            .map(|name| PlaylistXtreamCategory {
+                id: category_ids.get(name).copied().unwrap_or_default(),
+                name: name.clone(),
+            })
+            .collect();
+        write_json_file_atomic(&path, &categories).await
     } else {
-        json_write_documents_to_file(bouquet_path, selection)
-            .await
-            .map_err(|err| Error::other(format!("Failed to write m3u bouquet file: {err}")))
+        write_json_file_atomic(&path, selection).await
     }
 }
 
-/// Persists one target type. The files of the chosen mode are written before the files of
-/// the other mode are removed: an interrupted save leaves the restrictive whitelist in place.
-/// Blacklist mode writes a file for every cluster, also an empty one, so that the mode is
-/// retained when nothing is excluded.
+/// Persists one output. The blacklist is one file that takes precedence over the per-cluster
+/// whitelist files, so creating or removing it switches the mode for all clusters in one step.
+/// Blacklist: the file is written atomically first, then the whitelist files are removed.
+/// Whitelist: the whitelist files are written first, then the blacklist file is removed.
+/// Readers therefore see the complete old or the complete new bouquet, also after an
+/// interrupted save.
 async fn save_user_bouquet_for_target(
     app_config: &AppConfig,
     target_name: &str,
@@ -403,29 +413,28 @@ async fn save_user_bouquet_for_target(
     mode: TargetBouquetMode,
     bouquet: Option<&PlaylistClusterBouquetDto>,
 ) -> Result<(), Error> {
-    let other_mode = match mode {
-        TargetBouquetMode::Whitelist => TargetBouquetMode::Blacklist,
-        TargetBouquetMode::Blacklist => TargetBouquetMode::Whitelist,
-    };
-    for cluster in USER_BOUQUET_CLUSTERS {
-        let selection = bouquet.and_then(|b| cluster_bouquet(b, cluster));
-        let bouquet_path = user_get_bouquet_path(storage_path, target, cluster, mode);
-        match mode {
-            TargetBouquetMode::Whitelist => {
-                save_user_whitelist_cluster(app_config, target_name, &bouquet_path, target, cluster, selection).await?;
-            }
-            TargetBouquetMode::Blacklist => {
-                let mut names = selection.cloned().unwrap_or_default();
+    let blacklist_path = user_get_blacklist_path(storage_path, target);
+    match mode {
+        TargetBouquetMode::Blacklist => {
+            let mut excluded = PlaylistClusterBouquetDto::default();
+            for cluster in USER_BOUQUET_CLUSTERS {
+                let mut names = bouquet.and_then(|b| cluster_bouquet(b, cluster)).cloned().unwrap_or_default();
                 names.sort_unstable();
                 names.dedup();
-                json_write_documents_to_file(&bouquet_path, &names)
-                    .await
-                    .map_err(|err| Error::other(format!("Failed to write {target} bouquet exclude file: {err}")))?;
+                set_cluster_bouquet(&mut excluded, cluster, names);
+            }
+            write_json_file_atomic(&blacklist_path, &excluded).await?;
+            for cluster in USER_BOUQUET_CLUSTERS {
+                remove_file_if_exists(&user_get_whitelist_path(storage_path, target, cluster)).await?;
             }
         }
-    }
-    for cluster in USER_BOUQUET_CLUSTERS {
-        remove_file_if_exists(&user_get_bouquet_path(storage_path, target, cluster, other_mode)).await?;
+        TargetBouquetMode::Whitelist => {
+            for cluster in USER_BOUQUET_CLUSTERS {
+                let selection = bouquet.and_then(|b| cluster_bouquet(b, cluster));
+                save_user_whitelist_cluster(app_config, target_name, storage_path, target, cluster, selection).await?;
+            }
+            remove_file_if_exists(&blacklist_path).await?;
+        }
     }
     Ok(())
 }
@@ -469,14 +478,18 @@ async fn load_user_bouquet_from_file(file: &Path) -> Option<String> {
     tokio::fs::read_to_string(file).await.ok().filter(|content| !(content.is_empty() || content == "null"))
 }
 
-/// Parses the stored group names of one cluster. Xtream whitelist files hold category
-/// objects; every other file holds plain names.
-fn parse_user_bouquet_names(
-    content: &str,
+/// Reads the blacklist of `target`; `None` when the output is not in blacklist mode.
+async fn read_user_blacklist(
+    storage_path: &Path,
     target: TargetType,
-    mode: TargetBouquetMode,
-) -> serde_json::Result<Vec<String>> {
-    if target == TargetType::Xtream && mode == TargetBouquetMode::Whitelist {
+) -> Option<serde_json::Result<PlaylistClusterBouquetDto>> {
+    let content = load_user_bouquet_from_file(&user_get_blacklist_path(storage_path, target)).await?;
+    Some(serde_json::from_str(&content))
+}
+
+/// Parses a whitelist file. Xtream files hold category objects, M3U files plain names.
+fn parse_user_whitelist(content: &str, target: TargetType) -> serde_json::Result<Vec<String>> {
+    if target == TargetType::Xtream {
         serde_json::from_str::<Vec<PlaylistXtreamCategory>>(content)
             .map(|categories| categories.into_iter().map(|c| c.name).collect())
     } else {
@@ -484,67 +497,52 @@ fn parse_user_bouquet_names(
     }
 }
 
-async fn target_has_whitelist_file(storage_path: &Path, target: TargetType) -> bool {
-    for cluster in USER_BOUQUET_CLUSTERS {
-        let path = user_get_bouquet_path(storage_path, target, cluster, TargetBouquetMode::Whitelist);
-        if tokio::fs::try_exists(&path).await.unwrap_or(true) {
-            return true;
-        }
-    }
-    false
-}
-
-/// Reads the stored bouquet of one cluster. Whitelist files take precedence: an exclude file
-/// counts only when no cluster of the target has a whitelist file, so that a save interrupted
-/// between the two writes leaves the target a whitelist for every reader.
-async fn read_user_cluster_bouquet(
+/// Reads the whitelist files of `target`, or `None` when a blacklist appeared while they
+/// were read: a switch to blacklist mode creates the blacklist before it removes them.
+async fn read_user_whitelist(
     storage_path: &Path,
     target: TargetType,
-    cluster: XtreamCluster,
-) -> Option<(TargetBouquetMode, String)> {
-    let whitelist = user_get_bouquet_path(storage_path, target, cluster, TargetBouquetMode::Whitelist);
-    if let Some(content) = load_user_bouquet_from_file(&whitelist).await {
-        return Some((TargetBouquetMode::Whitelist, content));
+) -> Option<Result<PlaylistClusterBouquetDto, Error>> {
+    let mut groups = PlaylistClusterBouquetDto::default();
+    for cluster in USER_BOUQUET_CLUSTERS {
+        let Some(content) = load_user_bouquet_from_file(&user_get_whitelist_path(storage_path, target, cluster)).await
+        else {
+            continue;
+        };
+        match parse_user_whitelist(&content, target) {
+            Ok(names) => set_cluster_bouquet(&mut groups, cluster, names),
+            Err(err) => return Some(Err(Error::other(format!("invalid {target} {cluster} bouquet file: {err}")))),
+        }
     }
-    let exclude = user_get_bouquet_path(storage_path, target, cluster, TargetBouquetMode::Blacklist);
-    let content = load_user_bouquet_from_file(&exclude).await?;
-    if target_has_whitelist_file(storage_path, target).await {
+    if tokio::fs::try_exists(user_get_blacklist_path(storage_path, target)).await.unwrap_or(true) {
         return None;
     }
-    Some((TargetBouquetMode::Blacklist, content))
+    Some(Ok(groups))
 }
 
-/// Returns the stored mode and groups of `target` for the bouquet editor, or `None` when the
-/// user has no storage directory.
+/// Returns the stored mode and groups of `target` for the bouquet editor, `Ok(None)` when the
+/// user has no storage directory, and an error when a bouquet file cannot be parsed, so that
+/// the editor does not offer to overwrite a selection it could not show.
 pub async fn load_user_bouquet(
     cfg: &Config,
     username: &str,
     target: TargetType,
-) -> Option<(TargetBouquetMode, PlaylistClusterBouquetDto)> {
-    let storage_path = get_user_storage_path(cfg, username).filter(|path| path.exists())?;
-    let mut mode = TargetBouquetMode::Whitelist;
-    let mut groups = PlaylistClusterBouquetDto::default();
-    for cluster in USER_BOUQUET_CLUSTERS {
-        let Some((cluster_mode, content)) = read_user_cluster_bouquet(&storage_path, target, cluster).await else {
-            continue;
-        };
-        if cluster_mode == TargetBouquetMode::Blacklist {
-            mode = TargetBouquetMode::Blacklist;
+) -> Result<Option<(TargetBouquetMode, PlaylistClusterBouquetDto)>, Error> {
+    let Some(storage_path) = get_user_storage_path(cfg, username).filter(|path| path.exists()) else {
+        return Ok(None);
+    };
+    // Two rounds cover a switch to blacklist mode that completes while the whitelist is read.
+    for _ in 0..2 {
+        if let Some(blacklist) = read_user_blacklist(&storage_path, target).await {
+            return blacklist
+                .map(|groups| Some((TargetBouquetMode::Blacklist, groups)))
+                .map_err(|err| Error::other(format!("invalid {target} bouquet exclude file: {err}")));
         }
-        let names = match parse_user_bouquet_names(&content, target, cluster_mode) {
-            Ok(names) => names,
-            Err(err) => {
-                error!("Failed to parse {target} bouquet file for user '{username}' ({cluster}): {err}");
-                continue;
-            }
-        };
-        match cluster {
-            XtreamCluster::Live => groups.live = Some(names),
-            XtreamCluster::Video => groups.vod = Some(names),
-            XtreamCluster::Series => groups.series = Some(names),
+        if let Some(whitelist) = read_user_whitelist(&storage_path, target).await {
+            return whitelist.map(|groups| Some((TargetBouquetMode::Whitelist, groups)));
         }
     }
-    Some((mode, groups))
+    Err(Error::other(format!("{target} bouquet of user '{username}' changed while it was read")))
 }
 
 /// Group filter from a user bouquet: a whitelist lets only the listed names pass, a
@@ -560,10 +558,16 @@ impl UserBouquetFilter {
     pub fn allows(&self, group: &str) -> bool {
         self.names.contains(group) == (self.mode == TargetBouquetMode::Whitelist)
     }
+
+    fn from_names(mode: TargetBouquetMode, names: Vec<String>) -> Option<Self> {
+        (!names.is_empty()).then(|| Self { mode, names: names.into_iter().map(Arc::from).collect() })
+    }
+
+    fn deny_all() -> Self { Self { mode: TargetBouquetMode::Whitelist, names: HashSet::new() } }
 }
 
 /// Returns the group filter of `username` for `cluster`, or `None` when no bouquet restricts
-/// the user. An unreadable bouquet file lets no group pass.
+/// the user. An empty list restricts nothing; an unreadable bouquet file lets no group pass.
 pub async fn user_get_bouquet_filter(
     config: &Config,
     username: &str,
@@ -571,15 +575,36 @@ pub async fn user_get_bouquet_filter(
     cluster: XtreamCluster,
 ) -> Option<UserBouquetFilter> {
     let storage_path = get_user_storage_path(config, username)?;
-    let (mode, content) = read_user_cluster_bouquet(&storage_path, target, cluster).await?;
-    match parse_user_bouquet_names(&content, target, mode) {
-        Ok(names) if mode == TargetBouquetMode::Blacklist && names.is_empty() => None,
-        Ok(names) => Some(UserBouquetFilter { mode, names: names.into_iter().map(Arc::from).collect() }),
-        Err(err) => {
-            error!("Failed to parse {target} bouquet file for user '{username}' ({cluster}): {err}");
-            Some(UserBouquetFilter { mode: TargetBouquetMode::Whitelist, names: HashSet::new() })
+    // Two rounds cover a switch to blacklist mode that removes the whitelist file between the reads.
+    for _ in 0..2 {
+        if let Some(blacklist) = read_user_blacklist(&storage_path, target).await {
+            return match blacklist {
+                Ok(groups) => UserBouquetFilter::from_names(
+                    TargetBouquetMode::Blacklist,
+                    cluster_bouquet(&groups, cluster).cloned().unwrap_or_default(),
+                ),
+                Err(err) => {
+                    error!("Failed to parse {target} bouquet exclude file for user '{username}': {err}");
+                    Some(UserBouquetFilter::deny_all())
+                }
+            };
+        }
+        if let Some(content) =
+            load_user_bouquet_from_file(&user_get_whitelist_path(&storage_path, target, cluster)).await
+        {
+            return match parse_user_whitelist(&content, target) {
+                Ok(names) => UserBouquetFilter::from_names(TargetBouquetMode::Whitelist, names),
+                Err(err) => {
+                    error!("Failed to parse {target} bouquet file for user '{username}' ({cluster}): {err}");
+                    Some(UserBouquetFilter::deny_all())
+                }
+            };
+        }
+        if !tokio::fs::try_exists(user_get_blacklist_path(&storage_path, target)).await.unwrap_or(true) {
+            return None;
         }
     }
+    Some(UserBouquetFilter::deny_all())
 }
 
 #[cfg(test)]
@@ -839,11 +864,22 @@ mod tests {
 
     fn names(values: &[&str]) -> HashSet<Arc<str>> { values.iter().map(|value| Arc::from(*value)).collect() }
 
+    fn strings(values: &[&str]) -> Vec<String> { values.iter().map(ToString::to_string).collect() }
+
+    async fn user_dir(dir: &Path) -> PathBuf {
+        let user_dir = dir.join("alice");
+        tokio::fs::create_dir_all(&user_dir).await.expect("create user dir");
+        user_dir
+    }
+
+    async fn write_json<T: serde::Serialize>(path: &Path, value: &T) {
+        tokio::fs::write(path, serde_json::to_vec(value).expect("json")).await.expect("write test file");
+    }
+
     #[tokio::test]
     async fn save_xtream_user_bouquet_removes_existing_file_when_selection_is_none() {
         let dir = tempdir().expect("tempdir should succeed");
-        let bouquet_path =
-            user_get_bouquet_path(dir.path(), TargetType::Xtream, XtreamCluster::Live, TargetBouquetMode::Whitelist);
+        let bouquet_path = user_get_whitelist_path(dir.path(), TargetType::Xtream, XtreamCluster::Live);
         tokio::fs::write(&bouquet_path, "[]").await.expect("test bouquet file should be created");
 
         let app_config = app_config_from(Config::default(), empty_paths(), None);
@@ -866,7 +902,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn xtream_whitelist_filter_handles_missing_valid_and_corrupt_files() {
+    async fn xtream_whitelist_filter_handles_missing_valid_empty_and_corrupt_files() {
         let dir = tempdir().expect("tempdir should succeed");
         let config = user_bouquet_test_config(dir.path());
 
@@ -874,26 +910,29 @@ mod tests {
         assert_eq!(user_get_bouquet_filter(&config, "alice", TargetType::Xtream, XtreamCluster::Live).await, None);
 
         // Stored categories -> extracts category names regardless of stored ids.
-        let user_dir = dir.path().join("alice");
-        tokio::fs::create_dir_all(&user_dir).await.expect("create user dir");
         let bouquet_path =
-            user_get_bouquet_path(&user_dir, TargetType::Xtream, XtreamCluster::Live, TargetBouquetMode::Whitelist);
+            user_get_whitelist_path(&user_dir(dir.path()).await, TargetType::Xtream, XtreamCluster::Live);
         let stored = vec![
             PlaylistXtreamCategory { id: 10, name: "Sports".to_string() },
             PlaylistXtreamCategory { id: 20, name: "News".to_string() },
         ];
-        json_write_documents_to_file(&bouquet_path, &stored).await.expect("write bouquet");
+        write_json(&bouquet_path, &stored).await;
         assert_eq!(
             user_get_bouquet_filter(&config, "alice", TargetType::Xtream, XtreamCluster::Live).await,
             Some(UserBouquetFilter { mode: TargetBouquetMode::Whitelist, names: names(&["Sports", "News"]) })
         );
 
-        // Corrupt JSON -> fail-closed empty whitelist rather than unrestricted None.
+        // An empty stored whitelist restricts nothing.
+        tokio::fs::write(&bouquet_path, "[]").await.expect("write empty bouquet");
+        assert_eq!(user_get_bouquet_filter(&config, "alice", TargetType::Xtream, XtreamCluster::Live).await, None);
+
+        // Corrupt JSON -> fail-closed rather than unrestricted None.
         tokio::fs::write(&bouquet_path, "{not-json").await.expect("write corrupt bouquet");
         assert_eq!(
             user_get_bouquet_filter(&config, "alice", TargetType::Xtream, XtreamCluster::Live).await,
-            Some(UserBouquetFilter { mode: TargetBouquetMode::Whitelist, names: HashSet::new() })
+            Some(UserBouquetFilter::deny_all())
         );
+        assert!(load_user_bouquet(&config, "alice", TargetType::Xtream).await.is_err());
     }
 
     #[tokio::test]
@@ -903,12 +942,8 @@ mod tests {
 
         assert_eq!(user_get_bouquet_filter(&config, "alice", TargetType::M3u, XtreamCluster::Live).await, None);
 
-        let user_dir = dir.path().join("alice");
-        tokio::fs::create_dir_all(&user_dir).await.expect("create user dir");
-        let bouquet_path =
-            user_get_bouquet_path(&user_dir, TargetType::M3u, XtreamCluster::Live, TargetBouquetMode::Whitelist);
-        let stored = vec!["Sports".to_string(), "News".to_string()];
-        json_write_documents_to_file(&bouquet_path, &stored).await.expect("write bouquet");
+        let bouquet_path = user_get_whitelist_path(&user_dir(dir.path()).await, TargetType::M3u, XtreamCluster::Live);
+        write_json(&bouquet_path, &strings(&["Sports", "News"])).await;
         assert_eq!(
             user_get_bouquet_filter(&config, "alice", TargetType::M3u, XtreamCluster::Live).await,
             Some(UserBouquetFilter { mode: TargetBouquetMode::Whitelist, names: names(&["Sports", "News"]) })
@@ -917,7 +952,7 @@ mod tests {
         tokio::fs::write(&bouquet_path, "{not-json").await.expect("write corrupt bouquet");
         assert_eq!(
             user_get_bouquet_filter(&config, "alice", TargetType::M3u, XtreamCluster::Live).await,
-            Some(UserBouquetFilter { mode: TargetBouquetMode::Whitelist, names: HashSet::new() })
+            Some(UserBouquetFilter::deny_all())
         );
     }
 
@@ -932,19 +967,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn blacklist_save_replaces_whitelist_and_keeps_the_mode_without_exclusions() {
+    async fn mode_switches_replace_the_other_mode_and_keep_the_mode_without_exclusions() {
         let dir = tempdir().expect("tempdir should succeed");
         let config = user_bouquet_test_config(dir.path());
         let app_config = app_config_from(config.clone(), empty_paths(), None);
-        let user_dir = dir.path().join("alice");
-        tokio::fs::create_dir_all(&user_dir).await.expect("create user dir");
-        let m3u_whitelist =
-            user_get_bouquet_path(&user_dir, TargetType::M3u, XtreamCluster::Live, TargetBouquetMode::Whitelist);
-        json_write_documents_to_file(&m3u_whitelist, &vec!["News".to_string()]).await.expect("write whitelist");
+        let user_dir = user_dir(dir.path()).await;
+        let live_whitelist = user_get_whitelist_path(&user_dir, TargetType::M3u, XtreamCluster::Live);
+        let blacklist_path = user_get_blacklist_path(&user_dir, TargetType::M3u);
+        write_json(&live_whitelist, &strings(&["News"])).await;
 
         let bouquet = PlaylistBouquetDto {
             m3u: Some(PlaylistClusterBouquetDto {
-                live: Some(vec!["Sports".to_string(), "Adult".to_string(), "Sports".to_string()]),
+                live: Some(strings(&["Sports", "Adult", "Sports"])),
                 ..Default::default()
             }),
             m3u_mode: TargetBouquetMode::Blacklist,
@@ -952,7 +986,7 @@ mod tests {
         };
         save_user_bouquet(&app_config, "target", "alice", &bouquet).await.expect("save blacklist");
 
-        assert!(!file_exists_async(&m3u_whitelist).await, "the whitelist file of the other mode is removed");
+        assert!(!file_exists_async(&live_whitelist).await, "the whitelist files of the other mode are removed");
         let filter = user_get_bouquet_filter(&config, "alice", TargetType::M3u, XtreamCluster::Live)
             .await
             .expect("blacklist filter");
@@ -963,11 +997,11 @@ mod tests {
         assert!(filter.allows("A group added later"));
         assert_eq!(user_get_bouquet_filter(&config, "alice", TargetType::M3u, XtreamCluster::Video).await, None);
         assert_eq!(
-            load_user_bouquet(&config, "alice", TargetType::M3u).await,
+            load_user_bouquet(&config, "alice", TargetType::M3u).await.expect("load"),
             Some((
                 TargetBouquetMode::Blacklist,
                 PlaylistClusterBouquetDto {
-                    live: Some(vec!["Adult".to_string(), "Sports".to_string()]),
+                    live: Some(strings(&["Adult", "Sports"])),
                     vod: Some(Vec::new()),
                     series: Some(Vec::new()),
                 }
@@ -978,59 +1012,82 @@ mod tests {
         save_user_bouquet(&app_config, "target", "alice", &empty_blacklist).await.expect("save empty blacklist");
         assert_eq!(user_get_bouquet_filter(&config, "alice", TargetType::M3u, XtreamCluster::Live).await, None);
         assert_eq!(
-            load_user_bouquet(&config, "alice", TargetType::M3u).await.map(|(mode, _)| mode),
+            load_user_bouquet(&config, "alice", TargetType::M3u).await.expect("load").map(|(mode, _)| mode),
             Some(TargetBouquetMode::Blacklist)
         );
 
-        save_user_bouquet(&app_config, "target", "alice", &PlaylistBouquetDto::default())
-            .await
-            .expect("save whitelist");
-        for cluster in USER_BOUQUET_CLUSTERS {
-            assert!(
-                !file_exists_async(&user_get_bouquet_path(
-                    &user_dir,
-                    TargetType::M3u,
-                    cluster,
-                    TargetBouquetMode::Blacklist
-                ))
-                .await
-            );
-        }
+        let whitelist = PlaylistBouquetDto {
+            m3u: Some(PlaylistClusterBouquetDto { live: Some(strings(&["News"])), ..Default::default() }),
+            ..Default::default()
+        };
+        save_user_bouquet(&app_config, "target", "alice", &whitelist).await.expect("save whitelist");
+        assert!(!file_exists_async(&blacklist_path).await, "the blacklist file is removed last");
         assert_eq!(
-            load_user_bouquet(&config, "alice", TargetType::M3u).await,
-            Some((TargetBouquetMode::Whitelist, PlaylistClusterBouquetDto::default()))
+            load_user_bouquet(&config, "alice", TargetType::M3u).await.expect("load"),
+            Some((
+                TargetBouquetMode::Whitelist,
+                PlaylistClusterBouquetDto { live: Some(strings(&["News"])), vod: None, series: None }
+            ))
         );
     }
 
     #[tokio::test]
-    async fn whitelist_file_takes_precedence_over_an_exclude_file() {
+    async fn blacklist_file_takes_precedence_over_whitelist_files_for_every_cluster() {
         let dir = tempdir().expect("tempdir should succeed");
         let config = user_bouquet_test_config(dir.path());
-        let user_dir = dir.path().join("alice");
-        tokio::fs::create_dir_all(&user_dir).await.expect("create user dir");
-        let whitelist =
-            user_get_bouquet_path(&user_dir, TargetType::M3u, XtreamCluster::Live, TargetBouquetMode::Whitelist);
-        let blacklist =
-            user_get_bouquet_path(&user_dir, TargetType::M3u, XtreamCluster::Live, TargetBouquetMode::Blacklist);
-        json_write_documents_to_file(&whitelist, &vec!["News".to_string()]).await.expect("write whitelist");
-        json_write_documents_to_file(&blacklist, &vec!["Sports".to_string()]).await.expect("write blacklist");
+        let user_dir = user_dir(dir.path()).await;
+        // State of a switch to whitelist mode that stopped before it removed the blacklist.
+        write_json(&user_get_whitelist_path(&user_dir, TargetType::M3u, XtreamCluster::Live), &strings(&["News"]))
+            .await;
+        write_json(
+            &user_get_blacklist_path(&user_dir, TargetType::M3u),
+            &PlaylistClusterBouquetDto {
+                live: Some(strings(&["Adult"])),
+                vod: Some(strings(&["Horror"])),
+                series: None,
+            },
+        )
+        .await;
 
         assert_eq!(
             user_get_bouquet_filter(&config, "alice", TargetType::M3u, XtreamCluster::Live).await,
-            Some(UserBouquetFilter { mode: TargetBouquetMode::Whitelist, names: names(&["News"]) })
+            Some(UserBouquetFilter { mode: TargetBouquetMode::Blacklist, names: names(&["Adult"]) })
+        );
+        assert_eq!(
+            user_get_bouquet_filter(&config, "alice", TargetType::M3u, XtreamCluster::Video).await,
+            Some(UserBouquetFilter { mode: TargetBouquetMode::Blacklist, names: names(&["Horror"]) })
+        );
+        assert_eq!(
+            load_user_bouquet(&config, "alice", TargetType::M3u).await.expect("load").map(|(mode, _)| mode),
+            Some(TargetBouquetMode::Blacklist)
         );
 
-        // A whitelist file of another cluster also keeps the exclude file of this cluster inactive.
-        let vod_blacklist =
-            user_get_bouquet_path(&user_dir, TargetType::M3u, XtreamCluster::Video, TargetBouquetMode::Blacklist);
-        json_write_documents_to_file(&vod_blacklist, &vec!["Horror".to_string()]).await.expect("write vod blacklist");
-        assert_eq!(user_get_bouquet_filter(&config, "alice", TargetType::M3u, XtreamCluster::Video).await, None);
+        tokio::fs::write(user_get_blacklist_path(&user_dir, TargetType::M3u), "{broken").await.expect("corrupt");
         assert_eq!(
-            load_user_bouquet(&config, "alice", TargetType::M3u).await,
-            Some((
-                TargetBouquetMode::Whitelist,
-                PlaylistClusterBouquetDto { live: Some(vec!["News".to_string()]), vod: None, series: None }
-            ))
+            user_get_bouquet_filter(&config, "alice", TargetType::M3u, XtreamCluster::Live).await,
+            Some(UserBouquetFilter::deny_all())
+        );
+        assert!(load_user_bouquet(&config, "alice", TargetType::M3u).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn xtream_whitelist_keeps_selected_names_without_a_published_catalogue() {
+        let dir = tempdir().expect("tempdir should succeed");
+        let config = user_bouquet_test_config(dir.path());
+        let app_config = app_config_from(config.clone(), empty_paths(), None);
+        let user_dir = user_dir(dir.path()).await;
+        write_json(&user_get_blacklist_path(&user_dir, TargetType::Xtream), &PlaylistClusterBouquetDto::default())
+            .await;
+        let bouquet = PlaylistBouquetDto {
+            xtream: Some(PlaylistClusterBouquetDto { live: Some(strings(&["News"])), ..Default::default() }),
+            ..Default::default()
+        };
+
+        save_user_bouquet(&app_config, "missing-target", "alice", &bouquet).await.expect("save whitelist");
+
+        assert_eq!(
+            user_get_bouquet_filter(&config, "alice", TargetType::Xtream, XtreamCluster::Live).await,
+            Some(UserBouquetFilter { mode: TargetBouquetMode::Whitelist, names: names(&["News"]) })
         );
     }
 

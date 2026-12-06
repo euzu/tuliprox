@@ -3149,7 +3149,8 @@
       "SUCCESS": "Notes IMDb mises à jour avec succès ({rows} lignes)"
     },
     "USER_BOUQUET": {
-      "FAIL": "Échec du téléchargement des bouquets utilisateur !"
+      "FAIL": "Échec du téléchargement des bouquets utilisateur !",
+      "WHITELIST_HIDES_CLUSTER": "Une liste blanche ne peut pas masquer tous les groupes d'une catégorie. Laissez au moins un groupe visible, puis passez en liste blanche."
     },
     "FAILOVER_GROUPS_APPLY_BUSY": "Une mise à jour de playlist est déjà en file d'attente pour cette cible.",
     "FAILOVER_GROUPS_APPLY_HINT": "Appliquer démarre une mise à jour de playlist ; le cache d'entrée est respecté.",

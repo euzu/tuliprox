@@ -236,9 +236,12 @@
 - **User bouquet blacklist mode.** The user bouquet editor in the Web UI offers whitelist (show only the selected
   groups) and blacklist (hide the selected groups) per Xtream and M3U output. In blacklist mode a group that the
   target publishes later is visible without editing the bouquet. Switching the mode keeps the visible groups. Existing
-  bouquets stay whitelists. Blacklists are stored in separate `*_bouquet_exclude.json` files in the user directory, so
-  an older version ignores them and shows all groups. The `/api/v1/user/playlist/bouquet` payload has the new fields
-  `xtream_mode` and `m3u_mode` (`whitelist` or `blacklist`, default `whitelist`).
+  bouquets stay whitelists. A blacklist is one file per output (`xtream_bouquet_exclude.json`,
+  `m3u_bouquet_exclude.json`) in the user directory that is written atomically and takes precedence, so a mode switch
+  takes effect for all categories at once and an older version ignores it and shows all groups. A switch to whitelist
+  that would hide every group of a category is refused, because an empty whitelist means unrestricted. The
+  `/api/v1/user/playlist/bouquet` payload has the new fields `xtream_mode` and `m3u_mode` (`whitelist` or
+  `blacklist`, default `whitelist`); it answers `500` when a stored bouquet file cannot be read.
 
 - **TMDB fallback rating source (`imdb_then_tmdb_then_provider`).** Added the `imdb_then_tmdb_then_provider` option to
   `metadata_update.imdb.rating_source` (config, Web UI selector across all locales, and explorer rating origin/detail

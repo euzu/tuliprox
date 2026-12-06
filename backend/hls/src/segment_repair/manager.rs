@@ -357,12 +357,14 @@ impl HlsSegmentRepairManager {
                         )
                         .await?
                     {
-                        let window_current = self.windows.read().await.candidate_is_current(&candidate);
-                        let candidate_current = window_current
-                            && match prewarm_guard {
-                                Some(prewarm_guard) => prewarm_guard.is_current().await,
-                                None => true,
-                            };
+                        // The window check comes last, so that a window restart during the
+                        // guard check is not missed; the window lock is not held across it.
+                        let prewarm_current = match prewarm_guard {
+                            Some(prewarm_guard) => prewarm_guard.is_current().await,
+                            None => true,
+                        };
+                        let candidate_current =
+                            prewarm_current && self.windows.read().await.candidate_is_current(&candidate);
                         let latest_hash = match segment_cache.metadata(key).await? {
                             Some(latest_metadata) => Some(sha256_file(&latest_metadata.path).await?),
                             None => None,
