@@ -1,8 +1,8 @@
 use super::{
     clear_scheduled_prefetch, cold_startup_round, commit_test_key_ready, committed_segment, encode_test_body,
     encrypted_fetch_context, fetch_context, fetch_context_with_access_lease, grant_usable_worker_access_lease,
-    grant_usable_worker_access_lease_at, install_startup, normal_manifest, prefix_drop_rounds,
-    shared_key_fetch_and_wait, spawn_segment_server, spawn_sequence_response_server,
+    grant_usable_worker_access_lease_at, install_startup, key_dependency_fetch_request, normal_manifest,
+    prefix_drop_rounds, shared_key_fetch_and_wait, spawn_segment_server, spawn_sequence_response_server,
     take_queued_segment_fetch_candidate, temp_cache_files, test_segment_repair_manager,
     wait_for_segment_key_dependency, SegmentFetchContext, SegmentFetchPolicy, SegmentFetchPriority,
     TestContentEncoding, TestOriginResponse, TestSegmentServer,
@@ -284,6 +284,50 @@ async fn ready_encrypted_segments_schedule_one_key_only_fetch() {
     let requests = server.requests.lock().await;
     assert_eq!(requests.len(), 1);
     assert!(requests[0].starts_with("GET /key.key "));
+}
+
+/// The key request reads the session once. A second read while the first guard lives queues
+/// behind a writer that waits for the first guard, and neither can proceed.
+#[tokio::test(start_paused = true)]
+async fn key_fetch_request_releases_its_session_read_before_a_queued_writer_runs() {
+    let server = spawn_segment_server(0).await;
+    let temp_dir = tempfile::tempdir().expect("temp dir");
+    let policy = SegmentFetchPolicy::default();
+    let (_, context, _) = encrypted_fetch_context(&server, &temp_dir, &policy).await;
+    let resource = {
+        let session = context.session.read().await;
+        session
+            .transient
+            .resources
+            .values()
+            .find(|resource| resource.kind == TransientResourceKind::Key)
+            .cloned()
+            .expect("encrypted fixture key resource")
+    };
+    let resource_file = crate::TransientResourceFile { resource_id: resource.id.clone(), extension: "key".to_string() };
+
+    let first_writer = context.session.write().await;
+    let build = tokio::spawn({
+        let context = context.clone();
+        let policy = policy.clone();
+        async move { key_dependency_fetch_request(&context, &policy, &resource, &resource_file, None).await }
+    });
+    tokio::task::yield_now().await;
+    let second_writer = tokio::spawn({
+        let session = Arc::clone(&context.session);
+        async move { drop(session.write().await) }
+    });
+    tokio::task::yield_now().await;
+    drop(first_writer);
+
+    let completed = tokio::time::timeout(Duration::from_secs(5), async {
+        let request = build.await.expect("request task");
+        second_writer.await.expect("writer task");
+        request
+    })
+    .await
+    .expect("the key request and the queued writer complete");
+    assert_eq!(completed.resource_kind, TransientResourceKind::Key);
 }
 
 #[tokio::test]

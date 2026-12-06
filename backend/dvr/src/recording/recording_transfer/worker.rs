@@ -893,7 +893,8 @@ pub async fn resume_recording_worker_if_needed<E: EventSink + Clone + 'static>(
     ctx: &RecordingCtx<E>,
     recording_cfg: &RecordingConfig,
 ) -> Result<(), String> {
-    if ctx.recordings.queue.lock().await.is_empty() && ctx.recordings.active.read().await.is_empty() {
+    let queue_empty = ctx.recordings.queue.lock().await.is_empty();
+    if queue_empty && ctx.recordings.active.read().await.is_empty() {
         return Ok(());
     }
 

@@ -82,10 +82,9 @@ impl HlsCorruptSegmentWatchdogManager {
     }
 
     pub async fn stats(&self) -> HlsCorruptSegmentWatchdogStats {
-        HlsCorruptSegmentWatchdogStats {
-            metadata: self.metadata.read().await.len(),
-            locks: self.locks.lock().await.len(),
-        }
+        let metadata = self.metadata.read().await.len();
+        let locks = self.locks.lock().await.len();
+        HlsCorruptSegmentWatchdogStats { metadata, locks }
     }
 
     #[allow(clippy::too_many_arguments)]

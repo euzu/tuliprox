@@ -357,7 +357,8 @@ impl HlsSegmentRepairManager {
                         )
                         .await?
                     {
-                        let candidate_current = self.windows.read().await.candidate_is_current(&candidate)
+                        let window_current = self.windows.read().await.candidate_is_current(&candidate);
+                        let candidate_current = window_current
                             && match prewarm_guard {
                                 Some(prewarm_guard) => prewarm_guard.is_current().await,
                                 None => true,

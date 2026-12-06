@@ -2001,6 +2001,13 @@
 
 ## 🐛 Fixes
 
+- **HLS AES-128 key fetch could deadlock the session.** Building the key request held a session read lock while it
+  requested a second one. When a writer queued between the two, the key fetch, the segment fetches waiting for the
+  key and the writer blocked each other: the first manifest of an encrypted stream hung until the lease ended and
+  returned `404`. The request now reads the session once. This also fixes the intermittent CI failure of the
+  `encrypted_media` lifecycle test. Six more places that kept a lock guard alive while waiting for another lock
+  (HLS manifest admission, segment repair, segment watchdog stats, DVR recording control, recording queue check,
+  Plex connection cache) now release it first.
 - **Manual redirects now re-select cookies on every hop.** Manual redirect loops in core HTTP downloads, HLS manifest
   fetches, and HLS resource fetches previously kept the entry `Cookie` header unchanged on same-origin redirects and
   ignored `Set-Cookie` headers on redirect responses. Each request now maintains an origin-bound redirect cookie jar
