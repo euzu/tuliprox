@@ -308,8 +308,7 @@ impl M3uItemPipeline {
         let m3u_output = target.get_m3u_output().ok_or_else(|| {
             TuliproxError::Config(format!("Unexpected failure, missing m3u target output for target {}", target.name))
         })?;
-        let config = cfg.config.load();
-        let filter = user_get_bouquet_filter(&config, &user.username, TargetType::M3u, XtreamCluster::Live).await;
+        let filter = user_get_bouquet_filter(cfg, &user.username, TargetType::M3u, XtreamCluster::Live).await;
         let mut flags = M3uPlaylistIteratorFlagsSet::new();
         if m3u_output.include_type_in_url {
             flags.set(M3uPlaylistIteratorFlags::IncludeTypeInUrl);

@@ -66,8 +66,7 @@ impl XtreamItemFilter {
         if vod_sources.as_ref().is_some_and(VodCatalogueSources::is_empty) {
             return None;
         }
-        let bouquet_filter =
-            user_get_bouquet_filter(&app.config.load(), &user.username, TargetType::Xtream, cluster).await;
+        let bouquet_filter = user_get_bouquet_filter(app, &user.username, TargetType::Xtream, cluster).await;
         Some(Self {
             cluster,
             category_id: category_id.filter(|&cid| cid > 0),

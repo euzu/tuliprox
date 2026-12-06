@@ -2008,7 +2008,7 @@ async fn xtream_player_api_handle_content_action(
         match xtream_read_playlist_categories(&app_state.app_config, target_name, cluster).await {
             Ok(content) => {
                 let bouquet_filter =
-                    user_get_bouquet_filter(&config, &user.username, TargetType::Xtream, cluster).await;
+                    user_get_bouquet_filter(&app_state.app_config, &user.username, TargetType::Xtream, cluster).await;
                 let requested_category_id = category_id.filter(|&cid| cid > 0);
                 match serde_json::from_str::<Vec<XtreamCategoryEntry>>(&content) {
                     Ok(mut categories) => {

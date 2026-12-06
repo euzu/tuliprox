@@ -107,11 +107,8 @@ async fn playlist_categories(
             };
 
             let m3u_stream = if target.has_output(TargetType::M3u) {
-                let live_categories = if user.allows_cluster(XtreamCluster::Live) {
-                    get_categories_from_m3u_playlist(&target, &app_state.app_config, &user).await
-                } else {
-                    Vec::new()
-                };
+                // One list for all item types; the per-item permission check happens inside.
+                let live_categories = get_categories_from_m3u_playlist(&target, &app_state.app_config, &user).await;
                 stream::iter(vec![
                     Ok::<Bytes, String>(Bytes::from(r#"{"live": "#)),
                     Ok::<Bytes, String>(Bytes::from(
@@ -180,10 +177,9 @@ async fn playlist_bouquet(
             if user.permission_denied(&app_state.app_config) {
                 return axum::http::StatusCode::FORBIDDEN.into_response();
             }
-            let config = &app_state.app_config.config.load();
             let loaded = match (
-                load_user_bouquet(config, &username, TargetType::Xtream).await,
-                load_user_bouquet(config, &username, TargetType::M3u).await,
+                load_user_bouquet(&app_state.app_config, &username, TargetType::Xtream).await,
+                load_user_bouquet(&app_state.app_config, &username, TargetType::M3u).await,
             ) {
                 (Ok(xtream), Ok(m3u)) => (xtream, m3u),
                 (Err(err), _) | (_, Err(err)) => {

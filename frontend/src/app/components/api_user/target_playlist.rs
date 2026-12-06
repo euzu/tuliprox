@@ -77,6 +77,9 @@ struct ModeSwitch {
     bouquet: Option<PlaylistClusterBouquetDto>,
     /// Remounts the mode radio after a refused switch, so that it shows the kept mode again.
     refused: u32,
+    /// Set when the editor has reported the selection of the loaded bouquet; a switch before
+    /// that would invert an empty selection.
+    selection_ready: bool,
 }
 
 #[component]
@@ -103,9 +106,11 @@ pub fn UserTargetPlaylist(props: &UserTargetPlaylistProps) -> Html {
     let on_selection = {
         let on_change = props.on_change.clone();
         let mode_ref = mode_ref.clone();
+        let mode_switch = mode_switch.clone();
         let current_selection = current_selection.clone();
         Callback::from(move |selection: Rc<RefCell<BouquetSelection>>| {
             *current_selection.borrow_mut() = selection.borrow().clone();
+            mode_switch.borrow_mut().selection_ready = true;
             on_change.emit((*mode_ref.borrow(), selection));
         })
     };
@@ -123,6 +128,11 @@ pub fn UserTargetPlaylist(props: &UserTargetPlaylistProps) -> Html {
                 _ => TargetBouquetMode::Whitelist,
             };
             if new_mode == *mode_ref.borrow() {
+                return;
+            }
+            if !mode_switch.borrow().selection_ready {
+                mode_switch.borrow_mut().refused += 1;
+                force_update.force_update();
                 return;
             }
             let inverted = invert_selection(&current_selection.borrow(), categories.as_ref());

@@ -3150,7 +3150,7 @@
     },
     "USER_BOUQUET": {
       "FAIL": "Failed to download user bouquets!",
-      "WHITELIST_HIDES_CLUSTER": "Eine Whitelist kann nicht alle Gruppen einer Kategorie ausblenden. Wähle mindestens eine sichtbare Gruppe und wechsle dann zur Whitelist."
+      "WHITELIST_HIDES_CLUSTER": "Eine Whitelist kann nicht alle Gruppen einer Kategorie ausblenden. Entferne in jeder Kategorie, in der alle Gruppen ausgeblendet sind, bei mindestens einer Gruppe den Haken und wechsle dann zur Whitelist."
     },
     "FAILOVER_GROUPS_APPLY_BUSY": "Für dieses Target befindet sich bereits ein Playlist-Update in der Warteschlange.",
     "FAILOVER_GROUPS_APPLY_HINT": "Anwenden startet ein Playlist-Update; der Input-Cache wird beachtet.",

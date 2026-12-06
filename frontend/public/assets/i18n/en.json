@@ -3150,7 +3150,7 @@
     },
     "USER_BOUQUET": {
       "FAIL": "Failed to download user bouquets!",
-      "WHITELIST_HIDES_CLUSTER": "A whitelist cannot hide every group of a category. Select at least one group to show, then switch to whitelist."
+      "WHITELIST_HIDES_CLUSTER": "A whitelist cannot hide every group of a category. In each category where all groups are hidden, uncheck at least one group, then switch to whitelist."
     },
     "FAILOVER_GROUPS_APPLY_BUSY": "A playlist update is already queued for this target.",
     "FAILOVER_GROUPS_APPLY_HINT": "Apply starts a playlist update; the input cache is respected.",
