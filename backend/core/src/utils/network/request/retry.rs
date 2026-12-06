@@ -775,6 +775,8 @@ pub(super) async fn send_input_with_retry_and_provider_policy_with_manual_redire
     cookie_store: Option<&crate::utils::ProviderSessionCookieStore>,
 ) -> Result<ProviderFailoverResponse, Error> {
     let config = app_config.config.load();
+    // A disabled `Cookie` header stays disabled on redirect hops: the jar must not add one back.
+    let cookies_disabled = config.get_disabled_headers().is_some_and(|disabled| disabled.should_remove("cookie"));
     let (configured_max_attempts, backoff_ms, backoff_multiplier, failover_patterns) =
         config.reverse_proxy.as_ref().map_or_else(
             || {
@@ -917,12 +919,14 @@ pub(super) async fn send_input_with_retry_and_provider_policy_with_manual_redire
                                     if !same_origin(&response_base_url, &next_url) {
                                         strip_sensitive_headers_for_cross_origin_redirect(&mut current_headers);
                                     }
-                                    cookie_jar.apply_redirect_hop(
-                                        &response_base_url,
-                                        response.headers(),
-                                        &next_url,
-                                        &mut current_headers,
-                                    );
+                                    if !cookies_disabled {
+                                        cookie_jar.apply_redirect_hop(
+                                            &response_base_url,
+                                            response.headers(),
+                                            &next_url,
+                                            &mut current_headers,
+                                        );
+                                    }
                                     current_url = next_url;
                                     remaining_redirects = remaining_redirects.saturating_sub(1);
                                     continue 'redirect_loop;

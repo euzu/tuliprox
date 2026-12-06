@@ -729,7 +729,7 @@ mod tests {
         let (_, seed) =
             variant_probe_headers(&headers, &master, &master_response_with_cookie(), &mut source, Some(&session));
         let seed = seed.expect("seed");
-        let jar = tuliprox_core::utils::request::RedirectCookieJar::new(Some(&seed));
+        let mut jar = tuliprox_core::utils::request::RedirectCookieJar::new(Some(&seed));
         // The session cookie of `/a` is dropped on a hop to `/live`, the master cookie is selected for it.
         assert_eq!(
             jar.rebind(Some("sid=only-a"), &Url::parse("http://origin.example/live/v2.m3u8").expect("hop url")),

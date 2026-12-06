@@ -745,3 +745,50 @@ async fn manual_redirect_drops_seeded_cookie_when_target_path_mismatches() {
     assert_eq!(request_header_value(&captured[1], "cookie"), Some("cfg=1"));
     handle.abort();
 }
+
+#[tokio::test]
+async fn manual_redirect_does_not_add_a_disabled_cookie_header() {
+    let redirect = concat!(
+        "HTTP/1.1 302 Found\r\n",
+        "Set-Cookie: sid=from-redirect; Path=/\r\n",
+        "Location: /b/final.m3u8\r\n",
+        "Content-Length: 0\r\n",
+        "Connection: close\r\n\r\n"
+    );
+    let (addr, requests, handle) =
+        start_recording_http_server(vec![redirect.to_string(), response_with_body("200 OK", "#EXTM3U\n")])
+            .await
+            .expect("recording origin should start");
+    let url = Url::parse(&format!("http://{addr}/a/entry.m3u8")).expect("origin URL");
+    let mut input = test_input_source(url.to_string(), None);
+    input.headers.insert("Cookie".to_string(), "cfg=1".to_string());
+    let app_config = test_retry_config(1);
+    let mut config = (**app_config.config.load()).clone();
+    if let Some(reverse_proxy) = config.reverse_proxy.as_mut() {
+        reverse_proxy.disabled_header = Some(ReverseProxyDisabledHeaderConfig {
+            referer_header: false,
+            x_header: false,
+            cloudflare_header: false,
+            custom_header: vec!["Cookie".to_string()],
+        });
+    }
+    app_config.config.store(Arc::new(config));
+
+    send_input_with_retry_and_provider_policy_with_manual_redirects_and_options_result(
+        &app_config,
+        &make_epg_test_client(),
+        &input,
+        None,
+        &url,
+        2,
+        identity_fetch_options(),
+    )
+    .await
+    .expect("manual redirect should succeed");
+
+    let captured = requests.lock().await;
+    assert_eq!(captured.len(), 2);
+    assert_eq!(request_header_value(&captured[0], "cookie"), None);
+    assert_eq!(request_header_value(&captured[1], "cookie"), None);
+    handle.abort();
+}

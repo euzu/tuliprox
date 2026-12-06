@@ -6,9 +6,9 @@ use url::Url;
 
 // Bounds per playback session so a provider cannot grow the jar without limit. The cookie
 // limits follow the RFC 6265 minimum capabilities for user agents.
-pub(crate) const MAX_ORIGINS: usize = 16;
+const MAX_ORIGINS: usize = 16;
 const MAX_HEADERS_PER_ORIGIN: usize = 32;
-pub(crate) const MAX_COOKIES_PER_ORIGIN: usize = 50;
+const MAX_COOKIES_PER_ORIGIN: usize = 50;
 const MAX_COOKIE_BYTES: usize = 4096;
 
 /// Provider response metadata on its way into the session store: selected headers plus the raw
@@ -78,7 +78,7 @@ pub(crate) fn origin_key(url: &Url) -> Option<String> {
     Some(format!("{}://{}:{}", url.scheme(), url.host_str()?, url.port_or_known_default()?))
 }
 
-pub(crate) fn parse_cookie_for_source(source: &Url, raw: &str) -> Option<Cookie<'static>> {
+fn parse_cookie_for_source(source: &Url, raw: &str) -> Option<Cookie<'static>> {
     if raw.len() > MAX_COOKIE_BYTES {
         return None;
     }
@@ -173,17 +173,6 @@ impl ProviderSessionCookieStore {
         (!headers.is_empty()).then_some(Cow::Owned(headers))
     }
 
-    /// Names of live cookies stored for the origin of `url`, across all paths.
-    pub fn cookie_names_for_origin(&self, url: &Url) -> Vec<&str> {
-        let Some(origin) = origin_key(url) else {
-            return Vec::new();
-        };
-        let Some(entry) = self.origins.get(&origin) else {
-            return Vec::new();
-        };
-        cookie_names_for_entry(entry, chrono::Utc::now().timestamp())
-    }
-
     /// Stored `name=value` cookie pairs that apply to `url`.
     pub fn cookie_pairs_for(&self, url: &Url) -> Vec<String> {
         let Some(origin) = origin_key(url) else {
@@ -208,34 +197,15 @@ impl ProviderSessionCookieStore {
         }
     }
 
-    /// Every stored cookie name per origin key, expired ones included.
-    pub(crate) fn cookie_names_by_origin(&self) -> impl Iterator<Item = (&str, impl Iterator<Item = &str>)> {
-        self.origins
-            .iter()
-            .map(|(origin, entry)| (origin.as_str(), entry.cookies.iter().map(|cookie| cookie.cookie.name())))
+    /// Every stored `name=value` cookie pair per origin key, expired ones included.
+    pub(crate) fn cookie_pairs_by_origin(&self) -> impl Iterator<Item = (&str, impl Iterator<Item = String> + '_)> {
+        self.origins.iter().map(|(origin, entry)| {
+            (
+                origin.as_str(),
+                entry.cookies.iter().map(|cookie| format!("{}={}", cookie.cookie.name(), cookie.cookie.value())),
+            )
+        })
     }
-
-    pub(crate) fn cookie_names_and_pairs_for(&self, url: &Url) -> (Vec<&str>, Vec<String>) {
-        let Some(origin) = origin_key(url) else {
-            return (Vec::new(), Vec::new());
-        };
-        let Some(entry) = self.origins.get(&origin) else {
-            return (Vec::new(), Vec::new());
-        };
-        let now = chrono::Utc::now().timestamp();
-        (cookie_names_for_entry(entry, now), cookie_pairs_for_entry(entry, url, now))
-    }
-}
-
-fn cookie_names_for_entry(entry: &OriginHeaders, now: i64) -> Vec<&str> {
-    let mut names = Vec::new();
-    for cookie in entry.cookies.iter().filter(|cookie| cookie.is_live(now)) {
-        let name = cookie.cookie.name();
-        if !names.contains(&name) {
-            names.push(name);
-        }
-    }
-    names
 }
 
 fn cookie_pairs_for_entry(entry: &OriginHeaders, url: &Url, now: i64) -> Vec<String> {
@@ -479,8 +449,7 @@ mod tests {
     }
 
     #[test]
-    fn cookie_names_for_origin_and_pairs_for_url_filter_live_and_matching_cookies(
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    fn cookie_pairs_for_url_filter_live_and_matching_cookies() -> Result<(), Box<dyn std::error::Error>> {
         let mut store = ProviderSessionCookieStore::default();
         let source = Url::parse("https://provider.example/a/index.m3u8")?;
         store.update(
@@ -503,8 +472,6 @@ mod tests {
         let path_video = Url::parse("https://provider.example/a/video/seg.ts")?;
         let foreign = Url::parse("https://other.example/a/index.m3u8")?;
 
-        assert_eq!(store.cookie_names_for_origin(&path_b), vec!["route", "sid"]);
-        assert_eq!(store.cookie_names_for_origin(&foreign), Vec::<&str>::new());
         assert_eq!(store.cookie_pairs_for(&path_b), vec!["sid=root"]);
         assert_eq!(store.cookie_pairs_for(&path_video), vec!["route=video", "sid=only-a", "sid=root"]);
         assert_eq!(store.cookie_pairs_for(&foreign), Vec::<String>::new());
