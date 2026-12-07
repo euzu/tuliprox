@@ -35,15 +35,16 @@ struct Row {
     categories: Vec<Category>,
     icon: Option<Icon>,
     live: Option<()>,
+    rating: Option<Rating>,
     #[serde(rename = "star-rating")]
-    star_rating: Option<StarRating>,
+    star_rating: Option<Rating>,
     #[serde(rename = "image", default)]
     images: Vec<Image>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct StarRating {
+struct Rating {
     value: String,
 }
 
@@ -71,6 +72,8 @@ struct Category {
 }
 
 impl Row {
+    fn content_rating(&self) -> Option<&str> { self.rating.as_ref().map(|rating| rating.value.as_str()) }
+
     fn score(&self) -> Option<&str> { self.star_rating.as_ref().map(|rating| rating.value.as_str()) }
 
     fn categories(&self) -> Vec<(&str, Option<&str>)> {
@@ -197,6 +200,7 @@ async fn catalog_movie_metadata_selects_one_edition_before_testing_its_title_or_
                 first.name = "".into();
                 first.year = Some(1963);
                 first.details = Some(VideoStreamDetailProperties {
+                    mpaa_rating: Some("PG".into()),
                     backdrop_path: Some(vec!["https://8.8.8.8/untitled-wide.jpg".into()]),
                     ..Default::default()
                 });
@@ -238,6 +242,7 @@ async fn catalog_movie_metadata_selects_one_edition_before_testing_its_title_or_
                 assert_eq!(row.icon.as_ref().map(|icon| icon.src.as_str()), expected_icon);
                 assert!(row.images.is_empty(), "the untitled edition must not supply catalogue artwork");
                 assert!(row.date.is_none(), "the untitled edition must not supply its year");
+                assert_eq!(row.content_rating(), None, "the untitled edition must not supply its classification");
             }
             assert_eq!(ended.archive.as_deref(), archive);
             assert_eq!(future.archive, None);

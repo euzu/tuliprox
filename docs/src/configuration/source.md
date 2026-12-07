@@ -552,6 +552,11 @@ republished. If the only usable score is a stored `rating_5based`, the guide kee
 The guide skips Xtream's zero placeholders and values outside the scale. An unrated edition has no `<star-rating>`.
 The guide does not attribute the score to IMDb or use it as an age classification.
 
+An edition with `details.mpaa_rating: PG-13` gets `<rating><value>PG-13</value></rating>` even if it has no star
+score. The field can hold labels from different rating systems (Plex supplies its `contentRating` here), so the
+guide leaves off the `system` attribute. If the label is missing or blank, the guide omits `<rating>`; it does not
+infer a classification from `age` or `is_adult`.
+
 The channel list is empty by default. It does not enable `vod_catchup`: a future airing can show its film title without a
 replay marker, and an existing provider `catchup-id` remains unchanged on a metadata-only channel. The option uses
 published data without fetching movie details. On a mixed target, M3U playlists link explicitly to `output=m3u`

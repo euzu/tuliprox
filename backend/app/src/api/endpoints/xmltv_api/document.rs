@@ -157,10 +157,11 @@ async fn write_catalogue_content<W: AsyncWrite + Unpin>(
     let movie_id = format!("movie/{}", edition.tmdb());
     write_text_element(writer, EPG_TAG_EPISODE_NUM, &movie_id, Some((EPG_ATTRIB_SYSTEM, "themoviedb.org"))).await?;
     write_airing_flags(writer, programme).await?;
+    if let Some(label) = edition.content_rating() {
+        write_rating_value(writer, "rating", label).await?;
+    }
     if let Some((score, scale)) = edition.star_rating() {
-        writer.write_event_async(Event::Start(BytesStart::new("star-rating"))).await?;
-        write_text_element(writer, "value", &format!("{score}/{scale}"), None).await?;
-        writer.write_event_async(Event::End(BytesEnd::new("star-rating"))).await?;
+        write_rating_value(writer, "star-rating", &format!("{score}/{scale}")).await?;
     }
     if let Some(url) = poster_url.as_deref() {
         write_text_element(writer, "image", url, Some(("type", "poster"))).await?;
@@ -170,6 +171,17 @@ async fn write_catalogue_content<W: AsyncWrite + Unpin>(
             write_text_element(writer, "image", &url, Some(("type", "backdrop"))).await?;
         }
     }
+    Ok(())
+}
+
+async fn write_rating_value<W: AsyncWrite + Unpin>(
+    writer: &mut Writer<W>,
+    tag: &str,
+    value: &str,
+) -> Result<(), quick_xml::Error> {
+    writer.write_event_async(Event::Start(BytesStart::new(tag))).await?;
+    write_text_element(writer, "value", value, None).await?;
+    writer.write_event_async(Event::End(BytesEnd::new(tag))).await?;
     Ok(())
 }
 

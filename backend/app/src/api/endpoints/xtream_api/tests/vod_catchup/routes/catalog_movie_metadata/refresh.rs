@@ -55,7 +55,10 @@ fn player_response(action: &str) -> Response {
         }]),
         "get_vod_info" => json!({
             "movie_data": {"category_id": 2, "stream_id": 20, "name": EDITION, "container_extension": "mp4"},
-            "info": {"name": EDITION, "tmdb_id": MOVIE.to_string(), "plot": "Only the provider knows this synopsis."}
+            "info": {
+                "name": EDITION, "tmdb_id": MOVIE.to_string(), "plot": "Only the provider knows this synopsis.",
+                "mpaa_rating": "PG-13"
+            }
         }),
         _ => return StatusCode::NOT_FOUND.into_response(),
     };
@@ -232,6 +235,7 @@ async fn catalog_movie_metadata_xmltv_reads_each_viewers_guide_without_contactin
             assert_eq!(row.desc.as_deref(), synopsis, "{viewer} at {}", row.start);
             assert_eq!(row.date.as_deref(), (viewer == "alice").then_some("2019"), "{viewer} at {}", row.start);
             assert_eq!(row.score(), (viewer == "alice").then_some("7.25/10"), "{viewer} at {}", row.start);
+            assert_eq!(row.content_rating(), None, "the label only exists in get_vod_info");
             assert_eq!(row.archive, None, "{viewer} at {}", row.start);
         }
     }

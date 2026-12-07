@@ -25,6 +25,7 @@ pub struct GuideMovieEdition {
     cast: Vec<String>,
     release_year: Option<u32>,
     categories: MovieCategories,
+    content_rating: Option<Arc<str>>,
     star_rating: Option<(String, u8)>,
     poster: Option<XtreamArtwork>,
     backdrops: Vec<XtreamArtwork>,
@@ -97,6 +98,8 @@ impl GuideMovieEdition {
             cast,
             release_year: video.effective_year(),
             categories,
+            // Plex's contentRating also lands in mpaa_rating; the field does not identify a rating system.
+            content_rating: details.and_then(|d| d.mpaa_rating.as_ref()).and_then(usable),
             star_rating: video.listing_star_rating(replace_rating),
             poster: item.listing_icon(),
             backdrops: item.movie_backdrops(),
@@ -117,6 +120,8 @@ impl GuideMovieEdition {
     pub fn release_year(&self) -> Option<u32> { self.release_year }
 
     pub fn categories(&self) -> impl Iterator<Item = &str> { self.categories.labels() }
+
+    pub fn content_rating(&self) -> Option<&str> { self.content_rating.as_deref() }
 
     pub fn star_rating(&self) -> Option<(&str, u8)> {
         self.star_rating.as_ref().map(|(value, scale)| (value.as_str(), *scale))
