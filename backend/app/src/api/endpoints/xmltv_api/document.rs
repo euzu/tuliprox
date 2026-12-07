@@ -126,7 +126,7 @@ async fn write_catalogue_content<W: AsyncWrite + Unpin>(
 ) -> Result<(), quick_xml::Error> {
     // XMLTV puts the icon before episode-num and typed images last. Reuse the poster URL in both places.
     let poster_url = match edition.poster() {
-        Some(poster) => icons.poster_url(poster).await,
+        Some(poster) => icons.artwork_url(poster).await,
         None => None,
     };
     for title in edition.titles() {
@@ -156,6 +156,11 @@ async fn write_catalogue_content<W: AsyncWrite + Unpin>(
     write_airing_flags(writer, programme).await?;
     if let Some(url) = poster_url.as_deref() {
         write_text_element(writer, "image", url, Some(("type", "poster"))).await?;
+    }
+    for backdrop in edition.backdrops() {
+        if let Some(url) = icons.artwork_url(backdrop).await {
+            write_text_element(writer, "image", &url, Some(("type", "backdrop"))).await?;
+        }
     }
     Ok(())
 }

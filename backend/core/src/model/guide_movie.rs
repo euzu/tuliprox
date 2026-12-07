@@ -1,5 +1,5 @@
 use crate::utils::sanitize_xmltv_text;
-use shared::model::{EpgProgramme, StreamProperties, VodMovieIds, XtreamListingIcon, XtreamPlaylistItem};
+use shared::model::{EpgProgramme, StreamProperties, VodMovieIds, XtreamArtwork, XtreamPlaylistItem};
 use std::{borrow::Cow, collections::HashSet, sync::Arc};
 
 /// Crosses the guide/catalogue boundary: this row names a work and these published editions, in order.
@@ -24,7 +24,8 @@ pub struct GuideMovieEdition {
     directors: Vec<String>,
     cast: Vec<String>,
     categories: MovieCategories,
-    poster: Option<XtreamListingIcon>,
+    poster: Option<XtreamArtwork>,
+    backdrops: Vec<XtreamArtwork>,
     tmdb: u32,
 }
 
@@ -94,6 +95,7 @@ impl GuideMovieEdition {
             cast,
             categories,
             poster: item.listing_icon(),
+            backdrops: item.movie_backdrops(),
             tmdb: video.tmdb.filter(|id| *id > 0)?,
         })
     }
@@ -110,7 +112,9 @@ impl GuideMovieEdition {
 
     pub fn categories(&self) -> impl Iterator<Item = &str> { self.categories.labels() }
 
-    pub fn poster(&self) -> Option<&XtreamListingIcon> { self.poster.as_ref() }
+    pub fn poster(&self) -> Option<&XtreamArtwork> { self.poster.as_ref() }
+
+    pub fn backdrops(&self) -> &[XtreamArtwork] { &self.backdrops }
 
     pub fn tmdb(&self) -> u32 { self.tmdb }
 }

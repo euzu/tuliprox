@@ -281,6 +281,15 @@ impl StreamProperties {
         }
     }
 
+    pub(super) fn movie_backdrop_paths(&self) -> &[Arc<str>] {
+        match self {
+            Self::Video(video) => {
+                video.details.as_ref().and_then(|details| details.backdrop_path.as_deref()).unwrap_or_default()
+            }
+            _ => &[],
+        }
+    }
+
     pub fn resolve_resource_url(&self, field: &str) -> Option<Arc<str>> {
         if field.starts_with("backdrop_path") {
             if let StreamProperties::Series(series) = self {
@@ -291,17 +300,8 @@ impl StreamProperties {
                 }
             }
             return None;
-        } else if field.starts_with("nfo_backdrop_path") {
-            if let StreamProperties::Video(video) = self {
-                if let Some(details) = video.details.as_ref() {
-                    if let Some(backdrop) = details.backdrop_path.as_ref() {
-                        if let Some(url) = backdrop.first() {
-                            return Some(Arc::clone(url));
-                        }
-                    }
-                }
-            }
-            return None;
+        } else if let Some(index) = resources::movie_backdrop_index(field) {
+            return self.movie_backdrop_paths().get(index).cloned();
         }
 
         if field == "cover" {

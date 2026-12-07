@@ -12,7 +12,10 @@ use crate::{
 };
 use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 create_bitset!(
     u8,
@@ -167,6 +170,16 @@ impl XtreamMappingOptions {
         })
     }
 
+    pub(crate) fn movie_backdrop_url(
+        &self,
+        item_type: PlaylistItemType,
+        virtual_id: VirtualId,
+        locator: &str,
+        index: usize,
+    ) -> String {
+        self.get_bd_path_resource_url(XtreamCluster::Video, item_type, virtual_id, locator, "nfo_", index)
+    }
+
     pub(super) fn rewrite_resource_url_inner(
         &self,
         xtream_cluster: XtreamCluster,
@@ -216,21 +229,32 @@ impl XtreamMappingOptions {
     }
 }
 
-/// The image selected for an Xtream listing, with its published identity for the item resource route.
-/// Keeping the field with the locator lets a small-logo fallback be fetched from `logo_small`, not `logo`.
-pub struct XtreamListingIcon {
+enum ArtworkField {
+    ListingIcon(&'static str),
+    MovieBackdrop(usize),
+}
+
+/// A published image and its slot on the item's resource route. Filtering other images must not change this slot.
+pub struct XtreamArtwork {
     locator: Arc<str>,
-    field: &'static str,
+    field: ArtworkField,
     cluster: XtreamCluster,
     item_type: PlaylistItemType,
     virtual_id: VirtualId,
 }
 
-impl XtreamListingIcon {
+impl XtreamArtwork {
     pub fn locator(&self) -> &str { &self.locator }
 
     pub fn url_for(&self, options: &XtreamMappingOptions) -> String {
-        options.get_resource_url(self.cluster, self.item_type, self.virtual_id, &self.locator, self.field)
+        match self.field {
+            ArtworkField::ListingIcon(field) => {
+                options.get_resource_url(self.cluster, self.item_type, self.virtual_id, &self.locator, field)
+            }
+            ArtworkField::MovieBackdrop(index) => {
+                options.movie_backdrop_url(self.item_type, self.virtual_id, &self.locator, index)
+            }
+        }
     }
 }
 
@@ -317,7 +341,7 @@ impl XtreamPlaylistItem {
         }
     }
 
-    pub fn listing_icon(&self) -> Option<XtreamListingIcon> {
+    pub fn listing_icon(&self) -> Option<XtreamArtwork> {
         let (locator, field) = if !self.logo.is_empty() {
             (&self.logo, "logo")
         } else if !self.logo_small.is_empty() {
@@ -325,13 +349,30 @@ impl XtreamPlaylistItem {
         } else {
             return None;
         };
-        Some(XtreamListingIcon {
+        Some(self.artwork(locator, ArtworkField::ListingIcon(field)))
+    }
+
+    /// Only actual movie backdrops, not the poster fallback in the Xtream info document.
+    pub fn movie_backdrops(&self) -> Vec<XtreamArtwork> {
+        let Some(properties) = &self.additional_properties else { return Vec::new() };
+        let mut seen = HashSet::new();
+        properties
+            .movie_backdrop_paths()
+            .iter()
+            .enumerate()
+            .filter(|&(_, path)| !path.trim().is_empty() && seen.insert(path.as_ref()))
+            .map(|(index, path)| self.artwork(path, ArtworkField::MovieBackdrop(index)))
+            .collect()
+    }
+
+    fn artwork(&self, locator: &Arc<str>, field: ArtworkField) -> XtreamArtwork {
+        XtreamArtwork {
             locator: Arc::clone(locator),
             field,
             cluster: self.xtream_cluster,
             item_type: self.item_type,
             virtual_id: self.virtual_id,
-        })
+        }
     }
 
     pub fn get_container_extension(&self) -> Option<Arc<str>> {

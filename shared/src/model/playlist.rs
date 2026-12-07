@@ -38,6 +38,6 @@ pub use item::{PlaylistEntry, PlaylistItem};
 pub use kind::{PlaylistItemType, XtreamCluster};
 pub use m3u::M3uPlaylistItem;
 pub use xtream::{
-    ResourceOutputPolicy, SeriesListProjection, XtreamListingIcon, XtreamMappingFlags, XtreamMappingFlagsSet,
+    ResourceOutputPolicy, SeriesListProjection, XtreamArtwork, XtreamMappingFlags, XtreamMappingFlagsSet,
     XtreamMappingOptions, XtreamPlaylistItem,
 };

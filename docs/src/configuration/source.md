@@ -525,11 +525,14 @@ no actors are listed, even if the provider's separate `actors` field has names. 
 another edition or from the broadcast listing.
 
 The programme uses the VOD listing's poster: `logo`, or `logo_small` if `logo` is empty. The `src` on `<icon>`
-reappears as the text of `<image type="poster">` at the end of the programme (XMLTV 1.4). If the edition has no
-usable poster, neither element appears. A broadcaster's entry keeps its icon without adding a poster. With
-resource rewriting enabled, neither element exposes the source URL of an HTTP(S) poster.
-Plex posters link to the movie's Xtream resource. Tuliprox contacts Plex when the player opens that link, not
-when it reads the guide.
+reappears as the text of `<image type="poster">` (XMLTV 1.4). If the edition has no usable poster, neither
+appears. A broadcaster's entry keeps its icon without adding catalogue artwork.
+
+At the end of the programme, the guide lists the poster first if present, then one `<image type="backdrop">` per
+usable path in the edition's `video.details.backdrop_path`. Backdrops keep their catalogue order; blank and repeated
+paths are skipped. A film can have backdrops without a poster. A poster alone never supplies a backdrop.
+With resource rewriting enabled, the guide hides the source URLs of both kinds of artwork. A stored Plex image
+links to the movie's Xtream resource; Tuliprox contacts Plex only when the player opens the image.
 
 If the edition has no genre, its only `<category>` is `Film`, even if the broadcaster calls it `Documental`.
 An edition with `Drama` gets `Film`, then `Drama`. If its comma-separated `genre` lists `Documental` or `Documentary`,

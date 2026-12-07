@@ -4,9 +4,9 @@ use serde::Deserialize;
 use shared::model::{EpgCategory, StreamProperties, VideoStreamDetailProperties};
 use std::sync::Arc;
 
+mod artwork;
 mod batches;
 mod categories;
-mod posters;
 mod refresh;
 
 #[derive(Deserialize)]
@@ -182,6 +182,10 @@ async fn catalog_movie_metadata_selects_one_edition_before_testing_its_title_or_
                     panic!("expected a movie")
                 };
                 first.name = "".into();
+                first.details = Some(VideoStreamDetailProperties {
+                    backdrop_path: Some(vec!["https://8.8.8.8/untitled-wide.jpg".into()]),
+                    ..Default::default()
+                });
                 add_second_edition(&mut items[2], inputs);
                 items[2].title = "Después del funeral".into();
                 let Some(StreamProperties::Video(second)) = &mut items[2].additional_properties else {
@@ -218,7 +222,7 @@ async fn catalog_movie_metadata_selects_one_edition_before_testing_its_title_or_
                 assert_eq!(row.categories(), [category], "group={group:?}, memory={memory}");
                 let expected_icon = (group != Some("Previews")).then_some("https://1.1.1.1/broadcast.jpg");
                 assert_eq!(row.icon.as_ref().map(|icon| icon.src.as_str()), expected_icon);
-                assert!(row.images.is_empty(), "neither the untitled nor the posterless edition supplies a poster");
+                assert!(row.images.is_empty(), "the untitled edition must not supply catalogue artwork");
             }
             assert_eq!(ended.archive.as_deref(), archive);
             assert_eq!(future.archive, None);

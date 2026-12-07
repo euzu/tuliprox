@@ -33,7 +33,7 @@ use shared::{
     error::TuliproxError,
     model::{
         ConfigTargetOptions, EpgChannel, EpgProgramme, EpgProgrammeDto, ShortEpgDto, ShortEpgResultDto, StreamEpgEntry,
-        StreamEpgItemRequest, StreamEpgRequest, StreamEpgResponse, TargetType, XtreamListingIcon, XtreamMappingFlags,
+        StreamEpgItemRequest, StreamEpgRequest, StreamEpgResponse, TargetType, XtreamArtwork, XtreamMappingFlags,
         XtreamMappingOptions,
     },
     utils::{concat_path, concat_path_leading_slash, seal_web_ui_resource_url, Internable},
@@ -262,15 +262,15 @@ impl EpgIconOutput<'_> {
         self.http_url(icon_url, self.options.rewrite_urls).await
     }
 
-    async fn poster_url<'i>(&self, poster: &'i XtreamListingIcon) -> Option<Cow<'i, str>> {
+    async fn artwork_url<'i>(&self, artwork: &'i XtreamArtwork) -> Option<Cow<'i, str>> {
         let catalogue = self.catalogue?;
-        let locator = poster.locator();
+        let locator = artwork.locator();
         if locator.starts_with("media-server://image/") || shared::model::is_internal_resource_path(locator) {
             // These are catalogue resources, not HTTP destinations for the EPG proxy. In particular,
             // Plex credentials stay on the server that handles the item's image route.
-            return Some(Cow::Owned(poster.url_for(catalogue)));
+            return Some(Cow::Owned(artwork.url_for(catalogue)));
         }
-        // Unlike a broadcast icon, a VOD poster is still rewritten for a Live redirect viewer.
+        // Catalogue artwork is still rewritten for a Live redirect viewer.
         self.http_url(locator, catalogue.flags.contains(XtreamMappingFlags::RewriteResourceUrl)).await
     }
 
