@@ -970,9 +970,9 @@ fn merge_round_day_events(
         if item.date_event != Some(date) {
             continue;
         }
-        if let Some(existing) = day_events.iter_mut().find(|event| event.id == item.event.id) {
-            *existing = item.event.clone();
-        } else {
+        // The day answer is at least as new as a round cached earlier in the
+        // run, so the round only adds the games the capped day answer left out.
+        if !day_events.iter().any(|event| event.id == item.event.id) {
             day_events.push(item.event.clone());
         }
     }
@@ -1241,11 +1241,22 @@ fn refresh_thesportsdb_teams(
         let Some((events, round_failed)) = league_schedules.get(&league_key) else {
             continue;
         };
-        let team_events: Vec<Event> = events
+        let mut team_events: Vec<Event> = events
             .iter()
             .filter(|event| event.home.id == provider_id || event.away.id == provider_id)
             .cloned()
             .collect();
+        if *round_failed {
+            // An incomplete refresh keeps the games of the stored schedule it
+            // could not confirm; only a complete refresh drops obsolete games.
+            let stored = cache::load_team_schedule_present(league, &provider_id).unwrap_or_default();
+            for event in stored {
+                if !team_events.iter().any(|known| known.id == event.id) {
+                    team_events.push(event);
+                }
+            }
+            team_events.sort_by(|left, right| (left.start_unix, &left.id).cmp(&(right.start_unix, &right.id)));
+        }
         let ttl = if *round_failed { cache::TTL_TODAY_SECS } else { cache::TTL_SCHEDULE_SECS };
         store_team_schedule_with_ttl(league, &provider_id, &team_events, ttl, failures, out);
     }
@@ -3463,8 +3474,8 @@ mod tests {
         let jul4 = time::rfc3339_unix("2026-07-04T12:00:00Z").unwrap();
         mock::set_now(jul4);
 
-        // Build a capped 3-event day payload for 2026-07-05 in round 17 with a stale name
-        // to prove the round copy wins on duplicate id.
+        // Build a capped 3-event day payload for 2026-07-05 in round 17 whose name differs
+        // from the round copy fetched earlier in the run: the later day answer keeps its copy.
         let jul5_capped = serde_json::json!({
             "events": [
                 {
@@ -3522,10 +3533,7 @@ mod tests {
 
         let day5 = cache::load("super-league", 20260705).expect("jul 5 cached");
         assert_eq!(day5.len(), 3);
-        assert_eq!(
-            day5[0].name, "Wakefield Trinity Wildcats vs Castleford Tigers",
-            "round copy replaces stale day copy"
-        );
+        assert_eq!(day5[0].name, "Stale Day Name", "the later day answer keeps its own copy");
 
         let round_requests =
             mock::http_requests().into_iter().filter(|req| req.url().contains("eventsround.php")).count();
@@ -3538,7 +3546,7 @@ mod tests {
         const EVENTS_4415: &str = include_str!("../tests/fixtures/thesportsdb_eventsday_4415_2026_07_04.json");
 
         mock::reset();
-        let secret = "round-fail-key-42";
+        let secret = "secret-key-42";
         // Run on 2026-07-05 so 2026-07-04 is offset -1 (all 3 events FT -> normally 30-day TTL).
         let jul5 = time::rfc3339_unix("2026-07-05T12:00:00Z").unwrap();
         mock::set_now(jul5);
@@ -3581,6 +3589,81 @@ mod tests {
         let logs = mock::logs();
         assert!(logs.iter().any(|entry| entry.level == LogLevel::Warn && entry.message.contains("round 17")));
         assert!(logs.iter().all(|entry| !entry.message.contains(secret)));
+    }
+
+    #[test]
+    fn thesportsdb_failed_forward_round_keeps_stored_team_games() {
+        const TSDB_BASE: &str = "http://127.0.0.1:18983";
+        const TEAMS_URL: &str =
+            "http://127.0.0.1:18983/123/search_all_teams.php?l=English%20Rugby%20League%20Super%20League";
+        const TEAMS: &str = r#"{"teams":[{"idTeam":"135222","strTeam":"Wigan Warriors"}]}"#;
+
+        let day4 = serde_json::json!({"events": [
+            tsdb_event_json("2395959", "135222", "Wigan Warriors", "135218", "St Helens", 17, "2026-07-04T16:30:00")
+        ]})
+        .to_string();
+        let r17 = day4.clone();
+        let r18 = serde_json::json!({"events": [
+            tsdb_event_json("2396001", "135218", "St Helens", "135222", "Wigan Warriors", 18, "2026-07-11T15:00:00")
+        ]})
+        .to_string();
+        let respond_days = |today: &str| {
+            for (day_str, body) in [
+                ("2026-07-02", r#"{"events":null}"#),
+                ("2026-07-03", r#"{"events":null}"#),
+                ("2026-07-04", day4.as_str()),
+                ("2026-07-05", r#"{"events":null}"#),
+                ("2026-07-06", r#"{"events":null}"#),
+                ("2026-07-07", r#"{"events":null}"#),
+            ] {
+                if day_str >= today {
+                    mock::http_respond(
+                        http::Method::Get,
+                        &format!("{TSDB_BASE}/123/eventsday.php?d={day_str}&l=4415"),
+                        200,
+                        body,
+                    );
+                }
+            }
+        };
+        let round_url = |round: u32| format!("{TSDB_BASE}/123/eventsround.php?id=4415&r={round}&s=2026");
+        let settings = configured(&format!(
+            r#"{{
+                "leagues":["super-league"],
+                "days_ahead":1,
+                "team_schedule_days_ahead":30,
+                "timezone":"UTC",
+                "thesportsdb_base_url":"{TSDB_BASE}",
+                "teams":[{{"league":"super-league","team":"135222"}}]
+            }}"#
+        ));
+        let schedule_ids = || {
+            cache::load_team_schedule_present("super-league", "135222")
+                .expect("Wigan schedule cached")
+                .iter()
+                .map(|ev| ev.id.clone())
+                .collect::<Vec<_>>()
+        };
+
+        mock::reset();
+        mock::set_now(time::rfc3339_unix("2026-07-04T12:00:00Z").unwrap());
+        respond_days("2026-07-02");
+        mock::http_respond(http::Method::Get, TEAMS_URL, 200, TEAMS);
+        mock::http_respond(http::Method::Get, &round_url(17), 200, r17.as_str());
+        mock::http_respond(http::Method::Get, &round_url(18), 200, r18.as_str());
+        mock::http_respond(http::Method::Get, &round_url(19), 200, r#"{"events":null}"#);
+        refresh(&settings).expect("first refresh succeeds");
+        assert_eq!(schedule_ids(), ["tsdb-2395959", "tsdb-2396001"]);
+
+        // A day later the league days are stored again, which forces a rebuild, and the
+        // round 18 request fails: the stored round 18 game stays in the schedule.
+        mock::advance(86_400);
+        respond_days("2026-07-03");
+        mock::http_respond(http::Method::Get, TEAMS_URL, 200, TEAMS);
+        mock::http_respond(http::Method::Get, &round_url(17), 200, r17.as_str());
+        mock::http_fail(http::Method::Get, &round_url(18), "connection reset");
+        refresh(&settings).expect("second refresh succeeds");
+        assert_eq!(schedule_ids(), ["tsdb-2395959", "tsdb-2396001"]);
     }
 
     #[test]
