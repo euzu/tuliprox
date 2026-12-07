@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 mod batches;
 mod categories;
+mod posters;
 mod refresh;
 
 #[derive(Deserialize)]
@@ -29,7 +30,14 @@ struct Row {
     credits: Option<Credits>,
     #[serde(rename = "category", default)]
     categories: Vec<Category>,
+    icon: Option<Icon>,
     live: Option<()>,
+}
+
+#[derive(Deserialize)]
+struct Icon {
+    #[serde(rename = "@src")]
+    src: String,
 }
 
 #[derive(Deserialize)]
@@ -152,11 +160,13 @@ async fn catalog_movie_metadata_selects_one_edition_before_testing_its_title_or_
                 for row in &mut channel.programmes {
                     row.title = Some("Guide title".into());
                     row.desc = Some("Guide text".into());
+                    row.icon = Some("https://1.1.1.1/broadcast.jpg".into());
                     row.categories.push(EpgCategory { value: "Documental".into(), lang: Some("es".into()) });
                 }
                 channel.programmes[1].is_live = true;
                 items[1].title = " ".into();
                 items[1].name = "".into();
+                items[1].logo = "https://8.8.8.8/untitled.jpg".into();
                 let Some(StreamProperties::Video(first)) = &mut items[1].additional_properties else {
                     panic!("expected a movie")
                 };
@@ -195,6 +205,8 @@ async fn catalog_movie_metadata_selects_one_edition_before_testing_its_title_or_
                 assert_eq!(row.title, titles, "group={group:?}, memory={memory}");
                 assert_eq!(row.desc.as_deref(), desc);
                 assert_eq!(row.categories(), [category], "group={group:?}, memory={memory}");
+                let expected_icon = (group != Some("Previews")).then_some("https://1.1.1.1/broadcast.jpg");
+                assert_eq!(row.icon.as_ref().map(|icon| icon.src.as_str()), expected_icon);
             }
             assert_eq!(ended.archive.as_deref(), archive);
             assert_eq!(future.archive, None);

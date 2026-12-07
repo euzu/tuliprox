@@ -9,7 +9,7 @@ use crate::{
         static_headers::CT_XML,
     },
     auth::Fingerprint,
-    model::{Config, ConfigTarget, ProxyUserCredentials, VodCatchupChannel},
+    model::{xtream_mapping_option_from_target_options, Config, ConfigTarget, ProxyUserCredentials, VodCatchupChannel},
     repository::{
         epg_query_channel_by_storage_key, epg_query_channels_by_storage_key, get_file_path_for_db_index,
         get_target_storage_path, m3u_get_epg_file_path_for_target, open_playlist_reader, storage_const,
@@ -33,7 +33,8 @@ use shared::{
     error::TuliproxError,
     model::{
         ConfigTargetOptions, EpgChannel, EpgProgramme, EpgProgrammeDto, ShortEpgDto, ShortEpgResultDto, StreamEpgEntry,
-        StreamEpgItemRequest, StreamEpgRequest, StreamEpgResponse, TargetType,
+        StreamEpgItemRequest, StreamEpgRequest, StreamEpgResponse, TargetType, XtreamListingIcon, XtreamMappingFlags,
+        XtreamMappingOptions,
     },
     utils::{concat_path, concat_path_leading_slash, seal_web_ui_resource_url, Internable},
 };
@@ -224,6 +225,7 @@ pub(in crate::api) fn rewrite_epg_resource_icon(
 struct EpgIconOutput<'a> {
     options: &'a EpgProcessingOptions,
     base_url: Option<&'a str>,
+    catalogue: Option<&'a XtreamMappingOptions>,
 }
 
 /// Where an EPG icon URL can be used.
@@ -256,6 +258,22 @@ async fn classify_icon_destination(icon_url: &str) -> IconDestination {
 }
 
 impl EpgIconOutput<'_> {
+    async fn url<'i>(&self, icon_url: &'i str) -> Option<Cow<'i, str>> {
+        self.http_url(icon_url, self.options.rewrite_urls).await
+    }
+
+    async fn poster_url<'i>(&self, poster: &'i XtreamListingIcon) -> Option<Cow<'i, str>> {
+        let catalogue = self.catalogue?;
+        let locator = poster.locator();
+        if locator.starts_with("media-server://image/") || shared::model::is_internal_resource_path(locator) {
+            // These are catalogue resources, not HTTP destinations for the EPG proxy. In particular,
+            // Plex credentials stay on the server that handles the item's image route.
+            return Some(Cow::Owned(poster.url_for(catalogue)));
+        }
+        // Unlike a broadcast icon, a VOD poster is still rewritten for a Live redirect viewer.
+        self.http_url(locator, catalogue.flags.contains(XtreamMappingFlags::RewriteResourceUrl)).await
+    }
+
     /// Builds the URL written into the EPG for an icon, or `None` when the icon must be dropped.
     ///
     /// Only a provably public destination may be handed to the client as-is, and only while the client
@@ -263,11 +281,11 @@ impl EpgIconOutput<'_> {
     /// authenticated proxy link, which keeps icons from internal hosts working without exposing their
     /// address. Without a client-visible base URL the icon is dropped: writing the original URL would
     /// leak the internal destination, which is exactly what must not happen.
-    async fn url<'i>(&self, icon_url: &'i str) -> Option<Cow<'i, str>> {
+    async fn http_url<'i>(&self, icon_url: &'i str, rewrite: bool) -> Option<Cow<'i, str>> {
         let icon_url = shared::model::persisted_resource_url(icon_url)?;
         match classify_icon_destination(icon_url.as_ref()).await {
             IconDestination::Unusable => None,
-            IconDestination::Public if !self.options.rewrite_urls => Some(icon_url),
+            IconDestination::Public if !rewrite => Some(icon_url),
             IconDestination::Public | IconDestination::Proxied => {
                 let encoded = encode_xmltv_resource_url(&self.options.encrypt_secret, icon_url.as_ref()).ok()?;
                 self.base_url.map(|base| Cow::Owned(concat_string!(base, "/", &encoded)))
@@ -318,6 +336,10 @@ async fn serve_epg(
     } else {
         XtreamGuideMovies::default()
     });
+    let catalogue = target.get_xtream_output().filter(|_| movies.has_editions()).and_then(|xtream| {
+        xtream_mapping_option_from_target_options(target, xtream, &app_state.app_config, user, options.encrypt_secret)
+            .ok()
+    });
     let bg_lock = app_state.app_config.file_locks.read_lock(epg_path).await;
     let epg_path = epg_path.to_path_buf();
     let (header_tx, headers) = mpsc::channel::<document::ChannelHeader>(8);
@@ -337,7 +359,8 @@ async fn serve_epg(
 
     let (mut tx, rx) = tokio::io::duplex(8192);
     tokio::spawn(async move {
-        let icons = EpgIconOutput { options: &options, base_url: icon_base_url.as_deref() };
+        let icons =
+            EpgIconOutput { options: &options, base_url: icon_base_url.as_deref(), catalogue: catalogue.as_ref() };
         // Write the DOCTYPE verbatim; quick-xml escapes its quotes when written as text.
         if let Err(err) = tx.write_all(XML_PREAMBLE.as_bytes()).await {
             error!("EPG: Failed to write xml header {err}");
@@ -1690,7 +1713,7 @@ mod tests {
     /// Icon output for tests. Destination verdicts come from the process-wide memo, so the icons used
     /// here are IP literals that are decided without resolving a name.
     fn icon_output<'a>(options: &'a EpgProcessingOptions, base_url: Option<&'a str>) -> EpgIconOutput<'a> {
-        EpgIconOutput { options, base_url }
+        EpgIconOutput { options, base_url, catalogue: None }
     }
 
     #[tokio::test]

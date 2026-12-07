@@ -216,6 +216,24 @@ impl XtreamMappingOptions {
     }
 }
 
+/// The image selected for an Xtream listing, with its published identity for the item resource route.
+/// Keeping the field with the locator lets a small-logo fallback be fetched from `logo_small`, not `logo`.
+pub struct XtreamListingIcon {
+    locator: Arc<str>,
+    field: &'static str,
+    cluster: XtreamCluster,
+    item_type: PlaylistItemType,
+    virtual_id: VirtualId,
+}
+
+impl XtreamListingIcon {
+    pub fn locator(&self) -> &str { &self.locator }
+
+    pub fn url_for(&self, options: &XtreamMappingOptions) -> String {
+        options.get_resource_url(self.cluster, self.item_type, self.virtual_id, &self.locator, self.field)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct XtreamPlaylistItem {
     pub virtual_id: VirtualId,
@@ -297,6 +315,23 @@ impl XtreamPlaylistItem {
             additional_properties: self.additional_properties.clone(),
             category_id: Some(self.category_id),
         }
+    }
+
+    pub fn listing_icon(&self) -> Option<XtreamListingIcon> {
+        let (locator, field) = if !self.logo.is_empty() {
+            (&self.logo, "logo")
+        } else if !self.logo_small.is_empty() {
+            (&self.logo_small, "logo_small")
+        } else {
+            return None;
+        };
+        Some(XtreamListingIcon {
+            locator: Arc::clone(locator),
+            field,
+            cluster: self.xtream_cluster,
+            item_type: self.item_type,
+            virtual_id: self.virtual_id,
+        })
     }
 
     pub fn get_container_extension(&self) -> Option<Arc<str>> {

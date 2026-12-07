@@ -456,13 +456,7 @@ impl XtreamPlaylistItem {
     }
 
     fn get_stream_icon(&self, options: &XtreamMappingOptions) -> Arc<str> {
-        if !self.logo.is_empty() {
-            self.get_stream_resource(options, &self.logo, "logo")
-        } else if !self.logo_small.is_empty() {
-            self.get_stream_resource(options, &self.logo_small, "logo_small")
-        } else {
-            "".intern()
-        }
+        self.listing_icon().map_or_else(|| "".intern(), |icon| icon.url_for(options).intern())
     }
 
     fn get_stream_resource(

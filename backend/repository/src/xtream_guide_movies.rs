@@ -74,6 +74,8 @@ impl XtreamGuideMovies {
 
     pub fn includes_channel(&self, id: &str) -> bool { self.metadata_channels.get(id).copied().unwrap_or(true) }
 
+    pub fn has_editions(&self) -> bool { !self.editions.is_empty() }
+
     pub fn edition(&self, channel_id: &str, programme: &EpgProgramme) -> Option<&GuideMovieEdition> {
         if self.metadata_channels.get(channel_id) != Some(&true) {
             return None;

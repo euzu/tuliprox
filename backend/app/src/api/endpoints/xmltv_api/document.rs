@@ -111,7 +111,7 @@ async fn write_programme<W: AsyncWrite + Unpin>(
     }
     writer.write_event_async(Event::Start(elem)).await?;
     if let Some(edition) = edition {
-        write_catalogue_content(writer, programme, edition).await?;
+        write_catalogue_content(writer, programme, edition, icons).await?;
     } else {
         write_broadcast_content(writer, programme, icons).await?;
     }
@@ -122,6 +122,7 @@ async fn write_catalogue_content<W: AsyncWrite + Unpin>(
     writer: &mut Writer<W>,
     programme: &EpgProgramme,
     edition: &GuideMovieEdition,
+    icons: &EpgIconOutput<'_>,
 ) -> Result<(), quick_xml::Error> {
     for title in edition.titles() {
         write_text_element(writer, EPG_TAG_TITLE, title, None).await?;
@@ -141,6 +142,11 @@ async fn write_catalogue_content<W: AsyncWrite + Unpin>(
     }
     for category in edition.categories() {
         write_text_element(writer, EPG_TAG_CATEGORY, category, None).await?;
+    }
+    if let Some(poster) = edition.poster() {
+        if let Some(url) = icons.poster_url(poster).await {
+            write_icon_src(writer, &url).await?;
+        }
     }
     let movie_id = format!("movie/{}", edition.tmdb());
     write_text_element(writer, EPG_TAG_EPISODE_NUM, &movie_id, Some((EPG_ATTRIB_SYSTEM, "themoviedb.org"))).await?;
@@ -197,12 +203,17 @@ async fn write_icon<W: AsyncWrite + Unpin>(
 ) -> Result<(), quick_xml::Error> {
     let Some(url) = url else { return Ok(()) };
     if let Some(src) = icons.url(url).await {
-        writer
-            .create_element(EPG_TAG_ICON)
-            .with_attribute((EPG_ATTRIB_SRC, sanitize_xmltv_text(&src)))
-            .write_empty_async()
-            .await?;
+        write_icon_src(writer, &src).await?;
     }
+    Ok(())
+}
+
+async fn write_icon_src<W: AsyncWrite + Unpin>(writer: &mut Writer<W>, src: &str) -> Result<(), quick_xml::Error> {
+    writer
+        .create_element(EPG_TAG_ICON)
+        .with_attribute((EPG_ATTRIB_SRC, sanitize_xmltv_text(src)))
+        .write_empty_async()
+        .await?;
     Ok(())
 }
 

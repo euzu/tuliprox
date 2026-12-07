@@ -524,6 +524,12 @@ The guide uses the selected edition's synopsis and credits when available. It li
 no actors are listed, even if the provider's separate `actors` field has names. Missing details are not filled from
 another edition or from the broadcast listing.
 
+The programme's `<icon>` uses the same poster as the VOD listing: `logo`, or `logo_small` if `logo` is empty.
+If the edition has no usable poster, the programme has no `<icon>`. Only the broadcaster's entry keeps the
+broadcaster's artwork. With resource rewriting enabled, the guide hides the source URL of HTTP(S) posters.
+Plex posters link to the movie's Xtream resource. Tuliprox contacts Plex when the player opens that link, not
+when it reads the guide.
+
 If the edition has no genre, its only `<category>` is `Film`, even if the broadcaster calls it `Documental`.
 An edition with `Drama` gets `Film`, then `Drama`. If its comma-separated `genre` lists `Documental` or `Documentary`,
 the guide writes `Documentary` first, then `Film`. Other genres follow in catalogue order, one tag per label, without
