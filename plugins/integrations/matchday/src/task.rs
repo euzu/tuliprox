@@ -4117,6 +4117,68 @@ mod tests {
     }
 
     #[test]
+    fn thesportsdb_team_schedule_takes_the_later_copy_in_both_fetch_orders() {
+        mock::reset();
+        mock::set_now(time::rfc3339_unix("2026-07-04T08:00:00Z").unwrap());
+        let null = r#"{"events":null}"#;
+        // 2026-07-04 is capped, so round 17 is fetched after that day answer: the round
+        // copy of 2395959 is the later one. 2026-07-05 is fetched after round 17: its day
+        // copy of 2395990 is the later one.
+        let day4 = tsdb_events(&[
+            tsdb_event_json("2395953", "135216", "Leeds Rhinos", "135218", "St Helens", 17, "2026-07-04T13:00:00"),
+            tsdb_event_json("2395954", "135214", "Hull F.C.", "137398", "Bradford Bulls", 17, "2026-07-04T15:00:00"),
+            tsdb_event_json("2395959", "135222", "Wigan Warriors", "135219", "Wakefield", 17, "2026-07-04T16:30:00"),
+        ]);
+        let r17 = tsdb_events(&[
+            tsdb_event_json("2395953", "135216", "Leeds Rhinos", "135218", "St Helens", 17, "2026-07-04T13:00:00"),
+            tsdb_event_json("2395954", "135214", "Hull F.C.", "137398", "Bradford Bulls", 17, "2026-07-04T15:00:00"),
+            tsdb_event_json("2395959", "135222", "Wigan Warriors", "135219", "Wakefield", 17, "2026-07-04T18:00:00"),
+            tsdb_event_json(
+                "2395990",
+                "135211",
+                "Castleford Tigers",
+                "135222",
+                "Wigan Warriors",
+                17,
+                "2026-07-05T14:00:00",
+            ),
+        ]);
+        let day5 = tsdb_events(&[tsdb_event_json(
+            "2395990",
+            "135211",
+            "Castleford Tigers",
+            "135222",
+            "Wigan Warriors",
+            17,
+            "2026-07-05T16:00:00",
+        )]);
+        tsdb_respond_days(&[
+            ("2026-07-02", null),
+            ("2026-07-03", null),
+            ("2026-07-04", day4.as_str()),
+            ("2026-07-05", day5.as_str()),
+            ("2026-07-06", null),
+        ]);
+        tsdb_respond(TSDB_WIGAN_TEAMS.0, TSDB_WIGAN_TEAMS.1);
+        tsdb_respond("eventsround.php?id=4415&r=17&s=2026", r17.as_str());
+        tsdb_respond("eventsround.php?id=4415&r=18&s=2026", null);
+        refresh(&tsdb_wigan_settings()).expect("refresh succeeds");
+
+        let sched = cache::load_team_schedule_present("super-league", "135222").expect("Wigan schedule cached");
+        let starts: Vec<(&str, i64)> = sched.iter().map(|ev| (ev.id.as_str(), ev.start_unix)).collect();
+        assert_eq!(
+            starts,
+            [
+                ("tsdb-2395959", time::rfc3339_unix("2026-07-04T18:00:00Z").unwrap()),
+                ("tsdb-2395990", time::rfc3339_unix("2026-07-05T16:00:00Z").unwrap()),
+            ]
+        );
+        let requests = mock::http_requests();
+        let round17 = requests.iter().filter(|req| req.url().contains("r=17")).count();
+        assert_eq!(round17, 1, "round 17 is fetched once, between the two day answers");
+    }
+
+    #[test]
     fn thesportsdb_team_schedule_fetches_forward_rounds_within_horizon_and_cap() {
         const TSDB_BASE: &str = "http://127.0.0.1:18983";
 
