@@ -94,6 +94,17 @@ async fn publish_with(
     }
     configure(&mut target, &mut items, &mut inputs, &mut ch);
     let target = Arc::new(target);
+    let vid = publish_lineup(&app, &target, inputs, items, vec![Arc::new(ch)]).await;
+    (app, target, vid)
+}
+
+async fn publish_lineup(
+    app: &AppState,
+    target: &Arc<ConfigTarget>,
+    inputs: Vec<ConfigInput>,
+    items: impl IntoIterator<Item = XtreamPlaylistItem>,
+    channels: Vec<Arc<EpgChannel>>,
+) -> String {
     app.app_config.sources.store(Arc::new(SourcesConfig {
         sources: vec![ConfigSource {
             inputs: inputs.iter().map(|input| input.name.clone()).collect(),
@@ -102,19 +113,20 @@ async fn publish_with(
         inputs: inputs.into_iter().map(Arc::new).collect(),
         ..Default::default()
     }));
-    let mut groups = items
+    let mut groups: Vec<_> = items
+        .into_iter()
         .map(|item| PlaylistGroup {
             id: 1,
             title: item.group.clone(),
             xtream_cluster: item.xtream_cluster,
             channels: vec![PlaylistItem::from(&item)],
         })
-        .to_vec();
+        .collect();
     crate::processing::processor::process_favourites(&mut groups, target.favourites.as_deref());
-    let channels = target.movie_guide_channels();
-    let keep_output_rows = |id: &str| channels.as_ref().is_some_and(|c| c.archive_for_guide_id(id).is_some());
+    let movie_channels = target.movie_guide_channels();
+    let keep_output_rows = |id: &str| movie_channels.as_ref().is_some_and(|c| c.archive_for_guide_id(id).is_some());
     let guide = crate::processing::parser::xmltv::flatten_tvguide(
-        vec![Epg { children: vec![Arc::new(ch)], ..Default::default() }],
+        vec![Epg { children: channels, ..Default::default() }],
         Some(&keep_output_rows),
     )
     .unwrap();
@@ -122,13 +134,13 @@ async fn publish_with(
         &app.app_config,
         &mut groups,
         Some(&guide),
-        &target,
+        target,
         Some(&app.playlists),
         TargetPlaylistPersistOptions::default(),
     )
     .await
     .unwrap();
-    (app, target, groups[0].channels[0].header.virtual_id.to_string())
+    groups[0].channels[0].header.virtual_id.to_string()
 }
 
 #[tokio::test]

@@ -185,9 +185,7 @@ async fn catalog_movie_metadata_plex_artwork_uses_the_published_resource_slot_on
     let (log, requests) = mpsc::channel();
     let plex = Router::new().fallback(move |uri: Uri, headers: HeaderMap| {
         log.send(uri.path().to_owned()).unwrap();
-        let reply = if headers.get("X-Plex-Token").and_then(|v| v.to_str().ok()) != Some(TOKEN) {
-            StatusCode::UNAUTHORIZED.into_response()
-        } else {
+        let reply = if headers.get("X-Plex-Token").and_then(|v| v.to_str().ok()) == Some(TOKEN) {
             match uri.path() {
                 "/identity" => r#"<MediaContainer machineIdentifier="guide-server"/>"#.into_response(),
                 "/library/metadata/751/thumb" => {
@@ -198,6 +196,8 @@ async fn catalog_movie_metadata_plex_artwork_uses_the_published_resource_slot_on
                 }
                 _ => StatusCode::NOT_FOUND.into_response(),
             }
+        } else {
+            StatusCode::UNAUTHORIZED.into_response()
         };
         std::future::ready(reply)
     });

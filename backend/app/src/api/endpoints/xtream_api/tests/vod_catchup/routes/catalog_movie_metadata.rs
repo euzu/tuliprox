@@ -7,6 +7,7 @@ use std::sync::Arc;
 mod artwork;
 mod batches;
 mod categories;
+mod document;
 mod ratings;
 mod refresh;
 mod year;
@@ -99,10 +100,14 @@ enum Credit {
     },
 }
 
-async fn guide(fix: &Fixture, user: &str, output: &str) -> Guide {
+async fn guide_xml(fix: &Fixture, user: &str, output: &str) -> String {
     let (status, body) = fix.get(&format!("/xmltv.php?username={user}&password=pass&output={output}")).await;
     assert_eq!(status, StatusCode::OK);
-    quick_xml::de::from_str(&body).unwrap()
+    body
+}
+
+async fn guide(fix: &Fixture, user: &str, output: &str) -> Guide {
+    quick_xml::de::from_str(&guide_xml(fix, user, output).await).unwrap()
 }
 
 fn add_viewer_with_vod_bouquet(fix: &Fixture, username: &str, bouquet: &str) {
