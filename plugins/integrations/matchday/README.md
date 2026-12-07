@@ -22,10 +22,12 @@ channel per event with a pregame, event and postgame guide.
   fetches qualifying, sprint, race results or season driver standings only for
   races overlapping stale window days. For TheSportsDB leagues
   (`super-league`, `rfl-championship`, `https://www.thesportsdb.com/api/v1/json`),
-  it sends one `eventsday.php` request per stale window day and, when team
-  channels are configured, one `search_all_teams.php` request per league merged
-  with the teams of cached events (the default free key `123` caps list answers
-  at 10 teams; a premium TheSportsDB key removes the caps). The task runs only
+  it sends one `eventsday.php` request per stale window day, completes capped
+  days (3 or more events) and forward team schedules (`team_schedule_days_ahead`,
+  up to 8 rounds per run) via `eventsround.php`, and when team channels are
+  configured, sends one `search_all_teams.php` request per league merged with
+  the teams of cached events (the default free key `123` caps `eventsday.php` at
+  3 events and lists at 10; a premium TheSportsDB key avoids the caps). The task runs only
   when an administrator adds a `schedules:` entry of
   type `plugin_task` for it in `config.yml`; the `default_schedule` in
   `manifest.yml` is a suggestion the host does not apply by itself. A day that
@@ -199,7 +201,7 @@ with a stable id, `DetroitLions.nfl` by default:
 | `openligadb_base_url` | `https://api.openligadb.de` | OpenLigaDB REST API base URL, for a proxy or a test server. |
 | `jolpica_base_url` | `https://api.jolpi.ca/ergast/f1` | Jolpica-F1 Ergast-compatible API base URL, for a proxy or a test server. |
 | `thesportsdb_base_url` | `https://www.thesportsdb.com/api/v1/json` | TheSportsDB JSON API base URL (without the API key segment), for a proxy or a test server. |
-| `thesportsdb_api_key` | `123` (when blank) | TheSportsDB API key (write-only credential, redacted from logs). Blank uses the free key `123` (capped at 10 teams per list); a premium key removes the list cap. |
+| `thesportsdb_api_key` | `123` (when blank) | TheSportsDB API key (write-only credential, redacted from logs). Blank uses the free key `123` (caps `eventsday.php` at 3 events and lists at 10); a premium key avoids the caps. |
 | `teams` | empty | Team channels: `league`, `team`, optional `channel_id`, `mode` (`guide`/`managed`), `lifecycle` (`persistent`/`in_season`/`game_days`) and `template`. |
 | `team_schedule_days_ahead` | `30` | Days of team schedules to fetch, 1 to 365. |
 | `channel_id_format` | `{team_name\|pascal}.{league_id}` | The id template of a team channel. Tokens: `{team_name\|pascal}`, `{team_name_pascal}`, `{team_name}`, `{team_abbrev}`, `{provider_team_id}`, `{league_id}`, `{league}`, `{sport}`. |
@@ -248,10 +250,11 @@ Super League and the RFL Championship:
 | `super-league` | Super League | `thesportsdb` (`4415`, `English Rugby League Super League`) |
 | `rfl-championship` | RFL Championship | `thesportsdb` (`4589`, `English RFL Championship`) |
 
-The default free TheSportsDB API key (`123`) caps list endpoints at 10 teams per
-list; Matchday merges `search_all_teams.php` with the home and away teams of
+The default free TheSportsDB API key (`123`) caps `eventsday.php` at 3 events
+and lists at 10; Matchday completes capped days and forward team schedules via
+`eventsround.php`, merges `search_all_teams.php` with the home and away teams of
 cached events (deduplicated by team id), and configuring a premium
-`thesportsdb_api_key` removes the caps. Team stats and records are not available
+`thesportsdb_api_key` avoids the caps. Team stats and records are not available
 for OpenLigaDB, Jolpica-F1 or TheSportsDB leagues (the stats step is ESPN only).
 OpenLigaDB is community-maintained, and a league shortcut can change between
 seasons (Frauen-Bundesliga was `fbl1` in 2025 and is `ffb1` in 2026), so the row

@@ -25,6 +25,10 @@ pub enum Error {
     Decode(String),
     /// A league id that is not a valid provider id, so it cannot go in a query.
     InvalidId(String),
+    /// A season that is empty, too long, or contains non-digit characters.
+    InvalidSeason(String),
+    /// A round number that is empty, too long, or contains non-digit characters.
+    InvalidRound(String),
     /// An empty league name, so `search_all_teams.php` cannot be queried.
     InvalidLeagueName,
     /// An API key that is empty, too long, or contains characters outside a URL
@@ -40,6 +44,8 @@ impl std::fmt::Display for Error {
             Self::Backoff { until } => write!(f, "thesportsdb asked to slow down; next request after {until}"),
             Self::Decode(message) => write!(f, "thesportsdb answer is not json: {message}"),
             Self::InvalidId(id) => write!(f, "`{id}` is not a thesportsdb provider id"),
+            Self::InvalidSeason(season) => write!(f, "`{season}` is not a thesportsdb season"),
+            Self::InvalidRound(round) => write!(f, "`{round}` is not a thesportsdb round"),
             Self::InvalidLeagueName => write!(f, "thesportsdb league name is empty"),
             Self::InvalidApiKey => {
                 write!(f, "thesportsdb api key is too long or contains characters outside A-Z, a-z, 0-9, _ and -")
@@ -115,6 +121,17 @@ impl Client {
         self.get_path(league_id, &path)
     }
 
+    /// Events of `league_id` in `season` and `round`
+    /// (`eventsround.php?id=<id>&r=<round>&s=<season>`).
+    pub fn round(&self, league_id: &str, season: &str, round: &str) -> Result<Value, Error> {
+        self.validate_api_key()?;
+        let league_id = path_id(league_id)?;
+        let season = digits_only(season).ok_or_else(|| Error::InvalidSeason(season.trim().to_string()))?;
+        let round = digits_only(round).ok_or_else(|| Error::InvalidRound(round.trim().to_string()))?;
+        let path = format!("eventsround.php?id={league_id}&r={round}&s={season}");
+        self.get_path(league_id, &path)
+    }
+
     /// Teams of `league_name` (`search_all_teams.php?l=<url-encoded name>`).
     pub fn teams(&self, league_name: &str) -> Result<Value, Error> {
         self.validate_api_key()?;
@@ -146,6 +163,14 @@ impl Client {
 }
 
 fn path_id(id: &str) -> Result<&str, Error> { providers::validate_path_id(id).map_err(Error::InvalidId) }
+
+fn digits_only(value: &str) -> Option<&str> {
+    let trimmed = value.trim();
+    let valid = !trimmed.is_empty()
+        && trimmed.len() <= providers::MAX_ID_BYTES
+        && trimmed.bytes().all(|byte| byte.is_ascii_digit());
+    valid.then_some(trimmed)
+}
 
 /// RFC 3986 percent-encoding for a query parameter value (`' '` -> `%20`).
 fn encode_query_component(value: &str) -> String {
@@ -330,5 +355,36 @@ mod tests {
             let text = String::from_utf8_lossy(&kv_val);
             assert!(!text.contains(secret), "kv value leaked secret: {text}");
         }
+    }
+
+    #[test]
+    fn round_validates_digits_only_trims_and_redacts_api_key() {
+        let secret = "round-secret-55";
+        let client = client_at(NOW, secret);
+        let round_url = format!("{BASE}/{secret}/eventsround.php?id=4415&r=17&s=2026");
+        let redacted_url = format!("{BASE}/***/eventsround.php?id=4415&r=17&s=2026");
+        mock::http_respond(http::Method::Get, &round_url, 200, r#"{"events":null}"#);
+
+        assert_eq!(client.round("4415", " 2026 ", " 17 "), Ok(serde_json::json!({"events": null})));
+        assert_eq!(mock::http_requests()[0].url(), round_url);
+
+        for bad in ["", "   ", "2026-27", "2026a", "2026&x=1", &"9".repeat(MAX_ID_BYTES + 1)] {
+            assert_eq!(client.round("4415", bad, "17"), Err(Error::InvalidSeason(bad.trim().to_string())));
+            assert_eq!(client.round("4415", "2026", bad), Err(Error::InvalidRound(bad.trim().to_string())));
+        }
+        assert_eq!(client.round("bad/id", "2026", "17"), Err(Error::InvalidId("bad/id".to_string())));
+        assert_eq!(Client::new(BASE, "bad/key").round("4415", "2026", "17"), Err(Error::InvalidApiKey));
+        assert_eq!(mock::http_requests().len(), 1);
+
+        // Unmocked round URL logs only the redacted URL.
+        let missing_url = format!("{BASE}/***/eventsround.php?id=4415&r=18&s=2026");
+        let err = client.round("4415", "2026", "18").expect_err("unmocked round fails");
+        assert!(!err.to_string().contains(secret));
+        mock::http_respond(http::Method::Get, &round_url, 429, "");
+        assert_eq!(client.round("4415", "2026", "17"), Err(Error::Backoff { until: NOW + FIRST_WAIT_SECS }));
+        let logs = mock::logs();
+        assert!(logs.iter().any(|entry| entry.message.contains(&redacted_url)));
+        assert!(logs.iter().any(|entry| entry.message.contains(&missing_url)));
+        assert!(logs.iter().all(|entry| !entry.message.contains(secret)));
     }
 }

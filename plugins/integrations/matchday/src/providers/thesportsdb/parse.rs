@@ -1,5 +1,5 @@
-//! Parsing of TheSportsDB `eventsday.php` and `search_all_teams.php` JSON
-//! payloads into the plugin's model.
+//! Parsing of TheSportsDB `eventsday.php`, `eventsround.php` and
+//! `search_all_teams.php` JSON payloads into the plugin's model.
 
 use crate::{
     model::{Event, Status, StatusState, Team, Venue},
@@ -11,21 +11,41 @@ use chrono_tz::Tz;
 use serde_json::Value;
 use std::collections::HashSet;
 
-/// Every event of an `eventsday.php` payload, in payload order and deduplicated
-/// by event id. `{"events": null}` returns an empty list.
+/// One parsed TheSportsDB event paired with its raw `strSeason` and `dateEvent`
+/// metadata, which [`Event`] does not carry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedEvent {
+    pub event: Event,
+    pub season: Option<String>,
+    pub date_event: Option<NaiveDate>,
+}
+
+/// Every event of an `eventsday.php` or `eventsround.php` payload with its raw
+/// `strSeason` and `dateEvent` metadata, in payload order and deduplicated by
+/// event id. `{"events": null}` returns an empty list.
 #[must_use]
-pub fn events(payload: &Value, league: &str, sport: &str, tz: &Tz) -> Vec<Event> {
+pub fn events_with_meta(payload: &Value, league: &str, sport: &str, tz: &Tz) -> Vec<ParsedEvent> {
     let Some(list) = payload.get("events").and_then(Value::as_array) else {
         return Vec::new();
     };
     let mut seen = HashSet::new();
-    list.iter().filter_map(|entry| event(entry, league, sport, tz)).filter(|ev| seen.insert(ev.id.clone())).collect()
+    list.iter()
+        .filter_map(|entry| event_with_meta(entry, league, sport, tz))
+        .filter(|item| seen.insert(item.event.id.clone()))
+        .collect()
 }
 
-/// One event of an `eventsday.php` array, or `None` when required fields are
-/// absent.
+/// Every event of an `eventsday.php` or `eventsround.php` payload, in payload
+/// order and deduplicated by event id. `{"events": null}` returns an empty list.
 #[must_use]
-pub fn event(payload: &Value, league: &str, sport: &str, tz: &Tz) -> Option<Event> {
+pub fn events(payload: &Value, league: &str, sport: &str, tz: &Tz) -> Vec<Event> {
+    events_with_meta(payload, league, sport, tz).into_iter().map(|item| item.event).collect()
+}
+
+/// One event of an `eventsday.php` or `eventsround.php` array with its raw
+/// metadata, or `None` when required fields are absent.
+#[must_use]
+pub fn event_with_meta(payload: &Value, league: &str, sport: &str, tz: &Tz) -> Option<ParsedEvent> {
     let raw_id = payload.get("idEvent").and_then(id_text)?;
     let id = format!("tsdb-{raw_id}");
     crate::providers::validate_path_id(&id).ok()?;
@@ -39,24 +59,38 @@ pub fn event(payload: &Value, league: &str, sport: &str, tz: &Tz) -> Option<Even
     let venue = parse_venue(payload);
     let (week, round_name) = parse_round(payload);
     let name = non_empty(payload, "strEvent").unwrap_or_else(|| format!("{} vs {}", home.name, away.name));
+    let season = payload.get("strSeason").and_then(id_text);
+    let date_event =
+        non_empty(payload, "dateEvent").and_then(|value| NaiveDate::parse_from_str(&value, "%Y-%m-%d").ok());
 
-    Some(Event {
-        id,
-        league: league.to_string(),
-        sport: sport.to_string(),
-        name,
-        start_unix,
-        home,
-        away,
-        status,
-        venue,
-        home_score,
-        away_score,
-        time_tbd,
-        week,
-        round_name,
-        ..Event::default()
+    Some(ParsedEvent {
+        event: Event {
+            id,
+            league: league.to_string(),
+            sport: sport.to_string(),
+            name,
+            start_unix,
+            home,
+            away,
+            status,
+            venue,
+            home_score,
+            away_score,
+            time_tbd,
+            week,
+            round_name,
+            ..Event::default()
+        },
+        season,
+        date_event,
     })
+}
+
+/// One event of an `eventsday.php` array, or `None` when required fields are
+/// absent.
+#[must_use]
+pub fn event(payload: &Value, league: &str, sport: &str, tz: &Tz) -> Option<Event> {
+    event_with_meta(payload, league, sport, tz).map(|item| item.event)
 }
 
 /// Every team of a `search_all_teams.php` payload, deduplicated by team id.
@@ -693,5 +727,34 @@ mod tests {
         assert_eq!(parsed_events[0].away.short_name, "St Helens");
         assert_eq!(parsed_events[1].home.abbreviation, "HKR");
         assert_eq!(parsed_events[1].away.abbreviation, "HUL");
+    }
+
+    #[test]
+    fn round_fixture_parses_all_seven_events_with_season_and_date_event_metadata() {
+        const ROUND_4415: &str = include_str!("../../../tests/fixtures/thesportsdb_eventsround_4415_2026_17.json");
+        let payload: Value = serde_json::from_str(ROUND_4415).expect("round fixture parses");
+        let parsed = events_with_meta(&payload, "super-league", "rugby", &UTC);
+        assert_eq!(parsed.len(), 7);
+        assert_eq!(
+            parsed.iter().map(|item| item.event.id.as_str()).collect::<Vec<_>>(),
+            [
+                "tsdb-2395953",
+                "tsdb-2395954",
+                "tsdb-2395955",
+                "tsdb-2395956",
+                "tsdb-2395957",
+                "tsdb-2395958",
+                "tsdb-2395959",
+            ]
+        );
+        let jul4 = NaiveDate::from_ymd_opt(2026, 7, 4).expect("valid date");
+        let jul5 = NaiveDate::from_ymd_opt(2026, 7, 5).expect("valid date");
+        assert_eq!(parsed.iter().filter(|item| item.date_event == Some(jul4)).count(), 4);
+        assert_eq!(parsed.iter().filter(|item| item.date_event == Some(jul5)).count(), 3);
+        for item in &parsed {
+            assert_eq!(item.season.as_deref(), Some("2026"));
+            assert_eq!(item.event.week, Some(17));
+        }
+        assert_eq!(parsed[3].event.name, "Leigh Leopards vs Warrington Wolves");
     }
 }

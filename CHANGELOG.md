@@ -237,9 +237,10 @@
   gets a TheSportsDB provider and two leagues, `super-league` and `rfl-championship`. A run fetches one
   `eventsday.php` request per league and stale window day and keeps its own `thesportsdb:backoff` wait. Team lists
   come from `search_all_teams.php` merged with the teams of the fetched games, because the free API key caps every
-  list at 10 entries. New settings `thesportsdb_api_key` (blank uses the free key `123`; never logged) and
-  `thesportsdb_base_url`. Stream names such as `Betfred Super League: Wigan v St Helens` or
-  `Betfred Championship: Halifax v Barrow` resolve to the new leagues; soccer `Championship` streams do not.
+  list at 10 entries. Capped days (3 events under the free key) and forward team schedules (`team_schedule_days_ahead`,
+  up to 8 rounds per league) are completed via `eventsround.php`. New settings `thesportsdb_api_key` (blank uses the
+  free key `123`; never logged) and `thesportsdb_base_url`. Stream names such as `Betfred Super League: Wigan v St
+  Helens` or `Betfred Championship: Halifax v Barrow` resolve to the new leagues; soccer `Championship` streams do not.
 
 - **TMDB fallback rating source (`imdb_then_tmdb_then_provider`).** Added the `imdb_then_tmdb_then_provider` option to
   `metadata_update.imdb.rating_source` (config, Web UI selector across all locales, and explorer rating origin/detail

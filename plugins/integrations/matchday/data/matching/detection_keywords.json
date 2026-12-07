@@ -150,7 +150,7 @@
    ]
   ],
   [
-   "\\b(?:betfred|rfl)\\s+championship[:\\s|-]",
+   "\\b(?:betfred|rfl)\\s+championship(?:[:\\s|-]|$)",
    "rfl-championship"
   ],
   [
@@ -393,11 +393,11 @@
    "gre.1"
   ],
   [
-   "\\b(?:betfred|rugby\\s+league)\\s+super\\s+league[:\\s|-]",
+   "\\b(?:betfred|rugby\\s+league)\\s+super\\s+league(?:[:\\s|-]|$)",
    "super-league"
   ],
   [
-   "(?:^|[|:\\-(\\[])\\s*super\\s+league\\s*[:|\\-]",
+   "(?:^|(?<!\\bswiss|\\bgreek|\\bchina|\\bindia|\\bwomen)(?<!\\bswiss |\\bgreek |\\bchina |\\bindia |\\bwomen )(?<!\\bgreece|\\bindian|\\bturkey|\\bwomens)(?<!\\bgreece |\\bindian |\\bturkey |\\bwomens )(?<!\\bchinese|\\bturkish|\\bwomen's)(?<!\\bchinese |\\bturkish |\\bwomen's )(?<!\\buzbekistan)(?<!\\buzbekistan )(?<!\\bswitzerland)(?<!\\bswitzerland )[|:\\-(\\[])\\s*super\\s+league\\s*[:|\\-]",
    "super-league"
   ],
   [

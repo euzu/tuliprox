@@ -298,6 +298,9 @@ fn super_league_and_rfl_championship_detect_without_stealing_efl_championship() 
     }
 
     for (stream, expected) in [
+        ("Betfred Championship: Halifax Panthers v Barrow Raiders", Some("rfl-championship")),
+        ("Halifax Panthers v Barrow Raiders | RFL Championship", Some("rfl-championship")),
+        ("Wigan Warriors v St Helens | Betfred Super League", Some("super-league")),
         ("Super League: Wigan v Saints", Some("super-league")),
         ("Super League - Wigan v Saints", Some("super-league")),
         ("UK | Super League: Wigan v Saints", Some("super-league")),
@@ -308,6 +311,8 @@ fn super_league_and_rfl_championship_detect_without_stealing_efl_championship() 
         ("[SL] Wigan v Saints", Some("super-league")),
         ("Swiss Super League: Young Boys vs Basel", Some("sui.1")),
         ("Greek Super League: Olympiacos vs Panathinaikos", Some("gre.1")),
+        ("Swiss | Super League: Young Boys vs Basel", None),
+        ("Greek - Super League: Olympiacos v PAOK", None),
         ("Super League Greece: Olympiacos v PAOK", None),
         ("Chinese Super League: Shanghai Port v Shandong", None),
         ("Indian Super League: Mohun Bagan v Goa", None),

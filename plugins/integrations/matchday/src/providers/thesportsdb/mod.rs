@@ -74,9 +74,35 @@ impl Provider {
 
     /// Every event of `league` scheduled on `date`.
     pub fn day(&self, league: &str, date: NaiveDate, tz: &Tz) -> Result<Vec<Event>, Error> {
+        Ok(self.day_with_meta(league, date, tz)?.into_iter().map(|item| item.event).collect())
+    }
+
+    /// Every event of `league` in `season` and `round`.
+    pub fn round(&self, league: &str, season: &str, round: &str, tz: &Tz) -> Result<Vec<Event>, Error> {
+        Ok(self.round_with_meta(league, season, round, tz)?.into_iter().map(|item| item.event).collect())
+    }
+
+    pub(crate) fn day_with_meta(
+        &self,
+        league: &str,
+        date: NaiveDate,
+        tz: &Tz,
+    ) -> Result<Vec<parse::ParsedEvent>, Error> {
         let (code, league_id, _, sport) = resolve_league_in(leagues::all(), league)?;
         let payload = self.client.day(league_id, date)?;
-        Ok(parse::events(&payload, code, sport, tz))
+        Ok(parse::events_with_meta(&payload, code, sport, tz))
+    }
+
+    pub(crate) fn round_with_meta(
+        &self,
+        league: &str,
+        season: &str,
+        round: &str,
+        tz: &Tz,
+    ) -> Result<Vec<parse::ParsedEvent>, Error> {
+        let (code, league_id, _, sport) = resolve_league_in(leagues::all(), league)?;
+        let payload = self.client.round(league_id, season, round)?;
+        Ok(parse::events_with_meta(&payload, code, sport, tz))
     }
 
     /// The `search_all_teams.php` team list of `league`.
@@ -148,5 +174,16 @@ mod tests {
         assert_eq!(teams.len(), 10);
         assert_eq!(teams[0].league, "rfl-championship");
         assert_eq!(teams[0].sport, "rugby");
+
+        assert_eq!(provider.round("nfl", "2026", "17", &UTC), Err(Error::UnknownLeague("nfl".to_string())));
+        mock::http_respond(
+            http::Method::Get,
+            &format!("{BASE}/123/eventsround.php?id=4415&r=17&s=2026"),
+            200,
+            include_str!("../../../tests/fixtures/thesportsdb_eventsround_4415_2026_17.json"),
+        );
+        let round_events = provider.round("super-league", "2026", "17", &UTC).expect("round parses");
+        assert_eq!(round_events.len(), 7);
+        assert_eq!(round_events[3].id, "tsdb-2395956");
     }
 }
