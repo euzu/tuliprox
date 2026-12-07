@@ -25,27 +25,42 @@ fn panel_stays_inside_offset_visual_viewport() {
 }
 
 #[test]
-fn reordering_preserves_unknown_columns() {
+fn reordering_preserves_unknown_columns() -> Result<(), &'static str> {
+    use crate::app::components::pointer_reorder::{keyboard_move_in_order, KeyboardReorderAction};
+
     let layout =
         TableLayoutPreferencesDto { column_order: vec!["a".into(), "future".into(), "b".into()], ..Default::default() };
-    assert_eq!(move_column(&layout, "b", "a").column_order, vec!["b", "a", "future"]);
+    let next_order = keyboard_move_in_order(&layout.column_order, &["a", "b"], "b", KeyboardReorderAction::MoveUp)
+        .ok_or("moving a known column up must produce an updated order")?;
+    assert_eq!(with_column_order(&layout, next_order).column_order, vec!["b", "a", "future"]);
     assert_eq!(layout.column_order, vec!["a", "future", "b"]);
+    Ok(())
 }
 
 #[test]
 fn pointer_reordering_preserves_unknown_columns_and_skips_unchanged_positions() -> Result<(), &'static str> {
+    use crate::app::components::pointer_reorder::reorder_by_midpoints;
+
     let layout = TableLayoutPreferencesDto {
         column_order: vec!["a".into(), "future".into(), "b".into()],
         column_visibility: [("a".into(), false)].into(),
     };
-    assert!(reordered_layout(&layout, "a", 0).is_none());
-    assert!(reordered_layout(&layout, "missing", 0).is_none());
-    assert!(reordered_layout(&layout, "a", 3).is_none());
-    let moved = reordered_layout(&layout, "b", 0).ok_or("moving a known column must produce a layout")?;
+    let midpoints = [("a", 20.0), ("b", 60.0)];
+
+    assert_eq!(reorder_by_midpoints(&["a".into(), "b".into(), "future".into()], &midpoints, "a", 10.0), None);
+    assert_eq!(reorder_by_midpoints(&layout.column_order, &midpoints, "missing", 10.0), None);
+
+    let moved = reorder_by_midpoints(&layout.column_order, &midpoints, "b", 10.0)
+        .map(|order| with_column_order(&layout, order))
+        .ok_or("moving a known column must produce a layout")?;
     assert_eq!(moved.column_order, vec!["b", "a", "future"]);
     assert_eq!(moved.column_visibility, layout.column_visibility);
     assert_eq!(layout.column_order, vec!["a", "future", "b"]);
-    let moved = reordered_layout(&layout, "a", 2).ok_or("moving a known column must produce a layout")?;
+
+    let moved = reorder_by_midpoints(&layout.column_order, &midpoints, "a", 80.0)
+        .map(|order| with_column_order(&layout, order))
+        .ok_or("moving a known column must produce a layout")?;
     assert_eq!(moved.column_order, vec!["future", "b", "a"]);
+    assert_eq!(moved.column_visibility, layout.column_visibility);
     Ok(())
 }

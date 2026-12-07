@@ -1245,6 +1245,7 @@
   },
   "LABEL": {
     "EXPAND_COLLAPSE": "Auf- oder zuklappen",
+    "CATEGORY_FILTER": "Whitelist / Blacklist",
     "CATEGORY_ORDER": "Kategorie-Reihenfolge (Xtream)",
     "CATEGORY_ORDER_HINT": "Gilt für die Xtream-Kategorielisten. Player, die nach diesen Listen sortieren, zeigen deine Reihenfolge; M3U-Playlisten behalten die Provider-Reihenfolge.",
     "CATEGORY_ORDER_PROVIDER": "Provider-Reihenfolge",

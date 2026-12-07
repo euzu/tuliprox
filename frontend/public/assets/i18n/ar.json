@@ -1237,6 +1237,7 @@
   },
   "LABEL": {
     "EXPAND_COLLAPSE": "توسيع أو طي",
+    "CATEGORY_FILTER": "القائمة البيضاء / القائمة السوداء",
     "CATEGORY_ORDER": "ترتيب الفئات (Xtream)",
     "CATEGORY_ORDER_HINT": "ينطبق على قوائم فئات Xtream. المشغلات التي ترتب حسب هذه القوائم تعرض ترتيبك؛ وتحتفظ قوائم M3U بترتيب المزود.",
     "CATEGORY_ORDER_PROVIDER": "ترتيب المزود",

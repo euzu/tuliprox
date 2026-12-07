@@ -1,15 +1,19 @@
 use crate::{
-    app::components::{AppIcon, Card, CollapsePanel, IconButton, RadioButtonGroup},
+    app::components::{
+        pointer_reorder::{move_item, use_pointer_reorder},
+        AppIcon, Card, CollapsePanel, IconButton, RadioButtonGroup,
+    },
     i18n::use_translation,
 };
 use shared::model::{PlaylistClusterCategoriesDto, PlaylistClusterCategoryOrderDto, UserCategoryOrder, XtreamCluster};
-use std::{cell::RefCell, rc::Rc};
-use yew::prelude::*;
+use std::rc::Rc;
+use yew::{classes, component, html, use_effect_with, use_state, Callback, Html, Properties};
 
 const PROVIDER: &str = "provider";
 const ASC: &str = "asc";
 const DESC: &str = "desc";
 const CUSTOM: &str = "custom";
+const CATEGORY_ATTR: &str = "data-category-name";
 
 const CLUSTERS: [XtreamCluster; 3] = [XtreamCluster::Live, XtreamCluster::Video, XtreamCluster::Series];
 
@@ -56,13 +60,7 @@ pub fn ordered_categories(categories: &[String], order: Option<&UserCategoryOrde
 /// Moves one category of the shown list and stores the complete shown list as custom order,
 /// so that the categories the user did not move keep their place.
 pub fn moved(shown: &[String], from: usize, to: usize) -> Option<UserCategoryOrder> {
-    if from >= shown.len() || to >= shown.len() || from == to {
-        return None;
-    }
-    let mut names = shown.to_vec();
-    let name = names.remove(from);
-    names.insert(to, name);
-    Some(UserCategoryOrder::Custom(names))
+    move_item(shown, from, to).map(UserCategoryOrder::Custom)
 }
 
 fn mode_key(order: Option<&UserCategoryOrder>) -> &'static str {
@@ -71,6 +69,104 @@ fn mode_key(order: Option<&UserCategoryOrder>) -> &'static str {
         Some(UserCategoryOrder::Asc) => ASC,
         Some(UserCategoryOrder::Desc) => DESC,
         Some(UserCategoryOrder::Custom(_)) => CUSTOM,
+    }
+}
+
+#[derive(Properties, PartialEq)]
+struct CustomCategoryOrderListProps {
+    pub shown: Rc<Vec<String>>,
+    pub on_change: Callback<UserCategoryOrder>,
+}
+
+#[component]
+fn CustomCategoryOrderList(props: &CustomCategoryOrderListProps) -> Html {
+    let translate = use_translation();
+    let on_reorder = {
+        let on_change = props.on_change.clone();
+        Callback::from(move |names: Vec<String>| {
+            on_change.emit(UserCategoryOrder::Custom(names));
+        })
+    };
+    let reorder = use_pointer_reorder(props.shown.clone(), CATEGORY_ATTR, None, on_reorder);
+
+    let move_to = {
+        let shown = props.shown.clone();
+        let on_change = props.on_change.clone();
+        Rc::new(move |from: usize, to: usize| {
+            if let Some(value) = moved(&shown, from, to) {
+                on_change.emit(value);
+            }
+        })
+    };
+
+    let last = props.shown.len().saturating_sub(1);
+    let drag_label = translate.t("LABEL.CATEGORY_ORDER_DRAG");
+    let up_label = translate.t("LABEL.MOVE_UP");
+    let down_label = translate.t("LABEL.MOVE_DOWN");
+
+    let rows = props
+        .shown
+        .iter()
+        .enumerate()
+        .map(|(index, name)| {
+            let is_moving = reorder.dragging.as_deref() == Some(name.as_str());
+            let pointerdown = reorder.handle_pointerdown(name);
+            let keydown = reorder.handle_keydown(name);
+            let step = |btn_name: &'static str, icon: &'static str, hint: String, to: Option<usize>| {
+                let move_to = move_to.clone();
+                html! {
+                    <IconButton name={btn_name} icon={icon} hint={hint.clone()} aria_label={Some(hint)}
+                        aria_disabled={Some(to.is_none())}
+                        class={if to.is_none() { "disabled" } else { "" }}
+                        onclick={Callback::from(move |_| {
+                            if let Some(to) = to {
+                                move_to(index, to);
+                            }
+                        })}/>
+                }
+            };
+            html! {
+                <div
+                    key={name.clone()}
+                    data-category-name={name.clone()}
+                    class={classes!(
+                        "tp__api-user-category-order__row",
+                        "tp__api-user-category-order__row--custom",
+                        is_moving.then_some("tp__api-user-category-order__row--moving"),
+                    )}
+                >
+                    <button
+                        type="button"
+                        class="tp__api-user-category-order__handle tp__icon-button"
+                        title={drag_label.clone()}
+                        aria-label={drag_label.clone()}
+                        onpointerdown={pointerdown}
+                        onkeydown={keydown}
+                    >
+                        <AppIcon name="DragHandle"/>
+                    </button>
+                    <span class="tp__api-user-category-order__name">{ name }</span>
+                    { step("up", "ArrowUp", up_label.clone(), index.checked_sub(1)) }
+                    { step("down", "ArrowDown", down_label.clone(), (index < last).then_some(index + 1)) }
+                </div>
+            }
+        })
+        .collect::<Html>();
+
+    html! {
+        <div
+            ref={reorder.list_ref}
+            class={classes!(
+                "tp__api-user-category-order__list",
+                reorder.dragging.is_some().then_some("tp__api-user-category-order__list--dragging"),
+            )}
+            onpointermove={reorder.on_pointer_move}
+            onpointerup={reorder.on_pointer_up}
+            onpointercancel={reorder.on_pointer_cancel.clone()}
+            onlostpointercapture={reorder.on_pointer_cancel}
+        >
+            { rows }
+        </div>
     }
 }
 
@@ -85,7 +181,6 @@ pub struct CategoryOrderEditorProps {
 pub fn CategoryOrderEditor(props: &CategoryOrderEditorProps) -> Html {
     let translate = use_translation();
     let order = use_state(|| props.order.clone().unwrap_or_default());
-    let drag = use_mut_ref(|| None::<(XtreamCluster, usize)>);
 
     {
         let order = order.clone();
@@ -118,7 +213,6 @@ pub fn CategoryOrderEditor(props: &CategoryOrderEditorProps) -> Html {
         let current = cluster_order(&order, cluster);
         let shown = Rc::new(ordered_categories(available, current));
         let custom = matches!(current, Some(UserCategoryOrder::Custom(_)));
-        let last = shown.len() - 1;
 
         let on_mode = {
             let update = update.clone();
@@ -140,75 +234,21 @@ pub fn CategoryOrderEditor(props: &CategoryOrderEditorProps) -> Html {
                 update(cluster, value);
             })
         };
-        let move_to = {
-            let update = update.clone();
-            let shown = shown.clone();
-            Rc::new(move |from: usize, to: usize| {
-                if let Some(value) = moved(&shown, from, to) {
-                    update(cluster, Some(value));
-                }
-            })
-        };
 
-        let rows = shown.iter().enumerate().map(|(index, name)| {
-            if !custom {
-                return html! { <div key={name.clone()} class="tp__api-user-category-order__row">{ name }</div> };
-            }
-            let ondragstart = {
-                let drag = drag.clone();
-                Callback::from(move |event: DragEvent| {
-                    *drag.borrow_mut() = Some((cluster, index));
-                    if let Some(transfer) = event.data_transfer() {
-                        transfer.set_effect_allowed("move");
-                        let _ = transfer.set_data("text/plain", &index.to_string());
-                    }
+        let list = if custom {
+            let on_custom_change = {
+                let update = update.clone();
+                Callback::from(move |value: UserCategoryOrder| {
+                    update(cluster, Some(value));
                 })
             };
-            let ondragend = {
-                let drag = drag.clone();
-                Callback::from(move |_: DragEvent| *drag.borrow_mut() = None)
-            };
-            let ondragover = Callback::from(|event: DragEvent| event.prevent_default());
-            let ondrop = {
-                let drag: Rc<RefCell<Option<(XtreamCluster, usize)>>> = drag.clone();
-                let move_to = move_to.clone();
-                Callback::from(move |event: DragEvent| {
-                    event.prevent_default();
-                    let dragged = drag.borrow_mut().take();
-                    if let Some((drag_cluster, from)) = dragged {
-                        if drag_cluster == cluster {
-                            move_to(from, index);
-                        }
-                    }
-                })
-            };
-            let step = |name: &'static str, icon: &'static str, hint: String, to: Option<usize>| {
-                let move_to = move_to.clone();
-                html! {
-                    <IconButton name={name} icon={icon} hint={hint.clone()} aria_label={Some(hint)}
-                        aria_disabled={Some(to.is_none())}
-                        class={if to.is_none() { "disabled" } else { "" }}
-                        onclick={Callback::from(move |_| {
-                            if let Some(to) = to {
-                                move_to(index, to);
-                            }
-                        })}/>
-                }
-            };
-            html! {
-                <div key={name.clone()} class="tp__api-user-category-order__row tp__api-user-category-order__row--custom"
-                    ondragover={ondragover} ondrop={ondrop}>
-                    <span class="tp__api-user-category-order__handle" draggable="true"
-                        title={translate.t("LABEL.CATEGORY_ORDER_DRAG")}
-                        ondragstart={ondragstart} ondragend={ondragend}>
-                        <AppIcon name="DragHandle"/>
-                    </span>
-                    <span class="tp__api-user-category-order__name">{ name }</span>
-                    { step("up", "ArrowUp", translate.t("LABEL.MOVE_UP"), index.checked_sub(1)) }
-                    { step("down", "ArrowDown", translate.t("LABEL.MOVE_DOWN"), (index < last).then_some(index + 1)) }
-                </div>
-            }
-        });
+            html! { <CustomCategoryOrderList shown={shown} on_change={on_custom_change}/> }
+        } else {
+            let rows = shown.iter().map(|name| {
+                html! { <div key={name.clone()} class="tp__api-user-category-order__row">{ name }</div> }
+            });
+            html! { <div class="tp__api-user-category-order__list">{ for rows }</div> }
+        };
 
         let cluster_name = translate.t(match cluster {
             XtreamCluster::Live => "LABEL.LIVE",
@@ -235,7 +275,7 @@ pub fn CategoryOrderEditor(props: &CategoryOrderEditorProps) -> Html {
                         />
                     </div>
                 }}>
-                    <div class="tp__api-user-category-order__list">{ for rows }</div>
+                    { list }
                 </CollapsePanel>
             </Card>
         }
@@ -243,7 +283,6 @@ pub fn CategoryOrderEditor(props: &CategoryOrderEditorProps) -> Html {
 
     html! {
         <div class="tp__api-user-category-order">
-            <h2>{ translate.t("LABEL.CATEGORY_ORDER") }</h2>
             <p class="tp__api-user-category-order__hint">{ translate.t("LABEL.CATEGORY_ORDER_HINT") }</p>
             { for CLUSTERS.into_iter().map(render_cluster) }
         </div>

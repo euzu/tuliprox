@@ -233,13 +233,14 @@
 
 ## 🌟 New Features
 
-- **Per-user Xtream category order.** The user bouquet editor in the Web UI has a category order section per Xtream
-  cluster: provider order (default), A-Z, Z-A, or custom with drag & drop and move up/down. The Xtream
-  `get_live_categories`, `get_vod_categories`, and `get_series_categories` answers follow it, so players that sort by
-  these lists show the user's order. A-Z and Z-A include categories that the target publishes later; a custom order
-  lists the ordered categories first and new ones after them. The `Recordings` category stays last. M3U playlists and
-  stream lists keep the provider order. The order is stored in `xtream_category_order.json` in the user directory, and
-  `/api/v1/user/playlist/bouquet` has the new optional field `xtream_order` (an omitted field keeps the stored order).
+- **Per-user Xtream category order.** The user bouquet editor in the Web UI has two tabs, whitelist/blacklist and
+  category order. The category order tab has a section per Xtream cluster: provider order (default), A-Z, Z-A, or
+  custom with drag & drop and move up/down. The Xtream `get_live_categories`, `get_vod_categories`, and
+  `get_series_categories` answers follow it, so players that sort by these lists show the user's order. A-Z and Z-A
+  include categories that the target publishes later; a custom order lists the ordered categories first and new ones
+  after them. The `Recordings` category stays last. M3U playlists and stream lists keep the provider order. The order
+  is stored in `xtream_category_order.json` in the user directory, and `/api/v1/user/playlist/bouquet` has the new
+  optional field `xtream_order` (an omitted field keeps the stored order).
 
 - **User bouquet blacklist mode.** The user bouquet editor in the Web UI offers whitelist (show only the selected
   groups) and blacklist (hide the selected groups) per Xtream and M3U output. In blacklist mode a group that the
@@ -2027,6 +2028,12 @@
   metadata alone: it takes no scan slot and no file lock and does not open the database.
 
 ## 🐛 Fixes
+
+- **Drag and drop reordering behaves the same in every list.** The category order of the user bouquet editor, the
+  table column settings, the playlist explorer group order and the failover group member table share one
+  implementation: the grabbed row follows the
+  pointer, the list scrolls at its edges, Escape restores the previous order, and Space/Enter plus the arrow keys
+  reorder with the keyboard. The drag handle of the category order now uses the normal icon color.
 
 - **Disabled, banned or expired API users could sign in to the Web UI.** With `user_access_control: true` the Web UI
   sign-in and token refresh now check the API user's `status` and `exp_date`. After a correct password the sign-in

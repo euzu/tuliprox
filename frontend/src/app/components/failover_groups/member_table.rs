@@ -7,8 +7,10 @@ use super::{
 };
 use crate::{
     app::components::{
-        define_table_columns, make_translated_header_callback, selection_first, AppIcon, DropDownIconButton,
-        DropDownOption, IconButton, Table, TableDefinition,
+        define_table_columns, make_translated_header_callback,
+        pointer_reorder::{move_item, use_pointer_reorder_with, PointerReorderOptions},
+        selection_first, AppIcon, DropDownIconButton, DropDownOption, IconButton, Table, TableDefinition,
+        TableRowReorder,
     },
     i18n::use_translation,
 };
@@ -16,7 +18,7 @@ use shared::model::{
     ChannelMemberRefDto, FailoverGroupHealthDto, FailoverGroupMemberDto, MemberHealthDto, MemberSelectorDto,
     SelectorReportDto, TargetFailoverOverridesDto,
 };
-use std::{cell::RefCell, collections::HashSet, rc::Rc};
+use std::{collections::HashSet, rc::Rc};
 use yew::prelude::*;
 
 define_table_columns! {
@@ -141,25 +143,52 @@ pub fn member_rows(members: &[FailoverGroupMemberDto], health: Option<&FailoverG
         .collect()
 }
 
-type DragState = Rc<RefCell<Option<usize>>>;
+const MEMBER_ROW_ATTR: &str = "data-member-key";
 
-/// Every cell of a row accepts a dragged member, so the whole row is a drop target.
-fn drop_cell(content: Html, index: usize, drag: &DragState, on_move: &Callback<(usize, usize)>, enabled: bool) -> Html {
-    if !enabled {
-        return content;
+/// Stable row key for a member reference (`input/stream_id`).
+pub fn member_row_key(member_ref: &ChannelMemberRefDto) -> String {
+    format!("{}/{}", member_ref.input, member_ref.stream_id)
+}
+
+/// Ordered row keys for `members`.
+pub fn member_keys(members: &[FailoverGroupMemberDto]) -> Vec<String> {
+    members.iter().map(|member| member_row_key(&member.member_ref)).collect()
+}
+
+/// Reorders `rows` to match `keys`, updating each row's displayed `index` and appending any unmatched rows.
+pub fn reorder_rows_by_keys(rows: &[Rc<MemberRow>], keys: &[String]) -> Vec<Rc<MemberRow>> {
+    let mut used = vec![false; rows.len()];
+    let mut reordered = Vec::with_capacity(rows.len());
+    for key in keys {
+        if let Some((pos, row)) =
+            rows.iter().enumerate().find(|(idx, row)| !used[*idx] && member_row_key(&row.member.member_ref) == *key)
+        {
+            used[pos] = true;
+            let index = reordered.len();
+            reordered.push(Rc::new(MemberRow { index, member: row.member.clone(), health: row.health.clone() }));
+        }
     }
-    let ondragover = Callback::from(|event: DragEvent| event.prevent_default());
-    let ondrop = {
-        let drag = drag.clone();
-        let on_move = on_move.clone();
-        Callback::from(move |event: DragEvent| {
-            event.prevent_default();
-            if let Some(from) = drag.borrow_mut().take() {
-                on_move.emit((from, index));
-            }
-        })
-    };
-    html! { <div class="tp__failover-groups__cell" ondragover={ondragover} ondrop={ondrop}>{ content }</div> }
+    for (idx, row) in rows.iter().enumerate() {
+        if !used[idx] {
+            let index = reordered.len();
+            reordered.push(Rc::new(MemberRow { index, member: row.member.clone(), health: row.health.clone() }));
+        }
+    }
+    reordered
+}
+
+/// Maps a reordered key list back to `(from, to)` indices in `base` when `dragged_key` moved cleanly to a new slot.
+pub fn reorder_move_indices(base: &[String], reordered: &[String], dragged_key: &str) -> Option<(usize, usize)> {
+    if base.len() != reordered.len() || base == reordered {
+        return None;
+    }
+    let from = base.iter().position(|key| key == dragged_key)?;
+    let to = reordered.iter().position(|key| key == dragged_key)?;
+    if move_item(base, from, to).as_deref() == Some(reordered) {
+        Some((from, to))
+    } else {
+        None
+    }
 }
 
 #[derive(Properties, PartialEq)]
@@ -181,10 +210,99 @@ pub struct MemberTableProps {
 pub fn MemberTable(props: &MemberTableProps) -> Html {
     let translate = use_translation();
     let columns = use_memo((), |()| MemberColumn::columns());
-    let drag: DragState = use_mut_ref(|| None);
-    let rows = use_memo((props.members.clone(), props.health.clone()), |(members, health)| {
+    let can_reorder = !props.read_only && !props.reorder_disabled;
+    let base_rows = use_memo((props.members.clone(), props.health.clone()), |(members, health)| {
         member_rows(members, health.as_deref())
     });
+    let base_keys = use_memo(props.members.clone(), |members| member_keys(members));
+
+    let drag_order = use_state(|| None::<Vec<String>>);
+    let drag_order_ref = use_mut_ref(|| None::<Vec<String>>);
+    let drag_base = use_mut_ref(|| None::<(GroupRef, Rc<Vec<String>>)>);
+    let drag_cancelled = use_mut_ref(|| false);
+    let prev_dragging = use_mut_ref(|| None::<String>);
+    let is_dragging_ref = use_mut_ref(|| false);
+    let prev_source = use_mut_ref(|| (props.group.clone(), base_keys.clone()));
+    let latest_group = use_mut_ref(|| props.group.clone());
+    *latest_group.borrow_mut() = props.group.clone();
+    let latest_base_keys = use_mut_ref(|| base_keys.clone());
+    *latest_base_keys.borrow_mut() = base_keys.clone();
+
+    let source_changed = *prev_source.borrow() != (props.group.clone(), base_keys.clone());
+    if source_changed || !can_reorder {
+        let group_changed = prev_source.borrow().0 != props.group;
+        *prev_source.borrow_mut() = (props.group.clone(), base_keys.clone());
+        *drag_order_ref.borrow_mut() = None;
+        if group_changed || !can_reorder {
+            *drag_base.borrow_mut() = None;
+        } else if drag_base.borrow().is_some() {
+            *drag_base.borrow_mut() = Some((props.group.clone(), base_keys.clone()));
+        }
+        if drag_order.is_some() {
+            drag_order.set(None);
+        }
+    }
+
+    let effective_drag_order = if source_changed || !can_reorder { None } else { (*drag_order).clone() };
+    let hook_ids = if can_reorder {
+        effective_drag_order.as_ref().map_or_else(|| base_keys.clone(), |order| Rc::new(order.clone()))
+    } else {
+        Rc::new(Vec::new())
+    };
+
+    let reorder = {
+        let on_drag_start = {
+            let drag_base = drag_base.clone();
+            let drag_cancelled = drag_cancelled.clone();
+            let drag_order_ref = drag_order_ref.clone();
+            let latest_group = latest_group.clone();
+            let latest_base_keys = latest_base_keys.clone();
+            Callback::from(move |()| {
+                *drag_base.borrow_mut() = Some((latest_group.borrow().clone(), latest_base_keys.borrow().clone()));
+                *drag_cancelled.borrow_mut() = false;
+                *drag_order_ref.borrow_mut() = None;
+            })
+        };
+        let on_cancel = {
+            let drag_cancelled = drag_cancelled.clone();
+            let drag_base = drag_base.clone();
+            let drag_order_ref = drag_order_ref.clone();
+            let drag_order = drag_order.clone();
+            Callback::from(move |()| {
+                *drag_cancelled.borrow_mut() = true;
+                *drag_base.borrow_mut() = None;
+                *drag_order_ref.borrow_mut() = None;
+                drag_order.set(None);
+            })
+        };
+        let on_reorder = {
+            let drag_order_ref = drag_order_ref.clone();
+            let drag_order = drag_order.clone();
+            Callback::from(move |next: Vec<String>| {
+                *drag_order_ref.borrow_mut() = Some(next.clone());
+                drag_order.set(Some(next));
+            })
+        };
+        use_pointer_reorder_with(
+            hook_ids,
+            MEMBER_ROW_ATTR,
+            PointerReorderOptions {
+                on_drag_start: Some(on_drag_start),
+                on_cancel: Some(on_cancel),
+                ..Default::default()
+            },
+            on_reorder,
+        )
+    };
+    *is_dragging_ref.borrow_mut() = reorder.dragging.is_some();
+    let reorder_ref = use_mut_ref(|| reorder.clone());
+    *reorder_ref.borrow_mut() = reorder.clone();
+
+    let rows =
+        use_memo((base_rows, effective_drag_order, can_reorder), |(rows, drag_order, can_reorder)| match drag_order {
+            Some(order) if *can_reorder => reorder_rows_by_keys(rows, order),
+            _ => (**rows).clone(),
+        });
 
     let on_action = {
         let group = props.group.clone();
@@ -194,9 +312,11 @@ pub fn MemberTable(props: &MemberTableProps) -> Html {
         let on_op = props.on_op.clone();
         let on_move_to = props.on_move_to.clone();
         let busy = props.busy;
+        let read_only = props.read_only;
         let reorder_disabled = props.reorder_disabled;
+        let is_dragging_ref = is_dragging_ref.clone();
         Callback::from(move |(index, action): (usize, Option<MemberAction>)| {
-            if busy {
+            if busy || read_only || *is_dragging_ref.borrow() {
                 return;
             }
             let refs: Vec<ChannelMemberRefDto> = members.iter().map(|member| member.member_ref.clone()).collect();
@@ -215,6 +335,48 @@ pub fn MemberTable(props: &MemberTableProps) -> Html {
             }
         })
     };
+    let latest_on_action = use_mut_ref(|| on_action.clone());
+    *latest_on_action.borrow_mut() = on_action.clone();
+
+    {
+        let reorder_ref = reorder_ref.clone();
+        use_effect_with(props.group.clone(), move |_| {
+            reorder_ref.borrow().clear();
+            || ()
+        });
+    }
+
+    // Commit a completed drag once via on_action; live drag updates stay local until drop.
+    {
+        let prev_dragging = prev_dragging.clone();
+        let drag_cancelled = drag_cancelled.clone();
+        let drag_base = drag_base.clone();
+        let drag_order_ref = drag_order_ref.clone();
+        let drag_order = drag_order.clone();
+        let latest_group = latest_group.clone();
+        let latest_base_keys = latest_base_keys.clone();
+        let latest_on_action = latest_on_action.clone();
+        use_effect_with(reorder.dragging.clone(), move |dragging| {
+            if let Some(id) = dragging {
+                *prev_dragging.borrow_mut() = Some(id.clone());
+            } else if let Some(dragged_key) = prev_dragging.borrow_mut().take() {
+                let cancelled = std::mem::replace(&mut *drag_cancelled.borrow_mut(), false);
+                let base = drag_base.borrow_mut().take();
+                let final_order = drag_order_ref.borrow_mut().take();
+                drag_order.set(None);
+                if !cancelled {
+                    if let (Some((base_group, base_keys)), Some(final_order)) = (base, final_order) {
+                        if base_group == *latest_group.borrow() && base_keys == *latest_base_keys.borrow() {
+                            if let Some((from, to)) = reorder_move_indices(&base_keys, &final_order, &dragged_key) {
+                                latest_on_action.borrow().emit((from, Some(MemberAction::MoveTo(to))));
+                            }
+                        }
+                    }
+                }
+            }
+            || ()
+        });
+    }
 
     let render_header_cell = make_translated_header_callback(translate.clone(), |index| {
         MemberColumn::from_index(index).map(MemberColumn::header_label)
@@ -225,51 +387,46 @@ pub fn MemberTable(props: &MemberTableProps) -> Html {
         let translate = translate.clone();
         let read_only = props.read_only;
         let reorder_disabled = props.reorder_disabled;
+        let busy = props.busy;
         let dynamic_members = props.dynamic_members.clone();
+        let reorder_ref = reorder_ref.clone();
         use_memo(
-            (rows.clone(), read_only, reorder_disabled, dynamic_members, on_action.clone()),
-            move |(rows, read_only, reorder_disabled, dynamic_members, on_action)| {
+            (rows.clone(), read_only, reorder_disabled, busy, dynamic_members, on_action.clone()),
+            move |(rows, read_only, reorder_disabled, busy, dynamic_members, on_action)| {
                 let read_only = *read_only;
+                let busy = *busy;
                 let can_reorder = !read_only && !*reorder_disabled;
                 let last = rows.len().saturating_sub(1);
-                let on_move = {
-                    let on_action = on_action.clone();
-                    Callback::from(move |(from, to): (usize, usize)| {
-                        on_action.emit((from, Some(MemberAction::MoveTo(to))));
-                    })
-                };
                 let render_data_cell = {
-                    let drag = drag.clone();
                     let on_action = on_action.clone();
                     let translate = translate.clone();
                     let dynamic_members = dynamic_members.clone();
+                    let reorder_ref = reorder_ref.clone();
                     Callback::<(usize, usize, Rc<MemberRow>), Html>::from(
                         move |(_, col, row): (usize, usize, Rc<MemberRow>)| {
                             let index = row.index;
                             let health = row.health.as_ref();
                             let is_dynamic = dynamic_members.contains(&row.member.member_ref);
-                            let content = match MemberColumn::from_index(col) {
+                            match MemberColumn::from_index(col) {
                                 Some(MemberColumn::Handle) if can_reorder => {
-                                    let ondragstart = {
-                                        let drag = drag.clone();
-                                        Callback::from(move |event: DragEvent| {
-                                            *drag.borrow_mut() = Some(index);
-                                            if let Some(transfer) = event.data_transfer() {
-                                                transfer.set_effect_allowed("move");
-                                                let _ = transfer.set_data("text/plain", &index.to_string());
-                                            }
-                                        })
-                                    };
-                                    let ondragend = {
-                                        let drag = drag.clone();
-                                        Callback::from(move |_: DragEvent| *drag.borrow_mut() = None)
+                                    let key = member_row_key(&row.member.member_ref);
+                                    let drag_label = translate.t("LABEL.FAILOVER_GROUPS_DRAG");
+                                    let (onpointerdown, onkeydown) = if busy {
+                                        (Callback::noop(), Callback::noop())
+                                    } else {
+                                        let reorder = reorder_ref.borrow();
+                                        (reorder.handle_pointerdown(&key), reorder.handle_keydown(&key))
                                     };
                                     html! {
-                                        <span class="tp__failover-groups__drag-handle" draggable="true"
-                                            title={translate.t("LABEL.FAILOVER_GROUPS_DRAG")}
-                                            ondragstart={ondragstart} ondragend={ondragend}>
+                                        <button type="button"
+                                            class="tp__failover-groups__drag-handle tp__icon-button"
+                                            disabled={busy}
+                                            title={drag_label.clone()}
+                                            aria-label={drag_label}
+                                            onpointerdown={onpointerdown}
+                                            onkeydown={onkeydown}>
                                             <AppIcon name="DragHandle"/>
-                                        </span>
+                                        </button>
                                     }
                                 }
                                 Some(MemberColumn::Position) => {
@@ -370,8 +527,7 @@ pub fn MemberTable(props: &MemberTableProps) -> Html {
                                     }
                                 }
                                 _ => html! {},
-                            };
-                            drop_cell(content, index, &drag, &on_move, can_reorder)
+                            }
                         },
                     )
                 };
@@ -379,7 +535,7 @@ pub fn MemberTable(props: &MemberTableProps) -> Html {
                     table_id: "failover_groups.members".into(),
                     columns: columns.clone(),
                     row_key: Callback::from(|(_, row): (usize, Rc<MemberRow>)| {
-                        format!("{}/{}", row.member.member_ref.input, row.member.member_ref.stream_id).into()
+                        member_row_key(&row.member.member_ref).into()
                     }),
                     items: if rows.is_empty() { None } else { Some(rows.clone()) },
                     on_sort: Callback::noop(),
@@ -390,9 +546,26 @@ pub fn MemberTable(props: &MemberTableProps) -> Html {
         )
     };
 
+    let row_reorder = can_reorder.then(|| TableRowReorder {
+        row_attr: MEMBER_ROW_ATTR,
+        list_ref: reorder.list_ref.clone(),
+        dragging_key: reorder.dragging.clone(),
+        on_pointer_move: reorder.on_pointer_move.clone(),
+        on_pointer_up: reorder.on_pointer_up.clone(),
+        on_pointer_cancel: reorder.on_pointer_cancel.clone(),
+    });
+
     html! {
-        <div class={classes!("tp__failover-groups__members", props.busy.then_some("tp__failover-groups__members--busy"))}>
-            <Table::<MemberRow> definition={(*definition).clone()} />
+        <div class={classes!(
+            "tp__failover-groups__members",
+            props.busy.then_some("tp__failover-groups__members--busy"),
+            reorder.dragging.is_some().then_some("tp__failover-groups__members--dragging"),
+        )}>
+            <Table::<MemberRow> definition={(*definition).clone()} row_reorder={row_reorder} />
         </div>
     }
 }
+
+#[cfg(test)]
+#[path = "member_table.test.rs"]
+mod tests;

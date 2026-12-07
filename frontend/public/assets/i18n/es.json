@@ -1237,6 +1237,7 @@
   },
   "LABEL": {
     "EXPAND_COLLAPSE": "Expandir o contraer",
+    "CATEGORY_FILTER": "Lista blanca / lista negra",
     "CATEGORY_ORDER": "Orden de categorías (Xtream)",
     "CATEGORY_ORDER_HINT": "Se aplica a las listas de categorías Xtream. Los reproductores que ordenan por estas listas muestran tu orden; las listas M3U mantienen el orden del proveedor.",
     "CATEGORY_ORDER_PROVIDER": "Orden del proveedor",

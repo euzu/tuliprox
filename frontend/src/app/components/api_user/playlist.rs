@@ -4,7 +4,7 @@ use crate::{
             category_order::CategoryOrderEditor,
             target_playlist::{BouquetSelection, UserTargetPlaylist},
         },
-        Panel, RadioButtonGroup, TextButton,
+        Panel, RadioButtonGroup, TabItem, TabSet, TextButton,
     },
     hooks::use_service_context,
     i18n::use_translation,
@@ -30,6 +30,8 @@ use yew::prelude::*;
 
 const XTREAM: &str = "xtream";
 const M3U: &str = "m3u";
+const TAB_FILTER: &str = "filter";
+const TAB_ORDER: &str = "order";
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum ApiUserPlaylistPage {
@@ -246,6 +248,61 @@ pub fn ApiUserPlaylist() -> Html {
     };
 
     let active_page = active_tab.intern();
+    let filter_tab = html! {
+        <div class="tp__api-user-playlist__content">
+            <div class="tp__api-user-playlist__content-toolbar">
+                <RadioButtonGroup options={playlist_types.clone()}
+                    selected={Rc::new(vec![(*active_tab).to_string()])}
+                    on_select={handle_tab_select} />
+            </div>
+            <div class="tp__api-user-playlist__content-panels">
+                <Panel value={ApiUserPlaylistPage::Xtream.intern()} active={active_page.clone()}>
+                    <UserTargetPlaylist
+                        categories={categories.as_ref().and_then(|c| c.xtream.clone())}
+                        bouquet={bouquets.as_ref().and_then(|b| b.xtream.clone())}
+                        mode={bouquets.as_ref().map(|b| b.xtream_mode).unwrap_or_default()}
+                        on_change={handle_xtream_change}
+                    />
+                </Panel>
+                <Panel value={ApiUserPlaylistPage::M3u.intern()} active={active_page}>
+                    <UserTargetPlaylist
+                        categories={categories.as_ref().and_then(|c| c.m3u.clone())}
+                        bouquet={bouquets.as_ref().and_then(|b| b.m3u.clone())}
+                        mode={bouquets.as_ref().map(|b| b.m3u_mode).unwrap_or_default()}
+                        on_change={handle_m3u_change}
+                    />
+                </Panel>
+            </div>
+        </div>
+    };
+    let order_tab = html! {
+        <div class="tp__api-user-playlist__order">
+            <CategoryOrderEditor
+                categories={categories.as_ref().and_then(|c| c.xtream.clone())}
+                order={bouquets.as_ref().and_then(|b| b.xtream_order.clone())}
+                on_change={handle_order_change}
+            />
+        </div>
+    };
+    let tabs = Rc::new(vec![
+        TabItem {
+            id: TAB_FILTER.to_string(),
+            title: translate.t("LABEL.CATEGORY_FILTER"),
+            icon: "Playlist".to_string(),
+            children: filter_tab,
+            active_class: None,
+            inactive_class: None,
+        },
+        TabItem {
+            id: TAB_ORDER.to_string(),
+            title: translate.t("LABEL.CATEGORY_ORDER"),
+            icon: "DragHandle".to_string(),
+            children: order_tab,
+            active_class: None,
+            inactive_class: None,
+        },
+    ]);
+
     html! {
         <div class="tp__api-user-playlist">
             <div class="tp__api-user-playlist__header tp__list-list__header">
@@ -258,38 +315,7 @@ pub fn ApiUserPlaylist() -> Html {
 
                 </div>
             </div>
-
-            <div class="tp__api-user-playlist__content">
-                <div class="tp__api-user-playlist__content-toolbar">
-                 <RadioButtonGroup options={playlist_types.clone()}
-                                          selected={Rc::new(vec![(*active_tab).to_string()])}
-                                          on_select={handle_tab_select} />
-                </div>
-
-                <div class="tp__api-user-playlist__content-panels">
-                    <Panel value={ApiUserPlaylistPage::Xtream.intern()} active={active_page.clone()}>
-                        <UserTargetPlaylist
-                            categories={categories.as_ref().and_then(|c| c.xtream.clone())}
-                            bouquet={bouquets.as_ref().and_then(|b| b.xtream.clone())}
-                            mode={bouquets.as_ref().map(|b| b.xtream_mode).unwrap_or_default()}
-                            on_change={handle_xtream_change.clone()}
-                            ></UserTargetPlaylist>
-                        <CategoryOrderEditor
-                            categories={categories.as_ref().and_then(|c| c.xtream.clone())}
-                            order={bouquets.as_ref().and_then(|b| b.xtream_order.clone())}
-                            on_change={handle_order_change}
-                        />
-                    </Panel>
-                    <Panel value={ApiUserPlaylistPage::M3u.intern()} active={active_page}>
-                       <UserTargetPlaylist
-                            categories={categories.as_ref().and_then(|c| c.m3u.clone())}
-                            bouquet={bouquets.as_ref().and_then(|b| b.m3u.clone())}
-                            mode={bouquets.as_ref().map(|b| b.m3u_mode).unwrap_or_default()}
-                            on_change={handle_m3u_change.clone()}
-                            ></UserTargetPlaylist>
-                    </Panel>
-                </div>
-            </div>
+            <TabSet tabs={tabs} class="tp__api-user-playlist__tabset" />
         </div>
     }
 }
