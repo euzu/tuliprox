@@ -457,12 +457,15 @@ fn default_provider() -> String { "espn".to_string() }
 pub struct League {
     /// The code the user writes in `leagues` (`nfl`, `eng.1`).
     pub league_code: String,
-    /// Which provider serves this league (`espn`, `openligadb`, `jolpica`).
+    /// Which provider serves this league (`espn`, `openligadb`, `jolpica`, `thesportsdb`).
     #[serde(default = "default_provider")]
     pub provider: String,
-    /// The provider's own path below the sport (`football/nfl`, `soccer/eng.1`).
+    /// The provider's own path below the sport (`football/nfl`, `soccer/eng.1`, `4415`).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub provider_league_id: String,
+    /// The provider's league name when an endpoint queries by name rather than id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_league_name: Option<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub display_name: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -529,5 +532,13 @@ mod tests {
         let other_row: League =
             serde_json::from_str(r#"{"league_code":"ger.3","provider":"openligadb"}"#).expect("row parses");
         assert!(!other_row.is_espn());
+        assert_eq!(other_row.provider_league_name, None);
+
+        let named_row: League = serde_json::from_str(
+            r#"{"league_code":"super-league","provider":"thesportsdb","provider_league_id":"4415","provider_league_name":"English Rugby League Super League"}"#,
+        )
+        .expect("row parses");
+        assert!(!named_row.is_espn());
+        assert_eq!(named_row.provider_league_name.as_deref(), Some("English Rugby League Super League"));
     }
 }

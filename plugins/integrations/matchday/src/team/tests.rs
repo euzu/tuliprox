@@ -413,7 +413,7 @@ fn a_managed_team_adds_its_season_state_to_the_window_rows() {
     let settings = settings("", "{}");
     let entries = [entry];
     let rows = window_rows(&settings, NOW, &entries, &schedules);
-    assert!(rows.contains(&"team:DetroitLions.nfl:persistent:season".to_string()), "{rows:?}");
+    assert!(rows.iter().any(|row| row == "team:DetroitLions.nfl:persistent:season"), "{rows:?}");
 }
 
 #[test]

@@ -177,6 +177,12 @@ pub fn is_team_schedule_fresh(league: &str, team_id: &str) -> bool {
     fresh_header(&team_key(league, team_id)).is_some()
 }
 
+/// When a team's cached schedule was built, expired or not.
+#[must_use]
+pub fn team_schedule_fetched_at(league: &str, team_id: &str) -> Option<i64> {
+    header(&team_key(league, team_id))?.meta.fetched_at
+}
+
 /// A team's cached schedule, or `None` when it is absent, incomplete or past
 /// its TTL. A team guide built from a schedule the refresh task has not
 /// confirmed is not published.

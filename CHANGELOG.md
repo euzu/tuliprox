@@ -251,6 +251,15 @@
   `/api/v1/user/playlist/bouquet` payload has the new fields `xtream_mode` and `m3u_mode` (`whitelist` or
   `blacklist`, default `whitelist`); it answers `500` when a stored bouquet file cannot be read.
 
+- **Matchday English rugby league: Super League and RFL Championship.** Matchday (`plugins/integrations/matchday`)
+  gets a TheSportsDB provider and two leagues, `super-league` and `rfl-championship`. A run fetches one
+  `eventsday.php` request per league and stale window day and keeps its own `thesportsdb:backoff` wait. Team lists
+  come from `search_all_teams.php` merged with the teams of the fetched games, because the free API key caps every
+  list at 10 entries. Capped days (3 events under the free key) and forward team schedules (`team_schedule_days_ahead`,
+  up to 8 rounds per league) are completed via `eventsround.php`. New settings `thesportsdb_api_key` (blank uses the
+  free key `123`; never logged) and `thesportsdb_base_url`. Stream names such as `Betfred Super League: Wigan v St
+  Helens` or `Betfred Championship: Halifax v Barrow` resolve to the new leagues; soccer `Championship` streams do not.
+
 - **TMDB fallback rating source (`imdb_then_tmdb_then_provider`).** Added the `imdb_then_tmdb_then_provider` option to
   `metadata_update.imdb.rating_source` (config, Web UI selector across all locales, and explorer rating origin/detail
   view). It selects the effective rating in the order IMDb (with votes >= `min_votes`), then TMDB `vote_average` stored
@@ -2029,6 +2038,14 @@
 - **Saving the user bouquet no longer clears the bouquet of the other output tab.** The Web UI sent an unrestricted
   bouquet for an Xtream or M3U tab the user had not opened or changed, which removed the stored selection of that tab.
   Save also does nothing until the categories have loaded.
+- **Plugin failover groups keep their channel number.** A failover group whose members share a key set by a plugin or
+  by `@failover_group` now keeps the first non-zero channel number of its members. Before, every group reset the
+  number to 0, so the numbers Matchday assigns never reached the playlist. Automatic and manual groups still get their
+  numbers from the target numbering after sorting.
+- **Matchday feed separation labels the channel names.** With `lifecycle.feed_separation.enabled`, the home and away
+  channels of a game got the same name because `label_style` was never applied. The name now gets the suffix `(<label>)` per
+  `label_style` (`team_name`, `short_name`, `home_away`), unless the name template already uses a feed variable such
+  as `{feed_team}`.
 
 - **Manual redirects now re-select cookies on every hop.** Manual redirect loops in core HTTP downloads, HLS manifest
   fetches, and HLS resource fetches previously kept the entry `Cookie` header unchanged on same-origin redirects and
