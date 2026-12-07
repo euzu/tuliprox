@@ -965,6 +965,16 @@ fn fetch_thesportsdb_round(
     }
 }
 
+/// Day and round answers of this run are recorded in fetch order, so the
+/// recorded copy is the latest observation of each game of `league_key`.
+fn apply_latest_observations(day_events: &mut [Event], days: &TheSportsDbDays, league_key: &str) {
+    for event in day_events {
+        if let Some(latest) = days.observed.get(&(league_key.to_string(), event.id.clone())) {
+            event.clone_from(latest);
+        }
+    }
+}
+
 fn merge_round_day_events(
     day_events: &mut Vec<Event>,
     round_items: &[thesportsdb::parse::ParsedEvent],
@@ -1032,6 +1042,7 @@ fn refresh_thesportsdb_league_days(
                             RoundFetch::Failed => incomplete = true,
                             RoundFetch::Stopped => {
                                 days.failed_leagues.insert(key.clone());
+                                apply_latest_observations(&mut day_events, days, &key);
                                 store_day_cached_with_ttl(
                                     league,
                                     day,
@@ -1053,13 +1064,7 @@ fn refresh_thesportsdb_league_days(
                         }
                     }
                 }
-                // Day and round answers of this run are recorded in fetch order,
-                // so the recorded copy is the latest observation of each game.
-                for event in &mut day_events {
-                    if let Some(latest) = days.observed.get(&(key.clone(), event.id.clone())) {
-                        event.clone_from(latest);
-                    }
-                }
+                apply_latest_observations(&mut day_events, days, &key);
                 let ttl = if incomplete {
                     cache::TTL_TODAY_SECS
                 } else {

@@ -254,7 +254,10 @@ The default free TheSportsDB API key (`123`) caps `eventsday.php` at 3 events
 and lists at 10; Matchday completes capped days and forward team schedules via
 `eventsround.php`, merges `search_all_teams.php` with the home and away teams of
 cached events (deduplicated by team id), and configuring a premium
-`thesportsdb_api_key` avoids the caps. Team stats and records are not available
+`thesportsdb_api_key` avoids the caps. Forward rounds start from a round seen
+in the window or in the stored team schedule, so a team schedule first set up in
+a break week (no game in the window) fills once the next game enters the window.
+Team stats and records are not available
 for OpenLigaDB, Jolpica-F1 or TheSportsDB leagues (the stats step is ESPN only).
 OpenLigaDB is community-maintained, and a league shortcut can change between
 seasons (Frauen-Bundesliga was `fbl1` in 2025 and is `ffb1` in 2026), so the row
