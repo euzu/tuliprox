@@ -524,6 +524,11 @@ The guide uses the selected edition's synopsis and credits when available. It li
 no actors are listed, even if the provider's separate `actors` field has names. Missing details are not filled from
 another edition or from the broadcast listing.
 
+`<date>` gives the film year shown in `get_vod_streams`, not the date of the airing. An edition with `year: 2019`
+and `details.release_date: 2020-01-10` gets `<date>2019</date>`. Without a valid `year`, the guide uses only the
+year from the stored release date. If neither supplies a year, the guide omits `<date>`. To change the year,
+override `release_date` and republish the catalogue; use `release_date: null` to clear it. No EPG refresh is needed.
+
 The programme uses the VOD listing's poster: `logo`, or `logo_small` if `logo` is empty. The `src` on `<icon>`
 reappears as the text of `<image type="poster">` (XMLTV 1.4). If the edition has no usable poster, neither
 appears. A broadcaster's entry keeps its icon without adding catalogue artwork.

@@ -145,6 +145,9 @@ async fn write_catalogue_content<W: AsyncWrite + Unpin>(
         }
         writer.write_event_async(Event::End(BytesEnd::new("credits"))).await?;
     }
+    if let Some(year) = edition.release_year() {
+        write_text_element(writer, "date", &year.to_string(), None).await?;
+    }
     for category in edition.categories() {
         write_text_element(writer, EPG_TAG_CATEGORY, category, None).await?;
     }

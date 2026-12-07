@@ -9,6 +9,7 @@ mod batches;
 mod categories;
 mod ratings;
 mod refresh;
+mod year;
 
 #[derive(Deserialize)]
 struct Guide {
@@ -29,6 +30,7 @@ struct Row {
     title: Vec<String>,
     desc: Option<String>,
     credits: Option<Credits>,
+    date: Option<String>,
     #[serde(rename = "category", default)]
     categories: Vec<Category>,
     icon: Option<Icon>,
@@ -193,6 +195,7 @@ async fn catalog_movie_metadata_selects_one_edition_before_testing_its_title_or_
                     panic!("expected a movie")
                 };
                 first.name = "".into();
+                first.year = Some(1963);
                 first.details = Some(VideoStreamDetailProperties {
                     backdrop_path: Some(vec!["https://8.8.8.8/untitled-wide.jpg".into()]),
                     ..Default::default()
@@ -234,6 +237,7 @@ async fn catalog_movie_metadata_selects_one_edition_before_testing_its_title_or_
                 let expected_icon = (group != Some("Previews")).then_some("https://1.1.1.1/broadcast.jpg");
                 assert_eq!(row.icon.as_ref().map(|icon| icon.src.as_str()), expected_icon);
                 assert!(row.images.is_empty(), "the untitled edition must not supply catalogue artwork");
+                assert!(row.date.is_none(), "the untitled edition must not supply its year");
             }
             assert_eq!(ended.archive.as_deref(), archive);
             assert_eq!(future.archive, None);

@@ -293,7 +293,7 @@
   now serves that image instead of always returning the first. Each match has a `Film` category; `Documentary` comes
   first if the edition lists that genre. `<star-rating>` shows the same score as the VOD listing, including when
   `metadata_update.imdb.replace_rating` is enabled. A five-point score keeps its scale when it is the only one
-  available. Unrated editions omit the element.
+  available. Unrated editions omit the element. `<date>` carries the year shown in `get_vod_streams`, if known.
   The schedule and archive markers still describe the airing. Off by default; does not require `vod_catchup`.
 
 - **TMDB fallback rating source (`imdb_then_tmdb_then_provider`).** Added the `imdb_then_tmdb_then_provider` option to

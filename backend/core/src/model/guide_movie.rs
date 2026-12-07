@@ -23,6 +23,7 @@ pub struct GuideMovieEdition {
     synopsis: Option<Arc<str>>,
     directors: Vec<String>,
     cast: Vec<String>,
+    release_year: Option<u32>,
     categories: MovieCategories,
     star_rating: Option<(String, u8)>,
     poster: Option<XtreamArtwork>,
@@ -94,6 +95,7 @@ impl GuideMovieEdition {
             synopsis,
             directors,
             cast,
+            release_year: video.effective_year(),
             categories,
             star_rating: video.listing_star_rating(replace_rating),
             poster: item.listing_icon(),
@@ -111,6 +113,8 @@ impl GuideMovieEdition {
     pub fn directors(&self) -> &[String] { &self.directors }
 
     pub fn cast(&self) -> &[String] { &self.cast }
+
+    pub fn release_year(&self) -> Option<u32> { self.release_year }
 
     pub fn categories(&self) -> impl Iterator<Item = &str> { self.categories.labels() }
 
