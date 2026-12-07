@@ -342,9 +342,9 @@ pub(super) async fn download_file<E: EventSink>(
                                     let next_item = tokio::select! {
                                         biased;
                                         () = control_notify.notified() => {
+                                            let control = *control_signal.read().await;
                                             if let Some(result) =
-                                                handle_download_control(*control_signal.read().await, &mut buf_writer)
-                                                    .await
+                                                handle_download_control(control, &mut buf_writer).await
                                             {
                                                 return result;
                                             }

@@ -485,7 +485,11 @@ pub fn BouquetEditor(props: &BouquetEditorProps) -> Html {
             let collapse_state = collapse_state.clone();
             html_if!(!c.is_empty(), {
                <Card>
-                  <CollapsePanel title_content={title_content} on_state_change={Callback::from(move |expanded| {
+                  <CollapsePanel title_content={title_content} label={Some(translate.t(match cluster {
+                          XtreamCluster::Live => "LABEL.LIVE",
+                          XtreamCluster::Video => "LABEL.MOVIE",
+                          XtreamCluster::Series => "LABEL.SERIES",
+                      }))} on_state_change={Callback::from(move |expanded| {
                        let mut collapse_map = (*collapse_state).clone();
                        collapse_map.insert(cluster, expanded);
                        collapse_state.set(collapse_map);

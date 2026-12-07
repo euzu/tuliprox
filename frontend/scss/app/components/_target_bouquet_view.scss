@@ -50,7 +50,7 @@
     border: 1px solid var(--warn-color);
     border-radius: var(--border-radius);
     color: var(--text-color);
-    font-size: var(--font-size-s);
+    font-size: var(--font-size-sm);
   }
 
   &__warning-icon {
@@ -67,7 +67,7 @@
     margin: 0 0 var(--gap-small);
     color: var(--text-color);
     opacity: 0.8;
-    font-size: var(--font-size-s);
+    font-size: var(--font-size-sm);
   }
 
   &__mode {
@@ -76,7 +76,7 @@
     align-items: center;
     gap: var(--gap-small);
     color: var(--text-color);
-    font-size: var(--font-size-s);
+    font-size: var(--font-size-sm);
   }
 
   &__origins {
@@ -95,7 +95,7 @@
     border: 1px solid var(--warn-color);
     border-radius: var(--border-radius);
     color: var(--text-color);
-    font-size: var(--font-size-s);
+    font-size: var(--font-size-sm);
   }
 
 }

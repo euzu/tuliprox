@@ -173,6 +173,10 @@ paths:
           `player_features.api_enabled` must be true (Player API access). If neither Web UI nor Player API access
           is permitted, or if the client IP is denied by configured `network_access` rules, the server returns `403 Forbidden`. Global switches (`user_ui_enabled` and `player_api_enabled`)
           are checked per route, not at sign-in.
+        - If the credentials are correct but the account state forbids access, returns `403 Forbidden` with an
+          `ErrorResponse` whose `error` names the reason: `account_expired`, `account_disabled`, `account_banned`,
+          `account_inactive` (status `Pending`) or `account_unavailable` (unresolved plan or invalid filter). Status
+          and `exp_date` are checked only with `user_access_control: true`; a broken plan or filter always refuses.
         - If credentials are invalid or unknown, returns `401 Unauthorized`.
         - If sign-in attempts exceed the rate limit, returns `429 Too Many Requests` with a `Retry-After` header.
         - The token subject is `api:<username>`. Effective permissions are evaluated dynamically from the live
@@ -214,7 +218,8 @@ paths:
         Refreshes an active JWT Bearer token. The caller sends their current token in the `Authorization: Bearer <token>`
         header. Revoked tokens are rejected with `401 Unauthorized`. If neither `ui_enabled` nor effective
         `player_features.api_enabled` is true since issuance, or if the client IP is denied by configured
-        `network_access` rules, returns `403 Forbidden`.
+        `network_access` rules, returns `403 Forbidden`. An account state that forbids access returns `403 Forbidden`
+        with the same `error` reasons as `/auth/token`.
       security:
         - bearerAuth: []
       responses:
@@ -1694,6 +1699,8 @@ paths:
           $ref: '#/components/responses/UnauthorizedError'
         '403':
           $ref: '#/components/responses/ForbiddenError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
     post:
       tags:
         - User Playlist
@@ -4020,12 +4027,74 @@ components:
 
     PlaylistBouquetDto:
       type: object
-      description: User bouquet filter configuration.
+      description: >-
+        User bouquet filter configuration. In whitelist mode only the listed groups are visible (an empty or missing
+        list means unrestricted); in blacklist mode the listed groups are hidden and every other group, including
+        groups the target publishes later, is visible. For `m3u` only `live` is used: the M3U category list
+        holds the groups of all item types.
       properties:
         xtream:
           $ref: '#/components/schemas/PlaylistClusterBouquetDto'
         m3u:
           $ref: '#/components/schemas/PlaylistClusterBouquetDto'
+        xtream_mode:
+          $ref: '#/components/schemas/UserBouquetMode'
+        m3u_mode:
+          $ref: '#/components/schemas/UserBouquetMode'
+        xtream_order:
+          $ref: '#/components/schemas/PlaylistClusterCategoryOrderDto'
+
+    PlaylistClusterCategoryOrderDto:
+      type: object
+      description: >-
+        Per-user order of the Xtream category lists. A missing cluster keeps the provider order. On save, an omitted
+        `xtream_order` keeps the stored order and an empty object removes it.
+      additionalProperties: false
+      properties:
+        live:
+          $ref: '#/components/schemas/UserCategoryOrder'
+        vod:
+          $ref: '#/components/schemas/UserCategoryOrder'
+        series:
+          $ref: '#/components/schemas/UserCategoryOrder'
+
+    UserCategoryOrder:
+      description: >-
+        `asc` (A-Z) and `desc` (Z-A) sort by name ignoring case and include later categories; `custom` lists the
+        categories first in the given order, other categories follow in provider order.
+      oneOf:
+        - type: object
+          required:
+            - mode
+          additionalProperties: false
+          properties:
+            mode:
+              type: string
+              enum:
+                - asc
+                - desc
+        - type: object
+          required:
+            - mode
+            - names
+          additionalProperties: false
+          properties:
+            mode:
+              type: string
+              enum:
+                - custom
+            names:
+              type: array
+              items:
+                type: string
+
+    UserBouquetMode:
+      type: string
+      description: Whether the listed groups are shown (`whitelist`) or hidden (`blacklist`).
+      enum:
+        - whitelist
+        - blacklist
+      default: whitelist
 
     XtreamCluster:
       type: string

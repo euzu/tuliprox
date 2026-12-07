@@ -27,6 +27,23 @@
     }
   }
 
+  &__tabset {
+    flex: 1 1 auto;
+    min-height: 0;
+
+    .tp__tab-set__body {
+      padding-top: var(--padding-default);
+    }
+  }
+
+  // The order list is longer than the panel; the whole tab scrolls.
+  &__order {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow: auto;
+    box-sizing: border-box;
+  }
+
   &__content {
     display: flex;
     flex-flow: column;
@@ -52,6 +69,16 @@
       overflow: hidden;
     }
   }
+}
+
+.tp__api-user-target-playlist-mode {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--gap-small);
+  margin-bottom: var(--gap-small);
+  color: var(--text-color);
+  font-size: var(--font-size-sm);
 }
 
 .tp__api-user-target-playlist {
@@ -215,4 +242,84 @@
     }
   }
 
+}
+.tp__api-user-category-order {
+  display: flex;
+  flex-direction: column;
+  gap: var(--gap-small);
+  margin-top: var(--gap-default);
+
+  &__hint {
+    margin: 0;
+    color: var(--modest-text-color);
+    font-size: var(--font-size-sm);
+  }
+
+  &__header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--gap-small);
+  }
+
+  &__list {
+    display: flex;
+    flex-direction: column;
+    touch-action: pan-y;
+
+    &--dragging,
+    &--dragging * {
+      cursor: grabbing;
+    }
+  }
+
+  &__row {
+    display: flex;
+    align-items: center;
+    gap: var(--gap-small);
+    padding: var(--gap-micro) var(--gap-small);
+    border-block-start: 1px solid var(--border-color);
+    color: var(--text-color);
+
+    &--moving {
+      position: relative;
+      z-index: 1;
+      border-block-start-color: var(--input-focus-border-color);
+      background: var(--card-background-color);
+      box-shadow: var(--popup-shadow);
+    }
+  }
+
+  &__name {
+    flex: 1;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  &__handle {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    padding: 0;
+    color: var(--icon-button-color);
+    fill: var(--icon-button-color);
+    touch-action: none;
+    cursor: grab;
+
+    &:hover,
+    &:focus {
+      color: var(--icon-button-hover-color);
+      fill: var(--icon-button-hover-color);
+    }
+
+    &:active {
+      cursor: grabbing;
+    }
+
+    * {
+      cursor: inherit;
+    }
+  }
 }

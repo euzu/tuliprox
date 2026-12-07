@@ -905,10 +905,16 @@ curl -s "$BASE_URL/api/v1/user/playlist/bouquet" -H "Authorization: Bearer $TOKE
 {
   "xtream": {
     "live": ["Sports"],
-    "vod": [],
+    "vod": null,
     "series": null
   },
-  "m3u": null
+  "m3u": null,
+  "xtream_mode": "whitelist",
+  "m3u_mode": "whitelist",
+  "xtream_order": {
+    "live": { "mode": "custom", "names": ["Sports", "News"] },
+    "vod": { "mode": "asc" }
+  }
 }
 ```
 
@@ -916,13 +922,23 @@ curl -s "$BASE_URL/api/v1/user/playlist/bouquet" -H "Authorization: Bearer $TOKE
 curl -s -X POST "$BASE_URL/api/v1/user/playlist/bouquet" \
     -H "Authorization: Bearer $TOKEN" \
     -H "Content-Type: application/json" \
-    -d '{"xtream":{"live":["Sports"],"vod":[],"series":null},"m3u":null}'
+    -d '{"xtream":{"live":["Sports"]},"m3u":null,"xtream_mode":"whitelist"}'
 ```
 
 The request body accepts optional `xtream` and `m3u` objects, each with optional `live`, `vod`, and `series`
-string arrays. An omitted or `null` cluster means unrestricted; an empty array for one cluster excludes that cluster
-while another cluster has a selection. The route answers `200` on success, `403` when the user or target is not
-resolvable or the user is denied, and `500` when the bouquet cannot be written. A GET that cannot resolve the user
+string arrays, and `xtream_mode` / `m3u_mode` (`whitelist`, the default, or `blacklist`). In whitelist mode an
+omitted, `null`, or empty cluster list leaves that cluster unrestricted, also when another cluster has a selection.
+In blacklist mode the listed groups are hidden and every other group, also one the target publishes later, is shown.
+For `m3u` only `live` is used: it holds the groups of all item types.
+
+`xtream_order` sets the order of the Xtream category lists per cluster: `{"mode":"asc"}` (A-Z),
+`{"mode":"desc"}` (Z-A), or `{"mode":"custom","names":[...]}` (listed categories first, other categories after them
+in provider order). A missing cluster keeps the provider order. On POST an omitted `xtream_order` keeps the stored
+order and `{}` removes it. Only clients that order by `get_live_categories`, `get_vod_categories`, and
+`get_series_categories` follow it; M3U playlists and stream lists keep the provider order.
+
+The route answers `200` on success, `403` when the user or target is not resolvable or the user is denied, and `500`
+when the bouquet cannot be written. A GET answers `500` when a stored bouquet or order file cannot be read. A GET that cannot resolve the user
 answers `200 {}`; do not treat that as an empty but valid bouquet.
 
 Bouquets only personalize category listings. They are **not** an access-control boundary: a direct stream URL outside

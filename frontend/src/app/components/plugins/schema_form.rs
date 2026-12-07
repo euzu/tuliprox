@@ -2569,7 +2569,7 @@ fn ObjectListField(props: &ObjectListFieldProps) -> Html {
                         };
                         html! {
                             <div key={row_id} class="tp__schema-form__object-list-item">
-                                <CollapsePanel expanded={true} title_content={Some(header)}>
+                                <CollapsePanel expanded={true} label={Some(summary.clone())} title_content={Some(header)}>
                                     { item_body }
                                 </CollapsePanel>
                             </div>

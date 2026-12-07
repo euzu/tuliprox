@@ -1236,6 +1236,15 @@
     "FAILOVER_GROUPS_TARGET": "يفعّل مجموعات القنوات لهذا الهدف. الإعدادات المتروكة على \"عام\" تستخدم الإعدادات > مجموعات القنوات."
   },
   "LABEL": {
+    "EXPAND_COLLAPSE": "توسيع أو طي",
+    "CATEGORY_FILTER": "القائمة البيضاء / القائمة السوداء",
+    "CATEGORY_ORDER": "ترتيب الفئات (Xtream)",
+    "CATEGORY_ORDER_HINT": "ينطبق على قوائم فئات Xtream. المشغلات التي ترتب حسب هذه القوائم تعرض ترتيبك؛ وتحتفظ قوائم M3U بترتيب المزود.",
+    "CATEGORY_ORDER_PROVIDER": "ترتيب المزود",
+    "CATEGORY_ORDER_ASC": "أ-ي",
+    "CATEGORY_ORDER_DESC": "ي-أ",
+    "CATEGORY_ORDER_CUSTOM": "مخصص",
+    "CATEGORY_ORDER_DRAG": "اسحب لإعادة الترتيب",
     "HLS_STARTUP_LIMITS": "حدود البدء السريع",
     "HLS_PROGRESSIVE_SEGMENTS": "الحد الأقصى للمقاطع التدريجية",
     "HLS_PROGRESSIVE_BYTES_PER_SEGMENT": "ذاكرة المخزن المؤقت لكل مقطع",
@@ -2847,7 +2856,12 @@
     },
     "LOGIN": {
       "MESSAGE": "أدخل بيانات اعتمادك",
-      "FAILED": "فشل تسجيل الدخول"
+      "FAILED": "فشل تسجيل الدخول",
+      "ACCOUNT_EXPIRED": "انتهت صلاحية حسابك",
+      "ACCOUNT_DISABLED": "حسابك معطل",
+      "ACCOUNT_BANNED": "حسابك محظور",
+      "ACCOUNT_INACTIVE": "حسابك غير نشط بعد",
+      "ACCOUNT_UNAVAILABLE": "حسابك غير متاح حاليًا، تواصل مع المسؤول"
     },
     "MAINTENANCE": {
       "LOAD_FAILED": "تعذر تحميل حالة الصيانة",
@@ -3141,7 +3155,8 @@
       "SUCCESS": "تم تحديث تقييمات IMDb بنجاح ({rows} صفًا)"
     },
     "USER_BOUQUET": {
-      "FAIL": "فشل تنزيل باقات المستخدم!"
+      "FAIL": "فشل تنزيل باقات المستخدم!",
+      "WHITELIST_HIDES_CLUSTER": "لا يمكن للقائمة البيضاء إخفاء جميع مجموعات الفئة. في كل فئة تكون فيها جميع المجموعات مخفية، ألغِ تحديد مجموعة واحدة على الأقل، ثم انتقل إلى القائمة البيضاء."
     },
     "FAILOVER_GROUPS_APPLY_BUSY": "هناك تحديث للقائمة في قائمة الانتظار لهذا الهدف بالفعل.",
     "FAILOVER_GROUPS_APPLY_HINT": "يبدأ «تطبيق» تحديثًا للقائمة، ويُراعى فيه مخزن الإدخال المؤقت.",

@@ -1244,6 +1244,15 @@
     "FAILOVER_GROUPS_TARGET": "Active les groupes de basculement pour cette cible. Les paramètres laissés sur \"Global\" utilisent Paramètres > Groupes de basculement."
   },
   "LABEL": {
+    "EXPAND_COLLAPSE": "Déplier ou replier",
+    "CATEGORY_FILTER": "Liste blanche / liste noire",
+    "CATEGORY_ORDER": "Ordre des catégories (Xtream)",
+    "CATEGORY_ORDER_HINT": "S'applique aux listes de catégories Xtream. Les lecteurs qui trient selon ces listes affichent votre ordre ; les listes M3U gardent l'ordre du fournisseur.",
+    "CATEGORY_ORDER_PROVIDER": "Ordre du fournisseur",
+    "CATEGORY_ORDER_ASC": "A-Z",
+    "CATEGORY_ORDER_DESC": "Z-A",
+    "CATEGORY_ORDER_CUSTOM": "Personnalisé",
+    "CATEGORY_ORDER_DRAG": "Glisser pour réordonner",
     "MANAGED_CHANNELS": "Chaînes gérées",
     "PLUGIN_REFERENCE_INPUT_MANAGED": "Chaînes gérées de l'entrée",
     "PLUGIN_REFERENCE_TARGET_MANAGED": "Chaînes gérées de la cible",
@@ -2855,7 +2864,12 @@
     },
     "LOGIN": {
       "MESSAGE": "Saisissez vos identifiants",
-      "FAILED": "Échec de la connexion"
+      "FAILED": "Échec de la connexion",
+      "ACCOUNT_EXPIRED": "Votre compte a expiré",
+      "ACCOUNT_DISABLED": "Votre compte est désactivé",
+      "ACCOUNT_BANNED": "Votre compte est banni",
+      "ACCOUNT_INACTIVE": "Votre compte n'est pas encore actif",
+      "ACCOUNT_UNAVAILABLE": "Votre compte est actuellement indisponible, contactez l'administrateur"
     },
     "MAINTENANCE": {
       "LOAD_FAILED": "Impossible de charger l'état de maintenance",
@@ -3149,7 +3163,8 @@
       "SUCCESS": "Notes IMDb mises à jour avec succès ({rows} lignes)"
     },
     "USER_BOUQUET": {
-      "FAIL": "Échec du téléchargement des bouquets utilisateur !"
+      "FAIL": "Échec du téléchargement des bouquets utilisateur !",
+      "WHITELIST_HIDES_CLUSTER": "Une liste blanche ne peut pas masquer tous les groupes d'une catégorie. Dans chaque catégorie où tous les groupes sont masqués, décochez au moins un groupe, puis passez en liste blanche."
     },
     "FAILOVER_GROUPS_APPLY_BUSY": "Une mise à jour de playlist est déjà en file d'attente pour cette cible.",
     "FAILOVER_GROUPS_APPLY_HINT": "Appliquer démarre une mise à jour de playlist ; le cache d'entrée est respecté.",

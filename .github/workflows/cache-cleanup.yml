@@ -1,7 +1,11 @@
 name: Cleanup PR caches
 
+# pull_request_target is restricted on public repositories, so a closed pull
+# request from this repository cleans up at once through pull_request. Fork
+# pull requests get a read-only token there; the scheduled sweep removes
+# their caches.
 on:
-  pull_request_target:
+  pull_request:
     types: [closed]
   schedule:
     - cron: '23 3 * * *'
@@ -18,10 +22,11 @@ concurrency:
 jobs:
   cleanup:
     name: Delete caches of closed pull requests
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      # No checkout: this privileged workflow only uses GitHub API metadata.
+      # No checkout: this workflow only uses GitHub API metadata.
       - name: Delete PR caches
         shell: bash
         env:
@@ -47,7 +52,7 @@ jobs:
             done
           }
 
-          if [ "$EVENT_NAME" = "pull_request_target" ]; then
+          if [ "$EVENT_NAME" = "pull_request" ]; then
             delete_caches "refs/pull/$PR_NUMBER/merge"
           else
             # Fetch every page before deleting to keep pagination stable.

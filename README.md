@@ -346,7 +346,8 @@ Expose one Tuliprox instance to multiple users without giving everyone identical
 - Advertise different LAN/public server profiles per user
 - Choose reverse-proxy or redirect behavior per account
 - Restrict Live, VOD, and Series independently through per-user output clusters
-- Select allowed categories/bouquets
+- Select allowed categories/bouquets as whitelist or blacklist, and order the Xtream categories per user (provider
+  order, A-Z, Z-A, or custom drag & drop)
 - Configure normal and soft connection limits
 - Configure connection priority and soft priority
 - Reusable **plans** for capability tiers, cluster access, connection limits, and enforced filters

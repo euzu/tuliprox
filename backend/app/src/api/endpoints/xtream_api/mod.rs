@@ -45,9 +45,9 @@ use crate::{
         ProxyUserCredentials,
     },
     repository::{
-        get_target_id_mapping, get_target_id_mapping_file, get_target_storage_path, user_get_xtream_bouquet_names,
-        xtream_get_item_for_stream_id, xtream_load_rewrite_playlist, xtream_read_playlist_categories, BPlusTreeQuery,
-        GroupMember, VirtualIdRecord,
+        get_target_id_mapping, get_target_id_mapping_file, get_target_storage_path, user_get_bouquet_filter,
+        user_get_category_order, xtream_get_item_for_stream_id, xtream_load_rewrite_playlist,
+        xtream_read_playlist_categories, BPlusTreeQuery, GroupMember, VirtualIdRecord,
     },
     utils::{
         apply_timeshift, debug_if_enabled, file_exists_async, parse_timeshift, prepare_xtream_resource_hosts, request,
@@ -2007,17 +2007,18 @@ async fn xtream_player_api_handle_content_action(
     let (mut categories, provider_owns_recording_category) =
         match xtream_read_playlist_categories(&app_state.app_config, target_name, cluster).await {
             Ok(content) => {
-                let bouquet_names = user_get_xtream_bouquet_names(&config, &user.username, cluster).await;
+                let bouquet_filter =
+                    user_get_bouquet_filter(&app_state.app_config, &user.username, TargetType::Xtream, cluster).await;
                 let requested_category_id = category_id.filter(|&cid| cid > 0);
                 match serde_json::from_str::<Vec<XtreamCategoryEntry>>(&content) {
                     Ok(mut categories) => {
                         let provider_owns_recording_category = provider_publishes_reserved_vod_category(&categories);
-                        if requested_category_id.is_some() || bouquet_names.is_some() {
+                        if requested_category_id.is_some() || bouquet_filter.is_some() {
                             categories.retain(|category| {
                                 requested_category_id.is_none_or(|cid| category.category_id.parse::<u32>() == Ok(cid))
-                                    && bouquet_names
+                                    && bouquet_filter
                                         .as_ref()
-                                        .is_none_or(|names| names.contains(category.category_name.as_str()))
+                                        .is_none_or(|filter| filter.allows(&category.category_name))
                             });
                         }
                         if check_streams && !categories.is_empty() {
@@ -2055,8 +2056,14 @@ async fn xtream_player_api_handle_content_action(
             }
         };
 
-    // Appended after the filters: the recording category is reserved for the
-    // synthetic entries, and a provider category carrying the same id wins.
+    if categories.len() > 1 {
+        if let Some(order) = user_get_category_order(&app_state.app_config, &user.username, cluster).await {
+            order.sort_by_name(&mut categories, |category| category.category_name.as_str());
+        }
+    }
+
+    // Appended after the filters and the user order: the recording category is reserved
+    // for the synthetic entries, and a provider category carrying the same id wins.
     if cluster == XtreamCluster::Video
         && !provider_owns_recording_category
         && recording_vod_applies(app_state, user, target)

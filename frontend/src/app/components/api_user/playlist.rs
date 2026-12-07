@@ -1,7 +1,10 @@
 use crate::{
     app::components::{
-        api_user::target_playlist::{BouquetSelection, UserTargetPlaylist},
-        Panel, RadioButtonGroup, TextButton,
+        api_user::{
+            category_order::CategoryOrderEditor,
+            target_playlist::{BouquetSelection, UserTargetPlaylist},
+        },
+        Panel, RadioButtonGroup, TabItem, TabSet, TextButton,
     },
     hooks::use_service_context,
     i18n::use_translation,
@@ -9,7 +12,10 @@ use crate::{
 };
 use shared::{
     error::TuliproxError,
-    model::{PlaylistBouquetDto, PlaylistCategoriesDto, PlaylistClusterBouquetDto, PlaylistClusterCategoriesDto},
+    model::{
+        PlaylistBouquetDto, PlaylistCategoriesDto, PlaylistClusterBouquetDto, PlaylistClusterCategoriesDto,
+        PlaylistClusterCategoryOrderDto, TargetBouquetMode,
+    },
     utils::Internable,
 };
 use std::{
@@ -24,6 +30,8 @@ use yew::prelude::*;
 
 const XTREAM: &str = "xtream";
 const M3U: &str = "m3u";
+const TAB_FILTER: &str = "filter";
+const TAB_ORDER: &str = "order";
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum ApiUserPlaylistPage {
@@ -81,25 +89,38 @@ fn selected_categories_or_none(map: &HashMap<String, bool>, available: Option<&V
     }
 }
 
+type PageSelection = (TargetBouquetMode, Rc<RefCell<BouquetSelection>>);
+
+/// The stored bouquet of one page. A whitelist without a restriction is `None`; a blacklist
+/// keeps its (possibly empty) exclusions so that the mode is retained.
 fn to_playlist_cluster(
     categories: Option<&PlaylistClusterCategoriesDto>,
-    bouquet: Option<&Rc<RefCell<BouquetSelection>>>,
-) -> Option<PlaylistClusterBouquetDto> {
-    if let Some(bouq) = bouquet {
-        let selections = bouq.borrow();
-        let live = selected_categories_or_none(&selections.live, categories.and_then(|value| value.live.as_ref()));
-        let vod = selected_categories_or_none(&selections.vod, categories.and_then(|value| value.vod.as_ref()));
-        let series =
-            selected_categories_or_none(&selections.series, categories.and_then(|value| value.series.as_ref()));
+    bouquet: Option<&PageSelection>,
+) -> (TargetBouquetMode, Option<PlaylistClusterBouquetDto>) {
+    let Some((mode, bouq)) = bouquet else {
+        return (TargetBouquetMode::Whitelist, None);
+    };
+    if *mode == TargetBouquetMode::Blacklist {
+        let groups =
+            bouq.borrow().to_target_dto(&categories.cloned().unwrap_or_default(), TargetBouquetMode::Blacklist);
+        return (TargetBouquetMode::Blacklist, Some(groups));
+    }
+    (TargetBouquetMode::Whitelist, to_whitelist_cluster(categories, &bouq.borrow()))
+}
 
-        // if all three are None, return None
-        if live.is_none() && vod.is_none() && series.is_none() {
-            None
-        } else {
-            Some(PlaylistClusterBouquetDto { live, vod, series })
-        }
-    } else {
+fn to_whitelist_cluster(
+    categories: Option<&PlaylistClusterCategoriesDto>,
+    selections: &BouquetSelection,
+) -> Option<PlaylistClusterBouquetDto> {
+    let live = selected_categories_or_none(&selections.live, categories.and_then(|value| value.live.as_ref()));
+    let vod = selected_categories_or_none(&selections.vod, categories.and_then(|value| value.vod.as_ref()));
+    let series = selected_categories_or_none(&selections.series, categories.and_then(|value| value.series.as_ref()));
+
+    // if all three are None, return None
+    if live.is_none() && vod.is_none() && series.is_none() {
         None
+    } else {
+        Some(PlaylistClusterBouquetDto { live, vod, series })
     }
 }
 
@@ -115,7 +136,9 @@ pub fn ApiUserPlaylist() -> Html {
     });
 
     // Selection reference
-    let selections = use_mut_ref(HashMap::<ApiUserPlaylistPage, Rc<RefCell<BouquetSelection>>>::new);
+    let selections = use_mut_ref(HashMap::<ApiUserPlaylistPage, PageSelection>::new);
+    // Only a changed order is sent; `None` keeps the stored order.
+    let category_order = use_mut_ref(|| None::<PlaylistClusterCategoryOrderDto>);
 
     let handle_tab_select = {
         let active_tab_clone = active_tab.clone();
@@ -164,12 +187,19 @@ pub fn ApiUserPlaylist() -> Html {
     // ----- Save handler -----
     let on_save = {
         let selections = selections.clone();
+        let category_order = category_order.clone();
         let services = service_ctx.clone();
         let translate = translate.clone();
         let categories = categories.clone();
 
         Callback::from(move |_| {
+            // Without loaded categories the editor holds no selection; saving would clear the
+            // stored bouquets.
+            if categories.is_none() {
+                return;
+            }
             let selections = selections.clone();
+            let xtream_order = category_order.borrow().clone();
             let services = services.clone();
             let translate = translate.clone();
             let xtream_categories = categories.as_ref().and_then(|plc| plc.xtream.clone());
@@ -179,13 +209,11 @@ pub fn ApiUserPlaylist() -> Html {
                 services.event.broadcast(EventMessage::Busy(BusyStatus::Show));
                 let result = {
                     let selects = selections.borrow();
-                    PlaylistBouquetDto {
-                        xtream: to_playlist_cluster(
-                            xtream_categories.as_ref(),
-                            selects.get(&ApiUserPlaylistPage::Xtream),
-                        ),
-                        m3u: to_playlist_cluster(m3u_categories.as_ref(), selects.get(&ApiUserPlaylistPage::M3u)),
-                    }
+                    let (xtream_mode, xtream) =
+                        to_playlist_cluster(xtream_categories.as_ref(), selects.get(&ApiUserPlaylistPage::Xtream));
+                    let (m3u_mode, m3u) =
+                        to_playlist_cluster(m3u_categories.as_ref(), selects.get(&ApiUserPlaylistPage::M3u));
+                    PlaylistBouquetDto { xtream, m3u, xtream_mode, m3u_mode, xtream_order }
                 };
 
                 match services.user_api.save_playlist_bouquet(&result).await {
@@ -200,19 +228,81 @@ pub fn ApiUserPlaylist() -> Html {
 
     let handle_m3u_change = {
         let selections = selections.clone();
-        Callback::from(move |selection: Rc<RefCell<BouquetSelection>>| {
+        Callback::from(move |selection: PageSelection| {
             selections.borrow_mut().insert(ApiUserPlaylistPage::M3u, selection);
+        })
+    };
+
+    let handle_order_change = {
+        let category_order = category_order.clone();
+        Callback::from(move |order: PlaylistClusterCategoryOrderDto| {
+            *category_order.borrow_mut() = Some(order);
         })
     };
 
     let handle_xtream_change = {
         let selections = selections.clone();
-        Callback::from(move |selection: Rc<RefCell<BouquetSelection>>| {
+        Callback::from(move |selection: PageSelection| {
             selections.borrow_mut().insert(ApiUserPlaylistPage::Xtream, selection);
         })
     };
 
     let active_page = active_tab.intern();
+    let filter_tab = html! {
+        <div class="tp__api-user-playlist__content">
+            <div class="tp__api-user-playlist__content-toolbar">
+                <RadioButtonGroup options={playlist_types.clone()}
+                    selected={Rc::new(vec![(*active_tab).to_string()])}
+                    on_select={handle_tab_select} />
+            </div>
+            <div class="tp__api-user-playlist__content-panels">
+                <Panel value={ApiUserPlaylistPage::Xtream.intern()} active={active_page.clone()}>
+                    <UserTargetPlaylist
+                        categories={categories.as_ref().and_then(|c| c.xtream.clone())}
+                        bouquet={bouquets.as_ref().and_then(|b| b.xtream.clone())}
+                        mode={bouquets.as_ref().map(|b| b.xtream_mode).unwrap_or_default()}
+                        on_change={handle_xtream_change}
+                    />
+                </Panel>
+                <Panel value={ApiUserPlaylistPage::M3u.intern()} active={active_page}>
+                    <UserTargetPlaylist
+                        categories={categories.as_ref().and_then(|c| c.m3u.clone())}
+                        bouquet={bouquets.as_ref().and_then(|b| b.m3u.clone())}
+                        mode={bouquets.as_ref().map(|b| b.m3u_mode).unwrap_or_default()}
+                        on_change={handle_m3u_change}
+                    />
+                </Panel>
+            </div>
+        </div>
+    };
+    let order_tab = html! {
+        <div class="tp__api-user-playlist__order">
+            <CategoryOrderEditor
+                categories={categories.as_ref().and_then(|c| c.xtream.clone())}
+                order={bouquets.as_ref().and_then(|b| b.xtream_order.clone())}
+                on_change={handle_order_change}
+            />
+        </div>
+    };
+    let tabs = Rc::new(vec![
+        TabItem {
+            id: TAB_FILTER.to_string(),
+            title: translate.t("LABEL.CATEGORY_FILTER"),
+            icon: "Playlist".to_string(),
+            children: filter_tab,
+            active_class: None,
+            inactive_class: None,
+        },
+        TabItem {
+            id: TAB_ORDER.to_string(),
+            title: translate.t("LABEL.CATEGORY_ORDER"),
+            icon: "DragHandle".to_string(),
+            children: order_tab,
+            active_class: None,
+            inactive_class: None,
+        },
+    ]);
+
     html! {
         <div class="tp__api-user-playlist">
             <div class="tp__api-user-playlist__header tp__list-list__header">
@@ -225,31 +315,7 @@ pub fn ApiUserPlaylist() -> Html {
 
                 </div>
             </div>
-
-            <div class="tp__api-user-playlist__content">
-                <div class="tp__api-user-playlist__content-toolbar">
-                 <RadioButtonGroup options={playlist_types.clone()}
-                                          selected={Rc::new(vec![(*active_tab).to_string()])}
-                                          on_select={handle_tab_select} />
-                </div>
-
-                <div class="tp__api-user-playlist__content-panels">
-                    <Panel value={ApiUserPlaylistPage::Xtream.intern()} active={active_page.clone()}>
-                        <UserTargetPlaylist
-                            categories={categories.as_ref().and_then(|c| c.xtream.clone())}
-                            bouquet={bouquets.as_ref().and_then(|b| b.xtream.clone())}
-                            on_change={handle_xtream_change.clone()}
-                            ></UserTargetPlaylist>
-                    </Panel>
-                    <Panel value={ApiUserPlaylistPage::M3u.intern()} active={active_page}>
-                       <UserTargetPlaylist
-                            categories={categories.as_ref().and_then(|c| c.m3u.clone())}
-                            bouquet={bouquets.as_ref().and_then(|b| b.m3u.clone())}
-                            on_change={handle_m3u_change.clone()}
-                            ></UserTargetPlaylist>
-                    </Panel>
-                </div>
-            </div>
+            <TabSet tabs={tabs} class="tp__api-user-playlist__tabset" />
         </div>
     }
 }

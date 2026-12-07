@@ -27,6 +27,20 @@ pub struct TableDefinition<T: PartialEq + Clone + 'static> {
     pub on_sort: Callback<Option<(usize, SortOrder)>, ()>,
 }
 
+/// Configuration that enables pointer and keyboard row reordering on [`Table`].
+#[derive(Clone, PartialEq)]
+pub struct TableRowReorder {
+    /// Row identifier attribute placed on every item `<tr>`.
+    pub row_attr: &'static str,
+    /// Node ref attached to `<tbody>` for row midpoint queries and pointer capture.
+    pub list_ref: NodeRef,
+    /// Key (as produced by `row_key`) of the row currently being dragged, if any.
+    pub dragging_key: Option<String>,
+    pub on_pointer_move: Callback<PointerEvent>,
+    pub on_pointer_up: Callback<PointerEvent>,
+    pub on_pointer_cancel: Callback<PointerEvent>,
+}
+
 #[derive(Properties, Clone, PartialEq)]
 pub struct TableProps<T: PartialEq + Clone + 'static> {
     pub definition: Rc<TableDefinition<T>>,
@@ -36,17 +50,21 @@ pub struct TableProps<T: PartialEq + Clone + 'static> {
     /// Row key (as produced by `row_key`) of the row to highlight as selected.
     #[prop_or_default]
     pub selected_row_key: Option<AttrValue>,
+    /// Enables pointer and keyboard row reordering on `<tbody>` when provided.
+    #[prop_or_default]
+    pub row_reorder: Option<TableRowReorder>,
 }
 
 /// Row interaction options of a [`Table`]; empty for read-only tables.
 struct RowInteraction<'a, T> {
     on_click: Option<&'a Callback<Rc<T>>>,
     selected_key: Option<&'a AttrValue>,
+    row_reorder: Option<&'a TableRowReorder>,
 }
 
 #[cfg(test)]
 impl<T> RowInteraction<'_, T> {
-    const NONE: Self = Self { on_click: None, selected_key: None };
+    const NONE: Self = Self { on_click: None, selected_key: None, row_reorder: None };
 }
 
 fn has_table_items<T: PartialEq + Clone + 'static>(items: &Option<Rc<Vec<Rc<T>>>>) -> bool {
@@ -108,7 +126,11 @@ pub fn Table<T: PartialEq + Clone + 'static>(props: &TableProps<T>) -> Html {
             *sort_state,
             on_header_click,
             translate.t("LABEL.NO_CONTENT"),
-            &RowInteraction { on_click: props.on_row_click.as_ref(), selected_key: props.selected_row_key.as_ref() },
+            &RowInteraction {
+                on_click: props.on_row_click.as_ref(),
+                selected_key: props.selected_row_key.as_ref(),
+                row_reorder: props.row_reorder.as_ref(),
+            },
         )}
     </TableShell></div> }
 }
@@ -122,6 +144,66 @@ fn table_markup<T: PartialEq + Clone + 'static>(
     rows: &RowInteraction<'_, T>,
 ) -> Html {
     let TableDefinition { items, render_header_cell, render_data_cell, columns, row_key, .. } = definition;
+    let tbody_content = if has_table_items(items) {
+        html! {
+            <>
+            {
+              for items.as_ref().into_iter().flat_map(|list| list.iter().enumerate()).map(|(row_index, item)| {
+                  let key = row_key.emit((row_index, Rc::clone(item)));
+                  let selected = rows.selected_key.is_some_and(|selected| *selected == key);
+                  let moving = rows.row_reorder.is_some_and(|reorder| reorder.dragging_key.as_deref() == Some(key.as_str()));
+                  let onclick = rows.on_click.map(|on_click| {
+                      let on_click = on_click.clone();
+                      let item = Rc::clone(item);
+                      Callback::from(move |_: MouseEvent| on_click.emit(Rc::clone(&item)))
+                  });
+                  let class = classes!(
+                      onclick.is_some().then_some("tp__table__row--clickable"),
+                      selected.then_some("tp__table__row--selected"),
+                      moving.then_some("tp__table__row--moving"),
+                  );
+                  let row = html! {
+                      <tr key={key.as_str()} {class} {onclick}>
+                          {
+                              for visible.iter().copied().map(|col_index| {
+                                  html!{
+                                     <td key={columns[col_index].id.as_str()} data-column-id={columns[col_index].id.clone()}>{render_data_cell.emit((row_index, col_index, Rc::clone(item)))}</td>
+                                  }
+                              })
+                          }
+                      </tr>
+                  };
+                  match (rows.row_reorder, row) {
+                      (Some(reorder), Html::VTag(mut tag)) => {
+                          Rc::make_mut(&mut tag).add_attribute(reorder.row_attr, key);
+                          Html::VTag(tag)
+                      }
+                      (_, row) => row,
+                  }
+              })
+            }
+            </>
+        }
+    } else {
+        html! {
+            <tr><td colspan={visible.len().to_string()}><NoContent text={no_content}/></td></tr>
+        }
+    };
+    let tbody = if let Some(reorder) = rows.row_reorder {
+        html! {
+            <tbody
+                ref={reorder.list_ref.clone()}
+                onpointermove={reorder.on_pointer_move.clone()}
+                onpointerup={reorder.on_pointer_up.clone()}
+                onpointercancel={reorder.on_pointer_cancel.clone()}
+                onlostpointercapture={reorder.on_pointer_cancel.clone()}
+            >
+                { tbody_content }
+            </tbody>
+        }
+    } else {
+        html! { <tbody>{ tbody_content }</tbody> }
+    };
     html! {
         <table class="tp__table__table">
             <thead>
@@ -203,46 +285,7 @@ fn table_markup<T: PartialEq + Clone + 'static>(
                     }
                 </tr>
             </thead>
-            <tbody>
-                {
-                    if has_table_items(items) {
-                      html! {
-                          <>
-                          {
-                            for items.as_ref().into_iter().flat_map(|list| list.iter().enumerate()).map(|(row_index, item)| {
-                                let key = row_key.emit((row_index, Rc::clone(item)));
-                                let selected = rows.selected_key.is_some_and(|selected| *selected == key);
-                                let onclick = rows.on_click.map(|on_click| {
-                                    let on_click = on_click.clone();
-                                    let item = Rc::clone(item);
-                                    Callback::from(move |_: MouseEvent| on_click.emit(Rc::clone(&item)))
-                                });
-                                let class = classes!(
-                                    onclick.is_some().then_some("tp__table__row--clickable"),
-                                    selected.then_some("tp__table__row--selected"),
-                                );
-                                html! {
-                                    <tr key={key.as_str()} {class} {onclick}>
-                                        {
-                                            for visible.iter().copied().map(|col_index| {
-                                                html!{
-                                                   <td key={columns[col_index].id.as_str()} data-column-id={columns[col_index].id.clone()}>{render_data_cell.emit((row_index, col_index, Rc::clone(item)))}</td>
-                                                }
-                                            })
-                                        }
-                                    </tr>
-                                }
-                            })
-                          }
-                          </>
-                      }
-                    } else {
-                       html!{
-                          <tr><td colspan={visible.len().to_string()}><NoContent text={no_content}/></td></tr>
-                        }
-                    }
-                }
-            </tbody>
+            { tbody }
         </table>
     }
 }

@@ -95,6 +95,13 @@
           background-color: var(--menu-item-hover-background-color);
           color: var(--menu-item-hover-color);
         }
+        &.tp__table__row--moving {
+          position: relative;
+          z-index: 1;
+          border-bottom-color: var(--input-focus-border-color);
+          background-color: var(--card-background-color);
+          box-shadow: var(--popup-shadow);
+        }
         &:not(:last-child) {
           border-bottom: 1px solid var(--border-color);
         }

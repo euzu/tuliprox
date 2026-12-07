@@ -7,7 +7,7 @@ use shared::{
     model::{
         permission::{Permission, PermissionSet},
         Claims, ClusterFlags, NetworkAccessDto, PlayerFeaturesDto, PlayerRecordingLevel, ProxyType,
-        ProxyUserCredentialsDto, ProxyUserStatus, RoleSet, TargetUserDto, UserId, XtreamCluster,
+        ProxyUserCredentialsDto, ProxyUserStatus, RoleSet, SignInDenyReason, TargetUserDto, UserId, XtreamCluster,
         CURRENT_PERMISSION_SCHEMA_VERSION,
     },
 };
@@ -23,6 +23,22 @@ pub enum ProxyUserPermissionDenyReason {
     Inactive,
     UnresolvedPlan,
     InvalidFilter,
+}
+
+impl From<&ProxyUserPermissionDenyReason> for SignInDenyReason {
+    fn from(reason: &ProxyUserPermissionDenyReason) -> Self {
+        match reason {
+            ProxyUserPermissionDenyReason::Expired | ProxyUserPermissionDenyReason::ExpiredStatus => {
+                Self::AccountExpired
+            }
+            ProxyUserPermissionDenyReason::Disabled => Self::AccountDisabled,
+            ProxyUserPermissionDenyReason::Banned => Self::AccountBanned,
+            ProxyUserPermissionDenyReason::Inactive => Self::AccountInactive,
+            ProxyUserPermissionDenyReason::UnresolvedPlan | ProxyUserPermissionDenyReason::InvalidFilter => {
+                Self::AccountUnavailable
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -563,6 +579,22 @@ impl TargetUser {
 mod tests {
     use super::*;
     use shared::model::UserPlanDto;
+
+    #[test]
+    fn every_deny_reason_maps_to_a_sign_in_reason() {
+        use super::ProxyUserPermissionDenyReason as Deny;
+        for (deny, expected) in [
+            (Deny::Expired, SignInDenyReason::AccountExpired),
+            (Deny::ExpiredStatus, SignInDenyReason::AccountExpired),
+            (Deny::Disabled, SignInDenyReason::AccountDisabled),
+            (Deny::Banned, SignInDenyReason::AccountBanned),
+            (Deny::Inactive, SignInDenyReason::AccountInactive),
+            (Deny::UnresolvedPlan, SignInDenyReason::AccountUnavailable),
+            (Deny::InvalidFilter, SignInDenyReason::AccountUnavailable),
+        ] {
+            assert_eq!(SignInDenyReason::from(&deny), expected, "{deny:?}");
+        }
+    }
 
     #[test]
     fn user_filter_recompiles_with_changed_templates_and_preserves_raw_dto() {

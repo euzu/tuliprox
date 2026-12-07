@@ -151,6 +151,12 @@ impl AuthService {
                 self.handle_token(&token.token);
                 Ok(token)
             }
+            // Keeps the account state reason (expired, disabled, ...) for the sign-in form.
+            Err(Error::Forbidden(reason)) => {
+                self.reset_auth_state();
+                set_token(None);
+                Err(Error::Forbidden(reason))
+            }
             _ => self.unauthorized(),
         }
     }
