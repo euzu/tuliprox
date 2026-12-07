@@ -580,7 +580,12 @@
       "PENDING_TTL_SECS": "Descarta una tarea en espera que no ha empezado tras este número de segundos. 0 la conserva hasta que se ejecute.",
       "PER_SOURCE_LIMIT": "Cuántas tareas en espera puede tener a la vez una misma fuente (un plugin, un usuario, una programación), para que una fuente muy activa no llene la cola. 0 significa sin límite; el valor no puede superar el tamaño de la cola.",
       "PER_PLUGIN_LIMIT": "Cuántas tareas en espera puede tener a la vez un mismo plugin cuando pone trabajo en cola por sí mismo. 0 significa sin límite propio para plugins; el límite por fuente, si es menor, se sigue aplicando. No debe superar el tamaño de la cola.",
-      "PERSIST_PENDING": "Guarda las tareas en espera en disco para que vuelvan a la cola tras un reinicio. Una actualización de lista cuyas fuentes cambiaron mientras tanto se vuelve a resolver por nombre de destino al empezar; una que fijaba una acción de entrada, un reemplazo de contenido o un ámbito falla en su lugar."
+      "PERSIST_PENDING": "Guarda las tareas en espera en disco para que vuelvan a la cola tras un reinicio. Una actualización de lista cuyas fuentes cambiaron mientras tanto se vuelve a resolver por nombre de destino al empezar; una que fijaba una acción de entrada, un reemplazo de contenido o un ámbito falla en su lugar.",
+      "PERSIST_HISTORY": "Guarda las tareas terminadas en disco, de modo que el historial siga mostrando por qué falló una ejecución nocturna tras un reinicio. Una tarea cargada tras un reinicio ya no se puede volver a encolar con «Reintentar».",
+      "MAX_RUN_SECS": "Marca como excedida y detiene una tarea que lleva tanto tiempo en ejecución; se registra como fallida y no se reintenta. Una tarea que no puede detenerse a mitad (análisis de la biblioteca, descargas de bases de datos) solo se marca y se notifica. 0 deja que una tarea se ejecute el tiempo que necesite.",
+      "RETRY_ATTEMPTS": "Cuántas veces más se vuelve a ejecutar una tarea fallida (0–10). Solo se reintenta un fallo, no una tarea cancelada, parcial o excedida. 0 no reintenta nunca.",
+      "RETRY_BACKOFF_SECS": "Cuánto espera una tarea fallida antes de su primer reintento. Cada reintento posterior espera el doble, como máximo una hora. Solo se usa si los reintentos son más de 0.",
+      "WAIT_ALERT_SECS": "Genera una alerta de tarea cuando una tarea lleva tanto tiempo esperando sin empezar. 0 no alerta nunca."
     },
     "LIBRARY_CONFIG": {
       "ENABLED": "Habilita o deshabilita globalmente la función de biblioteca multimedia local.",
@@ -2837,7 +2842,8 @@
     "PLUGIN_IMPORT_STEP_VALIDATE": "Validar",
     "PLUGIN_IMPORT_STEP_COMPILE": "Compilar",
     "PLUGIN_IMPORT_STEP_INSTALL": "Instalar",
-    "PLUGIN_IMPORT_STEP_RELOAD": "Recargar"
+    "PLUGIN_IMPORT_STEP_RELOAD": "Recargar",
+    "MSG_KIND_JOB_ALERT": "Alerta de tarea"
   },
   "MESSAGES": {
     "CLIPBOARD_NOT_SUPPORTED": "Portapapeles no compatible.\nSu navegador o el contexto actual no permite el acceso al portapapeles.\nUtilice HTTPS o localhost.",
@@ -3454,7 +3460,13 @@
       "SERIAL_LANE_INFO": "Esta cola siempre ejecuta una sola tarea a la vez: todas sus tareas trabajan sobre la misma base de datos, así que «Máx. tareas en paralelo» no tiene efecto aquí.",
       "PLUGIN_TASK_LANE_INFO": "Las tareas de plugins distintas se ejecutan a la vez, hasta «Máx. tareas en paralelo»; una misma tarea nunca se ejecuta dos veces simultáneamente.",
       "PARALLEL_MODE_OFF_INFO": "El modo paralelo (process_parallel en la configuración principal) está desactivado, así que las actualizaciones de listas se ejecutan de una en una y este valor no tiene efecto. Activa el modo paralelo para ejecutar a la vez las actualizaciones de destinos independientes.",
-      "ZERO_VALUES_INFO": "0 desactiva la caducidad de las tareas en espera y el límite por fuente."
+      "ZERO_VALUES_INFO": "0 desactiva la caducidad de las tareas en espera y el límite por fuente.",
+      "PERSIST_HISTORY": "Conservar el historial de tareas tras reiniciar",
+      "MAX_RUN_SECS": "Límite de ejecución (segundos)",
+      "RETRY_ATTEMPTS": "Reintentos",
+      "RETRY_BACKOFF_SECS": "Espera antes de reintentar (segundos)",
+      "WAIT_ALERT_SECS": "Alerta de espera (segundos)",
+      "OFF": "Desactivado"
     },
     "QUEUE": {
       "COUNTS": "{queued} / {queue_size} en espera, {running} / {max_parallel} en ejecución",
@@ -3485,7 +3497,22 @@
       "PROMOTED": "Tarea movida al principio de la cola.",
       "JOB_GONE": "La tarea ya no existe.",
       "JOB_MOVED_ON": "La tarea ya ha cambiado de estado; se ha actualizado la cola.",
-      "ACTION_FAILED": "La acción ha fallado: {error}"
+      "ACTION_FAILED": "La acción ha fallado: {error}",
+      "RETRY": "Reintentar",
+      "RETRY_QUEUED": "Tarea encolada de nuevo.",
+      "RETRY_UNAVAILABLE": "Esta tarea ya no se puede volver a encolar; el servidor se reinició desde que se ejecutó.",
+      "CLEAR_HISTORY": "Borrar historial",
+      "CLEAR_HISTORY_CONFIRM": "¿Olvidar las {count} tareas terminadas de esta cola?",
+      "HISTORY_CLEARED": "Historial borrado.",
+      "ATTEMPT": "Intento {attempt}",
+      "RETRYING_IN": "Reintento en {time}",
+      "LAST_ERROR": "Último error",
+      "TIMED_OUT": "Tiempo excedido",
+      "OVER_LIMIT": "Por encima de su límite de tiempo",
+      "IDLE": "Inactiva",
+      "NO_FAILED": "No hay tareas fallidas.",
+      "STATUS_BUSY": "{running} en ejecución · {waiting} en espera",
+      "DETAILS": "Estadísticas"
     },
     "STATE": {
       "QUEUED": "En cola",
@@ -3552,7 +3579,13 @@
       "LOAD_FAILED": "No se pudieron cargar las métricas de las tareas."
     },
     "VIEW": {
-      "NO_LANES": "Esta cuenta no puede ver ninguna cola de tareas."
+      "NO_LANES": "Esta cuenta no puede ver ninguna cola de tareas.",
+      "SUMMARY_RUNNING": "En ejecución",
+      "SUMMARY_WAITING": "En espera",
+      "SUMMARY_FAILED": "Fallidas (24 h)",
+      "FILTER_ALL": "Todas las colas",
+      "FAILED_ONLY": "Solo fallidas",
+      "NO_MATCH": "Ninguna cola coincide con este filtro."
     }
   }
 }

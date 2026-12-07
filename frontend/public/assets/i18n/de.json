@@ -588,7 +588,12 @@
       "PENDING_TTL_SECS": "Verwirft einen wartenden Job, der nach so vielen Sekunden noch nicht gestartet ist. 0 behält ihn, bis er läuft.",
       "PER_SOURCE_LIMIT": "Wie viele wartende Jobs eine einzelne Quelle (ein Plugin, ein Benutzer, ein Zeitplan) gleichzeitig haben darf, damit eine einzelne Quelle die Warteschlange nicht füllt. 0 bedeutet kein Limit; der Wert darf die Warteschlangengröße nicht übersteigen.",
       "PER_PLUGIN_LIMIT": "Wie viele wartende Jobs ein einzelnes Plugin gleichzeitig haben darf, wenn es selbst Arbeit einreiht. 0 bedeutet kein eigenes Plugin-Limit; ein niedrigeres Limit pro Quelle gilt weiterhin. Darf die Warteschlangengröße nicht überschreiten.",
-      "PERSIST_PENDING": "Speichert wartende Jobs auf der Festplatte, damit sie nach einem Neustart wieder eingereiht werden. Eine Playlist-Aktualisierung, deren Quellen sich inzwischen geändert haben, wird beim Start erneut über die Zielnamen aufgelöst; eine, die eine Input-Aktion, ein Ersetzen der Inhalte oder einen Scope festgelegt hat, schlägt stattdessen fehl."
+      "PERSIST_PENDING": "Speichert wartende Jobs auf der Festplatte, damit sie nach einem Neustart wieder eingereiht werden. Eine Playlist-Aktualisierung, deren Quellen sich inzwischen geändert haben, wird beim Start erneut über die Zielnamen aufgelöst; eine, die eine Input-Aktion, ein Ersetzen der Inhalte oder einen Scope festgelegt hat, schlägt stattdessen fehl.",
+      "PERSIST_HISTORY": "Speichert beendete Jobs auf der Festplatte, damit der Verlauf nach einem Neustart noch zeigt, warum ein nächtlicher Lauf fehlgeschlagen ist. Ein nach einem Neustart geladener Job kann nicht mehr mit „Wiederholen“ erneut eingereiht werden.",
+      "MAX_RUN_SECS": "Markiert einen Job, der so lange läuft, als Zeitüberschreitung und stoppt ihn; er wird dann als fehlgeschlagen erfasst und nicht wiederholt. Ein Job, der nicht mittendrin gestoppt werden kann (Bibliotheksscan, Datenbank-Downloads), wird nur markiert und gemeldet. 0 lässt einen Job beliebig lange laufen.",
+      "RETRY_ATTEMPTS": "Wie oft ein fehlgeschlagener Job zusätzlich erneut ausgeführt wird (0–10). Nur ein Fehlschlag wird wiederholt, nicht ein abgebrochener, teilweiser oder zeitüberschrittener Job. 0 wiederholt nie.",
+      "RETRY_BACKOFF_SECS": "Wie lange ein fehlgeschlagener Job vor der ersten Wiederholung wartet. Jede weitere Wiederholung wartet doppelt so lange, höchstens eine Stunde. Wirkt nur, wenn die Wiederholungsversuche über 0 liegen.",
+      "WAIT_ALERT_SECS": "Löst eine Job-Warnung aus, wenn ein Job so lange wartet, ohne zu starten. 0 warnt nie."
     },
     "LIBRARY_CONFIG": {
       "ENABLED": "Globally enables or disables the local media library feature.",
@@ -2845,7 +2850,8 @@
     "PLUGIN_IMPORT_STEP_VALIDATE": "Prüfen",
     "PLUGIN_IMPORT_STEP_COMPILE": "Kompilieren",
     "PLUGIN_IMPORT_STEP_INSTALL": "Installieren",
-    "PLUGIN_IMPORT_STEP_RELOAD": "Neu laden"
+    "PLUGIN_IMPORT_STEP_RELOAD": "Neu laden",
+    "MSG_KIND_JOB_ALERT": "Job-Warnung"
   },
   "MESSAGES": {
     "CLIPBOARD_NOT_SUPPORTED": "Clipboard not supported.\nYour browser or current context does not allow clipboard access.\nPlease use HTTPS or localhost.",
@@ -3454,7 +3460,13 @@
       "SERIAL_LANE_INFO": "Diese Warteschlange führt immer nur einen Job gleichzeitig aus: Alle ihre Jobs arbeiten auf derselben Datenbank, daher hat „Max. parallele Jobs“ hier keine Wirkung.",
       "PLUGIN_TASK_LANE_INFO": "Verschiedene Plugin-Aufgaben laufen bis zu „Max. parallele Jobs“ nebeneinander; dieselbe Aufgabe läuft nie zweimal gleichzeitig.",
       "PARALLEL_MODE_OFF_INFO": "Der Parallelmodus (process_parallel in den Haupteinstellungen) ist aus, daher laufen Playlist-Aktualisierungen nacheinander und dieser Wert hat keine Wirkung. Schalte den Parallelmodus ein, um Aktualisierungen unabhängiger Ziele gleichzeitig auszuführen.",
-      "ZERO_VALUES_INFO": "0 schaltet den Ablauf wartender Jobs und das Limit pro Quelle aus."
+      "ZERO_VALUES_INFO": "0 schaltet den Ablauf wartender Jobs und das Limit pro Quelle aus.",
+      "PERSIST_HISTORY": "Job-Verlauf über Neustarts behalten",
+      "MAX_RUN_SECS": "Laufzeitlimit (Sekunden)",
+      "RETRY_ATTEMPTS": "Wiederholungsversuche",
+      "RETRY_BACKOFF_SECS": "Wartezeit vor Wiederholung (Sekunden)",
+      "WAIT_ALERT_SECS": "Warnung bei Wartezeit (Sekunden)",
+      "OFF": "Aus"
     },
     "QUEUE": {
       "COUNTS": "{queued} / {queue_size} wartend, {running} / {max_parallel} laufend",
@@ -3485,7 +3497,22 @@
       "PROMOTED": "Job an den Anfang der Warteschlange verschoben.",
       "JOB_GONE": "Der Job existiert nicht mehr.",
       "JOB_MOVED_ON": "Der Job ist bereits weiter; die Warteschlange wurde aktualisiert.",
-      "ACTION_FAILED": "Die Aktion ist fehlgeschlagen: {error}"
+      "ACTION_FAILED": "Die Aktion ist fehlgeschlagen: {error}",
+      "RETRY": "Wiederholen",
+      "RETRY_QUEUED": "Job erneut eingereiht.",
+      "RETRY_UNAVAILABLE": "Dieser Job kann nicht mehr erneut eingereiht werden; der Server wurde seither neu gestartet.",
+      "CLEAR_HISTORY": "Verlauf löschen",
+      "CLEAR_HISTORY_CONFIRM": "Alle {count} beendeten Jobs dieser Warteschlange verwerfen?",
+      "HISTORY_CLEARED": "Verlauf gelöscht.",
+      "ATTEMPT": "Versuch {attempt}",
+      "RETRYING_IN": "Neuer Versuch in {time}",
+      "LAST_ERROR": "Letzter Fehler",
+      "TIMED_OUT": "Zeitüberschreitung",
+      "OVER_LIMIT": "Über dem Zeitlimit",
+      "IDLE": "Untätig",
+      "NO_FAILED": "Keine fehlgeschlagenen Jobs.",
+      "STATUS_BUSY": "{running} laufend · {waiting} wartend",
+      "DETAILS": "Statistik"
     },
     "STATE": {
       "QUEUED": "Wartend",
@@ -3552,7 +3579,13 @@
       "LOAD_FAILED": "Die Job-Kennzahlen konnten nicht geladen werden."
     },
     "VIEW": {
-      "NO_LANES": "Für dieses Konto ist keine Job-Warteschlange sichtbar."
+      "NO_LANES": "Für dieses Konto ist keine Job-Warteschlange sichtbar.",
+      "SUMMARY_RUNNING": "Laufend",
+      "SUMMARY_WAITING": "Wartend",
+      "SUMMARY_FAILED": "Fehlgeschlagen (24 h)",
+      "FILTER_ALL": "Alle Warteschlangen",
+      "FAILED_ONLY": "Nur fehlgeschlagene",
+      "NO_MATCH": "Keine Warteschlange entspricht diesem Filter."
     }
   }
 }

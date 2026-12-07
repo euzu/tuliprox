@@ -218,7 +218,7 @@ async fn jobs_sharing_a_resource_never_run_together() {
     submit(&mut lane, request("b", &["input:x", "target:2"]));
     submit(&mut lane, request("c", &["input:y", "target:3"]));
     assert_eq!(started(&mut lane), ["a", "c"]);
-    let _ = lane.finish("a", JobOutcome::succeeded(), Instant::now(), 1);
+    let _ = lane.finish("a", JobOutcome::succeeded(), None, Instant::now(), 1);
     assert_eq!(started(&mut lane), ["b"]);
 }
 
@@ -232,7 +232,7 @@ async fn a_blocked_job_is_not_overtaken_by_a_later_job_needing_the_same_resource
     submit(&mut lane, request("late", &["target:2"]));
     submit(&mut lane, request("free", &["target:9"]));
     assert_eq!(started(&mut lane), ["free"], "unrelated work still runs");
-    let _ = lane.finish("running", JobOutcome::succeeded(), Instant::now(), 1);
+    let _ = lane.finish("running", JobOutcome::succeeded(), None, Instant::now(), 1);
     assert_eq!(started(&mut lane), ["wide"]);
 }
 
@@ -244,7 +244,7 @@ async fn an_exclusive_job_waits_for_the_lane_to_drain_and_then_runs_alone() {
     submit(&mut lane, JobRequest::new(0, api(), "all").with_id("all").with_resources(JobResources::Exclusive));
     submit(&mut lane, request("b", &["target:2"]));
     assert_eq!(started(&mut lane).len(), 0);
-    let _ = lane.finish("a", JobOutcome::succeeded(), Instant::now(), 1);
+    let _ = lane.finish("a", JobOutcome::succeeded(), None, Instant::now(), 1);
     assert_eq!(started(&mut lane), ["all"]);
     assert_eq!(started(&mut lane).len(), 0, "nothing runs beside an exclusive job");
 }
@@ -266,7 +266,7 @@ async fn cancelling_a_waiting_job_removes_it_and_a_running_job_is_asked_to_stop(
     assert!(token.is_cancelled());
     assert_eq!(effects.events[0].change, JobChange::CancelRequested);
 
-    let _ = lane.finish("run", JobOutcome::cancelled(), Instant::now(), 6);
+    let _ = lane.finish("run", JobOutcome::cancelled(), None, Instant::now(), 6);
     assert!(matches!(lane.cancel("run", 7), Err(JobActionError::AlreadyFinished(_))));
     assert!(matches!(lane.cancel("nope", 7), Err(JobActionError::NotFound)));
     assert_eq!(lane.metrics().cancelled, 2);
@@ -277,7 +277,7 @@ async fn a_job_that_waits_past_its_expiry_is_dropped() {
     let mut lane = state(LaneSettings { pending_ttl: Some(Duration::from_secs(10)), ..settings() });
     let start = Instant::now();
     let _accepted = lane.submit(request("stale", &[]), start, 0).unwrap();
-    assert_eq!(lane.next_expiry(), Some(start + Duration::from_secs(10)));
+    assert_eq!(lane.next_deadline(start), Some(start + Duration::from_secs(10)));
     assert_eq!(lane.expire(start + Duration::from_secs(9), 9_000).events.len(), 0);
     let effects = lane.expire(start + Duration::from_secs(10), 10_000);
     assert_eq!(effects.events[0].job.state, JobState::Expired);
@@ -292,7 +292,7 @@ async fn history_keeps_the_newest_jobs_up_to_its_size() {
         let id = format!("job-{index}");
         submit(&mut lane, request(&id, &[]));
         started(&mut lane);
-        let _ = lane.finish(&id, JobOutcome::succeeded(), Instant::now(), index);
+        let _ = lane.finish(&id, JobOutcome::succeeded(), None, Instant::now(), index);
     }
     let history: Vec<_> = lane.snapshot().history.into_iter().map(|job| job.id).collect();
     assert_eq!(history, ["job-3", "job-2", "job-1"]);
@@ -308,7 +308,7 @@ async fn metrics_count_outcomes_and_remember_the_last_success_per_resource() {
     {
         submit(&mut lane, request(id, &["target:1"]));
         started(&mut lane);
-        let _ = lane.finish(id, outcome, Instant::now(), 42);
+        let _ = lane.finish(id, outcome, None, Instant::now(), 42);
     }
     let metrics = lane.metrics();
     assert_eq!((metrics.succeeded, metrics.partial, metrics.failed, metrics.started), (1, 1, 1, 3));
@@ -349,6 +349,7 @@ fn the_file_store_replaces_and_clears_a_lane() {
         dedupe_key: None,
         queued_at: 1,
         merged_requests: 0,
+        attempt: 1,
         cancellable_while_running: true,
         requested_by: Vec::new(),
         payload: serde_json::json!({"x": 1}),
@@ -499,7 +500,7 @@ async fn a_finished_job_carries_its_result() {
     submit(&mut lane, request("rows", &[]));
     started(&mut lane);
     let outcome = JobOutcome::succeeded().with_result(serde_json::json!({"rows": 42}));
-    let _ = lane.finish("rows", outcome, Instant::now(), 1);
+    let _ = lane.finish("rows", outcome, None, Instant::now(), 1);
     assert_eq!(lane.snapshot().history[0].result, Some(serde_json::json!({"rows": 42})));
 }
 
@@ -529,4 +530,376 @@ async fn a_merged_request_and_a_reused_job_record_their_requester() {
     assert_eq!(lane.snapshot().queued[0].requested_by, [plugin("b")]);
     assert_eq!(lane.add_requester("geoip", &plugin("c")).unwrap().requested_by, [plugin("b"), plugin("c")]);
     assert!(lane.add_requester("missing", &plugin("c")).is_none());
+}
+
+// ---------------------------------------------------------------------------
+// Retries, the run-time watchdog, wait alerts and the kept history
+// ---------------------------------------------------------------------------
+
+fn secs(n: u64) -> Duration { Duration::from_secs(n) }
+
+fn retrying(attempts: u32) -> LaneSettings {
+    LaneSettings { retry_attempts: attempts, retry_backoff: secs(10), ..settings() }
+}
+
+/// Starts the one waiting job at `now` and returns its id.
+fn start_at(lane: &mut LaneState<u32>, now: Instant) -> Vec<String> {
+    let (starts, _) = lane.take_startable(now, 0, &mut |_| None);
+    starts.into_iter().map(|start| start.id).collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_job_goes_back_for_another_attempt_after_a_doubling_backoff() {
+    let mut lane = state(retrying(2));
+    let t0 = Instant::now();
+    submit(&mut lane, request("flaky", &[]));
+    assert_eq!(start_at(&mut lane, t0), ["flaky"]);
+
+    let first = lane.finish("flaky", JobOutcome::failed("boom"), Some(0), t0, 1);
+    let event = &first.events[0];
+    assert_eq!(event.change, JobChange::Retrying);
+    assert_eq!((event.job.state, event.job.attempt), (JobState::Queued, 2));
+    assert_eq!(event.job.error.as_deref(), Some("boom"), "the waiting job says why it is being retried");
+    assert!(event.job.retry_at.is_some());
+    assert!(lane.snapshot().history.is_empty(), "a retried failure is not a finished job");
+    assert_eq!(lane.metrics().failed, 0);
+
+    assert!(start_at(&mut lane, t0 + secs(9)).is_empty(), "still backing off");
+    assert_eq!(lane.next_deadline(t0 + secs(9)), Some(t0 + secs(10)));
+    assert_eq!(start_at(&mut lane, t0 + secs(10)), ["flaky"]);
+
+    let second = lane.finish("flaky", JobOutcome::failed("boom again"), Some(0), t0 + secs(10), 2);
+    assert_eq!(second.events[0].change, JobChange::Retrying);
+    assert_eq!(second.events[0].job.attempt, 3);
+    assert!(start_at(&mut lane, t0 + secs(29)).is_empty(), "the second backoff is twice the first");
+    assert_eq!(start_at(&mut lane, t0 + secs(30)), ["flaky"]);
+
+    let last = lane.finish("flaky", JobOutcome::failed("gave up"), Some(0), t0 + secs(30), 3);
+    assert_eq!(last.events[0].change, JobChange::Finished);
+    assert_eq!((last.events[0].job.state, last.events[0].job.attempt), (JobState::Failed, 3));
+    assert_eq!(lane.metrics().failed, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_a_failure_of_a_job_that_can_be_repeated_is_retried() {
+    let mut lane = state(retrying(2));
+    let t0 = Instant::now();
+    for (name, outcome, copy) in [
+        ("no-copy", JobOutcome::failed("x"), None),
+        ("partial", JobOutcome::partial(None), Some(0)),
+        ("cancelled", JobOutcome::cancelled(), Some(0)),
+        ("done", JobOutcome::succeeded(), Some(0)),
+    ] {
+        submit(&mut lane, request(name, &[]));
+        start_at(&mut lane, t0);
+        let effects = lane.finish(name, outcome, copy, t0, 1);
+        assert_eq!(effects.events[0].change, JobChange::Finished, "{name} is not retried");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_job_waiting_out_its_backoff_does_not_hold_back_work_sharing_its_resource() {
+    let mut lane = state(retrying(1));
+    let t0 = Instant::now();
+    submit(&mut lane, request("flaky", &["target:a"]));
+    start_at(&mut lane, t0);
+    let _ = lane.finish("flaky", JobOutcome::failed("x"), Some(0), t0, 1);
+    submit(&mut lane, request("next", &["target:a"]));
+    assert_eq!(start_at(&mut lane, t0 + secs(1)), ["next"], "the retry waits on time, not on the target");
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_retry_delay_doubles_and_never_passes_an_hour() {
+    let settings = retrying(10);
+    assert_eq!(settings.retry_delay(1), secs(10));
+    assert_eq!(settings.retry_delay(2), secs(20));
+    assert_eq!(settings.retry_delay(4), secs(80));
+    assert_eq!(settings.retry_delay(30), secs(3600));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_job_that_runs_too_long_is_stopped_flagged_and_failed_not_retried() {
+    let mut lane = state(LaneSettings { max_run: Some(secs(5)), ..retrying(2) });
+    let t0 = Instant::now();
+    submit(&mut lane, request("hung", &[]));
+    start_at(&mut lane, t0);
+
+    assert_eq!(lane.check_deadlines(t0 + secs(4)).events.len(), 0);
+    assert_eq!(lane.next_deadline(t0 + secs(4)), Some(t0 + secs(5)));
+    let effects = lane.check_deadlines(t0 + secs(5));
+    assert_eq!(effects.events.len(), 1);
+    assert_eq!(effects.events[0].change, JobChange::TimedOut);
+    assert!(effects.events[0].job.timed_out && effects.events[0].job.cancel_requested);
+    assert!(lane.check_deadlines(t0 + secs(6)).events.is_empty(), "flagged once");
+    assert_eq!(lane.next_deadline(t0 + secs(6)), None);
+
+    let finished = lane.finish("hung", JobOutcome::cancelled(), Some(0), t0 + secs(6), 9);
+    let job = &finished.events[0].job;
+    assert_eq!(finished.events[0].change, JobChange::Finished, "a timed-out job is not retried");
+    assert_eq!(job.state, JobState::Failed);
+    assert!(job.timed_out);
+    assert_eq!(job.error.as_deref(), Some("Stopped after running longer than 5s"));
+    assert_eq!(lane.metrics().failed, 1);
+    assert_eq!(lane.metrics().cancelled, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_job_that_cannot_be_stopped_is_only_flagged_and_keeps_its_own_outcome() {
+    let mut lane = state(LaneSettings { max_run: Some(secs(5)), ..settings() });
+    let t0 = Instant::now();
+    submit(&mut lane, request("scan", &[]).not_cancellable_while_running());
+    start_at(&mut lane, t0);
+    let effects = lane.check_deadlines(t0 + secs(5));
+    assert_eq!(effects.events[0].change, JobChange::TimedOut);
+    assert!(!effects.events[0].job.cancel_requested, "nothing can stop it, so nothing was asked");
+    let finished = lane.finish("scan", JobOutcome::succeeded(), None, t0 + secs(7), 9);
+    assert_eq!((finished.events[0].job.state, finished.events[0].job.timed_out), (JobState::Succeeded, true));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_job_that_waits_too_long_raises_one_alert_and_a_retry_never_does() {
+    let mut lane = state(LaneSettings { wait_alert: Some(secs(30)), ..retrying(1) });
+    let t0 = Instant::now();
+    let _ = lane.submit(request("slow", &["target:a"]), t0, 0).unwrap();
+    assert_eq!(lane.next_deadline(t0), Some(t0 + secs(30)));
+    assert_eq!(lane.check_deadlines(t0 + secs(29)).events.len(), 0);
+    let effects = lane.check_deadlines(t0 + secs(30));
+    assert_eq!(effects.events[0].change, JobChange::Delayed);
+    assert_eq!(effects.events[0].job.state, JobState::Queued);
+    assert!(lane.check_deadlines(t0 + secs(31)).events.is_empty(), "alerted once");
+
+    // A retry backing off is waiting on purpose.
+    start_at(&mut lane, t0);
+    let _ = lane.finish("slow", JobOutcome::failed("x"), Some(0), t0, 1);
+    assert_eq!(lane.check_deadlines(t0 + secs(120)).events.len(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_job_can_be_queued_again_from_the_history_once() {
+    let mut lane = state(settings());
+    let t0 = Instant::now();
+    submit(&mut lane, request("nightly", &["target:a"]).with_dedupe_key("n"));
+    start_at(&mut lane, t0);
+    let finished = lane.finish("nightly", JobOutcome::failed("boom"), Some(7), t0, 1);
+    assert!(finished.events[0].job.retryable);
+    assert!(lane.snapshot().history[0].retryable);
+
+    let (accepted, effects) = lane.retry("nightly", JobSourceDto::new(JobSourceKind::Schedule), t0, 2).unwrap();
+    assert_ne!(accepted.id, "nightly", "it is a new job");
+    assert_eq!(effects.events[0].change, JobChange::Queued);
+    let queued = &lane.snapshot().queued[0];
+    assert_eq!((queued.summary.as_str(), queued.resources.clone()), ("nightly", vec!["target:a".to_string()]));
+    assert_eq!(queued.source.kind, JobSourceKind::Schedule);
+    assert!(!lane.snapshot().history[0].retryable, "the payload went with the retry");
+    assert!(matches!(lane.retry("nightly", api(), t0, 3), Err(JobActionError::NotRetryable(_))));
+    assert!(matches!(lane.retry("nope", api(), t0, 3), Err(JobActionError::NotFound)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_succeeded_job_and_a_job_without_a_copy_are_not_retryable() {
+    let mut lane = state(settings());
+    let t0 = Instant::now();
+    for (name, outcome, copy) in
+        [("done", JobOutcome::succeeded(), Some(0)), ("no-copy", JobOutcome::failed("x"), None)]
+    {
+        submit(&mut lane, request(name, &[]));
+        start_at(&mut lane, t0);
+        let _ = lane.finish(name, outcome, copy, t0, 1);
+        assert!(matches!(lane.retry(name, api(), t0, 2), Err(JobActionError::NotRetryable(_))), "{name}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refused_retry_keeps_what_it_needs_to_try_again() {
+    let mut lane = state(LaneSettings { queue_size: 1, ..settings() });
+    let t0 = Instant::now();
+    submit(&mut lane, request("failed", &["target:a"]));
+    start_at(&mut lane, t0);
+    let _ = lane.finish("failed", JobOutcome::failed("x"), Some(0), t0, 1);
+    submit(&mut lane, request("filler", &["target:b"]));
+    // `filler` started? It holds the only waiting slot only while it waits: block it.
+    let refused = lane.retry("failed", api(), t0, 2);
+    match refused {
+        Err(JobActionError::Rejected(rejection)) => assert_eq!(rejection.reason, JobRejectReason::QueueFull),
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+    assert!(lane.snapshot().history[0].retryable, "the refusal did not use the retry up");
+    assert!(start_at(&mut lane, t0).iter().any(|id| id == "filler"));
+    assert!(lane.retry("failed", api(), t0, 3).is_ok());
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_it_takes_to_retry_is_dropped_with_the_history_entry() {
+    let mut lane = state(LaneSettings { history_size: 1, ..settings() });
+    let t0 = Instant::now();
+    for name in ["old", "new"] {
+        submit(&mut lane, request(name, &[]));
+        start_at(&mut lane, t0);
+        let _ = lane.finish(name, JobOutcome::failed("x"), Some(0), t0, 1);
+    }
+    assert!(matches!(lane.retry("old", api(), t0, 2), Err(JobActionError::NotFound)), "it left the history");
+    assert!(lane.retry("new", api(), t0, 2).is_ok());
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelled_and_expired_waiting_jobs_can_be_queued_again() {
+    let mut lane = state(LaneSettings { pending_ttl: Some(secs(10)), ..settings() });
+    let t0 = Instant::now();
+    let _ = lane.submit(request("stale", &["target:a"]), t0, 0).unwrap();
+    let _ = lane.submit(request("dropped", &["target:b"]).with_expiry(secs(1000)), t0, 0).unwrap();
+    let expired = lane.expire(t0 + secs(10), 10_000);
+    assert!(expired.events[0].job.retryable);
+    let (_, _) = lane.cancel("dropped", 11_000).unwrap();
+    assert!(lane.snapshot().history.iter().all(|job| job.retryable));
+    assert!(lane.retry("stale", api(), t0 + secs(11), 12_000).is_ok());
+}
+
+#[tokio::test(start_paused = true)]
+async fn history_is_kept_forgotten_and_restored() {
+    let mut lane = state(settings());
+    let t0 = Instant::now();
+    submit(&mut lane, request("a", &[]));
+    start_at(&mut lane, t0);
+    let _ = lane.finish("a", JobOutcome::failed("x"), Some(0), t0, 1);
+
+    let kept = lane.history_for_store();
+    assert_eq!(kept.len(), 1);
+    let mut restarted = state(settings());
+    restarted.restore_history(kept.clone());
+    let history = restarted.snapshot().history;
+    assert_eq!(history[0].id, "a");
+    assert!(!history[0].retryable, "a restart loses what the job needed to run again");
+
+    assert_eq!(lane.clear_history(), 1);
+    assert_eq!(lane.snapshot().history.len(), 0);
+    assert!(matches!(lane.retry("a", api(), t0, 2), Err(JobActionError::NotFound)));
+
+    let off = LaneSettings { persist_history: false, ..settings() };
+    let mut quiet = state(off);
+    quiet.restore_history(kept);
+    assert!(quiet.history_for_store().is_empty(), "a lane that does not persist writes nothing");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_restored_history_obeys_the_lane_and_the_size() {
+    let mut other = state(settings());
+    let t0 = Instant::now();
+    for name in ["a", "b", "c", "d"] {
+        submit(&mut other, request(name, &[]));
+        start_at(&mut other, t0);
+        let _ = other.finish(name, JobOutcome::succeeded(), None, t0, 1);
+    }
+    let mut jobs = other.history_for_store();
+    let mut foreign = jobs[0].clone();
+    foreign.lane = "elsewhere".to_string();
+    jobs.insert(0, foreign);
+    let mut lane = state(LaneSettings { history_size: 2, ..settings() });
+    lane.restore_history(jobs);
+    assert_eq!(lane.snapshot().history.len(), 2);
+    assert!(lane.snapshot().history.iter().all(|job| job.lane == "test"));
+}
+
+#[test]
+fn the_file_store_keeps_a_lane_history_next_to_its_waiting_jobs() {
+    let dir = tempfile::tempdir().unwrap().keep();
+    let store = FileJobStore::new(&dir);
+    assert_eq!(store.load_history("lane").unwrap().len(), 0);
+    let mut lane = state(settings());
+    let t0 = Instant::now();
+    let _ = lane.submit(request("a", &[]), t0, 0).unwrap();
+    let _ = lane.take_startable(t0, 0, &mut |_| None);
+    let _ = lane.finish("a", JobOutcome::failed("x"), None, t0, 1);
+    let history = lane.history_for_store();
+    store.save_history("lane", &history).unwrap();
+    assert_eq!(store.load_history("lane").unwrap(), history);
+    assert!(store.load("lane").unwrap().is_empty(), "waiting jobs live in their own file");
+    store.save_history("lane", &[]).unwrap();
+    assert_eq!(store.load_history("lane").unwrap().len(), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Fails until it has been run `succeed_on` times; repeatable.
+struct Flaky {
+    runs: Arc<Mutex<u32>>,
+    succeed_on: u32,
+}
+
+impl JobExecutor for Flaky {
+    type Payload = u32;
+
+    fn run(&self, _payload: u32, _ctx: JobContext) -> impl std::future::Future<Output = JobOutcome> + Send {
+        let mut runs = self.runs.lock().unwrap();
+        *runs += 1;
+        std::future::ready(if *runs >= self.succeed_on {
+            JobOutcome::succeeded()
+        } else {
+            JobOutcome::failed(format!("run {}", *runs))
+        })
+    }
+
+    fn retry_payload(&self, payload: &u32) -> Option<u32> { Some(*payload) }
+}
+
+#[tokio::test]
+async fn the_lane_retries_a_failing_job_under_its_own_id_until_it_succeeds() {
+    let runs = Arc::new(Mutex::new(0));
+    let settings = LaneSettings { retry_attempts: 3, retry_backoff: Duration::ZERO, ..settings() };
+    let events = Arc::new(Events::default());
+    let lane = JobLane::start(
+        "test",
+        Flaky { runs: Arc::clone(&runs), succeed_on: 3 },
+        settings,
+        events.clone(),
+        Arc::new(NoJobStore),
+    )
+    .await;
+    let accepted = lane.submit(JobRequest::new(1, api(), "flaky")).unwrap();
+    let job = lane.wait_for(&accepted.id).await.expect("finishes");
+    assert_eq!((job.state, job.attempt), (JobState::Succeeded, 3));
+    assert_eq!(*runs.lock().unwrap(), 3);
+    let changes: Vec<JobChange> = events.0.lock().unwrap().iter().map(|event| event.change).collect();
+    assert_eq!(changes.iter().filter(|change| **change == JobChange::Retrying).count(), 2);
+    assert_eq!(changes.iter().filter(|change| **change == JobChange::Finished).count(), 1);
+}
+
+#[tokio::test]
+async fn a_failed_job_is_retried_by_hand_and_the_history_survives_a_restart() {
+    let dir = tempfile::tempdir().unwrap().keep();
+    let store: Arc<dyn JobStore> = Arc::new(FileJobStore::new(&dir));
+    let runs = Arc::new(Mutex::new(0));
+    let start = |succeed_on| {
+        JobLane::start(
+            "lane",
+            Flaky { runs: Arc::clone(&runs), succeed_on },
+            settings(),
+            Arc::new(Events::default()),
+            Arc::clone(&store),
+        )
+    };
+
+    let lane = start(2).await;
+    let first = lane.submit(JobRequest::new(1, api(), "nightly")).unwrap();
+    let failed = lane.wait_for(&first.id).await.expect("finishes");
+    assert_eq!(failed.state, JobState::Failed);
+    assert!(lane.snapshot().history[0].retryable);
+
+    let again = LaneHandle::retry(&lane, &first.id, api()).unwrap();
+    let rerun = lane.wait_for(&again.id).await.expect("finishes");
+    assert_eq!(rerun.state, JobState::Succeeded);
+
+    let history_file = dir.join("lane.history.json");
+    until("the history on disk", || {
+        store.load_history("lane").is_ok_and(|jobs| jobs.iter().any(|job| job.id == again.id))
+    })
+    .await;
+    assert!(history_file.exists());
+    LaneHandle::shutdown(&lane);
+
+    let restarted = start(2).await;
+    let history = restarted.snapshot().history;
+    assert_eq!(history.iter().map(|job| job.id.as_str()).collect::<Vec<_>>(), [again.id.as_str(), first.id.as_str()]);
+    assert!(history.iter().all(|job| !job.retryable), "a restart loses what the jobs needed to run again");
+    assert_eq!(LaneHandle::clear_history(&restarted), 2);
+    until("the history file to go", || !history_file.exists()).await;
+    let _ = std::fs::remove_dir_all(&dir);
 }

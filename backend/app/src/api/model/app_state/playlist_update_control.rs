@@ -387,6 +387,14 @@ impl JobExecutor for PlaylistUpdateExecutor {
         job.prepared.as_ref().map(|prepared| JobResources::Shared(prepared.resources.clone()))
     }
 
+    fn retry_payload(&self, job: &PlaylistUpdateJob) -> Option<PlaylistUpdateJob> { Some(job.clone()) }
+
+    /// A job queued again by hand is a new run, with its own id.
+    fn restamp(&self, job: &mut PlaylistUpdateJob) -> Option<String> {
+        job.run_id = PlaylistUpdateRunId::generate();
+        Some(job.run_id.to_string())
+    }
+
     fn encode(&self, job: &PlaylistUpdateJob) -> Option<serde_json::Value> {
         serde_json::to_value(PersistedPlaylistUpdateJob {
             run_id: job.run_id.to_string(),
@@ -508,13 +516,47 @@ async fn run_playlist_update_job(
     }
 }
 
-/// Forwards lane changes to the event bus as `job.changed`.
+/// Forwards lane changes to the event bus as `job.changed`, and the few that need a person's
+/// attention as `job.alert`, which the notification channels can carry.
 pub struct EventBusJobSink(pub Arc<crate::api::model::EventManager>);
 
 impl tuliprox_jobs::JobEventSink for EventBusJobSink {
     fn job_changed(&self, event: shared::model::JobEventDto) {
+        let alert = job_alert(&event, i64::try_from(shared::utils::current_time_secs()).unwrap_or(i64::MAX));
         self.0.send_event(shared::model::EventMessage::JobChanged(Arc::new(event)));
+        if let Some(alert) = alert {
+            self.0.send_event(shared::model::EventMessage::JobAlert(alert));
+        }
     }
+}
+
+/// What a lane's change means to an operator, if it means anything.
+///
+/// A job's ordinary failure is not here: the feature that ran it reports that (`playlist.update`,
+/// `library.scan.failed`, `scheduled_task.failed`). These are what only the queue knows: a job that
+/// ran past its limit, one that waited too long, one that failed every attempt.
+#[must_use]
+pub fn job_alert(event: &shared::model::JobEventDto, now_secs: i64) -> Option<shared::model::JobAlertDto> {
+    use shared::model::{JobAlertDto, JobAlertReason, JobChange, JobState};
+    let job = &event.job;
+    let since = |at_ms: Option<i64>| u64::try_from(now_secs - at_ms.unwrap_or(now_secs * 1000) / 1000).unwrap_or(0);
+    let (reason, after_secs) = match event.change {
+        JobChange::TimedOut => (JobAlertReason::TimedOut, since(job.started_at)),
+        JobChange::Delayed => (JobAlertReason::WaitedTooLong, since(Some(job.queued_at))),
+        JobChange::Finished if job.state == JobState::Failed && job.attempt > 1 && !job.timed_out => {
+            (JobAlertReason::RetriesExhausted, 0)
+        }
+        _ => return None,
+    };
+    Some(JobAlertDto {
+        reason,
+        lane: job.lane.clone(),
+        job_id: job.id.clone(),
+        summary: job.summary.clone(),
+        attempt: job.attempt,
+        after_secs,
+        error: job.error.clone(),
+    })
 }
 
 /// The settings a lane runs with: its `jobs:` block, with one rule on top.
@@ -644,6 +686,49 @@ mod resolve_tests {
         let narrowed = resolve_schedule_targets(&config, &forced, Some(&both)).unwrap();
         assert_eq!(narrowed.targets, [2]);
         let _ = ScheduleTargets(None);
+    }
+}
+
+#[cfg(test)]
+mod alert_tests {
+    use super::job_alert;
+    use shared::model::{JobAlertReason, JobChange, JobEventDto, JobState};
+
+    fn event(change: JobChange, state: JobState, attempt: u32) -> JobEventDto {
+        let mut job = crate::api::model::sample_job_changed_event_job();
+        job.state = state;
+        job.attempt = attempt;
+        job.queued_at = 1_000_000;
+        job.started_at = Some(1_100_000);
+        job.error = Some("boom".to_string());
+        JobEventDto { change, job }
+    }
+
+    #[test]
+    fn only_what_the_queue_alone_knows_is_an_alert() {
+        let now = 1_700;
+        let timed_out = job_alert(&event(JobChange::TimedOut, JobState::Running, 1), now).expect("alert");
+        assert_eq!((timed_out.reason, timed_out.after_secs), (JobAlertReason::TimedOut, 600));
+        let waited = job_alert(&event(JobChange::Delayed, JobState::Queued, 1), now).expect("alert");
+        assert_eq!((waited.reason, waited.after_secs), (JobAlertReason::WaitedTooLong, 700));
+        let exhausted = job_alert(&event(JobChange::Finished, JobState::Failed, 3), now).expect("alert");
+        assert_eq!(
+            (exhausted.reason, exhausted.attempt, exhausted.error.as_deref()),
+            (JobAlertReason::RetriesExhausted, 3, Some("boom"))
+        );
+
+        // An ordinary failure is reported by the feature that ran the job.
+        assert!(job_alert(&event(JobChange::Finished, JobState::Failed, 1), now).is_none());
+        assert!(job_alert(&event(JobChange::Finished, JobState::Succeeded, 3), now).is_none());
+        assert!(job_alert(&event(JobChange::Started, JobState::Running, 1), now).is_none());
+        assert!(job_alert(&event(JobChange::Retrying, JobState::Queued, 2), now).is_none());
+    }
+
+    #[test]
+    fn a_job_stopped_for_running_too_long_is_alerted_once_not_again_when_it_ends() {
+        let mut ended = event(JobChange::Finished, JobState::Failed, 2);
+        ended.job.timed_out = true;
+        assert!(job_alert(&ended, 1_700).is_none(), "the timeout already raised its alert");
     }
 }
 

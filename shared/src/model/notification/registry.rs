@@ -76,6 +76,9 @@ pub const MAINTENANCE_CHANGED: EventId = EventId::new("maintenance.changed");
 // ---- scheduler -------------------------------------------------------
 pub const SCHEDULED_TASK_FAILED: EventId = EventId::new("scheduled_task.failed");
 
+// ---- job queue -------------------------------------------------------
+pub const JOB_ALERT: EventId = EventId::new("job.alert");
+
 // ---- plugins ---------------------------------------------------------
 pub const PLUGIN_UPDATE_AVAILABLE: EventId = EventId::new("plugin.update.available");
 pub const PLUGIN_UPDATE_APPLIED: EventId = EventId::new("plugin.update.applied");
@@ -272,6 +275,11 @@ pub const ALL: &[EventDescriptor] = &[
             id: SCHEDULED_TASK_FAILED,
             severity: Severity::Error,
             description: "A scheduled task could not complete.",
+        },
+        EventDescriptor {
+            id: JOB_ALERT,
+            severity: Severity::Warn,
+            description: "A background job ran past its time limit, waited too long, or failed every attempt.",
         },
         EventDescriptor {
             id: PLUGIN_UPDATE_AVAILABLE,

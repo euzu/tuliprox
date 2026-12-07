@@ -147,4 +147,9 @@ pub enum JobActionError {
     NotQueued(Box<JobDto>),
     /// The job is running and cannot be stopped midway.
     NotCancellable(Box<JobDto>),
+    /// Only a failed, partial, expired or cancelled job can be queued again, and only
+    /// while the lane still holds what it needs to run it (not after a restart).
+    NotRetryable(Box<JobDto>),
+    /// The lane would not take the job again.
+    Rejected(JobRejection),
 }

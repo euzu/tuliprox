@@ -1,7 +1,7 @@
 //! Typed client of the background job queue routes (`/api/v1/jobs`).
 //!
-//! Reads need the lane's read permission, cancel and promote its write
-//! permission; see `shared::model::job_lane_read_permission`. Errors keep the
+//! Reads need the lane's read permission, cancel, promote, retry and clearing the
+//! history its write permission; see `shared::model::job_lane_read_permission`. Errors keep the
 //! usual mapping: `Error::NotFound` for an unknown job, `Error::Conflict` for a
 //! job that already finished (cancel) or no longer waits (promote).
 
@@ -59,6 +59,23 @@ impl JobService {
     pub async fn promote(lane: &str, id: &str) -> Result<JobDto, Error> {
         request_post::<_, JobDto>(&Self::url(&[lane, id, "promote"]), (), None, Some(Encoding::Json))
             .await?
+            .ok_or(Error::NotFound)
+    }
+
+    /// Queues a finished job again as a new job. `Error::Conflict` when it cannot be (it did
+    /// not fail, or the server restarted since), `Error::JobRejected` when the queue refuses it.
+    pub async fn retry(lane: &str, id: &str) -> Result<(), Error> {
+        request_post::<_, serde_json::Value>(&Self::url(&[lane, id, "retry"]), (), None, Some(Encoding::Json))
+            .await?
+            .map(|_| ())
+            .ok_or(Error::NotFound)
+    }
+
+    /// Forgets the finished jobs of a lane.
+    pub async fn clear_history(lane: &str) -> Result<(), Error> {
+        request_delete::<serde_json::Value>(&Self::url(&[lane, "history"]), None, Some(Encoding::Json))
+            .await?
+            .map(|_| ())
             .ok_or(Error::NotFound)
     }
 }

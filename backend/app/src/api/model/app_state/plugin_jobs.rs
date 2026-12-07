@@ -171,7 +171,10 @@ impl PluginJobs for AppPluginJobs {
         handle.cancel(id).map(|_| ()).map_err(|error| match error {
             JobActionError::NotFound => PluginJobError::NotFound,
             JobActionError::AlreadyFinished(_) => PluginJobError::Finished,
-            JobActionError::NotQueued(_) | JobActionError::NotCancellable(_) => PluginJobError::NotCancellable,
+            JobActionError::NotQueued(_)
+            | JobActionError::NotCancellable(_)
+            | JobActionError::NotRetryable(_)
+            | JobActionError::Rejected(_) => PluginJobError::NotCancellable,
         })
     }
 }

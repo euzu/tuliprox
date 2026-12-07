@@ -2,9 +2,9 @@
 
 use serde::Deserialize;
 use shared::model::{
-    JobDto, JobPriority, JobRejectReason, JobRejectedDto, JobSourceDto, JobSourceKind, JobState, PluginTaskRunDto,
-    JOB_LANE_GEOIP_UPDATE, JOB_LANE_IMDB_RATINGS_UPDATE, JOB_LANE_LIBRARY_SCAN, JOB_LANE_PLAYLIST_UPDATE,
-    JOB_LANE_PLUGIN_TASK,
+    JobDto, JobLaneDto, JobPriority, JobRejectReason, JobRejectedDto, JobSourceDto, JobSourceKind, JobState,
+    PluginTaskRunDto, JOB_LANE_GEOIP_UPDATE, JOB_LANE_IMDB_RATINGS_UPDATE, JOB_LANE_LIBRARY_SCAN,
+    JOB_LANE_PLAYLIST_UPDATE, JOB_LANE_PLUGIN_TASK,
 };
 
 /// The i18n key of a lane's name; `None` for a lane this Web UI does not know.
@@ -35,6 +35,61 @@ pub fn job_lane_is_serial(lane: &str) -> bool {
 /// Whether the Web UI should offer Cancel for a job: it has not finished, the server says it
 /// can still be stopped, and nobody has asked it to stop yet.
 pub fn job_offers_cancel(job: &JobDto) -> bool { job.cancellable && !job.cancel_requested && !job.state.is_terminal() }
+
+/// Whether the Web UI should offer Retry: the job did not do its work, and the server still
+/// holds what it needs to run it again (not after a restart).
+pub fn job_offers_retry(job: &JobDto) -> bool {
+    job.retryable && matches!(job.state, JobState::Failed | JobState::Partial | JobState::Expired | JobState::Cancelled)
+}
+
+/// Whether a finished job counts as a failure: it failed outright, which includes running past
+/// the lane's time limit.
+pub fn job_failed(job: &JobDto) -> bool { job.state == JobState::Failed }
+
+/// Whether a lane has anything running or waiting.
+pub fn lane_is_active(lane: &JobLaneDto) -> bool { !lane.running.is_empty() || !lane.queued.is_empty() }
+
+/// The window the summary counts failures in.
+pub const FAILED_WINDOW_MS: i64 = 24 * 60 * 60 * 1000;
+
+/// What the Jobs page's summary strip shows, over the lanes in view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct JobsSummary {
+    pub running: usize,
+    pub waiting: usize,
+    /// Jobs that failed in the last 24 hours, as far as the lanes' history reaches.
+    pub failed_24h: usize,
+}
+
+pub fn summarize_lanes<'a>(lanes: impl IntoIterator<Item = &'a JobLaneDto>, now: i64) -> JobsSummary {
+    lanes.into_iter().fold(JobsSummary::default(), |mut summary, lane| {
+        summary.running += lane.running.len();
+        summary.waiting += lane.queued.len();
+        summary.failed_24h += lane
+            .history
+            .iter()
+            .filter(|job| {
+                job_failed(job) && job.finished_at.is_some_and(|at| now.saturating_sub(at) <= FAILED_WINDOW_MS)
+            })
+            .count();
+        summary
+    })
+}
+
+/// The lanes to show, busiest first: lanes with jobs running or waiting keep their relative
+/// order and come before idle ones, which keep theirs. `only` narrows to one lane, and
+/// `failed_only` to lanes whose history holds a failure (or that wait for a retry).
+pub fn lanes_in_view<'a>(lanes: &'a [JobLaneDto], only: Option<&str>, failed_only: bool) -> Vec<&'a JobLaneDto> {
+    let mut view: Vec<&JobLaneDto> = lanes
+        .iter()
+        .filter(|lane| only.is_none_or(|only| lane.lane == only))
+        .filter(|lane| {
+            !failed_only || lane.history.iter().any(job_failed) || lane.queued.iter().any(|job| job.attempt > 1)
+        })
+        .collect();
+    view.sort_by_key(|lane| !lane_is_active(lane));
+    view
+}
 
 /// The i18n key of why a maintenance job failed (`{"error_kind": ...}` in its result).
 fn job_error_kind_key(kind: &str) -> &'static str {
@@ -265,10 +320,94 @@ mod tests {
             cancellable: true,
             merged_requests: 0,
             requested_by: Vec::new(),
+            attempt: 1,
+            retry_at: None,
+            timed_out: false,
+            retryable: false,
             progress: None,
             error: None,
             result,
         }
+    }
+
+    #[test]
+    fn only_a_job_the_server_can_run_again_offers_retry() {
+        let mut failed = job("playlist_update", JobState::Failed, None);
+        assert!(!job_offers_retry(&failed), "nothing to run it with after a restart");
+        failed.retryable = true;
+        assert!(job_offers_retry(&failed));
+        for state in [JobState::Partial, JobState::Expired, JobState::Cancelled] {
+            failed.state = state;
+            assert!(job_offers_retry(&failed), "{state:?}");
+        }
+        for state in [JobState::Succeeded, JobState::Queued, JobState::Running] {
+            failed.state = state;
+            assert!(!job_offers_retry(&failed), "{state:?}");
+        }
+    }
+
+    fn lane(name: &str, running: usize, queued: usize, history: Vec<JobDto>) -> JobLaneDto {
+        JobLaneDto {
+            lane: name.to_string(),
+            settings: shared::model::JobLaneConfigDto::default(),
+            queued: (0..queued).map(|_| job(name, JobState::Queued, None)).collect(),
+            running: (0..running).map(|_| job(name, JobState::Running, None)).collect(),
+            history,
+            metrics: shared::model::JobLaneMetricsDto::default(),
+        }
+    }
+
+    fn finished(name: &str, state: JobState, at: i64) -> JobDto {
+        let mut finished = job(name, state, None);
+        finished.finished_at = Some(at);
+        finished
+    }
+
+    #[test]
+    fn the_summary_counts_running_waiting_and_the_failures_of_the_last_day() {
+        let now = 10 * FAILED_WINDOW_MS;
+        let lanes = [
+            lane("a", 1, 2, vec![finished("a", JobState::Failed, now - 1000), finished("a", JobState::Succeeded, now)]),
+            lane(
+                "b",
+                0,
+                1,
+                vec![
+                    finished("b", JobState::Failed, now - FAILED_WINDOW_MS - 1),
+                    finished("b", JobState::Partial, now),
+                ],
+            ),
+        ];
+        let summary = summarize_lanes(&lanes, now);
+        assert_eq!(summary, JobsSummary { running: 1, waiting: 3, failed_24h: 1 });
+        assert_eq!(summarize_lanes(&lanes[..0], now), JobsSummary::default());
+    }
+
+    #[test]
+    fn busy_lanes_come_first_and_each_group_keeps_its_order() {
+        let lanes = [
+            lane("idle-1", 0, 0, vec![]),
+            lane("busy-1", 0, 1, vec![]),
+            lane("idle-2", 0, 0, vec![]),
+            lane("busy-2", 1, 0, vec![]),
+        ];
+        let names = |view: Vec<&JobLaneDto>| view.into_iter().map(|lane| lane.lane.clone()).collect::<Vec<_>>();
+        assert_eq!(names(lanes_in_view(&lanes, None, false)), ["busy-1", "busy-2", "idle-1", "idle-2"]);
+        assert_eq!(names(lanes_in_view(&lanes, Some("idle-2"), false)), ["idle-2"]);
+        assert_eq!(lanes_in_view(&lanes, Some("nope"), false).len(), 0);
+    }
+
+    #[test]
+    fn failed_only_keeps_the_lanes_with_a_failure_or_a_retry_waiting() {
+        let mut retrying = lane("retrying", 0, 1, vec![]);
+        retrying.queued[0].attempt = 2;
+        let lanes = [
+            lane("quiet", 0, 0, vec![finished("quiet", JobState::Succeeded, 1)]),
+            lane("broken", 0, 0, vec![finished("broken", JobState::Failed, 1)]),
+            retrying,
+        ];
+        let names: Vec<_> = lanes_in_view(&lanes, None, true).into_iter().map(|lane| lane.lane.as_str()).collect();
+        assert_eq!(names, ["retrying", "broken"]);
     }
 
     #[test]

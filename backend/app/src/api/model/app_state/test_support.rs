@@ -108,9 +108,26 @@ pub fn sample_job_changed_event_job() -> shared::model::JobDto {
         cancellable: true,
         merged_requests: 0,
         requested_by: Vec::new(),
+        attempt: 1,
+        retry_at: None,
+        timed_out: false,
+        retryable: false,
         progress: None,
         error: None,
         result: None,
+    }
+}
+
+/// A job that waited too long, for the event taxonomy tests.
+pub fn sample_job_alert() -> shared::model::JobAlertDto {
+    shared::model::JobAlertDto {
+        reason: shared::model::JobAlertReason::WaitedTooLong,
+        lane: shared::model::JOB_LANE_PLAYLIST_UPDATE.to_string(),
+        job_id: "job-1".to_string(),
+        summary: "Update news".to_string(),
+        attempt: 1,
+        after_secs: 600,
+        error: None,
     }
 }
 

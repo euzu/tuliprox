@@ -79,6 +79,8 @@ pub enum EventKind {
     PluginImportProgress,
     /// A background job was queued, started, finished, cancelled or reordered.
     JobChanged,
+    /// A job needs attention: it ran too long, waited too long, or failed every attempt.
+    JobAlert,
 }
 
 impl EventKind {
@@ -86,7 +88,7 @@ impl EventKind {
     ///
     /// The mask type below indexes into this, so the order is load-bearing:
     /// it is the bit order, not just a listing.
-    pub const ALL: [Self; 54] = [
+    pub const ALL: [Self; 55] = [
         Self::ServerError,
         Self::ServerStarted,
         Self::ServerShutdown,
@@ -141,6 +143,7 @@ impl EventKind {
         Self::StreamEnded,
         Self::PluginImportProgress,
         Self::JobChanged,
+        Self::JobAlert,
     ];
 
     /// This kind's bit position.
@@ -219,7 +222,7 @@ impl EventKind {
             Self::PluginImportProgress => Permission::SystemWrite,
             // The real check is per lane (`EventMessage::required_permission`);
             // the kind alone answers with the system-wide read.
-            Self::JobChanged => Permission::SystemRead,
+            Self::JobChanged | Self::JobAlert => Permission::SystemRead,
         }
     }
 
@@ -334,6 +337,7 @@ impl EventKind {
             Self::StreamEnded => "stream.ended",
             Self::PluginImportProgress => "plugin.import.progress",
             Self::JobChanged => "job.changed",
+            Self::JobAlert => "job.alert",
         }
     }
 

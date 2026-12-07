@@ -12,9 +12,22 @@ use crate::{
 use shared::model::{
     JobChange, JobDto, JobEventDto, JobLaneConfigDto, JobLaneDto, JobPriority, JobRejectReason, JobSourceDto, JobState,
 };
-use std::{cmp::Reverse, collections::VecDeque, time::Duration};
+use std::{
+    cmp::Reverse,
+    collections::{HashMap, VecDeque},
+    time::Duration,
+};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
+
+/// A limit in seconds as a person reads it.
+fn describe_secs(secs: u64) -> String {
+    match secs {
+        0..=119 => format!("{secs}s"),
+        120..=7199 => format!("{} min", secs / 60),
+        _ => format!("{} h", secs / 3600),
+    }
+}
 
 /// A retry hint for a full queue when the lane has never finished a job.
 const DEFAULT_RETRY_AFTER: Duration = Duration::from_secs(30);
@@ -32,6 +45,10 @@ pub(crate) struct JobInfo {
     pub(crate) cancellable_while_running: bool,
     /// Other sources this job also answers, besides `source`.
     pub(crate) requested_by: Vec<JobSourceDto>,
+    /// Which run this is, counting from 1.
+    pub(crate) attempt: u32,
+    /// How the previous attempt failed, for a job waiting for its retry.
+    pub(crate) last_error: Option<String>,
 }
 
 impl JobInfo {
@@ -65,8 +82,12 @@ impl JobInfo {
             cancellable: true,
             merged_requests: self.merged_requests,
             requested_by: self.requested_by.clone(),
+            attempt: self.attempt,
+            retry_at: None,
+            timed_out: false,
+            retryable: false,
             progress: None,
-            error: None,
+            error: self.last_error.clone(),
             result: None,
         }
     }
@@ -78,6 +99,10 @@ pub(crate) struct Waiting<P> {
     rank: i64,
     enqueued: Instant,
     expires: Option<(Instant, i64)>,
+    /// A retry does not start before this.
+    not_before: Option<(Instant, i64)>,
+    /// The wait alert was raised for this job.
+    alerted: bool,
     payload: P,
 }
 
@@ -88,6 +113,7 @@ impl<P> Waiting<P> {
         let mut dto = self.info.dto(lane, JobState::Queued);
         dto.position = Some(u32::try_from(position + 1).unwrap_or(u32::MAX));
         dto.expires_at = self.expires.map(|(_, at)| at);
+        dto.retry_at = self.not_before.map(|(_, at)| at);
         dto
     }
 }
@@ -100,6 +126,8 @@ pub(crate) struct Running {
     cancel: CancellationToken,
     cancel_requested: bool,
     progress: Option<String>,
+    /// The job passed `max_run`; the limit it passed, in seconds.
+    timed_out: Option<u64>,
 }
 
 impl Running {
@@ -109,6 +137,7 @@ impl Running {
         dto.wait_ms = Some(self.wait_ms);
         dto.cancel_requested = self.cancel_requested;
         dto.cancellable = self.info.cancellable_while_running && !self.cancel_requested;
+        dto.timed_out = self.timed_out.is_some();
         dto.progress.clone_from(&self.progress);
         dto
     }
@@ -150,6 +179,8 @@ pub(crate) struct LaneState<P> {
     running: Vec<Running>,
     /// Newest first.
     history: VecDeque<JobDto>,
+    /// What it takes to queue a finished job again, for the jobs still in `history`.
+    retry_store: HashMap<String, (JobInfo, P)>,
     metrics: LaneMetrics,
 }
 
@@ -163,6 +194,7 @@ impl<P> LaneState<P> {
             waiting: Vec::new(),
             running: Vec::new(),
             history: VecDeque::new(),
+            retry_store: HashMap::new(),
             metrics: LaneMetrics::default(),
         }
     }
@@ -205,6 +237,27 @@ impl<P> LaneState<P> {
     }
 
     fn persist_flag(&self) -> bool { self.settings.persist_pending }
+
+    /// Whether a new waiting job from `source` fits the queue and the source's share of it.
+    fn admit(&mut self, source: &JobSourceDto) -> Result<(), JobRejection> {
+        if self.waiting.len() >= self.settings.queue_size {
+            self.metrics.rejected_full += 1;
+            return Err(self.rejection(JobRejectReason::QueueFull));
+        }
+        let plugin_limit =
+            self.settings.per_plugin_limit.filter(|_| source.kind == shared::model::JobSourceKind::Plugin);
+        let limit = match (self.settings.per_source_limit, plugin_limit) {
+            (Some(source), Some(plugin)) => Some(source.min(plugin)),
+            (source, plugin) => source.or(plugin),
+        };
+        if let Some(limit) = limit {
+            if self.waiting.iter().filter(|job| &job.info.source == source).count() >= limit {
+                self.metrics.rejected_source_limit += 1;
+                return Err(self.rejection(JobRejectReason::SourceLimit));
+            }
+        }
+        Ok(())
+    }
 
     /// Like [`Self::submit`], but `Ok(None)` and nothing queued when a waiting or running job
     /// already holds a resource of the request. Checked and queued in one step, so no job
@@ -251,22 +304,7 @@ impl<P> LaneState<P> {
             }
         }
 
-        if self.waiting.len() >= self.settings.queue_size {
-            self.metrics.rejected_full += 1;
-            return Err(self.rejection(JobRejectReason::QueueFull));
-        }
-        let plugin_limit =
-            self.settings.per_plugin_limit.filter(|_| request.source.kind == shared::model::JobSourceKind::Plugin);
-        let limit = match (self.settings.per_source_limit, plugin_limit) {
-            (Some(source), Some(plugin)) => Some(source.min(plugin)),
-            (source, plugin) => source.or(plugin),
-        };
-        if let Some(limit) = limit {
-            if self.waiting.iter().filter(|job| job.info.source == request.source).count() >= limit {
-                self.metrics.rejected_source_limit += 1;
-                return Err(self.rejection(JobRejectReason::SourceLimit));
-            }
-        }
+        self.admit(&request.source)?;
 
         let id = request.id.unwrap_or_else(crate::generate_job_id);
         let ttl = request.expires_in.or(self.settings.pending_ttl);
@@ -283,10 +321,14 @@ impl<P> LaneState<P> {
                 merged_requests: 0,
                 cancellable_while_running: request.cancellable_while_running,
                 requested_by: Vec::new(),
+                attempt: 1,
+                last_error: None,
             },
             rank,
             enqueued: now,
             expires: ttl.map(|ttl| (now + ttl, add_ms(now_ms, ttl))),
+            not_before: None,
+            alerted: false,
             payload: request.payload,
         };
         self.metrics.accepted += 1;
@@ -328,6 +370,28 @@ impl<P> LaneState<P> {
     fn record_history(&mut self, job: JobDto) {
         self.history.push_front(job);
         self.history.truncate(self.settings.history_size);
+        self.prune_retry_store();
+    }
+
+    /// Keeps what a finished job needs to run again only while the job is in the history.
+    fn prune_retry_store(&mut self) {
+        if self.retry_store.is_empty() {
+            return;
+        }
+        let history = &self.history;
+        self.retry_store.retain(|id, _| history.iter().any(|job| &job.id == id));
+    }
+
+    /// Remembers how to queue the finished job `id` again.
+    fn keep_for_retry(&mut self, id: &str, info: JobInfo, payload: P) {
+        if self.history.iter().any(|job| job.id == id) {
+            self.retry_store.insert(id.to_string(), (info, payload));
+        }
+    }
+
+    fn mark_retryable(&self, mut dto: JobDto) -> JobDto {
+        dto.retryable = dto.state.is_terminal() && self.retry_store.contains_key(&dto.id);
+        dto
     }
 
     /// Drops every waiting job whose expiry has passed.
@@ -343,7 +407,10 @@ impl<P> LaneState<P> {
                 dto.finished_at = Some(now_ms);
                 dto.expires_at = job.expires.map(|(_, at)| at);
                 dto.error = Some("Waited longer than the queue's expiry".to_string());
+                let Waiting { info, payload, .. } = job;
                 self.record_history(dto.clone());
+                self.keep_for_retry(&dto.id, info, payload);
+                dto.retryable = self.retry_store.contains_key(&dto.id);
                 effects.events.push(self.event(JobChange::Finished, dto));
                 effects.persist = self.persist_flag();
             } else {
@@ -353,9 +420,57 @@ impl<P> LaneState<P> {
         effects
     }
 
-    /// The earliest moment a waiting job expires.
-    pub(crate) fn next_expiry(&self) -> Option<Instant> {
-        self.waiting.iter().filter_map(|job| job.expires.map(|(at, _)| at)).min()
+    /// Flags every running job that passed `max_run` and every waiting job that passed `wait_alert`.
+    ///
+    /// A running job that can be stopped is asked to; one that cannot is only flagged.
+    /// Either way the lane publishes the change once, and the job's end follows from its own run.
+    pub(crate) fn check_deadlines(&mut self, now: Instant) -> Effects {
+        let mut effects = Effects::default();
+        if let Some(max_run) = self.settings.max_run {
+            for index in 0..self.running.len() {
+                let job = &mut self.running[index];
+                if job.timed_out.is_some() || now.saturating_duration_since(job.started) < max_run {
+                    continue;
+                }
+                job.timed_out = Some(max_run.as_secs());
+                if job.info.cancellable_while_running {
+                    job.cancel_requested = true;
+                    job.cancel.cancel();
+                }
+                let dto = job.dto(&self.lane);
+                effects.events.push(self.event(JobChange::TimedOut, dto));
+            }
+        }
+        if let Some(wait_alert) = self.settings.wait_alert {
+            for index in 0..self.waiting.len() {
+                let job = &self.waiting[index];
+                // A retry waits out its backoff on purpose; that is not a delay.
+                if job.alerted || job.info.attempt > 1 || now.saturating_duration_since(job.enqueued) < wait_alert {
+                    continue;
+                }
+                self.waiting[index].alerted = true;
+                let dto = self.waiting[index].dto(&self.lane, index);
+                effects.events.push(self.event(JobChange::Delayed, dto));
+            }
+        }
+        effects
+    }
+
+    /// The earliest moment after `now` that [`Self::expire`], [`Self::check_deadlines`]
+    /// or a retry's backoff has something to do.
+    ///
+    /// Moments that already passed are not returned: whatever they were for was just
+    /// handled, and sleeping until a past instant would only spin the dispatcher.
+    pub(crate) fn next_deadline(&self, now: Instant) -> Option<Instant> {
+        let max_run = self.settings.max_run;
+        let wait_alert = self.settings.wait_alert;
+        let waiting = self.waiting.iter().flat_map(|job| {
+            let alert = wait_alert.filter(|_| !job.alerted && job.info.attempt <= 1).map(|limit| job.enqueued + limit);
+            [job.expires.map(|(at, _)| at), job.not_before.map(|(at, _)| at), alert]
+        });
+        let running =
+            self.running.iter().map(|job| max_run.filter(|_| job.timed_out.is_none()).map(|limit| job.started + limit));
+        waiting.chain(running).flatten().filter(|at| *at > now).min()
     }
 
     /// Moves every job that may start now from the queue to the running set.
@@ -381,6 +496,11 @@ impl<P> LaneState<P> {
         let mut blocked: Vec<JobResources> = self.running.iter().map(|job| job.info.resources.clone()).collect();
         let mut index = 0;
         while index < self.waiting.len() && self.running.len() < self.settings.max_parallel {
+            // A retry sitting out its backoff holds nothing back: it is waiting on time, not on a resource.
+            if self.waiting[index].not_before.is_some_and(|(at, _)| at > now) {
+                index += 1;
+                continue;
+            }
             if let Some(fresh) = prepare(&mut self.waiting[index].payload) {
                 self.waiting[index].info.resources = fresh;
             }
@@ -405,6 +525,7 @@ impl<P> LaneState<P> {
                 cancel: cancel.clone(),
                 cancel_requested: false,
                 progress: None,
+                timed_out: None,
             };
             effects.events.push(self.event(JobChange::Started, running.dto(&self.lane)));
             starts.push(Start { id: running.info.id.clone(), payload: job.payload, cancel });
@@ -418,13 +539,44 @@ impl<P> LaneState<P> {
     }
 
     /// Records the end of a running job.
-    pub(crate) fn finish(&mut self, id: &str, outcome: JobOutcome, now: Instant, now_ms: i64) -> Effects {
+    pub(crate) fn finish(
+        &mut self,
+        id: &str,
+        mut outcome: JobOutcome,
+        retry: Option<P>,
+        now: Instant,
+        now_ms: i64,
+    ) -> Effects {
         let Some(index) = self.running.iter().position(|job| job.info.id == id) else {
             return Effects::default();
         };
         let job = self.running.remove(index);
         let run_ms = duration_ms(now.saturating_duration_since(job.started));
         self.metrics.run.record(run_ms);
+        // A job stopped for running too long did not choose to stop: it failed.
+        if let Some(limit_secs) = job.timed_out {
+            if outcome.state == JobOutcomeState::Cancelled {
+                outcome = JobOutcome {
+                    state: JobOutcomeState::Failed,
+                    error: Some(format!("Stopped after running longer than {}", describe_secs(limit_secs))),
+                    result: outcome.result,
+                };
+            }
+        }
+        // A failed job goes back for another attempt while the lane allows it. A job that
+        // ran too long would only hang again, so it is not retried.
+        let may_retry = outcome.state == JobOutcomeState::Failed
+            && job.timed_out.is_none()
+            && !self.closed
+            && job.info.attempt <= self.settings.retry_attempts;
+        let retry = if may_retry {
+            match retry {
+                Some(payload) => return self.requeue_for_retry(job, outcome.error, payload, now, now_ms),
+                None => None,
+            }
+        } else {
+            retry
+        };
         let state = match outcome.state {
             JobOutcomeState::Succeeded => {
                 self.metrics.succeeded += 1;
@@ -455,7 +607,132 @@ impl<P> LaneState<P> {
         dto.error = outcome.error;
         dto.result = outcome.result;
         self.record_history(dto.clone());
+        if state != JobState::Succeeded {
+            if let Some(payload) = retry {
+                self.keep_for_retry(id, job.info, payload);
+            }
+        }
+        dto.retryable = self.retry_store.contains_key(id);
         Effects { events: vec![self.event(JobChange::Finished, dto)], persist: false, wake: true }
+    }
+
+    /// Puts a failed job back in the queue for its next attempt, after the backoff.
+    fn requeue_for_retry(
+        &mut self,
+        job: Running,
+        error: Option<String>,
+        payload: P,
+        now: Instant,
+        now_ms: i64,
+    ) -> Effects {
+        let delay = self.settings.retry_delay(job.info.attempt);
+        let mut info = job.info;
+        info.attempt += 1;
+        info.last_error = error;
+        info.queued_at = now_ms;
+        let rank = self.take_rank();
+        let index = self.insert_waiting(Waiting {
+            info,
+            rank,
+            enqueued: now,
+            // The job was accepted once; it does not expire while it waits for its retry.
+            expires: None,
+            not_before: Some((now + delay, add_ms(now_ms, delay))),
+            alerted: false,
+            payload,
+        });
+        let dto = self.waiting[index].dto(&self.lane, index);
+        Effects { events: vec![self.event(JobChange::Retrying, dto)], persist: self.persist_flag(), wake: true }
+    }
+
+    /// Queues a finished job again as a new job of `source`.
+    ///
+    /// The old history entry stays. The lane keeps what it needs to run a job again only
+    /// while the job is in the history and only until this process restarts.
+    #[cfg(test)]
+    pub(crate) fn retry(
+        &mut self,
+        id: &str,
+        source: JobSourceDto,
+        now: Instant,
+        now_ms: i64,
+    ) -> Result<(JobAccepted, Effects), JobActionError> {
+        self.retry_with(id, source, now, now_ms, |_| None)
+    }
+
+    /// Like [`Self::retry`]; `restamp` may change the payload for its new life and name the new job's id.
+    pub(crate) fn retry_with(
+        &mut self,
+        id: &str,
+        source: JobSourceDto,
+        now: Instant,
+        now_ms: i64,
+        restamp: impl FnOnce(&mut P) -> Option<String>,
+    ) -> Result<(JobAccepted, Effects), JobActionError> {
+        let Some((info, _)) = self.retry_store.get(id) else {
+            return Err(self
+                .job(id)
+                .map_or(JobActionError::NotFound, |dto| JobActionError::NotRetryable(Box::new(dto))));
+        };
+        if self.closed {
+            return Err(JobActionError::Rejected(self.rejection(JobRejectReason::Closed)));
+        }
+        // Checked before the payload leaves the store, so a refused retry can be tried again.
+        let joins_waiting = info
+            .dedupe_key
+            .as_deref()
+            .is_some_and(|key| self.waiting.iter().any(|job| job.info.dedupe_key.as_deref() == Some(key)));
+        if !joins_waiting {
+            self.admit(&source).map_err(JobActionError::Rejected)?;
+        }
+        let Some((info, mut payload)) = self.retry_store.remove(id) else {
+            return Err(JobActionError::NotFound);
+        };
+        let new_id = restamp(&mut payload);
+        let request = JobRequest {
+            payload,
+            source,
+            priority: Some(info.priority),
+            summary: info.summary,
+            resources: info.resources,
+            dedupe_key: info.dedupe_key,
+            reuse_running: false,
+            id: new_id,
+            expires_in: None,
+            cancellable_while_running: info.cancellable_while_running,
+        };
+        self.submit(request, now, now_ms).map_err(JobActionError::Rejected)
+    }
+
+    /// Forgets every finished job. Returns how many there were.
+    pub(crate) fn clear_history(&mut self) -> usize {
+        let cleared = self.history.len();
+        self.history.clear();
+        self.retry_store.clear();
+        cleared
+    }
+
+    /// The finished jobs to keep across a restart, newest first.
+    pub(crate) fn history_for_store(&self) -> Vec<JobDto> {
+        if !self.settings.persist_history {
+            return Vec::new();
+        }
+        self.history.iter().cloned().collect()
+    }
+
+    /// Takes the history a previous run kept; what it needs to run those jobs again is gone.
+    pub(crate) fn restore_history(&mut self, jobs: Vec<JobDto>) {
+        let lane = &self.lane;
+        let mut kept: Vec<JobDto> = jobs
+            .into_iter()
+            .filter(|job| &job.lane == lane && job.state.is_terminal())
+            .map(|mut job| {
+                job.retryable = false;
+                job
+            })
+            .collect();
+        kept.truncate(self.settings.history_size);
+        self.history = kept.into();
     }
 
     /// Cancels a waiting job outright, or asks a running one to stop.
@@ -466,7 +743,10 @@ impl<P> LaneState<P> {
             let mut dto = job.info.dto(&self.lane, JobState::Cancelled);
             dto.cancellable = false;
             dto.finished_at = Some(now_ms);
+            let Waiting { info, payload, .. } = job;
             self.record_history(dto.clone());
+            self.keep_for_retry(&dto.id, info, payload);
+            dto.retryable = self.retry_store.contains_key(&dto.id);
             let effects = Effects {
                 events: vec![self.event(JobChange::Finished, dto.clone())],
                 persist: self.persist_flag(),
@@ -556,12 +836,15 @@ impl<P> LaneState<P> {
         let persist_toggled = settings.persist_pending != self.settings.persist_pending;
         self.settings = settings;
         self.history.truncate(self.settings.history_size);
+        self.prune_retry_store();
         Effects { events: Vec::new(), persist: persist_toggled || self.persist_flag(), wake: true }
     }
 
     pub(crate) fn close(&mut self) { self.closed = true; }
 
-    fn finished(&self, id: &str) -> Option<JobDto> { self.history.iter().find(|job| job.id == id).cloned() }
+    fn finished(&self, id: &str) -> Option<JobDto> {
+        self.history.iter().find(|job| job.id == id).cloned().map(|job| self.mark_retryable(job))
+    }
 
     pub(crate) fn job(&self, id: &str) -> Option<JobDto> {
         if let Some(index) = self.waiting.iter().position(|job| job.info.id == id) {
@@ -579,7 +862,7 @@ impl<P> LaneState<P> {
             settings: JobLaneConfigDto::from(&self.settings),
             queued: self.waiting.iter().enumerate().map(|(index, job)| job.dto(&self.lane, index)).collect(),
             running: self.running.iter().map(|job| job.dto(&self.lane)).collect(),
-            history: self.history.iter().cloned().collect(),
+            history: self.history.iter().cloned().map(|job| self.mark_retryable(job)).collect(),
             metrics: self.metrics(),
         }
     }
@@ -606,6 +889,7 @@ impl<P> LaneState<P> {
                     dedupe_key: job.info.dedupe_key.clone(),
                     queued_at: job.info.queued_at,
                     merged_requests: job.info.merged_requests,
+                    attempt: job.info.attempt,
                     cancellable_while_running: job.info.cancellable_while_running,
                     requested_by: job.info.requested_by.clone(),
                     payload: encode(&job.payload)?,
@@ -647,10 +931,14 @@ impl<P> LaneState<P> {
                     merged_requests: job.merged_requests,
                     cancellable_while_running: job.cancellable_while_running,
                     requested_by: job.requested_by,
+                    attempt: job.attempt.max(1),
+                    last_error: None,
                 },
                 rank,
                 enqueued: now,
                 expires: ttl.map(|ttl| (now + ttl, add_ms(now_ms, ttl))),
+                not_before: None,
+                alerted: false,
                 payload,
             });
             restored += 1;

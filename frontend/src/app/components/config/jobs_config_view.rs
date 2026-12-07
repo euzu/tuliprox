@@ -14,7 +14,7 @@ use crate::{
         },
         context::ConfigContext,
     },
-    config_field, config_field_bool, config_field_child, edit_field_bool, generate_form_reducer,
+    config_field, config_field_bool, config_field_child, edit_field_bool, generate_form_reducer, html_if,
     i18n::use_translation,
     use_default_form_reducer,
 };
@@ -31,6 +31,12 @@ const LABEL_PENDING_TTL_SECS: &str = "JOBS.CONFIG.PENDING_TTL_SECS";
 const LABEL_PER_SOURCE_LIMIT: &str = "JOBS.CONFIG.PER_SOURCE_LIMIT";
 const LABEL_PER_PLUGIN_LIMIT: &str = "JOBS.CONFIG.PER_PLUGIN_LIMIT";
 const LABEL_PERSIST_PENDING: &str = "JOBS.CONFIG.PERSIST_PENDING";
+const LABEL_PERSIST_HISTORY: &str = "JOBS.CONFIG.PERSIST_HISTORY";
+const LABEL_MAX_RUN_SECS: &str = "JOBS.CONFIG.MAX_RUN_SECS";
+const LABEL_RETRY_ATTEMPTS: &str = "JOBS.CONFIG.RETRY_ATTEMPTS";
+const LABEL_RETRY_BACKOFF_SECS: &str = "JOBS.CONFIG.RETRY_BACKOFF_SECS";
+const LABEL_WAIT_ALERT_SECS: &str = "JOBS.CONFIG.WAIT_ALERT_SECS";
+const LABEL_OFF: &str = "JOBS.CONFIG.OFF";
 const LABEL_NEVER: &str = "JOBS.CONFIG.NEVER";
 const LABEL_NO_LIMIT: &str = "JOBS.CONFIG.NO_LIMIT";
 const INFO_MAX_PARALLEL: &str = "JOBS.CONFIG.MAX_PARALLEL_INFO";
@@ -50,6 +56,11 @@ generate_form_reducer!(
         PerSourceLimit => per_source_limit: u16,
         PerPluginLimit => per_plugin_limit: u16,
         PersistPending => persist_pending: bool,
+        PersistHistory => persist_history: bool,
+        MaxRunSecs => max_run_secs: u32,
+        RetryAttempts => retry_attempts: u8,
+        RetryBackoffSecs => retry_backoff_secs: u32,
+        WaitAlertSecs => wait_alert_secs: u32,
     }
 );
 
@@ -107,6 +118,15 @@ where
             />
         </div>
     }
+}
+
+/// Sends a changed number of one field to the lane's form.
+fn dispatch_field<T: 'static>(
+    state: &UseReducerHandle<JobLaneConfigFormState>,
+    action: fn(T) -> JobLaneConfigFormAction,
+) -> Callback<T> {
+    let state = state.clone();
+    Callback::from(move |value| state.dispatch(action(value)))
 }
 
 /// The largest value of a field type, for saturating an oversized input.
@@ -185,22 +205,32 @@ fn JobLaneConfigCard(props: &JobLaneConfigCardProps) -> Html {
                     </span> }
                 }) }
                 { config_field_bool!(lane_state.form, translate.t(LABEL_PERSIST_PENDING), persist_pending) }
+                { config_field_bool!(lane_state.form, translate.t(LABEL_PERSIST_HISTORY), persist_history) }
+                { config_field_child!(translate.t(LABEL_MAX_RUN_SECS), "JOB_LANE_CONFIG.MAX_RUN_SECS", {
+                    html! { <span class="tp__form-field__value">
+                        {zero_means(u64::from(lane_state.form.max_run_secs), translate.t(LABEL_NEVER))}
+                    </span> }
+                }) }
+                { config_field_child!(translate.t(LABEL_RETRY_ATTEMPTS), "JOB_LANE_CONFIG.RETRY_ATTEMPTS", {
+                    html! { <span class="tp__form-field__value">
+                        {zero_means(u64::from(lane_state.form.retry_attempts), translate.t(LABEL_OFF))}
+                    </span> }
+                }) }
+                { html_if!(lane_state.form.retry_attempts > 0, {
+                    config_field!(lane_state.form, translate.t(LABEL_RETRY_BACKOFF_SECS), retry_backoff_secs)
+                }) }
+                { config_field_child!(translate.t(LABEL_WAIT_ALERT_SECS), "JOB_LANE_CONFIG.WAIT_ALERT_SECS", {
+                    html! { <span class="tp__form-field__value">
+                        {zero_means(u64::from(lane_state.form.wait_alert_secs), translate.t(LABEL_NEVER))}
+                    </span> }
+                }) }
             </Card>
         };
     }
 
-    let dispatch = |action: fn(u16) -> JobLaneConfigFormAction| {
-        let lane_state = lane_state.clone();
-        Callback::from(move |value| lane_state.dispatch(action(value)))
-    };
-    let dispatch_max_parallel = {
-        let lane_state = lane_state.clone();
-        Callback::from(move |value| lane_state.dispatch(JobLaneConfigFormAction::MaxParallel(value)))
-    };
-    let dispatch_pending_ttl = {
-        let lane_state = lane_state.clone();
-        Callback::from(move |value| lane_state.dispatch(JobLaneConfigFormAction::PendingTtlSecs(value)))
-    };
+    let dispatch = |action: fn(u16) -> JobLaneConfigFormAction| dispatch_field(&lane_state, action);
+    let dispatch_max_parallel = dispatch_field(&lane_state, JobLaneConfigFormAction::MaxParallel);
+    let dispatch_pending_ttl = dispatch_field(&lane_state, JobLaneConfigFormAction::PendingTtlSecs);
     let form = &lane_state.form;
     let validation_error = form.validate(lane).err();
 
@@ -223,6 +253,15 @@ fn JobLaneConfigCard(props: &JobLaneConfigCardProps) -> Html {
                 dispatch(JobLaneConfigFormAction::PerPluginLimit)) }
             { render_hint(INFO_ZERO_VALUES) }
             { edit_field_bool!(lane_state, translate.t(LABEL_PERSIST_PENDING), persist_pending, JobLaneConfigFormAction::PersistPending) }
+            { edit_field_bool!(lane_state, translate.t(LABEL_PERSIST_HISTORY), persist_history, JobLaneConfigFormAction::PersistHistory) }
+            { lane_number_field(lane, translate.t(LABEL_MAX_RUN_SECS), "max_run_secs", form.max_run_secs,
+                dispatch_field(&lane_state, JobLaneConfigFormAction::MaxRunSecs)) }
+            { lane_number_field(lane, translate.t(LABEL_RETRY_ATTEMPTS), "retry_attempts", form.retry_attempts,
+                dispatch_field(&lane_state, JobLaneConfigFormAction::RetryAttempts)) }
+            { lane_number_field(lane, translate.t(LABEL_RETRY_BACKOFF_SECS), "retry_backoff_secs", form.retry_backoff_secs,
+                dispatch_field(&lane_state, JobLaneConfigFormAction::RetryBackoffSecs)) }
+            { lane_number_field(lane, translate.t(LABEL_WAIT_ALERT_SECS), "wait_alert_secs", form.wait_alert_secs,
+                dispatch_field(&lane_state, JobLaneConfigFormAction::WaitAlertSecs)) }
             {
                 if let Some(error) = validation_error.as_ref() {
                     html! { <div class="tp__error-text" role="alert">{error.clone()}</div> }

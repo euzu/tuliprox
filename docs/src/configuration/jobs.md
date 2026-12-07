@@ -43,6 +43,11 @@ jobs:
     per_source_limit: 0   # waiting jobs one source may hold; 0 = no limit
     per_plugin_limit: 4   # waiting jobs one plugin may hold; 0 = no plugin-specific limit
     persist_pending: false # keep waiting jobs across a restart
+    persist_history: true  # keep finished jobs across a restart
+    max_run_secs: 0       # stop and flag a job that runs this long; 0 = never
+    retry_attempts: 0     # extra attempts after a failed run; 0 = never retry
+    retry_backoff_secs: 30 # wait before the first retry; doubles each time, up to an hour
+    wait_alert_secs: 0    # raise `job.alert` when a job waits this long; 0 = never
   library_scan: {}
   geoip_update: {}
   imdb_ratings_update: {}
@@ -50,15 +55,20 @@ jobs:
     max_parallel: 4       # the one lane whose default is not 1
 ```
 
-| Key                | Type | Default | Range          | Description                                                                                                                                                                                                                                |
-| :----------------- | :--- | :------ | :------------- | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `queue_size`       | Int  | `16`    | 1 – 1024       | How many jobs may wait. A request beyond that is refused with `409`.                                                                                                                                                                       |
-| `history_size`     | Int  | `30`    | 0 – 1000       | Finished jobs kept in memory for the history view and the API.                                                                                                                                                                             |
-| `max_parallel`     | Int  | `1`     | 1 – 16         | How many jobs may run at the same time. Jobs that touch the same target or input never run together, whatever this is set to.                                                                                                              |
-| `pending_ttl_secs` | Int  | `0`     | ≥ 0            | A job that waits longer than this is dropped and recorded as `expired`. `0` keeps it until it runs.                                                                                                                                        |
-| `per_source_limit` | Int  | `0`     | ≤ `queue_size` | How many waiting jobs one source (one plugin, one user, one schedule) may hold. A request beyond that is refused with `429`. `0` is no limit.                                                                                              |
-| `per_plugin_limit` | Int  | `4`     | ≥ 0            | How many waiting jobs one plugin may hold when it queues work through `host-v1-3::enqueue-job`. `0` is no plugin-specific limit; a lower `per_source_limit` still applies. A value above `queue_size` is allowed and simply never reached. |
-| `persist_pending`  | Bool | `false` | –              | Save waiting jobs to `<storage_dir>/jobs/<lane>.json` and queue them again at startup.                                                                                                                                                     |
+| Key                  | Type | Default | Range          | Description                                                                                                                                                                                                                                |
+| :------------------- | :--- | :------ | :------------- | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `queue_size`         | Int  | `16`    | 1 – 1024       | How many jobs may wait. A request beyond that is refused with `409`.                                                                                                                                                                       |
+| `history_size`       | Int  | `30`    | 0 – 1000       | Finished jobs kept in memory for the history view and the API.                                                                                                                                                                             |
+| `max_parallel`       | Int  | `1`     | 1 – 16         | How many jobs may run at the same time. Jobs that touch the same target or input never run together, whatever this is set to.                                                                                                              |
+| `pending_ttl_secs`   | Int  | `0`     | ≥ 0            | A job that waits longer than this is dropped and recorded as `expired`. `0` keeps it until it runs.                                                                                                                                        |
+| `per_source_limit`   | Int  | `0`     | ≤ `queue_size` | How many waiting jobs one source (one plugin, one user, one schedule) may hold. A request beyond that is refused with `429`. `0` is no limit.                                                                                              |
+| `per_plugin_limit`   | Int  | `4`     | ≥ 0            | How many waiting jobs one plugin may hold when it queues work through `host-v1-3::enqueue-job`. `0` is no plugin-specific limit; a lower `per_source_limit` still applies. A value above `queue_size` is allowed and simply never reached. |
+| `persist_pending`    | Bool | `false` | –              | Save waiting jobs to `<storage_dir>/jobs/<lane>.json` and queue them again at startup.                                                                                                                                                     |
+| `persist_history`    | Bool | `true`  | –              | Save finished jobs to `<storage_dir>/jobs/<lane>.history.json`, so the history still says why an overnight run failed after a restart.                                                                                                     |
+| `max_run_secs`       | Int  | `0`     | 0 – 604800     | Flag a job that has run this long as timed out and stop it. A job that cannot be stopped midway (a library scan, a database download) is only flagged and reported. `0` lets a job run as long as it needs.                                |
+| `retry_attempts`     | Int  | `0`     | 0 – 10         | Extra attempts after a failed run. Only a failure is retried: not a cancelled, partial or timed-out job. `0` never retries.                                                                                                                |
+| `retry_backoff_secs` | Int  | `30`    | 0 – 604800     | Wait before the first retry. Each further retry waits twice as long, never more than an hour.                                                                                                                                              |
+| `wait_alert_secs`    | Int  | `0`     | 0 – 604800     | Raise a `job.alert` when a job has waited this long without starting. `0` is never.                                                                                                                                                        |
 
 The block can also be edited in the Web UI under **Config → Jobs**. Changes
 apply at once: raising `max_parallel` starts waiting jobs straight away, and
@@ -157,6 +167,23 @@ Parallel updates also share the provider connections and the machine's CPU and
 disk. Give inputs on one provider account a common `sequential_group`, start
 with `max_parallel: 2` and watch provider limits before going higher.
 
+### Retries, the run-time limit and the history
+
+* **Retries.** With `retry_attempts: 2` a job that fails goes back in the queue under the same id, waits
+  `retry_backoff_secs` (then twice, then four times as long, up to an hour) and runs again. The waiting job shows
+  the attempt number and why the last run failed. A job waiting out its backoff does not hold back other jobs that
+  need the same target or input. Cancelling it, or a cancelled, partial or timed-out run, ends the retries. A job
+  that fails because something needs a person to fix it will simply fail again, so leave retries off for lanes
+  where that is the usual cause.
+* **Run-time limit.** A job past `max_run_secs` is marked `timed_out` and asked to stop; when it stops it is
+  recorded as `failed` with that reason, and it is not retried. The limit is checked when it passes, so a job
+  that ignores its stop request keeps running and stays flagged.
+* **History.** Finished jobs are kept in `<storage_dir>/jobs/<lane>.history.json` unless `persist_history` is
+  `false`, and loaded again at startup. A finished job that failed, was partial, expired or was cancelled shows a
+  **Retry** button: it queues the same work again as a new job. That needs what the job ran with, which is only held
+  in memory, so a job loaded from disk after a restart cannot be retried. **Clear history** forgets a lane's
+  finished jobs, on disk too.
+
 ### Persisting waiting jobs
 
 A persisted job keeps the target and input ids it was resolved to and the
@@ -191,14 +218,16 @@ lane then needs the lane's read permission and cancelling or reordering its
 write permission (see the table above). A lane you may not read answers `404`
 and is left out of `GET /jobs`.
 
-| Method   | Path                        | Answer                                                                                                                                                                                    |
-| :------- | :-------------------------- | :---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `GET`    | `/jobs`                     | Every lane you may read: settings, queued and running jobs, history, metrics.                                                                                                             |
-| `GET`    | `/jobs/metrics`             | Only the metrics of each lane.                                                                                                                                                            |
-| `GET`    | `/jobs/{lane}`              | One lane. `404` for an unknown lane.                                                                                                                                                      |
-| `GET`    | `/jobs/{lane}/{id}`         | One job, waiting, running or in the history.                                                                                                                                              |
-| `DELETE` | `/jobs/{lane}/{id}`         | Cancel. A waiting job comes back `cancelled`; a running one comes back with `cancel_requested: true` and finishes later. `409` if it already finished or cannot be stopped while running. |
-| `POST`   | `/jobs/{lane}/{id}/promote` | Move a waiting job to the front. `409` if it is not waiting.                                                                                                                              |
+| Method   | Path                        | Answer                                                                                                                                                                                                               |
+| :------- | :-------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `GET`    | `/jobs`                     | Every lane you may read: settings, queued and running jobs, history, metrics.                                                                                                                                        |
+| `GET`    | `/jobs/metrics`             | Only the metrics of each lane.                                                                                                                                                                                       |
+| `GET`    | `/jobs/{lane}`              | One lane. `404` for an unknown lane.                                                                                                                                                                                 |
+| `GET`    | `/jobs/{lane}/{id}`         | One job, waiting, running or in the history.                                                                                                                                                                         |
+| `DELETE` | `/jobs/{lane}/{id}`         | Cancel. A waiting job comes back `cancelled`; a running one comes back with `cancel_requested: true` and finishes later. `409` if it already finished or cannot be stopped while running.                            |
+| `POST`   | `/jobs/{lane}/{id}/promote` | Move a waiting job to the front. `409` if it is not waiting.                                                                                                                                                         |
+| `POST`   | `/jobs/{lane}/{id}/retry`   | Queue a finished job again as a new job: `202` with its id. `409` if the job did not fail, was not partial, expired or cancelled, or if the server restarted since; `409`, `429` or `503` when the queue refuses it. |
+| `DELETE` | `/jobs/{lane}/history`      | Forget the lane's finished jobs. Answers `{ "cleared": n }`.                                                                                                                                                         |
 
 `POST /api/v1/playlist/update` answers `202` with the run id, which is also the
 job id. When the queue refuses a request, the body is:
@@ -233,9 +262,26 @@ Each lane reports, since the process started:
 
 Every change to a job is published as `job.changed`. Its payload is
 `{ "change": ..., "job": { ... } }`, where `change` is one of `queued`,
-`merged`, `promoted`, `started`, `progress`, `cancel_requested` or `finished`.
+`merged`, `promoted`, `started`, `progress`, `cancel_requested`, `retrying`, `timed_out`, `delayed` or `finished`.
 The Web UI receives it over the websocket - a session only gets the jobs of
 lanes it may read - and plugins can subscribe to it like any other event. Plugins get the event
 without who asked (`source.id` and `requested_by` ids, such as API user names or other plugins)
 and without the job's `result`; the kind of source stays. It is not a notification: a playlist update already notifies
 `playlist.update` itself.
+
+### Alerts
+
+Three things only the queue knows are also published as `job.alert`, which notification channels can carry
+(`warn` for a wait, `error` for the others) and plugins can subscribe to:
+
+| Reason              | When                                                                                                  |
+| :------------------ | :---------------------------------------------------------------------------------------------------- |
+| `timed_out`         | A running job passed the lane's `max_run_secs`.                                                       |
+| `waited_too_long`   | A waiting job passed the lane's `wait_alert_secs`, once per job. A retry's backoff is not a delay.    |
+| `retries_exhausted` | A job that was retried failed its last attempt.                                                       |
+
+The payload is `{ "reason", "lane", "job_id", "summary", "attempt", "after_secs", "error" }`. A job's ordinary
+failure is not an alert: the feature that ran it reports that itself (`playlist.update`, `library.scan.failed`,
+`scheduled_task.failed`). Subscribe to `job.alert` in a channel's `events` like any other event. Alerts for the
+same lane, reason and job summary share a deduplication key, so a nightly job that times out every night does not
+repeat itself inside the channel's suppression window.

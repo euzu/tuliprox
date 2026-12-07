@@ -151,6 +151,8 @@ pub enum EventMessage {
     PluginImportProgress(PluginImportProgressEvent),
     /// A background job changed. Lifecycle only; a lane's metrics are read on demand.
     JobChanged(Arc<crate::model::JobEventDto>),
+    /// A job needs attention; unlike `JobChanged` this one is notified.
+    JobAlert(crate::model::JobAlertDto),
 }
 
 impl EventMessage {
@@ -238,6 +240,7 @@ impl EventMessage {
             },
             Self::PluginImportProgress(_) => EventKind::PluginImportProgress,
             Self::JobChanged(_) => EventKind::JobChanged,
+            Self::JobAlert(_) => EventKind::JobAlert,
         }
     }
 
@@ -255,6 +258,8 @@ impl EventMessage {
             // and a clean one share `PLAYLIST_UPDATE_COMPLETED`, but a
             // partial one is not a clean success.
             Self::PlaylistUpdate(summary) if summary.state == PlaylistUpdateState::Partial => Severity::Warn,
+            // A job that waits is slow; one that hung or gave up is broken.
+            Self::JobAlert(alert) => alert.reason.severity(),
             // Everything else takes the severity its registered event
             // declares, so there is no second severity table to drift.
             _ => self.notification_id().map_or(Severity::Info, registry::default_severity),
@@ -340,6 +345,7 @@ impl EventMessage {
             Self::RecordingChanged => registry::RECORDING_QUEUE_CHANGED,
             Self::RecordingRulesChanged => registry::RECORDING_RULES_CHANGED,
             Self::MaintenanceChanged(_) => registry::MAINTENANCE_CHANGED,
+            Self::JobAlert(_) => registry::JOB_ALERT,
             Self::PlaylistUpdateProgress(_)
             | Self::SystemInfoUpdate(_)
             | Self::RecordingProgress
@@ -411,6 +417,7 @@ impl EventMessage {
             Self::PluginUpdate(event) => encode(event),
             Self::AuthAudit(event) => encode(event),
             Self::JobChanged(event) => encode(event.as_ref()),
+            Self::JobAlert(alert) => encode(alert),
             Self::FailoverGroupMemberSelected { target_id, group_vid, member_vid, tier } => {
                 serde_json::json!({
                     "target_id": target_id,
@@ -473,6 +480,7 @@ impl EventMessage {
     pub fn required_permission(&self) -> Permission {
         match self {
             Self::JobChanged(event) => crate::model::job_lane_read_permission(&event.job.lane),
+            Self::JobAlert(alert) => crate::model::job_lane_read_permission(&alert.lane),
             _ => self.kind().required_permission(),
         }
     }

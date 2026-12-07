@@ -1,16 +1,20 @@
-//! The queue of one job lane: running jobs, waiting jobs and recent history, with cancel and
-//! move-to-front for callers who may change the lane. Any lane: the title, the cancel rules
-//! and the result line follow the lane and the jobs the server reports.
+//! The queue of one job lane: running jobs, waiting jobs and recent history, with cancel,
+//! move-to-front, retry and clear-history for callers who may change the lane. Any lane: the
+//! title, the cancel rules and the result line follow the lane and the jobs the server reports.
+//!
+//! The panel only draws what the Jobs page hands it; the page reads the server and asks for
+//! a fresh read through `on_changed` once an action went through.
 
 use super::{
     job_format::{
-        format_duration_ms, format_timestamp_ms, job_error_text, job_lane_title, job_offers_cancel, job_priority_key,
-        job_result_summary, job_source_label, job_state_key, job_state_modifier, span_ms,
+        format_duration_ms, format_timestamp_ms, job_error_text, job_failed, job_lane_title, job_offers_cancel,
+        job_offers_retry, job_priority_key, job_rejected_message, job_result_summary, job_source_label, job_state_key,
+        job_state_modifier, lane_is_active, span_ms,
     },
-    use_job_refresh::{use_job_refresh, use_ticking_now_ms, ReloadOrder},
+    job_lane_stats::{JobLaneDetails, JobLaneDigest},
 };
 use crate::{
-    app::components::{Card, CollapsePanel, TextButton},
+    app::components::{CollapsePanel, TextButton},
     error::Error,
     hooks::use_service_context,
     html_if,
@@ -18,19 +22,16 @@ use crate::{
     model::DialogResult,
     services::{DialogService, JobService},
 };
-use log::warn;
-use shared::model::{job_lane_read_permission, job_lane_write_permission, JobDto, JobLaneDto, JobPriority, JobState};
+use shared::model::{job_lane_write_permission, JobDto, JobLaneDto, JobPriority, JobState};
 use std::rc::Rc;
 use yew::{platform::spawn_local, prelude::*};
 
-/// `N / size queued, M / max running`.
-fn lane_counts(translate: &YewI18n, lane: &JobLaneDto) -> String {
+/// `1 running · 2 waiting`, for a lane with work.
+fn lane_status(translate: &YewI18n, lane: &JobLaneDto) -> String {
     translate
-        .t("JOBS.QUEUE.COUNTS")
-        .replace("{queued}", &lane.queued.len().to_string())
-        .replace("{queue_size}", &lane.settings.queue_size.to_string())
+        .t("JOBS.QUEUE.STATUS_BUSY")
         .replace("{running}", &lane.running.len().to_string())
-        .replace("{max_parallel}", &lane.settings.max_parallel.to_string())
+        .replace("{waiting}", &lane.queued.len().to_string())
 }
 
 /// A label and its value, as one item of a job's fact line.
@@ -59,112 +60,91 @@ fn priority_badge(translate: &YewI18n, priority: JobPriority) -> Html {
     }
 }
 
+/// `Attempt 2`, for a job the lane retried; nothing for a first run.
+fn attempt_badge(translate: &YewI18n, job: &JobDto) -> Html {
+    html_if!(job.attempt > 1, {
+        <span class="tp__job-queue__priority">
+            {translate.t("JOBS.QUEUE.ATTEMPT").replace("{attempt}", &job.attempt.to_string())}
+        </span>
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JobAction {
+    Cancel,
+    Promote,
+    Retry,
+}
+
 /// What a job action ended in, said to the user.
 fn action_feedback(
     services: &crate::hooks::Services,
     translate: &YewI18n,
-    result: Result<JobDto, Error>,
-    ok_key: &str,
+    action: JobAction,
+    result: Result<Option<JobDto>, Error>,
 ) {
+    let done_key = match action {
+        JobAction::Cancel => "JOBS.QUEUE.CANCELLED",
+        JobAction::Promote => "JOBS.QUEUE.PROMOTED",
+        JobAction::Retry => "JOBS.QUEUE.RETRY_QUEUED",
+    };
     match result {
-        Ok(job) if job.cancel_requested && job.state == JobState::Running => {
+        Ok(Some(job)) if job.cancel_requested && job.state == JobState::Running => {
             services.toastr.info(translate.t("JOBS.QUEUE.CANCEL_REQUESTED"));
         }
-        Ok(_) => services.toastr.success(translate.t(ok_key)),
+        Ok(_) => services.toastr.success(translate.t(done_key)),
         Err(Error::NotFound) => services.toastr.warning(translate.t("JOBS.QUEUE.JOB_GONE")),
+        Err(Error::Conflict(_)) if action == JobAction::Retry => {
+            services.toastr.warning(translate.t("JOBS.QUEUE.RETRY_UNAVAILABLE"));
+        }
         Err(Error::Conflict(_)) => services.toastr.warning(translate.t("JOBS.QUEUE.JOB_MOVED_ON")),
+        Err(Error::JobRejected(rejected)) => {
+            services.toastr.warning(job_rejected_message(|key| translate.t(key), &rejected));
+        }
         Err(err) => services.toastr.error(translate.t("JOBS.QUEUE.ACTION_FAILED").replace("{error}", &err.to_string())),
     }
 }
 
-#[derive(Properties, Clone, PartialEq, Eq)]
+#[derive(Properties, Clone, PartialEq)]
 pub struct JobQueuePanelProps {
-    pub lane: &'static str,
-    /// The page that shows the panel is on screen. Pages stay mounted while hidden, so
-    /// without this a hidden page keeps polling the server.
-    #[prop_or(true)]
-    pub active: bool,
+    pub lane: Rc<JobLaneDto>,
+    /// The browser clock in Unix milliseconds; the page ticks it so waiting and running times move.
+    pub now: i64,
+    /// Asks the page to read the queue again, after an action went through.
+    pub on_changed: Callback<()>,
+    /// Show only what failed: the failures in the history and the jobs waiting for a retry.
+    #[prop_or_default]
+    pub failed_only: bool,
 }
 
 #[component]
 pub fn JobQueuePanel(props: &JobQueuePanelProps) -> Html {
-    let lane_name = props.lane;
+    let lane = &props.lane;
+    let now = props.now;
+    let lane_name = lane.lane.clone();
     let translate = use_translation();
     let services = use_service_context();
     let dialog = use_context::<DialogService>();
-    let can_read = services.auth.has_permission(job_lane_read_permission(lane_name));
-    let can_write = services.auth.has_permission(job_lane_write_permission(lane_name));
-
-    let lane = use_state(|| None::<Rc<JobLaneDto>>);
-    let load_failed = use_state(|| false);
-    let unavailable = use_state(|| false);
+    let can_write = services.auth.has_permission(job_lane_write_permission(&lane_name));
     let busy_job = use_state(|| None::<String>);
-    let reload_order = use_mut_ref(ReloadOrder::default);
-
-    let reload = {
-        let lane = lane.clone();
-        let load_failed = load_failed.clone();
-        let unavailable = unavailable.clone();
-        Callback::from(move |()| {
-            let lane = lane.clone();
-            let load_failed = load_failed.clone();
-            let unavailable = unavailable.clone();
-            let reload_order = reload_order.clone();
-            let generation = reload_order.borrow_mut().issue();
-            spawn_local(async move {
-                let response = JobService::fetch_lane(lane_name).await;
-                // Event bursts start reloads faster than a slow fetch answers; show every
-                // answer that is newer than the one on screen, not only the latest request's.
-                if !reload_order.borrow_mut().accept(generation) {
-                    return;
-                }
-                match response {
-                    Ok(loaded) => {
-                        load_failed.set(false);
-                        unavailable.set(false);
-                        lane.set(Some(Rc::new(loaded)));
-                    }
-                    // A server without the job queue, or a lane it does not have: nothing to show.
-                    Err(Error::NotFound) => unavailable.set(true),
-                    Err(err) => {
-                        warn!("Failed to load job lane {lane_name}: {err}");
-                        load_failed.set(true);
-                    }
-                }
-            });
-        })
-    };
-
-    // A 404 stops the polling; opening the page again tries once more, for a server that
-    // gained the job queue since.
-    {
-        let unavailable = unavailable.clone();
-        use_effect_with(props.active, move |&active| {
-            if active && *unavailable {
-                unavailable.set(false);
-            }
-        });
-    }
-    use_job_refresh(Some(lane_name), can_read && props.active && !*unavailable, reload.clone());
-    let has_live_jobs = lane.as_ref().is_some_and(|lane| !lane.queued.is_empty() || !lane.running.is_empty());
-    let now = use_ticking_now_ms(has_live_jobs);
 
     let run_action = {
         let services = services.clone();
         let translate = translate.clone();
         let busy_job = busy_job.clone();
-        let reload = reload.clone();
-        Callback::from(move |(job, promote): (Rc<JobDto>, bool)| {
+        let on_changed = props.on_changed.clone();
+        let dialog = dialog.clone();
+        Callback::from(move |(job, action): (Rc<JobDto>, JobAction)| {
             if busy_job.is_some() {
                 return;
             }
             let services = services.clone();
             let translate = translate.clone();
             let busy_job = busy_job.clone();
-            let reload = reload.clone();
+            let on_changed = on_changed.clone();
             let dialog = dialog.clone();
             spawn_local(async move {
-                if !promote && job.state == JobState::Running {
+                if action == JobAction::Cancel && job.state == JobState::Running {
                     let Some(dialog) = dialog else {
                         return;
                     };
@@ -174,27 +154,61 @@ pub fn JobQueuePanel(props: &JobQueuePanelProps) -> Html {
                     }
                 }
                 busy_job.set(Some(job.id.clone()));
-                let (result, ok_key) = if promote {
-                    (JobService::promote(&job.lane, &job.id).await, "JOBS.QUEUE.PROMOTED")
-                } else {
-                    (JobService::cancel(&job.lane, &job.id).await, "JOBS.QUEUE.CANCELLED")
+                let result = match action {
+                    JobAction::Cancel => JobService::cancel(&job.lane, &job.id).await.map(Some),
+                    JobAction::Promote => JobService::promote(&job.lane, &job.id).await.map(Some),
+                    JobAction::Retry => JobService::retry(&job.lane, &job.id).await.map(|()| None),
                 };
-                action_feedback(&services, &translate, result, ok_key);
+                action_feedback(&services, &translate, action, result);
                 busy_job.set(None);
-                reload.emit(());
+                on_changed.emit(());
             });
         })
     };
 
-    if !can_read || *unavailable {
-        return Html::default();
-    }
+    let clear_history = {
+        let services = services.clone();
+        let translate = translate.clone();
+        let busy_job = busy_job.clone();
+        let on_changed = props.on_changed.clone();
+        let lane_name = lane_name.clone();
+        let count = lane.history.len();
+        Callback::from(move |_: String| {
+            if busy_job.is_some() {
+                return;
+            }
+            let services = services.clone();
+            let translate = translate.clone();
+            let busy_job = busy_job.clone();
+            let on_changed = on_changed.clone();
+            let dialog = dialog.clone();
+            let lane_name = lane_name.clone();
+            spawn_local(async move {
+                let Some(dialog) = dialog else {
+                    return;
+                };
+                let question = translate.t("JOBS.QUEUE.CLEAR_HISTORY_CONFIRM").replace("{count}", &count.to_string());
+                if dialog.confirm(&question).await != DialogResult::Ok {
+                    return;
+                }
+                busy_job.set(Some(lane_name.clone()));
+                match JobService::clear_history(&lane_name).await {
+                    Ok(()) => services.toastr.success(translate.t("JOBS.QUEUE.HISTORY_CLEARED")),
+                    Err(err) => services
+                        .toastr
+                        .error(translate.t("JOBS.QUEUE.ACTION_FAILED").replace("{error}", &err.to_string())),
+                }
+                busy_job.set(None);
+                on_changed.emit(());
+            });
+        })
+    };
 
-    let action_button = |job: &Rc<JobDto>, promote: bool| {
-        let (name, icon, title) = if promote {
-            (format!("promote_{}", job.id), "ArrowUp", translate.t("JOBS.QUEUE.MOVE_TO_FRONT"))
-        } else {
-            (format!("cancel_{}", job.id), "Cancel", translate.t("JOBS.QUEUE.CANCEL"))
+    let action_button = |job: &Rc<JobDto>, action: JobAction| {
+        let (name, icon, title) = match action {
+            JobAction::Promote => (format!("promote_{}", job.id), "ArrowUp", translate.t("JOBS.QUEUE.MOVE_TO_FRONT")),
+            JobAction::Cancel => (format!("cancel_{}", job.id), "Cancel", translate.t("JOBS.QUEUE.CANCEL")),
+            JobAction::Retry => (format!("retry_{}", job.id), "Refresh", translate.t("JOBS.QUEUE.RETRY")),
         };
         let aria_label = format!("{title}: {}", job.summary);
         let run_action = run_action.clone();
@@ -206,7 +220,7 @@ pub fn JobQueuePanel(props: &JobQueuePanelProps) -> Html {
                 title={title}
                 aria_label={Some(aria_label)}
                 disabled={busy_job.is_some()}
-                onclick={Callback::from(move |_| run_action.emit((Rc::clone(&job), promote)))}
+                onclick={Callback::from(move |_| run_action.emit((Rc::clone(&job), action)))}
             />
         }
     };
@@ -222,6 +236,10 @@ pub fn JobQueuePanel(props: &JobQueuePanelProps) -> Html {
                         } else {
                             { state_badge(&translate, job.state) }
                         }
+                        { attempt_badge(&translate, job) }
+                        { html_if!(job.timed_out, {
+                            <span class="tp__task-status tp__task-status--waiting">{translate.t("JOBS.QUEUE.OVER_LIMIT")}</span>
+                        }) }
                         <span class="tp__job-queue__summary">{job.summary.clone()}</span>
                     </div>
                     <div class="tp__job-queue__facts">
@@ -234,7 +252,7 @@ pub fn JobQueuePanel(props: &JobQueuePanelProps) -> Html {
                     }) }
                 </div>
                 { if can_write && job_offers_cancel(job) {
-                    html! { <div class="tp__job-queue__job-actions">{ action_button(job, false) }</div> }
+                    html! { <div class="tp__job-queue__job-actions">{ action_button(job, JobAction::Cancel) }</div> }
                 } else if can_write && !job.cancel_requested {
                     html! { <span class="tp__job-queue__not-cancellable">{translate.t("JOBS.QUEUE.NOT_CANCELLABLE")}</span> }
                 } else {
@@ -246,17 +264,24 @@ pub fn JobQueuePanel(props: &JobQueuePanelProps) -> Html {
 
     let render_queued = |job: &Rc<JobDto>| {
         let position = job.position.map_or_else(String::new, |position| format!("#{position}"));
+        let backoff = job.retry_at.filter(|at| *at > now);
         html! {
             <li key={job.id.clone()} class="tp__job-queue__job">
                 <div class="tp__job-queue__job-main">
                     <div class="tp__job-queue__job-title">
                         <span class="tp__job-queue__position">{position}</span>
                         { priority_badge(&translate, job.priority) }
+                        { attempt_badge(&translate, job) }
                         <span class="tp__job-queue__summary">{job.summary.clone()}</span>
                     </div>
                     <div class="tp__job-queue__facts">
                         { fact(translate.t("JOBS.QUEUE.SOURCE"), job_source_label(|key| translate.t(key), &job.source)) }
                         { fact(translate.t("JOBS.QUEUE.WAITED"), format_duration_ms(span_ms(job.queued_at, now))) }
+                        { backoff.map_or_else(Html::default, |at| html! {
+                            <span class="tp__job-queue__fact">
+                                {translate.t("JOBS.QUEUE.RETRYING_IN").replace("{time}", &format_duration_ms(span_ms(now, at)))}
+                            </span>
+                        }) }
                         { job.expires_at.map_or_else(Html::default, |expires_at| {
                             fact(translate.t("JOBS.QUEUE.EXPIRES_IN"), format_duration_ms(span_ms(now, expires_at)))
                         }) }
@@ -266,11 +291,17 @@ pub fn JobQueuePanel(props: &JobQueuePanelProps) -> Html {
                             </span>
                         }) }
                     </div>
+                    // Why the last attempt failed, while the job waits for the next one.
+                    { job.error.as_deref().filter(|_| job.attempt > 1).map_or_else(Html::default, |error| html! {
+                        <div class="tp__error-text tp__job-queue__error">
+                            {format!("{}: {error}", translate.t("JOBS.QUEUE.LAST_ERROR"))}
+                        </div>
+                    }) }
                 </div>
                 { html_if!(can_write, {
                     <div class="tp__job-queue__job-actions">
-                        { html_if!(job.position.is_some_and(|position| position > 1), { action_button(job, true) }) }
-                        { html_if!(job_offers_cancel(job), { action_button(job, false) }) }
+                        { html_if!(job.position.is_some_and(|position| position > 1), { action_button(job, JobAction::Promote) }) }
+                        { html_if!(job_offers_cancel(job), { action_button(job, JobAction::Cancel) }) }
                     </div>
                 }) }
             </li>
@@ -280,10 +311,14 @@ pub fn JobQueuePanel(props: &JobQueuePanelProps) -> Html {
     let render_finished = |job: &Rc<JobDto>| {
         let finished = job.finished_at.map(|at| format_timestamp_ms(at, now));
         html! {
-            <li key={job.id.clone()} class="tp__job-queue__job">
+            <li key={job.id.clone()} class={classes!("tp__job-queue__job", job_failed(job).then_some("tp__job-queue__job--failed"))}>
                 <div class="tp__job-queue__job-main">
                     <div class="tp__job-queue__job-title">
                         { state_badge(&translate, job.state) }
+                        { html_if!(job.timed_out, {
+                            <span class="tp__task-status tp__task-status--waiting">{translate.t("JOBS.QUEUE.TIMED_OUT")}</span>
+                        }) }
+                        { attempt_badge(&translate, job) }
                         <span class="tp__job-queue__summary">{job.summary.clone()}</span>
                     </div>
                     <div class="tp__job-queue__facts">
@@ -301,67 +336,80 @@ pub fn JobQueuePanel(props: &JobQueuePanelProps) -> Html {
                         <div class="tp__error-text tp__job-queue__error">{error.to_string()}</div>
                     }) }
                 </div>
+                { html_if!(can_write && job_offers_retry(job), {
+                    <div class="tp__job-queue__job-actions">{ action_button(job, JobAction::Retry) }</div>
+                }) }
             </li>
         }
     };
 
-    let render_list = |jobs: &[JobDto], empty_key: &str, render: &dyn Fn(&Rc<JobDto>) -> Html| {
+    let render_list = |jobs: &[&JobDto], empty_key: &str, render: &dyn Fn(&Rc<JobDto>) -> Html| {
         if jobs.is_empty() {
             html! { <p class="tp__job-queue__empty">{translate.t(empty_key)}</p> }
         } else {
             html! {
                 <ul class="tp__job-queue__list">
-                    { for jobs.iter().map(|job| render(&Rc::new(job.clone()))) }
+                    { for jobs.iter().map(|job| render(&Rc::new((*job).clone()))) }
                 </ul>
             }
         }
     };
 
-    let title = job_lane_title(|key| translate.t(key), lane_name);
-    let body = lane.as_ref().map_or_else(
-        || {
-            if *load_failed {
-                Html::default()
-            } else {
-                html! { <p class="tp__job-queue__empty">{translate.t("LABEL.LOADING")}</p> }
-            }
-        },
-        |lane| {
-            let history_title = translate.t("JOBS.QUEUE.HISTORY").replace("{count}", &lane.history.len().to_string());
-            html! {
-                <>
-                    <section class="tp__job-queue__section" aria-label={translate.t("JOBS.QUEUE.RUNNING")}>
-                        <h3>{translate.t("JOBS.QUEUE.RUNNING")}</h3>
-                        { render_list(&lane.running, "JOBS.QUEUE.EMPTY_RUNNING", &render_running) }
-                    </section>
-                    <section class="tp__job-queue__section" aria-label={translate.t("JOBS.QUEUE.QUEUED")}>
-                        <h3>{translate.t("JOBS.QUEUE.QUEUED")}</h3>
-                        { render_list(&lane.queued, "JOBS.QUEUE.EMPTY_QUEUED", &render_queued) }
-                    </section>
-                    <CollapsePanel class="tp__job-queue__history" expanded={false} title={history_title}>
-                        { render_list(&lane.history, "JOBS.QUEUE.EMPTY_HISTORY", &render_finished) }
-                    </CollapsePanel>
-                </>
-            }
-        },
-    );
+    let active = lane_is_active(lane);
+    let running: Vec<&JobDto> = lane.running.iter().collect();
+    let queued: Vec<&JobDto> = lane.queued.iter().filter(|job| !props.failed_only || job.attempt > 1).collect();
+    let history: Vec<&JobDto> = lane.history.iter().filter(|job| !props.failed_only || job_failed(job)).collect();
+    let history_title = translate.t("JOBS.QUEUE.HISTORY").replace("{count}", &history.len().to_string());
+    let history_empty_key = if props.failed_only { "JOBS.QUEUE.NO_FAILED" } else { "JOBS.QUEUE.EMPTY_HISTORY" };
+    let title = job_lane_title(|key| translate.t(key), &lane_name);
+    let status = if active { lane_status(&translate, lane) } else { translate.t("JOBS.QUEUE.IDLE") };
+    let metrics = Rc::new(lane.metrics.clone());
+    // A lane that never took a request has no numbers worth a section.
+    let has_stats = lane.metrics.accepted > 0 || lane.metrics.restored > 0;
 
     html! {
-        <Card class="tp__job-queue">
+        <section class={classes!("tp__job-queue", if active { "tp__job-queue--busy" } else { "tp__job-queue--idle" })}>
             <div class="tp__job-queue__header">
                 <h2>{title}</h2>
-                { lane.as_ref().map_or_else(Html::default, |lane| html! {
-                    <span class="tp__job-queue__counts" role="status">{lane_counts(&translate, lane)}</span>
-                }) }
+                <span class="tp__job-queue__status" role="status">{status}</span>
             </div>
-            { html_if!(*load_failed, {
-                <div class="tp__job-queue__load-error" role="alert">
-                    <span class="tp__error-text">{translate.t("JOBS.QUEUE.LOAD_FAILED")}</span>
-                    <TextButton name="retry_job_lane" icon="Refresh" title={translate.t("LABEL.RETRY")}
-                        onclick={reload.reform(|_: String| ())} />
-                </div>
+            <JobLaneDigest metrics={Rc::clone(&metrics)} />
+            // An idle queue is just its header and the history: empty "nothing running" and
+            // "nothing waiting" lines would only repeat what the header says.
+            { html_if!(active && !props.failed_only, {
+                <section class="tp__job-queue__section" aria-label={translate.t("JOBS.QUEUE.RUNNING")}>
+                    <h3>{translate.t("JOBS.QUEUE.RUNNING")}</h3>
+                    { render_list(&running, "JOBS.QUEUE.EMPTY_RUNNING", &render_running) }
+                </section>
             }) }
-            { body }
-        </Card>
+            { html_if!(active && (!props.failed_only || !queued.is_empty()), {
+                <section class="tp__job-queue__section" aria-label={translate.t("JOBS.QUEUE.QUEUED")}>
+                    <h3>{translate.t("JOBS.QUEUE.QUEUED")}</h3>
+                    { render_list(&queued, "JOBS.QUEUE.EMPTY_QUEUED", &render_queued) }
+                </section>
+            }) }
+            // An empty history is not worth a row of its own.
+            { html_if!(!lane.history.is_empty(), {
+            <CollapsePanel class="tp__job-queue__history" expanded={props.failed_only} title={history_title}>
+                { html_if!(can_write && !lane.history.is_empty(), {
+                    <div class="tp__job-queue__history-actions">
+                        <TextButton
+                            name="clear_history"
+                            icon="Delete"
+                            title={translate.t("JOBS.QUEUE.CLEAR_HISTORY")}
+                            disabled={busy_job.is_some()}
+                            onclick={clear_history}
+                        />
+                    </div>
+                }) }
+                { render_list(&history, history_empty_key, &render_finished) }
+            </CollapsePanel>
+            })}
+            { html_if!(has_stats, {
+                <CollapsePanel class="tp__job-queue__history" expanded={false} title={translate.t("JOBS.QUEUE.DETAILS")}>
+                    <JobLaneDetails metrics={Rc::clone(&metrics)} />
+                </CollapsePanel>
+            }) }
+        </section>
     }
 }

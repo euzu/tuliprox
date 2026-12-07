@@ -588,7 +588,12 @@
       "PENDING_TTL_SECS": "Drops a waiting job that has not started after this many seconds. 0 keeps it until it runs.",
       "PER_SOURCE_LIMIT": "How many waiting jobs one source (a plugin, a user, a schedule) may have at once, so a single busy source cannot fill the queue. 0 means no limit; the value must not exceed the queue size.",
       "PER_PLUGIN_LIMIT": "How many waiting jobs one plugin may have at once when it queues work itself. 0 means no plugin-specific limit; the per-source limit, when lower, still applies. Must not exceed the queue size.",
-      "PERSIST_PENDING": "Saves waiting jobs to disk so they are queued again after a restart. A playlist update whose sources changed meanwhile is resolved again by target name when it starts; one that pinned an input action, a contents replacement or a scope fails instead."
+      "PERSIST_PENDING": "Saves waiting jobs to disk so they are queued again after a restart. A playlist update whose sources changed meanwhile is resolved again by target name when it starts; one that pinned an input action, a contents replacement or a scope fails instead.",
+      "PERSIST_HISTORY": "Saves the finished jobs to disk, so the history still shows why an overnight run failed after a restart. A job loaded after a restart cannot be queued again with Retry.",
+      "MAX_RUN_SECS": "Marks a job that has run this long as timed out and stops it; it is then recorded as failed and not retried. A job that cannot be stopped midway (library scan, database downloads) is only flagged and reported. 0 lets a job run as long as it needs.",
+      "RETRY_ATTEMPTS": "How many extra times a failed job is run again (0–10). Only a failure is retried: not a cancelled, partial or timed-out job. 0 never retries.",
+      "RETRY_BACKOFF_SECS": "How long a failed job waits before its first retry. Each further retry waits twice as long, never more than an hour. Used only when retry attempts is above 0.",
+      "WAIT_ALERT_SECS": "Raises a job alert notification when a job has waited this long without starting. 0 never alerts."
     },
     "LIBRARY_CONFIG": {
       "ENABLED": "Globally enables or disables the local media library feature.",
@@ -2845,7 +2850,8 @@
     "PLUGIN_IMPORT_STEP_VALIDATE": "Validate",
     "PLUGIN_IMPORT_STEP_COMPILE": "Compile",
     "PLUGIN_IMPORT_STEP_INSTALL": "Install",
-    "PLUGIN_IMPORT_STEP_RELOAD": "Reload"
+    "PLUGIN_IMPORT_STEP_RELOAD": "Reload",
+    "MSG_KIND_JOB_ALERT": "Job Alert"
   },
   "MESSAGES": {
     "CLIPBOARD_NOT_SUPPORTED": "Clipboard not supported.\nYour browser or current context does not allow clipboard access.\nPlease use HTTPS or localhost.",
@@ -3454,7 +3460,13 @@
       "SERIAL_LANE_INFO": "This lane always runs one job at a time: all its jobs work on the same database, so Max parallel jobs has no effect here.",
       "PLUGIN_TASK_LANE_INFO": "Different plugin tasks run side by side, up to Max parallel jobs; one task never runs twice at once.",
       "PARALLEL_MODE_OFF_INFO": "Parallel mode (process_parallel in the main settings) is off, so playlist updates run one at a time and this value has no effect. Turn parallel mode on to run updates of unrelated targets side by side.",
-      "ZERO_VALUES_INFO": "0 turns the pending expiry and the per-source limit off."
+      "ZERO_VALUES_INFO": "0 turns the pending expiry and the per-source limit off.",
+      "PERSIST_HISTORY": "Keep job history across restarts",
+      "MAX_RUN_SECS": "Run-time limit (seconds)",
+      "RETRY_ATTEMPTS": "Retry attempts",
+      "RETRY_BACKOFF_SECS": "Retry backoff (seconds)",
+      "WAIT_ALERT_SECS": "Waiting alert (seconds)",
+      "OFF": "Off"
     },
     "QUEUE": {
       "COUNTS": "{queued} / {queue_size} queued, {running} / {max_parallel} running",
@@ -3485,7 +3497,22 @@
       "PROMOTED": "Job moved to the front of the queue.",
       "JOB_GONE": "The job no longer exists.",
       "JOB_MOVED_ON": "The job has already moved on; the queue was refreshed.",
-      "ACTION_FAILED": "The action failed: {error}"
+      "ACTION_FAILED": "The action failed: {error}",
+      "RETRY": "Retry",
+      "RETRY_QUEUED": "Job queued again.",
+      "RETRY_UNAVAILABLE": "This job can no longer be queued again; the server restarted since it ran.",
+      "CLEAR_HISTORY": "Clear history",
+      "CLEAR_HISTORY_CONFIRM": "Forget all {count} finished jobs of this queue?",
+      "HISTORY_CLEARED": "History cleared.",
+      "ATTEMPT": "Attempt {attempt}",
+      "RETRYING_IN": "Retrying in {time}",
+      "LAST_ERROR": "Last error",
+      "TIMED_OUT": "Timed out",
+      "OVER_LIMIT": "Over its time limit",
+      "IDLE": "Idle",
+      "NO_FAILED": "No failed jobs.",
+      "STATUS_BUSY": "{running} running · {waiting} waiting",
+      "DETAILS": "Statistics"
     },
     "STATE": {
       "QUEUED": "Queued",
@@ -3552,7 +3579,13 @@
       "LOAD_FAILED": "The job metrics could not be loaded."
     },
     "VIEW": {
-      "NO_LANES": "This account may not see any job queue."
+      "NO_LANES": "This account may not see any job queue.",
+      "SUMMARY_RUNNING": "Running",
+      "SUMMARY_WAITING": "Waiting",
+      "SUMMARY_FAILED": "Failed (24 h)",
+      "FILTER_ALL": "All queues",
+      "FAILED_ONLY": "Failed only",
+      "NO_MATCH": "No queue matches this filter."
     }
   }
 }

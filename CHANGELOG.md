@@ -328,6 +328,21 @@
     under `mcp.read_only`) cancel or reorder a job.
   - Waiting playlist updates recompute which targets and inputs they touch when the sources are reloaded, so a reload
     while a job waits cannot leave it guarding the wrong targets.
+  - **Retries, a run-time limit and a kept history.** Every lane takes `retry_attempts` and `retry_backoff_secs`
+    (a failed job goes back in the queue under the same id and waits twice as long each time, up to an hour; off
+    by default), `max_run_secs` (a job that runs past it is flagged `timed_out` and stopped where it can be; off by
+    default) and `persist_history` (finished jobs are kept in `<storage_dir>/jobs/<lane>.history.json` and loaded at
+    startup; on by default). A failed, partial, expired or cancelled job can be queued again with
+    `POST /jobs/{lane}/{id}/retry` or the **Retry** button, until the server restarts; `DELETE /jobs/{lane}/history`
+    clears a lane's finished jobs.
+  - **`job.alert` notifications.** A job that ran past `max_run_secs`, waited past the new `wait_alert_secs`, or
+    failed its last retry raises `job.alert` on the existing event bus: subscribe to it in a notification channel's
+    events or a plugin's manifest like any other event. A job's ordinary failure is still reported by the feature
+    that ran it, so nothing is notified twice.
+  - **A tidier Jobs page.** One read of every lane, a summary of what is running, waiting and failed in the last
+    24 hours, a filter by lane and a **Failed only** view. Lanes with work come first and idle ones shrink to a
+    header and their history. Failures are marked in the history, and a job being retried shows its attempt, when
+    the next one starts and why the last failed. The playlist update page no longer shows a queue.
 
 - **Failover groups: manual mode, member selectors and shared groups (#1021).** `failover_groups.mode: manual` (global
   or per target) switches automatic grouping off, so only groups from the failover files and DSL/plugin-forced groups

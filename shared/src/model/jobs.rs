@@ -211,6 +211,18 @@ pub struct JobDto {
     /// Other sources whose request this job also answers (merged or reused), besides `source`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub requested_by: Vec<JobSourceDto>,
+    /// Which run this is, counting from 1. Above 1 when the lane retried the job after a failure.
+    #[serde(default = "default_attempt")]
+    pub attempt: u32,
+    /// When a job waiting out its retry backoff may start again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_at: Option<i64>,
+    /// The job ran past the lane's `max_run_secs`.
+    #[serde(default)]
+    pub timed_out: bool,
+    /// A finished job that can be queued again from the history.
+    #[serde(default)]
+    pub retryable: bool,
     /// Latest progress line reported by the executor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub progress: Option<String>,
@@ -222,6 +234,7 @@ pub struct JobDto {
 }
 
 const fn default_true() -> bool { true }
+const fn default_attempt() -> u32 { 1 }
 
 /// Count, mean, 95th percentile and maximum of a duration, in milliseconds.
 ///
@@ -319,6 +332,12 @@ pub enum JobChange {
     Progress,
     /// A running job was asked to stop.
     CancelRequested,
+    /// A failed job went back in the queue for another attempt; see its `attempt` and `retry_at`.
+    Retrying,
+    /// A running job passed the lane's `max_run_secs`; it is stopped if it can be.
+    TimedOut,
+    /// A waiting job passed the lane's `wait_alert_secs`.
+    Delayed,
     /// Reached a terminal state; see the job's `state`.
     Finished,
 }
@@ -342,6 +361,60 @@ impl JobEventDto {
         event.job.result = None;
         event
     }
+}
+
+/// Why a job needs attention.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobAlertReason {
+    /// The job ran past the lane's `max_run_secs`.
+    TimedOut,
+    /// The job waited past the lane's `wait_alert_secs` without starting.
+    WaitedTooLong,
+    /// A job the lane retried failed its last attempt.
+    RetriesExhausted,
+}
+
+impl JobAlertReason {
+    /// A job that waits is slow; one that hung or gave up is broken.
+    #[must_use]
+    pub const fn severity(self) -> crate::model::notification::Severity {
+        match self {
+            Self::WaitedTooLong => crate::model::notification::Severity::Warn,
+            Self::TimedOut | Self::RetriesExhausted => crate::model::notification::Severity::Error,
+        }
+    }
+}
+
+/// A job that needs attention, as published by `job.alert`.
+///
+/// The lane's own events (`job.changed`) say what happened to every job; this one
+/// is the short list an operator wants pushed to a phone. A job's ordinary
+/// failure is not here: the feature that ran it reports that itself
+/// (`playlist.update`, `library.scan.failed`, `scheduled_task.failed`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobAlertDto {
+    pub reason: JobAlertReason,
+    pub lane: String,
+    pub job_id: String,
+    /// What the job does, in a line.
+    pub summary: String,
+    /// The run the alert is about, counting from 1.
+    pub attempt: u32,
+    /// How long the job had run (timed out) or waited (waited too long) when the alert was raised,
+    /// in seconds. `0` for exhausted retries.
+    #[serde(default)]
+    pub after_secs: u64,
+    /// The last error, when there was one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl JobAlertDto {
+    /// One alert per lane, reason and piece of work: a nightly job that times out
+    /// every night says so the same way each time.
+    #[must_use]
+    pub fn dedup_key(&self) -> String { format!("job-alert:{}:{:?}:{}", self.lane, self.reason, self.summary) }
 }
 
 /// Why a lane refused a request.
@@ -380,6 +453,14 @@ pub const DEFAULT_JOB_PER_PLUGIN_LIMIT: u16 = 4;
 pub const MAX_JOB_QUEUE_SIZE: u16 = 1024;
 pub const MAX_JOB_HISTORY_SIZE: u16 = 1000;
 pub const MAX_JOB_PARALLEL: u8 = 16;
+/// Most extra attempts a lane may make after a failure.
+pub const MAX_JOB_RETRY_ATTEMPTS: u8 = 10;
+/// Seconds before the first retry unless configured otherwise; each further one waits twice as long.
+pub const DEFAULT_JOB_RETRY_BACKOFF_SECS: u32 = 30;
+/// Longest time a job may be configured to run, wait or back off: seven days.
+pub const MAX_JOB_SECS: u32 = 7 * 24 * 60 * 60;
+/// No retry wait grows past this, however many attempts doubled it.
+pub const MAX_JOB_RETRY_DELAY_SECS: u32 = 60 * 60;
 /// Plugin tasks of different plugins ran side by side before the queue; the lane keeps that.
 pub const DEFAULT_PLUGIN_TASK_MAX_PARALLEL: u8 = 4;
 
@@ -387,6 +468,14 @@ const fn default_job_queue_size() -> u16 { DEFAULT_JOB_QUEUE_SIZE }
 const fn default_job_history_size() -> u16 { DEFAULT_JOB_HISTORY_SIZE }
 const fn default_job_max_parallel() -> u8 { DEFAULT_JOB_MAX_PARALLEL }
 const fn default_job_per_plugin_limit() -> u16 { DEFAULT_JOB_PER_PLUGIN_LIMIT }
+const fn default_job_retry_backoff_secs() -> u32 { DEFAULT_JOB_RETRY_BACKOFF_SECS }
+const fn default_true_flag() -> bool { true }
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_default_job_retry_backoff_secs(value: &u32) -> bool { *value == DEFAULT_JOB_RETRY_BACKOFF_SECS }
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_zero_u8(value: &u8) -> bool { *value == 0 }
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_true(value: &bool) -> bool { *value }
 #[allow(clippy::trivially_copy_pass_by_ref)]
 const fn is_default_job_per_plugin_limit(value: &u16) -> bool { *value == DEFAULT_JOB_PER_PLUGIN_LIMIT }
 #[allow(clippy::trivially_copy_pass_by_ref)]
@@ -428,6 +517,22 @@ pub struct JobLaneConfigDto {
     /// Keep waiting jobs across a restart.
     #[serde(default, skip_serializing_if = "is_false")]
     pub persist_pending: bool,
+    /// Keep the finished jobs across a restart, so the history still says why last night's run failed.
+    #[serde(default = "default_true_flag", skip_serializing_if = "is_true")]
+    pub persist_history: bool,
+    /// Stop a job that has run this long, and mark it timed out; `0` lets it run as long as it needs.
+    /// A job that cannot be stopped midway is only flagged and reported.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub max_run_secs: u32,
+    /// Extra attempts after a failed run; `0` never retries. A cancelled, partial or timed-out job is not retried.
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub retry_attempts: u8,
+    /// Seconds before the first retry; each further retry waits twice as long, up to an hour.
+    #[serde(default = "default_job_retry_backoff_secs", skip_serializing_if = "is_default_job_retry_backoff_secs")]
+    pub retry_backoff_secs: u32,
+    /// Raise a `job.alert` when a job waits this long without starting; `0` is never.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub wait_alert_secs: u32,
 }
 
 impl Default for JobLaneConfigDto {
@@ -440,6 +545,11 @@ impl Default for JobLaneConfigDto {
             per_source_limit: 0,
             per_plugin_limit: DEFAULT_JOB_PER_PLUGIN_LIMIT,
             persist_pending: false,
+            persist_history: true,
+            max_run_secs: 0,
+            retry_attempts: 0,
+            retry_backoff_secs: DEFAULT_JOB_RETRY_BACKOFF_SECS,
+            wait_alert_secs: 0,
         }
     }
 }
@@ -455,6 +565,19 @@ impl JobLaneConfigDto {
         }
         if self.max_parallel == 0 || self.max_parallel > MAX_JOB_PARALLEL {
             return Err(format!("`jobs.{lane}.max_parallel` must be between 1 and {MAX_JOB_PARALLEL}"));
+        }
+        if self.retry_attempts > MAX_JOB_RETRY_ATTEMPTS {
+            return Err(format!("`jobs.{lane}.retry_attempts` must be at most {MAX_JOB_RETRY_ATTEMPTS}"));
+        }
+        for (name, value) in [
+            ("max_run_secs", self.max_run_secs),
+            ("retry_backoff_secs", self.retry_backoff_secs),
+            ("wait_alert_secs", self.wait_alert_secs),
+            ("pending_ttl_secs", self.pending_ttl_secs),
+        ] {
+            if value > MAX_JOB_SECS {
+                return Err(format!("`jobs.{lane}.{name}` must be at most {MAX_JOB_SECS} (seven days)"));
+            }
         }
         if self.per_source_limit > self.queue_size {
             return Err(format!("`jobs.{lane}.per_source_limit` must not exceed `queue_size`"));
@@ -596,6 +719,16 @@ mod lane_serde {
         per_plugin_limit: Option<u16>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         persist_pending: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        persist_history: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_run_secs: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retry_attempts: Option<u8>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retry_backoff_secs: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wait_alert_secs: Option<u32>,
     }
 
     fn read<'de, D: Deserializer<'de>>(
@@ -611,6 +744,11 @@ mod lane_serde {
             per_source_limit: fields.per_source_limit.unwrap_or(defaults.per_source_limit),
             per_plugin_limit: fields.per_plugin_limit.unwrap_or(defaults.per_plugin_limit),
             persist_pending: fields.persist_pending.unwrap_or(defaults.persist_pending),
+            persist_history: fields.persist_history.unwrap_or(defaults.persist_history),
+            max_run_secs: fields.max_run_secs.unwrap_or(defaults.max_run_secs),
+            retry_attempts: fields.retry_attempts.unwrap_or(defaults.retry_attempts),
+            retry_backoff_secs: fields.retry_backoff_secs.unwrap_or(defaults.retry_backoff_secs),
+            wait_alert_secs: fields.wait_alert_secs.unwrap_or(defaults.wait_alert_secs),
         })
     }
 
@@ -630,6 +768,11 @@ mod lane_serde {
             per_source_limit: differs(lane.per_source_limit, defaults.per_source_limit),
             per_plugin_limit: differs(lane.per_plugin_limit, defaults.per_plugin_limit),
             persist_pending: differs(lane.persist_pending, defaults.persist_pending),
+            persist_history: differs(lane.persist_history, defaults.persist_history),
+            max_run_secs: differs(lane.max_run_secs, defaults.max_run_secs),
+            retry_attempts: differs(lane.retry_attempts, defaults.retry_attempts),
+            retry_backoff_secs: differs(lane.retry_backoff_secs, defaults.retry_backoff_secs),
+            wait_alert_secs: differs(lane.wait_alert_secs, defaults.wait_alert_secs),
         }
         .serialize(serializer)
     }
@@ -690,6 +833,36 @@ mod tests {
         assert!(lane(|c| c.queue_size = 2).is_ok(), "a small queue must not fail on the plugin limit's default");
         assert!(lane(|c| c.per_plugin_limit = 0).is_ok());
         assert!(lane(|c| c.history_size = 0).is_ok());
+        assert!(lane(|c| c.retry_attempts = MAX_JOB_RETRY_ATTEMPTS).is_ok());
+        assert!(lane(|c| c.retry_attempts = MAX_JOB_RETRY_ATTEMPTS + 1).is_err());
+        assert!(lane(|c| c.max_run_secs = MAX_JOB_SECS).is_ok());
+        assert!(lane(|c| c.max_run_secs = MAX_JOB_SECS + 1).is_err());
+        assert!(lane(|c| c.retry_backoff_secs = MAX_JOB_SECS + 1).is_err());
+        assert!(lane(|c| c.wait_alert_secs = MAX_JOB_SECS + 1).is_err());
+    }
+
+    #[test]
+    fn the_watchdog_retry_and_history_settings_round_trip_and_default_quietly() {
+        let defaults = JobLaneConfigDto::default();
+        assert!(defaults.persist_history, "history is kept across a restart unless switched off");
+        assert_eq!((defaults.max_run_secs, defaults.retry_attempts, defaults.wait_alert_secs), (0, 0, 0));
+        assert_eq!(defaults.retry_backoff_secs, DEFAULT_JOB_RETRY_BACKOFF_SECS);
+
+        let mut config = JobsConfigDto::default();
+        config.library_scan.max_run_secs = 900;
+        config.library_scan.retry_attempts = 2;
+        config.library_scan.retry_backoff_secs = 10;
+        config.library_scan.wait_alert_secs = 120;
+        config.library_scan.persist_history = false;
+        let saved = serde_json::to_string(&config).unwrap();
+        assert_eq!(
+            saved,
+            r#"{"library_scan":{"persist_history":false,"max_run_secs":900,"retry_attempts":2,"retry_backoff_secs":10,"wait_alert_secs":120}}"#
+        );
+        let reloaded: JobsConfigDto = serde_json::from_str(&saved).unwrap();
+        assert_eq!(reloaded, config);
+        let old_style: JobsConfigDto = serde_json::from_str(r#"{"library_scan":{"queue_size":4}}"#).unwrap();
+        assert!(old_style.library_scan.persist_history);
     }
 
     #[test]
@@ -764,6 +937,10 @@ mod tests {
                 cancellable: false,
                 merged_requests: 1,
                 requested_by: vec![source(JobSourceKind::Plugin, "other-plugin")],
+                attempt: 1,
+                retry_at: None,
+                timed_out: false,
+                retryable: false,
                 progress: None,
                 error: None,
                 result: Some(serde_json::json!({ "secret": "value" })),

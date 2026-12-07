@@ -6,6 +6,8 @@
 //! * `GET    /jobs/{lane}/{id}`         one job
 //! * `DELETE /jobs/{lane}/{id}`         cancel a waiting job, or ask a running one to stop
 //! * `POST   /jobs/{lane}/{id}/promote` move a waiting job to the front
+//! * `POST   /jobs/{lane}/{id}/retry`   queue a failed, partial, expired or cancelled job again
+//! * `DELETE /jobs/{lane}/history`      forget the lane's finished jobs
 //!
 //! Reading a lane takes [`job_lane_read_permission`], changing it
 //! [`job_lane_write_permission`]. With web auth on, the routes require a login
@@ -72,7 +74,7 @@ fn writable_lane(app_state: &Arc<AppState>, claims: &Claims, lane: &str) -> Resu
     }
 }
 
-fn action_error(error: JobActionError, what: &str) -> Response {
+fn action_error(lane: &str, error: JobActionError, what: &str) -> Response {
     match error {
         JobActionError::NotFound => (StatusCode::NOT_FOUND, Json(json!({"error": "No such job"}))).into_response(),
         JobActionError::AlreadyFinished(job) => (
@@ -84,6 +86,15 @@ fn action_error(error: JobActionError, what: &str) -> Response {
             (StatusCode::CONFLICT, Json(json!({"error": format!("Only a waiting job can be {what}"), "job": job})))
                 .into_response()
         }
+        JobActionError::NotRetryable(job) => (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": "Only a failed, partial, expired or cancelled job can be queued again, and not after a restart",
+                "job": job,
+            })),
+        )
+            .into_response(),
+        JobActionError::Rejected(rejection) => job_rejection_response(lane, &rejection),
         JobActionError::NotCancellable(job) => (
             StatusCode::CONFLICT,
             Json(json!({"error": "This job cannot be stopped while it runs; wait for it to finish", "job": job})),
@@ -137,7 +148,7 @@ async fn get_job(
     match readable_lane(&app_state, &claims, &lane) {
         Ok(handle) => handle
             .job(&id)
-            .map_or_else(|| action_error(JobActionError::NotFound, "read"), |job| Json(job).into_response()),
+            .map_or_else(|| action_error(&lane, JobActionError::NotFound, "read"), |job| Json(job).into_response()),
         Err(response) => *response,
     }
 }
@@ -150,7 +161,7 @@ async fn cancel_job(
     match writable_lane(&app_state, &claims, &lane) {
         Ok(handle) => match handle.cancel(&id) {
             Ok(job) => Json(job).into_response(),
-            Err(error) => action_error(error, "cancelled"),
+            Err(error) => action_error(&lane, error, "cancelled"),
         },
         Err(response) => *response,
     }
@@ -164,8 +175,33 @@ async fn promote_job(
     match writable_lane(&app_state, &claims, &lane) {
         Ok(handle) => match handle.promote(&id) {
             Ok(job) => Json(job).into_response(),
-            Err(error) => action_error(error, "moved to the front"),
+            Err(error) => action_error(&lane, error, "moved to the front"),
         },
+        Err(response) => *response,
+    }
+}
+
+async fn retry_job(
+    State(app_state): State<Arc<AppState>>,
+    claims: Claims,
+    Path((lane, id)): Path<(String, String)>,
+) -> Response {
+    match writable_lane(&app_state, &claims, &lane) {
+        Ok(handle) => match handle.retry(&id, api_job_source(claims.as_ref())) {
+            Ok(accepted) => (
+                StatusCode::ACCEPTED,
+                Json(json!({"id": accepted.id, "position": accepted.position, "merged": accepted.merged})),
+            )
+                .into_response(),
+            Err(error) => action_error(&lane, error, "queued again"),
+        },
+        Err(response) => *response,
+    }
+}
+
+async fn clear_history(State(app_state): State<Arc<AppState>>, claims: Claims, Path(lane): Path<String>) -> Response {
+    match writable_lane(&app_state, &claims, &lane) {
+        Ok(handle) => Json(json!({"cleared": handle.clear_history()})).into_response(),
         Err(response) => *response,
     }
 }
@@ -182,6 +218,8 @@ fn write_routes() -> axum::Router<Arc<AppState>> {
     axum::Router::new()
         .route("/jobs/{lane}/{id}", axum::routing::delete(cancel_job))
         .route("/jobs/{lane}/{id}/promote", axum::routing::post(promote_job))
+        .route("/jobs/{lane}/{id}/retry", axum::routing::post(retry_job))
+        .route("/jobs/{lane}/history", axum::routing::delete(clear_history))
 }
 
 pub(in crate::api::endpoints) fn jobs_api_register_with_permissions(

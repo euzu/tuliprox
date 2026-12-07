@@ -25,6 +25,22 @@ pub trait JobExecutor: Send + Sync + 'static {
         None
     }
 
+    /// A copy of the payload the lane keeps while the job runs, so a failed job can
+    /// be run again (the lane's retries) and a finished one queued again from the
+    /// history. `None` for work that cannot be repeated: such a job is never retried.
+    fn retry_payload(&self, payload: &Self::Payload) -> Option<Self::Payload> {
+        let _ = payload;
+        None
+    }
+
+    /// Called on the payload of a finished job that is queued again by hand, before it
+    /// goes back in the queue. Return the id the new job should take, when the payload
+    /// carries an identity of its own (a playlist update's run id) that must be fresh.
+    fn restamp(&self, payload: &mut Self::Payload) -> Option<String> {
+        let _ = payload;
+        None
+    }
+
     /// The payload in a form that survives a restart, or `None` if this job
     /// must not be kept. Called only when the lane persists waiting jobs.
     fn encode(&self, payload: &Self::Payload) -> Option<serde_json::Value> {

@@ -131,6 +131,8 @@ impl JobExecutor for LibraryScanExecutor {
         }
     }
 
+    fn retry_payload(&self, job: &LibraryScanJob) -> Option<LibraryScanJob> { Some(job.clone()) }
+
     fn encode(&self, job: &LibraryScanJob) -> Option<serde_json::Value> { serde_json::to_value(job).ok() }
 
     fn decode(&self, value: serde_json::Value) -> Option<LibraryScanJob> { serde_json::from_value(value).ok() }
@@ -157,6 +159,8 @@ impl JobExecutor for GeoIpUpdateExecutor {
             Err(error) => failed(&error, "failed"),
         }
     }
+
+    fn retry_payload(&self, (): &()) -> Option<()> { Some(()) }
 
     fn encode(&self, (): &()) -> Option<serde_json::Value> { Some(serde_json::Value::Null) }
 
@@ -185,6 +189,8 @@ impl JobExecutor for ImdbRatingsUpdateExecutor {
             Err(error) => failed(&error, "failed"),
         }
     }
+
+    fn retry_payload(&self, (): &()) -> Option<()> { Some(()) }
 
     fn encode(&self, (): &()) -> Option<serde_json::Value> { Some(serde_json::Value::Null) }
 
@@ -281,6 +287,8 @@ impl JobExecutor for PluginTaskExecutor {
             PluginTaskResult::Unknown(reason) => failed(&reason, "unknown"),
         }
     }
+
+    fn retry_payload(&self, job: &PluginTaskJob) -> Option<PluginTaskJob> { Some(job.clone()) }
 
     fn encode(&self, job: &PluginTaskJob) -> Option<serde_json::Value> { serde_json::to_value(job).ok() }
 

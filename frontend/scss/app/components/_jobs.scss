@@ -1,6 +1,5 @@
-// Background job queue: the queue panel of a lane on its feature page and on
-// the Jobs page, the lanes' stats tiles, and the help lines of the Jobs config
-// page. State pills reuse `.tp__task-status`; buttons, cards and the history
+// Background job queue: the Jobs page (a summary row, lane tabs and one queue
+// panel per lane) and the help lines of the Jobs config page. State pills reuse `.tp__task-status`; buttons, cards and the history
 // disclosure reuse their own components.
 
 .tp__jobs-view {
@@ -18,27 +17,147 @@
   }
 }
 
+.tp__jobs-summary {
+  flex: none;
+  box-sizing: border-box;
+  width: 100%;
+  display: flex;
+  flex-flow: column;
+  gap: var(--gap-default);
+
+  // Three figures in one flat row, divided by hairlines instead of boxed.
+  &__tiles {
+    display: flex;
+    flex-flow: row wrap;
+    gap: var(--gap-default) 0;
+  }
+
+  &__tile {
+    display: flex;
+    flex-flow: column;
+    padding: 0 var(--padding-large, 1.5rem);
+    border-left: 1px solid var(--border-color);
+
+    &:first-child {
+      padding-left: 0;
+      border-left: none;
+    }
+
+    &--failed &__value,
+    &--failed .tp__jobs-summary__value {
+      color: var(--error-color);
+    }
+  }
+
+  &__value {
+    color: var(--text-color);
+    font-size: 1.75rem;
+    line-height: 1.1;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+  }
+
+  &__label {
+    color: var(--modest-text-color);
+    font-size: var(--font-size-sm);
+  }
+
+  // Lane filters read as tabs: a quiet underline marks the one in view.
+  &__filters {
+    display: flex;
+    flex-flow: row wrap;
+    align-items: center;
+    gap: var(--gap-small);
+    border-bottom: 1px solid var(--border-color);
+
+    .tp__text-button {
+      background: transparent;
+      border-color: transparent;
+      border-radius: 0;
+      border-bottom: 2px solid transparent;
+      padding: 0.4rem 0.75rem;
+      color: var(--modest-text-color);
+      box-shadow: none;
+
+      &.active {
+        background: transparent;
+        color: var(--text-color);
+        border-bottom-color: var(--primary-color);
+      }
+    }
+
+    // The failed switch sits apart, at the end of the row.
+    .tp__text-button[aria-pressed]:last-child {
+      margin-left: auto;
+    }
+  }
+}
+
 .tp__job-queue {
   flex: none;
   box-sizing: border-box;
   width: 100%;
+  display: flex;
+  flex-flow: column;
+  gap: var(--gap-small);
+  padding: var(--padding-default);
+  border: 1px solid var(--border-color);
+  border-left-width: 3px;
+  border-radius: var(--border-radius);
+  background-color: var(--card-background-color);
+
+  // A lane with work is marked by its edge; an idle one stays out of the way.
+  &--busy {
+    border-left-color: var(--primary-color);
+  }
+
+  &--idle {
+    background-color: transparent;
+    gap: var(--gap-mini);
+  }
 
   &__header {
     display: flex;
     flex-flow: row wrap;
-    align-items: baseline;
+    align-items: center;
     justify-content: space-between;
     gap: var(--gap-default);
 
     h2 {
       margin: 0;
       font-size: var(--font-size-lg);
+      font-weight: 600;
     }
   }
 
-  &__counts {
+  &__status {
+    padding: var(--padding-micro) var(--padding-mini);
+    border-radius: var(--tag-border-radius);
     color: var(--modest-text-color);
     font-size: var(--font-size-sm);
+  }
+
+  &--busy &__status {
+    color: var(--active-color);
+    background-color: var(--success-background-color);
+  }
+
+  &__digest {
+    display: flex;
+    flex-flow: row wrap;
+    gap: var(--gap-micro) var(--gap-default);
+    color: var(--modest-text-color);
+    font-size: var(--font-size-sm);
+  }
+
+  &__digest-item {
+    display: inline-flex;
+    gap: var(--gap-micro);
+  }
+
+  &__digest-value {
+    color: var(--text-color);
+    font-variant-numeric: tabular-nums;
   }
 
   &__load-error {
@@ -56,15 +175,18 @@
 
     h3 {
       margin: 0;
-      font-size: var(--font-size-base);
+      font-size: var(--font-size-sm);
+      font-weight: 600;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
       color: var(--modest-text-color);
     }
   }
 
+  // Rows are separated by hairlines, not boxed one by one.
   &__list {
     display: flex;
     flex-flow: column;
-    gap: var(--gap-small);
     margin: 0;
     padding: 0;
     list-style: none;
@@ -76,11 +198,26 @@
     align-items: center;
     justify-content: space-between;
     gap: var(--gap-default);
-    padding: var(--padding-small) var(--padding-default);
-    border: 1px solid var(--border-color);
-    border-radius: var(--border-radius-small);
-    background-color: var(--background-color);
+    padding: var(--padding-small) 0;
+    border-bottom: 1px solid var(--border-color);
     min-width: 0;
+
+    &:last-child {
+      border-bottom: none;
+    }
+  }
+
+  &__job--failed {
+    padding-left: var(--padding-small);
+    border-left: 3px solid var(--error-color);
+    background-color: var(--error-background-color);
+  }
+
+  &__history-actions {
+    display: flex;
+    flex-flow: row nowrap;
+    justify-content: flex-end;
+    padding-bottom: var(--padding-small);
   }
 
   &__job-main {
@@ -101,7 +238,7 @@
 
   &__summary {
     color: var(--text-color);
-    font-weight: bold;
+    font-weight: 600;
     overflow-wrap: anywhere;
   }
 
@@ -126,7 +263,7 @@
   &__facts {
     display: flex;
     flex-flow: row wrap;
-    gap: var(--gap-small) var(--gap-default);
+    gap: var(--gap-micro) var(--gap-default);
     color: var(--modest-text-color);
     font-size: var(--font-size-sm);
   }
@@ -146,21 +283,15 @@
     color: var(--tag-active-color);
   }
 
-  &__progress {
-    color: var(--modest-text-color);
-    font-size: var(--font-size-sm);
-    overflow-wrap: anywhere;
-  }
-
-  &__result {
-    color: var(--text-color);
-    font-size: var(--font-size-sm);
-    overflow-wrap: anywhere;
-  }
-
+  &__progress,
+  &__result,
   &__error {
     font-size: var(--font-size-sm);
     overflow-wrap: anywhere;
+  }
+
+  &__progress {
+    color: var(--modest-text-color);
   }
 
   &__not-cancellable {
@@ -181,14 +312,10 @@
     font-size: var(--font-size-sm);
   }
 
+  // History and statistics fold away; their headers are the only chrome.
   &__history .tp__collapse-panel__body {
     padding-top: var(--padding-small);
   }
-}
-
-.tp__job-metrics-card {
-  min-width: 260px;
-  flex: 1 1 320px;
 
   &__grid {
     display: grid;
@@ -212,6 +339,7 @@
     display: flex;
     flex-flow: column;
     gap: var(--gap-micro);
+    margin-top: var(--gap-small);
     font-size: var(--font-size-sm);
 
     ul {
@@ -230,17 +358,14 @@
     }
   }
 
+  &__last-success-title {
+    color: var(--modest-text-color);
+  }
+
   &__resource {
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-  }
-
-  &__load-error {
-    display: flex;
-    flex-flow: row wrap;
-    align-items: center;
-    gap: var(--gap-default);
   }
 }
 

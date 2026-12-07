@@ -588,7 +588,12 @@
       "PENDING_TTL_SECS": "Bu kadar saniye sonra hâlâ başlamamış bekleyen bir işi düşürür. 0, iş çalışana kadar onu tutar.",
       "PER_SOURCE_LIMIT": "Tek bir kaynağın (bir eklenti, bir kullanıcı, bir zamanlama) aynı anda kaç bekleyen işi olabileceği; böylece yoğun tek bir kaynak kuyruğu dolduramaz. 0 sınırsız demektir; değer kuyruk boyutunu aşamaz.",
       "PER_PLUGIN_LIMIT": "Bir eklentinin kendisi iş kuyruğa eklediğinde aynı anda kaç bekleyen işi olabileceği. 0, eklentiye özel sınır yok demektir; daha düşükse kaynak başına sınır yine geçerlidir. Kuyruk boyutunu aşmamalıdır.",
-      "PERSIST_PENDING": "Bekleyen işleri diske kaydeder, böylece yeniden başlatmadan sonra tekrar kuyruğa alınırlar. Kaynakları bu arada değişmiş bir çalma listesi güncellemesi başlarken hedef adına göre yeniden çözülür; bir giriş eylemi, içerik değiştirme veya kapsam sabitlemiş olan ise başarısız olur."
+      "PERSIST_PENDING": "Bekleyen işleri diske kaydeder, böylece yeniden başlatmadan sonra tekrar kuyruğa alınırlar. Kaynakları bu arada değişmiş bir çalma listesi güncellemesi başlarken hedef adına göre yeniden çözülür; bir giriş eylemi, içerik değiştirme veya kapsam sabitlemiş olan ise başarısız olur.",
+      "PERSIST_HISTORY": "Tamamlanan işleri diske kaydeder; böylece yeniden başlatmadan sonra bile geçmiş, gece çalışmasının neden başarısız olduğunu gösterir. Yeniden başlatmadan sonra yüklenen bir iş, Yeniden dene ile tekrar kuyruğa alınamaz.",
+      "MAX_RUN_SECS": "Bu kadar süredir çalışan işi zaman aşımına uğramış olarak işaretler ve durdurur; sonra başarısız olarak kaydedilir ve yeniden denenmez. Ortasında durdurulamayan bir iş (kitaplık taraması, veritabanı indirmeleri) yalnızca işaretlenir ve bildirilir. 0, işin gerektiği kadar çalışmasına izin verir.",
+      "RETRY_ATTEMPTS": "Başarısız bir işin kaç kez daha çalıştırılacağı (0–10). Yalnızca başarısızlık yeniden denenir; iptal edilen, kısmi veya zaman aşımına uğrayan iş denenmez. 0 asla yeniden denemez.",
+      "RETRY_BACKOFF_SECS": "Başarısız bir işin ilk yeniden denemeden önce ne kadar bekleyeceği. Sonraki her deneme iki kat bekler, en çok bir saat. Yalnızca yeniden deneme sayısı 0'dan büyükse kullanılır.",
+      "WAIT_ALERT_SECS": "Bir iş başlamadan bu kadar süre beklediğinde iş uyarısı bildirimi oluşturur. 0 asla uyarmaz."
     },
     "LIBRARY_CONFIG": {
       "ENABLED": "Globally enables or disables the local media library feature.",
@@ -2845,7 +2850,8 @@
     "PLUGIN_IMPORT_STEP_VALIDATE": "Doğrula",
     "PLUGIN_IMPORT_STEP_COMPILE": "Derle",
     "PLUGIN_IMPORT_STEP_INSTALL": "Kur",
-    "PLUGIN_IMPORT_STEP_RELOAD": "Yeniden yükle"
+    "PLUGIN_IMPORT_STEP_RELOAD": "Yeniden yükle",
+    "MSG_KIND_JOB_ALERT": "İş Uyarısı"
   },
   "MESSAGES": {
     "CLIPBOARD_NOT_SUPPORTED": "Clipboard not supported.\nYour browser or current context does not allow clipboard access.\nPlease use HTTPS or localhost.",
@@ -3454,7 +3460,13 @@
       "SERIAL_LANE_INFO": "Bu kuyruk her zaman tek seferde bir iş çalıştırır: tüm işleri aynı veritabanı üzerinde çalışır, bu yüzden \"En fazla paralel iş\" burada etkisizdir.",
       "PLUGIN_TASK_LANE_INFO": "Farklı eklenti görevleri \"En fazla paralel iş\" sınırına kadar yan yana çalışır; aynı görev hiçbir zaman aynı anda iki kez çalışmaz.",
       "PARALLEL_MODE_OFF_INFO": "Paralel mod (ana ayarlardaki process_parallel) kapalı; bu yüzden çalma listesi güncellemeleri tek tek çalışır ve bu değerin etkisi yoktur. Birbirinden bağımsız hedeflerin güncellemelerini aynı anda çalıştırmak için paralel modu açın.",
-      "ZERO_VALUES_INFO": "0, bekleme süresi sınırını ve kaynak başına sınırı kapatır."
+      "ZERO_VALUES_INFO": "0, bekleme süresi sınırını ve kaynak başına sınırı kapatır.",
+      "PERSIST_HISTORY": "İş geçmişini yeniden başlatmalarda koru",
+      "MAX_RUN_SECS": "Çalışma süresi sınırı (saniye)",
+      "RETRY_ATTEMPTS": "Yeniden deneme sayısı",
+      "RETRY_BACKOFF_SECS": "Yeniden deneme beklemesi (saniye)",
+      "WAIT_ALERT_SECS": "Bekleme uyarısı (saniye)",
+      "OFF": "Kapalı"
     },
     "QUEUE": {
       "COUNTS": "{queued} / {queue_size} bekliyor, {running} / {max_parallel} çalışıyor",
@@ -3485,7 +3497,22 @@
       "PROMOTED": "İş kuyruğun başına taşındı.",
       "JOB_GONE": "İş artık mevcut değil.",
       "JOB_MOVED_ON": "İşin durumu zaten değişti; kuyruk yenilendi.",
-      "ACTION_FAILED": "İşlem başarısız oldu: {error}"
+      "ACTION_FAILED": "İşlem başarısız oldu: {error}",
+      "RETRY": "Yeniden dene",
+      "RETRY_QUEUED": "İş yeniden kuyruğa alındı.",
+      "RETRY_UNAVAILABLE": "Bu iş artık yeniden kuyruğa alınamaz; çalıştığından beri sunucu yeniden başlatıldı.",
+      "CLEAR_HISTORY": "Geçmişi temizle",
+      "CLEAR_HISTORY_CONFIRM": "Bu kuyruğun tamamlanan {count} işi unutulsun mu?",
+      "HISTORY_CLEARED": "Geçmiş temizlendi.",
+      "ATTEMPT": "{attempt}. deneme",
+      "RETRYING_IN": "{time} sonra yeniden denenecek",
+      "LAST_ERROR": "Son hata",
+      "TIMED_OUT": "Zaman aşımı",
+      "OVER_LIMIT": "Süre sınırını aştı",
+      "IDLE": "Boşta",
+      "NO_FAILED": "Başarısız iş yok.",
+      "STATUS_BUSY": "{running} çalışıyor · {waiting} bekliyor",
+      "DETAILS": "İstatistikler"
     },
     "STATE": {
       "QUEUED": "Kuyrukta",
@@ -3552,7 +3579,13 @@
       "LOAD_FAILED": "İş metrikleri yüklenemedi."
     },
     "VIEW": {
-      "NO_LANES": "Bu hesap hiçbir iş kuyruğunu göremez."
+      "NO_LANES": "Bu hesap hiçbir iş kuyruğunu göremez.",
+      "SUMMARY_RUNNING": "Çalışan",
+      "SUMMARY_WAITING": "Bekleyen",
+      "SUMMARY_FAILED": "Başarısız (24 sa)",
+      "FILTER_ALL": "Tüm kuyruklar",
+      "FAILED_ONLY": "Yalnızca başarısızlar",
+      "NO_MATCH": "Hiçbir kuyruk bu filtreye uymuyor."
     }
   }
 }

@@ -376,6 +376,7 @@ mod tests {
                 per_source_limit: 4,
                 per_plugin_limit: 2,
                 persist_pending: true,
+                ..JobLaneConfigDto::default()
             },
             ..JobsConfigDto::default()
         };

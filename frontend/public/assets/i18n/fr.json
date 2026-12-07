@@ -588,7 +588,12 @@
       "PENDING_TTL_SECS": "Abandonne une tâche en attente qui n'a pas démarré après ce nombre de secondes. 0 la garde jusqu'à son exécution.",
       "PER_SOURCE_LIMIT": "Nombre de tâches en attente qu'une même source (un plugin, un utilisateur, une planification) peut avoir à la fois, pour qu'une source très active ne remplisse pas la file. 0 signifie aucune limite ; la valeur ne doit pas dépasser la taille de la file.",
       "PER_PLUGIN_LIMIT": "Nombre de tâches en attente qu'un même plugin peut avoir à la fois lorsqu'il met lui-même du travail en file. 0 signifie aucune limite propre aux plugins ; la limite par source, si elle est plus basse, s'applique toujours. Ne doit pas dépasser la taille de la file.",
-      "PERSIST_PENDING": "Enregistre les tâches en attente sur le disque afin qu'elles soient remises en file après un redémarrage. Une mise à jour de playlist dont les sources ont changé entre-temps est résolue à nouveau par nom de cible au démarrage ; une mise à jour qui fixait une action d'entrée, un remplacement du contenu ou une portée échoue à la place."
+      "PERSIST_PENDING": "Enregistre les tâches en attente sur le disque afin qu'elles soient remises en file après un redémarrage. Une mise à jour de playlist dont les sources ont changé entre-temps est résolue à nouveau par nom de cible au démarrage ; une mise à jour qui fixait une action d'entrée, un remplacement du contenu ou une portée échoue à la place.",
+      "PERSIST_HISTORY": "Enregistre les tâches terminées sur le disque, afin que l'historique indique encore, après un redémarrage, pourquoi une exécution nocturne a échoué. Une tâche chargée après un redémarrage ne peut plus être remise en file avec « Réessayer ».",
+      "MAX_RUN_SECS": "Marque comme dépassant le délai une tâche qui s'exécute depuis aussi longtemps et l'arrête ; elle est alors enregistrée comme échouée et n'est pas relancée. Une tâche qui ne peut pas être arrêtée en cours de route (analyse de la bibliothèque, téléchargements de bases) est seulement signalée. 0 laisse une tâche s'exécuter aussi longtemps qu'il faut.",
+      "RETRY_ATTEMPTS": "Nombre de fois supplémentaires où une tâche échouée est relancée (0–10). Seul un échec est relancé, pas une tâche annulée, partielle ou hors délai. 0 ne relance jamais.",
+      "RETRY_BACKOFF_SECS": "Durée d'attente d'une tâche échouée avant sa première nouvelle tentative. Chaque tentative suivante attend deux fois plus longtemps, au plus une heure. Utilisé seulement si les nouvelles tentatives sont supérieures à 0.",
+      "WAIT_ALERT_SECS": "Déclenche une alerte de tâche lorsqu'une tâche attend aussi longtemps sans démarrer. 0 ne déclenche jamais d'alerte."
     },
     "LIBRARY_CONFIG": {
       "ENABLED": "Active ou désactive globalement la fonctionnalité de bibliothèque multimédia locale.",
@@ -2845,7 +2850,8 @@
     "PLUGIN_IMPORT_STEP_VALIDATE": "Validation",
     "PLUGIN_IMPORT_STEP_COMPILE": "Compilation",
     "PLUGIN_IMPORT_STEP_INSTALL": "Installation",
-    "PLUGIN_IMPORT_STEP_RELOAD": "Rechargement"
+    "PLUGIN_IMPORT_STEP_RELOAD": "Rechargement",
+    "MSG_KIND_JOB_ALERT": "Alerte de tâche"
   },
   "MESSAGES": {
     "CLIPBOARD_NOT_SUPPORTED": "Presse-papiers non pris en charge.\nVotre navigateur ou le contexte actuel n'autorise pas l'accès au presse-papiers.\nVeuillez utiliser HTTPS ou localhost.",
@@ -3454,7 +3460,13 @@
       "SERIAL_LANE_INFO": "Cette file exécute toujours une seule tâche à la fois : toutes ses tâches travaillent sur la même base de données, donc « Tâches parallèles max. » n'a ici aucun effet.",
       "PLUGIN_TASK_LANE_INFO": "Des tâches de plugin différentes s'exécutent côte à côte, jusqu'à « Tâches parallèles max. » ; une même tâche ne s'exécute jamais deux fois en même temps.",
       "PARALLEL_MODE_OFF_INFO": "Le mode parallèle (process_parallel dans les paramètres principaux) est désactivé : les mises à jour des playlists s'exécutent une par une et cette valeur n'a aucun effet. Activez le mode parallèle pour exécuter côte à côte les mises à jour de cibles indépendantes.",
-      "ZERO_VALUES_INFO": "0 désactive l'expiration des tâches en attente et la limite par source."
+      "ZERO_VALUES_INFO": "0 désactive l'expiration des tâches en attente et la limite par source.",
+      "PERSIST_HISTORY": "Conserver l'historique des tâches après un redémarrage",
+      "MAX_RUN_SECS": "Durée d'exécution maximale (secondes)",
+      "RETRY_ATTEMPTS": "Nouvelles tentatives",
+      "RETRY_BACKOFF_SECS": "Délai avant nouvelle tentative (secondes)",
+      "WAIT_ALERT_SECS": "Alerte d'attente (secondes)",
+      "OFF": "Désactivé"
     },
     "QUEUE": {
       "COUNTS": "{queued} / {queue_size} en attente, {running} / {max_parallel} en cours",
@@ -3485,7 +3497,22 @@
       "PROMOTED": "Tâche placée en tête de la file.",
       "JOB_GONE": "La tâche n'existe plus.",
       "JOB_MOVED_ON": "La tâche a déjà changé d’état ; la file a été actualisée.",
-      "ACTION_FAILED": "L'action a échoué : {error}"
+      "ACTION_FAILED": "L'action a échoué : {error}",
+      "RETRY": "Réessayer",
+      "RETRY_QUEUED": "Tâche remise en file.",
+      "RETRY_UNAVAILABLE": "Cette tâche ne peut plus être remise en file ; le serveur a redémarré depuis son exécution.",
+      "CLEAR_HISTORY": "Effacer l'historique",
+      "CLEAR_HISTORY_CONFIRM": "Oublier les {count} tâches terminées de cette file ?",
+      "HISTORY_CLEARED": "Historique effacé.",
+      "ATTEMPT": "Tentative {attempt}",
+      "RETRYING_IN": "Nouvelle tentative dans {time}",
+      "LAST_ERROR": "Dernière erreur",
+      "TIMED_OUT": "Délai dépassé",
+      "OVER_LIMIT": "Au-delà de sa limite de temps",
+      "IDLE": "Inactive",
+      "NO_FAILED": "Aucune tâche échouée.",
+      "STATUS_BUSY": "{running} en cours · {waiting} en attente",
+      "DETAILS": "Statistiques"
     },
     "STATE": {
       "QUEUED": "En attente",
@@ -3552,7 +3579,13 @@
       "LOAD_FAILED": "Les métriques des tâches n'ont pas pu être chargées."
     },
     "VIEW": {
-      "NO_LANES": "Ce compte ne peut voir aucune file de tâches."
+      "NO_LANES": "Ce compte ne peut voir aucune file de tâches.",
+      "SUMMARY_RUNNING": "En cours",
+      "SUMMARY_WAITING": "En attente",
+      "SUMMARY_FAILED": "Échecs (24 h)",
+      "FILTER_ALL": "Toutes les files",
+      "FAILED_ONLY": "Échecs seulement",
+      "NO_MATCH": "Aucune file ne correspond à ce filtre."
     }
   }
 }

@@ -27,7 +27,8 @@ subscribed to. These are some of them:
 | `recording.changed` | A recording changed |
 | `recording.rules.changed` | Recording rules changed |
 | `scheduled_task.failed` | A scheduled task failed |
-| `job.changed` | A background job was queued, started, finished, cancelled or moved; see [Job Queue](../configuration/jobs.md#events) |
+| `job.changed` | A background job was queued, started, finished, cancelled, retried or moved; see [Job Queue](../configuration/jobs.md#events) |
+| `job.alert` | A job ran past its time limit, waited too long, or failed every attempt; see [Job Queue](../configuration/jobs.md#alerts) |
 
 An unknown name makes the manifest invalid: the plugin is refused at upload, or marked `invalid` at load, with
 `events lists unknown event names: ...` (`backend/plugins/src/manifest/validate.rs`). The retired name
