@@ -4,10 +4,10 @@ use serde::Deserialize;
 use shared::model::{EpgCategory, StreamProperties, VideoStreamDetailProperties};
 use std::sync::Arc;
 
+mod airings;
 mod artwork;
 mod batches;
 mod categories;
-mod document;
 mod ratings;
 mod refresh;
 mod year;
