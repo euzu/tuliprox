@@ -22,7 +22,13 @@ pub struct GuideMovieEdition {
     original_title: Option<Arc<str>>,
     synopsis: Option<Arc<str>>,
     directors: Vec<String>,
+    cast: Vec<String>,
     tmdb: u32,
+}
+
+fn credit_names(value: Option<&str>) -> Vec<String> {
+    let Some(value) = value else { return Vec::new() };
+    sanitize_xmltv_text(value).split(',').map(str::trim).filter(|name| !name.is_empty()).map(str::to_owned).collect()
 }
 
 impl GuideMovieEdition {
@@ -42,15 +48,10 @@ impl GuideMovieEdition {
         let title = [&item.title, &video.name, &item.name].into_iter().find_map(usable).or_else(|| original.clone())?;
         let original_title = original.filter(|other| other.trim() != title.trim());
         let synopsis = details.and_then(|d| d.plot.as_ref()).and_then(usable);
-        let directors = details.and_then(|d| d.director.as_deref()).map_or_else(Vec::new, |names| {
-            sanitize_xmltv_text(names)
-                .split(',')
-                .map(str::trim)
-                .filter(|name| !name.is_empty())
-                .map(str::to_owned)
-                .collect()
-        });
-        Some(Self { title, original_title, synopsis, directors, tmdb: video.tmdb.filter(|id| *id > 0)? })
+        let directors = credit_names(details.and_then(|d| d.director.as_deref()));
+        // A target can clear or replace `cast` without changing the provider's `actors` field.
+        let cast = credit_names(details.and_then(|d| d.cast.as_deref()));
+        Some(Self { title, original_title, synopsis, directors, cast, tmdb: video.tmdb.filter(|id| *id > 0)? })
     }
 
     pub fn titles(&self) -> impl Iterator<Item = &str> {
@@ -60,6 +61,8 @@ impl GuideMovieEdition {
     pub fn synopsis(&self) -> Option<&str> { self.synopsis.as_deref() }
 
     pub fn directors(&self) -> &[String] { &self.directors }
+
+    pub fn cast(&self) -> &[String] { &self.cast }
 
     pub fn tmdb(&self) -> u32 { self.tmdb }
 }

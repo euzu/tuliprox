@@ -31,8 +31,20 @@ struct Row {
 
 #[derive(Debug, Deserialize, PartialEq, Eq)]
 struct Credits {
-    #[serde(default)]
-    director: Vec<String>,
+    #[serde(rename = "$value", default)]
+    entries: Vec<Credit>,
+}
+
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+enum Credit {
+    Director(String),
+    Actor {
+        #[serde(rename = "$text")]
+        name: String,
+        #[serde(rename = "@role")]
+        role: Option<String>,
+    },
 }
 
 async fn guide(fix: &Fixture, user: &str, output: &str) -> Guide {
@@ -223,7 +235,7 @@ async fn catalog_movie_metadata_writes_only_the_selected_editions_synopsis() {
 }
 
 #[tokio::test]
-async fn catalog_movie_metadata_writes_only_the_selected_editions_directors() {
+async fn catalog_movie_metadata_writes_directors_before_cast_in_the_selected_editions_credits() {
     let start = chrono::Utc::now() + chrono::Duration::days(1);
     let stop = start + chrono::Duration::minutes(90);
     let fix = Fixture::with_config(
@@ -238,9 +250,9 @@ async fn catalog_movie_metadata_writes_only_the_selected_editions_directors() {
             airing.catchup_id = None;
 
             add_second_edition(second, inputs);
-            for (item, title, directors, plot) in [
-                (first, "First edition", " , \t, \u{1} ", None),
-                (second, "Second edition", "  Ana Ruiz, , Inés Martín  ", Some("Second synopsis")),
+            for (item, title, directors, cast, plot) in [
+                (first, "First edition", " , \t, \u{1} ", " , , ", None),
+                (second, "Second edition", "  Ana Ruiz, , Inés Martín  ", "Luz Díaz", Some("Second synopsis")),
             ] {
                 item.title = title.into();
                 let Some(StreamProperties::Video(video)) = &mut item.additional_properties else {
@@ -248,6 +260,7 @@ async fn catalog_movie_metadata_writes_only_the_selected_editions_directors() {
                 };
                 video.details = Some(VideoStreamDetailProperties {
                     director: Some(directors.into()),
+                    cast: Some(cast.into()),
                     plot: plot.map(Into::into),
                     ..Default::default()
                 });
@@ -260,7 +273,13 @@ async fn catalog_movie_metadata_writes_only_the_selected_editions_directors() {
 
     let start = start.format("%Y%m%d%H%M%S +0000").to_string();
     let stop = stop.format("%Y%m%d%H%M%S +0000").to_string();
-    let second_credits = Credits { director: vec!["Ana Ruiz".into(), "Inés Martín".into()] };
+    let second_credits = Credits {
+        entries: vec![
+            Credit::Director("Ana Ruiz".into()),
+            Credit::Director("Inés Martín".into()),
+            Credit::Actor { name: "Luz Díaz".into(), role: None },
+        ],
+    };
     for (viewer, title, synopsis, credits) in [
         ("alice", "First edition", None, None),
         ("carol", "Schedule title", Some("Broadcast synopsis"), None),
@@ -274,7 +293,7 @@ async fn catalog_movie_metadata_writes_only_the_selected_editions_directors() {
         assert_eq!(row.archive, None, "{viewer}");
         assert_eq!(row.title, [title], "{viewer}");
         assert_eq!(row.desc.as_deref(), synopsis, "{viewer}");
-        assert_eq!(row.credits, credits, "{viewer}: directors for {title}");
+        assert_eq!(row.credits, credits, "{viewer}: credits for {title}");
         if credits.is_some() {
             let pos = xml.find("<credits>").unwrap();
             assert!(
@@ -282,5 +301,54 @@ async fn catalog_movie_metadata_writes_only_the_selected_editions_directors() {
                 "XMLTV child order"
             );
         }
+    }
+}
+
+#[tokio::test]
+async fn catalog_movie_metadata_uses_only_the_selected_editions_cast_without_requiring_a_director() {
+    let t = chrono::Utc::now().timestamp() + 86_400;
+    let fix = Fixture::with_config(&[(t, t + 3600, "movie/1356670")], |target, [_, first, second], inputs, channel| {
+        let options = &mut target.options.as_mut().unwrap().epg_output;
+        options.vod_catchup.clear();
+        options.catalog_movie_metadata.insert(channel.id.to_string());
+        channel.programmes[0].title = Some("Schedule title".into());
+        add_second_edition(second, inputs);
+        for (item, title, director, cast) in [
+            (first, "First edition", Some("Ana Ruiz"), None),
+            (second, "Second edition", None, Some("  Luz & Mar (Jr.), , \u{1}, Inés Martín  ")),
+        ] {
+            item.title = title.into();
+            let Some(StreamProperties::Video(video)) = &mut item.additional_properties else {
+                panic!("expected a movie")
+            };
+            video.details = Some(VideoStreamDetailProperties {
+                director: director.map(Into::into),
+                cast: cast.map(Into::into),
+                // A cast override can clear or replace `cast` without changing the provider's `actors`.
+                actors: Some("Provider list".into()),
+                ..Default::default()
+            });
+        }
+    })
+    .await;
+    add_viewer_with_vod_bouquet(&fix, "bob", r#"[{"id":2,"name":"Previews"}]"#);
+    add_viewer_with_vod_bouquet(&fix, "carol", "[]");
+
+    let director = Credits { entries: vec![Credit::Director("Ana Ruiz".into())] };
+    let cast = Credits {
+        entries: vec![
+            Credit::Actor { name: "Luz & Mar (Jr.)".into(), role: None },
+            Credit::Actor { name: "Inés Martín".into(), role: None },
+        ],
+    };
+    for (viewer, title, credits) in [
+        ("alice", "First edition", Some(director)),
+        ("bob", "Second edition", Some(cast)),
+        ("carol", "Schedule title", None),
+    ] {
+        let view = guide(&fix, viewer, "xtream").await;
+        let [row] = view.programme.as_slice() else { panic!("expected one airing for {viewer}") };
+        assert_eq!(row.title, [title], "{viewer}");
+        assert_eq!(row.credits, credits, "{viewer}");
     }
 }

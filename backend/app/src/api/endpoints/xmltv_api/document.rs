@@ -129,10 +129,13 @@ async fn write_catalogue_content<W: AsyncWrite + Unpin>(
     if let Some(synopsis) = edition.synopsis() {
         write_text_element(writer, EPG_TAG_DESC, synopsis, None).await?;
     }
-    if !edition.directors().is_empty() {
+    if !edition.directors().is_empty() || !edition.cast().is_empty() {
         writer.write_event_async(Event::Start(BytesStart::new("credits"))).await?;
         for director in edition.directors() {
             write_text_element(writer, "director", director, None).await?;
+        }
+        for actor in edition.cast() {
+            write_text_element(writer, "actor", actor, None).await?;
         }
         writer.write_event_async(Event::End(BytesEnd::new("credits"))).await?;
     }

@@ -502,10 +502,9 @@ From each XMLTV `<programme>`, Tuliprox keeps `title`, the first `sub-title`, `d
 back under the same programme. `episode-num` elements keep their `system` attribute and text unchanged and in source
 order (for example `xmltv_ns`, `onscreen` or `themoviedb.org`). Other programme elements are not passed through.
 
-#### Show catalogue movie titles in the Xtream guide
+#### Show catalogue movie details in the Xtream guide
 
-To show the title from a viewer's VOD edition instead of the broadcaster's title, list the published guide IDs on
-an Xtream target and refresh it:
+To show film details from a viewer's VOD edition, list the published guide IDs on an Xtream target and refresh it:
 
 ```yaml
 options:
@@ -517,8 +516,12 @@ In `/xmltv.php?output=xtream`, an airing with its own `themoviedb.org` reference
 *La virgen de agosto* to a viewer who has that edition, and the guide's *Eva en août* to one who does not. When
 several editions match, the first visible one in the target's VOD order wins. A distinct original title stored on
 that edition is a second `<title>`. If no edition matches, or the selected edition has no usable title, the viewer
-gets the broadcaster's entry. A sparse edition does not borrow the broadcaster's synopsis. Viewers who cannot see
-the configured Live channel do not see its listings.
+gets the broadcaster's entry. Viewers who cannot see the configured Live channel do not see its listings.
+
+The guide uses the selected edition's synopsis and credits when available. It lists directors first, then one
+`<actor>` per name in the edition's `cast`, in the stored order and without a `role` attribute. If `cast` is empty,
+no actors are listed, even if the provider's separate `actors` field has names. Missing details are not filled from
+another edition or from the broadcast listing.
 
 The list is empty by default. It does not enable `vod_catchup`: a future airing can show its film title without a
 replay marker, and an existing provider `catchup-id` remains unchanged on a metadata-only channel. The option uses
