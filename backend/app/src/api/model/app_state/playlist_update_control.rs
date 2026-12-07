@@ -369,7 +369,7 @@ impl JobExecutor for PlaylistUpdateExecutor {
 
     async fn run(&self, mut job: PlaylistUpdateJob, ctx: JobContext) -> JobOutcome {
         let Some(app_state) = self.app.app_state().await else {
-            return JobOutcome::failed("The server is shutting down");
+            return JobOutcome::failed("The server is shutting down").without_retry();
         };
         // Always prepared by the lane before it starts; a job started otherwise
         // resolves against the sources current now.
@@ -387,7 +387,11 @@ impl JobExecutor for PlaylistUpdateExecutor {
         job.prepared.as_ref().map(|prepared| JobResources::Shared(prepared.resources.clone()))
     }
 
-    fn retry_payload(&self, job: &PlaylistUpdateJob) -> Option<PlaylistUpdateJob> { Some(job.clone()) }
+    /// The copy kept for a retry drops the prepared run: `prepare` resolves it again, and holding
+    /// it would keep a replaced sources config alive for as long as the job sits in the history.
+    fn retry_payload(&self, job: &PlaylistUpdateJob) -> Option<PlaylistUpdateJob> {
+        Some(PlaylistUpdateJob { prepared: None, ..job.clone() })
+    }
 
     /// A job queued again by hand is a new run, with its own id.
     fn restamp(&self, job: &mut PlaylistUpdateJob) -> Option<String> {
@@ -461,7 +465,8 @@ async fn run_playlist_update_job(
             );
             summary.error = Some(reason.clone());
             app_state.event_manager.send_event(shared::model::EventMessage::PlaylistUpdate(summary));
-            return JobOutcome::failed(reason);
+            // The same targets would be missing on every attempt.
+            return JobOutcome::failed(reason).without_retry();
         }
     };
     ctx.report_progress(if targets.target_names.is_empty() {
@@ -505,7 +510,12 @@ async fn run_playlist_update_job(
     )
     .await;
     if outcome.cancelled {
-        return JobOutcome { state: tuliprox_jobs::JobOutcomeState::Cancelled, error: outcome.error, result: None };
+        return JobOutcome {
+            state: tuliprox_jobs::JobOutcomeState::Cancelled,
+            error: outcome.error,
+            result: None,
+            no_retry: false,
+        };
     }
     match outcome.state {
         PlaylistUpdateState::Success => JobOutcome::succeeded(),
@@ -543,7 +553,7 @@ pub fn job_alert(event: &shared::model::JobEventDto, now_secs: i64) -> Option<sh
     let (reason, after_secs) = match event.change {
         JobChange::TimedOut => (JobAlertReason::TimedOut, since(job.started_at)),
         JobChange::Delayed => (JobAlertReason::WaitedTooLong, since(Some(job.queued_at))),
-        JobChange::Finished if job.state == JobState::Failed && job.attempt > 1 && !job.timed_out => {
+        JobChange::Finished if job.state == JobState::Failed && job.retries_exhausted => {
             (JobAlertReason::RetriesExhausted, 0)
         }
         _ => return None,
@@ -711,7 +721,9 @@ mod alert_tests {
         assert_eq!((timed_out.reason, timed_out.after_secs), (JobAlertReason::TimedOut, 600));
         let waited = job_alert(&event(JobChange::Delayed, JobState::Queued, 1), now).expect("alert");
         assert_eq!((waited.reason, waited.after_secs), (JobAlertReason::WaitedTooLong, 700));
-        let exhausted = job_alert(&event(JobChange::Finished, JobState::Failed, 3), now).expect("alert");
+        let mut last = event(JobChange::Finished, JobState::Failed, 3);
+        last.job.retries_exhausted = true;
+        let exhausted = job_alert(&last, now).expect("alert");
         assert_eq!(
             (exhausted.reason, exhausted.attempt, exhausted.error.as_deref()),
             (JobAlertReason::RetriesExhausted, 3, Some("boom"))
@@ -722,6 +734,12 @@ mod alert_tests {
         assert!(job_alert(&event(JobChange::Finished, JobState::Succeeded, 3), now).is_none());
         assert!(job_alert(&event(JobChange::Started, JobState::Running, 1), now).is_none());
         assert!(job_alert(&event(JobChange::Retrying, JobState::Queued, 2), now).is_none());
+    }
+
+    #[test]
+    fn a_retried_job_that_fails_without_using_up_its_retries_is_not_alerted() {
+        // Failed on a later attempt for a reason retrying cannot fix (the server is stopping).
+        assert!(job_alert(&event(JobChange::Finished, JobState::Failed, 2), 1_700).is_none());
     }
 
     #[test]

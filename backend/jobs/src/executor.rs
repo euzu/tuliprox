@@ -70,22 +70,37 @@ pub struct JobOutcome {
     pub error: Option<String>,
     /// What the job produced, reported with the finished job.
     pub result: Option<serde_json::Value>,
+    /// A failure that would repeat on every attempt: the lane does not retry it.
+    pub no_retry: bool,
 }
 
 impl JobOutcome {
     #[must_use]
-    pub const fn succeeded() -> Self { Self { state: JobOutcomeState::Succeeded, error: None, result: None } }
-
-    #[must_use]
-    pub fn partial(error: Option<String>) -> Self { Self { state: JobOutcomeState::Partial, error, result: None } }
-
-    #[must_use]
-    pub fn failed(error: impl Into<String>) -> Self {
-        Self { state: JobOutcomeState::Failed, error: Some(error.into()), result: None }
+    pub const fn succeeded() -> Self {
+        Self { state: JobOutcomeState::Succeeded, error: None, result: None, no_retry: false }
     }
 
     #[must_use]
-    pub const fn cancelled() -> Self { Self { state: JobOutcomeState::Cancelled, error: None, result: None } }
+    pub fn partial(error: Option<String>) -> Self {
+        Self { state: JobOutcomeState::Partial, error, result: None, no_retry: false }
+    }
+
+    #[must_use]
+    pub fn failed(error: impl Into<String>) -> Self {
+        Self { state: JobOutcomeState::Failed, error: Some(error.into()), result: None, no_retry: false }
+    }
+
+    #[must_use]
+    pub const fn cancelled() -> Self {
+        Self { state: JobOutcomeState::Cancelled, error: None, result: None, no_retry: false }
+    }
+
+    /// Marks a failure that retrying cannot fix (the target is gone, the server is stopping).
+    #[must_use]
+    pub const fn without_retry(mut self) -> Self {
+        self.no_retry = true;
+        self
+    }
 
     /// Attaches what the job produced.
     #[must_use]

@@ -137,7 +137,8 @@ phase:
 
 Runs that read the same EPG URL also share its download: a run reuses a copy
 that another run fetched in the last two minutes, so parallel updates download
-it once. A later run fetches its own. Within one run, an EPG URL is downloaded
+it once. Updates that run one after the other share it too, when they start within
+those two minutes. A later run fetches its own. Within one run, an EPG URL is downloaded
 at most once.
 
 The queue knows the same resources - the targets a job updates, the inputs those
@@ -172,9 +173,11 @@ with `max_parallel: 2` and watch provider limits before going higher.
 * **Retries.** With `retry_attempts: 2` a job that fails goes back in the queue under the same id, waits
   `retry_backoff_secs` (then twice, then four times as long, up to an hour) and runs again. The waiting job shows
   the attempt number and why the last run failed. A job waiting out its backoff does not hold back other jobs that
-  need the same target or input. Cancelling it, or a cancelled, partial or timed-out run, ends the retries. A job
-  that fails because something needs a person to fix it will simply fail again, so leave retries off for lanes
-  where that is the usual cause.
+  need the same target or input. Cancelling it, or a cancelled, partial or timed-out run, ends the retries. A
+  failure the queue knows would repeat is not retried at all: an update whose target no longer exists (or whose
+  sources changed since it was queued), a plugin task that is unknown, and any job that fails because the server is
+  shutting down. Other failures that need a person to fix them will simply fail again, so leave retries off for
+  lanes where that is the usual cause.
 * **Run-time limit.** A job past `max_run_secs` is marked `timed_out` and asked to stop; when it stops it is
   recorded as `failed` with that reason, and it is not retried. The limit is checked when it passes, so a job
   that ignores its stop request keeps running and stays flagged.
@@ -278,7 +281,7 @@ Three things only the queue knows are also published as `job.alert`, which notif
 | :------------------ | :---------------------------------------------------------------------------------------------------- |
 | `timed_out`         | A running job passed the lane's `max_run_secs`.                                                       |
 | `waited_too_long`   | A waiting job passed the lane's `wait_alert_secs`, once per job. A retry's backoff is not a delay.    |
-| `retries_exhausted` | A job that was retried failed its last attempt.                                                       |
+| `retries_exhausted` | A job that was retried failed its last attempt. A failure that is not retried never raises this.      |
 
 The payload is `{ "reason", "lane", "job_id", "summary", "attempt", "after_secs", "error" }`. A job's ordinary
 failure is not an alert: the feature that ran it reports that itself (`playlist.update`, `library.scan.failed`,

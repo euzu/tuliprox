@@ -85,6 +85,7 @@ impl JobInfo {
             attempt: self.attempt,
             retry_at: None,
             timed_out: false,
+            retries_exhausted: false,
             retryable: false,
             progress: None,
             error: self.last_error.clone(),
@@ -560,6 +561,7 @@ impl<P> LaneState<P> {
                     state: JobOutcomeState::Failed,
                     error: Some(format!("Stopped after running longer than {}", describe_secs(limit_secs))),
                     result: outcome.result,
+                    no_retry: true,
                 };
             }
         }
@@ -567,6 +569,7 @@ impl<P> LaneState<P> {
         // ran too long would only hang again, so it is not retried.
         let may_retry = outcome.state == JobOutcomeState::Failed
             && job.timed_out.is_none()
+            && !outcome.no_retry
             && !self.closed
             && job.info.attempt <= self.settings.retry_attempts;
         let retry = if may_retry {
@@ -606,6 +609,13 @@ impl<P> LaneState<P> {
         dto.run_ms = Some(run_ms);
         dto.error = outcome.error;
         dto.result = outcome.result;
+        // The last allowed attempt failed, after the lane had retried the job.
+        dto.retries_exhausted = state == JobState::Failed
+            && job.info.attempt > 1
+            && job.info.attempt > self.settings.retry_attempts
+            && job.timed_out.is_none()
+            && !outcome.no_retry
+            && !self.closed;
         self.record_history(dto.clone());
         if state != JobState::Succeeded {
             if let Some(payload) = retry {

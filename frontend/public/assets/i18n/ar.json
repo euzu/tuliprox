@@ -3469,7 +3469,6 @@
       "OFF": "متوقف"
     },
     "QUEUE": {
-      "COUNTS": "{queued} / {queue_size} في الانتظار، {running} / {max_parallel} قيد التشغيل",
       "RUNNING": "قيد التشغيل",
       "QUEUED": "في الانتظار",
       "HISTORY": "السجل ({count})",
@@ -3500,6 +3499,7 @@
       "ACTION_FAILED": "فشل الإجراء: {error}",
       "RETRY": "إعادة المحاولة",
       "RETRY_QUEUED": "أُعيدت المهمة إلى الطابور.",
+      "RETRY_MERGED": "انضم إعادة المحاولة إلى مهمة قيد الانتظار بالفعل.",
       "RETRY_UNAVAILABLE": "لا يمكن إعادة هذه المهمة إلى الطابور؛ أُعيد تشغيل الخادم منذ تشغيلها.",
       "CLEAR_HISTORY": "مسح السجل",
       "CLEAR_HISTORY_CONFIRM": "هل تريد نسيان المهام المنتهية في هذا الطابور وعددها {count}؟",
@@ -3561,7 +3561,6 @@
       "RETRY_IN": "أعد المحاولة بعد ~{secs} ث."
     },
     "METRICS": {
-      "HEADLINE": "{queued} في الانتظار · {running} قيد التشغيل",
       "QUEUED": "في الانتظار",
       "RUNNING": "قيد التشغيل",
       "WITH_PEAK": "{now} (الذروة {peak})",
@@ -3575,8 +3574,7 @@
       "REJECTED_DETAIL": "{total} (الطابور ممتلئ {full} · حد المصدر {source})",
       "EXPIRED": "منتهية الصلاحية",
       "CANCELLED": "ملغاة",
-      "LAST_SUCCESS": "آخر نجاح",
-      "LOAD_FAILED": "تعذّر تحميل مقاييس المهام."
+      "LAST_SUCCESS": "آخر نجاح"
     },
     "VIEW": {
       "NO_LANES": "لا يمكن لهذا الحساب رؤية أي طابور مهام.",

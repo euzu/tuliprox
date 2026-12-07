@@ -323,6 +323,7 @@ mod tests {
             attempt: 1,
             retry_at: None,
             timed_out: false,
+            retries_exhausted: false,
             retryable: false,
             progress: None,
             error: None,

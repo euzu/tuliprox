@@ -114,8 +114,12 @@ pub fn use_job_refresh(lane: Option<&'static str>, enabled: bool, reload: Callba
     });
 }
 
-/// The current time in Unix milliseconds, ticking every second while `ticking`, so running
-/// and waiting times move between reloads.
+/// How often an idle page refreshes its clock: enough for "failed in the last 24 h" and the
+/// day a history time is shown under to stay right on a page left open.
+const IDLE_TICK_MS: u32 = 30_000;
+
+/// The current time in Unix milliseconds. Ticks every second while `ticking`, so running and
+/// waiting times move between reloads, and slowly otherwise, so an idle page does not go stale.
 #[hook]
 pub fn use_ticking_now_ms(ticking: bool) -> i64 {
     let now = use_state(now_ms);
@@ -123,7 +127,7 @@ pub fn use_ticking_now_ms(ticking: bool) -> i64 {
         let now = now.clone();
         use_effect_with(ticking, move |&ticking| {
             now.set(now_ms());
-            let interval = ticking.then(|| Interval::new(1_000, move || now.set(now_ms())));
+            let interval = Interval::new(if ticking { 1_000 } else { IDLE_TICK_MS }, move || now.set(now_ms()));
             move || drop(interval)
         });
     }

@@ -3469,7 +3469,6 @@
       "OFF": "Aus"
     },
     "QUEUE": {
-      "COUNTS": "{queued} / {queue_size} wartend, {running} / {max_parallel} laufend",
       "RUNNING": "Laufend",
       "QUEUED": "Wartend",
       "HISTORY": "Verlauf ({count})",
@@ -3500,6 +3499,7 @@
       "ACTION_FAILED": "Die Aktion ist fehlgeschlagen: {error}",
       "RETRY": "Wiederholen",
       "RETRY_QUEUED": "Job erneut eingereiht.",
+      "RETRY_MERGED": "Der Wiederholungsversuch wurde einem bereits wartenden Job zugeordnet.",
       "RETRY_UNAVAILABLE": "Dieser Job kann nicht mehr erneut eingereiht werden; der Server wurde seither neu gestartet.",
       "CLEAR_HISTORY": "Verlauf löschen",
       "CLEAR_HISTORY_CONFIRM": "Alle {count} beendeten Jobs dieser Warteschlange verwerfen?",
@@ -3561,7 +3561,6 @@
       "RETRY_IN": "Erneut versuchen in ~{secs} s."
     },
     "METRICS": {
-      "HEADLINE": "{queued} wartend · {running} laufend",
       "QUEUED": "Wartend",
       "RUNNING": "Laufend",
       "WITH_PEAK": "{now} (Spitze {peak})",
@@ -3575,8 +3574,7 @@
       "REJECTED_DETAIL": "{total} (voll {full} · Quellenlimit {source})",
       "EXPIRED": "Abgelaufen",
       "CANCELLED": "Abgebrochen",
-      "LAST_SUCCESS": "Letzter Erfolg",
-      "LOAD_FAILED": "Die Job-Kennzahlen konnten nicht geladen werden."
+      "LAST_SUCCESS": "Letzter Erfolg"
     },
     "VIEW": {
       "NO_LANES": "Für dieses Konto ist keine Job-Warteschlange sichtbar.",

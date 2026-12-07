@@ -62,12 +62,13 @@ impl JobService {
             .ok_or(Error::NotFound)
     }
 
-    /// Queues a finished job again as a new job. `Error::Conflict` when it cannot be (it did
-    /// not fail, or the server restarted since), `Error::JobRejected` when the queue refuses it.
-    pub async fn retry(lane: &str, id: &str) -> Result<(), Error> {
+    /// Queues a finished job again as a new job; `true` when it joined a job already waiting
+    /// instead. `Error::Conflict` when it cannot be queued (it did not fail, or the server
+    /// restarted since), `Error::JobRejected` when the queue refuses it.
+    pub async fn retry(lane: &str, id: &str) -> Result<bool, Error> {
         request_post::<_, serde_json::Value>(&Self::url(&[lane, id, "retry"]), (), None, Some(Encoding::Json))
             .await?
-            .map(|_| ())
+            .map(|accepted| accepted.get("merged").and_then(serde_json::Value::as_bool).unwrap_or(false))
             .ok_or(Error::NotFound)
     }
 

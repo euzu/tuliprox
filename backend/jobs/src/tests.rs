@@ -577,7 +577,28 @@ async fn a_failed_job_goes_back_for_another_attempt_after_a_doubling_backoff() {
     let last = lane.finish("flaky", JobOutcome::failed("gave up"), Some(0), t0 + secs(30), 3);
     assert_eq!(last.events[0].change, JobChange::Finished);
     assert_eq!((last.events[0].job.state, last.events[0].job.attempt), (JobState::Failed, 3));
+    assert!(last.events[0].job.retries_exhausted, "every allowed attempt was used");
     assert_eq!(lane.metrics().failed, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failure_that_cannot_succeed_is_not_retried_and_is_not_an_exhausted_retry() {
+    let mut lane = state(retrying(3));
+    let t0 = Instant::now();
+    submit(&mut lane, request("gone", &[]));
+    start_at(&mut lane, t0);
+    let effects = lane.finish("gone", JobOutcome::failed("no such target").without_retry(), Some(0), t0, 1);
+    assert_eq!(effects.events[0].change, JobChange::Finished, "it fails at once");
+    assert!(!effects.events[0].job.retries_exhausted);
+
+    // A retried job whose later attempt cannot be repeated did not use up its retries.
+    submit(&mut lane, request("later", &[]));
+    start_at(&mut lane, t0);
+    let _ = lane.finish("later", JobOutcome::failed("boom"), Some(0), t0, 1);
+    assert_eq!(start_at(&mut lane, t0 + secs(10)), ["later"]);
+    let stopped = lane.finish("later", JobOutcome::failed("stopping").without_retry(), Some(0), t0 + secs(10), 2);
+    assert_eq!((stopped.events[0].change, stopped.events[0].job.attempt), (JobChange::Finished, 2));
+    assert!(!stopped.events[0].job.retries_exhausted);
 }
 
 #[tokio::test(start_paused = true)]

@@ -220,6 +220,9 @@ pub struct JobDto {
     /// The job ran past the lane's `max_run_secs`.
     #[serde(default)]
     pub timed_out: bool,
+    /// The job failed its last allowed attempt after the lane retried it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub retries_exhausted: bool,
     /// A finished job that can be queued again from the history.
     #[serde(default)]
     pub retryable: bool,
@@ -940,6 +943,7 @@ mod tests {
                 attempt: 1,
                 retry_at: None,
                 timed_out: false,
+                retries_exhausted: false,
                 retryable: false,
                 progress: None,
                 error: None,

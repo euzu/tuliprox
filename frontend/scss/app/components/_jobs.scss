@@ -35,7 +35,7 @@
   &__tile {
     display: flex;
     flex-flow: column;
-    padding: 0 var(--padding-large, 1.5rem);
+    padding: 0 var(--padding-large);
     border-left: 1px solid var(--border-color);
 
     &:first-child {
@@ -51,7 +51,7 @@
 
   &__value {
     color: var(--text-color);
-    font-size: 1.75rem;
+    font-size: var(--font-size-xl);
     line-height: 1.1;
     font-weight: 600;
     font-variant-numeric: tabular-nums;
@@ -75,7 +75,7 @@
       border-color: transparent;
       border-radius: 0;
       border-bottom: 2px solid transparent;
-      padding: 0.4rem 0.75rem;
+      padding: var(--padding-mini) var(--padding-small);
       color: var(--modest-text-color);
       box-shadow: none;
 
@@ -177,7 +177,7 @@
       margin: 0;
       font-size: var(--font-size-sm);
       font-weight: 600;
-      letter-spacing: 0.04em;
+      letter-spacing: 0.05em;
       text-transform: uppercase;
       color: var(--modest-text-color);
     }

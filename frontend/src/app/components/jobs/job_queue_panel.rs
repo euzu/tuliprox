@@ -81,7 +81,8 @@ fn action_feedback(
     services: &crate::hooks::Services,
     translate: &YewI18n,
     action: JobAction,
-    result: Result<Option<JobDto>, Error>,
+    // The job as it stands after the action, and whether a retry joined a job already waiting.
+    result: Result<(Option<JobDto>, bool), Error>,
 ) {
     let done_key = match action {
         JobAction::Cancel => "JOBS.QUEUE.CANCELLED",
@@ -89,8 +90,11 @@ fn action_feedback(
         JobAction::Retry => "JOBS.QUEUE.RETRY_QUEUED",
     };
     match result {
-        Ok(Some(job)) if job.cancel_requested && job.state == JobState::Running => {
+        Ok((Some(job), _)) if job.cancel_requested && job.state == JobState::Running => {
             services.toastr.info(translate.t("JOBS.QUEUE.CANCEL_REQUESTED"));
+        }
+        Ok((_, true)) if action == JobAction::Retry => {
+            services.toastr.success(translate.t("JOBS.QUEUE.RETRY_MERGED"));
         }
         Ok(_) => services.toastr.success(translate.t(done_key)),
         Err(Error::NotFound) => services.toastr.warning(translate.t("JOBS.QUEUE.JOB_GONE")),
@@ -155,9 +159,9 @@ pub fn JobQueuePanel(props: &JobQueuePanelProps) -> Html {
                 }
                 busy_job.set(Some(job.id.clone()));
                 let result = match action {
-                    JobAction::Cancel => JobService::cancel(&job.lane, &job.id).await.map(Some),
-                    JobAction::Promote => JobService::promote(&job.lane, &job.id).await.map(Some),
-                    JobAction::Retry => JobService::retry(&job.lane, &job.id).await.map(|()| None),
+                    JobAction::Cancel => JobService::cancel(&job.lane, &job.id).await.map(|job| (Some(job), false)),
+                    JobAction::Promote => JobService::promote(&job.lane, &job.id).await.map(|job| (Some(job), false)),
+                    JobAction::Retry => JobService::retry(&job.lane, &job.id).await.map(|merged| (None, merged)),
                 };
                 action_feedback(&services, &translate, action, result);
                 busy_job.set(None);
@@ -391,7 +395,8 @@ pub fn JobQueuePanel(props: &JobQueuePanelProps) -> Html {
             // An empty history is not worth a row of its own.
             { html_if!(!lane.history.is_empty(), {
             <CollapsePanel class="tp__job-queue__history" expanded={props.failed_only} title={history_title}>
-                { html_if!(can_write && !lane.history.is_empty(), {
+                // Clearing forgets every finished job, not only the failed ones this view lists.
+                { html_if!(can_write && !props.failed_only && !lane.history.is_empty(), {
                     <div class="tp__job-queue__history-actions">
                         <TextButton
                             name="clear_history"

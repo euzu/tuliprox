@@ -3469,7 +3469,6 @@
       "OFF": "Kapalı"
     },
     "QUEUE": {
-      "COUNTS": "{queued} / {queue_size} bekliyor, {running} / {max_parallel} çalışıyor",
       "RUNNING": "Çalışıyor",
       "QUEUED": "Bekliyor",
       "HISTORY": "Geçmiş ({count})",
@@ -3500,6 +3499,7 @@
       "ACTION_FAILED": "İşlem başarısız oldu: {error}",
       "RETRY": "Yeniden dene",
       "RETRY_QUEUED": "İş yeniden kuyruğa alındı.",
+      "RETRY_MERGED": "Yeniden deneme, zaten bekleyen bir işe katıldı.",
       "RETRY_UNAVAILABLE": "Bu iş artık yeniden kuyruğa alınamaz; çalıştığından beri sunucu yeniden başlatıldı.",
       "CLEAR_HISTORY": "Geçmişi temizle",
       "CLEAR_HISTORY_CONFIRM": "Bu kuyruğun tamamlanan {count} işi unutulsun mu?",
@@ -3561,7 +3561,6 @@
       "RETRY_IN": "~{secs} sn sonra yeniden deneyin."
     },
     "METRICS": {
-      "HEADLINE": "{queued} bekliyor · {running} çalışıyor",
       "QUEUED": "Bekliyor",
       "RUNNING": "Çalışıyor",
       "WITH_PEAK": "{now} (en yüksek {peak})",
@@ -3575,8 +3574,7 @@
       "REJECTED_DETAIL": "{total} (kuyruk dolu {full} · kaynak sınırı {source})",
       "EXPIRED": "Süresi doldu",
       "CANCELLED": "İptal edildi",
-      "LAST_SUCCESS": "Son başarı",
-      "LOAD_FAILED": "İş metrikleri yüklenemedi."
+      "LAST_SUCCESS": "Son başarı"
     },
     "VIEW": {
       "NO_LANES": "Bu hesap hiçbir iş kuyruğunu göremez.",

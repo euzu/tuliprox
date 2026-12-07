@@ -3469,7 +3469,6 @@
       "OFF": "Désactivé"
     },
     "QUEUE": {
-      "COUNTS": "{queued} / {queue_size} en attente, {running} / {max_parallel} en cours",
       "RUNNING": "En cours",
       "QUEUED": "En attente",
       "HISTORY": "Historique ({count})",
@@ -3500,6 +3499,7 @@
       "ACTION_FAILED": "L'action a échoué : {error}",
       "RETRY": "Réessayer",
       "RETRY_QUEUED": "Tâche remise en file.",
+      "RETRY_MERGED": "La relance a rejoint une tâche déjà en attente.",
       "RETRY_UNAVAILABLE": "Cette tâche ne peut plus être remise en file ; le serveur a redémarré depuis son exécution.",
       "CLEAR_HISTORY": "Effacer l'historique",
       "CLEAR_HISTORY_CONFIRM": "Oublier les {count} tâches terminées de cette file ?",
@@ -3561,7 +3561,6 @@
       "RETRY_IN": "Réessayez dans ~{secs} s."
     },
     "METRICS": {
-      "HEADLINE": "{queued} en attente · {running} en cours",
       "QUEUED": "En attente",
       "RUNNING": "En cours",
       "WITH_PEAK": "{now} (pic {peak})",
@@ -3575,8 +3574,7 @@
       "REJECTED_DETAIL": "{total} (file pleine {full} · limite de source {source})",
       "EXPIRED": "Expirées",
       "CANCELLED": "Annulées",
-      "LAST_SUCCESS": "Dernière réussite",
-      "LOAD_FAILED": "Les métriques des tâches n'ont pas pu être chargées."
+      "LAST_SUCCESS": "Dernière réussite"
     },
     "VIEW": {
       "NO_LANES": "Ce compte ne peut voir aucune file de tâches.",

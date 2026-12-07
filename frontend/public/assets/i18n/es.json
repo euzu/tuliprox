@@ -3469,7 +3469,6 @@
       "OFF": "Desactivado"
     },
     "QUEUE": {
-      "COUNTS": "{queued} / {queue_size} en espera, {running} / {max_parallel} en ejecución",
       "RUNNING": "En ejecución",
       "QUEUED": "En espera",
       "HISTORY": "Historial ({count})",
@@ -3500,6 +3499,7 @@
       "ACTION_FAILED": "La acción ha fallado: {error}",
       "RETRY": "Reintentar",
       "RETRY_QUEUED": "Tarea encolada de nuevo.",
+      "RETRY_MERGED": "El reintento se unió a una tarea que ya estaba en espera.",
       "RETRY_UNAVAILABLE": "Esta tarea ya no se puede volver a encolar; el servidor se reinició desde que se ejecutó.",
       "CLEAR_HISTORY": "Borrar historial",
       "CLEAR_HISTORY_CONFIRM": "¿Olvidar las {count} tareas terminadas de esta cola?",
@@ -3561,7 +3561,6 @@
       "RETRY_IN": "Vuelve a intentarlo en ~{secs} s."
     },
     "METRICS": {
-      "HEADLINE": "{queued} en espera · {running} en ejecución",
       "QUEUED": "En espera",
       "RUNNING": "En ejecución",
       "WITH_PEAK": "{now} (máximo {peak})",
@@ -3575,8 +3574,7 @@
       "REJECTED_DETAIL": "{total} (cola llena {full} · límite de fuente {source})",
       "EXPIRED": "Caducadas",
       "CANCELLED": "Canceladas",
-      "LAST_SUCCESS": "Último éxito",
-      "LOAD_FAILED": "No se pudieron cargar las métricas de las tareas."
+      "LAST_SUCCESS": "Último éxito"
     },
     "VIEW": {
       "NO_LANES": "Esta cuenta no puede ver ninguna cola de tareas.",

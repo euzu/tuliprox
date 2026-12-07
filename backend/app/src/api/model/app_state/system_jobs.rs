@@ -91,7 +91,7 @@ impl JobExecutor for LibraryScanExecutor {
 
     async fn run(&self, job: LibraryScanJob, ctx: JobContext) -> JobOutcome {
         let Some(app_state) = self.0.app_state().await else {
-            return JobOutcome::failed("The server is shutting down");
+            return JobOutcome::failed("The server is shutting down").without_retry();
         };
         ctx.report_progress(if job.force_rescan { "Rescanning the whole library" } else { "Scanning the library" });
         let (lib_config, metadata_update, storage_dir) = {
@@ -149,7 +149,7 @@ impl JobExecutor for GeoIpUpdateExecutor {
 
     async fn run(&self, (): (), ctx: JobContext) -> JobOutcome {
         let Some(app_state) = self.0.app_state().await else {
-            return JobOutcome::failed("The server is shutting down");
+            return JobOutcome::failed("The server is shutting down").without_retry();
         };
         ctx.report_progress("Downloading the GeoIP database");
         match app_state.update_geoip_db().await {
@@ -178,7 +178,7 @@ impl JobExecutor for ImdbRatingsUpdateExecutor {
 
     async fn run(&self, (): (), ctx: JobContext) -> JobOutcome {
         let Some(app_state) = self.0.app_state().await else {
-            return JobOutcome::failed("The server is shutting down");
+            return JobOutcome::failed("The server is shutting down").without_retry();
         };
         ctx.report_progress("Downloading the IMDb ratings");
         match app_state.update_imdb_ratings().await {
@@ -257,7 +257,7 @@ impl JobExecutor for PluginTaskExecutor {
     async fn run(&self, job: PluginTaskJob, ctx: JobContext) -> JobOutcome {
         use crate::api::tasks::{run_plugin_task, PluginTaskResult, TaskTrigger};
         let Some(app_state) = self.0.app_state().await else {
-            return JobOutcome::failed("The server is shutting down");
+            return JobOutcome::failed("The server is shutting down").without_retry();
         };
         let (trigger, schedule) = match &job.trigger {
             PluginTaskTrigger::Scheduled { at, schedule } => {
@@ -283,8 +283,9 @@ impl JobExecutor for PluginTaskExecutor {
                 state: tuliprox_jobs::JobOutcomeState::Cancelled,
                 error: Some(format!("Skipped: {reason}")),
                 result: Some(serde_json::json!({ ERROR_KIND: "skipped", "reason": reason })),
+                no_retry: true,
             },
-            PluginTaskResult::Unknown(reason) => failed(&reason, "unknown"),
+            PluginTaskResult::Unknown(reason) => failed(&reason, "unknown").without_retry(),
         }
     }
 

@@ -3469,7 +3469,6 @@
       "OFF": "Off"
     },
     "QUEUE": {
-      "COUNTS": "{queued} / {queue_size} queued, {running} / {max_parallel} running",
       "RUNNING": "Running",
       "QUEUED": "Waiting",
       "HISTORY": "History ({count})",
@@ -3500,6 +3499,7 @@
       "ACTION_FAILED": "The action failed: {error}",
       "RETRY": "Retry",
       "RETRY_QUEUED": "Job queued again.",
+      "RETRY_MERGED": "Retry joined a job that is already waiting.",
       "RETRY_UNAVAILABLE": "This job can no longer be queued again; the server restarted since it ran.",
       "CLEAR_HISTORY": "Clear history",
       "CLEAR_HISTORY_CONFIRM": "Forget all {count} finished jobs of this queue?",
@@ -3561,7 +3561,6 @@
       "RETRY_IN": "Retry in ~{secs} s."
     },
     "METRICS": {
-      "HEADLINE": "{queued} waiting · {running} running",
       "QUEUED": "Waiting",
       "RUNNING": "Running",
       "WITH_PEAK": "{now} (peak {peak})",
@@ -3575,8 +3574,7 @@
       "REJECTED_DETAIL": "{total} (full {full} · source limit {source})",
       "EXPIRED": "Expired",
       "CANCELLED": "Cancelled",
-      "LAST_SUCCESS": "Last success",
-      "LOAD_FAILED": "The job metrics could not be loaded."
+      "LAST_SUCCESS": "Last success"
     },
     "VIEW": {
       "NO_LANES": "This account may not see any job queue.",
