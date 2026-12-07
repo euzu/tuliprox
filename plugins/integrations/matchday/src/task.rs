@@ -912,8 +912,9 @@ struct TheSportsDbDays {
     rounds: BTreeMap<(String, String, i64), Option<Vec<thesportsdb::parse::ParsedEvent>>>,
     /// Raw `strSeason` seen for each event id parsed in this run.
     event_seasons: BTreeMap<String, String>,
-    /// Ids of every event a day or round answer of this run returned.
-    observed_ids: BTreeSet<String>,
+    /// Every event a day or round answer of this run returned, keyed by
+    /// `(league_lower, event_id)`.
+    observed: BTreeMap<(String, String), Event>,
 }
 
 enum RoundFetch {
@@ -941,7 +942,7 @@ fn fetch_thesportsdb_round(
         match thesportsdb.round_with_meta(league, season, &round.to_string(), window.tz) {
             Ok(items) => {
                 for item in &items {
-                    days.observed_ids.insert(item.event.id.clone());
+                    days.observed.insert((league.to_ascii_lowercase(), item.event.id.clone()), item.event.clone());
                     if let Some(item_season) = item.season.as_ref() {
                         days.event_seasons.insert(item.event.id.clone(), item_season.clone());
                     }
@@ -1006,7 +1007,7 @@ fn refresh_thesportsdb_league_days(
         match thesportsdb.day_with_meta(league, date, window.tz) {
             Ok(day_items) => {
                 for item in &day_items {
-                    days.observed_ids.insert(item.event.id.clone());
+                    days.observed.insert((league.to_ascii_lowercase(), item.event.id.clone()), item.event.clone());
                     if let Some(item_season) = item.season.as_ref() {
                         days.event_seasons.insert(item.event.id.clone(), item_season.clone());
                     }
@@ -1245,24 +1246,29 @@ fn refresh_thesportsdb_teams(
         let Some((events, round_failed)) = league_schedules.get(&league_key) else {
             continue;
         };
-        let mut team_events: Vec<Event> = events
-            .iter()
-            .filter(|event| event.home.id == provider_id || event.away.id == provider_id)
-            .cloned()
-            .collect();
+        let plays = |event: &Event| event.home.id == provider_id || event.away.id == provider_id;
+        let mut team_events: Vec<Event> = events.iter().filter(|event| plays(event)).cloned().collect();
+        // A round fetched in this run to complete a capped day can hold games
+        // outside the collected window; its current copy counts too.
+        for ((observed_league, _), event) in &days.observed {
+            if *observed_league == league_key && plays(event) && !team_events.iter().any(|known| known.id == event.id) {
+                team_events.push(event.clone());
+            }
+        }
         if *round_failed {
             // An incomplete refresh keeps the stored games that no answer of
             // this run returned. A game a current answer shows, even with other
-            // teams, is confirmed; an older cached day copy confirms nothing.
-            // Only a complete refresh drops obsolete games.
+            // teams, is decided by that answer; an older cached day copy
+            // decides nothing. Only a complete refresh drops obsolete games.
             let stored = cache::load_team_schedule_present(league, &provider_id).unwrap_or_default();
             for event in stored {
-                if !days.observed_ids.contains(&event.id) && !team_events.iter().any(|known| known.id == event.id) {
+                let observed = days.observed.contains_key(&(league_key.clone(), event.id.clone()));
+                if !observed && !team_events.iter().any(|known| known.id == event.id) {
                     team_events.push(event);
                 }
             }
-            team_events.sort_by(|left, right| (left.start_unix, &left.id).cmp(&(right.start_unix, &right.id)));
         }
+        team_events.sort_by(|left, right| (left.start_unix, &left.id).cmp(&(right.start_unix, &right.id)));
         let ttl = if *round_failed { cache::TTL_TODAY_SECS } else { cache::TTL_SCHEDULE_SECS };
         store_team_schedule_with_ttl(league, &provider_id, &team_events, ttl, failures, out);
     }
@@ -3759,6 +3765,81 @@ mod tests {
         refresh(&settings).expect("second refresh succeeds");
         assert_eq!(day3_requests(), day3_before, "the 2026-07-03 day stays cached");
         assert_eq!(schedule_ids(), ["tsdb-2395950"]);
+    }
+
+    #[test]
+    fn thesportsdb_team_schedule_keeps_a_completion_round_game_outside_the_window() {
+        const TSDB_BASE: &str = "http://127.0.0.1:18983";
+
+        mock::reset();
+        mock::set_now(time::rfc3339_unix("2026-07-04T12:00:00Z").unwrap());
+
+        // 2026-07-04 is capped at 3 round 17 games, so round 17 is fetched to complete
+        // it. Round 17 also holds a Wigan game on 2026-07-11, outside the window.
+        let day4 = serde_json::json!({"events": [
+            tsdb_event_json("2395953", "135216", "Leeds Rhinos", "135218", "St Helens", 17, "2026-07-04T13:00:00"),
+            tsdb_event_json("2395954", "135214", "Hull F.C.", "137398", "Bradford Bulls", 17, "2026-07-04T15:00:00"),
+            tsdb_event_json("2395955", "135219", "Wakefield", "135211", "Castleford Tigers", 17, "2026-07-04T17:00:00")
+        ]})
+        .to_string();
+        let r17 = serde_json::json!({"events": [
+            tsdb_event_json("2395953", "135216", "Leeds Rhinos", "135218", "St Helens", 17, "2026-07-04T13:00:00"),
+            tsdb_event_json("2395954", "135214", "Hull F.C.", "137398", "Bradford Bulls", 17, "2026-07-04T15:00:00"),
+            tsdb_event_json("2395955", "135219", "Wakefield", "135211", "Castleford Tigers", 17, "2026-07-04T17:00:00"),
+            tsdb_event_json("2395956", "135222", "Wigan Warriors", "135217", "Hull KR", 17, "2026-07-11T15:00:00")
+        ]})
+        .to_string();
+        // The window also holds a round 18 game, so the forward rounds start at 18.
+        let day5 = serde_json::json!({"events": [
+            tsdb_event_json("2396001", "135216", "Leeds Rhinos", "135219", "Wakefield", 18, "2026-07-05T15:00:00")
+        ]})
+        .to_string();
+        for (day_str, body) in [
+            ("2026-07-02", r#"{"events":null}"#),
+            ("2026-07-03", r#"{"events":null}"#),
+            ("2026-07-04", day4.as_str()),
+            ("2026-07-05", day5.as_str()),
+            ("2026-07-06", r#"{"events":null}"#),
+        ] {
+            mock::http_respond(
+                http::Method::Get,
+                &format!("{TSDB_BASE}/123/eventsday.php?d={day_str}&l=4415"),
+                200,
+                body,
+            );
+        }
+        mock::http_respond(
+            http::Method::Get,
+            &format!("{TSDB_BASE}/123/search_all_teams.php?l=English%20Rugby%20League%20Super%20League"),
+            200,
+            r#"{"teams":[{"idTeam":"135222","strTeam":"Wigan Warriors"}]}"#,
+        );
+        mock::http_respond(
+            http::Method::Get,
+            &format!("{TSDB_BASE}/123/eventsround.php?id=4415&r=17&s=2026"),
+            200,
+            r17.as_str(),
+        );
+        mock::http_fail(
+            http::Method::Get,
+            &format!("{TSDB_BASE}/123/eventsround.php?id=4415&r=18&s=2026"),
+            "connection reset",
+        );
+
+        let settings = configured(&format!(
+            r#"{{
+                "leagues":["super-league"],
+                "days_ahead":1,
+                "team_schedule_days_ahead":30,
+                "timezone":"UTC",
+                "thesportsdb_base_url":"{TSDB_BASE}",
+                "teams":[{{"league":"super-league","team":"135222"}}]
+            }}"#
+        ));
+        refresh(&settings).expect("refresh succeeds");
+
+        let sched = cache::load_team_schedule_present("super-league", "135222").expect("Wigan schedule cached");
+        assert_eq!(sched.iter().map(|ev| ev.id.as_str()).collect::<Vec<_>>(), ["tsdb-2395956"]);
     }
 
     #[test]
