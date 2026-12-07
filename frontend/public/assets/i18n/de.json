@@ -1258,6 +1258,15 @@
     "MCP_RESTART_REQUIRED": "Der MCP-Endpunkt wird beim Start eingebunden. Starte Tuliprox neu, um Änderungen an diesen Einstellungen zu übernehmen."
   },
   "LABEL": {
+    "EXPAND_COLLAPSE": "Auf- oder zuklappen",
+    "CATEGORY_FILTER": "Whitelist / Blacklist",
+    "CATEGORY_ORDER": "Kategorie-Reihenfolge (Xtream)",
+    "CATEGORY_ORDER_HINT": "Gilt für die Xtream-Kategorielisten. Player, die nach diesen Listen sortieren, zeigen deine Reihenfolge; M3U-Playlisten behalten die Provider-Reihenfolge.",
+    "CATEGORY_ORDER_PROVIDER": "Provider-Reihenfolge",
+    "CATEGORY_ORDER_ASC": "A-Z",
+    "CATEGORY_ORDER_DESC": "Z-A",
+    "CATEGORY_ORDER_CUSTOM": "Eigene",
+    "CATEGORY_ORDER_DRAG": "Ziehen zum Sortieren",
     "MANAGED_CHANNELS": "Verwaltete Kanäle",
     "PLUGIN_REFERENCE_INPUT_MANAGED": "Verwaltete Kanäle des Inputs",
     "PLUGIN_REFERENCE_TARGET_MANAGED": "Verwaltete Kanäle des Targets",
@@ -2872,7 +2881,12 @@
     },
     "LOGIN": {
       "MESSAGE": "Enter Your Credentials",
-      "FAILED": "Failed to login"
+      "FAILED": "Failed to login",
+      "ACCOUNT_EXPIRED": "Ihr Konto ist abgelaufen",
+      "ACCOUNT_DISABLED": "Ihr Konto ist deaktiviert",
+      "ACCOUNT_BANNED": "Ihr Konto ist gesperrt",
+      "ACCOUNT_INACTIVE": "Ihr Konto ist noch nicht aktiv",
+      "ACCOUNT_UNAVAILABLE": "Ihr Konto ist derzeit nicht verfügbar, wenden Sie sich an den Administrator"
     },
     "MAINTENANCE": {
       "LOAD_FAILED": "Could not load maintenance state",
@@ -3167,7 +3181,8 @@
       "SUCCESS": "IMDb-Bewertungen erfolgreich aktualisiert ({rows} Zeilen)"
     },
     "USER_BOUQUET": {
-      "FAIL": "Failed to download user bouquets!"
+      "FAIL": "Failed to download user bouquets!",
+      "WHITELIST_HIDES_CLUSTER": "Eine Whitelist kann nicht alle Gruppen einer Kategorie ausblenden. Entferne in jeder Kategorie, in der alle Gruppen ausgeblendet sind, bei mindestens einer Gruppe den Haken und wechsle dann zur Whitelist."
     },
     "FAILOVER_GROUPS_APPLY_BUSY": "Für dieses Target befindet sich bereits ein Playlist-Update in der Warteschlange.",
     "FAILOVER_GROUPS_APPLY_HINT": "Anwenden startet ein Playlist-Update; der Input-Cache wird beachtet.",

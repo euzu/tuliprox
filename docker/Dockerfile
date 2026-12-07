@@ -190,7 +190,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends unzip make pyth
 # -----------------------------------------------------------------
 # Final Image #1: Debugging Environment (Alpine-based)
 # -----------------------------------------------------------------
-FROM rust:1.100.0-alpine3.24@sha256:8d0e82abfdf9a38071e07cabc5afba4ddbe077631a80e4e742a760c38beadc33 AS debug
+FROM rust:1.100.1-alpine3.24@sha256:18f976945a72e7862f00f6aa3b3c96e4abb0db4316dbb098498b0eb1b936c915 AS debug
 
 # Make the build-time argument available as a run-time environment variable
 ARG RUST_TARGET=x86_64-unknown-linux-musl

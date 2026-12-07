@@ -124,7 +124,7 @@ mod switch_staging;
 #[cfg(test)]
 use self::commit::commit_failed_segment_fetch;
 #[cfg(test)]
-use self::key_dependency::wait_for_segment_key_dependency;
+use self::key_dependency::{key_dependency_fetch_request, wait_for_segment_key_dependency};
 #[cfg(test)]
 use self::origin::fetch_segment_with_retries_into_cache;
 #[cfg(test)]

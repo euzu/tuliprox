@@ -106,9 +106,12 @@ pub(in crate::api::endpoints::hls_api) async fn prepare_hls_canonical_manifest_o
                     }
                     HlsProviderExhaustedResolution::Provisioning(response) => return Err(Box::new(response)),
                     HlsProviderExhaustedResolution::Exhausted(response) => {
+                        // Read the playback kind in its own statement: a guard temporary in the
+                        // condition would stay alive while the lease store lock is awaited below.
+                        let live_hls =
+                            session.read().await.origin_playback_kind() == tuliprox_core::model::PlaybackKind::LiveHls;
                         if matches!(access_lease_state, HlsAccessLeaseState::Pending | HlsAccessLeaseState::Idle)
-                            && session.read().await.origin_playback_kind()
-                                == tuliprox_core::model::PlaybackKind::LiveHls
+                            && live_hls
                             && app_state
                                 .hls
                                 .proxy

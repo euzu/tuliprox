@@ -257,6 +257,34 @@
 
 ## 🌟 New Features
 
+- **Per-user Xtream category order.** The user bouquet editor in the Web UI has two tabs, whitelist/blacklist and
+  category order. The category order tab has a section per Xtream cluster: provider order (default), A-Z, Z-A, or
+  custom with drag & drop and move up/down. The Xtream `get_live_categories`, `get_vod_categories`, and
+  `get_series_categories` answers follow it, so players that sort by these lists show the user's order. A-Z and Z-A
+  include categories that the target publishes later; a custom order lists the ordered categories first and new ones
+  after them. The `Recordings` category stays last. M3U playlists and stream lists keep the provider order. The order
+  is stored in `xtream_category_order.json` in the user directory, and `/api/v1/user/playlist/bouquet` has the new
+  optional field `xtream_order` (an omitted field keeps the stored order).
+
+- **User bouquet blacklist mode.** The user bouquet editor in the Web UI offers whitelist (show only the selected
+  groups) and blacklist (hide the selected groups) per Xtream and M3U output. In blacklist mode a group that the
+  target publishes later is visible without editing the bouquet. Switching the mode keeps the visible groups. Existing
+  bouquets stay whitelists. A blacklist is one file per output (`xtream_bouquet_exclude.json`,
+  `m3u_bouquet_exclude.json`) in the user directory that is written atomically and takes precedence, so a mode switch
+  takes effect for all categories at once and an older version ignores it and shows all groups. A switch to whitelist
+  that would hide every group of a category is refused, because an empty whitelist means unrestricted. The
+  `/api/v1/user/playlist/bouquet` payload has the new fields `xtream_mode` and `m3u_mode` (`whitelist` or
+  `blacklist`, default `whitelist`); it answers `500` when a stored bouquet file cannot be read.
+
+- **Matchday English rugby league: Super League and RFL Championship.** Matchday (`plugins/integrations/matchday`)
+  gets a TheSportsDB provider and two leagues, `super-league` and `rfl-championship`. A run fetches one
+  `eventsday.php` request per league and stale window day and keeps its own `thesportsdb:backoff` wait. Team lists
+  come from `search_all_teams.php` merged with the teams of the fetched games, because the free API key caps every
+  list at 10 entries. Capped days (3 events under the free key) and forward team schedules (`team_schedule_days_ahead`,
+  up to 8 rounds per league) are completed via `eventsround.php`. New settings `thesportsdb_api_key` (blank uses the
+  free key `123`; never logged) and `thesportsdb_base_url`. Stream names such as `Betfred Super League: Wigan v St
+  Helens` or `Betfred Championship: Halifax v Barrow` resolve to the new leagues; soccer `Championship` streams do not.
+
 - **TMDB fallback rating source (`imdb_then_tmdb_then_provider`).** Added the `imdb_then_tmdb_then_provider` option to
   `metadata_update.imdb.rating_source` (config, Web UI selector across all locales, and explorer rating origin/detail
   view). It selects the effective rating in the order IMDb (with votes >= `min_votes`), then TMDB `vote_average` stored
@@ -2096,6 +2124,37 @@
   metadata alone: it takes no scan slot and no file lock and does not open the database.
 
 ## 🐛 Fixes
+
+- **Drag and drop reordering behaves the same in every list.** The category order of the user bouquet editor, the
+  table column settings, the playlist explorer group order and the failover group member table share one
+  implementation: the grabbed row follows the
+  pointer, the list scrolls at its edges, Escape restores the previous order, and Space/Enter plus the arrow keys
+  reorder with the keyboard. The drag handle of the category order now uses the normal icon color.
+
+- **Disabled, banned or expired API users could sign in to the Web UI.** With `user_access_control: true` the Web UI
+  sign-in and token refresh now check the API user's `status` and `exp_date`. After a correct password the sign-in
+  page shows why the account is refused (expired, disabled, banned, not active yet, or unavailable because of a
+  broken plan or filter). Tokens issued before the account changed are rejected on every Web UI and Player API route.
+  A broken plan or filter refuses sign-in even with `user_access_control: false`, as it already blocked streaming.
+
+- **HLS AES-128 key fetch could deadlock the session.** Building the key request held a session read lock while it
+  requested a second one. When a writer queued between the two, the key fetch, the segment fetches waiting for the
+  key and the writer blocked each other: the first manifest of an encrypted stream hung until the lease ended and
+  returned `404`. The request now reads the session once. This also fixes the intermittent CI failure of the
+  `encrypted_media` lifecycle test. Six more places that kept a lock guard alive while waiting for another lock
+  (HLS manifest admission, segment repair, segment watchdog stats, DVR recording control, recording queue check,
+  Plex connection cache) now release it first.
+- **Saving the user bouquet no longer clears the bouquet of the other output tab.** The Web UI sent an unrestricted
+  bouquet for an Xtream or M3U tab the user had not opened or changed, which removed the stored selection of that tab.
+  Save also does nothing until the categories have loaded.
+- **Plugin failover groups keep their channel number.** A failover group whose members share a key set by a plugin or
+  by `@failover_group` now keeps the first non-zero channel number of its members. Before, every group reset the
+  number to 0, so the numbers Matchday assigns never reached the playlist. Automatic and manual groups still get their
+  numbers from the target numbering after sorting.
+- **Matchday feed separation labels the channel names.** With `lifecycle.feed_separation.enabled`, the home and away
+  channels of a game got the same name because `label_style` was never applied. The name now gets the suffix `(<label>)` per
+  `label_style` (`team_name`, `short_name`, `home_away`), unless the name template already uses a feed variable such
+  as `{feed_team}`.
 
 - **Manual redirects now re-select cookies on every hop.** Manual redirect loops in core HTTP downloads, HLS manifest
   fetches, and HLS resource fetches previously kept the entry `Cookie` header unchanged on same-origin redirects and

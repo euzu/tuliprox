@@ -39,6 +39,11 @@
     align-items: center;
     transform-origin: center;
 
+    &:focus-visible {
+      outline: 2px solid var(--input-focus-border-color);
+      outline-offset: 2px;
+    }
+
     @media (prefers-reduced-motion: no-preference) {
       transition: transform 220ms ease;
     }

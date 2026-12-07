@@ -75,7 +75,7 @@ fn actual_table_markup_projects_callbacks_ids_keys_and_empty_colspan() {
         None,
         Callback::noop(),
         String::new(),
-        &RowInteraction { on_click: Some(&on_click), selected_key: Some(&selected) },
+        &RowInteraction { on_click: Some(&on_click), selected_key: Some(&selected), row_reorder: None },
     );
     assert!(rendered_tags(&interactive).iter().any(|tag| tag.tag() == "tr"
         && tag.attributes.iter().any(|(key, value)| {
@@ -154,4 +154,81 @@ fn structural_columns_render_empty_header_while_panel_lists_label() {
     let tags = rendered_tags(&markup);
     let th_tags: Vec<_> = tags.iter().filter(|tag| tag.tag() == "th").collect();
     assert_eq!(th_tags.len(), 3);
+}
+
+#[test]
+fn table_markup_applies_row_reorder_attributes_handlers_and_moving_class() {
+    use super::{table_markup, RowInteraction, TableDefinition, TableRowReorder};
+    use crate::app::components::TableColumn;
+    use yew::prelude::*;
+
+    let mut definition = TableDefinition {
+        table_id: "members".into(),
+        columns: Rc::new(vec![TableColumn::new("name", "Name")]),
+        items: Some(Rc::new(vec![Rc::new(1), Rc::new(2)])),
+        row_key: Callback::from(|(_, item): (usize, Rc<i32>)| AttrValue::from(format!("row-{item}"))),
+        on_sort: Callback::noop(),
+        render_header_cell: Callback::from(|_| html! { "Name" }),
+        render_data_cell: Callback::from(|(_, _, item): (usize, usize, Rc<i32>)| html! { *item }),
+    };
+    let visible = vec![0];
+
+    let plain = table_markup(&definition, &visible, None, Callback::noop(), String::new(), &RowInteraction::NONE);
+    let list_ref = NodeRef::default();
+    let plain_tags = rendered_tags(&plain);
+    let plain_tbody = plain_tags.iter().find(|tag| tag.tag() == "tbody").expect("tbody");
+    assert_ne!(plain_tbody.node_ref, list_ref);
+    let plain_tbody_dbg = format!("{plain_tbody:?}");
+    assert!(!plain_tbody_dbg.contains("onpointermove"));
+    assert!(!plain_tbody_dbg.contains("onpointerup"));
+    assert!(!plain_tbody_dbg.contains("onpointercancel"));
+    assert!(!plain_tbody_dbg.contains("onlostpointercapture"));
+    assert!(!plain_tags
+        .iter()
+        .any(|tag| tag.tag() == "tr" && tag.attributes.iter().any(|(key, _)| key == "data-member-key")));
+
+    let reorder = TableRowReorder {
+        row_attr: "data-member-key",
+        list_ref: list_ref.clone(),
+        dragging_key: Some("row-2".to_string()),
+        on_pointer_move: Callback::noop(),
+        on_pointer_up: Callback::noop(),
+        on_pointer_cancel: Callback::noop(),
+    };
+    let active = table_markup(
+        &definition,
+        &visible,
+        None,
+        Callback::noop(),
+        String::new(),
+        &RowInteraction { on_click: None, selected_key: None, row_reorder: Some(&reorder) },
+    );
+    let active_tags = rendered_tags(&active);
+    let active_tbody = active_tags.iter().find(|tag| tag.tag() == "tbody").expect("tbody");
+    assert_eq!(active_tbody.node_ref, list_ref);
+    let active_tbody_dbg = format!("{active_tbody:?}");
+    assert!(active_tbody_dbg.contains("onpointermove"));
+    assert!(active_tbody_dbg.contains("onpointerup"));
+    assert!(active_tbody_dbg.contains("onpointercancel"));
+    assert!(active_tbody_dbg.contains("onlostpointercapture"));
+
+    let rows: Vec<_> = active_tags.iter().filter(|tag| tag.tag() == "tr" && tag.key.is_some()).collect();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].attributes.iter().find(|(k, _)| *k == "data-member-key").map(|(_, v)| v), Some("row-1"));
+    assert!(!rows[0].attributes.iter().any(|(k, v)| k == "class" && v.contains("tp__table__row--moving")));
+    assert_eq!(rows[1].attributes.iter().find(|(k, _)| *k == "data-member-key").map(|(_, v)| v), Some("row-2"));
+    assert!(rows[1].attributes.iter().any(|(k, v)| k == "class" && v.contains("tp__table__row--moving")));
+
+    definition.items = None;
+    let empty = table_markup(
+        &definition,
+        &visible,
+        None,
+        Callback::noop(),
+        String::new(),
+        &RowInteraction { on_click: None, selected_key: None, row_reorder: Some(&reorder) },
+    );
+    assert!(!rendered_tags(&empty)
+        .iter()
+        .any(|tag| tag.tag() == "tr" && tag.attributes.iter().any(|(k, _)| k == "data-member-key")));
 }

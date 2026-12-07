@@ -221,6 +221,13 @@ fn a_captured_league_name_resolves_to_the_canonical_code() {
         ("ITA.1", "ita.1"),
         ("f1", "f1"),
         ("f1-jolpica", "f1-jolpica"),
+        ("Super League", "super-league"),
+        ("Betfred Super League", "super-league"),
+        ("Rugby League Super League", "super-league"),
+        ("RFL Championship", "rfl-championship"),
+        ("Betfred Championship", "rfl-championship"),
+        ("EFL Championship", "eng.2"),
+        ("Championship", "eng.2"),
         ("Champions League", "uefa.champions"),
     ] {
         assert_eq!(resolve_league_name(captured, keywords()), Some(Hint::One(expected.to_string())), "{captured}");
@@ -262,5 +269,5 @@ fn a_user_alias_overrides_a_built_in_one() {
 
 #[test]
 fn every_built_in_detection_pattern_compiles() {
-    assert_eq!(keywords().pattern_counts(), [3, 76, 50, 15, 12, 14, 10]);
+    assert_eq!(keywords().pattern_counts(), [3, 82, 50, 15, 12, 14, 10]);
 }

@@ -130,7 +130,8 @@ impl PlexCatalogClient {
         }
 
         let cache_key = self.connection_cache_key();
-        if let Some(connection) = PLEX_CONNECTION_CACHE.lock().await.get(&cache_key).cloned() {
+        let cached = PLEX_CONNECTION_CACHE.lock().await.get(&cache_key).cloned();
+        if let Some(connection) = cached {
             *self.connection.lock().await = Some(connection.clone());
             return Ok(connection);
         }

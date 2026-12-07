@@ -1,12 +1,16 @@
 use crate::{
-    get_file_path_for_db_index, user_get_xtream_bouquet_names, xtream_get_file_path, xtream_get_item_for_stream_id,
-    xtream_get_storage_path, BPlusTreeQuery, LockedReceiverStream, PlaylistStorageState, VodCatchupGuide,
+    get_file_path_for_db_index, user_get_bouquet_filter, xtream_get_file_path, xtream_get_item_for_stream_id,
+    xtream_get_storage_path, BPlusTreeQuery, LockedReceiverStream, PlaylistStorageState, UserBouquetFilter,
+    VodCatchupGuide,
 };
 use futures::{Stream, StreamExt};
 use log::error;
 use shared::{
     error::TuliproxError,
-    model::{ClusterFlags, StreamProperties, VodMovieIds, XtreamCluster, XtreamMappingOptions, XtreamPlaylistItem},
+    model::{
+        ClusterFlags, StreamProperties, TargetType, VodMovieIds, XtreamCluster, XtreamMappingOptions,
+        XtreamPlaylistItem,
+    },
 };
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
@@ -39,7 +43,7 @@ pub struct XtreamPlaylistIterator {
 struct XtreamItemFilter {
     cluster: XtreamCluster,
     category_id: Option<u32>,
-    bouquet_names: Option<HashSet<Arc<str>>>,
+    bouquet_filter: Option<UserBouquetFilter>,
     vod_sources: Option<VodCatalogueSources>,
     user_filter: Option<Arc<shared::foundation::Filter>>,
 }
@@ -62,11 +66,11 @@ impl XtreamItemFilter {
         if vod_sources.as_ref().is_some_and(VodCatalogueSources::is_empty) {
             return None;
         }
-        let bouquet_names = user_get_xtream_bouquet_names(&app.config.load(), &user.username, cluster).await;
+        let bouquet_filter = user_get_bouquet_filter(app, &user.username, TargetType::Xtream, cluster).await;
         Some(Self {
             cluster,
             category_id: category_id.filter(|&cid| cid > 0),
-            bouquet_names,
+            bouquet_filter,
             vod_sources,
             user_filter: user.t_filter.clone(),
         })
@@ -76,7 +80,7 @@ impl XtreamItemFilter {
         crate::playlist_mem_cache::is_cluster_order_eligible(self.cluster, item.item_type)
             && self.vod_sources.as_ref().is_none_or(|sources| sources.owner_of(&item.input_name).is_some())
             && self.category_id.is_none_or(|id| id == item.category_id)
-            && self.bouquet_names.as_ref().is_none_or(|names| names.contains(&item.group))
+            && self.bouquet_filter.as_ref().is_none_or(|filter| filter.allows(&item.group))
             // Apply the effective per-user content filter after reading the published item.
             && self.user_filter.as_ref().is_none_or(|filter| {
                 let pli = shared::model::PlaylistItem::from(item);
@@ -594,14 +598,14 @@ mod tests {
         let without_filter = XtreamItemFilter {
             cluster: XtreamCluster::Live,
             category_id: None,
-            bouquet_names: None,
+            bouquet_filter: None,
             vod_sources: None,
             user_filter: None,
         };
         let with_filter = XtreamItemFilter {
             cluster: XtreamCluster::Live,
             category_id: None,
-            bouquet_names: None,
+            bouquet_filter: None,
             vod_sources: None,
             user_filter: Some(filter),
         };
@@ -1027,6 +1031,7 @@ mod tests {
         let bouquet = PlaylistBouquetDto {
             xtream: Some(PlaylistClusterBouquetDto { live: Some(vec!["A".to_string()]), ..Default::default() }),
             m3u: None,
+            ..Default::default()
         };
         save_user_bouquet(&app_config, &target.name, "alice", &bouquet).await.expect("save bouquet");
 
@@ -1139,6 +1144,7 @@ mod tests {
         let bouquet = PlaylistBouquetDto {
             xtream: Some(PlaylistClusterBouquetDto { live: Some(vec!["A".to_string()]), ..Default::default() }),
             m3u: None,
+            ..Default::default()
         };
         save_user_bouquet(&app_config, &target.name, "alice", &bouquet).await.expect("save bouquet");
 

@@ -1258,6 +1258,15 @@
     "FAILOVER_GROUPS_TARGET": "Turns failover groups on for this target. Settings left on \"Global\" use Settings > Failover groups."
   },
   "LABEL": {
+    "EXPAND_COLLAPSE": "Expand or collapse",
+    "CATEGORY_FILTER": "Whitelist / Blacklist",
+    "CATEGORY_ORDER": "Category order (Xtream)",
+    "CATEGORY_ORDER_HINT": "Applies to the Xtream category lists. Players that sort by these lists show your order; M3U playlists keep the provider order.",
+    "CATEGORY_ORDER_PROVIDER": "Provider order",
+    "CATEGORY_ORDER_ASC": "A-Z",
+    "CATEGORY_ORDER_DESC": "Z-A",
+    "CATEGORY_ORDER_CUSTOM": "Custom",
+    "CATEGORY_ORDER_DRAG": "Drag to reorder",
     "MANAGED_CHANNELS": "Managed channels",
     "PLUGIN_REFERENCE_INPUT_MANAGED": "Input managed channels",
     "PLUGIN_REFERENCE_TARGET_MANAGED": "Target managed channels",
@@ -2872,7 +2881,12 @@
     },
     "LOGIN": {
       "MESSAGE": "Enter Your Credentials",
-      "FAILED": "Failed to login"
+      "FAILED": "Failed to login",
+      "ACCOUNT_EXPIRED": "Your account has expired",
+      "ACCOUNT_DISABLED": "Your account is disabled",
+      "ACCOUNT_BANNED": "Your account is banned",
+      "ACCOUNT_INACTIVE": "Your account is not active yet",
+      "ACCOUNT_UNAVAILABLE": "Your account is currently unavailable, contact the administrator"
     },
     "MAINTENANCE": {
       "LOAD_FAILED": "Could not load maintenance state",
@@ -3167,7 +3181,8 @@
       "SUCCESS": "Successfully updated IMDb ratings ({rows} rows)"
     },
     "USER_BOUQUET": {
-      "FAIL": "Failed to download user bouquets!"
+      "FAIL": "Failed to download user bouquets!",
+      "WHITELIST_HIDES_CLUSTER": "A whitelist cannot hide every group of a category. In each category where all groups are hidden, uncheck at least one group, then switch to whitelist."
     },
     "FAILOVER_GROUPS_APPLY_BUSY": "A playlist update is already queued for this target.",
     "FAILOVER_GROUPS_APPLY_HINT": "Apply starts a playlist update; the input cache is respected.",

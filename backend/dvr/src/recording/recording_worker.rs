@@ -342,7 +342,8 @@ pub async fn run_recording_with_binary(
                     notified.await;
                 }
             } => {
-                match *control_signal.read().await {
+                let control = *control_signal.read().await;
+                match control {
                     RecordingControl::Cancel => {
                         // FFmpeg writes the container trailer when it receives
                         // `q`. Abruptly dropping the child loses the recording,
