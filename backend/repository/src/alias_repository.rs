@@ -31,7 +31,7 @@ use uuid::Uuid;
 
 const CSV_SEPARATOR: char = ';';
 const HEADER_PREFIX: char = '#';
-/// First line of a batch file whose fields may be double-quoted (RFC 4180). A file without it is read
+/// Line of a batch file (right after the header) whose fields may be double-quoted (RFC 4180). A file without it is read
 /// and patched as plain `;`-separated text, so quotes in older files stay literal characters. Writing
 /// the whole file always adds the marker, which migrates an older file to the quoted format.
 const QUOTED_FIELDS_MARKER: &str = "#!quoted-fields";
@@ -429,8 +429,6 @@ async fn csv_write_input_to_path(file_path: &Path, aliases: &[ConfigInputAliasDt
 fn csv_render_aliases(aliases: &[ConfigInputAliasDto]) -> String {
     let write_stalker_fields = aliases.iter().any(|alias| alias.stalker.is_some());
     let mut content = String::new();
-    content.push_str(QUOTED_FIELDS_MARKER);
-    content.push('\n');
     content.push(HEADER_PREFIX);
     content.push_str(FIELD_NAME);
     content.push(CSV_SEPARATOR);
@@ -457,6 +455,9 @@ fn csv_render_aliases(aliases: &[ConfigInputAliasDto]) -> String {
     content.push_str(FIELD_PRIO);
     content.push(CSV_SEPARATOR);
     content.push_str(FIELD_EXP_DATE);
+    content.push('\n');
+    // After the header, so the header stays the first line of the file.
+    content.push_str(QUOTED_FIELDS_MARKER);
     content.push('\n');
 
     for alias in aliases {
@@ -1129,7 +1130,7 @@ mod tests {
         // Rewriting a legacy file migrates it: the literal quotes survive a round trip through the marked format.
         let legacy_aliases = csv_read_inputs_from_reader(InputType::XtreamBatch, legacy.as_bytes()).unwrap();
         let rendered = super::csv_render_aliases(&legacy_aliases);
-        assert!(rendered.starts_with(super::QUOTED_FIELDS_MARKER));
+        assert_eq!(rendered.lines().nth(1), Some(super::QUOTED_FIELDS_MARKER));
         let reread = csv_read_inputs_from_reader(InputType::XtreamBatch, rendered.as_bytes()).unwrap();
         assert_eq!(reread[0].password.as_deref(), Some("\"abc\""));
     }
