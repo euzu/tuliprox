@@ -1244,6 +1244,7 @@
     "FAILOVER_GROUPS_TARGET": "Active les groupes de basculement pour cette cible. Les paramètres laissés sur \"Global\" utilisent Paramètres > Groupes de basculement."
   },
   "LABEL": {
+    "EXPAND_COLLAPSE": "Déplier ou replier",
     "CATEGORY_ORDER": "Ordre des catégories (Xtream)",
     "CATEGORY_ORDER_HINT": "S'applique aux listes de catégories Xtream. Les lecteurs qui trient selon ces listes affichent votre ordre ; les listes M3U gardent l'ordre du fournisseur.",
     "CATEGORY_ORDER_PROVIDER": "Ordre du fournisseur",

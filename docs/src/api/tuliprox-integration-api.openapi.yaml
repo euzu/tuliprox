@@ -4044,6 +4044,7 @@ components:
       description: >-
         Per-user order of the Xtream category lists. A missing cluster keeps the provider order. On save, an omitted
         `xtream_order` keeps the stored order and an empty object removes it.
+      additionalProperties: false
       properties:
         live:
           $ref: '#/components/schemas/UserCategoryOrder'

@@ -1244,6 +1244,7 @@
     "MCP_RESTART_REQUIRED": "Der MCP-Endpunkt wird beim Start eingebunden. Starte Tuliprox neu, um Änderungen an diesen Einstellungen zu übernehmen."
   },
   "LABEL": {
+    "EXPAND_COLLAPSE": "Auf- oder zuklappen",
     "CATEGORY_ORDER": "Kategorie-Reihenfolge (Xtream)",
     "CATEGORY_ORDER_HINT": "Gilt für die Xtream-Kategorielisten. Player, die nach diesen Listen sortieren, zeigen deine Reihenfolge; M3U-Playlisten behalten die Provider-Reihenfolge.",
     "CATEGORY_ORDER_PROVIDER": "Provider-Reihenfolge",

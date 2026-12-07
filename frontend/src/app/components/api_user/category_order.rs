@@ -186,6 +186,7 @@ pub fn CategoryOrderEditor(props: &CategoryOrderEditorProps) -> Html {
                 let move_to = move_to.clone();
                 html! {
                     <IconButton name={name} icon={icon} hint={hint.clone()} aria_label={Some(hint)}
+                        aria_disabled={Some(to.is_none())}
                         class={if to.is_none() { "disabled" } else { "" }}
                         onclick={Callback::from(move |_| {
                             if let Some(to) = to {
