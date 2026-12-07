@@ -1247,11 +1247,12 @@ fn refresh_thesportsdb_teams(
             .cloned()
             .collect();
         if *round_failed {
-            // An incomplete refresh keeps the games of the stored schedule it
-            // could not confirm; only a complete refresh drops obsolete games.
+            // An incomplete refresh keeps the stored games that are absent from
+            // the refreshed league data; a game the refresh knows, even with
+            // other teams, is confirmed. Only a complete refresh drops obsolete games.
             let stored = cache::load_team_schedule_present(league, &provider_id).unwrap_or_default();
             for event in stored {
-                if !team_events.iter().any(|known| known.id == event.id) {
+                if !events.iter().any(|known| known.id == event.id) {
                     team_events.push(event);
                 }
             }
@@ -3615,6 +3616,7 @@ mod tests {
                 ("2026-07-05", r#"{"events":null}"#),
                 ("2026-07-06", r#"{"events":null}"#),
                 ("2026-07-07", r#"{"events":null}"#),
+                ("2026-07-08", r#"{"events":null}"#),
             ] {
                 if day_str >= today {
                     mock::http_respond(
@@ -3664,6 +3666,20 @@ mod tests {
         mock::http_fail(http::Method::Get, &round_url(18), "connection reset");
         refresh(&settings).expect("second refresh succeeds");
         assert_eq!(schedule_ids(), ["tsdb-2395959", "tsdb-2396001"]);
+
+        // The round 17 game moves to other teams and round 18 fails again: the refresh
+        // knows the round 17 game, so the stored Wigan copy is not restored.
+        let r17_moved = serde_json::json!({"events": [
+            tsdb_event_json("2395959", "135216", "Leeds Rhinos", "135218", "St Helens", 17, "2026-07-04T16:30:00")
+        ]})
+        .to_string();
+        mock::advance(86_400);
+        respond_days("2026-07-04");
+        mock::http_respond(http::Method::Get, TEAMS_URL, 200, TEAMS);
+        mock::http_respond(http::Method::Get, &round_url(17), 200, r17_moved.as_str());
+        mock::http_fail(http::Method::Get, &round_url(18), "connection reset");
+        refresh(&settings).expect("third refresh succeeds");
+        assert_eq!(schedule_ids(), ["tsdb-2396001"]);
     }
 
     #[test]
