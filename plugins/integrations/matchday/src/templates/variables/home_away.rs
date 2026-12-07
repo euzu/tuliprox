@@ -127,6 +127,27 @@ pub fn feed_home_away(ctx: &TemplateContext, game: Option<&GameContext>, _: &Ren
     feed_is_home(ctx, game).map(|home| if home { "Home" } else { "Away" }.to_string()).unwrap_or_default()
 }
 
+/// The feed-separation suffix label for `style`, or empty without a feed team.
+#[must_use]
+pub fn feed_label(
+    ctx: &TemplateContext,
+    game: Option<&GameContext>,
+    settings: &RenderSettings,
+    style: crate::lifecycle::FeedLabelStyle,
+) -> String {
+    match style {
+        crate::lifecycle::FeedLabelStyle::TeamName => feed_team(ctx, game, settings),
+        crate::lifecycle::FeedLabelStyle::ShortName => {
+            if ctx.feed_team.as_ref().is_some_and(|team| team.short_name.is_empty() && !team.abbreviation.is_empty()) {
+                feed_team_abbrev(ctx, game, settings)
+            } else {
+                feed_team_short(ctx, game, settings)
+            }
+        }
+        crate::lifecycle::FeedLabelStyle::HomeAway => feed_home_away(ctx, game, settings),
+    }
+}
+
 pub fn broadcast_feed(ctx: &TemplateContext, game: Option<&GameContext>, _: &RenderSettings) -> String {
     feed_is_home(ctx, game)
         .map(|home| if home { "Home Team Feed" } else { "Away Team Feed" }.to_string())

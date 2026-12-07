@@ -95,6 +95,18 @@ mod plugin {
             deserialize_with = "crate::settings::lenient_string"
         )]
         pub jolpica_base_url: String,
+        /// The TheSportsDB JSON API base URL (without the API key segment).
+        #[serde(
+            default = "crate::settings::default_thesportsdb_base_url",
+            deserialize_with = "crate::settings::lenient_string"
+        )]
+        pub thesportsdb_base_url: String,
+        /// The TheSportsDB API key (`123` free tier when blank).
+        #[serde(
+            default = "crate::settings::default_thesportsdb_api_key",
+            deserialize_with = "crate::settings::lenient_secret_string"
+        )]
+        pub thesportsdb_api_key: String,
         /// Inputs to scan for event streams, with group and name filters.
         #[serde(default)]
         pub sources: serde_json::Value,

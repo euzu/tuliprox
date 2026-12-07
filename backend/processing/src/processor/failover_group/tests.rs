@@ -1792,3 +1792,112 @@ fn favourite_alias_before_original_keeps_identity_once_in_catalog() {
     assert_eq!(batch.catalog.len(), 1);
     assert_eq!(batch.catalog[0].member_ref, rf("p", "42"));
 }
+
+fn managed_with_chno(input: &str, stream_id: &str, title: &str, key: &str, chno: u32) -> PlaylistItem {
+    let mut item = managed(input, stream_id, title, key);
+    item.header.chno = chno;
+    item
+}
+
+#[test]
+fn forced_group_keeps_first_nonzero_member_chno_when_first_is_zero() {
+    let a = managed_with_chno("solis", "1", "Match 1", "match-1", 0);
+    let b = managed_with_chno("korath", "2", "Match 1", "match-1", 105);
+    let mut playlist = vec![group("Sports", vec![a, b])];
+
+    let batch = group_playlist(&cfg(), None, "T", &mut playlist);
+
+    assert_eq!(batch.groups.len(), 1);
+    assert_eq!(playlist[0].channels.len(), 1);
+    assert_eq!(playlist[0].channels[0].header.chno, 105);
+}
+
+#[test]
+fn forced_group_with_all_zero_chno_keeps_zero() {
+    let a = managed_with_chno("solis", "1", "Match 1", "match-1", 0);
+    let b = managed_with_chno("korath", "2", "Match 1", "match-1", 0);
+    let mut playlist = vec![group("Sports", vec![a, b])];
+
+    let batch = group_playlist(&cfg(), None, "T", &mut playlist);
+
+    assert_eq!(batch.groups.len(), 1);
+    assert_eq!(playlist[0].channels.len(), 1);
+    assert_eq!(playlist[0].channels[0].header.chno, 0);
+}
+
+#[test]
+fn forced_group_picks_first_nonzero_chno_in_member_order() {
+    let a = managed_with_chno("solis", "1", "Match 1", "match-1", 101);
+    let b = managed_with_chno("korath", "2", "Match 1", "match-1", 202);
+    let mut playlist = vec![group("Sports", vec![a.clone(), b.clone()])];
+
+    let batch = group_playlist(&cfg(), None, "T", &mut playlist);
+    assert_eq!(batch.groups.len(), 1);
+    assert_eq!(playlist[0].channels[0].header.chno, 101);
+
+    let mut overrides = TargetFailoverOverridesDto::new("T");
+    overrides.auto_overrides.push(AutoGroupOverrideDto {
+        auto_key: "match-1".into(),
+        order: vec![rf("korath", "2").into()],
+        ..Default::default()
+    });
+    let mut reordered_playlist = vec![group("Sports", vec![a, b])];
+    let reordered_batch = group_playlist(&cfg(), Some(&overrides), "T", &mut reordered_playlist);
+    assert_eq!(reordered_batch.groups.len(), 1);
+    assert_eq!(reordered_playlist[0].channels[0].header.chno, 202);
+}
+
+#[test]
+fn forced_group_chno_override_wins_over_derived_number() {
+    use shared::model::{FieldDelta, ItemOverride};
+    use std::sync::Arc;
+
+    let a = managed_with_chno("solis", "1", "Match 1", "match-1", 101);
+    let b = managed_with_chno("korath", "2", "Match 1", "match-1", 202);
+    let rep_uuid = a.header.uuid;
+    let mut playlist = vec![group("Sports", vec![a, b])];
+
+    let batch = group_playlist(&cfg(), None, "T", &mut playlist);
+    assert_eq!(batch.groups.len(), 1);
+    assert_eq!(playlist[0].channels[0].header.chno, 101);
+
+    let mut locked = std::collections::HashMap::from([(
+        rep_uuid,
+        Arc::new(ItemOverride { chno: FieldDelta::Set(999), ..Default::default() }),
+    )]);
+    crate::processor::lock_group_representatives(&batch.groups, &mut locked);
+    crate::processor::reapply_to_groups(&mut playlist, &locked);
+
+    assert_eq!(playlist[0].channels[0].header.chno, 999);
+}
+
+#[test]
+fn automatic_unforced_group_clears_member_chno_to_zero() {
+    let mut a = live("solis", "1", "ZDF HD");
+    a.header.chno = 101;
+    let mut b = live("korath", "7", "ZDF FHD");
+    b.header.chno = 202;
+    let mut playlist = vec![group("News", vec![a, b])];
+
+    let batch = group_playlist(&cfg(), None, "T", &mut playlist);
+
+    assert_eq!(batch.groups.len(), 1);
+    assert_eq!(playlist[0].channels[0].header.chno, 0);
+}
+
+#[test]
+fn forced_group_copy_clears_chno_to_zero() {
+    let a = managed_with_chno("solis", "1", "Match 1", "match-1", 105);
+    let copy_a = mapper_copy(&a, "Favourites");
+    let b = managed_with_chno("korath", "2", "Match 1", "match-1", 202);
+    let mut playlist = vec![group("Sports", vec![a, b]), group("Favourites", vec![copy_a])];
+
+    let batch = group_playlist(&cfg(), None, "T", &mut playlist);
+
+    assert_eq!(batch.groups.len(), 1);
+    assert_eq!(playlist[0].channels.len(), 1);
+    assert_eq!(playlist[0].channels[0].header.chno, 105);
+    assert_eq!(playlist[1].channels.len(), 1);
+    assert_eq!(playlist[1].channels[0].header.failover_group_uuid, Some(batch.groups[0].group_uuid));
+    assert_eq!(playlist[1].channels[0].header.chno, 0);
+}

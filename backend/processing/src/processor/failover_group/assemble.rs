@@ -186,20 +186,65 @@ pub fn derive_group_metadata<'a>(
     GroupMetadata { name, title, logo, epg_channel_id, playlist_group }
 }
 
+fn is_forced_key_member(
+    header: &PlaylistItemHeader,
+    group_key: &str,
+    config: &FailoverGroupsConfig,
+    normalizer: &MatchKeyNormalizer<'_>,
+) -> bool {
+    if header.failover_group.is_none() {
+        return false;
+    }
+    matches!(natural_key_for(header, config, normalizer), (Some(key), true) if key == group_key)
+}
+
+/// Channel number of a group channel: groups whose key is forced through `header.failover_group`
+/// keep the first non-zero member `chno` in member order (else 0), whereas automatic and manual
+/// groups start at 0 so target numbering assigns their numbers after sorting.
+fn derive_group_chno<'a>(
+    candidate: &ResolvedCandidate,
+    members: impl IntoIterator<Item = &'a PlaylistItemHeader>,
+    config: &FailoverGroupsConfig,
+    normalizer: &MatchKeyNormalizer<'_>,
+) -> u32 {
+    if candidate.origin == CandidateOrigin::Manual {
+        return 0;
+    }
+    let mut is_forced = false;
+    let mut first_chno = 0;
+    for header in members {
+        if !is_forced && is_forced_key_member(header, &candidate.key, config, normalizer) {
+            is_forced = true;
+        }
+        if first_chno == 0 && header.chno != 0 {
+            first_chno = header.chno;
+        }
+        if is_forced && first_chno != 0 {
+            break;
+        }
+    }
+    if is_forced {
+        first_chno
+    } else {
+        0
+    }
+}
+
 fn build_group_metadata(
     candidate: &GroupCandidate,
     rep_header: &PlaylistItemHeader,
     snapshot: &HashMap<(usize, usize), PlaylistItem>,
     config: &FailoverGroupsConfig,
+    normalizer: &MatchKeyNormalizer<'_>,
     group_uuid: UUIDType,
 ) -> PlaylistItemHeader {
     let mut group_header = rep_header.clone();
     group_header.uuid = group_uuid;
     group_header.failover_group = None;
     group_header.failover_group_uuid = Some(group_uuid);
-    group_header.chno = 0;
 
     let member_headers = || candidate.positions.iter().filter_map(|pos| snapshot.get(pos)).map(|item| &item.header);
+    group_header.chno = derive_group_chno(&candidate.resolved, member_headers(), config, normalizer);
     let derived = derive_group_metadata(
         &candidate.resolved,
         member_headers().map(|header| MemberMetadata {
@@ -518,6 +563,7 @@ fn apply_group_copies(
             let mut copy_header = group_header.clone();
             copy_header.uuid = create_alias_uuid(&group_uuid, copy_group.as_ref());
             copy_header.failover_group_uuid = Some(group_uuid);
+            copy_header.chno = 0;
             copy_header.category_id = copy_category_id;
             copy_header.group = copy_group;
             if let Some(StreamProperties::Live(live)) = &mut copy_header.additional_properties {
@@ -540,6 +586,7 @@ fn materialize_groups(
     // derivation read uncorrupted original headers even after earlier groups replace or clear slots.
     let mut snapshot = MemberSnapshot::capture(candidates, &slots);
 
+    let normalizer = MatchKeyNormalizer::new(&config.match_normalize, config.match_as_ascii);
     let mut deferred_placements: Vec<(Arc<str>, PlaylistItem)> = Vec::new();
     let mut pending_groups = Vec::with_capacity(candidates.len());
     let mut member_to_group = HashMap::new();
@@ -557,7 +604,8 @@ fn materialize_groups(
         };
 
         let group_uuid = group_uuid(target_name, candidate.resolved.origin, &candidate.resolved.key);
-        let group_header = build_group_metadata(candidate, &rep_item.header, &snapshot.items, config, group_uuid);
+        let group_header =
+            build_group_metadata(candidate, &rep_item.header, &snapshot.items, config, &normalizer, group_uuid);
 
         let dest_group: Arc<str> = candidate
             .resolved

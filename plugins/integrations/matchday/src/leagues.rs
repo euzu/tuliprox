@@ -84,7 +84,7 @@ mod tests {
     #[test]
     fn the_seed_holds_the_espn_leagues() {
         let all = all();
-        assert_eq!(all.len(), 112);
+        assert_eq!(all.len(), 114);
         assert!(all.iter().all(|league| !league.provider_league_id.is_empty()));
         assert_eq!(all.iter().filter(|league| league.sport == "soccer").count(), 51);
         assert_eq!(all.iter().filter(|league| league.event_type != EventType::TeamVsTeam).count(), 7);
@@ -92,6 +92,16 @@ mod tests {
         assert_eq!(get("ger.3").map(|league| league.provider.as_str()), Some("openligadb"));
         assert_eq!(get("ger.w.1").map(|league| league.provider.as_str()), Some("openligadb"));
         assert_eq!(get("f1-jolpica").map(|league| league.provider.as_str()), Some("jolpica"));
+        let sl = get("super-league").expect("super-league is in the seed");
+        assert_eq!(sl.provider, "thesportsdb");
+        assert_eq!(sl.provider_league_id, "4415");
+        assert_eq!(sl.provider_league_name.as_deref(), Some("English Rugby League Super League"));
+        assert_eq!(sl.sport, "rugby");
+        let rfl = get("rfl-championship").expect("rfl-championship is in the seed");
+        assert_eq!(rfl.provider, "thesportsdb");
+        assert_eq!(rfl.provider_league_id, "4589");
+        assert_eq!(rfl.provider_league_name.as_deref(), Some("English RFL Championship"));
+        assert_eq!(rfl.league_alias.as_deref(), Some("RFL Championship"));
     }
 
     #[test]
@@ -120,6 +130,8 @@ mod tests {
         assert_eq!(route("ger.3"), None);
         assert_eq!(route("ger.w.1"), None);
         assert_eq!(route("f1-jolpica"), None);
+        assert_eq!(route("super-league"), None);
+        assert_eq!(route("rfl-championship"), None);
 
         let rows: Vec<League> = serde_json::from_str(
             r#"[

@@ -444,6 +444,14 @@
           "label": "nrl — National Rugby League (rugby)"
         },
         {
+          "value": "super-league",
+          "label": "super-league - Super League (rugby)"
+        },
+        {
+          "value": "rfl-championship",
+          "label": "rfl-championship - RFL Championship (rugby)"
+        },
+        {
           "value": "f1",
           "label": "f1 — Formula 1 (racing)"
         },
@@ -921,6 +929,14 @@
                 "label": "nrl — National Rugby League (rugby)"
               },
               {
+                "value": "super-league",
+                "label": "super-league - Super League (rugby)"
+              },
+              {
+                "value": "rfl-championship",
+                "label": "rfl-championship - RFL Championship (rugby)"
+              },
+              {
                 "value": "f1",
                 "label": "f1 — Formula 1 (racing)"
               },
@@ -1033,6 +1049,20 @@
       "description": "settings.jolpica_base_url.description",
       "default": "https://api.jolpi.ca/ergast/f1",
       "format": "uri"
+    },
+    "thesportsdb_base_url": {
+      "type": "string",
+      "title": "settings.thesportsdb_base_url.title",
+      "description": "settings.thesportsdb_base_url.description",
+      "default": "https://www.thesportsdb.com/api/v1/json",
+      "format": "uri"
+    },
+    "thesportsdb_api_key": {
+      "type": "string",
+      "title": "settings.thesportsdb_api_key.title",
+      "description": "settings.thesportsdb_api_key.description",
+      "format": "password",
+      "writeOnly": true
     },
     "sources": {
       "type": "array",
@@ -1511,6 +1541,14 @@
               {
                 "value": "nrl",
                 "label": "nrl — National Rugby League (rugby)"
+              },
+              {
+                "value": "super-league",
+                "label": "super-league - Super League (rugby)"
+              },
+              {
+                "value": "rfl-championship",
+                "label": "rfl-championship - RFL Championship (rugby)"
               },
               {
                 "value": "f1",
@@ -2598,6 +2636,14 @@
                   {
                     "value": "nrl",
                     "label": "nrl — National Rugby League (rugby)"
+                  },
+                  {
+                    "value": "super-league",
+                    "label": "super-league - Super League (rugby)"
+                  },
+                  {
+                    "value": "rfl-championship",
+                    "label": "rfl-championship - RFL Championship (rugby)"
                   },
                   {
                     "value": "f1",
