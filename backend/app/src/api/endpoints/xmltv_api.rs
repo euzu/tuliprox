@@ -13,8 +13,8 @@ use crate::{
     repository::{
         epg_query_channel_by_storage_key, epg_query_channels_by_storage_key, get_file_path_for_db_index,
         get_target_storage_path, m3u_get_epg_file_path_for_target, open_playlist_reader, storage_const,
-        xtream_get_epg_file_path_for_target, xtream_get_storage_path, PlaylistIteratorReader, VodCatchupGuide,
-        VodChannelArchive, XML_PREAMBLE,
+        xtream_get_epg_file_path_for_target, xtream_get_storage_path, PlaylistIteratorReader, VodChannelArchive,
+        XtreamGuideMovies, XML_PREAMBLE,
     },
     utils,
     utils::{
@@ -306,8 +306,8 @@ async fn serve_epg(
     )
     .await;
 
-    let vod_guide = if output == TargetType::Xtream {
-        VodCatchupGuide::for_xmltv(
+    let movies = Arc::new(if output == TargetType::Xtream {
+        XtreamGuideMovies::for_xmltv(
             &app_state.app_config,
             &app_state.playlists,
             target,
@@ -316,17 +316,21 @@ async fn serve_epg(
         )
         .await
     } else {
-        VodCatchupGuide::default()
-    };
+        XtreamGuideMovies::default()
+    });
     let bg_lock = app_state.app_config.file_locks.read_lock(epg_path).await;
     let epg_path = epg_path.to_path_buf();
     let (header_tx, headers) = mpsc::channel::<document::ChannelHeader>(8);
     // One queued channel can contain days of programmes. Keep read-ahead bounded during the schedule pass.
     let (channel_tx, channels) = mpsc::channel::<EpgChannel>(8);
+    let reader_movies = Arc::clone(&movies);
     let reader = task::spawn_blocking(move || {
         // Both sections see the same sorted EPG publication, even if a refresh is waiting to replace it.
         let _guard = bg_lock;
-        let visible = visible_epg_ids.as_ref();
+        let visible = |id: &str| {
+            reader_movies.includes_channel(id)
+                && visible_epg_ids.as_ref().is_none_or(|ids| ids.contains(&id.to_lowercase()))
+        };
         document::read_section(&epg_path, visible, header_tx)?;
         document::read_section(&epg_path, visible, channel_tx)
     });
@@ -352,8 +356,7 @@ async fn serve_epg(
             error!("EPG channel write failed: {err}");
             return;
         }
-        if let Err(err) =
-            document::write_programmes(&mut writer, channels, &vod_guide, &options.time_shift, &icons).await
+        if let Err(err) = document::write_programmes(&mut writer, channels, &movies, &options.time_shift, &icons).await
         {
             error!("EPG programme write failed: {err}");
             return;
@@ -940,7 +943,7 @@ mod tests {
     mod document_order;
 
     use super::{
-        build_catchup_table, decode_xmltv_resource_url, document::write_programme_content, empty_stream_epg_entries,
+        build_catchup_table, decode_xmltv_resource_url, document::write_broadcast_content, empty_stream_epg_entries,
         encode_xmltv_resource_url, from_programme, get_epg_path_for_target, get_epg_path_for_target_by_type,
         group_stream_epg_items, prepare_stream_epg_request, rewrite_epg_channel_resource_url, serve_epg,
         serve_epg_web_ui, serve_local_epg, serve_stream_epg, stream_epg_api, stream_epg_programmes_for_channel,
@@ -1698,7 +1701,7 @@ mod tests {
         let options =
             EpgProcessingOptions { rewrite_urls: false, time_shift: EpgTimeShift::None, encrypt_secret: [0; 16] };
 
-        assert!(write_programme_content(&mut writer, &programme, &icon_output(&options, None)).await.is_err());
+        assert!(write_broadcast_content(&mut writer, &programme, &icon_output(&options, None)).await.is_err());
     }
 
     #[tokio::test]
@@ -1719,7 +1722,7 @@ mod tests {
             super::document::write_programmes(
                 &mut writer,
                 channels,
-                &super::VodCatchupGuide::default(),
+                &super::XtreamGuideMovies::default(),
                 &options.time_shift,
                 &icon_output(&options, None),
             ),
@@ -1741,7 +1744,7 @@ mod tests {
         let mut programme = EpgProgramme::new(100, 200, "channel".intern());
         programme.icon = Some(original_url.intern());
         let mut writer = quick_xml::Writer::new(Vec::new());
-        write_programme_content(&mut writer, &programme, &icon_output(&options, Some(base_url))).await?;
+        write_broadcast_content(&mut writer, &programme, &icon_output(&options, Some(base_url))).await?;
         let xml = String::from_utf8(writer.into_inner())?;
         let resource = xml
             .strip_prefix(&format!(r#"<icon src="{base_url}/"#))

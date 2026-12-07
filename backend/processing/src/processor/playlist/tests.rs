@@ -132,11 +132,11 @@ mod disk_epg_wireup_tests {
     fn vod_catchup_keeps_conflicting_exact_intervals_on_memory_and_disk_merges() {
         use shared::model::EpgEpisodeNum;
         // The first guide supplies the final channel spelling. The second supplies both films.
-        let mut names = build_epg("Festival", 0, 2);
+        let mut names = build_epg("Festival", 0, 3);
         for channel in &mut names.children {
             Arc::make_mut(channel).programmes.clear();
         }
-        let mut films = build_epg("festival", 1, 2);
+        let mut films = build_epg("festival", 1, 3);
         for channel in &mut films.children {
             let rows = &mut Arc::make_mut(channel).programmes;
             rows.push(rows[0].clone());
@@ -147,14 +147,15 @@ mod disk_epg_wireup_tests {
         let guides = vec![names, films];
         let mut options = super::ConfigTargetOptions::default();
         options.epg_output.vod_catchup.insert("Festival-ch-0000".into(), 7u16.try_into().unwrap());
+        options.epg_output.catalog_movie_metadata.insert("Festival-ch-0001".into());
         let target = super::ConfigTarget::from(&super::ConfigTargetDto {
             options: Some(options),
             output: vec![super::TargetOutputDto::Xtream(super::XtreamTargetOutputDto::default())],
             ..Default::default()
         });
-        let channels = target.vod_catchup_channels().unwrap();
+        let channels = target.movie_guide_channels().unwrap();
         let keep_source_rows = channels.source_row_filter();
-        let keep_output_rows = |id: &str| channels.for_guide_id(id).is_some();
+        let keep_output_rows = |id: &str| channels.archive_for_guide_id(id).is_some();
         for guide in [
             super::flatten_tvguide(guides.clone(), Some(&keep_output_rows)).unwrap(),
             spill_epg_to_disk(guides, Some(&keep_source_rows), Some(&keep_output_rows)).unwrap().unwrap(),
@@ -162,7 +163,8 @@ mod disk_epg_wireup_tests {
             let ids =
                 |i: usize| guide.children[i].programmes.iter().map(|p| p.tmdb_movie_id().unwrap()).collect::<Vec<_>>();
             assert_eq!(ids(0), [42, 71]);
-            assert_eq!(ids(1), [42], "an ordinary channel keeps its priority winner");
+            assert_eq!(ids(1), [42, 71], "metadata-only channels need the source rows until publication too");
+            assert_eq!(ids(2), [42], "an ordinary channel keeps its priority winner");
         }
     }
 

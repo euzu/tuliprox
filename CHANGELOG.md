@@ -285,6 +285,10 @@
   free key `123`; never logged) and `thesportsdb_base_url`. Stream names such as `Betfred Super League: Wigan v St
   Helens` or `Betfred Championship: Halifax v Barrow` resolve to the new leagues; soccer `Championship` streams do not.
 
+- **Catalogue movie titles in Xtream XMLTV (#1028).** A target can [list guide channels](docs/src/configuration/source.md#show-catalogue-movie-titles-in-the-xtream-guide)
+  under `options.epg_output.catalog_movie_metadata` to show the title of the viewer's matching VOD edition. The
+  schedule and archive markers still describe the airing. Off by default; does not require `vod_catchup`.
+
 - **TMDB fallback rating source (`imdb_then_tmdb_then_provider`).** Added the `imdb_then_tmdb_then_provider` option to
   `metadata_update.imdb.rating_source` (config, Web UI selector across all locales, and explorer rating origin/detail
   view). It selects the effective rating in the order IMDb (with votes >= `min_votes`), then TMDB `vote_average` stored

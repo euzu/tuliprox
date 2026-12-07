@@ -577,7 +577,7 @@ impl M3uPlaylistM3uTextIterator {
             &base_url,
             &user.username,
             &user.password,
-            target.vod_catchup_channels().is_some(),
+            target.movie_guide_channels().is_some(),
         );
         let target_options = target.options.clone().map(Arc::new);
         let rewrite =

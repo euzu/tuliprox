@@ -21,8 +21,8 @@ use std::{
 use tokio::{sync::mpsc, task};
 use tuliprox_core::{
     model::{
-        xtream_mapping_option_from_target_options, AppConfig, ConfigTarget, ProxyUserCredentials, VodCatalogueSources,
-        VodCatchupChannels,
+        xtream_mapping_option_from_target_options, AppConfig, ConfigTarget, MovieLink, ProxyUserCredentials,
+        VodCatalogueSources,
     },
     utils::prepare_xtream_resource_hosts,
 };
@@ -213,10 +213,13 @@ impl XtreamPlaylistIterator {
 
     /// Collect guide keys from this filtered listing. Keep a ready memory listing, but drain
     /// and drop the disk reader before the caller looks up replay.
-    async fn into_replay_scope(mut self, channels: &VodCatchupChannels<'_>) -> (Option<Self>, Vec<Arc<str>>) {
+    pub(crate) async fn into_guide_scope<'a>(
+        mut self,
+        key_for_id: impl Fn(&str) -> Option<&'a str>,
+    ) -> (Option<Self>, Vec<Arc<str>>) {
         let mut keys = BTreeSet::new();
         let mut collect = |item: &XtreamPlaylistItem| {
-            if let Some((key, _)) = item.epg_channel_id.as_deref().and_then(|id| channels.for_playlist_id(id)) {
+            if let Some(key) = item.epg_channel_id.as_deref().and_then(&key_for_id) {
                 keys.insert(key);
             }
         };
@@ -238,11 +241,6 @@ impl XtreamPlaylistIterator {
             None
         };
         (ready, keys.into_iter().map(Arc::from).collect())
-    }
-
-    /// Collect guide keys from this filtered listing and release the Live reader before replay lookups.
-    pub(crate) async fn into_replay_keys(self, channels: &VodCatchupChannels<'_>) -> Vec<Arc<str>> {
-        self.into_replay_scope(channels).await.1
     }
 }
 
@@ -321,6 +319,25 @@ impl<'a> XtreamUserItemLookup<'a> {
         }
     }
 
+    /// Resolve every distinct guide link against the same filtered batch. The caller chooses which
+    /// facts to keep: replay listings need only the VID, XMLTV can keep editorial facts as well.
+    pub(crate) async fn visible_movies<T>(
+        &self,
+        links: HashSet<MovieLink>,
+        mut keep: impl FnMut(&MovieLink, &XtreamPlaylistItem) -> T,
+    ) -> HashMap<MovieLink, T> {
+        let ids = links.iter().flat_map(|link| link.editions.as_slice().iter().map(|vid| vid.get())).collect();
+        let items = self.resolve_video_items(ids).await;
+        links
+            .into_iter()
+            .filter_map(|link| {
+                let item = Self::matching_movie_edition(&items, &link.editions, link.tmdb)?;
+                let value = keep(&link, item);
+                Some((link, value))
+            })
+            .collect()
+    }
+
     /// Batch-resolve visible VOD items directly from memory or a single Video B+Tree reader
     /// without falling back to the target ID-mapping database for missing IDs.
     pub(crate) async fn resolve_video_items(&self, mut candidate_ids: Vec<u32>) -> HashMap<u32, XtreamPlaylistItem> {
@@ -337,6 +354,10 @@ impl<'a> XtreamUserItemLookup<'a> {
             let data = self.playlists.data.read().await;
             if let Some(xtream_storage) = data.get(&self.target.name).and_then(|storage| storage.xtream.as_ref()) {
                 if !xtream_storage.vod.is_empty() {
+                    #[cfg(feature = "test-support")]
+                    if let Some(reads) = self.playlists.video_batch_reads.get() {
+                        let _ = reads.send((crate::VideoBatchBackend::Memory, candidate_ids.clone()));
+                    }
                     let mut resolved = HashMap::new();
                     for vid in candidate_ids {
                         if let Some(item) = xtream_storage.vod.query(&vid) {
@@ -356,6 +377,8 @@ impl<'a> XtreamUserItemLookup<'a> {
         let video_path = xtream_get_file_path(&storage_path, XtreamCluster::Video);
         let file_lock = self.app_config.file_locks.read_lock(&video_path).await;
         let target_name = self.target.name.clone();
+        #[cfg(feature = "test-support")]
+        let batch_reads = self.playlists.video_batch_reads.get().cloned();
         match task::spawn_blocking(move || {
             let _guard = file_lock;
             let mut query = match BPlusTreeQuery::<u32, XtreamPlaylistItem>::try_new(&video_path) {
@@ -365,6 +388,10 @@ impl<'a> XtreamUserItemLookup<'a> {
                     return HashMap::new();
                 }
             };
+            #[cfg(feature = "test-support")]
+            if let Some(reads) = batch_reads {
+                let _ = reads.send((crate::VideoBatchBackend::Disk, candidate_ids.clone()));
+            }
             let mut resolved = HashMap::new();
             for vid in candidate_ids {
                 match query.query_zero_copy(&vid) {
@@ -493,8 +520,8 @@ impl XtreamPlaylistJsonIterator {
         let channels = if cluster == XtreamCluster::Live { target.vod_catchup_channels() } else { None };
         let (raw, vod_guide) = match channels {
             Some(channels) if user.allows_cluster(XtreamCluster::Video) => {
-                let (ready, keys) = raw.into_replay_scope(&channels).await;
-                let guide = VodCatchupGuide::for_keys(
+                let (ready, keys) = raw.into_guide_scope(|id| channels.for_playlist_id(id).map(|(key, _)| key)).await;
+                let guide = crate::XtreamGuideMovies::for_replay_listing(
                     app_config,
                     playlists,
                     target,

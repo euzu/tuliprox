@@ -111,8 +111,8 @@ async fn publish_with(
         })
         .to_vec();
     crate::processing::processor::process_favourites(&mut groups, target.favourites.as_deref());
-    let channels = target.vod_catchup_channels();
-    let keep_output_rows = |id: &str| channels.as_ref().is_some_and(|c| c.for_guide_id(id).is_some());
+    let channels = target.movie_guide_channels();
+    let keep_output_rows = |id: &str| channels.as_ref().is_some_and(|c| c.archive_for_guide_id(id).is_some());
     let guide = crate::processing::parser::xmltv::flatten_tvguide(
         vec![Epg { children: vec![Arc::new(ch)], ..Default::default() }],
         Some(&keep_output_rows),

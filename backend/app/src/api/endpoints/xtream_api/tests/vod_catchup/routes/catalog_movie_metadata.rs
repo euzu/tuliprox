@@ -1,0 +1,286 @@
+use super::{add_second_edition, Fixture, StatusCode};
+use crate::model::{M3uTargetOutput, TargetOutput};
+use serde::Deserialize;
+use shared::model::{StreamProperties, VideoStreamDetailProperties};
+use std::sync::Arc;
+
+mod batches;
+mod refresh;
+
+#[derive(Deserialize)]
+struct Guide {
+    #[serde(default)]
+    programme: Vec<Row>,
+}
+
+#[derive(Deserialize)]
+struct Row {
+    #[serde(rename = "@channel")]
+    channel: String,
+    #[serde(rename = "@start")]
+    start: String,
+    #[serde(rename = "@stop")]
+    stop: String,
+    #[serde(rename = "@catchup-id")]
+    archive: Option<String>,
+    title: Vec<String>,
+    desc: Option<String>,
+    credits: Option<Credits>,
+    live: Option<()>,
+}
+
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+struct Credits {
+    #[serde(default)]
+    director: Vec<String>,
+}
+
+async fn guide(fix: &Fixture, user: &str, output: &str) -> Guide {
+    let (status, body) = fix.get(&format!("/xmltv.php?username={user}&password=pass&output={output}")).await;
+    assert_eq!(status, StatusCode::OK);
+    quick_xml::de::from_str(&body).unwrap()
+}
+
+fn add_viewer_with_vod_bouquet(fix: &Fixture, username: &str, bouquet: &str) {
+    let mut proxy = (*fix.app.app_config.api_proxy.load_full().unwrap()).clone();
+    let mut viewer = (*proxy.user[0].credentials[0]).clone();
+    viewer.username = username.into();
+    proxy.user[0].credentials.push(Arc::new(viewer));
+    fix.app.app_config.set_api_proxy(proxy).unwrap();
+    let dir = fix.dir.path().join("users").join(username);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("xtream_vod_bouquet.json"), bouquet).unwrap();
+}
+
+#[tokio::test]
+async fn catalog_movie_metadata_presents_the_same_future_airing_to_two_viewers() {
+    let t = chrono::Utc::now().timestamp() + 86_400;
+    let fix = Fixture::with_config(
+        &[(t, t + 7200, "movie/562299"), (t + 7200, t + 7400, "movie/99")],
+        |target, items, _, channel| {
+            let options = &mut target.options.as_mut().unwrap().epg_output;
+            options.vod_catchup.clear();
+            options.catalog_movie_metadata.insert(channel.id.to_string());
+            target.output.push(TargetOutput::M3u(M3uTargetOutput::default()));
+            let row = &mut channel.programmes[0];
+            row.title = Some("Eva en août".into());
+            row.desc = Some("Schedule synopsis".into());
+            row.catchup_id = None;
+            let no_match = &mut channel.programmes[1];
+            no_match.title = Some("Unmatched airing".into());
+            no_match.is_live = true;
+            no_match.catchup_id = Some("opaque:provider-17".into());
+            items[1].title = "La virgen de agosto".into();
+            let Some(StreamProperties::Video(video)) = &mut items[1].additional_properties else {
+                panic!("expected a movie")
+            };
+            video.tmdb = Some(562_299);
+        },
+    )
+    .await;
+    add_viewer_with_vod_bouquet(&fix, "bob", r#"[{"id":2,"name":"Previews"}]"#);
+
+    let alice = guide(&fix, "alice", "xtream").await;
+    let bob = guide(&fix, "bob", "xtream").await;
+    // Xtream is first in this mixed target. The URL actually handed to an M3U player must
+    // select its own guide even though this target has no vod_catchup configuration.
+    let (status, playlist) = fix.get("/get.php?username=alice&password=pass&type=m3u_plus").await;
+    assert_eq!(status, StatusCode::OK);
+    let header = playlist.lines().next().unwrap();
+    let link = |attr| header.split_once(attr).unwrap().1.split('"').next().unwrap();
+    assert_eq!(link(" url-tvg=\""), link(" x-tvg-url=\""));
+    let url = url::Url::parse(link(" url-tvg=\"")).unwrap();
+    let (status, m3u) = fix.get(&url[url::Position::BeforePath..url::Position::AfterQuery]).await;
+    assert_eq!(status, StatusCode::OK);
+    let m3u: Guide = quick_xml::de::from_str(&m3u).unwrap();
+    let [edition, unmatched] = alice.programme.as_slice() else { panic!("expected two airings") };
+    assert_eq!(edition.title, ["La virgen de agosto"]);
+    assert!(edition.desc.is_none(), "do not fill a sparse edition with broadcast text");
+    assert_eq!(unmatched.title, ["Unmatched airing"]);
+    assert_eq!(unmatched.archive.as_deref(), Some("opaque:provider-17"));
+    assert_eq!(unmatched.live, Some(()));
+    for (view, other) in [("Bob's Xtream guide", &bob.programme[0]), ("Alice's M3U guide", &m3u.programme[0])] {
+        assert_eq!(other.title, ["Eva en août"], "{view}");
+        assert_eq!(other.desc.as_deref(), Some("Schedule synopsis"));
+        assert_eq!((&other.channel, &other.start, &other.stop), (&edition.channel, &edition.start, &edition.stop));
+        assert_eq!((other.archive.as_ref(), edition.archive.as_ref()), (None, None));
+    }
+    fix.bouquet("live", "Hidden");
+    assert!(guide(&fix, "alice", "xtream").await.programme.is_empty());
+    assert_eq!(guide(&fix, "bob", "xtream").await.programme.len(), 2);
+}
+
+#[tokio::test]
+async fn catalog_movie_metadata_selects_one_edition_before_testing_its_title_or_archive() {
+    let now = chrono::Utc::now().timestamp();
+    let past = now - 7200;
+    for memory in [false, true] {
+        let fix = Fixture::with_config(
+            &[(past, past + 3600, "movie/1356670"), (now + 3600, now + 8000, "movie/1356670")],
+            |target, items, inputs, channel| {
+                target.use_memory_cache = memory;
+                target.options.as_mut().unwrap().epg_output.catalog_movie_metadata.insert(channel.id.to_string());
+                for row in &mut channel.programmes {
+                    row.title = Some("Guide title".into());
+                    row.desc = Some("Guide text".into());
+                }
+                channel.programmes[1].is_live = true;
+                items[1].title = " ".into();
+                items[1].name = "".into();
+                let Some(StreamProperties::Video(first)) = &mut items[1].additional_properties else {
+                    panic!("expected a movie")
+                };
+                first.name = "".into();
+                add_second_edition(&mut items[2], inputs);
+                items[2].title = "Después del funeral".into();
+                let Some(StreamProperties::Video(second)) = &mut items[2].additional_properties else {
+                    panic!("expected a movie")
+                };
+                second.details = Some(VideoStreamDetailProperties {
+                    o_name: Some("Murder at the Gallop".into()),
+                    ..Default::default()
+                });
+            },
+        )
+        .await;
+        let epoch = past.to_string();
+        for (group, titles, desc, archive) in [
+            (None, vec!["Guide title"], Some("Guide text"), Some(epoch.as_str())),
+            (Some("Previews"), vec!["Después del funeral", "Murder at the Gallop"], None, Some(epoch.as_str())),
+            (Some("Other"), vec!["Guide title"], Some("Guide text"), None),
+        ] {
+            if let Some(group) = group {
+                fix.bouquet("vod", group);
+            }
+            let response = guide(&fix, "alice", "xtream").await;
+            let [ended, future] = response.programme.as_slice() else { panic!("expected both airings") };
+            for row in [ended, future] {
+                assert_eq!(row.title, titles, "group={group:?}, memory={memory}");
+                assert_eq!(row.desc.as_deref(), desc);
+            }
+            assert_eq!(ended.archive.as_deref(), archive);
+            assert_eq!(future.archive, None);
+            assert_eq!(ended.live, None);
+            assert_eq!(future.live, Some(()));
+        }
+    }
+}
+
+#[tokio::test]
+async fn catalog_movie_metadata_writes_only_the_selected_editions_synopsis() {
+    const GUIDE_DESC: &str = "Synopsis from the broadcaster.";
+    const SECOND_PLOT: &str = "Synopsis stored on the second edition.";
+    let start = chrono::Utc::now() + chrono::Duration::days(1);
+    let stop = start + chrono::Duration::minutes(90);
+    let fix = Fixture::with_config(
+        &[(start.timestamp(), stop.timestamp(), "movie/1356670")],
+        |target, [_, first, second], inputs, channel| {
+            let options = &mut target.options.as_mut().unwrap().epg_output;
+            options.vod_catchup.clear();
+            options.catalog_movie_metadata.insert(channel.id.to_string());
+            let airing = &mut channel.programmes[0];
+            airing.title = Some("Schedule title".into());
+            airing.desc = Some(GUIDE_DESC.into());
+            airing.catchup_id = None;
+
+            first.title = "First edition".into();
+            add_second_edition(second, inputs);
+            second.title = "Second edition".into();
+            let Some(StreamProperties::Video(video)) = &mut second.additional_properties else {
+                panic!("expected a movie")
+            };
+            video.details = Some(VideoStreamDetailProperties { plot: Some(SECOND_PLOT.into()), ..Default::default() });
+        },
+    )
+    .await;
+
+    // All three viewers see the live channel. Only their VOD bouquets differ; Alice's is unrestricted.
+    let mut proxy = (*fix.app.app_config.api_proxy.load_full().unwrap()).clone();
+    for (username, bouquet) in [("bob", r#"[{"id":2,"name":"Previews"}]"#), ("carol", "[]")] {
+        let mut viewer = (*proxy.user[0].credentials[0]).clone();
+        viewer.username = username.into();
+        proxy.user[0].credentials.push(Arc::new(viewer));
+        let dir = fix.dir.path().join("users").join(username);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("xtream_vod_bouquet.json"), bouquet).unwrap();
+    }
+    fix.app.app_config.set_api_proxy(proxy).unwrap();
+
+    let start = start.format("%Y%m%d%H%M%S +0000").to_string();
+    let stop = stop.format("%Y%m%d%H%M%S +0000").to_string();
+    for (viewer, title, synopsis) in [
+        ("alice", "First edition", None),
+        ("carol", "Schedule title", Some(GUIDE_DESC)),
+        ("bob", "Second edition", Some(SECOND_PLOT)),
+    ] {
+        let response = guide(&fix, viewer, "xtream").await;
+        let [row] = response.programme.as_slice() else { panic!("{viewer} must see exactly one airing") };
+        assert_eq!((row.channel.as_str(), &row.start, &row.stop), ("f1.calendar", &start, &stop), "{viewer}");
+        assert_eq!(row.archive, None, "{viewer}");
+        assert_eq!(row.title, [title], "{viewer}");
+        assert_eq!(row.desc.as_deref(), synopsis, "{viewer}: synopsis for {title}");
+    }
+}
+
+#[tokio::test]
+async fn catalog_movie_metadata_writes_only_the_selected_editions_directors() {
+    let start = chrono::Utc::now() + chrono::Duration::days(1);
+    let stop = start + chrono::Duration::minutes(90);
+    let fix = Fixture::with_config(
+        &[(start.timestamp(), stop.timestamp(), "movie/1356670")],
+        |target, [_, first, second], inputs, channel| {
+            let options = &mut target.options.as_mut().unwrap().epg_output;
+            options.vod_catchup.clear();
+            options.catalog_movie_metadata.insert(channel.id.to_string());
+            let airing = &mut channel.programmes[0];
+            airing.title = Some("Schedule title".into());
+            airing.desc = Some("Broadcast synopsis".into());
+            airing.catchup_id = None;
+
+            add_second_edition(second, inputs);
+            for (item, title, directors, plot) in [
+                (first, "First edition", " , \t, \u{1} ", None),
+                (second, "Second edition", "  Ana Ruiz, , Inés Martín  ", Some("Second synopsis")),
+            ] {
+                item.title = title.into();
+                let Some(StreamProperties::Video(video)) = &mut item.additional_properties else {
+                    panic!("expected a movie")
+                };
+                video.details = Some(VideoStreamDetailProperties {
+                    director: Some(directors.into()),
+                    plot: plot.map(Into::into),
+                    ..Default::default()
+                });
+            }
+        },
+    )
+    .await;
+    add_viewer_with_vod_bouquet(&fix, "bob", r#"[{"id":2,"name":"Previews"}]"#);
+    add_viewer_with_vod_bouquet(&fix, "carol", "[]");
+
+    let start = start.format("%Y%m%d%H%M%S +0000").to_string();
+    let stop = stop.format("%Y%m%d%H%M%S +0000").to_string();
+    let second_credits = Credits { director: vec!["Ana Ruiz".into(), "Inés Martín".into()] };
+    for (viewer, title, synopsis, credits) in [
+        ("alice", "First edition", None, None),
+        ("carol", "Schedule title", Some("Broadcast synopsis"), None),
+        ("bob", "Second edition", Some("Second synopsis"), Some(second_credits)),
+    ] {
+        let (status, xml) = fix.get(&format!("/xmltv.php?username={viewer}&password=pass&output=xtream")).await;
+        assert_eq!(status, StatusCode::OK);
+        let view: Guide = quick_xml::de::from_str(&xml).unwrap();
+        let [row] = view.programme.as_slice() else { panic!("{viewer} must see exactly one airing") };
+        assert_eq!((row.channel.as_str(), &row.start, &row.stop), ("f1.calendar", &start, &stop), "{viewer}");
+        assert_eq!(row.archive, None, "{viewer}");
+        assert_eq!(row.title, [title], "{viewer}");
+        assert_eq!(row.desc.as_deref(), synopsis, "{viewer}");
+        assert_eq!(row.credits, credits, "{viewer}: directors for {title}");
+        if credits.is_some() {
+            let pos = xml.find("<credits>").unwrap();
+            assert!(
+                xml.find("</desc>").unwrap() < pos && pos < xml.find("<episode-num ").unwrap(),
+                "XMLTV child order"
+            );
+        }
+    }
+}

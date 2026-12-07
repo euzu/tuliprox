@@ -18,6 +18,7 @@ use std::{collections::BTreeSet, net::SocketAddr, path::PathBuf, sync::Arc};
 use tempfile::TempDir;
 use tower::ServiceExt;
 
+mod catalog_movie_metadata;
 mod failover_fallback;
 mod guide_identity;
 mod regressions;

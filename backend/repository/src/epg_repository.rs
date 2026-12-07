@@ -489,21 +489,9 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn vod_catchup_is_scoped_to_the_xtream_view_and_recomputed_on_refresh() {
-        use shared::model::{EpgEpisodeNum, PlaylistItemType, VideoStreamProperties};
-        let mut guide = epg_with_channels(&["Festival", "ordinary"]);
-        for channel in &mut guide.children {
-            let p = &mut Arc::make_mut(channel).programmes[0];
-            p.episode_nums
-                .push(EpgEpisodeNum { system: Some("themoviedb.org".intern()), value: "movie/1356670".intern() });
-            p.catchup_id = Some("original".intern());
-        }
-        let mut target = target_with_m3u_and_xtream();
-        let options = &mut target.options.get_or_insert_with(Default::default).epg_output;
-        options.lowercase_ids = true;
-        options.vod_catchup.insert("festival".into(), std::num::NonZeroU16::new(7).unwrap());
-        let movies = PlaylistGroup {
+    fn published_movies(tmdb: u32) -> PlaylistGroup {
+        use shared::model::{PlaylistItemType, VideoStreamProperties};
+        PlaylistGroup {
             id: 2,
             title: "VOD".intern(),
             xtream_cluster: XtreamCluster::Video,
@@ -515,15 +503,94 @@ mod tests {
                         item_type: PlaylistItemType::Video,
                         xtream_cluster: XtreamCluster::Video,
                         additional_properties: Some(StreamProperties::Video(Box::new(VideoStreamProperties {
-                            tmdb: Some(1_356_670),
+                            tmdb: Some(tmdb),
                             ..Default::default()
                         }))),
                         ..Default::default()
                     },
                 })
                 .into(),
-        };
-        let pl = [movies];
+        }
+    }
+
+    #[tokio::test]
+    async fn catalog_movie_metadata_links_editions_without_claiming_the_provider_archive() {
+        use shared::model::EpgEpisodeNum;
+        let mut guide = epg_with_channels(&["metadata", "archive", "both", "neither"]);
+        for channel in &mut guide.children {
+            let row = &mut Arc::make_mut(channel).programmes[0];
+            row.catchup_id = Some("opaque:provider-17".intern());
+            row.episode_nums
+                .push(EpgEpisodeNum { system: Some("themoviedb.org".intern()), value: "movie/42".intern() });
+        }
+        let mut target = target_with_m3u_and_xtream();
+        let options = &mut target.options.get_or_insert_with(Default::default).epg_output;
+        options.catalog_movie_metadata.extend(["metadata".into(), "both".into()]);
+        for id in ["archive", "both"] {
+            options.vod_catchup.insert(id.into(), 7u16.try_into().unwrap());
+        }
+        let movies = [published_movies(42)];
+        let xtream = project_guide_for_output(&guide, &target, TargetType::Xtream, &movies, None).await.unwrap();
+        for (channel, (linked, provider_archive)) in
+            xtream.children.iter().zip([(true, true), (true, false), (true, false), (false, true)])
+        {
+            let row = &channel.programmes[0];
+            let expected = [17, 8].map(VirtualId::new);
+            assert_eq!(
+                row.vod_movie_ids.as_ref().map(VodMovieIds::as_slice),
+                linked.then_some(expected.as_slice()),
+                "{}",
+                channel.id
+            );
+            assert_eq!(row.catchup_id.as_deref(), provider_archive.then_some("opaque:provider-17"), "{}", channel.id);
+        }
+        let m3u = project_guide_for_output(&guide, &target, TargetType::M3u, &movies, None).await.unwrap();
+        for (channel, source) in m3u.children.iter().zip(&guide.children) {
+            assert!(Arc::ptr_eq(channel, source));
+            assert!(source.programmes[0].vod_movie_ids.is_none());
+            assert_eq!(source.programmes[0].catchup_id.as_deref(), Some("opaque:provider-17"));
+        }
+    }
+
+    #[tokio::test]
+    async fn catalog_movie_metadata_does_not_link_a_movie_from_a_lower_priority_sibling() {
+        use shared::model::EpgEpisodeNum;
+        let mut target = target_with_m3u_and_xtream();
+        target.options.get_or_insert_with(Default::default).epg_output.catalog_movie_metadata.insert("festival".into());
+        let mut guide = epg_with_channels(&["festival"]);
+        let rows = &mut Arc::make_mut(&mut guide.children[0]).programmes;
+        rows[0].title = Some("News".intern());
+        rows[0].catchup_id = Some("provider-news".intern());
+        let mut film = EpgProgramme::new_all(0, 60, "festival".intern(), Some("Film".intern()), None, None);
+        film.episode_nums.push(EpgEpisodeNum { system: Some("themoviedb.org".intern()), value: "movie/42".intern() });
+        rows.push(film);
+        for output in [TargetType::Xtream, TargetType::M3u] {
+            let published =
+                project_guide_for_output(&guide, &target, output, &[published_movies(42)], None).await.unwrap();
+            let rows = &published.children[0].programmes;
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].title.as_deref(), Some("News"));
+            assert_eq!(rows[0].catchup_id.as_deref(), Some("provider-news"));
+            assert_eq!(rows[0].tmdb_movie_id(), Some(42), "ordinary guide backfill is unchanged");
+            assert!(rows[0].vod_movie_ids.is_none(), "a backfilled ID must not supply a catalogue edition");
+        }
+    }
+
+    #[tokio::test]
+    async fn vod_catchup_is_scoped_to_the_xtream_view_and_recomputed_on_refresh() {
+        use shared::model::EpgEpisodeNum;
+        let mut guide = epg_with_channels(&["Festival", "ordinary"]);
+        for channel in &mut guide.children {
+            let p = &mut Arc::make_mut(channel).programmes[0];
+            p.episode_nums
+                .push(EpgEpisodeNum { system: Some("themoviedb.org".intern()), value: "movie/1356670".intern() });
+            p.catchup_id = Some("original".intern());
+        }
+        let mut target = target_with_m3u_and_xtream();
+        let options = &mut target.options.get_or_insert_with(Default::default).epg_output;
+        options.lowercase_ids = true;
+        options.vod_catchup.insert("festival".into(), std::num::NonZeroU16::new(7).unwrap());
+        let pl = [published_movies(1_356_670)];
         let m3u = project_guide_for_output(&guide, &target, TargetType::M3u, &pl, None).await.unwrap();
         let xc = project_guide_for_output(&guide, &target, TargetType::Xtream, &pl, None).await.unwrap();
         let removed = project_guide_for_output(&xc, &target, TargetType::Xtream, &[], None).await.unwrap();

@@ -1,18 +1,13 @@
 //! A replay key identifies a start on a channel, not an arbitrary programme at that time.
 //! The caller resolves each published movie link to its visible preferred edition before the decision.
-use shared::model::{EpgProgramme, VirtualId, VodMovieIds};
+pub use super::MovieLink;
+use shared::model::{EpgProgramme, VirtualId};
 use std::{borrow::Cow, collections::HashSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NoReplay {
     Unavailable,
     Ambiguous,
-}
-
-#[derive(Clone, Eq, Hash, PartialEq)]
-pub struct MovieLink {
-    pub tmdb: u32,
-    pub editions: VodMovieIds,
 }
 
 #[derive(Clone, Eq, Hash, PartialEq)]
@@ -24,8 +19,7 @@ struct LinkedAiring {
 
 impl LinkedAiring {
     fn from_programme(row: &EpgProgramme) -> Option<Self> {
-        let editions = row.vod_movie_ids.clone()?;
-        Some(Self { start: row.start, stop: row.stop, movie: MovieLink { editions, tmdb: row.tmdb_movie_id()? } })
+        Some(Self { start: row.start, stop: row.stop, movie: MovieLink::from_programme(row)? })
     }
 }
 

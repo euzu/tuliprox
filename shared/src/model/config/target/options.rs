@@ -53,6 +53,9 @@ pub struct EpgOutputOptions {
     /// Xtream guide channel ID -> archive window in days. Only these channels use the VOD catalogue for replay.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub vod_catchup: std::collections::BTreeMap<String, std::num::NonZeroU16>,
+    /// Xtream guide IDs whose airings may show metadata from the viewer's movie catalogue.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub catalog_movie_metadata: std::collections::BTreeSet<String>,
 }
 
 impl Default for EpgOutputOptions {
@@ -63,31 +66,37 @@ impl Default for EpgOutputOptions {
             lowercase_xmltv_display_names: false,
             adopt_guide_id_case: true,
             vod_catchup: Default::default(),
+            catalog_movie_metadata: Default::default(),
         }
     }
 }
 
 impl EpgOutputOptions {
-    fn validate_vod_catchup(&self) -> Result<(), crate::error::TuliproxError> {
+    fn validate_movie_guide_ids(&self) -> Result<(), crate::error::TuliproxError> {
         use crate::error::TuliproxError;
 
         let mut aliases = std::collections::BTreeMap::new();
-        for id in self.vod_catchup.keys() {
+        let ids = self
+            .vod_catchup
+            .keys()
+            .map(|id| ("vod_catchup", id))
+            .chain(self.catalog_movie_metadata.iter().map(|id| ("catalog_movie_metadata", id)));
+        for (option, id) in ids {
             if id.is_empty() || id.trim() != id {
                 return Err(TuliproxError::Config(format!(
-                    "epg_output.vod_catchup: expected a guide ID without surrounding whitespace, got {id:?}"
+                    "epg_output.{option}: expected a guide ID without surrounding whitespace, got {id:?}"
                 )));
             }
             if self.lowercase_ids && id.bytes().any(|b| b.is_ascii_uppercase()) {
                 return Err(TuliproxError::Config(format!(
-                    "epg_output.vod_catchup: use {:?} instead of {id:?} with lowercase_ids enabled",
+                    "epg_output.{option}: use {:?} instead of {id:?} with lowercase_ids enabled",
                     id.to_ascii_lowercase()
                 )));
             }
             if !self.adopt_guide_id_case && !self.lowercase_ids {
-                if let Some(other) = aliases.insert(id.to_ascii_lowercase(), id) {
+                if let Some(other) = aliases.insert(id.to_ascii_lowercase(), id).filter(|other| *other != id) {
                     return Err(TuliproxError::Config(format!(
-                        "epg_output.vod_catchup: {other:?} and {id:?} match the same playlist ID with adopt_guide_id_case disabled"
+                        "epg_output.{option}: {other:?} and {id:?} match the same playlist ID with adopt_guide_id_case disabled"
                     )));
                 }
             }
@@ -101,6 +110,7 @@ impl EpgOutputOptions {
             && !self.lowercase_xmltv_display_names
             && self.adopt_guide_id_case
             && self.vod_catchup.is_empty()
+            && self.catalog_movie_metadata.is_empty()
     }
 }
 
@@ -219,7 +229,7 @@ impl ConfigTargetOptions {
             && self.failover_groups.is_none()
     }
 
-    pub fn prepare(&mut self) -> Result<(), crate::error::TuliproxError> { self.epg_output.validate_vod_catchup() }
+    pub fn prepare(&mut self) -> Result<(), crate::error::TuliproxError> { self.epg_output.validate_movie_guide_ids() }
 
     pub const fn lowercase_epg_ids(&self) -> bool { self.epg_output.lowercase_ids }
 
@@ -261,6 +271,26 @@ mod tests {
         options.epg_output.lowercase_ids = true;
         options.epg_output.vod_catchup.insert("Été".into(), days);
         options.prepare().expect("lowercase_ids only folds ASCII");
+    }
+
+    #[test]
+    fn catalog_movie_metadata_is_opt_in_and_shares_canonical_keys_not_archive_windows() {
+        let empty = EpgOutputOptions::default();
+        assert!(empty.is_empty());
+        assert!(serde_json::to_value(empty).unwrap().get("catalog_movie_metadata").is_none());
+        let mut options = ConfigTargetOptions {
+            epg_output: serde_json::from_value(serde_json::json!({"catalog_movie_metadata": ["Festival.Mix"]}))
+                .unwrap(),
+            ..Default::default()
+        };
+        assert!(!options.epg_output.is_empty());
+        assert!(options.epg_output.vod_catchup.is_empty());
+        options.epg_output.adopt_guide_id_case = false;
+        let days = 7u16.try_into().unwrap();
+        options.epg_output.vod_catchup.insert("Festival.Mix".into(), days);
+        options.prepare().expect("both options may use the same published ID");
+        options.epg_output.catalog_movie_metadata.insert("festival.mix".into());
+        assert!(options.prepare().unwrap_err().to_string().contains("catalog_movie_metadata"));
     }
 
     #[test]

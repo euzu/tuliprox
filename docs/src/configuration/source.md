@@ -502,6 +502,29 @@ From each XMLTV `<programme>`, Tuliprox keeps `title`, the first `sub-title`, `d
 back under the same programme. `episode-num` elements keep their `system` attribute and text unchanged and in source
 order (for example `xmltv_ns`, `onscreen` or `themoviedb.org`). Other programme elements are not passed through.
 
+#### Show catalogue movie titles in the Xtream guide
+
+To show the title from a viewer's VOD edition instead of the broadcaster's title, list the published guide IDs on
+an Xtream target and refresh it:
+
+```yaml
+options:
+  epg_output:
+    catalog_movie_metadata: [cine-plus-festival.test]
+```
+
+In `/xmltv.php?output=xtream`, an airing with its own `themoviedb.org` reference to `movie/562299` might show
+*La virgen de agosto* to a viewer who has that edition, and the guide's *Eva en août* to one who does not. When
+several editions match, the first visible one in the target's VOD order wins. A distinct original title stored on
+that edition is a second `<title>`. If no edition matches, or the selected edition has no usable title, the viewer
+gets the broadcaster's entry. A sparse edition does not borrow the broadcaster's synopsis. Viewers who cannot see
+the configured Live channel do not see its listings.
+
+The list is empty by default. It does not enable `vod_catchup`: a future airing can show its film title without a
+replay marker, and an existing provider `catchup-id` remains unchanged on a metadata-only channel. The option uses
+published data without fetching movie details. On a mixed target, M3U playlists link explicitly to `output=m3u`
+so their players still see the broadcaster's guide. The default for requests without a selector stays the same.
+
 #### Use the VOD catalogue as an Xtream archive
 
 A test channel can play a still image live and offer films from the same target for replay. Add its guide ID

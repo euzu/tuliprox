@@ -12,7 +12,7 @@ use std::{
     sync::Arc,
 };
 use tuliprox_core::{
-    model::{ConfigTarget, Epg},
+    model::{ConfigTarget, Epg, MovieGuideArchive},
     utils::FileLockManager,
 };
 
@@ -27,15 +27,23 @@ fn record_movie_edition(editions: &mut MovieEditions, kind: PlaylistItemType, tm
     }
 }
 
-/// Rebuild the links of a VOD-backed Xtream channel. Neither an old link nor a
-/// provider catchup ID is evidence that the airing names a currently published movie.
-fn project_channel(editions: &MovieEditions, channel: &mut EpgChannel) {
+/// Link each source airing before a provider merge can backfill episode numbers from a sibling.
+/// Backfill preserves the winner's links. Only a catalogue-backed archive replaces provider markers.
+fn project_channel(editions: &MovieEditions, channel: &mut EpgChannel, archive: MovieGuideArchive) {
     channel.programmes.sort_by_key(|row| (row.start, row.stop));
-    channel.merge_exact_intervals(ExactIntervalPolicy::PreserveDistinctAirings);
     for airing in &mut channel.programmes {
-        airing.catchup_id = None;
         airing.vod_movie_ids = airing.tmdb_movie_id().and_then(|id| editions.get(&id).cloned());
     }
+    let policy = match archive {
+        MovieGuideArchive::Provider => ExactIntervalPolicy::SourcePriority,
+        MovieGuideArchive::VodCatalogue => {
+            for airing in &mut channel.programmes {
+                airing.catchup_id = None;
+            }
+            ExactIntervalPolicy::PreserveDistinctAirings
+        }
+    };
+    channel.merge_exact_intervals(policy);
 }
 
 pub(super) fn retained_video_db_for_refresh<'a>(
@@ -55,8 +63,8 @@ pub(super) async fn project_guide_for_output(
     retained_video: Option<(&FileLockManager, PathBuf)>,
 ) -> Result<Epg, TuliproxError> {
     let mut guide = guide.clone();
-    let Some(channels) = target.vod_catchup_channels() else { return Ok(guide) };
-    let configured = |id: &str| channels.for_guide_id(id).is_some();
+    let Some(channels) = target.movie_guide_channels() else { return Ok(guide) };
+    let configured = |id: &str| channels.archive_for_guide_id(id).is_some();
     if output_type != TargetType::Xtream {
         for channel in &mut guide.children {
             if configured(&channel.id) && channel.has_exact_interval_duplicates() {
@@ -77,8 +85,8 @@ pub(super) async fn project_guide_for_output(
         MovieEditions::new()
     };
     for channel in &mut guide.children {
-        if configured(&channel.id) {
-            project_channel(&editions, Arc::make_mut(channel));
+        if let Some(archive) = channels.archive_for_guide_id(&channel.id) {
+            project_channel(&editions, Arc::make_mut(channel), archive);
         }
     }
     Ok(guide)
@@ -157,7 +165,7 @@ mod tests {
             }
             channel.programmes.push(airing);
         }
-        project_channel(&editions, &mut channel);
+        project_channel(&editions, &mut channel, MovieGuideArchive::VodCatalogue);
         let rows = &channel.programmes;
         assert_eq!(rows.len(), 3);
         assert!(rows.iter().all(|row| row.catchup_id.is_none()));
