@@ -2863,7 +2863,12 @@
     },
     "LOGIN": {
       "MESSAGE": "Enter Your Credentials",
-      "FAILED": "Failed to login"
+      "FAILED": "Failed to login",
+      "ACCOUNT_EXPIRED": "Hesabınızın süresi doldu",
+      "ACCOUNT_DISABLED": "Hesabınız devre dışı",
+      "ACCOUNT_BANNED": "Hesabınız yasaklandı",
+      "ACCOUNT_INACTIVE": "Hesabınız henüz etkin değil",
+      "ACCOUNT_UNAVAILABLE": "Hesabınız şu anda kullanılamıyor, yöneticiye başvurun"
     },
     "MAINTENANCE": {
       "LOAD_FAILED": "Could not load maintenance state",

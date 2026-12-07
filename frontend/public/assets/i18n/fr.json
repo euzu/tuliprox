@@ -2863,7 +2863,12 @@
     },
     "LOGIN": {
       "MESSAGE": "Saisissez vos identifiants",
-      "FAILED": "Échec de la connexion"
+      "FAILED": "Échec de la connexion",
+      "ACCOUNT_EXPIRED": "Votre compte a expiré",
+      "ACCOUNT_DISABLED": "Votre compte est désactivé",
+      "ACCOUNT_BANNED": "Votre compte est banni",
+      "ACCOUNT_INACTIVE": "Votre compte n'est pas encore actif",
+      "ACCOUNT_UNAVAILABLE": "Votre compte est actuellement indisponible, contactez l'administrateur"
     },
     "MAINTENANCE": {
       "LOAD_FAILED": "Impossible de charger l'état de maintenance",

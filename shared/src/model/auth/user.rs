@@ -7,6 +7,18 @@ use zeroize::Zeroize;
 
 pub const TOKEN_NO_AUTH: &str = "authorized";
 
+/// Why a sign-in with correct credentials is refused because of the account state.
+/// The token endpoints send it as the `error` of a 403 response.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, strum_macros::AsRefStr, strum_macros::EnumString)]
+#[strum(serialize_all = "snake_case")]
+pub enum SignInDenyReason {
+    AccountExpired,
+    AccountDisabled,
+    AccountBanned,
+    AccountInactive,
+    AccountUnavailable,
+}
+
 /// Current permission schema version. Bump this constant when the
 /// `Permission` enum or the permission bit layout changes. Tokens
 /// issued before a bump fail closed at the validator with a stable

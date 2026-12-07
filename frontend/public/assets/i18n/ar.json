@@ -2855,7 +2855,12 @@
     },
     "LOGIN": {
       "MESSAGE": "أدخل بيانات اعتمادك",
-      "FAILED": "فشل تسجيل الدخول"
+      "FAILED": "فشل تسجيل الدخول",
+      "ACCOUNT_EXPIRED": "انتهت صلاحية حسابك",
+      "ACCOUNT_DISABLED": "حسابك معطل",
+      "ACCOUNT_BANNED": "حسابك محظور",
+      "ACCOUNT_INACTIVE": "حسابك غير نشط بعد",
+      "ACCOUNT_UNAVAILABLE": "حسابك غير متاح حاليًا، تواصل مع المسؤول"
     },
     "MAINTENANCE": {
       "LOAD_FAILED": "تعذر تحميل حالة الصيانة",

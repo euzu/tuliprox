@@ -8,7 +8,7 @@ use crate::{
         create_jwt_admin, create_jwt_api_user, create_jwt_web_user, validate_password_version, verify_password,
         verify_token, AuthBearer,
     },
-    model::{ProxyUserCredentials, WebAuthConfig},
+    model::{AppConfig, ProxyUserCredentials, WebAuthConfig},
 };
 use axum::{body::Body, http::Request, response::IntoResponse};
 use base64::Engine;
@@ -17,7 +17,9 @@ use lol_html::{element, RewriteStrSettings};
 use rand::{rngs::SysRng, Rng, TryRng};
 use serde_json::json;
 use shared::{
-    model::{AuthAuditEvent, EventMessage, EventSink, TokenResponse, UserCredential, UserId, TOKEN_NO_AUTH},
+    model::{
+        AuthAuditEvent, EventMessage, EventSink, SignInDenyReason, TokenResponse, UserCredential, UserId, TOKEN_NO_AUTH,
+    },
     utils::{concat_path_leading_slash, sanitize_sensitive_info, CONSTANTS},
 };
 use std::{
@@ -32,6 +34,14 @@ fn no_web_auth_token() -> impl axum::response::IntoResponse + Send {
 }
 
 fn api_user_can_authenticate(user: &ProxyUserCredentials) -> bool { user.ui_enabled || user.player_api_enabled() }
+
+/// A 403 naming the account state, when the account itself (status, expiry,
+/// broken plan or filter) forbids every access. Only reached after the
+/// password matched, so the reason is not disclosed to a guesser.
+fn account_state_refusal(app_config: &AppConfig, user: &ProxyUserCredentials) -> Option<axum::response::Response> {
+    let reason = SignInDenyReason::from(&user.permission_denied_reason(app_config)?);
+    Some((axum::http::StatusCode::FORBIDDEN, axum::Json(json!({"error": reason.as_ref()}))).into_response())
+}
 
 /// Publish one authentication decision.
 ///
@@ -111,6 +121,9 @@ fn api_user_sign_in(
     };
     if !crate::auth::constant_time_eq(credentials.password.as_bytes(), password.as_bytes()) {
         return SignInAttempt::Rejected;
+    }
+    if let Some(response) = account_state_refusal(&app_state.app_config, &credentials) {
+        return SignInAttempt::Refused(response);
     }
     if !api_user_can_authenticate(&credentials) {
         // A decided answer, not a rejection: the credentials were correct and
@@ -269,6 +282,9 @@ async fn token_refresh(
                     let Some(user) = app_state.app_config.get_user_credentials(username) else {
                         return axum::http::StatusCode::UNAUTHORIZED.into_response();
                     };
+                    if let Some(response) = account_state_refusal(&app_state.app_config, &user) {
+                        return response;
+                    }
                     if !api_user_can_authenticate(&user) {
                         return axum::http::StatusCode::FORBIDDEN.into_response();
                     }
@@ -592,8 +608,8 @@ mod tests {
     };
     use shared::{
         model::{
-            ApiProxyConfigDto, PlayerFeaturesDto, ProxyUserCredentialsDto, TargetUserDto, TokenResponse, UserId,
-            WebAuthConfigDto, WebUiConfigDto,
+            ApiProxyConfigDto, PlayerFeaturesDto, ProxyUserCredentialsDto, ProxyUserStatus, TargetUserDto,
+            TokenResponse, UserId, WebAuthConfigDto, WebUiConfigDto,
         },
         utils::concat_path_leading_slash,
     };
@@ -786,6 +802,141 @@ mod tests {
             .unwrap();
         let resp_refresh_both_off = router.oneshot(req_refresh_both_off).await.unwrap();
         assert_eq!(resp_refresh_both_off.status(), StatusCode::FORBIDDEN);
+    }
+
+    fn account_state_app_state(user_access_control: bool) -> Arc<crate::api::model::AppState> {
+        let web_ui_dto = WebUiConfigDto {
+            enabled: true,
+            user_ui_enabled: true,
+            player_api_enabled: Some(true),
+            auth: Some(WebAuthConfigDto {
+                enabled: true,
+                secret: "0123456789abcdef0123456789abcdef".to_string(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let config = Config { web_ui: Some((&web_ui_dto).into()), user_access_control, ..Default::default() };
+        let app_state = create_test_app_state(config);
+        let user = |username: &str, status: Option<ProxyUserStatus>, exp_date: Option<i64>| ProxyUserCredentialsDto {
+            username: username.to_string(),
+            password: "pass".to_string(),
+            ui_enabled: true,
+            status,
+            exp_date,
+            ..Default::default()
+        };
+        let api_proxy_dto = ApiProxyConfigDto {
+            user: vec![TargetUserDto {
+                target: "main".to_string(),
+                credentials: vec![
+                    user("active", Some(ProxyUserStatus::Active), None),
+                    user("disabled", Some(ProxyUserStatus::Disabled), None),
+                    user("banned", Some(ProxyUserStatus::Banned), None),
+                    user("pending", Some(ProxyUserStatus::Pending), None),
+                    user("expired_status", Some(ProxyUserStatus::Expired), None),
+                    user("expired_date", Some(ProxyUserStatus::Active), Some(chrono::Utc::now().timestamp() - 60)),
+                    ProxyUserCredentialsDto { plan: Some("missing".to_string()), ..user("broken_plan", None, None) },
+                ],
+            }],
+            ..Default::default()
+        };
+        let mut api_proxy = ApiProxyConfig::from(&api_proxy_dto);
+        for tu in &mut api_proxy.user {
+            for cred in &mut tu.credentials {
+                Arc::make_mut(cred).resolve_plan(&std::collections::HashMap::new());
+            }
+        }
+        app_state.app_config.set_api_proxy(api_proxy).unwrap();
+        app_state
+    }
+
+    async fn post_token(router: &Router, username: &str, password: &str) -> (StatusCode, String) {
+        let mut request = Request::builder()
+            .method(Method::POST)
+            .uri("/auth/token")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(format!(r#"{{"username":"{username}","password":"{password}"}}"#)))
+            .unwrap();
+        request
+            .extensions_mut()
+            .insert(axum::extract::ConnectInfo(std::net::SocketAddr::from(([127, 0, 0, 1], 12345))));
+        let response = router.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let body = to_bytes(response.into_body(), 65536).await.unwrap();
+        (status, String::from_utf8_lossy(&body).to_string())
+    }
+
+    fn error_of(body: &str) -> String {
+        serde_json::from_str::<serde_json::Value>(body).unwrap()["error"].as_str().unwrap().to_string()
+    }
+
+    #[tokio::test]
+    async fn api_user_sign_in_is_refused_with_the_account_state() {
+        let app_state = account_state_app_state(true);
+        let router = index_register_without_path(Path::new("dummy")).with_state(app_state.clone()).layer(mock_peer());
+
+        let (status, _) = post_token(&router, "active", "pass").await;
+        assert_eq!(status, StatusCode::OK);
+
+        for (username, reason) in [
+            ("disabled", "account_disabled"),
+            ("banned", "account_banned"),
+            ("pending", "account_inactive"),
+            ("expired_status", "account_expired"),
+            ("expired_date", "account_expired"),
+        ] {
+            let (status, body) = post_token(&router, username, "pass").await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{username}");
+            assert_eq!(error_of(&body), reason, "{username}");
+        }
+
+        // A wrong password never reveals the account state.
+        let (status, body) = post_token(&router, "disabled", "wrong").await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(body, "");
+    }
+
+    #[tokio::test]
+    async fn api_user_account_state_is_ignored_without_user_access_control() {
+        let app_state = account_state_app_state(false);
+        let router = index_register_without_path(Path::new("dummy")).with_state(app_state.clone()).layer(mock_peer());
+
+        let (status, _) = post_token(&router, "disabled", "pass").await;
+        assert_eq!(status, StatusCode::OK);
+
+        // A broken plan denies every access regardless of the flag, so sign-in says so.
+        let (status, body) = post_token(&router, "broken_plan", "pass").await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(error_of(&body), "account_unavailable");
+    }
+
+    #[tokio::test]
+    async fn api_user_token_of_a_disabled_account_is_neither_refreshed_nor_accepted() {
+        let app_state = account_state_app_state(true);
+        let router = index_register_without_path(Path::new("dummy")).with_state(app_state.clone()).layer(mock_peer());
+        let web_auth = app_state.app_config.config.load().web_ui.as_ref().unwrap().auth.as_ref().unwrap().clone();
+        // Issued before the account was disabled.
+        let token = create_jwt_api_user(&web_auth, "disabled", UserId::api("disabled")).unwrap();
+
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri("/auth/refresh")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap();
+        let response = router.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let body = to_bytes(response.into_body(), 65536).await.unwrap();
+        assert_eq!(error_of(&String::from_utf8_lossy(&body)), "account_disabled");
+
+        let claims = crate::api::auth_middleware::authenticate(&app_state, &token).await.unwrap();
+        let result = crate::api::auth_middleware::validate_api_user_account(
+            &app_state,
+            &claims,
+            crate::api::auth_middleware::ApiUserAccess::WebUi,
+        );
+        assert!(matches!(result, Err(crate::auth::AuthError::Forbidden)));
     }
 
     #[tokio::test]

@@ -84,9 +84,7 @@ fn verify_claims(app_state: &Arc<AppState>, token: &str) -> Result<Claims, AuthE
 pub(crate) fn effective_permissions(app_state: &Arc<AppState>, claims: &Claims) -> PermissionSet {
     if claims.subject_id.as_ref().is_some_and(shared::model::UserId::is_api) {
         if let Ok(user) = validate_api_user_account(app_state, claims, ApiUserAccess::Any) {
-            if !user.permission_denied(&app_state.app_config) {
-                return tuliprox_core::model::api_user_permissions(&user.player_features);
-            }
+            return tuliprox_core::model::api_user_permissions(&user.player_features);
         }
         return PermissionSet::new();
     }
@@ -218,6 +216,11 @@ pub(crate) fn validate_api_user_account(
     if *subject != shared::model::UserId::api(&user.username) {
         return Err(AuthError::InvalidToken);
     }
+    // Status, expiry and a broken plan or filter end every access, including
+    // tokens issued before the account changed.
+    if user.permission_denied(&app_state.app_config) {
+        return Err(AuthError::Forbidden);
+    }
     Ok(user)
 }
 
@@ -233,16 +236,13 @@ pub(crate) fn validate_api_user(
     Ok(user)
 }
 
-/// [`validate_api_user`] plus an active account and the user's resolved target, as the player routes require.
+/// [`validate_api_user`] plus the user's resolved target, as the player routes require.
 pub(crate) fn validate_api_user_target(
     app_state: &AppState,
     claims: &Claims,
     fingerprint: &Fingerprint,
 ) -> Result<(Arc<ProxyUserCredentials>, Arc<ConfigTarget>), AuthError> {
     let user = validate_api_user(app_state, claims, ApiUserAccess::PlayerApi, fingerprint)?;
-    if user.permission_denied(&app_state.app_config) {
-        return Err(AuthError::Forbidden);
-    }
     let (_, target) =
         app_state.app_config.get_target_for_user(&user.username, &user.password).ok_or(AuthError::InvalidToken)?;
     Ok((user, target))

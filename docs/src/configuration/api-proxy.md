@@ -148,6 +148,11 @@ enforce the `exp_date`, or kick users who breach their `max_connections`, you **
 globally
 in your `config.yml`. Without it, these fields are purely cosmetic!
 
+With `user_access_control: true` the same checks also apply to the Web UI and the Player API: a user whose `status`
+is not `Active` or `Trial`, or whose `exp_date` has passed, cannot sign in. After a correct password the sign-in page
+shows the reason (expired, disabled, banned, not active yet). Tokens issued before the change are rejected. A user
+whose `plan` cannot be resolved or whose `filter` is invalid is refused regardless of `user_access_control`.
+
 ### Credential Parameters (Deep-Dive)
 
 | Parameter               | Type     | Required | Default    | Technical Impact & Background                                                                                                                                                                                                                                                                                                                                                                                                         |

@@ -2028,6 +2028,12 @@
 
 ## 🐛 Fixes
 
+- **Disabled, banned or expired API users could sign in to the Web UI.** With `user_access_control: true` the Web UI
+  sign-in and token refresh now check the API user's `status` and `exp_date`. After a correct password the sign-in
+  page shows why the account is refused (expired, disabled, banned, not active yet, or unavailable because of a
+  broken plan or filter). Tokens issued before the account changed are rejected on every Web UI and Player API route.
+  A broken plan or filter refuses sign-in even with `user_access_control: false`, as it already blocked streaming.
+
 - **HLS AES-128 key fetch could deadlock the session.** Building the key request held a session read lock while it
   requested a second one. When a writer queued between the two, the key fetch, the segment fetches waiting for the
   key and the writer blocked each other: the first manifest of an encrypted stream hung until the lease ended and

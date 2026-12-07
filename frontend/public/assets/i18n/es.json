@@ -2855,7 +2855,12 @@
     },
     "LOGIN": {
       "MESSAGE": "Introduzca sus credenciales",
-      "FAILED": "No se pudo iniciar sesión"
+      "FAILED": "No se pudo iniciar sesión",
+      "ACCOUNT_EXPIRED": "Su cuenta ha caducado",
+      "ACCOUNT_DISABLED": "Su cuenta está desactivada",
+      "ACCOUNT_BANNED": "Su cuenta está bloqueada",
+      "ACCOUNT_INACTIVE": "Su cuenta aún no está activa",
+      "ACCOUNT_UNAVAILABLE": "Su cuenta no está disponible en este momento, contacte con el administrador"
     },
     "MAINTENANCE": {
       "LOAD_FAILED": "No se pudo cargar el estado de mantenimiento",

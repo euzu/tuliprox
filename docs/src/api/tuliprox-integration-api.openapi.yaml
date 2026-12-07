@@ -173,6 +173,10 @@ paths:
           `player_features.api_enabled` must be true (Player API access). If neither Web UI nor Player API access
           is permitted, or if the client IP is denied by configured `network_access` rules, the server returns `403 Forbidden`. Global switches (`user_ui_enabled` and `player_api_enabled`)
           are checked per route, not at sign-in.
+        - If the credentials are correct but the account state forbids access, returns `403 Forbidden` with an
+          `ErrorResponse` whose `error` names the reason: `account_expired`, `account_disabled`, `account_banned`,
+          `account_inactive` (status `Pending`) or `account_unavailable` (unresolved plan or invalid filter). Status
+          and `exp_date` are checked only with `user_access_control: true`; a broken plan or filter always refuses.
         - If credentials are invalid or unknown, returns `401 Unauthorized`.
         - If sign-in attempts exceed the rate limit, returns `429 Too Many Requests` with a `Retry-After` header.
         - The token subject is `api:<username>`. Effective permissions are evaluated dynamically from the live
@@ -214,7 +218,8 @@ paths:
         Refreshes an active JWT Bearer token. The caller sends their current token in the `Authorization: Bearer <token>`
         header. Revoked tokens are rejected with `401 Unauthorized`. If neither `ui_enabled` nor effective
         `player_features.api_enabled` is true since issuance, or if the client IP is denied by configured
-        `network_access` rules, returns `403 Forbidden`.
+        `network_access` rules, returns `403 Forbidden`. An account state that forbids access returns `403 Forbidden`
+        with the same `error` reasons as `/auth/token`.
       security:
         - bearerAuth: []
       responses:
