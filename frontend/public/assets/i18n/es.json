@@ -1236,6 +1236,13 @@
     "FAILOVER_GROUPS_TARGET": "Activa los grupos de failover para este target. Los ajustes en \"Global\" usan Ajustes > Grupos de failover."
   },
   "LABEL": {
+    "CATEGORY_ORDER": "Orden de categorías (Xtream)",
+    "CATEGORY_ORDER_HINT": "Se aplica a las listas de categorías Xtream. Los reproductores que ordenan por estas listas muestran tu orden; las listas M3U mantienen el orden del proveedor.",
+    "CATEGORY_ORDER_PROVIDER": "Orden del proveedor",
+    "CATEGORY_ORDER_ASC": "A-Z",
+    "CATEGORY_ORDER_DESC": "Z-A",
+    "CATEGORY_ORDER_CUSTOM": "Personalizado",
+    "CATEGORY_ORDER_DRAG": "Arrastrar para reordenar",
     "HLS_STARTUP_LIMITS": "Límites de inicio rápido",
     "HLS_PROGRESSIVE_SEGMENTS": "Máximo de segmentos progresivos",
     "HLS_PROGRESSIVE_BYTES_PER_SEGMENT": "Memoria de búfer por segmento",

@@ -1236,6 +1236,13 @@
     "FAILOVER_GROUPS_TARGET": "Включает группы каналов для этой цели. Значения «Глобально» берутся из Настройки > Группы каналов."
   },
   "LABEL": {
+    "CATEGORY_ORDER": "Порядок категорий (Xtream)",
+    "CATEGORY_ORDER_HINT": "Применяется к спискам категорий Xtream. Плееры, сортирующие по этим спискам, показывают ваш порядок; плейлисты M3U сохраняют порядок провайдера.",
+    "CATEGORY_ORDER_PROVIDER": "Порядок провайдера",
+    "CATEGORY_ORDER_ASC": "А-Я",
+    "CATEGORY_ORDER_DESC": "Я-А",
+    "CATEGORY_ORDER_CUSTOM": "Свой",
+    "CATEGORY_ORDER_DRAG": "Перетащите для сортировки",
     "HLS_STARTUP_LIMITS": "Ограничения быстрого старта",
     "HLS_PROGRESSIVE_SEGMENTS": "Максимум прогрессивных сегментов",
     "HLS_PROGRESSIVE_BYTES_PER_SEGMENT": "Буферная память на сегмент",

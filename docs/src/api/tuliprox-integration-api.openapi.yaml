@@ -1694,6 +1694,8 @@ paths:
           $ref: '#/components/responses/UnauthorizedError'
         '403':
           $ref: '#/components/responses/ForbiddenError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
     post:
       tags:
         - User Playlist
@@ -4034,6 +4036,51 @@ components:
           $ref: '#/components/schemas/UserBouquetMode'
         m3u_mode:
           $ref: '#/components/schemas/UserBouquetMode'
+        xtream_order:
+          $ref: '#/components/schemas/PlaylistClusterCategoryOrderDto'
+
+    PlaylistClusterCategoryOrderDto:
+      type: object
+      description: >-
+        Per-user order of the Xtream category lists. A missing cluster keeps the provider order. On save, an omitted
+        `xtream_order` keeps the stored order and an empty object removes it.
+      properties:
+        live:
+          $ref: '#/components/schemas/UserCategoryOrder'
+        vod:
+          $ref: '#/components/schemas/UserCategoryOrder'
+        series:
+          $ref: '#/components/schemas/UserCategoryOrder'
+
+    UserCategoryOrder:
+      description: >-
+        `asc` (A-Z) and `desc` (Z-A) sort by name ignoring case and include later categories; `custom` lists the
+        categories first in the given order, other categories follow in provider order.
+      oneOf:
+        - type: object
+          required:
+            - mode
+          additionalProperties: false
+          properties:
+            mode:
+              type: string
+              enum:
+                - asc
+                - desc
+        - type: object
+          required:
+            - mode
+            - names
+          additionalProperties: false
+          properties:
+            mode:
+              type: string
+              enum:
+                - custom
+            names:
+              type: array
+              items:
+                type: string
 
     UserBouquetMode:
       type: string

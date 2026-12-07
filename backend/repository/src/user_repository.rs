@@ -2,8 +2,8 @@ use crate::{api_user_recovery::ApiUserRepository, storage_const, xtream_get_play
 use chrono::Local;
 use log::{error, warn};
 use shared::model::{
-    ClusterFlags, PlaylistBouquetDto, PlaylistClusterBouquetDto, ProxyType, ProxyUserStatus, TargetBouquetMode,
-    TargetType, XtreamCluster,
+    ClusterFlags, PlaylistBouquetDto, PlaylistClusterBouquetDto, PlaylistClusterCategoryOrderDto, ProxyType,
+    ProxyUserStatus, TargetBouquetMode, TargetType, UserCategoryOrder, XtreamCluster,
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -474,6 +474,9 @@ pub async fn save_user_bouquet(
             bouquet.m3u.as_ref(),
         )
         .await?;
+        if let Some(order) = bouquet.xtream_order.as_ref() {
+            save_user_category_order(app_config, &storage_path, order).await?;
+        }
         Ok(())
     } else {
         Err(Error::new(std::io::ErrorKind::NotFound, format!("User config path not found for user {username}")))
@@ -549,6 +552,71 @@ pub async fn load_user_bouquet(
         return Ok(None);
     };
     read_user_bouquet(app_config, &storage_path, target, &USER_BOUQUET_CLUSTERS).await.map(Some)
+}
+
+fn user_get_category_order_path(storage_path: &Path) -> PathBuf {
+    storage_path.join(storage_const::USER_XTREAM_CATEGORY_ORDER)
+}
+
+/// Stores the Xtream category order; an order without any cluster removes the file. Writers
+/// are serialized, so a slower save cannot restore an order that a later save removed.
+async fn save_user_category_order(
+    app_config: &AppConfig,
+    storage_path: &Path,
+    order: &PlaylistClusterCategoryOrderDto,
+) -> Result<(), Error> {
+    let path = user_get_category_order_path(storage_path);
+    let _guard = app_config.file_locks.write_lock(&path).await;
+    if order.is_empty() {
+        remove_file_if_exists(&path).await
+    } else {
+        write_json_file_atomic(&path, order).await
+    }
+}
+
+async fn read_user_category_order(
+    app_config: &AppConfig,
+    storage_path: &Path,
+) -> Result<Option<PlaylistClusterCategoryOrderDto>, Error> {
+    let path = user_get_category_order_path(storage_path);
+    let _guard = app_config.file_locks.read_lock(&path).await;
+    let Some(content) = load_user_bouquet_from_file(&path).await? else {
+        return Ok(None);
+    };
+    serde_json::from_str(&content).map(Some).map_err(|err| Error::other(format!("invalid category order file: {err}")))
+}
+
+/// Returns the stored Xtream category order for the bouquet editor, and an error when the
+/// file cannot be read, so that the editor does not offer to overwrite it.
+pub async fn load_user_category_order(
+    app_config: &AppConfig,
+    username: &str,
+) -> Result<Option<PlaylistClusterCategoryOrderDto>, Error> {
+    let Some(storage_path) = get_user_storage_path(&app_config.config.load(), username) else {
+        return Ok(None);
+    };
+    read_user_category_order(app_config, &storage_path).await
+}
+
+/// Returns the Xtream category order of `username` for `cluster`, or `None` for the provider
+/// order. An unreadable file falls back to the provider order: the order restricts nothing.
+pub async fn user_get_category_order(
+    app_config: &AppConfig,
+    username: &str,
+    cluster: XtreamCluster,
+) -> Option<UserCategoryOrder> {
+    let storage_path = get_user_storage_path(&app_config.config.load(), username)?;
+    match read_user_category_order(app_config, &storage_path).await {
+        Ok(order) => order.and_then(|order| match cluster {
+            XtreamCluster::Live => order.live,
+            XtreamCluster::Video => order.vod,
+            XtreamCluster::Series => order.series,
+        }),
+        Err(err) => {
+            error!("Failed to read category order of user '{username}': {err}");
+            None
+        }
+    }
 }
 
 /// Group filter from a user bouquet: a whitelist lets only the listed names pass, a
@@ -1110,5 +1178,31 @@ mod tests {
             Some(UserBouquetFilter::deny_all())
         );
         assert!(load_user_bouquet(&config, "alice", TargetType::Xtream).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn category_order_is_saved_kept_removed_and_fails_closed_only_for_the_editor() {
+        let dir = tempdir().expect("tempdir should succeed");
+        let config = user_bouquet_test_config(dir.path());
+        let order = PlaylistClusterCategoryOrderDto { vod: Some(UserCategoryOrder::Asc), ..Default::default() };
+        let save = |xtream_order| PlaylistBouquetDto { xtream_order, ..Default::default() };
+
+        save_user_bouquet(&config, "target", "alice", &save(Some(order.clone()))).await.expect("save order");
+        assert_eq!(load_user_category_order(&config, "alice").await.expect("load"), Some(order.clone()));
+        assert_eq!(user_get_category_order(&config, "alice", XtreamCluster::Video).await, Some(UserCategoryOrder::Asc));
+        assert_eq!(user_get_category_order(&config, "alice", XtreamCluster::Live).await, None);
+
+        save_user_bouquet(&config, "target", "alice", &save(None)).await.expect("save without order");
+        assert_eq!(load_user_category_order(&config, "alice").await.expect("load"), Some(order));
+
+        save_user_bouquet(&config, "target", "alice", &save(Some(PlaylistClusterCategoryOrderDto::default())))
+            .await
+            .expect("clear order");
+        let path = user_get_category_order_path(&dir.path().join("alice"));
+        assert!(!file_exists_async(&path).await);
+
+        tokio::fs::write(&path, "{broken").await.expect("corrupt");
+        assert!(load_user_category_order(&config, "alice").await.is_err());
+        assert_eq!(user_get_category_order(&config, "alice", XtreamCluster::Video).await, None);
     }
 }

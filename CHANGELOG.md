@@ -233,6 +233,14 @@
 
 ## 🌟 New Features
 
+- **Per-user Xtream category order.** The user bouquet editor in the Web UI has a category order section per Xtream
+  cluster: provider order (default), A-Z, Z-A, or custom with drag & drop and move up/down. The Xtream
+  `get_live_categories`, `get_vod_categories`, and `get_series_categories` answers follow it, so players that sort by
+  these lists show the user's order. A-Z and Z-A include categories that the target publishes later; a custom order
+  lists the ordered categories first and new ones after them. The `Recordings` category stays last. M3U playlists and
+  stream lists keep the provider order. The order is stored in `xtream_category_order.json` in the user directory, and
+  `/api/v1/user/playlist/bouquet` has the new optional field `xtream_order` (an omitted field keeps the stored order).
+
 - **User bouquet blacklist mode.** The user bouquet editor in the Web UI offers whitelist (show only the selected
   groups) and blacklist (hide the selected groups) per Xtream and M3U output. In blacklist mode a group that the
   target publishes later is visible without editing the bouquet. Switching the mode keeps the visible groups. Existing

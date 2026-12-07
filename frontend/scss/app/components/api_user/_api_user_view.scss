@@ -61,7 +61,7 @@
   gap: var(--gap-small);
   margin-bottom: var(--gap-small);
   color: var(--text-color);
-  font-size: var(--font-size-s);
+  font-size: var(--font-size-sm);
 }
 
 .tp__api-user-target-playlist {
@@ -225,4 +225,53 @@
     }
   }
 
+}
+.tp__api-user-category-order {
+  display: flex;
+  flex-direction: column;
+  gap: var(--gap-small);
+  margin-top: var(--gap-default);
+
+  &__hint {
+    margin: 0;
+    color: var(--modest-text-color);
+    font-size: var(--font-size-sm);
+  }
+
+  &__header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--gap-small);
+  }
+
+  &__list {
+    display: flex;
+    flex-direction: column;
+  }
+
+  &__row {
+    display: flex;
+    align-items: center;
+    gap: var(--gap-small);
+    padding: var(--gap-micro) var(--gap-small);
+    border-block-start: 1px solid var(--border-color);
+    color: var(--text-color);
+  }
+
+  &__name {
+    flex: 1;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  &__handle {
+    display: inline-flex;
+    cursor: grab;
+
+    &:active {
+      cursor: grabbing;
+    }
+  }
 }

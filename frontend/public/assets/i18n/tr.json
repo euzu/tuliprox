@@ -1244,6 +1244,13 @@
     "MCP_RESTART_REQUIRED": "MCP uç noktası başlangıçta bağlanır. Bu ayarlardaki değişiklikleri uygulamak için Tuliprox'u yeniden başlatın."
   },
   "LABEL": {
+    "CATEGORY_ORDER": "Kategori sırası (Xtream)",
+    "CATEGORY_ORDER_HINT": "Xtream kategori listeleri için geçerlidir. Bu listelere göre sıralayan oynatıcılar sizin sıranızı gösterir; M3U listeleri sağlayıcı sırasını korur.",
+    "CATEGORY_ORDER_PROVIDER": "Sağlayıcı sırası",
+    "CATEGORY_ORDER_ASC": "A-Z",
+    "CATEGORY_ORDER_DESC": "Z-A",
+    "CATEGORY_ORDER_CUSTOM": "Özel",
+    "CATEGORY_ORDER_DRAG": "Sıralamak için sürükleyin",
     "MANAGED_CHANNELS": "Yönetilen kanallar",
     "PLUGIN_REFERENCE_INPUT_MANAGED": "Girdi tarafından yönetilen kanallar",
     "PLUGIN_REFERENCE_TARGET_MANAGED": "Hedef tarafından yönetilen kanallar",

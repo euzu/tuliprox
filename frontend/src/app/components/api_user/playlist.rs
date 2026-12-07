@@ -1,6 +1,9 @@
 use crate::{
     app::components::{
-        api_user::target_playlist::{BouquetSelection, UserTargetPlaylist},
+        api_user::{
+            category_order::CategoryOrderEditor,
+            target_playlist::{BouquetSelection, UserTargetPlaylist},
+        },
         Panel, RadioButtonGroup, TextButton,
     },
     hooks::use_service_context,
@@ -11,7 +14,7 @@ use shared::{
     error::TuliproxError,
     model::{
         PlaylistBouquetDto, PlaylistCategoriesDto, PlaylistClusterBouquetDto, PlaylistClusterCategoriesDto,
-        TargetBouquetMode,
+        PlaylistClusterCategoryOrderDto, TargetBouquetMode,
     },
     utils::Internable,
 };
@@ -132,6 +135,8 @@ pub fn ApiUserPlaylist() -> Html {
 
     // Selection reference
     let selections = use_mut_ref(HashMap::<ApiUserPlaylistPage, PageSelection>::new);
+    // Only a changed order is sent; `None` keeps the stored order.
+    let category_order = use_mut_ref(|| None::<PlaylistClusterCategoryOrderDto>);
 
     let handle_tab_select = {
         let active_tab_clone = active_tab.clone();
@@ -180,6 +185,7 @@ pub fn ApiUserPlaylist() -> Html {
     // ----- Save handler -----
     let on_save = {
         let selections = selections.clone();
+        let category_order = category_order.clone();
         let services = service_ctx.clone();
         let translate = translate.clone();
         let categories = categories.clone();
@@ -191,6 +197,7 @@ pub fn ApiUserPlaylist() -> Html {
                 return;
             }
             let selections = selections.clone();
+            let xtream_order = category_order.borrow().clone();
             let services = services.clone();
             let translate = translate.clone();
             let xtream_categories = categories.as_ref().and_then(|plc| plc.xtream.clone());
@@ -204,7 +211,7 @@ pub fn ApiUserPlaylist() -> Html {
                         to_playlist_cluster(xtream_categories.as_ref(), selects.get(&ApiUserPlaylistPage::Xtream));
                     let (m3u_mode, m3u) =
                         to_playlist_cluster(m3u_categories.as_ref(), selects.get(&ApiUserPlaylistPage::M3u));
-                    PlaylistBouquetDto { xtream, m3u, xtream_mode, m3u_mode }
+                    PlaylistBouquetDto { xtream, m3u, xtream_mode, m3u_mode, xtream_order }
                 };
 
                 match services.user_api.save_playlist_bouquet(&result).await {
@@ -221,6 +228,13 @@ pub fn ApiUserPlaylist() -> Html {
         let selections = selections.clone();
         Callback::from(move |selection: PageSelection| {
             selections.borrow_mut().insert(ApiUserPlaylistPage::M3u, selection);
+        })
+    };
+
+    let handle_order_change = {
+        let category_order = category_order.clone();
+        Callback::from(move |order: PlaylistClusterCategoryOrderDto| {
+            *category_order.borrow_mut() = Some(order);
         })
     };
 
@@ -260,6 +274,11 @@ pub fn ApiUserPlaylist() -> Html {
                             mode={bouquets.as_ref().map(|b| b.xtream_mode).unwrap_or_default()}
                             on_change={handle_xtream_change.clone()}
                             ></UserTargetPlaylist>
+                        <CategoryOrderEditor
+                            categories={categories.as_ref().and_then(|c| c.xtream.clone())}
+                            order={bouquets.as_ref().and_then(|b| b.xtream_order.clone())}
+                            on_change={handle_order_change}
+                        />
                     </Panel>
                     <Panel value={ApiUserPlaylistPage::M3u.intern()} active={active_page}>
                        <UserTargetPlaylist

@@ -1244,6 +1244,13 @@
     "FAILOVER_GROUPS_TARGET": "Turns failover groups on for this target. Settings left on \"Global\" use Settings > Failover groups."
   },
   "LABEL": {
+    "CATEGORY_ORDER": "Category order (Xtream)",
+    "CATEGORY_ORDER_HINT": "Applies to the Xtream category lists. Players that sort by these lists show your order; M3U playlists keep the provider order.",
+    "CATEGORY_ORDER_PROVIDER": "Provider order",
+    "CATEGORY_ORDER_ASC": "A-Z",
+    "CATEGORY_ORDER_DESC": "Z-A",
+    "CATEGORY_ORDER_CUSTOM": "Custom",
+    "CATEGORY_ORDER_DRAG": "Drag to reorder",
     "MANAGED_CHANNELS": "Managed channels",
     "PLUGIN_REFERENCE_INPUT_MANAGED": "Input managed channels",
     "PLUGIN_REFERENCE_TARGET_MANAGED": "Target managed channels",

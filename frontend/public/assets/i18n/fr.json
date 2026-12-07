@@ -1244,6 +1244,13 @@
     "FAILOVER_GROUPS_TARGET": "Active les groupes de basculement pour cette cible. Les paramètres laissés sur \"Global\" utilisent Paramètres > Groupes de basculement."
   },
   "LABEL": {
+    "CATEGORY_ORDER": "Ordre des catégories (Xtream)",
+    "CATEGORY_ORDER_HINT": "S'applique aux listes de catégories Xtream. Les lecteurs qui trient selon ces listes affichent votre ordre ; les listes M3U gardent l'ordre du fournisseur.",
+    "CATEGORY_ORDER_PROVIDER": "Ordre du fournisseur",
+    "CATEGORY_ORDER_ASC": "A-Z",
+    "CATEGORY_ORDER_DESC": "Z-A",
+    "CATEGORY_ORDER_CUSTOM": "Personnalisé",
+    "CATEGORY_ORDER_DRAG": "Glisser pour réordonner",
     "MANAGED_CHANNELS": "Chaînes gérées",
     "PLUGIN_REFERENCE_INPUT_MANAGED": "Chaînes gérées de l'entrée",
     "PLUGIN_REFERENCE_TARGET_MANAGED": "Chaînes gérées de la cible",

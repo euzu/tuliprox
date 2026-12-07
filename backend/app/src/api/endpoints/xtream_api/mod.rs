@@ -46,8 +46,8 @@ use crate::{
     },
     repository::{
         get_target_id_mapping, get_target_id_mapping_file, get_target_storage_path, user_get_bouquet_filter,
-        xtream_get_item_for_stream_id, xtream_load_rewrite_playlist, xtream_read_playlist_categories, BPlusTreeQuery,
-        GroupMember, VirtualIdRecord,
+        user_get_category_order, xtream_get_item_for_stream_id, xtream_load_rewrite_playlist,
+        xtream_read_playlist_categories, BPlusTreeQuery, GroupMember, VirtualIdRecord,
     },
     utils::{
         apply_timeshift, debug_if_enabled, file_exists_async, parse_timeshift, prepare_xtream_resource_hosts, request,
@@ -2056,8 +2056,14 @@ async fn xtream_player_api_handle_content_action(
             }
         };
 
-    // Appended after the filters: the recording category is reserved for the
-    // synthetic entries, and a provider category carrying the same id wins.
+    if categories.len() > 1 {
+        if let Some(order) = user_get_category_order(&app_state.app_config, &user.username, cluster).await {
+            order.sort_by_name(&mut categories, |category| category.category_name.as_str());
+        }
+    }
+
+    // Appended after the filters and the user order: the recording category is reserved
+    // for the synthetic entries, and a provider category carrying the same id wins.
     if cluster == XtreamCluster::Video
         && !provider_owns_recording_category
         && recording_vod_applies(app_state, user, target)

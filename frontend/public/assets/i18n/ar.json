@@ -1236,6 +1236,13 @@
     "FAILOVER_GROUPS_TARGET": "يفعّل مجموعات القنوات لهذا الهدف. الإعدادات المتروكة على \"عام\" تستخدم الإعدادات > مجموعات القنوات."
   },
   "LABEL": {
+    "CATEGORY_ORDER": "ترتيب الفئات (Xtream)",
+    "CATEGORY_ORDER_HINT": "ينطبق على قوائم فئات Xtream. المشغلات التي ترتب حسب هذه القوائم تعرض ترتيبك؛ وتحتفظ قوائم M3U بترتيب المزود.",
+    "CATEGORY_ORDER_PROVIDER": "ترتيب المزود",
+    "CATEGORY_ORDER_ASC": "أ-ي",
+    "CATEGORY_ORDER_DESC": "ي-أ",
+    "CATEGORY_ORDER_CUSTOM": "مخصص",
+    "CATEGORY_ORDER_DRAG": "اسحب لإعادة الترتيب",
     "HLS_STARTUP_LIMITS": "حدود البدء السريع",
     "HLS_PROGRESSIVE_SEGMENTS": "الحد الأقصى للمقاطع التدريجية",
     "HLS_PROGRESSIVE_BYTES_PER_SEGMENT": "ذاكرة المخزن المؤقت لكل مقطع",

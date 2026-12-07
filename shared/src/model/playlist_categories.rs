@@ -70,4 +70,93 @@ pub struct PlaylistBouquetDto {
     pub xtream_mode: TargetBouquetMode,
     #[serde(default)]
     pub m3u_mode: TargetBouquetMode,
+    /// Per-user order of the Xtream categories. On save, `None` keeps the stored order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xtream_order: Option<PlaylistClusterCategoryOrderDto>,
+}
+
+/// Per-user order of the Xtream categories of one cluster. Without an order the provider
+/// order applies.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(tag = "mode", content = "names", rename_all = "snake_case")]
+pub enum UserCategoryOrder {
+    /// A-Z by name, ignoring case; later categories are sorted in.
+    Asc,
+    /// Z-A by name, ignoring case; later categories are sorted in.
+    Desc,
+    /// The listed names first, in this order; unlisted categories follow in provider order.
+    Custom(Vec<String>),
+}
+
+impl UserCategoryOrder {
+    /// Sorts `items` in this order. The sort is stable, so items with the same key keep the
+    /// provider order.
+    pub fn sort_by_name<T>(&self, items: &mut [T], name: impl Fn(&T) -> &str) {
+        match self {
+            Self::Asc => items.sort_by_cached_key(|item| name(item).to_lowercase()),
+            Self::Desc => items.sort_by_cached_key(|item| std::cmp::Reverse(name(item).to_lowercase())),
+            Self::Custom(names) => {
+                let mut positions = std::collections::HashMap::with_capacity(names.len());
+                for (index, listed) in names.iter().enumerate() {
+                    positions.entry(listed.as_str()).or_insert(index);
+                }
+                items.sort_by_cached_key(|item| positions.get(name(item)).copied().unwrap_or(usize::MAX));
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, Default, PartialEq, Eq)]
+pub struct PlaylistClusterCategoryOrderDto {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live: Option<UserCategoryOrder>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vod: Option<UserCategoryOrder>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub series: Option<UserCategoryOrder>,
+}
+
+impl PlaylistClusterCategoryOrderDto {
+    pub fn is_empty(&self) -> bool { self.live.is_none() && self.vod.is_none() && self.series.is_none() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sorted(order: &UserCategoryOrder, items: &[&str]) -> Vec<String> {
+        let mut items: Vec<String> = items.iter().map(ToString::to_string).collect();
+        order.sort_by_name(&mut items, String::as_str);
+        items
+    }
+
+    #[test]
+    fn sort_by_name_orders_by_mode() {
+        let items = ["news", "Sports", "Kids", "adult"];
+        assert_eq!(sorted(&UserCategoryOrder::Asc, &items), ["adult", "Kids", "news", "Sports"]);
+        assert_eq!(sorted(&UserCategoryOrder::Desc, &items), ["Sports", "news", "Kids", "adult"]);
+    }
+
+    #[test]
+    fn custom_order_puts_listed_names_first_and_keeps_provider_order_for_the_rest() {
+        let order = UserCategoryOrder::Custom(vec![
+            "Sports".to_string(),
+            "Gone".to_string(),
+            "news".to_string(),
+            "Sports".to_string(),
+        ]);
+        assert_eq!(sorted(&order, &["New B", "news", "New A", "Sports"]), ["Sports", "news", "New B", "New A"]);
+    }
+
+    #[test]
+    fn order_serializes_with_a_mode_tag() {
+        let order = PlaylistClusterCategoryOrderDto {
+            live: Some(UserCategoryOrder::Asc),
+            vod: Some(UserCategoryOrder::Custom(vec!["A".to_string()])),
+            series: None,
+        };
+        let json = serde_json::to_string(&order).expect("serialize");
+        assert_eq!(json, r#"{"live":{"mode":"asc"},"vod":{"mode":"custom","names":["A"]}}"#);
+        assert_eq!(serde_json::from_str::<PlaylistClusterCategoryOrderDto>(&json).expect("parse"), order);
+    }
 }
