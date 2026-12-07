@@ -299,7 +299,7 @@ configuration never aborts the instance.
 | `duplicate_mode` | `consolidate` | `consolidate` merges every stream of an event into one channel, `separate` gives each stream its own, `ignore` keeps the first. |
 | `keywords` | `[]` | Exception keywords that override the consolidation mode per stream. A row has `label` (required), `terms`, `stream_pattern`, `group_pattern`, `group_names`, `stream_keys`, `behavior`, `sort_order`, `enabled`. |
 | `race_feed_keywords` | `{}` | League code to its own keyword rows, added before the global ones. |
-| `feed_separation` | `{enabled: false, sports: [], label_style: team_name, unlabeled: separate}` | Put home and away feeds of one event on their own channels. |
+| `feed_separation` | `{enabled: false, sports: [], label_style: team_name, unlabeled: separate}` | Put home and away feeds of one event on their own channels. The channel name gets `(<label>)` appended per `label_style` unless the template already uses a feed variable. |
 | `ordering` | `{rules: [], pin_top_stream_while_live: true}` | Which stream of a channel plays first. |
 | `untagged_keyword_label` | `null` | The `{exception_keyword}` value of a channel no keyword matched. |
 | `timezone` | `""` | Empty follows the plugin `timezone`. |

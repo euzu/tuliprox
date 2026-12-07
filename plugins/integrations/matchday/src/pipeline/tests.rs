@@ -206,8 +206,8 @@ fn the_logo_candidates_cover_the_assigned_template_art() {
         }"#,
     );
     let urls = logos::candidates(&settings);
-    assert!(urls.contains(&"https://art.example/nfl/cover.png".to_string()), "{urls:?}");
-    assert!(urls.contains(&"https://art.example/nfl/logo.png".to_string()), "{urls:?}");
+    assert!(urls.iter().any(|url| url == "https://art.example/nfl/cover.png"), "{urls:?}");
+    assert!(urls.iter().any(|url| url == "https://art.example/nfl/logo.png"), "{urls:?}");
 }
 
 #[test]
@@ -581,7 +581,7 @@ fn a_stream_the_next_pass_no_longer_sees_is_pruned_at_its_last_batch() {
     assert_eq!(inventory_keys("Provider A").len(), 5, "an incomplete pass prunes nothing");
     let report = matches::load("Provider A").expect("the report reads").expect("the report exists");
     assert!(
-        report_keys(&report).contains(&"13".to_string()),
+        report_keys(&report).iter().any(|key| key == "13"),
         "the row of an absent stream survives until the pass completes"
     );
 
@@ -1173,4 +1173,169 @@ fn a_new_pass_removes_the_cursors_of_batch_indexes_it_no_longer_has() {
         crate::state::registry::keys_with_prefix(&cursor_key("Provider A", 2)).is_empty(),
         "its registry row is forgotten too"
     );
+}
+
+fn feed_settings(label_style: &str, extra: &str) -> Settings {
+    let extra = if extra.trim().is_empty() { String::new() } else { format!(",{extra}") };
+    settings(&format!(
+        r#"{{
+            "leagues":["nfl"],
+            "timezone":"UTC",
+            "days_ahead":3,
+            "sources":[{{"input":"Provider A","groups":["^Sports$"]}}],
+            "lifecycle":{{
+                "create":"before_event",
+                "pre_buffer_minutes":60,
+                "delete":"after_event",
+                "post_buffer_minutes":60,
+                "feed_separation":{{"enabled":true,"label_style":"{label_style}"}}
+            }}{extra}
+        }}"#
+    ))
+}
+
+fn feed_channel(
+    event: Event,
+    feed_side: Option<crate::lifecycle::identity::FeedSide>,
+    feed_team_id: Option<&str>,
+) -> crate::lifecycle::PlannedChannel {
+    let suffix = feed_team_id.map_or_else(String::new, |id| format!("-feed-{id}"));
+    crate::lifecycle::PlannedChannel {
+        id: format!("matchday-event-{}{suffix}", event.id),
+        event_id: event.id.clone(),
+        segment: None,
+        keyword: None,
+        feed_side,
+        feed_team_id: feed_team_id.map(str::to_string),
+        template: None,
+        name_inputs: crate::lifecycle::ChannelNameInputs {
+            league: event.league.clone(),
+            sport: event.sport.clone(),
+            ..crate::lifecycle::ChannelNameInputs::default()
+        },
+        group: "Football | NFL".to_string(),
+        number: Some(101),
+        members: Vec::new(),
+        event,
+        create_at_unix: NOW,
+        end_at_unix: NOW + 3600,
+        delete_at_unix: Some(NOW + 7200),
+        live: false,
+        live_pinned: None,
+    }
+}
+
+fn feed_event() -> Event {
+    let mut game = event("evt-feed", NOW + 1800);
+    game.home.short_name = "Chiefs".to_string();
+    game.away.short_name = "Lions".to_string();
+    game
+}
+
+#[test]
+fn feed_separation_labels_channel_names_for_each_style() {
+    use crate::lifecycle::identity::FeedSide;
+
+    let game = feed_event();
+    let home = feed_channel(game.clone(), Some(FeedSide::Home), Some("12"));
+    let away = feed_channel(game.clone(), Some(FeedSide::Away), Some("8"));
+
+    for (style, expected_home, expected_away) in [
+        ("team_name", "NFL | DET/KC (Kansas City Chiefs)", "NFL | DET/KC (Detroit Lions)"),
+        ("short_name", "NFL | DET/KC (Chiefs)", "NFL | DET/KC (Lions)"),
+        ("home_away", "NFL | DET/KC (Home)", "NFL | DET/KC (Away)"),
+    ] {
+        let cfg = feed_settings(style, "");
+        let lifecycle = cfg.lifecycle();
+        let renderer = super::Renderer::new(&cfg, &lifecycle, chrono_tz::Tz::UTC, NOW);
+        assert_eq!(renderer.channel_name(&home), expected_home, "style={style}");
+        assert_eq!(renderer.channel_name(&away), expected_away, "style={style}");
+    }
+
+    // ShortName falls back to abbreviation when short_name is empty, then to full name.
+    let mut abbrev_fallback = feed_event();
+    abbrev_fallback.home.short_name.clear();
+    let cfg = feed_settings("short_name", "");
+    let lifecycle = cfg.lifecycle();
+    let renderer = super::Renderer::new(&cfg, &lifecycle, chrono_tz::Tz::UTC, NOW);
+    assert_eq!(
+        renderer.channel_name(&feed_channel(abbrev_fallback.clone(), Some(FeedSide::Home), Some("12"))),
+        "NFL | DET/KC (KC)"
+    );
+    abbrev_fallback.away.short_name.clear();
+    abbrev_fallback.away.abbreviation.clear();
+    assert_eq!(
+        renderer.channel_name(&feed_channel(abbrev_fallback, Some(FeedSide::Away), Some("8"))),
+        "NFL | /KC (Detroit Lions)"
+    );
+}
+
+#[test]
+fn feed_label_is_skipped_when_template_already_uses_a_feed_variable() {
+    use crate::lifecycle::identity::FeedSide;
+
+    let game = feed_event();
+    let home = feed_channel(game.clone(), Some(FeedSide::Home), Some("12"));
+
+    for (format, expected) in [
+        ("{league} | {matchup_abbrev} - {feed_team}", "NFL | DET @ KC - Kansas City Chiefs"),
+        ("{league} | {matchup_abbrev} ({feed_home_away})", "NFL | DET @ KC (Home)"),
+        ("{league} | {matchup_abbrev} [{is_home_feed}]", "NFL | DET @ KC [true]"),
+        ("{league} | {matchup_abbrev} [{is_away_feed}]", "NFL | DET @ KC [false]"),
+        ("{league} | {matchup_abbrev} - {broadcast_feed}", "NFL | DET @ KC - Home Team Feed"),
+    ] {
+        let extra = format!(
+            r#""templates":{{
+                "fallback":"FeedCustom",
+                "items":[{{
+                    "name":"FeedCustom",
+                    "template_type":"event",
+                    "event_channel_name":"{format}"
+                }}]
+            }}"#
+        );
+        let cfg = feed_settings("team_name", &extra);
+        let lifecycle = cfg.lifecycle();
+        let renderer = super::Renderer::new(&cfg, &lifecycle, chrono_tz::Tz::UTC, NOW);
+        assert_eq!(renderer.channel_name(&home), expected, "format={format}");
+    }
+}
+
+#[test]
+fn channel_without_or_unknown_feed_team_gets_no_suffix() {
+    use crate::lifecycle::identity::FeedSide;
+
+    let game = feed_event();
+    let cfg = feed_settings("team_name", "");
+    let lifecycle = cfg.lifecycle();
+    let renderer = super::Renderer::new(&cfg, &lifecycle, chrono_tz::Tz::UTC, NOW);
+
+    let no_feed = feed_channel(game.clone(), None, None);
+    assert_eq!(renderer.channel_name(&no_feed), "NFL | DET/KC");
+
+    let unknown_feed = feed_channel(game, Some(FeedSide::Home), Some("999"));
+    assert_eq!(renderer.channel_name(&unknown_feed), "NFL | DET/KC");
+}
+
+#[test]
+fn event_name_fallback_gets_feed_label_suffix() {
+    use crate::lifecycle::identity::FeedSide;
+
+    let game = feed_event();
+    let home = feed_channel(game, Some(FeedSide::Home), Some("12"));
+    let cfg = feed_settings(
+        "short_name",
+        r#""templates":{
+            "fallback":"Blank",
+            "items":[{
+                "name":"Blank",
+                "template_type":"event",
+                "title_format":"",
+                "event_channel_name":""
+            }]
+        }"#,
+    );
+    let lifecycle = cfg.lifecycle();
+    let renderer = super::Renderer::new(&cfg, &lifecycle, chrono_tz::Tz::UTC, NOW);
+    assert_eq!(renderer.channel_name(&home), "Detroit Lions at Kansas City Chiefs (Chiefs)");
 }

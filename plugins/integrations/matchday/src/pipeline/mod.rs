@@ -15,14 +15,15 @@ pub mod update;
 use crate::{
     cache,
     filler::event::{EventFillerConfig, EventFillerGenerator, EventFillerInput, EventFillerOptions},
-    lifecycle::{identity::FeedSide, timing::segment_start_unix, PlannedChannel},
-    model::{Event, StatusState},
+    lifecycle::{identity::FeedSide, timing::segment_start_unix, FeedLabelStyle, PlannedChannel},
+    model::{Event, StatusState, Team},
     settings::PluginTemplates,
     templates::{
         conditions::ConditionSelector,
         context::{GameContext, RenderSettings, TeamChannelContext, TemplateContext},
         model::Template,
         resolver::TemplateResolver,
+        variables::home_away,
     },
     time, Settings,
 };
@@ -274,6 +275,11 @@ pub fn event_context_with_stats(
     (context, game)
 }
 
+fn has_feed_placeholder(format: &str) -> bool {
+    let lowered = format.to_ascii_lowercase();
+    ["{feed_", "{is_home_feed", "{is_away_feed", "{broadcast_feed"].iter().any(|prefix| lowered.contains(prefix))
+}
+
 /// Renders the names, logos and programmes of planned channels through the
 /// configured templates.
 pub struct Renderer {
@@ -281,6 +287,7 @@ pub struct Renderer {
     render: RenderSettings,
     timing: crate::lifecycle::TimingSettings,
     filler: crate::settings::FillerSettings,
+    feed_label_style: FeedLabelStyle,
     tz: Tz,
     now: i64,
 }
@@ -291,7 +298,15 @@ impl Renderer {
     pub fn new(settings: &Settings, lifecycle: &crate::lifecycle::LifecycleSettings, tz: Tz, now: i64) -> Self {
         let templates = settings.templates();
         let render = templates.render.settings(tz, now);
-        Self { templates, render, timing: lifecycle.timing.clone(), filler: settings.filler(), tz, now }
+        Self {
+            templates,
+            render,
+            timing: lifecycle.timing.clone(),
+            filler: settings.filler(),
+            feed_label_style: lifecycle.feed_separation.label_style,
+            tz,
+            now,
+        }
     }
 
     fn resolver(&self) -> TemplateResolver { TemplateResolver::new(self.render.clone()) }
@@ -310,19 +325,23 @@ impl Renderer {
         empty_template()
     }
 
+    fn feed_team(channel: &PlannedChannel) -> Option<&Team> {
+        let id = channel.feed_team_id.as_deref()?;
+        let event = &channel.event;
+        if id == event.home.id {
+            Some(&event.home)
+        } else if id == event.away.id {
+            Some(&event.away)
+        } else {
+            None
+        }
+    }
+
     fn context(&self, channel: &PlannedChannel) -> (TemplateContext, GameContext) {
         let event = &channel.event;
         let home = channel.feed_side != Some(FeedSide::Away);
         let (mut context, game) = event_context_with_stats(event, home, channel.segment.as_deref());
-        context.feed_team = channel.feed_team_id.as_deref().and_then(|id| {
-            if id == event.home.id {
-                Some(event.home.clone())
-            } else if id == event.away.id {
-                Some(event.away.clone())
-            } else {
-                None
-            }
-        });
+        context.feed_team = Self::feed_team(channel).cloned();
         context.extra_vars.insert("exception_keyword".to_string(), channel.name_inputs.keyword_display.clone());
         (context, game)
     }
@@ -331,20 +350,27 @@ impl Renderer {
     #[must_use]
     pub fn channel_name(&self, channel: &PlannedChannel) -> String {
         let template = self.template_for(channel);
-        let (context, _) = self.context(channel);
+        let (context, game) = self.context(channel);
         let format = template
             .event_channel_name
             .as_deref()
             .filter(|format| !format.trim().is_empty())
             .unwrap_or(&template.title_format);
-        let name = self.resolver().resolve(format, &context);
-        if !name.trim().is_empty() {
-            return name;
+        let resolved = self.resolver().resolve(format, &context);
+        let name = if !resolved.trim().is_empty() {
+            resolved
+        } else if !channel.event.name.trim().is_empty() {
+            channel.event.name.clone()
+        } else {
+            channel.id.clone()
+        };
+        if context.feed_team.is_some() && !has_feed_placeholder(format) {
+            let label = home_away::feed_label(&context, Some(&game), &self.render, self.feed_label_style);
+            if !label.is_empty() {
+                return format!("{name} ({label})");
+            }
         }
-        if !channel.event.name.trim().is_empty() {
-            return channel.event.name.clone();
-        }
-        channel.id.clone()
+        name
     }
 
     /// The rendered channel logo, when the template carries one.

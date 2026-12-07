@@ -2005,6 +2005,11 @@
   by `@failover_group` now keeps the first non-zero channel number of its members. Before, every group reset the
   number to 0, so the numbers Matchday assigns never reached the playlist. Automatic and manual groups still get their
   numbers from the target numbering after sorting.
+- **Matchday feed separation labels the channel names.** With `lifecycle.feed_separation.enabled`, the home and away
+  channels of a game got the same name because `label_style` was never applied. The name now gets the suffix `(<label>)` per
+  `label_style` (`team_name`, `short_name`, `home_away`), unless the name template already uses a feed variable such
+  as `{feed_team}`.
+
 - **Manual redirects now re-select cookies on every hop.** Manual redirect loops in core HTTP downloads, HLS manifest
   fetches, and HLS resource fetches previously kept the entry `Cookie` header unchanged on same-origin redirects and
   ignored `Set-Cookie` headers on redirect responses. Each request now maintains an origin-bound redirect cookie jar
