@@ -516,14 +516,21 @@ In `/xmltv.php?output=xtream`, an airing with its own `themoviedb.org` reference
 *La virgen de agosto* to a viewer who has that edition, and the guide's *Eva en août* to one who does not. When
 several editions match, the first visible one in the target's VOD order wins. A distinct original title stored on
 that edition is a second `<title>`. If no edition matches, or the selected edition has no usable title, the viewer
-gets the broadcaster's entry. Viewers who cannot see the configured Live channel do not see its listings.
+gets the broadcaster's entry, including its category labels and their `lang` attributes. Viewers who cannot see the
+configured Live channel do not see its listings.
 
 The guide uses the selected edition's synopsis and credits when available. It lists directors first, then one
 `<actor>` per name in the edition's `cast`, in the stored order and without a `role` attribute. If `cast` is empty,
 no actors are listed, even if the provider's separate `actors` field has names. Missing details are not filled from
 another edition or from the broadcast listing.
 
-The list is empty by default. It does not enable `vod_catchup`: a future airing can show its film title without a
+If the edition has no genre, its only `<category>` is `Film`, even if the broadcaster calls it `Documental`.
+An edition with `Drama` gets `Film`, then `Drama`. If its comma-separated `genre` lists `Documental` or `Documentary`,
+the guide writes `Documentary` first, then `Film`. Other genres follow in catalogue order, one tag per label, without
+blanks or duplicates. Catalogue categories have no `lang`. To correct a genre, change it at the source or set a
+[playlist item override](playlist-overrides.md) and republish the catalogue. The EPG need not change.
+
+The channel list is empty by default. It does not enable `vod_catchup`: a future airing can show its film title without a
 replay marker, and an existing provider `catchup-id` remains unchanged on a metadata-only channel. The option uses
 published data without fetching movie details. On a mixed target, M3U playlists link explicitly to `output=m3u`
 so their players still see the broadcaster's guide. The default for requests without a selector stays the same.

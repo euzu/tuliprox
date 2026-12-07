@@ -139,6 +139,9 @@ async fn write_catalogue_content<W: AsyncWrite + Unpin>(
         }
         writer.write_event_async(Event::End(BytesEnd::new("credits"))).await?;
     }
+    for category in edition.categories() {
+        write_text_element(writer, EPG_TAG_CATEGORY, category, None).await?;
+    }
     let movie_id = format!("movie/{}", edition.tmdb());
     write_text_element(writer, EPG_TAG_EPISODE_NUM, &movie_id, Some((EPG_ATTRIB_SYSTEM, "themoviedb.org"))).await?;
     write_airing_flags(writer, programme).await

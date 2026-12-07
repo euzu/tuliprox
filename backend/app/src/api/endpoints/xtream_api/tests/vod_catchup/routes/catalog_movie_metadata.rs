@@ -1,10 +1,11 @@
 use super::{add_second_edition, Fixture, StatusCode};
 use crate::model::{M3uTargetOutput, TargetOutput};
 use serde::Deserialize;
-use shared::model::{StreamProperties, VideoStreamDetailProperties};
+use shared::model::{EpgCategory, StreamProperties, VideoStreamDetailProperties};
 use std::sync::Arc;
 
 mod batches;
+mod categories;
 mod refresh;
 
 #[derive(Deserialize)]
@@ -26,7 +27,23 @@ struct Row {
     title: Vec<String>,
     desc: Option<String>,
     credits: Option<Credits>,
+    #[serde(rename = "category", default)]
+    categories: Vec<Category>,
     live: Option<()>,
+}
+
+#[derive(Deserialize)]
+struct Category {
+    #[serde(rename = "$text")]
+    text: String,
+    #[serde(rename = "@lang")]
+    lang: Option<String>,
+}
+
+impl Row {
+    fn categories(&self) -> Vec<(&str, Option<&str>)> {
+        self.categories.iter().map(|cat| (cat.text.as_str(), cat.lang.as_deref())).collect()
+    }
 }
 
 #[derive(Debug, Deserialize, PartialEq, Eq)]
@@ -135,6 +152,7 @@ async fn catalog_movie_metadata_selects_one_edition_before_testing_its_title_or_
                 for row in &mut channel.programmes {
                     row.title = Some("Guide title".into());
                     row.desc = Some("Guide text".into());
+                    row.categories.push(EpgCategory { value: "Documental".into(), lang: Some("es".into()) });
                 }
                 channel.programmes[1].is_live = true;
                 items[1].title = " ".into();
@@ -156,10 +174,17 @@ async fn catalog_movie_metadata_selects_one_edition_before_testing_its_title_or_
         )
         .await;
         let epoch = past.to_string();
-        for (group, titles, desc, archive) in [
-            (None, vec!["Guide title"], Some("Guide text"), Some(epoch.as_str())),
-            (Some("Previews"), vec!["Después del funeral", "Murder at the Gallop"], None, Some(epoch.as_str())),
-            (Some("Other"), vec!["Guide title"], Some("Guide text"), None),
+        let broadcast = ("Documental", Some("es"));
+        for (group, titles, desc, category, archive) in [
+            (None, vec!["Guide title"], Some("Guide text"), broadcast, Some(epoch.as_str())),
+            (
+                Some("Previews"),
+                vec!["Después del funeral", "Murder at the Gallop"],
+                None,
+                ("Film", None),
+                Some(epoch.as_str()),
+            ),
+            (Some("Other"), vec!["Guide title"], Some("Guide text"), broadcast, None),
         ] {
             if let Some(group) = group {
                 fix.bouquet("vod", group);
@@ -169,6 +194,7 @@ async fn catalog_movie_metadata_selects_one_edition_before_testing_its_title_or_
             for row in [ended, future] {
                 assert_eq!(row.title, titles, "group={group:?}, memory={memory}");
                 assert_eq!(row.desc.as_deref(), desc);
+                assert_eq!(row.categories(), [category], "group={group:?}, memory={memory}");
             }
             assert_eq!(ended.archive.as_deref(), archive);
             assert_eq!(future.archive, None);
@@ -295,9 +321,12 @@ async fn catalog_movie_metadata_writes_directors_before_cast_in_the_selected_edi
         assert_eq!(row.desc.as_deref(), synopsis, "{viewer}");
         assert_eq!(row.credits, credits, "{viewer}: credits for {title}");
         if credits.is_some() {
-            let pos = xml.find("<credits>").unwrap();
+            let credits = xml.find("<credits>").unwrap();
+            let category = xml.find("<category>").unwrap();
             assert!(
-                xml.find("</desc>").unwrap() < pos && pos < xml.find("<episode-num ").unwrap(),
+                xml.find("</desc>").unwrap() < credits
+                    && credits < category
+                    && category < xml.find("<episode-num ").unwrap(),
                 "XMLTV child order"
             );
         }

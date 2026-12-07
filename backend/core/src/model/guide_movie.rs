@@ -1,6 +1,6 @@
 use crate::utils::sanitize_xmltv_text;
 use shared::model::{EpgProgramme, StreamProperties, VodMovieIds, XtreamPlaylistItem};
-use std::{borrow::Cow, sync::Arc};
+use std::{borrow::Cow, collections::HashSet, sync::Arc};
 
 /// Crosses the guide/catalogue boundary: this row names a work and these published editions, in order.
 /// Neither a replay window nor the viewer's access is part of the link.
@@ -23,7 +23,40 @@ pub struct GuideMovieEdition {
     synopsis: Option<Arc<str>>,
     directors: Vec<String>,
     cast: Vec<String>,
+    categories: MovieCategories,
     tmdb: u32,
+}
+
+/// `Film` identifies the linked work. Only a documentary genre on the edition takes precedence over it.
+#[derive(Default)]
+struct MovieCategories {
+    documentary: bool,
+    other_genres: Vec<String>,
+}
+
+impl MovieCategories {
+    fn from_published_genre(value: Option<&str>) -> Self {
+        let mut categories = Self::default();
+        let mut seen = HashSet::new();
+        for genre in sanitize_xmltv_text(value.unwrap_or_default()).split(',').map(str::trim).filter(|g| !g.is_empty())
+        {
+            let key = genre.to_lowercase();
+            if matches!(key.as_str(), "documental" | "documentary") {
+                categories.documentary = true;
+            } else if key != "film" && seen.insert(key) {
+                categories.other_genres.push(genre.to_owned());
+            }
+        }
+        categories
+    }
+
+    fn labels(&self) -> impl Iterator<Item = &str> {
+        self.documentary
+            .then_some("Documentary")
+            .into_iter()
+            .chain(["Film"])
+            .chain(self.other_genres.iter().map(String::as_str))
+    }
 }
 
 fn credit_names(value: Option<&str>) -> Vec<String> {
@@ -51,7 +84,16 @@ impl GuideMovieEdition {
         let directors = credit_names(details.and_then(|d| d.director.as_deref()));
         // A target can clear or replace `cast` without changing the provider's `actors` field.
         let cast = credit_names(details.and_then(|d| d.cast.as_deref()));
-        Some(Self { title, original_title, synopsis, directors, cast, tmdb: video.tmdb.filter(|id| *id > 0)? })
+        let categories = MovieCategories::from_published_genre(details.and_then(|d| d.genre.as_deref()));
+        Some(Self {
+            title,
+            original_title,
+            synopsis,
+            directors,
+            cast,
+            categories,
+            tmdb: video.tmdb.filter(|id| *id > 0)?,
+        })
     }
 
     pub fn titles(&self) -> impl Iterator<Item = &str> {
@@ -63,6 +105,8 @@ impl GuideMovieEdition {
     pub fn directors(&self) -> &[String] { &self.directors }
 
     pub fn cast(&self) -> &[String] { &self.cast }
+
+    pub fn categories(&self) -> impl Iterator<Item = &str> { self.categories.labels() }
 
     pub fn tmdb(&self) -> u32 { self.tmdb }
 }
