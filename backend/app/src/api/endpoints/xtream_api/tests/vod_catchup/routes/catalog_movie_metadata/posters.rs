@@ -19,9 +19,14 @@ fn broadcast(target: &mut ConfigTarget, channel: &mut EpgChannel) {
     channel.programmes[0].icon = Some(BROADCAST.into());
 }
 
-fn poster(view: &Guide) -> Option<&str> {
+fn icon_and_poster(view: &Guide) -> (Option<&str>, Option<&str>) {
     let [row] = view.programme.as_slice() else { panic!("expected one airing") };
-    row.icon.as_ref().map(|icon| icon.src.as_str())
+    let poster = match row.images.as_slice() {
+        [] => None,
+        [image] if image.kind == "poster" => Some(image.url.as_str()),
+        images => panic!("unexpected programme images: {images:?}"),
+    };
+    (row.icon.as_ref().map(|icon| icon.src.as_str()), poster)
 }
 
 fn disable_resource_rewrite(fix: &Fixture) {
@@ -39,6 +44,7 @@ async fn catalog_movie_metadata_writes_only_the_selected_editions_listing_poster
     let fix = Fixture::with_config(&[(t, t + 3600, "movie/1356670")], |target, [_, first, second], inputs, channel| {
         broadcast(target, channel);
         target.output.push(TargetOutput::M3u(M3uTargetOutput::default()));
+        channel.programmes[0].is_new = true;
         first.title = "Sparse edition".into();
         add_second_edition(second, inputs);
         second.title = "Illustrated edition".into();
@@ -54,22 +60,27 @@ async fn catalog_movie_metadata_writes_only_the_selected_editions_listing_poster
     assert_eq!(status, StatusCode::OK);
     assert!(!xml.contains("8.8.8.8") && !xml.contains("fixture-only"));
     let view: Guide = quick_xml::de::from_str(&xml).unwrap();
-    let src = url::Url::parse(poster(&view).expect("proxied edition poster")).unwrap();
+    let (icon, poster) = icon_and_poster(&view);
+    let src = icon.expect("proxied programme icon");
+    assert_eq!(poster, Some(src), "typed poster must reuse the rewritten icon URL");
+    let src = url::Url::parse(src).unwrap();
     assert_eq!(src.host_str(), Some("localhost"));
     assert!(src.path().starts_with("/resource/epg/bob/pass/"));
-    let programme = xml.split_once("<programme ").unwrap().1;
+    let programme = xml.split_once("<programme ").unwrap().1.split_once("</programme>").unwrap().0;
     let icon = programme.find("<icon ").unwrap();
     assert!(programme.find("</category>").unwrap() < icon && icon < programme.find("<episode-num ").unwrap());
+    assert!(programme.find("<new/>").unwrap() < programme.find("<image ").unwrap());
+    assert!(programme.trim_end().ends_with("</image>"), "image belongs at the end of the programme");
 
     disable_resource_rewrite(&fix);
     for (viewer, output, expected) in [
-        ("alice", "xtream", None),
-        ("bob", "xtream", Some(POSTER)),
-        ("carol", "xtream", Some(BROADCAST)),
-        ("bob", "m3u", Some(BROADCAST)),
+        ("alice", "xtream", (None, None)),
+        ("bob", "xtream", (Some(POSTER), Some(POSTER))),
+        ("carol", "xtream", (Some(BROADCAST), None)),
+        ("bob", "m3u", (Some(BROADCAST), None)),
     ] {
         let view = guide(&fix, viewer, output).await;
-        assert_eq!(poster(&view), expected, "{viewer} on {output}");
+        assert_eq!(icon_and_poster(&view), expected, "{viewer} on {output}");
     }
 }
 
@@ -87,12 +98,15 @@ async fn catalog_movie_metadata_serves_local_thumbnails_but_omits_unusable_poste
     })
     .await;
     let view = guide(&fix, "alice", "xtream").await;
-    let src = url::Url::parse(poster(&view).expect("local thumbnail")).unwrap();
+    let (icon, poster) = icon_and_poster(&view);
+    let src = poster.expect("local thumbnail");
+    assert_eq!(icon, Some(src));
+    let src = url::Url::parse(src).unwrap();
     assert_eq!((src.host_str(), src.path()), (Some("localhost"), THUMB));
     fix.bouquet("vod", "Previews");
     let view = guide(&fix, "alice", "xtream").await;
     assert_eq!(view.programme[0].title, ["Blocked cover"]);
-    assert_eq!(poster(&view), None);
+    assert_eq!(icon_and_poster(&view), (None, None));
 }
 
 #[tokio::test]
@@ -142,10 +156,12 @@ async fn catalog_movie_metadata_plex_poster_uses_the_vod_resource_route_only_whe
         assert!(!xml.contains(private), "upstream image information in the guide");
     }
     let view: Guide = quick_xml::de::from_str(&xml).unwrap();
-    let src = poster(&view).expect("Plex listing poster");
+    let (icon, poster) = icon_and_poster(&view);
+    let src = poster.expect("typed Plex poster");
+    assert_eq!(icon, Some(src));
     assert_eq!(Some(src), film["stream_icon"].as_str());
     disable_resource_rewrite(&fix);
-    assert_eq!(poster(&guide(&fix, "alice", "xtream").await), Some(src));
+    assert_eq!(icon_and_poster(&guide(&fix, "alice", "xtream").await), (Some(src), Some(src)));
     assert!(requests.try_iter().next().is_none(), "reading the listing and the guide must not contact Plex");
     let url = url::Url::parse(src).unwrap();
     assert_eq!(url.path(), format!("/resource/movie/alice/pass/{}/logo_small", film["stream_id"]));

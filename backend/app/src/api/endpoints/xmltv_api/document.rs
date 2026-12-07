@@ -124,6 +124,11 @@ async fn write_catalogue_content<W: AsyncWrite + Unpin>(
     edition: &GuideMovieEdition,
     icons: &EpgIconOutput<'_>,
 ) -> Result<(), quick_xml::Error> {
+    // XMLTV puts the icon before episode-num and typed images last. Reuse the poster URL in both places.
+    let poster_url = match edition.poster() {
+        Some(poster) => icons.poster_url(poster).await,
+        None => None,
+    };
     for title in edition.titles() {
         write_text_element(writer, EPG_TAG_TITLE, title, None).await?;
     }
@@ -143,14 +148,16 @@ async fn write_catalogue_content<W: AsyncWrite + Unpin>(
     for category in edition.categories() {
         write_text_element(writer, EPG_TAG_CATEGORY, category, None).await?;
     }
-    if let Some(poster) = edition.poster() {
-        if let Some(url) = icons.poster_url(poster).await {
-            write_icon_src(writer, &url).await?;
-        }
+    if let Some(url) = poster_url.as_deref() {
+        write_icon_src(writer, url).await?;
     }
     let movie_id = format!("movie/{}", edition.tmdb());
     write_text_element(writer, EPG_TAG_EPISODE_NUM, &movie_id, Some((EPG_ATTRIB_SYSTEM, "themoviedb.org"))).await?;
-    write_airing_flags(writer, programme).await
+    write_airing_flags(writer, programme).await?;
+    if let Some(url) = poster_url.as_deref() {
+        write_text_element(writer, "image", url, Some(("type", "poster"))).await?;
+    }
+    Ok(())
 }
 
 pub(super) async fn write_broadcast_content<W: AsyncWrite + Unpin>(

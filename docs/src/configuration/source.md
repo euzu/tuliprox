@@ -524,9 +524,10 @@ The guide uses the selected edition's synopsis and credits when available. It li
 no actors are listed, even if the provider's separate `actors` field has names. Missing details are not filled from
 another edition or from the broadcast listing.
 
-The programme's `<icon>` uses the same poster as the VOD listing: `logo`, or `logo_small` if `logo` is empty.
-If the edition has no usable poster, the programme has no `<icon>`. Only the broadcaster's entry keeps the
-broadcaster's artwork. With resource rewriting enabled, the guide hides the source URL of HTTP(S) posters.
+The programme uses the VOD listing's poster: `logo`, or `logo_small` if `logo` is empty. The `src` on `<icon>`
+reappears as the text of `<image type="poster">` at the end of the programme (XMLTV 1.4). If the edition has no
+usable poster, neither element appears. A broadcaster's entry keeps its icon without adding a poster. With
+resource rewriting enabled, neither element exposes the source URL of an HTTP(S) poster.
 Plex posters link to the movie's Xtream resource. Tuliprox contacts Plex when the player opens that link, not
 when it reads the guide.
 

@@ -32,12 +32,23 @@ struct Row {
     categories: Vec<Category>,
     icon: Option<Icon>,
     live: Option<()>,
+    #[serde(rename = "image", default)]
+    images: Vec<Image>,
 }
 
 #[derive(Deserialize)]
 struct Icon {
     #[serde(rename = "@src")]
     src: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Image {
+    #[serde(rename = "@type")]
+    kind: String,
+    #[serde(rename = "$text")]
+    url: String,
 }
 
 #[derive(Deserialize)]
@@ -207,6 +218,7 @@ async fn catalog_movie_metadata_selects_one_edition_before_testing_its_title_or_
                 assert_eq!(row.categories(), [category], "group={group:?}, memory={memory}");
                 let expected_icon = (group != Some("Previews")).then_some("https://1.1.1.1/broadcast.jpg");
                 assert_eq!(row.icon.as_ref().map(|icon| icon.src.as_str()), expected_icon);
+                assert!(row.images.is_empty(), "neither the untitled nor the posterless edition supplies a poster");
             }
             assert_eq!(ended.archive.as_deref(), archive);
             assert_eq!(future.archive, None);
