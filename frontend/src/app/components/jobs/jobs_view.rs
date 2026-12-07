@@ -1,7 +1,8 @@
 //! The Jobs page: the queue of every lane the caller may read, in [`JOB_LANES`] order.
 
 use super::JobQueuePanel;
-use crate::{hooks::use_service_context, i18n::use_translation};
+use crate::{app::components::Breadcrumbs, hooks::use_service_context, i18n::use_translation};
+use std::rc::Rc;
 use shared::model::{job_lane_read_permission, JOB_LANES};
 use yew::prelude::*;
 
@@ -16,11 +17,11 @@ pub fn JobsView() -> Html {
     let services = use_service_context();
     let lanes = readable_lanes(|lane| services.auth.has_permission(job_lane_read_permission(lane)));
 
+    let breadcrumbs = use_memo((), |()| Rc::new(vec![translate.t("LABEL.JOBS")]));
+
     html! {
         <div class="tp__jobs-view">
-            <div class="tp__jobs-view__header">
-                <h1>{ translate.t("LABEL.JOBS") }</h1>
-            </div>
+            <Breadcrumbs items={&*breadcrumbs}/>
             <div class="tp__jobs-view__body">
                 if lanes.is_empty() {
                     <p class="tp__job-queue__empty">{ translate.t("JOBS.VIEW.NO_LANES") }</p>

@@ -11,12 +11,6 @@
   gap: var(--gap-default);
   padding-bottom: var(--padding-default);
 
-  &__header {
-    display: flex;
-    flex-flow: row nowrap;
-    align-items: center;
-  }
-
   &__body {
     display: flex;
     flex-flow: column;

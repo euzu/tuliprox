@@ -313,9 +313,9 @@
     takes the permission of its feature (`playlist.*`, `library.*`, `system.*`).
   - **Events.** Every change publishes `job.changed`, on the websocket to sessions that may read the lane and to
     plugins that subscribe.
-  - **Web UI.** A **Jobs** page with the queue of every lane you may read, an update queue panel on the playlist
-    update page, one metrics tile per lane on the Stats view, **Config → Jobs** to edit every lane, and messages that
-    say when a request was refused and when to retry.
+  - **Web UI.** A **Jobs** page with the queue of every lane you may read, one metrics tile per lane on the
+    Stats view, **Config → Jobs** to edit every lane, and messages that say when a request was refused and when to
+    retry.
   - **Plugins queue jobs (`host-v1-3`).** `enqueue-job(lane, args)`, `job-status(lane, id)` and `cancel-job(lane, id)`
     let a plugin queue playlist updates (`playlist_write`), library scans and GeoIP and IMDb downloads (the new
     `system_jobs` capability) and runs of its own tasks, and follow or cancel the jobs it queued. A plugin may hold at

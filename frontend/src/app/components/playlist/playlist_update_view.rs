@@ -1,6 +1,6 @@
 use crate::{
     app::{
-        components::{job_rejected_message, Breadcrumbs, InputUpdateCard, JobQueuePanel, TextButton},
+        components::{job_rejected_message, Breadcrumbs, InputUpdateCard, TextButton},
         ConfigContext,
     },
     error::Error,
@@ -18,9 +18,9 @@ use gloo_timers::callback::Interval;
 use log::warn;
 use shared::{
     model::{
-        job_lane_read_permission, permission::Permission, InputRefreshPolicy, InputUpdateCapabilities, JobRejectedDto,
+        permission::Permission, InputRefreshPolicy, InputUpdateCapabilities, JobRejectedDto,
         LibraryScanProgressEvent, LibraryScanSummaryStatus, LibraryStatus, OperationRunAccepted, PlaylistUpdateRunId,
-        PlaylistUpdateStatusDto, PlaylistUpdateViewSnapshotDto, JOB_LANE_LIBRARY_SCAN, JOB_LANE_PLAYLIST_UPDATE,
+        PlaylistUpdateStatusDto, PlaylistUpdateViewSnapshotDto,
     },
     utils::current_time_secs,
 };
@@ -140,22 +140,13 @@ fn playlist_update_card_status_action(
     }
 }
 
-#[derive(Properties, Clone, PartialEq, Eq)]
-pub struct PlaylistUpdateViewProps {
-    /// The update page is on screen; the queue panels only poll while it is.
-    #[prop_or(true)]
-    pub active: bool,
-}
-
 #[component]
-pub fn PlaylistUpdateView(props: &PlaylistUpdateViewProps) -> Html {
+pub fn PlaylistUpdateView() -> Html {
     let translate = use_translation();
     let config_ctx = use_context::<ConfigContext>().expect("Config context not found");
     let services_ctx = use_service_context();
     let can_write_playlist = services_ctx.auth.has_permission(Permission::PlaylistWrite);
     let can_write_library = services_ctx.auth.has_permission(Permission::LibraryWrite);
-    let can_read_queue = services_ctx.auth.has_permission(job_lane_read_permission(JOB_LANE_PLAYLIST_UPDATE));
-    let can_read_library_queue = services_ctx.auth.has_permission(job_lane_read_permission(JOB_LANE_LIBRARY_SCAN));
     let breadcrumbs = use_state(|| Rc::new(vec![translate.t("LABEL.PLAYLISTS"), translate.t("LABEL.UPDATE")]));
     let bulk_submission = use_reducer(PlaylistUpdateBulkSubmissionState::default);
     let library_progress = use_state(|| None::<LibraryScanProgressEvent>);
@@ -515,14 +506,6 @@ pub fn PlaylistUpdateView(props: &PlaylistUpdateViewProps) -> Html {
          } else {
              Html::default()
          }}
-         {html_if!(can_read_queue, {
-             <JobQueuePanel lane={JOB_LANE_PLAYLIST_UPDATE} active={props.active} />
-         })}
-         // Scheduled, API and MCP library scans wait in their own lane; it sits beside the
-         // library input cards, the Web UI's way to rescan the library.
-         {html_if!(library_enabled && can_read_library_queue, {
-             <JobQueuePanel lane={JOB_LANE_LIBRARY_SCAN} active={props.active} />
-         })}
          <div class="tp__playlist-update-view__cards">
          <div ref={cards_grid} class="tp__playlist-update-view__cards-grid">
             {for input_update_run_views.into_iter().map(|view| view.with_library_catalog(library_catalog.as_ref())).filter_map(|view| {
