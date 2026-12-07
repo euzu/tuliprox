@@ -38,6 +38,10 @@ pub const DEFAULT_ESPN_BASE_URL: &str = "https://site.api.espn.com/apis/site/v2/
 pub const DEFAULT_OPENLIGADB_BASE_URL: &str = "https://api.openligadb.de";
 /// Where the Jolpica-F1 Ergast-compatible API lives.
 pub const DEFAULT_JOLPICA_BASE_URL: &str = "https://api.jolpi.ca/ergast/f1";
+/// Where the TheSportsDB JSON API lives (below `/{key}/`).
+pub const DEFAULT_THESPORTSDB_BASE_URL: &str = "https://www.thesportsdb.com/api/v1/json";
+/// Free-tier TheSportsDB API key used when none is configured.
+pub const DEFAULT_THESPORTSDB_API_KEY: &str = "123";
 pub const DEFAULT_DAYS_AHEAD: u32 = 3;
 /// The narrowest and widest lookahead: a run fetches at most `days_ahead + 2` days
 /// per league.
@@ -68,6 +72,10 @@ pub fn default_openligadb_base_url() -> String { DEFAULT_OPENLIGADB_BASE_URL.to_
 
 pub fn default_jolpica_base_url() -> String { DEFAULT_JOLPICA_BASE_URL.to_string() }
 
+pub fn default_thesportsdb_base_url() -> String { DEFAULT_THESPORTSDB_BASE_URL.to_string() }
+
+pub fn default_thesportsdb_api_key() -> String { DEFAULT_THESPORTSDB_API_KEY.to_string() }
+
 pub fn default_team_schedule_days_ahead() -> u32 { DEFAULT_TEAM_SCHEDULE_DAYS_AHEAD }
 
 pub fn default_channel_id_format() -> String { channel_id::DEFAULT_FORMAT.to_string() }
@@ -94,6 +102,23 @@ where
         Value::String(text) => text,
         other => {
             warn!("a settings string reads `{other}`, using the default");
+            String::new()
+        }
+    })
+}
+
+/// A credential string that falls back to an empty string when mistyped,
+/// without logging the value itself.
+pub fn lenient_secret_string<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let Ok(value) = Value::deserialize(deserializer) else { return Ok(String::new()) };
+    Ok(match value {
+        Value::Null => String::new(),
+        Value::String(text) => text,
+        _ => {
+            warn!("a secret settings string has an unexpected type, using the default");
             String::new()
         }
     })
@@ -1200,6 +1225,7 @@ pub fn defaults_json() -> Value {
         "espn_base_url": DEFAULT_ESPN_BASE_URL,
         "openligadb_base_url": DEFAULT_OPENLIGADB_BASE_URL,
         "jolpica_base_url": DEFAULT_JOLPICA_BASE_URL,
+        "thesportsdb_base_url": DEFAULT_THESPORTSDB_BASE_URL,
         "teams": [],
         "team_schedule_days_ahead": DEFAULT_TEAM_SCHEDULE_DAYS_AHEAD,
         "channel_id_format": channel_id::DEFAULT_FORMAT,
@@ -1392,6 +1418,24 @@ impl Settings {
     #[must_use]
     pub fn jolpica_base_url(&self) -> &str { Self::trimmed_url(&self.jolpica_base_url, DEFAULT_JOLPICA_BASE_URL) }
 
+    /// The TheSportsDB base URL without a trailing slash.
+    #[must_use]
+    pub fn thesportsdb_base_url(&self) -> &str {
+        Self::trimmed_url(&self.thesportsdb_base_url, DEFAULT_THESPORTSDB_BASE_URL)
+    }
+
+    /// The TheSportsDB API key, trimmed and falling back to
+    /// [`DEFAULT_THESPORTSDB_API_KEY`] when blank.
+    #[must_use]
+    pub fn thesportsdb_api_key(&self) -> &str {
+        let trimmed = self.thesportsdb_api_key.trim();
+        if trimmed.is_empty() {
+            DEFAULT_THESPORTSDB_API_KEY
+        } else {
+            trimmed
+        }
+    }
+
     /// The configured sources.
     #[must_use]
     pub fn sources(&self) -> Vec<SourceSettings> { parse_sources(&self.sources) }
@@ -1490,14 +1534,24 @@ mod tests {
         let schema: Value = serde_json::from_str(include_str!("../config-schema.json")).expect("the schema is json");
         let properties = schema["properties"].as_object().expect("the schema has properties");
         let defaults = defaults_json();
+        let is_secret = |property: &Value| {
+            property.get("writeOnly").and_then(Value::as_bool) == Some(true)
+                || property.get("format").and_then(Value::as_str) == Some("password")
+        };
+        let non_secret_count = properties.values().filter(|property| !is_secret(property)).count();
         assert_eq!(
-            properties.len(),
+            non_secret_count,
             defaults.as_object().expect("defaults are an object").len(),
-            "every property has a default"
+            "every non-secret property has a default"
         );
         for (key, property) in properties {
-            assert_eq!(property.get("default"), defaults.get(key), "schema default of `{key}`");
+            if is_secret(property) {
+                assert!(property.get("default").is_none(), "secret property `{key}` must not carry a schema default");
+            } else {
+                assert_eq!(property.get("default"), defaults.get(key), "schema default of `{key}`");
+            }
         }
+        assert!(is_secret(&properties["thesportsdb_api_key"]));
         // The Rust side of the nested sections matches the same document.
         let settings = parse("{}");
         let lifecycle = settings.lifecycle();
@@ -1551,6 +1605,8 @@ mod tests {
         assert_eq!(settings.base_url(), DEFAULT_ESPN_BASE_URL);
         assert_eq!(settings.openligadb_base_url(), DEFAULT_OPENLIGADB_BASE_URL);
         assert_eq!(settings.jolpica_base_url(), DEFAULT_JOLPICA_BASE_URL);
+        assert_eq!(settings.thesportsdb_base_url(), DEFAULT_THESPORTSDB_BASE_URL);
+        assert_eq!(settings.thesportsdb_api_key(), DEFAULT_THESPORTSDB_API_KEY);
         assert!(settings.sources().is_empty());
         assert_eq!(settings.channel_group().mode, DEFAULT_CHANNEL_GROUP);
         assert_eq!(settings.fallback_streams(), FallbackStreams::BestOnly);
@@ -1702,6 +1758,16 @@ mod tests {
         assert_eq!(parse(r#"{"openligadb_base_url":"  "}"#).openligadb_base_url(), DEFAULT_OPENLIGADB_BASE_URL);
         assert_eq!(parse(r#"{"jolpica_base_url":" http://127.0.0.1:3/ "}"#).jolpica_base_url(), "http://127.0.0.1:3");
         assert_eq!(parse(r#"{"jolpica_base_url":"  "}"#).jolpica_base_url(), DEFAULT_JOLPICA_BASE_URL);
+        assert_eq!(
+            parse(r#"{"thesportsdb_base_url":" http://127.0.0.1:4/ "}"#).thesportsdb_base_url(),
+            "http://127.0.0.1:4"
+        );
+        assert_eq!(parse(r#"{"thesportsdb_base_url":"  "}"#).thesportsdb_base_url(), DEFAULT_THESPORTSDB_BASE_URL);
+        assert_eq!(parse(r#"{"thesportsdb_base_url":"///"}"#).thesportsdb_base_url(), DEFAULT_THESPORTSDB_BASE_URL);
+        assert_eq!(parse(r#"{"thesportsdb_api_key":" premium-key-99 "}"#).thesportsdb_api_key(), "premium-key-99");
+        assert_eq!(parse(r#"{"thesportsdb_api_key":"   "}"#).thesportsdb_api_key(), DEFAULT_THESPORTSDB_API_KEY);
+        assert_eq!(parse(r#"{"thesportsdb_api_key":""}"#).thesportsdb_api_key(), DEFAULT_THESPORTSDB_API_KEY);
+        assert_eq!(parse(r#"{"thesportsdb_api_key":null}"#).thesportsdb_api_key(), DEFAULT_THESPORTSDB_API_KEY);
     }
 
     #[test]
@@ -1928,8 +1994,9 @@ mod tests {
 
     #[test]
     fn a_mistyped_top_level_value_reads_its_default_instead_of_failing() {
+        mock::reset();
         let settings = parse(
-            r#"{"leagues":5,"days_ahead":"many","timezone":5,"espn_base_url":[1],"openligadb_base_url":[1],"jolpica_base_url":[1]}"#,
+            r#"{"leagues":5,"days_ahead":"many","timezone":5,"espn_base_url":[1],"openligadb_base_url":[1],"jolpica_base_url":[1],"thesportsdb_base_url":[1],"thesportsdb_api_key":987654321}"#,
         );
         assert!(settings.league_codes().is_empty());
         assert_eq!(settings.days_ahead(), DEFAULT_DAYS_AHEAD);
@@ -1937,6 +2004,12 @@ mod tests {
         assert_eq!(settings.base_url(), DEFAULT_ESPN_BASE_URL);
         assert_eq!(settings.openligadb_base_url(), DEFAULT_OPENLIGADB_BASE_URL);
         assert_eq!(settings.jolpica_base_url(), DEFAULT_JOLPICA_BASE_URL);
+        assert_eq!(settings.thesportsdb_base_url(), DEFAULT_THESPORTSDB_BASE_URL);
+        assert_eq!(settings.thesportsdb_api_key(), DEFAULT_THESPORTSDB_API_KEY);
+        assert!(
+            mock::logs().iter().all(|entry| !entry.message.contains("987654321")),
+            "a mistyped secret setting never logs its raw value"
+        );
         // A single string is a one-element league list.
         assert_eq!(parse(r#"{"leagues":"nfl"}"#).league_codes(), ["nfl"], "a bare string is a one-element list");
         assert_eq!(parse(r#"{"leagues":5}"#).league_codes(), Vec::<String>::new(), "a number is not a list");

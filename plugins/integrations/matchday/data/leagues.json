@@ -1114,6 +1114,30 @@
   "event_type": "team_vs_team"
  },
  {
+  "league_code": "super-league",
+  "provider": "thesportsdb",
+  "provider_league_id": "4415",
+  "provider_league_name": "English Rugby League Super League",
+  "display_name": "Super League",
+  "sport": "rugby",
+  "logo_url": "https://r2.thesportsdb.com/images/media/league/badge/gp2sfv1641835011.png",
+  "league_alias": "Super League",
+  "league_id": "super-league",
+  "event_type": "team_vs_team"
+ },
+ {
+  "league_code": "rfl-championship",
+  "provider": "thesportsdb",
+  "provider_league_id": "4589",
+  "provider_league_name": "English RFL Championship",
+  "display_name": "RFL Championship",
+  "sport": "rugby",
+  "logo_url": "https://r2.thesportsdb.com/images/media/league/badge/t5nqmu1765970321.png",
+  "league_alias": "RFL Championship",
+  "league_id": "rfl-championship",
+  "event_type": "team_vs_team"
+ },
+ {
   "league_code": "f1",
   "provider_league_id": "racing/f1",
   "display_name": "Formula 1",

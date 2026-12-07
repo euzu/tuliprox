@@ -255,6 +255,81 @@ fn rugby_names_the_sport_and_urc_hints_the_league() {
 }
 
 #[test]
+fn super_league_and_rfl_championship_detect_without_stealing_efl_championship() {
+    for (stream, expected_league, expected_team1, expected_team2) in [
+        (
+            "Betfred Super League: Wigan Warriors v St Helens",
+            Hint::One("super-league".to_string()),
+            "Wigan Warriors",
+            "St Helens",
+        ),
+        (
+            "Rugby League Super League: Catalans Dragons v Toulouse Olympique",
+            Hint::One("super-league".to_string()),
+            "Catalans Dragons",
+            "Toulouse Olympique",
+        ),
+        ("Super League | Leeds Rhinos vs Hull FC", Hint::One("super-league".to_string()), "Leeds Rhinos", "Hull FC"),
+        (
+            "Betfred Championship: Halifax Panthers v Barrow Raiders",
+            Hint::One("rfl-championship".to_string()),
+            "Halifax Panthers",
+            "Barrow Raiders",
+        ),
+        (
+            "RFL Championship: Featherstone Rovers v Bradford Bulls",
+            Hint::One("rfl-championship".to_string()),
+            "Featherstone Rovers",
+            "Bradford Bulls",
+        ),
+        (
+            "EFL Championship: Leeds United v Sunderland",
+            many(&["eng.2", "eng.3", "eng.4", "eng.fa"]),
+            "Leeds United",
+            "Sunderland",
+        ),
+        ("Championship: Leeds v Hull City", Hint::One("eng.2".to_string()), "Leeds", "Hull City"),
+    ] {
+        assert_eq!(detect_league_hint(stream, keywords()), Some(expected_league.clone()), "{stream}");
+        let classified = classify(stream);
+        assert_eq!(classified.league_hint, Some(expected_league), "{stream}");
+        assert_eq!(classified.team1.as_deref(), Some(expected_team1), "{stream}");
+        assert_eq!(classified.team2.as_deref(), Some(expected_team2), "{stream}");
+    }
+
+    for (stream, expected) in [
+        ("Super League: Wigan v Saints", Some("super-league")),
+        ("Super League - Wigan v Saints", Some("super-league")),
+        ("UK | Super League: Wigan v Saints", Some("super-league")),
+        ("UK: Super League - Wigan v Saints", Some("super-league")),
+        ("(Super League: Wigan v Saints)", Some("super-league")),
+        ("[Super League | Wigan v Saints]", Some("super-league")),
+        ("(SL) Wigan v Saints", Some("super-league")),
+        ("[SL] Wigan v Saints", Some("super-league")),
+        ("Swiss Super League: Young Boys vs Basel", Some("sui.1")),
+        ("Greek Super League: Olympiacos vs Panathinaikos", Some("gre.1")),
+        ("Super League Greece: Olympiacos v PAOK", None),
+        ("Chinese Super League: Shanghai Port v Shandong", None),
+        ("Indian Super League: Mohun Bagan v Goa", None),
+        ("Turkish Super League: Galatasaray v Fenerbahce", None),
+        ("Uzbekistan Super League: Pakhtakor v Nasaf", None),
+        ("Women's Super League: Arsenal vs Chelsea", None),
+        ("SL: Wigan v Saints", None),
+        ("SL | Wigan v Saints", None),
+        ("SL - Wigan v Saints", None),
+        ("SL| Rupavahini", None),
+        ("SL: Sri Lanka v India", None),
+        ("SL Benfica vs Sporting CP", None),
+    ] {
+        assert_eq!(
+            detect_league_hint(stream, keywords()),
+            expected.map(|code| Hint::One(code.to_string())),
+            "{stream}"
+        );
+    }
+}
+
+#[test]
 fn sport_hints_prefer_the_specific_vertical_and_the_specific_game() {
     for (text, expected) in [
         ("flofc: 2026 Catawba vs Tusculum - Men's", "Soccer"),

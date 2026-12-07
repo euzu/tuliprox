@@ -150,6 +150,10 @@
    ]
   ],
   [
+   "\\b(?:betfred|rfl)\\s+championship[:\\s|-]",
+   "rfl-championship"
+  ],
+  [
    "\\befl\\s+championship[:\\s-]",
    "eng.2"
   ],
@@ -379,6 +383,26 @@
   [
    "\\bnrl[:\\s-]",
    "nrl"
+  ],
+  [
+   "\\bswiss\\s+super\\s+league[:\\s|-]",
+   "sui.1"
+  ],
+  [
+   "\\bgreek\\s+super\\s+league[:\\s|-]",
+   "gre.1"
+  ],
+  [
+   "\\b(?:betfred|rugby\\s+league)\\s+super\\s+league[:\\s|-]",
+   "super-league"
+  ],
+  [
+   "(?:^|[|:\\-(\\[])\\s*super\\s+league\\s*[:|\\-]",
+   "super-league"
+  ],
+  [
+   "[\\(\\[]\\s*sl\\s*[\\)\\]]",
+   "super-league"
   ],
   [
    "\\bsuper\\s+rugby[:\\s-]",

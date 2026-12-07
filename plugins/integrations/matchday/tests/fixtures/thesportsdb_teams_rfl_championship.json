@@ -1,0 +1,64 @@
+{
+  "teams": [
+    {
+      "idTeam": "140438",
+      "strTeam": "Barrow Raiders",
+      "strTeamShort": "BAR",
+      "strBadge": "https://r2.thesportsdb.com/images/media/team/badge/o1kol71795726603.png"
+    },
+    {
+      "idTeam": "137535",
+      "strTeam": "Batley Bulldogs",
+      "strTeamShort": null,
+      "strBadge": "https://r2.thesportsdb.com/images/media/team/badge/ib6oar1575121106.png"
+    },
+    {
+      "idTeam": "154080",
+      "strTeam": "Birmingham Hurricanes ",
+      "strTeamShort": "HUR",
+      "strBadge": "https://r2.thesportsdb.com/images/media/team/badge/6hyywg1795726311.png"
+    },
+    {
+      "idTeam": "137536",
+      "strTeam": "Dewsbury Rams",
+      "strTeamShort": "",
+      "strBadge": "https://r2.thesportsdb.com/images/media/team/badge/t6ulst1765969275.png"
+    },
+    {
+      "idTeam": "140442",
+      "strTeam": "Doncaster RLFC",
+      "strTeamShort": "",
+      "strBadge": "https://r2.thesportsdb.com/images/media/team/badge/xwezg21765969656.png"
+    },
+    {
+      "idTeam": "137537",
+      "strTeam": "Featherstone Rovers",
+      "strTeamShort": "",
+      "strBadge": "https://r2.thesportsdb.com/images/media/team/badge/nz16ch1575121220.png"
+    },
+    {
+      "idTeam": "154079",
+      "strTeam": "Goole Vikings",
+      "strTeamShort": "GOO",
+      "strBadge": "https://r2.thesportsdb.com/images/media/team/badge/8aa6zh1765963790.png"
+    },
+    {
+      "idTeam": "137394",
+      "strTeam": "Halifax Panthers",
+      "strTeamShort": "",
+      "strBadge": "https://r2.thesportsdb.com/images/media/team/badge/ofgrqj1765969582.png"
+    },
+    {
+      "idTeam": "140441",
+      "strTeam": "Hunslet RLFC",
+      "strTeamShort": "",
+      "strBadge": "https://r2.thesportsdb.com/images/media/team/badge/85snhn1608130460.png"
+    },
+    {
+      "idTeam": "140443",
+      "strTeam": "Keighley Cougars",
+      "strTeamShort": "",
+      "strBadge": "https://r2.thesportsdb.com/images/media/team/badge/zic36x1608131248.png"
+    }
+  ]
+}
