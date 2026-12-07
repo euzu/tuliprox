@@ -2001,6 +2001,10 @@
 
 ## 🐛 Fixes
 
+- **Plugin failover groups keep their channel number.** A failover group whose members share a key set by a plugin or
+  by `@failover_group` now keeps the first non-zero channel number of its members. Before, every group reset the
+  number to 0, so the numbers Matchday assigns never reached the playlist. Automatic and manual groups still get their
+  numbers from the target numbering after sorting.
 - **Manual redirects now re-select cookies on every hop.** Manual redirect loops in core HTTP downloads, HLS manifest
   fetches, and HLS resource fetches previously kept the entry `Cookie` header unchanged on same-origin redirects and
   ignored `Set-Cookie` headers on redirect responses. Each request now maintains an origin-bound redirect cookie jar
