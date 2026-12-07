@@ -83,10 +83,7 @@ impl XtreamMappingOptions {
     /// stored fields are never rewritten, so the provider rating stays the fallback of a later update.
     #[must_use]
     pub fn replaced_rating(&self, effective_rating: Option<f32>) -> Option<f64> {
-        if !self.replace_rating {
-            return None;
-        }
-        effective_rating.filter(|rating| rating.is_finite() && *rating > 0.0).map(f64::from)
+        super::ratings::replaced_rating(self.replace_rating, effective_rating)
     }
 
     pub(super) fn is_trusted_web_ui_resource_path(resource_url: &str) -> bool {

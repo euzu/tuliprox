@@ -152,8 +152,7 @@ impl StreamProperties {
             .intern();
         let empty_str = "".intern();
         let zero_str = "0".intern();
-        let rating =
-            options.replaced_rating(video.effective_rating).unwrap_or_else(|| video.rating.unwrap_or_default());
+        let rating = video.listing_ratings(options.replace_rating).out_of_ten().unwrap_or_default();
 
         let info = if let Some(details) = video.details.as_ref() {
             XtreamVideoInfoData {

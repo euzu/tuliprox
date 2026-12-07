@@ -49,9 +49,10 @@ fn player_response(action: &str) -> Response {
         "get_live_categories" => json!([{"category_id": 1, "category_name": "Live"}]),
         "get_live_streams" => json!([{"category_id": 1, "stream_id": 10, "name": "Cinema", "epg_channel_id": CHANNEL}]),
         "get_vod_categories" => json!([{"category_id": 2, "category_name": "Movies"}]),
-        "get_vod_streams" => {
-            json!([{"category_id": 2, "stream_id": 20, "name": EDITION, "tmdb": MOVIE, "container_extension": "mp4"}])
-        }
+        "get_vod_streams" => json!([{
+            "category_id": 2, "stream_id": 20, "name": EDITION, "tmdb": MOVIE, "container_extension": "mp4",
+            "rating": "7.25"
+        }]),
         "get_vod_info" => json!({
             "movie_data": {"category_id": 2, "stream_id": 20, "name": EDITION, "container_extension": "mp4"},
             "info": {"name": EDITION, "tmdb_id": MOVIE.to_string(), "plot": "Only the provider knows this synopsis."}
@@ -229,6 +230,7 @@ async fn catalog_movie_metadata_xmltv_reads_each_viewers_guide_without_contactin
             );
             assert_eq!(row.title, [title], "{viewer} at {}", row.start);
             assert_eq!(row.desc.as_deref(), synopsis, "{viewer} at {}", row.start);
+            assert_eq!(row.score(), (viewer == "alice").then_some("7.25/10"), "{viewer} at {}", row.start);
             assert_eq!(row.archive, None, "{viewer} at {}", row.start);
         }
     }

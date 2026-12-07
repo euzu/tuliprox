@@ -30,6 +30,7 @@ mod header;
 mod item;
 mod kind;
 mod m3u;
+mod ratings;
 mod xtream;
 pub use fields::{FieldGet, FieldGetAccessor, FieldRef, FieldSet, FieldSetAccessor};
 pub use group::PlaylistGroup;

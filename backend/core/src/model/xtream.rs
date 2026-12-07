@@ -96,12 +96,7 @@ pub fn xtream_mapping_option_from_target_options(
         sampled_container_extensions: sampled_container_extensions(),
         default_container_extensions: default_container_extensions(app_config),
         // Read per request, so a config change applies to the next response.
-        replace_rating: app_config
-            .config
-            .load()
-            .metadata_update
-            .as_ref()
-            .is_some_and(|metadata_update| metadata_update.imdb.replace_rating),
+        replace_rating: app_config.config.load().replace_xtream_rating(),
     })
 }
 

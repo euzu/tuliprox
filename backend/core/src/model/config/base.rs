@@ -145,6 +145,10 @@ pub fn resolve_recording_directory(directory: &str, home_path: &str) -> String {
 }
 
 impl Config {
+    pub fn replace_xtream_rating(&self) -> bool {
+        self.metadata_update.as_ref().is_some_and(|update| update.imdb.replace_rating)
+    }
+
     pub fn recording(&self) -> Option<&RecordingConfig> {
         self.video.as_ref().and_then(|video| video.recording.as_ref())
     }

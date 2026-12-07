@@ -24,6 +24,7 @@ pub struct GuideMovieEdition {
     directors: Vec<String>,
     cast: Vec<String>,
     categories: MovieCategories,
+    star_rating: Option<(String, u8)>,
     poster: Option<XtreamArtwork>,
     backdrops: Vec<XtreamArtwork>,
     tmdb: u32,
@@ -67,7 +68,7 @@ fn credit_names(value: Option<&str>) -> Vec<String> {
 }
 
 impl GuideMovieEdition {
-    pub fn from_published(item: &XtreamPlaylistItem) -> Option<Self> {
+    pub fn from_published(item: &XtreamPlaylistItem, replace_rating: bool) -> Option<Self> {
         let StreamProperties::Video(video) = item.additional_properties.as_ref()? else { return None };
         let usable = |value: &Arc<str>| {
             let clean = sanitize_xmltv_text(value);
@@ -94,6 +95,7 @@ impl GuideMovieEdition {
             directors,
             cast,
             categories,
+            star_rating: video.listing_star_rating(replace_rating),
             poster: item.listing_icon(),
             backdrops: item.movie_backdrops(),
             tmdb: video.tmdb.filter(|id| *id > 0)?,
@@ -111,6 +113,10 @@ impl GuideMovieEdition {
     pub fn cast(&self) -> &[String] { &self.cast }
 
     pub fn categories(&self) -> impl Iterator<Item = &str> { self.categories.labels() }
+
+    pub fn star_rating(&self) -> Option<(&str, u8)> {
+        self.star_rating.as_ref().map(|(value, scale)| (value.as_str(), *scale))
+    }
 
     pub fn poster(&self) -> Option<&XtreamArtwork> { self.poster.as_ref() }
 

@@ -7,6 +7,7 @@ use std::sync::Arc;
 mod artwork;
 mod batches;
 mod categories;
+mod ratings;
 mod refresh;
 
 #[derive(Deserialize)]
@@ -32,8 +33,16 @@ struct Row {
     categories: Vec<Category>,
     icon: Option<Icon>,
     live: Option<()>,
+    #[serde(rename = "star-rating")]
+    star_rating: Option<StarRating>,
     #[serde(rename = "image", default)]
     images: Vec<Image>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StarRating {
+    value: String,
 }
 
 #[derive(Deserialize)]
@@ -60,6 +69,8 @@ struct Category {
 }
 
 impl Row {
+    fn score(&self) -> Option<&str> { self.star_rating.as_ref().map(|rating| rating.value.as_str()) }
+
     fn categories(&self) -> Vec<(&str, Option<&str>)> {
         self.categories.iter().map(|cat| (cat.text.as_str(), cat.lang.as_deref())).collect()
     }

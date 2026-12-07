@@ -540,6 +540,13 @@ the guide writes `Documentary` first, then `Film`. Other genres follow in catalo
 blanks or duplicates. Catalogue categories have no `lang`. To correct a genre, change it at the source or set a
 [playlist item override](playlist-overrides.md) and republish the catalogue. The EPG need not change.
 
+A film with a VOD listing score of `7.6` gets `<star-rating><value>7.6/10</value></star-rating>`. With
+[`metadata_update.imdb.replace_rating`](metadata-update.md#xtream-output) enabled, the guide uses the stored
+effective score when the listing does. Changing the setting takes effect on the next request; the EPG need not be
+republished. If the only usable score is a stored `rating_5based`, the guide keeps its scale (for example `3.75/5`).
+The guide skips Xtream's zero placeholders and values outside the scale. An unrated edition has no `<star-rating>`.
+The guide does not attribute the score to IMDb or use it as an age classification.
+
 The channel list is empty by default. It does not enable `vod_catchup`: a future airing can show its film title without a
 replay marker, and an existing provider `catchup-id` remains unchanged on a metadata-only channel. The option uses
 published data without fetching movie details. On a mixed target, M3U playlists link explicitly to `output=m3u`

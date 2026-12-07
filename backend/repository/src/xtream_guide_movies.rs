@@ -135,11 +135,12 @@ impl XtreamGuideMovies {
         if links.is_empty() {
             return;
         }
+        let replace_rating = !editorial.is_empty() && app.config.load().replace_xtream_rating();
         let lookup = XtreamUserItemLookup::new(app, playlists, target, user, &[XtreamCluster::Video]).await;
         let visible = lookup
             .visible_movies(links, |link, item| {
                 if editorial.contains(link) {
-                    if let Some(edition) = GuideMovieEdition::from_published(item) {
+                    if let Some(edition) = GuideMovieEdition::from_published(item, replace_rating) {
                         self.editions.insert(link.clone(), edition);
                     }
                 }
