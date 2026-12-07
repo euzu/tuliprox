@@ -1022,6 +1022,10 @@ fn refresh_thesportsdb_league_days(
                             rounds_to_fetch.insert((season.clone(), round));
                         }
                     }
+                    // A capped answer without a round to complete it from may miss games.
+                    if rounds_to_fetch.is_empty() {
+                        incomplete = true;
+                    }
                     for (season, round) in rounds_to_fetch {
                         match fetch_thesportsdb_round(thesportsdb, league, &season, round, window, days) {
                             RoundFetch::Ok(round_items) => merge_round_day_events(&mut day_events, &round_items, date),
@@ -1047,6 +1051,13 @@ fn refresh_thesportsdb_league_days(
                                 return;
                             }
                         }
+                    }
+                }
+                // Day and round answers of this run are recorded in fetch order,
+                // so the recorded copy is the latest observation of each game.
+                for event in &mut day_events {
+                    if let Some(latest) = days.observed.get(&(key.clone(), event.id.clone())) {
+                        event.clone_from(latest);
                     }
                 }
                 let ttl = if incomplete {
@@ -1097,16 +1108,28 @@ fn collect_thesportsdb_forward_rounds(
     thesportsdb: &thesportsdb::Provider,
     league: &str,
     window_events: &[Event],
+    stored_events: &[Event],
     window: RefreshWindow<'_>,
     days: &mut TheSportsDbDays,
     out: &mut TeamRefresh,
 ) -> Option<(Vec<Event>, bool)> {
     let mut extra_events: Vec<Event> = Vec::new();
     let mut round_failed = false;
+    let with_round = |event: &'_ Event| event.week.filter(|&week| week > 0);
     let highest = window_events
         .iter()
-        .filter_map(|event| event.week.filter(|&week| week > 0).map(|round| (round, event)))
-        .max_by(|(r1, e1), (r2, e2)| r1.cmp(r2).then_with(|| e1.start_unix.cmp(&e2.start_unix)));
+        .filter_map(|event| with_round(event).map(|round| (round, event)))
+        .max_by(|(r1, e1), (r2, e2)| r1.cmp(r2).then_with(|| e1.start_unix.cmp(&e2.start_unix)))
+        .or_else(|| {
+            // An empty window (a break week) gives no round; the stored schedule
+            // does: its last played round, else its first coming round.
+            let rounds = stored_events.iter().filter_map(|event| with_round(event).map(|round| (round, event)));
+            rounds
+                .clone()
+                .filter(|(_, event)| event.start_unix <= window.now)
+                .max_by_key(|(_, event)| event.start_unix)
+                .or_else(|| rounds.min_by_key(|(_, event)| event.start_unix))
+        });
     if let Some((start_round, event)) = highest {
         let season =
             days.event_seasons.get(&event.id).cloned().or_else(|| local_year_season(window.tz, event.start_unix));
@@ -1231,13 +1254,20 @@ fn refresh_thesportsdb_teams(
         if !seen_teams.insert((league_key.clone(), provider_id.clone())) {
             continue;
         }
-        let force_rebuild = days.updated_leagues.contains(&league_key);
+        // A day stored after the schedule (also in a run that stopped before
+        // its team pass) may hold a game the schedule lacks.
+        let force_rebuild = days.updated_leagues.contains(&league_key)
+            || cache::team_schedule_fetched_at(league, &provider_id).is_some_and(|built| {
+                latest_window_fetch(league, window.today, window.days_ahead).is_some_and(|day| day > built)
+            });
         if !force_rebuild && cache::is_team_schedule_fresh(league, &provider_id) {
             continue;
         }
+        let stored = cache::load_team_schedule_present(league, &provider_id).unwrap_or_default();
         if !league_schedules.contains_key(&league_key) {
             let window_events = league_events.get(league).map_or(&[][..], Vec::as_slice);
-            let Some(built) = collect_thesportsdb_forward_rounds(thesportsdb, league, window_events, window, days, out)
+            let Some(built) =
+                collect_thesportsdb_forward_rounds(thesportsdb, league, window_events, &stored, window, days, out)
             else {
                 return;
             };
@@ -1246,21 +1276,22 @@ fn refresh_thesportsdb_teams(
         let Some((events, round_failed)) = league_schedules.get(&league_key) else {
             continue;
         };
-        let plays = |event: &Event| event.home.id == provider_id || event.away.id == provider_id;
-        let mut team_events: Vec<Event> = events.iter().filter(|event| plays(event)).cloned().collect();
-        // A round fetched in this run to complete a capped day can hold games
-        // outside the collected window; its current copy counts too.
-        for ((observed_league, _), event) in &days.observed {
-            if *observed_league == league_key && plays(event) && !team_events.iter().any(|known| known.id == event.id) {
-                team_events.push(event.clone());
+        // The answers of this run replace older cached copies before the team
+        // filter, and add games outside the collected window (a round fetched
+        // to complete a capped day).
+        let mut current: BTreeMap<&str, &Event> = events.iter().map(|event| (event.id.as_str(), event)).collect();
+        for ((observed_league, id), event) in &days.observed {
+            if *observed_league == league_key {
+                current.insert(id.as_str(), event);
             }
         }
+        let plays = |event: &Event| event.home.id == provider_id || event.away.id == provider_id;
+        let mut team_events: Vec<Event> = current.into_values().filter(|event| plays(event)).cloned().collect();
         if *round_failed {
             // An incomplete refresh keeps the stored games that no answer of
             // this run returned. A game a current answer shows, even with other
             // teams, is decided by that answer; an older cached day copy
             // decides nothing. Only a complete refresh drops obsolete games.
-            let stored = cache::load_team_schedule_present(league, &provider_id).unwrap_or_default();
             for event in stored {
                 let observed = days.observed.contains_key(&(league_key.clone(), event.id.clone()));
                 if !observed && !team_events.iter().any(|known| known.id == event.id) {
@@ -1272,6 +1303,14 @@ fn refresh_thesportsdb_teams(
         let ttl = if *round_failed { cache::TTL_TODAY_SECS } else { cache::TTL_SCHEDULE_SECS };
         store_team_schedule_with_ttl(league, &provider_id, &team_events, ttl, failures, out);
     }
+}
+
+/// When the newest cached window day of `league` was fetched.
+fn latest_window_fetch(league: &str, today: chrono::NaiveDate, days_ahead: i64) -> Option<i64> {
+    fetch_offsets(days_ahead)
+        .filter_map(|offset| cache::day_key_offset(today, offset))
+        .filter_map(|day| cache::meta(league, day)?.fetched_at)
+        .max()
 }
 
 fn load_cached_window_events(league: &str, today: chrono::NaiveDate, days_ahead: i64) -> Vec<Event> {
@@ -3840,6 +3879,236 @@ mod tests {
 
         let sched = cache::load_team_schedule_present("super-league", "135222").expect("Wigan schedule cached");
         assert_eq!(sched.iter().map(|ev| ev.id.as_str()).collect::<Vec<_>>(), ["tsdb-2395956"]);
+    }
+
+    const TSDB_TEST_BASE: &str = "http://127.0.0.1:18983";
+
+    fn tsdb_respond(path: &str, body: &str) {
+        mock::http_respond(http::Method::Get, &format!("{TSDB_TEST_BASE}/123/{path}"), 200, body);
+    }
+
+    fn tsdb_respond_days(days: &[(&str, &str)]) {
+        for (day_str, body) in days {
+            tsdb_respond(&format!("eventsday.php?d={day_str}&l=4415"), body);
+        }
+    }
+
+    fn tsdb_events(events: &[serde_json::Value]) -> String { serde_json::json!({ "events": events }).to_string() }
+
+    fn tsdb_wigan_settings() -> Settings {
+        configured(&format!(
+            r#"{{
+                "leagues":["super-league"],
+                "days_ahead":1,
+                "team_schedule_days_ahead":30,
+                "timezone":"UTC",
+                "thesportsdb_base_url":"{TSDB_TEST_BASE}",
+                "teams":[{{"league":"super-league","team":"135222"}}]
+            }}"#
+        ))
+    }
+
+    fn tsdb_wigan_schedule() -> Vec<String> {
+        cache::load_team_schedule_present("super-league", "135222")
+            .expect("Wigan schedule cached")
+            .iter()
+            .map(|ev| ev.id.clone())
+            .collect()
+    }
+
+    const TSDB_WIGAN_TEAMS: (&str, &str) = (
+        "search_all_teams.php?l=English%20Rugby%20League%20Super%20League",
+        r#"{"teams":[{"idTeam":"135222","strTeam":"Wigan Warriors"}]}"#,
+    );
+
+    #[test]
+    fn thesportsdb_capped_day_without_round_is_stored_as_incomplete() {
+        mock::reset();
+        mock::set_now(time::rfc3339_unix("2026-07-05T12:00:00Z").unwrap());
+        let day4 = tsdb_events(&[
+            tsdb_event_json("2395953", "135216", "Leeds Rhinos", "135218", "St Helens", 0, "2026-07-04T13:00:00"),
+            tsdb_event_json("2395954", "135214", "Hull F.C.", "137398", "Bradford Bulls", 0, "2026-07-04T15:00:00"),
+            tsdb_event_json("2395955", "135219", "Wakefield", "135211", "Castleford Tigers", 0, "2026-07-04T17:00:00"),
+        ]);
+        tsdb_respond_days(&[
+            ("2026-07-03", r#"{"events":null}"#),
+            ("2026-07-04", day4.as_str()),
+            ("2026-07-05", r#"{"events":null}"#),
+            ("2026-07-06", r#"{"events":null}"#),
+            ("2026-07-07", r#"{"events":null}"#),
+        ]);
+        let settings = configured(&format!(
+            r#"{{"leagues":["super-league"],"days_ahead":1,"timezone":"UTC","thesportsdb_base_url":"{TSDB_TEST_BASE}"}}"#
+        ));
+        refresh(&settings).expect("refresh succeeds");
+        assert_eq!(cache::load("super-league", 20260704).expect("day cached").len(), 3);
+        assert!(
+            !mock::http_requests().iter().any(|req| req.url().contains("eventsround.php")),
+            "no round is known to complete the day from"
+        );
+        mock::advance(i64::from(cache::TTL_TODAY_SECS) + 1);
+        assert!(!cache::is_fresh("super-league", 20260704), "the capped day is retried soon");
+    }
+
+    #[test]
+    fn thesportsdb_day_stored_after_the_schedule_rebuilds_it_in_a_later_run() {
+        mock::reset();
+        let t0 = time::rfc3339_unix("2026-07-04T12:00:00Z").unwrap();
+        mock::set_now(t0);
+        let day4 = tsdb_events(&[tsdb_event_json(
+            "2395959",
+            "135222",
+            "Wigan Warriors",
+            "135218",
+            "St Helens",
+            17,
+            "2026-07-04T16:30:00",
+        )]);
+        let null = r#"{"events":null}"#;
+        tsdb_respond_days(&[
+            ("2026-07-02", null),
+            ("2026-07-03", null),
+            ("2026-07-04", day4.as_str()),
+            ("2026-07-05", null),
+            ("2026-07-06", null),
+        ]);
+        tsdb_respond(TSDB_WIGAN_TEAMS.0, TSDB_WIGAN_TEAMS.1);
+        tsdb_respond("eventsround.php?id=4415&r=17&s=2026", day4.as_str());
+        tsdb_respond("eventsround.php?id=4415&r=18&s=2026", null);
+        refresh(&tsdb_wigan_settings()).expect("first refresh succeeds");
+        assert_eq!(tsdb_wigan_schedule(), ["tsdb-2395959"]);
+
+        // A run that stopped before its team pass stored 2026-07-05 with a new
+        // Wigan game. The schedule and every window day are still fresh.
+        mock::advance(60);
+        let mut added = cache::load("super-league", 20260704).expect("day cached")[0].clone();
+        added.id = "tsdb-2395990".to_string();
+        added.start_unix += 86_400;
+        cache::store("super-league", 20260705, &[added], cache::TTL_TOMORROW_SECS).expect("day stored");
+        mock::advance(60);
+        assert!(cache::is_team_schedule_fresh("super-league", "135222"));
+        tsdb_respond("eventsround.php?id=4415&r=17&s=2026", day4.as_str());
+        tsdb_respond("eventsround.php?id=4415&r=18&s=2026", null);
+        refresh(&tsdb_wigan_settings()).expect("second refresh succeeds");
+        assert_eq!(tsdb_wigan_schedule(), ["tsdb-2395959", "tsdb-2395990"]);
+    }
+
+    #[test]
+    fn thesportsdb_empty_window_finds_rounds_from_the_stored_schedule() {
+        mock::reset();
+        mock::set_now(time::rfc3339_unix("2026-07-04T12:00:00Z").unwrap());
+        let r17 = tsdb_events(&[tsdb_event_json(
+            "2395959",
+            "135222",
+            "Wigan Warriors",
+            "135218",
+            "St Helens",
+            17,
+            "2026-07-04T16:30:00",
+        )]);
+        let r18 = tsdb_events(&[tsdb_event_json(
+            "2396001",
+            "135218",
+            "St Helens",
+            "135222",
+            "Wigan Warriors",
+            18,
+            "2026-07-15T15:00:00",
+        )]);
+        let null = r#"{"events":null}"#;
+        tsdb_respond_days(&[
+            ("2026-07-02", null),
+            ("2026-07-03", null),
+            ("2026-07-04", r17.as_str()),
+            ("2026-07-05", null),
+            ("2026-07-06", null),
+        ]);
+        tsdb_respond(TSDB_WIGAN_TEAMS.0, TSDB_WIGAN_TEAMS.1);
+        tsdb_respond("eventsround.php?id=4415&r=17&s=2026", r17.as_str());
+        tsdb_respond("eventsround.php?id=4415&r=18&s=2026", r18.as_str());
+        tsdb_respond("eventsround.php?id=4415&r=19&s=2026", null);
+        refresh(&tsdb_wigan_settings()).expect("first refresh succeeds");
+        assert_eq!(tsdb_wigan_schedule(), ["tsdb-2395959", "tsdb-2396001"]);
+
+        // A break week: the window of 2026-07-09 is empty and the schedule expired.
+        mock::set_now(time::rfc3339_unix("2026-07-09T12:00:00Z").unwrap());
+        tsdb_respond_days(&[
+            ("2026-07-07", null),
+            ("2026-07-08", null),
+            ("2026-07-09", null),
+            ("2026-07-10", null),
+            ("2026-07-11", null),
+        ]);
+        tsdb_respond(TSDB_WIGAN_TEAMS.0, TSDB_WIGAN_TEAMS.1);
+        tsdb_respond("eventsround.php?id=4415&r=17&s=2026", r17.as_str());
+        tsdb_respond("eventsround.php?id=4415&r=18&s=2026", r18.as_str());
+        tsdb_respond("eventsround.php?id=4415&r=19&s=2026", null);
+        refresh(&tsdb_wigan_settings()).expect("break week refresh succeeds");
+        assert_eq!(tsdb_wigan_schedule(), ["tsdb-2395959", "tsdb-2396001"]);
+    }
+
+    #[test]
+    fn thesportsdb_current_round_copy_replaces_a_cached_day_copy_before_the_team_filter() {
+        mock::reset();
+        let t0 = time::rfc3339_unix("2026-07-04T12:00:00Z").unwrap();
+        mock::set_now(t0);
+        let game_wigan =
+            tsdb_event_json("2395950", "135222", "Wigan Warriors", "135218", "St Helens", 17, "2026-07-03T18:00:00");
+        let game_leeds =
+            tsdb_event_json("2395950", "135216", "Leeds Rhinos", "135218", "St Helens", 17, "2026-07-03T18:00:00");
+        let day3 = tsdb_events(&[game_wigan]);
+        let day4_open = tsdb_events(&[tsdb_event_json(
+            "2395953",
+            "135214",
+            "Hull F.C.",
+            "137398",
+            "Bradford Bulls",
+            17,
+            "2026-07-04T13:00:00",
+        )]);
+        let day4_capped = tsdb_events(&[
+            tsdb_event_json("2395953", "135214", "Hull F.C.", "137398", "Bradford Bulls", 17, "2026-07-04T13:00:00"),
+            tsdb_event_json("2395954", "135219", "Wakefield", "135211", "Castleford Tigers", 17, "2026-07-04T15:00:00"),
+            tsdb_event_json("2395955", "135217", "Hull KR", "135213", "Warrington", 17, "2026-07-04T17:00:00"),
+        ]);
+        let day5 = tsdb_events(&[tsdb_event_json(
+            "2396001",
+            "135216",
+            "Leeds Rhinos",
+            "135219",
+            "Wakefield",
+            18,
+            "2026-07-05T15:00:00",
+        )]);
+        let r17_moved = tsdb_events(&[
+            game_leeds,
+            tsdb_event_json("2395953", "135214", "Hull F.C.", "137398", "Bradford Bulls", 17, "2026-07-04T13:00:00"),
+            tsdb_event_json("2395954", "135219", "Wakefield", "135211", "Castleford Tigers", 17, "2026-07-04T15:00:00"),
+            tsdb_event_json("2395955", "135217", "Hull KR", "135213", "Warrington", 17, "2026-07-04T17:00:00"),
+        ]);
+        let null = r#"{"events":null}"#;
+        tsdb_respond_days(&[
+            ("2026-07-02", null),
+            ("2026-07-03", day3.as_str()),
+            ("2026-07-04", day4_open.as_str()),
+            ("2026-07-05", day5.as_str()),
+            ("2026-07-06", null),
+        ]);
+        tsdb_respond(TSDB_WIGAN_TEAMS.0, TSDB_WIGAN_TEAMS.1);
+        tsdb_respond("eventsround.php?id=4415&r=18&s=2026", day5.as_str());
+        tsdb_respond("eventsround.php?id=4415&r=19&s=2026", null);
+        refresh(&tsdb_wigan_settings()).expect("first refresh succeeds");
+        assert_eq!(tsdb_wigan_schedule(), ["tsdb-2395950"]);
+
+        // Today is stale again and capped; its completion round names other teams for
+        // the 2026-07-03 game, whose cached day copy still names Wigan.
+        mock::advance(i64::from(cache::TTL_TODAY_SECS) + 1);
+        tsdb_respond_days(&[("2026-07-04", day4_capped.as_str())]);
+        tsdb_respond("eventsround.php?id=4415&r=17&s=2026", r17_moved.as_str());
+        tsdb_respond("eventsround.php?id=4415&r=18&s=2026", day5.as_str());
+        tsdb_respond("eventsround.php?id=4415&r=19&s=2026", null);
+        refresh(&tsdb_wigan_settings()).expect("second refresh succeeds");
+        assert_eq!(tsdb_wigan_schedule(), Vec::<String>::new());
     }
 
     #[test]
