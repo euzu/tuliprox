@@ -912,6 +912,8 @@ struct TheSportsDbDays {
     rounds: BTreeMap<(String, String, i64), Option<Vec<thesportsdb::parse::ParsedEvent>>>,
     /// Raw `strSeason` seen for each event id parsed in this run.
     event_seasons: BTreeMap<String, String>,
+    /// Ids of every event a day or round answer of this run returned.
+    observed_ids: BTreeSet<String>,
 }
 
 enum RoundFetch {
@@ -939,6 +941,7 @@ fn fetch_thesportsdb_round(
         match thesportsdb.round_with_meta(league, season, &round.to_string(), window.tz) {
             Ok(items) => {
                 for item in &items {
+                    days.observed_ids.insert(item.event.id.clone());
                     if let Some(item_season) = item.season.as_ref() {
                         days.event_seasons.insert(item.event.id.clone(), item_season.clone());
                     }
@@ -1003,6 +1006,7 @@ fn refresh_thesportsdb_league_days(
         match thesportsdb.day_with_meta(league, date, window.tz) {
             Ok(day_items) => {
                 for item in &day_items {
+                    days.observed_ids.insert(item.event.id.clone());
                     if let Some(item_season) = item.season.as_ref() {
                         days.event_seasons.insert(item.event.id.clone(), item_season.clone());
                     }
@@ -1247,12 +1251,13 @@ fn refresh_thesportsdb_teams(
             .cloned()
             .collect();
         if *round_failed {
-            // An incomplete refresh keeps the stored games that are absent from
-            // the refreshed league data; a game the refresh knows, even with
-            // other teams, is confirmed. Only a complete refresh drops obsolete games.
+            // An incomplete refresh keeps the stored games that no answer of
+            // this run returned. A game a current answer shows, even with other
+            // teams, is confirmed; an older cached day copy confirms nothing.
+            // Only a complete refresh drops obsolete games.
             let stored = cache::load_team_schedule_present(league, &provider_id).unwrap_or_default();
             for event in stored {
-                if !events.iter().any(|known| known.id == event.id) {
+                if !days.observed_ids.contains(&event.id) && !team_events.iter().any(|known| known.id == event.id) {
                     team_events.push(event);
                 }
             }
@@ -3680,6 +3685,80 @@ mod tests {
         mock::http_fail(http::Method::Get, &round_url(18), "connection reset");
         refresh(&settings).expect("third refresh succeeds");
         assert_eq!(schedule_ids(), ["tsdb-2396001"]);
+    }
+
+    #[test]
+    fn thesportsdb_stale_day_copy_does_not_drop_a_stored_team_game() {
+        const TSDB_BASE: &str = "http://127.0.0.1:18983";
+        const TEAMS_URL: &str =
+            "http://127.0.0.1:18983/123/search_all_teams.php?l=English%20Rugby%20League%20Super%20League";
+        const TEAMS: &str = r#"{"teams":[{"idTeam":"135222","strTeam":"Wigan Warriors"}]}"#;
+
+        // The day answer of 2026-07-03 still names the old participants; the round
+        // answer of the same run names Wigan, so the stored schedule holds the game.
+        let day3 = serde_json::json!({"events": [
+            tsdb_event_json("2395950", "135216", "Leeds Rhinos", "135218", "St Helens", 17, "2026-07-03T18:00:00")
+        ]})
+        .to_string();
+        let r17 = serde_json::json!({"events": [
+            tsdb_event_json("2395950", "135222", "Wigan Warriors", "135218", "St Helens", 17, "2026-07-03T18:00:00")
+        ]})
+        .to_string();
+        let round_url = |round: u32| format!("{TSDB_BASE}/123/eventsround.php?id=4415&r={round}&s=2026");
+        let respond_days = || {
+            for (day_str, body) in [
+                ("2026-07-02", r#"{"events":null}"#),
+                ("2026-07-03", day3.as_str()),
+                ("2026-07-04", r#"{"events":null}"#),
+                ("2026-07-05", r#"{"events":null}"#),
+                ("2026-07-06", r#"{"events":null}"#),
+            ] {
+                mock::http_respond(
+                    http::Method::Get,
+                    &format!("{TSDB_BASE}/123/eventsday.php?d={day_str}&l=4415"),
+                    200,
+                    body,
+                );
+            }
+        };
+        let settings = configured(&format!(
+            r#"{{
+                "leagues":["super-league"],
+                "days_ahead":1,
+                "team_schedule_days_ahead":30,
+                "timezone":"UTC",
+                "thesportsdb_base_url":"{TSDB_BASE}",
+                "teams":[{{"league":"super-league","team":"135222"}}]
+            }}"#
+        ));
+        let schedule_ids = || {
+            cache::load_team_schedule_present("super-league", "135222")
+                .expect("Wigan schedule cached")
+                .iter()
+                .map(|ev| ev.id.clone())
+                .collect::<Vec<_>>()
+        };
+
+        mock::reset();
+        mock::set_now(time::rfc3339_unix("2026-07-04T12:00:00Z").unwrap());
+        respond_days();
+        mock::http_respond(http::Method::Get, TEAMS_URL, 200, TEAMS);
+        mock::http_respond(http::Method::Get, &round_url(17), 200, r17.as_str());
+        mock::http_respond(http::Method::Get, &round_url(18), 200, r#"{"events":null}"#);
+        refresh(&settings).expect("first refresh succeeds");
+        assert_eq!(schedule_ids(), ["tsdb-2395950"]);
+
+        // An hour later today is stale again, which forces a rebuild, while the cached
+        // 2026-07-03 day still holds the old copy. The round request fails.
+        let day3_requests = || mock::http_requests().iter().filter(|req| req.url().contains("d=2026-07-03")).count();
+        let day3_before = day3_requests();
+        mock::advance(3600);
+        respond_days();
+        mock::http_respond(http::Method::Get, TEAMS_URL, 200, TEAMS);
+        mock::http_fail(http::Method::Get, &round_url(17), "connection reset");
+        refresh(&settings).expect("second refresh succeeds");
+        assert_eq!(day3_requests(), day3_before, "the 2026-07-03 day stays cached");
+        assert_eq!(schedule_ids(), ["tsdb-2395950"]);
     }
 
     #[test]
