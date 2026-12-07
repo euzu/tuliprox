@@ -210,15 +210,16 @@ pub fn CategoryOrderEditor(props: &CategoryOrderEditorProps) -> Html {
             }
         });
 
+        let cluster_name = translate.t(match cluster {
+            XtreamCluster::Live => "LABEL.LIVE",
+            XtreamCluster::Video => "LABEL.MOVIE",
+            XtreamCluster::Series => "LABEL.SERIES",
+        });
         html! {
             <Card>
-                <CollapsePanel expanded={false} title_content={html! {
+                <CollapsePanel expanded={false} label={Some(cluster_name.clone())} title_content={html! {
                     <div class="tp__api-user-category-order__header">
-                        <strong>{ translate.t(match cluster {
-                            XtreamCluster::Live => "LABEL.LIVE",
-                            XtreamCluster::Video => "LABEL.MOVIE",
-                            XtreamCluster::Series => "LABEL.SERIES",
-                        }) }</strong>
+                        <strong>{ cluster_name }</strong>
                         <RadioButtonGroup
                             multi_select={false}
                             none_allowed={false}

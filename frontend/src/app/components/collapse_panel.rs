@@ -9,6 +9,10 @@ pub struct CollapsePanelProps {
     pub title: String,
     #[prop_or_default]
     pub title_content: Option<Html>,
+    /// Accessible name of the panel for the toggle; defaults to `title`. Set it when the title is
+    /// given as `title_content`.
+    #[prop_or_default]
+    pub label: Option<String>,
     pub children: Children,
     #[prop_or_default]
     pub class: String,
@@ -38,6 +42,10 @@ pub fn CollapsePanel(props: &CollapsePanelProps) -> Html {
             on_state_change.emit(new_state);
         })
     };
+    let toggle_label = match props.label.as_deref().or(Some(props.title.as_str()).filter(|title| !title.is_empty())) {
+        Some(name) => format!("{name}: {}", translate.t("LABEL.EXPAND_COLLAPSE")),
+        None => translate.t("LABEL.EXPAND_COLLAPSE"),
+    };
     // The header can hold its own controls, so only the chevron is the keyboard toggle; a click on
     // the chevron reaches the header handler.
     let on_chevron_key = {
@@ -57,7 +65,7 @@ pub fn CollapsePanel(props: &CollapsePanelProps) -> Html {
                     { props.title_content.clone().unwrap_or_else(|| html! { &props.title }) }
                 </span>
                 <span class="tp__collapse-panel__chevron" role="button" tabindex="0"
-                    aria-expanded={(*expanded).to_string()} aria-label={translate.t("LABEL.EXPAND_COLLAPSE")}
+                    aria-expanded={(*expanded).to_string()} aria-label={toggle_label}
                     onkeydown={on_chevron_key}>
                     <AppIcon name="ChevronDown"/>
                 </span>
