@@ -1,4 +1,4 @@
-FROM alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS tz-prep
+FROM alpine:3.25.0@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc AS tz-prep
 
 ARG TZ=UTC
 ENV TZ=${TZ}
@@ -15,7 +15,7 @@ RUN apk add --no-cache tzdata \
 FROM mwader/static-ffmpeg:9.1@sha256:dd09509d8c2152bfa601c8c20e3dd166bde906d37951b9f7e8bbd922267f5ac9 AS ffmpeg-static
 
 # Binary selector stage
-FROM alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS binary-selector
+FROM alpine:3.25.0@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc AS binary-selector
 
 ARG TARGETARCH
 
@@ -59,7 +59,7 @@ COPY ./plugins ./plugins
 CMD ["/app/tuliprox", "-s", "-p", "/app/config"]
 
 # Alpine Final container
-FROM alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS alpine-final
+FROM alpine:3.25.0@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc AS alpine-final
 
 ARG TZ=UTC
 ENV TZ=${TZ}
