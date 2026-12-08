@@ -5229,6 +5229,7 @@ dependencies = [
  "tuliprox-dvr",
  "tuliprox-hls",
  "tuliprox-iptv",
+ "tuliprox-jobs",
  "tuliprox-library",
  "tuliprox-media-server",
  "tuliprox-messaging",
@@ -5472,6 +5473,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "tuliprox-jobs"
+version = "3.3.226"
+dependencies = [
+ "fastrand 2.5.0",
+ "log",
+ "serde",
+ "serde_json",
+ "shared",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
 name = "tuliprox-library"
 version = "3.3.226"
 dependencies = [
@@ -5646,6 +5661,7 @@ dependencies = [
  "notify",
  "regex",
  "reqwest",
+ "rmp-serde",
  "semver",
  "serde",
  "serde-saphyr",

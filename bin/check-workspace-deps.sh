@@ -58,6 +58,7 @@ normal tuliprox -> tuliprox-session
 normal tuliprox -> tuliprox-dvr
 normal tuliprox -> tuliprox-hls
 normal tuliprox -> tuliprox-processing
+normal tuliprox -> tuliprox-jobs
 normal tuliprox -> tuliprox-plugins
 normal tuliprox-plugins -> shared
 normal tuliprox-plugins -> tuliprox-core
@@ -85,6 +86,7 @@ normal tuliprox-metadata -> tuliprox-plugins
 # Playlist curation owns the source-neutral matching/projection kernel and
 # translates its concrete Trakt edge into that trusted representation.
 normal tuliprox-curation -> shared
+normal tuliprox-jobs -> shared
 normal tuliprox-curation -> tuliprox-core
 # Shared Rhai runtime. Holds no domain types, so any host crate can depend on it.
 normal tuliprox-core -> tuliprox-scripting

@@ -40,6 +40,11 @@ fn is_enabled(id: EventId, cfg: &MessagingConfig) -> bool { cfg.subscription().m
 /// The outbox persists these strings, so a channel added in a later release
 /// no longer makes an older build reject the whole outbox file.
 pub fn configured_channels(app_config: &Arc<AppConfig>, id: EventId) -> Vec<String> {
+    configured_channels_for_severity(app_config, id, severity_of(id))
+}
+
+/// The channels currently configured for `id` at `severity`, by stable channel id.
+pub fn configured_channels_for_severity(app_config: &Arc<AppConfig>, id: EventId, severity: Severity) -> Vec<String> {
     let cfg = app_config.config.load();
     let Some(messaging) = cfg.messaging.as_ref() else {
         return Vec::new();
@@ -49,7 +54,7 @@ pub fn configured_channels(app_config: &Arc<AppConfig>, id: EventId) -> Vec<Stri
     }
     channels::channels(app_config, messaging)
         .into_iter()
-        .filter(|channel| channel.wants(id, severity_of(id)))
+        .filter(|channel| channel.wants(id, severity))
         .map(|channel| channel.id().to_string())
         .collect()
 }

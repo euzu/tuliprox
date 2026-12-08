@@ -4,6 +4,30 @@
 
 ## ⚠️ Breaking Changes
 
+- **Playlist updates, library scans, GeoIP and IMDb downloads and plugin tasks now run on a job queue.** See
+  [Background Job Queue](docs/src/configuration/jobs.md). What clients see changes in these places:
+  - `POST /api/v1/playlist/update` queues up to 16 updates instead of one. A request for the same work as an update
+    that is still waiting is merged into it and gets that update's run id. A refused request answers `409` (queue
+    full) or the new `429` (the caller's `per_source_limit` is used up), with a `JobRejectedDto` body (`error`,
+    `reason`, `queued`, `queue_size`, `retry_after_secs`) and a `Retry-After` header. Clients that only read `error`
+    keep working.
+  - `POST /api/v1/library/scan` no longer answers `400` while a scan runs: the request is queued, or merged into a
+    waiting scan, and the `202` body carries the `job_id`.
+  - A request to the IMDb ratings or GeoIP update endpoint while that download runs joins the running download and
+    answers when it finished, instead of answering `409` or starting a second download. `409` now means the queue is
+    full, or the queued request was cancelled or expired before it ran.
+  - `POST /api/v1/plugins/{id}/tasks/{task}/run` waits for a run of the same task that is already going, then runs
+    ahead of waiting scheduled fires, instead of answering `409`.
+  - The plugin call `request-playlist-update` answers `busy` only when the queue is full.
+  - A scheduled update that names a target which no longer exists now fails. Before, it fell back to the forced
+    targets, or to every target without `-t`.
+  - The failover-group apply endpoint and the media-server refresh endpoint answer a refused request with the same
+    `JobRejectedDto` body and `Retry-After` header as `POST /api/v1/playlist/update`.
+  - Plugins subscribed to `job.changed` receive the event without `source.id`, `requested_by` ids and `result`.
+- **Plugins built with this SDK need this tuliprox version.** The SDK's generated world now imports the new
+  `host-v1-3` interface, so a plugin built against it does not load on an older server. Plugins built with an older
+  SDK keep loading unchanged.
+
 - **Downgrading requires refreshing or restoring the EPG.** Older versions cannot read any EPG rows written by this
   version, even if `options.epg_output.vod_catchup` was never enabled. When downgrading, remove `vod_catchup` if
   configured and restore the pre-upgrade guides or refresh targets with the older binary. See
@@ -276,6 +300,85 @@
   that leaves an enabled private rule; existing private rules produce no new recordings). Existing private recordings
   remain readable, cancellable and deletable by their owner; existing private rules can still be disabled, switched to
   shared or deleted.
+
+- **Background job queue.** Long-running work runs as jobs in named lanes, each with its own queue size, parallel
+  limit, history and metrics: `playlist_update`, `library_scan`, `geoip_update`, `imdb_ratings_update` and
+  `plugin_task`. Every source of that work goes through it: the Web UI and REST API, MCP, media-server refreshes,
+  failover, plugins, schedules, startup and metadata-triggered updates. See
+  [Background Job Queue](docs/src/configuration/jobs.md).
+  - **Parallel playlist updates.** With `process_parallel: true`, `jobs.playlist_update.max_parallel` (default 1)
+    runs updates of unrelated targets at the same time; `process_parallel` stays the one switch for update
+    concurrency, so while it is off updates run one at a time (with a warning when `max_parallel` is above 1). Each
+    run takes its `sequential_group`, input and target commit locks process-wide in a fixed order, so concurrent
+    runs never refresh the same input, overlap inputs of one `sequential_group` or publish the same target at once,
+    however they were started. The queue knows the same resources (targets, the inputs they read, those inputs'
+    sequential groups, defined once in the processing crate) and does not start a job that would only wait on one;
+    a waiting job is never overtaken by a later one of the same priority needing the same resource. A higher-priority
+    job, or one an operator promotes, may start first.
+    An update of every target runs alone.
+  - **Reservations follow the sources a job runs against.** The queue resolves a job's targets and resources each
+    time it considers starting it, and the run reads exactly that sources snapshot. A scheduled update whose named
+    target is gone fails instead of updating every target; an update queued with ids is resolved again by name
+    after a reload or a restart with persisted jobs, and fails when it pinned an input action, a contents
+    replacement or a scope. A cancelled update also stops while it is still setting up.
+  - **Merged requests stay with every requester.** `requested_by` lists each source whose request a job answers; a
+    plugin can follow such a job with `job-status`, but not cancel it while others wait on it.
+  - **Updates share EPG downloads.** Runs that read the same EPG source (same source type, URL, request method,
+    effective headers and ICS `max_download_bytes` limit) download it once when they reach the download within two
+    minutes after a download completes, parallel or one after the other, instead of once per run. Inputs that name
+    the same fixed `persist` path overwrite each other's stored playlist and EPG files; loading the sources now warns
+    about them.
+  - **`sequential_group` holds without `process_parallel` too.** Inputs sharing a group never refresh at the same
+    time across concurrent updates either; a fully sequential update never contends for it.
+  - **Queue behaviour.** Waiting jobs start by priority: people first (Web UI/API, MCP, media server, failover), then
+    plugins, then schedules, startup and metadata triggers. **Move to front** reorders by hand. An identical waiting
+    request is merged instead of queued twice. Waiting jobs can be cancelled, expire after `pending_ttl_secs`, and
+    are limited per source (`per_source_limit`). They can survive a restart with `persist_pending`. A persisted
+    playlist update whose sources changed meanwhile is re-resolved by target name. An update that pins an input
+    action, a contents replacement, or a scope fails instead.
+  - **Cancelling running jobs.** A running playlist update stops the way the update deadline stops it: work still
+    preparing is abandoned, targets already being written finish. A running plugin task's call is dropped. Library
+    scans and GeoIP and IMDb downloads cannot be stopped midway; a waiting one can.
+  - **Metrics and history.** Per lane: accepted, merged, rejected, expired and cancelled requests; current and peak
+    queue length; success rate; average, 95th percentile and maximum wait and run time; the last success per target
+    and input; and the last `history_size` (default 30) finished jobs, with what each produced.
+  - **REST API.** `GET /api/v1/jobs`, `/jobs/metrics`, `/jobs/{lane}` and `/jobs/{lane}/{id}`;
+    `DELETE /jobs/{lane}/{id}` cancels; `POST /jobs/{lane}/{id}/promote` moves a waiting job to the front. Each lane
+    takes the permission of its feature (`playlist.*`, `library.*`, `system.*`).
+  - **Events.** Every change publishes `job.changed`, on the websocket to sessions that may read the lane and to
+    plugins that subscribe.
+  - **Web UI.** A **Jobs** page with the queue of every lane you may read, one metrics tile per lane on the
+    Stats view, **Config → Jobs** to edit every lane, and messages that say when a request was refused and when to
+    retry.
+  - **Plugins queue jobs (`host-v1-3`).** `enqueue-job(lane, args)`, `job-status(lane, id)` and `cancel-job(lane, id)`
+    let a plugin queue playlist updates (`playlist_write`), library scans and GeoIP and IMDb downloads (the new
+    `system_jobs` capability) and runs of its own tasks, and follow or cancel the jobs it queued. A plugin may hold at
+    most `per_plugin_limit` waiting jobs per lane (default 4). The SDK wraps the calls in a `jobs` module with mock-host support. See
+    [Queueing jobs](docs/src/plugins/host-api.md#queueing-jobs-host-v1-3).
+  - **Plugin tasks as jobs.** Scheduled fires, "run now" and plugin-requested runs share the `plugin_task` lane:
+    different tasks run side by side (default 4), one task never twice at once, and the task's manifest
+    `concurrency` still decides what a fire while it waits or runs does.
+  - **MCP job tools.** `list_jobs` and `get_job` read the queues; `cancel_job` and `promote_job` (write tools, hidden
+    under `mcp.read_only`) cancel or reorder a job.
+  - Waiting playlist updates recompute which targets and inputs they touch when the sources are reloaded, so a reload
+    while a job waits cannot leave it guarding the wrong targets.
+  - **Retries, a run-time limit and a kept history.** Every lane takes `retry_attempts` and `retry_backoff_secs`
+    (a failed job goes back in the queue under the same id and waits twice as long each time, up to an hour; off
+    by default), `max_run_secs` (a job that runs past it is flagged `timed_out` and stopped where it can be; off by
+    default) and `persist_history` (finished jobs are kept in `<storage_dir>/jobs/<lane>.history.json` and loaded at
+    startup; on by default). A failed, partial, expired or cancelled job can be queued again with
+    `POST /jobs/{lane}/{id}/retry` or the **Retry** button, until the server restarts; `DELETE /jobs/{lane}/history`
+    clears a lane's finished jobs.
+  - **`job.alert` notifications.** A job that ran past `max_run_secs`, waited past the new `wait_alert_secs`, or
+    failed its last retry raises `job.alert` on the existing event bus: subscribe to it in `messaging.notify_on`, a
+    channel's `routing.notify_on`, or a plugin's manifest like any other event. An ordinary failure without retries,
+    timeouts or wait delays is still reported only by the feature that ran it; a channel subscribed to both a feature
+    failure event and `job.alert` receives both when a job also hits one of those alert conditions (such as failing
+    its last retry).
+  - **A tidier Jobs page.** One read of every lane, a summary of what is running, waiting and failed in the last
+    24 hours, lane tabs with the count of running and queued jobs, and a **Failed only** toggle. Lanes with work come first and idle ones shrink to a
+    header and their history. Failures are marked in the history, and a job being retried shows its attempt, when
+    the next one starts and why the last failed. The playlist update page no longer shows a queue.
 
 - **Failover groups: manual mode, member selectors and shared groups (#1021).** `failover_groups.mode: manual` (global
   or per target) switches automatic grouping off, so only groups from the failover files and DSL/plugin-forced groups
@@ -2029,6 +2132,27 @@
 
 ## 🐛 Fixes
 
+- Plugin key-value stores write each value as one MessagePack binary instead of an array with one number per byte.
+  Reading and writing large plugin state (Matchday's inventory and match reports) took about a quarter of the CPU
+  time of a playlist update with Matchday; it is now a plain copy. Stores written before still read.
+- **Matchday no longer holds up the playlist update.** A plugin can now run `playlist.loaded` in the background with
+  `resources.playlist_loaded: background` in its manifest: the update streams the matched items into a spool file and
+  goes on, without loading a disk-backed playlist into memory; the plugin's changes are ignored, and at most one pass
+  per plugin and input runs, with the newest load waiting.
+  Matchday uses it, so its inventory and stream matching (about two minutes for a large provider) no longer delay the
+  update. When a pass changes the matches, Matchday queues one more update that builds from the stored playlists:
+  the new `host-v1-3` `playlist_update` argument `stored_inputs: true` (SDK `jobs::queue_stored_playlist_update`)
+  skips every provider download, whatever the input's `cache_duration`.
+
+- **Less memory and CPU for large playlist updates.** The Xtream and Stalker EPG JSON parsers read through a buffer
+  instead of one call per byte, the Xtream parser moves each cluster's channels instead of copying them, sorting
+  reorders channels in place, and the string interner gives its table memory back after an update.
+
+- **Matchday accepts UTC offsets as timezone and warns about a bad one only once.** `timezone` now also takes
+  whole-hour offsets such as `UTC+1`, `GMT-5` or `+02:00` (fixed, without daylight saving time) besides IANA names
+  like `Europe/Berlin`. A value that is neither is logged once per plugin call instead of for every event, and the
+  message names both accepted forms.
+
 - **Drag and drop reordering behaves the same in every list.** The category order of the user bouquet editor, the
   table column settings, the playlist explorer group order and the failover group member table share one
   implementation: the grabbed row follows the
@@ -3161,6 +3285,17 @@
   episodes are unchanged: their properties carry no provider URL at that layer.
 
 ## ⚙️ New Settings
+
+- **config.yml (`jobs`)**: one block per lane - `playlist_update`, `library_scan`, `geoip_update`,
+  `imdb_ratings_update`, `plugin_task` - each with `queue_size` (default 16, 1-1024), `history_size` (default 30,
+  0-1000), `max_parallel` (default 1, `plugin_task` 4, 1-16; for `playlist_update` only with `process_parallel: true`),
+  `pending_ttl_secs` (default 0 = never expire),
+  `per_source_limit` (default 0 = no limit), `per_plugin_limit` (default 4, 0 = no plugin-specific limit) and
+  `persist_pending` (default `false`). Changes apply without a
+  restart. Editable in the Web UI under **Config → Jobs**. See
+  [Background Job Queue](docs/src/configuration/jobs.md).
+- **Plugin manifest `capabilities.system_jobs`**: lets a plugin queue library scans and GeoIP and IMDb downloads
+  through `host-v1-3::enqueue-job`. Shown to the admin at approval.
 
 - **config.yml / source.yml (`failover_groups.mode`)**: `automatic` (default) or `manual`; the target option overrides
   the global value.

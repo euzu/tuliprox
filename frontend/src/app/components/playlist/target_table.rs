@@ -1,12 +1,13 @@
 use crate::{
     app::{
         components::{
-            convert_bool_to_chip_style, make_translated_header_callback, menu_item::MenuItem, popup_menu::PopupMenu,
-            AppIcon, Chip, FilterView, PlaylistMappings, PlaylistProcessing, RevealContent, Table, TableDefinition,
-            TargetOptions, TargetOutput, TargetRename, TargetSort, TargetWatch, ToggleSwitch,
+            convert_bool_to_chip_style, job_rejected_message, make_translated_header_callback, menu_item::MenuItem,
+            popup_menu::PopupMenu, AppIcon, Chip, FilterView, PlaylistMappings, PlaylistProcessing, RevealContent,
+            Table, TableDefinition, TargetOptions, TargetOutput, TargetRename, TargetSort, TargetWatch, ToggleSwitch,
         },
         ConfigContext,
     },
+    error::Error,
     hooks::use_service_context,
     html_if,
     i18n::use_translation,
@@ -184,10 +185,17 @@ pub fn TargetTable(props: &TargetTableProps) -> Html {
                         let dto_name = selected_dto.as_ref().map_or_else(String::new, |d| d.name.clone());
                         spawn_local(async move {
                             let targets = vec![dto_name.as_str()];
-                            if services_ctx.playlist.update_targets(&targets).await {
-                                services_ctx.toastr.success(translate.t("MESSAGES.PLAYLIST_UPDATE.SUCCESS"));
-                            } else {
-                                services_ctx.toastr.error(translate.t("MESSAGES.PLAYLIST_UPDATE.FAIL"));
+                            match services_ctx.playlist.update_targets(&targets).await {
+                                Ok(_) => services_ctx.toastr.success(translate.t("MESSAGES.PLAYLIST_UPDATE.SUCCESS")),
+                                Err(Error::JobRejected(rejected)) => {
+                                    services_ctx
+                                        .toastr
+                                        .warning(job_rejected_message(|key| translate.t(key), &rejected));
+                                }
+                                Err(Error::Conflict(_)) => {
+                                    services_ctx.toastr.warning(translate.t("MESSAGES.PLAYLIST_UPDATE.BULK_BUSY"));
+                                }
+                                Err(_) => services_ctx.toastr.error(translate.t("MESSAGES.PLAYLIST_UPDATE.FAIL")),
                             }
                         });
                     }

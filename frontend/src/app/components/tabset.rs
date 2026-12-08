@@ -11,6 +11,8 @@ pub struct TabItem {
     pub children: Html,
     pub active_class: Option<String>,
     pub inactive_class: Option<String>,
+    /// Optional count shown after the title on wide screens.
+    pub badge: Option<String>,
 }
 
 #[derive(Properties, Clone, PartialEq)]
@@ -99,6 +101,7 @@ pub fn TabSet(props: &TabSetProps) -> Html {
                         name={tab_id.clone()}
                         title={tab.title.clone()}
                         icon={tab.icon.clone()}
+                        badge={tab.badge.clone()}
                         class={if is_active { "tp__tab-set__tab-desktop active" } else { "tp__tab-set__tab-desktop" }}
                         onclick={
                             let click_handler = click_handler.clone();

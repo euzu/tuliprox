@@ -292,6 +292,7 @@ pub fn ApiUserPlaylist() -> Html {
             children: filter_tab,
             active_class: None,
             inactive_class: None,
+            badge: None,
         },
         TabItem {
             id: TAB_ORDER.to_string(),
@@ -300,6 +301,7 @@ pub fn ApiUserPlaylist() -> Html {
             children: order_tab,
             active_class: None,
             inactive_class: None,
+            badge: None,
         },
     ]);
 

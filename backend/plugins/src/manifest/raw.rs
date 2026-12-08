@@ -177,4 +177,5 @@ pub(super) struct RawResources {
     pub resolve_ms: Option<u64>,
     pub max_instances: Option<u16>,
     pub fail_mode: Option<String>,
+    pub playlist_loaded: Option<String>,
 }

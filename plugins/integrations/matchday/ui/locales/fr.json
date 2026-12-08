@@ -123,7 +123,7 @@
   "settings.cache_logos.title": "Mettre les logos en cache",
   "settings.cache_logos.description": "Récupérer chaque logo produit via le cache d'images de l'hôte et publier l'URL servie localement. Un échec conserve l'URL d'origine.",
   "settings.timezone.title": "Fuseau horaire",
-  "settings.timezone.description": "Nom de fuseau IANA (par exemple Europe/Berlin) qui décide du jour calendaire d'un événement.",
+  "settings.timezone.description": "Nom de fuseau IANA (par exemple Europe/Berlin) ou décalage en heures entières comme UTC+1, qui décide du jour calendaire d'un événement. Les décalages ignorent l'heure d'été.",
   "settings.espn_base_url.title": "URL de base ESPN",
   "settings.espn_base_url.description": "URL de base de l'API du site ESPN. À modifier pour passer par un proxy ou un serveur de test.",
   "settings.openligadb_base_url.title": "URL de base OpenLigaDB",

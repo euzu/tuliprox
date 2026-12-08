@@ -59,6 +59,7 @@ pub fn RbacView() -> Html {
                         children: html! { <UserManagement groups={groups_val.clone()} /> },
                         active_class: None,
                         inactive_class: None,
+                        badge: None,
                     },
                     TabItem {
                         id: "groups".to_string(),
@@ -67,6 +68,7 @@ pub fn RbacView() -> Html {
                         children: html! { <GroupManagement groups={groups_val.clone()} on_groups_changed={on_groups_changed.clone()} /> },
                         active_class: None,
                         inactive_class: None,
+                        badge: None,
                     },
                 ]
             },

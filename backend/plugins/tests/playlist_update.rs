@@ -41,7 +41,11 @@ async fn an_accepted_request_returns_the_run_id_and_names_the_targets() {
     assert_eq!(answer["run"], "run-42");
     assert_eq!(
         *harness.seen.lock().expect("seen requests"),
-        [PlaylistUpdateRequest { plugin_id: Arc::from("update-probe"), targets: vec!["TV".into(), "Radio".into()] }]
+        [PlaylistUpdateRequest {
+            plugin_id: Arc::from("update-probe"),
+            targets: vec!["TV".into(), "Radio".into()],
+            stored_inputs: false
+        }]
     );
 }
 
@@ -104,6 +108,10 @@ async fn duplicate_and_over_limit_targets_are_normalized_and_bounded_through_the
     assert_eq!(request(&harness.probe, "update-probe", &["TV", "tv", "Radio", "RADIO"]).await["run"], "run-7");
     assert_eq!(
         *harness.seen.lock().expect("seen requests"),
-        [PlaylistUpdateRequest { plugin_id: Arc::from("update-probe"), targets: vec!["TV".into(), "Radio".into()] }]
+        [PlaylistUpdateRequest {
+            plugin_id: Arc::from("update-probe"),
+            targets: vec!["TV".into(), "Radio".into()],
+            stored_inputs: false
+        }]
     );
 }

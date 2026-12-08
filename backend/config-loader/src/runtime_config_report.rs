@@ -107,6 +107,7 @@ fn runtime_config_to_dto(config: &Config) -> ConfigDto {
         failover_groups: (!config.failover_groups.is_default()).then(|| config.failover_groups.clone()),
         mcp: config.mcp.as_ref().map(shared::model::McpConfigDto::from),
         plugins: config.plugins.as_ref().map(shared::model::PluginsConfigDto::from),
+        jobs: (!config.jobs.is_default()).then(|| config.jobs.clone()),
     }
 }
 

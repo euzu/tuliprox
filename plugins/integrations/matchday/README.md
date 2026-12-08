@@ -196,7 +196,7 @@ with a stable id, `DetroitLions.nfl` by default:
 | --- | --- | --- |
 | `leagues` | empty | League codes to track (`nfl`, `nba`, `eng.1`, `ger.3`, `ger.w.1`, `f1-jolpica`, `super-league`, `rfl-championship`) from `data/leagues.json`, or dotted ESPN soccer slugs. Empty tracks nothing. |
 | `days_ahead` | `3` | Days of schedules after today, 1 to 14. |
-| `timezone` | `UTC` | IANA timezone name. It decides which calendar day an event belongs to. |
+| `timezone` | `UTC` | IANA timezone name (`Europe/Berlin`) or a whole-hour offset (`UTC+1`, `GMT-5`, `+02:00`). It decides which calendar day an event belongs to. Offsets have no daylight saving time; prefer the IANA name. |
 | `espn_base_url` | `https://site.api.espn.com/apis/site/v2/sports` | ESPN site API base URL, for a proxy or a test server. |
 | `openligadb_base_url` | `https://api.openligadb.de` | OpenLigaDB REST API base URL, for a proxy or a test server. |
 | `jolpica_base_url` | `https://api.jolpi.ca/ergast/f1` | Jolpica-F1 Ergast-compatible API base URL, for a proxy or a test server. |

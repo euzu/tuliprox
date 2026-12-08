@@ -31,6 +31,7 @@ notify.workspace = true
 reqwest.workspace = true
 regex.workspace = true
 semver = "1"
+rmp-serde.workspace = true
 serde.workspace = true
 serde-saphyr.workspace = true
 serde_json.workspace = true

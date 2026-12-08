@@ -26,10 +26,10 @@ use crate::{
             recording_rule_scheduler::spawn_recording_rule_scheduler,
             recording_supervisor::start_recording_supervisors, ActiveProviderManager, ActiveUserManager,
             AppQosAggregationListener, AppState, AuthState, CancelTokens, ConnectionManager, EventManager,
-            EventMessage, HdHomerunAppState, HlsState, ManualPlaylistUpdateRequest, MetadataUpdateManager,
-            PlaylistStorageState, PlaylistUpdateControl, RecordingQueue, SharedStreamManager,
+            EventMessage, HdHomerunAppState, HlsState, MetadataUpdateManager, PlaylistStorageState,
+            PlaylistUpdateControl, PlaylistUpdateJob, PlaylistUpdateSubmit, RecordingQueue, SharedStreamManager,
         },
-        panel_api::{sync_panel_api_exp_dates, sync_panel_api_exp_dates_on_boot},
+        panel_api::sync_panel_api_exp_dates_on_boot,
         serve::serve,
         sys_usage::exec_system_usage,
         tasks::{
@@ -41,7 +41,6 @@ use crate::{
         AppConfig, Config, HdHomeRunFlags, Healthcheck, HttpClients, MaintenanceRegistry, ProcessTargets,
         RateLimitConfig, MAINTENANCE_FILE,
     },
-    processing::processor::{exec_processing, next_playlist_update_run_order, ProcessingRun},
     repository::{get_geoip_path, get_imdb_ratings_path, GeoIp},
     utils::{exec_file_lock_prune, get_default_web_root_path},
     VERSION,
@@ -57,7 +56,7 @@ use log::{debug, error, info, trace, warn};
 use shared::{
     defaults::default_cleanup_queue_capacity,
     error::TuliproxError,
-    model::{PlaylistUpdateState, PlaylistUpdateSummary, ServerLifecycleEvent},
+    model::{JobSourceDto, JobSourceKind, ServerLifecycleEvent},
     utils::{concat_path_leading_slash, sanitize_sensitive_info},
 };
 use std::{
@@ -66,7 +65,6 @@ use std::{
     path::PathBuf,
     sync::{atomic::AtomicI8, Arc},
 };
-use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tower_governor::key_extractor::SmartIpKeyExtractor;
 use tower_http::{
@@ -77,7 +75,6 @@ use tuliprox_dvr::recording::recording_transfer::{resume_recording_worker_if_nee
 use tuliprox_hls::api::{exec_hls_cache_gc, exec_hls_lifecycle, HlsProxyManager};
 use tuliprox_repository::token_revocations::TokenRevocations;
 
-const METADATA_TRIGGER_WAIT_CYCLE_LIMIT: u32 = 900;
 /// Load the canonical recording state. A malformed state file fails
 /// startup: it is never renamed, reset, or backed up, so an operator can
 /// inspect and repair it instead of silently losing the queue.
@@ -132,12 +129,7 @@ fn spawn_metadata_trigger_update(
         return;
     }
 
-    let client = app_state.http_clients.default.load().as_ref().clone();
     let app_config = Arc::clone(&app_state.app_config);
-    let event_manager = Arc::clone(&app_state.event_manager);
-    let playlist_state = Arc::clone(&app_state.playlists);
-    let disabled_headers = app_state.get_disabled_headers();
-    let update_guard = app_state.playlist_updates.update_guard.clone();
     let app_state_clone = Arc::clone(app_state);
     let running_trigger_targets_clone = Arc::clone(running_trigger_targets);
     let pending_trigger_targets_clone = Arc::clone(pending_trigger_targets);
@@ -154,9 +146,9 @@ fn spawn_metadata_trigger_update(
             info!("Triggering playlist update for targets due to metadata change completion: {current_targets:?}");
             let targets_set: HashSet<String> = current_targets.iter().cloned().collect();
 
-            let (proc_targets, pre_processed_inputs) = {
-                let sources = app_config.sources.load();
-                match sources.validate_targets(Some(&current_targets)) {
+            let (proc_targets, pre_processed_inputs, sources) = {
+                let sources = app_config.sources.load_full();
+                let resolved = match sources.validate_targets(Some(&current_targets)) {
                     Ok(process_targets) => {
                         let mut pre_processed_inputs: HashSet<Arc<str>> = HashSet::new();
                         for source in &sources.sources {
@@ -171,59 +163,17 @@ fn spawn_metadata_trigger_update(
                         (Some(Arc::new(process_targets)), Some(pre_processed_inputs))
                     }
                     Err(_) => (None, None),
-                }
+                };
+                (resolved.0, resolved.1, sources)
             };
 
             if let Some(proc_targets) = proc_targets {
-                let mut wait_cycles: u32 = 0;
-                loop {
-                    if let Some(lock) = update_guard.try_playlist() {
-                        exec_processing(
-                            ProcessingRun::new(
-                                client.clone(),
-                                Arc::clone(&app_config),
-                                proc_targets,
-                                Arc::clone(&event_manager),
-                            )
-                            .with_bootstrap({
-                                let state = Arc::clone(&app_state_clone);
-                                move || {
-                                    let state = Arc::clone(&state);
-                                    async move { sync_panel_api_exp_dates(&state).await }
-                                }
-                            })
-                            .with_playlist_state(Arc::clone(&playlist_state))
-                            .with_update_guard(update_guard.clone())
-                            .with_disabled_headers(disabled_headers.clone())
-                            .with_provider_manager(app_state_clone.active_provider.clone())
-                            .with_maintenance(Arc::clone(&app_state_clone.maintenance))
-                            .with_metadata_manager(app_state_clone.metadata_manager.clone())
-                            .with_plugins(crate::api::model::share_plugins(&app_state_clone.plugins))
-                            .with_pre_processed_inputs(pre_processed_inputs.clone())
-                            .with_override_status(app_state_clone.override_status_store())
-                            .with_acquired_permit(lock),
-                        )
-                        .await;
-                        break;
-                    }
-
-                    wait_cycles = wait_cycles.saturating_add(1);
-                    if wait_cycles >= METADATA_TRIGGER_WAIT_CYCLE_LIMIT {
-                        warn!(
-                            "Aborting metadata-triggered update after waiting ~{}s for playlist lock ({} cycles)",
-                            wait_cycles * 2,
-                            wait_cycles
-                        );
-                        break;
-                    }
-                    if wait_cycles.is_multiple_of(30) {
-                        debug!(
-                            "Metadata-triggered update is still waiting for active playlist update to finish (waited ~{}s)",
-                            wait_cycles * 2
-                        );
-                    }
-                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-                }
+                // The queue orders this behind any update already running for
+                // these targets; waiting for it keeps follow-up triggers from
+                // stacking while it is in flight.
+                let mut job = PlaylistUpdateJob::new(proc_targets).resolved_against(&sources);
+                job.pre_processed_inputs = pre_processed_inputs;
+                submit_metadata_triggered_update(&app_state_clone, job).await;
             } else {
                 warn!("Failed to validate targets for triggered update: {current_targets:?}");
             }
@@ -235,6 +185,50 @@ fn spawn_metadata_trigger_update(
             );
         }
     });
+}
+
+/// How often a refused metadata-triggered update is offered again, and the longest wait between tries.
+const METADATA_TRIGGER_RETRIES: u32 = 30;
+const METADATA_TRIGGER_MAX_BACKOFF: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Queues a metadata-triggered update and waits for it to finish.
+///
+/// A full queue or a used-up share is temporary: the update is offered again
+/// after the queue's retry hint (or a doubling backoff), up to
+/// [`METADATA_TRIGGER_RETRIES`] times, about half an hour at most - as long as
+/// the old path waited for the playlist lock. A closed queue (shutdown) ends it.
+async fn submit_metadata_triggered_update(app_state: &Arc<AppState>, job: PlaylistUpdateJob) {
+    let queue = &app_state.playlist_updates.queue;
+    let mut backoff = std::time::Duration::from_secs(5);
+    for attempt in 1..=METADATA_TRIGGER_RETRIES {
+        match queue.submit_and_wait(JobSourceDto::new(JobSourceKind::MetadataTrigger), job.clone()) {
+            Ok((_, completion)) => {
+                let _ = completion.await;
+                return;
+            }
+            Err(rejection) if rejection.reason == shared::model::JobRejectReason::Closed => {
+                debug!("Metadata-triggered update dropped: the queue is shutting down");
+                return;
+            }
+            Err(rejection) => {
+                if attempt == METADATA_TRIGGER_RETRIES {
+                    warn!(
+                        "Metadata-triggered update abandoned after {METADATA_TRIGGER_RETRIES} refusals: {}",
+                        rejection.message()
+                    );
+                    return;
+                }
+                let wait = rejection.retry_after.unwrap_or(backoff).min(METADATA_TRIGGER_MAX_BACKOFF);
+                debug!(
+                    "Metadata-triggered update not queued ({}); try {attempt}/{METADATA_TRIGGER_RETRIES} again in {}s",
+                    rejection.message(),
+                    wait.as_secs()
+                );
+                tokio::time::sleep(wait).await;
+                backoff = (backoff * 2).min(METADATA_TRIGGER_MAX_BACKOFF);
+            }
+        }
+    }
 }
 
 fn get_web_dir_path(web_ui_enabled: bool, web_root: &str) -> Result<PathBuf, TuliproxError> {
@@ -371,10 +365,50 @@ fn should_download_initial_imdb(config: &Config) -> bool {
     !exists
 }
 
+/// Every job lane of the server, before the state that owns them exists.
+struct JobLanes {
+    playlist_update_submit: Arc<dyn PlaylistUpdateSubmit>,
+    system: crate::api::model::SystemJobs,
+    /// Hands the finished state to every lane's executor.
+    system_binding: crate::api::model::AppStateBinding,
+    registry: tuliprox_jobs::JobRegistry,
+}
+
+/// Starts every job lane and the registry the jobs API reads them from, and
+/// queues the initial `IMDb` download when the ratings table is missing.
+async fn start_job_lanes(
+    app_config: &Arc<AppConfig>,
+    event_manager: &Arc<EventManager>,
+    forced_targets: &Arc<ArcSwap<ProcessTargets>>,
+    download_imdb: bool,
+) -> JobLanes {
+    let system_binding = crate::api::model::AppStateBinding::default();
+    let playlist_update = Arc::new(
+        crate::api::model::start_playlist_update_lane_paused(
+            app_config,
+            event_manager,
+            &system_binding,
+            forced_targets,
+        )
+        .await,
+    );
+    let system = crate::api::model::SystemJobs::start_paused(app_config, event_manager, &system_binding).await;
+    if download_imdb {
+        if let Err(rejection) = system.submit_imdb_update(JobSourceDto::new(JobSourceKind::Boot)) {
+            warn!("The initial IMDb ratings download was not queued: {}", rejection.message());
+        }
+    }
+    let registry = tuliprox_jobs::JobRegistry::new();
+    registry.register(Arc::new(playlist_update.lane().clone()));
+    system.register(&registry);
+    let playlist_update_submit: Arc<dyn PlaylistUpdateSubmit> = playlist_update.clone();
+    JobLanes { playlist_update_submit, system, system_binding, registry }
+}
+
 async fn create_shared_data(
     app_config: &Arc<AppConfig>,
     forced_targets: &Arc<ProcessTargets>,
-) -> Result<(AppState, mpsc::Receiver<ManualPlaylistUpdateRequest>), TuliproxError> {
+) -> Result<(AppState, crate::api::model::AppStateBinding), TuliproxError> {
     let config = app_config.config.load();
     // Recovery generations live under the backup directory so they survive the
     // loss of the storage volume; the repository reports which it got.
@@ -416,18 +450,14 @@ async fn create_shared_data(
 
     let http_clients = init_http_clients(app_config)?;
 
-    if spawn_imdb_download {
-        crate::processing::imdb::spawn_imdb_ratings_update(
-            Arc::clone(app_config),
-            http_clients.default.load().as_ref().clone(),
-        );
-    }
-
     let tokens = CancelTokens::default();
     let metadata_manager = Arc::new(MetadataUpdateManager::new(tokens.metadata.clone()));
     let cancel_tokens = ArcSwap::from_pointee(tokens);
 
-    let (manual_update_sender, manual_update_rx) = mpsc::channel::<ManualPlaylistUpdateRequest>(1);
+    // One handle for the targets forced on the command line: the playlist queue
+    // narrows scheduled jobs to them, and a sources reload refreshes them.
+    let forced_targets = Arc::new(ArcSwap::new(Arc::clone(forced_targets)));
+    let lanes = start_job_lanes(app_config, &event_manager, &forced_targets, spawn_imdb_download).await;
     load_persisted_recording_state(&recordings).await?;
     let revocations_path = std::path::PathBuf::from(&config.storage_dir).join("token_revocations.json");
     let token_revocations = TokenRevocations::load(revocations_path).await.map_err(|err| {
@@ -444,8 +474,13 @@ async fn create_shared_data(
     event_manager.bind_member_health(&member_health);
     member_health.set_event_sink(Arc::clone(&event_manager) as Arc<dyn shared::model::EventSink>);
     populate_initial_member_health(std::path::Path::new(&config.storage_dir), &member_health);
-    let plugins =
-        crate::api::model::load_validated_plugins(app_config, Some(&cache), Some(manual_update_sender.clone())).await;
+    let plugins = crate::api::model::load_validated_plugins(
+        app_config,
+        Some(&cache),
+        Some(Arc::clone(&lanes.playlist_update_submit)),
+        Some(&lanes.system_binding),
+    )
+    .await;
 
     let playlists = Arc::new(PlaylistStorageState::new());
     let app_state = AppState {
@@ -476,7 +511,9 @@ async fn create_shared_data(
         geoip,
         metadata_manager,
         auth: AuthState::new(token_revocations),
-        playlist_updates: PlaylistUpdateControl::new(Arc::clone(forced_targets), manual_update_sender),
+        playlist_updates: PlaylistUpdateControl::new(forced_targets, lanes.playlist_update_submit),
+        jobs: lanes.registry,
+        system_jobs: lanes.system,
         overrides: crate::api::model::OverrideState::default(),
         maintenance,
         member_health,
@@ -484,56 +521,12 @@ async fn create_shared_data(
         plugins,
     };
 
-    Ok((app_state, manual_update_rx))
-}
-
-async fn run_manual_update_worker(
-    client: reqwest::Client,
-    app_state: Arc<AppState>,
-    mut rx: mpsc::Receiver<ManualPlaylistUpdateRequest>,
-) {
-    while let Some(request) = rx.recv().await {
-        let Some(permit) = app_state.playlist_updates.update_guard.acquire_playlist_lock().await else {
-            app_state.event_manager.send_event(EventMessage::PlaylistUpdate(PlaylistUpdateSummary::for_run(
-                request.run_id,
-                next_playlist_update_run_order(),
-                PlaylistUpdateState::Failure,
-            )));
-            break;
-        };
-        exec_processing(
-            ProcessingRun::for_run(
-                request.run_id,
-                client.clone(),
-                Arc::clone(&app_state.app_config),
-                request.targets,
-                Arc::clone(&app_state.event_manager),
-            )
-            .with_expected_scope(request.expected_scope)
-            .with_replace_target_contents(request.replace_target_contents)
-            .with_manual_input_update(request.input_action)
-            .with_bootstrap({
-                let state = Arc::clone(&app_state);
-                move || {
-                    let state = Arc::clone(&state);
-                    async move { sync_panel_api_exp_dates(&state).await }
-                }
-            })
-            .with_playlist_state(Arc::clone(&app_state.playlists))
-            .with_update_guard(app_state.playlist_updates.update_guard.clone())
-            .with_disabled_headers(app_state.get_disabled_headers())
-            .with_provider_manager(Arc::clone(&app_state.active_provider))
-            .with_maintenance(Arc::clone(&app_state.maintenance))
-            .with_metadata_manager(Arc::clone(&app_state.metadata_manager))
-            .with_plugins(crate::api::model::share_plugins(&app_state.plugins))
-            .with_override_status(app_state.override_status_store())
-            .with_acquired_permit(permit),
-        )
-        .await;
-    }
+    Ok((app_state, lanes.system_binding))
 }
 
 async fn cancel_all_service_tokens(app_state: &Arc<AppState>) {
+    // Stop starting queued jobs and flush pending queue/history writes; running jobs are left to finish.
+    app_state.jobs.shutdown().await;
     let cancel_tokens = app_state.cancel_tokens.load();
     cancel_tokens.scheduler.cancel();
     cancel_tokens.hdhomerun.cancel();
@@ -573,48 +566,18 @@ async fn wait_for_shutdown_signal() -> Result<&'static str, std::io::Error> {
     }
 }
 
-fn exec_update_on_boot(client: &reqwest::Client, app_state: &Arc<AppState>, targets: &Arc<ProcessTargets>) -> bool {
-    let cfg = &app_state.app_config;
-    let update_on_boot = {
-        let config = cfg.config.load();
-        config.update_on_boot
-    };
-    if update_on_boot {
-        let app_config_clone = Arc::clone(&app_state.app_config);
-        let targets_clone = Arc::clone(targets);
-        let playlist_state = Arc::clone(&app_state.playlists);
-        let client = client.clone();
-        let update_guard = Some(app_state.playlist_updates.update_guard.clone());
-        let disabled_headers = app_state.get_disabled_headers();
-        let provider_manager = Arc::clone(&app_state.active_provider);
-        let metadata_manager = Arc::clone(&app_state.metadata_manager);
-        let event_manager = Arc::clone(&app_state.event_manager);
-        let app_state_clone = Arc::clone(app_state);
-
-        tokio::spawn(async move {
-            exec_processing(
-                ProcessingRun::new(client, app_config_clone, targets_clone, event_manager)
-                    .with_bootstrap({
-                        let state = Arc::clone(&app_state_clone);
-                        move || {
-                            let state = Arc::clone(&state);
-                            async move { sync_panel_api_exp_dates(&state).await }
-                        }
-                    })
-                    .with_playlist_state(playlist_state)
-                    .with_update_guard(update_guard)
-                    .with_disabled_headers(disabled_headers)
-                    .with_provider_manager(provider_manager)
-                    .with_maintenance(Arc::clone(&app_state_clone.maintenance))
-                    .with_plugins(crate::api::model::share_plugins(&app_state_clone.plugins))
-                    .with_override_status(app_state_clone.override_status_store())
-                    .with_metadata_manager(metadata_manager),
-            )
-            .await;
-        });
-        return true;
+fn exec_update_on_boot(app_state: &Arc<AppState>, targets: &Arc<ProcessTargets>) -> bool {
+    if !app_state.app_config.config.load().update_on_boot {
+        return false;
     }
-    false
+    let job = PlaylistUpdateJob::new(Arc::clone(targets)).resolved_against(&app_state.app_config.sources.load());
+    match app_state.playlist_updates.queue.submit(JobSourceDto::new(JobSourceKind::Boot), job) {
+        Ok(_) => true,
+        Err(rejection) => {
+            warn!("The boot playlist update was not queued: {}", rejection.message());
+            false
+        }
+    }
 }
 
 pub(crate) fn is_web_auth_enabled(cfg: &Config, web_ui_enabled: bool) -> bool {
@@ -740,20 +703,14 @@ pub async fn start_server(app_config: Arc<AppConfig>, targets: Arc<ProcessTarget
     if web_ui_enabled {
         infos.push(format!("Web root: {}", web_dir_path.display()));
     }
-    let (app_shared_data, manual_update_rx) = create_shared_data(&app_config, &targets).await?;
+    let (app_shared_data, job_lanes) = create_shared_data(&app_config, &targets).await?;
     let app_state = Arc::new(app_shared_data);
+    // Jobs restored from disk wait for this and for the listener below before they run.
+    job_lanes.bind(&app_state);
 
     // Initialize metadata manager with weak ref to app_state
     // IMPORTANT: clone app_state here to keep it alive for the weak ref, but avoid moving it
     app_state.metadata_manager.set_ctx(app_state.metadata_update_ctx()).await;
-
-    // Worker that processes manual playlist update requests one at a time.
-    // The bounded channel ensures at most one pending request is queued.
-    {
-        let worker_client = app_state.http_clients.default.load().as_ref().clone();
-        let worker_state = Arc::clone(&app_state);
-        tokio::spawn(run_manual_update_worker(worker_client, worker_state, manual_update_rx));
-    }
 
     // Start event listener for input metadata updates
     // Clone app_state first to ensure it lives in the closure
@@ -784,13 +741,11 @@ pub async fn start_server(app_config: Arc<AppConfig>, targets: Arc<ProcessTarget
 
     exec_system_usage(&app_state);
 
-    let client = shared_data.http_clients.default.load();
-
-    if !exec_update_on_boot(client.as_ref(), &app_state, &targets) {
+    if !exec_update_on_boot(&app_state, &targets) {
         sync_panel_api_exp_dates_on_boot(&app_state).await;
     }
 
-    exec_scheduler(client.as_ref(), &app_state, &cancel_token_scheduler);
+    exec_scheduler(&app_state, &cancel_token_scheduler);
     exec_file_lock_prune(&app_state.app_config);
     exec_interner_prune(&app_state);
     exec_config_watch(&app_state, &cancel_token_file_watch);
@@ -884,6 +839,8 @@ pub async fn start_server(app_config: Arc<AppConfig>, targets: Arc<ProcessTarget
     let listener = tokio::net::TcpListener::bind(format!("{host}:{port}"))
         .await
         .map_err(|err| TuliproxError::Server(format!("Failed to bind to {host}:{port}, {err}")))?;
+    // Startup can no longer fail: restored jobs may run and leave the pending file now.
+    app_state.jobs.resume();
 
     // The notification outbox is started unconditionally: it now carries
     // every notification, not just recording lifecycle ones, so gating it on
@@ -1465,6 +1422,8 @@ mod tests {
                 geoip,
                 metadata_manager,
                 auth: crate::api::model::AuthState::for_tests(),
+                jobs: tuliprox_jobs::JobRegistry::new(),
+                system_jobs: crate::api::model::SystemJobs::unavailable(),
                 playlist_updates: crate::api::model::PlaylistUpdateControl::for_tests(),
                 overrides: crate::api::model::OverrideState::default(),
                 maintenance: crate::api::model::create_test_maintenance(""),
@@ -1525,5 +1484,146 @@ mod tests {
             assert_eq!(label, "exhausted");
             drop(allocation);
         }
+    }
+
+    #[tokio::test]
+    async fn exec_update_on_boot_returns_false_when_disabled_or_rejected_and_true_when_accepted() {
+        use std::sync::Arc;
+        let dir = tempfile::tempdir().unwrap();
+        let mut config =
+            crate::model::Config { storage_dir: dir.path().to_string_lossy().to_string(), ..Default::default() };
+        config.update_on_boot = false;
+        let targets = Arc::new(crate::model::ProcessTargets {
+            enabled: false,
+            inputs: vec![],
+            targets: vec![],
+            target_names: vec![],
+        });
+
+        let disabled_state = crate::api::model::create_test_app_state(config.clone());
+        assert!(!super::exec_update_on_boot(&disabled_state, &targets));
+
+        config.update_on_boot = true;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let enabled_state = crate::api::model::create_test_app_state_with_manual_update_sender(config, tx);
+
+        assert!(super::exec_update_on_boot(&enabled_state, &targets), "accepted boot update returns true");
+        // Channel capacity 1 is now full, so a second submission is rejected -> returns false.
+        assert!(!super::exec_update_on_boot(&enabled_state, &targets), "rejected boot update returns false");
+        assert!(rx.try_recv().is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn submit_metadata_triggered_update_skips_sleep_after_last_refusal() {
+        struct AlwaysSourceLimit;
+
+        impl crate::api::model::PlaylistUpdateSubmit for AlwaysSourceLimit {
+            fn submit(
+                &self,
+                _source: shared::model::JobSourceDto,
+                _job: crate::api::model::PlaylistUpdateJob,
+            ) -> Result<tuliprox_jobs::JobAccepted, tuliprox_jobs::JobRejection> {
+                Err(tuliprox_jobs::JobRejection {
+                    reason: shared::model::JobRejectReason::SourceLimit,
+                    queued: 1,
+                    queue_size: 4,
+                    retry_after: Some(std::time::Duration::from_secs(60)),
+                })
+            }
+
+            fn completion(&self, _id: &str) -> crate::api::model::JobCompletion { Box::pin(std::future::ready(None)) }
+        }
+
+        use std::sync::Arc;
+        let dir = tempfile::tempdir().unwrap();
+        let config =
+            crate::model::Config { storage_dir: dir.path().to_string_lossy().to_string(), ..Default::default() };
+        let targets = Arc::new(crate::model::ProcessTargets {
+            enabled: false,
+            inputs: vec![],
+            targets: vec![],
+            target_names: vec![],
+        });
+        let control = crate::api::model::PlaylistUpdateControl::new(
+            Arc::new(arc_swap::ArcSwap::from(Arc::clone(&targets))),
+            Arc::new(AlwaysSourceLimit),
+        );
+        let state = crate::api::model::create_test_app_state_with_playlist_updates(
+            config,
+            control,
+            crate::api::model::AppPlugins::default(),
+        );
+        let job = crate::api::model::PlaylistUpdateJob::new(targets);
+
+        let start = tokio::time::Instant::now();
+        super::submit_metadata_triggered_update(&state, job).await;
+        // 30 attempts -> 29 sleeps of 60s; the 30th refusal exits immediately without sleeping.
+        assert_eq!(start.elapsed(), std::time::Duration::from_mins(29));
+    }
+
+    #[tokio::test]
+    async fn start_job_lanes_keeps_restored_jobs_pending_until_resumed() {
+        use shared::model::{JobPriority, JobSourceDto, JobSourceKind, JOB_LANE_PLAYLIST_UPDATE};
+        use std::sync::Arc;
+        use tuliprox_jobs::{FileJobStore, JobStore, PersistedJob};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut config =
+            crate::model::Config { storage_dir: dir.path().to_string_lossy().to_string(), ..Default::default() };
+        config.jobs.playlist_update.persist_pending = true;
+        let store = FileJobStore::new(dir.path().join("jobs"));
+        let job = crate::api::model::PlaylistUpdateJob::new(Arc::new(crate::model::ProcessTargets {
+            enabled: false,
+            inputs: vec![],
+            targets: vec![],
+            target_names: vec![],
+        }));
+        let payload = serde_json::json!({
+            "run_id": job.run_id.to_string(),
+            "enabled": false,
+            "inputs": [],
+            "targets": [],
+            "target_names": [],
+            "input_action": null,
+            "expected_scope": null,
+            "replace_target_contents": false,
+            "pre_processed_inputs": null,
+            "resolve_on_start": null,
+            "sources_revision": null,
+        });
+        store
+            .save(
+                JOB_LANE_PLAYLIST_UPDATE,
+                &[PersistedJob {
+                    id: job.run_id.to_string(),
+                    source: JobSourceDto::new(JobSourceKind::Api),
+                    priority: JobPriority::Normal,
+                    summary: "All targets".to_string(),
+                    exclusive: true,
+                    resources: Vec::new(),
+                    dedupe_key: None,
+                    queued_at: 1,
+                    merged_requests: 0,
+                    attempt: 1,
+                    retry_at: None,
+                    cancellable_while_running: true,
+                    requested_by: Vec::new(),
+                    payload,
+                }],
+            )
+            .unwrap();
+
+        let state = crate::api::model::create_test_app_state(config);
+        let event_manager = Arc::clone(&state.event_manager);
+        let forced_targets = Arc::clone(&state.playlist_updates.forced_targets);
+        let lanes = super::start_job_lanes(&state.app_config, &event_manager, &forced_targets, false).await;
+
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        let lane = lanes.registry.lane(JOB_LANE_PLAYLIST_UPDATE).expect("playlist lane");
+        assert_eq!(lane.snapshot().queued.len(), 1, "restored job stays queued before bind/resume");
+        assert!(lane.snapshot().running.is_empty(), "restored job must not start before bind/resume");
+        assert_eq!(store.load(JOB_LANE_PLAYLIST_UPDATE).unwrap().len(), 1, "disk queue preserved on failed startup");
+
+        lanes.registry.shutdown().await;
     }
 }

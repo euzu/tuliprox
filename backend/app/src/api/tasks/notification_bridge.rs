@@ -22,11 +22,11 @@ use crate::api::model::AppState;
 use log::{debug, warn};
 use shared::model::{
     notification::{EventId, Severity},
-    AuthAuditEvent, AuthAuditOutcome, ConnectionDenied, EventKind, EventKindMask, EventMessage,
-    LibraryScanSummaryStatus, MetadataUpdateFailure, PluginUpdateEvent, PluginUpdateOutcome, ProviderFetchFailure,
-    ProviderPoolExhausted, ProviderPriorityFallback, ScheduledTaskFailure, ServerLifecycleEvent, ServerLifecycleState,
-    StreamProbeFailure, StreamProbeFailureReason, UserLifecycleEvent, UserLifecycleState, WatchDisabled,
-    WatchDisabledReason, WatchUnmatched,
+    AuthAuditEvent, AuthAuditOutcome, ConnectionDenied, EventKind, EventKindMask, EventMessage, JobAlertDto,
+    JobAlertReason, LibraryScanSummaryStatus, MetadataUpdateFailure, PluginUpdateEvent, PluginUpdateOutcome,
+    ProviderFetchFailure, ProviderPoolExhausted, ProviderPriorityFallback, ScheduledTaskFailure, ServerLifecycleEvent,
+    ServerLifecycleState, StreamProbeFailure, StreamProbeFailureReason, UserLifecycleEvent, UserLifecycleState,
+    WatchDisabled, WatchDisabledReason, WatchUnmatched,
 };
 use std::{fmt::Write, sync::Arc};
 use tokio::sync::broadcast::error::RecvError;
@@ -106,6 +106,7 @@ const NOTIFIABLE_KINDS: EventKindMask = EventKindMask::new()
     .with(EventKind::ConnectionDenied)
     .with(EventKind::StreamProbeFailed)
     .with(EventKind::ScheduledTaskFailed)
+    .with(EventKind::JobAlert)
     .with(EventKind::PluginUpdateAvailable)
     .with(EventKind::PluginUpdateApplied)
     .with(EventKind::PluginUpdateFailed)
@@ -254,6 +255,8 @@ pub fn to_notification(message: &EventMessage) -> Option<NotificationEvent> {
             Some(scheduled_task_notification(id, failure, message.severity()))
         }
 
+        EventMessage::JobAlert(alert) => Some(job_alert_notification(id, alert, message.severity())),
+
         EventMessage::ProviderFetchFailed(failure) => Some(fetch_failure_notification(id, failure, message.severity())),
         EventMessage::ProviderPoolExhausted(exhausted) => {
             Some(pool_exhausted_notification(id, exhausted, message.severity()))
@@ -299,7 +302,8 @@ pub fn to_notification(message: &EventMessage) -> Option<NotificationEvent> {
         | EventMessage::FailoverOverridesChanged { .. }
         | EventMessage::StreamEnded { .. }
         | EventMessage::RecordingFinished { .. }
-        | EventMessage::PluginImportProgress(_) => None,
+        | EventMessage::PluginImportProgress(_)
+        | EventMessage::JobChanged(_) => None,
     }
 }
 
@@ -415,6 +419,20 @@ fn scheduled_task_notification(id: EventId, failure: &ScheduledTaskFailure, seve
         let _ = write!(body, "\n\nSchedule: {schedule}");
     }
     NotificationEvent::new(id, title, body).with_severity(severity).with_fields(failure)
+}
+
+fn job_alert_notification(id: EventId, alert: &JobAlertDto, severity: Severity) -> NotificationEvent {
+    let what = alert.summary.as_str();
+    let title = match alert.reason {
+        JobAlertReason::TimedOut => format!("Job \"{what}\" ran longer than expected ({} s)", alert.after_secs),
+        JobAlertReason::WaitedTooLong => format!("Job \"{what}\" has waited {} s without starting", alert.after_secs),
+        JobAlertReason::RetriesExhausted => format!("Job \"{what}\" failed all {} attempts", alert.attempt),
+    };
+    let mut body = format!("{title}\n\nQueue: {}", alert.lane);
+    if let Some(error) = &alert.error {
+        let _ = write!(body, "\n\n{error}");
+    }
+    NotificationEvent::new(id, title, body).with_severity(severity).with_dedup_key(alert.dedup_key()).with_fields(alert)
 }
 
 fn connection_denied_notification(id: EventId, denied: &ConnectionDenied, severity: Severity) -> NotificationEvent {
@@ -712,6 +730,8 @@ mod tests {
                 None,
                 None,
             )),
+            crate::api::model::sample_job_changed_event(),
+            EventMessage::JobAlert(crate::api::model::sample_job_alert()),
         ];
         assert_eq!(samples.len(), EventKind::ALL.len(), "add the new variant to this list");
         samples
@@ -775,6 +795,40 @@ mod tests {
         let built_in = ScheduledTaskFailure::new(shared::model::ScheduleTaskType::GeoIpUpdate, "boom".to_string());
         let event = to_notification(&EventMessage::ScheduledTaskFailed(built_in)).expect("mapped");
         assert_eq!(event.title, "Scheduled GeoIpUpdate failed");
+    }
+
+    #[test]
+    fn job_alerts_are_worded_per_reason_and_share_a_dedup_key_per_job() {
+        use shared::model::{JobAlertDto, JobAlertReason};
+        let alert = |reason, attempt, after_secs| JobAlertDto {
+            reason,
+            lane: "playlist_update".to_string(),
+            job_id: "j".to_string(),
+            summary: "Update news".to_string(),
+            attempt,
+            after_secs,
+            error: Some("provider down".to_string()),
+        };
+        let timed_out =
+            to_notification(&EventMessage::JobAlert(alert(JobAlertReason::TimedOut, 1, 900))).expect("mapped");
+        assert_eq!(timed_out.id, registry::JOB_ALERT);
+        assert_eq!(timed_out.severity, Severity::Error);
+        assert_eq!(timed_out.title, "Job \"Update news\" ran longer than expected (900 s)");
+        assert!(timed_out.body.contains("Queue: playlist_update") && timed_out.body.contains("provider down"));
+
+        let waited =
+            to_notification(&EventMessage::JobAlert(alert(JobAlertReason::WaitedTooLong, 1, 120))).expect("mapped");
+        assert_eq!(waited.severity, Severity::Warn);
+        assert_eq!(waited.title, "Job \"Update news\" has waited 120 s without starting");
+
+        let exhausted =
+            to_notification(&EventMessage::JobAlert(alert(JobAlertReason::RetriesExhausted, 3, 0))).expect("mapped");
+        assert_eq!(exhausted.title, "Job \"Update news\" failed all 3 attempts");
+        assert_eq!(exhausted.severity, Severity::Error);
+
+        let again = to_notification(&EventMessage::JobAlert(alert(JobAlertReason::TimedOut, 1, 905))).expect("mapped");
+        assert_eq!(timed_out.dedup_key, again.dedup_key, "the same job timing out twice is one piece of news");
+        assert_ne!(timed_out.dedup_key, waited.dedup_key);
     }
 
     #[test]

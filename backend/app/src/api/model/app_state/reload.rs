@@ -9,7 +9,6 @@ use crate::{
         tasks::{exec_config_watch, exec_scheduler},
     },
     model::{Config, ProcessTargets, SourcesConfig},
-    processing::imdb::spawn_imdb_ratings_update,
     repository::{get_geoip_path, get_imdb_ratings_path, GeoIp},
     utils::reload_logger,
 };
@@ -65,8 +64,25 @@ async fn update_target_caches(app_state: &Arc<AppState>, target_changes: Option<
 
 pub async fn update_app_state_config(app_state: &Arc<AppState>, config: Config) -> Result<(), TuliproxError> {
     let updates = app_state.set_config(config).await?;
+    apply_job_settings(app_state);
     restart_services(app_state, &updates);
     Ok(())
+}
+
+/// Hands every job lane its settings from the current config. Takes effect at
+/// once: a higher parallel limit starts waiting jobs, a smaller queue refuses
+/// new ones, and no waiting or running job is dropped.
+fn apply_job_settings(app_state: &AppState) {
+    let config = app_state.app_config.config.load_full();
+    for (name, lane_config) in config.jobs.lanes() {
+        if let Some(lane) = app_state.jobs.lane(name) {
+            let settings = super::effective_lane_settings(&config, name, lane_config);
+            if lane.settings() != settings {
+                log::info!("Applying new settings to job lane {name}: {settings:?}");
+                lane.reconfigure(settings);
+            }
+        }
+    }
 }
 
 pub async fn update_app_state_sources(
@@ -85,6 +101,7 @@ pub async fn update_app_state_sources(
     };
     app_state.playlist_updates.forced_targets.store(targets);
     let updates = app_state.set_sources(sources)?;
+    app_state.playlist_updates.queue.sources_changed();
     let known = app_state.known_input_names();
     let known: Vec<&str> = known.iter().map(AsRef::as_ref).collect();
     if let Err(err) = app_state.publish_maintenance(app_state.maintenance.retain_known(&known).await) {
@@ -147,11 +164,7 @@ fn start_services(app_state: &Arc<AppState>, changes: &UpdateChanges) {
         return;
     }
     if changes.flags.contains(UpdateChangesFlags::Scheduler) {
-        exec_scheduler(
-            &Arc::clone(&app_state.http_clients.default.load()),
-            app_state,
-            &app_state.cancel_tokens.load().scheduler,
-        );
+        exec_scheduler(app_state, &app_state.cancel_tokens.load().scheduler);
     }
 
     if changes.flags.contains(UpdateChangesFlags::Hdhomerun) && app_state.app_config.api_proxy.load().is_some() {
@@ -348,6 +361,9 @@ impl AppState {
             }
             info!("No stored IMDb ratings table; starting a download");
         }
-        spawn_imdb_ratings_update(Arc::clone(&self.app_config), self.http_clients.default.load().as_ref().clone());
+        let source = shared::model::JobSourceDto::new(shared::model::JobSourceKind::System);
+        if let Err(rejection) = self.system_jobs.submit_imdb_update(source) {
+            log::warn!("The IMDb ratings download was not queued: {}", rejection.message());
+        }
     }
 }

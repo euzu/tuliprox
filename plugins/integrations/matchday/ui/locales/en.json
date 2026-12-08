@@ -123,7 +123,7 @@
   "settings.cache_logos.title": "Cache logos",
   "settings.cache_logos.description": "Fetch every emitted logo through the host image cache and publish the locally served URL. A failed fetch keeps the upstream URL.",
   "settings.timezone.title": "Timezone",
-  "settings.timezone.description": "IANA timezone name (for example Europe/Berlin) that decides which calendar day an event belongs to.",
+  "settings.timezone.description": "IANA timezone name (for example Europe/Berlin) or a whole-hour offset such as UTC+1 that decides which calendar day an event belongs to. Offsets ignore daylight saving time.",
   "settings.espn_base_url.title": "ESPN base URL",
   "settings.espn_base_url.description": "Base URL of the ESPN site API. Change it to go through a proxy or a test server.",
   "settings.openligadb_base_url.title": "OpenLigaDB base URL",

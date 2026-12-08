@@ -75,7 +75,6 @@ fn test_processing_context(
         disabled_headers: None,
         processed_inputs: Arc::default(),
         input_completions: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
-        input_locks: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
         epg_downloads: Arc::default(),
         provider_manager: None,
         metadata_manager: None,

@@ -202,9 +202,10 @@ pub use self::{
     download::{
         classify_resource_destination, download_text_content, download_text_content_as_stream,
         download_text_content_with_headers, download_text_content_with_headers_and_options,
-        download_text_content_with_options, get_input_epg_content_as_file, get_input_json_content,
-        get_input_json_content_as_stream, get_input_text_content_as_stream, get_local_file_content,
-        get_local_file_content_as_stream, get_remote_content_as_file, get_remote_content_as_file_with_options,
+        download_text_content_with_options, get_input_epg_content_as_file, get_input_epg_content_as_pinned_file,
+        get_input_json_content, get_input_json_content_as_stream, get_input_text_content_as_stream,
+        get_local_file_content, get_local_file_content_as_stream, get_remote_content_as_file,
+        get_remote_content_as_file_with_options,
     },
     executor::{
         ExecutorRegisterError, ExecutorSnapshot, OutboundError, OutboundExecutor, OutboundPolicy,

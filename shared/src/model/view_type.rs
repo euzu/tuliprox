@@ -7,6 +7,7 @@ const DASHBOARD: &str = "dashboard";
 const STATS: &str = "stats";
 const STREAMS: &str = "streams";
 const LOGS: &str = "logs";
+const JOBS: &str = "jobs";
 const USERS: &str = "users";
 const PLANS: &str = "plans";
 const CONFIG: &str = "config";
@@ -31,6 +32,7 @@ pub enum ViewType {
     Stats,
     Streams,
     Logs,
+    Jobs,
     StreamHistory,
     Users,
     Plans,
@@ -57,6 +59,7 @@ impl ViewType {
             ViewType::Stats => STATS,
             ViewType::Streams => STREAMS,
             ViewType::Logs => LOGS,
+            ViewType::Jobs => JOBS,
             ViewType::StreamHistory => STREAM_HISTORY,
             ViewType::Users => USERS,
             ViewType::Plans => PLANS,
@@ -86,6 +89,7 @@ impl FromStr for ViewType {
             STATS => Ok(ViewType::Stats),
             STREAMS => Ok(ViewType::Streams),
             LOGS => Ok(ViewType::Logs),
+            JOBS => Ok(ViewType::Jobs),
             STREAM_HISTORY => Ok(ViewType::StreamHistory),
             USERS => Ok(ViewType::Users),
             PLANS => Ok(ViewType::Plans),

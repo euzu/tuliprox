@@ -14,6 +14,13 @@ use std::{future::Future, sync::Arc};
 use tokio::sync::{OwnedRwLockWriteGuard, RwLock};
 use tuliprox_core::model::UpdateTask;
 
+/// The pause on background metadata work, shared by every playlist update running at once.
+///
+/// The pause is one write lock over the worker gate. Updates may run in
+/// parallel, so the first one to start takes the lock and the others share it;
+/// background work resumes when the last of them drops its handle.
+pub type UpdatePauseGuard = Arc<OwnedRwLockWriteGuard<()>>;
+
 /// The background metadata worker, as the pipeline sees it.
 ///
 /// The two async methods used to return `Pin<Box<dyn Future + Send>>` and the
@@ -24,7 +31,7 @@ use tuliprox_core::model::UpdateTask;
 /// the concrete type.
 pub trait MetadataUpdateSink: Send + Sync + 'static {
     /// Held for the lifetime of an update; background work waits on it.
-    fn acquire_update_pause_guard(&self) -> impl Future<Output = OwnedRwLockWriteGuard<()>> + Send;
+    fn acquire_update_pause_guard(&self) -> impl Future<Output = UpdatePauseGuard> + Send;
 
     /// Load the per-input state that `should_skip_enqueue` reads.
     ///
@@ -62,10 +69,10 @@ pub trait MetadataUpdateSink: Send + Sync + 'static {
 pub struct NoopMetadataSink;
 
 impl MetadataUpdateSink for NoopMetadataSink {
-    async fn acquire_update_pause_guard(&self) -> OwnedRwLockWriteGuard<()> {
+    async fn acquire_update_pause_guard(&self) -> UpdatePauseGuard {
         // A guard over a lock nobody else holds: acquired immediately, and
         // pausing nothing is the correct behaviour with no worker to pause.
-        Arc::new(RwLock::new(())).write_owned().await
+        Arc::new(Arc::new(RwLock::new(())).write_owned().await)
     }
 
     async fn prepare_enqueue_state(&self, _input_name: Arc<str>) {}

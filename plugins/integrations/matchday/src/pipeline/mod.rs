@@ -8,6 +8,7 @@
 //! Everything here reads the KV store and the host clock only. Nothing calls
 //! the network: the refresh task owns the ESPN requests.
 
+pub mod follow_up;
 pub mod loaded;
 pub mod reconcile;
 pub mod update;

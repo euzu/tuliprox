@@ -32,6 +32,7 @@ Capability sentences, from `backend/plugins/src/install.rs`:
 | `notifications` | "Notifications: may register as a notification provider and send messages through it." |
 | `stream_headers` | "Stream header injection: may add HTTP headers to upstream stream requests when a client session starts." |
 | `process` | "Run local programs: may start any program on this server, as the user tuliprox runs as, with arguments and input of its own choosing. Grant it only to a plugin you would trust with a shell." |
+| `system_jobs` | "Maintenance jobs: may queue local library scans and GeoIP and IMDb database downloads on the job queue." |
 
 The `http_routes` capability grants a plugin incoming HTTP endpoints in its own namespace, including
 explicitly delegated client authentication. See [Incoming HTTP routes](./http-routes.md) for host permissions,
@@ -40,6 +41,12 @@ credential handling, fail-closed authentication and response isolation.
 The `playlist_write` capability allows a plugin to contribute its own managed live channels
 to selected inputs or targets. It cannot delete provider channels through reconciliation. See
 [Managed Channels](./managed-channels.md) for identity, snapshot storage and failure behavior.
+
+The `system_jobs` capability lets a plugin queue maintenance work on the [job queue](../configuration/jobs.md)
+through `host-v1-3::enqueue-job`: library scans and GeoIP and IMDb downloads. It cannot change what
+those jobs do, only when they run; each plugin may hold at most the lane's `per_plugin_limit` of waiting jobs (default 4;
+`0` sets no plugin-specific limit, so only the lane's `per_source_limit` and queue size bound it), and identical
+waiting requests are folded into one. A plugin can always queue runs of its own tasks.
 
 A hook that needs a capability makes the manifest invalid if the manifest does not request it: `stream.inject-headers`
 needs `stream_headers`, `epg.transform-programmes` and `epg.enrich-programmes` need `epg_write`, and

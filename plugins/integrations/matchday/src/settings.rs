@@ -1385,11 +1385,25 @@ impl Settings {
     /// The configured timezone.
     pub fn timezone(&self) -> Result<Tz, String> { time::resolve_tz(&self.timezone) }
 
-    /// The configured timezone, falling back to UTC with a warning.
+    /// The configured timezone, falling back to UTC. The host starts a fresh guest instance per
+    /// call, so the warning is logged once per call and bad value, not for every event.
     #[must_use]
     pub fn timezone_or_utc(&self) -> Tz {
+        // The guest runs on one thread; thread-local keeps parallel tests apart.
+        thread_local! {
+            static WARNED: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+        }
         self.timezone().unwrap_or_else(|err| {
-            warn!("settings.timezone: {err}, using UTC");
+            let first = WARNED.with_borrow_mut(|warned| {
+                let first = warned.as_deref() != Some(self.timezone.as_str());
+                if first {
+                    *warned = Some(self.timezone.clone());
+                }
+                first
+            });
+            if first {
+                warn!("settings.timezone: {err}, using UTC");
+            }
             Tz::UTC
         })
     }
@@ -1971,6 +1985,21 @@ mod tests {
         assert_eq!(templates.assignments[0].template, "Custom");
         assert_eq!(templates.fallback.as_deref(), Some("Custom"));
         assert_eq!(settings.lifecycle().template_fallback.as_deref(), Some("Custom"));
+    }
+
+    #[test]
+    fn a_bad_timezone_is_logged_once_per_value() {
+        mock::reset();
+        let bad = parse(r#"{"timezone":"Mars/Olympus"}"#);
+        for _ in 0..3 {
+            assert_eq!(bad.timezone_or_utc(), Tz::UTC);
+        }
+        let other = parse(r#"{"timezone":"Venus/Maxwell"}"#);
+        assert_eq!(other.timezone_or_utc(), Tz::UTC);
+        let count = |name: &str| mock::logs().iter().filter(|line| line.message.contains(name)).count();
+        assert_eq!(count("Mars/Olympus"), 1);
+        assert_eq!(count("Venus/Maxwell"), 1);
+        assert_eq!(parse(r#"{"timezone":"UTC+1"}"#).timezone_or_utc().name(), "Etc/GMT-1");
     }
 
     #[test]

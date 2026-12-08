@@ -42,11 +42,12 @@ pub(crate) enum Capability {
     Process,
     HttpRoutes,
     PlaylistWrite,
+    SystemJobs,
 }
 
 impl Capability {
     /// Every capability, in manifest order.
-    pub(crate) const ALL: [Self; 9] = [
+    pub(crate) const ALL: [Self; 10] = [
         Self::Network,
         Self::Storage,
         Self::EpgWrite,
@@ -56,6 +57,7 @@ impl Capability {
         Self::Process,
         Self::HttpRoutes,
         Self::PlaylistWrite,
+        Self::SystemJobs,
     ];
 
     /// The manifest key.
@@ -70,6 +72,7 @@ impl Capability {
             Self::Process => "process",
             Self::HttpRoutes => "http_routes",
             Self::PlaylistWrite => "playlist_write",
+            Self::SystemJobs => "system_jobs",
         }
     }
 }
@@ -88,6 +91,8 @@ pub(crate) struct Capabilities {
     pub process: bool,
     pub http_routes: bool,
     pub playlist_write: bool,
+    /// Queue library scans and `GeoIp` / `IMDb` downloads (`host-v1-3::enqueue-job`).
+    pub system_jobs: bool,
 }
 
 impl Capabilities {
@@ -102,6 +107,7 @@ impl Capabilities {
             Capability::Process => self.process,
             Capability::HttpRoutes => self.http_routes,
             Capability::PlaylistWrite => self.playlist_write,
+            Capability::SystemJobs => self.system_jobs,
         }
     }
 
@@ -366,6 +372,17 @@ pub(crate) enum FailMode {
     AbortTarget,
 }
 
+/// `resources.playlist_loaded`: how the host runs the plugin's `playlist.loaded` hook.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum PlaylistLoadedMode {
+    /// Inside the update; the plugin's changes apply to the playlist.
+    #[default]
+    Inline,
+    /// After the update's hook phase, on a copy of the items, without holding up
+    /// the update. The plugin only observes: its changes are ignored.
+    Background,
+}
+
 /// `resources:`; the plugin's requests. The host clamps them to `plugins.*`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) struct Resources {
@@ -374,6 +391,7 @@ pub(crate) struct Resources {
     pub resolve_ms: Option<u64>,
     pub max_instances: Option<u16>,
     pub fail_mode: FailMode,
+    pub playlist_loaded: PlaylistLoadedMode,
 }
 
 /// A validated `manifest.yml`.

@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use shared::model::JobRejectedDto;
 use std::collections::HashMap;
 use thiserror::Error as ThisError;
 
@@ -37,6 +38,11 @@ pub enum Error {
     /// 409
     #[error("{0}")]
     Conflict(String),
+
+    /// 409 or 429 from a job queue lane that refused the request: the queue is
+    /// full, the caller's source already has its share of it, or it is closing.
+    #[error("{}", .0.error)]
+    JobRejected(JobRejectedDto),
 
     /// 412
     #[error("{0}")]

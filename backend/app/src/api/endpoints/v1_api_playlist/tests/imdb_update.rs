@@ -4,7 +4,7 @@ use crate::{
             imdb_update_result_to_response,
             routes::{v1_api_playlist_register_protected, v1_api_playlist_register_with_permissions},
         },
-        model::create_test_app_state,
+        model::{create_test_app_state, create_test_app_state_with_system_jobs},
     },
     auth::create_jwt_web_user,
     processing::imdb::ImdbUpdateError,
@@ -76,6 +76,20 @@ async fn test_imdb_update_result_to_response_mapping() {
     let resp = imdb_update_result_to_response(Err(ImdbUpdateError::AlreadyRunning));
     assert_eq!(resp.status(), StatusCode::CONFLICT);
 
+    // Cancelled -> 409 with reason "cancelled"
+    let resp = imdb_update_result_to_response(Err(ImdbUpdateError::Cancelled));
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("bytes");
+    let body: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+    assert_eq!(body["reason"], "cancelled");
+
+    // Expired -> 409 with reason "expired"
+    let resp = imdb_update_result_to_response(Err(ImdbUpdateError::Expired));
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("bytes");
+    let body: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+    assert_eq!(body["reason"], "expired");
+
     // DownloadFailed -> 502
     let resp = imdb_update_result_to_response(Err(ImdbUpdateError::DownloadFailed("network error".to_string())));
     assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
@@ -107,7 +121,7 @@ async fn test_imdb_update_already_running_returns_409() {
     let temp = tempfile::tempdir().expect("tempdir");
     let storage_dir = temp.path().to_str().expect("path");
     let config = make_config(storage_dir, "https://example.com/ratings.tsv.gz", true);
-    let app_state = create_test_app_state(config);
+    let app_state = create_test_app_state_with_system_jobs(config).await;
     let path = get_imdb_ratings_path(storage_dir);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).expect("create storage dir");
@@ -136,7 +150,7 @@ tt0000003\t7.0\t3000
     let temp = tempfile::tempdir().expect("tempdir");
     let storage_dir = temp.path().to_str().expect("path");
     let config = make_config(storage_dir, &format!("{server_url}/ratings.tsv.gz"), true);
-    let app_state = create_test_app_state(config);
+    let app_state = create_test_app_state_with_system_jobs(config).await;
 
     let router = v1_api_playlist_register_protected(Router::new()).with_state(app_state);
     let req = Request::builder().uri("/imdb/update").method("GET").body(Body::empty()).expect("request");
@@ -146,6 +160,32 @@ tt0000003\t7.0\t3000
     let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.expect("bytes");
     let dto: ImdbUpdateResponseDto = serde_json::from_slice(&bytes).expect("deserialize");
     assert_eq!(dto.rows, 3);
+}
+
+#[tokio::test]
+async fn test_imdb_update_succeeds_with_zero_history_size() {
+    let tsv_content = "\
+tconst\taverageRating\tnumVotes
+tt0000001\t5.7\t2112
+tt0000002\t8.1\t1500
+";
+    let gzip_body = compress_to_gzip(tsv_content).await;
+    let (server_url, _handle) = start_test_server(gzip_body, 200).await;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let storage_dir = temp.path().to_str().expect("path");
+    let mut config = make_config(storage_dir, &format!("{server_url}/ratings.tsv.gz"), true);
+    config.jobs.imdb_ratings_update.history_size = 0;
+    let app_state = create_test_app_state_with_system_jobs(config).await;
+
+    let router = v1_api_playlist_register_protected(Router::new()).with_state(app_state);
+    let req = Request::builder().uri("/imdb/update").method("GET").body(Body::empty()).expect("request");
+    let response = router.oneshot(req).await.expect("response");
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.expect("bytes");
+    let dto: ImdbUpdateResponseDto = serde_json::from_slice(&bytes).expect("deserialize");
+    assert_eq!(dto.rows, 2);
 }
 
 #[tokio::test]
