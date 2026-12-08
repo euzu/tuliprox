@@ -13,6 +13,7 @@ mod hls_duration;
 mod json_utils;
 mod logging;
 mod lru_cache;
+pub mod memory;
 pub mod network;
 mod ordinal;
 mod provider_resolve_token;
@@ -83,6 +84,7 @@ pub use self::{
     json_utils::*,
     logging::*,
     lru_cache::*,
+    memory::release_free_heap,
     network::*,
     ordinal::*,
     provider_resolve_token::*,

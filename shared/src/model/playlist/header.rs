@@ -1,7 +1,10 @@
 use super::{FieldRef, PlaylistItemType, XtreamCluster};
 use crate::{
     model::{HeaderField, StreamProperties, UUIDType, VirtualId},
-    utils::{arc_str_option_serde, arc_str_serde, generate_runtime_playlist_uuid, get_provider_id, Internable},
+    utils::{
+        arc_str_option_serde, arc_str_serde, arc_str_unique_serde, generate_runtime_playlist_uuid, get_provider_id,
+        Internable,
+    },
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -10,17 +13,17 @@ use std::sync::Arc;
 pub struct PlaylistItemHeader {
     #[serde(skip)]
     pub uuid: UUIDType, // calculated
-    #[serde(with = "arc_str_serde")]
+    #[serde(with = "arc_str_unique_serde")]
     pub id: Arc<str>, // provider id
-    #[serde(with = "arc_str_serde")]
+    #[serde(with = "arc_str_unique_serde")]
     pub name: Arc<str>,
-    #[serde(with = "arc_str_serde")]
+    #[serde(with = "arc_str_unique_serde")]
     pub logo: Arc<str>,
     #[serde(with = "arc_str_serde")]
     pub logo_small: Arc<str>,
     #[serde(with = "arc_str_serde")]
     pub group: Arc<str>,
-    #[serde(with = "arc_str_serde")]
+    #[serde(with = "arc_str_unique_serde")]
     pub title: Arc<str>,
     #[serde(with = "arc_str_serde")]
     pub parent_code: Arc<str>,
@@ -30,7 +33,7 @@ pub struct PlaylistItemHeader {
     pub time_shift: Arc<str>,
     #[serde(with = "arc_str_serde")]
     pub rec: Arc<str>,
-    #[serde(with = "arc_str_serde")]
+    #[serde(with = "arc_str_unique_serde")]
     pub url: Arc<str>,
     #[serde(default, with = "arc_str_option_serde")]
     pub epg_channel_id: Option<Arc<str>>,
@@ -52,12 +55,12 @@ pub struct PlaylistItemHeader {
     #[serde(default)]
     pub item_type: PlaylistItemType,
     /// Stable provider/origin ID captured before any target transformation.
-    #[serde(default, with = "arc_str_serde")]
+    #[serde(default, with = "arc_str_unique_serde")]
     pub input_stream_id: Arc<str>,
     #[serde(default, rename = "source_user_agent", alias = "upstream_user_agent", with = "arc_str_option_serde")]
     pub upstream_user_agent: Option<Arc<str>>,
     /// URL captured before any target transformation; empty when it equals `url`.
-    #[serde(default, with = "arc_str_serde")]
+    #[serde(default, with = "arc_str_unique_serde")]
     pub input_url: Arc<str>,
     /// Mapping override for failover grouping: `Some("")` opts out, `Some(key)` forces a key.
     #[serde(default, with = "arc_str_option_serde")]
@@ -154,7 +157,7 @@ impl PlaylistItemHeader {
         match get_provider_id(&self.id, &self.url) {
             None => None,
             Some(newid) => {
-                self.id = newid.to_string().intern();
+                self.id = Arc::from(newid.to_string());
                 Some(newid)
             }
         }
@@ -241,21 +244,21 @@ impl crate::model::FieldGet for crate::model::PlaylistItemHeader {
 impl crate::model::FieldSet for crate::model::PlaylistItemHeader {
     fn set(&mut self, field: HeaderField, value: &str) -> bool {
         match field {
-            HeaderField::Id => self.id = value.intern(),
-            HeaderField::Title => self.title = value.intern(),
-            HeaderField::Name => self.name = value.intern(),
-            HeaderField::Logo => self.logo = value.intern(),
+            HeaderField::Id => self.id = Arc::from(value),
+            HeaderField::Title => self.title = Arc::from(value),
+            HeaderField::Name => self.name = Arc::from(value),
+            HeaderField::Logo => self.logo = Arc::from(value),
             HeaderField::LogoSmall => self.logo_small = value.intern(),
             HeaderField::ParentCode => self.parent_code = value.intern(),
             HeaderField::AudioTrack => self.audio_track = value.intern(),
             HeaderField::TimeShift => self.time_shift = value.intern(),
             HeaderField::Rec => self.rec = value.intern(),
-            HeaderField::Url => self.url = value.intern(),
+            HeaderField::Url => self.url = Arc::from(value),
             HeaderField::Group => self.group = value.intern(),
             HeaderField::Caption => {
-                let interned = value.intern();
-                self.title = Arc::clone(&interned);
-                self.name = interned;
+                let caption: Arc<str> = Arc::from(value);
+                self.title = Arc::clone(&caption);
+                self.name = caption;
             }
             HeaderField::EpgChannelId => self.epg_channel_id = Some(value.intern()),
             HeaderField::FailoverGroup => self.failover_group = Some(value.intern()),

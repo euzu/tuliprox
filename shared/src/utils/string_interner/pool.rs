@@ -22,6 +22,11 @@ use std::{
 ///   playlist reload) to release strings that are only referenced by the
 ///   pool itself.
 pub(super) static INTERNER: LazyLock<RwLock<HashSet<Arc<str>>>> = LazyLock::new(|| RwLock::new(HashSet::new()));
+static EMPTY_ARC: LazyLock<Arc<str>> = LazyLock::new(|| Arc::from(""));
+
+/// Returns a shared empty `Arc<str>` without locking `INTERNER`.
+#[inline]
+pub(super) fn empty_arc_str() -> Arc<str> { Arc::clone(&EMPTY_ARC) }
 
 pub trait Internable {
     fn intern(self) -> Arc<str>;
@@ -69,10 +74,20 @@ impl Internable for i64 {
 }
 
 /// Interns a string slice.
-fn intern_str(s: &str) -> Arc<str> { intern_impl!(s, Arc::from(s)) }
+fn intern_str(s: &str) -> Arc<str> {
+    if s.is_empty() {
+        return empty_arc_str();
+    }
+    intern_impl!(s, Arc::from(s))
+}
 
 /// Interns an owned string.
-fn intern_string(s: String) -> Arc<str> { intern_impl!(s.as_str(), Arc::from(s)) }
+fn intern_string(s: String) -> Arc<str> {
+    if s.is_empty() {
+        return empty_arc_str();
+    }
+    intern_impl!(s.as_str(), Arc::from(s))
+}
 
 /// Returns the current number of strings held in the interning pool.
 /// Uses a read lock and is safe to call on hot paths for threshold checks.

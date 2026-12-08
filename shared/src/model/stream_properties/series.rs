@@ -2,9 +2,9 @@ use crate::{
     model::{info_doc_utils::InfoDocUtils, PlaylistEntry, StreamProperties, XtreamSeriesInfo, XtreamSeriesInfoDoc},
     utils::{
         arc_str_none_default_on_null, arc_str_null_is_none_serde, arc_str_option_null_if_empty_serde,
-        arc_str_option_serde, deserialize_as_option_arc_str, deserialize_as_string_array,
-        deserialize_json_as_opt_string, deserialize_number_from_string, deserialize_number_from_string_or_zero,
-        serialize_json_as_opt_string, AliasGroup, Internable, CONSTANTS,
+        arc_str_option_serde, arc_str_unique_default_on_null, deserialize_as_option_arc_str,
+        deserialize_as_string_array, deserialize_json_as_opt_string, deserialize_number_from_string,
+        deserialize_number_from_string_or_zero, serialize_json_as_opt_string, AliasGroup, CONSTANTS,
     },
 };
 use log::warn;
@@ -81,7 +81,7 @@ pub fn normalize_episode_title(raw_title: &Arc<str>, series_name: &Arc<str>, sea
     let title = raw_title.trim();
     let series_name = series_name.trim();
     let Some(code) = format_episode_code(season, episode) else {
-        return if title.is_empty() { series_name.intern() } else { title.intern() };
+        return if title.is_empty() { Arc::from(series_name) } else { Arc::from(title) };
     };
 
     if title.is_empty() || (!series_name.is_empty() && title.eq_ignore_ascii_case(series_name)) {
@@ -89,7 +89,7 @@ pub fn normalize_episode_title(raw_title: &Arc<str>, series_name: &Arc<str>, sea
     }
 
     if title_contains_episode_code(title) {
-        return title.intern();
+        return Arc::from(title);
     }
 
     format!("{code} - {title}").into()
@@ -125,7 +125,7 @@ pub struct SeriesStreamDetailEpisodeProperties {
     pub episode_num: u32,
     #[serde(default, deserialize_with = "deserialize_number_from_string_or_zero")]
     pub season: u32,
-    #[serde(default, deserialize_with = "arc_str_none_default_on_null")]
+    #[serde(default, deserialize_with = "arc_str_unique_default_on_null")]
     pub title: Arc<str>,
     #[serde(default, deserialize_with = "arc_str_null_is_none_serde::deserialize")]
     pub container_extension: Arc<str>,
@@ -133,7 +133,7 @@ pub struct SeriesStreamDetailEpisodeProperties {
     pub custom_sid: Option<Arc<str>>,
     #[serde(default, deserialize_with = "arc_str_none_default_on_null")]
     pub added: Arc<str>,
-    #[serde(default, deserialize_with = "arc_str_none_default_on_null")]
+    #[serde(default, deserialize_with = "arc_str_unique_default_on_null")]
     pub direct_source: Arc<str>,
     #[serde(default, deserialize_with = "deserialize_number_from_string")]
     pub tmdb: Option<u32>,
@@ -194,7 +194,7 @@ impl SeriesStreamDetailProperties {
 #[derive(Default, Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(remote = "Self")]
 pub struct SeriesStreamProperties {
-    #[serde(default, deserialize_with = "arc_str_none_default_on_null")]
+    #[serde(default, deserialize_with = "arc_str_unique_default_on_null")]
     pub name: Arc<str>,
     #[serde(default, deserialize_with = "deserialize_number_from_string_or_zero")]
     pub category_id: u32,

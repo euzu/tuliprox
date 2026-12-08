@@ -111,11 +111,11 @@ pub fn map_stalker_to_playlist_item(
     let info = raw.info.clone();
     StalkerPlaylistItem {
         stream_id,
-        name: Internable::intern(name.to_string()),
+        name: Arc::from(name),
         category_id,
         category_name: Internable::intern(category_name),
         number,
-        logo_url: intern_optional(logo),
+        logo_url: logo.filter(|v| !v.is_empty()).map(Arc::from),
         epg_channel_id: intern_optional(raw.epg_channel_id.clone()),
         // `stream_url` is filled in by the processor — the raw item does not carry a
         // playable URL, only the `cmd` token. The processor either runs `create_link`
@@ -211,11 +211,11 @@ pub fn map_stalker_series_root(
 
     StalkerPlaylistItem {
         stream_id: series_id,
-        name: Internable::intern(name.to_string()),
+        name: Arc::from(name),
         category_id,
         category_name: Internable::intern(category_name),
         number,
-        logo_url: intern_optional(logo),
+        logo_url: logo.filter(|v| !v.is_empty()).map(Arc::from),
         epg_channel_id: None,
         stream_url: Internable::intern(String::new()),
         stream_kind: StalkerStreamKind::Episode,
@@ -341,11 +341,11 @@ fn map_stalker_episode(
 
     StalkerPlaylistItem {
         stream_id: episode_storage_id,
-        name: Internable::intern(name.to_string()),
+        name: Arc::from(name),
         category_id: parent.category_id,
         category_name: Arc::clone(&parent.category_name),
         number: episode_number_u32,
-        logo_url: logo.map(Internable::intern),
+        logo_url: logo.map(Arc::from),
         epg_channel_id: None,
         stream_url: Internable::intern(String::new()),
         stream_kind: StalkerStreamKind::Episode,

@@ -256,9 +256,9 @@ fn build_group_metadata(
         }),
         config.name_strip_quality,
     );
-    group_header.name = derived.name.intern();
-    group_header.title = derived.title.intern();
-    group_header.logo = derived.logo.intern();
+    group_header.name = Arc::from(derived.name);
+    group_header.title = Arc::from(derived.title);
+    group_header.logo = Arc::from(derived.logo);
     group_header.epg_channel_id = derived.epg_channel_id.as_deref().map(Internable::intern);
 
     apply_archive_metadata(&mut group_header, candidate, snapshot);

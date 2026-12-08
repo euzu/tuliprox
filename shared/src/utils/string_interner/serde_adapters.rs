@@ -1,5 +1,6 @@
 use super::{
     is_nullish,
+    pool::empty_arc_str,
     scalar::{f64_to_str, normalize_scalar_string},
     Internable,
 };
@@ -10,11 +11,11 @@ use serde::{
 use std::{fmt, sync::Arc};
 
 //
-// Two reusable visitor types live here so that multiple public entry-points
-// can share them without code duplication:
+// Two reusable visitor types live here, generic over `INTERN`, so interning
+// and unique (non-interning) serde adapters share one implementation:
 //
-//   ArcStrVisitor        -> Arc<str>         (null/empty -> "")
-//   OptionArcStrVisitor  -> Option<Arc<str>> (null/empty -> None)
+//   ArcStrVisitor<INTERN>        -> Arc<str>         (null/empty -> "")
+//   OptionArcStrVisitor<INTERN>  -> Option<Arc<str>> (null/empty -> None)
 //
 // `ArcStrVisitor::visit_some` uses `deserialize_any(self)`, so numeric/bool
 // scalars can flow into the typed `visit_*` methods. The tradeoff is that raw
@@ -25,33 +26,68 @@ use std::{fmt, sync::Arc};
 // `visit_u64` or `visit_f64`. The tradeoff is that this path no longer forces
 // raw-scalar preservation in the same way as `ArcStrVisitor`.
 
-/// Visitor that produces `Arc<str>`, mapping null / empty -> `""`.
-pub(super) struct ArcStrVisitor;
+#[inline]
+fn build_arc<const INTERN: bool>(s: &str) -> Arc<str> {
+    if INTERN {
+        s.intern()
+    } else if s.is_empty() {
+        empty_arc_str()
+    } else {
+        Arc::from(s)
+    }
+}
 
-impl<'de> Visitor<'de> for ArcStrVisitor {
+#[inline]
+fn build_arc_owned<const INTERN: bool>(s: String) -> Arc<str> {
+    if INTERN {
+        s.intern()
+    } else if s.is_empty() {
+        empty_arc_str()
+    } else {
+        Arc::from(s)
+    }
+}
+
+/// Visitor that produces `Arc<str>`, mapping null / empty -> `""`.
+pub(super) struct ArcStrVisitor<const INTERN: bool>;
+
+impl<'de, const INTERN: bool> Visitor<'de> for ArcStrVisitor<INTERN> {
     type Value = Arc<str>;
 
     fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result { f.write_str("a string, number, boolean, or null") }
 
     fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
-        Ok(normalize_scalar_string(v).intern())
+        Ok(build_arc::<INTERN>(normalize_scalar_string(v)))
     }
     fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
-        Ok(normalize_scalar_string(v.as_str()).intern())
+        let normalized = normalize_scalar_string(v.as_str());
+        if std::ptr::eq(normalized, v.as_str()) {
+            Ok(build_arc_owned::<INTERN>(v))
+        } else {
+            Ok(build_arc::<INTERN>(normalized))
+        }
     }
-    fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<Self::Value, E> { Ok(v.to_string().intern()) }
-    fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> { Ok(v.to_string().intern()) }
-    fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> { Ok(v.to_string().intern()) }
-    fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Self::Value, E> { Ok(f64_to_str(v).intern()) }
-    fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> { Ok("".intern()) }
-    fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> { Ok("".intern()) }
+    fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<Self::Value, E> {
+        Ok(build_arc_owned::<INTERN>(v.to_string()))
+    }
+    fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+        Ok(build_arc_owned::<INTERN>(v.to_string()))
+    }
+    fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+        Ok(build_arc_owned::<INTERN>(v.to_string()))
+    }
+    fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Self::Value, E> {
+        Ok(build_arc_owned::<INTERN>(f64_to_str(v)))
+    }
+    fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> { Ok(empty_arc_str()) }
+    fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> { Ok(empty_arc_str()) }
     fn visit_some<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> { d.deserialize_any(self) }
 }
 
 /// Visitor that produces `Option<Arc<str>>`, mapping null / empty -> `None`.
-pub(super) struct OptionArcStrVisitor;
+pub(super) struct OptionArcStrVisitor<const INTERN: bool>;
 
-impl<'de> Visitor<'de> for OptionArcStrVisitor {
+impl<'de, const INTERN: bool> Visitor<'de> for OptionArcStrVisitor<INTERN> {
     type Value = Option<Arc<str>>;
 
     fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
@@ -63,21 +99,31 @@ impl<'de> Visitor<'de> for OptionArcStrVisitor {
         if normalized.is_empty() {
             Ok(None)
         } else {
-            Ok(Some(normalized.intern()))
+            Ok(Some(build_arc::<INTERN>(normalized)))
         }
     }
     fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
         let normalized = normalize_scalar_string(v.as_str());
         if normalized.is_empty() {
             Ok(None)
+        } else if std::ptr::eq(normalized, v.as_str()) {
+            Ok(Some(build_arc_owned::<INTERN>(v)))
         } else {
-            Ok(Some(normalized.intern()))
+            Ok(Some(build_arc::<INTERN>(normalized)))
         }
     }
-    fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<Self::Value, E> { Ok(Some(v.to_string().intern())) }
-    fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> { Ok(Some(v.to_string().intern())) }
-    fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> { Ok(Some(v.to_string().intern())) }
-    fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Self::Value, E> { Ok(Some(f64_to_str(v).intern())) }
+    fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<Self::Value, E> {
+        Ok(Some(build_arc_owned::<INTERN>(v.to_string())))
+    }
+    fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+        Ok(Some(build_arc_owned::<INTERN>(v.to_string())))
+    }
+    fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+        Ok(Some(build_arc_owned::<INTERN>(v.to_string())))
+    }
+    fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Self::Value, E> {
+        Ok(Some(build_arc_owned::<INTERN>(f64_to_str(v))))
+    }
     fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> { Ok(None) }
     fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> { Ok(None) }
     fn visit_some<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> { d.deserialize_any(self) }
@@ -145,7 +191,21 @@ pub mod arc_str_serde {
     where
         D: Deserializer<'de>,
     {
-        deserializer.deserialize_option(ArcStrVisitor)
+        deserializer.deserialize_option(ArcStrVisitor::<true>)
+    }
+}
+
+/// Non-interning serde adapter for unique per-channel `Arc<str>` fields.
+pub mod arc_str_unique_serde {
+    pub use super::super::arc_str_serde::serialize;
+    #[allow(clippy::wildcard_imports)]
+    use super::super::*;
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Arc<str>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_option(ArcStrVisitor::<false>)
     }
 }
 
@@ -170,7 +230,7 @@ pub mod arc_str_option_serde {
     where
         D: Deserializer<'de>,
     {
-        deserializer.deserialize_option(OptionArcStrVisitor)
+        deserializer.deserialize_option(OptionArcStrVisitor::<true>)
     }
 
     pub fn serialize_null_if_empty<S>(value: &Option<Arc<str>>, serializer: S) -> Result<S::Ok, S::Error>
@@ -182,6 +242,20 @@ pub mod arc_str_option_serde {
             Some(s) if s.is_empty() => serializer.serialize_none(),
             Some(s) => serializer.serialize_str(s),
         }
+    }
+}
+
+/// Non-interning serde adapter for unique per-channel `Option<Arc<str>>` fields.
+pub mod arc_str_unique_option_serde {
+    pub use super::super::arc_str_option_serde::serialize;
+    #[allow(clippy::wildcard_imports)]
+    use super::super::*;
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Option<Arc<str>>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_option(OptionArcStrVisitor::<false>)
     }
 }
 
@@ -329,12 +403,19 @@ pub fn arc_str_default_on_null<'de, D>(deserializer: D) -> Result<Arc<str>, D::E
 where
     D: Deserializer<'de>,
 {
-    deserializer.deserialize_option(ArcStrVisitor)
+    deserializer.deserialize_option(ArcStrVisitor::<true>)
+}
+
+pub fn arc_str_unique_default_on_null<'de, D>(deserializer: D) -> Result<Arc<str>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    deserializer.deserialize_option(ArcStrVisitor::<false>)
 }
 
 pub fn deserialize_as_option_arc_str<'de, D>(deserializer: D) -> Result<Option<Arc<str>>, D::Error>
 where
     D: Deserializer<'de>,
 {
-    deserializer.deserialize_option(OptionArcStrVisitor)
+    deserializer.deserialize_option(OptionArcStrVisitor::<true>)
 }

@@ -96,12 +96,21 @@ pub use set_genre;
 macro_rules! for_each_direct_field {
     ($cb:ident) => {
         $cb! {
-            Group => group,
-            Name => name,
-            Title => title,
-            Url => url,
-            Input => input_name,
+            Group => group (intern),
+            Name => name (unique),
+            Title => title (unique),
+            Url => url (unique),
+            Input => input_name (intern),
         }
+    };
+}
+
+macro_rules! set_direct_arc {
+    ($value:expr, intern) => {
+        $value.intern()
+    };
+    ($value:expr, unique) => {
+        Arc::from($value)
     };
 }
 
@@ -109,7 +118,7 @@ pub fn get_field_value(pli: &PlaylistItem, field: ItemField) -> Arc<str> {
     let header = &pli.header;
 
     macro_rules! get_arms {
-        ($($variant:ident => $prop:ident),+ $(,)?) => {
+        ($($variant:ident => $prop:ident ($kind:ident)),+ $(,)?) => {
             match field {
                 $(ItemField::$variant => Arc::clone(&header.$prop),)+
                 ItemField::Genre => header
@@ -142,14 +151,14 @@ pub fn set_field_value(pli: &mut PlaylistItem, field: ItemField, value: &str) ->
     let header = &mut pli.header;
 
     macro_rules! set_arms {
-        ($($variant:ident => $prop:ident),+ $(,)?) => {
+        ($($variant:ident => $prop:ident ($kind:ident)),+ $(,)?) => {
             match field {
-                $(ItemField::$variant => header.$prop = value.intern(),)+
+                $(ItemField::$variant => header.$prop = set_direct_arc!(value, $kind),)+
                 ItemField::Genre => {
                     return set_genre!(header, value);
                 }
                 ItemField::Caption => {
-                    header.title = value.intern();
+                    header.title = Arc::from(value);
                     header.name = header.title.clone();
                 }
                 ItemField::EpgId => header.epg_channel_id = Some(value.intern()),

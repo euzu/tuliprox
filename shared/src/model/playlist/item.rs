@@ -270,7 +270,7 @@ impl From<&XtreamPlaylistItem> for PlaylistItem {
             } else if item.provider_id == 0 && input_stream_id.is_none() {
                 "".intern()
             } else {
-                item.provider_id.to_string().intern()
+                Arc::from(item.provider_id.to_string())
             },
             name: item.name.clone(),
             title: item.title.clone(),
@@ -362,7 +362,7 @@ impl PlaylistItem {
             StalkerStreamKind::Movie => XtreamCluster::Video,
             StalkerStreamKind::Episode => XtreamCluster::Series,
         };
-        let stream_id_str: Arc<str> = Internable::intern(item.stream_id.to_string());
+        let stream_id_str: Arc<str> = Arc::from(item.stream_id.to_string());
         let logo: Arc<str> = item.logo_url.clone().unwrap_or_else(|| Internable::intern(String::new()));
         // Keep unresolved commands private; playback resolves them from the persisted Stalker metadata.
         let url = Arc::clone(&item.stream_url);

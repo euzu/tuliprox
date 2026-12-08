@@ -24,6 +24,7 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 use tokio_util::sync::CancellationToken;
+use tuliprox_core::utils::memory::release_free_heap;
 
 pub fn datetime_to_instant<Z: TimeZone>(datetime: DateTime<Z>) -> Instant {
     // Convert DateTime to SystemTime
@@ -324,6 +325,7 @@ pub fn exec_interner_prune(app_state: &Arc<AppState>) {
                     // Gate check: ensure updates aren't in progress; permit dropped to allow concurrent updates during GC
                     drop(permit);
                     interner_gc();
+                    release_free_heap();
                 }
             }
         }

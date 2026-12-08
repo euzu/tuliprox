@@ -21,7 +21,6 @@ use shared::{
         PluginRunReport, StreamProperties, VideoStreamDetailProperties, VideoStreamProperties, XtreamCluster,
         XtreamPlaylistItem, XtreamVideoInfo,
     },
-    utils::Internable,
 };
 use std::{
     collections::HashSet,
@@ -1094,12 +1093,12 @@ pub(crate) fn metadata_hook_item(
         input_name: Arc::clone(&input.name),
         xtream_cluster: cluster,
         item_type: PlaylistItemType::from(cluster),
-        title: title.intern(),
-        name: title.intern(),
+        title: Arc::from(title),
+        name: Arc::from(title),
         ..PlaylistItemHeader::default()
     };
     if let ProviderIdType::Id(provider_id) = id {
-        header.input_stream_id = provider_id.to_string().intern();
+        header.input_stream_id = Arc::from(provider_id.to_string());
     }
     if let Some(existing) = existing {
         header.name = Arc::clone(&existing.name);
@@ -1191,6 +1190,7 @@ fn apply_amended_metadata<T: EnrichableMetadata>(properties: &mut T, amended: Op
 mod enrich_metadata_tests {
     use super::*;
     use serde::Deserialize;
+    use shared::utils::Internable;
 
     /// A host whose `enrich-metadata` answers `reply` and counts its calls.
     #[derive(Clone)]

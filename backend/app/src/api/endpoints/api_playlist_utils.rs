@@ -29,7 +29,7 @@ use shared::{
 };
 use std::sync::Arc;
 use tokio_stream::StreamExt;
-use tuliprox_core::model::ImdbConfig;
+use tuliprox_core::{model::ImdbConfig, utils::memory::release_free_heap};
 
 pub(in crate::api::endpoints) const STALKER_RESOURCE_SCHEME: &str = "stalker://";
 
@@ -358,6 +358,7 @@ pub(in crate::api::endpoints) async fn get_playlist_for_input(
                 .map(|item| preview_item(&encrypt_secret, &resource_url, input.id, UiPlaylistItem::from(item)))
                 .collect();
             interner_gc();
+            release_free_heap();
             if explorer {
                 apply_overlay_input(&mut channels, input, app_state).await;
             }

@@ -1949,6 +1949,11 @@
 
 ## ⚙️ Optimizations
 
+- **Skip interning unique per-channel strings and trim freed heap after playlist updates.** Channel identifiers,
+  names, titles, URLs, logos, stream icons and direct sources now use non-interning `Arc<str>` deserialization and
+  construction, empty strings share a lock-free static `Arc<str>`, and glibc builds call `malloc_trim(0)` after
+  post-update interner GC to return freed heap arenas to the OS.
+
 - **No full database re-verification on in-place writes.** In-place database writes (stream/series info resolves, probes)
   no longer re-verify the whole database file when its identity was already verified in this process.
 
