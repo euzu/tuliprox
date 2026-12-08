@@ -573,6 +573,20 @@
       "URL_IPV4": "URL dedicada para obtener la dirección IPv4 pública actual (p. ej. https://ipinfo.io/ip).",
       "URL_IPV6": "URL dedicada para obtener la dirección IPv6 pública actual."
     },
+    "JOB_LANE_CONFIG": {
+      "QUEUE_SIZE": "Cuántas tareas pueden esperar a la vez en esta cola (1–1024, por defecto 16). Una solicitud adicional se rechaza como «cola llena» hasta que se libere un hueco.",
+      "HISTORY_SIZE": "Cuántas tareas terminadas se conservan para el historial y el endpoint de estado (0–1000, por defecto 30).",
+      "MAX_PARALLEL": "Cuántas tareas de esta cola pueden ejecutarse a la vez (1–16, por defecto 1; 4 para las tareas de plugins). Las actualizaciones de lista que comparten un destino o una entrada siguen ejecutándose de una en una; con valores mayores que 1, las actualizaciones de destinos independientes se ejecutan en paralelo, lo que requiere más memoria, CPU y conexiones al proveedor. Las colas de escaneo de la biblioteca, GeoIP e IMDb ejecutan siempre una sola tarea a la vez, sea cual sea el valor. En las tareas de plugins, tareas distintas se ejecutan a la vez, pero una misma tarea nunca se ejecuta dos veces simultáneamente.",
+      "PENDING_TTL_SECS": "Descarta una tarea en espera que no ha empezado tras este número de segundos. 0 la conserva hasta que se ejecute.",
+      "PER_SOURCE_LIMIT": "Cuántas tareas en espera puede tener a la vez una misma fuente (un plugin, un usuario, una programación), para que una fuente muy activa no llene la cola. 0 significa sin límite; el valor no puede superar el tamaño de la cola.",
+      "PER_PLUGIN_LIMIT": "Cuántas tareas en espera puede tener a la vez un mismo plugin cuando pone trabajo en cola por sí mismo. 0 significa sin límite propio para plugins; el límite por fuente, si es menor, se sigue aplicando. No debe superar el tamaño de la cola.",
+      "PERSIST_PENDING": "Guarda las tareas en espera en disco para que vuelvan a la cola tras un reinicio. Una actualización de lista cuyas fuentes cambiaron mientras tanto se vuelve a resolver por nombre de destino al empezar; una que fijaba una acción de entrada, un reemplazo de contenido o un ámbito falla en su lugar.",
+      "PERSIST_HISTORY": "Guarda las tareas terminadas en disco, de modo que el historial siga mostrando por qué falló una ejecución nocturna tras un reinicio. Una tarea cargada tras un reinicio ya no se puede volver a encolar con «Reintentar».",
+      "MAX_RUN_SECS": "Marca como excedida y detiene una tarea que lleva tanto tiempo en ejecución; se registra como fallida y no se reintenta. Una tarea que no puede detenerse a mitad (análisis de la biblioteca, descargas de bases de datos) solo se marca y se notifica. 0 deja que una tarea se ejecute el tiempo que necesite.",
+      "RETRY_ATTEMPTS": "Cuántas veces más se vuelve a ejecutar una tarea fallida (0–10). Solo se reintenta un fallo, no una tarea cancelada, parcial o excedida. 0 no reintenta nunca.",
+      "RETRY_BACKOFF_SECS": "Cuánto espera una tarea fallida antes de su primer reintento. Cada reintento posterior espera el doble, como máximo una hora. Solo se usa si los reintentos son más de 0.",
+      "WAIT_ALERT_SECS": "Genera una alerta de tarea cuando una tarea lleva tanto tiempo esperando sin empezar. 0 no alerta nunca."
+    },
     "LIBRARY_CONFIG": {
       "ENABLED": "Habilita o deshabilita globalmente la función de biblioteca multimedia local.",
       "FORMATS": "Lista de formatos de metadatos a escribir (p. ej. 'nfo' para sidecars compatibles con Kodi).",
@@ -2463,6 +2477,8 @@
     "FAILOVER_GROUPS_MATCH_BY": "Comparar por",
     "FAILOVER_GROUPS_ALLOW_PROVIDER_GRACE": "Permitir gracia del proveedor",
     "FAILOVER_GROUPS_CONFIG": "Grupos de failover",
+    "JOBS_CONFIG": "Tareas",
+    "JOBS": "Tareas",
     "FAILOVER_GROUPS_GLOBAL": "Global",
     "FAILOVER_GROUPS_MATCH_AS_ASCII": "Comparar como ASCII",
     "FAILOVER_GROUPS_STRIP_REGEX": "Quitar del nombre (regex)",
@@ -2835,7 +2851,8 @@
     "PLUGIN_IMPORT_STEP_VALIDATE": "Validar",
     "PLUGIN_IMPORT_STEP_COMPILE": "Compilar",
     "PLUGIN_IMPORT_STEP_INSTALL": "Instalar",
-    "PLUGIN_IMPORT_STEP_RELOAD": "Recargar"
+    "PLUGIN_IMPORT_STEP_RELOAD": "Recargar",
+    "MSG_KIND_JOB_ALERT": "Alerta de tarea"
   },
   "MESSAGES": {
     "CLIPBOARD_NOT_SUPPORTED": "Portapapeles no compatible.\nSu navegador o el contexto actual no permite el acceso al portapapeles.\nUtilice HTTPS o localhost.",
@@ -3035,6 +3052,7 @@
       "INPUT_BUSY": "Ya hay otra actualización en curso o en cola. {action} para {input} no se ha iniciado.",
       "INPUT_DISABLED": "Esta entrada está desactivada en la configuración y no se puede actualizar.",
       "INPUT_FAILED": "No se pudo iniciar {action} para {input}.",
+      "INPUT_REJECTED": "{action} para {input} no se ha iniciado.",
       "LIBRARY_DESCRIPTION": "Reescanea la biblioteca local y reconstruye los destinos seleccionados con todos los datos de entrada necesarios.",
       "LIBRARY_CATALOG": "Catálogo de la biblioteca",
       "LIBRARY_MOVIES": "Películas",
@@ -3151,6 +3169,8 @@
     },
     "IMDB": {
       "ALREADY_RUNNING": "La actualización de valoraciones de IMDb ya está en ejecución.",
+      "CANCELLED": "La actualización de valoraciones de IMDb se canceló antes de ejecutarse.",
+      "EXPIRED": "La actualización de valoraciones de IMDb caducó mientras esperaba en la cola.",
       "FAIL": "¡Error al actualizar las valoraciones de IMDb!",
       "SUCCESS": "Valoraciones de IMDb actualizadas con éxito ({rows} filas)"
     },
@@ -3434,5 +3454,153 @@
     "INPUT_HINT": "Añade canales gestionados por plugins a esta entrada antes del procesamiento de destinos. Todos los destinos que usan esta entrada pueden recibirlos.",
     "BEFORE_FILTER": "Antes del filtrado",
     "AFTER_FILTER": "Después del filtrado"
+  },
+  "JOBS": {
+    "LANE": {
+      "PLAYLIST_UPDATE": "Actualizaciones de listas",
+      "LIBRARY_SCAN": "Escaneos de la biblioteca",
+      "GEOIP_UPDATE": "Actualizaciones de GeoIP",
+      "IMDB_RATINGS_UPDATE": "Actualizaciones de valoraciones de IMDb",
+      "PLUGIN_TASK": "Tareas de plugins"
+    },
+    "CONFIG": {
+      "QUEUE_SIZE": "Tamaño de la cola",
+      "HISTORY_SIZE": "Tamaño del historial",
+      "MAX_PARALLEL": "Máx. tareas en paralelo",
+      "PENDING_TTL_SECS": "Caducidad en espera (segundos)",
+      "PER_SOURCE_LIMIT": "Límite por fuente",
+      "PER_PLUGIN_LIMIT": "Límite por plugin",
+      "PERSIST_PENDING": "Conservar tareas en espera tras reiniciar",
+      "NEVER": "Nunca",
+      "NO_LIMIT": "Sin límite",
+      "MAX_PARALLEL_INFO": "Las tareas que comparten un destino o una entrada siempre se ejecutan de una en una. Un valor mayor que 1 permite que las actualizaciones de destinos independientes se ejecuten en paralelo.",
+      "SERIAL_LANE_INFO": "Esta cola siempre ejecuta una sola tarea a la vez: todas sus tareas trabajan sobre la misma base de datos, así que «Máx. tareas en paralelo» no tiene efecto aquí.",
+      "PLUGIN_TASK_LANE_INFO": "Las tareas de plugins distintas se ejecutan a la vez, hasta «Máx. tareas en paralelo»; una misma tarea nunca se ejecuta dos veces simultáneamente.",
+      "PARALLEL_MODE_OFF_INFO": "El modo paralelo (process_parallel en la configuración principal) está desactivado, así que las actualizaciones de listas se ejecutan de una en una y este valor no tiene efecto. Activa el modo paralelo para ejecutar a la vez las actualizaciones de destinos independientes.",
+      "ZERO_VALUES_INFO": "0 desactiva la caducidad de las tareas en espera y el límite por fuente.",
+      "PERSIST_HISTORY": "Conservar el historial de tareas tras reiniciar",
+      "MAX_RUN_SECS": "Límite de ejecución (segundos)",
+      "RETRY_ATTEMPTS": "Reintentos",
+      "RETRY_BACKOFF_SECS": "Espera antes de reintentar (segundos)",
+      "WAIT_ALERT_SECS": "Alerta de espera (segundos)",
+      "OFF": "Desactivado"
+    },
+    "QUEUE": {
+      "RUNNING": "En ejecución",
+      "QUEUED": "En espera",
+      "HISTORY": "Historial ({count})",
+      "EMPTY_RUNNING": "No hay nada en ejecución.",
+      "EMPTY_QUEUED": "No hay tareas en espera.",
+      "EMPTY_HISTORY": "Todavía no hay tareas terminadas.",
+      "CANCEL": "Cancelar",
+      "MOVE_TO_FRONT": "Mover al principio",
+      "STOPPING": "Deteniendo…",
+      "NOT_CANCELLABLE": "Se ejecuta hasta el final",
+      "SOURCE": "Fuente",
+      "STARTED": "Iniciada",
+      "ELAPSED": "Transcurrido",
+      "WAITED": "Esperando desde hace",
+      "EXPIRES_IN": "Caduca en",
+      "MERGED": "+{count} combinadas",
+      "QUEUED_AT": "En cola desde",
+      "FINISHED": "Terminada",
+      "WAIT": "Espera",
+      "RUN": "Ejecución",
+      "LOAD_FAILED": "No se pudo cargar la cola de tareas.",
+      "CANCEL_RUNNING_CONFIRM": "¿Detener la tarea en ejecución «{summary}»?",
+      "CANCEL_REQUESTED": "Detención solicitada. La tarea terminará en breve.",
+      "CANCELLED": "Tarea cancelada.",
+      "PROMOTED": "Tarea movida al principio de la cola.",
+      "JOB_GONE": "La tarea ya no existe.",
+      "JOB_MOVED_ON": "La tarea ya ha cambiado de estado; se ha actualizado la cola.",
+      "ACTION_FAILED": "La acción ha fallado: {error}",
+      "RETRY": "Reintentar",
+      "RETRY_QUEUED": "Tarea encolada de nuevo.",
+      "RETRY_MERGED": "El reintento se unió a una tarea que ya estaba en espera.",
+      "RETRY_UNAVAILABLE": "Esta tarea ya no se puede volver a encolar; el servidor se reinició desde que se ejecutó.",
+      "CLEAR_HISTORY": "Borrar historial",
+      "CLEAR_HISTORY_CONFIRM": "¿Olvidar las {count} tareas terminadas de esta cola?",
+      "HISTORY_CLEARED": "Historial borrado.",
+      "ATTEMPT": "Intento {attempt}",
+      "RETRYING_IN": "Reintento en {time}",
+      "LAST_ERROR": "Último error",
+      "TIMED_OUT": "Tiempo excedido",
+      "OVER_LIMIT": "Por encima de su límite de tiempo",
+      "IDLE": "Inactiva",
+      "NO_FAILED": "No hay tareas fallidas.",
+      "STATUS_BUSY": "{running} en ejecución · {waiting} en espera",
+      "DETAILS": "Estadísticas"
+    },
+    "STATE": {
+      "QUEUED": "En cola",
+      "RUNNING": "En ejecución",
+      "SUCCEEDED": "Correcta",
+      "PARTIAL": "Parcial",
+      "FAILED": "Fallida",
+      "CANCELLED": "Cancelada",
+      "EXPIRED": "Caducada"
+    },
+    "RESULT": {
+      "LIBRARY_SCAN": "{scanned} archivos escaneados: {added} añadidos, {updated} actualizados, {removed} eliminados",
+      "LIBRARY_SCAN_ERRORS": "{errors} errores",
+      "IMDB_ROWS": "{rows} valoraciones cargadas",
+      "SKIPPED_REASON": "Omitida: {reason}",
+      "ERROR_KIND": {
+        "DISABLED": "La función está desactivada.",
+        "DOWNLOAD_FAILED": "La descarga falló.",
+        "ALREADY_RUNNING": "Ya había otra actualización en curso.",
+        "SCAN_FAILED": "El escaneo falló.",
+        "SKIPPED": "La tarea se omitió.",
+        "UNKNOWN": "El plugin o la tarea no existe, o los plugins están desactivados.",
+        "FAILED": "La tarea falló."
+      }
+    },
+    "PRIORITY": {
+      "LOW": "Baja",
+      "NORMAL": "Normal",
+      "HIGH": "Alta"
+    },
+    "SOURCE": {
+      "API": "Interfaz web / API",
+      "MCP": "MCP",
+      "MEDIA_SERVER": "Servidor multimedia",
+      "FAILOVER": "Failover",
+      "PLUGIN": "Plugin",
+      "SCHEDULE": "Programación",
+      "BOOT": "Arranque",
+      "METADATA_TRIGGER": "Actualización de metadatos",
+      "SYSTEM": "Sistema"
+    },
+    "REJECTED": {
+      "QUEUE_FULL": "Cola llena ({queued}/{queue_size}).",
+      "SOURCE_LIMIT": "Esta fuente ya tiene el máximo de tareas en espera ({queued}/{queue_size} en cola).",
+      "CLOSED": "La cola de tareas se está cerrando.",
+      "RETRY_IN": "Vuelve a intentarlo en ~{secs} s."
+    },
+    "METRICS": {
+      "QUEUED": "En espera",
+      "RUNNING": "En ejecución",
+      "WITH_PEAK": "{now} (máximo {peak})",
+      "SUCCESS_RATE": "Tasa de éxito",
+      "WAIT": "Espera",
+      "RUN": "Ejecución",
+      "AVG_P95": "media {avg} · p95 {p95}",
+      "ACCEPTED": "Aceptadas",
+      "MERGED": "Combinadas",
+      "REJECTED": "Rechazadas",
+      "REJECTED_DETAIL": "{total} (cola llena {full} · límite de fuente {source})",
+      "EXPIRED": "Caducadas",
+      "CANCELLED": "Canceladas",
+      "LAST_SUCCESS": "Último éxito"
+    },
+    "VIEW": {
+      "NO_LANES": "Esta cuenta no puede ver ninguna cola de tareas.",
+      "SUMMARY_RUNNING": "En ejecución",
+      "SUMMARY_WAITING": "En espera",
+      "SUMMARY_FAILED": "Fallidas (24 h)",
+      "FILTER_ALL": "Todas las colas",
+      "FAILED_ONLY": "Solo fallidas",
+      "NO_MATCH": "Ninguna cola coincide con este filtro."
+    }
   }
 }

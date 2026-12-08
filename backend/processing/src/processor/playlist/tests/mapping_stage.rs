@@ -91,7 +91,6 @@ fn processing_context() -> PlaylistProcessingContext<shared::model::NoopSink> {
         disabled_headers: None,
         processed_inputs: Arc::default(),
         input_completions: Arc::new(Mutex::new(HashMap::new())),
-        input_locks: Arc::new(Mutex::new(HashMap::new())),
         epg_downloads: Arc::default(),
         provider_manager: None,
         metadata_manager: None,

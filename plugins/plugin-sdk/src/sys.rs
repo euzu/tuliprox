@@ -18,6 +18,15 @@ mod imp {
     pub(crate) fn request_playlist_update(targets: &[String]) -> Result<String, String> {
         crate::bindings::tuliprox::plugin::host_v1_2::request_playlist_update(targets)
     }
+    pub(crate) fn enqueue_job(lane: &str, args: &str) -> Result<String, String> {
+        crate::bindings::tuliprox::plugin::host_v1_3::enqueue_job(lane, args)
+    }
+    pub(crate) fn job_status(lane: &str, id: &str) -> Option<crate::jobs::JobInfo> {
+        crate::bindings::tuliprox::plugin::host_v1_3::job_status(lane, id).map(Into::into)
+    }
+    pub(crate) fn cancel_job(lane: &str, id: &str) -> Result<(), String> {
+        crate::bindings::tuliprox::plugin::host_v1_3::cancel_job(lane, id)
+    }
     pub(crate) fn run_process(
         program: &str,
         args: &[String],
@@ -49,6 +58,9 @@ mod imp {
     pub(crate) fn request_playlist_update(targets: &[String]) -> Result<String, String> {
         mock::request_playlist_update(targets)
     }
+    pub(crate) fn enqueue_job(lane: &str, args: &str) -> Result<String, String> { mock::enqueue_job(lane, args) }
+    pub(crate) fn job_status(lane: &str, id: &str) -> Option<crate::jobs::JobInfo> { mock::job_status(lane, id) }
+    pub(crate) fn cancel_job(lane: &str, id: &str) -> Result<(), String> { mock::cancel_job(lane, id) }
     pub(crate) fn run_process(
         program: &str,
         args: &[String],

@@ -791,6 +791,9 @@ const fn capability_description(capability: Capability) -> &'static str {
         Capability::Process => PROCESS_SENTENCE,
         Capability::PlaylistWrite => "Managed channels: may add, update and remove its own live channels in selected inputs or targets, without changing provider snapshots.",
         Capability::HttpRoutes => "HTTP routes: may serve incoming requests and authenticate external clients in its own URL namespace.",
+        Capability::SystemJobs => {
+            "Maintenance jobs: may queue local library scans and GeoIP and IMDb database downloads on the job queue."
+        }
     }
 }
 

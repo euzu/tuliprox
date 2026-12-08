@@ -123,7 +123,7 @@
   "settings.cache_logos.title": "Guardar logos en caché",
   "settings.cache_logos.description": "Obtener cada logo emitido a través de la caché de imágenes del host y publicar la URL servida localmente. Una descarga fallida conserva la URL original.",
   "settings.timezone.title": "Zona horaria",
-  "settings.timezone.description": "Nombre de zona horaria IANA (por ejemplo Europe/Berlin) que decide a qué día natural pertenece un evento.",
+  "settings.timezone.description": "Nombre de zona horaria IANA (por ejemplo Europe/Berlin) o un desfase de horas enteras como UTC+1 que decide a qué día natural pertenece un evento. Los desfases ignoran el horario de verano.",
   "settings.espn_base_url.title": "URL base de ESPN",
   "settings.espn_base_url.description": "URL base de la API del sitio de ESPN. Cámbiala para pasar por un proxy o un servidor de pruebas.",
   "settings.openligadb_base_url.title": "URL base de OpenLigaDB",

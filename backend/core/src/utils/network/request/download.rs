@@ -92,16 +92,51 @@ pub async fn get_input_epg_content_as_file(
     input: &ConfigInput,
     request: InputEpgFileRequest<'_>,
 ) -> Result<PathBuf, TuliproxError> {
+    // This is the single write-lock boundary for EPG cache population. Callers must
+    // not hold a lock for `persist_path` while invoking this function.
+    let _persist_lock = app_config.file_locks.write_lock(request.persist_path).await;
+    fetch_input_epg_file(app_config, client, input, request).await
+}
+
+/// Like [`get_input_epg_content_as_file`], and links the result to `pin_path` before the
+/// write lock is released, so `pin_path` holds exactly what this call fetched even when
+/// another caller replaces the persist file right after. Answers whether the pin was made.
+pub async fn get_input_epg_content_as_pinned_file(
+    app_config: &Arc<AppConfig>,
+    client: &reqwest::Client,
+    input: &ConfigInput,
+    request: InputEpgFileRequest<'_>,
+    pin_path: &Path,
+) -> Result<(PathBuf, bool), TuliproxError> {
+    let _persist_lock = app_config.file_locks.write_lock(request.persist_path).await;
+    let path = fetch_input_epg_file(app_config, client, input, request).await?;
+    let pinned = match tokio::fs::hard_link(&path, pin_path).await {
+        Ok(()) => true,
+        Err(link_err) => match tokio::fs::copy(&path, pin_path).await {
+            Ok(_) => true,
+            Err(copy_err) => {
+                debug!("Could not pin epg file {} ({link_err}; {copy_err})", path.display());
+                // A copy that failed midway leaves a partial file nobody would remove.
+                let _ = tokio::fs::remove_file(pin_path).await;
+                false
+            }
+        },
+    };
+    Ok((path, pinned))
+}
+
+async fn fetch_input_epg_file(
+    app_config: &Arc<AppConfig>,
+    client: &reqwest::Client,
+    input: &ConfigInput,
+    request: InputEpgFileRequest<'_>,
+) -> Result<PathBuf, TuliproxError> {
     let InputEpgFileRequest { headers, storage_dir, url: url_str, persist_path, max_bytes } = request;
     debug_if_enabled!(
         "getting input epg content storage_dir: {}, url: {}",
         storage_dir,
         sanitize_sensitive_info(url_str)
     );
-
-    // This is the single write-lock boundary for EPG cache population. Callers must
-    // not hold a lock for `persist_path` while invoking this function.
-    let _persist_lock = app_config.file_locks.write_lock(persist_path).await;
 
     // On Windows, drive-letter paths also parse as URLs (with `c` as the scheme).
     // Interpret an absolute platform path before attempting URL parsing.

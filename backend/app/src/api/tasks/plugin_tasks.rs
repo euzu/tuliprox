@@ -36,6 +36,25 @@ pub(crate) enum PluginTaskResult {
     Unknown(String),
 }
 
+/// Whether `plugin` is loaded and declares task `task`.
+#[cfg(feature = "plugins")]
+pub(crate) fn plugin_task_exists(app_state: &AppState, plugin: &str, task: &str) -> bool {
+    app_state.plugins.as_ref().is_some_and(|plugins| plugins.task_respects_maintenance(plugin, task).is_some())
+}
+
+#[cfg(not(feature = "plugins"))]
+pub(crate) fn plugin_task_exists(_app_state: &AppState, _plugin: &str, _task: &str) -> bool { false }
+
+/// Whether a fire of this task that arrives while it waits or runs is kept
+/// (`concurrency: queue`); `false` drops it (`skip`, the manifest default).
+#[cfg(feature = "plugins")]
+pub(crate) fn plugin_task_queues_fires(app_state: &AppState, plugin: &str, task: &str) -> bool {
+    app_state.plugins.as_ref().and_then(|plugins| plugins.task_queues_fires(plugin, task)).unwrap_or(false)
+}
+
+#[cfg(not(feature = "plugins"))]
+pub(crate) fn plugin_task_queues_fires(_app_state: &AppState, _plugin: &str, _task: &str) -> bool { false }
+
 /// Whether every configured input is in maintenance, which is what the
 /// maintenance wildcard (`PUT /maintenance/*`) sets. A server with no inputs
 /// has nothing to put in maintenance, so it is never "in maintenance".

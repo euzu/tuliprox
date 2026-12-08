@@ -1,0 +1,22 @@
+[package]
+name = "tuliprox-jobs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Generic background job queue (lanes, priorities, parallelism, history, metrics) for tuliprox"
+
+[lints]
+workspace = true
+
+[dependencies]
+shared = { workspace = true }
+fastrand.workspace = true
+log.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
+tokio-util.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "test-util"] }

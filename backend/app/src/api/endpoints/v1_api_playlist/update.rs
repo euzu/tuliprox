@@ -1,11 +1,11 @@
-use super::{error::QUEUE_BUSY_MESSAGE, ManualUpdateEnqueueError, PLAYLIST_UPDATE_STATUS_READ_CONCURRENCY};
+use super::{ManualUpdateEnqueueError, PLAYLIST_UPDATE_STATUS_READ_CONCURRENCY};
 use crate::{
     api::{
         auth_middleware::{
             authenticate, check_permission, effective_permissions, rejection_for, validate_api_user, ApiUserAccess,
             VerifiedClaims,
         },
-        model::AppState,
+        model::{AppState, PlaylistUpdateJob, PlaylistUpdateSubmit},
     },
     auth::{AuthBearer, Fingerprint},
     model::{ProcessTargets, SourcesConfig},
@@ -22,7 +22,7 @@ use shared::{
     error::TuliproxError,
     model::{
         permission::Permission, InputPlaylistUpdateStatusDto, InputType, InputUpdateAction, InputUpdateCapabilities,
-        InputUpdateRequest, OperationRunAccepted, PersistedPlaylistUpdateClusterState,
+        InputUpdateRequest, JobSourceDto, OperationRunAccepted, PersistedPlaylistUpdateClusterState,
         PersistedPlaylistUpdateClusterStatusDto, PersistedPlaylistUpdateInputResult, PlaylistUpdateRequestDto,
         PlaylistUpdateRequestPayload, PlaylistUpdateRunId, PlaylistUpdateScopeDto, PlaylistUpdateState,
         PlaylistUpdateStatusDto, PlaylistUpdateViewSnapshotDto, XtreamCluster,
@@ -31,26 +31,25 @@ use shared::{
 };
 use std::sync::Arc;
 
+/// Queues one playlist update and returns its run id.
+///
+/// When an identical update is already waiting, the request is folded into it
+/// and that update's run id is returned instead.
 pub(in crate::api) fn enqueue_manual_playlist_update(
-    sender: &tokio::sync::mpsc::Sender<crate::api::model::ManualPlaylistUpdateRequest>,
+    queue: &dyn PlaylistUpdateSubmit,
+    source: JobSourceDto,
     targets: Arc<ProcessTargets>,
+    resolved_from: &SourcesConfig,
     input_action: Option<InputUpdateRequest>,
     expected_scope: Option<PlaylistUpdateScopeDto>,
     replace_target_contents: bool,
 ) -> Result<PlaylistUpdateRunId, ManualUpdateEnqueueError> {
-    let permit = sender.try_reserve().map_err(|error| match error {
-        tokio::sync::mpsc::error::TrySendError::Full(()) => ManualUpdateEnqueueError::Busy,
-        tokio::sync::mpsc::error::TrySendError::Closed(()) => ManualUpdateEnqueueError::Unavailable,
-    })?;
-    let run_id = PlaylistUpdateRunId::generate();
-    permit.send(crate::api::model::ManualPlaylistUpdateRequest {
-        run_id: run_id.clone(),
-        targets,
-        input_action,
-        expected_scope,
-        replace_target_contents,
-    });
-    Ok(run_id)
+    let mut job = PlaylistUpdateJob::new(targets).resolved_against(resolved_from);
+    job.input_action = input_action;
+    job.expected_scope = expected_scope;
+    job.replace_target_contents = replace_target_contents;
+    let accepted = queue.submit(source, job)?;
+    Ok(PlaylistUpdateRunId::from(accepted.id))
 }
 
 pub(super) async fn playlist_update(
@@ -73,10 +72,10 @@ pub(super) async fn playlist_update(
                 .into_response();
         }
         if config.web_ui.as_ref().and_then(|web| web.auth.as_ref()).is_some() {
-            let Some(axum::Extension(VerifiedClaims(claims))) = claims else {
+            let Some(axum::Extension(VerifiedClaims(claims))) = &claims else {
                 return axum::http::StatusCode::UNAUTHORIZED.into_response();
             };
-            if check_permission::<{ Permission::LibraryWrite as u32 }>(&app_state, &claims, None).is_err() {
+            if check_permission::<{ Permission::LibraryWrite as u32 }>(&app_state, claims, None).is_err() {
                 return axum::http::StatusCode::FORBIDDEN.into_response();
             }
         }
@@ -112,8 +111,10 @@ pub(super) async fn playlist_update(
         Ok(valid_targets) => {
             let valid_targets = Arc::new(valid_targets);
             match enqueue_manual_playlist_update(
-                &app_state.playlist_updates.manual_update_sender,
+                app_state.playlist_updates.queue.as_ref(),
+                crate::api::endpoints::jobs_api::api_job_source(claims.as_ref()),
                 valid_targets,
+                &sources,
                 input_action,
                 expected_scope,
                 request.replace_target_contents,
@@ -122,13 +123,9 @@ pub(super) async fn playlist_update(
                     (axum::http::StatusCode::ACCEPTED, axum::Json(OperationRunAccepted::playlist_update(run_id)))
                         .into_response()
                 }
-                Err(ManualUpdateEnqueueError::Busy) => {
-                    debug!("Manual playlist update rejected: another update is already queued");
-                    (axum::http::StatusCode::CONFLICT, axum::Json(json!({"error": QUEUE_BUSY_MESSAGE}))).into_response()
-                }
-                Err(ManualUpdateEnqueueError::Unavailable) => {
-                    debug!("Manual playlist update rejected: worker channel closed (server shutting down)");
-                    axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response()
+                Err(error) => {
+                    debug!("Manual playlist update not queued: {error:?}");
+                    error.into_response()
                 }
             }
         }
@@ -390,6 +387,22 @@ pub(in crate::api) fn imdb_update_result_to_response(
         Ok(rows) => (StatusCode::OK, axum::Json(shared::model::ImdbUpdateResponseDto { rows })).into_response(),
         Err(crate::processing::imdb::ImdbUpdateError::Disabled) => StatusCode::BAD_REQUEST.into_response(),
         Err(crate::processing::imdb::ImdbUpdateError::AlreadyRunning) => StatusCode::CONFLICT.into_response(),
+        Err(crate::processing::imdb::ImdbUpdateError::Cancelled) => (
+            StatusCode::CONFLICT,
+            axum::Json(serde_json::json!({
+                "error": "IMDb ratings update was cancelled",
+                "reason": "cancelled"
+            })),
+        )
+            .into_response(),
+        Err(crate::processing::imdb::ImdbUpdateError::Expired) => (
+            StatusCode::CONFLICT,
+            axum::Json(serde_json::json!({
+                "error": "IMDb ratings update expired while waiting",
+                "reason": "expired"
+            })),
+        )
+            .into_response(),
         Err(crate::processing::imdb::ImdbUpdateError::DownloadFailed(_)) => StatusCode::BAD_GATEWAY.into_response(),
         Err(err) => {
             error!("IMDb ratings update failed: {err}");
@@ -398,6 +411,22 @@ pub(in crate::api) fn imdb_update_result_to_response(
     }
 }
 
-pub(super) async fn imdb_update(axum::extract::State(app_state): axum::extract::State<Arc<AppState>>) -> Response {
-    imdb_update_result_to_response(app_state.update_imdb_ratings().await)
+/// Queues an `IMDb` ratings update and answers once it finished, as before the queue.
+pub(super) async fn imdb_update(
+    axum::extract::State(app_state): axum::extract::State<Arc<AppState>>,
+    claims: Option<axum::Extension<VerifiedClaims>>,
+) -> Response {
+    use shared::model::JOB_LANE_IMDB_RATINGS_UPDATE;
+    if !app_state.app_config.config.load().is_imdb_enabled() {
+        return imdb_update_result_to_response(Err(crate::processing::imdb::ImdbUpdateError::Disabled));
+    }
+    let source = crate::api::endpoints::jobs_api::api_job_source(claims.as_ref());
+    let (_, completion) = match app_state.system_jobs.submit_imdb_update_and_wait(source) {
+        Ok(submitted) => submitted,
+        Err(rejection) => {
+            return crate::api::endpoints::jobs_api::job_rejection_response(JOB_LANE_IMDB_RATINGS_UPDATE, &rejection)
+        }
+    };
+    let job = completion.await;
+    imdb_update_result_to_response(crate::api::model::imdb_job_result(job.as_ref()))
 }

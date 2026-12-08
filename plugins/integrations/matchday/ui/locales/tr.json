@@ -123,7 +123,7 @@
   "settings.cache_logos.title": "Logoları önbelleğe al",
   "settings.cache_logos.description": "Her yayımlanan logoyu ana bilgisayarın görsel önbelleği üzerinden indirip yerel olarak sunulan URL'yi yayımla. Başarısız indirme kaynak URL'yi korur.",
   "settings.timezone.title": "Saat dilimi",
-  "settings.timezone.description": "Etkinliğin hangi takvim gününe ait olduğunu belirleyen IANA saat dilimi adı (örneğin Europe/Berlin).",
+  "settings.timezone.description": "Etkinliğin hangi takvim gününe ait olduğunu belirleyen IANA saat dilimi adı (örneğin Europe/Berlin) veya UTC+1 gibi tam saatlik bir fark. Farklar yaz saatini dikkate almaz.",
   "settings.espn_base_url.title": "ESPN temel URL'si",
   "settings.espn_base_url.description": "ESPN site API'sinin temel URL'si. Proxy veya test sunucusu üzerinden gitmek için değiştirin.",
   "settings.openligadb_base_url.title": "OpenLigaDB temel URL'si",

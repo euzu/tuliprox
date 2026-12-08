@@ -22,15 +22,15 @@ async fn parallel_input_scheduler_serializes_equal_groups_and_overlaps_distinct_
     let active = AtomicUsize::new(0);
     let maximum = AtomicUsize::new(0);
     tokio::join!(
-        with_sequential_group(&locks, Some(7), true, observe(&active, &maximum)),
-        with_sequential_group(&locks, Some(7), true, observe(&active, &maximum)),
+        with_sequential_group(&locks, Some(7), observe(&active, &maximum)),
+        with_sequential_group(&locks, Some(7), observe(&active, &maximum)),
     );
     assert_eq!(maximum.load(Ordering::SeqCst), 1);
 
     maximum.store(0, Ordering::SeqCst);
     tokio::join!(
-        with_sequential_group(&locks, Some(7), true, observe(&active, &maximum)),
-        with_sequential_group(&locks, Some(8), true, observe(&active, &maximum)),
+        with_sequential_group(&locks, Some(7), observe(&active, &maximum)),
+        with_sequential_group(&locks, Some(8), observe(&active, &maximum)),
     );
     assert_eq!(maximum.load(Ordering::SeqCst), 2);
 }
@@ -40,13 +40,13 @@ async fn parallel_input_scheduler_releases_group_after_abort() {
     let locks = Arc::new(tuliprox_core::utils::FileLockManager::default());
     let task_locks = Arc::clone(&locks);
     let task = tokio::spawn(async move {
-        with_sequential_group(&task_locks, Some(7), true, std::future::pending::<()>()).await;
+        with_sequential_group(&task_locks, Some(7), std::future::pending::<()>()).await;
     });
     tokio::task::yield_now().await;
     task.abort();
     let _ = task.await;
 
-    tokio::time::timeout(Duration::from_secs(1), with_sequential_group(&locks, Some(7), true, std::future::ready(())))
+    tokio::time::timeout(Duration::from_secs(1), with_sequential_group(&locks, Some(7), std::future::ready(())))
         .await
         .expect("aborting an input job must release its sequential group");
 }

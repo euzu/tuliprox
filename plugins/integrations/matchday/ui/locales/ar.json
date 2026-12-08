@@ -123,7 +123,7 @@
   "settings.cache_logos.title": "تخزين الشعارات",
   "settings.cache_logos.description": "اجلب كل شعار يُصدر عبر ذاكرة الصور لدى المضيف وانشر العنوان المخدوم محليًا. فشل الجلب يُبقي عنوان المصدر.",
   "settings.timezone.title": "المنطقة الزمنية",
-  "settings.timezone.description": "اسم منطقة زمنية IANA (مثل Europe/Berlin) يحدد اليوم التقويمي الذي ينتمي إليه الحدث.",
+  "settings.timezone.description": "اسم منطقة زمنية IANA (مثل Europe/Berlin) أو إزاحة بساعات كاملة مثل UTC+1 يحدد اليوم التقويمي الذي ينتمي إليه الحدث. الإزاحات لا تراعي التوقيت الصيفي.",
   "settings.espn_base_url.title": "عنوان ESPN الأساسي",
   "settings.espn_base_url.description": "العنوان الأساسي لواجهة موقع ESPN. غيّره للمرور عبر وكيل أو خادم اختبار.",
   "settings.openligadb_base_url.title": "عنوان OpenLigaDB الأساسي",

@@ -83,6 +83,8 @@ pub fn interner_gc() -> usize {
     if let Ok(mut guard) = INTERNER.write() {
         let before = guard.len();
         guard.retain(|s| Arc::strong_count(s) > 1);
+        // An update grows the table to every string it saw; give that back.
+        guard.shrink_to_fit();
         let removed = before - guard.len();
         if removed > 0 {
             log::debug!("Pruned {removed} unused interned strings ({} remaining)", guard.len());

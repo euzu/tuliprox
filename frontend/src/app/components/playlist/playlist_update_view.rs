@@ -1,6 +1,6 @@
 use crate::{
     app::{
-        components::{Breadcrumbs, InputUpdateCard, TextButton},
+        components::{job_rejected_message, Breadcrumbs, InputUpdateCard, TextButton},
         ConfigContext,
     },
     error::Error,
@@ -18,7 +18,7 @@ use gloo_timers::callback::Interval;
 use log::warn;
 use shared::{
     model::{
-        permission::Permission, InputRefreshPolicy, InputUpdateCapabilities, LibraryScanProgressEvent,
+        permission::Permission, InputRefreshPolicy, InputUpdateCapabilities, JobRejectedDto, LibraryScanProgressEvent,
         LibraryScanSummaryStatus, LibraryStatus, OperationRunAccepted, PlaylistUpdateRunId, PlaylistUpdateStatusDto,
         PlaylistUpdateViewSnapshotDto,
     },
@@ -32,8 +32,13 @@ mod update_card_layout;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum PlaylistUpdateBulkOutcome {
-    Accepted { run_id: Option<PlaylistUpdateRunId>, input_ids: Vec<u16> },
+    Accepted {
+        run_id: Option<PlaylistUpdateRunId>,
+        input_ids: Vec<u16>,
+    },
     Conflict,
+    /// The update queue refused the request; says why and when to retry.
+    Rejected(JobRejectedDto),
     Failed,
 }
 
@@ -90,6 +95,7 @@ fn classify_bulk_outcome(
     match result {
         Ok(accepted) => PlaylistUpdateBulkOutcome::Accepted { run_id: accepted.run_id, input_ids },
         Err(Error::Conflict(_)) => PlaylistUpdateBulkOutcome::Conflict,
+        Err(Error::JobRejected(rejected)) => PlaylistUpdateBulkOutcome::Rejected(rejected),
         Err(_) => PlaylistUpdateBulkOutcome::Failed,
     }
 }
@@ -387,6 +393,9 @@ pub fn PlaylistUpdateView() -> Html {
                     PlaylistUpdateBulkOutcome::Conflict => {
                         services.toastr.warning(translate.t("MESSAGES.PLAYLIST_UPDATE.BULK_BUSY"));
                     }
+                    PlaylistUpdateBulkOutcome::Rejected(rejected) => {
+                        services.toastr.warning(job_rejected_message(|key| translate.t(key), &rejected));
+                    }
                     PlaylistUpdateBulkOutcome::Failed => {
                         services.toastr.error(translate.t("MESSAGES.PLAYLIST_UPDATE.FAIL"));
                     }
@@ -418,8 +427,19 @@ pub fn PlaylistUpdateView() -> Html {
                     Ok(None) => {
                         services.toastr.success(translate.t("MESSAGES.IMDB.SUCCESS").replace("{rows}", "0"));
                     }
-                    Err(Error::Conflict(_)) => {
-                        services.toastr.info(translate.t("MESSAGES.IMDB.ALREADY_RUNNING"));
+                    // The IMDb lane's queue is full; the update was never queued.
+                    Err(Error::JobRejected(rejected)) => {
+                        services.toastr.warning(job_rejected_message(|key| translate.t(key), &rejected));
+                    }
+                    Err(Error::Conflict(message)) => {
+                        let feedback = ImdbConflictFeedback::from_message(&message);
+                        let text = translate.t(feedback.i18n_key());
+                        match feedback {
+                            ImdbConflictFeedback::AlreadyRunning => services.toastr.info(text),
+                            ImdbConflictFeedback::Cancelled | ImdbConflictFeedback::Expired => {
+                                services.toastr.warning(text);
+                            }
+                        }
                     }
                     Err(_) => {
                         services.toastr.error(translate.t("MESSAGES.IMDB.FAIL"));
@@ -518,6 +538,34 @@ pub fn PlaylistUpdateView() -> Html {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ImdbConflictFeedback {
+    AlreadyRunning,
+    Cancelled,
+    Expired,
+}
+
+impl ImdbConflictFeedback {
+    fn from_message(message: &str) -> Self {
+        let lower = message.to_ascii_lowercase();
+        if lower.contains("cancelled") {
+            Self::Cancelled
+        } else if lower.contains("expired") {
+            Self::Expired
+        } else {
+            Self::AlreadyRunning
+        }
+    }
+
+    const fn i18n_key(self) -> &'static str {
+        match self {
+            Self::AlreadyRunning => "MESSAGES.IMDB.ALREADY_RUNNING",
+            Self::Cancelled => "MESSAGES.IMDB.CANCELLED",
+            Self::Expired => "MESSAGES.IMDB.EXPIRED",
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -531,8 +579,8 @@ mod tests {
 
     use super::{
         classify_bulk_outcome, current_bulk_outcome, playlist_update_card_status_action,
-        reduce_playlist_update_bulk_submission, visible_library_progress, PlaylistUpdateBulkOutcome,
-        PlaylistUpdateBulkSubmissionAction, PlaylistUpdateBulkSubmissionState,
+        reduce_playlist_update_bulk_submission, visible_library_progress, ImdbConflictFeedback,
+        PlaylistUpdateBulkOutcome, PlaylistUpdateBulkSubmissionAction, PlaylistUpdateBulkSubmissionState,
     };
     use crate::{
         error::Error,
@@ -621,9 +669,19 @@ mod tests {
     fn playlist_update_bulk_conflict_and_failure_never_return_a_queued_card_scope() {
         let conflict = classify_bulk_outcome(Err(Error::Conflict("busy".to_string())), vec![1, 2]);
         let failure = classify_bulk_outcome(Err(Error::RequestError), vec![1, 2]);
+        let rejected = shared::model::JobRejectedDto {
+            error: "queue full".to_string(),
+            reason: shared::model::JobRejectReason::QueueFull,
+            lane: shared::model::JOB_LANE_PLAYLIST_UPDATE.to_string(),
+            queued: 16,
+            queue_size: 16,
+            retry_after_secs: Some(30),
+        };
+        let refused = classify_bulk_outcome(Err(Error::JobRejected(rejected.clone())), vec![1, 2]);
 
         assert_eq!(conflict, PlaylistUpdateBulkOutcome::Conflict);
         assert_eq!(failure, PlaylistUpdateBulkOutcome::Failed);
+        assert_eq!(refused, PlaylistUpdateBulkOutcome::Rejected(rejected));
     }
 
     #[test]
@@ -1146,5 +1204,21 @@ mod tests {
         assert!(!source.contains("tp__playlist-update-view__input-details"));
         assert!(!styles.contains("&__input-details"));
         assert!(!styles.contains("font-family: ui-monospace"));
+    }
+
+    #[test]
+    fn imdb_conflict_feedback_distinguishes_cancelled_and_expired_from_already_running() {
+        assert_eq!(
+            ImdbConflictFeedback::from_message("Configuration conflict (409)").i18n_key(),
+            "MESSAGES.IMDB.ALREADY_RUNNING"
+        );
+        assert_eq!(
+            ImdbConflictFeedback::from_message("IMDb ratings update was cancelled").i18n_key(),
+            "MESSAGES.IMDB.CANCELLED"
+        );
+        assert_eq!(
+            ImdbConflictFeedback::from_message("IMDb ratings update expired while waiting").i18n_key(),
+            "MESSAGES.IMDB.EXPIRED"
+        );
     }
 }

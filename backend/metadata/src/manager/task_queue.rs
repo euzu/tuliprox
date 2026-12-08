@@ -87,6 +87,7 @@ impl MetadataUpdateManager {
             is_shutdown_flag: AtomicBool::new(false),
             ctx: tokio::sync::Mutex::new(None),
             update_pause_gate: Arc::new(RwLock::new(())),
+            update_pause_holder: tokio::sync::Mutex::new(std::sync::Weak::new()),
             cancel_token: ArcSwap::from_pointee(cancel_token),
             next_worker_id: AtomicU64::new(1),
             resolve_enqueue_suppressions: Arc::new(DashMap::new()),
@@ -702,7 +703,7 @@ impl InputWorker {
 /// lives there so the pipeline does not have to name this type. The impl lives
 /// here because the type does.
 impl tuliprox_processing::metadata_sink::MetadataUpdateSink for MetadataUpdateManager {
-    async fn acquire_update_pause_guard(&self) -> tokio::sync::OwnedRwLockWriteGuard<()> {
+    async fn acquire_update_pause_guard(&self) -> tuliprox_processing::metadata_sink::UpdatePauseGuard {
         MetadataUpdateManager::acquire_update_pause_guard(self).await
     }
 

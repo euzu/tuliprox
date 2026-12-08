@@ -119,6 +119,9 @@ pub struct Config {
     pub failover_groups: FailoverGroupsConfig,
     pub mcp: Option<McpConfig>,
     pub plugins: Option<PluginsConfig>,
+    /// Background job queues. The wire type is used as is: every field is a plain
+    /// limit, and the queue itself converts it into its settings.
+    pub jobs: shared::model::JobsConfigDto,
 }
 
 /// Resolve a configured recording directory the way `Config::prepare` does:
@@ -389,6 +392,7 @@ impl From<&ConfigDto> for Config {
             failover_groups: dto.failover_groups.clone().unwrap_or_default(),
             mcp: dto.mcp.as_ref().map(Into::into),
             plugins: dto.plugins.as_ref().map(Into::into),
+            jobs: dto.jobs.clone().unwrap_or_default(),
         }
     }
 }

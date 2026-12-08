@@ -75,6 +75,63 @@ pub fn create_test_plugin_system(root: &std::path::Path) -> tuliprox_plugins::Pl
     tuliprox_plugins::PluginSystem::load(&config, services).expect("load").expect("plugins are enabled")
 }
 
+/// A `job.changed` event for one waiting playlist update, for tests that need a
+/// sample of every event kind.
+pub fn sample_job_changed_event() -> crate::api::model::EventMessage {
+    use shared::model::{JobChange, JobEventDto};
+    crate::api::model::EventMessage::JobChanged(Arc::new(JobEventDto {
+        change: JobChange::Queued,
+        job: sample_job_changed_event_job(),
+    }))
+}
+
+/// One waiting playlist update job, for tests that need a `JobDto`.
+pub fn sample_job_changed_event_job() -> shared::model::JobDto {
+    use shared::model::{JobDto, JobPriority, JobSourceDto, JobSourceKind, JobState, JOB_LANE_PLAYLIST_UPDATE};
+    JobDto {
+        id: "job-1".to_string(),
+        lane: JOB_LANE_PLAYLIST_UPDATE.to_string(),
+        state: JobState::Queued,
+        source: JobSourceDto::new(JobSourceKind::Api),
+        priority: JobPriority::Normal,
+        summary: "Update news".to_string(),
+        resources: vec!["target:news".to_string()],
+        exclusive: false,
+        position: Some(1),
+        queued_at: 0,
+        started_at: None,
+        finished_at: None,
+        expires_at: None,
+        wait_ms: None,
+        run_ms: None,
+        cancel_requested: false,
+        cancellable: true,
+        merged_requests: 0,
+        requested_by: Vec::new(),
+        attempt: 1,
+        retry_at: None,
+        timed_out: false,
+        retries_exhausted: false,
+        retryable: false,
+        progress: None,
+        error: None,
+        result: None,
+    }
+}
+
+/// A job that waited too long, for the event taxonomy tests.
+pub fn sample_job_alert() -> shared::model::JobAlertDto {
+    shared::model::JobAlertDto {
+        reason: shared::model::JobAlertReason::WaitedTooLong,
+        lane: shared::model::JOB_LANE_PLAYLIST_UPDATE.to_string(),
+        job_id: "job-1".to_string(),
+        summary: "Update news".to_string(),
+        attempt: 1,
+        after_secs: 600,
+        error: None,
+    }
+}
+
 pub fn create_test_app_state(config: Config) -> Arc<AppState> {
     create_test_app_state_with_playlist_updates(
         config,
@@ -90,7 +147,7 @@ pub fn create_test_app_state_with_plugins(config: Config, plugins: super::AppPlu
 /// Like [`create_test_app_state`], with a manual update channel whose receiver the test keeps.
 pub fn create_test_app_state_with_manual_update_sender(
     config: Config,
-    manual_update_sender: tokio::sync::mpsc::Sender<super::ManualPlaylistUpdateRequest>,
+    manual_update_sender: tokio::sync::mpsc::Sender<super::PlaylistUpdateJob>,
 ) -> Arc<AppState> {
     create_test_app_state_with_playlist_updates(
         config,
@@ -107,13 +164,81 @@ fn disable_temp_dir_override() {
     DISABLED.call_once(|| std::env::set_var("TULIPROX_DISABLE_TEMP_DIR_OVERRIDE", "1"));
 }
 
-fn create_test_app_state_with_playlist_updates(
+/// Like [`create_test_app_state`], with the maintenance lanes (library scan,
+/// `GeoIP`, `IMDb`, plugin tasks) running and bound to the state, so an endpoint
+/// that hands its work to one of them gets it done.
+pub async fn create_test_app_state_with_unbound_system_jobs(config: Config) -> (Arc<AppState>, super::AppStateBinding) {
+    disable_temp_dir_override();
+    let app_config = test_app_config(config);
+    let event_manager = Arc::new(EventManager::new());
+    let binding = super::AppStateBinding::default();
+    let system_jobs = super::SystemJobs::start(&app_config, &event_manager, &binding).await;
+    let app_state = build_test_app_state(
+        app_config,
+        event_manager,
+        PlaylistUpdateControl::for_tests(),
+        super::AppPlugins::default(),
+        system_jobs,
+    );
+    app_state.system_jobs.register(&app_state.jobs);
+    (app_state, binding)
+}
+
+pub async fn create_test_app_state_with_system_jobs(config: Config) -> Arc<AppState> {
+    let (app_state, binding) = create_test_app_state_with_unbound_system_jobs(config).await;
+    binding.bind(&app_state);
+    app_state
+}
+
+/// A test state whose playlist update lane really runs updates: `sources` are the configured
+/// sources, and the lane starts with the settings of `config.jobs.playlist_update`. Returns the
+/// lane's queue too, for tests that cancel or inspect jobs.
+pub async fn create_test_app_state_with_playlist_lane(
+    config: Config,
+    sources: SourcesConfig,
+) -> (Arc<AppState>, Arc<super::PlaylistUpdateQueue>) {
+    disable_temp_dir_override();
+    let app_config = test_app_config(config);
+    app_config.sources.store(Arc::new(sources));
+    let event_manager = Arc::new(EventManager::new());
+    let binding = super::AppStateBinding::default();
+    let forced_targets = Arc::new(ArcSwap::from_pointee(tuliprox_core::model::ProcessTargets {
+        enabled: false,
+        inputs: Vec::new(),
+        targets: Vec::new(),
+        target_names: Vec::new(),
+    }));
+    let queue =
+        Arc::new(super::start_playlist_update_lane(&app_config, &event_manager, &binding, &forced_targets).await);
+    let submit: Arc<dyn super::PlaylistUpdateSubmit> = queue.clone();
+    let app_state = build_test_app_state(
+        app_config,
+        event_manager,
+        PlaylistUpdateControl::new(forced_targets, submit),
+        super::AppPlugins::default(),
+        super::SystemJobs::unavailable(),
+    );
+    binding.bind(&app_state);
+    (app_state, queue)
+}
+
+pub fn create_test_app_state_with_playlist_updates(
     config: Config,
     playlist_updates: PlaylistUpdateControl,
     plugins: super::AppPlugins,
 ) -> Arc<AppState> {
     disable_temp_dir_override();
-    let app_config = Arc::new(AppConfig {
+    build_test_app_state(
+        test_app_config(config),
+        Arc::new(EventManager::new()),
+        playlist_updates,
+        plugins,
+        super::SystemJobs::unavailable(),
+    )
+}
+
+fn test_app_config(config: Config) -> Arc<AppConfig> {
+    Arc::new(AppConfig {
         config: Arc::new(ArcSwap::from_pointee(config)),
         sources: Arc::new(ArcSwap::from_pointee(SourcesConfig::default())),
         hdhomerun: Arc::new(ArcSwapOption::default()),
@@ -139,8 +264,16 @@ fn create_test_app_state_with_playlist_updates(
         encrypt_secret: [0; 16],
         media_tools: Arc::new(crate::model::MediaToolCapabilities::new()),
         failover: Arc::default(),
-    });
-    let event_manager = Arc::new(EventManager::new());
+    })
+}
+
+fn build_test_app_state(
+    app_config: Arc<AppConfig>,
+    event_manager: Arc<EventManager>,
+    playlist_updates: PlaylistUpdateControl,
+    plugins: super::AppPlugins,
+    system_jobs: super::SystemJobs,
+) -> Arc<AppState> {
     let active_provider = Arc::new(ActiveProviderManager::new(&app_config, &event_manager));
     active_provider.bind_event_manager(&event_manager);
     let shared_stream_manager = Arc::new(SharedStreamManager::new(Arc::clone(&active_provider)));
@@ -195,6 +328,8 @@ fn create_test_app_state_with_playlist_updates(
         metadata_manager,
         auth: AuthState::for_tests(),
         playlist_updates,
+        jobs: tuliprox_jobs::JobRegistry::new(),
+        system_jobs,
         overrides: crate::api::model::OverrideState::default(),
         maintenance,
         member_health: Arc::new(tuliprox_session::MemberHealthIndex::default()),

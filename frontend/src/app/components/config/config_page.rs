@@ -1,9 +1,9 @@
 use shared::{
     error::TuliproxError,
     model::{
-        ApiProxyConfigDto, ConfigApiDto, FailoverGroupsConfig, HdHomeRunConfigDto, IpCheckConfigDto, LibraryConfigDto,
-        LogConfigDto, MainConfigDto, McpConfigDto, MessagingConfigDto, MetadataUpdateConfigDto, ProxyConfigDto,
-        ReverseProxyConfigDto, SchedulesConfigDto, SourcesConfigDto, VideoConfigDto, WebUiConfigDto,
+        ApiProxyConfigDto, ConfigApiDto, FailoverGroupsConfig, HdHomeRunConfigDto, IpCheckConfigDto, JobsConfigDto,
+        LibraryConfigDto, LogConfigDto, MainConfigDto, McpConfigDto, MessagingConfigDto, MetadataUpdateConfigDto,
+        ProxyConfigDto, ReverseProxyConfigDto, SchedulesConfigDto, SourcesConfigDto, VideoConfigDto, WebUiConfigDto,
     },
 };
 use std::{fmt, str::FromStr};
@@ -24,6 +24,7 @@ const METADATA_UPDATE_PAGE: &str = "metadata_update";
 const PANEL_PAGE: &str = "panel";
 const LIBRARY_PAGE: &str = "library";
 const FAILOVER_GROUPS_PAGE: &str = "failover_groups";
+const JOBS_PAGE: &str = "jobs";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Ord, PartialOrd)]
 pub enum ConfigPage {
@@ -43,11 +44,12 @@ pub enum ConfigPage {
     Panel,
     Library,
     FailoverGroups,
+    Jobs,
 }
 
 impl ConfigPage {
     /// All pages in tab order.
-    pub const ALL: [ConfigPage; 16] = [
+    pub const ALL: [ConfigPage; 17] = [
         ConfigPage::Main,
         ConfigPage::Api,
         ConfigPage::Log,
@@ -64,6 +66,7 @@ impl ConfigPage {
         ConfigPage::MetadataUpdate,
         ConfigPage::Library,
         ConfigPage::FailoverGroups,
+        ConfigPage::Jobs,
     ];
 
     pub const fn title_key(self) -> &'static str {
@@ -84,6 +87,7 @@ impl ConfigPage {
             ConfigPage::Panel => "LABEL.PANEL_CONFIG",
             ConfigPage::Library => "LABEL.LIBRARY_CONFIG",
             ConfigPage::FailoverGroups => "LABEL.FAILOVER_GROUPS_CONFIG",
+            ConfigPage::Jobs => "LABEL.JOBS_CONFIG",
         }
     }
 
@@ -105,6 +109,7 @@ impl ConfigPage {
             ConfigPage::Panel => "Settings",
             ConfigPage::Library => "VideoLibrary",
             ConfigPage::FailoverGroups => "Failover",
+            ConfigPage::Jobs => "Hourglass",
         }
     }
 }
@@ -130,6 +135,7 @@ impl FromStr for ConfigPage {
             PANEL_PAGE => Ok(ConfigPage::Panel),
             LIBRARY_PAGE => Ok(ConfigPage::Library),
             FAILOVER_GROUPS_PAGE => Ok(ConfigPage::FailoverGroups),
+            JOBS_PAGE => Ok(ConfigPage::Jobs),
             _ => Err(TuliproxError::Config(format!("Unknown config page: {s}"))),
         }
     }
@@ -154,6 +160,7 @@ impl fmt::Display for ConfigPage {
             ConfigPage::Panel => PANEL_PAGE,
             ConfigPage::Library => LIBRARY_PAGE,
             ConfigPage::FailoverGroups => FAILOVER_GROUPS_PAGE,
+            ConfigPage::Jobs => JOBS_PAGE,
         };
         write!(f, "{s}")
     }
@@ -183,6 +190,7 @@ pub enum ConfigForm {
     Panel(bool, SourcesConfigDto, Option<String>),
     Library(bool, LibraryConfigDto),
     FailoverGroups(bool, FailoverGroupsConfig),
+    Jobs(bool, JobsConfigDto),
 }
 
 impl ConfigForm {
@@ -205,6 +213,7 @@ impl ConfigForm {
             ConfigForm::Panel(..) => ConfigPage::Panel,
             ConfigForm::Library(..) => ConfigPage::Library,
             ConfigForm::FailoverGroups(..) => ConfigPage::FailoverGroups,
+            ConfigForm::Jobs(..) => ConfigPage::Jobs,
         }
     }
 
@@ -228,6 +237,7 @@ impl ConfigForm {
                 | ConfigForm::Panel(true, ..)
                 | ConfigForm::Library(true, _)
                 | ConfigForm::FailoverGroups(true, _)
+                | ConfigForm::Jobs(true, _)
         )
     }
 }
@@ -251,6 +261,7 @@ pub struct ConfigFormSlots {
     pub panel: Option<ConfigForm>,
     pub library: Option<ConfigForm>,
     pub failover_groups: Option<ConfigForm>,
+    pub jobs: Option<ConfigForm>,
 }
 
 impl ConfigFormSlots {
@@ -275,10 +286,11 @@ impl ConfigFormSlots {
             ConfigForm::Panel(..) => Self::set_form_slot(&mut self.panel, form),
             ConfigForm::Library(_, _) => Self::set_form_slot(&mut self.library, form),
             ConfigForm::FailoverGroups(_, _) => Self::set_form_slot(&mut self.failover_groups, form),
+            ConfigForm::Jobs(_, _) => Self::set_form_slot(&mut self.jobs, form),
         }
     }
 
-    pub fn all_slots(&self) -> [&Option<ConfigForm>; 17] {
+    pub fn all_slots(&self) -> [&Option<ConfigForm>; 18] {
         [
             &self.main,
             &self.api,
@@ -297,6 +309,7 @@ impl ConfigFormSlots {
             &self.panel,
             &self.library,
             &self.failover_groups,
+            &self.jobs,
         ]
     }
 

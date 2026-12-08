@@ -543,6 +543,23 @@ pub trait PluginHost: Clone + Send + Sync + 'static {
         async { Ok(()) }
     }
 
+    /// The union of the scopes of the plugins that run `on-playlist-loaded`
+    /// in the background; `None` when none does. [`PluginHost::scope`] leaves
+    /// them out, so a caller only materializes items for the inline plugins.
+    fn background_loaded_scope(&self, _ctx: &HookCtx<'_>) -> Option<PluginScopes> { None }
+
+    /// Hands one input's items, after the inline `on-playlist-loaded` plugins,
+    /// to the background ones. Reads `items` to the end and returns a future:
+    /// server runs queue the pass in the background and resolve at once, while
+    /// one-shot CLI runs complete the pass before returning. `ctx.input` is set.
+    fn observe_playlist_loaded(
+        &self,
+        _ctx: &HookCtx<'_>,
+        _items: &mut dyn Iterator<Item = std::borrow::Cow<'_, PlaylistItem>>,
+    ) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send>> {
+        Box::pin(std::future::ready(()))
+    }
+
     /// Return managed channels (and optional EPG programmes / guide channels) for a binding,
     /// without modifying provider items.
     /// The host reconciles each owner's snapshot and retains last-good data on failures.
@@ -795,6 +812,22 @@ impl<P: PluginHost> PluginHost for Option<P> {
 
     fn scope(&self, hook: PluginHook, ctx: &HookCtx<'_>) -> Option<PluginScopes> {
         self.as_ref().and_then(|host| host.scope(hook, ctx))
+    }
+
+    fn background_loaded_scope(&self, ctx: &HookCtx<'_>) -> Option<PluginScopes> {
+        self.as_ref().and_then(|host| host.background_loaded_scope(ctx))
+    }
+
+    fn observe_playlist_loaded(
+        &self,
+        ctx: &HookCtx<'_>,
+        items: &mut dyn Iterator<Item = std::borrow::Cow<'_, PlaylistItem>>,
+    ) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send>> {
+        if let Some(host) = self {
+            host.observe_playlist_loaded(ctx, items)
+        } else {
+            Box::pin(std::future::ready(()))
+        }
     }
 
     async fn on_stage(

@@ -1,6 +1,6 @@
 //! The per-plugin KV store over `tuliprox-btree`.
 //!
-//! One file per plugin, `<data_dir>/<id>/kv.db`, a `BPlusTree<String, Vec<u8>>`
+//! One file per plugin, `<data_dir>/<id>/kv.db`, a `BPlusTree<String, KvValue>`
 //! behind one mutex-guarded handle that all of the plugin's instances share. It
 //! opens lazily on first use. All tree I/O runs on `spawn_blocking`.
 //!
@@ -32,7 +32,47 @@ pub(crate) const KV_MAX_VALUE_BYTES: usize = 1024 * 1024;
 /// The file is never compacted below this size, however much of it is garbage.
 const KV_COMPACT_FLOOR_BYTES: u64 = 1024 * 1024;
 
-type Tree = BPlusTreeUpdate<String, Vec<u8>>;
+type Tree = BPlusTreeUpdate<String, KvValue>;
+
+/// A stored value. It is written as one `MessagePack` binary: a plain `Vec<u8>`
+/// would be written as an array with one number per byte, which costs a decode
+/// call per byte on every read. Older files hold that array form; it still reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct KvValue(Vec<u8>);
+
+impl serde::Serialize for KvValue {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bytes(&self.0)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for KvValue {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = KvValue;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("bytes")
+            }
+
+            fn visit_bytes<E: serde::de::Error>(self, value: &[u8]) -> Result<KvValue, E> {
+                Ok(KvValue(value.to_vec()))
+            }
+
+            fn visit_byte_buf<E: serde::de::Error>(self, value: Vec<u8>) -> Result<KvValue, E> { Ok(KvValue(value)) }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<KvValue, A::Error> {
+                let mut bytes = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(KV_MAX_VALUE_BYTES));
+                while let Some(byte) = seq.next_element::<u8>()? {
+                    bytes.push(byte);
+                }
+                Ok(KvValue(bytes))
+            }
+        }
+        deserializer.deserialize_byte_buf(Visitor)
+    }
+}
 
 /// Usage of one plugin's store, for stats.
 #[derive(Debug, Clone, Copy, Default)]
@@ -99,8 +139,12 @@ impl KvHandle {
 
     pub(crate) async fn get(&self, key: String) -> Result<Option<Vec<u8>>, KvError> {
         check_key(&key)?;
-        self.blocking(move |state, inner| state.run(&inner.path, |tree, _used| tree.query(&key).map(Ok).map_err(to_io)))
-            .await
+        self.blocking(move |state, inner| {
+            state.run(&inner.path, |tree, _used| {
+                tree.query(&key).map(|value| Ok(value.map(|value| value.0))).map_err(to_io)
+            })
+        })
+        .await
     }
 
     /// The size of `key`'s entry (`None` when absent) and the live bytes of
@@ -108,7 +152,7 @@ impl KvHandle {
     async fn probe(&self, key: String) -> Result<(Option<u64>, u64), KvError> {
         self.blocking(move |state, inner| {
             state.run(&inner.path, |tree, used| {
-                let entry = tree.query(&key).map_err(to_io)?.map(|value| entry_bytes(&key, &value));
+                let entry = tree.query(&key).map_err(to_io)?.map(|value| entry_bytes(&key, &value.0));
                 Ok(Ok((entry, *used)))
             })
         })
@@ -120,7 +164,9 @@ impl KvHandle {
     /// against what is stored now, since other calls committed since the guest
     /// wrote; a write that would exceed it is skipped. Returns how many were
     /// skipped. Compacts the file when it has grown past twice the live bytes.
-    pub(crate) async fn apply(&self, mut writes: Vec<KvWrite>) -> Result<usize, KvError> {
+    pub(crate) async fn apply(&self, writes: Vec<KvWrite>) -> Result<usize, KvError> {
+        let mut writes: Vec<(String, Option<KvValue>)> =
+            writes.into_iter().map(|(key, value)| (key, value.map(KvValue))).collect();
         // Deletes first, so the room they free counts for the sets.
         writes.sort_by_key(|(_, value)| value.is_some());
         self.blocking(move |state, inner| {
@@ -129,10 +175,10 @@ impl KvHandle {
                 let mut skipped = 0;
                 for (key, value) in &writes {
                     let old = tree.query(key).map_err(to_io)?;
-                    let old_bytes = old.as_ref().map_or(0, |old| entry_bytes(key, old));
+                    let old_bytes = old.as_ref().map_or(0, |old| entry_bytes(key, &old.0));
                     match value {
                         Some(value) => {
-                            let next = used.saturating_sub(old_bytes).saturating_add(entry_bytes(key, value));
+                            let next = used.saturating_sub(old_bytes).saturating_add(entry_bytes(key, &value.0));
                             // Shrinking an entry is always allowed, even over quota.
                             if next > quota && next > *used {
                                 skipped += 1;
@@ -317,14 +363,14 @@ fn open(path: &Path) -> io::Result<(Tree, u64)> {
         fs::create_dir_all(dir)?;
     }
     if !path.try_exists()? {
-        let _ = BPlusTree::<String, Vec<u8>>::new().store(path)?;
+        let _ = BPlusTree::<String, KvValue>::new().store(path)?;
     }
     let mut used_bytes = 0_u64;
     {
-        let mut query = BPlusTreeQuery::<String, Vec<u8>>::try_new(path)?;
+        let mut query = BPlusTreeQuery::<String, KvValue>::try_new(path)?;
         for entry in query.iter() {
             let (key, value) = entry?;
-            used_bytes = used_bytes.saturating_add(entry_bytes(&key, &value));
+            used_bytes = used_bytes.saturating_add(entry_bytes(&key, &value.0));
         }
     }
     let mut tree = Tree::try_new(path)?;
@@ -400,6 +446,32 @@ mod tests {
         let mut writes = KvWrites::default();
         writes.delete(kv, key.to_string()).await.expect("delete");
         kv.apply(writes.take()).await.expect("apply");
+    }
+
+    #[test]
+    fn a_value_is_stored_as_binary_and_the_old_array_form_still_reads() {
+        let bytes = vec![0_u8, 1, 200, 255];
+        let packed = rmp_serde::to_vec(&KvValue(bytes.clone())).expect("encode");
+        assert_eq!(packed[0], 0xc4, "one bin8 value, not an array of numbers");
+        assert_eq!(rmp_serde::from_slice::<KvValue>(&packed).expect("decode"), KvValue(bytes.clone()));
+        let legacy = rmp_serde::to_vec(&bytes).expect("encode the old form");
+        assert_eq!(rmp_serde::from_slice::<KvValue>(&legacy).expect("decode the old form"), KvValue(bytes));
+    }
+
+    #[tokio::test]
+    async fn a_store_written_in_the_old_array_form_still_reads() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("demo").join("kv.db");
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("dir");
+        let mut legacy = BPlusTree::<String, Vec<u8>>::new();
+        legacy.insert("a".to_string(), vec![1, 2, 3]);
+        let _ = legacy.store(&path).expect("store the old form");
+        let kv = KvStores::new(dir.path().to_path_buf()).handle(&id());
+        assert_eq!(kv.get("a".to_string()).await.expect("get"), Some(vec![1, 2, 3]));
+        put(&kv, "b", vec![9]).await.expect("set");
+        assert_eq!(kv.get("a".to_string()).await.expect("get"), Some(vec![1, 2, 3]));
+        assert_eq!(kv.get("b".to_string()).await.expect("get"), Some(vec![9]));
+        assert_eq!(kv.usage().used_bytes, 6, "key plus value of both entries");
     }
 
     #[tokio::test]

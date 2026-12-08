@@ -27,6 +27,7 @@ mod hide_content;
 mod home;
 mod icon_button;
 mod input;
+mod jobs;
 mod key_value_editor;
 mod language_picker;
 mod loading_indicator;
@@ -90,7 +91,7 @@ pub(crate) use self::{
     accordion::*, accordion_panel::*, authentication::*, breadcrumbs::*, card::*, cell_value::*, chip::*,
     cluster_flags_input::*, collapse_panel::*, country::*, custom_dialog::*, dashboard::*, date_input::*,
     date_input_action::*, datetime_input::*, drop_down_icon_button::*, error_boundary::*, field_explanation::*,
-    field_id::*, field_wrapper::*, filter::*, health_banner::*, hide_content::*, home::*, icon_button::*,
+    field_id::*, field_wrapper::*, filter::*, health_banner::*, hide_content::*, home::*, icon_button::*, jobs::*,
     key_value_editor::*, language_picker::*, loading_indicator::*, loading_screen::*, login::*, no_access::*,
     no_content::*, no_submit_form::*, panel::*, particle_flow_background::*, playlist::*, progress_indicator::*,
     radio_button_group::*, range_slider::*, rbac::*, recording_options::*, reveal_content::*, role_based_content::*,

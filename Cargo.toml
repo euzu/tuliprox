@@ -7,7 +7,7 @@ resolver = "2"
 reqwest = { path = "vendor/reqwest" }
 
 [workspace.package]
-version = "3.3.225"
+version = "3.3.227"
 edition = "2021"
 rust-version = "1.95.0"
 
@@ -57,6 +57,7 @@ tuliprox-core = { version = "3", path = "backend/core" }
 tuliprox-curation = { version = "3", path = "backend/curation" }
 tuliprox-scripting = { version = "3", path = "backend/scripting" }
 tuliprox-library = { version = "3", path = "backend/library" }
+tuliprox-jobs = { version = "3", path = "backend/jobs" }
 serde         = { version = "1.0.229", features = ["derive", "rc"] }
 serde_json    = { version = "1.0.154" }
 regex         = "1.13.1"

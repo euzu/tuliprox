@@ -30,6 +30,7 @@ tuliprox-iptv = { workspace = true }
 tuliprox-library = { workspace = true }
 tuliprox-messaging = { workspace = true }
 tuliprox-processing = { workspace = true }
+tuliprox-jobs = { workspace = true }
 tuliprox-plugins = { workspace = true, optional = true }
 tuliprox-auth = { workspace = true }
 tuliprox-config-loader = { workspace = true }

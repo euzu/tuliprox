@@ -33,6 +33,10 @@ pub enum ImdbUpdateError {
     Disabled,
     #[error("IMDb ratings update already in progress")]
     AlreadyRunning,
+    #[error("IMDb ratings update was cancelled")]
+    Cancelled,
+    #[error("IMDb ratings update expired while waiting")]
+    Expired,
     #[error("Failed to download IMDb ratings: {0}")]
     DownloadFailed(String),
     #[error("Failed to process IMDb ratings: {0}")]
