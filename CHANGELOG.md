@@ -1949,6 +1949,10 @@
 
 ## ⚙️ Optimizations
 
+- **Leaner spool records for background `playlist.loaded` plugins.** A spool record now carries only the item fields the
+  plugin receives, written positionally instead of as the whole item with field names, which shrinks the temporary spool
+  file the update streams out.
+
 - **No full database re-verification on in-place writes.** In-place database writes (stream/series info resolves, probes)
   no longer re-verify the whole database file when its identity was already verified in this process.
 

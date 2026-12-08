@@ -12,7 +12,7 @@
 //! host-owned and ignored on return, including `extra`.
 
 use shared::{
-    model::{PlaylistItem, PlaylistItemHeader, PlaylistItemType, XtreamCluster},
+    model::{PlaylistItem, PlaylistItemType, XtreamCluster},
     utils::Internable,
 };
 use std::sync::Arc;
@@ -83,10 +83,8 @@ pub(crate) const fn cluster_from_wit(cluster: WitCluster) -> XtreamCluster {
     }
 }
 
-/// The `extra` bag for `header`: [`EXTRA_KEYS`] order, empty values omitted.
-fn extra_bag(header: &PlaylistItemHeader) -> Vec<(String, String)> {
-    let values: [&str; EXTRA_KEYS.len()] =
-        [&header.id, &header.logo_small, &header.parent_code, &header.time_shift, &header.rec, &header.audio_track];
+/// The `extra` bag in [`EXTRA_KEYS`] order, empty values omitted.
+fn extra_bag(values: [&str; EXTRA_KEYS.len()]) -> Vec<(String, String)> {
     EXTRA_KEYS
         .iter()
         .zip(values)
@@ -95,24 +93,86 @@ fn extra_bag(header: &PlaylistItemHeader) -> Vec<(String, String)> {
         .collect()
 }
 
+/// The [`PlaylistItem`] fields a plugin receives as a [`Channel`]. The text
+/// fields are generic, so a spool borrows them on write and owns them on read.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ItemFields<T> {
+    pub(crate) id: T,
+    pub(crate) name: T,
+    pub(crate) title: T,
+    pub(crate) group: T,
+    pub(crate) url: T,
+    pub(crate) logo: T,
+    pub(crate) logo_small: T,
+    pub(crate) parent_code: T,
+    pub(crate) time_shift: T,
+    pub(crate) rec: T,
+    pub(crate) audio_track: T,
+    pub(crate) epg_channel_id: Option<T>,
+    pub(crate) chno: u32,
+    pub(crate) item_type: PlaylistItemType,
+    pub(crate) xtream_cluster: XtreamCluster,
+    pub(crate) input_name: T,
+    pub(crate) input_stream_id: T,
+}
+
+impl<'a> From<&'a PlaylistItem> for ItemFields<&'a str> {
+    fn from(item: &'a PlaylistItem) -> Self {
+        let header = &item.header;
+        Self {
+            id: header.id.as_ref(),
+            name: header.name.as_ref(),
+            title: header.title.as_ref(),
+            group: header.group.as_ref(),
+            url: header.url.as_ref(),
+            logo: header.logo.as_ref(),
+            logo_small: header.logo_small.as_ref(),
+            parent_code: header.parent_code.as_ref(),
+            time_shift: header.time_shift.as_ref(),
+            rec: header.rec.as_ref(),
+            audio_track: header.audio_track.as_ref(),
+            epg_channel_id: header.epg_channel_id.as_deref(),
+            chno: header.chno,
+            item_type: header.item_type,
+            xtream_cluster: header.xtream_cluster,
+            input_name: header.input_name.as_ref(),
+            input_stream_id: header.input_stream_id.as_ref(),
+        }
+    }
+}
+
+impl<T: AsRef<str> + Into<String>> ItemFields<T> {
+    /// The guest-facing view of these fields, issued under `handle`.
+    pub(crate) fn into_channel(self, handle: u32) -> Channel {
+        let extra = extra_bag([
+            self.id.as_ref(),
+            self.logo_small.as_ref(),
+            self.parent_code.as_ref(),
+            self.time_shift.as_ref(),
+            self.rec.as_ref(),
+            self.audio_track.as_ref(),
+        ]);
+        Channel {
+            handle,
+            name: self.name.into(),
+            title: self.title.into(),
+            group: self.group.into(),
+            url: self.url.into(),
+            epg_id: self.epg_channel_id.map(Into::into),
+            logo: self.logo.into(),
+            chno: (self.chno != 0).then_some(self.chno),
+            item_type: item_type_to_wit(self.item_type),
+            cluster: cluster_to_wit(self.xtream_cluster),
+            input_name: self.input_name.into(),
+            input_stream_id: self.input_stream_id.into(),
+            extra,
+        }
+    }
+}
+
 /// The guest-facing view of `item`, issued under `handle`.
 pub(crate) fn item_to_channel(handle: u32, item: &PlaylistItem) -> Channel {
-    let header = &item.header;
-    Channel {
-        handle,
-        name: header.name.to_string(),
-        title: header.title.to_string(),
-        group: header.group.to_string(),
-        url: header.url.to_string(),
-        epg_id: header.epg_channel_id.as_ref().map(ToString::to_string),
-        logo: header.logo.to_string(),
-        chno: (header.chno != 0).then_some(header.chno),
-        item_type: item_type_to_wit(header.item_type),
-        cluster: cluster_to_wit(header.xtream_cluster),
-        input_name: header.input_name.to_string(),
-        input_stream_id: header.input_stream_id.to_string(),
-        extra: extra_bag(header),
-    }
+    ItemFields::from(item).into_channel(handle)
 }
 
 fn set_text(field: &mut Arc<str>, value: String) -> bool {
@@ -152,6 +212,7 @@ pub(crate) fn apply_channel(item: &mut PlaylistItem, channel: Channel) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use shared::model::PlaylistItemHeader;
 
     const ALL_ITEM_TYPES: [PlaylistItemType; 11] = [
         PlaylistItemType::Live,

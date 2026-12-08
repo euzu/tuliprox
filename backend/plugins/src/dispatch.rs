@@ -225,10 +225,10 @@ impl<'a> HookDispatcher<'a> {
                 .map_err(|err| CallError::Trap(format!("cannot read the spooled load: {err}")))
                 .map(|batch| {
                     batch
-                        .iter()
+                        .into_iter()
                         .enumerate()
                         // A batch never exceeds MAX_PLUGINS_BATCH_SIZE, which fits in u32.
-                        .map(|(handle, item)| item_to_channel(u32::try_from(handle).unwrap_or(u32::MAX), item))
+                        .map(|(handle, item)| item.into_channel(u32::try_from(handle).unwrap_or(u32::MAX)))
                         .collect()
                 })
         };
