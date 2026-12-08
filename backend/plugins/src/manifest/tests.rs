@@ -201,7 +201,8 @@ fn the_full_example_parses_into_typed_fields() {
             max_exec_ms: Some(5_000),
             resolve_ms: None,
             max_instances: Some(4),
-            fail_mode: FailMode::Continue
+            fail_mode: FailMode::Continue,
+            playlist_loaded: PlaylistLoadedMode::Inline,
         }
     );
 }
@@ -821,6 +822,21 @@ fn resources_are_non_zero_and_fail_mode_is_known() {
     );
     assert_eq!(parse(&with("resources: { fail_mode: continue }\n")).unwrap().resources.fail_mode, FailMode::Continue);
     assert_eq!(parse(&with("resources: { resolve_ms: 12000 }\n")).unwrap().resources.resolve_ms, Some(12_000));
+}
+
+#[test]
+fn playlist_loaded_runs_inline_unless_background_is_asked_for() {
+    assert_eq!(parse(MINIMAL).unwrap().resources.playlist_loaded, PlaylistLoadedMode::Inline);
+    let background = "hooks: [playlist.loaded]\nresources: { playlist_loaded: background }\n";
+    assert_eq!(parse(&with(background)).unwrap().resources.playlist_loaded, PlaylistLoadedMode::Background);
+    assert_problem(
+        &with("hooks: [playlist.loaded]\nresources: { playlist_loaded: later }\n"),
+        "resources.playlist_loaded `later` is not one of inline, background",
+    );
+    assert_problem(
+        &with("resources: { playlist_loaded: background }\n"),
+        "resources.playlist_loaded: background requires hook `playlist.loaded`",
+    );
 }
 
 #[test]

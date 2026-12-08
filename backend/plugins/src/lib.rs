@@ -12,6 +12,7 @@
 
 mod activation;
 mod api;
+mod background_loaded;
 mod boot_update;
 mod convert;
 mod convert_epg;
@@ -29,6 +30,7 @@ mod input_provider;
 mod install;
 pub mod jobs;
 mod kv;
+mod loaded_spool;
 mod logs;
 mod managed_channels;
 mod manifest;

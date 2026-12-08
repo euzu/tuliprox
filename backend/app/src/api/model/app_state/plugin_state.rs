@@ -232,9 +232,40 @@ pub(super) fn submit_plugin_playlist_update(
         .map_err(PluginPlaylistUpdateError::Resolve)?;
     let source = shared::model::JobSourceDto::with_id(shared::model::JobSourceKind::Plugin, request.plugin_id.as_ref());
     let scope = Some(sources.playlist_update_scope());
+    if request.stored_inputs {
+        // Same job as a manual update, but every input loads its stored playlist.
+        let mut job = super::PlaylistUpdateJob::new(Arc::new(targets.clone())).resolved_against(sources);
+        job.expected_scope = scope;
+        job.pre_processed_inputs = Some(stored_input_names(sources, &targets));
+        return queue
+            .submit(source, job)
+            .map(|accepted| shared::model::PlaylistUpdateRunId::from(accepted.id).to_string())
+            .map_err(PluginPlaylistUpdateError::Queue);
+    }
     enqueue_manual_playlist_update(queue, source, Arc::new(targets), sources, None, scope, false)
         .map(|run_id| run_id.to_string())
         .map_err(|ManualUpdateEnqueueError::Rejected(rejection)| PluginPlaylistUpdateError::Queue(rejection))
+}
+
+/// Every input (and input alias) the selected targets read, by name.
+#[cfg(feature = "plugins")]
+fn stored_input_names(sources: &SourcesConfig, targets: &ProcessTargets) -> std::collections::HashSet<Arc<str>> {
+    let mut names = std::collections::HashSet::new();
+    for source in &sources.sources {
+        if !source.targets.iter().any(|target| targets.has_target(target.id)) {
+            continue;
+        }
+        for input in sources.inputs.iter().filter(|input| source.inputs.contains(&input.name)) {
+            if !targets.has_input(input.id) {
+                continue;
+            }
+            names.insert(Arc::clone(&input.name));
+            for alias in input.aliases.iter().flatten() {
+                names.insert(Arc::clone(&alias.name));
+            }
+        }
+    }
+    names
 }
 
 /// Named targets go through the manual-update resolver; an empty list resolves
@@ -840,7 +871,11 @@ mod tests {
 
         let sources = plugin_update_sources();
         let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
-        let request = tuliprox_plugins::PlaylistUpdateRequest { plugin_id: "sports".into(), targets: vec![] };
+        let request = tuliprox_plugins::PlaylistUpdateRequest {
+            plugin_id: "sports".into(),
+            targets: vec![],
+            stored_inputs: false,
+        };
 
         let queue = crate::api::model::ChannelSubmit(sender);
         let run_id = enqueue_plugin_playlist_update(&sources, &queue, &request).expect("binding resolves");
@@ -853,6 +888,30 @@ mod tests {
             Some(sources.playlist_update_scope().revision()),
             "the run is pinned to the resolved sources snapshot"
         );
+        assert_eq!(queued.run_id.to_string(), run_id);
+        assert_eq!(queued.pre_processed_inputs, None, "a plain request asks the providers");
+    }
+
+    #[cfg(feature = "plugins")]
+    #[tokio::test]
+    async fn a_stored_inputs_request_loads_every_input_it_reads_from_storage() {
+        let sources = plugin_update_sources();
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+        let request = tuliprox_plugins::PlaylistUpdateRequest {
+            plugin_id: "sports".into(),
+            targets: vec![],
+            stored_inputs: true,
+        };
+
+        let queue = crate::api::model::ChannelSubmit(sender);
+        let run_id = enqueue_plugin_playlist_update(&sources, &queue, &request).expect("binding resolves");
+        let queued = receiver.recv().await.expect("request queued");
+
+        assert_eq!(queued.targets.targets, [1]);
+        let stored: Vec<String> =
+            queued.pre_processed_inputs.iter().flatten().map(std::string::ToString::to_string).collect();
+        assert_eq!(stored, ["provider"], "the input the target reads loads its stored playlist");
+        assert!(queued.expected_scope.is_some(), "the run is still pinned to the resolved sources");
         assert_eq!(queued.run_id.to_string(), run_id);
     }
 

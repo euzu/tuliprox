@@ -794,12 +794,29 @@ const DISK_PLAYLIST_HOOK_CEILING: usize = 250_000;
 async fn apply_playlist_loaded_hook_within<P: PluginHost>(
     plugins: &P,
     input_name: &str,
-    mut playlist: PlaylistSource,
+    playlist: PlaylistSource,
     report: &mut PluginRunReport,
     disk_ceiling: usize,
 ) -> Result<PlaylistSource, (PlaylistSource, PluginAbort)> {
     let ctx = HookCtx::new("").with_input(input_name);
-    let Some(scopes) = plugins.scope(PluginHook::PlaylistLoaded, &ctx) else {
+    let mut playlist = apply_inline_playlist_loaded_hook(plugins, &ctx, playlist, report, disk_ceiling).await?;
+    // Background plugins see what the inline ones left. The items are streamed
+    // to a spool file, so a disk-backed playlist stays on disk.
+    if plugins.background_loaded_scope(&ctx).is_some() {
+        plugins.observe_playlist_loaded(&ctx, &mut playlist.items());
+    }
+    Ok(playlist)
+}
+
+async fn apply_inline_playlist_loaded_hook<P: PluginHost>(
+    plugins: &P,
+    ctx: &HookCtx<'_>,
+    mut playlist: PlaylistSource,
+    report: &mut PluginRunReport,
+    disk_ceiling: usize,
+) -> Result<PlaylistSource, (PlaylistSource, PluginAbort)> {
+    let input_name = ctx.input.unwrap_or_default();
+    let Some(scopes) = plugins.scope(PluginHook::PlaylistLoaded, ctx) else {
         return Ok(playlist);
     };
     // Checked before the scope scan, which would read a huge disk playlist in full.
@@ -838,7 +855,7 @@ async fn apply_playlist_loaded_hook_within<P: PluginHost>(
         }
     }
 
-    let outcome = plugins.on_playlist_loaded(&ctx, &mut selected, report).await;
+    let outcome = plugins.on_playlist_loaded(ctx, &mut selected, report).await;
     if let Err(abort) = outcome {
         // The input fails; hand back whatever is left so nothing is lost.
         for mut item in selected {
@@ -1030,6 +1047,98 @@ mod tests {
         .ok()
         .unwrap();
         assert_eq!(empty.get_channel_count(), 1, "empty provider playlists still accept managed channels");
+    }
+
+    /// A host with background `playlist.loaded` plugins only, plus an inline
+    /// one when `inline_drop` names an item to drop.
+    #[derive(Clone, Default)]
+    struct Observing {
+        inline_drop: Option<&'static str>,
+        inline_calls: Arc<std::sync::Mutex<usize>>,
+        observed: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    #[allow(clippy::unused_async_trait_impl, reason = "a scripted host answers without awaiting")]
+    impl PluginHost for Observing {
+        fn scope(&self, hook: PluginHook, _ctx: &HookCtx<'_>) -> Option<shared::model::PluginScopes> {
+            (hook == PluginHook::PlaylistLoaded && self.inline_drop.is_some())
+                .then(|| shared::model::PluginScopes(vec![Arc::new(shared::model::PluginScope::default())]))
+        }
+
+        async fn on_playlist_loaded(
+            &self,
+            _ctx: &HookCtx<'_>,
+            items: &mut Vec<PlaylistItem>,
+            _report: &mut PluginRunReport,
+        ) -> Result<(), PluginAbort> {
+            *self.inline_calls.lock().unwrap() += 1;
+            if let Some(name) = self.inline_drop {
+                items.retain(|item| &*item.header.name != name);
+            }
+            Ok(())
+        }
+
+        fn background_loaded_scope(&self, _ctx: &HookCtx<'_>) -> Option<shared::model::PluginScopes> {
+            Some(shared::model::PluginScopes(vec![Arc::new(shared::model::PluginScope::default())]))
+        }
+
+        fn observe_playlist_loaded(
+            &self,
+            ctx: &HookCtx<'_>,
+            items: &mut dyn Iterator<Item = std::borrow::Cow<'_, PlaylistItem>>,
+        ) {
+            assert_eq!(ctx.input, Some("provider"));
+            self.observed.lock().unwrap().extend(items.map(|item| item.header.name.to_string()));
+        }
+    }
+
+    fn named_items(names: &[&str]) -> PlaylistSource {
+        let items = names
+            .iter()
+            .map(|name| PlaylistItem {
+                header: shared::model::PlaylistItemHeader {
+                    name: (*name).into(),
+                    group: "News".into(),
+                    ..Default::default()
+                },
+            })
+            .collect();
+        MemoryPlaylistSource::new(group_mapped_items(items)).into_source()
+    }
+
+    #[tokio::test]
+    async fn background_plugins_get_the_items_streamed_without_an_inline_pass() {
+        let host = Observing::default();
+        // Through the runtime-chosen `Option` host, as the update calls it.
+        let mut playlist = apply_playlist_loaded_hook(
+            &Some(host.clone()),
+            "provider",
+            named_items(&["a", "b"]),
+            &mut PluginRunReport::default(),
+        )
+        .await
+        .ok()
+        .unwrap();
+        assert_eq!(*host.inline_calls.lock().unwrap(), 0, "no inline plugin, so nothing is collected in memory");
+        assert_eq!(*host.observed.lock().unwrap(), ["a", "b"]);
+        assert_eq!(playlist.get_channel_count(), 2, "the playlist is handed back untouched");
+    }
+
+    #[tokio::test]
+    async fn background_plugins_see_what_the_inline_ones_left() {
+        let host = Observing { inline_drop: Some("b"), ..Observing::default() };
+        let mut playlist = apply_playlist_loaded_hook(
+            &host,
+            "provider",
+            named_items(&["a", "b", "c"]),
+            &mut PluginRunReport::default(),
+        )
+        .await
+        .ok()
+        .unwrap();
+        assert_eq!(*host.inline_calls.lock().unwrap(), 1);
+        assert_eq!(*host.observed.lock().unwrap(), ["a", "c"]);
+        assert_eq!(playlist.get_channel_count(), 2);
     }
 
     fn plugin_input(plugin: Option<&str>) -> ConfigInput {

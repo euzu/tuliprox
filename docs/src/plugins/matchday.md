@@ -51,7 +51,12 @@ update through `host-v1-2` when a lifecycle window opens or closes (see
   KV. The host calls the hook once per batch of `plugins.batch_size` channels; the plugin merges the batches of one
   load into one inventory (at most 20,000 streams) and removes the streams the load no longer contains when its
   last batch is done. Inventory scanning is bounded to 1 s of whole host-clock seconds (up to one second more) and
-  matching to 4,000 streams and 3 s from hook entry, leaving the rest of the 5 s hook deadline for KV writes. It never changes the playlist.
+  matching to 4,000 streams and 3 s from hook entry, leaving the rest of the 5 s hook deadline for KV writes.
+  It never changes the playlist, so it runs in the background (`resources.playlist_loaded: background`): the
+  playlist update does not wait for it, and the managed channels of an update use the match results of the
+  previous load. When a completed pass changes which stream feeds which event, and `auto_update` is on, the plugin
+  queues one more playlist update that builds from the stored playlists (`stored_inputs`), so no provider is asked
+  again, whatever the input's `cache_duration`. That update finds the same matches and queues nothing more.
 - **`playlist.managed-channels` hook** (`managed-channel-hooks-v1-1`): plans the channels with the lifecycle rules at
   the host clock, assigns numbers, renders names, groups and logos through the templates, renders the event programme
   and the pregame/postgame filler, and returns the channels and programmes. The plan is stored per binding, which is
@@ -261,7 +266,7 @@ configuration never aborts the instance.
 | --- | --- | --- |
 | `leagues` | `[]` | League codes to track (`nfl`, `nba`, `eng.1`, `ger.3`, `ger.w.1`, `f1-jolpica`, `super-league`, `rfl-championship`) from the built-in table, or dotted ESPN soccer slugs. Empty tracks nothing. At most 40. |
 | `days_ahead` | `3` | Days of schedules after today, 1 to 14. |
-| `timezone` | `UTC` | IANA timezone name. It decides which calendar day an event belongs to. |
+| `timezone` | `UTC` | IANA timezone name (`Europe/Berlin`) or a whole-hour offset (`UTC+1`, `GMT-5`, `+02:00`). It decides which calendar day an event belongs to. Offsets have no daylight saving time; prefer the IANA name. |
 | `espn_base_url` | `https://site.api.espn.com/apis/site/v2/sports` | ESPN site API base URL, for a proxy or a test server. |
 | `openligadb_base_url` | `https://api.openligadb.de` | OpenLigaDB REST API base URL, for a proxy or a test server. |
 | `jolpica_base_url` | `https://api.jolpi.ca/ergast/f1` | Jolpica-F1 Ergast-compatible API base URL, for a proxy or a test server. |

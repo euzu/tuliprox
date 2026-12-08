@@ -2,12 +2,12 @@
 //! lane the caller may read, busiest first. Lanes are in [`JOB_LANES`] order within a group.
 
 use super::{
-    job_format::{job_lane_title, lane_is_active, lanes_in_view, summarize_lanes},
+    job_format::{job_lane_icon, job_lane_title, lane_is_active, lanes_in_view, summarize_lanes},
     job_queue_panel::JobQueuePanel,
     use_job_refresh::{use_job_refresh, use_ticking_now_ms, ReloadOrder},
 };
 use crate::{
-    app::components::{Breadcrumbs, TextButton},
+    app::components::{Breadcrumbs, TabItem, TabSet, TextButton},
     error::Error,
     hooks::use_service_context,
     html_if,
@@ -23,6 +23,9 @@ use yew::{platform::spawn_local, prelude::*};
 fn readable_lanes(can_read: impl Fn(&str) -> bool) -> Vec<&'static str> {
     JOB_LANES.into_iter().filter(|lane| can_read(lane)).collect()
 }
+
+/// The tab id of the "all lanes" tab; lane tabs use the lane name.
+const TAB_ALL: &str = "all";
 
 /// One figure of the summary strip.
 fn summary_tile(label: String, value: usize, modifier: Option<&'static str>) -> Html {
@@ -99,24 +102,53 @@ pub fn JobsView() -> Html {
         }
     } else {
         let summary = summarize_lanes(&all_lanes, now);
-        let in_view = lanes_in_view(&all_lanes, selected_lane.as_deref(), *failed_only);
-        let lane_button = |name: Option<&str>, title: String, badge: Option<String>| {
-            let selected = selected_lane.as_deref() == name;
-            let onclick = {
-                let selected_lane = selected_lane.clone();
-                let name = name.map(str::to_string);
-                Callback::from(move |_: String| selected_lane.set(name.clone()))
-            };
+        // A lane that left the snapshot falls back to the "all" tab instead of an empty page.
+        let shown_lane =
+            selected_lane.as_deref().filter(|selected| all_lanes.iter().any(|lane| lane.lane == *selected));
+        let active_tab = shown_lane.unwrap_or(TAB_ALL).to_string();
+        // Only the tab in view holds queue panels; the hidden ones stay empty so each panel
+        // is mounted once.
+        let lane_list = || {
+            let in_view = lanes_in_view(&all_lanes, shown_lane, *failed_only);
             html! {
-                <TextButton
-                    name={name.unwrap_or("all").to_string()}
-                    title={title}
-                    class={if selected { "active" } else { "" }}
-                    aria_pressed={Some(selected.to_string())}
-                    badge={badge}
-                    onclick={onclick}
-                />
+                <div class="tp__jobs-view__lanes">
+                    { html_if!(in_view.is_empty(), {
+                        <p class="tp__job-queue__empty">{ translate.t("JOBS.VIEW.NO_MATCH") }</p>
+                    }) }
+                    { for in_view.into_iter().map(|lane| html! {
+                        <JobQueuePanel
+                            key={lane.lane.clone()}
+                            lane={Rc::new(lane.clone())}
+                            now={now}
+                            on_changed={reload.clone()}
+                            failed_only={*failed_only}
+                        />
+                    }) }
+                </div>
             }
+        };
+        let tab = |id: &str, title: String, icon: &str, badge: Option<String>| TabItem {
+            id: id.to_string(),
+            title,
+            icon: icon.to_string(),
+            children: if id == active_tab { lane_list() } else { Html::default() },
+            active_class: None,
+            inactive_class: None,
+            badge,
+        };
+        let mut tabs = vec![tab(TAB_ALL, translate.t("JOBS.VIEW.FILTER_ALL"), "Hourglass", None)];
+        tabs.extend(all_lanes.iter().map(|lane| {
+            let busy = lane.running.len() + lane.queued.len();
+            tab(
+                &lane.lane,
+                job_lane_title(|key| translate.t(key), &lane.lane),
+                job_lane_icon(&lane.lane),
+                (busy > 0).then(|| busy.to_string()),
+            )
+        }));
+        let on_tab_change = {
+            let selected_lane = selected_lane.clone();
+            Callback::from(move |id: String| selected_lane.set((id != TAB_ALL).then_some(id)))
         };
         let failed_toggle = {
             let failed_only = failed_only.clone();
@@ -134,38 +166,21 @@ pub fn JobsView() -> Html {
                             (summary.failed_24h > 0).then_some("tp__jobs-summary__tile--failed"),
                         ) }
                     </div>
-                    <div class="tp__jobs-summary__filters">
-                        { lane_button(None, translate.t("JOBS.VIEW.FILTER_ALL"), None) }
-                        { for all_lanes.iter().map(|lane| {
-                            let busy = lane.running.len() + lane.queued.len();
-                            lane_button(
-                                Some(&lane.lane),
-                                job_lane_title(|key| translate.t(key), &lane.lane),
-                                (busy > 0).then(|| busy.to_string()),
-                            )
-                        }) }
-                        <TextButton
-                            name="failed_only"
-                            icon="Warning"
-                            title={translate.t("JOBS.VIEW.FAILED_ONLY")}
-                            class={if *failed_only { "active" } else { "" }}
-                            aria_pressed={Some((*failed_only).to_string())}
-                            onclick={failed_toggle}
-                        />
-                    </div>
-                </div>
-                { html_if!(in_view.is_empty(), {
-                    <p class="tp__job-queue__empty">{ translate.t("JOBS.VIEW.NO_MATCH") }</p>
-                }) }
-                { for in_view.into_iter().map(|lane| html! {
-                    <JobQueuePanel
-                        key={lane.lane.clone()}
-                        lane={Rc::new(lane.clone())}
-                        now={now}
-                        on_changed={reload.clone()}
-                        failed_only={*failed_only}
+                    <TextButton
+                        name="failed_only"
+                        icon="Warning"
+                        title={translate.t("JOBS.VIEW.FAILED_ONLY")}
+                        class={if *failed_only { "active" } else { "" }}
+                        aria_pressed={Some((*failed_only).to_string())}
+                        onclick={failed_toggle}
                     />
-                }) }
+                </div>
+                <TabSet
+                    tabs={Rc::new(tabs)}
+                    class="tp__jobs-view__tabset"
+                    active_tab={Some(active_tab.clone())}
+                    on_tab_change={on_tab_change}
+                />
             </>
         }
     };

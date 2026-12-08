@@ -108,6 +108,15 @@ pub fn queue_playlist_update<S: AsRef<str>>(targets: &[S]) -> Result<String, Str
     enqueue(PLAYLIST_UPDATE, &serde_json::json!({ "targets": targets }))
 }
 
+/// Queues a playlist update for `targets` that builds from the stored playlist of
+/// every input the targets read, without asking a provider, whether or not the
+/// input has a `cache_duration`. For a plugin whose own data changed after an
+/// update, so the next build picks it up without a new download.
+pub fn queue_stored_playlist_update<S: AsRef<str>>(targets: &[S]) -> Result<String, String> {
+    let targets: Vec<&str> = targets.iter().map(AsRef::as_ref).collect();
+    enqueue(PLAYLIST_UPDATE, &serde_json::json!({ "targets": targets, "stored_inputs": true }))
+}
+
 /// Queues a local library scan; `force_rescan` re-reads every file.
 pub fn queue_library_scan(force_rescan: bool) -> Result<String, String> {
     enqueue(LIBRARY_SCAN, &serde_json::json!({ "force_rescan": force_rescan }))
@@ -152,6 +161,16 @@ mod tests {
             requests[2],
             mock::JobRequest { lane: PLUGIN_TASK.to_string(), args: r#"{"task":"refresh"}"#.to_string() }
         );
+    }
+
+    #[test]
+    fn a_stored_playlist_update_asks_for_the_stored_inputs() {
+        mock::reset();
+        assert_eq!(queue_stored_playlist_update::<&str>(&[]), Ok("mock-job-1".to_string()));
+        let requests = mock::job_requests();
+        assert_eq!(requests[0].lane, PLAYLIST_UPDATE);
+        let args: serde_json::Value = serde_json::from_str(&requests[0].args).unwrap();
+        assert_eq!(args, serde_json::json!({ "stored_inputs": true, "targets": [] }));
     }
 
     #[test]

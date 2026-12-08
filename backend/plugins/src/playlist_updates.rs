@@ -23,6 +23,9 @@ pub struct PlaylistUpdateRequest {
     /// Target names to update; empty means every target with a managed-channel
     /// binding of this plugin, or whose inputs have one.
     pub targets: Vec<String>,
+    /// Build from the stored playlist of every input the targets read, without
+    /// asking a provider, whether or not the input has a `cache_duration`.
+    pub stored_inputs: bool,
 }
 
 /// Why the app refused a [`PlaylistUpdateRequest`]. The host maps these onto the

@@ -203,12 +203,23 @@ fn build_channel_rule_cache(
     channels.iter().map(|channel| build_rule_cache_entry(rule, Some(channel), match_as_ascii)).collect()
 }
 
-fn reorder_by_indices<T>(items: &mut Vec<T>, indices: &[usize]) {
-    let mut original: Vec<Option<T>> = std::mem::take(items).into_iter().map(Some).collect();
-    items.reserve(indices.len());
-
-    for &idx in indices {
-        items.push(original[idx].take().expect("sort permutation was validated before application"));
+/// Moves `items` into the order of `indices` (`new[i] = old[indices[i]]`) in
+/// place, one cycle of the permutation at a time. `indices` must be a
+/// permutation of `0..items.len()`; every caller sorts or validates one.
+fn reorder_by_indices<T>(items: &mut [T], indices: &[usize]) {
+    debug_assert_eq!(items.len(), indices.len());
+    let mut placed = vec![false; indices.len()];
+    for start in 0..indices.len() {
+        let mut current = start;
+        while !placed[current] {
+            placed[current] = true;
+            let next = indices[current];
+            if next == start {
+                break;
+            }
+            items.swap(current, next);
+            current = next;
+        }
     }
 }
 
@@ -412,7 +423,7 @@ fn apply_plugin_sort_keys(
     channel_indices
 }
 
-pub(in crate::processor) fn apply_sort_plan(groups: &mut Vec<PlaylistGroup>, plan: &SortPlan) -> Result<(), String> {
+pub(in crate::processor) fn apply_sort_plan(groups: &mut [PlaylistGroup], plan: &SortPlan) -> Result<(), String> {
     plan.validate(groups)?;
     for (group, indices) in groups.iter_mut().zip(&plan.channel_indices) {
         reorder_by_indices(&mut group.channels, indices);
@@ -423,7 +434,7 @@ pub(in crate::processor) fn apply_sort_plan(groups: &mut Vec<PlaylistGroup>, pla
 
 pub(in crate::processor) fn sort_playlist(
     target: &ConfigTarget,
-    playlist: &mut Vec<PlaylistGroup>,
+    playlist: &mut [PlaylistGroup],
     plugin_keys: Option<&PluginSortKeys>,
 ) -> bool {
     let plan = calculate_sort_plan(target, playlist, plugin_keys);
@@ -435,7 +446,7 @@ pub(in crate::processor) fn sort_playlist(
 }
 
 #[cfg(test)]
-fn sort_groups(groups: &mut Vec<PlaylistGroup>, rules: &[ConfigSortRule], match_as_ascii: bool) {
+fn sort_groups(groups: &mut [PlaylistGroup], rules: &[ConfigSortRule], match_as_ascii: bool) {
     let group_rules: Vec<_> = rules
         .iter()
         .filter(|r| matches!(r.target, SortTarget::Group))
@@ -449,7 +460,7 @@ fn sort_groups(groups: &mut Vec<PlaylistGroup>, rules: &[ConfigSortRule], match_
     }
 
     let rule_caches: Vec<Vec<RuleCacheEntry>> =
-        group_rules.iter().map(|rule| build_group_rule_cache(rule, groups.as_slice(), match_as_ascii)).collect();
+        group_rules.iter().map(|rule| build_group_rule_cache(rule, groups, match_as_ascii)).collect();
 
     let mut group_indices: Vec<usize> = (0..groups.len()).collect();
     group_indices.sort_by(|left_idx, right_idx| {
@@ -502,8 +513,8 @@ fn sort_channels_in_groups(groups: &mut [PlaylistGroup], rules: &[ConfigSortRule
 #[cfg(test)]
 mod tests {
     use super::{
-        apply_sort_plan, compare_rule_entries, playlist_comparator, sort_channels_in_groups, sort_groups, PreparedRule,
-        RuleCacheEntry, SortPlan,
+        apply_sort_plan, compare_rule_entries, playlist_comparator, reorder_by_indices, sort_channels_in_groups,
+        sort_groups, PreparedRule, RuleCacheEntry, SortPlan,
     };
     use shared::{
         foundation::Filter,
@@ -511,6 +522,32 @@ mod tests {
     };
     use std::{cmp::Ordering, sync::Arc};
     use tuliprox_core::model::ConfigSortRule;
+
+    #[test]
+    fn reorder_by_indices_matches_a_copy_for_every_permutation_of_five() {
+        fn permutations(rest: &[usize], prefix: &mut Vec<usize>, out: &mut Vec<Vec<usize>>) {
+            if rest.is_empty() {
+                out.push(prefix.clone());
+            }
+            for (pos, &value) in rest.iter().enumerate() {
+                let mut remaining = rest.to_vec();
+                remaining.remove(pos);
+                prefix.push(value);
+                permutations(&remaining, prefix, out);
+                prefix.pop();
+            }
+        }
+        let mut all = Vec::new();
+        permutations(&[0, 1, 2, 3, 4], &mut Vec::new(), &mut all);
+        assert_eq!(all.len(), 120);
+        let original = vec!["a", "b", "c", "d", "e"];
+        for indices in all {
+            let expected: Vec<_> = indices.iter().map(|&index| original[index]).collect();
+            let mut items = original.clone();
+            reorder_by_indices(&mut items, &indices);
+            assert_eq!(items, expected, "{indices:?}");
+        }
+    }
 
     fn make_group(id: u32, title: &str, channels: Vec<PlaylistItem>) -> PlaylistGroup {
         PlaylistGroup { id, title: title.into(), channels, xtream_cluster: XtreamCluster::Live }

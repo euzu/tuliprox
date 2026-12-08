@@ -13,11 +13,36 @@ pub const PLACEHOLDER_TZ: &str = "America/New_York";
 /// The default timezone name.
 pub const DEFAULT_TZ: &str = "UTC";
 
-/// Parses an IANA timezone name. Empty reads as [`DEFAULT_TZ`].
+/// Parses an IANA timezone name or a whole-hour UTC offset (`UTC+1`, `GMT-5`, `+01:00`).
+/// Empty reads as [`DEFAULT_TZ`].
 pub fn resolve_tz(name: &str) -> Result<Tz, String> {
     let name = name.trim();
     let name = if name.is_empty() { DEFAULT_TZ } else { name };
-    name.parse::<Tz>().map_err(|_| format!("`{name}` is not an IANA timezone name"))
+    name.parse::<Tz>().ok().or_else(|| fixed_offset_tz(name)).ok_or_else(|| {
+        format!("`{name}` is neither an IANA timezone name (e.g. Europe/Berlin) nor a whole-hour offset (e.g. UTC+1)")
+    })
+}
+
+/// A whole-hour offset as its `Etc/GMT` zone. Those names flip the sign: `Etc/GMT-1` is one
+/// hour ahead of UTC. Fixed offsets never follow daylight saving time.
+fn fixed_offset_tz(name: &str) -> Option<Tz> {
+    let upper = name.to_ascii_uppercase();
+    let rest = upper.strip_prefix("UTC").or_else(|| upper.strip_prefix("GMT")).unwrap_or(&upper).trim();
+    let (sign, digits) =
+        if let Some(digits) = rest.strip_prefix('+') { (1, digits) } else { (-1, rest.strip_prefix('-')?) };
+    let (hours, minutes) = digits.split_once(':').unwrap_or((digits, "00"));
+    let all_digits = |part: &str| !part.is_empty() && part.len() <= 2 && part.bytes().all(|b| b.is_ascii_digit());
+    if !all_digits(hours) || !all_digits(minutes) || minutes.parse::<u8>().ok()? != 0 {
+        return None;
+    }
+    let offset = sign * hours.parse::<i32>().ok()?;
+    if !(-12..=14).contains(&offset) {
+        return None;
+    }
+    if offset == 0 {
+        return Some(Tz::UTC);
+    }
+    format!("Etc/GMT{:+}", -offset).parse().ok()
 }
 
 /// The calendar date `unix` falls on in `tz`.
@@ -148,6 +173,30 @@ mod tests {
     use super::*;
 
     fn tz(name: &str) -> Tz { resolve_tz(name).expect("the test timezone resolves") }
+
+    #[test]
+    fn whole_hour_offsets_resolve_to_their_fixed_zone() {
+        let offset_secs = |name: &str| {
+            let instant = tz(name).timestamp_opt(1_700_000_000, 0).single().expect("instant");
+            instant.naive_local().and_utc().timestamp() - 1_700_000_000
+        };
+        assert_eq!(offset_secs("UTC+1"), 3600);
+        assert_eq!(offset_secs("utc+01:00"), 3600);
+        assert_eq!(offset_secs("GMT-5"), -5 * 3600);
+        assert_eq!(offset_secs("+02"), 2 * 3600);
+        assert_eq!(offset_secs("UTC+14"), 14 * 3600);
+        assert_eq!(offset_secs("UTC-12"), -12 * 3600);
+        assert_eq!(tz("UTC+0"), Tz::UTC);
+        assert_eq!(tz("Europe/Berlin"), Tz::Europe__Berlin);
+    }
+
+    #[test]
+    fn offsets_that_no_fixed_zone_covers_are_rejected() {
+        for name in ["UTC+5:30", "UTC+15", "UTC-13", "UTC+", "UTC+1h", "UTC 1", "Mars/Olympus", "+123"] {
+            let err = resolve_tz(name).expect_err(name);
+            assert!(err.contains("Europe/Berlin"), "{err}");
+        }
+    }
 
     #[test]
     fn a_day_key_round_trips() {

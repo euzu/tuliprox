@@ -1,5 +1,5 @@
-// Background job queue: the Jobs page (a summary row, lane tabs and one queue
-// panel per lane) and the help lines of the Jobs config page. State pills reuse `.tp__task-status`; buttons, cards and the history
+// Background job queue: the Jobs page (a summary row with the failed-only toggle, a lane
+// TabSet and one queue panel per lane) and the help lines of the Jobs config page. State pills reuse `.tp__task-status`; buttons, cards and the history
 // disclosure reuse their own components.
 
 .tp__jobs-view {
@@ -15,6 +15,25 @@
     flex-flow: column;
     gap: var(--gap-default);
   }
+
+  // The page scrolls as a whole, so the tab set grows with its lanes instead of clipping them.
+  &__tabset.tp__tab-set {
+    height: auto;
+    overflow: visible;
+
+    .tp__tab-set__body,
+    .tp__tab-set__panel {
+      height: auto;
+      overflow: visible;
+    }
+  }
+
+  &__lanes {
+    display: flex;
+    flex-flow: column;
+    gap: var(--gap-default);
+    padding-top: var(--padding-default);
+  }
 }
 
 .tp__jobs-summary {
@@ -22,7 +41,9 @@
   box-sizing: border-box;
   width: 100%;
   display: flex;
-  flex-flow: column;
+  flex-flow: row wrap;
+  align-items: center;
+  justify-content: space-between;
   gap: var(--gap-default);
 
   // Three figures in one flat row, divided by hairlines instead of boxed.
@@ -60,36 +81,6 @@
   &__label {
     color: var(--modest-text-color);
     font-size: var(--font-size-sm);
-  }
-
-  // Lane filters read as tabs: a quiet underline marks the one in view.
-  &__filters {
-    display: flex;
-    flex-flow: row wrap;
-    align-items: center;
-    gap: var(--gap-small);
-    border-bottom: 1px solid var(--border-color);
-
-    .tp__text-button {
-      background: transparent;
-      border-color: transparent;
-      border-radius: 0;
-      border-bottom: 2px solid transparent;
-      padding: var(--padding-mini) var(--padding-small);
-      color: var(--modest-text-color);
-      box-shadow: none;
-
-      &.active {
-        background: transparent;
-        color: var(--text-color);
-        border-bottom-color: var(--primary-color);
-      }
-    }
-
-    // The failed switch sits apart, at the end of the row.
-    .tp__text-button[aria-pressed]:last-child {
-      margin-left: auto;
-    }
   }
 }
 

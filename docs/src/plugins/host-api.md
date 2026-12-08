@@ -129,7 +129,7 @@ cancel-job: func(lane: string, id: string) -> result<_, string>;
 
 | Lane | `args` | Needs |
 | --- | --- | --- |
-| `playlist_update` | `{"targets": ["name", ...]}` | Capability `playlist_write`. An empty list means every target with a managed-channel binding of this plugin, and also needs the hook `playlist.managed-channels` |
+| `playlist_update` | `{"targets": ["name", ...], "stored_inputs": false}` | Capability `playlist_write`. An empty list means every target with a managed-channel binding of this plugin, and also needs the hook `playlist.managed-channels`. `stored_inputs: true` builds from the stored playlist of every input the targets read, without a provider download, whatever the input's `cache_duration` |
 | `library_scan` | `{"force_rescan": bool}` | Capability `system_jobs` |
 | `geoip_update` | `{}` | Capability `system_jobs` |
 | `imdb_ratings_update` | `{}` | Capability `system_jobs` |
@@ -169,7 +169,7 @@ The host logs every queued job at info level with the plugin id, lane and job id
 inside the queued work, or from `events.on-event` with `job.changed` or `playlist.update`: every
 finished job would queue the next.
 
-The SDK wraps it in `jobs`: `queue_playlist_update(&targets)`, `queue_library_scan(force)`,
+The SDK wraps it in `jobs`: `queue_playlist_update(&targets)`, `queue_stored_playlist_update(&targets)`, `queue_library_scan(force)`,
 `queue_geoip_update()`, `queue_imdb_ratings_update()`, `queue_task(task_id)`, the general
 `enqueue(lane, &args)`, `status(lane, id)` and `cancel(lane, id)`. Tests use `mock::set_enqueue_result`,
 `mock::job_requests`, `mock::set_job` and `mock::cancelled_jobs`.
@@ -202,6 +202,23 @@ receiving `on-playlist-loaded` with just the channels.
 
 The SDK exposes it as trait `SourceHooksV1_1` with the public struct
 `LoadedBatch { pass, index, count }` (`plugins/plugin-sdk/src/hooks.rs`).
+
+### Background mode
+
+A plugin that only reads what an input loaded (an inventory, a matcher) can set
+`resources.playlist_loaded: background` in its manifest. The playlist update then does not wait for it:
+
+- After the inline `playlist.loaded` plugins ran, the host streams the items the plugin's `scope:` matches into a
+  spool file under the plugin data directory and continues the update at once. A disk-backed playlist is never
+  loaded into memory for it; one spool serves every background plugin of the input and is deleted after the last
+  pass read it.
+- The plugin runs its pass from that spool in the background, with the same batches and pass ids as inline.
+- Its channel changes are ignored, and it is left out of the hook's fingerprint, so it never changes a playlist.
+- Per plugin and input one pass runs at a time. A newer load waits for it and replaces an older waiting load.
+- A failure counts on the circuit breaker as usual, but never aborts a target, whatever `fail_mode` says.
+
+The default is `inline`. The key requires the `playlist.loaded` hook. An older host ignores the key and runs the hook
+inline.
 
 ## Storage limits
 

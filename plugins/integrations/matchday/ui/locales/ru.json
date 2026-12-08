@@ -123,7 +123,7 @@
   "settings.cache_logos.title": "Кэшировать логотипы",
   "settings.cache_logos.description": "Загружать каждый выводимый логотип через кэш изображений хоста и публиковать локально отдаваемый URL. При неудачной загрузке сохраняется исходный URL.",
   "settings.timezone.title": "Часовой пояс",
-  "settings.timezone.description": "Имя часового пояса IANA (например, Europe/Berlin), определяющее календарный день события.",
+  "settings.timezone.description": "Имя часового пояса IANA (например, Europe/Berlin) или смещение в целых часах, например UTC+1, определяющее календарный день события. Смещения не учитывают летнее время.",
   "settings.espn_base_url.title": "Базовый URL ESPN",
   "settings.espn_base_url.description": "Базовый URL API сайта ESPN. Измените его, чтобы идти через прокси или тестовый сервер.",
   "settings.openligadb_base_url.title": "Базовый URL OpenLigaDB",

@@ -64,8 +64,12 @@ fn enqueue_in(app_state: &Arc<AppState>, request: &PluginJobRequest) -> Result<S
     let submitted = match request.lane.as_str() {
         JOB_LANE_PLAYLIST_UPDATE => {
             let targets = playlist_targets(&request.args)?;
-            let request =
-                tuliprox_plugins::PlaylistUpdateRequest { plugin_id: Arc::clone(&request.plugin_id), targets };
+            let stored_inputs = bool_arg(&request.args, "stored_inputs")?;
+            let request = tuliprox_plugins::PlaylistUpdateRequest {
+                plugin_id: Arc::clone(&request.plugin_id),
+                targets,
+                stored_inputs,
+            };
             let sources = app_state.app_config.sources.load_full();
             return super::submit_plugin_playlist_update(&sources, app_state.playlist_updates.queue.as_ref(), &request)
                 .map_err(|error| match error {

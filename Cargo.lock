@@ -5474,7 +5474,7 @@ dependencies = [
 
 [[package]]
 name = "tuliprox-jobs"
-version = "3.3.224"
+version = "3.3.225"
 dependencies = [
  "fastrand 2.5.0",
  "log",
@@ -5661,6 +5661,7 @@ dependencies = [
  "notify",
  "regex",
  "reqwest",
+ "rmp-serde",
  "semver",
  "serde",
  "serde-saphyr",

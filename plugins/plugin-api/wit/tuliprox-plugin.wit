@@ -805,7 +805,9 @@ interface host-v1-3 {
   // `args` is a JSON object per lane:
   //   playlist_update      {"targets": ["name", ...]}  capability playlist_write. An empty list means every
   //                        target with a managed-channel binding of this plugin (also needs the
-  //                        playlist.managed-channels hook).
+  //                        playlist.managed-channels hook). Optional "stored_inputs": true builds from
+  //                        the stored playlist of every input the targets read, without a provider
+  //                        download, whatever the input's cache_duration.
   //   library_scan         {"force_rescan": bool}      capability system_jobs
   //   geoip_update         {}                          capability system_jobs
   //   imdb_ratings_update  {}                          capability system_jobs

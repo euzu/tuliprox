@@ -369,7 +369,7 @@
     events or a plugin's manifest like any other event. A job's ordinary failure is still reported by the feature
     that ran it, so nothing is notified twice.
   - **A tidier Jobs page.** One read of every lane, a summary of what is running, waiting and failed in the last
-    24 hours, a filter by lane and a **Failed only** view. Lanes with work come first and idle ones shrink to a
+    24 hours, lane tabs with the count of running and queued jobs, and a **Failed only** toggle. Lanes with work come first and idle ones shrink to a
     header and their history. Failures are marked in the history, and a job being retried shows its attempt, when
     the next one starts and why the last failed. The playlist update page no longer shows a queue.
 
@@ -2124,6 +2124,27 @@
   metadata alone: it takes no scan slot and no file lock and does not open the database.
 
 ## 🐛 Fixes
+
+- Plugin key-value stores write each value as one MessagePack binary instead of an array with one number per byte.
+  Reading and writing large plugin state (Matchday's inventory and match reports) took about a quarter of the CPU
+  time of a playlist update with Matchday; it is now a plain copy. Stores written before still read.
+- **Matchday no longer holds up the playlist update.** A plugin can now run `playlist.loaded` in the background with
+  `resources.playlist_loaded: background` in its manifest: the update streams the matched items into a spool file and
+  goes on, without loading a disk-backed playlist into memory; the plugin's changes are ignored, and at most one pass
+  per plugin and input runs, with the newest load waiting.
+  Matchday uses it, so its inventory and stream matching (about two minutes for a large provider) no longer delay the
+  update. When a pass changes the matches, Matchday queues one more update that builds from the stored playlists:
+  the new `host-v1-3` `playlist_update` argument `stored_inputs: true` (SDK `jobs::queue_stored_playlist_update`)
+  skips every provider download, whatever the input's `cache_duration`.
+
+- **Less memory and CPU for large playlist updates.** The Xtream and Stalker EPG JSON parsers read through a buffer
+  instead of one call per byte, the Xtream parser moves each cluster's channels instead of copying them, sorting
+  reorders channels in place, and the string interner gives its table memory back after an update.
+
+- **Matchday accepts UTC offsets as timezone and warns about a bad one only once.** `timezone` now also takes
+  whole-hour offsets such as `UTC+1`, `GMT-5` or `+02:00` (fixed, without daylight saving time) besides IANA names
+  like `Europe/Berlin`. A value that is neither is logged once per plugin call instead of for every event, and the
+  message names both accepted forms.
 
 - **Drag and drop reordering behaves the same in every list.** The category order of the user bouquet editor, the
   table column settings, the playlist explorer group order and the failover group member table share one

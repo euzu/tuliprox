@@ -126,3 +126,36 @@ async fn a_component_exporting_both_source_hook_interfaces_is_rejected_at_load()
     let failure = summary.failure.unwrap_or_default();
     assert!(failure.contains("exports both `source-hooks` and `source-hooks-v1-1`"), "{failure}");
 }
+
+#[tokio::test]
+async fn a_background_plugin_leaves_the_playlist_alone_and_runs_after_the_hook_returns() {
+    let manifest = include_str!("../../../plugins/plugin-api/fixtures/source-probe-v1-1/manifest.yml")
+        .replace("resources:\n", "resources:\n  playlist_loaded: background\n");
+    let Some(s) = stage("source-probe-v1-1", "source-probe-v1-1", &manifest, json!({}), 2) else {
+        return;
+    };
+    let mut items = common::items(5);
+    let before = common::snapshot(&items);
+    let ctx = HookCtx::new("target").with_input("input");
+    assert!(
+        s.system.scope(shared::model::PluginHook::PlaylistLoaded, &ctx).is_none(),
+        "the update never materializes items for a background plugin"
+    );
+    assert!(s.system.background_loaded_scope(&ctx).is_some());
+    let mut report = PluginRunReport::default();
+    s.system.on_playlist_loaded(&ctx, &mut items, &mut report).await.expect("hook runs");
+    s.system.observe_playlist_loaded(&ctx, &mut items.iter().map(std::borrow::Cow::Borrowed));
+    assert_eq!(common::snapshot(&items), before, "the plugin's changes are not applied");
+
+    let calls = || s.system.api_stats("source-probe-v1-1").map_or(0, |stats| stats.calls);
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    while calls() == 0 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(calls(), 1, "the plugin still saw the load, in the background");
+    assert_eq!(
+        s.system.fingerprint(shared::model::PluginHook::PlaylistLoaded),
+        None,
+        "it does not change the playlist"
+    );
+}

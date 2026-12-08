@@ -7,8 +7,8 @@ use super::{
         RawSourceTile, RawTask, RawUi,
     },
     Concurrency, ConfigExtension, ConfigSection, ConfigTab, ConfigTabSource, Contribution, FailMode, FormAction,
-    FormSection, Manifest, Provides, Resources, RpcAudience, RpcExport, RpcKind, Scope, Slot, SourceTile, Task, Ui,
-    HOST_API_VERSION,
+    FormSection, Manifest, PlaylistLoadedMode, Provides, Resources, RpcAudience, RpcExport, RpcKind, Scope, Slot,
+    SourceTile, Task, Ui, HOST_API_VERSION,
 };
 use regex::Regex;
 use semver::Version;
@@ -75,6 +75,11 @@ pub(super) fn build(raw: RawManifest, dir_name: &str) -> Result<Manifest, Vec<St
     };
     if let Err(error) = crate::http_routes::validate_routes(&manifest.routes) {
         errors.push(error);
+    }
+    if manifest.resources.playlist_loaded == PlaylistLoadedMode::Background
+        && !manifest.has_hook(HookId::PlaylistLoaded)
+    {
+        errors.push("resources.playlist_loaded: background requires hook `playlist.loaded`");
     }
     if manifest.has_hook(HookId::HttpHandle) && manifest.routes.is_empty() {
         errors.push("hook `http.handle` requires a non-empty `routes:` list");
@@ -651,12 +656,21 @@ fn check_resources(raw: &super::raw::RawResources, errors: &mut Errors) -> Resou
             FailMode::Continue
         }
     };
+    let playlist_loaded = match raw.playlist_loaded.as_deref() {
+        None | Some("inline") => PlaylistLoadedMode::Inline,
+        Some("background") => PlaylistLoadedMode::Background,
+        Some(other) => {
+            errors.push(format!("resources.playlist_loaded `{other}` is not one of inline, background"));
+            PlaylistLoadedMode::Inline
+        }
+    };
     Resources {
         max_memory_mb: raw.max_memory_mb,
         max_exec_ms: raw.max_exec_ms,
         resolve_ms: raw.resolve_ms,
         max_instances: raw.max_instances,
         fail_mode,
+        playlist_loaded,
     }
 }
 

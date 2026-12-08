@@ -665,6 +665,7 @@ fn TargetEditor(props: &TargetEditorProps) -> Html {
             },
             active_class: None,
             inactive_class: None,
+            badge: None,
         },
         TabItem {
             id: TAB_CANDIDATES.to_string(),
@@ -688,6 +689,7 @@ fn TargetEditor(props: &TargetEditorProps) -> Html {
             },
             active_class: None,
             inactive_class: None,
+            badge: None,
         },
     ]);
 

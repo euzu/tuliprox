@@ -815,6 +815,7 @@ pub fn StreamHistoryView(props: &StreamHistoryViewProps) -> Html {
             children: history_content,
             active_class: None,
             inactive_class: None,
+            badge: None,
         },
         TabItem {
             id: tab_ids[1].to_string(),
@@ -823,6 +824,7 @@ pub fn StreamHistoryView(props: &StreamHistoryViewProps) -> Html {
             children: qos_content,
             active_class: None,
             inactive_class: None,
+            badge: None,
         },
         TabItem {
             id: tab_ids[2].to_string(),
@@ -831,6 +833,7 @@ pub fn StreamHistoryView(props: &StreamHistoryViewProps) -> Html {
             children: html! { <Table::<ProviderSummaryRow> definition={summary_table_def.clone()} /> },
             active_class: None,
             inactive_class: None,
+            badge: None,
         },
     ]);
 

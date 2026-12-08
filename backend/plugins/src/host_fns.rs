@@ -224,6 +224,9 @@ impl host_v1_3::Host for HostState {
             return Err(crate::jobs::PluginJobError::Unavailable.wire());
         };
         let request = crate::jobs::PluginJobRequest { plugin_id: Arc::clone(&env.id), lane: lane.clone(), args };
+        // The job may start before this call returns; it must see what the call stored so far.
+        end_call(self).await;
+        let env = &self.env;
         match jobs.enqueue(request) {
             Ok(id) => {
                 log::info!("plugin `{}` queued job {id} in lane {lane}", env.id);
@@ -263,7 +266,7 @@ fn logged_update_targets(targets: &[String]) -> String {
 #[allow(clippy::unused_async_trait_impl)]
 impl host_v1_2::Host for HostState {
     async fn request_playlist_update(&mut self, targets: Vec<String>) -> Result<String, String> {
-        let env = &self.env;
+        let env = Arc::clone(&self.env);
         if !env.capabilities.playlist_write || !env.hooks.contains(&PluginHook::ManagedChannels) {
             return Err("forbidden".to_string());
         }
@@ -275,7 +278,9 @@ impl host_v1_2::Host for HostState {
             return Err("rate-limited".to_string());
         };
         let logged = logged_update_targets(&targets);
-        let request = PlaylistUpdateRequest { plugin_id: Arc::clone(&env.id), targets };
+        let request = PlaylistUpdateRequest { plugin_id: Arc::clone(&env.id), targets, stored_inputs: false };
+        // The update may start before this call returns; it must see what the call stored so far.
+        end_call(self).await;
         match handler(request) {
             Ok(run_id) => {
                 reservation.commit();
@@ -635,6 +640,19 @@ mod tests {
         assert_eq!(sent.len(), 1);
         assert_eq!(&*sent[0].plugin_id, "sports");
         assert_eq!(sent[0].lane, "imdb_ratings_update");
+    }
+
+    #[tokio::test]
+    async fn enqueue_job_commits_the_calls_kv_writes_before_the_job_can_start() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let jobs = Arc::new(FakeJobs::default());
+        let capabilities = Capabilities { system_jobs: true, storage: true, ..Capabilities::default() };
+        let env = job_env(dir.path(), capabilities, vec![PluginHook::ManagedChannels], Some(jobs));
+        let mut state = HostState::new(Arc::clone(&env), 1 << 20);
+        state.kv_set("matches".to_string(), vec![7]).await.expect("set");
+        state.enqueue_job("imdb_ratings_update".to_string(), "{}".to_string()).await.expect("queued");
+        let mut reader = HostState::new(env, 1 << 20);
+        assert_eq!(reader.kv_get("matches".to_string()).await.expect("get"), Some(vec![7]), "durable for the job");
     }
 
     #[tokio::test]

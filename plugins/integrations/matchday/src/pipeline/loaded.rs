@@ -541,6 +541,13 @@ pub fn on_playlist_loaded_batch_with_limits(
         }
     }
     passes::store(input, &state)?;
+    if complete {
+        // The pass runs after its update built the event channels; changed matches
+        // need one more build, from the stored playlists.
+        if let Err(err) = super::follow_up::after_pass(settings, input, &report) {
+            warn!("`{input}`: the follow-up playlist update check failed: {err}");
+        }
+    }
     Ok(Vec::new())
 }
 

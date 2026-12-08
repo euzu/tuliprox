@@ -101,3 +101,5 @@ resources:
   max_exec_ms: 5000
   max_instances: 4
   fail_mode: continue
+  # The inventory and matching only read the load; the playlist update does not wait for them.
+  playlist_loaded: background

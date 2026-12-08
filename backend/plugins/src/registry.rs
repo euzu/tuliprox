@@ -15,7 +15,7 @@
 
 use crate::{
     api::read_settings_schema,
-    manifest::{hook::HookId, package::check_package, Capabilities, FailMode, Manifest},
+    manifest::{hook::HookId, package::check_package, Capabilities, FailMode, Manifest, PlaylistLoadedMode},
     runtime::{CallError, PluginLimits, PreparedPlugin, Runtime},
     settings::{review_text, schema_version, version_conflict},
     state::{PluginEnv, Shared},
@@ -222,6 +222,8 @@ pub(crate) struct LoadedPlugin {
     /// The manifest `scope:`, compiled once here.
     pub(crate) scope: Arc<PluginScope>,
     pub(crate) fail_mode: FailMode,
+    /// How `playlist.loaded` runs: inside the update or in the background.
+    pub(crate) playlist_loaded: PlaylistLoadedMode,
     pub(crate) fingerprint: PluginFingerprint,
 }
 
@@ -948,6 +950,7 @@ fn bind_loaded_plugin(
         hooks: manifest.pipeline_hooks(),
         scope: Arc::new(scope),
         fail_mode: manifest.resources.fail_mode,
+        playlist_loaded: manifest.resources.playlist_loaded,
         fingerprint,
     })
 }

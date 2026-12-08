@@ -155,6 +155,7 @@ pub fn ConfigView() -> Html {
                             } else {
                                 None
                             },
+                            badge: None,
                         }
                     })
                     .collect::<Vec<TabItem>>();
@@ -168,6 +169,7 @@ pub fn ConfigView() -> Html {
                         children: html! { <PluginConfigTab plugin={Rc::clone(&tab.plugin)} element={tab.element.clone()} /> },
                         active_class: class.clone(),
                         inactive_class: class,
+                        badge: None,
                     }
                 }));
                 tabs

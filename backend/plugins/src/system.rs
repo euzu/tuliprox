@@ -5,6 +5,7 @@ use crate::{
     filter_batch,
     header_inject::HeaderCache,
     input_provider,
+    loaded_spool::{LoadedSpool, SpoolView, MAX_SPOOL_PLUGINS},
     mcp_tools::McpToolCache,
     media_provider,
     metrics::MetricsCache,
@@ -23,7 +24,7 @@ use shared::{
         PluginKeepers, PluginMatchRequest, PluginOutputRequest, PluginRunReport, PluginScopes, PluginSortKeys,
     },
 };
-use std::sync::Arc;
+use std::{borrow::Cow, sync::Arc};
 use tuliprox_core::model::PluginsConfig;
 
 struct Inner {
@@ -39,6 +40,10 @@ struct Inner {
     resolve_cache: crate::media_resolve::ResolveCache,
     tasks: TaskRunner,
     managed: crate::managed_channels::ManagedSnapshots,
+    /// `playlist.loaded` runs of background plugins, one per plugin and input.
+    background_loaded: Arc<crate::background_loaded::BackgroundLoaded<SpoolView>>,
+    /// Where loads wait for the background `playlist.loaded` plugins.
+    spool_dir: std::path::PathBuf,
     /// The MCP tools derived from the registry snapshot.
     mcp_tools: McpToolCache,
     // Declared last: the engine and its epoch ticker go after the registry,
@@ -76,6 +81,8 @@ impl PluginSystem {
         let runtime = Arc::new(Runtime::new(RuntimeConfig::from_config(config))?);
         let shared = Arc::new(Shared::new(services));
         let registry = Arc::new(Registry::load(config, &runtime, &shared));
+        let spool_dir = shared.data_dir.join(".loaded-spool");
+        crate::loaded_spool::clear_spool_dir(&spool_dir);
         if let Err(err) = registry.watch() {
             log::warn!("plugins will not hot reload: {err}");
         }
@@ -90,6 +97,8 @@ impl PluginSystem {
                 headers: HeaderCache::new(config),
                 resolve_cache: crate::media_resolve::ResolveCache::new(),
                 tasks: TaskRunner::new(config),
+                background_loaded: Arc::default(),
+                spool_dir,
                 mcp_tools: McpToolCache::default(),
                 runtime,
             }),
@@ -212,6 +221,45 @@ impl PluginHost for PluginSystem {
             return Ok(());
         }
         self.dispatcher().run_playlist_loaded(ctx, items, report).await
+    }
+
+    fn background_loaded_scope(&self, _ctx: &HookCtx<'_>) -> Option<PluginScopes> {
+        let scopes: Vec<_> = self.dispatcher().background_loaded().into_iter().map(|(_, scope)| scope).collect();
+        (!scopes.is_empty()).then_some(PluginScopes(scopes))
+    }
+
+    fn observe_playlist_loaded(&self, ctx: &HookCtx<'_>, items: &mut dyn Iterator<Item = Cow<'_, PlaylistItem>>) {
+        let plugins = self.dispatcher().background_loaded();
+        if plugins.is_empty() {
+            return;
+        }
+        if plugins.len() > MAX_SPOOL_PLUGINS {
+            log::warn!(
+                "{} plugins run playlist.loaded in the background; only the first {MAX_SPOOL_PLUGINS} are served",
+                plugins.len()
+            );
+        }
+        let input: Arc<str> = Arc::from(ctx.input.unwrap_or_default());
+        let scopes: Vec<_> = plugins.iter().map(|(_, scope)| Arc::clone(scope)).collect();
+        let spool = match LoadedSpool::write(&self.inner.spool_dir, &scopes, items) {
+            Ok(spool) => Arc::new(spool),
+            Err(err) => {
+                log::warn!("playlist.loaded of `{input}`: cannot spool the load for the background plugins: {err}");
+                return;
+            }
+        };
+        for (slot, (plugin, _)) in plugins.into_iter().enumerate().take(MAX_SPOOL_PLUGINS) {
+            if spool.count(slot) == 0 {
+                self.inner.background_loaded.discard_waiting(&plugin, &input);
+                continue;
+            }
+            let view = SpoolView::new(Arc::clone(&spool), slot);
+            let system = self.clone();
+            self.inner.background_loaded.submit(plugin, Arc::clone(&input), view, move |plugin, input, view| {
+                let system = system.clone();
+                async move { system.dispatcher().observe_playlist_loaded(&plugin, &input, view).await }
+            });
+        }
     }
 
     async fn managed_channels(

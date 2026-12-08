@@ -24,6 +24,18 @@ pub fn job_lane_title(translate: impl Fn(&str) -> String, lane: &str) -> String 
     job_lane_title_key(lane).map_or_else(|| lane.to_string(), translate)
 }
 
+/// The icon of a lane's tab; an unknown lane gets a generic one.
+pub fn job_lane_icon(lane: &str) -> &'static str {
+    match lane {
+        JOB_LANE_PLAYLIST_UPDATE => "Playlist",
+        JOB_LANE_LIBRARY_SCAN => "VideoLibrary",
+        JOB_LANE_GEOIP_UPDATE => "Globe",
+        JOB_LANE_IMDB_RATINGS_UPDATE => "Metadata",
+        JOB_LANE_PLUGIN_TASK => "Plugin",
+        _ => "TaskDone",
+    }
+}
+
 /// Whether a lane runs one job at a time whatever `max_parallel` says: each maintenance job
 /// works on one database, so a second one beside it would only wait for the first.
 ///
@@ -284,6 +296,17 @@ pub fn job_rejected_message(translate: impl Fn(&str) -> String, rejected: &JobRe
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_known_lane_has_its_own_icon_from_the_icon_set() {
+        let icons = include_str!("../../../../public/assets/icons.json");
+        for lane in shared::model::JOB_LANES {
+            let icon = job_lane_icon(lane);
+            assert_ne!(icon, job_lane_icon("unknown_lane"), "{lane} falls back to the generic icon");
+            assert!(icons.contains(&format!("\"{icon}\"")), "icon {icon} of {lane} is not in icons.json");
+        }
+        assert!(icons.contains(&format!("\"{}\"", job_lane_icon("unknown_lane"))));
+    }
 
     fn keys(key: &str) -> String {
         match key {

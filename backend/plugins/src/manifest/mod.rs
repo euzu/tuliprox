@@ -372,6 +372,17 @@ pub(crate) enum FailMode {
     AbortTarget,
 }
 
+/// `resources.playlist_loaded`: how the host runs the plugin's `playlist.loaded` hook.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum PlaylistLoadedMode {
+    /// Inside the update; the plugin's changes apply to the playlist.
+    #[default]
+    Inline,
+    /// After the update's hook phase, on a copy of the items, without holding up
+    /// the update. The plugin only observes: its changes are ignored.
+    Background,
+}
+
 /// `resources:`; the plugin's requests. The host clamps them to `plugins.*`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) struct Resources {
@@ -380,6 +391,7 @@ pub(crate) struct Resources {
     pub resolve_ms: Option<u64>,
     pub max_instances: Option<u16>,
     pub fail_mode: FailMode,
+    pub playlist_loaded: PlaylistLoadedMode,
 }
 
 /// A validated `manifest.yml`.
