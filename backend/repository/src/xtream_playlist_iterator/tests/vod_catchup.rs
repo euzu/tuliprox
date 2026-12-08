@@ -2,7 +2,7 @@ use crate::{
     get_target_id_mapping_file, get_target_storage_path,
     test_config::{app_config_from, empty_paths, target_with_output, xtream_playlist_item},
     xtream_get_epg_file_path_for_target, xtream_get_file_path, xtream_get_storage_path, BPlusTree, PlaylistStorage,
-    PlaylistStorageState, PlaylistXtreamStorage, VodCatchupGuide, XtreamPlaylistJsonIterator,
+    PlaylistStorageState, PlaylistXtreamStorage, XtreamGuideMovies, XtreamPlaylistJsonIterator,
 };
 use futures::StreamExt;
 use shared::{
@@ -234,7 +234,7 @@ async fn vod_catchup_xmltv_without_visible_keys_does_not_read_epg_or_video_for_r
         let target = ConfigTarget { use_memory_cache, ..fixture.target.clone() };
         let guide = timeout(
             Duration::from_secs(2),
-            VodCatchupGuide::for_xmltv(
+            XtreamGuideMovies::for_xmltv(
                 &fixture.app,
                 &fixture.playlists,
                 &target,

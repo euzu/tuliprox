@@ -12,12 +12,13 @@ use axum::{
 };
 use shared::model::{
     ApiProxyConfigDto, ApiProxyServerInfoDto, EpgChannel, ProxyUserCredentialsDto, ShortEpgResultDto, StreamProperties,
-    TargetUserDto, XtreamPlaylistItem,
+    TargetUserDto, VideoStreamProperties, XtreamPlaylistItem,
 };
 use std::{collections::BTreeSet, net::SocketAddr, path::PathBuf, sync::Arc};
 use tempfile::TempDir;
 use tower::ServiceExt;
 
+mod catalog_movie_metadata;
 mod failover_fallback;
 mod guide_identity;
 mod regressions;
@@ -241,11 +242,16 @@ fn replay_routes(vid: &str, start: &str) -> [String; 2] {
 
 fn loopback_client() -> reqwest::Client { reqwest::Client::builder().no_proxy().build().unwrap() }
 
+#[track_caller]
+fn movie_properties(item: &mut XtreamPlaylistItem) -> &mut VideoStreamProperties {
+    let Some(StreamProperties::Video(video)) = &mut item.additional_properties else { panic!("expected a movie") };
+    video
+}
+
 fn add_second_edition(movie: &mut XtreamPlaylistItem, inputs: &mut Vec<ConfigInput>) {
     movie.input_name = "second edition".into();
     inputs.push(ConfigInput { name: movie.input_name.clone(), ..inputs[1].clone() });
-    let Some(StreamProperties::Video(video)) = &mut movie.additional_properties else { panic!("expected a movie") };
-    video.tmdb = Some(1_356_670);
+    movie_properties(movie).tmdb = Some(1_356_670);
 }
 
 #[tokio::test]

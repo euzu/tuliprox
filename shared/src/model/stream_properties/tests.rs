@@ -403,6 +403,30 @@ fn resource_field_names_exclude_stream_urls() {
 }
 
 #[test]
+fn movie_backdrop_resource_resolves_the_published_index() {
+    let movie = StreamProperties::Video(Box::new(VideoStreamProperties {
+        details: Some(VideoStreamDetailProperties {
+            backdrop_path: Some(vec!["first".into(), "second".into()]),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }));
+    for (field, expected) in [
+        ("nfo_backdrop_path", Some("first")),
+        ("nfo_backdrop_path_0", Some("first")),
+        ("nfo_backdrop_path_1", Some("second")),
+        ("nfo_backdrop_path_2", None),
+    ] {
+        assert!(is_resource_field_name(field));
+        assert_eq!(movie.resolve_resource_url(field).as_deref(), expected, "{field}");
+    }
+    for field in ["nfo_backdrop_path_", "nfo_backdrop_path_x", "nfo_backdrop_path_+1"] {
+        assert!(!is_resource_field_name(field), "{field}");
+        assert!(movie.resolve_resource_url(field).is_none());
+    }
+}
+
+#[test]
 fn archive_info_uses_one_rule_for_indicator_and_duration() {
     let live = |archive: Option<i32>, duration: Option<i32>, catchup_days: Option<&str>| {
         StreamProperties::Live(Box::new(LiveStreamProperties {

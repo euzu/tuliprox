@@ -502,6 +502,69 @@ From each XMLTV `<programme>`, Tuliprox keeps `title`, the first `sub-title`, `d
 back under the same programme. `episode-num` elements keep their `system` attribute and text unchanged and in source
 order (for example `xmltv_ns`, `onscreen` or `themoviedb.org`). Other programme elements are not passed through.
 
+#### Show catalogue movie details in the Xtream guide
+
+To show film details from a viewer's VOD edition, list the published guide IDs on an Xtream target and refresh it:
+
+```yaml
+options:
+  epg_output:
+    catalog_movie_metadata: [cine-plus-festival.test]
+```
+
+In `/xmltv.php?output=xtream`, an airing with its own `themoviedb.org` reference to `movie/562299` might show
+*La virgen de agosto* to a viewer who has that edition, and the guide's *Eva en août* to one who does not. When
+several editions match, the first visible one in the target's VOD order wins. A distinct original title stored on
+that edition is a second `<title>`. If no edition matches, or the selected edition has no usable title, the viewer
+gets the broadcaster's entry, including its category labels and their `lang` attributes. Viewers who cannot see the
+configured Live channel do not see its listings.
+
+The guide uses the selected edition's synopsis and credits when available. It lists directors first, then one
+`<actor>` per name in the edition's `cast`, in the stored order and without a `role` attribute. If `cast` is empty,
+no actors are listed, even if the provider's separate `actors` field has names. Missing details are not filled from
+another edition or from the broadcast listing.
+
+`<date>` gives the film year shown in `get_vod_streams`, not the date of the airing. An edition with `year: 2019`
+and `details.release_date: 2020-01-10` gets `<date>2019</date>`. Without a valid `year`, the guide uses only the
+year from the stored release date. If neither supplies a year, the guide omits `<date>`. To change the year,
+override `release_date` and republish the catalogue; use `release_date: null` to clear it. No EPG refresh is needed.
+
+The programme uses the VOD listing's poster: `logo`, or `logo_small` if `logo` is empty. The `src` on `<icon>`
+reappears as the text of `<image type="poster">` (XMLTV 1.4). If the edition has no usable poster, neither
+appears. A broadcaster's entry keeps its icon without adding catalogue artwork.
+
+At the end of the programme, the guide lists the poster first if present, then one `<image type="backdrop">` per
+usable path in the edition's `video.details.backdrop_path`. Backdrops keep their catalogue order; blank and repeated
+paths are skipped. A film can have backdrops without a poster. A poster alone never supplies a backdrop.
+With resource rewriting enabled, the guide hides the source URLs of both kinds of artwork. When a player opens a
+proxied HTTP image, Tuliprox checks that the edition is still visible. Only an image on the input's own origin
+receives its configured headers; a redirect to another origin drops them. A stored Plex image links to the
+movie's Xtream resource; Tuliprox contacts Plex only when the player opens the image.
+
+If the edition has no genre, its only `<category>` is `Film`, even if the broadcaster calls it `Documental`.
+An edition with `Drama` gets `Film`, then `Drama`. If its comma-separated `genre` lists `Documental` or `Documentary`,
+the guide writes `Documentary` first, then `Film`. Other genres follow in catalogue order, one tag per label, without
+blanks or duplicates. Catalogue categories have no `lang`. To correct a genre, change it at the source or set a
+[playlist item override](playlist-overrides.md) and republish the catalogue. The EPG need not change.
+
+A film with a VOD listing score of `7.6` gets `<star-rating><value>7.6/10</value></star-rating>`. With
+[`metadata_update.imdb.replace_rating`](metadata-update.md#xtream-output) enabled, the guide uses the stored
+effective score when the listing does. Changing the setting takes effect on the next request; the EPG need not be
+republished. If the replacement is outside the ten-point scale or the listing prints it as zero, the guide omits
+`<star-rating>` even if the edition has a stored five-point score. Without a replacement, a valid `rating_5based`
+can supply the score (for example `3.75/5`) when the ten-point value is missing or unusable. An unrated edition
+has no `<star-rating>`. The guide does not attribute the score to IMDb or use it as an age classification.
+
+An edition with `details.mpaa_rating: PG-13` gets `<rating><value>PG-13</value></rating>` even if it has no star
+score. The field can hold labels from different rating systems (Plex supplies its `contentRating` here), so the
+guide leaves off the `system` attribute. If the label is missing or blank, the guide omits `<rating>`; it does not
+infer a classification from `age` or `is_adult`.
+
+The channel list is empty by default. It does not enable `vod_catchup`: a future airing can show its film title without a
+replay marker, and an existing provider `catchup-id` remains unchanged on a metadata-only channel. The option uses
+published data without fetching movie details. On a mixed target, M3U playlists link explicitly to `output=m3u`
+so their players still see the broadcaster's guide. The default for requests without a selector stays the same.
+
 #### Use the VOD catalogue as an Xtream archive
 
 A test channel can play a still image live and offer films from the same target for replay. Add its guide ID

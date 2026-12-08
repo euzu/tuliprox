@@ -1,12 +1,12 @@
 use super::{open_epg_reader, EpgIconOutput};
 use crate::{
     model::{
-        EPG_ATTRIB_CATCHUP_ID, EPG_ATTRIB_CHANNEL, EPG_ATTRIB_ID, EPG_ATTRIB_LANG, EPG_ATTRIB_SRC, EPG_ATTRIB_START,
-        EPG_ATTRIB_STOP, EPG_ATTRIB_SYSTEM, EPG_TAG_CATEGORY, EPG_TAG_CHANNEL, EPG_TAG_DESC, EPG_TAG_DISPLAY_NAME,
-        EPG_TAG_EPISODE_NUM, EPG_TAG_ICON, EPG_TAG_LIVE, EPG_TAG_NEW, EPG_TAG_PREVIOUSLY_SHOWN, EPG_TAG_PROGRAMME,
-        EPG_TAG_SUB_TITLE, EPG_TAG_TITLE,
+        GuideMovieEdition, EPG_ATTRIB_CATCHUP_ID, EPG_ATTRIB_CHANNEL, EPG_ATTRIB_ID, EPG_ATTRIB_LANG, EPG_ATTRIB_SRC,
+        EPG_ATTRIB_START, EPG_ATTRIB_STOP, EPG_ATTRIB_SYSTEM, EPG_TAG_CATEGORY, EPG_TAG_CHANNEL, EPG_TAG_DESC,
+        EPG_TAG_DISPLAY_NAME, EPG_TAG_EPISODE_NUM, EPG_TAG_ICON, EPG_TAG_LIVE, EPG_TAG_NEW, EPG_TAG_PREVIOUSLY_SHOWN,
+        EPG_TAG_PROGRAMME, EPG_TAG_SUB_TITLE, EPG_TAG_TITLE,
     },
-    repository::{VodCatchupGuide, VodChannelArchive},
+    repository::{VodChannelArchive, XtreamGuideMovies},
     utils::{format_xmltv_time_utc, lowercase_xmltv_text, sanitize_xmltv_text, EpgTimeShift},
 };
 use quick_xml::{
@@ -14,7 +14,7 @@ use quick_xml::{
     Writer,
 };
 use shared::model::{EpgChannel, EpgProgramme};
-use std::{collections::HashSet, path::Path, sync::Arc};
+use std::{path::Path, sync::Arc};
 use tokio::{io::AsyncWrite, sync::mpsc};
 
 pub(super) struct ChannelHeader {
@@ -30,7 +30,7 @@ impl From<EpgChannel> for ChannelHeader {
 #[expect(clippy::needless_pass_by_value, reason = "Dropping the only sender tells the writer this section is complete")]
 pub(super) fn read_section<T: From<EpgChannel>>(
     path: &Path,
-    visible: Option<&HashSet<String>>,
+    visible: impl Fn(&str) -> bool,
     tx: mpsc::Sender<T>,
 ) -> Result<(), String> {
     if tx.is_closed() {
@@ -42,7 +42,7 @@ pub(super) fn read_section<T: From<EpgChannel>>(
             break;
         }
         let (_, channel) = entry.map_err(|err| format!("Reading EPG {}: {err}", path.display()))?;
-        if channel.programmes.is_empty() || visible.is_some_and(|ids| !ids.contains(&channel.id.to_lowercase())) {
+        if channel.programmes.is_empty() || !visible(&channel.id) {
             continue;
         }
         if tx.blocking_send(channel.into()).is_err() {
@@ -73,15 +73,16 @@ pub(super) async fn write_channels<W: AsyncWrite + Unpin>(
 pub(super) async fn write_programmes<W: AsyncWrite + Unpin>(
     writer: &mut Writer<W>,
     mut channels: mpsc::Receiver<EpgChannel>,
-    guide: &VodCatchupGuide,
+    movies: &XtreamGuideMovies,
     shift: &EpgTimeShift,
     icons: &EpgIconOutput<'_>,
 ) -> Result<(), quick_xml::Error> {
     while let Some(channel) = channels.recv().await {
-        let archive = guide.archive(&channel);
+        let archive = movies.archive(&channel);
         let xml_channel_id = sanitize_xmltv_text(&channel.id);
         for programme in &channel.programmes {
-            write_programme(writer, &xml_channel_id, programme, shift, archive.as_ref(), icons).await?;
+            let edition = movies.edition(&channel.id, programme);
+            write_programme(writer, &xml_channel_id, programme, shift, archive.as_ref(), edition, icons).await?;
         }
     }
     Ok(())
@@ -93,6 +94,7 @@ async fn write_programme<W: AsyncWrite + Unpin>(
     programme: &EpgProgramme,
     time_shift: &EpgTimeShift,
     archive: Option<&VodChannelArchive>,
+    edition: Option<&GuideMovieEdition>,
     icons: &EpgIconOutput<'_>,
 ) -> Result<(), quick_xml::Error> {
     let mut elem = BytesStart::new(EPG_TAG_PROGRAMME);
@@ -108,11 +110,82 @@ async fn write_programme<W: AsyncWrite + Unpin>(
         elem.push_attribute((EPG_ATTRIB_CATCHUP_ID, sanitize_xmltv_text(id)));
     }
     writer.write_event_async(Event::Start(elem)).await?;
-    write_programme_content(writer, programme, icons).await?;
+    if let Some(edition) = edition {
+        write_catalogue_content(writer, programme, edition, icons).await?;
+    } else {
+        write_broadcast_content(writer, programme, icons).await?;
+    }
     writer.write_event_async(Event::End(BytesEnd::new(EPG_TAG_PROGRAMME))).await
 }
 
-pub(super) async fn write_programme_content<W: AsyncWrite + Unpin>(
+async fn write_catalogue_content<W: AsyncWrite + Unpin>(
+    writer: &mut Writer<W>,
+    programme: &EpgProgramme,
+    edition: &GuideMovieEdition,
+    icons: &EpgIconOutput<'_>,
+) -> Result<(), quick_xml::Error> {
+    // XMLTV puts the icon before episode-num and typed images last. Reuse the poster URL in both places.
+    let poster_url = match edition.poster() {
+        Some(poster) => icons.artwork_url(poster).await,
+        None => None,
+    };
+    for title in edition.titles() {
+        write_text_element(writer, EPG_TAG_TITLE, title, None).await?;
+    }
+    if let Some(synopsis) = edition.synopsis() {
+        write_text_element(writer, EPG_TAG_DESC, synopsis, None).await?;
+    }
+    if !edition.directors().is_empty() || !edition.cast().is_empty() {
+        writer.write_event_async(Event::Start(BytesStart::new("credits"))).await?;
+        for director in edition.directors() {
+            write_text_element(writer, "director", director, None).await?;
+        }
+        for actor in edition.cast() {
+            write_text_element(writer, "actor", actor, None).await?;
+        }
+        writer.write_event_async(Event::End(BytesEnd::new("credits"))).await?;
+    }
+    if let Some(year) = edition.release_year() {
+        write_text_element(writer, "date", &year.to_string(), None).await?;
+    }
+    for category in edition.categories() {
+        write_text_element(writer, EPG_TAG_CATEGORY, category, None).await?;
+    }
+    if let Some(url) = poster_url.as_deref() {
+        write_icon_src(writer, url).await?;
+    }
+    let movie_id = format!("movie/{}", edition.tmdb());
+    write_text_element(writer, EPG_TAG_EPISODE_NUM, &movie_id, Some((EPG_ATTRIB_SYSTEM, "themoviedb.org"))).await?;
+    write_airing_flags(writer, programme).await?;
+    if let Some(label) = edition.content_rating() {
+        write_rating_value(writer, "rating", label).await?;
+    }
+    if let Some((score, scale)) = edition.star_rating() {
+        write_rating_value(writer, "star-rating", &format!("{score}/{scale}")).await?;
+    }
+    if let Some(url) = poster_url.as_deref() {
+        write_text_element(writer, "image", url, Some(("type", "poster"))).await?;
+    }
+    for backdrop in edition.backdrops() {
+        if let Some(url) = icons.artwork_url(backdrop).await {
+            write_text_element(writer, "image", &url, Some(("type", "backdrop"))).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn write_rating_value<W: AsyncWrite + Unpin>(
+    writer: &mut Writer<W>,
+    tag: &str,
+    value: &str,
+) -> Result<(), quick_xml::Error> {
+    writer.write_event_async(Event::Start(BytesStart::new(tag))).await?;
+    write_text_element(writer, "value", value, None).await?;
+    writer.write_event_async(Event::End(BytesEnd::new(tag))).await?;
+    Ok(())
+}
+
+pub(super) async fn write_broadcast_content<W: AsyncWrite + Unpin>(
     writer: &mut Writer<W>,
     programme: &EpgProgramme,
     icons: &EpgIconOutput<'_>,
@@ -136,6 +209,13 @@ pub(super) async fn write_programme_content<W: AsyncWrite + Unpin>(
         write_text_element(writer, EPG_TAG_EPISODE_NUM, &episode_num.value, system).await?;
     }
 
+    write_airing_flags(writer, programme).await
+}
+
+async fn write_airing_flags<W: AsyncWrite + Unpin>(
+    writer: &mut Writer<W>,
+    programme: &EpgProgramme,
+) -> Result<(), quick_xml::Error> {
     for (tag, present) in [
         (EPG_TAG_PREVIOUSLY_SHOWN, programme.previously_shown),
         (EPG_TAG_LIVE, programme.is_live),
@@ -155,12 +235,17 @@ async fn write_icon<W: AsyncWrite + Unpin>(
 ) -> Result<(), quick_xml::Error> {
     let Some(url) = url else { return Ok(()) };
     if let Some(src) = icons.url(url).await {
-        writer
-            .create_element(EPG_TAG_ICON)
-            .with_attribute((EPG_ATTRIB_SRC, sanitize_xmltv_text(&src)))
-            .write_empty_async()
-            .await?;
+        write_icon_src(writer, &src).await?;
     }
+    Ok(())
+}
+
+async fn write_icon_src<W: AsyncWrite + Unpin>(writer: &mut Writer<W>, src: &str) -> Result<(), quick_xml::Error> {
+    writer
+        .create_element(EPG_TAG_ICON)
+        .with_attribute((EPG_ATTRIB_SRC, sanitize_xmltv_text(src)))
+        .write_empty_async()
+        .await?;
     Ok(())
 }
 

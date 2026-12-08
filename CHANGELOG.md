@@ -292,6 +292,18 @@
   active with `metadata_update.tmdb.enabled` and input `resolve_tmdb`, items that already have a TMDB id and release
   date are queued to backfill a missing TMDB rating.
 
+- **Catalogue movie details in Xtream XMLTV (#1028).** Channels listed under
+  [`options.epg_output.catalog_movie_metadata`](docs/src/configuration/source.md#show-catalogue-movie-details-in-the-xtream-guide)
+  show titles, synopsis, directors, cast, genres and the poster from the viewer's matching VOD edition. The programme's
+  `<icon>` and XMLTV 1.4 `<image type="poster">` share the poster URL; neither appears if the edition has no usable
+  poster. Stored backdrops appear as `<image type="backdrop">` in catalogue order. Opening a numbered movie backdrop
+  now serves that image instead of always returning the first. Each match has a `Film` category; `Documentary` comes
+  first if the edition lists that genre. `<star-rating>` skips zero and out-of-scale scores. A stored five-point
+  score keeps its scale when there is no usable ten-point score, unless `metadata_update.imdb.replace_rating`
+  supplies a replacement. A stored content classification such as `PG-13` appears
+  separately in `<rating>`. `<date>` carries the year shown in `get_vod_streams`, if known.
+  The schedule and archive markers still describe the airing. Off by default; does not require `vod_catchup`.
+
 - **Shared-only DVR via `player_features.private_recordings`.** Added the optional boolean `player_features.private_recordings`
   (default `true`, configurable on plans and proxy users with field-by-field user override, exposed in
   `GET /api/v1/me/capabilities` as `private_recordings`, and editable in the Web UI plan and user forms). Setting

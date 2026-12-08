@@ -9,12 +9,12 @@ use crate::{
         static_headers::CT_XML,
     },
     auth::Fingerprint,
-    model::{Config, ConfigTarget, ProxyUserCredentials, VodCatchupChannel},
+    model::{xtream_mapping_option_from_target_options, Config, ConfigTarget, ProxyUserCredentials, VodCatchupChannel},
     repository::{
         epg_query_channel_by_storage_key, epg_query_channels_by_storage_key, get_file_path_for_db_index,
         get_target_storage_path, m3u_get_epg_file_path_for_target, open_playlist_reader, storage_const,
-        xtream_get_epg_file_path_for_target, xtream_get_storage_path, PlaylistIteratorReader, VodCatchupGuide,
-        VodChannelArchive, XML_PREAMBLE,
+        xtream_get_epg_file_path_for_target, xtream_get_storage_path, PlaylistIteratorReader, VodChannelArchive,
+        XtreamGuideMovies, XML_PREAMBLE,
     },
     utils,
     utils::{
@@ -33,7 +33,7 @@ use shared::{
     error::TuliproxError,
     model::{
         ConfigTargetOptions, EpgChannel, EpgProgramme, EpgProgrammeDto, ShortEpgDto, ShortEpgResultDto, StreamEpgEntry,
-        StreamEpgItemRequest, StreamEpgRequest, StreamEpgResponse, TargetType,
+        StreamEpgItemRequest, StreamEpgRequest, StreamEpgResponse, TargetType, XtreamArtwork, XtreamMappingFlags,
     },
     utils::{concat_path, concat_path_leading_slash, seal_web_ui_resource_url, Internable},
 };
@@ -48,6 +48,7 @@ use tokio_stream::StreamExt;
 use tokio_util::io::ReaderStream;
 use url::Url;
 
+mod catalogue_artwork;
 mod document;
 
 const XMLTV_RESOURCE_TOKEN_DOMAIN: &[u8] = b"tuliprox.xmltv.resource.v1";
@@ -224,6 +225,7 @@ pub(in crate::api) fn rewrite_epg_resource_icon(
 struct EpgIconOutput<'a> {
     options: &'a EpgProcessingOptions,
     base_url: Option<&'a str>,
+    catalogue: Option<&'a catalogue_artwork::CatalogueIcons>,
 }
 
 /// Where an EPG icon URL can be used.
@@ -256,6 +258,27 @@ async fn classify_icon_destination(icon_url: &str) -> IconDestination {
 }
 
 impl EpgIconOutput<'_> {
+    async fn url<'i>(&self, icon_url: &'i str) -> Option<Cow<'i, str>> {
+        self.http_url(icon_url, self.options.rewrite_urls, None).await
+    }
+
+    async fn artwork_url<'i>(&self, artwork: &'i XtreamArtwork) -> Option<Cow<'i, str>> {
+        let catalogue = self.catalogue?;
+        let locator = artwork.locator();
+        if locator.starts_with("media-server://image/") || shared::model::is_internal_resource_path(locator) {
+            // These are catalogue resources, not HTTP destinations for the EPG proxy. In particular,
+            // Plex credentials stay on the server that handles the item's image route.
+            return Some(Cow::Owned(artwork.url_for(&catalogue.mapping)));
+        }
+        // Catalogue artwork is still rewritten for a Live redirect viewer.
+        self.http_url(
+            locator,
+            catalogue.mapping.flags.contains(XtreamMappingFlags::RewriteResourceUrl),
+            Some((catalogue, artwork)),
+        )
+        .await
+    }
+
     /// Builds the URL written into the EPG for an icon, or `None` when the icon must be dropped.
     ///
     /// Only a provably public destination may be handed to the client as-is, and only while the client
@@ -263,14 +286,23 @@ impl EpgIconOutput<'_> {
     /// authenticated proxy link, which keeps icons from internal hosts working without exposing their
     /// address. Without a client-visible base URL the icon is dropped: writing the original URL would
     /// leak the internal destination, which is exactly what must not happen.
-    async fn url<'i>(&self, icon_url: &'i str) -> Option<Cow<'i, str>> {
+    async fn http_url<'i>(
+        &self,
+        icon_url: &'i str,
+        rewrite: bool,
+        movie: Option<(&catalogue_artwork::CatalogueIcons, &XtreamArtwork)>,
+    ) -> Option<Cow<'i, str>> {
         let icon_url = shared::model::persisted_resource_url(icon_url)?;
         match classify_icon_destination(icon_url.as_ref()).await {
             IconDestination::Unusable => None,
-            IconDestination::Public if !self.options.rewrite_urls => Some(icon_url),
+            IconDestination::Public if !rewrite => Some(icon_url),
             IconDestination::Public | IconDestination::Proxied => {
-                let encoded = encode_xmltv_resource_url(&self.options.encrypt_secret, icon_url.as_ref()).ok()?;
-                self.base_url.map(|base| Cow::Owned(concat_string!(base, "/", &encoded)))
+                let base = self.base_url?;
+                let encoded = match movie {
+                    Some((catalogue, artwork)) => catalogue.token(artwork)?,
+                    None => encode_xmltv_resource_url(&self.options.encrypt_secret, icon_url.as_ref()).ok()?,
+                };
+                Some(Cow::Owned(concat_string!(base, "/", &encoded)))
             }
         }
     }
@@ -306,8 +338,8 @@ async fn serve_epg(
     )
     .await;
 
-    let vod_guide = if output == TargetType::Xtream {
-        VodCatchupGuide::for_xmltv(
+    let movies = Arc::new(if output == TargetType::Xtream {
+        XtreamGuideMovies::for_xmltv(
             &app_state.app_config,
             &app_state.playlists,
             target,
@@ -316,24 +348,34 @@ async fn serve_epg(
         )
         .await
     } else {
-        VodCatchupGuide::default()
-    };
+        XtreamGuideMovies::default()
+    });
+    let catalogue = target.get_xtream_output().filter(|_| movies.has_editions()).and_then(|xtream| {
+        xtream_mapping_option_from_target_options(target, xtream, &app_state.app_config, user, options.encrypt_secret)
+            .ok()
+            .map(|mapping| catalogue_artwork::CatalogueIcons { target: target.name.clone(), mapping })
+    });
     let bg_lock = app_state.app_config.file_locks.read_lock(epg_path).await;
     let epg_path = epg_path.to_path_buf();
     let (header_tx, headers) = mpsc::channel::<document::ChannelHeader>(8);
     // One queued channel can contain days of programmes. Keep read-ahead bounded during the schedule pass.
     let (channel_tx, channels) = mpsc::channel::<EpgChannel>(8);
+    let reader_movies = Arc::clone(&movies);
     let reader = task::spawn_blocking(move || {
         // Both sections see the same sorted EPG publication, even if a refresh is waiting to replace it.
         let _guard = bg_lock;
-        let visible = visible_epg_ids.as_ref();
+        let visible = |id: &str| {
+            reader_movies.includes_channel(id)
+                && visible_epg_ids.as_ref().is_none_or(|ids| ids.contains(&id.to_lowercase()))
+        };
         document::read_section(&epg_path, visible, header_tx)?;
         document::read_section(&epg_path, visible, channel_tx)
     });
 
     let (mut tx, rx) = tokio::io::duplex(8192);
     tokio::spawn(async move {
-        let icons = EpgIconOutput { options: &options, base_url: icon_base_url.as_deref() };
+        let icons =
+            EpgIconOutput { options: &options, base_url: icon_base_url.as_deref(), catalogue: catalogue.as_ref() };
         // Write the DOCTYPE verbatim; quick-xml escapes its quotes when written as text.
         if let Err(err) = tx.write_all(XML_PREAMBLE.as_bytes()).await {
             error!("EPG: Failed to write xml header {err}");
@@ -352,8 +394,7 @@ async fn serve_epg(
             error!("EPG channel write failed: {err}");
             return;
         }
-        if let Err(err) =
-            document::write_programmes(&mut writer, channels, &vod_guide, &options.time_shift, &icons).await
+        if let Err(err) = document::write_programmes(&mut writer, channels, &movies, &options.time_shift, &icons).await
         {
             error!("EPG programme write failed: {err}");
             return;
@@ -903,6 +944,9 @@ async fn epg_api_resource(
         return e.into_player_response(auth_status);
     }
 
+    if let Some(token) = resource.strip_prefix(catalogue_artwork::PREFIX) {
+        return catalogue_artwork::serve(&app_state, &target, &user, &req_headers, token).await;
+    }
     let Ok(resource_url) = decode_xmltv_resource_url(&app_state.get_encrypt_secret(), &resource) else {
         return axum::http::StatusCode::BAD_REQUEST.into_response();
     };
@@ -940,7 +984,7 @@ mod tests {
     mod document_order;
 
     use super::{
-        build_catchup_table, decode_xmltv_resource_url, document::write_programme_content, empty_stream_epg_entries,
+        build_catchup_table, decode_xmltv_resource_url, document::write_broadcast_content, empty_stream_epg_entries,
         encode_xmltv_resource_url, from_programme, get_epg_path_for_target, get_epg_path_for_target_by_type,
         group_stream_epg_items, prepare_stream_epg_request, rewrite_epg_channel_resource_url, serve_epg,
         serve_epg_web_ui, serve_local_epg, serve_stream_epg, stream_epg_api, stream_epg_programmes_for_channel,
@@ -1687,7 +1731,7 @@ mod tests {
     /// Icon output for tests. Destination verdicts come from the process-wide memo, so the icons used
     /// here are IP literals that are decided without resolving a name.
     fn icon_output<'a>(options: &'a EpgProcessingOptions, base_url: Option<&'a str>) -> EpgIconOutput<'a> {
-        EpgIconOutput { options, base_url }
+        EpgIconOutput { options, base_url, catalogue: None }
     }
 
     #[tokio::test]
@@ -1698,7 +1742,7 @@ mod tests {
         let options =
             EpgProcessingOptions { rewrite_urls: false, time_shift: EpgTimeShift::None, encrypt_secret: [0; 16] };
 
-        assert!(write_programme_content(&mut writer, &programme, &icon_output(&options, None)).await.is_err());
+        assert!(write_broadcast_content(&mut writer, &programme, &icon_output(&options, None)).await.is_err());
     }
 
     #[tokio::test]
@@ -1719,7 +1763,7 @@ mod tests {
             super::document::write_programmes(
                 &mut writer,
                 channels,
-                &super::VodCatchupGuide::default(),
+                &super::XtreamGuideMovies::default(),
                 &options.time_shift,
                 &icon_output(&options, None),
             ),
@@ -1741,7 +1785,7 @@ mod tests {
         let mut programme = EpgProgramme::new(100, 200, "channel".intern());
         programme.icon = Some(original_url.intern());
         let mut writer = quick_xml::Writer::new(Vec::new());
-        write_programme_content(&mut writer, &programme, &icon_output(&options, Some(base_url))).await?;
+        write_broadcast_content(&mut writer, &programme, &icon_output(&options, Some(base_url))).await?;
         let xml = String::from_utf8(writer.into_inner())?;
         let resource = xml
             .strip_prefix(&format!(r#"<icon src="{base_url}/"#))

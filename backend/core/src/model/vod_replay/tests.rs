@@ -1,5 +1,5 @@
 use super::*;
-use shared::model::EpgEpisodeNum;
+use shared::model::{EpgEpisodeNum, VodMovieIds};
 use NoReplay::{Ambiguous, Unavailable};
 
 fn film(start: i64, stop: i64, tmdb: u32, vid: u32) -> EpgProgramme {
