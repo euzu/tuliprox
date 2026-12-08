@@ -116,6 +116,8 @@ pub async fn get_input_epg_content_as_pinned_file(
             Ok(_) => true,
             Err(copy_err) => {
                 debug!("Could not pin epg file {} ({link_err}; {copy_err})", path.display());
+                // A copy that failed midway leaves a partial file nobody would remove.
+                let _ = tokio::fs::remove_file(pin_path).await;
                 false
             }
         },

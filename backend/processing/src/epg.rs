@@ -249,6 +249,13 @@ fn epg_download_key<E: EventSink + Clone + 'static, M: MetadataUpdateSink, P: Pl
         InputFetchMethod::POST => 1,
     });
     push_len_prefixed(&mut key_bytes, epg_source.url.as_bytes());
+    // A `provider://` url fetches from the provider's current urls: a reload that changes them is another download.
+    let provider_urls =
+        input.get_resolve_provider(&epg_source.url).map(|provider| provider.urls.clone()).unwrap_or_default();
+    key_bytes.extend_from_slice(&u64::try_from(provider_urls.len()).unwrap_or(u64::MAX).to_be_bytes());
+    for url in &provider_urls {
+        push_len_prefixed(&mut key_bytes, url.as_bytes());
+    }
     key_bytes.extend_from_slice(&u64::try_from(header_entries.len()).unwrap_or(u64::MAX).to_be_bytes());
     for (name, value) in header_entries {
         push_len_prefixed(&mut key_bytes, name.as_bytes());
@@ -1306,6 +1313,20 @@ mod tests {
             epg_download_key(&provider_input.epg.as_ref().unwrap().sources[0], &ctx, &provider_input, None);
         let plain_key = epg_download_key(&plain_input.epg.as_ref().unwrap().sources[0], &ctx, &plain_input, None);
         assert_ne!(provider_key, plain_key);
+
+        let moved = tuliprox_core::model::ConfigProvider::from(&shared::model::ConfigProviderDto {
+            name: "cdn".into(),
+            urls: vec!["http://other.example.com".into()],
+            provider_url_selection_policy: shared::model::ProviderUrlSelectionPolicy::default(),
+            dns: None,
+        });
+        let mut reloaded_input = xmltv_input("provider-input", "provider://cdn/guide.xml");
+        reloaded_input.provider_configs = Some(vec![Arc::new(moved)]);
+        let reloaded_key =
+            epg_download_key(&reloaded_input.epg.as_ref().unwrap().sources[0], &ctx, &reloaded_input, None);
+        assert_ne!(provider_key, reloaded_key, "a reload that moves the provider is another download");
+        let same_key = epg_download_key(&provider_input.epg.as_ref().unwrap().sources[0], &ctx, &provider_input, None);
+        assert_eq!(provider_key, same_key, "an unchanged provider still shares");
     }
 
     #[tokio::test]

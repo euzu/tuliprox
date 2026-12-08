@@ -1553,3 +1553,13 @@ async fn a_job_finishing_after_shutdown_still_reaches_the_saved_history() {
     tokio::time::timeout(Duration::from_secs(5), lane.flush()).await.expect("flush returns");
     assert!(store.load_history("lane").unwrap().iter().any(|job| job.id == id), "finished after shutdown");
 }
+
+#[test]
+fn a_flush_is_satisfied_by_the_wanted_or_a_newer_saved_generation() {
+    use crate::lane::reached;
+    assert!(reached(2, 2));
+    assert!(reached(3, 2), "a coalesced write saved a newer generation without the wanted one");
+    assert!(!reached(1, 2));
+    assert!(reached(0, u64::MAX), "generations wrap");
+    assert!(!reached(u64::MAX, 0));
+}

@@ -504,12 +504,16 @@ async fn store_loop<X: JobExecutor>(inner: Arc<LaneInner<X>>, kind: StoreKind, m
     }
 }
 
+/// Whether generation `saved` is `wanted` or newer; generations wrap.
+pub(crate) const fn reached(saved: u64, wanted: u64) -> bool { saved.wrapping_sub(wanted) < u64::MAX / 2 }
+
 /// Resolves once the writes asked for up to now are done; at once on a lane never resumed.
 fn written(ready: bool, wanted: u64, saved: &watch::Sender<u64>) -> JobFlush {
     let mut saved = saved.subscribe();
     Box::pin(async move {
         if ready {
-            let _ = saved.wait_for(|&saved| saved == wanted).await;
+            // Bursts are coalesced, so a newer generation can be saved without `wanted` itself.
+            let _ = saved.wait_for(|&saved| reached(saved, wanted)).await;
         }
     })
 }
