@@ -100,6 +100,8 @@ pub(crate) struct Waiting<P> {
     /// Arrival order within a priority; promotion takes a rank below every other.
     rank: i64,
     enqueued: Instant,
+    /// Wall-clock milliseconds of `enqueued`; `info.queued_at` keeps the first arrival across a restart.
+    enqueued_ms: i64,
     expires: Option<(Instant, i64)>,
     /// Whether `expires` tracks `settings.pending_ttl` (rather than a request override or no-expiry retry).
     uses_default_ttl: bool,
@@ -344,6 +346,7 @@ impl<P> LaneState<P> {
             },
             rank,
             enqueued: now,
+            enqueued_ms: now_ms,
             expires: ttl.and_then(|ttl| deadline_at(now, now_ms, ttl)),
             uses_default_ttl: request.expires_in.is_none(),
             not_before: None,
@@ -709,6 +712,7 @@ impl<P> LaneState<P> {
             info,
             rank,
             enqueued: now,
+            enqueued_ms: now_ms,
             // The job was accepted once; it does not expire while it waits for its retry.
             expires: None,
             uses_default_ttl: false,
@@ -960,7 +964,7 @@ impl<P> LaneState<P> {
             for job in &mut self.waiting {
                 if job.uses_default_ttl {
                     job.expires =
-                        self.settings.pending_ttl.and_then(|ttl| deadline_at(job.enqueued, job.info.queued_at, ttl));
+                        self.settings.pending_ttl.and_then(|ttl| deadline_at(job.enqueued, job.enqueued_ms, ttl));
                 }
             }
         }
@@ -1080,6 +1084,7 @@ impl<P> LaneState<P> {
                 },
                 rank,
                 enqueued: now,
+                enqueued_ms: now_ms,
                 expires,
                 uses_default_ttl,
                 not_before,

@@ -313,7 +313,8 @@
     runs never refresh the same input, overlap inputs of one `sequential_group` or publish the same target at once,
     however they were started. The queue knows the same resources (targets, the inputs they read, those inputs'
     sequential groups, defined once in the processing crate) and does not start a job that would only wait on one;
-    a waiting job is never overtaken by a later one needing the same resource, unless an operator promotes the later job.
+    a waiting job is never overtaken by a later one of the same priority needing the same resource. A higher-priority
+    job, or one an operator promotes, may start first.
     An update of every target runs alone.
   - **Reservations follow the sources a job runs against.** The queue resolves a job's targets and resources each
     time it considers starting it, and the run reads exactly that sources snapshot. A scheduled update whose named

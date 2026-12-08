@@ -11,10 +11,7 @@ use std::{
     collections::HashMap,
     future::Future,
     pin::Pin,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc, Mutex, MutexGuard, PoisonError, Weak,
-    },
+    sync::{Arc, Mutex, MutexGuard, PoisonError, Weak},
 };
 use tokio::{
     sync::{oneshot, watch, Notify},
@@ -65,14 +62,16 @@ struct LaneInner<X: JobExecutor> {
     events: Arc<dyn JobEventSink>,
     store: Arc<dyn JobStore>,
     wake: Notify,
+    /// Bumped whenever the waiting jobs change; the pending loop writes the newest set.
     persist: watch::Sender<u64>,
-    persist_done: watch::Receiver<bool>,
+    /// The `persist` generation last written.
+    persist_saved: watch::Sender<u64>,
     /// Bumped whenever the history changes; the history loop writes the newest one.
     history_persist: watch::Sender<u64>,
-    history_done: watch::Receiver<bool>,
+    /// The `history_persist` generation last written.
+    history_saved: watch::Sender<u64>,
+    /// False while the lane starts paused: nothing runs and nothing is written until resumed.
     dispatch_ready: watch::Sender<bool>,
-    sync_pending_on_resume: AtomicBool,
-    sync_history_on_resume: AtomicBool,
     shutdown: CancellationToken,
     /// Callers of [`JobLane::wait_for`] or [`JobLane::submit_and_wait`], by job id.
     waiters: Mutex<HashMap<String, Vec<oneshot::Sender<JobDto>>>>,
@@ -183,9 +182,7 @@ impl<X: JobExecutor> JobLane<X> {
             log::info!("Restored {restored} waiting job(s) of lane {name}");
         }
         let (persist, persist_rx) = watch::channel(0);
-        let (persist_done_tx, persist_done) = watch::channel(false);
         let (history_persist, history_rx) = watch::channel(0);
-        let (history_done_tx, history_done) = watch::channel(false);
         let (dispatch_ready, dispatch_ready_rx) = watch::channel(!paused);
         let inner = Arc::new(LaneInner {
             name,
@@ -195,30 +192,26 @@ impl<X: JobExecutor> JobLane<X> {
             store,
             wake: Notify::new(),
             persist,
-            persist_done,
+            persist_saved: watch::Sender::new(0),
             history_persist,
-            history_done,
+            history_saved: watch::Sender::new(0),
             dispatch_ready,
-            sync_pending_on_resume: AtomicBool::new(paused && sync_pending),
-            sync_history_on_resume: AtomicBool::new(paused && sync_history),
             shutdown: CancellationToken::new(),
             waiters: Mutex::new(HashMap::new()),
         });
         // Bring the store in line with what was restored, or clear a file left
         // behind by a run that persisted when this one does not. Skip when the
-        // initial read failed so an unreadable file is not deleted on startup,
-        // and defer until resume when starting paused so a failed startup keeps disk state intact.
-        if !paused {
-            if sync_pending {
-                inner.persist.send_modify(|generation| *generation = generation.wrapping_add(1));
-            }
-            if sync_history {
-                inner.history_persist.send_modify(|generation| *generation = generation.wrapping_add(1));
-            }
+        // initial read failed so an unreadable file is not deleted on startup. A paused lane
+        // writes only once resumed, so a startup that fails keeps the files as they were.
+        if sync_pending {
+            inner.persist.send_modify(|generation| *generation = generation.wrapping_add(1));
+        }
+        if sync_history {
+            inner.history_persist.send_modify(|generation| *generation = generation.wrapping_add(1));
         }
         tokio::spawn(dispatch(Arc::clone(&inner), dispatch_ready_rx));
-        tokio::spawn(persist_loop(Arc::clone(&inner), persist_rx, persist_done_tx));
-        tokio::spawn(history_loop(Arc::clone(&inner), history_rx, history_done_tx));
+        tokio::spawn(store_loop(Arc::clone(&inner), StoreKind::Pending, persist_rx));
+        tokio::spawn(store_loop(Arc::clone(&inner), StoreKind::History, history_rx));
         Self { inner }
     }
 
@@ -466,27 +459,6 @@ async fn save_pending_once<X: JobExecutor>(inner: &LaneInner<X>) {
     }
 }
 
-/// Writes the newest set of waiting jobs whenever it changes, coalescing bursts.
-async fn persist_loop<X: JobExecutor>(
-    inner: Arc<LaneInner<X>>,
-    mut changes: watch::Receiver<u64>,
-    done: watch::Sender<bool>,
-) {
-    loop {
-        tokio::select! {
-            biased;
-            result = changes.changed() => if result.is_err() { break },
-            () = inner.shutdown.cancelled() => break,
-        }
-        save_pending_once(&inner).await;
-    }
-    while changes.has_changed().unwrap_or(false) {
-        let _ = changes.borrow_and_update();
-        save_pending_once(&inner).await;
-    }
-    let _ = done.send(true);
-}
-
 async fn save_history_once<X: JobExecutor>(inner: &LaneInner<X>) {
     let jobs = inner.state().history_for_store();
     let store = Arc::clone(&inner.store);
@@ -498,25 +470,48 @@ async fn save_history_once<X: JobExecutor>(inner: &LaneInner<X>) {
     }
 }
 
-/// Writes the newest history whenever it changes, coalescing bursts.
-async fn history_loop<X: JobExecutor>(
-    inner: Arc<LaneInner<X>>,
-    mut changes: watch::Receiver<u64>,
-    done: watch::Sender<bool>,
-) {
+#[derive(Clone, Copy)]
+enum StoreKind {
+    Pending,
+    History,
+}
+
+/// Writes the newest waiting jobs or history whenever they change, coalescing bursts.
+///
+/// Waits for the lane to be resumed first. It keeps running after shutdown, so a job that
+/// finishes while the server stops still reaches the history; [`LaneHandle::flush`] waits for it.
+async fn store_loop<X: JobExecutor>(inner: Arc<LaneInner<X>>, kind: StoreKind, mut changes: watch::Receiver<u64>) {
+    let mut ready = inner.dispatch_ready.subscribe();
+    if ready.wait_for(|&ready| ready).await.is_err() {
+        return;
+    }
+    let saved = match kind {
+        StoreKind::Pending => &inner.persist_saved,
+        StoreKind::History => &inner.history_saved,
+    };
     loop {
-        tokio::select! {
-            biased;
-            result = changes.changed() => if result.is_err() { break },
-            () = inner.shutdown.cancelled() => break,
+        let generation = *changes.borrow_and_update();
+        if generation != *saved.borrow() {
+            match kind {
+                StoreKind::Pending => save_pending_once(&inner).await,
+                StoreKind::History => save_history_once(&inner).await,
+            }
+            saved.send_replace(generation);
         }
-        save_history_once(&inner).await;
+        if changes.changed().await.is_err() {
+            return;
+        }
     }
-    while changes.has_changed().unwrap_or(false) {
-        let _ = changes.borrow_and_update();
-        save_history_once(&inner).await;
-    }
-    let _ = done.send(true);
+}
+
+/// Resolves once the writes asked for up to now are done; at once on a lane never resumed.
+fn written(ready: bool, wanted: u64, saved: &watch::Sender<u64>) -> JobFlush {
+    let mut saved = saved.subscribe();
+    Box::pin(async move {
+        if ready {
+            let _ = saved.wait_for(|&saved| saved == wanted).await;
+        }
+    })
 }
 
 impl<X: JobExecutor> LaneHandle for JobLane<X> {
@@ -584,15 +579,7 @@ impl<X: JobExecutor> LaneHandle for JobLane<X> {
         self.inner.history_persist.send_modify(|generation| *generation = generation.wrapping_add(1));
     }
 
-    fn resume(&self) {
-        if self.inner.sync_pending_on_resume.swap(false, Ordering::AcqRel) {
-            self.inner.persist.send_modify(|generation| *generation = generation.wrapping_add(1));
-        }
-        if self.inner.sync_history_on_resume.swap(false, Ordering::AcqRel) {
-            self.inner.history_persist.send_modify(|generation| *generation = generation.wrapping_add(1));
-        }
-        let _ = self.inner.dispatch_ready.send(true);
-    }
+    fn resume(&self) { self.inner.dispatch_ready.send_replace(true); }
 
     fn shutdown(&self) {
         self.inner.state().close();
@@ -600,11 +587,12 @@ impl<X: JobExecutor> LaneHandle for JobLane<X> {
     }
 
     fn flush(&self) -> JobFlush {
-        let mut persist_done = self.inner.persist_done.clone();
-        let mut history_done = self.inner.history_done.clone();
+        let ready = *self.inner.dispatch_ready.borrow();
+        let pending = written(ready, *self.inner.persist.borrow(), &self.inner.persist_saved);
+        let history = written(ready, *self.inner.history_persist.borrow(), &self.inner.history_saved);
         Box::pin(async move {
-            let _ = persist_done.wait_for(|&done| done).await;
-            let _ = history_done.wait_for(|&done| done).await;
+            pending.await;
+            history.await;
         })
     }
 }

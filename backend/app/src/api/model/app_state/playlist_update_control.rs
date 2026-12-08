@@ -227,7 +227,9 @@ impl PlaylistUpdateSubmit for PlaylistUpdateQueue {
 fn job_resources(sources: &SourcesConfig, job: &PlaylistUpdateJob) -> JobResources {
     use crate::processing::processor::{playlist_update_resources, UpdateSelection};
     let selection = match &job.resolve_on_start {
-        Some(ScheduleTargets(names)) => UpdateSelection::Named(names.as_deref()),
+        Some(ScheduleTargets(None)) => return JobResources::Exclusive,
+        Some(ScheduleTargets(Some(names))) => UpdateSelection::Named(Some(names)),
+        None if !job.targets.enabled => return JobResources::Exclusive,
         None => UpdateSelection::Targets(&job.targets),
     };
     JobResources::Shared(playlist_update_resources(sources, selection))
@@ -406,7 +408,12 @@ impl JobExecutor for PlaylistUpdateExecutor {
         if !current {
             job.prepared = Some(self.prepare_against(job, sources));
         }
-        job.prepared.as_ref().map(|prepared| JobResources::Shared(prepared.resources.clone()))
+        // An update of every target runs alone: keys of an older snapshot would not keep a
+        // job for targets added by a reload from starting beside it.
+        job.prepared.as_ref().map(|prepared| match &prepared.targets {
+            Ok(targets) if !targets.enabled => JobResources::Exclusive,
+            _ => JobResources::Shared(prepared.resources.clone()),
+        })
     }
 
     /// The copy kept for a retry drops the prepared run: `prepare` resolves it again, and holding

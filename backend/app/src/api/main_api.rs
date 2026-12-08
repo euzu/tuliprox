@@ -705,9 +705,8 @@ pub async fn start_server(app_config: Arc<AppConfig>, targets: Arc<ProcessTarget
     }
     let (app_shared_data, job_lanes) = create_shared_data(&app_config, &targets).await?;
     let app_state = Arc::new(app_shared_data);
-    // Jobs restored from disk wait for this before they run.
+    // Jobs restored from disk wait for this and for the listener below before they run.
     job_lanes.bind(&app_state);
-    app_state.jobs.resume();
 
     // Initialize metadata manager with weak ref to app_state
     // IMPORTANT: clone app_state here to keep it alive for the weak ref, but avoid moving it
@@ -840,6 +839,8 @@ pub async fn start_server(app_config: Arc<AppConfig>, targets: Arc<ProcessTarget
     let listener = tokio::net::TcpListener::bind(format!("{host}:{port}"))
         .await
         .map_err(|err| TuliproxError::Server(format!("Failed to bind to {host}:{port}, {err}")))?;
+    // Startup can no longer fail: restored jobs may run and leave the pending file now.
+    app_state.jobs.resume();
 
     // The notification outbox is started unconditionally: it now carries
     // every notification, not just recording lifecycle ones, so gating it on

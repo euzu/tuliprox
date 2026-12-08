@@ -1450,3 +1450,106 @@ async fn start_paused_keeps_restored_jobs_pending_and_on_disk_until_resumed() {
     assert_eq!(finished.state, JobState::Succeeded);
     lane.shutdown_and_flush().await;
 }
+
+fn persisted_job(id: &str, queued_at: i64) -> PersistedJob {
+    PersistedJob {
+        id: id.to_string(),
+        source: api(),
+        priority: JobPriority::Normal,
+        summary: id.to_string(),
+        exclusive: false,
+        resources: Vec::new(),
+        dedupe_key: None,
+        queued_at,
+        merged_requests: 0,
+        attempt: 1,
+        retry_at: None,
+        cancellable_while_running: true,
+        requested_by: Vec::new(),
+        payload: serde_json::json!(1),
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_ttl_change_dates_a_restored_job_from_its_restore_not_its_first_arrival() {
+    let t0 = Instant::now();
+    let mut lane = state(settings());
+    // Queued at 1s by the previous run, restored at 101s.
+    assert_eq!(lane.restore(vec![persisted_job("old", 1_000)], |v| serde_json::from_value(v).ok(), t0, 101_000), 1);
+    let _ = lane.reconfigure(LaneSettings { pending_ttl: Some(secs(20)), ..settings() });
+    assert_eq!(lane.snapshot().queued[0].expires_at, Some(121_000), "shown when the lane expires it");
+    assert_eq!(lane.expire(t0 + secs(19), 120_000).events, []);
+    assert_eq!(lane.expire(t0 + secs(20), 121_000).events.len(), 1);
+}
+
+struct Counting(u32);
+impl JobExecutor for Counting {
+    type Payload = u32;
+    fn run(&self, _payload: u32, _ctx: JobContext) -> impl std::future::Future<Output = JobOutcome> + Send {
+        std::future::ready(JobOutcome::succeeded())
+    }
+    fn encode(&self, payload: &u32) -> Option<serde_json::Value> { Some(serde_json::json!(payload + self.0)) }
+    fn decode(&self, value: serde_json::Value) -> Option<u32> { serde_json::from_value(value).ok() }
+}
+
+#[tokio::test]
+async fn a_paused_lane_that_never_resumes_leaves_its_files_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let store: Arc<dyn JobStore> = Arc::new(FileJobStore::new(dir.path()));
+    store.save("lane", &[persisted_job("restored", 1)]).unwrap();
+    let lane = JobLane::start_paused(
+        "lane",
+        Counting(0),
+        LaneSettings { persist_pending: true, ..settings() },
+        Arc::new(Events::default()),
+        Arc::clone(&store),
+    )
+    .await;
+    lane.submit(request("boot", &["x"])).unwrap();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    // Startup failed: the server stops without resuming the lane.
+    tokio::time::timeout(Duration::from_secs(5), lane.shutdown_and_flush()).await.expect("flush returns");
+    let on_disk = store.load("lane").unwrap();
+    assert_eq!(on_disk.iter().map(|job| job.id.as_str()).collect::<Vec<_>>(), ["restored"]);
+}
+
+#[tokio::test]
+async fn a_job_finishing_after_shutdown_still_reaches_the_saved_history() {
+    struct Held(Arc<tokio::sync::Notify>);
+    impl JobExecutor for Held {
+        type Payload = u32;
+        fn run(&self, _payload: u32, _ctx: JobContext) -> impl std::future::Future<Output = JobOutcome> + Send {
+            let release = Arc::clone(&self.0);
+            async move {
+                release.notified().await;
+                JobOutcome::succeeded()
+            }
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let store: Arc<dyn JobStore> = Arc::new(FileJobStore::new(dir.path()));
+    let release = Arc::new(tokio::sync::Notify::new());
+    let lane = JobLane::start(
+        "lane",
+        Held(Arc::clone(&release)),
+        LaneSettings { persist_history: true, ..settings() },
+        Arc::new(Events::default()),
+        Arc::clone(&store),
+    )
+    .await;
+    let accepted = lane.submit(request("long", &["x"])).unwrap();
+    let id = accepted.id.clone();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while lane.snapshot().running.is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("starts");
+    lane.shutdown_and_flush().await;
+    release.notify_one();
+    let finished = tokio::time::timeout(Duration::from_secs(5), lane.wait_for(&id)).await.expect("ends").expect("dto");
+    assert_eq!(finished.state, JobState::Succeeded);
+    tokio::time::timeout(Duration::from_secs(5), lane.flush()).await.expect("flush returns");
+    assert!(store.load_history("lane").unwrap().iter().any(|job| job.id == id), "finished after shutdown");
+}

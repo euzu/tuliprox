@@ -137,67 +137,47 @@ async fn download_epg_file<E: EventSink + Clone + 'static, M: MetadataUpdateSink
 
     debug!("Downloading epg for input '{}'", input.name);
     let max_bytes = epg_download_limit(epg_source);
-    let path = request::get_input_epg_content_as_file(
-        &ctx.config,
-        &ctx.client,
-        input,
-        request::InputEpgFileRequest {
-            headers,
-            storage_dir,
-            url: &epg_source.url,
-            persist_path: &persist_file_path,
-            max_bytes,
-        },
-    )
-    .await?;
-
-    match create_epg_artifact(&ctx.config.file_locks, storage_dir, &download_key, &path).await {
-        Ok(artifact) => {
-            ctx.epg_downloads.lock().await.insert(Arc::clone(&download_key), Arc::clone(&artifact));
-            let evicted =
-                RecentEpgDownloads::shared().lock().await.insert(download_key, artifact, std::time::Instant::now());
-            drop(evicted);
-        }
-        Err(err) => {
-            warn!("Could not cache immutable EPG artifact for input '{}': {err}", input.name);
-        }
+    let request = request::InputEpgFileRequest {
+        headers,
+        storage_dir,
+        url: &epg_source.url,
+        persist_path: &persist_file_path,
+        max_bytes,
+    };
+    let Some(artifact_path) = epg_artifact_path(storage_dir, &download_key).await else {
+        // Without a place to pin it the download is still used, just not shared.
+        return request::get_input_epg_content_as_file(&ctx.config, &ctx.client, input, request).await;
+    };
+    // Pinned while the download still holds its write lock: another input with the same persist
+    // file cannot swap in its own content between the download and the artifact.
+    let (path, pinned) =
+        request::get_input_epg_content_as_pinned_file(&ctx.config, &ctx.client, input, request, &artifact_path).await?;
+    if pinned {
+        let artifact = Arc::new(EpgArtifact::new(artifact_path));
+        ctx.epg_downloads.lock().await.insert(Arc::clone(&download_key), Arc::clone(&artifact));
+        let evicted =
+            RecentEpgDownloads::shared().lock().await.insert(download_key, artifact, std::time::Instant::now());
+        drop(evicted);
+    } else {
+        warn!("Could not cache an immutable EPG artifact for input '{}'", input.name);
     }
     Ok(path)
 }
 
-async fn create_epg_artifact(
-    file_locks: &tuliprox_core::utils::FileLockManager,
-    storage_dir: &str,
-    download_key: &str,
-    source_path: &Path,
-) -> Result<Arc<EpgArtifact>, TuliproxError> {
+/// A fresh artifact path for `download_key`, after removing what a crashed process left there.
+async fn epg_artifact_path(storage_dir: &str, download_key: &str) -> Option<PathBuf> {
     static NEXT_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
     let key_dir_name = download_key.strip_prefix("epg:").unwrap_or(download_key);
-    let gen = NEXT_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let dir = Path::new(storage_dir).join(".epg-cache").join(key_dir_name);
-    tokio::fs::create_dir_all(&dir)
-        .await
-        .map_err(|e| TuliproxError::Io(format!("Could not create epg artifact directory {}: {e}", dir.display())))?;
+    if let Err(err) = tokio::fs::create_dir_all(&dir).await {
+        warn!("Could not create epg artifact directory {}: {err}", dir.display());
+        return None;
+    }
     let own_prefix = format!("pid-{}-", std::process::id());
     prune_foreign_epg_artifacts(&dir, &own_prefix).await;
-    let artifact_path = dir.join(format!("{own_prefix}{gen}.epg"));
-
-    let _source_lock = file_locks.read_lock(source_path).await;
-    if let Err(link_err) = tokio::fs::hard_link(source_path, &artifact_path).await {
-        debug!(
-            "Hard-linking EPG artifact {} -> {} failed ({link_err}); falling back to copy",
-            source_path.display(),
-            artifact_path.display()
-        );
-        if !copy_epg_file_atomically(source_path, &artifact_path).await? {
-            return Err(TuliproxError::Io(format!(
-                "Downloaded EPG file {} disappeared before artifact creation",
-                source_path.display()
-            )));
-        }
-    }
-    Ok(Arc::new(EpgArtifact::new(artifact_path)))
+    let generation = NEXT_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    Some(dir.join(format!("{own_prefix}{generation}.epg")))
 }
 
 /// Another process sharing the storage dir may still read its artifacts; only day-old ones are leftovers.

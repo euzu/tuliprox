@@ -140,7 +140,8 @@ effective headers and ICS `max_download_bytes` limit) also share its download: a
 run reuses a copy fetched within the two minutes after that download completed, so
 parallel updates download it once. Sequential updates share it too when the next
 run reaches the download step within those two minutes. A later run fetches its
-own. Within one run, an EPG source is downloaded at most once.
+own unless the input's `cache_duration` still covers its stored copy, which is
+checked first. Within one run, an EPG source is downloaded at most once.
 
 The queue knows the same resources - the targets a job updates, the inputs those
 targets read, and those inputs' sequential groups (`target:<name>`,

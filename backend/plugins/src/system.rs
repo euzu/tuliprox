@@ -6,6 +6,7 @@ use crate::{
     header_inject::HeaderCache,
     input_provider,
     loaded_spool::{LoadedSpool, SpoolView, MAX_SPOOL_PLUGINS},
+    manifest::Capabilities,
     mcp_tools::McpToolCache,
     media_provider,
     metrics::MetricsCache,
@@ -488,19 +489,33 @@ impl PluginHost for PluginSystem {
 }
 
 fn snapshot_valid_for_loaded_pass(current: &RegistrySnapshot, queued: &RegistrySnapshot, plugin: &str) -> bool {
-    let Some(now_record) = current.get(plugin).filter(|record| record.runs(PluginHook::PlaylistLoaded)) else {
-        return false;
-    };
-    let Some(identity) = now_record.approval_identity() else {
-        return false;
-    };
-    queued.get(plugin).and_then(|record| record.approval_identity()) == Some(identity)
+    let now = current.get(plugin).filter(|record| record.runs(PluginHook::PlaylistLoaded));
+    same_approval(
+        now.and_then(|record| record.approval_identity()),
+        queued.get(plugin).and_then(|record| record.approval_identity()),
+    )
+}
+
+/// A queued pass runs only with the code and capabilities the operator approves now.
+fn same_approval(current: Option<(&str, Capabilities)>, queued: Option<(&str, Capabilities)>) -> bool {
+    current.is_some() && current == queued
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::state::PluginServices;
+
+    #[test]
+    fn a_queued_pass_runs_only_while_its_approval_is_the_current_one() {
+        let with_process = Capabilities { process: true, ..Capabilities::default() };
+        let plain = Capabilities::default();
+        assert!(same_approval(Some(("a1", plain)), Some(("a1", plain))), "unchanged approval runs");
+        assert!(!same_approval(Some(("a1", plain)), Some(("a1", with_process))), "a revoked capability drops it");
+        assert!(!same_approval(Some(("b2", plain)), Some(("a1", plain))), "replaced code drops it");
+        assert!(!same_approval(None, Some(("a1", plain))), "a disabled plugin drops it");
+        assert!(!same_approval(None, None));
+    }
 
     #[test]
     fn loading_two_plugin_systems_in_same_data_dir_keeps_separate_spool_dirs() {
