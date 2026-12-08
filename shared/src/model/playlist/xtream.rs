@@ -269,7 +269,7 @@ impl XtreamPlaylistItem {
     #[must_use]
     pub fn override_source_id(&self) -> Arc<str> {
         if self.input_stream_id.is_empty() {
-            Arc::from(self.provider_id.to_string())
+            crate::utils::unique_arc_str(self.provider_id.to_string())
         } else {
             Arc::clone(&self.input_stream_id)
         }
@@ -278,7 +278,7 @@ impl XtreamPlaylistItem {
     pub fn to_common(&self) -> CommonPlaylistItem {
         CommonPlaylistItem {
             virtual_id: self.virtual_id,
-            provider_id: Arc::from(self.provider_id.to_string()),
+            provider_id: crate::utils::unique_arc_str(self.provider_id.to_string()),
             name: self.name.clone(),
             chno: self.channel_no,
             logo: self.logo.clone(),
@@ -387,7 +387,7 @@ impl XtreamPlaylistItem {
         }?;
         super::super::persisted_resource_url(&url).map(|decoded| match decoded {
             std::borrow::Cow::Borrowed(_) => Arc::clone(&url),
-            std::borrow::Cow::Owned(value) => Arc::from(value),
+            std::borrow::Cow::Owned(value) => crate::utils::unique_arc_str(value),
         })
     }
 
@@ -406,7 +406,7 @@ impl PlaylistEntry for XtreamPlaylistItem {
     fn get_virtual_id(&self) -> VirtualId { self.virtual_id }
     fn get_input_stream_id(&self) -> Option<Arc<str>> {
         if self.input_stream_id.is_empty() {
-            (self.provider_id > 0).then(|| Arc::from(self.provider_id.to_string()))
+            (self.provider_id > 0).then(|| crate::utils::unique_arc_str(self.provider_id.to_string()))
         } else {
             Some(Arc::clone(&self.input_stream_id))
         }

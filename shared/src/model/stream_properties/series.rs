@@ -81,7 +81,11 @@ pub fn normalize_episode_title(raw_title: &Arc<str>, series_name: &Arc<str>, sea
     let title = raw_title.trim();
     let series_name = series_name.trim();
     let Some(code) = format_episode_code(season, episode) else {
-        return if title.is_empty() { Arc::from(series_name) } else { Arc::from(title) };
+        return if title.is_empty() {
+            crate::utils::unique_arc_str(series_name)
+        } else {
+            crate::utils::unique_arc_str(title)
+        };
     };
 
     if title.is_empty() || (!series_name.is_empty() && title.eq_ignore_ascii_case(series_name)) {
@@ -89,7 +93,7 @@ pub fn normalize_episode_title(raw_title: &Arc<str>, series_name: &Arc<str>, sea
     }
 
     if title_contains_episode_code(title) {
-        return Arc::from(title);
+        return crate::utils::unique_arc_str(title);
     }
 
     format!("{code} - {title}").into()

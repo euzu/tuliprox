@@ -41,7 +41,7 @@ mod tests;
 mod pool;
 mod scalar;
 mod serde_adapters;
-pub use pool::{interner_gc, interner_len, Internable};
+pub use pool::{interner_gc, interner_len, unique_arc_str, Internable};
 pub use scalar::is_nullish;
 pub use serde_adapters::{
     arc_str_default_on_null, arc_str_null_is_none_option_serde, arc_str_null_is_none_serde,

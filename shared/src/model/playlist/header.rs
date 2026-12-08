@@ -157,7 +157,7 @@ impl PlaylistItemHeader {
         match get_provider_id(&self.id, &self.url) {
             None => None,
             Some(newid) => {
-                self.id = Arc::from(newid.to_string());
+                self.id = crate::utils::unique_arc_str(newid.to_string());
                 Some(newid)
             }
         }
@@ -244,19 +244,19 @@ impl crate::model::FieldGet for crate::model::PlaylistItemHeader {
 impl crate::model::FieldSet for crate::model::PlaylistItemHeader {
     fn set(&mut self, field: HeaderField, value: &str) -> bool {
         match field {
-            HeaderField::Id => self.id = Arc::from(value),
-            HeaderField::Title => self.title = Arc::from(value),
-            HeaderField::Name => self.name = Arc::from(value),
-            HeaderField::Logo => self.logo = Arc::from(value),
+            HeaderField::Id => self.id = crate::utils::unique_arc_str(value),
+            HeaderField::Title => self.title = crate::utils::unique_arc_str(value),
+            HeaderField::Name => self.name = crate::utils::unique_arc_str(value),
+            HeaderField::Logo => self.logo = crate::utils::unique_arc_str(value),
             HeaderField::LogoSmall => self.logo_small = value.intern(),
             HeaderField::ParentCode => self.parent_code = value.intern(),
             HeaderField::AudioTrack => self.audio_track = value.intern(),
             HeaderField::TimeShift => self.time_shift = value.intern(),
             HeaderField::Rec => self.rec = value.intern(),
-            HeaderField::Url => self.url = Arc::from(value),
+            HeaderField::Url => self.url = crate::utils::unique_arc_str(value),
             HeaderField::Group => self.group = value.intern(),
             HeaderField::Caption => {
-                let caption: Arc<str> = Arc::from(value);
+                let caption: Arc<str> = crate::utils::unique_arc_str(value);
                 self.title = Arc::clone(&caption);
                 self.name = caption;
             }

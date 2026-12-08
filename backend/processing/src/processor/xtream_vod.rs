@@ -1093,12 +1093,12 @@ pub(crate) fn metadata_hook_item(
         input_name: Arc::clone(&input.name),
         xtream_cluster: cluster,
         item_type: PlaylistItemType::from(cluster),
-        title: Arc::from(title),
-        name: Arc::from(title),
+        title: shared::utils::unique_arc_str(title),
+        name: shared::utils::unique_arc_str(title),
         ..PlaylistItemHeader::default()
     };
     if let ProviderIdType::Id(provider_id) = id {
-        header.input_stream_id = Arc::from(provider_id.to_string());
+        header.input_stream_id = shared::utils::unique_arc_str(provider_id.to_string());
     }
     if let Some(existing) = existing {
         header.name = Arc::clone(&existing.name);

@@ -688,7 +688,7 @@ async fn resolve_stalker_link_inner(
         };
         match result {
             Ok(resolved) => {
-                let url: Arc<str> = Arc::from(resolved.stream_url);
+                let url: Arc<str> = shared::utils::unique_arc_str(resolved.stream_url);
                 cache_resolved_link(link_key, Arc::clone(&url));
                 return Ok(Some(url));
             }

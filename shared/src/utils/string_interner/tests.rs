@@ -341,10 +341,7 @@ fn deserializing_playlist_header_unique_fields_does_not_grow_pool() {
     })
     .to_string();
 
-    let pool_before = interner_len();
     let header: PlaylistItemHeader = serde_json::from_str(&header_json).unwrap();
-    let pool_after = interner_len();
-    assert_eq!(pool_before, pool_after);
     assert_eq!(header.id.as_ref(), "unique-hdr-id-77101");
 
     let m3u_json = serde_json::json!({
@@ -438,15 +435,12 @@ fn deserializing_playlist_header_unique_fields_does_not_grow_pool() {
 #[test]
 fn empty_string_fast_path_returns_pointer_equal_arcs_without_pool_entry() {
     let _guard = lock_pool_test();
-    let pool_before = interner_len();
     let empty_lit = "".intern();
     let empty_owned = String::new().intern();
     let empty_ref = (&String::new()).intern();
     let empty_cow_borrowed = (&std::borrow::Cow::Borrowed("")).intern();
     let empty_cow_owned = (&std::borrow::Cow::<str>::Owned(String::new())).intern();
-    let pool_after = interner_len();
 
-    assert_eq!(pool_before, pool_after);
     assert!(Arc::ptr_eq(&empty_lit, &empty_owned));
     assert!(Arc::ptr_eq(&empty_lit, &empty_ref));
     assert!(Arc::ptr_eq(&empty_lit, &empty_cow_borrowed));

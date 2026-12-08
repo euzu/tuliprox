@@ -28,6 +28,17 @@ static EMPTY_ARC: LazyLock<Arc<str>> = LazyLock::new(|| Arc::from(""));
 #[inline]
 pub(super) fn empty_arc_str() -> Arc<str> { Arc::clone(&EMPTY_ARC) }
 
+/// Builds an `Arc<str>` for a value that is not worth interning. Empty values
+/// share one `Arc`, anything else gets its own allocation.
+#[inline]
+pub fn unique_arc_str<S: AsRef<str> + Into<Arc<str>>>(value: S) -> Arc<str> {
+    if value.as_ref().is_empty() {
+        empty_arc_str()
+    } else {
+        value.into()
+    }
+}
+
 pub trait Internable {
     fn intern(self) -> Arc<str>;
 }

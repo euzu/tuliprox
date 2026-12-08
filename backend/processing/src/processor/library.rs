@@ -164,7 +164,7 @@ fn build_movie_playlist_item(
 ) -> PlaylistItem {
     let metadata = &entry.metadata;
     let additional_properties = metadata_cache_entry_to_xtream_movie_info(entry, api_base_path);
-    let title: Arc<str> = Arc::from(metadata.title());
+    let title: Arc<str> = shared::utils::unique_arc_str(metadata.title());
     let group = group_name.intern();
 
     PlaylistItem {
@@ -211,9 +211,9 @@ fn build_series_info_playlist_item(
         header: PlaylistItemHeader {
             uuid: UUIDType::from_valid_uuid(&entry.uuid),
             id: entry.uuid.clone().into(),
-            name: Arc::from(metadata.title()),
+            name: shared::utils::unique_arc_str(metadata.title()),
             group: group_name.intern(),
-            title: Arc::from(metadata.title()),
+            title: shared::utils::unique_arc_str(metadata.title()),
             logo: resolve_library_logo(entry, api_base_path),
             url: concat_string!("file://", &entry.file_path).into(),
             xtream_cluster: XtreamCluster::Series,

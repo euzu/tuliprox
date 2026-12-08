@@ -267,7 +267,7 @@ pub async fn parse_xtream(
                         let item_type = PlaylistItemType::from(xtream_cluster);
                         let mut item = PlaylistItem {
                             header: PlaylistItemHeader {
-                                id: Arc::from(stream.get_stream_id().to_string()),
+                                id: shared::utils::unique_arc_str(stream.get_stream_id().to_string()),
                                 uuid: generate_provider_playlist_uuid(
                                     &input_name,
                                     &stream.get_stream_id().to_string(),
@@ -500,7 +500,7 @@ where
     let item_type = PlaylistItemType::from(cluster);
     let mut item = PlaylistItem {
         header: PlaylistItemHeader {
-            id: Arc::from(stream.get_stream_id().to_string()),
+            id: shared::utils::unique_arc_str(stream.get_stream_id().to_string()),
             uuid: generate_provider_playlist_uuid(input_name, &stream.get_stream_id().to_string(), item_type),
             name: stream.get_name(),
             logo: stream.get_stream_icon(),

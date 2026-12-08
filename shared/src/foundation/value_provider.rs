@@ -110,7 +110,7 @@ macro_rules! set_direct_arc {
         $value.intern()
     };
     ($value:expr, unique) => {
-        Arc::from($value)
+        crate::utils::unique_arc_str($value)
     };
 }
 
@@ -158,7 +158,7 @@ pub fn set_field_value(pli: &mut PlaylistItem, field: ItemField, value: &str) ->
                     return set_genre!(header, value);
                 }
                 ItemField::Caption => {
-                    header.title = Arc::from(value);
+                    header.title = crate::utils::unique_arc_str(value);
                     header.name = header.title.clone();
                 }
                 ItemField::EpgId => header.epg_channel_id = Some(value.intern()),

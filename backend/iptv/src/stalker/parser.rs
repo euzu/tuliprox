@@ -111,7 +111,7 @@ pub fn map_stalker_to_playlist_item(
     let info = raw.info.clone();
     StalkerPlaylistItem {
         stream_id,
-        name: Arc::from(name),
+        name: shared::utils::unique_arc_str(name),
         category_id,
         category_name: Internable::intern(category_name),
         number,
@@ -211,7 +211,7 @@ pub fn map_stalker_series_root(
 
     StalkerPlaylistItem {
         stream_id: series_id,
-        name: Arc::from(name),
+        name: shared::utils::unique_arc_str(name),
         category_id,
         category_name: Internable::intern(category_name),
         number,
@@ -341,7 +341,7 @@ fn map_stalker_episode(
 
     StalkerPlaylistItem {
         stream_id: episode_storage_id,
-        name: Arc::from(name),
+        name: shared::utils::unique_arc_str(name),
         category_id: parent.category_id,
         category_name: Arc::clone(&parent.category_name),
         number: episode_number_u32,

@@ -1,6 +1,6 @@
 use super::{
     is_nullish,
-    pool::empty_arc_str,
+    pool::{empty_arc_str, unique_arc_str},
     scalar::{f64_to_str, normalize_scalar_string},
     Internable,
 };
@@ -30,10 +30,8 @@ use std::{fmt, sync::Arc};
 fn build_arc<const INTERN: bool>(s: &str) -> Arc<str> {
     if INTERN {
         s.intern()
-    } else if s.is_empty() {
-        empty_arc_str()
     } else {
-        Arc::from(s)
+        unique_arc_str(s)
     }
 }
 
@@ -41,10 +39,8 @@ fn build_arc<const INTERN: bool>(s: &str) -> Arc<str> {
 fn build_arc_owned<const INTERN: bool>(s: String) -> Arc<str> {
     if INTERN {
         s.intern()
-    } else if s.is_empty() {
-        empty_arc_str()
     } else {
-        Arc::from(s)
+        unique_arc_str(s)
     }
 }
 
