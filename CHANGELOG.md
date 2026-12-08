@@ -2029,6 +2029,9 @@
 
 ## 🐛 Fixes
 
+- **XMLTV channel order.** The Xtream and M3U guides from `/xmltv.php` declare all visible channels before the
+  first programme. Multi-channel guides previously interleaved declarations with programmes, contrary to the XMLTV DTD.
+
 - **Drag and drop reordering behaves the same in every list.** The category order of the user bouquet editor, the
   table column settings, the playlist explorer group order and the failover group member table share one
   implementation: the grabbed row follows the
