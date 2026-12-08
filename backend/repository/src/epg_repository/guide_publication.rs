@@ -33,17 +33,14 @@ fn project_channel(editions: &MovieEditions, channel: &mut EpgChannel, archive: 
     channel.programmes.sort_by_key(|row| (row.start, row.stop));
     for airing in &mut channel.programmes {
         airing.vod_movie_ids = airing.tmdb_movie_id().and_then(|id| editions.get(&id).cloned());
-    }
-    let policy = match archive {
-        MovieGuideArchive::Provider => ExactIntervalPolicy::SourcePriority,
-        MovieGuideArchive::VodCatalogue => {
-            for airing in &mut channel.programmes {
-                airing.catchup_id = None;
-            }
-            ExactIntervalPolicy::PreserveDistinctAirings
+        if archive == MovieGuideArchive::VodCatalogue {
+            airing.catchup_id = None;
         }
-    };
-    channel.merge_exact_intervals(policy);
+    }
+    channel.merge_exact_intervals(match archive {
+        MovieGuideArchive::Provider => ExactIntervalPolicy::SourcePriority,
+        MovieGuideArchive::VodCatalogue => ExactIntervalPolicy::PreserveDistinctAirings,
+    });
 }
 
 pub(super) fn retained_video_db_for_refresh<'a>(
@@ -73,6 +70,7 @@ pub(super) async fn project_guide_for_output(
         }
         return Ok(guide);
     }
+    // A guide with no matching channel must not depend on the retained Video database.
     if !guide.children.iter().any(|channel| configured(&channel.id)) {
         return Ok(guide);
     }

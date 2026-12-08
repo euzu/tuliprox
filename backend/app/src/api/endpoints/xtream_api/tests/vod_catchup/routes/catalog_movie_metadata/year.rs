@@ -1,9 +1,9 @@
 use super::{
-    add_second_edition, add_viewer_with_vod_bouquet, add_viewer_without_matching_vod, guide, guide_xml,
-    playlist_groups, republish_catalogue, Fixture, Guide, StatusCode,
+    add_second_edition, add_viewer_with_vod_bouquet, add_viewer_without_matching_vod, configure_metadata_only, guide,
+    guide_xml, movie_properties, playlist_groups, republish_catalogue, Fixture, Guide, StatusCode,
 };
 use crate::model::{overrides::apply_override, ConfigInput, M3uTargetOutput, TargetOutput};
-use shared::model::{FieldDelta, ItemOverride, StreamProperties, VideoStreamDetailProperties, XtreamPlaylistItem};
+use shared::model::{FieldDelta, ItemOverride, VideoStreamDetailProperties, XtreamPlaylistItem};
 
 fn dated_editions([_, first, second]: &mut [XtreamPlaylistItem; 3], inputs: &mut Vec<ConfigInput>) {
     add_second_edition(second, inputs);
@@ -11,7 +11,7 @@ fn dated_editions([_, first, second]: &mut [XtreamPlaylistItem; 3], inputs: &mut
         [(first, "First edition", Some(2019), "2020-01-10"), (second, "Second edition", None, "2021-06-15")]
     {
         item.title = title.into();
-        let Some(StreamProperties::Video(video)) = &mut item.additional_properties else { panic!("expected a movie") };
+        let video = movie_properties(item);
         video.year = year;
         video.details = Some(VideoStreamDetailProperties {
             release_date: Some(release.into()),
@@ -34,9 +34,7 @@ async fn listed_year(fix: &Fixture, viewer: &str, title: &str) -> Option<String>
 async fn catalog_movie_metadata_writes_the_visible_editions_listing_year_between_credits_and_categories() {
     let t = chrono::Utc::now().timestamp() + 86_400;
     let fix = Fixture::with_config(&[(t, t + 3600, "movie/1356670")], |target, items, inputs, channel| {
-        let options = &mut target.options.as_mut().unwrap().epg_output;
-        options.vod_catchup.clear();
-        options.catalog_movie_metadata.insert(channel.id.to_string());
+        configure_metadata_only(target, channel);
         target.output.push(TargetOutput::M3u(M3uTargetOutput::default()));
         channel.programmes[0].title = Some("Broadcast title".into());
         channel.programmes[0].catchup_id = None;

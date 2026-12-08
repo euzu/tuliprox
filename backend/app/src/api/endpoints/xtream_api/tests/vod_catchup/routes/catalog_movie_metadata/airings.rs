@@ -1,4 +1,4 @@
-use super::{add_viewer_without_matching_vod, guide_xml, Fixture, Row};
+use super::{add_viewer_without_matching_vod, guide_xml, movie_properties, Fixture, Row};
 use crate::{
     api::{
         endpoints::xtream_api::tests::{
@@ -9,7 +9,7 @@ use crate::{
     model::{Config, ConfigInput, M3uTargetOutput, TargetOutput},
 };
 use serde::Deserialize;
-use shared::model::{EpgChannel, EpgEpisodeNum, EpgProgramme, InputType, PlaylistItemType, StreamProperties};
+use shared::model::{EpgChannel, EpgEpisodeNum, EpgProgramme, InputType, PlaylistItemType};
 use std::sync::Arc;
 
 const TCM: &str = "tcm-usa.test";
@@ -47,7 +47,7 @@ async fn two_channels(start: i64) -> Fixture {
         movie.input_stream_id = tmdb.to_string().into();
         movie.title = edition.into();
         movie.group = "Movies".into();
-        let Some(StreamProperties::Video(video)) = &mut movie.additional_properties else { panic!("expected a movie") };
+        let video = movie_properties(&mut movie);
         video.tmdb = Some(tmdb);
         video.details.get_or_insert_with(Default::default).o_name = original.map(Into::into);
         items.push(movie);

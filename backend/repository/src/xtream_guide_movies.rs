@@ -123,11 +123,13 @@ impl XtreamGuideMovies {
             if self.metadata_channels.get(&key) == Some(&true) {
                 editorial.extend(channel.programmes.iter().filter_map(MovieLink::from_programme));
             }
-            if let Some(days) = self.replay.days_for_guide_key(&key) {
-                replay.push((key, ReplaySchedule::new(&channel.programmes).candidates(days, now)));
+            let Some(days) = self.replay.days_for_guide_key(&key) else { continue };
+            let candidates = ReplaySchedule::new(&channel.programmes).candidates(days, now);
+            if !candidates.is_empty() {
+                replay.push((key, candidates));
             }
         }
-        if editorial.is_empty() && replay.iter().all(|(_, rows)| rows.is_empty()) {
+        if editorial.is_empty() && replay.is_empty() {
             return;
         }
         let replace_rating = !editorial.is_empty() && app.config.load().replace_xtream_rating();

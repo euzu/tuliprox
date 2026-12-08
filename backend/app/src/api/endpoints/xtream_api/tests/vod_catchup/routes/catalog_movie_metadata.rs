@@ -1,10 +1,10 @@
-use super::{super::playlist_groups, add_second_edition, Fixture, StatusCode};
+use super::{super::playlist_groups, add_second_edition, movie_properties, Fixture, StatusCode};
 use crate::{
-    model::{M3uTargetOutput, TargetOutput},
+    model::{ConfigTarget, M3uTargetOutput, TargetOutput},
     repository::{persist_playlist, TargetPlaylistPersistOptions},
 };
 use serde::Deserialize;
-use shared::model::{EpgCategory, PlaylistGroup, StreamProperties, VideoStreamDetailProperties};
+use shared::model::{EpgCategory, EpgChannel, PlaylistGroup, VideoStreamDetailProperties};
 use std::sync::Arc;
 
 mod airings;
@@ -113,6 +113,12 @@ async fn guide(fix: &Fixture, user: &str, output: &str) -> Guide {
     quick_xml::de::from_str(&guide_xml(fix, user, output).await).unwrap()
 }
 
+fn configure_metadata_only(target: &mut ConfigTarget, channel: &EpgChannel) {
+    let options = &mut target.options.as_mut().unwrap().epg_output;
+    options.vod_catchup.clear();
+    options.catalog_movie_metadata.insert(channel.id.to_string());
+}
+
 async fn republish_catalogue(fix: &Fixture, groups: &mut [PlaylistGroup]) {
     persist_playlist(
         &fix.app.app_config,
@@ -148,9 +154,7 @@ async fn catalog_movie_metadata_presents_the_same_future_airing_to_two_viewers()
     let fix = Fixture::with_config(
         &[(t, t + 7200, "movie/562299"), (t + 7200, t + 7400, "movie/99")],
         |target, items, _, channel| {
-            let options = &mut target.options.as_mut().unwrap().epg_output;
-            options.vod_catchup.clear();
-            options.catalog_movie_metadata.insert(channel.id.to_string());
+            configure_metadata_only(target, channel);
             target.output.push(TargetOutput::M3u(M3uTargetOutput::default()));
             let row = &mut channel.programmes[0];
             row.title = Some("Eva en août".into());
@@ -161,10 +165,7 @@ async fn catalog_movie_metadata_presents_the_same_future_airing_to_two_viewers()
             no_match.is_live = true;
             no_match.catchup_id = Some("opaque:provider-17".into());
             items[1].title = "La virgen de agosto".into();
-            let Some(StreamProperties::Video(video)) = &mut items[1].additional_properties else {
-                panic!("expected a movie")
-            };
-            video.tmdb = Some(562_299);
+            movie_properties(&mut items[1]).tmdb = Some(562_299);
         },
     )
     .await;
@@ -220,9 +221,7 @@ async fn catalog_movie_metadata_selects_one_edition_before_testing_its_title_or_
                 items[1].title = " ".into();
                 items[1].name = "".into();
                 items[1].logo = "https://8.8.8.8/untitled.jpg".into();
-                let Some(StreamProperties::Video(first)) = &mut items[1].additional_properties else {
-                    panic!("expected a movie")
-                };
+                let first = movie_properties(&mut items[1]);
                 first.name = "".into();
                 first.year = Some(1963);
                 first.details = Some(VideoStreamDetailProperties {
@@ -232,10 +231,7 @@ async fn catalog_movie_metadata_selects_one_edition_before_testing_its_title_or_
                 });
                 add_second_edition(&mut items[2], inputs);
                 items[2].title = "Después del funeral".into();
-                let Some(StreamProperties::Video(second)) = &mut items[2].additional_properties else {
-                    panic!("expected a movie")
-                };
-                second.details = Some(VideoStreamDetailProperties {
+                movie_properties(&mut items[2]).details = Some(VideoStreamDetailProperties {
                     o_name: Some("Murder at the Gallop".into()),
                     ..Default::default()
                 });
@@ -287,9 +283,7 @@ async fn catalog_movie_metadata_writes_only_the_selected_editions_synopsis() {
     let fix = Fixture::with_config(
         &[(start.timestamp(), stop.timestamp(), "movie/1356670")],
         |target, [_, first, second], inputs, channel| {
-            let options = &mut target.options.as_mut().unwrap().epg_output;
-            options.vod_catchup.clear();
-            options.catalog_movie_metadata.insert(channel.id.to_string());
+            configure_metadata_only(target, channel);
             let airing = &mut channel.programmes[0];
             airing.title = Some("Schedule title".into());
             airing.desc = Some(GUIDE_DESC.into());
@@ -298,10 +292,8 @@ async fn catalog_movie_metadata_writes_only_the_selected_editions_synopsis() {
             first.title = "First edition".into();
             add_second_edition(second, inputs);
             second.title = "Second edition".into();
-            let Some(StreamProperties::Video(video)) = &mut second.additional_properties else {
-                panic!("expected a movie")
-            };
-            video.details = Some(VideoStreamDetailProperties { plot: Some(SECOND_PLOT.into()), ..Default::default() });
+            movie_properties(second).details =
+                Some(VideoStreamDetailProperties { plot: Some(SECOND_PLOT.into()), ..Default::default() });
         },
     )
     .await;
@@ -333,9 +325,7 @@ async fn catalog_movie_metadata_writes_directors_before_cast_in_the_selected_edi
     let fix = Fixture::with_config(
         &[(start.timestamp(), stop.timestamp(), "movie/1356670")],
         |target, [_, first, second], inputs, channel| {
-            let options = &mut target.options.as_mut().unwrap().epg_output;
-            options.vod_catchup.clear();
-            options.catalog_movie_metadata.insert(channel.id.to_string());
+            configure_metadata_only(target, channel);
             let airing = &mut channel.programmes[0];
             airing.title = Some("Schedule title".into());
             airing.desc = Some("Broadcast synopsis".into());
@@ -347,10 +337,7 @@ async fn catalog_movie_metadata_writes_directors_before_cast_in_the_selected_edi
                 (second, "Second edition", "  Ana Ruiz, , Inés Martín  ", "Luz Díaz", Some("Second synopsis")),
             ] {
                 item.title = title.into();
-                let Some(StreamProperties::Video(video)) = &mut item.additional_properties else {
-                    panic!("expected a movie")
-                };
-                video.details = Some(VideoStreamDetailProperties {
+                movie_properties(item).details = Some(VideoStreamDetailProperties {
                     director: Some(directors.into()),
                     cast: Some(cast.into()),
                     plot: plot.map(Into::into),
@@ -402,9 +389,7 @@ async fn catalog_movie_metadata_writes_directors_before_cast_in_the_selected_edi
 async fn catalog_movie_metadata_uses_only_the_selected_editions_cast_without_requiring_a_director() {
     let t = chrono::Utc::now().timestamp() + 86_400;
     let fix = Fixture::with_config(&[(t, t + 3600, "movie/1356670")], |target, [_, first, second], inputs, channel| {
-        let options = &mut target.options.as_mut().unwrap().epg_output;
-        options.vod_catchup.clear();
-        options.catalog_movie_metadata.insert(channel.id.to_string());
+        configure_metadata_only(target, channel);
         channel.programmes[0].title = Some("Schedule title".into());
         add_second_edition(second, inputs);
         for (item, title, director, cast) in [
@@ -412,10 +397,7 @@ async fn catalog_movie_metadata_uses_only_the_selected_editions_cast_without_req
             (second, "Second edition", None, Some("  Luz & Mar (Jr.), , \u{1}, Inés Martín  ")),
         ] {
             item.title = title.into();
-            let Some(StreamProperties::Video(video)) = &mut item.additional_properties else {
-                panic!("expected a movie")
-            };
-            video.details = Some(VideoStreamDetailProperties {
+            movie_properties(item).details = Some(VideoStreamDetailProperties {
                 director: director.map(Into::into),
                 cast: cast.map(Into::into),
                 // A cast override can clear or replace `cast` without changing the provider's `actors`.

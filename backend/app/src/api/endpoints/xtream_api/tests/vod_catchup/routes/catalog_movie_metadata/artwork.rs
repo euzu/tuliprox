@@ -1,6 +1,6 @@
 use super::{
-    add_second_edition, add_viewer_with_vod_bouquet, add_viewer_without_matching_vod, guide, guide_xml, Fixture, Guide,
-    Row, StatusCode,
+    add_second_edition, add_viewer_with_vod_bouquet, add_viewer_without_matching_vod, configure_metadata_only, guide,
+    guide_xml, movie_properties, Fixture, Guide, Row, StatusCode,
 };
 use crate::model::{ConfigTarget, M3uTargetOutput, MediaServerInputConfig, ReverseProxyConfig, TargetOutput};
 use axum::{
@@ -9,7 +9,7 @@ use axum::{
     Router,
 };
 use shared::model::{
-    EpgChannel, InputType, MediaServerInputConfigDto, PlaylistItemType, ReverseProxyConfigDto, StreamProperties,
+    EpgChannel, InputType, MediaServerInputConfigDto, PlaylistItemType, ReverseProxyConfigDto,
     VideoStreamDetailProperties,
 };
 use std::sync::{mpsc, Arc};
@@ -18,9 +18,7 @@ const BROADCAST: &str = "https://1.1.1.1/broadcast.jpg";
 const POSTER: &str = "https://8.8.8.8/edition.jpg?cover_key=fixture-only&size=big";
 
 fn broadcast(target: &mut ConfigTarget, channel: &mut EpgChannel) {
-    let options = &mut target.options.as_mut().unwrap().epg_output;
-    options.vod_catchup.clear();
-    options.catalog_movie_metadata.insert(channel.id.to_string());
+    configure_metadata_only(target, channel);
     channel.programmes[0].title = Some("Broadcast title".into());
     channel.programmes[0].icon = Some(BROADCAST.into());
 }
@@ -136,10 +134,7 @@ async fn catalog_movie_metadata_lists_only_backdrops_stored_on_the_visible_editi
         first.logo = POSTER.into(); // No details: the Xtream info document would repeat the poster as a backdrop.
         add_second_edition(second, inputs);
         second.title = "Backdrops only".into();
-        let Some(StreamProperties::Video(video)) = &mut second.additional_properties else {
-            panic!("expected a movie")
-        };
-        video.details = Some(VideoStreamDetailProperties {
+        movie_properties(second).details = Some(VideoStreamDetailProperties {
             backdrop_path: Some([FIRST, " ", "http://127.0.0.1/blocked.jpg", FIRST, SECOND].map(Into::into).to_vec()),
             ..Default::default()
         });
@@ -211,8 +206,7 @@ async fn catalog_movie_metadata_plex_artwork_uses_the_published_resource_slot_on
         first.url = "media-server://plex/guide-server/751?part_key=%2Flibrary%2Fparts%2F1%2Fmovie.mp4".into();
         first.logo_small =
             "media-server://image/plex/strong/guide-server/751?image_path=%2Flibrary%2Fmetadata%2F751%2Fthumb".into();
-        let Some(StreamProperties::Video(video)) = &mut first.additional_properties else { panic!("expected a movie") };
-        video.details = Some(VideoStreamDetailProperties {
+        movie_properties(first).details = Some(VideoStreamDetailProperties {
             backdrop_path: Some(vec![
                 "".into(),
                 "media-server://image/plex/strong/guide-server/751?image_path=%2Flibrary%2Fmetadata%2F751%2Fart".into(),

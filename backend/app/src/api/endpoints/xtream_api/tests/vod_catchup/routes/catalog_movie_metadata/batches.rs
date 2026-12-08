@@ -1,4 +1,4 @@
-use super::{add_viewer_with_vod_bouquet, guide, Fixture};
+use super::{add_viewer_with_vod_bouquet, configure_metadata_only, guide, Fixture};
 use crate::repository::VideoBatchBackend;
 
 async fn publish(memory: bool, [first, repeat, other]: [&str; 3]) -> Fixture {
@@ -7,9 +7,7 @@ async fn publish(memory: bool, [first, repeat, other]: [&str; 3]) -> Fixture {
         &[(t, t + 1800, first), (t + 3600, t + 5400, repeat), (t + 7200, t + 9000, other)],
         |target, [_, a, b], _, channel| {
             target.use_memory_cache = memory;
-            let options = &mut target.options.as_mut().unwrap().epg_output;
-            options.vod_catchup.clear();
-            options.catalog_movie_metadata.insert(channel.id.to_string());
+            configure_metadata_only(target, channel);
             a.title = "Edition A".into();
             b.title = "Edition B".into();
             for (row, title) in channel.programmes.iter_mut().zip(["Schedule A", "Schedule A", "Schedule B"]) {

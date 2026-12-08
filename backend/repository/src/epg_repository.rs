@@ -553,6 +553,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn catalog_movie_metadata_does_not_open_retained_video_without_a_configured_channel_in_the_guide() {
+        let mut target = target_with_m3u_and_xtream();
+        target.options.get_or_insert_with(Default::default).epg_output.catalog_movie_metadata.insert("cinema".into());
+        let guide = epg_with_channels(&["news"]);
+        let dir = TempDir::new().unwrap();
+        let video = dir.path().join("video.db");
+        std::fs::write(&video, b"not a database").unwrap();
+
+        let projected =
+            project_guide_for_output(&guide, &target, TargetType::Xtream, &[], Some((&FileLockManager::new(), video)))
+                .await
+                .expect("an unrelated channel must not depend on the retained catalogue");
+        assert!(Arc::ptr_eq(&projected.children[0], &guide.children[0]));
+    }
+
+    #[tokio::test]
     async fn catalog_movie_metadata_does_not_link_a_movie_from_a_lower_priority_sibling() {
         use shared::model::EpgEpisodeNum;
         let mut target = target_with_m3u_and_xtream();

@@ -1,14 +1,12 @@
 use super::{
-    add_second_edition, add_viewer_with_vod_bouquet, add_viewer_without_matching_vod, guide, playlist_groups,
-    republish_catalogue, Fixture,
+    add_second_edition, add_viewer_with_vod_bouquet, add_viewer_without_matching_vod, configure_metadata_only, guide,
+    movie_properties, playlist_groups, republish_catalogue, Fixture,
 };
 use crate::model::{overrides::apply_override, ConfigTarget, M3uTargetOutput, TargetOutput};
-use shared::model::{EpgCategory, EpgChannel, FieldDelta, ItemOverride, StreamProperties, VideoStreamDetailProperties};
+use shared::model::{EpgCategory, EpgChannel, FieldDelta, ItemOverride, VideoStreamDetailProperties};
 
 fn documentary_listing(target: &mut ConfigTarget, channel: &mut EpgChannel) {
-    let options = &mut target.options.as_mut().unwrap().epg_output;
-    options.vod_catchup.clear();
-    options.catalog_movie_metadata.insert(channel.id.to_string());
+    configure_metadata_only(target, channel);
     let row = &mut channel.programmes[0];
     row.title = Some("Schedule title".into());
     row.categories.push(EpgCategory { value: "Documental".into(), lang: Some("es".into()) });
@@ -25,10 +23,8 @@ async fn catalog_movie_metadata_orders_categories_from_only_the_viewers_edition(
             (first, "Drama"),
             (second, " Cine & ensayo, documental, , \u{1}, Historia, FILM, Documentary, CINE & ENSAYO "),
         ] {
-            let Some(StreamProperties::Video(video)) = &mut edition.additional_properties else {
-                panic!("expected a movie")
-            };
-            video.details = Some(VideoStreamDetailProperties { genre: Some(genres.into()), ..Default::default() });
+            movie_properties(edition).details =
+                Some(VideoStreamDetailProperties { genre: Some(genres.into()), ..Default::default() });
         }
     })
     .await;

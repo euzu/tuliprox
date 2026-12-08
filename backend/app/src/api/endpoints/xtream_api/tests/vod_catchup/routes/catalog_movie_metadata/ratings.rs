@@ -1,6 +1,6 @@
 use super::{
-    add_second_edition, add_viewer_with_vod_bouquet, add_viewer_without_matching_vod, guide, guide_xml,
-    playlist_groups, republish_catalogue, Fixture, Guide, StatusCode,
+    add_second_edition, add_viewer_with_vod_bouquet, add_viewer_without_matching_vod, configure_metadata_only, guide,
+    guide_xml, movie_properties, playlist_groups, republish_catalogue, Fixture, Guide, StatusCode,
 };
 use crate::model::{M3uTargetOutput, TargetOutput};
 use shared::model::{StreamProperties, VideoStreamDetailProperties};
@@ -10,9 +10,7 @@ use std::sync::Arc;
 async fn catalog_movie_metadata_star_rating_follows_the_visible_vod_listing_without_republishing() {
     let t = chrono::Utc::now().timestamp() + 86_400;
     let fix = Fixture::with_config(&[(t, t + 3600, "movie/1356670")], |target, [_, first, second], inputs, channel| {
-        let options = &mut target.options.as_mut().unwrap().epg_output;
-        options.vod_catchup.clear();
-        options.catalog_movie_metadata.insert(channel.id.to_string());
+        configure_metadata_only(target, channel);
         target.output.push(TargetOutput::M3u(M3uTargetOutput::default()));
         let row = &mut channel.programmes[0];
         row.title = Some("Broadcast title".into());
@@ -21,15 +19,13 @@ async fn catalog_movie_metadata_star_rating_follows_the_visible_vod_listing_with
 
         first.title = "Rated edition".into();
         first.logo = "/api/v1/library/thumbnail/rated".into();
-        let Some(StreamProperties::Video(rated)) = &mut first.additional_properties else { panic!("expected a movie") };
+        let rated = movie_properties(first);
         rated.rating = Some(7.6);
         rated.rating_5based = Some(2.0); // A second scale is not a second review.
         rated.effective_rating = Some(8.2);
         add_second_edition(second, inputs);
         second.title = "Unrated edition".into();
-        let Some(StreamProperties::Video(unrated)) = &mut second.additional_properties else {
-            panic!("expected a movie")
-        };
+        let unrated = movie_properties(second);
         unrated.imdb_rating = Some(9.1); // Raw enrichment is not the published score.
         unrated.tmdb_rating = Some(8.8);
     })
@@ -77,9 +73,7 @@ async fn catalog_movie_metadata_star_rating_keeps_a_real_five_point_scale_and_sk
             target.options.as_mut().unwrap().epg_output.catalog_movie_metadata.insert(channel.id.to_string());
             for (item, title, ten, five) in [(first, "Five stars", 0.0, 3.75), (second, "Out of range", 11.0, 5.5)] {
                 item.title = title.into();
-                let Some(StreamProperties::Video(video)) = &mut item.additional_properties else {
-                    panic!("expected a movie")
-                };
+                let video = movie_properties(item);
                 video.rating = Some(ten);
                 video.rating_5based = Some(five);
             }
@@ -98,27 +92,20 @@ async fn catalog_movie_metadata_star_rating_keeps_a_real_five_point_scale_and_sk
 async fn catalog_movie_metadata_content_rating_uses_only_the_visible_editions_label() {
     let t = chrono::Utc::now().timestamp() + 86_400;
     let fix = Fixture::with_config(&[(t, t + 3600, "movie/1356670")], |target, [_, first, second], inputs, channel| {
-        let options = &mut target.options.as_mut().unwrap().epg_output;
-        options.vod_catchup.clear();
-        options.catalog_movie_metadata.insert(channel.id.to_string());
+        configure_metadata_only(target, channel);
         target.output.push(TargetOutput::M3u(M3uTargetOutput::default()));
         channel.programmes[0].title = Some("Broadcast title".into());
         channel.programmes[0].catchup_id = None;
 
         first.title = "Classified edition".into();
-        let Some(StreamProperties::Video(classified)) = &mut first.additional_properties else {
-            panic!("expected a movie")
-        };
-        classified.details = Some(VideoStreamDetailProperties {
+        movie_properties(first).details = Some(VideoStreamDetailProperties {
             mpaa_rating: Some("PG-13".into()),
             age: Some("13".into()),
             ..Default::default()
         });
         add_second_edition(second, inputs);
         second.title = "Scored edition".into();
-        let Some(StreamProperties::Video(scored)) = &mut second.additional_properties else {
-            panic!("expected a movie")
-        };
+        let scored = movie_properties(second);
         scored.rating = Some(7.6);
         scored.is_adult = 1;
         scored.details = Some(VideoStreamDetailProperties {
@@ -159,9 +146,7 @@ async fn catalog_movie_metadata_content_rating_clears_on_catalogue_publication_a
         items[1].title = "First edition".into();
         add_second_edition(&mut items[2], inputs);
         for (item, label) in items[1..].iter_mut().zip([LABEL, "R"]) {
-            let Some(StreamProperties::Video(video)) = &mut item.additional_properties else {
-                panic!("expected a movie")
-            };
+            let video = movie_properties(item);
             video.rating = Some(8.2);
             video.details.get_or_insert_with(Default::default).mpaa_rating = Some(label.into());
         }
