@@ -1,8 +1,8 @@
 use super::{
     checked_page_usage, encode_inline_leaf_cell, encode_internal_cell, encode_overflow_leaf_cell, encode_overflow_page,
     encode_value, invalid_data, invalid_input, invalidate_sorted_index, stored_value_checksum, BPlusTreeQuery,
-    InternalCellRef, InternalPreamble, LeafCellRef, LeafValueRef, PageHeader, PageType, PublishDatabaseError, Slot,
-    SlottedPage, VerificationReport, VerifyLeaf, VerifyValue, MAX_CELL_FOOTPRINT, MAX_INLINE_STORED_VALUE,
+    InternalCellRef, InternalPreamble, LeafCellRef, LeafValueRef, Locator, PageHeader, PageType, PublishDatabaseError,
+    Slot, SlottedPage, VerificationReport, VerifyLeaf, VerifyValue, MAX_CELL_FOOTPRINT, MAX_INLINE_STORED_VALUE,
     OVERFLOW_PAYLOAD_LEN, PAGE_HEADER_LEN, PAGE_SIZE, PAGE_SIZE_U64, SLOT_LEN,
 };
 use crate::{
@@ -11,11 +11,64 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, HashSet},
+    borrow::Borrow,
+    collections::HashSet,
     fs::File,
     io,
     path::{Path, PathBuf},
 };
+
+pub(super) trait LeafIndexCollector<K, V> {
+    type SortKey;
+
+    fn extract_sort_key(&self, value: &V) -> Self::SortKey;
+    fn record(&mut self, sort_key: Self::SortKey, key: &K, locator: Locator) -> io::Result<()>;
+}
+
+pub(super) struct NoLeafIndex;
+
+impl<K, V> LeafIndexCollector<K, V> for NoLeafIndex {
+    type SortKey = ();
+
+    #[inline]
+    fn extract_sort_key(&self, _value: &V) {}
+
+    #[inline]
+    fn record(&mut self, (): (), _key: &K, _locator: Locator) -> io::Result<()> { Ok(()) }
+}
+
+pub(super) struct SortedLeafIndexCollector<SortKey, K, F> {
+    extractor: F,
+    entries: Vec<(SortKey, K, Locator)>,
+}
+
+impl<SortKey, K, F> SortedLeafIndexCollector<SortKey, K, F> {
+    pub(super) fn new(extractor: F, capacity_hint: usize) -> Self {
+        let mut entries = Vec::new();
+        let _ = entries.try_reserve(capacity_hint);
+        Self { extractor, entries }
+    }
+
+    pub(super) fn into_entries(self) -> Vec<(SortKey, K, Locator)> { self.entries }
+}
+
+impl<SortKey, K, V, F> LeafIndexCollector<K, V> for SortedLeafIndexCollector<SortKey, K, F>
+where
+    K: Clone,
+    F: Fn(&V) -> SortKey,
+{
+    type SortKey = SortKey;
+
+    #[inline]
+    fn extract_sort_key(&self, value: &V) -> Self::SortKey { (self.extractor)(value) }
+
+    #[inline]
+    fn record(&mut self, sort_key: Self::SortKey, key: &K, locator: Locator) -> io::Result<()> {
+        self.entries.try_reserve(1).map_err(|err| io::Error::new(io::ErrorKind::OutOfMemory, err))?;
+        self.entries.push((sort_key, key.clone(), locator));
+        Ok(())
+    }
+}
 
 #[derive(Clone)]
 struct NodeInfo {
@@ -134,22 +187,35 @@ fn finish_leaf(sink: &PageSink, page_id: u64, left: u64, right: u64, cells: &[Ve
     sink.write(page_id, &page)
 }
 
-fn build_leaf_level<K, V>(entries: &BTreeMap<K, V>, sink: &mut PageSink) -> io::Result<Vec<NodeInfo>>
+fn build_leaf_level<K, V, KB, VB, I, C>(entries: I, sink: &mut PageSink, collector: &mut C) -> io::Result<Vec<NodeInfo>>
 where
     K: Ord + Serialize,
     V: Serialize,
+    KB: Borrow<K>,
+    VB: Borrow<V>,
+    I: IntoIterator<Item = (KB, VB)>,
+    C: LeafIndexCollector<K, V>,
 {
     let mut leaf_id = sink.allocate()?;
     let mut left_leaf = 0;
     let mut cells = Vec::<Vec<u8>>::new();
     let mut leaves = Vec::<NodeInfo>::new();
     let mut leaf_minimum = None;
+    let mut previous_key: Option<KB> = None;
     let mut compression_scratch = Vec::new();
     let mut cell = Vec::new();
 
     for (key, value) in entries {
-        let key_bytes = binary_serialize(key)?;
-        let raw_value = binary_serialize(value)?;
+        let key_ref = key.borrow();
+        if let Some(previous) = &previous_key {
+            if previous.borrow() >= key_ref {
+                return Err(invalid_input("bulk store keys must be strictly ascending"));
+            }
+        }
+        let value_ref = value.borrow();
+        let sort_key = collector.extract_sort_key(value_ref);
+        let key_bytes = binary_serialize(key_ref)?;
+        let raw_value = binary_serialize(value_ref)?;
         let logical_len = u32::try_from(raw_value.len()).map_err(|_| invalid_input("serialized value exceeds u32"))?;
         let stored = encode_value(&raw_value, &mut compression_scratch)?;
         let stored_bytes = stored.as_slice();
@@ -191,11 +257,14 @@ where
             leaf_id = next_leaf;
             cells.clear();
         }
+        let slot_index = u16::try_from(cells.len()).map_err(|_| invalid_input("leaf slot index exceeds u16"))?;
+        collector.record(sort_key, key_ref, Locator::for_key(leaf_id, slot_index, &key_bytes)?)?;
         if cells.is_empty() {
             leaf_minimum = Some(key_bytes);
         }
         cells.try_reserve(1).map_err(|err| io::Error::new(io::ErrorKind::OutOfMemory, err))?;
         cells.push(std::mem::take(&mut cell));
+        previous_key = Some(key);
     }
 
     finish_leaf(sink, leaf_id, left_leaf, 0, &cells)?;
@@ -270,19 +339,20 @@ fn build_parent_level(level: &[NodeInfo], sink: &mut PageSink) -> io::Result<Vec
 
 /// Streams the whole tree into `sink` and returns the root page id. Page 0 is reserved
 /// for the database header, which the caller writes last once `sink.next_page_id` is final.
-pub(super) fn build_pages<K, V>(entries: &BTreeMap<K, V>, sink: &mut PageSink) -> io::Result<u64>
+pub(super) fn build_pages<K, V, KB, VB, I, C>(entries: I, sink: &mut PageSink, collector: &mut C) -> io::Result<u64>
 where
     K: Ord + Serialize,
     V: Serialize,
+    KB: Borrow<K>,
+    VB: Borrow<V>,
+    I: IntoIterator<Item = (KB, VB)>,
+    C: LeafIndexCollector<K, V>,
 {
     let header_page_id = sink.allocate()?;
     if header_page_id != 0 {
         return Err(invalid_input("database header must be the first allocated page"));
     }
-    let mut level = build_leaf_level(entries, sink)?;
-    if entries.is_empty() {
-        return Ok(level.first().ok_or_else(|| invalid_input("tree has no root page"))?.page_id);
-    }
+    let mut level = build_leaf_level(entries, sink, collector)?;
     while level.len() > 1 {
         level = build_parent_level(&level, sink)?;
     }

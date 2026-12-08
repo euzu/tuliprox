@@ -368,7 +368,7 @@ impl TargetReplacement {
                 TargetOutput::M3u(m3u_output) => {
                     let (m3u, files) =
                         stage_m3u_playlist(app, target, m3u_output, target_path, playlist, self.token).await?;
-                    staged.m3u = target.use_memory_cache.then_some(m3u);
+                    staged.m3u = m3u;
                     self.files.extend(files);
                     staged.lock_paths.push(m3u_get_file_path_for_db(target_path));
                     let epg_path = m3u_get_epg_file_path_for_target(target_path);

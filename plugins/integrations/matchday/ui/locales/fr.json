@@ -35,7 +35,7 @@
   "channels.refresh": "Actualiser",
   "channels.loading": "Chargement des plans de chaînes…",
   "channels.error": "Impossible de charger les plans de chaînes : {error}",
-  "channels.empty": "Aucun plan de chaîne géré n'est encore enregistré. Liez matchday dans managed_channels d'une cible ou d'une entrée et actualisez la playlist.",
+  "channels.empty": "Aucun plan de chaîne géré n'est encore enregistré. Dans Sources, ouvrez l'entrée ou la cible, ajoutez matchday sous Chaînes gérées, enregistrez et actualisez la playlist.",
   "channels.truncated": "La liste des chaînes a été tronquée ; toutes les chaînes ne sont pas listées.",
   "channels.updated": "Plan mis à jour {time}",
   "channels.empty_binding": "Cette liaison n'a aucune chaîne planifiée.",

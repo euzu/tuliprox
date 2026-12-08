@@ -1,6 +1,6 @@
 use super::playlist_mem_cache::PlaylistStorageState;
 use crate::{
-    bplustree::{BPlusTree, BPlusTreeQuery},
+    bplustree::{BPlusTree, BPlusTreeMetadata, BPlusTreeQuery},
     error_macros::{await_playlist_write, cant_read_result, cant_write_result},
     m3u_playlist_iterator::M3uPlaylistM3uTextIterator,
     playlist_backend::{ensure_storage_path, iter_raw_playlist, M3u, PlaylistBackend},
@@ -433,14 +433,24 @@ fn m3u_items(playlist: &[PlaylistGroup]) -> Vec<M3uPlaylistItem> {
         .collect()
 }
 
-fn store_m3u_tree(path: &Path, items: Vec<M3uPlaylistItem>) -> Result<crate::PlaylistM3uStorage, TuliproxError> {
-    let mut tree = BPlusTree::new();
-    for item in items {
-        tree.insert(item.virtual_id.get(), item);
-    }
-    tree.store_with_index(path, |item| item.source_ordinal)
-        .map_err(|err| cant_write_result!(RepositoryM3u, "m3u", path, err))?;
-    Ok(tree)
+fn store_m3u_tree(path: &Path, mut items: Vec<M3uPlaylistItem>) -> Result<(), TuliproxError> {
+    items.sort_by_key(|item| item.virtual_id.get());
+    items.dedup_by(|next, kept| {
+        if next.virtual_id.get() == kept.virtual_id.get() {
+            std::mem::swap(kept, next);
+            true
+        } else {
+            false
+        }
+    });
+    BPlusTree::store_sorted_with_index(
+        path,
+        BPlusTreeMetadata::Empty,
+        items.into_iter().map(|item| (item.virtual_id.get(), item)),
+        |item| item.source_ordinal,
+    )
+    .map_err(|err| cant_write_result!(RepositoryM3u, "m3u", path, err))?;
+    Ok(())
 }
 
 async fn persist_m3u_playlist_as_text(
@@ -525,7 +535,7 @@ pub(crate) async fn m3u_write_playlist_tracked(
         persist_m3u_playlist_as_text(&cfg, &target, &target_output, &m3u_path_clone, &m3u_playlist).await?;
         task::spawn_blocking(move || {
             let _guards = guards;
-            store_m3u_tree(&m3u_path_clone, m3u_playlist).map(|_| ())
+            store_m3u_tree(&m3u_path_clone, m3u_playlist)
         })
         .await
         .map_err(|err| TuliproxError::RepositoryM3u(format!("Failed to join M3U database writer: {err}")))?
@@ -614,7 +624,7 @@ pub(crate) async fn stage_m3u_playlist(
     target_path: &Path,
     playlist: &[PlaylistGroup],
     token: uuid::fmt::Simple,
-) -> Result<(crate::PlaylistM3uStorage, Vec<TargetFileReplacement>), TuliproxError> {
+) -> Result<(Option<crate::PlaylistM3uStorage>, Vec<TargetFileReplacement>), TuliproxError> {
     let config = app.config.load_full();
     ensure_m3u_storage_path(&config, &target.name).await?;
     let database = m3u_get_file_path_for_db(target_path);
@@ -635,6 +645,7 @@ pub(crate) async fn stage_m3u_playlist(
         None
     };
     let target_options = target.options.clone();
+    let use_memory_cache = target.use_memory_cache;
     let items = m3u_items(playlist);
     // Let an in-flight text or database write finish before its file owners can drop.
     tokio::spawn(async move {
@@ -652,9 +663,22 @@ pub(crate) async fn stage_m3u_playlist(
                 .await?,
             );
         }
-        crate::xtream_repository::target_publish::write_target_staging(files, move || store_m3u_tree(&staging, items))
-            .await
-            .map(|(files, tree)| (tree, files))
+        crate::xtream_repository::target_publish::write_target_staging(files, move || {
+            if use_memory_cache {
+                // The memory cache keeps the tree anyway, so build it once and store it.
+                let mut tree = BPlusTree::new();
+                for item in items {
+                    tree.insert(item.virtual_id.get(), item);
+                }
+                tree.store_with_index(&staging, |item| item.source_ordinal)
+                    .map_err(|err| cant_write_result!(RepositoryM3u, "m3u", &staging, err))?;
+                Ok(Some(tree))
+            } else {
+                store_m3u_tree(&staging, items).map(|()| None)
+            }
+        })
+        .await
+        .map(|(files, tree)| (tree, files))
     })
     .await
     .map_err(|error| TuliproxError::RepositoryM3u(format!("Failed to join M3U staging: {error}")))?
@@ -1136,5 +1160,64 @@ mod tests {
         .expect("alias URL lookup should succeed");
 
         assert_eq!(resolved.as_deref(), Some("http://stream.example:4000/323/mono.m3u8?token=backup-stream-token"));
+    }
+
+    #[test]
+    fn store_m3u_tree_keeps_last_item_for_duplicate_virtual_id() {
+        let temp = tempfile::tempdir().expect("temp dir should be created");
+        let db_path = temp.path().join("m3u.db");
+        let make_item = |virtual_id: u32, name: &str, ordinal: u32| {
+            let mut item = shared::model::M3uPlaylistItem::from(&PlaylistItem {
+                header: PlaylistItemHeader {
+                    id: name.intern(),
+                    name: name.intern(),
+                    group: "Live".intern(),
+                    item_type: PlaylistItemType::Live,
+                    xtream_cluster: XtreamCluster::Live,
+                    source_ordinal: ordinal,
+                    ..PlaylistItemHeader::default()
+                },
+            });
+            item.virtual_id = shared::model::VirtualId::new(virtual_id);
+            item
+        };
+
+        super::store_m3u_tree(
+            &db_path,
+            vec![
+                make_item(20, "first-20", 3),
+                make_item(10, "only-10", 1),
+                make_item(20, "middle-20", 2),
+                make_item(20, "last-20", 0),
+            ],
+        )
+        .expect("store_m3u_tree should succeed");
+
+        let mut query =
+            BPlusTreeQuery::<u32, shared::model::M3uPlaylistItem>::try_new(&db_path).expect("stored db should open");
+        let by_key: Vec<(u32, String)> = query
+            .iter()
+            .map(|entry| {
+                let (key, item) = entry.expect("entry should decode");
+                (key, item.name.to_string())
+            })
+            .collect();
+        assert_eq!(by_key, vec![(10, "only-10".to_string()), (20, "last-20".to_string())]);
+
+        let index_path = crate::get_file_path_for_db_index(&db_path);
+        let sorted_query = BPlusTreeQuery::<u32, shared::model::M3uPlaylistItem>::try_new(&db_path)
+            .expect("stored db should open for sorted index");
+        let by_ordinal: Vec<(u32, String)> = crate::bplustree::SortedIndexIterator::<
+            u32,
+            shared::model::M3uPlaylistItem,
+            u32,
+        >::open(sorted_query, &index_path)
+        .expect("sorted index should open")
+        .map(|entry| {
+            let (key, item) = entry.expect("sorted entry should decode");
+            (key, item.name.to_string())
+        })
+        .collect();
+        assert_eq!(by_ordinal, vec![(20, "last-20".to_string()), (10, "only-10".to_string())]);
     }
 }
