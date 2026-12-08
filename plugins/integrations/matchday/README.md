@@ -105,7 +105,8 @@ default) or become a failover group member (`failover`).
    matches events, but its channels reach no playlist. In the web UI open
    **Sources**, edit the input or target and add matchday under
    **Managed channels**; in `source.yml` use the `managed_channels` key shown
-   below. Input binding adds the channels before target processing, so every
+   below. The editor offers matchday only after the plugin is approved and
+   enabled (step 5), so do that first when you bind it in the web UI. Input binding adds the channels before target processing, so every
    target using the input sees them; target binding adds them only to that
    target.
 
