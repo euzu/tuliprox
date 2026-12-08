@@ -94,15 +94,27 @@ async fn publish_with(
     }
     configure(&mut target, &mut items, &mut inputs, &mut ch);
     let target = Arc::new(target);
-    let vid = publish_lineup(&app, &target, inputs, items, vec![Arc::new(ch)]).await;
+    let vid = publish_lineup(&app, &target, inputs, &items, vec![Arc::new(ch)]).await;
     (app, target, vid)
+}
+
+fn playlist_groups(items: &[XtreamPlaylistItem]) -> Vec<PlaylistGroup> {
+    items
+        .iter()
+        .map(|item| PlaylistGroup {
+            id: 1,
+            title: item.group.clone(),
+            xtream_cluster: item.xtream_cluster,
+            channels: vec![PlaylistItem::from(item)],
+        })
+        .collect()
 }
 
 async fn publish_lineup(
     app: &AppState,
     target: &Arc<ConfigTarget>,
     inputs: Vec<ConfigInput>,
-    items: impl IntoIterator<Item = XtreamPlaylistItem>,
+    items: &[XtreamPlaylistItem],
     channels: Vec<Arc<EpgChannel>>,
 ) -> String {
     app.app_config.sources.store(Arc::new(SourcesConfig {
@@ -113,15 +125,7 @@ async fn publish_lineup(
         inputs: inputs.into_iter().map(Arc::new).collect(),
         ..Default::default()
     }));
-    let mut groups: Vec<_> = items
-        .into_iter()
-        .map(|item| PlaylistGroup {
-            id: 1,
-            title: item.group.clone(),
-            xtream_cluster: item.xtream_cluster,
-            channels: vec![PlaylistItem::from(&item)],
-        })
-        .collect();
+    let mut groups = playlist_groups(items);
     crate::processing::processor::process_favourites(&mut groups, target.favourites.as_deref());
     let movie_channels = target.movie_guide_channels();
     let keep_output_rows = |id: &str| movie_channels.as_ref().is_some_and(|c| c.archive_for_guide_id(id).is_some());

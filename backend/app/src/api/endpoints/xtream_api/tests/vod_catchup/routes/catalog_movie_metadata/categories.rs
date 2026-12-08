@@ -1,12 +1,9 @@
-use super::{add_second_edition, add_viewer_with_vod_bouquet, add_viewer_without_matching_vod, guide, Fixture};
-use crate::{
-    model::{overrides::apply_override, ConfigTarget, M3uTargetOutput, TargetOutput},
-    repository::{persist_playlist, TargetPlaylistPersistOptions},
+use super::{
+    add_second_edition, add_viewer_with_vod_bouquet, add_viewer_without_matching_vod, guide, playlist_groups,
+    republish_catalogue, Fixture,
 };
-use shared::model::{
-    EpgCategory, EpgChannel, FieldDelta, ItemOverride, PlaylistGroup, PlaylistItem, StreamProperties,
-    VideoStreamDetailProperties,
-};
+use crate::model::{overrides::apply_override, ConfigTarget, M3uTargetOutput, TargetOutput};
+use shared::model::{EpgCategory, EpgChannel, FieldDelta, ItemOverride, StreamProperties, VideoStreamDetailProperties};
 
 fn documentary_listing(target: &mut ConfigTarget, channel: &mut EpgChannel) {
     let options = &mut target.options.as_mut().unwrap().epg_output;
@@ -57,12 +54,7 @@ async fn catalog_movie_metadata_follows_genre_overrides_without_republishing_the
     let mut groups = Vec::new();
     let fix = Fixture::with_config(&[(t, t + 3600, "movie/1356670")], |target, items, _, channel| {
         documentary_listing(target, channel);
-        groups.extend(items.iter().map(|item| PlaylistGroup {
-            id: 1,
-            title: item.group.clone(),
-            xtream_cluster: item.xtream_cluster,
-            channels: vec![PlaylistItem::from(item)],
-        }));
+        groups = playlist_groups(items);
     })
     .await;
 
@@ -75,16 +67,7 @@ async fn catalog_movie_metadata_follows_genre_overrides_without_republishing_the
         (FieldDelta::Clear, &[("Film", None)][..]),
     ] {
         apply_override(&mut groups[1].channels[0].header, &ItemOverride { genre, ..Default::default() });
-        persist_playlist(
-            &fix.app.app_config,
-            &mut groups,
-            None,
-            &fix.target,
-            Some(&fix.app.playlists),
-            TargetPlaylistPersistOptions::default(),
-        )
-        .await
-        .unwrap();
+        republish_catalogue(&fix, &mut groups).await;
         let updated = guide(&fix, "alice", "xtream").await;
         let [row] = updated.programme.as_slice() else { panic!("expected the same airing after the catalogue update") };
         assert_eq!((&row.channel, &row.start, &row.stop), (&airing.channel, &airing.start, &airing.stop));

@@ -43,13 +43,12 @@ impl MovieCategories {
     fn from_published_genre(value: Option<&str>) -> Self {
         let mut categories = Self::default();
         let mut seen = HashSet::new();
-        for genre in sanitize_xmltv_text(value.unwrap_or_default()).split(',').map(str::trim).filter(|g| !g.is_empty())
-        {
+        for genre in catalogue_list(value) {
             let key = genre.to_lowercase();
             if matches!(key.as_str(), "documental" | "documentary") {
                 categories.documentary = true;
             } else if key != "film" && seen.insert(key) {
-                categories.other_genres.push(genre.to_owned());
+                categories.other_genres.push(genre);
             }
         }
         categories
@@ -64,46 +63,47 @@ impl MovieCategories {
     }
 }
 
-fn credit_names(value: Option<&str>) -> Vec<String> {
-    let Some(value) = value else { return Vec::new() };
-    sanitize_xmltv_text(value).split(',').map(str::trim).filter(|name| !name.is_empty()).map(str::to_owned).collect()
+fn catalogue_list(value: Option<&str>) -> impl Iterator<Item = String> + '_ {
+    value.into_iter().flat_map(|text| text.split(',')).filter_map(|part| {
+        let clean = sanitize_xmltv_text(part);
+        let text = clean.trim();
+        (!text.is_empty()).then(|| text.to_owned())
+    })
+}
+
+fn usable_text(value: &Arc<str>) -> Option<Arc<str>> {
+    let clean = sanitize_xmltv_text(value);
+    (!clean.trim().is_empty()).then(|| match clean {
+        Cow::Borrowed(_) => Arc::clone(value),
+        Cow::Owned(text) => Arc::from(text),
+    })
 }
 
 impl GuideMovieEdition {
     pub fn from_published(item: &XtreamPlaylistItem, replace_rating: bool) -> Option<Self> {
         let StreamProperties::Video(video) = item.additional_properties.as_ref()? else { return None };
-        let usable = |value: &Arc<str>| {
-            let clean = sanitize_xmltv_text(value);
-            (!clean.trim().is_empty()).then(|| match clean {
-                Cow::Borrowed(_) => Arc::clone(value),
-                Cow::Owned(text) => Arc::from(text),
-            })
-        };
+        let tmdb = video.tmdb.filter(|id| *id > 0)?;
         let details = video.details.as_ref();
-        let original = details.and_then(|d| d.o_name.as_ref()).and_then(usable);
+        let original = details.and_then(|d| d.o_name.as_ref()).and_then(usable_text);
         // Prefer the title published by get_vod_streams (including target overrides). The stored
         // movie name or a genuine original title can still identify an otherwise untitled edition.
-        let title = [&item.title, &video.name, &item.name].into_iter().find_map(usable).or_else(|| original.clone())?;
-        let original_title = original.filter(|other| other.trim() != title.trim());
-        let synopsis = details.and_then(|d| d.plot.as_ref()).and_then(usable);
-        let directors = credit_names(details.and_then(|d| d.director.as_deref()));
-        // A target can clear or replace `cast` without changing the provider's `actors` field.
-        let cast = credit_names(details.and_then(|d| d.cast.as_deref()));
-        let categories = MovieCategories::from_published_genre(details.and_then(|d| d.genre.as_deref()));
+        let title =
+            [&item.title, &video.name, &item.name].into_iter().find_map(usable_text).or_else(|| original.clone())?;
         Some(Self {
+            original_title: original.filter(|other| other.trim() != title.trim()),
             title,
-            original_title,
-            synopsis,
-            directors,
-            cast,
+            synopsis: details.and_then(|d| d.plot.as_ref()).and_then(usable_text),
+            directors: catalogue_list(details.and_then(|d| d.director.as_deref())).collect(),
+            // A target can clear or replace `cast` without changing the provider's `actors` field.
+            cast: catalogue_list(details.and_then(|d| d.cast.as_deref())).collect(),
             release_year: video.effective_year(),
-            categories,
+            categories: MovieCategories::from_published_genre(details.and_then(|d| d.genre.as_deref())),
             // Plex's contentRating also lands in mpaa_rating; the field does not identify a rating system.
-            content_rating: details.and_then(|d| d.mpaa_rating.as_ref()).and_then(usable),
+            content_rating: details.and_then(|d| d.mpaa_rating.as_ref()).and_then(usable_text),
             star_rating: video.listing_star_rating(replace_rating),
             poster: item.listing_icon(),
             backdrops: item.movie_backdrops(),
-            tmdb: video.tmdb.filter(|id| *id > 0)?,
+            tmdb,
         })
     }
 

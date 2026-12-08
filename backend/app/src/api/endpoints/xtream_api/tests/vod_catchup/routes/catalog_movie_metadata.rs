@@ -1,7 +1,10 @@
-use super::{add_second_edition, Fixture, StatusCode};
-use crate::model::{M3uTargetOutput, TargetOutput};
+use super::{super::playlist_groups, add_second_edition, Fixture, StatusCode};
+use crate::{
+    model::{M3uTargetOutput, TargetOutput},
+    repository::{persist_playlist, TargetPlaylistPersistOptions},
+};
 use serde::Deserialize;
-use shared::model::{EpgCategory, StreamProperties, VideoStreamDetailProperties};
+use shared::model::{EpgCategory, PlaylistGroup, StreamProperties, VideoStreamDetailProperties};
 use std::sync::Arc;
 
 mod airings;
@@ -108,6 +111,19 @@ async fn guide_xml(fix: &Fixture, user: &str, output: &str) -> String {
 
 async fn guide(fix: &Fixture, user: &str, output: &str) -> Guide {
     quick_xml::de::from_str(&guide_xml(fix, user, output).await).unwrap()
+}
+
+async fn republish_catalogue(fix: &Fixture, groups: &mut [PlaylistGroup]) {
+    persist_playlist(
+        &fix.app.app_config,
+        groups,
+        None,
+        &fix.target,
+        Some(&fix.app.playlists),
+        TargetPlaylistPersistOptions::default(),
+    )
+    .await
+    .unwrap();
 }
 
 fn add_viewer_with_vod_bouquet(fix: &Fixture, username: &str, bouquet: &str) {
@@ -361,8 +377,7 @@ async fn catalog_movie_metadata_writes_directors_before_cast_in_the_selected_edi
         ("carol", "Schedule title", Some("Broadcast synopsis"), None),
         ("bob", "Second edition", Some("Second synopsis"), Some(second_credits)),
     ] {
-        let (status, xml) = fix.get(&format!("/xmltv.php?username={viewer}&password=pass&output=xtream")).await;
-        assert_eq!(status, StatusCode::OK);
+        let xml = guide_xml(&fix, viewer, "xtream").await;
         let view: Guide = quick_xml::de::from_str(&xml).unwrap();
         let [row] = view.programme.as_slice() else { panic!("{viewer} must see exactly one airing") };
         assert_eq!((row.channel.as_str(), &row.start, &row.stop), ("f1.calendar", &start, &stop), "{viewer}");

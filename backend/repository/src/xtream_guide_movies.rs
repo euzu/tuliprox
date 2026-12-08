@@ -20,7 +20,6 @@ pub struct XtreamGuideMovies {
     /// A configured channel must be proven visible even when the viewer cannot see any films.
     metadata_channels: HashMap<Arc<str>, bool>,
     editions: HashMap<MovieLink, GuideMovieEdition>,
-    now: i64,
 }
 
 impl XtreamGuideMovies {
@@ -35,8 +34,7 @@ impl XtreamGuideMovies {
         let mut guide = Self {
             replay: target.vod_catchup_channels().as_ref().map(VodCatchupGuide::configured).unwrap_or_default(),
             metadata_channels: channels.metadata_keys().map(|id| (Arc::from(id), false)).collect(),
-            now,
-            ..Self::default()
+            editions: HashMap::new(),
         };
         if guide.metadata_channels.is_empty() && !user.allows_cluster(XtreamCluster::Video) {
             return guide;
@@ -54,7 +52,7 @@ impl XtreamGuideMovies {
                 *visible = true;
             }
         }
-        guide.resolve(app, playlists, target, user, keys).await;
+        guide.resolve(app, playlists, target, user, keys, now).await;
         guide
     }
 
@@ -67,8 +65,8 @@ impl XtreamGuideMovies {
         keys: Vec<Arc<str>>,
         now: i64,
     ) -> VodCatchupGuide {
-        let mut guide = Self { replay: VodCatchupGuide::configured(channels), now, ..Self::default() };
-        guide.resolve(app, playlists, target, user, keys).await;
+        let mut guide = Self { replay: VodCatchupGuide::configured(channels), ..Self::default() };
+        guide.resolve(app, playlists, target, user, keys, now).await;
         guide.replay
     }
 
@@ -95,6 +93,7 @@ impl XtreamGuideMovies {
         target: &ConfigTarget,
         user: &ProxyUserCredentials,
         keys: Vec<Arc<str>>,
+        now: i64,
     ) {
         if keys.is_empty()
             || !user.allows_cluster(XtreamCluster::Video)
@@ -127,7 +126,7 @@ impl XtreamGuideMovies {
                 editorial.extend(channel.programmes.iter().filter_map(MovieLink::from_programme));
             }
             if let Some(days) = self.replay.days_for_guide_key(&key) {
-                replay.push((key, ReplaySchedule::new(&channel.programmes).candidates(days, self.now)));
+                replay.push((key, ReplaySchedule::new(&channel.programmes).candidates(days, now)));
             }
         }
         let links: HashSet<_> =
@@ -148,7 +147,7 @@ impl XtreamGuideMovies {
             })
             .await;
         if !replay.is_empty() {
-            self.replay.set_visible_airings(replay, visible, self.now);
+            self.replay.set_visible_airings(replay, visible, now);
         }
     }
 }

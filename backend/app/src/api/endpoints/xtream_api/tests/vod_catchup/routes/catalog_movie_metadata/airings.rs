@@ -68,7 +68,7 @@ async fn two_channels(start: i64) -> Fixture {
         ..Default::default()
     });
     let target = Arc::new(target);
-    let vid = publish_lineup(&app, &target, inputs.into(), items, guide).await;
+    let vid = publish_lineup(&app, &target, inputs.into(), &items, guide).await;
     Fixture::from_parts(dir, app, target, vid)
 }
 

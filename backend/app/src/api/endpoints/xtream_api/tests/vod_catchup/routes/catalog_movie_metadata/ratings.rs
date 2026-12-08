@@ -1,11 +1,9 @@
 use super::{
-    add_second_edition, add_viewer_with_vod_bouquet, add_viewer_without_matching_vod, guide, Fixture, Guide, StatusCode,
+    add_second_edition, add_viewer_with_vod_bouquet, add_viewer_without_matching_vod, guide, guide_xml,
+    playlist_groups, republish_catalogue, Fixture, Guide, StatusCode,
 };
-use crate::{
-    model::{M3uTargetOutput, TargetOutput},
-    repository::{persist_playlist, TargetPlaylistPersistOptions},
-};
-use shared::model::{PlaylistGroup, PlaylistItem, StreamProperties, VideoStreamDetailProperties};
+use crate::model::{M3uTargetOutput, TargetOutput};
+use shared::model::{StreamProperties, VideoStreamDetailProperties};
 use std::sync::Arc;
 
 #[tokio::test]
@@ -46,8 +44,7 @@ async fn catalog_movie_metadata_star_rating_follows_the_visible_vod_listing_with
         let films = fix.streams("vod").await;
         let listed = films.iter().find(|f| f["name"] == "Rated edition").unwrap()["rating"].as_str().unwrap();
         assert_eq!(listed, expected);
-        let (status, xml) = fix.get("/xmltv.php?username=alice&password=pass&output=xtream").await;
-        assert_eq!(status, StatusCode::OK);
+        let xml = guide_xml(&fix, "alice", "xtream").await;
         let view: Guide = quick_xml::de::from_str(&xml).unwrap();
         let [row] = view.programme.as_slice() else { panic!("expected the future airing") };
         assert_eq!(row.title, ["Rated edition"]);
@@ -168,16 +165,10 @@ async fn catalog_movie_metadata_content_rating_clears_on_catalogue_publication_a
             video.rating = Some(8.2);
             video.details.get_or_insert_with(Default::default).mpaa_rating = Some(label.into());
         }
-        groups.extend(items.iter().map(|item| PlaylistGroup {
-            id: 1,
-            title: item.group.clone(),
-            xtream_cluster: item.xtream_cluster,
-            channels: vec![PlaylistItem::from(item)],
-        }));
+        groups = playlist_groups(items);
     })
     .await;
-    let (status, xml) = fix.get("/xmltv.php?username=alice&password=pass&output=xtream").await;
-    assert_eq!(status, StatusCode::OK);
+    let xml = guide_xml(&fix, "alice", "xtream").await;
     let view: Guide = quick_xml::de::from_str(&xml).unwrap();
     let [airing] = view.programme.as_slice() else { panic!("expected one airing") };
     assert_eq!(airing.title, ["First edition"]);
@@ -194,16 +185,7 @@ async fn catalog_movie_metadata_content_rating_clears_on_catalogue_publication_a
         panic!("expected a movie")
     };
     first.details.as_mut().unwrap().mpaa_rating = None;
-    persist_playlist(
-        &fix.app.app_config,
-        &mut groups,
-        None,
-        &fix.target,
-        Some(&fix.app.playlists),
-        TargetPlaylistPersistOptions::default(),
-    )
-    .await
-    .unwrap();
+    republish_catalogue(&fix, &mut groups).await;
     let view = guide(&fix, "alice", "xtream").await;
     let [row] = view.programme.as_slice() else { panic!("expected the same airing") };
     assert_eq!(row.content_rating(), None);

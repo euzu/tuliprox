@@ -1,14 +1,9 @@
 use super::{
-    add_second_edition, add_viewer_with_vod_bouquet, add_viewer_without_matching_vod, guide, Fixture, Guide, StatusCode,
+    add_second_edition, add_viewer_with_vod_bouquet, add_viewer_without_matching_vod, guide, guide_xml,
+    playlist_groups, republish_catalogue, Fixture, Guide, StatusCode,
 };
-use crate::{
-    model::{overrides::apply_override, ConfigInput, M3uTargetOutput, TargetOutput},
-    repository::{persist_playlist, TargetPlaylistPersistOptions},
-};
-use shared::model::{
-    FieldDelta, ItemOverride, PlaylistGroup, PlaylistItem, StreamProperties, VideoStreamDetailProperties,
-    XtreamPlaylistItem,
-};
+use crate::model::{overrides::apply_override, ConfigInput, M3uTargetOutput, TargetOutput};
+use shared::model::{FieldDelta, ItemOverride, StreamProperties, VideoStreamDetailProperties, XtreamPlaylistItem};
 
 fn dated_editions([_, first, second]: &mut [XtreamPlaylistItem; 3], inputs: &mut Vec<ConfigInput>) {
     add_second_edition(second, inputs);
@@ -54,8 +49,7 @@ async fn catalog_movie_metadata_writes_the_visible_editions_listing_year_between
     for (viewer, title, expected) in [("alice", "First edition", "2019"), ("bob", "Second edition", "2021")] {
         let listed = listed_year(&fix, viewer, title).await;
         assert_eq!(listed.as_deref(), Some(expected));
-        let (status, xml) = fix.get(&format!("/xmltv.php?username={viewer}&password=pass&output=xtream")).await;
-        assert_eq!(status, StatusCode::OK);
+        let xml = guide_xml(&fix, viewer, "xtream").await;
         let view: Guide = quick_xml::de::from_str(&xml).unwrap();
         let [row] = view.programme.as_slice() else { panic!("expected one airing for {viewer}") };
         assert_eq!(row.title, [title]);
@@ -80,12 +74,7 @@ async fn catalog_movie_metadata_follows_release_date_overrides_without_republish
     let fix = Fixture::with_config(&[(t, t + 3600, "movie/1356670")], |target, items, inputs, channel| {
         target.options.as_mut().unwrap().epg_output.catalog_movie_metadata.insert(channel.id.to_string());
         dated_editions(items, inputs);
-        groups.extend(items.iter().map(|item| PlaylistGroup {
-            id: 1,
-            title: item.group.clone(),
-            xtream_cluster: item.xtream_cluster,
-            channels: vec![PlaylistItem::from(item)],
-        }));
+        groups = playlist_groups(items);
     })
     .await;
     let original = guide(&fix, "alice", "xtream").await;
@@ -96,16 +85,7 @@ async fn catalog_movie_metadata_follows_release_date_overrides_without_republish
     // Both editions stay visible. Clearing the first one's date must not borrow the second one's year.
     for (release_date, expected) in [(FieldDelta::Set("2024-05-01".into()), Some("2024")), (FieldDelta::Clear, None)] {
         apply_override(&mut groups[1].channels[0].header, &ItemOverride { release_date, ..Default::default() });
-        persist_playlist(
-            &fix.app.app_config,
-            &mut groups,
-            None,
-            &fix.target,
-            Some(&fix.app.playlists),
-            TargetPlaylistPersistOptions::default(),
-        )
-        .await
-        .unwrap();
+        republish_catalogue(&fix, &mut groups).await;
         let listed = listed_year(&fix, "alice", "First edition").await;
         assert_eq!(listed.as_deref(), expected);
         let view = guide(&fix, "alice", "xtream").await;

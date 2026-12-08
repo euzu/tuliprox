@@ -1,6 +1,6 @@
 use super::{
-    add_second_edition, add_viewer_with_vod_bouquet, add_viewer_without_matching_vod, guide, Fixture, Guide, Row,
-    StatusCode,
+    add_second_edition, add_viewer_with_vod_bouquet, add_viewer_without_matching_vod, guide, guide_xml, Fixture, Guide,
+    Row, StatusCode,
 };
 use crate::model::{ConfigTarget, M3uTargetOutput, MediaServerInputConfig, ReverseProxyConfig, TargetOutput};
 use axum::{
@@ -71,8 +71,7 @@ async fn catalog_movie_metadata_writes_only_the_selected_editions_listing_poster
     add_viewer_without_matching_vod(&fix, "carol");
 
     // Even a Live redirect viewer must not receive the upstream URL when catalogue resources are rewritten.
-    let (status, xml) = fix.get("/xmltv.php?username=bob&password=pass&output=xtream").await;
-    assert_eq!(status, StatusCode::OK);
+    let xml = guide_xml(&fix, "bob", "xtream").await;
     assert!(!xml.contains("8.8.8.8") && !xml.contains("fixture-only"));
     let view: Guide = quick_xml::de::from_str(&xml).unwrap();
     let (icon, poster) = icon_and_poster(&view);
@@ -149,8 +148,7 @@ async fn catalog_movie_metadata_lists_only_backdrops_stored_on_the_visible_editi
     add_viewer_with_vod_bouquet(&fix, "bob", r#"[{"id":2,"name":"Previews"}]"#);
     add_viewer_without_matching_vod(&fix, "carol");
 
-    let (status, xml) = fix.get("/xmltv.php?username=bob&password=pass&output=xtream").await;
-    assert_eq!(status, StatusCode::OK);
+    let xml = guide_xml(&fix, "bob", "xtream").await;
     for private in ["8.8.8.8", "8.8.4.4", "fixture-wide", "127.0.0.1"] {
         assert!(!xml.contains(private), "upstream image information in the guide");
     }
@@ -232,8 +230,7 @@ async fn catalog_movie_metadata_plex_artwork_uses_the_published_resource_slot_on
     fix.app.http_clients.default.store(Arc::new(super::super::loopback_client()));
     let films = fix.streams("vod").await;
     let film = films.iter().find(|f| f["name"] == "Plex edition").unwrap();
-    let (status, xml) = fix.get("/xmltv.php?username=alice&password=pass&output=xtream").await;
-    assert_eq!(status, StatusCode::OK);
+    let xml = guide_xml(&fix, "alice", "xtream").await;
     for private in ["media-server://", "guide-server", TOKEN, &origin] {
         assert!(!xml.contains(private), "upstream image information in the guide");
     }
