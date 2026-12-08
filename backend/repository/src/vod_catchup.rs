@@ -35,7 +35,7 @@ pub async fn replay_vod_movie(
     now: i64,
 ) -> Result<XtreamPlaylistItem, NoReplay> {
     let slot = ReplaySchedule::new(programmes).select(start, days, now)?;
-    let movies = lookup.visible_movies(slot.movies().cloned().collect(), |_, item| item.clone()).await;
+    let movies = lookup.visible_movies(slot.movies(), |_, item| item.clone()).await;
     let edition = slot.decide(|link| movies.get(link).map(|item| item.virtual_id))?;
     movies.into_values().find(|item| item.virtual_id == edition).ok_or(NoReplay::Unavailable)
 }
@@ -65,7 +65,7 @@ impl VodChannelArchive {
         let Some(lookup) = vod_replay_lookup(app, playlists, target, user, VirtualId::new(live_vid)).await else {
             return empty;
         };
-        let visible = lookup.visible_movies(candidates.movies().cloned().collect(), |_, item| item.virtual_id).await;
+        let visible = lookup.visible_movies(candidates.movies(), |_, item| item.virtual_id).await;
         Self { days, airings: candidates.advertised(|link| visible.get(link).copied()) }
     }
 

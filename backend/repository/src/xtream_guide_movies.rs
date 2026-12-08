@@ -129,13 +129,12 @@ impl XtreamGuideMovies {
                 replay.push((key, ReplaySchedule::new(&channel.programmes).candidates(days, now)));
             }
         }
-        let links: HashSet<_> =
-            editorial.iter().chain(replay.iter().flat_map(|(_, rows)| rows.movies())).cloned().collect();
-        if links.is_empty() {
+        if editorial.is_empty() && replay.iter().all(|(_, rows)| rows.is_empty()) {
             return;
         }
         let replace_rating = !editorial.is_empty() && app.config.load().replace_xtream_rating();
         let lookup = XtreamUserItemLookup::new(app, playlists, target, user, &[XtreamCluster::Video]).await;
+        let links = editorial.iter().chain(replay.iter().flat_map(|(_, rows)| rows.movies()));
         let visible = lookup
             .visible_movies(links, |link, item| {
                 if editorial.contains(link) {

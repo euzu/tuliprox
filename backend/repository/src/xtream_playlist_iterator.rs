@@ -318,19 +318,19 @@ impl<'a> XtreamUserItemLookup<'a> {
 
     /// Resolve every distinct guide link against the same filtered batch. The caller chooses which
     /// facts to keep: replay listings need only the VID, XMLTV can keep editorial facts as well.
-    pub(crate) async fn visible_movies<T>(
+    pub(crate) async fn visible_movies<'link, T>(
         &self,
-        links: HashSet<MovieLink>,
+        links: impl IntoIterator<Item = &'link MovieLink> + Send,
         mut keep: impl FnMut(&MovieLink, &XtreamPlaylistItem) -> T,
     ) -> HashMap<MovieLink, T> {
+        let links: HashSet<_> = links.into_iter().collect();
         let ids = links.iter().flat_map(|link| link.editions.as_slice()).map(|vid| vid.get()).collect();
         let items = self.resolve_video_items(ids).await;
         links
             .into_iter()
             .filter_map(|link| {
-                let item = Self::matching_movie_edition(&items, &link)?;
-                let value = keep(&link, item);
-                Some((link, value))
+                let item = Self::matching_movie_edition(&items, link)?;
+                Some((link.clone(), keep(link, item)))
             })
             .collect()
     }
@@ -676,13 +676,28 @@ mod tests {
         user.t_filter = Some(Arc::new(get_filter(r#"Group != "Restricted""#, None).unwrap()));
         let playlists = PlaylistStorageState::default();
         let lookup = XtreamUserItemLookup::new(&app, &playlists, &target, &user, &[XtreamCluster::Video]).await;
-        for (ids, expected) in [(&[31, 7, 20, 15, 2][..], Some(VirtualId::new(15))), (&[31, 7, 20][..], None)] {
-            let editions = VodMovieIds::Multiple(Arc::new(ids.iter().copied().map(VirtualId::new).collect()));
-            let link = MovieLink { tmdb: 42, editions };
-            let mut movies = lookup.visible_movies([link.clone()].into(), |_, item| item.virtual_id).await;
-            assert_eq!(movies.remove(&link), expected, "published editions: {ids:?}");
-            assert!(movies.is_empty(), "the batch returned an unrequested link");
-        }
+        let link = |ids: &[u32]| MovieLink {
+            tmdb: 42,
+            editions: VodMovieIds::Multiple(Arc::new(ids.iter().copied().map(VirtualId::new).collect())),
+        };
+        let preferred = link(&[31, 7, 20, 15, 2]);
+        let repeat = link(&[31, 7, 20, 15, 2]);
+        let reordered = link(&[31, 7, 20, 2, 15]);
+        let mut projections = 0;
+        let mut movies = lookup
+            .visible_movies([&preferred, &repeat, &reordered], |_, item| {
+                projections += 1;
+                item.virtual_id
+            })
+            .await;
+        assert_eq!(projections, 2, "project only distinct visible links");
+        assert_eq!(movies.remove(&preferred), Some(VirtualId::new(15)));
+        assert_eq!(movies.remove(&reordered), Some(VirtualId::new(2)));
+        assert!(movies.is_empty(), "the batch returned an unrequested link");
+
+        let unavailable = link(&[31, 7, 20]);
+        let movies = lookup.visible_movies([&unavailable], |_, item| item.virtual_id).await;
+        assert!(movies.is_empty(), "no fallback when every requested edition is stale or filtered");
     }
 
     #[tokio::test]
