@@ -7,10 +7,7 @@ use futures::{Stream, StreamExt};
 use log::error;
 use shared::{
     error::TuliproxError,
-    model::{
-        ClusterFlags, StreamProperties, TargetType, VodMovieIds, XtreamCluster, XtreamMappingOptions,
-        XtreamPlaylistItem,
-    },
+    model::{ClusterFlags, StreamProperties, TargetType, XtreamCluster, XtreamMappingOptions, XtreamPlaylistItem},
 };
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
@@ -326,12 +323,12 @@ impl<'a> XtreamUserItemLookup<'a> {
         links: HashSet<MovieLink>,
         mut keep: impl FnMut(&MovieLink, &XtreamPlaylistItem) -> T,
     ) -> HashMap<MovieLink, T> {
-        let ids = links.iter().flat_map(|link| link.editions.as_slice().iter().map(|vid| vid.get())).collect();
+        let ids = links.iter().flat_map(|link| link.editions.as_slice()).map(|vid| vid.get()).collect();
         let items = self.resolve_video_items(ids).await;
         links
             .into_iter()
             .filter_map(|link| {
-                let item = Self::matching_movie_edition(&items, &link.editions, link.tmdb)?;
+                let item = Self::matching_movie_edition(&items, &link)?;
                 let value = keep(&link, item);
                 Some((link, value))
             })
@@ -340,7 +337,7 @@ impl<'a> XtreamUserItemLookup<'a> {
 
     /// Batch-resolve visible VOD items directly from memory or a single Video B+Tree reader
     /// without falling back to the target ID-mapping database for missing IDs.
-    pub(crate) async fn resolve_video_items(&self, mut candidate_ids: Vec<u32>) -> HashMap<u32, XtreamPlaylistItem> {
+    async fn resolve_video_items(&self, mut candidate_ids: Vec<u32>) -> HashMap<u32, XtreamPlaylistItem> {
         let Some(filter) = self.filters.iter().find(|filter| filter.cluster == XtreamCluster::Video).cloned() else {
             return HashMap::new();
         };
@@ -416,29 +413,16 @@ impl<'a> XtreamUserItemLookup<'a> {
         }
     }
 
-    /// Pick the first resolved edition in publication order that matches `tmdb`.
-    pub(crate) fn matching_movie_edition<'b>(
+    /// Preference follows the link's published order, not the order of the batch read.
+    fn matching_movie_edition<'b>(
         items: &'b HashMap<u32, XtreamPlaylistItem>,
-        editions: &VodMovieIds,
-        tmdb: u32,
+        link: &MovieLink,
     ) -> Option<&'b XtreamPlaylistItem> {
-        editions.as_slice().iter().find_map(|vid| {
-            items.get(&vid.get()).filter(|item| {
-                item.additional_properties.as_ref().and_then(StreamProperties::get_tmdb_id) == Some(tmdb)
-            })
-        })
-    }
-
-    /// The first linked edition that still names this movie and is visible in the user's VOD catalogue.
-    #[cfg(test)]
-    pub(crate) async fn first_visible_movie_edition(
-        &self,
-        editions: &VodMovieIds,
-        tmdb: u32,
-    ) -> Option<XtreamPlaylistItem> {
-        let mut items = self.resolve_video_items(editions.as_slice().iter().map(|vid| vid.get()).collect()).await;
-        let winner = Self::matching_movie_edition(&items, editions, tmdb).map(|item| item.virtual_id.get())?;
-        items.remove(&winner)
+        link.editions
+            .as_slice()
+            .iter()
+            .filter_map(|vid| items.get(&vid.get()))
+            .find(|item| item.additional_properties.as_ref().and_then(StreamProperties::get_tmdb_id) == Some(link.tmdb))
     }
 }
 
@@ -652,7 +636,7 @@ mod tests {
             model::{StreamProperties, VideoStreamProperties, VodMovieIds},
         };
         use std::sync::Arc;
-        use tuliprox_core::model::{ConfigInput, ConfigSource, SourcesConfig};
+        use tuliprox_core::model::{ConfigInput, ConfigSource, MovieLink, SourcesConfig};
 
         let dir = tempfile::tempdir().unwrap();
         let app = app_config_in(dir.path());
@@ -692,10 +676,13 @@ mod tests {
         user.t_filter = Some(Arc::new(get_filter(r#"Group != "Restricted""#, None).unwrap()));
         let playlists = PlaylistStorageState::default();
         let lookup = XtreamUserItemLookup::new(&app, &playlists, &target, &user, &[XtreamCluster::Video]).await;
-        let editions = |ids: &[u32]| VodMovieIds::Multiple(Arc::new(ids.iter().copied().map(VirtualId::new).collect()));
-        let first = lookup.first_visible_movie_edition(&editions(&[31, 7, 20, 15, 2]), 42).await.unwrap();
-        assert_eq!(first.virtual_id, VirtualId::new(15));
-        assert!(lookup.first_visible_movie_edition(&editions(&[31, 7, 20]), 42).await.is_none());
+        for (ids, expected) in [(&[31, 7, 20, 15, 2][..], Some(VirtualId::new(15))), (&[31, 7, 20][..], None)] {
+            let editions = VodMovieIds::Multiple(Arc::new(ids.iter().copied().map(VirtualId::new).collect()));
+            let link = MovieLink { tmdb: 42, editions };
+            let mut movies = lookup.visible_movies([link.clone()].into(), |_, item| item.virtual_id).await;
+            assert_eq!(movies.remove(&link), expected, "published editions: {ids:?}");
+            assert!(movies.is_empty(), "the batch returned an unrequested link");
+        }
     }
 
     #[tokio::test]

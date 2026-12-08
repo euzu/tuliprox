@@ -505,7 +505,7 @@ fn folded_source_filter(keys: HashSet<String>) -> impl Fn(&str) -> bool {
 
 /// The same key can occur in both options; two different spellings are ambiguous.
 fn playlist_alias<'a>(
-    keys: impl Iterator<Item = &'a String>,
+    keys: impl Iterator<Item = &'a str>,
     case: EpgIdOutputCase,
     adopt_guide_case: bool,
     id: &str,
@@ -515,11 +515,11 @@ fn playlist_alias<'a>(
     }
     let mut matching = keys.filter(|key| key.eq_ignore_ascii_case(id));
     let key = matching.next()?;
-    matching.all(|other| other == key).then_some(key.as_str())
+    matching.all(|other| other == key).then_some(key)
 }
 
 impl<'a> MovieGuideChannels<'a> {
-    fn published_keys(&self) -> impl Iterator<Item = &str> {
+    fn published_keys(&self) -> impl Iterator<Item = &'a str> {
         published_guide_keys(
             self.options.vod_catchup.keys().chain(self.options.catalog_movie_metadata.iter()),
             self.output_case,
@@ -549,14 +549,9 @@ impl<'a> MovieGuideChannels<'a> {
 
     /// Map an authorized Live playlist entry to an exact published guide key. Favourites can share a key.
     pub fn key_for_playlist_id(&self, id: &str) -> Option<&'a str> {
-        self.published_channel(id).map(|(key, _)| key).or_else(|| {
-            playlist_alias(
-                self.options.vod_catchup.keys().chain(self.options.catalog_movie_metadata.iter()),
-                self.output_case,
-                self.options.adopt_guide_id_case,
-                id,
-            )
-        })
+        self.published_channel(id)
+            .map(|(key, _)| key)
+            .or_else(|| playlist_alias(self.published_keys(), self.output_case, self.options.adopt_guide_id_case, id))
     }
 
     pub fn archive_for_guide_id(&self, id: &str) -> Option<MovieGuideArchive> {
@@ -592,7 +587,7 @@ impl VodCatchupChannels<'_> {
     /// Exact output keys win. Only playlists keeping their own case can use a folded alias.
     pub fn for_playlist_id(&self, id: &str) -> Option<(&str, u16)> {
         self.for_guide_id(id).or_else(|| {
-            let key = playlist_alias(self.windows.keys(), self.output_case, self.adopt_guide_id_case, id)?;
+            let key = playlist_alias(self.published_keys(), self.output_case, self.adopt_guide_id_case, id)?;
             self.for_guide_id(key)
         })
     }
