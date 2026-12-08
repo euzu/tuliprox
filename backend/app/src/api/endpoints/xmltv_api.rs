@@ -34,7 +34,6 @@ use shared::{
     model::{
         ConfigTargetOptions, EpgChannel, EpgProgramme, EpgProgrammeDto, ShortEpgDto, ShortEpgResultDto, StreamEpgEntry,
         StreamEpgItemRequest, StreamEpgRequest, StreamEpgResponse, TargetType, XtreamArtwork, XtreamMappingFlags,
-        XtreamMappingOptions,
     },
     utils::{concat_path, concat_path_leading_slash, seal_web_ui_resource_url, Internable},
 };
@@ -49,6 +48,7 @@ use tokio_stream::StreamExt;
 use tokio_util::io::ReaderStream;
 use url::Url;
 
+mod catalogue_artwork;
 mod document;
 
 const XMLTV_RESOURCE_TOKEN_DOMAIN: &[u8] = b"tuliprox.xmltv.resource.v1";
@@ -225,7 +225,7 @@ pub(in crate::api) fn rewrite_epg_resource_icon(
 struct EpgIconOutput<'a> {
     options: &'a EpgProcessingOptions,
     base_url: Option<&'a str>,
-    catalogue: Option<&'a XtreamMappingOptions>,
+    catalogue: Option<&'a catalogue_artwork::CatalogueIcons>,
 }
 
 /// Where an EPG icon URL can be used.
@@ -259,7 +259,7 @@ async fn classify_icon_destination(icon_url: &str) -> IconDestination {
 
 impl EpgIconOutput<'_> {
     async fn url<'i>(&self, icon_url: &'i str) -> Option<Cow<'i, str>> {
-        self.http_url(icon_url, self.options.rewrite_urls).await
+        self.http_url(icon_url, self.options.rewrite_urls, None).await
     }
 
     async fn artwork_url<'i>(&self, artwork: &'i XtreamArtwork) -> Option<Cow<'i, str>> {
@@ -268,10 +268,15 @@ impl EpgIconOutput<'_> {
         if locator.starts_with("media-server://image/") || shared::model::is_internal_resource_path(locator) {
             // These are catalogue resources, not HTTP destinations for the EPG proxy. In particular,
             // Plex credentials stay on the server that handles the item's image route.
-            return Some(Cow::Owned(artwork.url_for(catalogue)));
+            return Some(Cow::Owned(artwork.url_for(&catalogue.mapping)));
         }
         // Catalogue artwork is still rewritten for a Live redirect viewer.
-        self.http_url(locator, catalogue.flags.contains(XtreamMappingFlags::RewriteResourceUrl)).await
+        self.http_url(
+            locator,
+            catalogue.mapping.flags.contains(XtreamMappingFlags::RewriteResourceUrl),
+            Some((catalogue, artwork)),
+        )
+        .await
     }
 
     /// Builds the URL written into the EPG for an icon, or `None` when the icon must be dropped.
@@ -281,14 +286,23 @@ impl EpgIconOutput<'_> {
     /// authenticated proxy link, which keeps icons from internal hosts working without exposing their
     /// address. Without a client-visible base URL the icon is dropped: writing the original URL would
     /// leak the internal destination, which is exactly what must not happen.
-    async fn http_url<'i>(&self, icon_url: &'i str, rewrite: bool) -> Option<Cow<'i, str>> {
+    async fn http_url<'i>(
+        &self,
+        icon_url: &'i str,
+        rewrite: bool,
+        movie: Option<(&catalogue_artwork::CatalogueIcons, &XtreamArtwork)>,
+    ) -> Option<Cow<'i, str>> {
         let icon_url = shared::model::persisted_resource_url(icon_url)?;
         match classify_icon_destination(icon_url.as_ref()).await {
             IconDestination::Unusable => None,
             IconDestination::Public if !rewrite => Some(icon_url),
             IconDestination::Public | IconDestination::Proxied => {
-                let encoded = encode_xmltv_resource_url(&self.options.encrypt_secret, icon_url.as_ref()).ok()?;
-                self.base_url.map(|base| Cow::Owned(concat_string!(base, "/", &encoded)))
+                let base = self.base_url?;
+                let encoded = match movie {
+                    Some((catalogue, artwork)) => catalogue.token(artwork)?,
+                    None => encode_xmltv_resource_url(&self.options.encrypt_secret, icon_url.as_ref()).ok()?,
+                };
+                Some(Cow::Owned(concat_string!(base, "/", &encoded)))
             }
         }
     }
@@ -339,6 +353,7 @@ async fn serve_epg(
     let catalogue = target.get_xtream_output().filter(|_| movies.has_editions()).and_then(|xtream| {
         xtream_mapping_option_from_target_options(target, xtream, &app_state.app_config, user, options.encrypt_secret)
             .ok()
+            .map(|mapping| catalogue_artwork::CatalogueIcons { target: target.name.clone(), mapping })
     });
     let bg_lock = app_state.app_config.file_locks.read_lock(epg_path).await;
     let epg_path = epg_path.to_path_buf();
@@ -929,6 +944,9 @@ async fn epg_api_resource(
         return e.into_player_response(auth_status);
     }
 
+    if let Some(token) = resource.strip_prefix(catalogue_artwork::PREFIX) {
+        return catalogue_artwork::serve(&app_state, &target, &user, &req_headers, token).await;
+    }
     let Ok(resource_url) = decode_xmltv_resource_url(&app_state.get_encrypt_secret(), &resource) else {
         return axum::http::StatusCode::BAD_REQUEST.into_response();
     };

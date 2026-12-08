@@ -14,6 +14,8 @@ use shared::model::{
 };
 use std::sync::{mpsc, Arc};
 
+mod http;
+
 const BROADCAST: &str = "https://1.1.1.1/broadcast.jpg";
 const POSTER: &str = "https://8.8.8.8/edition.jpg?cover_key=fixture-only&size=big";
 

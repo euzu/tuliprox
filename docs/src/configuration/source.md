@@ -536,8 +536,10 @@ appears. A broadcaster's entry keeps its icon without adding catalogue artwork.
 At the end of the programme, the guide lists the poster first if present, then one `<image type="backdrop">` per
 usable path in the edition's `video.details.backdrop_path`. Backdrops keep their catalogue order; blank and repeated
 paths are skipped. A film can have backdrops without a poster. A poster alone never supplies a backdrop.
-With resource rewriting enabled, the guide hides the source URLs of both kinds of artwork. A stored Plex image
-links to the movie's Xtream resource; Tuliprox contacts Plex only when the player opens the image.
+With resource rewriting enabled, the guide hides the source URLs of both kinds of artwork. When a player opens a
+proxied HTTP image, Tuliprox checks that the edition is still visible. Only an image on the input's own origin
+receives its configured headers; a redirect to another origin drops them. A stored Plex image links to the
+movie's Xtream resource; Tuliprox contacts Plex only when the player opens the image.
 
 If the edition has no genre, its only `<category>` is `Film`, even if the broadcaster calls it `Documental`.
 An edition with `Drama` gets `Film`, then `Drama`. If its comma-separated `genre` lists `Documental` or `Documentary`,

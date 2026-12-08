@@ -13,6 +13,7 @@ use crate::{
 use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet},
     sync::Arc,
 };
@@ -163,7 +164,7 @@ impl XtreamMappingOptions {
         index: usize,
     ) -> String {
         self.rewrite_resource_url_inner(xtream_cluster, item_type, virtual_id, resource_url, |base| {
-            format!("{base}/{resource_field}{}_{index}", xtream_const::XC_PROP_BACKDROP_PATH)
+            format!("{base}/{}", backdrop_field(resource_field, index))
         })
     }
 
@@ -226,6 +227,10 @@ impl XtreamMappingOptions {
     }
 }
 
+fn backdrop_field(prefix: &str, index: usize) -> String {
+    format!("{prefix}{}_{index}", xtream_const::XC_PROP_BACKDROP_PATH)
+}
+
 enum ArtworkField {
     ListingIcon(&'static str),
     MovieBackdrop(usize),
@@ -242,6 +247,15 @@ pub struct XtreamArtwork {
 
 impl XtreamArtwork {
     pub fn locator(&self) -> &str { &self.locator }
+
+    /// The published item and resource field, including the original index of a movie backdrop.
+    pub fn resource_slot(&self) -> (VirtualId, Cow<'static, str>) {
+        let field = match self.field {
+            ArtworkField::ListingIcon(name) => Cow::Borrowed(name),
+            ArtworkField::MovieBackdrop(index) => Cow::Owned(backdrop_field("nfo_", index)),
+        };
+        (self.virtual_id, field)
+    }
 
     pub fn url_for(&self, options: &XtreamMappingOptions) -> String {
         match self.field {
