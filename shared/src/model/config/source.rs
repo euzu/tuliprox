@@ -274,6 +274,20 @@ impl SourcesConfigDto {
 /// Inputs that name the same fixed persist path, as (input, earlier input, path). A path with
 /// a `{}` timestamp gets a new name on every write, so it is not reported.
 fn shared_persist_paths(inputs: &[ConfigInputDto]) -> Vec<(&str, &str, &str)> {
+    // `./a.m3u`, `a.m3u` and `x/../a.m3u` name one file.
+    let normalized = |persist: &str| {
+        let mut path = std::path::PathBuf::new();
+        for part in std::path::Path::new(persist).components() {
+            match part {
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir if path.file_name().is_some() => {
+                    path.pop();
+                }
+                other => path.push(other),
+            }
+        }
+        path
+    };
     let mut owners = HashMap::new();
     let mut shared = Vec::new();
     for input in inputs {
@@ -282,7 +296,7 @@ fn shared_persist_paths(inputs: &[ConfigInputDto]) -> Vec<(&str, &str, &str)> {
         else {
             continue;
         };
-        if let Some(previous) = owners.insert(persist, input.name.as_ref()) {
+        if let Some(previous) = owners.insert(normalized(persist), input.name.as_ref()) {
             shared.push((input.name.as_ref(), previous, persist));
         }
     }
@@ -326,8 +340,13 @@ mod tests {
             input("f", Some("")),
             input("g", Some("playlist_{}.m3u")),
             input("h", Some("playlist_{}.m3u")),
+            input("i", Some("./own.m3u")),
+            input("j", Some("x/../own.m3u")),
         ];
-        assert_eq!(shared_persist_paths(&inputs), [("c", "a", "shared.m3u")]);
+        assert_eq!(
+            shared_persist_paths(&inputs),
+            [("c", "a", "shared.m3u"), ("i", "b", "./own.m3u"), ("j", "i", "x/../own.m3u")]
+        );
     }
 
     #[test]
