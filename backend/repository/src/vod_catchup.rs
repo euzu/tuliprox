@@ -1,5 +1,5 @@
 //! Replay links in the published Xtream guide, resolved against the requesting user's movie catalogue.
-use crate::{PlaylistStorageState, XtreamGuideMovies, XtreamUserItemLookup};
+use crate::{PlaylistStorageState, XtreamUserItemLookup};
 use shared::model::{EpgChannel, EpgProgramme, VirtualId, XtreamCluster, XtreamPlaylistItem};
 use std::{
     collections::{HashMap, HashSet},
@@ -91,16 +91,6 @@ impl VodCatchupGuide {
         let (key, days) = self.channels.as_ref()?.for_playlist_id(id)?;
         // A configured channel without a playable airing must still override provider archive flags.
         Some(if self.playable_keys.contains(key) { days } else { 0 })
-    }
-
-    pub async fn for_xmltv(
-        app: &Arc<AppConfig>,
-        playlists: &PlaylistStorageState,
-        target: &ConfigTarget,
-        user: &ProxyUserCredentials,
-        now: i64,
-    ) -> Self {
-        XtreamGuideMovies::for_xmltv(app, playlists, target, user, now).await.into_archive()
     }
 
     pub(crate) fn days_for_guide_key(&self, id: &str) -> Option<u16> {

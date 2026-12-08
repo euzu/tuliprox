@@ -83,8 +83,6 @@ impl XtreamGuideMovies {
 
     pub fn archive(&self, channel: &EpgChannel) -> Option<VodChannelArchive> { self.replay.archive(channel) }
 
-    pub(crate) fn into_archive(self) -> VodCatchupGuide { self.replay }
-
     /// The Live reader has been released. Read guide links and then Video, without nested read guards.
     async fn resolve(
         &mut self,
