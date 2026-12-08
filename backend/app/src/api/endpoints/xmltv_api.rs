@@ -278,25 +278,23 @@ async fn write_programme_metadata_tags<W: AsyncWrite + Unpin>(
     icons: &EpgIconOutput<'_>,
 ) -> Result<(), quick_xml::Error> {
     for category in &programme.categories {
-        let mut elem = BytesStart::new(EPG_TAG_CATEGORY);
-        if let Some(lang) = &category.lang {
-            elem.push_attribute((EPG_ATTRIB_LANG, sanitize_xmltv_text(lang.as_ref())));
-        }
-        writer.write_event_async(Event::Start(elem)).await?;
-        writer.write_event_async(Event::Text(BytesText::new(&sanitize_xmltv_text(category.value.as_ref())))).await?;
-        writer.write_event_async(Event::End(BytesEnd::new(EPG_TAG_CATEGORY))).await?;
+        let lang = category.lang.as_deref().map(|lang| (EPG_ATTRIB_LANG, sanitize_xmltv_text(lang)));
+        writer
+            .create_element(EPG_TAG_CATEGORY)
+            .with_attributes(lang)
+            .write_text_content_async(BytesText::new(&sanitize_xmltv_text(&category.value)))
+            .await?;
     }
 
     icons.write_icon(writer, programme.icon.as_deref()).await?;
 
     for episode_num in &programme.episode_nums {
-        let mut elem = BytesStart::new(EPG_TAG_EPISODE_NUM);
-        if let Some(system) = &episode_num.system {
-            elem.push_attribute((EPG_ATTRIB_SYSTEM, sanitize_xmltv_text(system.as_ref())));
-        }
-        writer.write_event_async(Event::Start(elem)).await?;
-        writer.write_event_async(Event::Text(BytesText::new(&sanitize_xmltv_text(episode_num.value.as_ref())))).await?;
-        writer.write_event_async(Event::End(BytesEnd::new(EPG_TAG_EPISODE_NUM))).await?;
+        let system = episode_num.system.as_deref().map(|system| (EPG_ATTRIB_SYSTEM, sanitize_xmltv_text(system)));
+        writer
+            .create_element(EPG_TAG_EPISODE_NUM)
+            .with_attributes(system)
+            .write_text_content_async(BytesText::new(&sanitize_xmltv_text(&episode_num.value)))
+            .await?;
     }
 
     if programme.previously_shown {
