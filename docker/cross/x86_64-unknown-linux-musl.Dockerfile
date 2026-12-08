@@ -1,2 +1,2 @@
 # Pinned cross image for `cross build` (see Cross.toml). Dependabot updates the digest.
-FROM ghcr.io/cross-rs/x86_64-unknown-linux-musl:main@sha256:d3f45b93791ed4a43742853c7092c82aac4fc9dea6d179fc2e66312b1d1be39c
+FROM ghcr.io/cross-rs/x86_64-unknown-linux-musl:main@sha256:c9ff1b86f8b0bdaeffadd4d7027880f9c5909b8f563114a9325d2c1a7adb2854

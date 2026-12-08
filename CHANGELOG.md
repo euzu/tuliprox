@@ -2137,6 +2137,8 @@
 
 ## 🐛 Fixes
 
+- **XMLTV channel order.** The Xtream and M3U guides from `/xmltv.php` declare all visible channels before the
+  first programme. Multi-channel guides previously interleaved declarations with programmes, contrary to the XMLTV DTD.
 - Plugin key-value stores write each value as one MessagePack binary instead of an array with one number per byte.
   Reading and writing large plugin state (Matchday's inventory and match reports) took about a quarter of the CPU
   time of a playlist update with Matchday; it is now a plain copy. Stores written before still read.
