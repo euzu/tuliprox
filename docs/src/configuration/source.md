@@ -548,9 +548,10 @@ blanks or duplicates. Catalogue categories have no `lang`. To correct a genre, c
 A film with a VOD listing score of `7.6` gets `<star-rating><value>7.6/10</value></star-rating>`. With
 [`metadata_update.imdb.replace_rating`](metadata-update.md#xtream-output) enabled, the guide uses the stored
 effective score when the listing does. Changing the setting takes effect on the next request; the EPG need not be
-republished. If the only usable score is a stored `rating_5based`, the guide keeps its scale (for example `3.75/5`).
-The guide skips Xtream's zero placeholders and values outside the scale. An unrated edition has no `<star-rating>`.
-The guide does not attribute the score to IMDb or use it as an age classification.
+republished. If the replacement is outside the ten-point scale or the listing prints it as zero, the guide omits
+`<star-rating>` even if the edition has a stored five-point score. Without a replacement, a valid `rating_5based`
+can supply the score (for example `3.75/5`) when the ten-point value is missing or unusable. An unrated edition
+has no `<star-rating>`. The guide does not attribute the score to IMDb or use it as an age classification.
 
 An edition with `details.mpaa_rating: PG-13` gets `<rating><value>PG-13</value></rating>` even if it has no star
 score. The field can hold labels from different rating systems (Plex supplies its `contentRating` here), so the

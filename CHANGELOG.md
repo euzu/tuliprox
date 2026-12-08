@@ -298,9 +298,9 @@
   `<icon>` and XMLTV 1.4 `<image type="poster">` share the poster URL; neither appears if the edition has no usable
   poster. Stored backdrops appear as `<image type="backdrop">` in catalogue order. Opening a numbered movie backdrop
   now serves that image instead of always returning the first. Each match has a `Film` category; `Documentary` comes
-  first if the edition lists that genre. `<star-rating>` shows the same score as the VOD listing, including when
-  `metadata_update.imdb.replace_rating` is enabled. A five-point score keeps its scale when it is the only one
-  available. Editions without a score omit `<star-rating>`. A stored content classification such as `PG-13` appears
+  first if the edition lists that genre. `<star-rating>` skips zero and out-of-scale scores. A stored five-point
+  score keeps its scale when there is no usable ten-point score, unless `metadata_update.imdb.replace_rating`
+  supplies a replacement. A stored content classification such as `PG-13` appears
   separately in `<rating>`. `<date>` carries the year shown in `get_vod_streams`, if known.
   The schedule and archive markers still describe the airing. Off by default; does not require `vod_catchup`.
 
