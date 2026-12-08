@@ -9,7 +9,7 @@ use crate::{
         static_headers::CT_XML,
     },
     auth::Fingerprint,
-    model::{Config, ConfigTarget, ProxyUserCredentials, VodCatchupChannel, EPG_ATTRIB_SRC, EPG_TAG_ICON},
+    model::{Config, ConfigTarget, ProxyUserCredentials, VodCatchupChannel},
     repository::{
         epg_query_channel_by_storage_key, epg_query_channels_by_storage_key, get_file_path_for_db_index,
         get_target_storage_path, m3u_get_epg_file_path_for_target, open_playlist_reader, storage_const,
@@ -21,7 +21,7 @@ use crate::{
         canonicalize_output_epg_id, canonicalize_untrusted_epg_id, deobscure_authenticated_bytes, file_exists_async,
         get_epg_processing_options, obscure_authenticated_bytes,
         request::{classify_resource_destination, ResourceDestination},
-        sanitize_xmltv_text, EpgIdOutputCase, EpgProcessingOptions, EpgTimeShift,
+        EpgIdOutputCase, EpgProcessingOptions, EpgTimeShift,
     },
 };
 use axum::response::IntoResponse;
@@ -43,11 +43,7 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
-use tokio::{
-    io::{AsyncWrite, AsyncWriteExt},
-    sync::mpsc,
-    task,
-};
+use tokio::{io::AsyncWriteExt, sync::mpsc, task};
 use tokio_stream::StreamExt;
 use tokio_util::io::ReaderStream;
 use url::Url;
@@ -278,22 +274,6 @@ impl EpgIconOutput<'_> {
             }
         }
     }
-
-    async fn write_icon<W: AsyncWrite + Unpin>(
-        &self,
-        writer: &mut Writer<W>,
-        url: Option<&str>,
-    ) -> Result<(), quick_xml::Error> {
-        let Some(url) = url else { return Ok(()) };
-        if let Some(src) = self.url(url).await {
-            writer
-                .create_element(EPG_TAG_ICON)
-                .with_attribute((EPG_ATTRIB_SRC, sanitize_xmltv_text(&src)))
-                .write_empty_async()
-                .await?;
-        }
-        Ok(())
-    }
 }
 
 async fn serve_epg(
@@ -367,7 +347,7 @@ async fn serve_epg(
             return;
         }
 
-        let mut writer = Writer::new(tx);
+        let mut writer = Writer::new(&mut tx);
         if let Err(err) = document::write_channels(&mut writer, headers, lowercase_display_names, &icons).await {
             error!("EPG channel write failed: {err}");
             return;
@@ -383,13 +363,11 @@ async fn serve_epg(
             return;
         }
 
-        let mut out = writer.into_inner();
-
-        if let Err(err) = out.write_all("</tv>".as_bytes()).await {
+        if let Err(err) = tx.write_all(b"</tv>").await {
             error!("EPG: Failed to write xml tv close {err}");
         }
 
-        if let Err(e) = out.shutdown().await {
+        if let Err(e) = tx.shutdown().await {
             error!("Failed to shutdown epg gzip encoder: {e}");
         }
     });
@@ -962,12 +940,11 @@ mod tests {
     mod document_order;
 
     use super::{
-        build_catchup_table, decode_xmltv_resource_url, document::write_programme_metadata_tags,
-        empty_stream_epg_entries, encode_xmltv_resource_url, from_programme, get_epg_path_for_target,
-        get_epg_path_for_target_by_type, group_stream_epg_items, prepare_stream_epg_request,
-        rewrite_epg_channel_resource_url, serve_epg, serve_epg_web_ui, serve_local_epg, serve_stream_epg,
-        stream_epg_api, stream_epg_programmes_for_channel, EpgIconOutput, LocalGuideArchive,
-        MAX_STREAM_EPG_CHANNEL_ID_BYTES, MAX_STREAM_EPG_ITEMS,
+        build_catchup_table, decode_xmltv_resource_url, document::write_programme_content, empty_stream_epg_entries,
+        encode_xmltv_resource_url, from_programme, get_epg_path_for_target, get_epg_path_for_target_by_type,
+        group_stream_epg_items, prepare_stream_epg_request, rewrite_epg_channel_resource_url, serve_epg,
+        serve_epg_web_ui, serve_local_epg, serve_stream_epg, stream_epg_api, stream_epg_programmes_for_channel,
+        EpgIconOutput, LocalGuideArchive, MAX_STREAM_EPG_CHANNEL_ID_BYTES, MAX_STREAM_EPG_ITEMS,
     };
     use crate::{
         api::model::{create_test_app_state, AppState},
@@ -1721,7 +1698,7 @@ mod tests {
         let options =
             EpgProcessingOptions { rewrite_urls: false, time_shift: EpgTimeShift::None, encrypt_secret: [0; 16] };
 
-        assert!(write_programme_metadata_tags(&mut writer, &programme, &icon_output(&options, None)).await.is_err());
+        assert!(write_programme_content(&mut writer, &programme, &icon_output(&options, None)).await.is_err());
     }
 
     #[tokio::test]
@@ -1764,7 +1741,7 @@ mod tests {
         let mut programme = EpgProgramme::new(100, 200, "channel".intern());
         programme.icon = Some(original_url.intern());
         let mut writer = quick_xml::Writer::new(Vec::new());
-        write_programme_metadata_tags(&mut writer, &programme, &icon_output(&options, Some(base_url))).await?;
+        write_programme_content(&mut writer, &programme, &icon_output(&options, Some(base_url))).await?;
         let xml = String::from_utf8(writer.into_inner())?;
         let resource = xml
             .strip_prefix(&format!(r#"<icon src="{base_url}/"#))

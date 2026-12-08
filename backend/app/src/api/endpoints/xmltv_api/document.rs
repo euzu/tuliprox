@@ -1,8 +1,10 @@
 use super::{open_epg_reader, EpgIconOutput};
 use crate::{
     model::{
-        EPG_ATTRIB_ID, EPG_ATTRIB_LANG, EPG_ATTRIB_SYSTEM, EPG_TAG_CATEGORY, EPG_TAG_CHANNEL, EPG_TAG_EPISODE_NUM,
-        EPG_TAG_LIVE, EPG_TAG_NEW, EPG_TAG_PREVIOUSLY_SHOWN, EPG_TAG_SUB_TITLE,
+        EPG_ATTRIB_CATCHUP_ID, EPG_ATTRIB_CHANNEL, EPG_ATTRIB_ID, EPG_ATTRIB_LANG, EPG_ATTRIB_SRC, EPG_ATTRIB_START,
+        EPG_ATTRIB_STOP, EPG_ATTRIB_SYSTEM, EPG_TAG_CATEGORY, EPG_TAG_CHANNEL, EPG_TAG_DESC, EPG_TAG_DISPLAY_NAME,
+        EPG_TAG_EPISODE_NUM, EPG_TAG_ICON, EPG_TAG_LIVE, EPG_TAG_NEW, EPG_TAG_PREVIOUSLY_SHOWN, EPG_TAG_PROGRAMME,
+        EPG_TAG_SUB_TITLE, EPG_TAG_TITLE,
     },
     repository::{VodCatchupGuide, VodChannelArchive},
     utils::{format_xmltv_time_utc, lowercase_xmltv_text, sanitize_xmltv_text, EpgTimeShift},
@@ -61,8 +63,8 @@ pub(super) async fn write_channels<W: AsyncWrite + Unpin>(
         elem.push_attribute((EPG_ATTRIB_ID, sanitize_xmltv_text(&header.id)));
         writer.write_event_async(Event::Start(elem)).await?;
         let name = lowercase_xmltv_text(header.title.as_deref().unwrap_or(""), lowercase_names);
-        write_text_element(writer, "display-name", &name, None).await?;
-        icons.write_icon(writer, header.icon.as_deref()).await?;
+        write_text_element(writer, EPG_TAG_DISPLAY_NAME, &name, None).await?;
+        write_icon(writer, header.icon.as_deref(), icons).await?;
         writer.write_event_async(Event::End(BytesEnd::new(EPG_TAG_CHANNEL))).await?;
     }
     Ok(())
@@ -77,8 +79,9 @@ pub(super) async fn write_programmes<W: AsyncWrite + Unpin>(
 ) -> Result<(), quick_xml::Error> {
     while let Some(channel) = channels.recv().await {
         let archive = guide.archive(&channel);
+        let xml_channel_id = sanitize_xmltv_text(&channel.id);
         for programme in &channel.programmes {
-            write_programme(writer, &channel.id, programme, shift, archive.as_ref(), icons).await?;
+            write_programme(writer, &xml_channel_id, programme, shift, archive.as_ref(), icons).await?;
         }
     }
     Ok(())
@@ -86,48 +89,47 @@ pub(super) async fn write_programmes<W: AsyncWrite + Unpin>(
 
 async fn write_programme<W: AsyncWrite + Unpin>(
     writer: &mut Writer<W>,
-    channel_id: &str,
+    xml_channel_id: &str,
     programme: &EpgProgramme,
     time_shift: &EpgTimeShift,
     archive: Option<&VodChannelArchive>,
     icons: &EpgIconOutput<'_>,
 ) -> Result<(), quick_xml::Error> {
-    let mut elem = BytesStart::new("programme");
-    elem.push_attribute(("start", format_xmltv_time_utc(programme.start, time_shift).as_str()));
-    elem.push_attribute(("stop", format_xmltv_time_utc(programme.stop, time_shift).as_str()));
-    elem.push_attribute(("channel", sanitize_xmltv_text(channel_id)));
+    let mut elem = BytesStart::new(EPG_TAG_PROGRAMME);
+    elem.push_attribute((EPG_ATTRIB_START, format_xmltv_time_utc(programme.start, time_shift).as_str()));
+    elem.push_attribute((EPG_ATTRIB_STOP, format_xmltv_time_utc(programme.stop, time_shift).as_str()));
+    elem.push_attribute((EPG_ATTRIB_CHANNEL, xml_channel_id));
     // A configured VOD archive replaces the provider's catchup-id even when this airing is not replayable.
     if let Some(archive) = archive {
         if archive.has(programme) {
-            elem.push_attribute(("catchup-id", programme.start.to_string().as_str()));
+            elem.push_attribute((EPG_ATTRIB_CATCHUP_ID, programme.start.to_string().as_str()));
         }
     } else if let Some(id) = programme.catchup_id.as_deref() {
-        elem.push_attribute(("catchup-id", sanitize_xmltv_text(id)));
+        elem.push_attribute((EPG_ATTRIB_CATCHUP_ID, sanitize_xmltv_text(id)));
     }
     writer.write_event_async(Event::Start(elem)).await?;
+    write_programme_content(writer, programme, icons).await?;
+    writer.write_event_async(Event::End(BytesEnd::new(EPG_TAG_PROGRAMME))).await
+}
 
+pub(super) async fn write_programme_content<W: AsyncWrite + Unpin>(
+    writer: &mut Writer<W>,
+    programme: &EpgProgramme,
+    icons: &EpgIconOutput<'_>,
+) -> Result<(), quick_xml::Error> {
     for (tag, text) in
-        [("title", &programme.title), (EPG_TAG_SUB_TITLE, &programme.sub_title), ("desc", &programme.desc)]
+        [(EPG_TAG_TITLE, &programme.title), (EPG_TAG_SUB_TITLE, &programme.sub_title), (EPG_TAG_DESC, &programme.desc)]
     {
         if let Some(text) = text {
             write_text_element(writer, tag, text, None).await?;
         }
     }
-    write_programme_metadata_tags(writer, programme, icons).await?;
-    writer.write_event_async(Event::End(BytesEnd::new("programme"))).await
-}
-
-pub(super) async fn write_programme_metadata_tags<W: AsyncWrite + Unpin>(
-    writer: &mut Writer<W>,
-    programme: &EpgProgramme,
-    icons: &EpgIconOutput<'_>,
-) -> Result<(), quick_xml::Error> {
     for category in &programme.categories {
         let lang = category.lang.as_deref().map(|lang| (EPG_ATTRIB_LANG, lang));
         write_text_element(writer, EPG_TAG_CATEGORY, &category.value, lang).await?;
     }
 
-    icons.write_icon(writer, programme.icon.as_deref()).await?;
+    write_icon(writer, programme.icon.as_deref(), icons).await?;
 
     for episode_num in &programme.episode_nums {
         let system = episode_num.system.as_deref().map(|system| (EPG_ATTRIB_SYSTEM, system));
@@ -142,6 +144,22 @@ pub(super) async fn write_programme_metadata_tags<W: AsyncWrite + Unpin>(
         if present {
             writer.create_element(tag).write_empty_async().await?;
         }
+    }
+    Ok(())
+}
+
+async fn write_icon<W: AsyncWrite + Unpin>(
+    writer: &mut Writer<W>,
+    url: Option<&str>,
+    icons: &EpgIconOutput<'_>,
+) -> Result<(), quick_xml::Error> {
+    let Some(url) = url else { return Ok(()) };
+    if let Some(src) = icons.url(url).await {
+        writer
+            .create_element(EPG_TAG_ICON)
+            .with_attribute((EPG_ATTRIB_SRC, sanitize_xmltv_text(&src)))
+            .write_empty_async()
+            .await?;
     }
     Ok(())
 }
