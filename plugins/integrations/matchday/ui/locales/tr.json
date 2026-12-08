@@ -35,7 +35,7 @@
   "channels.refresh": "Yenile",
   "channels.loading": "Kanal planları yükleniyor…",
   "channels.error": "Kanal planları yüklenemedi: {error}",
-  "channels.empty": "Henüz yönetilen kanal planı kaydedilmedi. Bir hedefte veya girişte managed_channels içinde matchday bağlayıp çalma listesini yenileyin.",
+  "channels.empty": "Henüz yönetilen kanal planı kaydedilmedi. Sources içinde girişi veya hedefi açın, Yönetilen kanallar altına matchday ekleyin, kaydedin ve çalma listesini yenileyin.",
   "channels.truncated": "Kanal listesi kısaltıldı; tüm kanallar listelenmiyor.",
   "channels.updated": "Plan {time} güncellendi",
   "channels.empty_binding": "Bu bağlantının planlanmış kanalı yok.",

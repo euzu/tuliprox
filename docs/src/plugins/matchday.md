@@ -102,7 +102,11 @@ The build needs the `wasm32-wasip2` target (`rustup target add wasm32-wasip2`).
 
 ## Setup
 
-### 1. Bind the plugin in `source.yml`
+### 1. Bind the plugin to an input or target
+
+Without a binding matchday still matches events, but its channels reach no playlist, and the follow-up update
+after a background run is rejected. In the web UI open **Sources**, edit the input or target and add matchday under
+**Managed channels**. In `source.yml` the same setting is the `managed_channels` key.
 
 A managed-channel binding is a list entry on the target (or on the input). A target binding with
 `stage: after_filter` adds the channels after the target's processing filter, so they bypass it; only this target

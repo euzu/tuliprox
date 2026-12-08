@@ -35,7 +35,7 @@
   "channels.refresh": "Aktualisieren",
   "channels.loading": "Kanalpläne werden geladen…",
   "channels.error": "Kanalpläne konnten nicht geladen werden: {error}",
-  "channels.empty": "Es ist noch kein Managed-Channel-Plan gespeichert. Binde matchday unter managed_channels bei einem Target oder Input ein und starte ein Playlist-Update.",
+  "channels.empty": "Es ist noch kein Managed-Channel-Plan gespeichert. Unter Sources den Input oder das Target öffnen, matchday unter Verwaltete Kanäle hinzufügen, speichern und ein Playlist-Update starten.",
   "channels.truncated": "Die Kanalliste wurde gekürzt; nicht jeder Kanal ist aufgeführt.",
   "channels.updated": "Plan aktualisiert {time}",
   "channels.empty_binding": "Diese Bindung hat keine geplanten Kanäle.",
