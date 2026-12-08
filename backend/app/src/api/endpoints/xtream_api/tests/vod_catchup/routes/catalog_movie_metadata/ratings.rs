@@ -1,4 +1,6 @@
-use super::{add_second_edition, add_viewer_with_vod_bouquet, guide, Fixture, Guide, StatusCode};
+use super::{
+    add_second_edition, add_viewer_with_vod_bouquet, add_viewer_without_matching_vod, guide, Fixture, Guide, StatusCode,
+};
 use crate::{
     model::{M3uTargetOutput, TargetOutput},
     repository::{persist_playlist, TargetPlaylistPersistOptions},
@@ -35,7 +37,7 @@ async fn catalog_movie_metadata_star_rating_follows_the_visible_vod_listing_with
     })
     .await;
     add_viewer_with_vod_bouquet(&fix, "bob", r#"[{"id":2,"name":"Previews"}]"#);
-    add_viewer_with_vod_bouquet(&fix, "carol", "[]");
+    add_viewer_without_matching_vod(&fix, "carol");
 
     for (replace, expected) in [(false, "7.6"), (true, "8.2")] {
         let mut config = (*fix.app.app_config.config.load_full()).clone();
@@ -130,7 +132,7 @@ async fn catalog_movie_metadata_content_rating_uses_only_the_visible_editions_la
     })
     .await;
     add_viewer_with_vod_bouquet(&fix, "bob", r#"[{"id":2,"name":"Previews"}]"#);
-    add_viewer_with_vod_bouquet(&fix, "carol", "[]");
+    add_viewer_without_matching_vod(&fix, "carol");
 
     for (viewer, output, title, label, score) in [
         ("alice", "xtream", "Classified edition", Some("PG-13"), None),

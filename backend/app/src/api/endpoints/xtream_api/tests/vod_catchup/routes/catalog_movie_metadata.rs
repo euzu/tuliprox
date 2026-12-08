@@ -121,6 +121,11 @@ fn add_viewer_with_vod_bouquet(fix: &Fixture, username: &str, bouquet: &str) {
     std::fs::write(dir.join("xtream_vod_bouquet.json"), bouquet).unwrap();
 }
 
+fn add_viewer_without_matching_vod(fix: &Fixture, username: &str) {
+    // Select a group with no matching film; do not rely on the meaning of an empty whitelist.
+    add_viewer_with_vod_bouquet(fix, username, r#"[{"id":99,"name":"Other films"}]"#);
+}
+
 #[tokio::test]
 async fn catalog_movie_metadata_presents_the_same_future_airing_to_two_viewers() {
     let t = chrono::Utc::now().timestamp() + 86_400;
@@ -286,16 +291,8 @@ async fn catalog_movie_metadata_writes_only_the_selected_editions_synopsis() {
     .await;
 
     // All three viewers see the live channel. Only their VOD bouquets differ; Alice's is unrestricted.
-    let mut proxy = (*fix.app.app_config.api_proxy.load_full().unwrap()).clone();
-    for (username, bouquet) in [("bob", r#"[{"id":2,"name":"Previews"}]"#), ("carol", "[]")] {
-        let mut viewer = (*proxy.user[0].credentials[0]).clone();
-        viewer.username = username.into();
-        proxy.user[0].credentials.push(Arc::new(viewer));
-        let dir = fix.dir.path().join("users").join(username);
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("xtream_vod_bouquet.json"), bouquet).unwrap();
-    }
-    fix.app.app_config.set_api_proxy(proxy).unwrap();
+    add_viewer_with_vod_bouquet(&fix, "bob", r#"[{"id":2,"name":"Previews"}]"#);
+    add_viewer_without_matching_vod(&fix, "carol");
 
     let start = start.format("%Y%m%d%H%M%S +0000").to_string();
     let stop = stop.format("%Y%m%d%H%M%S +0000").to_string();
@@ -348,7 +345,7 @@ async fn catalog_movie_metadata_writes_directors_before_cast_in_the_selected_edi
     )
     .await;
     add_viewer_with_vod_bouquet(&fix, "bob", r#"[{"id":2,"name":"Previews"}]"#);
-    add_viewer_with_vod_bouquet(&fix, "carol", "[]");
+    add_viewer_without_matching_vod(&fix, "carol");
 
     let start = start.format("%Y%m%d%H%M%S +0000").to_string();
     let stop = stop.format("%Y%m%d%H%M%S +0000").to_string();
@@ -414,7 +411,7 @@ async fn catalog_movie_metadata_uses_only_the_selected_editions_cast_without_req
     })
     .await;
     add_viewer_with_vod_bouquet(&fix, "bob", r#"[{"id":2,"name":"Previews"}]"#);
-    add_viewer_with_vod_bouquet(&fix, "carol", "[]");
+    add_viewer_without_matching_vod(&fix, "carol");
 
     let director = Credits { entries: vec![Credit::Director("Ana Ruiz".into())] };
     let cast = Credits {

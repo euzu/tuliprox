@@ -1,4 +1,4 @@
-use super::{add_second_edition, add_viewer_with_vod_bouquet, guide, Fixture};
+use super::{add_second_edition, add_viewer_with_vod_bouquet, add_viewer_without_matching_vod, guide, Fixture};
 use crate::{
     model::{overrides::apply_override, ConfigTarget, M3uTargetOutput, TargetOutput},
     repository::{persist_playlist, TargetPlaylistPersistOptions},
@@ -36,7 +36,7 @@ async fn catalog_movie_metadata_orders_categories_from_only_the_viewers_edition(
     })
     .await;
     add_viewer_with_vod_bouquet(&fix, "bob", r#"[{"id":2,"name":"Previews"}]"#);
-    add_viewer_with_vod_bouquet(&fix, "carol", "[]");
+    add_viewer_without_matching_vod(&fix, "carol");
 
     let broadcast = &[("Documental", Some("es"))][..];
     for (viewer, output, categories) in [

@@ -1,4 +1,7 @@
-use super::{add_second_edition, add_viewer_with_vod_bouquet, guide, Fixture, Guide, Row, StatusCode};
+use super::{
+    add_second_edition, add_viewer_with_vod_bouquet, add_viewer_without_matching_vod, guide, Fixture, Guide, Row,
+    StatusCode,
+};
 use crate::model::{ConfigTarget, M3uTargetOutput, MediaServerInputConfig, ReverseProxyConfig, TargetOutput};
 use axum::{
     http::{header, HeaderMap, Uri},
@@ -65,7 +68,7 @@ async fn catalog_movie_metadata_writes_only_the_selected_editions_listing_poster
     })
     .await;
     add_viewer_with_vod_bouquet(&fix, "bob", r#"[{"id":2,"name":"Previews"}]"#);
-    add_viewer_with_vod_bouquet(&fix, "carol", "[]");
+    add_viewer_without_matching_vod(&fix, "carol");
 
     // Even a Live redirect viewer must not receive the upstream URL when catalogue resources are rewritten.
     let (status, xml) = fix.get("/xmltv.php?username=bob&password=pass&output=xtream").await;
@@ -144,7 +147,7 @@ async fn catalog_movie_metadata_lists_only_backdrops_stored_on_the_visible_editi
     })
     .await;
     add_viewer_with_vod_bouquet(&fix, "bob", r#"[{"id":2,"name":"Previews"}]"#);
-    add_viewer_with_vod_bouquet(&fix, "carol", "[]");
+    add_viewer_without_matching_vod(&fix, "carol");
 
     let (status, xml) = fix.get("/xmltv.php?username=bob&password=pass&output=xtream").await;
     assert_eq!(status, StatusCode::OK);

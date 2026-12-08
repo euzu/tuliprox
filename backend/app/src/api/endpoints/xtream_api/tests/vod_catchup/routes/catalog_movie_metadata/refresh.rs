@@ -205,15 +205,7 @@ async fn catalog_movie_metadata_xmltv_reads_each_viewers_guide_without_contactin
     let fix = cold_refresh(&provider.url, true).await;
     fix.app.http_clients.default.store(Arc::new(loopback_client()));
 
-    // Both viewers can see Cinema. Only Bob has an empty VOD bouquet.
-    let mut proxy = (*fix.app.app_config.api_proxy.load_full().unwrap()).clone();
-    let mut bob = (*proxy.user[0].credentials[0]).clone();
-    bob.username = "bob".into();
-    proxy.user[0].credentials.push(Arc::new(bob));
-    fix.app.app_config.set_api_proxy(proxy).unwrap();
-    let dir = fix.dir.path().join("users/bob");
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("xtream_vod_bouquet.json"), "[]").unwrap();
+    super::add_viewer_without_matching_vod(&fix, "bob");
 
     let refresh = provider.take_requests();
     assert!(refresh.iter().any(|action| action == "get_vod_streams"), "expected cold VOD acquisition: {refresh:?}");

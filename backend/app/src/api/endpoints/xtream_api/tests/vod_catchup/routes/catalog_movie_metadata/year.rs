@@ -1,4 +1,6 @@
-use super::{add_second_edition, add_viewer_with_vod_bouquet, guide, Fixture, Guide, StatusCode};
+use super::{
+    add_second_edition, add_viewer_with_vod_bouquet, add_viewer_without_matching_vod, guide, Fixture, Guide, StatusCode,
+};
 use crate::{
     model::{overrides::apply_override, ConfigInput, M3uTargetOutput, TargetOutput},
     repository::{persist_playlist, TargetPlaylistPersistOptions},
@@ -47,7 +49,7 @@ async fn catalog_movie_metadata_writes_the_visible_editions_listing_year_between
     })
     .await;
     add_viewer_with_vod_bouquet(&fix, "bob", r#"[{"id":2,"name":"Previews"}]"#);
-    add_viewer_with_vod_bouquet(&fix, "carol", "[]");
+    add_viewer_without_matching_vod(&fix, "carol");
 
     for (viewer, title, expected) in [("alice", "First edition", "2019"), ("bob", "Second edition", "2021")] {
         let listed = listed_year(&fix, viewer, title).await;

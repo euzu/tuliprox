@@ -1,4 +1,4 @@
-use super::{add_viewer_with_vod_bouquet, guide_xml, Fixture, Row};
+use super::{add_viewer_without_matching_vod, guide_xml, Fixture, Row};
 use crate::{
     api::{
         endpoints::xtream_api::tests::{
@@ -112,7 +112,7 @@ async fn assert_airings(fix: &Fixture, viewer: &str, output: &str, expected: &[(
 async fn catalog_movie_metadata_shows_both_films_from_the_viewers_editions() {
     let t = chrono::Utc::now().timestamp() + 86_400;
     let fix = two_channels(t).await;
-    add_viewer_with_vod_bouquet(&fix, "bob", r#"[{"id":9,"name":"Previews"}]"#);
+    add_viewer_without_matching_vod(&fix, "bob");
     let festival = (CINE, t + 3600, &["La virgen de agosto"][..]);
     assert_airings(&fix, "alice", "xtream", &[(TCM, t, &["Después del funeral", "Murder at the Gallop"]), festival])
         .await;
