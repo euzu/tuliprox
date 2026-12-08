@@ -1949,6 +1949,10 @@
 
 ## ⚙️ Optimizations
 
+- **Leaner spool records for background `playlist.loaded` plugins.** A spool record now carries only the item fields the
+  plugin receives, written positionally instead of as the whole item with field names, which shrinks the temporary spool
+  file the update streams out.
+
 - **Skip interning unique per-channel strings and trim freed heap after playlist updates.** Channel identifiers,
   names, titles, URLs, logos, stream icons and direct sources now use non-interning `Arc<str>` deserialization and
   construction, empty strings share a lock-free static `Arc<str>`, and glibc builds call `malloc_trim(0)` after

@@ -8,6 +8,7 @@
 //! scope matched the item, so one file serves every background plugin of the
 //! input. The file is removed when the last reader drops it.
 
+use crate::convert::ItemFields;
 use shared::model::{PlaylistItem, PluginScope};
 use std::{
     borrow::Cow,
@@ -35,17 +36,20 @@ pub(crate) struct LoadedSpool {
     counts: Vec<usize>,
 }
 
+/// One spooled item, owned: the fields its plugin receives.
+pub(crate) type SpoolItem = ItemFields<String>;
+
 /// What one record holds: the slots that matched the item, then the item.
 #[derive(serde::Serialize)]
 struct RecordRef<'a> {
     mask: u64,
-    item: &'a PlaylistItem,
+    item: ItemFields<&'a str>,
 }
 
 #[derive(serde::Deserialize)]
 struct Record {
     mask: u64,
-    item: PlaylistItem,
+    item: SpoolItem,
 }
 
 impl LoadedSpool {
@@ -72,7 +76,7 @@ impl LoadedSpool {
                 }
             }
             if mask != 0 {
-                rmp_serde::encode::write_named(&mut writer, &RecordRef { mask, item: &item })
+                rmp_serde::encode::write(&mut writer, &RecordRef { mask, item: ItemFields::from(&*item) })
                     .map_err(io::Error::other)?;
             }
         }
@@ -129,7 +133,7 @@ pub(crate) struct SpoolReader {
 
 impl SpoolReader {
     /// Up to `size` more items of the view; an empty batch at the end.
-    pub(crate) fn next_batch(&mut self, size: usize) -> io::Result<Vec<PlaylistItem>> {
+    pub(crate) fn next_batch(&mut self, size: usize) -> io::Result<Vec<SpoolItem>> {
         let mut batch = Vec::with_capacity(size.min(self.remaining));
         while batch.len() < size && self.remaining > 0 {
             let record: Record = rmp_serde::from_read(&mut self.reader).map_err(io::Error::other)?;
@@ -237,11 +241,36 @@ pub(crate) fn cleanup_instance_spool_dir(dir: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use shared::model::PlaylistItemHeader;
+    use shared::model::{PlaylistItemHeader, PlaylistItemType, XtreamCluster};
 
     fn item(name: &str, group: &str) -> PlaylistItem {
         PlaylistItem {
             header: PlaylistItemHeader { name: name.into(), group: group.into(), ..PlaylistItemHeader::default() },
+        }
+    }
+
+    fn full_item() -> PlaylistItem {
+        PlaylistItem {
+            header: PlaylistItemHeader {
+                id: "provider-7".into(),
+                name: "Name".into(),
+                title: "Title".into(),
+                group: "Group".into(),
+                url: "http://host/1".into(),
+                logo: "http://host/logo.png".into(),
+                logo_small: "http://host/small.png".into(),
+                parent_code: "0000".into(),
+                time_shift: "3".into(),
+                rec: "1".into(),
+                audio_track: "de".into(),
+                epg_channel_id: Some("epg.one".into()),
+                chno: 7,
+                item_type: PlaylistItemType::LocalSeriesInfo,
+                xtream_cluster: XtreamCluster::Series,
+                input_name: "input".into(),
+                input_stream_id: "stream-1".into(),
+                ..PlaylistItemHeader::default()
+            },
         }
     }
 
@@ -265,8 +294,7 @@ mod tests {
         let sport = SpoolView::new(Arc::clone(&spool), 0);
         let all = SpoolView::new(Arc::clone(&spool), 1);
         drop(spool);
-        let names =
-            |batch: Vec<PlaylistItem>| batch.iter().map(|item| item.header.name.to_string()).collect::<Vec<_>>();
+        let names = |batch: Vec<SpoolItem>| batch.into_iter().map(|item| item.name).collect::<Vec<_>>();
         let mut sport_reader = sport.open().expect("open");
         assert_eq!(names(sport_reader.next_batch(10).expect("read")), ["b", "c"]);
         assert!(sport_reader.next_batch(10).expect("read the end").is_empty());
@@ -290,6 +318,85 @@ mod tests {
         let spool = LoadedSpool::write(dir.path(), &[scope(&["Sport"])], &mut iter).expect("write");
         assert_eq!(spool.count(0), 0);
         assert_eq!(fs::metadata(&spool.path).expect("file").len(), 0);
+    }
+
+    #[test]
+    fn a_spooled_item_keeps_every_projected_field() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let items = [full_item(), item("plain", "News")];
+        let mut iter = items.iter().map(Cow::Borrowed);
+        let spool =
+            Arc::new(LoadedSpool::write(dir.path(), &[Arc::new(PluginScope::default())], &mut iter).expect("write"));
+        let view = SpoolView::new(Arc::clone(&spool), 0);
+        let mut reader = view.open().expect("open");
+        let batch = reader.next_batch(10).expect("read");
+        assert_eq!(batch.len(), items.len());
+
+        let full = &items[0].header;
+        let read = &batch[0];
+        assert_eq!(read.id.as_str(), full.id.as_ref());
+        assert_eq!(read.name.as_str(), full.name.as_ref());
+        assert_eq!(read.title.as_str(), full.title.as_ref());
+        assert_eq!(read.group.as_str(), full.group.as_ref());
+        assert_eq!(read.url.as_str(), full.url.as_ref());
+        assert_eq!(read.logo.as_str(), full.logo.as_ref());
+        assert_eq!(read.logo_small.as_str(), full.logo_small.as_ref());
+        assert_eq!(read.parent_code.as_str(), full.parent_code.as_ref());
+        assert_eq!(read.time_shift.as_str(), full.time_shift.as_ref());
+        assert_eq!(read.rec.as_str(), full.rec.as_ref());
+        assert_eq!(read.audio_track.as_str(), full.audio_track.as_ref());
+        assert_eq!(read.epg_channel_id.as_deref(), Some("epg.one"));
+        assert_eq!(read.chno, 7);
+        assert_eq!(read.item_type, PlaylistItemType::LocalSeriesInfo);
+        assert_eq!(read.xtream_cluster, XtreamCluster::Series);
+        assert_eq!(read.input_name.as_str(), full.input_name.as_ref());
+        assert_eq!(read.input_stream_id.as_str(), full.input_stream_id.as_ref());
+
+        let plain = &items[1].header;
+        let read_plain = &batch[1];
+        assert_eq!(read_plain.id.as_str(), plain.id.as_ref());
+        assert_eq!(read_plain.name.as_str(), plain.name.as_ref());
+        assert_eq!(read_plain.epg_channel_id, None);
+        assert_eq!(read_plain.chno, 0);
+
+        let got = batch[0].clone().into_channel(4);
+        let want = crate::convert::item_to_channel(4, &items[0]);
+        assert_eq!(
+            (got.handle, got.name, got.title, got.group, got.url, got.epg_id),
+            (want.handle, want.name, want.title, want.group, want.url, want.epg_id)
+        );
+        assert_eq!(
+            (got.logo, got.chno, got.item_type, got.cluster, got.input_name, got.input_stream_id),
+            (want.logo, want.chno, want.item_type, want.cluster, want.input_name, want.input_stream_id)
+        );
+        assert_eq!(got.extra, want.extra, "the plugin receives the same channel");
+    }
+
+    /// The record layout before the lean projection: the full item with names.
+    #[derive(serde::Serialize)]
+    struct FullRecordRef<'a> {
+        mask: u64,
+        item: &'a PlaylistItem,
+    }
+
+    #[test]
+    fn a_spool_record_is_smaller_than_the_named_full_record() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let items = [full_item(), item("plain", "News")];
+        let mut iter = items.iter().map(Cow::Borrowed);
+        let spool = LoadedSpool::write(dir.path(), &[Arc::new(PluginScope::default())], &mut iter).expect("write");
+
+        let old_path = dir.path().join("full.spool");
+        let mut old = BufWriter::new(File::create(&old_path).expect("create"));
+        for item in &items {
+            rmp_serde::encode::write_named(&mut old, &FullRecordRef { mask: 1, item }).expect("encode");
+        }
+        old.flush().expect("flush");
+        drop(old);
+
+        let new_len = fs::metadata(&spool.path).expect("new spool").len();
+        let old_len = fs::metadata(&old_path).expect("old spool").len();
+        assert!(new_len < old_len, "new {new_len} bytes, old {old_len} bytes");
     }
 
     #[test]
