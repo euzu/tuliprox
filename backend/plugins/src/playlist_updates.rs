@@ -24,7 +24,8 @@ pub struct PlaylistUpdateRequest {
     /// binding of this plugin, or whose inputs have one.
     pub targets: Vec<String>,
     /// Build from the stored playlist of every input the targets read, without
-    /// asking a provider, whether or not the input has a `cache_duration`.
+    /// downloading playlists from providers, whether or not the input has a
+    /// `cache_duration` (configured EPG sources still follow their normal fetch and cache rules).
     pub stored_inputs: bool,
 }
 

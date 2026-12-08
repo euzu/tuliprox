@@ -201,9 +201,9 @@ async fn submit_metadata_triggered_update(app_state: &Arc<AppState>, job: Playli
     let queue = &app_state.playlist_updates.queue;
     let mut backoff = std::time::Duration::from_secs(5);
     for attempt in 1..=METADATA_TRIGGER_RETRIES {
-        match queue.submit(JobSourceDto::new(JobSourceKind::MetadataTrigger), job.clone()) {
-            Ok(accepted) => {
-                let _ = queue.completion(&accepted.id).await;
+        match queue.submit_and_wait(JobSourceDto::new(JobSourceKind::MetadataTrigger), job.clone()) {
+            Ok((_, completion)) => {
+                let _ = completion.await;
                 return;
             }
             Err(rejection) if rejection.reason == shared::model::JobRejectReason::Closed => {
@@ -513,8 +513,8 @@ async fn create_shared_data(
 }
 
 async fn cancel_all_service_tokens(app_state: &Arc<AppState>) {
-    // Stop starting queued jobs; the waiting ones stay persisted if the lane keeps them.
-    app_state.jobs.shutdown();
+    // Stop starting queued jobs and flush pending queue/history writes; running jobs are left to finish.
+    app_state.jobs.shutdown().await;
     let cancel_tokens = app_state.cancel_tokens.load();
     cancel_tokens.scheduler.cancel();
     cancel_tokens.hdhomerun.cancel();

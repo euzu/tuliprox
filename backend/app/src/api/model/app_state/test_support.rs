@@ -167,7 +167,7 @@ fn disable_temp_dir_override() {
 /// Like [`create_test_app_state`], with the maintenance lanes (library scan,
 /// `GeoIP`, `IMDb`, plugin tasks) running and bound to the state, so an endpoint
 /// that hands its work to one of them gets it done.
-pub async fn create_test_app_state_with_system_jobs(config: Config) -> Arc<AppState> {
+pub async fn create_test_app_state_with_unbound_system_jobs(config: Config) -> (Arc<AppState>, super::AppStateBinding) {
     disable_temp_dir_override();
     let app_config = test_app_config(config);
     let event_manager = Arc::new(EventManager::new());
@@ -181,6 +181,11 @@ pub async fn create_test_app_state_with_system_jobs(config: Config) -> Arc<AppSt
         system_jobs,
     );
     app_state.system_jobs.register(&app_state.jobs);
+    (app_state, binding)
+}
+
+pub async fn create_test_app_state_with_system_jobs(config: Config) -> Arc<AppState> {
+    let (app_state, binding) = create_test_app_state_with_unbound_system_jobs(config).await;
     binding.bind(&app_state);
     app_state
 }

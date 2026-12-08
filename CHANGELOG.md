@@ -322,8 +322,8 @@
   - **Merged requests stay with every requester.** `requested_by` lists each source whose request a job answers; a
     plugin can follow such a job with `job-status`, but not cancel it while others wait on it.
   - **Updates share EPG downloads.** Runs that read the same EPG URL (same request method and headers)
-    download it once when they start within two minutes of each other, parallel or one after the other, instead of
-    once per run.
+    download it once when they reach the download within two minutes after a download completes, parallel or one
+    after the other, instead of once per run.
   - **`sequential_group` holds without `process_parallel` too.** Inputs sharing a group never refresh at the same
     time across concurrent updates either; a fully sequential update never contends for it.
   - **Queue behaviour.** Waiting jobs start by priority: people first (Web UI/API, MCP, media server, failover), then
@@ -365,9 +365,9 @@
     `POST /jobs/{lane}/{id}/retry` or the **Retry** button, until the server restarts; `DELETE /jobs/{lane}/history`
     clears a lane's finished jobs.
   - **`job.alert` notifications.** A job that ran past `max_run_secs`, waited past the new `wait_alert_secs`, or
-    failed its last retry raises `job.alert` on the existing event bus: subscribe to it in a notification channel's
-    events or a plugin's manifest like any other event. A job's ordinary failure is still reported by the feature
-    that ran it, so nothing is notified twice.
+    failed its last retry raises `job.alert` on the existing event bus: subscribe to it in `messaging.notify_on`, a
+    channel's `routing.notify_on`, or a plugin's manifest like any other event. A job's ordinary failure is still
+    reported by the feature that ran it, so nothing is notified twice.
   - **A tidier Jobs page.** One read of every lane, a summary of what is running, waiting and failed in the last
     24 hours, lane tabs with the count of running and queued jobs, and a **Failed only** toggle. Lanes with work come first and idle ones shrink to a
     header and their history. Failures are marked in the history, and a job being retried shows its attempt, when

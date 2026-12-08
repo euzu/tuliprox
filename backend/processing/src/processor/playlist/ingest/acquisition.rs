@@ -412,6 +412,7 @@ async fn download_input_with_policy<E: EventSink + Clone + 'static, M: MetadataU
     let mut input_lock = if need_download { Some(ctx.get_input_lock(&input.name).await) } else { None };
     let mut mark_as_processed = false;
     let refresh_policy = ctx.refresh_policy(policy_input_id);
+    let is_pre_processed = ctx.pre_processed_inputs.as_ref().is_some_and(|s| s.contains(&input.name));
 
     let mut playlist_download_result = if need_download {
         // Check again after lock: a parallel source may have finished the input meanwhile.
@@ -429,7 +430,7 @@ async fn download_input_with_policy<E: EventSink + Clone + 'static, M: MetadataU
             debug!("Input '{}' is in maintenance; using its persisted playlist", input.name);
             mark_as_processed = true;
             cached_playlist_download_result(input, refresh_policy)
-        } else if ctx.pre_processed_inputs.as_ref().is_some_and(|s| s.contains(&input.name)) {
+        } else if is_pre_processed {
             // Input was already processed in a prior session; skip download and load from disk.
             // Mark only after load succeeds (or fails) to avoid exposing a half-ready state.
             mark_as_processed = true;
@@ -479,6 +480,12 @@ async fn download_input_with_policy<E: EventSink + Clone + 'static, M: MetadataU
                 if locked_retry_error.is_none() {
                     warn!("Input '{}' cache became readable after lock re-check; skipping refresh", input.name);
                     preloaded_playlist = Some((locked_retry_playlist, None));
+                } else if is_pre_processed {
+                    warn!(
+                        "Input '{}' stored playlist is unreadable; skipping provider refresh for stored-only run",
+                        input.name
+                    );
+                    preloaded_playlist = Some((locked_retry_playlist, locked_retry_error));
                 } else {
                     warn!(
                         "Input '{}' cached playlist remained unreadable after retry and lock re-check; invalidating cache and forcing refresh",
@@ -1371,5 +1378,62 @@ mod tests {
         assert_eq!(live_calls.load(Ordering::SeqCst), 1);
         assert_eq!(live.managed_epg.as_deref().map(<[_]>::len), Some(1));
         assert_eq!(live.source.get_channel_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn stored_only_input_does_not_download_from_provider_when_persisted_playlist_is_unreadable() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let requests = Arc::new(AtomicUsize::new(0));
+        let requests_server = Arc::clone(&requests);
+        let server = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                requests_server.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 1024];
+                let _ = socket.read(&mut buf).await;
+                let body = b"#EXTM3U\n#EXTINF:-1,Live\nhttp://example.com/1.ts\n";
+                let headers = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                let _ = socket.write_all(headers.as_bytes()).await;
+                let _ = socket.write_all(body).await;
+            }
+        });
+
+        let temp = tempfile::tempdir().unwrap();
+        let app_config = test_app_config(temp.path());
+        let input = Arc::new(ConfigInput {
+            id: 1,
+            name: Arc::from("provider"),
+            input_type: InputType::M3u,
+            url: format!("http://{addr}/playlist.m3u"),
+            enabled: true,
+            ..ConfigInput::default()
+        });
+
+        // Write corrupt bytes to the persisted M3U database so `load_cached_input_playlist` fails.
+        let m3u_path = tuliprox_repository::get_input_m3u_playlist_file_path(
+            &{
+                let storage_path =
+                    input_cache::resolve_input_storage_path(&temp.path().to_string_lossy(), &input.name).await;
+                std::fs::create_dir_all(&storage_path).unwrap();
+                storage_path
+            },
+            &input.name,
+        );
+        std::fs::write(&m3u_path, b"corrupt-btree").unwrap();
+
+        let mut ctx = PlaylistProcessingContext::for_epg_test(Arc::clone(&app_config), reqwest::Client::new());
+        let mut stored_set = std::collections::HashSet::new();
+        stored_set.insert(Arc::clone(&input.name));
+        ctx.pre_processed_inputs = Some(Arc::new(stored_set));
+
+        let result = download_input(&ctx, &input, false).await;
+        assert_eq!(requests.load(Ordering::SeqCst), 0, "stored-only run must never contact the provider");
+        assert!(result.storage_error.is_some(), "unreadable stored database must be reported as storage_error");
+
+        server.abort();
     }
 }

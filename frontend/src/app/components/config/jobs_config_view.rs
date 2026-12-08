@@ -97,11 +97,21 @@ fn lane_field_id(lane: &str, field: &str) -> String {
     format!("{}.JOB_LANE_CONFIG.{}", lane.to_ascii_uppercase(), field.to_ascii_uppercase())
 }
 
-/// A number setting of one lane; values beyond the field's type saturate, so the lane's
-/// validation names the limit instead of the input silently wrapping to 0.
+/// Converts an accepted unsigned input into the lane field's integer type, saturating
+/// oversized values so validation names the limit and mapping an empty field to `0`.
+fn lane_number_from_input<T>(value: Option<u64>) -> T
+where
+    T: TryFrom<u64> + Bounded,
+{
+    value.map_or_else(|| T::try_from(0).unwrap_or(T::MAX_VALUE), |value| T::try_from(value).unwrap_or(T::MAX_VALUE))
+}
+
+/// A number setting of one lane; malformed numbers are rejected and rolled back by
+/// `NumberInput`'s unsigned parser before reaching this callback, while empty fields reset
+/// to `0` and oversized integers saturate so the lane's validation names the limit.
 fn lane_number_field<T>(lane: &'static str, label: String, field: &'static str, value: T, dispatch: Callback<T>) -> Html
 where
-    T: Copy + Into<u64> + TryFrom<i64> + Bounded + 'static,
+    T: Copy + Into<u64> + TryFrom<u64> + Bounded + 'static,
 {
     let value: u64 = value.into();
     html! {
@@ -110,11 +120,11 @@ where
                 label={label}
                 name={format!("{lane}_{field}")}
                 field_id={Some(lane_field_id(lane, field))}
-                value={i64::try_from(value).unwrap_or(i64::MAX)}
-                on_change={Callback::from(move |value: Option<i64>| {
-                    let value = value.unwrap_or(0).max(0);
-                    dispatch.emit(T::try_from(value).unwrap_or(T::MAX_VALUE));
-                })}
+                u64_value={Some(value)}
+                allow_empty_u64={true}
+                on_change_u64={Some(Callback::from(move |value: Option<u64>| {
+                    dispatch.emit(lane_number_from_input::<T>(value));
+                }))}
             />
         </div>
     }
@@ -363,8 +373,8 @@ mod parallel_mode_tests {
 #[cfg(test)]
 mod tests {
     use super::{
-        jobs_config, lane_field_id, lane_rule_info_key, max_parallel_info_key, zero_means, INFO_MAX_PARALLEL,
-        INFO_PLUGIN_TASK_LANE, INFO_SERIAL_LANE,
+        jobs_config, lane_field_id, lane_number_from_input, lane_rule_info_key, max_parallel_info_key, zero_means,
+        INFO_MAX_PARALLEL, INFO_PLUGIN_TASK_LANE, INFO_SERIAL_LANE,
     };
     use shared::model::{
         JobLaneConfigDto, JobsConfigDto, DEFAULT_PLUGIN_TASK_MAX_PARALLEL, JOB_LANES, JOB_LANE_GEOIP_UPDATE,
@@ -431,5 +441,14 @@ mod tests {
             assert!(id.ends_with(".JOB_LANE_CONFIG.QUEUE_SIZE"));
             assert!(!ids[index + 1..].contains(id), "{id} is used twice");
         }
+    }
+
+    #[test]
+    fn lane_number_from_input_maps_empty_to_zero_and_saturates_oversized_values() {
+        assert_eq!(lane_number_from_input::<u32>(None), 0);
+        assert_eq!(lane_number_from_input::<u32>(Some(42)), 42);
+        assert_eq!(lane_number_from_input::<u8>(Some(999)), u8::MAX);
+        assert_eq!(lane_number_from_input::<u16>(Some(u64::from(u32::MAX))), u16::MAX);
+        assert_eq!(lane_number_from_input::<u32>(Some(u64::MAX)), u32::MAX);
     }
 }

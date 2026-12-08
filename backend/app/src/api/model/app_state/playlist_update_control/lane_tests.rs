@@ -286,7 +286,8 @@ async fn waiting_updates_are_restored_after_a_restart() {
     // A new server over the same storage takes the waiting update back.
     let (_restarted, restarted_queue) = create_test_app_state_with_playlist_lane(config, sources.clone()).await;
     let snapshot = restarted_queue.lane().snapshot();
-    let restored: Vec<_> = snapshot.queued.iter().chain(&snapshot.running).map(|job| job.id.as_str()).collect();
+    let restored: Vec<_> =
+        snapshot.queued.iter().chain(&snapshot.running).chain(&snapshot.history).map(|job| job.id.as_str()).collect();
     assert!(restored.contains(&waiting.id.as_str()), "restored: {restored:?}");
     assert_eq!(snapshot.metrics.restored, 1);
 }

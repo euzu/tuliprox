@@ -15,7 +15,7 @@
 //! message that reached Telegram but not Discord is retried only against
 //! Discord, so a retry can never duplicate a delivered message.
 
-use crate::{channel::Delivery, configured_channels, send_event_to_channel};
+use crate::{channel::Delivery, configured_channels_for_severity, send_event_to_channel};
 use log::{debug, error, info};
 use shared::model::{EventMessage, EventSink, NotificationDeadLetter};
 use std::{
@@ -242,7 +242,7 @@ async fn drain_due<E: EventSink>(
         }
         changed = true;
         if entry.pending.is_empty() && entry.attempts == 0 {
-            entry.pending = configured_channels(app_config, entry.event.id);
+            entry.pending = configured_channels_for_severity(app_config, entry.event.id, entry.event.severity);
         }
         if entry.pending.is_empty() {
             // No channel wants this event. Nothing to deliver, nothing to
@@ -410,5 +410,110 @@ async fn persist(path: &Path, file: &OutboxFile) {
             }
         }
         Err(err) => error!("Could not serialize the notification outbox: {err}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arc_swap::{ArcSwap, ArcSwapOption};
+    use shared::model::{
+        notification::{registry, Severity},
+        ChannelRoutingDto, ConfigPaths, MessagingConfigDto, NoopSink, RestMessagingConfigDto,
+    };
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+    use tuliprox_core::{
+        model::{Config, MediaToolCapabilities, MessagingConfig},
+        utils::FileLockManager,
+    };
+
+    fn test_app_config(url: String) -> Arc<AppConfig> {
+        let messaging_dto = MessagingConfigDto {
+            notify_on: vec!["job.alert".to_string()],
+            rest: Some(RestMessagingConfigDto {
+                url,
+                method: Some("POST".to_string()),
+                headers: Vec::new(),
+                routing: Some(ChannelRoutingDto {
+                    min_severity: Some("error".to_string()),
+                    ..ChannelRoutingDto::default()
+                }),
+                ..RestMessagingConfigDto::default()
+            }),
+            ..MessagingConfigDto::default()
+        };
+        let config = Config { messaging: Some(MessagingConfig::from(&messaging_dto)), ..Config::default() };
+        Arc::new(AppConfig {
+            config: Arc::new(ArcSwap::from_pointee(config)),
+            sources: Arc::new(ArcSwap::default()),
+            hdhomerun: Arc::new(ArcSwapOption::default()),
+            plugins: Arc::default(),
+            api_proxy: Arc::new(ArcSwapOption::default()),
+            file_locks: Arc::new(FileLockManager::default()),
+            paths: Arc::new(ArcSwap::from_pointee(ConfigPaths {
+                home_path: String::new(),
+                config_path: String::new(),
+                storage_path: String::new(),
+                config_file_path: String::new(),
+                sources_file_path: String::new(),
+                mapping_file_path: None,
+                mapping_files_used: None,
+                template_file_path: None,
+                template_files_used: None,
+                failover_file_path: None,
+                api_proxy_file_path: String::new(),
+                custom_stream_response_path: None,
+            })),
+            custom_stream_response: Arc::new(ArcSwapOption::default()),
+            access_token_secret: [1; 32],
+            encrypt_secret: [2; 16],
+            media_tools: Arc::new(MediaToolCapabilities::new()),
+            failover: Arc::default(),
+        })
+    }
+
+    #[tokio::test]
+    async fn outbox_channel_selection_uses_event_severity_instead_of_registry_default() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let received = Arc::new(AtomicU64::new(0));
+        let received_server = Arc::clone(&received);
+        let server = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = socket.read(&mut buf).await;
+                received_server.fetch_add(1, Ordering::SeqCst);
+                let _ = socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+            }
+        });
+
+        let app_config = test_app_config(format!("http://{addr}/hook"));
+        let client = reqwest::Client::new();
+        let cfg = RecordingNotificationConfig::default();
+
+        // A wait warning (`Warn`) stays below `min_severity: error` and is excluded.
+        let mut warn_outbox = OutboxFile::default();
+        admit(
+            &mut warn_outbox,
+            NotificationEvent::new(registry::JOB_ALERT, "wait", "slow").with_severity(Severity::Warn),
+        );
+        assert!(drain_due(&app_config, &client, &cfg, &mut warn_outbox, &NoopSink).await);
+        assert!(warn_outbox.entries.is_empty());
+        assert_eq!(received.load(Ordering::SeqCst), 0);
+
+        // A timeout or exhausted-retry alert (`Error`) passes `min_severity: error` and is delivered.
+        let mut err_outbox = OutboxFile::default();
+        admit(
+            &mut err_outbox,
+            NotificationEvent::new(registry::JOB_ALERT, "timeout", "hung").with_severity(Severity::Error),
+        );
+        assert!(drain_due(&app_config, &client, &cfg, &mut err_outbox, &NoopSink).await);
+        assert!(err_outbox.entries.is_empty());
+        assert_eq!(received.load(Ordering::SeqCst), 1);
+
+        server.abort();
     }
 }

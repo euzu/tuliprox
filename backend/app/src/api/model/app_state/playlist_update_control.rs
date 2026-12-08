@@ -89,6 +89,17 @@ pub trait PlaylistUpdateSubmit: Send + Sync {
     /// Queues the job, folds it into an identical waiting one, or refuses it.
     fn submit(&self, source: JobSourceDto, job: PlaylistUpdateJob) -> Result<JobAccepted, JobRejection>;
 
+    /// Queues an update and registers its completion receiver under the lane lock.
+    fn submit_and_wait(
+        &self,
+        source: JobSourceDto,
+        job: PlaylistUpdateJob,
+    ) -> Result<(JobAccepted, JobCompletion), JobRejection> {
+        let accepted = self.submit(source, job)?;
+        let completion = self.completion(&accepted.id);
+        Ok((accepted, completion))
+    }
+
     /// Resolves once the job with this id finished.
     fn completion(&self, id: &str) -> JobCompletion;
 
@@ -169,10 +180,8 @@ impl PlaylistUpdateQueue {
     }
 
     pub fn lane(&self) -> &JobLane<PlaylistUpdateExecutor> { &self.lane }
-}
 
-impl PlaylistUpdateSubmit for PlaylistUpdateQueue {
-    fn submit(&self, source: JobSourceDto, mut job: PlaylistUpdateJob) -> Result<JobAccepted, JobRejection> {
+    fn build_request(&self, source: JobSourceDto, mut job: PlaylistUpdateJob) -> JobRequest<PlaylistUpdateJob> {
         let sources = self.app_config.sources.load();
         if job.resolve_on_start.is_none() && job.sources_revision.is_none() {
             // A caller that resolved its ids without saying against what resolved
@@ -183,9 +192,21 @@ impl PlaylistUpdateSubmit for PlaylistUpdateQueue {
         let summary = job_summary(&job);
         let dedupe_key = job_dedupe_key(&job);
         let id = job.run_id.to_string();
-        let request =
-            JobRequest::new(job, source, summary).with_id(id).with_resources(resources).with_dedupe_key(dedupe_key);
-        self.lane.submit(request)
+        JobRequest::new(job, source, summary).with_id(id).with_resources(resources).with_dedupe_key(dedupe_key)
+    }
+}
+
+impl PlaylistUpdateSubmit for PlaylistUpdateQueue {
+    fn submit(&self, source: JobSourceDto, job: PlaylistUpdateJob) -> Result<JobAccepted, JobRejection> {
+        self.lane.submit(self.build_request(source, job))
+    }
+
+    fn submit_and_wait(
+        &self,
+        source: JobSourceDto,
+        job: PlaylistUpdateJob,
+    ) -> Result<(JobAccepted, JobCompletion), JobRejection> {
+        self.lane.submit_and_wait(self.build_request(source, job))
     }
 
     fn completion(&self, id: &str) -> JobCompletion { Box::pin(self.lane.wait_for(id)) }
@@ -551,8 +572,12 @@ pub fn job_alert(event: &shared::model::JobEventDto, now_secs: i64) -> Option<sh
     let job = &event.job;
     let since = |at_ms: Option<i64>| u64::try_from(now_secs - at_ms.unwrap_or(now_secs * 1000) / 1000).unwrap_or(0);
     let (reason, after_secs) = match event.change {
-        JobChange::TimedOut => (JobAlertReason::TimedOut, since(job.started_at)),
-        JobChange::Delayed => (JobAlertReason::WaitedTooLong, since(Some(job.queued_at))),
+        JobChange::TimedOut => {
+            (JobAlertReason::TimedOut, job.run_ms.map_or_else(|| since(job.started_at), |ms| ms / 1000))
+        }
+        JobChange::Delayed => {
+            (JobAlertReason::WaitedTooLong, job.wait_ms.map_or_else(|| since(Some(job.queued_at)), |ms| ms / 1000))
+        }
         JobChange::Finished if job.state == JobState::Failed && job.retries_exhausted => {
             (JobAlertReason::RetriesExhausted, 0)
         }
@@ -747,6 +772,22 @@ mod alert_tests {
         let mut ended = event(JobChange::Finished, JobState::Failed, 2);
         ended.job.timed_out = true;
         assert!(job_alert(&ended, 1_700).is_none(), "the timeout already raised its alert");
+    }
+
+    #[test]
+    fn job_alert_reports_monotonic_elapsed_time_even_when_wall_clock_moves_backward() {
+        let mut timed_out = event(JobChange::TimedOut, JobState::Running, 1);
+        timed_out.job.started_at = Some(2_000_000);
+        timed_out.job.run_ms = Some(10_500);
+        // Wall clock stepped backward from 2000s to 1500s; monotonic `run_ms` still reports 10s.
+        let alert = job_alert(&timed_out, 1_500).expect("timeout alert");
+        assert_eq!((alert.reason, alert.after_secs), (JobAlertReason::TimedOut, 10));
+
+        let mut delayed = event(JobChange::Delayed, JobState::Queued, 1);
+        delayed.job.queued_at = 2_000_000;
+        delayed.job.wait_ms = Some(45_200);
+        let wait_alert = job_alert(&delayed, 1_500).expect("delay alert");
+        assert_eq!((wait_alert.reason, wait_alert.after_secs), (JobAlertReason::WaitedTooLong, 45));
     }
 }
 

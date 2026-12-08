@@ -39,9 +39,9 @@ mod state;
 mod store;
 
 pub use executor::{JobContext, JobExecutor, JobOutcome, JobOutcomeState};
-pub use lane::{JobLane, LaneHandle};
+pub use lane::{JobFlush, JobLane, JobWait, LaneHandle};
 pub use registry::JobRegistry;
-pub use request::{JobAccepted, JobActionError, JobRejection, JobRequest};
+pub use request::{JobAccepted, JobActionError, JobRejection, JobRequest, JobSubmitOutcome};
 pub use resources::JobResources;
 pub use settings::LaneSettings;
 pub use store::{FileJobStore, JobStore, NoJobStore, PersistedJob};

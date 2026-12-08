@@ -3,12 +3,14 @@ use crate::{
     executor::ProgressSink,
     state::{Effects, LaneState, Start},
     JobAccepted, JobActionError, JobContext, JobEventSink, JobExecutor, JobOutcome, JobRejection, JobRequest, JobStore,
-    LaneSettings,
+    JobSubmitOutcome, LaneSettings,
 };
 use log::{debug, error, warn};
 use shared::model::{JobChange, JobDto, JobLaneDto, JobLaneMetricsDto};
 use std::{
     collections::HashMap,
+    future::Future,
+    pin::Pin,
     sync::{Arc, Mutex, MutexGuard, PoisonError, Weak},
 };
 use tokio::{
@@ -16,6 +18,12 @@ use tokio::{
     time::Instant,
 };
 use tokio_util::sync::CancellationToken;
+
+/// Resolves once a job reaches a terminal state.
+pub type JobWait = Pin<Box<dyn Future<Output = Option<JobDto>> + Send>>;
+
+/// Resolves once a lane's background persistence loops finish draining.
+pub type JobFlush = Pin<Box<dyn Future<Output = ()> + Send>>;
 
 /// What the API layer needs from a lane, without its payload type.
 pub trait LaneHandle: Send + Sync {
@@ -39,6 +47,8 @@ pub trait LaneHandle: Send + Sync {
     fn reconfigure(&self, settings: LaneSettings);
     /// Refuses new jobs and stops starting waiting ones. Running jobs are left to finish.
     fn shutdown(&self);
+    /// Waits for pending queue and history writes to finish after [`Self::shutdown`].
+    fn flush(&self) -> JobFlush;
 }
 
 struct LaneInner<X: JobExecutor> {
@@ -49,10 +59,12 @@ struct LaneInner<X: JobExecutor> {
     store: Arc<dyn JobStore>,
     wake: Notify,
     persist: watch::Sender<u64>,
+    persist_done: watch::Receiver<bool>,
     /// Bumped whenever the history changes; the history loop writes the newest one.
     history_persist: watch::Sender<u64>,
+    history_done: watch::Receiver<bool>,
     shutdown: CancellationToken,
-    /// Callers of [`JobLane::wait_for`], by job id.
+    /// Callers of [`JobLane::wait_for`] or [`JobLane::submit_and_wait`], by job id.
     waiters: Mutex<HashMap<String, Vec<oneshot::Sender<JobDto>>>>,
 }
 
@@ -123,17 +135,24 @@ impl<X: JobExecutor> JobLane<X> {
         store: Arc<dyn JobStore>,
     ) -> Self {
         let name = name.into();
-        let persisted = if settings.persist_pending { load(&store, &name).await } else { Vec::new() };
+        let persisted = if settings.persist_pending { load(&store, &name).await } else { Some(Vec::new()) };
         let executor = Arc::new(executor);
-        let history = if settings.persist_history { load_history(&store, &name).await } else { Vec::new() };
+        let history = if settings.persist_history { load_history(&store, &name).await } else { Some(Vec::new()) };
+        let sync_pending = persisted.is_some();
+        let sync_history = history.is_some();
         let mut state = LaneState::new(name.clone(), settings);
-        state.restore_history(history);
-        let restored = state.restore(persisted, |value| executor.decode(value), Instant::now(), now_ms());
+        if let Some(history) = history {
+            state.restore_history(history);
+        }
+        let restored = persisted
+            .map_or(0, |persisted| state.restore(persisted, |value| executor.decode(value), Instant::now(), now_ms()));
         if restored > 0 {
             log::info!("Restored {restored} waiting job(s) of lane {name}");
         }
         let (persist, persist_rx) = watch::channel(0);
+        let (persist_done_tx, persist_done) = watch::channel(false);
         let (history_persist, history_rx) = watch::channel(0);
+        let (history_done_tx, history_done) = watch::channel(false);
         let inner = Arc::new(LaneInner {
             name,
             executor,
@@ -142,18 +161,24 @@ impl<X: JobExecutor> JobLane<X> {
             store,
             wake: Notify::new(),
             persist,
+            persist_done,
             history_persist,
+            history_done,
             shutdown: CancellationToken::new(),
             waiters: Mutex::new(HashMap::new()),
         });
         // Bring the store in line with what was restored, or clear a file left
-        // behind by a run that persisted when this one does not.
-        inner.persist.send_modify(|generation| *generation = generation.wrapping_add(1));
-        // Likewise for the history: drop a file kept by a run that persisted it when this one does not.
-        inner.history_persist.send_modify(|generation| *generation = generation.wrapping_add(1));
+        // behind by a run that persisted when this one does not. Skip when the
+        // initial read failed so an unreadable file is not deleted on startup.
+        if sync_pending {
+            inner.persist.send_modify(|generation| *generation = generation.wrapping_add(1));
+        }
+        if sync_history {
+            inner.history_persist.send_modify(|generation| *generation = generation.wrapping_add(1));
+        }
         tokio::spawn(dispatch(Arc::clone(&inner)));
-        tokio::spawn(persist_loop(Arc::clone(&inner), persist_rx));
-        tokio::spawn(history_loop(Arc::clone(&inner), history_rx));
+        tokio::spawn(persist_loop(Arc::clone(&inner), persist_rx, persist_done_tx));
+        tokio::spawn(history_loop(Arc::clone(&inner), history_rx, history_done_tx));
         Self { inner }
     }
 
@@ -172,24 +197,59 @@ impl<X: JobExecutor> JobLane<X> {
         }
     }
 
-    /// Queues a job unless a waiting or running job already holds one of its resources:
-    /// then nothing is queued and the answer is `Ok(None)`.
-    ///
-    /// The check and the queueing happen under one lock, so a job queued meanwhile
-    /// by someone else cannot slip in between.
-    pub fn submit_unless_active(&self, request: JobRequest<X::Payload>) -> Result<Option<JobAccepted>, JobRejection> {
-        let result = self.inner.state().submit_unless_active(request, Instant::now(), now_ms());
-        match result {
-            Ok(Some((accepted, effects))) => {
-                self.inner.apply(effects);
-                Ok(Some(accepted))
+    /// Like [`Self::submit`], and registers a completion receiver under the state lock so
+    /// completion is delivered even when `history_size` is zero or a reused run ends at once.
+    pub fn submit_and_wait(&self, request: JobRequest<X::Payload>) -> Result<(JobAccepted, JobWait), JobRejection> {
+        let (result, receiver) = {
+            let mut state = self.inner.state();
+            match state.submit(request, Instant::now(), now_ms()) {
+                Ok((accepted, effects)) => {
+                    let (sender, receiver) = oneshot::channel();
+                    self.inner.waiters().entry(accepted.id.clone()).or_default().push(sender);
+                    (Ok((accepted, effects)), Some(receiver))
+                }
+                Err(rejection) => (Err(rejection), None),
             }
-            Ok(None) => Ok(None),
+        };
+        match result {
+            Ok((accepted, effects)) => {
+                self.inner.apply(effects);
+                Ok((accepted, futures_wait(receiver)))
+            }
             Err(rejection) => {
                 debug!("Lane {} refused a job: {}", self.inner.name, rejection.message());
                 Err(rejection)
             }
         }
+    }
+
+    /// Queues a job unless a waiting or running job already holds one of its resources:
+    /// then nothing is queued and the covering job's id is returned in [`JobSubmitOutcome::CoveredBy`].
+    ///
+    /// The check, optional requester recording, and queueing happen under one lock, so a job
+    /// queued or finished meanwhile cannot slip in between.
+    pub fn submit_unless_active(
+        &self,
+        request: JobRequest<X::Payload>,
+        add_requester_on_skip: bool,
+    ) -> Result<JobSubmitOutcome, JobRejection> {
+        let result = self.inner.state().submit_unless_active(request, add_requester_on_skip, Instant::now(), now_ms());
+        match result {
+            Ok((outcome, effects)) => {
+                self.inner.apply(effects);
+                Ok(outcome)
+            }
+            Err(rejection) => {
+                debug!("Lane {} refused a job: {}", self.inner.name, rejection.message());
+                Err(rejection)
+            }
+        }
+    }
+
+    /// Stops dispatching and awaits the final queue and history writes.
+    pub async fn shutdown_and_flush(&self) {
+        LaneHandle::shutdown(self);
+        LaneHandle::flush(self).await;
     }
 
     /// Recomputes the resources of every waiting job, for when what they depend
@@ -235,8 +295,6 @@ impl<X: JobExecutor> JobLane<X> {
     }
 }
 
-type JobWait = std::pin::Pin<Box<dyn std::future::Future<Output = Option<JobDto>> + Send>>;
-
 fn futures_ready(job: Option<JobDto>) -> JobWait { Box::pin(std::future::ready(job)) }
 
 fn futures_wait(receiver: Option<oneshot::Receiver<JobDto>>) -> JobWait {
@@ -248,34 +306,34 @@ fn futures_wait(receiver: Option<oneshot::Receiver<JobDto>>) -> JobWait {
     })
 }
 
-async fn load(store: &Arc<dyn JobStore>, name: &str) -> Vec<crate::PersistedJob> {
+async fn load(store: &Arc<dyn JobStore>, name: &str) -> Option<Vec<crate::PersistedJob>> {
     let store = Arc::clone(store);
     let lane = name.to_string();
     match tokio::task::spawn_blocking(move || store.load(&lane)).await {
-        Ok(Ok(jobs)) => jobs,
+        Ok(Ok(jobs)) => Some(jobs),
         Ok(Err(err)) => {
             error!("Could not read the persisted jobs of lane {name}; starting with an empty queue: {err}");
-            Vec::new()
+            None
         }
         Err(err) => {
             error!("Reading the persisted jobs of lane {name} panicked: {err}");
-            Vec::new()
+            None
         }
     }
 }
 
-async fn load_history(store: &Arc<dyn JobStore>, name: &str) -> Vec<JobDto> {
+async fn load_history(store: &Arc<dyn JobStore>, name: &str) -> Option<Vec<JobDto>> {
     let store = Arc::clone(store);
     let lane = name.to_string();
     match tokio::task::spawn_blocking(move || store.load_history(&lane)).await {
-        Ok(Ok(jobs)) => jobs,
+        Ok(Ok(jobs)) => Some(jobs),
         Ok(Err(err)) => {
             error!("Could not read the job history of lane {name}; starting with an empty one: {err}");
-            Vec::new()
+            None
         }
         Err(err) => {
             error!("Reading the job history of lane {name} panicked: {err}");
-            Vec::new()
+            None
         }
     }
 }
@@ -343,42 +401,68 @@ fn spawn_job<X: JobExecutor>(inner: &Arc<LaneInner<X>>, start: Start<X::Payload>
     });
 }
 
+async fn save_pending_once<X: JobExecutor>(inner: &LaneInner<X>) {
+    let jobs = inner.state().persisted(|payload| inner.executor.encode(payload));
+    let store = Arc::clone(&inner.store);
+    let lane = inner.name.clone();
+    match tokio::task::spawn_blocking(move || store.save(&lane, &jobs)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => warn!("Could not persist the waiting jobs of lane {}: {err}", inner.name),
+        Err(err) => warn!("Persisting the waiting jobs of lane {} panicked: {err}", inner.name),
+    }
+}
+
 /// Writes the newest set of waiting jobs whenever it changes, coalescing bursts.
-async fn persist_loop<X: JobExecutor>(inner: Arc<LaneInner<X>>, mut changes: watch::Receiver<u64>) {
+async fn persist_loop<X: JobExecutor>(
+    inner: Arc<LaneInner<X>>,
+    mut changes: watch::Receiver<u64>,
+    done: watch::Sender<bool>,
+) {
     loop {
         tokio::select! {
             biased;
-            () = inner.shutdown.cancelled() => break,
             result = changes.changed() => if result.is_err() { break },
+            () = inner.shutdown.cancelled() => break,
         }
-        let jobs = inner.state().persisted(|payload| inner.executor.encode(payload));
-        let store = Arc::clone(&inner.store);
-        let lane = inner.name.clone();
-        match tokio::task::spawn_blocking(move || store.save(&lane, &jobs)).await {
-            Ok(Ok(())) => {}
-            Ok(Err(err)) => warn!("Could not persist the waiting jobs of lane {}: {err}", inner.name),
-            Err(err) => warn!("Persisting the waiting jobs of lane {} panicked: {err}", inner.name),
-        }
+        save_pending_once(&inner).await;
+    }
+    while changes.has_changed().unwrap_or(false) {
+        let _ = changes.borrow_and_update();
+        save_pending_once(&inner).await;
+    }
+    let _ = done.send(true);
+}
+
+async fn save_history_once<X: JobExecutor>(inner: &LaneInner<X>) {
+    let jobs = inner.state().history_for_store();
+    let store = Arc::clone(&inner.store);
+    let lane = inner.name.clone();
+    match tokio::task::spawn_blocking(move || store.save_history(&lane, &jobs)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => warn!("Could not persist the job history of lane {}: {err}", inner.name),
+        Err(err) => warn!("Persisting the job history of lane {} panicked: {err}", inner.name),
     }
 }
 
 /// Writes the newest history whenever it changes, coalescing bursts.
-async fn history_loop<X: JobExecutor>(inner: Arc<LaneInner<X>>, mut changes: watch::Receiver<u64>) {
+async fn history_loop<X: JobExecutor>(
+    inner: Arc<LaneInner<X>>,
+    mut changes: watch::Receiver<u64>,
+    done: watch::Sender<bool>,
+) {
     loop {
         tokio::select! {
             biased;
-            () = inner.shutdown.cancelled() => break,
             result = changes.changed() => if result.is_err() { break },
+            () = inner.shutdown.cancelled() => break,
         }
-        let jobs = inner.state().history_for_store();
-        let store = Arc::clone(&inner.store);
-        let lane = inner.name.clone();
-        match tokio::task::spawn_blocking(move || store.save_history(&lane, &jobs)).await {
-            Ok(Ok(())) => {}
-            Ok(Err(err)) => warn!("Could not persist the job history of lane {}: {err}", inner.name),
-            Err(err) => warn!("Persisting the job history of lane {} panicked: {err}", inner.name),
-        }
+        save_history_once(&inner).await;
     }
+    while changes.has_changed().unwrap_or(false) {
+        let _ = changes.borrow_and_update();
+        save_history_once(&inner).await;
+    }
+    let _ = done.send(true);
 }
 
 impl<X: JobExecutor> LaneHandle for JobLane<X> {
@@ -417,7 +501,8 @@ impl<X: JobExecutor> LaneHandle for JobLane<X> {
     }
 
     fn clear_history(&self) -> usize {
-        let cleared = self.inner.state().clear_history();
+        let mut state = self.inner.state();
+        let cleared = state.clear_history();
         self.inner.history_persist.send_modify(|generation| *generation = generation.wrapping_add(1));
         cleared
     }
@@ -438,5 +523,14 @@ impl<X: JobExecutor> LaneHandle for JobLane<X> {
     fn shutdown(&self) {
         self.inner.state().close();
         self.inner.shutdown.cancel();
+    }
+
+    fn flush(&self) -> JobFlush {
+        let mut persist_done = self.inner.persist_done.clone();
+        let mut history_done = self.inner.history_done.clone();
+        Box::pin(async move {
+            let _ = persist_done.wait_for(|&done| done).await;
+            let _ = history_done.wait_for(|&done| done).await;
+        })
     }
 }

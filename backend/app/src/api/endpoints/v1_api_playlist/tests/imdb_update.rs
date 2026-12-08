@@ -149,6 +149,32 @@ tt0000003\t7.0\t3000
 }
 
 #[tokio::test]
+async fn test_imdb_update_succeeds_with_zero_history_size() {
+    let tsv_content = "\
+tconst\taverageRating\tnumVotes
+tt0000001\t5.7\t2112
+tt0000002\t8.1\t1500
+";
+    let gzip_body = compress_to_gzip(tsv_content).await;
+    let (server_url, _handle) = start_test_server(gzip_body, 200).await;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let storage_dir = temp.path().to_str().expect("path");
+    let mut config = make_config(storage_dir, &format!("{server_url}/ratings.tsv.gz"), true);
+    config.jobs.imdb_ratings_update.history_size = 0;
+    let app_state = create_test_app_state_with_system_jobs(config).await;
+
+    let router = v1_api_playlist_register_protected(Router::new()).with_state(app_state);
+    let req = Request::builder().uri("/imdb/update").method("GET").body(Body::empty()).expect("request");
+    let response = router.oneshot(req).await.expect("response");
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.expect("bytes");
+    let dto: ImdbUpdateResponseDto = serde_json::from_slice(&bytes).expect("deserialize");
+    assert_eq!(dto.rows, 2);
+}
+
+#[tokio::test]
 async fn test_imdb_update_permissions() {
     let temp = tempfile::tempdir().expect("tempdir");
     let storage_dir = temp.path().to_str().expect("path");

@@ -405,12 +405,12 @@ pub(super) async fn imdb_update(
         return imdb_update_result_to_response(Err(crate::processing::imdb::ImdbUpdateError::Disabled));
     }
     let source = crate::api::endpoints::jobs_api::api_job_source(claims.as_ref());
-    let accepted = match app_state.system_jobs.submit_imdb_update(source) {
-        Ok(accepted) => accepted,
+    let (_, completion) = match app_state.system_jobs.submit_imdb_update_and_wait(source) {
+        Ok(submitted) => submitted,
         Err(rejection) => {
             return crate::api::endpoints::jobs_api::job_rejection_response(JOB_LANE_IMDB_RATINGS_UPDATE, &rejection)
         }
     };
-    let job = app_state.system_jobs.completion(JOB_LANE_IMDB_RATINGS_UPDATE, &accepted.id).await;
+    let job = completion.await;
     imdb_update_result_to_response(crate::api::model::imdb_job_result(job.as_ref()))
 }

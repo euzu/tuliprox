@@ -233,7 +233,7 @@ pub(super) fn submit_plugin_playlist_update(
     let source = shared::model::JobSourceDto::with_id(shared::model::JobSourceKind::Plugin, request.plugin_id.as_ref());
     let scope = Some(sources.playlist_update_scope());
     if request.stored_inputs {
-        // Same job as a manual update, but every input loads its stored playlist.
+        // Same job as a manual update, but every input loads its stored playlist (EPG still runs normally).
         let mut job = super::PlaylistUpdateJob::new(Arc::new(targets.clone())).resolved_against(sources);
         job.expected_scope = scope;
         job.pre_processed_inputs = Some(stored_input_names(sources, &targets));

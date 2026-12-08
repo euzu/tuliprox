@@ -10,7 +10,7 @@ use crate::{
     media_provider,
     metrics::MetricsCache,
     output_provider,
-    registry::Registry,
+    registry::{Registry, RegistrySnapshot},
     runtime::{Runtime, RuntimeConfig},
     state::{PluginServices, Shared},
     strategy,
@@ -27,6 +27,11 @@ use shared::{
 use std::{borrow::Cow, sync::Arc};
 use tuliprox_core::model::PluginsConfig;
 
+struct SpooledLoad {
+    snapshot: Arc<RegistrySnapshot>,
+    view: SpoolView,
+}
+
 struct Inner {
     /// Serializes upload, approve, enable, disable, uninstall and settings saves.
     install: tokio::sync::Mutex<()>,
@@ -41,7 +46,7 @@ struct Inner {
     tasks: TaskRunner,
     managed: crate::managed_channels::ManagedSnapshots,
     /// `playlist.loaded` runs of background plugins, one per plugin and input.
-    background_loaded: Arc<crate::background_loaded::BackgroundLoaded<SpoolView>>,
+    background_loaded: Arc<crate::background_loaded::BackgroundLoaded<SpooledLoad>>,
     /// Where loads wait for the background `playlist.loaded` plugins.
     spool_dir: std::path::PathBuf,
     /// The MCP tools derived from the registry snapshot.
@@ -229,7 +234,8 @@ impl PluginHost for PluginSystem {
     }
 
     fn observe_playlist_loaded(&self, ctx: &HookCtx<'_>, items: &mut dyn Iterator<Item = Cow<'_, PlaylistItem>>) {
-        let plugins = self.dispatcher().background_loaded();
+        let snapshot = self.inner.registry.snapshot();
+        let plugins = HookDispatcher::new(&self.inner.runtime, Arc::clone(&snapshot)).background_loaded();
         if plugins.is_empty() {
             return;
         }
@@ -253,11 +259,24 @@ impl PluginHost for PluginSystem {
                 self.inner.background_loaded.discard_waiting(&plugin, &input);
                 continue;
             }
-            let view = SpoolView::new(Arc::clone(&spool), slot);
+            let load = SpooledLoad { snapshot: Arc::clone(&snapshot), view: SpoolView::new(Arc::clone(&spool), slot) };
             let system = self.clone();
-            self.inner.background_loaded.submit(plugin, Arc::clone(&input), view, move |plugin, input, view| {
+            self.inner.background_loaded.submit(plugin, Arc::clone(&input), load, move |plugin, input, load| {
                 let system = system.clone();
-                async move { system.dispatcher().observe_playlist_loaded(&plugin, &input, view).await }
+                async move {
+                    if !system
+                        .inner
+                        .registry
+                        .snapshot()
+                        .get(&plugin)
+                        .is_some_and(|record| record.runs(PluginHook::PlaylistLoaded))
+                    {
+                        return;
+                    }
+                    HookDispatcher::new(&system.inner.runtime, load.snapshot)
+                        .observe_playlist_loaded(&plugin, &input, load.view)
+                        .await;
+                }
             });
         }
     }

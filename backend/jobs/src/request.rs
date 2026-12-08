@@ -100,6 +100,15 @@ pub struct JobAccepted {
     pub merged: bool,
 }
 
+/// Outcome of submitting a request that skips when conflicting work is already active.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JobSubmitOutcome {
+    /// Queued as a new job or folded into an identical waiting one.
+    Accepted(JobAccepted),
+    /// A waiting or running job already holds a conflicting resource and covers this request.
+    CoveredBy { id: String },
+}
+
 /// A request the lane refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JobRejection {

@@ -25,6 +25,7 @@ use std::sync::{Arc, Weak};
 use tokio::sync::watch;
 use tuliprox_jobs::{
     JobAccepted, JobContext, JobExecutor, JobLane, JobOutcome, JobRegistry, JobRejection, JobRequest, JobResources,
+    JobSubmitOutcome,
 };
 
 /// The server state a job runs against, handed over once it exists.
@@ -62,8 +63,42 @@ impl AppStateBinding {
 /// so callers that answer synchronously can keep their status codes.
 const ERROR_KIND: &str = "error_kind";
 
-fn failed(error: &impl std::fmt::Display, kind: &str) -> JobOutcome {
-    JobOutcome::failed(error.to_string()).with_result(serde_json::json!({ ERROR_KIND: kind }))
+fn failed(message: &str, kind: &str) -> JobOutcome {
+    JobOutcome::failed(message).with_result(serde_json::json!({ ERROR_KIND: kind }))
+}
+
+/// Maps a `GeoIp` failure to a safe job outcome without raw download URLs or credentials.
+pub(crate) fn geoip_failure_outcome(error: &GeoIpUpdateError) -> JobOutcome {
+    match error {
+        GeoIpUpdateError::Disabled => failed("GeoIp update is disabled", "disabled"),
+        // Detailed diagnostics are already logged in `update_geoip_db`.
+        GeoIpUpdateError::DownloadFailed(_) => failed("Failed to download GeoIP database", "download_failed"),
+        GeoIpUpdateError::ProcessFailed(_) => failed("Failed to process GeoIP database", "failed"),
+        GeoIpUpdateError::UnknownProcessing => {
+            log::error!("GeoIp update failed: {error}");
+            failed("Unknown GeoIp processing error", "failed")
+        }
+    }
+}
+
+/// Maps an `IMDb` failure to a safe job outcome while logging detailed diagnostics for operators.
+pub(crate) fn imdb_failure_outcome(error: &ImdbUpdateError) -> JobOutcome {
+    match error {
+        ImdbUpdateError::Disabled => failed("IMDb ratings update is disabled", "disabled"),
+        ImdbUpdateError::AlreadyRunning => failed("IMDb ratings update already in progress", "already_running"),
+        ImdbUpdateError::DownloadFailed(_) => {
+            log::error!("IMDb ratings download failed: {error}");
+            failed("Failed to download IMDb ratings", "download_failed")
+        }
+        ImdbUpdateError::ProcessFailed(_) => {
+            log::error!("IMDb ratings update failed: {error}");
+            failed("Failed to process IMDb ratings", "failed")
+        }
+        ImdbUpdateError::Rejected(_) => {
+            log::error!("IMDb ratings update rejected: {error}");
+            failed("IMDb ratings update rejected", "failed")
+        }
+    }
 }
 
 /// The `error_kind` a failed maintenance job recorded.
@@ -100,7 +135,7 @@ impl JobExecutor for LibraryScanExecutor {
                 Some(library) if library.enabled => {
                     (library.clone(), config.metadata_update.clone(), config.storage_dir.clone())
                 }
-                _ => return failed(&"The local library is not enabled", "disabled"),
+                _ => return failed("The local library is not enabled", "disabled"),
             }
         };
         // Held for the scan, so a playlist update's library rescan skips instead of overlapping.
@@ -154,9 +189,7 @@ impl JobExecutor for GeoIpUpdateExecutor {
         ctx.report_progress("Downloading the GeoIP database");
         match app_state.update_geoip_db().await {
             Ok(()) => JobOutcome::succeeded(),
-            Err(error @ GeoIpUpdateError::Disabled) => failed(&error, "disabled"),
-            Err(error @ GeoIpUpdateError::DownloadFailed(_)) => failed(&error, "download_failed"),
-            Err(error) => failed(&error, "failed"),
+            Err(error) => geoip_failure_outcome(&error),
         }
     }
 
@@ -183,10 +216,7 @@ impl JobExecutor for ImdbRatingsUpdateExecutor {
         ctx.report_progress("Downloading the IMDb ratings");
         match app_state.update_imdb_ratings().await {
             Ok(rows) => JobOutcome::succeeded().with_result(serde_json::json!({ "rows": rows })),
-            Err(error @ ImdbUpdateError::Disabled) => failed(&error, "disabled"),
-            Err(error @ ImdbUpdateError::AlreadyRunning) => failed(&error, "already_running"),
-            Err(error @ ImdbUpdateError::DownloadFailed(_)) => failed(&error, "download_failed"),
-            Err(error) => failed(&error, "failed"),
+            Err(error) => imdb_failure_outcome(&error),
         }
     }
 
@@ -323,6 +353,13 @@ fn submit<X: JobExecutor>(
     lane.map_or_else(|| Err(closed()), |lane| lane.submit(request))
 }
 
+fn submit_and_wait<X: JobExecutor>(
+    lane: Option<&JobLane<X>>,
+    request: JobRequest<X::Payload>,
+) -> Result<(JobAccepted, JobCompletion), JobRejection> {
+    lane.map_or_else(|| Err(closed()), |lane| lane.submit_and_wait(request))
+}
+
 fn wait<X: JobExecutor>(lane: Option<&JobLane<X>>, id: &str) -> JobCompletion {
     match lane {
         Some(lane) => Box::pin(lane.wait_for(id)),
@@ -425,22 +462,28 @@ impl SystemJobs {
 
     /// Queues a `GeoIp` database download; a waiting or running one answers it too.
     pub fn submit_geoip_update(&self, source: JobSourceDto) -> Result<JobAccepted, JobRejection> {
-        let request = JobRequest::new((), source, "GeoIp database update")
-            .with_resources(JobResources::Exclusive)
-            .with_dedupe_key("geoip")
-            .reusing_running()
-            .not_cancellable_while_running();
-        submit(self.geoip_update.as_ref(), request)
+        submit(self.geoip_update.as_ref(), geoip_update_request(source))
+    }
+
+    /// Queues a `GeoIp` database download and registers a completion receiver before dispatch.
+    pub fn submit_geoip_update_and_wait(
+        &self,
+        source: JobSourceDto,
+    ) -> Result<(JobAccepted, JobCompletion), JobRejection> {
+        submit_and_wait(self.geoip_update.as_ref(), geoip_update_request(source))
     }
 
     /// Queues an `IMDb` ratings download; a waiting or running one answers it too.
     pub fn submit_imdb_update(&self, source: JobSourceDto) -> Result<JobAccepted, JobRejection> {
-        let request = JobRequest::new((), source, "IMDb ratings update")
-            .with_resources(JobResources::Exclusive)
-            .with_dedupe_key("imdb")
-            .reusing_running()
-            .not_cancellable_while_running();
-        submit(self.imdb_ratings_update.as_ref(), request)
+        submit(self.imdb_ratings_update.as_ref(), imdb_update_request(source))
+    }
+
+    /// Queues an `IMDb` ratings download and registers a completion receiver before dispatch.
+    pub fn submit_imdb_update_and_wait(
+        &self,
+        source: JobSourceDto,
+    ) -> Result<(JobAccepted, JobCompletion), JobRejection> {
+        submit_and_wait(self.imdb_ratings_update.as_ref(), imdb_update_request(source))
     }
 
     /// Queues a run of a plugin task.
@@ -448,33 +491,37 @@ impl SystemJobs {
     /// Every run of one task holds the same resource, so it never runs twice
     /// at once. A scheduled or plugin-requested fire follows the task's
     /// manifest `concurrency`: `queue` keeps one waiting fire (a later one folds
-    /// into it), `skip` drops a fire while the task waits or runs (`Ok(None)`).
+    /// into it), `skip` drops a fire while the task waits or runs and reports
+    /// the covering run (`JobSubmitOutcome::CoveredBy`).
     /// A manual run always queues, ahead of the fires, and is never folded.
     pub fn submit_plugin_task(
         &self,
         source: JobSourceDto,
         job: PluginTaskJob,
         queue_fires: bool,
-    ) -> Result<Option<JobAccepted>, JobRejection> {
+        add_requester_on_skip: bool,
+    ) -> Result<JobSubmitOutcome, JobRejection> {
         let Some(lane) = self.plugin_task.as_ref() else {
             return Err(closed());
         };
-        let resource = job.resource();
         let manual = job.trigger == PluginTaskTrigger::Manual;
         let skip_if_active = !manual && !queue_fires;
-        let summary = format!("{} / {}", job.plugin, job.task);
-        let mut request = JobRequest::new(job, source, summary).with_resources(JobResources::keys([resource.clone()]));
-        if manual {
-            request = request.with_priority(shared::model::JobPriority::High);
-        } else {
-            request = request.with_dedupe_key(resource);
-        }
+        let request = plugin_task_request(source, job);
         if skip_if_active {
-            // Checked inside the lane's lock: a run queued meanwhile cannot slip past the check.
-            lane.submit_unless_active(request)
+            // Checked inside the lane's lock: a run queued or finished meanwhile cannot slip past the check.
+            lane.submit_unless_active(request, add_requester_on_skip)
         } else {
-            lane.submit(request).map(Some)
+            lane.submit(request).map(JobSubmitOutcome::Accepted)
         }
+    }
+
+    /// Queues a manual plugin task run and registers its completion receiver before dispatch.
+    pub fn submit_manual_plugin_task_and_wait(
+        &self,
+        source: JobSourceDto,
+        job: PluginTaskJob,
+    ) -> Result<(JobAccepted, JobCompletion), JobRejection> {
+        submit_and_wait(self.plugin_task.as_ref(), plugin_task_request(source, job))
     }
 
     /// Resolves once the job with this id in the named lane finished.
@@ -489,9 +536,39 @@ impl SystemJobs {
     }
 }
 
+fn geoip_update_request(source: JobSourceDto) -> JobRequest<()> {
+    JobRequest::new((), source, "GeoIp database update")
+        .with_resources(JobResources::Exclusive)
+        .with_dedupe_key("geoip")
+        .reusing_running()
+        .not_cancellable_while_running()
+}
+
+fn imdb_update_request(source: JobSourceDto) -> JobRequest<()> {
+    JobRequest::new((), source, "IMDb ratings update")
+        .with_resources(JobResources::Exclusive)
+        .with_dedupe_key("imdb")
+        .reusing_running()
+        .not_cancellable_while_running()
+}
+
+fn plugin_task_request(source: JobSourceDto, job: PluginTaskJob) -> JobRequest<PluginTaskJob> {
+    let resource = job.resource();
+    let manual = job.trigger == PluginTaskTrigger::Manual;
+    let summary = format!("{} / {}", job.plugin, job.task);
+    let mut request = JobRequest::new(job, source, summary).with_resources(JobResources::keys([resource.clone()]));
+    if manual {
+        request = request.with_priority(shared::model::JobPriority::High);
+    } else {
+        request = request.with_dedupe_key(resource);
+    }
+    request
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use shared::model::{JobChange, JobEventDto};
 
     fn finished(state: JobState) -> JobDto {
         let mut dto = crate::api::model::sample_job_changed_event_job();
@@ -509,5 +586,39 @@ mod tests {
         }
         assert!(matches!(imdb_job_result(Some(&finished(JobState::Failed))), Err(ImdbUpdateError::ProcessFailed(_))));
         assert!(matches!(imdb_job_result(None), Err(ImdbUpdateError::ProcessFailed(_))));
+    }
+
+    #[test]
+    fn geoip_and_imdb_failures_keep_raw_download_diagnostics_out_of_plugin_events_and_alerts() {
+        let secret_url = "https://geo.example.test/db.csv?license_key=super-secret-token";
+        let geoip_outcome = geoip_failure_outcome(&GeoIpUpdateError::DownloadFailed(format!(
+            "error sending request for url ({secret_url})"
+        )));
+        let mut geoip_dto = finished(JobState::Failed);
+        geoip_dto.lane = JOB_LANE_GEOIP_UPDATE.to_string();
+        geoip_dto.error = geoip_outcome.error;
+        geoip_dto.result = geoip_outcome.result;
+        geoip_dto.retries_exhausted = true;
+        geoip_dto.attempt = 3;
+
+        assert_eq!(job_error_kind(&geoip_dto), Some("download_failed"));
+        let plugin_event = JobEventDto { change: JobChange::Finished, job: geoip_dto.clone() }.redacted_for_plugins();
+        let plugin_json = serde_json::to_string(&plugin_event).unwrap();
+        assert!(!plugin_json.contains("super-secret-token"));
+        assert!(!plugin_json.contains("geo.example.test"));
+
+        let alert = super::super::job_alert(&JobEventDto { change: JobChange::Finished, job: geoip_dto }, 1_000)
+            .expect("exhausted retry raises alert");
+        let alert_json = serde_json::to_string(&alert).unwrap();
+        assert!(!alert_json.contains("super-secret-token"));
+        assert!(!alert_json.contains("geo.example.test"));
+
+        let imdb_outcome = imdb_failure_outcome(&ImdbUpdateError::DownloadFailed(format!("GET {secret_url} failed")));
+        let mut imdb_dto = finished(JobState::Failed);
+        imdb_dto.error = imdb_outcome.error;
+        imdb_dto.result = imdb_outcome.result;
+        assert_eq!(job_error_kind(&imdb_dto), Some("download_failed"));
+        assert!(!imdb_dto.error.as_deref().unwrap_or_default().contains("super-secret-token"));
+        assert!(matches!(imdb_job_result(Some(&imdb_dto)), Err(ImdbUpdateError::DownloadFailed(_))));
     }
 }

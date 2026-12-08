@@ -1,8 +1,10 @@
 use serde::{Deserialize, Serialize};
 use shared::model::{JobDto, JobPriority, JobSourceDto};
 use std::{
+    collections::HashSet,
     io,
     path::{Path, PathBuf},
+    sync::{Arc, Mutex, PoisonError},
 };
 
 /// One waiting job as kept across a restart.
@@ -25,6 +27,9 @@ pub struct PersistedJob {
     /// Which run this job is on; above 1 for a job the lane retried.
     #[serde(default = "default_attempt")]
     pub attempt: u32,
+    /// Unix milliseconds when a retry backoff ends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_at: Option<i64>,
     #[serde(default = "default_true")]
     pub cancellable_while_running: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -72,10 +77,12 @@ impl JobStore for NoJobStore {
 #[derive(Debug, Clone)]
 pub struct FileJobStore {
     dir: PathBuf,
+    /// Paths whose last read failed; moved aside before any subsequent write or delete.
+    needs_preserve: Arc<Mutex<HashSet<PathBuf>>>,
 }
 
 impl FileJobStore {
-    pub fn new(dir: impl Into<PathBuf>) -> Self { Self { dir: dir.into() } }
+    pub fn new(dir: impl Into<PathBuf>) -> Self { Self { dir: dir.into(), needs_preserve: Arc::default() } }
 
     fn path(&self, lane: &str) -> PathBuf { self.dir.join(format!("{lane}.json")) }
 
@@ -86,11 +93,59 @@ impl FileJobStore {
         std::fs::write(&tmp, bytes)?;
         std::fs::rename(&tmp, path)
     }
+
+    fn load_tracked<T: serde::de::DeserializeOwned>(&self, path: &Path) -> io::Result<Vec<T>> {
+        match read_json(path) {
+            Ok(items) => {
+                self.needs_preserve.lock().unwrap_or_else(PoisonError::into_inner).remove(path);
+                Ok(items)
+            }
+            Err(err) => {
+                self.needs_preserve.lock().unwrap_or_else(PoisonError::into_inner).insert(path.to_path_buf());
+                Err(err)
+            }
+        }
+    }
+
+    fn preserve_if_needed(&self, path: &Path) -> io::Result<()> {
+        let mut tracked = self.needs_preserve.lock().unwrap_or_else(PoisonError::into_inner);
+        if !tracked.contains(path) {
+            return Ok(());
+        }
+        let backup = next_backup_path(path);
+        match std::fs::rename(path, &backup) {
+            Ok(()) => {
+                log::warn!("Preserved unreadable job store file {} at {}", path.display(), backup.display());
+                tracked.remove(path);
+                Ok(())
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                tracked.remove(path);
+                Ok(())
+            }
+            Err(err) => Err(err),
+        }
+    }
+}
+
+fn next_backup_path(path: &Path) -> PathBuf {
+    let base = PathBuf::from(format!("{}.corrupt", path.display()));
+    if !base.exists() {
+        return base;
+    }
+    for index in 1_u32.. {
+        let candidate = PathBuf::from(format!("{}.corrupt.{index}", path.display()));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    base
 }
 
 impl JobStore for FileJobStore {
     fn save(&self, lane: &str, jobs: &[PersistedJob]) -> io::Result<()> {
         let path = self.path(lane);
+        self.preserve_if_needed(&path)?;
         if jobs.is_empty() {
             return match std::fs::remove_file(&path) {
                 Err(err) if err.kind() != io::ErrorKind::NotFound => Err(err),
@@ -102,10 +157,11 @@ impl JobStore for FileJobStore {
         Self::write_atomic(&path, &bytes)
     }
 
-    fn load(&self, lane: &str) -> io::Result<Vec<PersistedJob>> { read_json(&self.path(lane)) }
+    fn load(&self, lane: &str) -> io::Result<Vec<PersistedJob>> { self.load_tracked(&self.path(lane)) }
 
     fn save_history(&self, lane: &str, jobs: &[JobDto]) -> io::Result<()> {
         let path = self.history_path(lane);
+        self.preserve_if_needed(&path)?;
         if jobs.is_empty() {
             return match std::fs::remove_file(&path) {
                 Err(err) if err.kind() != io::ErrorKind::NotFound => Err(err),
@@ -117,7 +173,7 @@ impl JobStore for FileJobStore {
         Self::write_atomic(&path, &bytes)
     }
 
-    fn load_history(&self, lane: &str) -> io::Result<Vec<JobDto>> { read_json(&self.history_path(lane)) }
+    fn load_history(&self, lane: &str) -> io::Result<Vec<JobDto>> { self.load_tracked(&self.history_path(lane)) }
 }
 
 fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<Vec<T>> {

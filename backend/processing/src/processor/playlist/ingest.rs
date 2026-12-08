@@ -135,6 +135,11 @@ impl RecentEpgDownloads {
         self.0.insert(key, (path, at));
     }
 
+    /// Drops every entry other than `keep_key` that pointed at `path` after a cache hit replaced `path`.
+    pub fn invalidate_path(&mut self, keep_key: &str, path: &std::path::Path) {
+        self.0.retain(|k, (p, _)| k.as_ref() == keep_key || p != path);
+    }
+
     #[cfg(test)]
     pub(crate) fn entry_count(&self) -> usize { self.0.len() }
 }

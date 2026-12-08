@@ -48,9 +48,13 @@ impl JobRegistry {
         }
     }
 
-    pub fn shutdown(&self) {
-        for lane in self.lanes() {
+    pub async fn shutdown(&self) {
+        let lanes = self.lanes();
+        for lane in &lanes {
             lane.shutdown();
+        }
+        for lane in &lanes {
+            lane.flush().await;
         }
     }
 }

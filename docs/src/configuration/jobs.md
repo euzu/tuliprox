@@ -60,14 +60,14 @@ jobs:
 | `queue_size`         | Int  | `16`    | 1 – 1024       | How many jobs may wait. A request beyond that is refused with `409`.                                                                                                                                                                       |
 | `history_size`       | Int  | `30`    | 0 – 1000       | Finished jobs kept in memory for the history view and the API.                                                                                                                                                                             |
 | `max_parallel`       | Int  | `1`     | 1 – 16         | How many jobs may run at the same time. Jobs that touch the same target or input never run together, whatever this is set to.                                                                                                              |
-| `pending_ttl_secs`   | Int  | `0`     | ≥ 0            | A job that waits longer than this is dropped and recorded as `expired`. `0` keeps it until it runs.                                                                                                                                        |
+| `pending_ttl_secs`   | Int  | `0`     | 0 – 604800     | A job that waits longer than this is dropped and recorded as `expired`. `0` keeps it until it runs.                                                                                                                                        |
 | `per_source_limit`   | Int  | `0`     | ≤ `queue_size` | How many waiting jobs one source (one plugin, one user, one schedule) may hold. A request beyond that is refused with `429`. `0` is no limit.                                                                                              |
 | `per_plugin_limit`   | Int  | `4`     | ≥ 0            | How many waiting jobs one plugin may hold when it queues work through `host-v1-3::enqueue-job`. `0` is no plugin-specific limit; a lower `per_source_limit` still applies. A value above `queue_size` is allowed and simply never reached. |
 | `persist_pending`    | Bool | `false` | –              | Save waiting jobs to `<storage_dir>/jobs/<lane>.json` and queue them again at startup.                                                                                                                                                     |
 | `persist_history`    | Bool | `true`  | –              | Save finished jobs to `<storage_dir>/jobs/<lane>.history.json`, so the history still says why an overnight run failed after a restart.                                                                                                     |
 | `max_run_secs`       | Int  | `0`     | 0 – 604800     | Flag a job that has run this long as timed out and stop it. A job that cannot be stopped midway (a library scan, a database download) is only flagged and reported. `0` lets a job run as long as it needs.                                |
 | `retry_attempts`     | Int  | `0`     | 0 – 10         | Extra attempts after a failed run. Only a failure is retried: not a cancelled, partial or timed-out job. `0` never retries.                                                                                                                |
-| `retry_backoff_secs` | Int  | `30`    | 0 – 604800     | Wait before the first retry. Each further retry waits twice as long, never more than an hour.                                                                                                                                              |
+| `retry_backoff_secs` | Int  | `30`    | 0 – 604800     | Wait before the first retry; each further retry waits twice as long. Every wait, including the first, is capped at one hour.                                                                                                               |
 | `wait_alert_secs`    | Int  | `0`     | 0 – 604800     | Raise a `job.alert` when a job has waited this long without starting. `0` is never.                                                                                                                                                        |
 
 The block can also be edited in the Web UI under **Config → Jobs**. Changes
@@ -136,10 +136,10 @@ phase:
 3. the target commit lock: two runs never publish the same target at once.
 
 Runs that read the same EPG URL also share its download: a run reuses a copy
-that another run fetched in the last two minutes, so parallel updates download
-it once. Updates that run one after the other share it too, when they start within
-those two minutes. A later run fetches its own. Within one run, an EPG URL is downloaded
-at most once.
+fetched within the two minutes after that download completed, so parallel
+updates download it once. Sequential updates share it too when the next run
+reaches the download step within those two minutes. A later run fetches its own.
+Within one run, an EPG URL is downloaded at most once.
 
 The queue knows the same resources - the targets a job updates, the inputs those
 targets read, and those inputs' sequential groups (`target:<name>`,
@@ -171,7 +171,8 @@ with `max_parallel: 2` and watch provider limits before going higher.
 ### Retries, the run-time limit and the history
 
 * **Retries.** With `retry_attempts: 2` a job that fails goes back in the queue under the same id, waits
-  `retry_backoff_secs` (then twice, then four times as long, up to an hour) and runs again. The waiting job shows
+  `retry_backoff_secs` before the first retry (then twice as long before the second, capped at an hour) and runs
+  again. The waiting job shows
   the attempt number and why the last run failed. A job waiting out its backoff does not hold back other jobs that
   need the same target or input. Cancelling it, or a cancelled, partial or timed-out run, ends the retries. A
   failure the queue knows would repeat is not retried at all: an update whose target no longer exists (or whose
@@ -199,11 +200,11 @@ replacement or a scope. It never updates whatever now owns its old ids.
 
 * **Order:** higher priority first, then arrival order. **Move to front** puts
   a waiting job ahead of everything else.
-* **Duplicates:** a request for exactly the same work as a job that is still
-  waiting is folded into that job. The request gets the waiting job's run id,
-  and the job's `merged_requests` count goes up. A schedule that fires while
-  its previous job is still waiting is merged the same way. Playlist updates
-  and library scans never merge into a running job, because it may have
+* **Duplicates:** a waiting request with the same request key as a new request
+  absorbs it. The caller gets the waiting job's run id, and `merged_requests`
+  goes up. That key includes `resolve_on_start`, so a schedule merges with a
+  waiting run of the same schedule, while a manual request gets its own job.
+  Playlist updates and library scans never merge into a running job, because it may have
   started before the change that prompted the new request. GeoIP and IMDb
   downloads do: a request while a download runs gets that download's job id
   and result, because a second download straight after one would fetch the
@@ -285,6 +286,6 @@ Three things only the queue knows are also published as `job.alert`, which notif
 
 The payload is `{ "reason", "lane", "job_id", "summary", "attempt", "after_secs", "error" }`. A job's ordinary
 failure is not an alert: the feature that ran it reports that itself (`playlist.update`, `library.scan.failed`,
-`scheduled_task.failed`). Subscribe to `job.alert` in a channel's `events` like any other event. Alerts for the
-same lane, reason and job summary share a deduplication key, so a nightly job that times out every night does not
+`scheduled_task.failed`). Subscribe to `job.alert` in `messaging.notify_on` or a channel's `routing.notify_on`.
+Alerts for the same lane, reason and job summary share a deduplication key, so a nightly job that times out every
 repeat itself inside the channel's suppression window.

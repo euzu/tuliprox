@@ -35,12 +35,12 @@ pub(super) async fn post_plugin_task_run(
         return StatusCode::NOT_FOUND.into_response();
     }
     let job = PluginTaskJob { plugin: id, task, trigger: PluginTaskTrigger::Manual };
-    let accepted = match app_state.system_jobs.submit_plugin_task(api_job_source(claims.as_ref()), job, true) {
-        Ok(Some(accepted)) => accepted,
-        Ok(None) => return StatusCode::CONFLICT.into_response(),
-        Err(rejection) => return job_rejection_response(JOB_LANE_PLUGIN_TASK, &rejection),
-    };
-    let Some(job) = app_state.system_jobs.completion(JOB_LANE_PLUGIN_TASK, &accepted.id).await else {
+    let (_, completion) =
+        match app_state.system_jobs.submit_manual_plugin_task_and_wait(api_job_source(claims.as_ref()), job) {
+            Ok(submitted) => submitted,
+            Err(rejection) => return job_rejection_response(JOB_LANE_PLUGIN_TASK, &rejection),
+        };
+    let Some(job) = completion.await else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
     let run: Option<PluginTaskRunDto> = job.result.clone().and_then(|result| serde_json::from_value(result).ok());

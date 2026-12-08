@@ -248,6 +248,7 @@ mod tests {
             Err(UnsignedInputError::SyntaxOrOverflow)
         );
         assert_eq!(parse_unsigned_input("-1", false, None, None), Err(UnsignedInputError::SyntaxOrOverflow));
+        assert_eq!(parse_unsigned_input("1.5", true, None, None), Err(UnsignedInputError::SyntaxOrOverflow));
     }
 
     #[test]

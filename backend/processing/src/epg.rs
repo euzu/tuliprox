@@ -127,7 +127,14 @@ async fn download_epg_file<E: EventSink + Clone + 'static, M: MetadataUpdateSink
 
     if let Some(downloaded_path) = cached_path {
         match link_or_copy_epg_file(&ctx.config.file_locks, &downloaded_path, &persist_file_path).await {
-            Ok(true) => return Ok(persist_file_path),
+            Ok(true) => {
+                {
+                    let mut downloads = ctx.epg_downloads.lock().await;
+                    downloads.retain(|k, v| k == &download_key || v != &persist_file_path);
+                }
+                RecentEpgDownloads::shared().lock().await.invalidate_path(&download_key, &persist_file_path);
+                return Ok(persist_file_path);
+            }
             Ok(false) => {}
             Err(err) => {
                 debug!("Failed to reuse cached epg file for input '{}' ({err}); falling back to download", input.name);
@@ -1343,5 +1350,65 @@ mod tests {
         // Another key for the same file replaces the old key.
         recent.insert(Arc::from("moved"), PathBuf::from("fresh.xml"), Instant::now());
         assert_eq!((recent.get("fresh"), recent.entry_count()), (None, 1));
+    }
+
+    #[tokio::test]
+    async fn cache_hit_overwriting_shared_file_invalidates_other_keys_in_recent_downloads() {
+        let dir = tempdir().expect("temp dir");
+        let storage_dir = dir.path().to_string_lossy().into_owned();
+        let body_a = xmltv_body("alpha-guide");
+        let body_b = xmltv_body("beta-guide");
+        let server = RecordingEpgServer::start_with_responses(
+            vec![
+                MockEpgResponse::ok(body_a.clone()),
+                MockEpgResponse::ok(body_b.clone()),
+                MockEpgResponse::ok(body_a.clone()),
+            ],
+            body_a.clone(),
+        )
+        .await;
+        let url = format!("{}/guide.xml", server.base_url);
+
+        // Input P uses `p.m3u` first with alpha headers, then in run 3 with beta headers (same persist file).
+        let mut p_alpha = xmltv_input("input-p", &url);
+        p_alpha.persist = Some("p.m3u".to_string());
+        p_alpha.headers.insert("X-Token".to_string(), "alpha".to_string());
+
+        let mut q_beta = xmltv_input("input-q", &url);
+        q_beta.persist = Some("q.m3u".to_string());
+        q_beta.headers.insert("X-Token".to_string(), "beta".to_string());
+
+        let mut p_beta = xmltv_input("input-p", &url);
+        p_beta.persist = Some("p.m3u".to_string());
+        p_beta.headers.insert("X-Token".to_string(), "beta".to_string());
+
+        let mut r_alpha = xmltv_input("input-r", &url);
+        r_alpha.persist = Some("r.m3u".to_string());
+        r_alpha.headers.insert("X-Token".to_string(), "alpha".to_string());
+
+        // Run 1: alpha -> P (downloads body_a into path_p).
+        let (guide_1, err_1) = get_xmltv(&test_epg_context(dir.path()), &p_alpha, None, &storage_dir).await;
+        assert!(err_1.is_empty() && guide_1.is_some());
+        assert_eq!(server.request_count(), 1);
+
+        // Run 2: beta -> Q (downloads body_b into path_q).
+        let (guide_2, err_2) = get_xmltv(&test_epg_context(dir.path()), &q_beta, None, &storage_dir).await;
+        assert!(err_2.is_empty() && guide_2.is_some());
+        assert_eq!(server.request_count(), 2);
+
+        // Run 3: beta -> P (cache hit on Q replaces path_p with body_b, invalidating alpha -> path_p).
+        let (guide_3, err_3) = get_xmltv(&test_epg_context(dir.path()), &p_beta, None, &storage_dir).await;
+        assert!(err_3.is_empty() && guide_3.is_some());
+        assert_eq!(server.request_count(), 2);
+
+        // Run 4: alpha -> R (must not reuse overwritten path_p; downloads fresh body_a).
+        let (guide_4, err_4) = get_xmltv(&test_epg_context(dir.path()), &r_alpha, None, &storage_dir).await;
+        assert!(err_4.is_empty() && guide_4.is_some());
+        assert_eq!(server.request_count(), 3);
+
+        let path_r = get_input_raw_epg_file_path(&r_alpha.epg.as_ref().unwrap().sources[0], &r_alpha, &storage_dir)
+            .await
+            .expect("path_r");
+        assert_eq!(tokio::fs::read(&path_r).await.expect("read path_r"), body_a.as_bytes());
     }
 }

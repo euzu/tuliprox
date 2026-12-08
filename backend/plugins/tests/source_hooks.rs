@@ -159,3 +159,52 @@ async fn a_background_plugin_leaves_the_playlist_alone_and_runs_after_the_hook_r
         "it does not change the playlist"
     );
 }
+
+#[tokio::test]
+async fn a_waiting_background_load_keeps_the_plugin_snapshot_that_spooled_it() {
+    let base_manifest = include_str!("../../../plugins/plugin-api/fixtures/source-probe-v1-1/manifest.yml")
+        .replace("resources:\n", "resources:\n  playlist_loaded: background\n");
+    let news_manifest = format!("{base_manifest}scope:\n  groups: [\"^News$\"]\n");
+    let sport_manifest = format!("{base_manifest}scope:\n  groups: [\"^Sport$\"]\n");
+    let Some(s) = stage("source-probe-v1-1", "source-probe-v1-1", &news_manifest, json!({}), 10) else {
+        return;
+    };
+
+    let item = |name: &str, group: &str| {
+        let mut entry = common::items(1).remove(0);
+        entry.header.name = name.into();
+        entry.header.group = group.into();
+        entry
+    };
+    let ctx = HookCtx::new("target").with_input("input");
+
+    // Submit an active pass and a waiting pass while the plugin is scoped to `News`.
+    let pass_one = [item("n1", "News"), item("s1", "Sport")];
+    let pass_two = [item("n2", "News"), item("s2", "Sport")];
+    s.system.observe_playlist_loaded(&ctx, &mut pass_one.iter().map(std::borrow::Cow::Borrowed));
+    s.system.observe_playlist_loaded(&ctx, &mut pass_two.iter().map(std::borrow::Cow::Borrowed));
+
+    // Reload the plugin with a `Sport` scope before the queued `News` spools execute.
+    fs::write(PathBuf::from(&s.config.directory).join("source-probe-v1-1/manifest.yml"), &sport_manifest)
+        .expect("rewrite manifest");
+    s.system.reload(&s.config);
+
+    // Let the pre-reload `News` spools drain; they must execute against the `News` snapshot,
+    // never feeding `News` items into the newly reloaded `Sport` plugin record.
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    let sport_stats_before = s.system.api_stats("source-probe-v1-1").expect("stats");
+    assert_eq!(sport_stats_before.calls, 0, "the Sport-scoped snapshot must not receive the News spools");
+
+    // A fresh load after reload spools and delivers only the `Sport` items to the `Sport` snapshot.
+    let pass_three = [item("n3", "News"), item("s3", "Sport"), item("s4", "Sport")];
+    s.system.observe_playlist_loaded(&ctx, &mut pass_three.iter().map(std::borrow::Cow::Borrowed));
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    while s.system.api_stats("source-probe-v1-1").map_or(0, |stats| stats.calls) == 0
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let sport_stats = s.system.api_stats("source-probe-v1-1").expect("stats");
+    assert_eq!(sport_stats.calls, 1);
+    assert_eq!(sport_stats.hooks[0].kept, 2);
+}

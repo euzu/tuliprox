@@ -226,16 +226,21 @@ fn run_scheduled_maintenance_job(
     schedule: &str,
     task: ScheduleTaskType,
     lane: &'static str,
-    submit: impl FnOnce(&SystemJobs, JobSourceDto) -> Result<tuliprox_jobs::JobAccepted, tuliprox_jobs::JobRejection>,
+    submit: impl FnOnce(
+        &SystemJobs,
+        JobSourceDto,
+    ) -> Result<
+        (tuliprox_jobs::JobAccepted, crate::api::model::JobCompletion),
+        tuliprox_jobs::JobRejection,
+    >,
 ) {
-    let accepted = match submit(&app_state.system_jobs, schedule_source(schedule)) {
-        Ok(accepted) => accepted,
+    let (_, completion) = match submit(&app_state.system_jobs, schedule_source(schedule)) {
+        Ok(submitted) => submitted,
         Err(rejection) => {
             log::warn!("Scheduled {lane} ({schedule}) was not queued: {}", rejection.message());
             return;
         }
     };
-    let completion = app_state.system_jobs.completion(lane, &accepted.id);
     let app_state = Arc::clone(app_state);
     let schedule = schedule.to_string();
     tokio::spawn(async move {
@@ -265,9 +270,11 @@ fn run_scheduled_plugin_task(app_state: &Arc<AppState>, plugin: &str, task: &str
         trigger: PluginTaskTrigger::Scheduled { at, schedule: schedule.to_string() },
     };
     let queue_fires = plugin_task_queues_fires(app_state, plugin, task);
-    match app_state.system_jobs.submit_plugin_task(schedule_source(schedule), job, queue_fires) {
-        Ok(Some(_)) => {}
-        Ok(None) => log::info!("[plugin:{plugin}] task `{task}` skipped: the previous run is still going"),
+    match app_state.system_jobs.submit_plugin_task(schedule_source(schedule), job, queue_fires, false) {
+        Ok(tuliprox_jobs::JobSubmitOutcome::Accepted(_)) => {}
+        Ok(tuliprox_jobs::JobSubmitOutcome::CoveredBy { .. }) => {
+            log::info!("[plugin:{plugin}] task `{task}` skipped: the previous run is still going");
+        }
         Err(rejection) => {
             log::warn!("[plugin:{plugin}] task `{task}` ({schedule}) was not queued: {}", rejection.message());
         }
@@ -280,7 +287,7 @@ fn run_geoip_update(app_state: &Arc<AppState>, schedule: &str) {
         schedule,
         ScheduleTaskType::GeoIpUpdate,
         JOB_LANE_GEOIP_UPDATE,
-        SystemJobs::submit_geoip_update,
+        SystemJobs::submit_geoip_update_and_wait,
     );
 }
 
@@ -290,7 +297,7 @@ fn run_imdb_ratings_update(app_state: &Arc<AppState>, schedule: &str) {
         schedule,
         ScheduleTaskType::ImdbRatingsUpdate,
         JOB_LANE_IMDB_RATINGS_UPDATE,
-        SystemJobs::submit_imdb_update,
+        SystemJobs::submit_imdb_update_and_wait,
     );
 }
 

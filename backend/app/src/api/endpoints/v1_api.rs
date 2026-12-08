@@ -150,11 +150,11 @@ async fn geoip_update(
         return axum::http::StatusCode::BAD_REQUEST.into_response();
     }
     let source = super::jobs_api::api_job_source(claims.as_ref());
-    let accepted = match app_state.system_jobs.submit_geoip_update(source) {
-        Ok(accepted) => accepted,
+    let (_, completion) = match app_state.system_jobs.submit_geoip_update_and_wait(source) {
+        Ok(submitted) => submitted,
         Err(rejection) => return super::jobs_api::job_rejection_response(JOB_LANE_GEOIP_UPDATE, &rejection),
     };
-    let job = app_state.system_jobs.completion(JOB_LANE_GEOIP_UPDATE, &accepted.id).await;
+    let job = completion.await;
     match job {
         Some(job) if job.state == JobState::Succeeded => axum::http::StatusCode::OK.into_response(),
         // Cancelled while waiting, or waited too long: the download did not run.

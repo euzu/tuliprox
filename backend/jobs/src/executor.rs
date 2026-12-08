@@ -131,7 +131,7 @@ impl JobContext {
     #[must_use]
     pub fn id(&self) -> &str { &self.id }
 
-    /// Fires when someone cancels the job or the lane shuts down.
+    /// Fires when the job is cancelled (by request or `max_run`); lane shutdown leaves running jobs to finish.
     #[must_use]
     pub fn cancellation(&self) -> &CancellationToken { &self.cancel }
 

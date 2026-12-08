@@ -11,7 +11,7 @@ use shared::model::{
     JOB_LANE_LIBRARY_SCAN, JOB_LANE_PLAYLIST_UPDATE, JOB_LANE_PLUGIN_TASK,
 };
 use std::sync::Arc;
-use tuliprox_jobs::{JobActionError, JobRejection};
+use tuliprox_jobs::{JobActionError, JobRejection, JobSubmitOutcome};
 use tuliprox_plugins::{jobs::playlist_targets, PluginJobError, PluginJobRequest, PluginJobs};
 
 /// The job queue as `host-v1-3` sees it; answers `unavailable` until the server state is bound.
@@ -121,35 +121,17 @@ fn enqueue_in(app_state: &Arc<AppState>, request: &PluginJobRequest) -> Result<S
                 task: task.to_string(),
                 trigger: PluginTaskTrigger::Requested,
             };
-            // A `skip` task that already waits or runs: hand back the run that covers this request.
-            // The plugin then waits on that run too, so it can read it as its own.
-            return match app_state.system_jobs.submit_plugin_task(source.clone(), job, queue_fires) {
-                Ok(Some(accepted)) => Ok(accepted.id),
-                Ok(None) => {
-                    let id = active_task_job(app_state, &request.plugin_id, task).ok_or(PluginJobError::QueueFull)?;
-                    if let Some(lane) = app_state.jobs.lane(JOB_LANE_PLUGIN_TASK) {
-                        lane.add_requester(&id, &source);
-                    }
-                    Ok(id)
-                }
+            // A `skip` task that already waits or runs returns the covering run's id and attaches
+            // this plugin as a requester under the same lane lock.
+            return match app_state.system_jobs.submit_plugin_task(source, job, queue_fires, true) {
+                Ok(JobSubmitOutcome::Accepted(accepted)) => Ok(accepted.id),
+                Ok(JobSubmitOutcome::CoveredBy { id }) => Ok(id),
                 Err(error) => Err(rejection(&error)),
             };
         }
         other => return Err(PluginJobError::UnknownLane(other.to_string())),
     };
     submitted.map(|accepted| accepted.id).map_err(|error| rejection(&error))
-}
-
-/// The waiting or running job of this task, for a `skip` task whose fire was dropped.
-fn active_task_job(app_state: &AppState, plugin: &str, task: &str) -> Option<String> {
-    let resource = format!("plugin_task:{plugin}/{task}");
-    let snapshot = app_state.jobs.lane(JOB_LANE_PLUGIN_TASK)?.snapshot();
-    snapshot
-        .running
-        .iter()
-        .chain(&snapshot.queued)
-        .find(|job| job.resources.contains(&resource))
-        .map(|job| job.id.clone())
 }
 
 impl PluginJobs for AppPluginJobs {
@@ -180,5 +162,51 @@ impl PluginJobs for AppPluginJobs {
             | JobActionError::NotRetryable(_)
             | JobActionError::Rejected(_) => PluginJobError::NotCancellable,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{api::model::create_test_app_state_with_unbound_system_jobs, model::Config};
+    use tempfile::TempDir;
+
+    #[tokio::test]
+    async fn skip_plugin_task_admission_returns_covering_run_id_and_records_requester() {
+        let dir = TempDir::new().unwrap();
+        let config = Config { storage_dir: dir.path().to_string_lossy().to_string(), ..Config::default() };
+        let (app_state, binding) = create_test_app_state_with_unbound_system_jobs(config).await;
+
+        let schedule = JobSourceDto::with_id(JobSourceKind::Schedule, "nightly");
+        let plugin = plugin_source("demo");
+        let first_job = PluginTaskJob {
+            plugin: "demo".to_string(),
+            task: "sync".to_string(),
+            trigger: PluginTaskTrigger::Scheduled { at: 1, schedule: "0 * * * *".to_string() },
+        };
+        let second_job = PluginTaskJob {
+            plugin: "demo".to_string(),
+            task: "sync".to_string(),
+            trigger: PluginTaskTrigger::Requested,
+        };
+
+        // Hold `first_job` on the unbound `AppStateBinding` so it stays active in the lane
+        // while the `skip` request is admitted, then bind so the active run finishes right away.
+        let first = match app_state.system_jobs.submit_plugin_task(schedule, first_job, false, false).unwrap() {
+            JobSubmitOutcome::Accepted(accepted) => accepted,
+            other @ JobSubmitOutcome::CoveredBy { .. } => panic!("expected accepted, got {other:?}"),
+        };
+        let covered = match app_state.system_jobs.submit_plugin_task(plugin.clone(), second_job, false, true).unwrap() {
+            JobSubmitOutcome::CoveredBy { id } => id,
+            other @ JobSubmitOutcome::Accepted(_) => panic!("expected covered outcome, got {other:?}"),
+        };
+        assert_eq!(covered, first.id);
+
+        let dto = own_job(&app_state, "demo", JOB_LANE_PLUGIN_TASK, &covered).expect("plugin recorded as requester");
+        assert!(dto.requested_by.contains(&plugin));
+
+        binding.bind(&app_state);
+        let finished = app_state.system_jobs.completion(JOB_LANE_PLUGIN_TASK, &covered).await.expect("finishes");
+        assert!(finished.requested_by.contains(&plugin));
     }
 }
