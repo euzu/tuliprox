@@ -15,9 +15,6 @@ use std::{
 };
 use tuliprox_core::model::{AppConfig, ConfigTarget};
 
-// TODO make configurable
-const EXPIRATION_DURATION: i64 = 86400;
-
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct VirtualIdRecord {
     pub virtual_id: VirtualId,
@@ -39,12 +36,15 @@ impl VirtualIdRecord {
         let last_updated = Local::now().timestamp();
         Self { virtual_id, provider_id, uuid, item_type, parent_virtual_id, last_updated }
     }
+}
 
-    pub fn is_expired(&self) -> bool { (Local::now().timestamp() - self.last_updated) > EXPIRATION_DURATION }
-
-    pub fn copy_update_timestamp(&self) -> Self {
-        Self::new(self.provider_id, self.virtual_id, self.item_type, self.parent_virtual_id, self.uuid)
-    }
+/// Compact in-memory copy of a persisted record, keyed by uuid in [`TargetIdMapping`].
+#[derive(Clone, Copy)]
+struct MappingEntry {
+    virtual_id: VirtualId,
+    provider_id: u32,
+    parent_virtual_id: VirtualId,
+    item_type: PlaylistItemType,
 }
 
 /// Helper to get UUID index path from primary path
@@ -67,9 +67,8 @@ pub struct TargetIdMapping {
     // Disk-based handles
     disk_by_virtual_id: BPlusTreeUpdate<VirtualId, VirtualIdRecord>,
     disk_by_uuid: BPlusTreeUpdate<UUIDType, u32>,
-    // In-memory working sets (Always populated)
-    mem_by_uuid: HashMap<UUIDType, VirtualId>,
-    mem_by_virtual_id: HashMap<VirtualId, VirtualIdRecord>,
+    // In-memory working set (always populated)
+    by_uuid: HashMap<UUIDType, MappingEntry>,
     // Batch buffers for efficient disk writes
     pending_virtual_id_upserts: HashMap<VirtualId, VirtualIdRecord>,
     pending_uuid_upserts: HashMap<UUIDType, u32>,
@@ -116,30 +115,45 @@ impl TargetIdMapping {
 
         let mut virtual_id_counter: u32 = 0;
 
-        // Load primary tree into memory
-        let tree: BPlusTree<u32, VirtualIdRecord> = BPlusTree::load(path)
-            .map_err(|e| {
-                error!("Failed to load primary tree at {}, starting fresh: {e}", path.display());
-                e
-            })
-            .unwrap_or_else(|_| BPlusTree::new());
-
-        // Traverse the primary tree to populate in-memory maps
-        let mut mem_by_uuid = HashMap::new();
-        let mut mem_by_virtual_id = HashMap::new();
-
-        for (key, value) in &tree {
-            virtual_id_counter = max(virtual_id_counter, *key);
-            mem_by_uuid.insert(value.uuid, value.virtual_id);
-            mem_by_virtual_id.insert(value.virtual_id, value.clone());
+        // Stream the primary tree into one compact map, keyed by uuid.
+        let mut by_uuid = HashMap::new();
+        match BPlusTreeQuery::<VirtualId, VirtualIdRecord>::try_new(path) {
+            Ok(query) => {
+                let mut failure = None;
+                for entry in query.disk_iter() {
+                    match entry {
+                        Ok((virtual_id, record)) => {
+                            virtual_id_counter = max(virtual_id_counter, virtual_id.get());
+                            by_uuid.insert(
+                                record.uuid,
+                                MappingEntry {
+                                    virtual_id: record.virtual_id,
+                                    provider_id: record.provider_id,
+                                    parent_virtual_id: record.parent_virtual_id,
+                                    item_type: record.item_type,
+                                },
+                            );
+                        }
+                        Err(err) => {
+                            failure = Some(err);
+                            break;
+                        }
+                    }
+                }
+                if let Some(err) = failure {
+                    error!("Failed to read primary tree at {}, starting fresh: {err}", path.display());
+                    by_uuid.clear();
+                    virtual_id_counter = 0;
+                }
+            }
+            Err(err) => error!("Failed to open primary tree at {}, starting fresh: {err}", path.display()),
         }
 
         Ok(Self {
             virtual_id_counter,
             disk_by_virtual_id,
             disk_by_uuid,
-            mem_by_uuid,
-            mem_by_virtual_id,
+            by_uuid,
             pending_virtual_id_upserts: HashMap::new(),
             pending_uuid_upserts: HashMap::new(),
             path: path.to_path_buf(),
@@ -157,47 +171,39 @@ impl TargetIdMapping {
         item_type: PlaylistItemType,
         parent_virtual_id: VirtualId,
     ) -> VirtualId {
-        // Lookup existing virtual_id in memory
-        let existing_virtual_id = self.mem_by_uuid.get(uuid).copied();
+        let existing = self.by_uuid.get(uuid).copied();
 
-        match existing_virtual_id {
+        match existing {
             None => {
                 // New entry: allocate new virtual_id
                 self.virtual_id_counter += 1;
-                let virtual_id = self.virtual_id_counter;
-                let record =
-                    VirtualIdRecord::new(provider_id, VirtualId::new(virtual_id), item_type, parent_virtual_id, *uuid);
+                let virtual_id = VirtualId::new(self.virtual_id_counter);
+                let record = VirtualIdRecord::new(provider_id, virtual_id, item_type, parent_virtual_id, *uuid);
 
                 // Buffer for disk write
-                self.pending_virtual_id_upserts.insert(VirtualId::new(virtual_id), record.clone());
-                self.pending_uuid_upserts.insert(*uuid, virtual_id);
+                self.pending_virtual_id_upserts.insert(virtual_id, record);
+                self.pending_uuid_upserts.insert(*uuid, virtual_id.get());
 
-                // Update memory maps
-                self.mem_by_uuid.insert(*uuid, VirtualId::new(virtual_id));
-                self.mem_by_virtual_id.insert(VirtualId::new(virtual_id), record);
-
-                VirtualId::new(virtual_id)
-            }
-            Some(virtual_id) => {
-                // Existing entry: check if update needed
-                // Check against in-memory record
-                let needs_update = match self.mem_by_virtual_id.get(&virtual_id) {
-                    Some(record) => {
-                        record.provider_id != provider_id
-                            || record.item_type != item_type
-                            || record.parent_virtual_id != parent_virtual_id
-                    }
-                    None => false, // Should not happen if maps are consistent
-                };
-
-                if needs_update {
-                    let new_record = VirtualIdRecord::new(provider_id, virtual_id, item_type, parent_virtual_id, *uuid);
-                    self.pending_virtual_id_upserts.insert(virtual_id, new_record.clone());
-                    // Update in-memory map
-                    self.mem_by_virtual_id.insert(virtual_id, new_record);
-                }
+                self.by_uuid.insert(*uuid, MappingEntry { virtual_id, provider_id, parent_virtual_id, item_type });
 
                 virtual_id
+            }
+            Some(entry) => {
+                let needs_update = entry.provider_id != provider_id
+                    || entry.item_type != item_type
+                    || entry.parent_virtual_id != parent_virtual_id;
+
+                if needs_update {
+                    let record =
+                        VirtualIdRecord::new(provider_id, entry.virtual_id, item_type, parent_virtual_id, *uuid);
+                    self.pending_virtual_id_upserts.insert(entry.virtual_id, record);
+                    self.by_uuid.insert(
+                        *uuid,
+                        MappingEntry { virtual_id: entry.virtual_id, provider_id, parent_virtual_id, item_type },
+                    );
+                }
+
+                entry.virtual_id
             }
         }
     }
@@ -248,58 +254,15 @@ impl TargetIdMapping {
     }
 
     pub fn find_virtual_ids(&self, provider_id: u32) -> Vec<VirtualId> {
-        self.mem_by_virtual_id
-            .values()
-            .filter(|record| record.provider_id == provider_id)
-            .map(|record| record.virtual_id)
-            .collect()
+        self.by_uuid.values().filter(|entry| entry.provider_id == provider_id).map(|entry| entry.virtual_id).collect()
     }
 
-    pub fn get_virtual_id_by_uuid(&self, uuid: &UUIDType) -> Option<VirtualId> { self.mem_by_uuid.get(uuid).copied() }
+    pub fn get_virtual_id_by_uuid(&self, uuid: &UUIDType) -> Option<VirtualId> {
+        self.by_uuid.get(uuid).map(|entry| entry.virtual_id)
+    }
 
     pub fn get_parent_virtual_id_by_uuid(&self, uuid: &UUIDType) -> Option<VirtualId> {
-        self.get_virtual_id_by_uuid(uuid)
-            .and_then(|virtual_id| self.mem_by_virtual_id.get(&virtual_id))
-            .map(|record| record.parent_virtual_id)
-    }
-
-    pub fn prune_expired_records(&mut self, retention_days: i64) -> usize {
-        let expiration_threshold = Local::now().timestamp() - (retention_days * 86400);
-        let mut expired_keys = Vec::new();
-
-        // Identify expired records
-        for (vid, record) in &self.mem_by_virtual_id {
-            if record.last_updated < expiration_threshold {
-                expired_keys.push(*vid);
-            }
-        }
-
-        let count = expired_keys.len();
-        if count > 0 {
-            // Remove from memory
-            for vid in &expired_keys {
-                if let Some(record) = self.mem_by_virtual_id.remove(vid) {
-                    self.mem_by_uuid.remove(&record.uuid);
-                    // Mark for deletion in pending batch
-                    self.pending_virtual_id_upserts.remove(vid); // If it was pending upsert, remove it
-                    self.pending_uuid_upserts.remove(&record.uuid);
-
-                    // We don't have a "delete" op in BPlusTreeUpdate yet?
-                    // Checking BPlusTreeUpdate capabilities...
-                    // Assuming we might need to handle deletions. For now, we just remove from memory and let subsequent compact/re-write handle it?
-                    // Or BPlusTreeUpdate needs a delete method.
-                    // Let's check BPlusTreeUpdate.
-                }
-            }
-            // TODO: Implement actual deletion persistence. BPlusTreeUpdate might need delete support.
-            // For B+Tree, "delete" is often complex.
-            // Current persistence logic uses `upsert_batch`.
-            // If BPlusTreeUpdate doesn't support delete, we might need a `deleted_virtual_ids` set to purge from disk on next full rewrite or add a "tombstone" logic.
-            // Pruning from MEMORY is the most important part for performance.
-            // Let's assume for now we remove from memory and we will need to verify if we can delete from disk.
-        }
-
-        count
+        self.by_uuid.get(uuid).map(|entry| entry.parent_virtual_id)
     }
 }
 
@@ -419,6 +382,83 @@ mod tests {
         let mut index = TargetUuidIndex::open(&app_config, &target).await.expect("published uuid index opens");
         assert_eq!(index.virtual_id(&uuid), Some(vid.get()));
         assert_eq!(index.virtual_id(&UUIDType::from_valid_uuid("00000000-0000-4000-8000-000000000043")), None);
+        Ok(())
+    }
+
+    fn persist(mapping: &mut TargetIdMapping) -> Result<(), TuliproxError> {
+        mapping.persist().map_err(|err| TuliproxError::Config(err.to_string()))
+    }
+
+    #[test]
+    fn reload_round_trip_restores_mappings_and_counter() -> Result<(), TuliproxError> {
+        let dir = tempdir().map_err(|_| TuliproxError::Config("Failed to create temp dir".to_string()))?;
+        let path = dir.path().join("id_mapping_round_trip.db");
+        let uuid_a = UUIDType::from_valid_uuid("00000000-0000-4000-8000-0000000000a1");
+        let uuid_b = UUIDType::from_valid_uuid("00000000-0000-4000-8000-0000000000b2");
+        let uuid_c = UUIDType::from_valid_uuid("00000000-0000-4000-8000-0000000000c3");
+
+        let (vid_a, vid_b, vid_c) = {
+            let mut mapping = TargetIdMapping::new(&path, false)?;
+            let vid_a = mapping.get_and_update_virtual_id(&uuid_a, 10, PlaylistItemType::Live, VirtualId::new(5));
+            let vid_b = mapping.get_and_update_virtual_id(&uuid_b, 20, PlaylistItemType::Video, VirtualId::default());
+            let vid_c = mapping.get_and_update_virtual_id(&uuid_c, 10, PlaylistItemType::Series, VirtualId::new(2));
+            assert_eq!((vid_a, vid_b, vid_c), (VirtualId::new(1), VirtualId::new(2), VirtualId::new(3)));
+            persist(&mut mapping)?;
+            (vid_a, vid_b, vid_c)
+        };
+
+        {
+            let mut mapping = TargetIdMapping::new(&path, true)?;
+            assert_eq!(mapping.get_virtual_id_by_uuid(&uuid_a), Some(vid_a));
+            assert_eq!(mapping.get_virtual_id_by_uuid(&uuid_b), Some(vid_b));
+            assert_eq!(mapping.get_virtual_id_by_uuid(&uuid_c), Some(vid_c));
+            assert_eq!(mapping.get_parent_virtual_id_by_uuid(&uuid_a), Some(VirtualId::new(5)));
+            assert_eq!(mapping.get_parent_virtual_id_by_uuid(&uuid_b), Some(VirtualId::default()));
+            assert_eq!(mapping.get_parent_virtual_id_by_uuid(&uuid_c), Some(VirtualId::new(2)));
+
+            let mut provider_10 = mapping.find_virtual_ids(10);
+            provider_10.sort_unstable_by_key(|id| id.get());
+            assert_eq!(provider_10, vec![vid_a, vid_c]);
+            assert_eq!(mapping.find_virtual_ids(20), vec![vid_b]);
+            assert_eq!(mapping.find_virtual_ids(30), Vec::<VirtualId>::new());
+
+            let uuid_d = UUIDType::from_valid_uuid("00000000-0000-4000-8000-0000000000d4");
+            let vid_d = mapping.get_and_update_virtual_id(&uuid_d, 10, PlaylistItemType::Live, VirtualId::default());
+            assert_eq!(vid_d, VirtualId::new(4));
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn changed_provider_keeps_virtual_id_and_persists() -> Result<(), TuliproxError> {
+        let dir = tempdir().map_err(|_| TuliproxError::Config("Failed to create temp dir".to_string()))?;
+        let path = dir.path().join("id_mapping_provider_change.db");
+        let uuid = UUIDType::from_valid_uuid("00000000-0000-4000-8000-0000000000e5");
+
+        {
+            let mut mapping = TargetIdMapping::new(&path, false)?;
+            let vid = mapping.get_and_update_virtual_id(&uuid, 10, PlaylistItemType::Live, VirtualId::default());
+            assert_eq!(vid, VirtualId::new(1));
+            persist(&mut mapping)?;
+        }
+
+        {
+            let mut mapping = TargetIdMapping::new(&path, false)?;
+            let vid = mapping.get_and_update_virtual_id(&uuid, 77, PlaylistItemType::Live, VirtualId::default());
+            assert_eq!(vid, VirtualId::new(1));
+            assert_eq!(mapping.find_virtual_ids(10), Vec::<VirtualId>::new());
+            assert_eq!(mapping.find_virtual_ids(77), vec![VirtualId::new(1)]);
+            persist(&mut mapping)?;
+        }
+
+        {
+            let mapping = TargetIdMapping::new(&path, false)?;
+            assert_eq!(mapping.get_virtual_id_by_uuid(&uuid), Some(VirtualId::new(1)));
+            assert_eq!(mapping.find_virtual_ids(10), Vec::<VirtualId>::new());
+            assert_eq!(mapping.find_virtual_ids(77), vec![VirtualId::new(1)]);
+        }
+
         Ok(())
     }
 }

@@ -1949,6 +1949,11 @@
 
 ## ⚙️ Optimizations
 
+- **Less memory while a target is persisted.** M3U and Xtream target databases are written straight from the sorted
+  playlist instead of through an in-memory tree, and the sorted index is collected while the pages are written
+  instead of decoding the whole file a second time. The target id mapping is read entry by entry into one compact map
+  instead of loading the whole mapping file as a tree and keeping two maps with full records.
+
 - **No full database re-verification on in-place writes.** In-place database writes (stream/series info resolves, probes)
   no longer re-verify the whole database file when its identity was already verified in this process.
 
