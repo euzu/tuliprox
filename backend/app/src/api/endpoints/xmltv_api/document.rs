@@ -37,23 +37,16 @@ impl ChannelHeader {
             .create_element("display-name")
             .write_text_content_async(BytesText::new(&sanitize_xmltv_text(&name)))
             .await?;
-        if let Some(url) = self.icon.as_deref() {
-            if let Some(icon) = icons.url(url).await {
-                let mut elem = BytesStart::new("icon");
-                elem.push_attribute(("src", sanitize_xmltv_text(&icon)));
-                writer.write_event_async(Event::Empty(elem)).await?;
-            }
-        }
-        writer.write_event_async(Event::End(BytesEnd::new(EPG_TAG_CHANNEL))).await?;
-        Ok(())
+        icons.write_icon(writer, self.icon.as_deref()).await?;
+        writer.write_event_async(Event::End(BytesEnd::new(EPG_TAG_CHANNEL))).await
     }
 }
 
-pub(super) fn read_section<T>(
+#[expect(clippy::needless_pass_by_value, reason = "Dropping the only sender tells the writer this section is complete")]
+pub(super) fn read_section<T: From<EpgChannel>>(
     path: &Path,
     visible: Option<&HashSet<String>>,
-    tx: &mpsc::Sender<T>,
-    project: impl Fn(EpgChannel) -> T,
+    tx: mpsc::Sender<T>,
 ) -> Result<(), String> {
     if tx.is_closed() {
         return Ok(());
@@ -69,7 +62,7 @@ pub(super) fn read_section<T>(
         if channel.programmes.is_empty() || visible.is_some_and(|ids| !ids.contains(&channel.id.to_lowercase())) {
             continue;
         }
-        if tx.blocking_send(project(channel)).is_err() {
+        if tx.blocking_send(channel.into()).is_err() {
             break;
         }
     }

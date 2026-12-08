@@ -30,7 +30,10 @@ use crate::{
 use axum::response::IntoResponse;
 use chrono::DateTime;
 use log::{error, trace};
-use quick_xml::events::{BytesEnd, BytesStart, BytesText, Event};
+use quick_xml::{
+    events::{BytesEnd, BytesStart, BytesText, Event},
+    Writer,
+};
 use shared::{
     concat_string,
     error::TuliproxError,
@@ -221,16 +224,42 @@ pub(in crate::api) fn rewrite_epg_resource_icon(
     Some(concat_path(resource_url, &seal_web_ui_resource_url(encrypt_secret, &icon)).intern())
 }
 
-macro_rules! continue_on_err {
-    ($expr:expr) => {
-        if let Err(_err) = $expr {
-            continue;
+async fn write_programme<W: AsyncWrite + Unpin>(
+    writer: &mut Writer<W>,
+    channel_id: &str,
+    programme: &EpgProgramme,
+    time_shift: &EpgTimeShift,
+    archive: Option<&VodChannelArchive>,
+    icons: &EpgIconOutput<'_>,
+) -> Result<(), quick_xml::Error> {
+    let mut elem = BytesStart::new("programme");
+    elem.push_attribute(("start", format_xmltv_time_utc(programme.start, time_shift).as_str()));
+    elem.push_attribute(("stop", format_xmltv_time_utc(programme.stop, time_shift).as_str()));
+    elem.push_attribute(("channel", sanitize_xmltv_text(channel_id)));
+    if let Some(archive) = archive {
+        if archive.has(programme) {
+            elem.push_attribute(("catchup-id", programme.start.to_string().as_str()));
         }
-    };
+    } else if let Some(id) = programme.catchup_id.as_deref() {
+        elem.push_attribute(("catchup-id", sanitize_xmltv_text(id)));
+    }
+    writer.write_event_async(Event::Start(elem)).await?;
+
+    for (tag, text) in
+        [("title", &programme.title), (EPG_TAG_SUB_TITLE, &programme.sub_title), ("desc", &programme.desc)]
+    {
+        if let Some(text) = text {
+            writer.create_element(tag).write_text_content_async(BytesText::new(&sanitize_xmltv_text(text))).await?;
+        }
+    }
+    if let Err(err) = write_programme_metadata_tags(writer, programme, icons).await {
+        error!("EPG programme metadata write failed: {err}");
+    }
+    writer.write_event_async(Event::End(BytesEnd::new("programme"))).await
 }
 
 async fn write_programme_metadata_tags<W: AsyncWrite + Unpin>(
-    writer: &mut quick_xml::Writer<W>,
+    writer: &mut Writer<W>,
     programme: &EpgProgramme,
     icons: &EpgIconOutput<'_>,
 ) -> Result<(), quick_xml::Error> {
@@ -244,13 +273,7 @@ async fn write_programme_metadata_tags<W: AsyncWrite + Unpin>(
         writer.write_event_async(Event::End(BytesEnd::new(EPG_TAG_CATEGORY))).await?;
     }
 
-    if let Some(icon_url) = programme.icon.as_deref() {
-        if let Some(icon) = icons.url(icon_url).await {
-            let mut elem = BytesStart::new(EPG_TAG_ICON);
-            elem.push_attribute((EPG_ATTRIB_SRC, sanitize_xmltv_text(icon.as_ref())));
-            writer.write_event_async(Event::Empty(elem)).await?;
-        }
-    }
+    icons.write_icon(writer, programme.icon.as_deref()).await?;
 
     for episode_num in &programme.episode_nums {
         let mut elem = BytesStart::new(EPG_TAG_EPISODE_NUM);
@@ -330,9 +353,24 @@ impl EpgIconOutput<'_> {
             }
         }
     }
+
+    async fn write_icon<W: AsyncWrite + Unpin>(
+        &self,
+        writer: &mut Writer<W>,
+        url: Option<&str>,
+    ) -> Result<(), quick_xml::Error> {
+        let Some(url) = url else { return Ok(()) };
+        if let Some(src) = self.url(url).await {
+            writer
+                .create_element(EPG_TAG_ICON)
+                .with_attribute((EPG_ATTRIB_SRC, sanitize_xmltv_text(&src)))
+                .write_empty_async()
+                .await?;
+        }
+        Ok(())
+    }
 }
 
-#[allow(clippy::too_many_lines)]
 async fn serve_epg(
     app_state: &Arc<AppState>,
     output: TargetType,
@@ -386,16 +424,15 @@ async fn serve_epg(
     };
     let bg_lock = app_state.app_config.file_locks.read_lock(epg_path).await;
     let epg_path = epg_path.to_path_buf();
-    let (header_tx, mut headers) = mpsc::channel(8);
+    let (header_tx, mut headers) = mpsc::channel::<document::ChannelHeader>(8);
     // One queued channel can contain days of programmes. Keep read-ahead bounded during the schedule pass.
-    let (channel_tx, mut channels) = mpsc::channel(8);
+    let (channel_tx, mut channels) = mpsc::channel::<EpgChannel>(8);
     let reader = task::spawn_blocking(move || {
         // Both sections see the same sorted EPG publication, even if a refresh is waiting to replace it.
         let _guard = bg_lock;
         let visible = visible_epg_ids.as_ref();
-        document::read_section(&epg_path, visible, &header_tx, document::ChannelHeader::from)?;
-        drop(header_tx); // Let the writer leave its header loop before the programme queue fills up.
-        document::read_section(&epg_path, visible, &channel_tx, std::convert::identity)
+        document::read_section(&epg_path, visible, header_tx)?;
+        document::read_section(&epg_path, visible, channel_tx)
     });
 
     let (mut tx, rx) = tokio::io::duplex(8192);
@@ -414,67 +451,19 @@ async fn serve_epg(
             return;
         }
 
-        let mut writer = quick_xml::writer::Writer::new(tx);
+        let mut writer = Writer::new(tx);
         while let Some(header) = headers.recv().await {
             if let Err(err) = header.write(&mut writer, &icons, lowercase_display_names).await {
                 error!("EPG channel write failed: {err}");
                 return;
             }
         }
+        let shift = &epg_processing_options.time_shift;
         while let Some(channel) = channels.recv().await {
-            let vod_archive = vod_guide.archive(&channel);
+            let archive = vod_guide.archive(&channel);
             for programme in &channel.programmes {
-                let mut elem = BytesStart::new("programme");
-                elem.push_attribute((
-                    "start",
-                    format_xmltv_time_utc(programme.start, &epg_processing_options.time_shift).as_str(),
-                ));
-                elem.push_attribute((
-                    "stop",
-                    format_xmltv_time_utc(programme.stop, &epg_processing_options.time_shift).as_str(),
-                ));
-                elem.push_attribute(("channel", sanitize_xmltv_text(channel.id.as_ref())));
-                if let Some(archive) = &vod_archive {
-                    if archive.has(programme) {
-                        elem.push_attribute(("catchup-id", programme.start.to_string().as_str()));
-                    }
-                } else if let Some(catchup_id) = programme.catchup_id.as_ref() {
-                    elem.push_attribute(("catchup-id", sanitize_xmltv_text(catchup_id.as_ref())));
-                }
-                continue_on_err!(writer.write_event_async(Event::Start(elem)).await);
-
-                if let Some(title) = &programme.title {
-                    let elem = BytesStart::new("title");
-                    continue_on_err!(writer.write_event_async(Event::Start(elem)).await);
-                    continue_on_err!(
-                        writer.write_event_async(Event::Text(BytesText::new(&sanitize_xmltv_text(title)))).await
-                    );
-                    continue_on_err!(writer.write_event_async(Event::End(BytesEnd::new("title"))).await);
-                }
-
-                if let Some(sub_title) = &programme.sub_title {
-                    let elem = BytesStart::new(EPG_TAG_SUB_TITLE);
-                    continue_on_err!(writer.write_event_async(Event::Start(elem)).await);
-                    continue_on_err!(
-                        writer.write_event_async(Event::Text(BytesText::new(&sanitize_xmltv_text(sub_title)))).await
-                    );
-                    continue_on_err!(writer.write_event_async(Event::End(BytesEnd::new(EPG_TAG_SUB_TITLE))).await);
-                }
-
-                if let Some(desc) = &programme.desc {
-                    let elem = BytesStart::new("desc");
-                    continue_on_err!(writer.write_event_async(Event::Start(elem)).await);
-                    continue_on_err!(
-                        writer.write_event_async(Event::Text(BytesText::new(&sanitize_xmltv_text(desc)))).await
-                    );
-                    continue_on_err!(writer.write_event_async(Event::End(BytesEnd::new("desc"))).await);
-                }
-
-                if let Err(err) = write_programme_metadata_tags(&mut writer, programme, &icons).await {
-                    error!("EPG programme metadata write failed: {err}");
-                }
-
-                let _ = writer.write_event_async(Event::End(BytesEnd::new("programme"))).await;
+                // A failed programme write does not stop the rest of the guide.
+                let _ = write_programme(&mut writer, &channel.id, programme, shift, archive.as_ref(), &icons).await;
             }
         }
         if let Err(err) = reader.await.map_err(|err| err.to_string()).flatten() {
