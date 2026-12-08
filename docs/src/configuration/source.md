@@ -494,6 +494,9 @@ The `epg.sources` list supports the following source types:
 
 Tuliprox aggregates all configured EPG sources and assigns EPG data based on priority and matching rules.
 
+In both the Xtream and M3U XMLTV guides, `/xmltv.php` lists all visible `<channel>` elements before the first
+`<programme>`. The programmes follow the same channel order.
+
 From each XMLTV `<programme>`, Tuliprox keeps `title`, the first `sub-title`, `desc`, `category` (with `lang`),
 `icon`, every `episode-num` and the `live`, `new` and `previously-shown` flags. The `xmltv.php` output writes them
 back under the same programme. `episode-num` elements keep their `system` attribute and text unchanged and in source
