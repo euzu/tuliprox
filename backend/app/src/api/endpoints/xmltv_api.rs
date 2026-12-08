@@ -224,6 +224,22 @@ pub(in crate::api) fn rewrite_epg_resource_icon(
     Some(concat_path(resource_url, &seal_web_ui_resource_url(encrypt_secret, &icon)).intern())
 }
 
+async fn write_programme_section<W: AsyncWrite + Unpin>(
+    writer: &mut Writer<W>,
+    mut channels: mpsc::Receiver<EpgChannel>,
+    guide: &VodCatchupGuide,
+    shift: &EpgTimeShift,
+    icons: &EpgIconOutput<'_>,
+) -> Result<(), quick_xml::Error> {
+    while let Some(channel) = channels.recv().await {
+        let archive = guide.archive(&channel);
+        for programme in &channel.programmes {
+            write_programme(writer, &channel.id, programme, shift, archive.as_ref(), icons).await?;
+        }
+    }
+    Ok(())
+}
+
 async fn write_programme<W: AsyncWrite + Unpin>(
     writer: &mut Writer<W>,
     channel_id: &str,
@@ -252,9 +268,7 @@ async fn write_programme<W: AsyncWrite + Unpin>(
             writer.create_element(tag).write_text_content_async(BytesText::new(&sanitize_xmltv_text(text))).await?;
         }
     }
-    if let Err(err) = write_programme_metadata_tags(writer, programme, icons).await {
-        error!("EPG programme metadata write failed: {err}");
-    }
+    write_programme_metadata_tags(writer, programme, icons).await?;
     writer.write_event_async(Event::End(BytesEnd::new("programme"))).await
 }
 
@@ -426,7 +440,7 @@ async fn serve_epg(
     let epg_path = epg_path.to_path_buf();
     let (header_tx, mut headers) = mpsc::channel::<document::ChannelHeader>(8);
     // One queued channel can contain days of programmes. Keep read-ahead bounded during the schedule pass.
-    let (channel_tx, mut channels) = mpsc::channel::<EpgChannel>(8);
+    let (channel_tx, channels) = mpsc::channel::<EpgChannel>(8);
     let reader = task::spawn_blocking(move || {
         // Both sections see the same sorted EPG publication, even if a refresh is waiting to replace it.
         let _guard = bg_lock;
@@ -458,13 +472,11 @@ async fn serve_epg(
                 return;
             }
         }
-        let shift = &epg_processing_options.time_shift;
-        while let Some(channel) = channels.recv().await {
-            let archive = vod_guide.archive(&channel);
-            for programme in &channel.programmes {
-                // A failed programme write does not stop the rest of the guide.
-                let _ = write_programme(&mut writer, &channel.id, programme, shift, archive.as_ref(), &icons).await;
-            }
+        if let Err(err) =
+            write_programme_section(&mut writer, channels, &vod_guide, &epg_processing_options.time_shift, &icons).await
+        {
+            error!("EPG programme write failed: {err}");
+            return;
         }
         if let Err(err) = reader.await.map_err(|err| err.to_string()).flatten() {
             error!("EPG read failed: {err}");
@@ -1809,6 +1821,36 @@ mod tests {
             EpgProcessingOptions { rewrite_urls: false, time_shift: EpgTimeShift::None, encrypt_secret: [0; 16] };
 
         assert!(write_programme_metadata_tags(&mut writer, &programme, &icon_output(&options, None)).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn programme_write_failure_closes_the_schedule_queue() {
+        let mut channel = EpgChannel::new("channel".intern());
+        let mut first = EpgProgramme::new(100, 200, Arc::clone(&channel.id));
+        first.categories.push(EpgCategory { value: "x".repeat(1024).into(), lang: None });
+        channel.programmes = vec![first, EpgProgramme::new(200, 300, Arc::clone(&channel.id))];
+        let (tx, channels) = tokio::sync::mpsc::channel(1);
+        tx.try_send(channel).unwrap();
+
+        // The opening tags fit in the buffer. Writing the category text forces the I/O error.
+        let mut writer = quick_xml::Writer::new(tokio::io::BufWriter::with_capacity(256, ErroringWriter));
+        let options =
+            EpgProcessingOptions { rewrite_urls: false, time_shift: EpgTimeShift::None, encrypt_secret: [0; 16] };
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            super::write_programme_section(
+                &mut writer,
+                channels,
+                &super::VodCatchupGuide::default(),
+                &options.time_shift,
+                &icon_output(&options, None),
+            ),
+        )
+        .await
+        .expect("writer waited for another channel after I/O failed");
+        assert!(matches!(result, Err(quick_xml::Error::Io(err)) if err.kind() == io::ErrorKind::ConnectionReset));
+        assert!(tx.is_closed());
+        assert!(writer.into_inner().buffer().ends_with(b"<category>"), "unexpected writes after the failed category");
     }
 
     #[tokio::test]
