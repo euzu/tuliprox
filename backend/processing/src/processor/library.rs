@@ -152,6 +152,10 @@ fn to_playlist_item(
     }
 }
 
+fn resolve_library_logo(entry: &MetadataCacheEntry, api_base_path: &str) -> Arc<str> {
+    entry.metadata.poster().or(thumbnail_url(entry, api_base_path).as_deref()).map_or_else(|| "".intern(), Arc::from)
+}
+
 fn build_movie_playlist_item(
     entry: &MetadataCacheEntry,
     input_name: &Arc<str>,
@@ -160,7 +164,7 @@ fn build_movie_playlist_item(
 ) -> PlaylistItem {
     let metadata = &entry.metadata;
     let additional_properties = metadata_cache_entry_to_xtream_movie_info(entry, api_base_path);
-    let title = metadata.title().intern();
+    let title: Arc<str> = shared::utils::unique_arc_str(metadata.title());
     let group = group_name.intern();
 
     PlaylistItem {
@@ -169,7 +173,7 @@ fn build_movie_playlist_item(
             name: Arc::clone(&title),
             title,
             group,
-            logo: metadata.poster().or(thumbnail_url(entry, api_base_path).as_deref()).unwrap_or("").intern(),
+            logo: resolve_library_logo(entry, api_base_path),
             url: concat_string!("file://", &entry.file_path).into(),
             xtream_cluster: XtreamCluster::Video,
             additional_properties,
@@ -207,10 +211,10 @@ fn build_series_info_playlist_item(
         header: PlaylistItemHeader {
             uuid: UUIDType::from_valid_uuid(&entry.uuid),
             id: entry.uuid.clone().into(),
-            name: metadata.title().intern(),
+            name: shared::utils::unique_arc_str(metadata.title()),
             group: group_name.intern(),
-            title: metadata.title().intern(),
-            logo: metadata.poster().or(thumbnail_url(entry, api_base_path).as_deref()).unwrap_or("").intern(),
+            title: shared::utils::unique_arc_str(metadata.title()),
+            logo: resolve_library_logo(entry, api_base_path),
             url: concat_string!("file://", &entry.file_path).into(),
             xtream_cluster: XtreamCluster::Series,
             item_type: PlaylistItemType::LocalSeriesInfo,
@@ -228,7 +232,6 @@ fn build_series_episode_playlist_items(
     api_base_path: &str,
     additional_properties: &StreamProperties,
 ) -> Vec<PlaylistItem> {
-    let metadata = &entry.metadata;
     let group_arc: Arc<str> = group_name.intern();
 
     match additional_properties {
@@ -240,14 +243,7 @@ fn build_series_episode_playlist_items(
                 episodes
                     .iter()
                     .map(|episode| {
-                        build_series_episode_playlist_item(
-                            entry,
-                            metadata,
-                            input_name,
-                            &group_arc,
-                            api_base_path,
-                            episode,
-                        )
+                        build_series_episode_playlist_item(entry, input_name, &group_arc, api_base_path, episode)
                     })
                     .collect()
             })
@@ -258,14 +254,13 @@ fn build_series_episode_playlist_items(
 
 fn build_series_episode_playlist_item(
     entry: &MetadataCacheEntry,
-    metadata: &MediaMetadata,
     input_name: &Arc<str>,
     group_name: &Arc<str>,
     api_base_path: &str,
     episode: &SeriesStreamDetailEpisodeProperties,
 ) -> PlaylistItem {
     let logo: Arc<str> = if episode.movie_image.is_empty() {
-        metadata.poster().or(thumbnail_url(entry, api_base_path).as_deref()).unwrap_or("").intern()
+        resolve_library_logo(entry, api_base_path)
     } else {
         episode.movie_image.clone()
     };

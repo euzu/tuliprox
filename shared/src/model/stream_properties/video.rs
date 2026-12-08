@@ -3,9 +3,10 @@ use crate::{
     model::{PlaylistEntry, XtreamVideoInfo},
     utils::{
         arc_str_none_default_on_null, arc_str_null_is_none_serde, arc_str_option_null_if_empty_serde,
-        arc_str_option_serde, deserialize_as_option_arc_str, deserialize_as_string_array,
-        deserialize_json_as_opt_string, deserialize_number_from_string, deserialize_number_from_string_or_zero,
-        deserialize_opt_year, serialize_json_as_opt_string, validate_year, AliasGroup, Internable,
+        arc_str_option_serde, arc_str_unique_default_on_null, deserialize_as_option_arc_str,
+        deserialize_as_string_array, deserialize_json_as_opt_string, deserialize_number_from_string,
+        deserialize_number_from_string_or_zero, deserialize_opt_year, serialize_json_as_opt_string, validate_year,
+        AliasGroup, Internable,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -78,15 +79,15 @@ pub struct VideoStreamDetailProperties {
 #[derive(Default, Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(remote = "Self")]
 pub struct VideoStreamProperties {
-    #[serde(default, deserialize_with = "arc_str_none_default_on_null")]
+    #[serde(default, deserialize_with = "arc_str_unique_default_on_null")]
     pub name: Arc<str>,
     #[serde(default, deserialize_with = "deserialize_number_from_string_or_zero")]
     pub category_id: u32,
     #[serde(default, deserialize_with = "deserialize_number_from_string_or_zero")]
     pub stream_id: u32,
-    #[serde(default, deserialize_with = "arc_str_none_default_on_null")]
+    #[serde(default, deserialize_with = "arc_str_unique_default_on_null")]
     pub stream_icon: Arc<str>,
-    #[serde(default, deserialize_with = "arc_str_none_default_on_null")]
+    #[serde(default, deserialize_with = "arc_str_unique_default_on_null")]
     pub direct_source: Arc<str>,
     #[serde(default, with = "arc_str_option_null_if_empty_serde")]
     pub custom_sid: Option<Arc<str>>,

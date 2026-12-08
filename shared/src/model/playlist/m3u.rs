@@ -4,7 +4,9 @@ use crate::{
         CatchupAttribute, CatchupProperties, CommonPlaylistItem, ConfigTargetOptions, HeaderField, StreamProperties,
         UUIDType, VirtualId, XtreamInfoDocument,
     },
-    utils::{arc_str_option_serde, arc_str_serde, generate_runtime_playlist_uuid, get_provider_id},
+    utils::{
+        arc_str_option_serde, arc_str_serde, arc_str_unique_serde, generate_runtime_playlist_uuid, get_provider_id,
+    },
 };
 use serde::{Deserialize, Serialize};
 use std::{fmt::Write, sync::Arc};
@@ -12,18 +14,18 @@ use std::{fmt::Write, sync::Arc};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct M3uPlaylistItem {
     pub virtual_id: VirtualId,
-    #[serde(with = "arc_str_serde")]
+    #[serde(with = "arc_str_unique_serde")]
     pub provider_id: Arc<str>,
-    #[serde(with = "arc_str_serde")]
+    #[serde(with = "arc_str_unique_serde")]
     pub name: Arc<str>,
     pub chno: u32,
-    #[serde(with = "arc_str_serde")]
+    #[serde(with = "arc_str_unique_serde")]
     pub logo: Arc<str>,
     #[serde(with = "arc_str_serde")]
     pub logo_small: Arc<str>,
     #[serde(with = "arc_str_serde")]
     pub group: Arc<str>,
-    #[serde(with = "arc_str_serde")]
+    #[serde(with = "arc_str_unique_serde")]
     pub title: Arc<str>,
     #[serde(with = "arc_str_serde")]
     pub parent_code: Arc<str>,
@@ -33,7 +35,7 @@ pub struct M3uPlaylistItem {
     pub time_shift: Arc<str>,
     #[serde(with = "arc_str_serde")]
     pub rec: Arc<str>,
-    #[serde(with = "arc_str_serde")]
+    #[serde(with = "arc_str_unique_serde")]
     pub url: Arc<str>,
     #[serde(default, with = "arc_str_option_serde")]
     pub epg_channel_id: Option<Arc<str>>,
@@ -53,12 +55,12 @@ pub struct M3uPlaylistItem {
     #[serde(default)]
     pub additional_properties: Option<StreamProperties>,
     /// Stable provider/origin ID captured before any target transformation.
-    #[serde(default, with = "arc_str_serde")]
+    #[serde(default, with = "arc_str_unique_serde")]
     pub input_stream_id: Arc<str>,
     #[serde(default, rename = "source_user_agent", alias = "upstream_user_agent", with = "arc_str_option_serde")]
     pub upstream_user_agent: Option<Arc<str>>,
     /// URL captured before any target transformation; empty when it equals `url`.
-    #[serde(default, with = "arc_str_serde")]
+    #[serde(default, with = "arc_str_unique_serde")]
     pub input_url: Arc<str>,
 }
 

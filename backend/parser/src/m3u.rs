@@ -136,7 +136,12 @@ fn skip_digit(it: &mut std::str::Chars) -> Option<char> {
 }
 
 fn create_empty_playlistitem_header(input_name: &Arc<str>, url: String) -> PlaylistItemHeader {
-    PlaylistItemHeader { url: Arc::from(url), category_id: 0, input_name: Arc::clone(input_name), ..Default::default() }
+    PlaylistItemHeader {
+        url: shared::utils::unique_arc_str(url),
+        category_id: 0,
+        input_name: Arc::clone(input_name),
+        ..Default::default()
+    }
 }
 
 enum M3uToken {
@@ -374,7 +379,7 @@ fn process_header_internal(
                 _ if chr.is_whitespace() => {}
                 ',' => {
                     let off = title_value(&mut stack, &mut it);
-                    plih.title = stack[off..].intern();
+                    plih.title = shared::utils::unique_arc_str(&stack[off..]);
                     stack.truncate(off);
                 }
                 _ => {
@@ -396,8 +401,8 @@ fn process_header_internal(
                                 plih.epg_channel_id =
                                     if stack.len() == val_off { None } else { Some(stack[val_off..].intern()) }
                             }
-                            M3uToken::TvgName => plih.name = stack[val_off..].intern(),
-                            M3uToken::TvgLogo => plih.logo = stack[val_off..].intern(),
+                            M3uToken::TvgName => plih.name = shared::utils::unique_arc_str(&stack[val_off..]),
+                            M3uToken::TvgLogo => plih.logo = shared::utils::unique_arc_str(&stack[val_off..]),
                             M3uToken::TvgLogoSmall => plih.logo_small = stack[val_off..].intern(),
                             M3uToken::ParentCode => plih.parent_code = stack[val_off..].intern(),
                             M3uToken::AudioTrack => plih.audio_track = stack[val_off..].intern(),
@@ -443,13 +448,13 @@ fn process_header_internal(
 
         if let Some(numeric_url_id) = extract_numeric_id_from_url(&plih.url).filter(|&id| id > 0) {
             // Numeric ID extracted from URL is always the authoritative provider ID.
-            plih.id = numeric_url_id.to_string().intern();
+            plih.id = shared::utils::unique_arc_str(numeric_url_id.to_string());
         } else if let Some(pid) = provider_id {
-            plih.id = pid.intern();
+            plih.id = shared::utils::unique_arc_str(pid);
         } else if let Some(fid) = fallback_id {
-            plih.id = fid.intern();
+            plih.id = shared::utils::unique_arc_str(fid);
         } else {
-            plih.id = extract_id_from_url(&plih.url).intern();
+            plih.id = shared::utils::unique_arc_str(extract_id_from_url(&plih.url));
         }
         apply_catchup_properties(&mut plih, catchup, default_catchup_correction);
     }
@@ -727,7 +732,7 @@ fn build_series_info(cfg: &Config, items: Vec<PlaylistItem>) -> Option<PlaylistI
 
     Some(PlaylistItem {
         header: PlaylistItemHeader {
-            id: series_id.to_string().intern(),
+            id: Arc::from(series_id.to_string()),
             name: series_name.clone(),
             logo,
             group: default_category,
