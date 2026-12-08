@@ -325,7 +325,9 @@
     plugin can follow such a job with `job-status`, but not cancel it while others wait on it.
   - **Updates share EPG downloads.** Runs that read the same EPG source (same source type, URL, request method,
     effective headers and ICS `max_download_bytes` limit) download it once when they reach the download within two
-    minutes after a download completes, parallel or one after the other, instead of once per run.
+    minutes after a download completes, parallel or one after the other, instead of once per run. Inputs that name
+    the same fixed `persist` path overwrite each other's stored playlist and EPG files; loading the sources now warns
+    about them.
   - **`sequential_group` holds without `process_parallel` too.** Inputs sharing a group never refresh at the same
     time across concurrent updates either; a fully sequential update never contends for it.
   - **Queue behaviour.** Waiting jobs start by priority: people first (Web UI/API, MCP, media server, failover), then

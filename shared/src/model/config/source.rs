@@ -164,6 +164,13 @@ impl SourcesConfigDto {
             }
         }
 
+        for (input, previous, persist) in shared_persist_paths(&self.inputs) {
+            warn!(
+                "The inputs '{previous}' and '{input}' share the persist path '{persist}'. Their stored playlists and \
+                 EPG files overwrite each other; give each input its own persist path."
+            );
+        }
+
         self.validate_staged_providers()?;
 
         for source in &mut self.sources {
@@ -264,6 +271,24 @@ impl SourcesConfigDto {
     pub fn get_input(&self, name: &Arc<str>) -> Option<&ConfigInputDto> { self.inputs.iter().find(|i| &i.name == name) }
 }
 
+/// Inputs that name the same fixed persist path, as (input, earlier input, path). A path with
+/// a `{}` timestamp gets a new name on every write, so it is not reported.
+fn shared_persist_paths(inputs: &[ConfigInputDto]) -> Vec<(&str, &str, &str)> {
+    let mut owners = HashMap::new();
+    let mut shared = Vec::new();
+    for input in inputs {
+        let Some(persist) =
+            input.persist.as_deref().map(str::trim).filter(|persist| !persist.is_empty() && !persist.contains("{}"))
+        else {
+            continue;
+        };
+        if let Some(previous) = owners.insert(persist, input.name.as_ref()) {
+            shared.push((input.name.as_ref(), previous, persist));
+        }
+    }
+    shared
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -283,6 +308,26 @@ mod tests {
             staged: Some(ConfigInputStagedDto { for_input: Some(provider.intern()), ..Default::default() }),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn inputs_sharing_an_explicit_persist_path_are_reported() {
+        let input = |name: &str, persist: Option<&str>| ConfigInputDto {
+            name: name.intern(),
+            persist: persist.map(str::to_string),
+            ..Default::default()
+        };
+        let inputs = [
+            input("a", Some("shared.m3u")),
+            input("b", Some("own.m3u")),
+            input("c", Some(" shared.m3u ")),
+            input("d", None),
+            input("e", Some("")),
+            input("f", Some("")),
+            input("g", Some("playlist_{}.m3u")),
+            input("h", Some("playlist_{}.m3u")),
+        ];
+        assert_eq!(shared_persist_paths(&inputs), [("c", "a", "shared.m3u")]);
     }
 
     #[test]
