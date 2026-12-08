@@ -2,8 +2,9 @@ use crate::{
     model::{ConfigProviderDto, ProxyUserStatus},
     utils::{
         arc_str_null_is_none_serde, arc_str_option_null_if_empty_serde, arc_str_option_serde, arc_str_serde,
-        deserialize_as_string_array, deserialize_json_as_opt_string, deserialize_number_from_string,
-        deserialize_number_from_string_or_zero, deserialize_opt_year, serialize_json_as_opt_string, AliasGroup,
+        arc_str_unique_serde, deserialize_as_string_array, deserialize_json_as_opt_string,
+        deserialize_number_from_string, deserialize_number_from_string_or_zero, deserialize_opt_year,
+        serialize_json_as_opt_string, AliasGroup,
     },
 };
 use serde::{ser::SerializeMap, Deserialize, Deserializer, Serialize, Serializer};
@@ -50,13 +51,13 @@ impl fmt::Debug for XtreamLoginRequest {
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct XtreamVideoInfoMovieData {
-    #[serde(default, with = "arc_str_serde")]
+    #[serde(default, with = "arc_str_unique_serde")]
     pub name: Arc<str>,
     #[serde(default, deserialize_with = "deserialize_number_from_string_or_zero")]
     pub category_id: u32,
     #[serde(default, deserialize_with = "deserialize_number_from_string_or_zero")]
     pub stream_id: u32,
-    #[serde(default, with = "arc_str_serde")]
+    #[serde(default, with = "arc_str_unique_serde")]
     pub direct_source: Arc<str>,
     #[serde(default, with = "arc_str_option_null_if_empty_serde")]
     pub custom_sid: Option<Arc<str>>,
@@ -73,7 +74,7 @@ pub struct XtreamVideoInfoInfo {
     pub kinopoisk_url: Option<Arc<str>>,
     #[serde(default, with = "arc_str_serde")]
     pub tmdb_id: Arc<str>, // is in get_vod_streams
-    #[serde(default, with = "arc_str_serde")]
+    #[serde(default, with = "arc_str_unique_serde")]
     pub name: Arc<str>, // is in get_vod_streams
     #[serde(default, with = "arc_str_option_serde")]
     pub o_name: Option<Arc<str>>,
@@ -176,7 +177,7 @@ crate::impl_coalesced_serde!(XtreamSeriesInfoSeason, AIR_DATE_ALIAS_GROUPS);
 #[serde(remote = "Self")]
 #[allow(non_snake_case)]
 pub struct XtreamSeriesInfoInfo {
-    #[serde(default, with = "arc_str_serde")]
+    #[serde(default, with = "arc_str_unique_serde")]
     pub name: Arc<str>,
     #[serde(default, with = "arc_str_serde")]
     pub cover: Arc<str>,
@@ -255,7 +256,7 @@ pub struct XtreamSeriesInfoEpisode {
     pub id: u32,
     #[serde(default, deserialize_with = "deserialize_number_from_string_or_zero")]
     pub episode_num: u32,
-    #[serde(default, with = "arc_str_serde")]
+    #[serde(default, with = "arc_str_unique_serde")]
     pub title: Arc<str>,
     #[serde(default, with = "arc_str_null_is_none_serde")]
     pub container_extension: Arc<str>,
@@ -267,7 +268,7 @@ pub struct XtreamSeriesInfoEpisode {
     pub added: Arc<str>,
     #[serde(default, deserialize_with = "deserialize_number_from_string_or_zero")]
     pub season: u32,
-    #[serde(default, with = "arc_str_serde")]
+    #[serde(default, with = "arc_str_unique_serde")]
     pub direct_source: Arc<str>,
 }
 

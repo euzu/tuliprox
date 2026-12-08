@@ -57,7 +57,7 @@ use tuliprox_core::{
         ReverseProxyDisabledHeaderConfig, TransformStage, UpdateGuard, UpdateTask,
     },
     scripting::MappingScriptContext,
-    utils::{debug_if_enabled, log_memory_snapshot, trace_if_enabled, StepMeasure},
+    utils::{debug_if_enabled, log_memory_snapshot, release_free_heap, trace_if_enabled, StepMeasure},
 };
 use tuliprox_curation::{
     evaluate_curation, project_curation_categories, CurationEvaluation, CurationFailure, CurationRunOutcome,
@@ -772,8 +772,8 @@ pub async fn exec_processing<
         log_memory_snapshot("exec_processing before_interner_gc");
         debug!("StringInterner GC removed {} strings", interner_gc());
         log_memory_snapshot("exec_processing after_interner_gc");
+        release_free_heap();
     }
-    //trim_allocator_after_update();
 
     info!("{update_finished_message}");
     outcome

@@ -6,8 +6,8 @@ use crate::{
         XtreamInfoDocument,
     },
     utils::{
-        arc_str_option_serde, arc_str_serde, concat_path, generate_runtime_playlist_uuid, seal_web_ui_resource_url,
-        Internable, SampledContainerExtensionSnapshot,
+        arc_str_option_serde, arc_str_serde, arc_str_unique_serde, concat_path, generate_runtime_playlist_uuid,
+        seal_web_ui_resource_url, Internable, SampledContainerExtensionSnapshot,
     },
 };
 use dashmap::DashMap;
@@ -220,21 +220,21 @@ impl XtreamMappingOptions {
 pub struct XtreamPlaylistItem {
     pub virtual_id: VirtualId,
     pub provider_id: u32,
-    #[serde(with = "arc_str_serde")]
+    #[serde(with = "arc_str_unique_serde")]
     pub name: Arc<str>,
-    #[serde(with = "arc_str_serde")]
+    #[serde(with = "arc_str_unique_serde")]
     pub logo: Arc<str>,
     #[serde(with = "arc_str_serde")]
     pub logo_small: Arc<str>,
     #[serde(with = "arc_str_serde")]
     pub group: Arc<str>,
-    #[serde(with = "arc_str_serde")]
+    #[serde(with = "arc_str_unique_serde")]
     pub title: Arc<str>,
     #[serde(with = "arc_str_serde")]
     pub parent_code: Arc<str>,
     #[serde(with = "arc_str_serde")]
     pub rec: Arc<str>,
-    #[serde(with = "arc_str_serde")]
+    #[serde(with = "arc_str_unique_serde")]
     pub url: Arc<str>,
     #[serde(default, with = "arc_str_option_serde")]
     pub epg_channel_id: Option<Arc<str>>,
@@ -249,12 +249,12 @@ pub struct XtreamPlaylistItem {
     #[serde(default)]
     pub source_ordinal: u32,
     /// Stable provider/origin ID captured before any target transformation.
-    #[serde(default, with = "arc_str_serde")]
+    #[serde(default, with = "arc_str_unique_serde")]
     pub input_stream_id: Arc<str>,
     #[serde(default, rename = "source_user_agent", alias = "upstream_user_agent", with = "arc_str_option_serde")]
     pub upstream_user_agent: Option<Arc<str>>,
     /// URL captured before any target transformation; empty when it equals `url`.
-    #[serde(default, with = "arc_str_serde")]
+    #[serde(default, with = "arc_str_unique_serde")]
     pub input_url: Arc<str>,
 }
 
@@ -269,7 +269,7 @@ impl XtreamPlaylistItem {
     #[must_use]
     pub fn override_source_id(&self) -> Arc<str> {
         if self.input_stream_id.is_empty() {
-            Arc::from(self.provider_id.to_string())
+            crate::utils::unique_arc_str(self.provider_id.to_string())
         } else {
             Arc::clone(&self.input_stream_id)
         }
@@ -278,7 +278,7 @@ impl XtreamPlaylistItem {
     pub fn to_common(&self) -> CommonPlaylistItem {
         CommonPlaylistItem {
             virtual_id: self.virtual_id,
-            provider_id: self.provider_id.intern(),
+            provider_id: crate::utils::unique_arc_str(self.provider_id.to_string()),
             name: self.name.clone(),
             chno: self.channel_no,
             logo: self.logo.clone(),
@@ -387,7 +387,7 @@ impl XtreamPlaylistItem {
         }?;
         super::super::persisted_resource_url(&url).map(|decoded| match decoded {
             std::borrow::Cow::Borrowed(_) => Arc::clone(&url),
-            std::borrow::Cow::Owned(value) => Arc::from(value),
+            std::borrow::Cow::Owned(value) => crate::utils::unique_arc_str(value),
         })
     }
 
@@ -406,7 +406,7 @@ impl PlaylistEntry for XtreamPlaylistItem {
     fn get_virtual_id(&self) -> VirtualId { self.virtual_id }
     fn get_input_stream_id(&self) -> Option<Arc<str>> {
         if self.input_stream_id.is_empty() {
-            (self.provider_id > 0).then(|| self.provider_id.to_string().intern())
+            (self.provider_id > 0).then(|| crate::utils::unique_arc_str(self.provider_id.to_string()))
         } else {
             Some(Arc::clone(&self.input_stream_id))
         }

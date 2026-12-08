@@ -21,7 +21,7 @@ use shared::{
         stalker_item::StalkerPlaylistItem,
         PlaylistGroup, PlaylistItem, UpdateQualityPolicy,
     },
-    utils::{sanitize_sensitive_info, Internable},
+    utils::sanitize_sensitive_info,
 };
 use std::{
     borrow::Cow,
@@ -688,7 +688,7 @@ async fn resolve_stalker_link_inner(
         };
         match result {
             Ok(resolved) => {
-                let url = Internable::intern(resolved.stream_url);
+                let url: Arc<str> = shared::utils::unique_arc_str(resolved.stream_url);
                 cache_resolved_link(link_key, Arc::clone(&url));
                 return Ok(Some(url));
             }
@@ -1005,8 +1005,11 @@ mod tests {
     #[tokio::test]
     async fn resolve_stalker_link_for_sampling_stops_on_auth_or_rate_refusal_without_retrying_candidates_or_session() {
         use arc_swap::{ArcSwap, ArcSwapOption};
-        use shared::model::{
-            ConfigInputOptionsDto, ConfigPaths, InputType, StalkerCommandVariantDto, StalkerPlaybackDescriptorDto,
+        use shared::{
+            model::{
+                ConfigInputOptionsDto, ConfigPaths, InputType, StalkerCommandVariantDto, StalkerPlaybackDescriptorDto,
+            },
+            utils::Internable,
         };
         use std::sync::atomic::{AtomicUsize, Ordering};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};

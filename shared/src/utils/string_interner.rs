@@ -41,11 +41,11 @@ mod tests;
 mod pool;
 mod scalar;
 mod serde_adapters;
-pub use pool::{interner_gc, interner_len, Internable};
+pub use pool::{interner_gc, interner_len, unique_arc_str, Internable};
 pub use scalar::is_nullish;
 pub use serde_adapters::{
     arc_str_default_on_null, arc_str_null_is_none_option_serde, arc_str_null_is_none_serde,
-    arc_str_option_null_if_empty_serde, arc_str_option_serde, arc_str_serde, arc_str_vec_serde,
-    deserialize_as_option_arc_str,
+    arc_str_option_null_if_empty_serde, arc_str_option_serde, arc_str_serde, arc_str_unique_default_on_null,
+    arc_str_unique_option_serde, arc_str_unique_serde, arc_str_vec_serde, deserialize_as_option_arc_str,
 };
 use serde_adapters::{ArcStrVisitor, NullishArcStrVisitor, NullishOptionArcStrVisitor, OptionArcStrVisitor};

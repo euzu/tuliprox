@@ -24,18 +24,6 @@ pub fn exit_process(code: i32) -> ! {
 static PROCESS_PEAK_RSS_BYTES: AtomicU64 = AtomicU64::new(0);
 static PROCESS_PEAK_VMEM_BYTES: AtomicU64 = AtomicU64::new(0);
 
-// fn trim_allocator_after_update() {
-//     #[cfg(all(target_os = "linux", target_env = "gnu"))]
-//     {
-//         log_memory_snapshot("exec_processing before_malloc_trim");
-//         // SAFETY: libc::malloc_trim is thread-safe for the process allocator
-//         // and does not require any additional invariants on the Rust side.
-//         let result = unsafe { libc::malloc_trim(0) };
-//         debug!("allocator[malloc_trim] result={result}");
-//         log_memory_snapshot("exec_processing after_malloc_trim");
-//     }
-// }
-
 pub fn log_memory_snapshot(stage: &str) {
     if !log_enabled!(Level::Trace) {
         return;
