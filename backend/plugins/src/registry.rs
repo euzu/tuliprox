@@ -420,6 +420,13 @@ impl PluginRecord {
     pub(crate) fn runs(&self, hook: PluginHook) -> bool {
         self.state() == PluginState::Enabled && self.loaded.as_ref().is_some_and(|loaded| loaded.hooks.contains(&hook))
     }
+
+    /// Approval identity of the loaded plugin (wasm sha256 and granted capabilities).
+    pub(crate) fn approval_identity(&self) -> Option<(&str, Capabilities)> {
+        let loaded = self.loaded.as_ref()?;
+        let sha = self.wasm_sha256.as_deref()?;
+        Some((sha, loaded.env.capabilities))
+    }
 }
 
 /// An immutable view of every plugin, swapped whole on reload.

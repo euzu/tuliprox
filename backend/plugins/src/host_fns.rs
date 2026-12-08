@@ -76,12 +76,24 @@ pub(crate) async fn end_call(state: &mut HostState) {
         return;
     }
     let writes = state.host.kv_writes.take();
+    let write_count = writes.len();
     let env = &state.env;
-    let Some(kv) = &env.host.kv else { return };
-    let message = match kv.apply(writes).await {
-        Ok(0) => return,
-        Ok(skipped) => format!("{skipped} plugin KV writes were dropped: the quota is exhausted"),
-        Err(err) => format!("committing the plugin KV writes failed: {err:?}"),
+    let Some(kv) = env.host.kv.clone() else { return };
+    // Run the blocking commit in a detached task so cancelling the outer future
+    // mid-commit still bumps `kv_generation` when writes land on disk.
+    let kv_generation = Arc::clone(&env.kv_generation);
+    let commit = tokio::spawn(async move {
+        let result = kv.apply(writes).await;
+        if matches!(result, Ok(skipped) if skipped < write_count) {
+            kv_generation.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        result
+    });
+    let message = match commit.await {
+        Ok(Ok(0)) => return,
+        Ok(Ok(skipped)) => format!("{skipped} plugin KV writes were dropped: the quota is exhausted"),
+        Ok(Err(err)) => format!("committing the plugin KV writes failed: {err:?}"),
+        Err(err) => format!("committing the plugin KV writes failed: {err}"),
     };
     let secrets = state.host.secrets(env);
     env.host.log.record(&env.id, &secrets, env.clock.wall_ms().get(), log::Level::Warn, &message);
@@ -648,9 +660,15 @@ mod tests {
         let jobs = Arc::new(FakeJobs::default());
         let capabilities = Capabilities { system_jobs: true, storage: true, ..Capabilities::default() };
         let env = job_env(dir.path(), capabilities, vec![PluginHook::ManagedChannels], Some(jobs));
+        assert_eq!(env.kv_generation.load(std::sync::atomic::Ordering::Relaxed), 0);
         let mut state = HostState::new(Arc::clone(&env), 1 << 20);
         state.kv_set("matches".to_string(), vec![7]).await.expect("set");
         state.enqueue_job("imdb_ratings_update".to_string(), "{}".to_string()).await.expect("queued");
+        assert_eq!(
+            env.kv_generation.load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "committed writes via enqueue_job must bump kv_generation immediately"
+        );
         let mut reader = HostState::new(env, 1 << 20);
         assert_eq!(reader.kv_get("matches".to_string()).await.expect("get"), Some(vec![7]), "durable for the job");
     }

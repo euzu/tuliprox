@@ -313,7 +313,8 @@
     runs never refresh the same input, overlap inputs of one `sequential_group` or publish the same target at once,
     however they were started. The queue knows the same resources (targets, the inputs they read, those inputs'
     sequential groups, defined once in the processing crate) and does not start a job that would only wait on one;
-    a waiting job is never overtaken by a later one needing the same resource. An update of every target runs alone.
+    a waiting job is never overtaken by a later one needing the same resource, unless an operator promotes the later job.
+    An update of every target runs alone.
   - **Reservations follow the sources a job runs against.** The queue resolves a job's targets and resources each
     time it considers starting it, and the run reads exactly that sources snapshot. A scheduled update whose named
     target is gone fails instead of updating every target; an update queued with ids is resolved again by name
@@ -321,16 +322,17 @@
     replacement or a scope. A cancelled update also stops while it is still setting up.
   - **Merged requests stay with every requester.** `requested_by` lists each source whose request a job answers; a
     plugin can follow such a job with `job-status`, but not cancel it while others wait on it.
-  - **Updates share EPG downloads.** Runs that read the same EPG URL (same request method and headers)
-    download it once when they reach the download within two minutes after a download completes, parallel or one
-    after the other, instead of once per run.
+  - **Updates share EPG downloads.** Runs that read the same EPG source (same source type, URL, request method,
+    effective headers and ICS `max_download_bytes` limit) download it once when they reach the download within two
+    minutes after a download completes, parallel or one after the other, instead of once per run.
   - **`sequential_group` holds without `process_parallel` too.** Inputs sharing a group never refresh at the same
     time across concurrent updates either; a fully sequential update never contends for it.
   - **Queue behaviour.** Waiting jobs start by priority: people first (Web UI/API, MCP, media server, failover), then
     plugins, then schedules, startup and metadata triggers. **Move to front** reorders by hand. An identical waiting
     request is merged instead of queued twice. Waiting jobs can be cancelled, expire after `pending_ttl_secs`, and
-    are limited per source (`per_source_limit`). They can survive a restart with `persist_pending`; a persisted
-    playlist update whose sources changed meanwhile is dropped rather than run against the wrong targets.
+    are limited per source (`per_source_limit`). They can survive a restart with `persist_pending`. A persisted
+    playlist update whose sources changed meanwhile is re-resolved by target name. An update that pins an input
+    action, a contents replacement, or a scope fails instead.
   - **Cancelling running jobs.** A running playlist update stops the way the update deadline stops it: work still
     preparing is abandoned, targets already being written finish. A running plugin task's call is dropped. Library
     scans and GeoIP and IMDb downloads cannot be stopped midway; a waiting one can.
@@ -366,8 +368,10 @@
     clears a lane's finished jobs.
   - **`job.alert` notifications.** A job that ran past `max_run_secs`, waited past the new `wait_alert_secs`, or
     failed its last retry raises `job.alert` on the existing event bus: subscribe to it in `messaging.notify_on`, a
-    channel's `routing.notify_on`, or a plugin's manifest like any other event. A job's ordinary failure is still
-    reported by the feature that ran it, so nothing is notified twice.
+    channel's `routing.notify_on`, or a plugin's manifest like any other event. An ordinary failure without retries,
+    timeouts or wait delays is still reported only by the feature that ran it; a channel subscribed to both a feature
+    failure event and `job.alert` receives both when a job also hits one of those alert conditions (such as failing
+    its last retry).
   - **A tidier Jobs page.** One read of every lane, a summary of what is running, waiting and failed in the last
     24 hours, lane tabs with the count of running and queued jobs, and a **Failed only** toggle. Lanes with work come first and idle ones shrink to a
     header and their history. Failures are marked in the history, and a job being retried shows its attempt, when

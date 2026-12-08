@@ -537,7 +537,7 @@ async fn a_merged_request_and_a_reused_job_record_their_requester() {
     submit(&mut lane, JobRequest::new(0, plugin("a"), "geoip").with_dedupe_key("geoip"));
     submit(&mut lane, JobRequest::new(0, plugin("b"), "geoip").with_dedupe_key("geoip"));
     assert_eq!(lane.snapshot().queued[0].requested_by, [plugin("b")]);
-    assert_eq!(lane.add_requester("geoip", &plugin("c")).unwrap().requested_by, [plugin("b"), plugin("c")]);
+    assert_eq!(lane.add_requester("geoip", &plugin("c")).unwrap().0.requested_by, [plugin("b"), plugin("c")]);
     assert!(lane.add_requester("missing", &plugin("c")).is_none());
 }
 
@@ -1038,14 +1038,16 @@ async fn a_failure_past_max_run_before_watchdog_is_not_retried_and_noncancellabl
     let mut lane = state(LaneSettings { max_run: Some(secs(5)), ..retrying(2) });
     let t0 = Instant::now();
 
-    // Failed 6s into a 5s limit before `check_deadlines` ran: flagged timed_out and not retried.
+    // Failed 6s into a 5s limit before `check_deadlines` ran: emits TimedOut then Finished, not retried.
     submit(&mut lane, request("over-limit", &[]));
     assert_eq!(start_at(&mut lane, t0), ["over-limit"]);
     let over = lane.finish("over-limit", JobOutcome::failed("slow failure"), Some(0), t0 + secs(6), 6_000);
-    assert_eq!(over.events[0].change, JobChange::Finished);
-    assert_eq!(over.events[0].job.state, JobState::Failed);
-    assert!(over.events[0].job.timed_out);
-    assert!(!over.events[0].job.retries_exhausted);
+    assert_eq!(over.events.len(), 2);
+    assert_eq!(over.events[0].change, JobChange::TimedOut);
+    assert_eq!(over.events[1].change, JobChange::Finished);
+    assert_eq!(over.events[1].job.state, JobState::Failed);
+    assert!(over.events[1].job.timed_out);
+    assert!(!over.events[1].job.retries_exhausted);
 
     // Failed 4s into a 5s limit: still retried.
     submit(&mut lane, request("within-limit", &[]));
@@ -1063,9 +1065,12 @@ async fn a_failure_past_max_run_before_watchdog_is_not_retried_and_noncancellabl
         t0 + secs(16),
         16_000,
     );
-    assert_eq!(ok.events[0].job.state, JobState::Succeeded);
-    assert_eq!(ok.events[0].job.result, Some(serde_json::json!({"rows": 9})));
-    assert!(ok.events[0].job.timed_out);
+    assert_eq!(ok.events.len(), 2);
+    assert_eq!(ok.events[0].change, JobChange::TimedOut);
+    assert_eq!(ok.events[1].change, JobChange::Finished);
+    assert_eq!(ok.events[1].job.state, JobState::Succeeded);
+    assert_eq!(ok.events[1].job.result, Some(serde_json::json!({"rows": 9})));
+    assert!(ok.events[1].job.timed_out);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1222,4 +1227,226 @@ async fn lane_submit_unless_active_returns_covering_id_and_records_requester() {
     let finished = gated.wait_for(&first.id).await.expect("finishes");
     assert!(finished.requested_by.contains(&plugin));
     gated.shutdown_and_flush().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn take_startable_with_clock_expires_job_whose_deadline_passes_during_prepare() {
+    let mut lane = state(LaneSettings { pending_ttl: Some(secs(5)), ..settings() });
+    let t0 = Instant::now();
+    let _ = lane.submit(request("slow-prepare", &[]), t0, 1_000).unwrap();
+
+    let clock_ms = std::cell::Cell::new(0_u64);
+    let (starts, effects) = lane.take_startable_with_clock(
+        &mut || {
+            let elapsed = clock_ms.get();
+            (t0 + Duration::from_millis(elapsed), 1_000 + i64::try_from(elapsed).unwrap_or(i64::MAX))
+        },
+        &mut |_| {
+            clock_ms.set(5_000);
+            None
+        },
+    );
+    assert!(starts.is_empty(), "job that expired during prepare must not start");
+    assert_eq!(effects.events.len(), 1);
+    assert_eq!(effects.events[0].change, JobChange::Finished);
+    assert_eq!(effects.events[0].job.state, JobState::Expired);
+}
+
+#[tokio::test(start_paused = true)]
+async fn add_requester_persists_when_waiting_job_gains_a_new_requester() {
+    let plugin = |id: &str| JobSourceDto::with_id(JobSourceKind::Plugin, id);
+    let mut lane = state(LaneSettings { persist_pending: true, ..settings() });
+    let t0 = Instant::now();
+    let mut req = request("wait", &["res:a"]);
+    req.source = plugin("alpha");
+    let _ = lane.submit(req, t0, 1).unwrap();
+
+    let (dto, effects) = lane.add_requester("wait", &plugin("beta")).expect("waiting job found");
+    assert_eq!(dto.requested_by, vec![plugin("beta")]);
+    assert!(effects.persist, "new requester on persisted waiting job must request save");
+
+    let (_, duplicate_effects) = lane.add_requester("wait", &plugin("beta")).expect("waiting job found");
+    assert!(!duplicate_effects.persist, "duplicate requester must not trigger save");
+
+    assert_eq!(start_at(&mut lane, t0), ["wait"]);
+    let (_, running_effects) = lane.add_requester("wait", &plugin("gamma")).expect("running job found");
+    assert!(!running_effects.persist, "running job requester change does not persist pending queue");
+}
+
+#[tokio::test(start_paused = true)]
+async fn expiry_override_exceeding_clock_range_does_not_panic() {
+    let mut lane = state(settings());
+    let t0 = Instant::now();
+    let accepted = lane.submit(request("huge-ttl", &[]).with_expiry(Duration::MAX), t0, 1_000).unwrap().0;
+    let snap = lane.snapshot();
+    assert_eq!(snap.queued[0].id, accepted.id);
+    assert_eq!(snap.queued[0].expires_at, None);
+    assert!(lane.next_deadline(t0).is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn high_priority_merge_that_advances_order_sets_wake_flag() {
+    let mut lane = state(LaneSettings { max_parallel: 2, ..settings() });
+    let t0 = Instant::now();
+    let low = |name: &str, keys: &[&str]| request(name, keys).with_priority(JobPriority::Low);
+
+    submit(&mut lane, low("running", &["x"]));
+    assert_eq!(start_at(&mut lane, t0), ["running"]);
+
+    submit(&mut lane, low("blocked", &["x", "y"]));
+    submit(&mut lane, low("other", &["y"]).with_dedupe_key("other-key"));
+
+    // Merging with same priority keeps position -> no wake needed.
+    let (_, same_order) = lane.submit(low("other-2", &["y"]).with_dedupe_key("other-key"), t0, 1).unwrap();
+    assert!(!same_order.wake);
+
+    // Merging with higher priority moves `other` ahead of `blocked` -> wakes dispatch.
+    let (_, promoted) = lane
+        .submit(request("other-3", &["y"]).with_dedupe_key("other-key").with_priority(JobPriority::High), t0, 2)
+        .unwrap();
+    assert!(promoted.wake);
+    assert_eq!(start_at(&mut lane, t0), ["other"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn reconfigure_recomputes_waiting_default_ttl_and_preserves_overrides_and_retries() {
+    let t0 = Instant::now();
+    let mut lane = state(LaneSettings { pending_ttl: Some(secs(10)), retry_attempts: 1, ..settings() });
+
+    // `default-ttl` uses lane default, `override-ttl` keeps its explicit 25s override,
+    // and `retry-job` has attempt 2 (`expires: None`).
+    let _ = lane.submit(request("retry-job", &["r"]), t0, 1_000).unwrap();
+    assert_eq!(start_at(&mut lane, t0), ["retry-job"]);
+    let _ = lane.finish("retry-job", JobOutcome::failed("err"), Some(1), t0, 1_000);
+
+    let _ = lane.submit(request("default-ttl", &["a"]), t0, 1_000).unwrap();
+    let _ = lane.submit(request("override-ttl", &["b"]).with_expiry(secs(25)), t0, 1_000).unwrap();
+
+    // Disabling lane TTL clears `default-ttl` expiry while keeping `override-ttl` and `retry-job` untouched.
+    let _ = lane.reconfigure(LaneSettings { pending_ttl: None, retry_attempts: 1, ..settings() });
+    let snap = lane.snapshot();
+    assert_eq!(snap.queued.iter().find(|j| j.id == "default-ttl").unwrap().expires_at, None);
+    assert_eq!(snap.queued.iter().find(|j| j.id == "override-ttl").unwrap().expires_at, Some(26_000));
+    assert_eq!(snap.queued.iter().find(|j| j.id == "retry-job").unwrap().expires_at, None);
+    assert_eq!(lane.expire(t0 + secs(15), 16_000).events, []);
+
+    // Enabling a 20s lane TTL gives `default-ttl` a deadline from its enqueue time, still sparing retries and overrides.
+    let _ = lane.reconfigure(LaneSettings { pending_ttl: Some(secs(20)), retry_attempts: 1, ..settings() });
+    let snap = lane.snapshot();
+    assert_eq!(snap.queued.iter().find(|j| j.id == "default-ttl").unwrap().expires_at, Some(21_000));
+    assert_eq!(snap.queued.iter().find(|j| j.id == "override-ttl").unwrap().expires_at, Some(26_000));
+    assert_eq!(snap.queued.iter().find(|j| j.id == "retry-job").unwrap().expires_at, None);
+    let expired = lane.expire(t0 + secs(20), 21_000);
+    assert_eq!(expired.events.len(), 1);
+    assert_eq!(expired.events[0].job.id, "default-ttl");
+}
+
+#[tokio::test(start_paused = true)]
+async fn finish_emits_timed_out_before_finished_when_completion_detects_limit_first() {
+    let t0 = Instant::now();
+    let mut lane =
+        state(LaneSettings { max_run: Some(secs(5)), retry_attempts: 1, retry_backoff: secs(1), ..settings() });
+
+    submit(&mut lane, request("slow", &[]));
+    assert_eq!(start_at(&mut lane, t0), ["slow"]);
+    // Attempt 1 fails quickly at t=1 -> retries as attempt 2.
+    let _ = lane.finish("slow", JobOutcome::failed("first"), Some(1), t0 + secs(1), 1_000);
+    assert_eq!(start_at(&mut lane, t0 + secs(2)), ["slow"]);
+    // Attempt 2 fails at t=8 (elapsed 6s > max_run 5s) before `check_deadlines` ran.
+    let effects = lane.finish("slow", JobOutcome::failed("second"), Some(2), t0 + secs(8), 8_000);
+    assert_eq!(effects.events.len(), 2);
+    assert_eq!(effects.events[0].change, JobChange::TimedOut);
+    assert!(effects.events[0].job.timed_out);
+    assert_eq!(effects.events[0].job.run_ms, Some(6_000));
+    assert_eq!(effects.events[1].change, JobChange::Finished);
+    assert_eq!(effects.events[1].job.state, JobState::Failed);
+    assert!(effects.events[1].job.timed_out);
+    assert!(!effects.events[1].job.retries_exhausted);
+
+    // If the watchdog already reported `TimedOut`, `finish` does not emit a duplicate `TimedOut`.
+    submit(&mut lane, request("watched", &[]));
+    assert_eq!(start_at(&mut lane, t0 + secs(10)), ["watched"]);
+    let watchdog = lane.check_deadlines(t0 + secs(16));
+    assert_eq!(watchdog.events.len(), 1);
+    assert_eq!(watchdog.events[0].change, JobChange::TimedOut);
+    let after = lane.finish("watched", JobOutcome::failed("stopped"), None, t0 + secs(17), 17_000);
+    assert_eq!(after.events.len(), 1);
+    assert_eq!(after.events[0].change, JobChange::Finished);
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancel_for_source_refuses_shared_waiting_and_running_jobs_and_allows_unshared() {
+    let plugin = |id: &str| JobSourceDto::with_id(JobSourceKind::Plugin, id);
+    let mut lane = state(settings());
+    let t0 = Instant::now();
+
+    let mut mine = request("mine", &["a"]);
+    mine.source = plugin("alpha");
+    let _ = lane.submit(mine, t0, 1).unwrap();
+    assert!(matches!(lane.cancel_for_source("mine", &plugin("beta"), 2), Err(JobActionError::NotFound)));
+    assert!(lane.cancel_for_source("mine", &plugin("alpha"), 2).is_ok());
+
+    let mut shared = request("shared", &["b"]).with_dedupe_key("shared-k");
+    shared.source = plugin("alpha");
+    let _ = lane.submit(shared, t0, 3).unwrap();
+    let mut merged = request("shared-2", &["b"]).with_dedupe_key("shared-k");
+    merged.source = plugin("beta");
+    let _ = lane.submit(merged, t0, 4).unwrap();
+    assert!(matches!(lane.cancel_for_source("shared", &plugin("alpha"), 5), Err(JobActionError::NotCancellable(_))));
+    assert!(matches!(lane.cancel_for_source("shared", &plugin("beta"), 5), Err(JobActionError::NotCancellable(_))));
+}
+
+#[tokio::test]
+async fn start_paused_keeps_restored_jobs_pending_and_on_disk_until_resumed() {
+    struct Restorable;
+    impl JobExecutor for Restorable {
+        type Payload = u32;
+        fn run(&self, _payload: u32, _ctx: JobContext) -> impl std::future::Future<Output = JobOutcome> + Send {
+            std::future::ready(JobOutcome::succeeded())
+        }
+        fn encode(&self, payload: &u32) -> Option<serde_json::Value> { Some(serde_json::json!(payload)) }
+        fn decode(&self, value: serde_json::Value) -> Option<u32> { serde_json::from_value(value).ok() }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let store: Arc<dyn JobStore> = Arc::new(FileJobStore::new(dir.path()));
+    let stored = vec![PersistedJob {
+        id: "restored-1".to_string(),
+        source: api(),
+        priority: JobPriority::Normal,
+        summary: "restored".to_string(),
+        exclusive: false,
+        resources: Vec::new(),
+        dedupe_key: None,
+        queued_at: 1,
+        merged_requests: 0,
+        attempt: 1,
+        retry_at: None,
+        cancellable_while_running: true,
+        requested_by: Vec::new(),
+        payload: serde_json::json!(1),
+    }];
+    store.save("lane", &stored).unwrap();
+
+    let lane = JobLane::start_paused(
+        "lane",
+        Restorable,
+        LaneSettings { persist_pending: true, ..settings() },
+        Arc::new(Events::default()),
+        Arc::clone(&store),
+    )
+    .await;
+
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(lane.snapshot().queued.len(), 1, "restored job must remain queued while paused");
+    assert!(lane.snapshot().running.is_empty(), "restored job must not start while paused");
+    assert_eq!(store.load("lane").unwrap().len(), 1, "restored job must remain on disk while paused");
+
+    lane.resume();
+    let finished = tokio::time::timeout(Duration::from_secs(5), lane.wait_for("restored-1"))
+        .await
+        .expect("finishes after resume")
+        .expect("dto");
+    assert_eq!(finished.state, JobState::Succeeded);
+    lane.shutdown_and_flush().await;
 }

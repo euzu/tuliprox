@@ -144,7 +144,7 @@ async fn a_background_plugin_leaves_the_playlist_alone_and_runs_after_the_hook_r
     assert!(s.system.background_loaded_scope(&ctx).is_some());
     let mut report = PluginRunReport::default();
     s.system.on_playlist_loaded(&ctx, &mut items, &mut report).await.expect("hook runs");
-    s.system.observe_playlist_loaded(&ctx, &mut items.iter().map(std::borrow::Cow::Borrowed));
+    s.system.observe_playlist_loaded(&ctx, &mut items.iter().map(std::borrow::Cow::Borrowed)).await;
     assert_eq!(common::snapshot(&items), before, "the plugin's changes are not applied");
 
     let calls = || s.system.api_stats("source-probe-v1-1").map_or(0, |stats| stats.calls);
@@ -181,8 +181,8 @@ async fn a_waiting_background_load_keeps_the_plugin_snapshot_that_spooled_it() {
     // Submit an active pass and a waiting pass while the plugin is scoped to `News`.
     let pass_one = [item("n1", "News"), item("s1", "Sport")];
     let pass_two = [item("n2", "News"), item("s2", "Sport")];
-    s.system.observe_playlist_loaded(&ctx, &mut pass_one.iter().map(std::borrow::Cow::Borrowed));
-    s.system.observe_playlist_loaded(&ctx, &mut pass_two.iter().map(std::borrow::Cow::Borrowed));
+    s.system.observe_playlist_loaded(&ctx, &mut pass_one.iter().map(std::borrow::Cow::Borrowed)).await;
+    s.system.observe_playlist_loaded(&ctx, &mut pass_two.iter().map(std::borrow::Cow::Borrowed)).await;
 
     // Reload the plugin with a `Sport` scope before the queued `News` spools execute.
     fs::write(PathBuf::from(&s.config.directory).join("source-probe-v1-1/manifest.yml"), &sport_manifest)
@@ -197,7 +197,7 @@ async fn a_waiting_background_load_keeps_the_plugin_snapshot_that_spooled_it() {
 
     // A fresh load after reload spools and delivers only the `Sport` items to the `Sport` snapshot.
     let pass_three = [item("n3", "News"), item("s3", "Sport"), item("s4", "Sport")];
-    s.system.observe_playlist_loaded(&ctx, &mut pass_three.iter().map(std::borrow::Cow::Borrowed));
+    s.system.observe_playlist_loaded(&ctx, &mut pass_three.iter().map(std::borrow::Cow::Borrowed)).await;
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
     while s.system.api_stats("source-probe-v1-1").map_or(0, |stats| stats.calls) == 0
         && tokio::time::Instant::now() < deadline
@@ -207,4 +207,71 @@ async fn a_waiting_background_load_keeps_the_plugin_snapshot_that_spooled_it() {
     let sport_stats = s.system.api_stats("source-probe-v1-1").expect("stats");
     assert_eq!(sport_stats.calls, 1);
     assert_eq!(sport_stats.hooks[0].kept, 2);
+}
+
+#[tokio::test]
+async fn inline_background_loaded_mode_completes_before_observe_returns() {
+    let manifest = include_str!("../../../plugins/plugin-api/fixtures/source-probe-v1-1/manifest.yml")
+        .replace("resources:\n", "resources:\n  playlist_loaded: background\n");
+    let Some(wasm) = fixture_wasm("source-probe-v1-1") else { return };
+    let root = tempfile::tempdir().expect("plugins dir");
+    let data = tempfile::tempdir().expect("data dir");
+    let dir = root.path().join("source-probe-v1-1");
+    fs::create_dir(&dir).expect("plugin dir");
+    fs::copy(&wasm, dir.join("plugin.wasm")).expect("copy wasm");
+    fs::write(dir.join("manifest.yml"), &manifest).expect("write manifest");
+    let config = PluginsConfig {
+        enabled: true,
+        directory: root.path().to_string_lossy().into(),
+        batch_size: 2,
+        plugins: vec![probe_entry("source-probe-v1-1", json!({}))],
+        ..Default::default()
+    };
+    let services = PluginServices::new(reqwest::Client::new(), data.path().into()).with_inline_background_loaded(true);
+    let system = PluginSystem::load(&config, services).expect("load").expect("enabled");
+
+    let items = common::items(3);
+    let ctx = HookCtx::new("target").with_input("input");
+    system.observe_playlist_loaded(&ctx, &mut items.iter().map(std::borrow::Cow::Borrowed)).await;
+    assert_eq!(
+        system.api_stats("source-probe-v1-1").map_or(0, |stats| stats.calls),
+        1,
+        "one-shot inline mode must complete before observe_playlist_loaded returns"
+    );
+}
+
+#[tokio::test]
+async fn a_waiting_background_load_is_dropped_when_approved_capabilities_change() {
+    let base_manifest = include_str!("../../../plugins/plugin-api/fixtures/source-probe-v1-1/manifest.yml")
+        .replace("resources:\n", "resources:\n  playlist_loaded: background\n");
+    let with_process = format!("{base_manifest}capabilities:\n  process: true\n");
+    let without_process = base_manifest;
+    let Some(s) = stage("source-probe-v1-1", "source-probe-v1-1", &with_process, json!({}), 10) else {
+        return;
+    };
+
+    let ctx = HookCtx::new("target").with_input("input");
+    let pass_one = common::items(1);
+    let pass_two = common::items(1);
+    s.system.observe_playlist_loaded(&ctx, &mut pass_one.iter().map(std::borrow::Cow::Borrowed)).await;
+    s.system.observe_playlist_loaded(&ctx, &mut pass_two.iter().map(std::borrow::Cow::Borrowed)).await;
+
+    // Drop `process` capability and approve the replacement before pass_two executes.
+    fs::write(PathBuf::from(&s.config.directory).join("source-probe-v1-1/manifest.yml"), &without_process)
+        .expect("rewrite manifest");
+    s.system.reload(&s.config);
+    let summary = s.system.api_summary("source-probe-v1-1", Some(&s.config)).expect("summary");
+    assert_eq!(summary.state, PluginStateDto::PendingApproval);
+    let guard = s.system.install_lock().await;
+    let body =
+        shared::model::PluginApproveDto { wasm_sha256: summary.wasm_sha256, capabilities: Vec::new(), mcp: false };
+    let approved = s.system.api_approve(&guard, "source-probe-v1-1", &body, &s.config).await.expect("approve");
+    assert_eq!(approved.state, PluginStateDto::Enabled);
+
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    assert_eq!(
+        s.system.api_stats("source-probe-v1-1").map_or(0, |stats| stats.calls),
+        0,
+        "queued snapshot with old capabilities must not run after capability change"
+    );
 }

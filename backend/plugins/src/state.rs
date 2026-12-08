@@ -89,6 +89,8 @@ pub struct PluginServices {
     pub request_playlist_update: Option<RequestPlaylistUpdate>,
     /// The app's job queue for `host-v1-3`: `None` makes every call `unavailable`.
     pub jobs: Option<Arc<dyn crate::jobs::PluginJobs>>,
+    /// Run background `playlist.loaded` passes inline instead of detached (CLI one-shot mode).
+    pub inline_background_loaded: bool,
 }
 
 impl PluginServices {
@@ -104,6 +106,7 @@ impl PluginServices {
             clock: HostClock::default(),
             request_playlist_update: None,
             jobs: None,
+            inline_background_loaded: false,
         }
     }
 
@@ -135,6 +138,12 @@ impl PluginServices {
         self.jobs = Some(jobs);
         self
     }
+
+    #[must_use]
+    pub const fn with_inline_background_loaded(mut self, inline: bool) -> Self {
+        self.inline_background_loaded = inline;
+        self
+    }
 }
 
 /// The services shared by every plugin, built once from [`PluginServices`].
@@ -152,6 +161,7 @@ pub(crate) struct Shared {
     kv_generations: Mutex<HashMap<Arc<str>, Arc<AtomicU64>>>,
     pub(crate) request_playlist_update: Option<RequestPlaylistUpdate>,
     pub(crate) jobs: Option<Arc<dyn crate::jobs::PluginJobs>>,
+    pub(crate) inline_background_loaded: bool,
     /// Per-plugin request slots, kept across reloads like the KV handles.
     pub(crate) playlist_updates: Arc<PlaylistUpdateLimiter>,
 }
@@ -166,6 +176,7 @@ impl Shared {
             clock,
             request_playlist_update,
             jobs,
+            inline_background_loaded,
         } = services;
         Self {
             kv: KvStores::new(data_dir.clone()),
@@ -177,6 +188,7 @@ impl Shared {
             kv_generations: Mutex::new(HashMap::new()),
             request_playlist_update,
             jobs,
+            inline_background_loaded,
             playlist_updates: Arc::new(PlaylistUpdateLimiter::new()),
         }
     }

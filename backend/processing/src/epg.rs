@@ -1,7 +1,7 @@
 use crate::{
     metadata_sink::MetadataUpdateSink,
     parser::xmltv::TVGuide,
-    processor::{PlaylistProcessingContext, RecentEpgDownloads},
+    processor::{EpgArtifact, PlaylistProcessingContext, RecentEpgDownloads},
 };
 use log::{debug, warn};
 use shared::{
@@ -119,22 +119,15 @@ async fn download_epg_file<E: EventSink + Clone + 'static, M: MetadataUpdateSink
     let _download_lock = ctx.get_input_lock(&download_key).await;
 
     // This run's own download first, then a recent one of a parallel run.
-    let own_path = ctx.epg_downloads.lock().await.get(&download_key).cloned();
-    let cached_path = match own_path {
-        Some(path) => Some(path),
+    let own_artifact = ctx.epg_downloads.lock().await.get(&download_key).cloned();
+    let cached_artifact = match own_artifact {
+        Some(artifact) => Some(artifact),
         None => RecentEpgDownloads::shared().lock().await.get(&download_key),
     };
 
-    if let Some(downloaded_path) = cached_path {
-        match link_or_copy_epg_file(&ctx.config.file_locks, &downloaded_path, &persist_file_path).await {
-            Ok(true) => {
-                {
-                    let mut downloads = ctx.epg_downloads.lock().await;
-                    downloads.retain(|k, v| k == &download_key || v != &persist_file_path);
-                }
-                RecentEpgDownloads::shared().lock().await.invalidate_path(&download_key, &persist_file_path);
-                return Ok(persist_file_path);
-            }
+    if let Some(artifact) = cached_artifact {
+        match link_or_copy_epg_file(&ctx.config.file_locks, artifact.path(), &persist_file_path).await {
+            Ok(true) => return Ok(persist_file_path),
             Ok(false) => {}
             Err(err) => {
                 debug!("Failed to reuse cached epg file for input '{}' ({err}); falling back to download", input.name);
@@ -158,15 +151,80 @@ async fn download_epg_file<E: EventSink + Clone + 'static, M: MetadataUpdateSink
     )
     .await?;
 
-    {
-        let mut downloads = ctx.epg_downloads.lock().await;
-        downloads.retain(|k, v| k == &download_key || v != &path);
-        downloads.insert(Arc::clone(&download_key), path.clone());
-    }
-    {
-        RecentEpgDownloads::shared().lock().await.insert(download_key, path.clone(), std::time::Instant::now());
+    match create_epg_artifact(&ctx.config.file_locks, storage_dir, &download_key, &path).await {
+        Ok(artifact) => {
+            ctx.epg_downloads.lock().await.insert(Arc::clone(&download_key), Arc::clone(&artifact));
+            let evicted =
+                RecentEpgDownloads::shared().lock().await.insert(download_key, artifact, std::time::Instant::now());
+            drop(evicted);
+        }
+        Err(err) => {
+            warn!("Could not cache immutable EPG artifact for input '{}': {err}", input.name);
+        }
     }
     Ok(path)
+}
+
+async fn create_epg_artifact(
+    file_locks: &tuliprox_core::utils::FileLockManager,
+    storage_dir: &str,
+    download_key: &str,
+    source_path: &Path,
+) -> Result<Arc<EpgArtifact>, TuliproxError> {
+    static NEXT_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+    let key_dir_name = download_key.strip_prefix("epg:").unwrap_or(download_key);
+    let gen = NEXT_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = Path::new(storage_dir).join(".epg-cache").join(key_dir_name);
+    tokio::fs::create_dir_all(&dir)
+        .await
+        .map_err(|e| TuliproxError::Io(format!("Could not create epg artifact directory {}: {e}", dir.display())))?;
+    let own_prefix = format!("pid-{}-", std::process::id());
+    prune_foreign_epg_artifacts(&dir, &own_prefix).await;
+    let artifact_path = dir.join(format!("{own_prefix}{gen}.epg"));
+
+    let _source_lock = file_locks.read_lock(source_path).await;
+    if let Err(link_err) = tokio::fs::hard_link(source_path, &artifact_path).await {
+        debug!(
+            "Hard-linking EPG artifact {} -> {} failed ({link_err}); falling back to copy",
+            source_path.display(),
+            artifact_path.display()
+        );
+        if !copy_epg_file_atomically(source_path, &artifact_path).await? {
+            return Err(TuliproxError::Io(format!(
+                "Downloaded EPG file {} disappeared before artifact creation",
+                source_path.display()
+            )));
+        }
+    }
+    Ok(Arc::new(EpgArtifact::new(artifact_path)))
+}
+
+/// Another process sharing the storage dir may still read its artifacts; only day-old ones are leftovers.
+const FOREIGN_EPG_ARTIFACT_AGE: std::time::Duration = std::time::Duration::from_hours(24);
+
+/// Removes artifacts a crashed process left in `dir`; this process drops its own when their handles go.
+async fn prune_foreign_epg_artifacts(dir: &Path, own_prefix: &str) {
+    let Ok(mut entries) = tokio::fs::read_dir(dir).await else { return };
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let path = entry.path();
+        let is_artifact = path.extension().is_some_and(|ext| ext == "epg");
+        if !is_artifact || entry.file_name().to_str().is_none_or(|name| name.starts_with(own_prefix)) {
+            continue;
+        }
+        let old = entry
+            .metadata()
+            .await
+            .ok()
+            .and_then(|meta| meta.modified().ok())
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| age >= FOREIGN_EPG_ARTIFACT_AGE);
+        if old {
+            if let Err(err) = tokio::fs::remove_file(&path).await {
+                debug!("Could not remove leftover EPG artifact {}: {err}", path.display());
+            }
+        }
+    }
 }
 
 fn push_len_prefixed(buf: &mut Vec<u8>, bytes: &[u8]) {
@@ -1327,7 +1385,7 @@ mod tests {
         assert!(guide_c.is_some());
 
         let bytes_c = tokio::fs::read(&path_c).await.expect("read path_c");
-        assert_eq!(server.request_count(), 3, "Input C must trigger its own download");
+        assert_eq!(server.request_count(), 2, "Input C reuses immutable alpha artifact");
         assert_eq!(bytes_c, body_a.as_bytes(), "Input C must receive content A");
         assert_ne!(bytes_c, body_b.as_bytes(), "Input C must never receive content B");
     }
@@ -1336,40 +1394,45 @@ mod tests {
     fn a_download_is_shared_only_while_it_is_recent_and_old_entries_are_dropped() {
         use crate::processor::EPG_DOWNLOAD_SHARE_WINDOW;
         use std::{
-            path::PathBuf,
             sync::Arc,
             time::{Duration, Instant},
         };
+        let dir = tempdir().expect("temp dir");
+        let stale_path = dir.path().join("stale.epg");
+        let fresh_path = dir.path().join("fresh.epg");
+        std::fs::write(&stale_path, b"stale").expect("write stale");
+        std::fs::write(&fresh_path, b"fresh").expect("write fresh");
+
         let old = Instant::now().checked_sub(EPG_DOWNLOAD_SHARE_WINDOW + Duration::from_secs(1)).expect("past");
         let mut recent = RecentEpgDownloads::default();
-        recent.insert(Arc::from("stale"), PathBuf::from("stale.xml"), old);
-        assert_eq!(recent.get("stale"), None, "a later run fetches its own copy, never a stale one");
-        recent.insert(Arc::from("fresh"), PathBuf::from("fresh.xml"), Instant::now());
-        assert_eq!(recent.get("fresh"), Some(PathBuf::from("fresh.xml")), "a parallel run reuses the download");
-        assert_eq!(recent.entry_count(), 1, "an insert drops the entries outside the window");
-        // Another key for the same file replaces the old key.
-        recent.insert(Arc::from("moved"), PathBuf::from("fresh.xml"), Instant::now());
-        assert_eq!((recent.get("fresh"), recent.entry_count()), (None, 1));
+        let _ = recent.insert(Arc::from("stale"), Arc::new(EpgArtifact::new(stale_path.clone())), old);
+        assert!(recent.get("stale").is_none(), "a later run fetches its own copy, never a stale one");
+
+        let evicted = recent.insert(Arc::from("fresh"), Arc::new(EpgArtifact::new(fresh_path.clone())), Instant::now());
+        assert_eq!(evicted.len(), 1, "an insert drops the entries outside the window");
+        drop(evicted);
+        assert!(!stale_path.exists(), "dropping expired artifact deletes its file");
+        assert_eq!(
+            recent.get("fresh").map(|artifact| artifact.path().to_path_buf()),
+            Some(fresh_path),
+            "a parallel run reuses the download"
+        );
+        assert_eq!(recent.entry_count(), 1);
     }
 
     #[tokio::test]
-    async fn cache_hit_overwriting_shared_file_invalidates_other_keys_in_recent_downloads() {
+    async fn cache_hit_overwriting_shared_file_keeps_immutable_artifacts_for_active_runs_and_readers() {
         let dir = tempdir().expect("temp dir");
         let storage_dir = dir.path().to_string_lossy().into_owned();
         let body_a = xmltv_body("alpha-guide");
         let body_b = xmltv_body("beta-guide");
         let server = RecordingEpgServer::start_with_responses(
-            vec![
-                MockEpgResponse::ok(body_a.clone()),
-                MockEpgResponse::ok(body_b.clone()),
-                MockEpgResponse::ok(body_a.clone()),
-            ],
+            vec![MockEpgResponse::ok(body_a.clone()), MockEpgResponse::ok(body_b.clone())],
             body_a.clone(),
         )
         .await;
         let url = format!("{}/guide.xml", server.base_url);
 
-        // Input P uses `p.m3u` first with alpha headers, then in run 3 with beta headers (same persist file).
         let mut p_alpha = xmltv_input("input-p", &url);
         p_alpha.persist = Some("p.m3u".to_string());
         p_alpha.headers.insert("X-Token".to_string(), "alpha".to_string());
@@ -1386,29 +1449,70 @@ mod tests {
         r_alpha.persist = Some("r.m3u".to_string());
         r_alpha.headers.insert("X-Token".to_string(), "alpha".to_string());
 
-        // Run 1: alpha -> P (downloads body_a into path_p).
-        let (guide_1, err_1) = get_xmltv(&test_epg_context(dir.path()), &p_alpha, None, &storage_dir).await;
+        // Run A: alpha -> P (downloads body_a into path_p and keeps artifact_alpha in run_a).
+        let run_a = test_epg_context(dir.path());
+        let (guide_1, err_1) = get_xmltv(&run_a, &p_alpha, None, &storage_dir).await;
         assert!(err_1.is_empty() && guide_1.is_some());
         assert_eq!(server.request_count(), 1);
 
-        // Run 2: beta -> Q (downloads body_b into path_q).
+        // Pin an already-looked-up artifact handle as a concurrent reader would before releasing the map lock.
+        let alpha_key = epg_download_key(&p_alpha.epg.as_ref().unwrap().sources[0], &run_a, &p_alpha, None);
+        let pinned_reader_artifact = run_a.epg_downloads.lock().await.get(&alpha_key).cloned().expect("alpha artifact");
+
+        // Run B1: beta -> Q (downloads body_b into path_q).
         let (guide_2, err_2) = get_xmltv(&test_epg_context(dir.path()), &q_beta, None, &storage_dir).await;
         assert!(err_2.is_empty() && guide_2.is_some());
         assert_eq!(server.request_count(), 2);
 
-        // Run 3: beta -> P (cache hit on Q replaces path_p with body_b, invalidating alpha -> path_p).
+        // Run B2: beta -> P (cache hit on Q replaces path_p with body_b).
         let (guide_3, err_3) = get_xmltv(&test_epg_context(dir.path()), &p_beta, None, &storage_dir).await;
         assert!(err_3.is_empty() && guide_3.is_some());
         assert_eq!(server.request_count(), 2);
 
-        // Run 4: alpha -> R (must not reuse overwritten path_p; downloads fresh body_a).
-        let (guide_4, err_4) = get_xmltv(&test_epg_context(dir.path()), &r_alpha, None, &storage_dir).await;
+        // Even after path_p holds beta, Run A reusing alpha for input R gets body_a, never body_b.
+        let (guide_4, err_4) = get_xmltv(&run_a, &r_alpha, None, &storage_dir).await;
         assert!(err_4.is_empty() && guide_4.is_some());
-        assert_eq!(server.request_count(), 3);
+        assert_eq!(server.request_count(), 2);
 
         let path_r = get_input_raw_epg_file_path(&r_alpha.epg.as_ref().unwrap().sources[0], &r_alpha, &storage_dir)
             .await
             .expect("path_r");
         assert_eq!(tokio::fs::read(&path_r).await.expect("read path_r"), body_a.as_bytes());
+
+        // Even if the shared cache entry is replaced/evicted while a reader holds `pinned_reader_artifact`,
+        // the artifact stays readable until that reader drops it.
+        let evicted = RecentEpgDownloads::shared().lock().await.insert(
+            Arc::clone(&alpha_key),
+            Arc::new(EpgArtifact::new(dir.path().join("replacement.epg"))),
+            std::time::Instant::now(),
+        );
+        drop(evicted);
+        let reader_dest = dir.path().join("pinned-dest.xml");
+        assert!(link_or_copy_epg_file(&run_a.config.file_locks, pinned_reader_artifact.path(), &reader_dest)
+            .await
+            .expect("copy pinned"));
+        assert_eq!(tokio::fs::read(&reader_dest).await.expect("read pinned"), body_a.as_bytes());
+    }
+
+    #[tokio::test]
+    async fn leftover_epg_artifacts_of_another_process_are_pruned_and_own_ones_kept() {
+        let dir = tempdir().expect("temp dir");
+        let own_prefix = format!("pid-{}-", std::process::id());
+        let own = dir.path().join(format!("{own_prefix}1.epg"));
+        let foreign = dir.path().join("pid-0-7.epg");
+        let live_foreign = dir.path().join("pid-0-8.epg");
+        let unrelated = dir.path().join("notes.txt");
+        for path in [&own, &foreign, &live_foreign, &unrelated] {
+            std::fs::write(path, b"x").expect("write");
+        }
+        let day_ago = std::time::SystemTime::now() - FOREIGN_EPG_ARTIFACT_AGE - std::time::Duration::from_secs(60);
+        for path in [&own, &foreign, &unrelated] {
+            std::fs::File::options().write(true).open(path).expect("open").set_modified(day_ago).expect("mtime");
+        }
+        prune_foreign_epg_artifacts(dir.path(), &own_prefix).await;
+        assert!(own.exists(), "this process still holds its artifact");
+        assert!(!foreign.exists(), "a crashed process left this one behind");
+        assert!(live_foreign.exists(), "a recent artifact may belong to another live process");
+        assert!(unrelated.exists(), "only artifacts are removed");
     }
 }

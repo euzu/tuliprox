@@ -3177,6 +3177,8 @@
     },
     "IMDB": {
       "ALREADY_RUNNING": "Aktualisierung der IMDb-Bewertungen läuft bereits.",
+      "CANCELLED": "Die Aktualisierung der IMDb-Bewertungen wurde abgebrochen, bevor sie startete.",
+      "EXPIRED": "Die Aktualisierung der IMDb-Bewertungen ist in der Warteschlange abgelaufen.",
       "FAIL": "Aktualisierung der IMDb-Bewertungen fehlgeschlagen!",
       "SUCCESS": "IMDb-Bewertungen erfolgreich aktualisiert ({rows} Zeilen)"
     },

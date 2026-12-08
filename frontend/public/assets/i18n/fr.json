@@ -3177,6 +3177,8 @@
     },
     "IMDB": {
       "ALREADY_RUNNING": "La mise à jour des notes IMDb est déjà en cours.",
+      "CANCELLED": "La mise à jour des notes IMDb a été annulée avant son exécution.",
+      "EXPIRED": "La mise à jour des notes IMDb a expiré en attente dans la file.",
       "FAIL": "Échec de la mise à jour des notes IMDb !",
       "SUCCESS": "Notes IMDb mises à jour avec succès ({rows} lignes)"
     },

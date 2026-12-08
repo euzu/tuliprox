@@ -383,3 +383,28 @@ async fn a_staged_overlay_never_runs_with_its_provider_but_runs_beside_unrelated
     // The lane does run what shares nothing, and does so in parallel.
     assert!(ran_together(&spans, "t-other", "t-overlay") || ran_together(&spans, "t-other", "t-provider"), "{spans:?}");
 }
+
+#[test]
+fn job_dedupe_key_separates_identical_numeric_ids_across_sources_revisions() {
+    let dir = tempfile::tempdir().unwrap();
+    let inputs_a = [input(1, "alpha-in", "http://example.invalid/a.m3u".to_string(), None)];
+    let sources_a = sources(&inputs_a, dir.path());
+    let inputs_b = [input(1, "beta-in", "http://example.invalid/b.m3u".to_string(), None)];
+    let sources_b = sources(&inputs_b, dir.path());
+
+    let same_numeric_targets = Arc::new(ProcessTargets {
+        enabled: true,
+        inputs: vec![1],
+        targets: vec![1],
+        target_names: vec!["target-1".to_string()],
+    });
+    let job_a = PlaylistUpdateJob::new(Arc::clone(&same_numeric_targets)).resolved_against(&sources_a);
+    let job_b = PlaylistUpdateJob::new(same_numeric_targets).resolved_against(&sources_b);
+
+    assert_ne!(job_a.sources_revision, job_b.sources_revision);
+    assert_ne!(
+        job_dedupe_key(&job_a),
+        job_dedupe_key(&job_b),
+        "requests resolved against different sources revisions must not merge"
+    );
+}

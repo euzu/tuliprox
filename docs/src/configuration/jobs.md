@@ -60,7 +60,7 @@ jobs:
 | `queue_size`         | Int  | `16`    | 1 – 1024       | How many jobs may wait. A request beyond that is refused with `409`.                                                                                                                                                                       |
 | `history_size`       | Int  | `30`    | 0 – 1000       | Finished jobs kept in memory for the history view and the API.                                                                                                                                                                             |
 | `max_parallel`       | Int  | `1`     | 1 – 16         | How many jobs may run at the same time. Jobs that touch the same target or input never run together, whatever this is set to.                                                                                                              |
-| `pending_ttl_secs`   | Int  | `0`     | 0 – 604800     | A job that waits longer than this is dropped and recorded as `expired`. `0` keeps it until it runs.                                                                                                                                        |
+| `pending_ttl_secs`   | Int  | `0`     | 0 – 604800     | A job that waits longer than this is dropped and recorded as `expired`. `0` keeps it until it runs. Applies to a job's initial wait, not automatic retries (which were already accepted once and do not expire).                           |
 | `per_source_limit`   | Int  | `0`     | ≤ `queue_size` | How many waiting jobs one source (one plugin, one user, one schedule) may hold. A request beyond that is refused with `429`. `0` is no limit.                                                                                              |
 | `per_plugin_limit`   | Int  | `4`     | ≥ 0            | How many waiting jobs one plugin may hold when it queues work through `host-v1-3::enqueue-job`. `0` is no plugin-specific limit; a lower `per_source_limit` still applies. A value above `queue_size` is allowed and simply never reached. |
 | `persist_pending`    | Bool | `false` | –              | Save waiting jobs to `<storage_dir>/jobs/<lane>.json` and queue them again at startup.                                                                                                                                                     |
@@ -135,21 +135,22 @@ phase:
    never refresh or write the same input at once;
 3. the target commit lock: two runs never publish the same target at once.
 
-Runs that read the same EPG URL also share its download: a run reuses a copy
-fetched within the two minutes after that download completed, so parallel
-updates download it once. Sequential updates share it too when the next run
-reaches the download step within those two minutes. A later run fetches its own.
-Within one run, an EPG URL is downloaded at most once.
+Runs that read the same EPG source (same source type, URL, request method,
+effective headers and ICS `max_download_bytes` limit) also share its download: a
+run reuses a copy fetched within the two minutes after that download completed, so
+parallel updates download it once. Sequential updates share it too when the next
+run reaches the download step within those two minutes. A later run fetches its
+own. Within one run, an EPG source is downloaded at most once.
 
 The queue knows the same resources - the targets a job updates, the inputs those
 targets read, and those inputs' sequential groups (`target:<name>`,
 `input:<name>`, `sequential_group:<id>`) - and does not start a job that would
 only wait on one of them. Two jobs that share any of them run one after the
-other. A job waiting on a shared resource is never overtaken by a job behind it
-in queue order (priority, then arrival), so a busy lane cannot starve it; **Move
-to front** is the exception you choose: it puts a job ahead of every earlier one,
-including ones that share its resources. An update of every target touches
-everything, so it always runs alone.
+other. A job waiting on a shared resource is never overtaken by a same-priority or
+lower-priority job behind it in queue order (priority, then arrival); a
+higher-priority request or **Move to front** can still go ahead of it, and **Move
+to front** puts a job ahead of every earlier one, including ones that share its
+resources. An update of every target touches everything, so it always runs alone.
 
 The queue works out a job's resources from the sources it will run against,
 each time it considers starting it: a reload while the job waits, or a restart
@@ -287,5 +288,5 @@ Three things only the queue knows are also published as `job.alert`, which notif
 The payload is `{ "reason", "lane", "job_id", "summary", "attempt", "after_secs", "error" }`. A job's ordinary
 failure is not an alert: the feature that ran it reports that itself (`playlist.update`, `library.scan.failed`,
 `scheduled_task.failed`). Subscribe to `job.alert` in `messaging.notify_on` or a channel's `routing.notify_on`.
-Alerts for the same lane, reason and job summary share a deduplication key, so a nightly job that times out every
-repeat itself inside the channel's suppression window.
+Alerts for the same lane, reason and job summary share a deduplication key, so a repeated alert (for example a nightly
+job timing out again) is suppressed inside the channel's suppression window.

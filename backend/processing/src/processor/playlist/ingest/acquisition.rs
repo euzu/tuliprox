@@ -810,7 +810,7 @@ async fn apply_playlist_loaded_hook_within<P: PluginHost>(
     // Background plugins see what the inline ones left. The items are streamed
     // to a spool file, so a disk-backed playlist stays on disk.
     if plugins.background_loaded_scope(&ctx).is_some() {
-        plugins.observe_playlist_loaded(&ctx, &mut playlist.items());
+        plugins.observe_playlist_loaded(&ctx, &mut playlist.items()).await;
     }
     Ok(playlist)
 }
@@ -1093,9 +1093,10 @@ mod tests {
             &self,
             ctx: &HookCtx<'_>,
             items: &mut dyn Iterator<Item = std::borrow::Cow<'_, PlaylistItem>>,
-        ) {
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
             assert_eq!(ctx.input, Some("provider"));
             self.observed.lock().unwrap().extend(items.map(|item| item.header.name.to_string()));
+            Box::pin(std::future::ready(()))
         }
     }
 

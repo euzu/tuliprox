@@ -222,7 +222,7 @@ pub async fn create_test_app_state_with_playlist_lane(
     (app_state, queue)
 }
 
-fn create_test_app_state_with_playlist_updates(
+pub fn create_test_app_state_with_playlist_updates(
     config: Config,
     playlist_updates: PlaylistUpdateControl,
     plugins: super::AppPlugins,

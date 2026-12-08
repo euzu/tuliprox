@@ -57,4 +57,11 @@ impl JobRegistry {
             lane.flush().await;
         }
     }
+
+    /// Starts dispatching on every registered lane that was created paused.
+    pub fn resume(&self) {
+        for lane in &self.lanes() {
+            lane.resume();
+        }
+    }
 }

@@ -3177,6 +3177,8 @@
     },
     "IMDB": {
       "ALREADY_RUNNING": "IMDb puanı güncellemesi zaten çalışıyor.",
+      "CANCELLED": "IMDb puanı güncellemesi çalışmadan önce iptal edildi.",
+      "EXPIRED": "IMDb puanı güncellemesi kuyrukta beklerken zaman aşımına uğradı.",
       "FAIL": "IMDb puanları güncellenemedi!",
       "SUCCESS": "IMDb puanları başarıyla güncellendi ({rows} satır)"
     },

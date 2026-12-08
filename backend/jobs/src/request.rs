@@ -22,6 +22,8 @@ pub struct JobRequest<P> {
     /// Use this id instead of generating one; it must be unique in the lane.
     pub id: Option<String>,
     /// Overrides the lane's `pending_ttl` for this job.
+    ///
+    /// An unrepresentable deadline past the monotonic clock's range is treated as no expiry.
     pub expires_in: Option<Duration>,
     /// Whether the job can be stopped once it runs. A waiting job can always be cancelled.
     pub cancellable_while_running: bool,

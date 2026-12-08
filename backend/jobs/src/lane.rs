@@ -11,7 +11,10 @@ use std::{
     collections::HashMap,
     future::Future,
     pin::Pin,
-    sync::{Arc, Mutex, MutexGuard, PoisonError, Weak},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, MutexGuard, PoisonError, Weak,
+    },
 };
 use tokio::{
     sync::{oneshot, watch, Notify},
@@ -33,6 +36,8 @@ pub trait LaneHandle: Send + Sync {
     fn job(&self, id: &str) -> Option<JobDto>;
     /// Removes a waiting job, or asks a running one to stop. Returns the job as it is now.
     fn cancel(&self, id: &str) -> Result<JobDto, JobActionError>;
+    /// Cancels `id` only if `source` owns it and no other requester is recorded.
+    fn cancel_for_source(&self, id: &str, source: &shared::model::JobSourceDto) -> Result<JobDto, JobActionError>;
     /// Moves a waiting job to the front of the queue.
     fn promote(&self, id: &str) -> Result<JobDto, JobActionError>;
     /// Queues a finished job again as a new job of `source`; see [`JobActionError::NotRetryable`].
@@ -45,6 +50,8 @@ pub trait LaneHandle: Send + Sync {
     fn add_requester(&self, id: &str, source: &shared::model::JobSourceDto) -> Option<JobDto>;
     /// Applies new settings at once; a higher `max_parallel` starts waiting jobs straight away.
     fn reconfigure(&self, settings: LaneSettings);
+    /// Starts dispatching on a lane created with [`JobLane::start_paused`].
+    fn resume(&self);
     /// Refuses new jobs and stops starting waiting ones. Running jobs are left to finish.
     fn shutdown(&self);
     /// Waits for pending queue and history writes to finish after [`Self::shutdown`].
@@ -63,6 +70,9 @@ struct LaneInner<X: JobExecutor> {
     /// Bumped whenever the history changes; the history loop writes the newest one.
     history_persist: watch::Sender<u64>,
     history_done: watch::Receiver<bool>,
+    dispatch_ready: watch::Sender<bool>,
+    sync_pending_on_resume: AtomicBool,
+    sync_history_on_resume: AtomicBool,
     shutdown: CancellationToken,
     /// Callers of [`JobLane::wait_for`] or [`JobLane::submit_and_wait`], by job id.
     waiters: Mutex<HashMap<String, Vec<oneshot::Sender<JobDto>>>>,
@@ -134,6 +144,29 @@ impl<X: JobExecutor> JobLane<X> {
         events: Arc<dyn JobEventSink>,
         store: Arc<dyn JobStore>,
     ) -> Self {
+        Self::start_with_mode(name, executor, settings, events, store, false).await
+    }
+
+    /// Creates the lane and restores its persisted jobs without starting dispatch
+    /// until [`LaneHandle::resume`] is called.
+    pub async fn start_paused(
+        name: impl Into<String>,
+        executor: X,
+        settings: LaneSettings,
+        events: Arc<dyn JobEventSink>,
+        store: Arc<dyn JobStore>,
+    ) -> Self {
+        Self::start_with_mode(name, executor, settings, events, store, true).await
+    }
+
+    async fn start_with_mode(
+        name: impl Into<String>,
+        executor: X,
+        settings: LaneSettings,
+        events: Arc<dyn JobEventSink>,
+        store: Arc<dyn JobStore>,
+        paused: bool,
+    ) -> Self {
         let name = name.into();
         let persisted = if settings.persist_pending { load(&store, &name).await } else { Some(Vec::new()) };
         let executor = Arc::new(executor);
@@ -153,6 +186,7 @@ impl<X: JobExecutor> JobLane<X> {
         let (persist_done_tx, persist_done) = watch::channel(false);
         let (history_persist, history_rx) = watch::channel(0);
         let (history_done_tx, history_done) = watch::channel(false);
+        let (dispatch_ready, dispatch_ready_rx) = watch::channel(!paused);
         let inner = Arc::new(LaneInner {
             name,
             executor,
@@ -164,19 +198,25 @@ impl<X: JobExecutor> JobLane<X> {
             persist_done,
             history_persist,
             history_done,
+            dispatch_ready,
+            sync_pending_on_resume: AtomicBool::new(paused && sync_pending),
+            sync_history_on_resume: AtomicBool::new(paused && sync_history),
             shutdown: CancellationToken::new(),
             waiters: Mutex::new(HashMap::new()),
         });
         // Bring the store in line with what was restored, or clear a file left
         // behind by a run that persisted when this one does not. Skip when the
-        // initial read failed so an unreadable file is not deleted on startup.
-        if sync_pending {
-            inner.persist.send_modify(|generation| *generation = generation.wrapping_add(1));
+        // initial read failed so an unreadable file is not deleted on startup,
+        // and defer until resume when starting paused so a failed startup keeps disk state intact.
+        if !paused {
+            if sync_pending {
+                inner.persist.send_modify(|generation| *generation = generation.wrapping_add(1));
+            }
+            if sync_history {
+                inner.history_persist.send_modify(|generation| *generation = generation.wrapping_add(1));
+            }
         }
-        if sync_history {
-            inner.history_persist.send_modify(|generation| *generation = generation.wrapping_add(1));
-        }
-        tokio::spawn(dispatch(Arc::clone(&inner)));
+        tokio::spawn(dispatch(Arc::clone(&inner), dispatch_ready_rx));
         tokio::spawn(persist_loop(Arc::clone(&inner), persist_rx, persist_done_tx));
         tokio::spawn(history_loop(Arc::clone(&inner), history_rx, history_done_tx));
         Self { inner }
@@ -339,16 +379,30 @@ async fn load_history(store: &Arc<dyn JobStore>, name: &str) -> Option<Vec<JobDt
 }
 
 /// Starts jobs as slots free up and expires the ones that waited too long.
-async fn dispatch<X: JobExecutor>(inner: Arc<LaneInner<X>>) {
+async fn dispatch<X: JobExecutor>(inner: Arc<LaneInner<X>>, mut ready: watch::Receiver<bool>) {
+    if !*ready.borrow() {
+        tokio::select! {
+            biased;
+            () = inner.shutdown.cancelled() => return,
+            res = ready.wait_for(|&started| started) => {
+                if res.is_err() {
+                    return;
+                }
+            }
+        }
+    }
     loop {
         let (starts, effects, next_expiry) = {
+            let mut state = inner.state();
             let now = Instant::now();
             let at = now_ms();
-            let mut state = inner.state();
             let mut effects = state.expire(now, at);
             effects.merge(state.check_deadlines(now));
             let executor = &inner.executor;
-            let (starts, started) = state.take_startable(now, at, &mut |payload| executor.prepare(payload));
+            let (starts, started) = state
+                .take_startable_with_clock(&mut || (Instant::now(), now_ms()), &mut |payload| {
+                    executor.prepare(payload)
+                });
             effects.merge(started);
             // Waking ourselves would spin; the loop re-checks before waiting anyway.
             effects.wake = false;
@@ -482,6 +536,14 @@ impl<X: JobExecutor> LaneHandle for JobLane<X> {
         })
     }
 
+    fn cancel_for_source(&self, id: &str, source: &shared::model::JobSourceDto) -> Result<JobDto, JobActionError> {
+        let result = self.inner.state().cancel_for_source(id, source, now_ms());
+        result.map(|(job, effects)| {
+            self.inner.apply(effects);
+            job
+        })
+    }
+
     fn promote(&self, id: &str) -> Result<JobDto, JobActionError> {
         let result = self.inner.state().promote(id);
         result.map(|(job, effects)| {
@@ -510,7 +572,9 @@ impl<X: JobExecutor> LaneHandle for JobLane<X> {
     fn settings(&self) -> LaneSettings { self.inner.state().settings().clone() }
 
     fn add_requester(&self, id: &str, source: &shared::model::JobSourceDto) -> Option<JobDto> {
-        self.inner.state().add_requester(id, source)
+        let (dto, effects) = self.inner.state().add_requester(id, source)?;
+        self.inner.apply(effects);
+        Some(dto)
     }
 
     fn reconfigure(&self, settings: LaneSettings) {
@@ -518,6 +582,16 @@ impl<X: JobExecutor> LaneHandle for JobLane<X> {
         self.inner.apply(effects);
         // History size or persistence may have changed what is kept.
         self.inner.history_persist.send_modify(|generation| *generation = generation.wrapping_add(1));
+    }
+
+    fn resume(&self) {
+        if self.inner.sync_pending_on_resume.swap(false, Ordering::AcqRel) {
+            self.inner.persist.send_modify(|generation| *generation = generation.wrapping_add(1));
+        }
+        if self.inner.sync_history_on_resume.swap(false, Ordering::AcqRel) {
+            self.inner.history_persist.send_modify(|generation| *generation = generation.wrapping_add(1));
+        }
+        let _ = self.inner.dispatch_ready.send(true);
     }
 
     fn shutdown(&self) {

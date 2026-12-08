@@ -387,6 +387,22 @@ pub(in crate::api) fn imdb_update_result_to_response(
         Ok(rows) => (StatusCode::OK, axum::Json(shared::model::ImdbUpdateResponseDto { rows })).into_response(),
         Err(crate::processing::imdb::ImdbUpdateError::Disabled) => StatusCode::BAD_REQUEST.into_response(),
         Err(crate::processing::imdb::ImdbUpdateError::AlreadyRunning) => StatusCode::CONFLICT.into_response(),
+        Err(crate::processing::imdb::ImdbUpdateError::Cancelled) => (
+            StatusCode::CONFLICT,
+            axum::Json(serde_json::json!({
+                "error": "IMDb ratings update was cancelled",
+                "reason": "cancelled"
+            })),
+        )
+            .into_response(),
+        Err(crate::processing::imdb::ImdbUpdateError::Expired) => (
+            StatusCode::CONFLICT,
+            axum::Json(serde_json::json!({
+                "error": "IMDb ratings update expired while waiting",
+                "reason": "expired"
+            })),
+        )
+            .into_response(),
         Err(crate::processing::imdb::ImdbUpdateError::DownloadFailed(_)) => StatusCode::BAD_GATEWAY.into_response(),
         Err(err) => {
             error!("IMDb ratings update failed: {err}");

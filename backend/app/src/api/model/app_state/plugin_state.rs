@@ -445,6 +445,10 @@ pub async fn load_plugins(
     }
     if let Some(binding) = jobs {
         services = services.with_jobs(Arc::new(super::AppPluginJobs::new(binding.clone())));
+    } else {
+        // CLI one-shot runs have no job bridge; run background playlist.loaded hooks inline
+        // so managed-channel acquisition sees fresh plugin outputs.
+        services = services.with_inline_background_loaded(true);
     }
     if tuliprox_core::model::marketplace_allow_http() {
         log::warn!(

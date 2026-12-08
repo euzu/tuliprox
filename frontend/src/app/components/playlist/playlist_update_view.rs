@@ -431,8 +431,15 @@ pub fn PlaylistUpdateView() -> Html {
                     Err(Error::JobRejected(rejected)) => {
                         services.toastr.warning(job_rejected_message(|key| translate.t(key), &rejected));
                     }
-                    Err(Error::Conflict(_)) => {
-                        services.toastr.info(translate.t("MESSAGES.IMDB.ALREADY_RUNNING"));
+                    Err(Error::Conflict(message)) => {
+                        let feedback = ImdbConflictFeedback::from_message(&message);
+                        let text = translate.t(feedback.i18n_key());
+                        match feedback {
+                            ImdbConflictFeedback::AlreadyRunning => services.toastr.info(text),
+                            ImdbConflictFeedback::Cancelled | ImdbConflictFeedback::Expired => {
+                                services.toastr.warning(text);
+                            }
+                        }
                     }
                     Err(_) => {
                         services.toastr.error(translate.t("MESSAGES.IMDB.FAIL"));
@@ -531,6 +538,34 @@ pub fn PlaylistUpdateView() -> Html {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ImdbConflictFeedback {
+    AlreadyRunning,
+    Cancelled,
+    Expired,
+}
+
+impl ImdbConflictFeedback {
+    fn from_message(message: &str) -> Self {
+        let lower = message.to_ascii_lowercase();
+        if lower.contains("cancelled") {
+            Self::Cancelled
+        } else if lower.contains("expired") {
+            Self::Expired
+        } else {
+            Self::AlreadyRunning
+        }
+    }
+
+    const fn i18n_key(self) -> &'static str {
+        match self {
+            Self::AlreadyRunning => "MESSAGES.IMDB.ALREADY_RUNNING",
+            Self::Cancelled => "MESSAGES.IMDB.CANCELLED",
+            Self::Expired => "MESSAGES.IMDB.EXPIRED",
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -544,8 +579,8 @@ mod tests {
 
     use super::{
         classify_bulk_outcome, current_bulk_outcome, playlist_update_card_status_action,
-        reduce_playlist_update_bulk_submission, visible_library_progress, PlaylistUpdateBulkOutcome,
-        PlaylistUpdateBulkSubmissionAction, PlaylistUpdateBulkSubmissionState,
+        reduce_playlist_update_bulk_submission, visible_library_progress, ImdbConflictFeedback,
+        PlaylistUpdateBulkOutcome, PlaylistUpdateBulkSubmissionAction, PlaylistUpdateBulkSubmissionState,
     };
     use crate::{
         error::Error,
@@ -1169,5 +1204,21 @@ mod tests {
         assert!(!source.contains("tp__playlist-update-view__input-details"));
         assert!(!styles.contains("&__input-details"));
         assert!(!styles.contains("font-family: ui-monospace"));
+    }
+
+    #[test]
+    fn imdb_conflict_feedback_distinguishes_cancelled_and_expired_from_already_running() {
+        assert_eq!(
+            ImdbConflictFeedback::from_message("Configuration conflict (409)").i18n_key(),
+            "MESSAGES.IMDB.ALREADY_RUNNING"
+        );
+        assert_eq!(
+            ImdbConflictFeedback::from_message("IMDb ratings update was cancelled").i18n_key(),
+            "MESSAGES.IMDB.CANCELLED"
+        );
+        assert_eq!(
+            ImdbConflictFeedback::from_message("IMDb ratings update expired while waiting").i18n_key(),
+            "MESSAGES.IMDB.EXPIRED"
+        );
     }
 }

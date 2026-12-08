@@ -24,6 +24,8 @@ use std::{
 pub(crate) const MAX_SPOOL_PLUGINS: usize = 64;
 
 static NEXT_SPOOL: AtomicU64 = AtomicU64::new(1);
+static NEXT_INSTANCE: AtomicU64 = AtomicU64::new(1);
+const STALE_SPOOL_AGE: std::time::Duration = std::time::Duration::from_hours(24);
 
 /// One written load. Removes its file on drop.
 #[derive(Debug)]
@@ -140,12 +142,95 @@ impl SpoolReader {
     }
 }
 
-/// Removes spools a previous process left behind.
-pub(crate) fn clear_spool_dir(dir: &Path) {
-    match fs::remove_dir_all(dir) {
-        Ok(()) => {}
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-        Err(err) => log::warn!("could not clear plugin spool directory {}: {err}", dir.display()),
+/// Builds a private spool directory for one [`crate::PluginSystem`] instance.
+pub(crate) fn instance_spool_dir(root: &Path) -> PathBuf {
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
+    let seq = NEXT_INSTANCE.fetch_add(1, Ordering::Relaxed);
+    root.join(format!("pid-{}-{stamp}-{seq}", std::process::id()))
+}
+
+fn parse_spool_pid(name: &str) -> Option<u32> { name.strip_prefix("pid-")?.split('-').next()?.parse::<u32>().ok() }
+
+#[cfg(unix)]
+fn process_is_gone(pid: u32) -> bool {
+    let Ok(pid) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    if pid <= 0 {
+        return false;
+    }
+    // `kill(pid, 0)` returns ESRCH only when no process with `pid` exists.
+    unsafe { libc::kill(pid, 0) == -1 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) }
+}
+
+#[cfg(not(unix))]
+fn process_is_gone(_pid: u32) -> bool { false }
+
+fn is_older_than(path: &Path, age: std::time::Duration) -> bool {
+    fs::metadata(path)
+        .and_then(|meta| meta.modified())
+        .and_then(|modified| modified.elapsed().map_err(io::Error::other))
+        .is_ok_and(|elapsed| elapsed >= age)
+}
+
+fn is_stale_spool_dir(dir: &Path) -> bool {
+    if let Some(pid) = dir.file_name().and_then(|name| name.to_str()).and_then(parse_spool_pid) {
+        if pid != std::process::id() && process_is_gone(pid) {
+            return true;
+        }
+    }
+    if !is_older_than(dir, STALE_SPOOL_AGE) {
+        return false;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        if !is_older_than(&entry.path(), STALE_SPOOL_AGE) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Creates this instance's private spool directory and prunes clearly stale siblings.
+pub(crate) fn prepare_spool_dir(root: &Path, instance_dir: &Path) {
+    if let Err(err) = fs::create_dir_all(instance_dir) {
+        log::warn!("could not create plugin spool directory {}: {err}", instance_dir.display());
+    }
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    let own_name = instance_dir.file_name();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.file_name() == own_name {
+            continue;
+        }
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_dir() && is_stale_spool_dir(&path) {
+            if let Err(err) = fs::remove_dir_all(&path) {
+                if err.kind() != io::ErrorKind::NotFound {
+                    log::warn!("could not remove stale plugin spool directory {}: {err}", path.display());
+                }
+            }
+        } else if file_type.is_file()
+            && path.extension().is_some_and(|ext| ext == "spool")
+            && is_older_than(&path, STALE_SPOOL_AGE)
+        {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
+/// Removes an instance's private spool directory if it is empty.
+pub(crate) fn cleanup_instance_spool_dir(dir: &Path) {
+    if let Err(err) = fs::remove_dir(dir) {
+        if !matches!(err.kind(), io::ErrorKind::NotFound | io::ErrorKind::DirectoryNotEmpty) {
+            log::warn!("could not remove plugin spool directory {}: {err}", dir.display());
+        }
     }
 }
 
@@ -205,5 +290,27 @@ mod tests {
         let spool = LoadedSpool::write(dir.path(), &[scope(&["Sport"])], &mut iter).expect("write");
         assert_eq!(spool.count(0), 0);
         assert_eq!(fs::metadata(&spool.path).expect("file").len(), 0);
+    }
+
+    #[test]
+    fn prepare_spool_dir_keeps_live_sibling_spools_and_prunes_dead_pid_dirs() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let live_sibling = instance_spool_dir(root.path());
+        prepare_spool_dir(root.path(), &live_sibling);
+        let live_file = live_sibling.join("1.spool");
+        fs::write(&live_file, b"active").expect("write live spool");
+
+        let dead_sibling = root.path().join(format!("pid-{}-0-1", i32::MAX));
+        fs::create_dir_all(&dead_sibling).expect("create dead dir");
+        fs::write(dead_sibling.join("1.spool"), b"stale").expect("write stale spool");
+
+        let second_instance = instance_spool_dir(root.path());
+        assert_ne!(live_sibling, second_instance);
+        prepare_spool_dir(root.path(), &second_instance);
+
+        assert!(live_file.exists(), "sibling instance spool belonging to live process must stay intact");
+        #[cfg(unix)]
+        assert!(!dead_sibling.exists(), "sibling spool of a gone process should be pruned");
+        assert!(second_instance.exists());
     }
 }

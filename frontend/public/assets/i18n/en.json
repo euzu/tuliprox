@@ -3177,6 +3177,8 @@
     },
     "IMDB": {
       "ALREADY_RUNNING": "IMDb ratings update is already running.",
+      "CANCELLED": "IMDb ratings update was cancelled before it ran.",
+      "EXPIRED": "IMDb ratings update expired while waiting in the queue.",
       "FAIL": "Failed to update IMDb ratings!",
       "SUCCESS": "Successfully updated IMDb ratings ({rows} rows)"
     },

@@ -549,13 +549,15 @@ pub trait PluginHost: Clone + Send + Sync + 'static {
     fn background_loaded_scope(&self, _ctx: &HookCtx<'_>) -> Option<PluginScopes> { None }
 
     /// Hands one input's items, after the inline `on-playlist-loaded` plugins,
-    /// to the background ones. Reads `items` to the end and returns; the
-    /// plugins run later and their changes are dropped. `ctx.input` is set.
+    /// to the background ones. Reads `items` to the end and returns a future:
+    /// server runs queue the pass in the background and resolve at once, while
+    /// one-shot CLI runs complete the pass before returning. `ctx.input` is set.
     fn observe_playlist_loaded(
         &self,
         _ctx: &HookCtx<'_>,
         _items: &mut dyn Iterator<Item = std::borrow::Cow<'_, PlaylistItem>>,
-    ) {
+    ) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send>> {
+        Box::pin(std::future::ready(()))
     }
 
     /// Return managed channels (and optional EPG programmes / guide channels) for a binding,
@@ -820,9 +822,11 @@ impl<P: PluginHost> PluginHost for Option<P> {
         &self,
         ctx: &HookCtx<'_>,
         items: &mut dyn Iterator<Item = std::borrow::Cow<'_, PlaylistItem>>,
-    ) {
+    ) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send>> {
         if let Some(host) = self {
-            host.observe_playlist_loaded(ctx, items);
+            host.observe_playlist_loaded(ctx, items)
+        } else {
+            Box::pin(std::future::ready(()))
         }
     }
 

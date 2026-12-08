@@ -274,6 +274,7 @@ fn job_dedupe_key(job: &PlaylistUpdateJob) -> String {
         "replace": job.replace_target_contents,
         "pre_processed": pre_processed,
         "schedule": job.resolve_on_start,
+        "sources_revision": job.sources_revision,
     })
     .to_string()
 }
@@ -625,6 +626,26 @@ pub async fn start_playlist_update_lane(
     binding: &super::AppStateBinding,
     forced_targets: &Arc<ArcSwap<ProcessTargets>>,
 ) -> PlaylistUpdateQueue {
+    start_playlist_update_lane_with_mode(app_config, event_manager, binding, forced_targets, false).await
+}
+
+/// Like [`start_playlist_update_lane`], keeping dispatch paused until `resume` is called.
+pub async fn start_playlist_update_lane_paused(
+    app_config: &Arc<crate::model::AppConfig>,
+    event_manager: &Arc<crate::api::model::EventManager>,
+    binding: &super::AppStateBinding,
+    forced_targets: &Arc<ArcSwap<ProcessTargets>>,
+) -> PlaylistUpdateQueue {
+    start_playlist_update_lane_with_mode(app_config, event_manager, binding, forced_targets, true).await
+}
+
+async fn start_playlist_update_lane_with_mode(
+    app_config: &Arc<crate::model::AppConfig>,
+    event_manager: &Arc<crate::api::model::EventManager>,
+    binding: &super::AppStateBinding,
+    forced_targets: &Arc<ArcSwap<ProcessTargets>>,
+    paused: bool,
+) -> PlaylistUpdateQueue {
     let (settings, store) = {
         let config = app_config.config.load();
         (
@@ -632,14 +653,13 @@ pub async fn start_playlist_update_lane(
             Arc::new(tuliprox_jobs::FileJobStore::new(std::path::Path::new(&config.storage_dir).join("jobs"))),
         )
     };
-    let lane = JobLane::start(
-        JOB_LANE_PLAYLIST_UPDATE,
-        PlaylistUpdateExecutor::new(binding.clone(), Arc::clone(app_config), Arc::clone(forced_targets)),
-        settings,
-        Arc::new(EventBusJobSink(Arc::clone(event_manager))),
-        store,
-    )
-    .await;
+    let executor = PlaylistUpdateExecutor::new(binding.clone(), Arc::clone(app_config), Arc::clone(forced_targets));
+    let events = Arc::new(EventBusJobSink(Arc::clone(event_manager)));
+    let lane = if paused {
+        JobLane::start_paused(JOB_LANE_PLAYLIST_UPDATE, executor, settings, events, store).await
+    } else {
+        JobLane::start(JOB_LANE_PLAYLIST_UPDATE, executor, settings, events, store).await
+    };
     PlaylistUpdateQueue::new(lane, Arc::clone(app_config))
 }
 

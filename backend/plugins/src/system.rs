@@ -56,6 +56,10 @@ struct Inner {
     runtime: Arc<Runtime>,
 }
 
+impl Drop for Inner {
+    fn drop(&mut self) { crate::loaded_spool::cleanup_instance_spool_dir(&self.spool_dir); }
+}
+
 /// The wasm plugin host. Cheap to clone; all clones share one engine, one epoch
 /// ticker thread and one registry.
 ///
@@ -86,8 +90,9 @@ impl PluginSystem {
         let runtime = Arc::new(Runtime::new(RuntimeConfig::from_config(config))?);
         let shared = Arc::new(Shared::new(services));
         let registry = Arc::new(Registry::load(config, &runtime, &shared));
-        let spool_dir = shared.data_dir.join(".loaded-spool");
-        crate::loaded_spool::clear_spool_dir(&spool_dir);
+        let spool_root = shared.data_dir.join(".loaded-spool");
+        let spool_dir = crate::loaded_spool::instance_spool_dir(&spool_root);
+        crate::loaded_spool::prepare_spool_dir(&spool_root, &spool_dir);
         if let Err(err) = registry.watch() {
             log::warn!("plugins will not hot reload: {err}");
         }
@@ -233,11 +238,15 @@ impl PluginHost for PluginSystem {
         (!scopes.is_empty()).then_some(PluginScopes(scopes))
     }
 
-    fn observe_playlist_loaded(&self, ctx: &HookCtx<'_>, items: &mut dyn Iterator<Item = Cow<'_, PlaylistItem>>) {
+    fn observe_playlist_loaded(
+        &self,
+        ctx: &HookCtx<'_>,
+        items: &mut dyn Iterator<Item = Cow<'_, PlaylistItem>>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
         let snapshot = self.inner.registry.snapshot();
         let plugins = HookDispatcher::new(&self.inner.runtime, Arc::clone(&snapshot)).background_loaded();
         if plugins.is_empty() {
-            return;
+            return Box::pin(std::future::ready(()));
         }
         if plugins.len() > MAX_SPOOL_PLUGINS {
             log::warn!(
@@ -251,9 +260,28 @@ impl PluginHost for PluginSystem {
             Ok(spool) => Arc::new(spool),
             Err(err) => {
                 log::warn!("playlist.loaded of `{input}`: cannot spool the load for the background plugins: {err}");
-                return;
+                return Box::pin(std::future::ready(()));
             }
         };
+        if self.inner.shared.inline_background_loaded {
+            let mut runs = Vec::new();
+            for (slot, (plugin, _)) in plugins.into_iter().enumerate().take(MAX_SPOOL_PLUGINS) {
+                if spool.count(slot) > 0 {
+                    runs.push((plugin, SpoolView::new(Arc::clone(&spool), slot)));
+                }
+            }
+            let system = self.clone();
+            return Box::pin(async move {
+                for (plugin, view) in runs {
+                    if !snapshot_valid_for_loaded_pass(&system.inner.registry.snapshot(), &snapshot, &plugin) {
+                        continue;
+                    }
+                    HookDispatcher::new(&system.inner.runtime, Arc::clone(&snapshot))
+                        .observe_playlist_loaded(&plugin, &input, view)
+                        .await;
+                }
+            });
+        }
         for (slot, (plugin, _)) in plugins.into_iter().enumerate().take(MAX_SPOOL_PLUGINS) {
             if spool.count(slot) == 0 {
                 self.inner.background_loaded.discard_waiting(&plugin, &input);
@@ -264,13 +292,7 @@ impl PluginHost for PluginSystem {
             self.inner.background_loaded.submit(plugin, Arc::clone(&input), load, move |plugin, input, load| {
                 let system = system.clone();
                 async move {
-                    if !system
-                        .inner
-                        .registry
-                        .snapshot()
-                        .get(&plugin)
-                        .is_some_and(|record| record.runs(PluginHook::PlaylistLoaded))
-                    {
+                    if !snapshot_valid_for_loaded_pass(&system.inner.registry.snapshot(), &load.snapshot, &plugin) {
                         return;
                     }
                     HookDispatcher::new(&system.inner.runtime, load.snapshot)
@@ -279,6 +301,7 @@ impl PluginHost for PluginSystem {
                 }
             });
         }
+        Box::pin(std::future::ready(()))
     }
 
     async fn managed_channels(
@@ -461,5 +484,43 @@ impl PluginHost for PluginSystem {
         items: &[&PlaylistItem],
     ) -> Result<(), String> {
         output_provider::render_output(&self.dispatcher(), plugin, ctx, request, items).await
+    }
+}
+
+fn snapshot_valid_for_loaded_pass(current: &RegistrySnapshot, queued: &RegistrySnapshot, plugin: &str) -> bool {
+    let Some(now_record) = current.get(plugin).filter(|record| record.runs(PluginHook::PlaylistLoaded)) else {
+        return false;
+    };
+    let Some(identity) = now_record.approval_identity() else {
+        return false;
+    };
+    queued.get(plugin).and_then(|record| record.approval_identity()) == Some(identity)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::PluginServices;
+
+    #[test]
+    fn loading_two_plugin_systems_in_same_data_dir_keeps_separate_spool_dirs() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg = PluginsConfig {
+            enabled: true,
+            directory: dir.path().join("plugins").to_string_lossy().into(),
+            ..Default::default()
+        };
+        let first = PluginSystem::load(&cfg, PluginServices::new(reqwest::Client::new(), dir.path().to_path_buf()))
+            .expect("load first")
+            .expect("enabled");
+        let sentinel = first.inner.spool_dir.join("active.spool");
+        std::fs::write(&sentinel, b"in-flight").expect("write sentinel");
+
+        let second = PluginSystem::load(&cfg, PluginServices::new(reqwest::Client::new(), dir.path().to_path_buf()))
+            .expect("load second")
+            .expect("enabled");
+
+        assert_ne!(first.inner.spool_dir, second.inner.spool_dir);
+        assert!(sentinel.exists(), "second instance must not clear first instance's spool");
     }
 }

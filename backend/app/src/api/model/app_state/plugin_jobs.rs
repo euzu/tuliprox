@@ -44,12 +44,6 @@ fn own_job(app_state: &AppState, plugin_id: &str, lane: &str, id: &str) -> Optio
     (job.source == source || job.requested_by.contains(&source)).then_some(job)
 }
 
-/// Whether anyone but this plugin waits on the job; such a job is not the plugin's to cancel.
-fn shared_with_others(job: &JobDto, plugin_id: &str) -> bool {
-    let source = plugin_source(plugin_id);
-    job.source != source || job.requested_by.iter().any(|requester| requester != &source)
-}
-
 fn bool_arg(args: &serde_json::Map<String, serde_json::Value>, name: &str) -> Result<bool, PluginJobError> {
     match args.get(name) {
         None | Some(serde_json::Value::Null) => Ok(false),
@@ -148,13 +142,9 @@ impl PluginJobs for AppPluginJobs {
 
     fn cancel(&self, plugin_id: &str, lane: &str, id: &str) -> Result<(), PluginJobError> {
         let app_state = self.app_state()?;
-        let job = own_job(&app_state, plugin_id, lane, id).ok_or(PluginJobError::NotFound)?;
-        // Another plugin, a user or a schedule waits on this job as well.
-        if shared_with_others(&job, plugin_id) && !job.state.is_terminal() {
-            return Err(PluginJobError::NotCancellable);
-        }
         let handle = app_state.jobs.lane(lane).ok_or(PluginJobError::NotFound)?;
-        handle.cancel(id).map(|_| ()).map_err(|error| match error {
+        let source = plugin_source(plugin_id);
+        handle.cancel_for_source(id, &source).map(|_| ()).map_err(|error| match error {
             JobActionError::NotFound => PluginJobError::NotFound,
             JobActionError::AlreadyFinished(_) => PluginJobError::Finished,
             JobActionError::NotQueued(_)
@@ -208,5 +198,26 @@ mod tests {
         binding.bind(&app_state);
         let finished = app_state.system_jobs.completion(JOB_LANE_PLUGIN_TASK, &covered).await.expect("finishes");
         assert!(finished.requested_by.contains(&plugin));
+    }
+
+    #[tokio::test]
+    async fn cancel_refuses_job_after_another_plugin_merges_into_it() {
+        let dir = TempDir::new().unwrap();
+        let mut config = Config { storage_dir: dir.path().to_string_lossy().to_string(), ..Config::default() };
+        config.metadata_update = Some(crate::model::MetadataUpdateConfig {
+            imdb: crate::model::ImdbConfig { enabled: true, ..Default::default() },
+            ..Default::default()
+        });
+        let (app_state, binding) = create_test_app_state_with_unbound_system_jobs(config).await;
+        let jobs = AppPluginJobs::new(binding.clone());
+        binding.bind(&app_state);
+
+        let first = app_state.system_jobs.submit_imdb_update(plugin_source("alpha")).unwrap();
+        let merged = app_state.system_jobs.submit_imdb_update(plugin_source("beta")).unwrap();
+        assert_eq!(merged.id, first.id);
+        assert!(merged.merged);
+
+        assert_eq!(jobs.cancel("alpha", JOB_LANE_IMDB_RATINGS_UPDATE, &first.id), Err(PluginJobError::NotCancellable));
+        assert_eq!(jobs.cancel("beta", JOB_LANE_IMDB_RATINGS_UPDATE, &first.id), Err(PluginJobError::NotCancellable));
     }
 }

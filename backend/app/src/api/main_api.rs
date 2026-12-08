@@ -211,6 +211,13 @@ async fn submit_metadata_triggered_update(app_state: &Arc<AppState>, job: Playli
                 return;
             }
             Err(rejection) => {
+                if attempt == METADATA_TRIGGER_RETRIES {
+                    warn!(
+                        "Metadata-triggered update abandoned after {METADATA_TRIGGER_RETRIES} refusals: {}",
+                        rejection.message()
+                    );
+                    return;
+                }
                 let wait = rejection.retry_after.unwrap_or(backoff).min(METADATA_TRIGGER_MAX_BACKOFF);
                 debug!(
                     "Metadata-triggered update not queued ({}); try {attempt}/{METADATA_TRIGGER_RETRIES} again in {}s",
@@ -222,7 +229,6 @@ async fn submit_metadata_triggered_update(app_state: &Arc<AppState>, job: Playli
             }
         }
     }
-    warn!("Metadata-triggered update abandoned after {METADATA_TRIGGER_RETRIES} refusals by a full queue");
 }
 
 fn get_web_dir_path(web_ui_enabled: bool, web_root: &str) -> Result<PathBuf, TuliproxError> {
@@ -378,9 +384,15 @@ async fn start_job_lanes(
 ) -> JobLanes {
     let system_binding = crate::api::model::AppStateBinding::default();
     let playlist_update = Arc::new(
-        crate::api::model::start_playlist_update_lane(app_config, event_manager, &system_binding, forced_targets).await,
+        crate::api::model::start_playlist_update_lane_paused(
+            app_config,
+            event_manager,
+            &system_binding,
+            forced_targets,
+        )
+        .await,
     );
-    let system = crate::api::model::SystemJobs::start(app_config, event_manager, &system_binding).await;
+    let system = crate::api::model::SystemJobs::start_paused(app_config, event_manager, &system_binding).await;
     if download_imdb {
         if let Err(rejection) = system.submit_imdb_update(JobSourceDto::new(JobSourceKind::Boot)) {
             warn!("The initial IMDb ratings download was not queued: {}", rejection.message());
@@ -559,10 +571,13 @@ fn exec_update_on_boot(app_state: &Arc<AppState>, targets: &Arc<ProcessTargets>)
         return false;
     }
     let job = PlaylistUpdateJob::new(Arc::clone(targets)).resolved_against(&app_state.app_config.sources.load());
-    if let Err(rejection) = app_state.playlist_updates.queue.submit(JobSourceDto::new(JobSourceKind::Boot), job) {
-        warn!("The boot playlist update was not queued: {}", rejection.message());
+    match app_state.playlist_updates.queue.submit(JobSourceDto::new(JobSourceKind::Boot), job) {
+        Ok(_) => true,
+        Err(rejection) => {
+            warn!("The boot playlist update was not queued: {}", rejection.message());
+            false
+        }
     }
-    true
 }
 
 pub(crate) fn is_web_auth_enabled(cfg: &Config, web_ui_enabled: bool) -> bool {
@@ -692,6 +707,7 @@ pub async fn start_server(app_config: Arc<AppConfig>, targets: Arc<ProcessTarget
     let app_state = Arc::new(app_shared_data);
     // Jobs restored from disk wait for this before they run.
     job_lanes.bind(&app_state);
+    app_state.jobs.resume();
 
     // Initialize metadata manager with weak ref to app_state
     // IMPORTANT: clone app_state here to keep it alive for the weak ref, but avoid moving it
@@ -1467,5 +1483,146 @@ mod tests {
             assert_eq!(label, "exhausted");
             drop(allocation);
         }
+    }
+
+    #[tokio::test]
+    async fn exec_update_on_boot_returns_false_when_disabled_or_rejected_and_true_when_accepted() {
+        use std::sync::Arc;
+        let dir = tempfile::tempdir().unwrap();
+        let mut config =
+            crate::model::Config { storage_dir: dir.path().to_string_lossy().to_string(), ..Default::default() };
+        config.update_on_boot = false;
+        let targets = Arc::new(crate::model::ProcessTargets {
+            enabled: false,
+            inputs: vec![],
+            targets: vec![],
+            target_names: vec![],
+        });
+
+        let disabled_state = crate::api::model::create_test_app_state(config.clone());
+        assert!(!super::exec_update_on_boot(&disabled_state, &targets));
+
+        config.update_on_boot = true;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let enabled_state = crate::api::model::create_test_app_state_with_manual_update_sender(config, tx);
+
+        assert!(super::exec_update_on_boot(&enabled_state, &targets), "accepted boot update returns true");
+        // Channel capacity 1 is now full, so a second submission is rejected -> returns false.
+        assert!(!super::exec_update_on_boot(&enabled_state, &targets), "rejected boot update returns false");
+        assert!(rx.try_recv().is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn submit_metadata_triggered_update_skips_sleep_after_last_refusal() {
+        struct AlwaysSourceLimit;
+
+        impl crate::api::model::PlaylistUpdateSubmit for AlwaysSourceLimit {
+            fn submit(
+                &self,
+                _source: shared::model::JobSourceDto,
+                _job: crate::api::model::PlaylistUpdateJob,
+            ) -> Result<tuliprox_jobs::JobAccepted, tuliprox_jobs::JobRejection> {
+                Err(tuliprox_jobs::JobRejection {
+                    reason: shared::model::JobRejectReason::SourceLimit,
+                    queued: 1,
+                    queue_size: 4,
+                    retry_after: Some(std::time::Duration::from_secs(60)),
+                })
+            }
+
+            fn completion(&self, _id: &str) -> crate::api::model::JobCompletion { Box::pin(std::future::ready(None)) }
+        }
+
+        use std::sync::Arc;
+        let dir = tempfile::tempdir().unwrap();
+        let config =
+            crate::model::Config { storage_dir: dir.path().to_string_lossy().to_string(), ..Default::default() };
+        let targets = Arc::new(crate::model::ProcessTargets {
+            enabled: false,
+            inputs: vec![],
+            targets: vec![],
+            target_names: vec![],
+        });
+        let control = crate::api::model::PlaylistUpdateControl::new(
+            Arc::new(arc_swap::ArcSwap::from(Arc::clone(&targets))),
+            Arc::new(AlwaysSourceLimit),
+        );
+        let state = crate::api::model::create_test_app_state_with_playlist_updates(
+            config,
+            control,
+            crate::api::model::AppPlugins::default(),
+        );
+        let job = crate::api::model::PlaylistUpdateJob::new(targets);
+
+        let start = tokio::time::Instant::now();
+        super::submit_metadata_triggered_update(&state, job).await;
+        // 30 attempts -> 29 sleeps of 60s; the 30th refusal exits immediately without sleeping.
+        assert_eq!(start.elapsed(), std::time::Duration::from_mins(29));
+    }
+
+    #[tokio::test]
+    async fn start_job_lanes_keeps_restored_jobs_pending_until_resumed() {
+        use shared::model::{JobPriority, JobSourceDto, JobSourceKind, JOB_LANE_PLAYLIST_UPDATE};
+        use std::sync::Arc;
+        use tuliprox_jobs::{FileJobStore, JobStore, PersistedJob};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut config =
+            crate::model::Config { storage_dir: dir.path().to_string_lossy().to_string(), ..Default::default() };
+        config.jobs.playlist_update.persist_pending = true;
+        let store = FileJobStore::new(dir.path().join("jobs"));
+        let job = crate::api::model::PlaylistUpdateJob::new(Arc::new(crate::model::ProcessTargets {
+            enabled: false,
+            inputs: vec![],
+            targets: vec![],
+            target_names: vec![],
+        }));
+        let payload = serde_json::json!({
+            "run_id": job.run_id.to_string(),
+            "enabled": false,
+            "inputs": [],
+            "targets": [],
+            "target_names": [],
+            "input_action": null,
+            "expected_scope": null,
+            "replace_target_contents": false,
+            "pre_processed_inputs": null,
+            "resolve_on_start": null,
+            "sources_revision": null,
+        });
+        store
+            .save(
+                JOB_LANE_PLAYLIST_UPDATE,
+                &[PersistedJob {
+                    id: job.run_id.to_string(),
+                    source: JobSourceDto::new(JobSourceKind::Api),
+                    priority: JobPriority::Normal,
+                    summary: "All targets".to_string(),
+                    exclusive: true,
+                    resources: Vec::new(),
+                    dedupe_key: None,
+                    queued_at: 1,
+                    merged_requests: 0,
+                    attempt: 1,
+                    retry_at: None,
+                    cancellable_while_running: true,
+                    requested_by: Vec::new(),
+                    payload,
+                }],
+            )
+            .unwrap();
+
+        let state = crate::api::model::create_test_app_state(config);
+        let event_manager = Arc::clone(&state.event_manager);
+        let forced_targets = Arc::clone(&state.playlist_updates.forced_targets);
+        let lanes = super::start_job_lanes(&state.app_config, &event_manager, &forced_targets, false).await;
+
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        let lane = lanes.registry.lane(JOB_LANE_PLAYLIST_UPDATE).expect("playlist lane");
+        assert_eq!(lane.snapshot().queued.len(), 1, "restored job stays queued before bind/resume");
+        assert!(lane.snapshot().running.is_empty(), "restored job must not start before bind/resume");
+        assert_eq!(store.load(JOB_LANE_PLAYLIST_UPDATE).unwrap().len(), 1, "disk queue preserved on failed startup");
+
+        lanes.registry.shutdown().await;
     }
 }

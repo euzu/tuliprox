@@ -86,6 +86,8 @@ pub(crate) fn imdb_failure_outcome(error: &ImdbUpdateError) -> JobOutcome {
     match error {
         ImdbUpdateError::Disabled => failed("IMDb ratings update is disabled", "disabled"),
         ImdbUpdateError::AlreadyRunning => failed("IMDb ratings update already in progress", "already_running"),
+        ImdbUpdateError::Cancelled => failed("IMDb ratings update was cancelled", "cancelled"),
+        ImdbUpdateError::Expired => failed("IMDb ratings update expired while waiting", "expired"),
         ImdbUpdateError::DownloadFailed(_) => {
             log::error!("IMDb ratings download failed: {error}");
             failed("Failed to download IMDb ratings", "download_failed")
@@ -236,10 +238,10 @@ pub fn imdb_job_result(job: Option<&JobDto>) -> Result<usize, ImdbUpdateError> {
         let rows = job.result.as_ref().and_then(|result| result.get("rows")).and_then(serde_json::Value::as_u64);
         return Ok(rows.and_then(|rows| usize::try_from(rows).ok()).unwrap_or_default());
     }
-    // Someone cancelled the waiting job, or it waited too long: the download did not run,
-    // which the caller sees as the update being busy, not as a failure of the download.
-    if matches!(job.state, JobState::Cancelled | JobState::Expired) {
-        return Err(ImdbUpdateError::AlreadyRunning);
+    match job.state {
+        JobState::Cancelled => return Err(ImdbUpdateError::Cancelled),
+        JobState::Expired => return Err(ImdbUpdateError::Expired),
+        _ => {}
     }
     let error = job.error.clone().unwrap_or_else(|| format!("The update ended {:?}", job.state));
     Err(match job_error_kind(job) {
@@ -377,6 +379,40 @@ impl SystemJobs {
         event_manager: &Arc<EventManager>,
         binding: &AppStateBinding,
     ) -> Self {
+        Self::start_with_mode(app_config, event_manager, binding, false).await
+    }
+
+    /// Starts the maintenance lanes without dispatching jobs until `resume` is called.
+    pub async fn start_paused(
+        app_config: &Arc<AppConfig>,
+        event_manager: &Arc<EventManager>,
+        binding: &AppStateBinding,
+    ) -> Self {
+        Self::start_with_mode(app_config, event_manager, binding, true).await
+    }
+
+    async fn start_with_mode(
+        app_config: &Arc<AppConfig>,
+        event_manager: &Arc<EventManager>,
+        binding: &AppStateBinding,
+        paused: bool,
+    ) -> Self {
+        async fn start_lane<X: tuliprox_jobs::JobExecutor>(
+            name: &'static str,
+            executor: X,
+            lane_settings: tuliprox_jobs::LaneSettings,
+            events: &Arc<dyn tuliprox_jobs::JobEventSink>,
+            store: &Arc<dyn tuliprox_jobs::JobStore>,
+            paused: bool,
+        ) -> JobLane<X> {
+            let events = Arc::clone(events);
+            let store = Arc::clone(store);
+            if paused {
+                JobLane::start_paused(name, executor, lane_settings, events, store).await
+            } else {
+                JobLane::start(name, executor, lane_settings, events, store).await
+            }
+        }
         let (config, jobs, storage_dir) = {
             let config = app_config.config.load_full();
             let jobs = config.jobs.clone();
@@ -391,42 +427,46 @@ impl SystemJobs {
         };
         Self {
             library_scan: Some(
-                JobLane::start(
+                start_lane(
                     JOB_LANE_LIBRARY_SCAN,
                     LibraryScanExecutor(binding.clone()),
                     settings(JOB_LANE_LIBRARY_SCAN, &jobs.library_scan),
-                    Arc::clone(&events),
-                    Arc::clone(&store),
+                    &events,
+                    &store,
+                    paused,
                 )
                 .await,
             ),
             geoip_update: Some(
-                JobLane::start(
+                start_lane(
                     JOB_LANE_GEOIP_UPDATE,
                     GeoIpUpdateExecutor(binding.clone()),
                     settings(JOB_LANE_GEOIP_UPDATE, &jobs.geoip_update),
-                    Arc::clone(&events),
-                    Arc::clone(&store),
+                    &events,
+                    &store,
+                    paused,
                 )
                 .await,
             ),
             imdb_ratings_update: Some(
-                JobLane::start(
+                start_lane(
                     JOB_LANE_IMDB_RATINGS_UPDATE,
                     ImdbRatingsUpdateExecutor(binding.clone()),
                     settings(JOB_LANE_IMDB_RATINGS_UPDATE, &jobs.imdb_ratings_update),
-                    Arc::clone(&events),
-                    Arc::clone(&store),
+                    &events,
+                    &store,
+                    paused,
                 )
                 .await,
             ),
             plugin_task: Some(
-                JobLane::start(
+                start_lane(
                     JOB_LANE_PLUGIN_TASK,
                     PluginTaskExecutor(binding.clone()),
                     settings(JOB_LANE_PLUGIN_TASK, &jobs.plugin_task),
-                    events,
-                    store,
+                    &events,
+                    &store,
+                    paused,
                 )
                 .await,
             ),
@@ -577,13 +617,9 @@ mod tests {
     }
 
     #[test]
-    fn a_cancelled_or_expired_imdb_job_is_busy_not_a_failure() {
-        for state in [JobState::Cancelled, JobState::Expired] {
-            assert!(
-                matches!(imdb_job_result(Some(&finished(state))), Err(ImdbUpdateError::AlreadyRunning)),
-                "{state:?}"
-            );
-        }
+    fn a_cancelled_or_expired_imdb_job_maps_to_its_distinct_error() {
+        assert!(matches!(imdb_job_result(Some(&finished(JobState::Cancelled))), Err(ImdbUpdateError::Cancelled)));
+        assert!(matches!(imdb_job_result(Some(&finished(JobState::Expired))), Err(ImdbUpdateError::Expired)));
         assert!(matches!(imdb_job_result(Some(&finished(JobState::Failed))), Err(ImdbUpdateError::ProcessFailed(_))));
         assert!(matches!(imdb_job_result(None), Err(ImdbUpdateError::ProcessFailed(_))));
     }

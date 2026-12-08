@@ -76,6 +76,20 @@ async fn test_imdb_update_result_to_response_mapping() {
     let resp = imdb_update_result_to_response(Err(ImdbUpdateError::AlreadyRunning));
     assert_eq!(resp.status(), StatusCode::CONFLICT);
 
+    // Cancelled -> 409 with reason "cancelled"
+    let resp = imdb_update_result_to_response(Err(ImdbUpdateError::Cancelled));
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("bytes");
+    let body: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+    assert_eq!(body["reason"], "cancelled");
+
+    // Expired -> 409 with reason "expired"
+    let resp = imdb_update_result_to_response(Err(ImdbUpdateError::Expired));
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("bytes");
+    let body: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+    assert_eq!(body["reason"], "expired");
+
     // DownloadFailed -> 502
     let resp = imdb_update_result_to_response(Err(ImdbUpdateError::DownloadFailed("network error".to_string())));
     assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);

@@ -5,6 +5,7 @@ use super::{
     *,
 };
 use crate::imdb::ImdbRatingRuntime;
+use std::path::Path;
 
 /// What acquiring an input left in the current run.
 #[derive(Debug, Clone)]
@@ -100,8 +101,35 @@ struct InputCompletionFacts {
     had_quality_rejections: bool,
 }
 
+/// An immutable EPG download artifact cached on disk until every handle drops it.
+#[derive(Debug)]
+pub struct EpgArtifact {
+    path: PathBuf,
+}
+
+impl EpgArtifact {
+    #[must_use]
+    pub fn new(path: PathBuf) -> Self { Self { path } }
+
+    #[must_use]
+    pub fn path(&self) -> &Path { &self.path }
+}
+
+impl Drop for EpgArtifact {
+    fn drop(&mut self) {
+        if let Err(err) = std::fs::remove_file(&self.path) {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                log::warn!("Could not remove expired EPG artifact {}: {err}", self.path.display());
+            }
+        }
+        if let Some(parent) = self.path.parent() {
+            let _ = std::fs::remove_dir(parent);
+        }
+    }
+}
+
 /// The EPG downloads of one run, keyed like [`RecentEpgDownloads`]. A run always reuses its own.
-pub type EpgDownloads = Arc<Mutex<HashMap<Arc<str>, PathBuf>>>;
+pub type EpgDownloads = Arc<Mutex<HashMap<Arc<str>, Arc<EpgArtifact>>>>;
 
 /// How long a download of another run may still answer a request for the same EPG.
 ///
@@ -112,7 +140,7 @@ pub const EPG_DOWNLOAD_SHARE_WINDOW: std::time::Duration = std::time::Duration::
 /// The EPG downloads of every run of the process within [`EPG_DOWNLOAD_SHARE_WINDOW`],
 /// so parallel runs reading one EPG URL download it once.
 #[derive(Debug, Default)]
-pub struct RecentEpgDownloads(HashMap<Arc<str>, (PathBuf, std::time::Instant)>);
+pub struct RecentEpgDownloads(HashMap<Arc<str>, (Arc<EpgArtifact>, std::time::Instant)>);
 
 impl RecentEpgDownloads {
     /// The process-wide instance.
@@ -122,22 +150,33 @@ impl RecentEpgDownloads {
         SHARED.get_or_init(Mutex::default)
     }
 
-    /// The path of a download of `key` that is still within the window.
+    /// The artifact of a download of `key` that is still within the window.
     #[must_use]
-    pub fn get(&self, key: &str) -> Option<PathBuf> {
-        self.0.get(key).filter(|(_, at)| at.elapsed() < EPG_DOWNLOAD_SHARE_WINDOW).map(|(path, _)| path.clone())
+    pub fn get(&self, key: &str) -> Option<Arc<EpgArtifact>> {
+        self.0
+            .get(key)
+            .filter(|(_, at)| at.elapsed() < EPG_DOWNLOAD_SHARE_WINDOW)
+            .map(|(artifact, _)| Arc::clone(artifact))
     }
 
-    /// Records a download that finished `at`, and drops every entry outside the window
-    /// and every other key that pointed at the same file.
-    pub fn insert(&mut self, key: Arc<str>, path: PathBuf, at: std::time::Instant) {
-        self.0.retain(|k, (p, t)| *k != key && *p != path && t.elapsed() < EPG_DOWNLOAD_SHARE_WINDOW);
-        self.0.insert(key, (path, at));
-    }
-
-    /// Drops every entry other than `keep_key` that pointed at `path` after a cache hit replaced `path`.
-    pub fn invalidate_path(&mut self, keep_key: &str, path: &std::path::Path) {
-        self.0.retain(|k, (p, _)| k.as_ref() == keep_key || p != path);
+    /// Records an artifact finished at `at` and returns evicted/expired handles to drop outside the lock.
+    pub fn insert(
+        &mut self,
+        key: Arc<str>,
+        artifact: Arc<EpgArtifact>,
+        at: std::time::Instant,
+    ) -> Vec<Arc<EpgArtifact>> {
+        let mut evicted = Vec::new();
+        self.0.retain(|k, (existing, t)| {
+            if *k != key && t.elapsed() < EPG_DOWNLOAD_SHARE_WINDOW {
+                true
+            } else {
+                evicted.push(Arc::clone(existing));
+                false
+            }
+        });
+        self.0.insert(key, (artifact, at));
+        evicted
     }
 
     #[cfg(test)]
