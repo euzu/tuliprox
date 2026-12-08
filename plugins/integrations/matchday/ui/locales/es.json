@@ -35,7 +35,7 @@
   "channels.refresh": "Actualizar",
   "channels.loading": "Cargando los planes de canales…",
   "channels.error": "No se pudieron cargar los planes de canales: {error}",
-  "channels.empty": "Todavía no hay ningún plan de canales gestionados guardado. Vincula matchday en managed_channels de un destino o entrada y actualiza la lista.",
+  "channels.empty": "Todavía no hay ningún plan de canales gestionados guardado. En Fuentes, abre la entrada o el destino, añade matchday en Canales gestionados, guarda y actualiza la lista.",
   "channels.truncated": "La lista de canales se truncó; no se listan todos los canales.",
   "channels.updated": "Plan actualizado {time}",
   "channels.empty_binding": "Esta vinculación no tiene canales planificados.",

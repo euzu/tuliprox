@@ -35,7 +35,7 @@
   "channels.refresh": "Refresh",
   "channels.loading": "Loading the channel plans…",
   "channels.error": "Could not load the channel plans: {error}",
-  "channels.empty": "No managed-channel plan is stored yet. Bind matchday in managed_channels on a target or input and run a playlist update.",
+  "channels.empty": "No managed-channel plan is stored yet. In Sources, open the input or target, add matchday under Managed channels, save and run a playlist update.",
   "channels.truncated": "The channel list was cut short; not every channel is listed.",
   "channels.updated": "Plan updated {time}",
   "channels.empty_binding": "This binding has no planned channels.",

@@ -687,3 +687,216 @@ fn store_reports_sync_and_index_invalidation_failures_together() -> io::Result<(
     assert_eq!(query.query(&2).map_err(BPlusTreeError::to_io)?, Some(String::from("new")));
     Ok(())
 }
+
+fn incompressible_payload(seed: u32, len: usize) -> Vec<u8> {
+    let mut state = seed.wrapping_mul(2_654_435_761).wrapping_add(1);
+    (0..len)
+        .map(|_| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            u8::try_from(state >> 24).unwrap_or(0)
+        })
+        .collect()
+}
+
+fn has_v3_temp_files(dir: &Path) -> io::Result<bool> {
+    Ok(fs::read_dir(dir)?.any(|entry| entry.is_ok_and(|entry| entry.file_name().to_string_lossy().contains(".v3.tmp"))))
+}
+
+#[test]
+fn store_sorted_round_trips_multi_leaf_and_overflow_entries() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("sorted.db");
+    let entries: Vec<(u32, Vec<u8>)> = (0..260u32)
+        .map(|key| {
+            let value = if key == 0 || key == 130 || key == 259 {
+                incompressible_payload(key, 6_000)
+            } else {
+                vec![u8::try_from(key % 251).unwrap_or(0); 96]
+            };
+            (key * 2, value)
+        })
+        .collect();
+
+    let root =
+        BPlusTree::<u32, Vec<u8>>::store_sorted(&path, super::BPlusTreeMetadata::TargetIdMapping(7), entries.clone())?;
+    assert_ne!(root, 0);
+
+    let mut query = BPlusTreeQuery::<u32, Vec<u8>>::try_new(&path)?;
+    assert_eq!(query.metadata(), &super::BPlusTreeMetadata::TargetIdMapping(7));
+    let report = verify_full(&mut query)?;
+    assert!(report.tree_pages > 2, "expected multiple leaves, got {} tree pages", report.tree_pages);
+    assert!(report.overflow_pages > 0, "expected overflow pages for large values");
+    assert_eq!(report.live_entries, u64::try_from(entries.len()).map_err(io::Error::other)?);
+
+    for (key, value) in &entries {
+        assert_eq!(query.query(key).map_err(BPlusTreeError::to_io)?, Some(value.clone()));
+    }
+    assert_eq!(query.iter().collect::<io::Result<Vec<_>>>()?, entries);
+    assert!(!has_v3_temp_files(dir.path())?);
+    Ok(())
+}
+
+#[test]
+fn store_sorted_with_index_matches_store_with_index_order_and_locators() -> io::Result<()> {
+    #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+    struct IndexedValue {
+        sort_key: u32,
+        payload: Vec<u8>,
+    }
+
+    let dir = tempfile::tempdir()?;
+    let reference_dir = dir.path().join("reference");
+    let streamed_dir = dir.path().join("streamed");
+    fs::create_dir_all(&reference_dir)?;
+    fs::create_dir_all(&streamed_dir)?;
+    let reference_path = reference_dir.join("db.db");
+    let streamed_path = streamed_dir.join("db.db");
+    let reference_index = crate::common::get_file_path_for_db_index(&reference_path);
+    let streamed_index = crate::common::get_file_path_for_db_index(&streamed_path);
+
+    let mut items = Vec::with_capacity(260);
+    let mut tree = BPlusTree::<u32, IndexedValue>::new();
+    for key in 0..260u32 {
+        let value = IndexedValue {
+            sort_key: (260 - key) / 3,
+            payload: if key == 10 || key == 140 || key == 255 {
+                incompressible_payload(key, 6_000)
+            } else {
+                vec![u8::try_from(key % 251).unwrap_or(0); 96]
+            },
+        };
+        tree.insert(key, value.clone());
+        items.push((key, value));
+    }
+
+    let reference_root = tree.store_with_index(&reference_path, |value| value.sort_key)?;
+    let streamed_root = BPlusTree::<u32, IndexedValue>::store_sorted_with_index(
+        &streamed_path,
+        super::BPlusTreeMetadata::Empty,
+        items,
+        |value| value.sort_key,
+    )?;
+    assert_eq!(streamed_root, reference_root);
+
+    let reference_query = BPlusTreeQuery::<u32, IndexedValue>::try_new(&reference_path)?;
+    let streamed_query = BPlusTreeQuery::<u32, IndexedValue>::try_new(&streamed_path)?;
+    let (reference_id, reference_gen) = reference_query.snapshot_identity();
+    let (streamed_id, streamed_gen) = streamed_query.snapshot_identity();
+
+    let mut reference_reader =
+        crate::sorted_index::v4::Reader::<u32, u32>::open(&reference_index, reference_id, reference_gen)?;
+    let mut streamed_reader =
+        crate::sorted_index::v4::Reader::<u32, u32>::open(&streamed_index, streamed_id, streamed_gen)?;
+    let mut reference_entries = Vec::new();
+    while let Some(entry) = reference_reader.read_next()? {
+        reference_entries.push((entry.sort_key, entry.primary_key, entry.locator));
+    }
+    let mut streamed_entries = Vec::new();
+    while let Some(entry) = streamed_reader.read_next()? {
+        streamed_entries.push((entry.sort_key, entry.primary_key, entry.locator));
+    }
+    assert_eq!(streamed_entries, reference_entries);
+
+    let reference_sorted =
+        crate::sorted_index::v4::OwnedIterator::<u32, IndexedValue, u32>::open(reference_query, &reference_index)?
+            .collect::<io::Result<Vec<_>>>()?;
+    let streamed_sorted =
+        crate::sorted_index::v4::OwnedIterator::<u32, IndexedValue, u32>::open(streamed_query, &streamed_index)?
+            .collect::<io::Result<Vec<_>>>()?;
+    assert_eq!(streamed_sorted, reference_sorted);
+
+    let reference_bytes = fs::read(&reference_index)?;
+    let streamed_bytes = fs::read(&streamed_index)?;
+    assert_eq!(streamed_bytes.get(64..), reference_bytes.get(64..));
+    assert!(!has_v3_temp_files(&streamed_dir)?);
+    Ok(())
+}
+
+#[test]
+fn store_sorted_rejects_unsorted_and_duplicate_keys_without_leftovers() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let cases = [
+        ("unsorted", vec![(1u32, String::from("a")), (3, String::from("c")), (2, String::from("b"))]),
+        ("duplicate", vec![(1u32, String::from("a")), (2, String::from("b")), (2, String::from("dup"))]),
+    ];
+
+    for (label, entries) in cases {
+        let plain_path = dir.path().join(format!("{label}-plain.db"));
+        let plain_err =
+            BPlusTree::<u32, String>::store_sorted(&plain_path, super::BPlusTreeMetadata::Empty, entries.clone())
+                .err()
+                .ok_or_else(|| io::Error::other(format!("{label} store_sorted unexpectedly succeeded")))?;
+        assert_eq!(plain_err.kind(), io::ErrorKind::InvalidInput);
+        assert!(!plain_path.try_exists()?);
+
+        let indexed_path = dir.path().join(format!("{label}-indexed.db"));
+        let indexed_err = BPlusTree::<u32, String>::store_sorted_with_index(
+            &indexed_path,
+            super::BPlusTreeMetadata::Empty,
+            entries,
+            String::len,
+        )
+        .err()
+        .ok_or_else(|| io::Error::other(format!("{label} store_sorted_with_index unexpectedly succeeded")))?;
+        assert_eq!(indexed_err.kind(), io::ErrorKind::InvalidInput);
+        assert!(!indexed_path.try_exists()?);
+        assert!(!crate::common::get_file_path_for_db_index(&indexed_path).try_exists()?);
+    }
+
+    let existing_path = dir.path().join("existing.db");
+    let mut existing = BPlusTree::new();
+    existing.insert(10u32, String::from("kept"));
+    existing.store(&existing_path)?;
+    let before = fs::read(&existing_path)?;
+
+    let err = BPlusTree::<u32, String>::store_sorted(
+        &existing_path,
+        super::BPlusTreeMetadata::Empty,
+        vec![(2u32, String::from("b")), (1, String::from("a"))],
+    )
+    .err()
+    .ok_or_else(|| io::Error::other("unsorted store_sorted overwrote existing file"))?;
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(fs::read(&existing_path)?, before);
+    assert!(!has_v3_temp_files(dir.path())?);
+    Ok(())
+}
+
+#[test]
+fn store_sorted_empty_matches_empty_tree_store() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let ref_path = dir.path().join("empty-ref.db");
+    let ref_index = crate::common::get_file_path_for_db_index(&ref_path);
+    let plain_path = dir.path().join("empty-plain.db");
+    let indexed_path = dir.path().join("empty-indexed.db");
+    let indexed_index = crate::common::get_file_path_for_db_index(&indexed_path);
+
+    let mut empty_tree = BPlusTree::<u32, String>::new();
+    let ref_root = empty_tree.store_with_index(&ref_path, String::len)?;
+    let plain_root =
+        BPlusTree::<u32, String>::store_sorted(&plain_path, super::BPlusTreeMetadata::Empty, std::iter::empty())?;
+    let indexed_root = BPlusTree::<u32, String>::store_sorted_with_index(
+        &indexed_path,
+        super::BPlusTreeMetadata::Empty,
+        std::iter::empty(),
+        String::len,
+    )?;
+
+    assert_eq!(plain_root, ref_root);
+    assert_eq!(indexed_root, ref_root);
+
+    let mut ref_query = BPlusTreeQuery::<u32, String>::try_new(&ref_path)?;
+    let mut plain_query = BPlusTreeQuery::<u32, String>::try_new(&plain_path)?;
+    let mut indexed_query = BPlusTreeQuery::<u32, String>::try_new(&indexed_path)?;
+    assert_eq!(verify_full(&mut plain_query)?, verify_full(&mut ref_query)?);
+    assert_eq!(verify_full(&mut indexed_query)?, verify_full(&mut ref_query)?);
+    assert!(plain_query.is_empty().map_err(BPlusTreeError::to_io)?);
+    assert_eq!(plain_query.iter().collect::<io::Result<Vec<_>>>()?, Vec::new());
+
+    let sorted = crate::sorted_index::v4::OwnedIterator::<u32, String, usize>::open(indexed_query, &indexed_index)?
+        .collect::<io::Result<Vec<_>>>()?;
+    assert_eq!(sorted, Vec::new());
+    assert_eq!(fs::read(&indexed_index)?.get(64..), fs::read(&ref_index)?.get(64..));
+    assert!(!has_v3_temp_files(dir.path())?);
+    Ok(())
+}
