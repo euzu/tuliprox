@@ -200,7 +200,8 @@ pub use self::{
     },
     client::{
         create_client, create_client_for_selection, create_client_with_redirect,
-        create_client_with_redirect_for_selection, create_tmdb_client, get_client_request,
+        create_client_with_redirect_for_selection, create_client_with_redirect_for_selection_in, create_tmdb_client,
+        get_client_request,
     },
     destination::{classify_ip, is_public_ip, resolve_public_socket_addrs, resolve_resource_socket_addrs},
     download::{

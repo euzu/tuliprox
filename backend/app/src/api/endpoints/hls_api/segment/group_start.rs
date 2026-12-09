@@ -408,6 +408,9 @@ pub(in crate::api::endpoints::hls_api) async fn probe_selected_manifest(
                     Some(allocated.as_ref()),
                 )
                 .map_err(|_| FailureClass::Transport)?;
+                // The variant URL is joined from the master response and need not select the
+                // provider that served the master; keep the route the master was fetched with.
+                variant_source.route = source.route.clone();
                 variant_source.headers.retain(|name, _| !name.eq_ignore_ascii_case("user-agent"));
                 let (variant_headers, cookie_store) =
                     variant_probe_headers(&headers, &base, &response_headers, &mut variant_source, None);

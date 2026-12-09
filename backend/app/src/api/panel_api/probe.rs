@@ -74,12 +74,23 @@ pub(super) fn build_panel_api_probe_targets(
 ) -> Result<Vec<PanelApiProbeTarget>, TuliproxError> {
     let route =
         snapshot.map(|snapshot| snapshot.route_for_account(input, account_name)).transpose()?.map(std::sync::Arc::new);
+    build_probe_targets_for_route(input, route.as_deref(), username, password)
+}
+
+/// Probe targets for an account whose route is already resolved, as it is for an account that
+/// exists on the panel but not yet in the routing snapshot.
+pub(super) fn build_probe_targets_for_route(
+    input: &ConfigInput,
+    route: Option<&crate::model::ProxyRoute>,
+    username: &str,
+    password: &str,
+) -> Result<Vec<PanelApiProbeTarget>, TuliproxError> {
     let mut targets = Vec::new();
     for action in ["client_info", "get_live_categories", "get_series_categories", "get_vod_categories"] {
         if let Some(url) = build_player_api_action_url(input.url.as_str(), username, password, action) {
             targets.push(PanelApiProbeTarget::PlayerApi {
                 action,
-                input_source: InputSource::for_request_url(input, url.to_string(), None)?.with_route(route.as_deref()),
+                input_source: InputSource::for_request_url(input, url.to_string(), None)?.with_route(route),
             });
         }
     }

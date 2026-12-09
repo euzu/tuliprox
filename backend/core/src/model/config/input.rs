@@ -653,6 +653,24 @@ pub struct ConfigInput {
     /// `input-request`. Empty unless `InputType::Plugin`.
     pub plugin_options: Vec<(String, String)>,
     pub managed_channels: Vec<shared::model::PluginRef>,
+    /// Where this input comes from; a request-built input is not part of the loaded sources.
+    pub origin: InputOrigin,
+}
+
+/// Where a [`ConfigInput`] comes from.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum InputOrigin {
+    /// Part of the loaded sources. A reload that removed it makes requests for it fail closed.
+    #[default]
+    Configured,
+    /// Built for one request from a client-supplied url. It is never part of the sources and takes
+    /// the global route.
+    Request,
+}
+
+impl InputOrigin {
+    #[must_use]
+    pub const fn is_request(&self) -> bool { matches!(self, Self::Request) }
 }
 
 /// Storage layout override of a `type: plugin` input served by a media catalog provider:
@@ -1113,6 +1131,7 @@ impl ConfigInput {
             plugin: self.plugin.clone(),
             plugin_options: self.plugin_options.clone(),
             managed_channels: Vec::new(),
+            origin: self.origin,
         }
     }
 
@@ -1236,6 +1255,7 @@ impl From<&ConfigInputDto> for ConfigInput {
             plugin: dto.plugin.clone(),
             plugin_options: shared::model::plugin_options(&dto.plugin_config),
             managed_channels: dto.managed_channels.clone(),
+            origin: InputOrigin::Configured,
         }
     }
 }

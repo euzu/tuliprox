@@ -248,3 +248,25 @@ async fn legacy_hls_rejects_encoded_partial_content_before_client_streaming() {
         Err(ProviderStreamPreparationError::ContentCoding(ContentCodingError::EncodedPartialContent))
     ));
 }
+
+#[test]
+fn a_planned_global_route_keeps_its_client_set() -> Result<(), Box<dyn std::error::Error>> {
+    let url = Url::parse("http://origin.example/live/user/pass/1.ts")?;
+    let mut options = redirect_test_options(&url);
+    assert!(!options.uses_route_clients(), "an unplanned global request uses the caller's client");
+
+    let route = crate::model::ProxyRoute {
+        selection: crate::model::ProxySelection::Default,
+        clients: Arc::new(crate::model::ProxyClientSet::direct()?),
+        fingerprint: Arc::from("default"),
+    };
+    let input = crate::model::ConfigInput::from(&shared::model::ConfigInputDto {
+        name: Arc::from("input_a"),
+        url: "http://origin.example".to_string(),
+        ..shared::model::ConfigInputDto::default()
+    });
+    options.apply_input_options(&input, Some(Arc::new(route)));
+
+    assert!(options.uses_route_clients(), "a planned global route must use its own client set");
+    Ok(())
+}

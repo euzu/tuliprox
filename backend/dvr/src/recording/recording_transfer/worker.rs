@@ -31,7 +31,7 @@ use tuliprox_core::{
     model::{AppConfig, ProxySelection, RecordingConfig},
     utils::{
         request,
-        request::{create_client, create_client_with_redirect_for_selection},
+        request::{create_client, create_client_with_redirect_for_selection_in},
     },
 };
 
@@ -46,22 +46,31 @@ pub(super) enum DownloadExecutionResult {
     Failed(String),
 }
 
-/// Selection of the account that serves a recording's input. A recording can outlive its input; the
-/// local listener client serves it then, while a configured input keeps its own route.
-fn recording_proxy_selection(
+/// Route of the account that serves a recording's input, taken from `snapshot`. A recording can
+/// outlive its input; it then takes the global route, while a configured input keeps its own.
+pub(super) fn recording_proxy_route(
     app_config: &AppConfig,
-    http_clients: &tuliprox_core::model::HttpClients,
+    snapshot: &tuliprox_core::model::ProxySnapshot,
     input_name: &str,
     provider_handle: Option<&tuliprox_core::model::ProviderHandle>,
-) -> Result<ProxySelection, shared::error::TuliproxError> {
+) -> Result<tuliprox_core::model::ProxyRoute, shared::error::TuliproxError> {
     let account_name =
         provider_handle.and_then(|handle| handle.allocation.get_provider_config()).map(|cfg| Arc::clone(&cfg.name));
     let sources = app_config.sources.load();
     let input_key: Arc<str> = Arc::from(input_name);
     let Some(input) = sources.get_input_by_name(&input_key) else {
-        return Ok(ProxySelection::Default);
+        return snapshot.route(ProxySelection::Default);
     };
-    Ok(http_clients.proxy_manager.snapshot().route_for_account(input, account_name.as_deref())?.selection)
+    snapshot.route_for_account(input, account_name.as_deref())
+}
+
+/// The configuration a transfer client is built from: the one its route snapshot was taken with, so
+/// a reload cannot swap the proxy definition behind the same name.
+pub(super) fn transfer_config(
+    app_config: &AppConfig,
+    snapshot: &tuliprox_core::model::ProxySnapshot,
+) -> Arc<tuliprox_core::model::Config> {
+    snapshot.config().map_or_else(|| app_config.config.load_full(), Arc::clone)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -471,20 +480,21 @@ async fn start_recording_worker<E: EventSink + Clone + 'static>(
                                         Ok(execution) => execution,
                                         Err(error) => break 'http_execution DownloadExecutionResult::Failed(error),
                                     };
-                                    let selection = match recording_proxy_selection(
+                                    let snapshot = http_clients.proxy_manager.snapshot();
+                                    let route = match recording_proxy_route(
                                         &app_config,
-                                        &http_clients,
+                                        &snapshot,
                                         &download.recording.source.input_name,
                                         provider_handle.as_ref(),
                                     ) {
-                                        Ok(selection) => selection,
+                                        Ok(route) => route,
                                         Err(err) => {
                                             break 'http_execution DownloadExecutionResult::Failed(err.to_string())
                                         }
                                     };
-                                    let upstream_transfer_client = match create_client_with_redirect_for_selection(
-                                        &app_config,
-                                        &selection,
+                                    let upstream_transfer_client = match create_client_with_redirect_for_selection_in(
+                                        &transfer_config(&app_config, &snapshot),
+                                        &route.selection,
                                         reqwest::redirect::Policy::none(),
                                     )
                                     .and_then(|builder| {

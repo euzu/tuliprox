@@ -164,34 +164,29 @@ impl InputWorker {
 
         // Determine input to use (may be alias)
         let allocation_name = config_to_use.as_ref().map(|alloc| Arc::clone(&alloc.name));
-        let input_to_use = config_to_use
-            .filter(|alloc| alloc.name != input_base.name)
-            .and_then(|alloc| input_base.aliases.as_ref()?.iter().find(|a| a.enabled && a.name == alloc.name))
-            .map_or_else(
-                || Arc::clone(&input_base),
-                |alias_def| {
-                    let mut temp_input = (*input_base).clone();
-                    temp_input.url.clone_from(&alias_def.url);
-                    temp_input.username.clone_from(&alias_def.username);
-                    temp_input.password.clone_from(&alias_def.password);
-                    Arc::new(temp_input)
-                },
-            );
-
         // An account that a reload added after this task read its input is not part of the captured
         // configuration: its URL and credentials would fall back to the root account while the
         // request left through the new alias route.
-        if let Some(name) = allocation_name.as_deref() {
-            if name != input_base.name.as_ref() && input_to_use.name.as_ref() == input_base.name.as_ref() {
-                if provider_handle.is_some() {
-                    ctx.connection_manager.release_provider_handle(provider_handle);
-                }
-                return Err(shared::error::TuliproxError::Config(format!(
-                    "Provider account '{name}' is not part of input '{}' any more; the task is retried",
-                    input_base.name
-                )));
+        let Ok(allocated_alias) = Self::allocation_alias(&input_base, allocation_name.as_deref()) else {
+            if provider_handle.is_some() {
+                ctx.connection_manager.release_provider_handle(provider_handle);
             }
-        }
+            let name = allocation_name.as_deref().unwrap_or_default();
+            return Err(shared::error::TuliproxError::Config(format!(
+                "Provider account '{name}' is not part of input '{}' any more; the task is retried",
+                input_base.name
+            )));
+        };
+        let input_to_use = allocated_alias.map_or_else(
+            || Arc::clone(&input_base),
+            |alias_def| {
+                let mut temp_input = (*input_base).clone();
+                temp_input.url.clone_from(&alias_def.url);
+                temp_input.username.clone_from(&alias_def.username);
+                temp_input.password.clone_from(&alias_def.password);
+                Arc::new(temp_input)
+            },
+        );
 
         let snapshot = ctx.http_clients.proxy_manager.snapshot();
         // A stored probe URL keeps the route of the account whose URL and credentials it carries;
@@ -315,11 +310,36 @@ impl InputWorker {
         }
     }
 
+    /// The alias of `input` that `allocation` names. `Ok(None)` is the root account; `Err` means
+    /// the captured input no longer has that account.
+    pub(super) fn allocation_alias<'a>(
+        input: &'a tuliprox_core::model::ConfigInput,
+        allocation: Option<&str>,
+    ) -> Result<Option<&'a tuliprox_core::model::ConfigInputAlias>, ()> {
+        let Some(name) = allocation else {
+            return Ok(None);
+        };
+        if name == input.name.as_ref() {
+            return Ok(None);
+        }
+        input.aliases.iter().flatten().find(|alias| alias.enabled && alias.name.as_ref() == name).map(Some).ok_or(())
+    }
+
     /// Name of the alias of `input` whose account URL `url` carries, or `None` for the root account
     /// or a URL that matches no account of the input.
+    ///
+    /// The credentials have to match as well: several accounts can share one base URL, and only the
+    /// account the URL was resolved with may supply the route.
     pub(super) fn account_of_url(input: &tuliprox_core::model::ConfigInput, url: &str) -> Option<Arc<str>> {
-        let (base, _, _) = input.get_matched_config_by_url(url)?;
-        input.aliases.iter().flatten().find(|alias| alias.url == base).map(|alias| Arc::clone(&alias.name))
+        let (base, username, password) = input.get_matched_config_by_url(url)?;
+        input
+            .aliases
+            .iter()
+            .flatten()
+            .find(|alias| {
+                alias.url == base && alias.username.as_ref() == username && alias.password.as_ref() == password
+            })
+            .map(|alias| Arc::clone(&alias.name))
     }
 
     pub(super) fn task_needs_provider_connection(task: &UpdateTask, input_type: InputType) -> bool {

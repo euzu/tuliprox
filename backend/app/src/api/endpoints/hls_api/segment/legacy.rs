@@ -322,6 +322,7 @@ pub(in crate::api::endpoints::hls_api) async fn resolve_stale_child_master_varia
     app_state: &Arc<AppState>,
     input: &ConfigInput,
     account_name: Option<&str>,
+    master_request_url: &str,
     master_content: &str,
     master_response_url: &str,
     master_response_headers: &HeaderMap,
@@ -346,6 +347,15 @@ pub(in crate::api::endpoints::hls_api) async fn resolve_stale_child_master_varia
         account_name,
     )
     .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err.to_string()))?;
+    // The joined variant URL need not select the provider that served the master; route the variant
+    // like the master request that returned it.
+    let route = app_state
+        .http_clients
+        .proxy_manager
+        .snapshot()
+        .route_for_account_url(input, account_name, master_request_url)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err.to_string()))?;
+    variant_source.route = crate::model::InputRoute::Pinned(std::sync::Arc::new(route));
     variant_source.headers.retain(|name, _| !name.eq_ignore_ascii_case("user-agent"));
     let (variant_headers, cookie_store) = super::group_start::variant_probe_headers(
         headers,

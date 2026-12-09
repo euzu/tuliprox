@@ -262,6 +262,13 @@ impl<E: EventSink, M: MetadataUpdateSink, P: PluginHost> PlaylistProcessingConte
 
 #[cfg(any(test, feature = "test-support"))]
 impl PlaylistProcessingContext<shared::model::NoopSink> {
+    /// Routes this context's requests through a proxy snapshot, as a real run does.
+    #[must_use]
+    pub fn with_http_clients(mut self, clients: Arc<tuliprox_core::model::HttpClients>) -> Self {
+        self.http_clients = Some(clients);
+        self
+    }
+
     /// Builds an isolated acquisition context for cross-crate EPG tests using real configuration.
     pub fn for_epg_test(config: Arc<AppConfig>, client: reqwest::Client) -> Self {
         Self {

@@ -260,13 +260,8 @@ async fn provider_stream_request(
         .proxy_route()
         .map(|route| std::sync::Arc::clone(&route.clients))
         .or_else(|| ctx.http_clients.proxy_manager.snapshot().route(selection.clone()).ok().map(|route| route.clients));
-    let selected_clients = if matches!(selection, crate::model::ProxySelection::Default)
-        && !stream_options.requires_public_destination()
-    {
-        None
-    } else {
-        Some(route_clients.ok_or_else(proxy_unavailable)?)
-    };
+    let selected_clients =
+        if stream_options.uses_route_clients() { Some(route_clients.ok_or_else(proxy_unavailable)?) } else { None };
     let response_result = if use_manual_redirects {
         let client_no_redirect = if stream_options.requires_public_destination() {
             selected_clients.as_ref().ok_or_else(proxy_unavailable)?.public_no_redirect.clone()

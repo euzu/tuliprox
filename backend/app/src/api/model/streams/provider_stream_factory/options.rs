@@ -225,6 +225,10 @@ impl ProviderStreamFactoryOptions {
 
     pub(super) fn proxy_route(&self) -> Option<&crate::model::ProxyRoute> { self.proxy_route.as_deref() }
 
+    /// Whether the request takes its client from a route instead of the caller's client. A planned
+    /// route always does, also for the global selection, whose client set a reload can replace.
+    pub(super) fn uses_route_clients(&self) -> bool { self.proxy_route.is_some() || self.requires_public_destination() }
+
     pub fn get_provider(&self) -> Option<&Arc<ConfigProvider>> { self.provider.as_ref() }
 
     #[inline]

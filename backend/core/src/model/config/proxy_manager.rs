@@ -313,18 +313,25 @@ impl ProxySnapshot {
     }
 
     /// Route for one account of `input`. An input that is not part of this snapshot is refused
-    /// instead of being treated as unassigned.
+    /// instead of being treated as unassigned. A synthetic input is not part of the sources by
+    /// design, so it takes the global route.
     pub fn route_for_account(
         &self,
         input: &crate::model::ConfigInput,
         account_name: Option<&str>,
     ) -> Result<ProxyRoute, TuliproxError> {
+        if input.origin.is_request() {
+            return self.route(ProxySelection::Default);
+        }
         self.ensure_known(input, account_name)?;
         self.route(self.resolve_account(input, account_name))
     }
 
     /// Route for the account that serves `input` with a request URL that may select a provider.
     pub fn route_for_url(&self, input: &crate::model::ConfigInput, url: &str) -> Result<ProxyRoute, TuliproxError> {
+        if input.origin.is_request() {
+            return self.route(ProxySelection::Default);
+        }
         self.ensure_known(input, None)?;
         self.route(self.resolve_for_url(input, url))
     }
@@ -336,6 +343,9 @@ impl ProxySnapshot {
         account_name: Option<&str>,
         request_url: &str,
     ) -> Result<ProxyRoute, TuliproxError> {
+        if input.origin.is_request() {
+            return self.route(ProxySelection::Default);
+        }
         self.ensure_known(input, account_name)?;
         self.route(self.resolve_account_for_url(input, account_name, request_url))
     }
@@ -760,5 +770,29 @@ mod tests {
         // A context without proxy configuration accepts every name.
         let direct_only = ProxyManager::direct_only(ProxyClientSet::direct().expect("client set"));
         assert!(direct_only.snapshot().route_for_account(&input("input_a", None), None).is_ok());
+    }
+
+    #[test]
+    fn synthetic_input_takes_the_global_route() {
+        let sources = sources(vec![input("input_a", None)], &[]);
+        let snapshot = snapshot_for(vec![vpn_at("8001", "input_a")], &sources);
+        let preview = ConfigInput {
+            name: Arc::from("m3u_req"),
+            url: "http://preview.example/playlist.m3u".to_string(),
+            origin: crate::model::InputOrigin::Request,
+            ..ConfigInput::default()
+        };
+
+        assert_eq!(
+            snapshot.route_for_account(&preview, None).expect("a request-built input has a route").selection,
+            ProxySelection::Default
+        );
+        assert_eq!(
+            snapshot.route_for_url(&preview, &preview.url).expect("a request-built input has a route").selection,
+            ProxySelection::Default
+        );
+        // A configured input removed by a reload is still refused.
+        let removed = ConfigInput { name: Arc::from("input_gone"), ..ConfigInput::default() };
+        assert!(snapshot.route_for_account(&removed, None).is_err());
     }
 }

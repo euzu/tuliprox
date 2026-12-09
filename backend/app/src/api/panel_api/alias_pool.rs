@@ -287,6 +287,26 @@ pub(crate) fn is_alias_pool_max_reached(app_state: &AppState, input: &ConfigInpu
     false
 }
 
+/// Index of the earliest expired alias that still has a route. `unroutable` holds accounts a
+/// reload removed, so a pool pass neither retries them nor stops on them.
+fn next_expired_alias(
+    accounts: &[AccountCredentials],
+    input_name: &Arc<str>,
+    effective_now: u64,
+    unroutable: &HashSet<Arc<str>>,
+) -> Option<usize> {
+    accounts
+        .iter()
+        .enumerate()
+        .filter(|(_, acct)| {
+            acct.name != *input_name
+                && !unroutable.contains(&acct.name)
+                && is_input_expired_at(acct.exp_date, effective_now)
+        })
+        .min_by_key(|(_, acct)| acct.exp_date.unwrap_or(i64::MAX))
+        .map(|(idx, _)| idx)
+}
+
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 pub(super) async fn ensure_alias_pool_min(
     app_state: &Arc<AppState>,
@@ -324,6 +344,8 @@ pub(super) async fn ensure_alias_pool_min(
     let mut provisioned = 0_u16;
     let max_pool = resolve_alias_pool_limits(app_state.as_ref(), &input.name, panel_cfg).ok().and_then(|(_, max)| max);
     let mut existing_names: HashSet<Arc<str>> = accounts.iter().map(|a| a.name.clone()).collect();
+    // Aliases a reload left without a route; retrying them would only repeat the same failure.
+    let mut unroutable: HashSet<Arc<str>> = HashSet::new();
     let max_attempts = usize::from(min_pool).saturating_add(10);
     for _ in 0..max_attempts {
         let current_valid = count_valid_alias_accounts_at(accounts, &input.name, effective_now);
@@ -336,12 +358,7 @@ pub(super) async fn ensure_alias_pool_min(
             }
         }
 
-        let expired_index = accounts
-            .iter()
-            .enumerate()
-            .filter(|(_, acct)| acct.name != input.name && is_input_expired_at(acct.exp_date, effective_now))
-            .min_by_key(|(_, acct)| acct.exp_date.unwrap_or(i64::MAX))
-            .map(|(idx, _)| idx);
+        let expired_index = next_expired_alias(accounts, &input.name, effective_now, &unroutable);
 
         if let Some(idx) = expired_index {
             let acct = accounts.get(idx).cloned();
@@ -351,10 +368,12 @@ pub(super) async fn ensure_alias_pool_min(
             if renew_enabled {
                 let Ok(acct_selection) = app_state.route_for_account(input, Some(acct.name.as_ref())) else {
                     warn!(
-                        "panel_api alias account {} has no proxy route; it is not renewed",
+                        "panel_api alias account {} has no proxy route; the pool continues with the next account",
                         sanitize_sensitive_info(&acct.name)
                     );
-                    break;
+                    // Keep the pass going: the other expired aliases may still have a route.
+                    unroutable.insert(Arc::clone(&acct.name));
+                    continue;
                 };
                 match panel_client_renew(
                     app_state.as_ref(),
@@ -605,5 +624,36 @@ pub(crate) async fn sync_panel_api_alias_pool_for_target(app_state: &Arc<AppStat
 
     if any_change && should_reload_sources_after_internal_write(app_state.as_ref()) {
         refresh_internal_sources(app_state);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{next_expired_alias, AccountCredentials};
+    use std::{collections::HashSet, sync::Arc};
+
+    fn account(name: &str, exp_date: i64) -> AccountCredentials {
+        AccountCredentials {
+            name: Arc::from(name),
+            username: format!("{name}-user"),
+            password: format!("{name}-pass"),
+            exp_date: Some(exp_date),
+        }
+    }
+
+    #[test]
+    fn an_unroutable_alias_does_not_stop_the_pool_pass() {
+        let accounts = vec![account("alias_a", 10), account("alias_b", 20)];
+        let input_name: Arc<str> = Arc::from("root");
+        let mut unroutable = HashSet::new();
+
+        assert_eq!(next_expired_alias(&accounts, &input_name, 1_000, &unroutable), Some(0));
+        unroutable.insert(Arc::from("alias_a"));
+
+        assert_eq!(
+            next_expired_alias(&accounts, &input_name, 1_000, &unroutable),
+            Some(1),
+            "the next expired alias is still selected"
+        );
     }
 }

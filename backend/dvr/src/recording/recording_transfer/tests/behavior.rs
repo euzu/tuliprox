@@ -21,6 +21,45 @@ use tempfile::TempDir;
 use tokio::sync::{Notify, RwLock};
 use tuliprox_core::model::RecordingConfig;
 
+#[test]
+fn a_transfer_keeps_the_proxy_definition_of_its_route_snapshot() {
+    use super::super::worker::{recording_proxy_route, transfer_config};
+    use std::collections::HashMap;
+    use tuliprox_core::model::{
+        ConfigInput, ProxyAssignments, ProxyClientSet, ProxyConfig, ProxySelection, ProxySnapshot, SourcesConfig,
+    };
+
+    let app_config = bare_app_config();
+    let input = ConfigInput {
+        name: Arc::from("input_a"),
+        url: "http://origin.example.test".to_string(),
+        ..ConfigInput::default()
+    };
+    app_config.sources.store(Arc::new(SourcesConfig { inputs: vec![Arc::new(input)], ..SourcesConfig::default() }));
+
+    let mut clients = HashMap::new();
+    for selection in [ProxySelection::Default, ProxySelection::Direct] {
+        clients.insert(selection, Arc::new(ProxyClientSet::direct().expect("client set")));
+    }
+    let mut generation = (*app_config.config.load_full()).clone();
+    generation.proxy = Some(ProxyConfig { url: "http://proxy-a.example".to_string(), username: None, password: None });
+    let snapshot = ProxySnapshot::new(ProxyAssignments::default(), clients).with_config(Arc::new(generation.clone()));
+
+    // A reload redefines the global proxy while the transfer runs.
+    let mut replaced = generation;
+    replaced.proxy = Some(ProxyConfig { url: "http://proxy-b.example".to_string(), username: None, password: None });
+    app_config.config.store(Arc::new(replaced));
+
+    let route = recording_proxy_route(&app_config, &snapshot, "input_a", None).expect("route");
+    assert_eq!(route.selection, ProxySelection::Default);
+    let config = transfer_config(&app_config, &snapshot);
+    assert_eq!(
+        config.proxy.as_ref().map(|proxy| proxy.url.as_str()),
+        Some("http://proxy-a.example"),
+        "the transfer keeps the proxy definition of its snapshot"
+    );
+}
+
 #[tokio::test]
 async fn vod_and_series_resume_at_the_saved_byte_offset() {
     for kind in [RecordingKind::Vod, RecordingKind::Series] {

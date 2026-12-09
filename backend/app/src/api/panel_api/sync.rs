@@ -657,6 +657,7 @@ pub(super) async fn sync_panel_api_for_input_on_boot(
                     &input.name,
                     active_username.as_str(),
                     active_password.as_str(),
+                    None,
                 )
                 .await;
                 if !ready {
@@ -1277,35 +1278,34 @@ pub(super) async fn sync_panel_api_for_input_on_boot(
 
     if optional.contains(PanelApiOptionalFlags::AccountInfo) {
         let creds = accounts.first().map(|acct| (acct.username.as_str(), acct.password.as_str()));
-        let route = account_info_route(&app_state.proxy_snapshot(), input, &accounts);
-        let Ok(route) = route else {
-            debug_if_enabled!(
+        // A missing route skips this request only; the patches queued so far are still written.
+        match account_info_route(&app_state.proxy_snapshot(), input, &accounts) {
+            Ok(route) => match panel_account_info(app_state.as_ref(), panel_cfg, &route, creds).await {
+                Ok(Some(credits)) => {
+                    let normalized = credits.trim().to_string();
+                    if !normalized.is_empty()
+                    /* && panel_cfg.credits.as_deref().map(str::trim) != Some(normalized.as_str()) */
+                    {
+                        sources_yml_patches.push(SourcesYmlPatch::UpdatePanelApiCredits {
+                            input_name: input.name.clone(),
+                            credits: normalized,
+                        });
+                        pending_sources_yml = true;
+                    }
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    debug_if_enabled!(
+                        "panel_api account_info failed for {}: {}",
+                        sanitize_sensitive_info(&input.name),
+                        sanitize_sensitive_info(&err.to_string())
+                    );
+                }
+            },
+            Err(_) => debug_if_enabled!(
                 "panel_api account_info skipped for {}: no proxy route",
                 sanitize_sensitive_info(&input.name)
-            );
-            return false;
-        };
-        match panel_account_info(app_state.as_ref(), panel_cfg, &route, creds).await {
-            Ok(Some(credits)) => {
-                let normalized = credits.trim().to_string();
-                if !normalized.is_empty()
-                /* && panel_cfg.credits.as_deref().map(str::trim) != Some(normalized.as_str()) */
-                {
-                    sources_yml_patches.push(SourcesYmlPatch::UpdatePanelApiCredits {
-                        input_name: input.name.clone(),
-                        credits: normalized,
-                    });
-                    pending_sources_yml = true;
-                }
-            }
-            Ok(None) => {}
-            Err(err) => {
-                debug_if_enabled!(
-                    "panel_api account_info failed for {}: {}",
-                    sanitize_sensitive_info(&input.name),
-                    sanitize_sensitive_info(&err.to_string())
-                );
-            }
+            ),
         }
     }
 

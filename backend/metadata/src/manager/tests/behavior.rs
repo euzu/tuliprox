@@ -921,4 +921,67 @@ fn probe_url_route_follows_the_account_the_url_carries() {
         InputWorker::account_of_url(&input, "http://cdn.example/live/1.ts").is_none(),
         "a URL that belongs to no account stays on the root route"
     );
+
+    // Several accounts can share one base URL and differ only in their credentials.
+    let shared = ConfigInput {
+        id: 1,
+        name: Arc::from("input_shared"),
+        url: "http://provider.net".to_string(),
+        username: Some("sub_1".to_string()),
+        password: Some("pw1".to_string()),
+        aliases: Some(vec![ConfigInputAlias {
+            id: 2,
+            name: Arc::from("alias_shared"),
+            url: "http://provider.net".to_string(),
+            username: Some("sub_2".to_string()),
+            password: Some("pw2".to_string()),
+            priority: 0,
+            max_connections: 1,
+            exp_date: None,
+            enabled: true,
+            stalker: None,
+        }]),
+        ..ConfigInput::default()
+    };
+    assert!(
+        InputWorker::account_of_url(&shared, "http://provider.net/movie/sub_1/pw1/1.ts").is_none(),
+        "a root URL keeps the root credentials"
+    );
+    assert!(
+        InputWorker::account_of_url(&shared, "http://provider.net/movie/sub_2/pw2/1.ts").is_none(),
+        "a URL that cannot be told apart from the root one stays on the root route"
+    );
+}
+
+#[test]
+fn an_enabled_alias_allocation_is_part_of_the_captured_input() {
+    use tuliprox_core::model::{ConfigInput, ConfigInputAlias};
+
+    let input = ConfigInput {
+        id: 1,
+        name: Arc::from("input_a"),
+        url: "http://root-a.example".to_string(),
+        aliases: Some(vec![ConfigInputAlias {
+            id: 2,
+            name: Arc::from("alias_b"),
+            url: "http://alias-b.example".to_string(),
+            username: None,
+            password: None,
+            priority: 0,
+            max_connections: 1,
+            exp_date: None,
+            enabled: true,
+            stalker: None,
+        }]),
+        ..ConfigInput::default()
+    };
+
+    assert_eq!(
+        InputWorker::allocation_alias(&input, Some("alias_b"))
+            .expect("the alias is part of the input")
+            .map(|alias| alias.name.as_ref()),
+        Some("alias_b")
+    );
+    assert!(InputWorker::allocation_alias(&input, Some("input_a")).expect("the root account is fine").is_none());
+    assert!(InputWorker::allocation_alias(&input, Some("goto")).is_err(), "a removed account is rejected");
 }

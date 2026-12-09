@@ -29,6 +29,7 @@ pub(super) fn create_config_input_for_m3u(url: &str) -> ConfigInput {
             flags: ConfigInputFlags::XtreamLiveStreamUsePrefix | ConfigInputFlags::ResolveBackground,
             ..ConfigInputOptions::defaults().clone()
         }),
+        origin: crate::model::InputOrigin::Request,
         ..Default::default()
     }
 }
@@ -46,6 +47,7 @@ pub(super) fn create_config_input_for_xtream(username: &str, password: &str, hos
             flags: ConfigInputFlags::XtreamLiveStreamUsePrefix | ConfigInputFlags::ResolveBackground,
             ..ConfigInputOptions::defaults().clone()
         }),
+        origin: crate::model::InputOrigin::Request,
         ..Default::default()
     }
 }

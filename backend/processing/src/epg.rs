@@ -115,7 +115,15 @@ async fn download_epg_file<E: EventSink + Clone + 'static, M: MetadataUpdateSink
         }
     }
 
-    let download_key = epg_download_key(epg_source, ctx, input, headers);
+    // The route of the account that serves this EPG URL, and the client it belongs to. It is part of
+    // the download key: two inputs can fetch the same url through different proxies.
+    let route = ctx
+        .http_clients
+        .as_ref()
+        .map(|clients| clients.proxy_manager.snapshot().route_for_url(input, &epg_source.url))
+        .transpose()?
+        .map(std::sync::Arc::new);
+    let download_key = epg_download_key(epg_source, ctx, input, headers, route.as_deref());
     let _download_lock = ctx.get_input_lock(&download_key).await;
 
     // This run's own download first, then a recent one of a parallel run.
@@ -136,13 +144,6 @@ async fn download_epg_file<E: EventSink + Clone + 'static, M: MetadataUpdateSink
     }
 
     debug!("Downloading epg for input '{}'", input.name);
-    // The route of the account that serves this EPG URL, and the client it belongs to.
-    let route = ctx
-        .http_clients
-        .as_ref()
-        .map(|clients| clients.proxy_manager.snapshot().route_for_url(input, &epg_source.url))
-        .transpose()?
-        .map(std::sync::Arc::new);
     let client = tuliprox_core::model::client_for_route(route.as_deref(), &ctx.client);
     let max_bytes = epg_download_limit(epg_source);
     let request = request::InputEpgFileRequest {
@@ -236,6 +237,7 @@ fn epg_download_key<E: EventSink + Clone + 'static, M: MetadataUpdateSink, P: Pl
     ctx: &PlaylistProcessingContext<E, M, P>,
     input: &ConfigInput,
     headers: Option<&reqwest::header::HeaderMap>,
+    route: Option<&tuliprox_core::model::ProxyRoute>,
 ) -> Arc<str> {
     let custom_headers = headers
         .map(|h| h.iter().map(|(k, v)| (k.as_str().to_string(), v.as_bytes().to_vec())).collect::<HashMap<_, _>>());
@@ -271,6 +273,9 @@ fn epg_download_key<E: EventSink + Clone + 'static, M: MetadataUpdateSink, P: Pl
     for url in &provider_urls {
         push_len_prefixed(&mut key_bytes, url.as_bytes());
     }
+    // The proxy definition decides the response as much as the url: a region-bound guide is not
+    // another input's guide fetched through another proxy.
+    push_len_prefixed(&mut key_bytes, route.map_or("none", |route| route.fingerprint.as_ref()).as_bytes());
     key_bytes.extend_from_slice(&u64::try_from(header_entries.len()).unwrap_or(u64::MAX).to_be_bytes());
     for (name, value) in header_entries {
         push_len_prefixed(&mut key_bytes, name.as_bytes());
@@ -903,6 +908,82 @@ mod tests {
         }
     }
 
+    fn epg_clients_for(
+        config: &tuliprox_core::model::Config,
+        sources: &tuliprox_core::model::SourcesConfig,
+    ) -> Arc<tuliprox_core::model::HttpClients> {
+        use tuliprox_core::model::{
+            proxy_fingerprints, HttpClients, ProxyAssignments, ProxyClientSet, ProxyManager, ProxySelection,
+            ProxySnapshot,
+        };
+        let assignments = ProxyAssignments::from_config(config, sources, true).expect("assignments");
+        let mut clients = HashMap::new();
+        for selection in [
+            ProxySelection::Default,
+            ProxySelection::Direct,
+            ProxySelection::Named("vpn-a".into()),
+            ProxySelection::Named("vpn-b".into()),
+        ] {
+            clients.insert(selection, Arc::new(ProxyClientSet::direct().expect("client set")));
+        }
+        let snapshot = ProxySnapshot::new(assignments, clients).with_fingerprints(proxy_fingerprints(config));
+        let direct = reqwest::Client::builder().no_proxy().build().expect("direct client");
+        Arc::new(HttpClients::new(
+            direct.clone(),
+            direct.clone(),
+            direct.clone(),
+            direct.clone(),
+            direct,
+            Arc::new(ProxyManager::new(snapshot)),
+        ))
+    }
+
+    fn named_proxy(name: &str, input_name: &str) -> tuliprox_core::model::NamedProxyConfig {
+        tuliprox_core::model::NamedProxyConfig {
+            name: name.into(),
+            direct: false,
+            proxy: Some(tuliprox_core::model::ProxyConfig {
+                url: format!("http://127.0.0.1:9{name}"),
+                username: None,
+                password: None,
+            }),
+            providers: Vec::new(),
+            inputs: vec![input_name.into()],
+            aliases: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn the_same_epg_url_through_two_proxies_has_two_download_keys() {
+        let dir = tempdir().expect("temp dir");
+        let input_a = xmltv_input("input-a", "https://example.com/guide.xml");
+        let input_b = xmltv_input("input-b", "https://example.com/guide.xml");
+        let sources = tuliprox_core::model::SourcesConfig {
+            inputs: vec![Arc::new(input_a.clone()), Arc::new(input_b.clone())],
+            ..tuliprox_core::model::SourcesConfig::default()
+        };
+        let config = tuliprox_core::model::Config {
+            proxies: vec![named_proxy("vpn-a", "input-a"), named_proxy("vpn-b", "input-b")],
+            ..tuliprox_core::model::Config::default()
+        };
+        let ctx = test_epg_context(dir.path()).with_http_clients(epg_clients_for(&config, &sources));
+
+        let source_a = input_a.epg.as_ref().expect("epg").sources.first().expect("source");
+        let source_b = input_b.epg.as_ref().expect("epg").sources.first().expect("source");
+        let snapshot = ctx.http_clients.as_ref().expect("clients").proxy_manager.snapshot();
+        let route_a = snapshot.route_for_url(&input_a, &source_a.url).expect("route a");
+        let route_b = snapshot.route_for_url(&input_b, &source_b.url).expect("route b");
+        assert_ne!(route_a.fingerprint, route_b.fingerprint);
+
+        let key_a = epg_download_key(source_a, &ctx, &input_a, None, Some(&route_a));
+        let key_b = epg_download_key(source_b, &ctx, &input_b, None, Some(&route_b));
+        assert_ne!(key_a, key_b, "a guide fetched through another proxy is another download");
+
+        // The same route still shares one download.
+        let again_a = epg_download_key(source_a, &ctx, &input_a, None, Some(&route_a));
+        assert_eq!(key_a, again_a);
+    }
+
     #[tokio::test]
     async fn same_epg_url_across_two_inputs_downloads_once_per_run() {
         let dir = tempdir().expect("temp dir");
@@ -1325,8 +1406,8 @@ mod tests {
         let plain_input = xmltv_input("plain-input", "http://cdn.example.com/guide.xml");
 
         let provider_key =
-            epg_download_key(&provider_input.epg.as_ref().unwrap().sources[0], &ctx, &provider_input, None);
-        let plain_key = epg_download_key(&plain_input.epg.as_ref().unwrap().sources[0], &ctx, &plain_input, None);
+            epg_download_key(&provider_input.epg.as_ref().unwrap().sources[0], &ctx, &provider_input, None, None);
+        let plain_key = epg_download_key(&plain_input.epg.as_ref().unwrap().sources[0], &ctx, &plain_input, None, None);
         assert_ne!(provider_key, plain_key);
 
         let moved = tuliprox_core::model::ConfigProvider::from(&shared::model::ConfigProviderDto {
@@ -1338,9 +1419,10 @@ mod tests {
         let mut reloaded_input = xmltv_input("provider-input", "provider://cdn/guide.xml");
         reloaded_input.provider_configs = Some(vec![Arc::new(moved)]);
         let reloaded_key =
-            epg_download_key(&reloaded_input.epg.as_ref().unwrap().sources[0], &ctx, &reloaded_input, None);
+            epg_download_key(&reloaded_input.epg.as_ref().unwrap().sources[0], &ctx, &reloaded_input, None, None);
         assert_ne!(provider_key, reloaded_key, "a reload that moves the provider is another download");
-        let same_key = epg_download_key(&provider_input.epg.as_ref().unwrap().sources[0], &ctx, &provider_input, None);
+        let same_key =
+            epg_download_key(&provider_input.epg.as_ref().unwrap().sources[0], &ctx, &provider_input, None, None);
         assert_eq!(provider_key, same_key, "an unchanged provider still shares");
     }
 
@@ -1472,7 +1554,7 @@ mod tests {
         assert_eq!(server.request_count(), 1);
 
         // Pin an already-looked-up artifact handle as a concurrent reader would before releasing the map lock.
-        let alpha_key = epg_download_key(&p_alpha.epg.as_ref().unwrap().sources[0], &run_a, &p_alpha, None);
+        let alpha_key = epg_download_key(&p_alpha.epg.as_ref().unwrap().sources[0], &run_a, &p_alpha, None, None);
         let pinned_reader_artifact = run_a.epg_downloads.lock().await.get(&alpha_key).cloned().expect("alpha artifact");
 
         // Run B1: beta -> Q (downloads body_b into path_q).

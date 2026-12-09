@@ -674,6 +674,7 @@ mod tests {
             plugin: None,
             plugin_options: Vec::new(),
             managed_channels: Vec::new(),
+            origin: crate::model::InputOrigin::Configured,
         };
         let conn = Arc::new(RwLock::new(ProviderConfigConnection::default()));
         let counter = Arc::new(AtomicUsize::new(0));

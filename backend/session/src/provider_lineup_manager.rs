@@ -1349,6 +1349,7 @@ mod tests {
             plugin: None,
             plugin_options: Vec::new(),
             managed_channels: Vec::new(),
+            origin: tuliprox_core::model::InputOrigin::Configured,
         }
     }
 

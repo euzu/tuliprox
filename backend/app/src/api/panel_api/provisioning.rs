@@ -1,7 +1,7 @@
 use super::{
-    build_panel_api_probe_targets, collect_accounts, compare_alias_exp_date_config, format_probe_target_actions,
-    is_alias_pool_max_reached, is_expiring_with_offset_at, panel_client_adult_content, panel_client_info,
-    panel_client_new, panel_client_renew, provisioning_method_to_reqwest, refresh_internal_sources,
+    build_panel_api_probe_targets, build_probe_targets_for_route, collect_accounts, compare_alias_exp_date_config,
+    format_probe_target_actions, is_alias_pool_max_reached, is_expiring_with_offset_at, panel_client_adult_content,
+    panel_client_info, panel_client_new, panel_client_renew, provisioning_method_to_reqwest, refresh_internal_sources,
     require_batch_alias_path, run_panel_api_provisioning_probe, should_reload_sources_after_internal_write,
     validate_panel_api_config, PanelApiOptionalFlags, PanelApiOptionalFlagsSet, PanelApiProbeTarget,
     PanelApiProvisionOutcome,
@@ -442,6 +442,7 @@ pub(super) async fn try_refresh_root_account_on_exhausted(
         input.name.as_ref(),
         active_username.as_str(),
         active_password.as_str(),
+        None,
     )
     .await
     {
@@ -588,6 +589,8 @@ pub(super) async fn try_create_new_account(
                 alias_name.as_ref(),
                 username.as_str(),
                 password.as_str(),
+                // The new account is not in the routing snapshot yet; the creation route serves it.
+                Some(&input_route),
             )
             .await
             {
@@ -869,6 +872,9 @@ pub(super) async fn apply_provisioning_cooldown(panel_cfg: &PanelApiConfig, acco
     tokio::time::sleep(Duration::from_secs(cooldown_secs)).await;
 }
 
+/// Waits until the panel serves the account. `resolved_route` carries the route an account was
+/// created with when it is not part of the routing snapshot yet; without it the route is looked up,
+/// so an account a reload removed still fails closed.
 pub(crate) async fn wait_for_panel_api_account_ready(
     app_state: &Arc<AppState>,
     input: &ConfigInput,
@@ -876,14 +882,23 @@ pub(crate) async fn wait_for_panel_api_account_ready(
     account_name: &str,
     username: &str,
     password: &str,
+    resolved_route: Option<&crate::model::ProxyRoute>,
 ) -> bool {
     let max_wait_secs = panel_cfg.provisioning.timeout_sec;
     let probe_interval_secs = panel_cfg.provisioning.probe_interval_sec.max(1);
     let probe_method = panel_cfg.provisioning.method;
 
-    let Ok(probe_targets) =
-        build_panel_api_probe_targets(input, Some(&app_state.proxy_snapshot()), Some(account_name), username, password)
-    else {
+    let probe_targets = match resolved_route {
+        Some(route) => build_probe_targets_for_route(input, Some(route), username, password),
+        None => build_panel_api_probe_targets(
+            input,
+            Some(&app_state.proxy_snapshot()),
+            Some(account_name),
+            username,
+            password,
+        ),
+    };
+    let Ok(probe_targets) = probe_targets else {
         debug_if_enabled!(
             "panel_api probe skipped for {} (input={}): the account has no proxy route",
             sanitize_sensitive_info(account_name),

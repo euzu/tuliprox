@@ -393,6 +393,7 @@ async fn wait_for_panel_api_account_ready_routes_via_alias_proxy() {
         "alias_panel",
         "alias-u",
         "alias-p",
+        None,
     )
     .await;
 
@@ -404,6 +405,105 @@ async fn wait_for_panel_api_account_ready_routes_via_alias_proxy() {
     global_task.abort();
     root_task.abort();
     alias_task.abort();
+}
+
+#[tokio::test]
+async fn a_new_account_is_probed_through_the_route_it_was_created_with() {
+    use crate::model::{Config, ProxyConfig, SourcesConfig};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind proxy");
+    let proxy_addr = listener.local_addr().expect("proxy addr");
+    let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&requests);
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else { break };
+            let recorded = Arc::clone(&recorded);
+            tokio::spawn(async move {
+                let mut raw = Vec::new();
+                while !raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let mut chunk = [0_u8; 512];
+                    match socket.read(&mut chunk).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => raw.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                if let Some(first) = String::from_utf8_lossy(&raw).lines().next() {
+                    recorded.lock().expect("lock").push(first.to_string());
+                }
+                let _ = socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").await;
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+
+    let input = ConfigInput {
+        id: 1,
+        name: Arc::from("input_panel"),
+        input_type: shared::model::InputType::Xtream,
+        url: "http://origin.example.test".to_string(),
+        enabled: true,
+        ..ConfigInput::default()
+    };
+    let cfg = Config {
+        proxy: Some(ProxyConfig { url: format!("http://{proxy_addr}"), username: None, password: None }),
+        ..Config::default()
+    };
+    let app_state = crate::api::model::create_test_app_state(cfg);
+    app_state
+        .app_config
+        .sources
+        .store(Arc::new(SourcesConfig { inputs: vec![Arc::new(input.clone())], ..SourcesConfig::default() }));
+    crate::api::model::reload_http_clients(&app_state.http_clients, &app_state.app_config)
+        .expect("reload http clients");
+
+    let panel_cfg = crate::model::PanelApiConfig::from(&shared::model::PanelApiConfigDto {
+        enabled: true,
+        url: "http://panel.example.test".to_string(),
+        provisioning: shared::model::PanelApiProvisioningDto {
+            timeout_sec: 1,
+            probe_interval_sec: 1,
+            cooldown_sec: 0,
+            method: shared::model::PanelApiProvisioningMethod::Get,
+            offset: None,
+        },
+        ..Default::default()
+    });
+
+    // The account exists on the panel but not in the routing snapshot yet.
+    let route = app_state.route_for_account(&input, None).expect("creation route");
+    let ready = super::super::wait_for_panel_api_account_ready(
+        &app_state,
+        &input,
+        &panel_cfg,
+        "new-alias",
+        "new-user",
+        "new-pass",
+        Some(&route),
+    )
+    .await;
+    assert!(ready, "the account is probed through the route it was created with");
+    let probed = requests.lock().expect("lock").len();
+    assert_eq!(probed, 4);
+
+    let ready = super::super::wait_for_panel_api_account_ready(
+        &app_state,
+        &input,
+        &panel_cfg,
+        "new-alias",
+        "new-user",
+        "new-pass",
+        None,
+    )
+    .await;
+    assert!(!ready, "an account without a route in the snapshot still fails closed");
+    assert_eq!(requests.lock().expect("lock").len(), probed);
+
+    server.abort();
 }
 
 #[test]
@@ -459,4 +559,69 @@ fn account_info_uses_the_route_of_the_first_credentialed_account() {
         ProxySelection::Named(Arc::from("vpn"))
     );
     assert_eq!(account_info_route(&snapshot, &input, &[]).expect("route").selection, ProxySelection::Default);
+}
+
+#[tokio::test]
+async fn account_info_without_a_route_keeps_pending_alias_writes() {
+    use crate::model::{Config, ConfigInput, PanelApiConfig, SourcesConfig};
+    use shared::model::{
+        ConfigInputDto, PanelApiAliasPoolDto, PanelApiConfigDto, PanelApiQueryParamDto, PanelApiQueryParametersDto,
+        SourcesConfigDto,
+    };
+
+    fn params(action: &str) -> Vec<PanelApiQueryParamDto> {
+        vec![
+            PanelApiQueryParamDto { key: Arc::from("api_key"), value: Arc::from("auto") },
+            PanelApiQueryParamDto { key: Arc::from("username"), value: Arc::from("auto") },
+            PanelApiQueryParamDto { key: Arc::from("password"), value: Arc::from("auto") },
+            PanelApiQueryParamDto { key: Arc::from("action"), value: Arc::from(action) },
+        ]
+    }
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let sources_path = dir.path().join("source.yml");
+    let doc = SourcesConfigDto {
+        inputs: vec![ConfigInputDto {
+            name: Arc::from("cdn-dev"),
+            input_type: shared::model::InputType::Xtream,
+            url: "http://origin.example.test".to_string(),
+            aliases: Some(vec![source_alias("expired-alias", Some(1))]),
+            ..ConfigInputDto::default()
+        }],
+        ..SourcesConfigDto::default()
+    };
+    std::fs::write(&sources_path, serde_saphyr::to_string(&doc).expect("yaml")).expect("write source.yml");
+
+    let mut input = ConfigInput::from(&doc.inputs[0]);
+    input.panel_api = Some(PanelApiConfig::from(&PanelApiConfigDto {
+        enabled: true,
+        url: "http://127.0.0.1:9".to_string(),
+        api_key: Some(Arc::from("panel-key")),
+        query_parameter: PanelApiQueryParametersDto {
+            client_info: params("client_info"),
+            account_info: params("account_info"),
+            ..Default::default()
+        },
+        alias_pool: Some(PanelApiAliasPoolDto { size: None, remove_expired: true }),
+        ..Default::default()
+    }));
+    let input = Arc::new(input);
+
+    let config =
+        Config { backup_dir: Some(dir.path().join("backup").to_string_lossy().into_owned()), ..Config::default() };
+    let app_state = crate::api::model::create_test_app_state(config);
+    // The routing snapshot is built from sources the alias is not part of, as right after a reload.
+    let mut routed_input = (*input).clone();
+    routed_input.aliases = None;
+    app_state
+        .app_config
+        .sources
+        .store(Arc::new(SourcesConfig { inputs: vec![Arc::new(routed_input)], ..SourcesConfig::default() }));
+    crate::api::model::reload_http_clients(&app_state.http_clients, &app_state.app_config).expect("reload clients");
+
+    let changed = crate::api::panel_api::sync_panel_api_for_input_on_boot(&app_state, &input, &sources_path).await;
+
+    assert!(changed, "the queued alias patch is written although account_info has no route");
+    let written = std::fs::read_to_string(&sources_path).expect("read source.yml");
+    assert!(!written.contains("expired-alias"), "the expired alias is removed: {written}");
 }

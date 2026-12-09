@@ -1116,6 +1116,7 @@ pub(in crate::api) async fn handle_hls_stream_request(
                 app_state,
                 effective_input,
                 selected_provider_name.as_deref(),
+                &request_url,
                 content,
                 response_url,
                 response_headers,

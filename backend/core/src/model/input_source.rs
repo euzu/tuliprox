@@ -189,3 +189,42 @@ impl InputSource {
         Ok(source)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::InputSource;
+    use crate::model::{
+        proxy_fingerprints, Config, ConfigInput, ProxyAssignments, ProxyClientSet, ProxySelection, ProxySnapshot,
+        SourcesConfig,
+    };
+    use std::{collections::HashMap, sync::Arc};
+
+    fn snapshot_with_input(input_name: &str) -> ProxySnapshot {
+        let sources = SourcesConfig {
+            inputs: vec![Arc::new(ConfigInput { name: input_name.into(), ..ConfigInput::default() })],
+            ..SourcesConfig::default()
+        };
+        let config = Config::default();
+        let assignments = ProxyAssignments::from_config(&config, &sources, true).expect("assignments");
+        let mut clients = HashMap::new();
+        for selection in [ProxySelection::Default, ProxySelection::Direct] {
+            clients.insert(selection, Arc::new(ProxyClientSet::direct().expect("client set")));
+        }
+        ProxySnapshot::new(assignments, clients).with_fingerprints(proxy_fingerprints(&config))
+    }
+
+    #[test]
+    fn preview_input_gets_a_source_with_the_global_route() {
+        let snapshot = snapshot_with_input("input_a");
+        let preview = ConfigInput {
+            name: "m3u_req".into(),
+            url: "http://preview.example/playlist.m3u".to_string(),
+            origin: crate::model::InputOrigin::Request,
+            ..ConfigInput::default()
+        };
+
+        let source = InputSource::for_input_in(&preview, Some(&snapshot)).expect("a preview has a route");
+        assert_eq!(source.proxy_selection(), &ProxySelection::Default);
+        assert!(source.proxy_route().is_some());
+    }
+}

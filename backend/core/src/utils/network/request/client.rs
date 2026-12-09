@@ -51,14 +51,24 @@ pub fn create_client_with_redirect_for_selection(
     redirect_policy: Policy,
 ) -> Result<reqwest::ClientBuilder, TuliproxError> {
     let config = cfg.config.load();
+    create_client_with_redirect_for_selection_in(&config, selection, redirect_policy)
+}
+
+/// Builds a client builder for `selection` from one configuration, for work that keeps the proxy
+/// definitions it was routed with rather than following later reloads.
+pub fn create_client_with_redirect_for_selection_in(
+    config: &Config,
+    selection: &ProxySelection,
+    redirect_policy: Policy,
+) -> Result<reqwest::ClientBuilder, TuliproxError> {
     match selection {
-        ProxySelection::Default => Ok(configured_client(&config, config.proxy.as_ref(), redirect_policy)),
-        ProxySelection::Direct => Ok(base_client_builder(&config, redirect_policy).no_proxy()),
+        ProxySelection::Default => Ok(configured_client(config, config.proxy.as_ref(), redirect_policy)),
+        ProxySelection::Direct => Ok(base_client_builder(config, redirect_policy).no_proxy()),
         ProxySelection::Named(name) => {
             let proxy = config
                 .find_proxy(name)
                 .ok_or_else(|| TuliproxError::ConfigProxy(format!("Configured proxy '{name}' does not exist")))?;
-            try_configured_client(&config, Some(proxy), redirect_policy)
+            try_configured_client(config, Some(proxy), redirect_policy)
         }
     }
 }
