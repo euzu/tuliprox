@@ -156,9 +156,13 @@ impl LiveHlsOriginEntry {
     }
 
     /// Binds an outgoing proxy selection to this origin entry snapshot.
+    ///
+    /// A selection replaces a route pinned earlier: the entry carries the selection, never the
+    /// client set of a proxy definition it no longer names.
     #[must_use]
     pub fn with_proxy_selection(mut self, selection: ProxySelection) -> Self {
         self.proxy_selection = selection;
+        self.proxy_route = None;
         self
     }
 

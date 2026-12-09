@@ -538,6 +538,24 @@ fn an_origin_entry_carries_its_pinned_route_into_the_requests_it_starts() {
 }
 
 #[test]
+fn a_selection_replaces_the_pinned_route_of_an_origin_entry() {
+    let route = std::sync::Arc::new(tuliprox_core::model::ProxyRoute {
+        selection: tuliprox_core::model::ProxySelection::Named(Arc::from("vpn")),
+        clients: std::sync::Arc::new(tuliprox_core::model::ProxyClientSet::direct().expect("client set")),
+        fingerprint: Arc::from("vpn-fingerprint"),
+        config: None,
+    });
+    let entry = LiveHlsOriginEntry::parse("https://origin.example/live/1.m3u8")
+        .expect("entry")
+        .with_proxy_route(route)
+        .with_proxy_selection(tuliprox_core::model::ProxySelection::Direct);
+
+    let source = entry.to_input_source();
+    assert!(source.proxy_route().is_none(), "a later selection replaces the earlier pin");
+    assert_eq!(source.proxy_selection(), &tuliprox_core::model::ProxySelection::Direct);
+}
+
+#[test]
 fn request_failed_status_is_extracted_from_global_provider_policy_error() {
     assert_eq!(
         tuliprox_core::utils::request::request_failed_status(

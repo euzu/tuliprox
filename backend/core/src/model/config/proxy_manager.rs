@@ -19,6 +19,9 @@ pub struct ProxyAssignments {
     /// Input and alias names. An alias inherits the input assignment when it has none.
     members: HashMap<Arc<str>, ProxySelection>,
     providers: HashMap<Arc<str>, ProxySelection>,
+    /// Root accounts of batch inputs. A promoted alias serves that account only, so its selection
+    /// never becomes the fallback of the aliases that stay.
+    promoted: HashMap<Arc<str>, ProxySelection>,
     /// Input and alias names these assignments were built for. `None` for a context without
     /// proxy configuration, where every name is accepted.
     known: Option<HashSet<Arc<str>>>,
@@ -94,14 +97,19 @@ impl ProxyAssignments {
         }
 
         let mut members = HashMap::with_capacity(input_names.len() + alias_names.len());
+        let mut promoted = HashMap::new();
         for input in &sources.inputs {
             let inherited = input_assignments.get(&input.name).cloned();
+            if let Some(selection) = inherited.as_ref() {
+                members.insert(Arc::clone(&input.name), selection.clone());
+            }
             // A promoted batch alias is the root account now, so its assignment takes the level
-            // the alias had over the assignment of the input.
-            let promoted =
-                input.batch_promoted_alias.as_ref().and_then(|name| alias_assignments.get(name.as_ref())).cloned();
-            if let Some(selection) = promoted.or_else(|| inherited.clone()) {
-                members.insert(Arc::clone(&input.name), selection);
+            // the alias had over the assignment of the input. It serves that account only.
+            if let Some(promoted_name) = input.batch_promoted_alias.as_ref() {
+                if let Some(selection) = alias_assignments.get(promoted_name.as_ref()) {
+                    members.insert(Arc::clone(promoted_name), selection.clone());
+                    promoted.insert(Arc::clone(&input.name), selection.clone());
+                }
             }
             for alias in input.aliases.iter().flatten() {
                 if let Some(selection) = alias_assignments.get(&alias.name).or(inherited.as_ref()) {
@@ -120,7 +128,7 @@ impl ProxyAssignments {
             })
             .collect();
 
-        Ok(Self { members, providers: provider_assignments, known: Some(known) })
+        Ok(Self { members, providers: provider_assignments, promoted, known: Some(known) })
     }
 
     /// Whether `name` is an input or alias of the sources these assignments were built for.
@@ -133,6 +141,14 @@ impl ProxyAssignments {
     /// Most specific level that is set wins: alias, input, provider, then the global `proxy:`.
     #[must_use]
     pub fn resolve(&self, input_name: &str, alias_name: Option<&str>, provider_name: Option<&str>) -> ProxySelection {
+        // A promoted alias serves the root account of its batch, so its selection applies there
+        // and nowhere else. A caller that names the root with the input's own name means the
+        // input row, not an alias of it.
+        if alias_name.is_none_or(|name| name == input_name) {
+            if let Some(selection) = self.promoted.get(input_name) {
+                return selection.clone();
+            }
+        }
         if let Some(alias) = alias_name {
             if let Some(selection) = self.members.get(alias) {
                 return selection.clone();
@@ -150,7 +166,7 @@ impl ProxyAssignments {
     }
 
     #[must_use]
-    pub fn is_empty(&self) -> bool { self.members.is_empty() && self.providers.is_empty() }
+    pub fn is_empty(&self) -> bool { self.members.is_empty() && self.providers.is_empty() && self.promoted.is_empty() }
 }
 
 fn validate_assignment(
@@ -733,6 +749,8 @@ mod tests {
 
     #[test]
     fn a_promoted_batch_alias_keeps_its_proxy_assignment() {
+        // The promoted alias takes its own route at the root account only; the aliases that stay
+        // keep the input assignment and the provider fallback.
         let alias = |id, name: &str, username: &str| shared::model::ConfigInputAliasDto {
             id,
             name: Arc::from(name),
@@ -765,6 +783,16 @@ mod tests {
             assignments.resolve("pool", None, None),
             ProxySelection::Named(Arc::from("vpn")),
             "the promoted account still takes the route its alias was assigned"
+        );
+        assert_eq!(
+            assignments.resolve("pool", Some("pool"), None),
+            ProxySelection::Named(Arc::from("vpn")),
+            "the root account keeps the route when a caller names it"
+        );
+        assert_eq!(
+            assignments.resolve("pool", Some("b"), None),
+            ProxySelection::Default,
+            "a sibling alias does not inherit the route of the promoted account"
         );
     }
 
