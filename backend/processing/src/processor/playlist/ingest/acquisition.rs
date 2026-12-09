@@ -141,19 +141,12 @@ async fn playlist_download_from_input<E: EventSink, P: PluginHost>(
         Vec::new()
     };
 
-    let proxy_selection = tuliprox_core::model::HttpClients::selection_for_input(http_clients, input);
-    let selected_client =
-        match tuliprox_core::model::HttpClients::resolve_default_client(http_clients, client, &proxy_selection) {
-            Ok(resolved) => resolved,
-            Err(err) => {
-                return PlaylistDownloadResult::from(PlaylistFetch::failed(err)).with_pending_status(pending_status);
-            }
-        };
-
     let request = PlaylistFetchRequest {
         app_config,
         config: &app_config.config.load(),
-        client: &selected_client,
+        // The default route's client. Each provider selects the client of the account it asks, so an
+        // account without an assignment must not inherit the input's route.
+        client,
         http_clients,
         input,
         xtream_clusters: Some(xtream_clusters_to_download.as_slice()),
@@ -1450,5 +1443,141 @@ mod tests {
         assert!(result.storage_error.is_some(), "unreadable stored database must be reported as storage_error");
 
         server.abort();
+    }
+
+    /// Counts the requests it answers with a one-channel playlist.
+    async fn counting_playlist_server() -> (std::net::SocketAddr, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::Ordering;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&requests);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else { return };
+                let counter = Arc::clone(&counter);
+                tokio::spawn(async move {
+                    let mut buf = [0_u8; 2048];
+                    let _ = socket.read(&mut buf).await;
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    let body = "#EXTM3U\n#EXTINF:-1,Channel\nhttp://stream.test/1.ts\n";
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: audio/x-mpegurl\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        (addr, requests)
+    }
+
+    #[tokio::test]
+    async fn an_unassigned_alias_with_a_literal_url_uses_the_default_route_not_the_input_route() {
+        use std::{collections::HashMap, sync::atomic::Ordering};
+        use tuliprox_core::model::{
+            Config, ConfigInputAlias, ConfigProvider, HttpClients, NamedProxyConfig, ProxyAssignments, ProxyClientSet,
+            ProxyConfig, ProxyManager, ProxySelection, ProxySnapshot, SourcesConfig,
+        };
+
+        let (origin, origin_requests) = counting_playlist_server().await;
+        let (proxy, proxy_requests) = counting_playlist_server().await;
+        let temp = tempfile::tempdir().unwrap();
+        let app_config = test_app_config(temp.path());
+
+        let provider = Arc::new(ConfigProvider::from(&shared::model::ConfigProviderDto {
+            name: Arc::from("tivione"),
+            urls: vec![Arc::from("http://provider.invalid")],
+            provider_url_selection_policy: shared::model::ProviderUrlSelectionPolicy::default(),
+            dns: None,
+        }));
+        // The root account is disabled; the alias has a literal url and no assignment of its own.
+        let input = ConfigInput {
+            id: 1,
+            name: Arc::from("input_a"),
+            input_type: InputType::M3u,
+            url: "provider://tivione/playlist.m3u".to_string(),
+            enabled: true,
+            account_disabled: true,
+            provider_configs: Some(vec![Arc::clone(&provider)]),
+            aliases: Some(vec![ConfigInputAlias {
+                id: 2,
+                name: Arc::from("alias_a"),
+                url: format!("http://{origin}/playlist.m3u"),
+                username: None,
+                password: None,
+                priority: 0,
+                max_connections: 1,
+                exp_date: None,
+                enabled: true,
+                stalker: None,
+            }]),
+            ..ConfigInput::default()
+        };
+        let named = NamedProxyConfig {
+            name: Arc::from("via_proxy"),
+            direct: false,
+            proxy: Some(ProxyConfig { url: format!("http://{proxy}"), username: None, password: None }),
+            providers: vec![Arc::from("tivione")],
+            inputs: Vec::new(),
+            aliases: Vec::new(),
+        };
+        let sources = SourcesConfig {
+            inputs: vec![Arc::new(input.clone())],
+            provider: vec![provider],
+            ..SourcesConfig::default()
+        };
+        let assignments =
+            ProxyAssignments::from_config(&Config { proxies: vec![named], ..Config::default() }, &sources, true)
+                .unwrap();
+        let routed_set = {
+            let client = reqwest::Client::builder()
+                .proxy(reqwest::Proxy::all(format!("http://{proxy}")).unwrap())
+                .build()
+                .unwrap();
+            ProxyClientSet {
+                default: client.clone(),
+                no_redirect: client.clone(),
+                public_no_redirect: client.clone(),
+                resource_public_no_redirect: client,
+            }
+        };
+        let direct = || ProxyClientSet::direct().unwrap();
+        let mut sets = HashMap::new();
+        sets.insert(ProxySelection::Default, Arc::new(direct()));
+        sets.insert(ProxySelection::Direct, Arc::new(direct()));
+        sets.insert(ProxySelection::Named(Arc::from("via_proxy")), Arc::new(routed_set));
+        let manager = Arc::new(ProxyManager::new(ProxySnapshot::new(assignments, sets)));
+        let default_client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let http_clients = Arc::new(HttpClients::new(
+            default_client.clone(),
+            default_client.clone(),
+            default_client.clone(),
+            default_client.clone(),
+            default_client.clone(),
+            manager,
+        ));
+
+        let result = playlist_download_from_input(
+            &default_client,
+            Some(&http_clients),
+            &app_config,
+            &shared::model::NoopSink,
+            &NoPlugins,
+            PlaylistUpdateExecutionRef {
+                run_id: &shared::model::PlaylistUpdateRunId::from("test"),
+                execution_order: 1.into(),
+            },
+            &input,
+            StalkerRefreshMode::Complete,
+            InputAcquisition::Provider(InputRefreshPolicy::NORMAL),
+        )
+        .await;
+
+        assert!(result.download_err.is_empty(), "download failed: {:?}", result.download_err);
+        assert_eq!(proxy_requests.load(Ordering::SeqCst), 0, "the alias must not use the input's proxy");
+        assert_eq!(origin_requests.load(Ordering::SeqCst), 1);
     }
 }

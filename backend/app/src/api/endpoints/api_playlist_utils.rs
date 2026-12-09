@@ -330,8 +330,8 @@ pub(in crate::api::endpoints) async fn get_playlist_for_input(
         } else if input.input_type.is_stalker() {
             // TODO refactor
             let stalker_cluster = stalker_cluster(cluster);
-            let selected_clients = match app_state.http_clients.for_selection(&app_state.proxy_selection_for(input)) {
-                Ok(clients) => clients,
+            let route = match app_state.http_clients.proxy_manager.snapshot().route_for_account(input, None) {
+                Ok(route) => route,
                 Err(err) => {
                     return (axum::http::StatusCode::BAD_GATEWAY, axum::Json(json!({"error": err.to_string()})))
                         .into_response();
@@ -339,8 +339,8 @@ pub(in crate::api::endpoints) async fn get_playlist_for_input(
             };
             let fetch = download_stalker_playlist(
                 &app_state.app_config,
-                &selected_clients.default,
-                Some(&app_state.http_clients.proxy_manager),
+                route.client(),
+                &route.fingerprint,
                 input,
                 Some(&[stalker_cluster]),
                 crate::processing::processor::StalkerRefreshMode::ServerSlice,
@@ -425,12 +425,22 @@ pub(in crate::api::endpoints) async fn get_playlist_for_custom_provider(
                 }
                 InputPersistence::Stalker => {
                     let stalker_cluster = stalker_cluster(cluster);
+                    let route = match app_state.http_clients.proxy_manager.snapshot().route_for_account(input, None) {
+                        Ok(route) => route,
+                        Err(err) => {
+                            return (
+                                axum::http::StatusCode::BAD_GATEWAY,
+                                axum::Json(json!({"error": err.to_string()})),
+                            )
+                                .into_response();
+                        }
+                    };
                     // A live preview materializes the requested active cluster; provider-side
                     // persistence remains an implementation detail of the named fetch result.
                     let fetch = download_stalker_playlist(
                         &app_state.app_config,
-                        client,
-                        Some(&app_state.http_clients.proxy_manager),
+                        route.client(),
+                        &route.fingerprint,
                         input,
                         Some(&[stalker_cluster]),
                         crate::processing::processor::StalkerRefreshMode::ServerSlice,

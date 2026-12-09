@@ -171,6 +171,23 @@ impl PlaylistFetchRequest<'_> {
         self.http_clients.map(|clients| clients.proxy_manager.as_ref())
     }
 
+    /// Client and proxy identity of the account this input stands for, both from one snapshot.
+    ///
+    /// The identity names the proxy definition behind the client, so a cache keyed by it never
+    /// pairs a client with a definition from another reload.
+    pub fn routed_client_for_input(&self) -> Result<(Cow<'_, reqwest::Client>, Arc<str>), TuliproxError> {
+        let Some(clients) = self.http_clients else {
+            return Ok((Cow::Borrowed(self.client), Arc::from("default")));
+        };
+        let route = clients.proxy_manager.snapshot().route_for_account(self.input, None)?;
+        let client = if matches!(route.selection, ProxySelection::Default) {
+            Cow::Borrowed(self.client)
+        } else {
+            Cow::Owned(route.client().clone())
+        };
+        Ok((client, route.fingerprint))
+    }
+
     /// Selects the client for the account this input stands for.
     pub fn client_for_input(&self) -> Result<Cow<'_, reqwest::Client>, TuliproxError> {
         let selection = HttpClients::selection_for_input(self.http_clients, self.input);

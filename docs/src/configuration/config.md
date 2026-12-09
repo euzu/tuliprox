@@ -1450,7 +1450,7 @@ proxies:
 
 | Parameter   | Type         | Required    | Default | Description                                                                                                                   |
 | :---------- | :----------- | :---------: | :------ | :---------------------------------------------------------------------------------------------------------------------------- |
-| `name`      | String       | Yes         |         | Unique proxy identifier. Cannot be empty or `default` (case-insensitive).                                                     |
+| `name`      | String       | Yes         |         | Unique, case-sensitive identifier. Cannot be empty or `default` (any case).                                                   |
 | `direct`    | Bool         | No          | `false` | When `true`, connects directly and ignores global `proxy:` and environment proxy variables.                                   |
 | `url`       | String       | Conditional |         | Proxy URL (`http://`, `https://`, `socks5://`, `socks5h://`). Required unless `direct: true`; forbidden when `direct: true`.  |
 | `username`  | String       | No          |         | Optional proxy username. When set, `password` must also be non-empty. Ignored when `direct: true`.                            |
@@ -1462,8 +1462,9 @@ proxies:
 #### Precedence and Routing
 
 * **Precedence:** The most specific assignment wins: `alias > input > provider > global proxy:`.
-* **Alias inheritance:** An alias without its own assignment in `proxies:` inherits the assignment of its parent input
-  (or its provider, if the input has none).
+* **Alias inheritance:** An alias without its own assignment in `proxies:` inherits the assignment of its parent input.
+  If the input has none, the alias uses the assignment of the provider that its own URL (`provider://name`) resolves
+  to, which can differ from the input's provider. Without any assignment it uses the global route.
 * **Active account routing:** Requests always use the proxy resolved for the account that actually serves the request,
   including after connection allocation or failover to another alias at stream time.
 * **Redirects and Stalker streams:** Redirect hops (including cross-host redirects) and Stalker portal calls and
@@ -1472,7 +1473,8 @@ proxies:
 
 #### Validation Rules
 
-* Proxy `name` values must be non-empty and unique; `default` (case-insensitive) is reserved.
+* Proxy `name` values must be non-empty and unique (names are compared case-sensitively, so `VPN` and `vpn` are
+  different); `default` is reserved in any letter case.
 * `url` is required unless `direct: true`, and must not be set when `direct: true`.
 * `username` and `password` must either both be set to non-empty values or both be omitted.
 * Each provider, input, or alias name can appear in at most one entry of `proxies:`.

@@ -1073,12 +1073,9 @@ async fn config_batch_content(
     if let Some(config_input) = app_state.app_config.get_input_by_id(input_id) {
         // The url is changed at this point, we need the raw url for the batch file
         if let Some(batch_url) = config_input.t_batch_url.as_ref() {
-            let input_source = InputSource::for_request_url(
-                &config_input,
-                batch_url.to_owned(),
-                Some(&app_state.http_clients.proxy_manager),
-            );
-            let Ok(selected_clients) = app_state.http_clients.for_selection(&input_source.proxy_selection) else {
+            let snapshot = app_state.http_clients.proxy_manager.snapshot();
+            let input_source = InputSource::for_request_url_in(&config_input, batch_url.to_owned(), Some(&snapshot));
+            let Ok(selected_clients) = snapshot.clients(&input_source.proxy_selection) else {
                 return internal_server_error!();
             };
             return match download_text_content(
@@ -1134,11 +1131,11 @@ async fn get_xtream_login_info(
             return (StatusCode::BAD_REQUEST, axum::Json(json!({"error": err.to_string()}))).into_response();
         }
     };
+    let snapshot = app_state.http_clients.proxy_manager.snapshot();
     if let Some(provider) = input_source.provider.as_ref() {
-        input_source.proxy_selection =
-            app_state.http_clients.proxy_manager.resolve("", None, Some(provider.name.as_ref()));
+        input_source.proxy_selection = snapshot.resolve("", None, Some(provider.name.as_ref()));
     }
-    let Ok(selected_clients) = app_state.http_clients.for_selection(&input_source.proxy_selection) else {
+    let Ok(selected_clients) = snapshot.clients(&input_source.proxy_selection) else {
         return internal_server_error!();
     };
     match xtream_login(

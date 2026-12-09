@@ -711,6 +711,7 @@ where
                         &clients,
                         Duration::from_millis(timeout.effective_ms),
                         None,
+                        work.as_ref().map(|work| work.generation()),
                     )
                     .await
                     {
@@ -815,7 +816,7 @@ async fn fetch_hls_origin_resource_response_with_cookie_store(
     clients: &HlsOriginResourceClients,
     cookie_store: Option<&tuliprox_core::utils::ProviderSessionCookieStore>,
 ) -> Result<reqwest::Response, HlsOriginResourceFetchError> {
-    fetch_hls_origin_resource_response_with_timeout(target, clients, Duration::from_secs(10), cookie_store)
+    fetch_hls_origin_resource_response_with_timeout(target, clients, Duration::from_secs(10), cookie_store, None)
         .await
         .map(|(response, _)| response)
 }
@@ -825,6 +826,7 @@ async fn fetch_hls_origin_resource_response_with_timeout(
     clients: &HlsOriginResourceClients,
     timeout: Duration,
     cookie_store: Option<&tuliprox_core::utils::ProviderSessionCookieStore>,
+    expected_generation: Option<u64>,
 ) -> Result<(reqwest::Response, HlsOriginResourceBodyDeadline), HlsOriginResourceFetchError> {
     let mut url = Url::parse(&target.origin_url).map_err(|_| HlsOriginResourceFetchError::InvalidOriginUrl)?;
     let mut headers = target.headers.clone();
@@ -834,6 +836,13 @@ async fn fetch_hls_origin_resource_response_with_timeout(
     let refreshed_clients = match &clients.session {
         Some(session_handle) => {
             let session = session_handle.read().await;
+            // The target keeps the url and headers of the account it was captured for; after a
+            // handoff the new account's clients must not carry it.
+            if expected_generation.is_some_and(|generation| generation != session.activity.origin_work_generation) {
+                return Err(HlsOriginResourceFetchError::ProviderUnavailable(
+                    HlsBoundAccountAcquireErrorKind::StoreRace,
+                ));
+            }
             match session.origin_account_runtime.as_ref().and_then(|runtime| runtime.origin_clients(&session)) {
                 Some(Ok(resolved)) => Some(resolved),
                 Some(Err(kind)) => return Err(HlsOriginResourceFetchError::ProviderUnavailable(kind)),
@@ -2171,11 +2180,46 @@ mod tests {
                 &fetch_clients(manual),
                 Duration::from_millis(450),
                 None,
+                None,
             )
             .await;
             assert!(matches!(result, Err(HlsOriginResourceFetchError::Timeout)), "manual={manual}: {result:?}");
             server.abort();
         }
+    }
+
+    #[tokio::test]
+    async fn a_target_captured_before_a_handoff_sends_no_request() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let session = Arc::new(tokio::sync::RwLock::new(crate::HlsSession::new(
+            crate::HlsSessionKey::new(1, "handoff"),
+            b"secret",
+            0,
+        )));
+        let captured = session.read().await.activity.origin_work_generation;
+        session.write().await.invalidate_queued_origin_work();
+        let mut clients = fetch_clients(false);
+        clients.session = Some(session);
+
+        let result = super::fetch_hls_origin_resource_response_with_timeout(
+            &fetch_target(format!("http://{address}/segment.ts")),
+            &clients,
+            Duration::from_secs(2),
+            None,
+            Some(captured),
+        )
+        .await;
+
+        assert!(
+            matches!(
+                result,
+                Err(HlsOriginResourceFetchError::ProviderUnavailable(HlsBoundAccountAcquireErrorKind::StoreRace))
+            ),
+            "{result:?}"
+        );
+        let accepted = tokio::time::timeout(Duration::from_millis(100), listener.accept()).await;
+        assert!(accepted.is_err(), "the stale target must not reach the origin");
     }
 }
 

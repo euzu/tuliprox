@@ -931,6 +931,11 @@ impl ActiveProviderManager {
         Some(handle)
     }
 
+    /// The account a reserved download connection belongs to.
+    pub fn download_provider_config(&self, allocation_id: AllocationId) -> Option<Arc<ProviderConfig>> {
+        self.read_connections().single.get(&allocation_id)?.allocation.get_provider_config()
+    }
+
     // This method is used for redirects to cycle through the provider
     pub fn get_next_provider(&self, provider_name: &Arc<str>) -> Option<Arc<ProviderConfig>> {
         self.providers.get_next_provider(provider_name)

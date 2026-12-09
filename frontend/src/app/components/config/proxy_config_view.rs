@@ -512,6 +512,20 @@ pub fn ProxyConfigView() -> Html {
         })
     };
 
+    // Ctrl/Cmd+S saves the dialog draft and must not reach the config view shortcut.
+    let handle_dialog_key_down = {
+        let handle_dialog_save = handle_dialog_save.clone();
+        Callback::from(move |event: KeyboardEvent| {
+            if is_save_shortcut(&event.key(), event.ctrl_key(), event.meta_key()) {
+                event.prevent_default();
+                event.stop_propagation();
+                if !event.repeat() {
+                    handle_dialog_save.emit(String::new());
+                }
+            }
+        })
+    };
+
     let render_header_cell = {
         let translate = translate.clone();
         Callback::<usize, Html>::from(move |col| match NamedProxyColumn::from_index(col) {
@@ -616,6 +630,7 @@ pub fn ProxyConfigView() -> Html {
                 modal={true}
                 close_on_backdrop_click={false}
                 on_close={Some(handle_dialog_close.clone())}
+                on_key_down={Some(handle_dialog_key_down.clone())}
             >
                 <h2>{title}</h2>
                 <div class="tp__proxy-dialog__body">
@@ -829,9 +844,20 @@ pub fn ProxyConfigView() -> Html {
     }
 }
 
+fn is_save_shortcut(key: &str, ctrl: bool, meta: bool) -> bool { key.eq_ignore_ascii_case("s") && (ctrl || meta) }
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn save_shortcut_needs_ctrl_or_meta() {
+        assert!(is_save_shortcut("s", true, false));
+        assert!(is_save_shortcut("S", false, true));
+        assert!(!is_save_shortcut("s", false, false));
+        assert!(!is_save_shortcut("a", true, false));
+    }
+
     use shared::model::{ConfigInputAliasDto, ConfigInputDto, ConfigProviderDto};
 
     fn named_proxy(name: &str, direct: bool) -> NamedProxyConfigDto {

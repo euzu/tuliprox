@@ -131,14 +131,13 @@ pub(super) async fn playlist_series_info(
                             let Ok(resolved_url) = input.resolve_url(&info_url) else {
                                 return axum::http::StatusCode::NO_CONTENT.into_response();
                             };
-                            let input_source = InputSource::for_request_url(
+                            let snapshot = app_state.http_clients.proxy_manager.snapshot();
+                            let input_source = InputSource::for_request_url_in(
                                 input.as_ref(),
                                 resolved_url.to_string(),
-                                Some(&app_state.http_clients.proxy_manager),
+                                Some(&snapshot),
                             );
-                            if let Ok(selected_clients) =
-                                app_state.http_clients.for_selection(&input_source.proxy_selection)
-                            {
+                            if let Ok(selected_clients) = snapshot.clients(&input_source.proxy_selection) {
                                 if let Ok(content) = xtream::get_xtream_stream_info_content(
                                     &app_state.app_config,
                                     &selected_clients.default,

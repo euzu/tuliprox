@@ -814,7 +814,7 @@ async fn coderabbit_stalker_global_failures_mark_only_requested_non_skipped_clus
             let fetch = download_stalker_playlist(
                 &ctx.config,
                 &ctx.client,
-                None,
+                "default",
                 &input,
                 requested.as_deref(),
                 StalkerRefreshMode::Complete,

@@ -167,7 +167,7 @@ mod retry;
 use self::attempt::resolve_attempt_target;
 pub(crate) use self::destination::classify_host;
 #[cfg(test)]
-use self::destination::{proxy_hosts, verdict_for_addresses};
+use self::destination::{proxy_hosts_for_selection, verdict_for_addresses};
 #[cfg(test)]
 use self::download::create_atomic_download_file;
 #[cfg(test)]

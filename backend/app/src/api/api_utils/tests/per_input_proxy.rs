@@ -1217,3 +1217,40 @@ async fn stalker_stream_routes_via_assigned_named_or_global_proxy_and_direct_che
     named_task.abort();
     local_task.abort();
 }
+
+#[tokio::test]
+async fn pinned_run_keeps_routes_and_proxy_identity_across_reloads() {
+    let global: SocketAddr = "127.0.0.1:9000".parse().expect("addr");
+    let old_vpn: SocketAddr = "127.0.0.1:9001".parse().expect("addr");
+    let new_vpn: SocketAddr = "127.0.0.1:9002".parse().expect("addr");
+    let origin: SocketAddr = "127.0.0.1:9003".parse().expect("addr");
+    let input = input_with(origin, "input_a", InputType::M3u, None);
+
+    let mut vpn = named_proxy("vpn", old_vpn);
+    vpn.inputs = vec![Arc::from("input_a")];
+    let app_state =
+        state_with(config_with_proxies(global, vec![vpn], String::new()), sources_with(vec![input.clone()]));
+    let run_sources = app_state.app_config.sources.load_full();
+    let pinned = crate::api::model::pin_http_clients(&app_state.http_clients, &app_state.app_config, &run_sources)
+        .expect("pinned clients");
+    let before = pinned.proxy_manager.snapshot().route_for_account(&input, None).expect("pinned route");
+    assert_eq!(before.selection, ProxySelection::Named(Arc::from("vpn")));
+
+    // A reload moves the proxy to another endpoint and removes the input.
+    app_state.app_config.config.store(Arc::new(config_with_proxies(
+        global,
+        vec![named_proxy("vpn", new_vpn)],
+        String::new(),
+    )));
+    app_state.app_config.sources.store(Arc::new(sources_with(vec![])));
+    reload_http_clients(&app_state.http_clients, &app_state.app_config).expect("reload http clients");
+
+    let after = pinned.proxy_manager.snapshot().route_for_account(&input, None).expect("pinned route");
+    assert_eq!(after.selection, ProxySelection::Named(Arc::from("vpn")), "the run keeps its assignment");
+    assert_eq!(after.fingerprint, before.fingerprint, "the run keeps the identity of the proxy its client uses");
+
+    let live = app_state.http_clients.proxy_manager.snapshot();
+    assert!(live.route_for_account(&input, None).is_err(), "a removed input has no route in the live snapshot");
+    let live_vpn = live.route(ProxySelection::Named(Arc::from("vpn"))).expect("live route");
+    assert_ne!(live_vpn.fingerprint, before.fingerprint);
+}

@@ -30,9 +30,7 @@ use std::{
     sync::{Arc, LazyLock, Weak},
     time::{Duration, Instant},
 };
-use tuliprox_core::model::{
-    AppConfig, Config, ConfigInput, ConfigInputFlags, ProxyManager, ProxySelection, StalkerInputConfig,
-};
+use tuliprox_core::model::{AppConfig, ConfigInput, ConfigInputFlags, StalkerInputConfig};
 use tuliprox_iptv::{
     provider::PlaylistFetch,
     stalker::{
@@ -137,7 +135,7 @@ fn cache_resolved_link(key: RuntimeLinkKey, url: Arc<str>) {
 pub async fn download_stalker_playlist(
     app_config: &Arc<AppConfig>,
     client: &reqwest::Client,
-    proxies: Option<&ProxyManager>,
+    proxy_fingerprint: &str,
     input: &ConfigInput,
     clusters: Option<&[StalkerCluster]>,
     refresh_mode: StalkerRefreshMode,
@@ -173,8 +171,7 @@ pub async fn download_stalker_playlist(
     };
 
     let identity_fingerprint = stalker_identity_fingerprint(&portal_url, &stalker_cfg);
-    let proxy_fingerprint = proxy_cache_fingerprint(&app_config.config.load(), proxies, input, None);
-    let api_client = match cached_runtime_stalker_client(client, portal_url, &stalker_cfg, &proxy_fingerprint) {
+    let api_client = match cached_runtime_stalker_client(client, portal_url, &stalker_cfg, proxy_fingerprint) {
         Ok(client) => client,
         Err(err) => {
             return failed_stalker_acquisition(
@@ -458,26 +455,6 @@ const fn xtream_cluster(cluster: StalkerCluster) -> shared::model::XtreamCluster
 /// trouble - and both counted as worth retrying.
 fn stalker_err_to_repo(err: StalkerError) -> TuliproxError { tuliprox_iptv::error::stalker_error_to_tuliprox(&err) }
 
-fn proxy_cache_fingerprint(
-    config: &Config,
-    proxies: Option<&ProxyManager>,
-    input: &ConfigInput,
-    account_name: Option<&str>,
-) -> String {
-    let selection = proxies.map_or(ProxySelection::Default, |proxies| proxies.resolve_account(input, account_name));
-    match config.resolve_proxy(&selection) {
-        Ok(tuliprox_core::model::ResolvedProxy::Proxy(proxy)) => shared::utils::short_hash(&format!(
-            "proxy:{}\n{}\n{}",
-            proxy.url,
-            proxy.username.as_deref().unwrap_or_default(),
-            proxy.password.as_deref().unwrap_or_default(),
-        )),
-        Ok(tuliprox_core::model::ResolvedProxy::Default) => "default".to_string(),
-        Ok(tuliprox_core::model::ResolvedProxy::Direct) => "direct".to_string(),
-        Err(_) => format!("missing:{selection:?}"),
-    }
-}
-
 /// Cache key for the runtime client map. Built from explicit, non-secret
 /// fields — `StalkerInputConfig` carries the portal account credentials, so
 /// formatting the whole config with `{:?}` would leak username and password
@@ -565,15 +542,24 @@ pub enum StalkerLinkFailure {
 pub async fn re_resolve_stalker_url(
     app_config: &Arc<AppConfig>,
     http_client: &reqwest::Client,
-    proxies: Option<&ProxyManager>,
+    proxy_fingerprint: &str,
     input: &ConfigInput,
     account_name: &str,
     provider_id: u32,
     kind: StalkerStreamKind,
     force_refresh: bool,
 ) -> Result<Option<Arc<str>>, TuliproxError> {
-    match resolve_stalker_link(app_config, http_client, proxies, input, account_name, provider_id, kind, force_refresh)
-        .await
+    match resolve_stalker_link(
+        app_config,
+        http_client,
+        proxy_fingerprint,
+        input,
+        account_name,
+        provider_id,
+        kind,
+        force_refresh,
+    )
+    .await
     {
         Ok(url) => Ok(url),
         Err(StalkerLinkFailure::Lookup(err)) => Err(err),
@@ -602,7 +588,7 @@ struct StalkerLinkOptions {
 async fn resolve_stalker_link(
     app_config: &Arc<AppConfig>,
     http_client: &reqwest::Client,
-    proxies: Option<&ProxyManager>,
+    proxy_fingerprint: &str,
     input: &ConfigInput,
     account_name: &str,
     provider_id: u32,
@@ -612,7 +598,7 @@ async fn resolve_stalker_link(
     resolve_stalker_link_inner(
         app_config,
         http_client,
-        proxies,
+        proxy_fingerprint,
         input,
         account_name,
         provider_id,
@@ -626,7 +612,7 @@ async fn resolve_stalker_link(
 async fn resolve_stalker_link_inner(
     app_config: &Arc<AppConfig>,
     http_client: &reqwest::Client,
-    proxies: Option<&ProxyManager>,
+    proxy_fingerprint: &str,
     input: &ConfigInput,
     account_name: &str,
     provider_id: u32,
@@ -709,8 +695,7 @@ async fn resolve_stalker_link_inner(
         );
         return Ok(None);
     }
-    let proxy_fingerprint = proxy_cache_fingerprint(&app_config.config.load(), proxies, input, Some(account_name));
-    let api_client = cached_runtime_stalker_client(http_client, account_portal_url, account_cfg, &proxy_fingerprint)
+    let api_client = cached_runtime_stalker_client(http_client, account_portal_url, account_cfg, proxy_fingerprint)
         .map_err(StalkerLinkFailure::Lookup)?;
     let series_number = (kind == StalkerStreamKind::Episode).then_some(item.number);
 
@@ -762,7 +747,7 @@ async fn resolve_stalker_link_inner(
 pub async fn resolve_stalker_link_for_sampling(
     app_config: &Arc<AppConfig>,
     http_client: &reqwest::Client,
-    proxies: Option<&ProxyManager>,
+    proxy_fingerprint: &str,
     input: &ConfigInput,
     account_name: &str,
     provider_id: u32,
@@ -770,7 +755,7 @@ pub async fn resolve_stalker_link_for_sampling(
     resolve_stalker_link_inner(
         app_config,
         http_client,
-        proxies,
+        proxy_fingerprint,
         input,
         account_name,
         provider_id,
@@ -1179,7 +1164,7 @@ mod tests {
             save_active_manifest(&storage, &manifest).await.expect("manifest");
 
             let http = reqwest::Client::new();
-            let err = resolve_stalker_link_for_sampling(&app_config, &http, None, &input, &input.name, 500)
+            let err = resolve_stalker_link_for_sampling(&app_config, &http, "default", &input, &input.name, 500)
                 .await
                 .expect_err("refusal should return error");
             server.abort();

@@ -39,6 +39,9 @@ impl Account {
 enum FetchError {
     Panel,
     Account,
+    /// The request could not leave through the account's proxy. It never reached the panel, so it
+    /// says nothing about the panel.
+    Route,
 }
 
 #[derive(Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -130,6 +133,14 @@ async fn fetch_due_accounts(
         {
             continue;
         }
+        // Select the route first: without a client set nothing is sent, so no attempt is recorded.
+        let selected_clients = match app_state.http_clients.for_selection(&account.proxy_selection) {
+            Ok(clients) => clients,
+            Err(err) => {
+                debug!("Skipping Xtream expiry request, its route is unavailable: {err}");
+                continue;
+            }
+        };
         let previous_account_attempt = state.last_attempt.insert(key.clone(), request_at);
         let previous_panel_attempt = state.panel_last_attempt.insert(panel.clone(), request_at);
         let was_dirty = *state_dirty;
@@ -142,9 +153,9 @@ async fn fetch_due_accounts(
             continue;
         }
         *state_dirty = false;
-        panel_next.insert(panel.clone(), tokio::time::Instant::now() + PANEL_INTERVAL);
+        let previous_panel_next = panel_next.insert(panel.clone(), tokio::time::Instant::now() + PANEL_INTERVAL);
         app_state.active_provider.clear_account_probe(&account.name);
-        let (urgent, result_changed) = match fetch_expiry_date(app_state, account, &url).await {
+        let (urgent, result_changed) = match fetch_expiry_date(app_state, account, &url, &selected_clients).await {
             Ok(exp_date) => {
                 let pending_was_empty = state.pending_expiry.is_empty();
                 state.pending_expiry.insert(key, exp_date);
@@ -161,6 +172,16 @@ async fn fetch_due_accounts(
                 (false, true)
             }
             Err(FetchError::Account) => (false, false),
+            Err(FetchError::Route) => {
+                // Nothing reached the panel: its spacing and cooldown stay untouched, so accounts on
+                // other routes are still asked. The account keeps its own attempt.
+                restore_entry(&mut state.panel_last_attempt, panel.clone(), previous_panel_attempt);
+                match previous_panel_next {
+                    Some(next) => panel_next.insert(panel, next),
+                    None => panel_next.remove(&panel),
+                };
+                (false, true)
+            }
         };
         if result_changed {
             *state_dirty = true;
@@ -353,12 +374,23 @@ fn classify_response_status(status: reqwest::StatusCode) -> Result<(), FetchErro
     }
 }
 
-async fn fetch_expiry_date(app_state: &AppState, account: &Account, url: &str) -> Result<i64, FetchError> {
-    let selected_clients = app_state.http_clients.for_selection(&account.proxy_selection).map_err(|err| {
-        debug!("Xtream expiry client selection failed: {err}");
+/// A connect failure through a named proxy is a route failure; anything else that stops the
+/// request is held against the panel.
+fn classify_send_error(selection: &crate::model::ProxySelection, err: &reqwest::Error) -> FetchError {
+    if matches!(selection, crate::model::ProxySelection::Named(_)) && err.is_connect() {
+        FetchError::Route
+    } else {
         FetchError::Panel
-    })?;
-    let response = selected_clients
+    }
+}
+
+async fn fetch_expiry_date(
+    app_state: &AppState,
+    account: &Account,
+    url: &str,
+    clients: &crate::model::ProxyClientSet,
+) -> Result<i64, FetchError> {
+    let response = clients
         .default
         .get(url)
         .headers(request::get_request_headers(Some(&account.headers), None, None, None))
@@ -366,7 +398,7 @@ async fn fetch_expiry_date(app_state: &AppState, account: &Account, url: &str) -
         .await
         .map_err(|err| {
             debug!("Xtream expiry request failed: {err}");
-            FetchError::Panel
+            classify_send_error(&account.proxy_selection, &err)
         })?;
     if let Err(err) = classify_response_status(response.status()) {
         debug!("Xtream expiry request returned {}", response.status());
@@ -694,6 +726,105 @@ mod tests {
         assert_eq!(classify_response_status(StatusCode::UNAUTHORIZED), Err(FetchError::Account));
         assert_eq!(classify_response_status(StatusCode::NOT_FOUND), Err(FetchError::Account));
         assert_eq!(classify_response_status(StatusCode::OK), Ok(()));
+    }
+
+    fn use_storage_dir(app: &crate::api::model::AppState, dir: &std::path::Path) {
+        app.app_config.config.rcu(|config| {
+            let mut next = (**config).clone();
+            next.storage_dir = dir.to_string_lossy().into_owned();
+            next
+        });
+    }
+
+    async fn fetch_due(
+        app: &Arc<crate::api::model::AppState>,
+        accounts: &[Account],
+        state: &mut ExpiryState,
+    ) -> HashMap<String, tokio::time::Instant> {
+        let mut panel_next = HashMap::new();
+        let mut next_persist = tokio::time::Instant::now() + std::time::Duration::from_mins(15);
+        let mut dirty = false;
+        super::fetch_due_accounts(app, accounts, state, &mut panel_next, &mut next_persist, &mut dirty, 1_000_000)
+            .await;
+        panel_next
+    }
+
+    #[tokio::test]
+    async fn an_account_without_a_route_is_skipped_without_throttles() -> Result<(), Box<dyn std::error::Error>> {
+        let (dir, app, _path) = super::super::provider_account_state::tests::fixture(false).await?;
+        use_storage_dir(&app, dir.path());
+        let account =
+            Account { proxy_selection: crate::model::ProxySelection::Named(Arc::from("removed")), ..account("pass") };
+        let mut state = ExpiryState::default();
+
+        let panel_next = fetch_due(&app, std::slice::from_ref(&account), &mut state).await;
+
+        assert!(state.last_attempt.is_empty(), "no request was sent, so no attempt is recorded");
+        assert!(state.panel_last_attempt.is_empty());
+        assert!(state.cooldown_until.is_empty(), "a local route failure is not a panel failure");
+        assert!(panel_next.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_proxy_does_not_block_accounts_on_other_routes() -> Result<(), Box<dyn std::error::Error>> {
+        use crate::model::{ProxyAssignments, ProxyClientSet, ProxySelection, ProxySnapshot};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (dir, app, _path) = super::super::provider_account_state::tests::fixture(false).await?;
+        use_storage_dir(&app, dir.path());
+        let unused = tokio::net::TcpListener::bind("127.0.0.1:0").await?.local_addr()?;
+        let dead_client = reqwest::Client::builder().proxy(reqwest::Proxy::all(format!("http://{unused}"))?).build()?;
+        let dead_set = ProxyClientSet {
+            default: dead_client.clone(),
+            no_redirect: dead_client.clone(),
+            public_no_redirect: dead_client.clone(),
+            resource_public_no_redirect: dead_client,
+        };
+        let mut sets = HashMap::new();
+        sets.insert(ProxySelection::Named(Arc::from("dead")), Arc::new(dead_set));
+        app.http_clients.proxy_manager.store(ProxySnapshot::new(ProxyAssignments::default(), sets));
+
+        let panel = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let panel_addr = panel.local_addr()?;
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = panel.accept().await else { return };
+                tokio::spawn(async move {
+                    let mut buf = [0_u8; 2048];
+                    let _ = socket.read(&mut buf).await;
+                    let body = r#"{"user_info":{"exp_date":"4102444800","status":"Active"}}"#;
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+
+        let behind_dead_proxy =
+            Account { proxy_selection: ProxySelection::Named(Arc::from("dead")), ..account("first") };
+        let healthy = Account {
+            name: Arc::from("alias_b"),
+            url: format!("http://{panel_addr}"),
+            proxy_selection: ProxySelection::Default,
+            ..account("second")
+        };
+        let mut state = ExpiryState::default();
+
+        fetch_due(&app, &[behind_dead_proxy, healthy], &mut state).await;
+
+        assert!(state.cooldown_until.is_empty(), "a failed proxy must not start the panel cooldown");
+        assert!(
+            state.pending_expiry.contains_key(&account_key(&Account {
+                name: Arc::from("alias_b"),
+                url: format!("http://{panel_addr}"),
+                ..account("second")
+            })),
+            "the account on a working route is still asked"
+        );
+        Ok(())
     }
 
     #[test]

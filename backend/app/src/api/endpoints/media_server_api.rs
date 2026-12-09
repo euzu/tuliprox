@@ -175,8 +175,8 @@ fn resolve_input(app_state: &AppState, input_name: &str) -> Result<Arc<ConfigInp
 }
 
 fn catalog_client(app_state: &AppState, input: &ConfigInput) -> Result<AnyMediaServerCatalogClient, ApiError> {
-    let selection = app_state.proxy_selection_for(input);
-    let selected = app_state.http_clients.for_selection(&selection).map_err(|err| ApiError::Fields {
+    let snapshot = app_state.http_clients.proxy_manager.snapshot();
+    let selected = snapshot.clients(&snapshot.resolve_input(input)).map_err(|err| ApiError::Fields {
         status: StatusCode::BAD_REQUEST,
         error: "media_server_config".to_string(),
         detail: Some(err.to_string()),

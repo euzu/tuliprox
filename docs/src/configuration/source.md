@@ -1073,7 +1073,7 @@ Alias entries use the same effective connection attributes as a normal input acc
 from the parent input; the alias fields below override the concrete account/connection identity. Outgoing proxy routing
 for an alias is configured centrally under [`proxies:`](./config.md#named-outgoing-proxies-proxies) in `config.yml`
 (taking precedence over input and provider assignments; without its own assignment, an alias inherits its parent
-input's proxy).
+input's proxy, otherwise the proxy of the provider its own URL resolves to).
 
 | Parameter             | Type   | Required | Default | Technical Impact & Details                                                                                                                                                                                                                         |
 |:----------------------|:-------|:--------:|:--------|:---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|

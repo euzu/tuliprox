@@ -1,7 +1,7 @@
 use crate::{
     model::{
-        AppConfig, Config, HttpClients, ProxyAssignments, ProxyClientSet, ProxyManager, ProxySelection, ProxySnapshot,
-        SourcesConfig,
+        proxy_fingerprints, AppConfig, Config, HttpClients, ProxyAssignments, ProxyClientSet, ProxyManager,
+        ProxySelection, ProxySnapshot, SourcesConfig,
     },
     utils::request::{
         create_client, create_client_for_selection, create_client_with_redirect,
@@ -187,9 +187,12 @@ fn build_client_with_timeout(
 fn create_selection_http_clients(
     app_config: &AppConfig,
     selection: &ProxySelection,
-    public_resolver: &Arc<dyn reqwest::dns::Resolve>,
-    resource_resolver: &Arc<dyn reqwest::dns::Resolve>,
 ) -> Result<ProxyClientSet, TuliproxError> {
+    // The resolvers exempt only the proxy this selection connects through.
+    let public_resolver: Arc<dyn reqwest::dns::Resolve> =
+        Arc::new(ResourceDestinationResolver::for_selection(app_config, selection, true));
+    let resource_resolver: Arc<dyn reqwest::dns::Resolve> =
+        Arc::new(ResourceDestinationResolver::for_selection(app_config, selection, false));
     let connect_timeout_secs = app_config.config.load().connect_timeout_secs;
     let default_builder = create_client_for_selection(app_config, selection)?.http1_only();
     let default = build_client_with_timeout(
@@ -217,7 +220,7 @@ fn create_selection_http_clients(
         }
         ProxySelection::Default | ProxySelection::Named(_) => {
             create_client_with_redirect_for_selection(app_config, selection, reqwest::redirect::Policy::none())?
-                .dns_resolver(Arc::clone(public_resolver))
+                .dns_resolver(public_resolver)
         }
     }
     .http1_only();
@@ -228,7 +231,7 @@ fn create_selection_http_clients(
     )?;
     let resource_public_builder =
         create_client_with_redirect_for_selection(app_config, selection, reqwest::redirect::Policy::none())?
-            .dns_resolver(Arc::clone(resource_resolver))
+            .dns_resolver(resource_resolver)
             .http1_only();
     let resource_public_no_redirect = build_client_with_timeout(
         resource_public_builder,
@@ -246,10 +249,6 @@ fn build_selection_clients(
     public_no_redirect: &Client,
     resource_public_no_redirect: &Client,
 ) -> Result<HashMap<ProxySelection, Arc<ProxyClientSet>>, TuliproxError> {
-    let public_resolver: Arc<dyn reqwest::dns::Resolve> =
-        Arc::new(ResourceDestinationResolver::public_allowing_proxy_hosts(app_config));
-    let resource_resolver: Arc<dyn reqwest::dns::Resolve> =
-        Arc::new(ResourceDestinationResolver::allowing_proxy_hosts(app_config));
     let mut map = HashMap::new();
     // The default route keeps the general clients, so both share one connection pool.
     map.insert(
@@ -261,22 +260,14 @@ fn build_selection_clients(
             resource_public_no_redirect: resource_public_no_redirect.clone(),
         }),
     );
-    map.insert(
-        ProxySelection::Direct,
-        Arc::new(create_selection_http_clients(
-            app_config,
-            &ProxySelection::Direct,
-            &public_resolver,
-            &resource_resolver,
-        )?),
-    );
+    map.insert(ProxySelection::Direct, Arc::new(create_selection_http_clients(app_config, &ProxySelection::Direct)?));
     let named: Vec<Arc<str>> = {
         let config = app_config.config.load();
         config.proxies.iter().filter(|proxy| !proxy.direct).map(|proxy| Arc::clone(&proxy.name)).collect()
     };
     for name in named {
         let selection = ProxySelection::Named(Arc::clone(&name));
-        let set = create_selection_http_clients(app_config, &selection, &public_resolver, &resource_resolver)?;
+        let set = create_selection_http_clients(app_config, &selection)?;
         map.insert(selection, Arc::new(set));
     }
     Ok(map)
@@ -299,6 +290,15 @@ fn build_assignments(
     ProxyAssignments::from_config(&config, sources, strict)
 }
 
+/// One snapshot of the assignments, the client sets and the identity of the proxies they were built from.
+fn snapshot_of(
+    app_config: &AppConfig,
+    assignments: ProxyAssignments,
+    clients: HashMap<ProxySelection, Arc<ProxyClientSet>>,
+) -> ProxySnapshot {
+    ProxySnapshot::new(assignments, clients).with_fingerprints(proxy_fingerprints(&app_config.config.load()))
+}
+
 /// Builds the full `HttpClients` bundle, including the proxy assignments and their client sets.
 pub fn build_http_clients(app_config: &AppConfig) -> Result<HttpClients, TuliproxError> {
     let default = create_http_client(app_config)?;
@@ -309,7 +309,7 @@ pub fn build_http_clients(app_config: &AppConfig) -> Result<HttpClients, Tulipro
     let selection_clients =
         build_selection_clients(app_config, &default, &no_redirect, &public_no_redirect, &resource_public_no_redirect)?;
     let assignments = build_assignments(app_config, None, true)?;
-    let manager = Arc::new(ProxyManager::new(ProxySnapshot::new(assignments, selection_clients)));
+    let manager = Arc::new(ProxyManager::new(snapshot_of(app_config, assignments, selection_clients)));
     Ok(HttpClients::new(
         default,
         no_redirect,
@@ -344,8 +344,20 @@ pub fn reload_http_clients_with_sources(
     clients.public_no_redirect.store(Arc::new(public_no_redirect));
     clients.resource_no_redirect.store(Arc::new(resource_no_redirect));
     clients.resource_public_no_redirect.store(Arc::new(resource_public_no_redirect));
-    clients.proxy_manager.store(ProxySnapshot::new(assignments, selection_clients));
+    clients.proxy_manager.store(snapshot_of(app_config, assignments, selection_clients));
     Ok(())
+}
+
+/// Clients for one long run: frozen at the current client sets, with the assignments built for the
+/// `sources` the run is pinned to. Later reloads reach only runs that start after them.
+pub fn pin_http_clients(
+    clients: &HttpClients,
+    app_config: &AppConfig,
+    sources: &SourcesConfig,
+) -> Result<HttpClients, TuliproxError> {
+    let pinned = clients.pinned();
+    pinned.proxy_manager.store_assignments(&build_assignments(app_config, Some(sources), false)?);
+    Ok(pinned)
 }
 
 /// Rebuilds the proxy assignments after a sources reload, keeping the client sets.

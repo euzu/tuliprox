@@ -40,14 +40,14 @@ impl PlaylistProvider for StalkerProvider {
     fn name(&self) -> &'static str { "stalker" }
 
     async fn fetch(&self, request: &PlaylistFetchRequest<'_>) -> PlaylistFetch {
-        let client = match request.client_for_input() {
-            Ok(client) => client,
+        let (client, proxy_fingerprint) = match request.routed_client_for_input() {
+            Ok(routed) => routed,
             Err(err) => return PlaylistFetch::failed(err),
         };
         download_stalker_playlist(
             request.app_config,
             &client,
-            request.proxies(),
+            &proxy_fingerprint,
             request.input,
             None,
             self.refresh_mode,

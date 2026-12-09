@@ -618,27 +618,36 @@ pub(super) fn resolve_xtream_vod_provider_url(
     Some(url)
 }
 
+/// Rewrites `redirect_url` to the account a redirect has to use. A reserved download keeps the
+/// account it holds, so the request leaves through that account's route; other requests rotate.
+/// `Err` when the reservation is gone.
 pub(super) fn get_redirect_alternative_url(
     app_state: &Arc<AppState>,
     redirect_url: &Arc<str>,
     input: &ConfigInput,
-) -> Arc<str> {
-    if let Some((base_url, username, password)) = input.get_matched_config_by_url(redirect_url) {
-        if let Some(provider_cfg) = app_state.active_provider.get_next_provider(&input.name) {
-            let mut new_url = redirect_url.replacen(base_url, provider_cfg.url.as_str(), 1);
-            if let (Some(old_username), Some(old_password)) = (username, password) {
-                if let (Some(new_username), Some(new_password)) =
-                    (provider_cfg.username.as_ref(), provider_cfg.password.as_ref())
-                {
-                    new_url = new_url.replacen(old_username, new_username, 1);
-                    new_url = new_url.replacen(old_password, new_password, 1);
-                    return new_url.into();
-                }
-                // one has credentials the other not, something not right
-                return redirect_url.clone();
-            }
-            return new_url.into();
+    allocation_id: Option<u64>,
+) -> Result<Arc<str>, ()> {
+    let Some((base_url, username, password)) = input.get_matched_config_by_url(redirect_url) else {
+        return Ok(redirect_url.clone());
+    };
+    let provider_cfg = match allocation_id {
+        Some(id) => Some(app_state.active_provider.download_provider_config(id).ok_or(())?),
+        None => app_state.active_provider.get_next_provider(&input.name),
+    };
+    let Some(provider_cfg) = provider_cfg else {
+        return Ok(redirect_url.clone());
+    };
+    let mut new_url = redirect_url.replacen(base_url, provider_cfg.url.as_str(), 1);
+    if let (Some(old_username), Some(old_password)) = (username, password) {
+        if let (Some(new_username), Some(new_password)) =
+            (provider_cfg.username.as_ref(), provider_cfg.password.as_ref())
+        {
+            new_url = new_url.replacen(old_username, new_username, 1);
+            new_url = new_url.replacen(old_password, new_password, 1);
+            return Ok(new_url.into());
         }
+        // one has credentials the other not, something not right
+        return Ok(redirect_url.clone());
     }
-    redirect_url.clone()
+    Ok(new_url.into())
 }

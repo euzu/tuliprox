@@ -405,3 +405,52 @@ async fn wait_for_panel_api_account_ready_routes_via_alias_proxy() {
     root_task.abort();
     alias_task.abort();
 }
+
+#[test]
+fn account_info_uses_the_route_of_the_first_credentialed_account() {
+    use crate::{
+        api::panel_api::{collect_accounts, sync::account_info_selection},
+        model::{
+            Config, ConfigInputAlias, NamedProxyConfig, ProxyAssignments, ProxyConfig, ProxyManager, ProxySelection,
+            SourcesConfig,
+        },
+    };
+
+    let alias = ConfigInputAlias {
+        id: 1,
+        name: Arc::from("alias_a"),
+        url: "http://alias.example.test".to_string(),
+        username: Some("alias-user".to_string()),
+        password: Some("alias-pass".to_string()),
+        priority: 0,
+        max_connections: 1,
+        exp_date: None,
+        enabled: true,
+        stalker: None,
+    };
+    let input = Arc::new(ConfigInput {
+        name: Arc::from("input_a"),
+        url: "http://root.example.test".to_string(),
+        aliases: Some(vec![alias]),
+        ..ConfigInput::default()
+    });
+    let vpn = NamedProxyConfig {
+        name: Arc::from("vpn"),
+        direct: false,
+        proxy: Some(ProxyConfig { url: "http://127.0.0.1:3128".to_string(), username: None, password: None }),
+        providers: Vec::new(),
+        inputs: Vec::new(),
+        aliases: vec![Arc::from("alias_a")],
+    };
+    let sources = SourcesConfig { inputs: vec![Arc::clone(&input)], ..SourcesConfig::default() };
+    let assignments =
+        ProxyAssignments::from_config(&Config { proxies: vec![vpn], ..Config::default() }, &sources, true)
+            .expect("assignments");
+    let proxies = ProxyManager::default();
+    proxies.store_assignments(&assignments);
+
+    let accounts = collect_accounts(&input);
+    assert_eq!(accounts.first().map(|account| account.name.as_ref()), Some("alias_a"));
+    assert_eq!(account_info_selection(&proxies, &input, &accounts), ProxySelection::Named(Arc::from("vpn")));
+    assert_eq!(account_info_selection(&proxies, &input, &[]), ProxySelection::Default);
+}

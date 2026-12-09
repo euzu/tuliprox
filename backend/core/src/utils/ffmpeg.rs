@@ -25,6 +25,7 @@ use url::Url;
 
 const FFMPEG_TIMEOUT: Duration = Duration::from_mins(1);
 const FFPROBE_SEEKABLE_MAX_WINDOW_BYTES: u64 = 32 * 1024 * 1024;
+const FFPROBE_MAX_REDIRECTS: usize = 10;
 const FFPROBE_TEMP_STALE_MAX_AGE: Duration = Duration::from_hours(24);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -632,6 +633,43 @@ async fn stage_seekable_probe_file(
     Ok(stage)
 }
 
+/// Sends the probe request and follows redirects with `client`, so every hop keeps the route of
+/// the client. A client that does not follow redirects itself (manual redirect mode) still reaches
+/// the final resource.
+async fn send_probe_request(
+    client: &Client,
+    url: &str,
+    user_agent: Option<&str>,
+    range: Option<(u64, u64)>,
+) -> Result<reqwest::Response, reqwest::Error> {
+    let mut current = url.to_string();
+    let mut redirects = 0;
+    loop {
+        let mut request = client.get(&current);
+        if let Some(ua) = user_agent {
+            request = request.header(USER_AGENT, ua);
+        }
+        if let Some((start, end)) = range {
+            request = request.header(RANGE, format!("bytes={start}-{end}"));
+        }
+        let response = request.send().await?;
+        if !response.status().is_redirection() || redirects >= FFPROBE_MAX_REDIRECTS {
+            return Ok(response);
+        }
+        let next = response
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|location| response.url().join(location).ok())
+            .filter(|next| matches!(next.scheme(), "http" | "https"));
+        let Some(next) = next else {
+            return Ok(response);
+        };
+        current = next.into();
+        redirects += 1;
+    }
+}
+
 struct RemoteSpanRequest<'a> {
     client: &'a Client,
     url: &'a str,
@@ -646,15 +684,7 @@ struct RemoteSpanRequest<'a> {
 async fn fetch_remote_span_to_file(req: &RemoteSpanRequest<'_>) -> Result<SpanWriteResult, ProbeFailureKind> {
     let RemoteSpanRequest { client, url, user_agent, range, path, offset, max_bytes, allow_full_body_write_on_200 } =
         *req;
-    let mut request = client.get(url);
-    if let Some(ua) = user_agent {
-        request = request.header(USER_AGENT, ua);
-    }
-    if let Some((start, end)) = range {
-        request = request.header(RANGE, format!("bytes={start}-{end}"));
-    }
-
-    let mut response = match request.send().await {
+    let mut response = match send_probe_request(client, url, user_agent, range).await {
         Ok(response) => response,
         Err(err) => {
             warn!("ffprobe fetch failed for {}: {}", sanitize_sensitive_info(url), err);
@@ -756,15 +786,8 @@ async fn stream_probe_bytes_to_stdin<W>(
 where
     W: tokio::io::AsyncWrite + Unpin,
 {
-    let mut request = client.get(url);
-    if let Some(ua) = user_agent {
-        request = request.header(USER_AGENT, ua);
-    }
-    if probe_size_header > 0 {
-        request = request.header(RANGE, format!("bytes=0-{}", probe_size_header.saturating_sub(1)));
-    }
-
-    let mut response = match request.send().await {
+    let range = (probe_size_header > 0).then(|| (0, probe_size_header.saturating_sub(1)));
+    let mut response = match send_probe_request(client, url, user_agent, range).await {
         Ok(response) => response,
         Err(err) => {
             warn!("ffprobe fetch failed for {}: {}", sanitize_sensitive_info(url), err);
@@ -1108,8 +1131,8 @@ mod tests {
     use super::{
         build_ffprobe_proxy_url, build_thumbnail_args, build_thumbnail_scale_filter, ensure_probe_file_length,
         extract_probe_stream_stats, fetch_probe_bytes, format_ffmpeg_timeout_error, parse_content_range_total_length,
-        run_ffprobe_with_stdin, seekable_probe_window_bytes, stage_seekable_probe_file, write_probe_bytes_to_stdin,
-        ProbeFailureKind, ProbeStreamStats, ProbeUrlOutcome, FFMPEG_TIMEOUT,
+        run_ffprobe_with_stdin, seekable_probe_window_bytes, stage_seekable_probe_file, stream_probe_bytes_to_stdin,
+        write_probe_bytes_to_stdin, ProbeFailureKind, ProbeStreamStats, ProbeUrlOutcome, FFMPEG_TIMEOUT,
     };
     use crate::model::ProxyConfig;
     use serde_json::json;
@@ -1169,6 +1192,40 @@ mod tests {
         });
 
         Ok((format!("http://127.0.0.1:{}/probe.ts", addr.port()), request_capture, accepted, handle))
+    }
+
+    /// Answers `/start` with a redirect to `/final` and `/final` with `body`.
+    async fn start_redirecting_http_server(
+        body: &'static [u8],
+    ) -> std::io::Result<(String, tokio::task::JoinHandle<()>)> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    continue;
+                };
+                tokio::spawn(async move {
+                    let mut buf = vec![0_u8; 4096];
+                    let Ok(read) = socket.read(&mut buf).await else {
+                        return;
+                    };
+                    let request = String::from_utf8_lossy(&buf[..read]).into_owned();
+                    let response = if request.starts_with("GET /start") {
+                        "HTTP/1.1 302 Found\r\nLocation: /final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_string()
+                    } else {
+                        format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len())
+                    };
+                    let _ = socket.write_all(response.as_bytes()).await;
+                    if !request.starts_with("GET /start") {
+                        let _ = socket.write_all(body).await;
+                    }
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+        Ok((format!("http://127.0.0.1:{}/start", addr.port()), handle))
     }
 
     async fn start_range_test_http_server(
@@ -1475,6 +1532,34 @@ mod tests {
         let result = fetch_probe_bytes(&client, &url, None, 16).await;
 
         assert!(matches!(result, Err(ProbeFailureKind::NotFound)));
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn probe_fetchers_follow_redirects_with_a_client_that_does_not() {
+        let (url, handle) = match start_redirecting_http_server(b"abcdefghij").await {
+            Ok(server) => server,
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => return,
+            Err(err) => panic!("failed to start test http server: {err}"),
+        };
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("http client should build");
+
+        let mut piped = Vec::new();
+        stream_probe_bytes_to_stdin(&mut piped, &client, &url, None, 0, 1024)
+            .await
+            .expect("stream probe should follow");
+        assert_eq!(piped, b"abcdefghij");
+
+        let tempdir = tempfile::tempdir().expect("tempdir should succeed");
+        let temp_path = tempdir.path().join("probe.bin");
+        let stage = stage_seekable_probe_file(&client, &url, None, 5, &temp_path).await.expect("staging should follow");
+        assert_eq!(stage.head_bytes, 5);
+        assert_eq!(tokio::fs::read(&temp_path).await.expect("probe file")[..5], *b"abcde");
 
         handle.abort();
     }

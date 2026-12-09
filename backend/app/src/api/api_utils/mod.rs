@@ -209,6 +209,8 @@ where
     pub stream_ext: Option<&'a str>,
     pub req_context: ApiStreamContext,
     pub action_path: &'a str,
+    /// Reservation of a recording; its redirect must keep the reserved account.
+    pub provider_allocation_id: Option<u64>,
 }
 
 /// Upper bound of redirect hops a resource route follows. Every hop is classified, so the number of

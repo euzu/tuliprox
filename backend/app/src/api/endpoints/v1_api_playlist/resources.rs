@@ -214,14 +214,13 @@ async fn stalker_resource_response(
         XtreamCluster::Video => StalkerStreamKind::Movie,
         XtreamCluster::Series => StalkerStreamKind::Episode,
     };
-    let selection = app_state.http_clients.proxy_manager.resolve_input(&input);
-    let Ok(selected_clients) = app_state.http_clients.for_selection(&selection) else {
+    let Ok(route) = app_state.http_clients.proxy_manager.snapshot().route_for_account(&input, None) else {
         return axum::http::StatusCode::BAD_GATEWAY.into_response();
     };
     match re_resolve_stalker_url(
         &app_state.app_config,
-        &selected_clients.default,
-        Some(&app_state.http_clients.proxy_manager),
+        route.client(),
+        &route.fingerprint,
         &input,
         &input.name,
         provider_id,

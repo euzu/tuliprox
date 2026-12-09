@@ -32,6 +32,9 @@ pub struct CustomDialogProps {
     #[prop_or(false)]
     pub close_on_backdrop_click: bool,
     pub on_close: Option<Callback<()>>,
+    /// Called for every key press inside the dialog before the built-in handling.
+    #[prop_or_default]
+    pub on_key_down: Option<Callback<KeyboardEvent>>,
     #[prop_or_default]
     pub aria_label: Option<String>,
     #[prop_or_default]
@@ -105,41 +108,47 @@ pub fn CustomDialog(props: &CustomDialogProps) -> Html {
         let dialog_ref = dialog_ref.clone();
         let on_close = props.on_close.clone();
         let dismissable = props.close_on_backdrop_click;
+        let on_key = props.on_key_down.clone();
 
-        Callback::from(move |event: KeyboardEvent| match event.key().as_str() {
-            "Escape" => {
-                event.stop_propagation();
-                if dismissable {
-                    if let Some(on_close) = &on_close {
-                        event.prevent_default();
-                        on_close.emit(());
+        Callback::from(move |event: KeyboardEvent| {
+            if let Some(on_key) = &on_key {
+                on_key.emit(event.clone());
+            }
+            match event.key().as_str() {
+                "Escape" => {
+                    event.stop_propagation();
+                    if dismissable {
+                        if let Some(on_close) = &on_close {
+                            event.prevent_default();
+                            on_close.emit(());
+                        }
                     }
                 }
-            }
-            "Tab" => {
-                event.stop_propagation();
-                let Some(container) = dialog_ref.cast::<Element>() else {
-                    return;
-                };
-                let focusables = focusable_elements(&container);
-                let Some(first) = focusables.first() else {
-                    event.prevent_default();
-                    return;
-                };
-                let last = focusables.last().unwrap_or(first);
-                let active = window().and_then(|w| w.document()).and_then(|d| d.active_element());
-
-                if event.shift_key() {
-                    if active.as_ref().is_some_and(|a| a.is_same_node(Some(first.as_ref()))) {
+                "Tab" => {
+                    event.stop_propagation();
+                    let Some(container) = dialog_ref.cast::<Element>() else {
+                        return;
+                    };
+                    let focusables = focusable_elements(&container);
+                    let Some(first) = focusables.first() else {
                         event.prevent_default();
-                        let _ = last.focus();
+                        return;
+                    };
+                    let last = focusables.last().unwrap_or(first);
+                    let active = window().and_then(|w| w.document()).and_then(|d| d.active_element());
+
+                    if event.shift_key() {
+                        if active.as_ref().is_some_and(|a| a.is_same_node(Some(first.as_ref()))) {
+                            event.prevent_default();
+                            let _ = last.focus();
+                        }
+                    } else if active.as_ref().is_some_and(|a| a.is_same_node(Some(last.as_ref()))) {
+                        event.prevent_default();
+                        let _ = first.focus();
                     }
-                } else if active.as_ref().is_some_and(|a| a.is_same_node(Some(last.as_ref()))) {
-                    event.prevent_default();
-                    let _ = first.focus();
                 }
+                _ => {}
             }
-            _ => {}
         })
     };
 

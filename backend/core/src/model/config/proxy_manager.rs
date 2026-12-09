@@ -3,7 +3,7 @@
 //! One snapshot carries both, so a request can never route by an assignment and
 //! connect through a client set that came from another reload.
 
-use crate::model::{Config, ProxyClientSet, ProxySelection, SourcesConfig};
+use crate::model::{Config, ProxyClientSet, ProxySelection, ResolvedProxy, SourcesConfig};
 use arc_swap::ArcSwap;
 use log::warn;
 use reqwest::Client;
@@ -20,6 +20,9 @@ pub struct ProxyAssignments {
     /// Input and alias names. An alias inherits the input assignment when it has none.
     members: HashMap<Arc<str>, ProxySelection>,
     providers: HashMap<Arc<str>, ProxySelection>,
+    /// Input and alias names these assignments were built for. `None` for a context without
+    /// proxy configuration, where every name is accepted.
+    known: Option<HashSet<Arc<str>>>,
 }
 
 impl ProxyAssignments {
@@ -99,8 +102,24 @@ impl ProxyAssignments {
             }
         }
 
-        Ok(Self { members, providers: provider_assignments })
+        let known = sources
+            .inputs
+            .iter()
+            .flat_map(|input| {
+                std::iter::once(Arc::clone(&input.name))
+                    .chain(input.aliases.iter().flatten().map(|alias| Arc::clone(&alias.name)))
+            })
+            .collect();
+
+        Ok(Self { members, providers: provider_assignments, known: Some(known) })
     }
+
+    /// Whether `name` is an input or alias of the sources these assignments were built for.
+    ///
+    /// An input that is not known here was removed by a reload or is not applied yet; it has no
+    /// route, and resolving it as unassigned would send it over the default route.
+    #[must_use]
+    pub fn knows(&self, name: &str) -> bool { self.known.as_ref().is_none_or(|known| known.contains(name)) }
 
     /// Most specific level that is set wins: alias, input, provider, then the global `proxy:`.
     #[must_use]
@@ -152,61 +171,56 @@ fn validate_assignment(
     Ok(true)
 }
 
-/// Assignments and client sets as they were built by one configuration reload.
+/// The route one request takes: the selection, its client set and the identity of the proxy
+/// definition behind it, all read from the same snapshot.
+#[derive(Debug, Clone)]
+pub struct ProxyRoute {
+    pub selection: ProxySelection,
+    pub clients: Arc<ProxyClientSet>,
+    /// Non-reversible identity of the proxy definition (url and credentials). It changes when the
+    /// definition does, so a cache keyed by it never pairs a client with another definition.
+    pub fingerprint: Arc<str>,
+}
+
+impl ProxyRoute {
+    #[must_use]
+    pub fn client(&self) -> &Client { &self.clients.default }
+}
+
+/// Assignments, client sets and proxy identities as they were built by one configuration reload.
 #[derive(Debug, Default)]
 pub struct ProxySnapshot {
     assignments: ProxyAssignments,
     clients: HashMap<ProxySelection, Arc<ProxyClientSet>>,
+    fingerprints: HashMap<ProxySelection, Arc<str>>,
 }
 
 impl ProxySnapshot {
     #[must_use]
     pub fn new(assignments: ProxyAssignments, clients: HashMap<ProxySelection, Arc<ProxyClientSet>>) -> Self {
-        Self { assignments, clients }
+        Self { assignments, clients, fingerprints: HashMap::new() }
+    }
+
+    /// Adds the identity of each proxy definition this snapshot's client sets were built from.
+    #[must_use]
+    pub fn with_fingerprints(mut self, fingerprints: HashMap<ProxySelection, Arc<str>>) -> Self {
+        self.fingerprints = fingerprints;
+        self
     }
 
     /// Keeps the client sets of this snapshot and applies freshly built assignments.
     #[must_use]
     pub fn with_assignments(&self, assignments: ProxyAssignments) -> Self {
-        Self { assignments, clients: self.clients.clone() }
+        Self { assignments, clients: self.clients.clone(), fingerprints: self.fingerprints.clone() }
     }
 
     #[must_use]
     pub const fn assignments(&self) -> &ProxyAssignments { &self.assignments }
-}
 
-/// Holds the current proxy snapshot and swaps it as a whole on reload.
-#[derive(Debug, Default)]
-pub struct ProxyManager {
-    current: ArcSwap<ProxySnapshot>,
-}
-
-impl ProxyManager {
-    #[must_use]
-    pub fn new(snapshot: ProxySnapshot) -> Self { Self { current: ArcSwap::from_pointee(snapshot) } }
-
-    pub fn store(&self, snapshot: ProxySnapshot) { self.current.store(Arc::new(snapshot)); }
-
-    /// Snapshot for a context without proxy configuration: the default and direct routes share `clients`.
-    #[must_use]
-    pub fn direct_only(clients: ProxyClientSet) -> Self {
-        let mut map = HashMap::new();
-        let set = Arc::new(clients);
-        map.insert(ProxySelection::Default, Arc::clone(&set));
-        map.insert(ProxySelection::Direct, set);
-        Self::new(ProxySnapshot::new(ProxyAssignments::default(), map))
-    }
-
-    /// Applies new assignments while keeping the current client sets.
-    pub fn store_assignments(&self, assignments: &ProxyAssignments) {
-        // rcu retries when a full reload swapped the snapshot in between, so its clients are kept.
-        self.current.rcu(|current| Arc::new(current.with_assignments(assignments.clone())));
-    }
-
-    /// Resolves the route for the account that serves a request.
+    /// Most specific level that is set wins: alias, input, provider, then the global `proxy:`.
     #[must_use]
     pub fn resolve(&self, input_name: &str, alias_name: Option<&str>, provider_name: Option<&str>) -> ProxySelection {
-        self.current.load().assignments.resolve(input_name, alias_name, provider_name)
+        self.assignments.resolve(input_name, alias_name, provider_name)
     }
 
     /// Route for the account that serves `input`, using the provider of its url.
@@ -247,9 +261,128 @@ impl ProxyManager {
     }
 
     /// Client set for `selection`; a selection without one is an error, never a fallback.
+    pub fn clients(&self, selection: &ProxySelection) -> Result<Arc<ProxyClientSet>, TuliproxError> {
+        self.clients.get(selection).map(Arc::clone).ok_or_else(|| missing_client_set(selection))
+    }
+
+    /// Client set and proxy identity of `selection`.
+    pub fn route(&self, selection: ProxySelection) -> Result<ProxyRoute, TuliproxError> {
+        let clients = self.clients(&selection)?;
+        let fingerprint = self.fingerprints.get(&selection).map_or_else(
+            || match &selection {
+                ProxySelection::Default => Arc::from("default"),
+                ProxySelection::Direct => Arc::from("direct"),
+                ProxySelection::Named(name) => Arc::from(format!("named:{name}")),
+            },
+            Arc::clone,
+        );
+        Ok(ProxyRoute { selection, clients, fingerprint })
+    }
+
+    /// Route for one account of `input`. An input that is not part of this snapshot is refused
+    /// instead of being treated as unassigned.
+    pub fn route_for_account(
+        &self,
+        input: &crate::model::ConfigInput,
+        account_name: Option<&str>,
+    ) -> Result<ProxyRoute, TuliproxError> {
+        self.ensure_known(input, account_name)?;
+        self.route(self.resolve_account(input, account_name))
+    }
+
+    /// Route for the account that serves `input` with a request URL that may select a provider.
+    pub fn route_for_url(&self, input: &crate::model::ConfigInput, url: &str) -> Result<ProxyRoute, TuliproxError> {
+        self.ensure_known(input, None)?;
+        self.route(self.resolve_for_url(input, url))
+    }
+
+    fn ensure_known(&self, input: &crate::model::ConfigInput, account_name: Option<&str>) -> Result<(), TuliproxError> {
+        if self.assignments.knows(&input.name) && account_name.is_none_or(|name| self.assignments.knows(name)) {
+            Ok(())
+        } else {
+            Err(TuliproxError::ConfigProxy(format!(
+                "Input '{}' has no proxy route in the current configuration",
+                input.name
+            )))
+        }
+    }
+}
+
+/// Holds the current proxy snapshot and swaps it as a whole on reload.
+#[derive(Debug, Default)]
+pub struct ProxyManager {
+    current: ArcSwap<ProxySnapshot>,
+}
+
+impl ProxyManager {
+    #[must_use]
+    pub fn new(snapshot: ProxySnapshot) -> Self { Self { current: ArcSwap::from_pointee(snapshot) } }
+
+    pub fn store(&self, snapshot: ProxySnapshot) { self.current.store(Arc::new(snapshot)); }
+
+    /// The current snapshot. A caller that needs the selection, the client and the proxy identity
+    /// of one operation reads all three from this one value.
+    #[must_use]
+    pub fn snapshot(&self) -> Arc<ProxySnapshot> { self.current.load_full() }
+
+    /// A manager frozen at the current snapshot, for work that must not follow later reloads.
+    #[must_use]
+    pub fn pinned(&self) -> Self { Self { current: ArcSwap::new(self.snapshot()) } }
+
+    /// Snapshot for a context without proxy configuration: the default and direct routes share `clients`.
+    #[must_use]
+    pub fn direct_only(clients: ProxyClientSet) -> Self {
+        let mut map = HashMap::new();
+        let set = Arc::new(clients);
+        map.insert(ProxySelection::Default, Arc::clone(&set));
+        map.insert(ProxySelection::Direct, set);
+        Self::new(ProxySnapshot::new(ProxyAssignments::default(), map))
+    }
+
+    /// Applies new assignments while keeping the current client sets.
+    pub fn store_assignments(&self, assignments: &ProxyAssignments) {
+        // rcu retries when a full reload swapped the snapshot in between, so its clients are kept.
+        self.current.rcu(|current| Arc::new(current.with_assignments(assignments.clone())));
+    }
+
+    /// Resolves the route for the account that serves a request.
+    #[must_use]
+    pub fn resolve(&self, input_name: &str, alias_name: Option<&str>, provider_name: Option<&str>) -> ProxySelection {
+        self.current.load().resolve(input_name, alias_name, provider_name)
+    }
+
+    /// Route for the account that serves `input`, using the provider of its url.
+    #[must_use]
+    pub fn resolve_input(&self, input: &crate::model::ConfigInput) -> ProxySelection {
+        self.current.load().resolve_input(input)
+    }
+
+    /// Route for `input` with a specific request URL (used when the URL selects a provider).
+    #[must_use]
+    pub fn resolve_for_url(&self, input: &crate::model::ConfigInput, url: &str) -> ProxySelection {
+        self.current.load().resolve_for_url(input, url)
+    }
+
+    /// Route for one account of `input`; `account_name` is the root or an alias.
+    #[must_use]
+    pub fn resolve_account(&self, input: &crate::model::ConfigInput, account_name: Option<&str>) -> ProxySelection {
+        self.current.load().resolve_account(input, account_name)
+    }
+
+    /// Route for one account of `input`, preferring the provider selected by `request_url`.
+    #[must_use]
+    pub fn resolve_account_for_url(
+        &self,
+        input: &crate::model::ConfigInput,
+        account_name: Option<&str>,
+        request_url: &str,
+    ) -> ProxySelection {
+        self.current.load().resolve_account_for_url(input, account_name, request_url)
+    }
+
+    /// Client set for `selection`; a selection without one is an error, never a fallback.
     pub fn for_selection(&self, selection: &ProxySelection) -> Result<Arc<ProxyClientSet>, TuliproxError> {
-        let snapshot = self.current.load();
-        snapshot.clients.get(selection).map(Arc::clone).ok_or_else(|| missing_client_set(selection))
+        self.current.load().clients(selection)
     }
 
     /// Client set for the account that serves a request, resolved from one snapshot.
@@ -260,8 +393,7 @@ impl ProxyManager {
         provider_name: Option<&str>,
     ) -> Result<Arc<ProxyClientSet>, TuliproxError> {
         let snapshot = self.current.load();
-        let selection = snapshot.assignments.resolve(input_name, alias_name, provider_name);
-        snapshot.clients.get(&selection).map(Arc::clone).ok_or_else(|| missing_client_set(&selection))
+        snapshot.clients(&snapshot.resolve(input_name, alias_name, provider_name))
     }
 
     /// The client for `selection`: the caller's client for the default route, a stored one otherwise.
@@ -284,6 +416,31 @@ pub fn selection_for_input(proxies: Option<&ProxyManager>, input: &crate::model:
     proxies.map_or(ProxySelection::Default, |proxies| proxies.resolve_input(input))
 }
 
+/// Identity of the proxy definition behind every selection of `config`.
+#[must_use]
+pub fn proxy_fingerprints(config: &Config) -> HashMap<ProxySelection, Arc<str>> {
+    let mut selections = vec![ProxySelection::Default, ProxySelection::Direct];
+    selections.extend(
+        config.proxies.iter().filter(|named| !named.direct).map(|named| ProxySelection::Named(Arc::clone(&named.name))),
+    );
+    selections
+        .into_iter()
+        .filter_map(|selection| {
+            let fingerprint: Arc<str> = match config.resolve_proxy(&selection).ok()? {
+                ResolvedProxy::Proxy(proxy) => Arc::from(shared::utils::short_hash(&format!(
+                    "proxy:{}\n{}\n{}",
+                    proxy.url,
+                    proxy.username.as_deref().unwrap_or_default(),
+                    proxy.password.as_deref().unwrap_or_default(),
+                ))),
+                ResolvedProxy::Default => Arc::from("default"),
+                ResolvedProxy::Direct => Arc::from("direct"),
+            };
+            Some((selection, fingerprint))
+        })
+        .collect()
+}
+
 fn missing_client_set(selection: &ProxySelection) -> TuliproxError {
     match selection {
         ProxySelection::Default => TuliproxError::ConfigProxy("Default HTTP client set is not initialized".to_string()),
@@ -296,10 +453,10 @@ fn missing_client_set(selection: &ProxySelection) -> TuliproxError {
 
 #[cfg(test)]
 mod tests {
-    use super::ProxyAssignments;
+    use super::{proxy_fingerprints, ProxyAssignments, ProxyManager, ProxySnapshot};
     use crate::model::{
-        Config, ConfigInput, ConfigInputAlias, ConfigProvider, NamedProxyConfig, ProxyConfig, ProxySelection,
-        SourcesConfig,
+        Config, ConfigInput, ConfigInputAlias, ConfigProvider, NamedProxyConfig, ProxyClientSet, ProxyConfig,
+        ProxySelection, SourcesConfig,
     };
     use shared::model::ProviderUrlSelectionPolicy;
     use std::sync::Arc;
@@ -522,5 +679,71 @@ mod tests {
         named.inputs = vec![Arc::from("input_a")];
         let assignments = assignments(vec![named], &sources(vec![input("input_a", Some("alias_a"))], &[]), true);
         assert_eq!(assignments.resolve("input_a", Some("alias_a"), None), ProxySelection::Named(Arc::from("by_input")));
+    }
+
+    fn snapshot_for(proxies: Vec<NamedProxyConfig>, sources: &SourcesConfig) -> ProxySnapshot {
+        let config = Config { proxies, ..Config::default() };
+        let assignments = ProxyAssignments::from_config(&config, sources, true).expect("assignments are valid");
+        let mut clients = std::collections::HashMap::new();
+        for selection in [ProxySelection::Default, ProxySelection::Direct, ProxySelection::Named(Arc::from("vpn"))] {
+            clients.insert(selection, Arc::new(ProxyClientSet::direct().expect("client set")));
+        }
+        ProxySnapshot::new(assignments, clients).with_fingerprints(proxy_fingerprints(&config))
+    }
+
+    fn vpn_at(port: &str, input_name: &str) -> NamedProxyConfig {
+        let mut named = proxy("vpn");
+        named.proxy = Some(ProxyConfig { url: format!("http://127.0.0.1:{port}"), username: None, password: None });
+        named.inputs = vec![Arc::from(input_name)];
+        named
+    }
+
+    #[test]
+    fn one_snapshot_keeps_route_clients_and_proxy_identity_together() {
+        let sources = sources(vec![input("input_a", None)], &[]);
+        let manager = ProxyManager::new(snapshot_for(vec![vpn_at("8001", "input_a")], &sources));
+        let pinned = manager.snapshot();
+
+        // A reload redefines the proxy and drops the assignment.
+        let mut redefined = vpn_at("8002", "input_a");
+        redefined.inputs = Vec::new();
+        manager.store(snapshot_for(vec![redefined], &sources));
+
+        let route = pinned.route_for_account(&input("input_a", None), None).expect("route");
+        assert_eq!(route.selection, ProxySelection::Named(Arc::from("vpn")));
+        let current = manager.snapshot().route_for_account(&input("input_a", None), None).expect("route");
+        assert_eq!(current.selection, ProxySelection::Default);
+        let redefined_route = manager.snapshot().route(ProxySelection::Named(Arc::from("vpn"))).expect("route");
+        assert_ne!(route.fingerprint, redefined_route.fingerprint, "the pinned identity is the old definition");
+        assert!(!Arc::ptr_eq(&route.clients, &redefined_route.clients));
+    }
+
+    #[test]
+    fn pinned_manager_ignores_later_reloads() {
+        let sources = sources(vec![input("input_a", None)], &[]);
+        let manager = ProxyManager::new(snapshot_for(vec![vpn_at("8001", "input_a")], &sources));
+        let pinned = manager.pinned();
+
+        manager.store(snapshot_for(vec![], &sources));
+        manager.store_assignments(&ProxyAssignments::default());
+
+        assert_eq!(pinned.resolve("input_a", None, None), ProxySelection::Named(Arc::from("vpn")));
+        assert_eq!(manager.resolve("input_a", None, None), ProxySelection::Default);
+    }
+
+    #[test]
+    fn input_missing_from_the_snapshot_has_no_route() {
+        let after = sources(vec![input("input_b", None)], &[]);
+        let snapshot = snapshot_for(vec![vpn_at("8001", "input_b")], &after);
+
+        let err = snapshot.route_for_account(&input("input_a", None), None).expect_err("removed input must fail");
+        assert!(err.to_string().contains("input_a"), "{err}");
+        assert!(snapshot.route_for_url(&input("input_a", None), "http://provider.example").is_err());
+        assert!(snapshot.route_for_account(&input("input_b", None), None).is_ok());
+        // An alias that is gone fails as well.
+        assert!(snapshot.route_for_account(&input("input_b", None), Some("alias_gone")).is_err());
+        // A context without proxy configuration accepts every name.
+        let direct_only = ProxyManager::direct_only(ProxyClientSet::direct().expect("client set"));
+        assert!(direct_only.snapshot().route_for_account(&input("input_a", None), None).is_ok());
     }
 }

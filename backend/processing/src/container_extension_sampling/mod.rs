@@ -26,7 +26,7 @@ use shared::{
 };
 use std::{collections::HashSet, future::Future, sync::Arc, time::Duration};
 use tokio_util::sync::CancellationToken;
-use tuliprox_core::model::{AppConfig, ConfigInput, MaintenanceGate, ProxyManager};
+use tuliprox_core::model::{AppConfig, ConfigInput, MaintenanceGate};
 use tuliprox_iptv::stalker::error::StalkerError;
 use tuliprox_repository::{
     build_input_storage_path,
@@ -219,7 +219,7 @@ fn states_extension(raw: Option<&str>) -> bool { raw.is_some_and(|raw| normalize
 pub async fn sample_container_extensions(
     app_config: &Arc<AppConfig>,
     http_client: &reqwest::Client,
-    proxies: Option<&ProxyManager>,
+    proxy_fingerprint: &str,
     input: &ConfigInput,
     maintenance: &dyn MaintenanceGate,
     cancel: &CancellationToken,
@@ -280,7 +280,7 @@ pub async fn sample_container_extensions(
     };
     let (candidates, pruned) = candidates;
 
-    let portal = StalkerSamplingPortal { app_config, http_client, proxies, input };
+    let portal = StalkerSamplingPortal { app_config, http_client, proxy_fingerprint, input };
     let should_stop = || cancel.is_cancelled() || maintenance.is_in_maintenance(&input.name);
     let mut report = run_sampling(&portal, &candidates, limits, &mut ledger, cancel, pause_gate, &should_stop).await;
     report.pruned = u32::try_from(pruned).unwrap_or(u32::MAX);
@@ -342,7 +342,7 @@ pub async fn load_persisted_container_extension_ledgers(app_config: &AppConfig) 
 struct StalkerSamplingPortal<'a> {
     app_config: &'a Arc<AppConfig>,
     http_client: &'a reqwest::Client,
-    proxies: Option<&'a ProxyManager>,
+    proxy_fingerprint: &'a str,
     input: &'a ConfigInput,
 }
 
@@ -352,7 +352,7 @@ impl ContainerExtensionPortal for StalkerSamplingPortal<'_> {
         match resolve_stalker_link_for_sampling(
             self.app_config,
             self.http_client,
-            self.proxies,
+            self.proxy_fingerprint,
             self.input,
             account_name,
             stream_id,

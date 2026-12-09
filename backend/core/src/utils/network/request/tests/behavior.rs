@@ -42,7 +42,10 @@ fn ipv6_addresses_embedding_private_ipv4_are_not_public() {
 
 #[test]
 fn proxy_hosts_are_exempt_from_the_connect_time_local_address_guard() {
-    use crate::{model::Config, utils::request::proxy_hosts};
+    use crate::{
+        model::{Config, ProxySelection},
+        utils::request::proxy_hosts_for_selection,
+    };
 
     // `localhost` is what a proxy on this host is usually configured as, and reqwest asks the
     // resolver for the proxy host as well: guarding it would break every fetch through such a proxy.
@@ -55,7 +58,44 @@ fn proxy_hosts_are_exempt_from_the_connect_time_local_address_guard() {
         ..Config::default()
     });
 
-    assert_eq!(proxy_hosts(&app_config), vec![Arc::from("localhost")]);
+    assert_eq!(proxy_hosts_for_selection(&app_config, &ProxySelection::Default), vec![Arc::from("localhost")]);
+}
+
+#[tokio::test]
+async fn named_proxy_hosts_are_exempt_only_on_their_own_route() {
+    use crate::model::{NamedProxyConfig, ProxyConfig, ProxySelection};
+    use reqwest::dns::Resolve;
+
+    let app_config = make_test_app_config(Config {
+        proxies: vec![NamedProxyConfig {
+            name: Arc::from("vpn"),
+            direct: false,
+            proxy: Some(ProxyConfig { url: "http://localhost:8118".to_string(), username: None, password: None }),
+            providers: Vec::new(),
+            inputs: Vec::new(),
+            aliases: Vec::new(),
+        }],
+        ..Config::default()
+    });
+    let localhost = || -> reqwest::dns::Name { "localhost".parse().expect("valid dns name") };
+
+    // A client without that proxy must not resolve its host without the local-address guard.
+    for public_only in [false, true] {
+        for selection in [ProxySelection::Default, ProxySelection::Direct] {
+            let resolver = ResourceDestinationResolver::for_selection(&app_config, &selection, public_only);
+            assert!(
+                resolver.resolve(localhost()).await.is_err(),
+                "{selection:?} public_only={public_only} must not exempt another route's proxy host"
+            );
+        }
+        let resolver = ResourceDestinationResolver::for_selection(
+            &app_config,
+            &ProxySelection::Named(Arc::from("vpn")),
+            public_only,
+        );
+        assert!(resolver.resolve(localhost()).await.is_ok(), "the active proxy host stays exempt");
+    }
+    assert!(ResourceDestinationResolver::allowing_proxy_hosts(&app_config).resolve(localhost()).await.is_err());
 }
 
 #[test]

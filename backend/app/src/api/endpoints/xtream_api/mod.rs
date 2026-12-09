@@ -913,6 +913,7 @@ async fn xtream_player_api_stream_with_query(
             stream_ext,
             req_context: context,
             action_path: stream_req.action_path,
+            provider_allocation_id: None,
         };
         if let Some(response) = redirect_response(app_state, &redirect_params).await {
             return response.into_response();
@@ -1841,8 +1842,8 @@ pub async fn xtream_get_stream_info_response(
                 }
 
                 // fetch info from the upstream provider
-                let proxy_selection = app_state.proxy_selection_for(&input);
-                let Ok(selected_clients) = app_state.http_clients.for_selection(&proxy_selection) else {
+                let snapshot = app_state.http_clients.proxy_manager.snapshot();
+                let Ok(selected_clients) = snapshot.clients(&snapshot.resolve_input(&input)) else {
                     return axum::http::StatusCode::BAD_GATEWAY.into_response();
                 };
                 if let Ok(content) = xtream::get_xtream_stream_info(
@@ -1936,10 +1937,9 @@ async fn xtream_get_short_epg(
                             };
                         }
 
-                        let input_source =
-                            InputSource::for_request_url(&input, info_url, Some(&app_state.http_clients.proxy_manager));
-                        let Ok(selected_clients) = app_state.http_clients.for_selection(&input_source.proxy_selection)
-                        else {
+                        let snapshot = app_state.http_clients.proxy_manager.snapshot();
+                        let input_source = InputSource::for_request_url_in(&input, info_url, Some(&snapshot));
+                        let Ok(selected_clients) = snapshot.clients(&input_source.proxy_selection) else {
                             return axum::http::StatusCode::BAD_GATEWAY.into_response();
                         };
                         return match request::download_text_content(
@@ -2247,8 +2247,9 @@ async fn xtream_get_catchup_response(
         }
     }
 
-    let input_source = InputSource::for_request_url(&input, info_url, Some(&app_state.http_clients.proxy_manager));
-    let selected_clients = try_result_bad_request!(app_state.http_clients.for_selection(&input_source.proxy_selection));
+    let snapshot = app_state.http_clients.proxy_manager.snapshot();
+    let input_source = InputSource::for_request_url_in(&input, info_url, Some(&snapshot));
+    let selected_clients = try_result_bad_request!(snapshot.clients(&input_source.proxy_selection));
     let content = try_result_bad_request!(
         xtream::get_xtream_stream_info_content(&app_state.app_config, &selected_clients.default, &input_source, false,)
             .await

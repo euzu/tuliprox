@@ -47,7 +47,8 @@ fn media_server_catalog_client_for_input(
             .provider("media-server")
             .detail(not_media_server_detail));
     }
-    let selected = app_state.http_clients.for_selection(&app_state.proxy_selection_for(input)).map_err(|err| {
+    let snapshot = app_state.http_clients.proxy_manager.snapshot();
+    let selected = snapshot.clients(&snapshot.resolve_input(input)).map_err(|err| {
         MediaServerError::new(MediaServerErrorKind::MediaServerStreamOpenFailed)
             .provider("media-server")
             .detail(err.to_string())

@@ -32,6 +32,19 @@ use std::{
     sync::Arc,
 };
 
+/// Route of the account whose credentials the account info request sends; the input route when
+/// there is no account.
+pub(super) fn account_info_selection(
+    proxies: &crate::model::ProxyManager,
+    input: &ConfigInput,
+    accounts: &[AccountCredentials],
+) -> crate::model::ProxySelection {
+    accounts.first().map_or_else(
+        || proxies.resolve_input(input),
+        |account| proxies.resolve_account(input, Some(account.name.as_ref())),
+    )
+}
+
 pub(super) fn refresh_internal_sources(app_state: &Arc<AppState>) {
     app_state.active_provider.update_config(&app_state.app_config);
     if let Err(err) = crate::api::model::reload_proxy_assignments(&app_state.http_clients, &app_state.app_config) {
@@ -1246,7 +1259,8 @@ pub(super) async fn sync_panel_api_for_input_on_boot(
 
     if optional.contains(PanelApiOptionalFlags::AccountInfo) {
         let creds = accounts.first().map(|acct| (acct.username.as_str(), acct.password.as_str()));
-        match panel_account_info(app_state.as_ref(), panel_cfg, &app_state.proxy_selection_for(input), creds).await {
+        let selection = account_info_selection(&app_state.http_clients.proxy_manager, input, &accounts);
+        match panel_account_info(app_state.as_ref(), panel_cfg, &selection, creds).await {
             Ok(Some(credits)) => {
                 let normalized = credits.trim().to_string();
                 if !normalized.is_empty()

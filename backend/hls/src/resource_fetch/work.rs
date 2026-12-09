@@ -102,6 +102,9 @@ impl HlsOriginRetryWork {
 
     pub(crate) fn deadline(&self) -> Instant { self.deadline }
 
+    /// Work generation this operation was started in.
+    pub(crate) const fn generation(&self) -> u64 { self.generation }
+
     pub(crate) async fn protect(
         &self,
         manager: &Arc<ActiveProviderManager>,

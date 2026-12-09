@@ -178,9 +178,10 @@ impl InputWorker {
                 },
             );
 
-        let proxy_selection = ctx.http_clients.proxy_manager.resolve_account(&input_base, allocation_name.as_deref());
+        let snapshot = ctx.http_clients.proxy_manager.snapshot();
+        let proxy_selection = snapshot.resolve_account(&input_base, allocation_name.as_deref());
 
-        let selected_clients = match ctx.http_clients.for_selection(&proxy_selection) {
+        let selected_clients = match snapshot.clients(&proxy_selection) {
             Ok(clients) => clients,
             Err(err) => {
                 if provider_handle.is_some() {

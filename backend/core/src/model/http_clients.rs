@@ -72,6 +72,20 @@ impl HttpClients {
         }
     }
 
+    /// A copy frozen at the current clients and proxy snapshot, so a long run keeps one consistent
+    /// view of its routes while later reloads only affect new runs.
+    #[must_use]
+    pub fn pinned(&self) -> Self {
+        Self {
+            default: ArcSwap::new(self.default.load_full()),
+            no_redirect: ArcSwap::new(self.no_redirect.load_full()),
+            public_no_redirect: ArcSwap::new(self.public_no_redirect.load_full()),
+            resource_no_redirect: ArcSwap::new(self.resource_no_redirect.load_full()),
+            resource_public_no_redirect: ArcSwap::new(self.resource_public_no_redirect.load_full()),
+            proxy_manager: Arc::new(self.proxy_manager.pinned()),
+        }
+    }
+
     /// Unconfigured clients for contexts built without a server. Every client connects directly,
     /// and the default and direct selections resolve to them.
     pub fn unconfigured() -> Result<Self, TuliproxError> {

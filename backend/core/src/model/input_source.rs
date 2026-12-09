@@ -1,4 +1,4 @@
-use crate::model::{ConfigInput, ConfigProvider, ProxyManager, ProxySelection};
+use crate::model::{ConfigInput, ConfigProvider, ProxyManager, ProxySelection, ProxySnapshot};
 use shared::model::InputFetchMethod;
 use std::{collections::HashMap, sync::Arc};
 
@@ -55,9 +55,15 @@ impl InputSource {
     ///
     /// Without a proxy manager the default route is the only one this context can use.
     pub fn for_input(input: &ConfigInput, proxies: Option<&ProxyManager>) -> Self {
+        Self::for_input_in(input, proxies.map(ProxyManager::snapshot).as_deref())
+    }
+
+    /// Like [`Self::for_input`], routed by `snapshot`. A caller that also needs the client for the
+    /// route takes it from the same snapshot, so both belong to one reload.
+    pub fn for_input_in(input: &ConfigInput, snapshot: Option<&ProxySnapshot>) -> Self {
         let provider = input.get_resolve_provider(&input.url);
-        let proxy_selection = proxies.map_or(ProxySelection::Default, |proxies| {
-            proxies.resolve(&input.name, None, provider.as_ref().map(|p| p.name.as_ref()))
+        let proxy_selection = snapshot.map_or(ProxySelection::Default, |snapshot| {
+            snapshot.resolve(&input.name, None, provider.as_ref().map(|p| p.name.as_ref()))
         });
         Self {
             name: input.name.clone(),
@@ -89,16 +95,36 @@ impl InputSource {
         proxies: Option<&ProxyManager>,
         account_name: Option<&str>,
     ) -> Self {
-        let mut source = Self::for_input(input, proxies);
+        Self::for_request_url_for_account_in(
+            input,
+            request_url,
+            proxies.map(ProxyManager::snapshot).as_deref(),
+            account_name,
+        )
+    }
+
+    /// Like [`Self::for_request_url`], routed by `snapshot`.
+    pub fn for_request_url_in(input: &ConfigInput, request_url: String, snapshot: Option<&ProxySnapshot>) -> Self {
+        Self::for_request_url_for_account_in(input, request_url, snapshot, None)
+    }
+
+    /// Like [`Self::for_request_url_for_account`], routed by `snapshot`.
+    pub fn for_request_url_for_account_in(
+        input: &ConfigInput,
+        request_url: String,
+        snapshot: Option<&ProxySnapshot>,
+        account_name: Option<&str>,
+    ) -> Self {
+        let mut source = Self::for_input_in(input, snapshot);
         source.url = request_url;
         if source.url.starts_with(shared::utils::PROVIDER_SCHEME_PREFIX) {
             source.provider = input.get_resolve_provider(&source.url);
         }
-        if let Some(proxies) = proxies {
+        if let Some(snapshot) = snapshot {
             source.proxy_selection = if source.url.starts_with(shared::utils::PROVIDER_SCHEME_PREFIX) {
-                proxies.resolve(&source.name, account_name, source.provider.as_ref().map(|p| p.name.as_ref()))
+                snapshot.resolve(&source.name, account_name, source.provider.as_ref().map(|p| p.name.as_ref()))
             } else {
-                proxies.resolve_account(input, account_name)
+                snapshot.resolve_account(input, account_name)
             };
         }
         source
