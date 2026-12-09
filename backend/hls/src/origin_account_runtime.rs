@@ -89,6 +89,9 @@ pub struct HlsOriginHttpClients {
     pub no_redirect_client: reqwest::Client,
     pub use_manual_redirects: bool,
     pub proxy_selection: ProxySelection,
+    /// The route the clients were taken from. A caller that builds an origin entry keeps it, so a
+    /// request derived from this one rebuilds its client from the same configuration.
+    pub proxy_route: Option<std::sync::Arc<tuliprox_core::model::ProxyRoute>>,
 }
 
 /// Account identity, work generation and provider headers captured together with a resolved entry URL.

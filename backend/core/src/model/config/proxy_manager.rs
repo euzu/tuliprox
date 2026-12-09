@@ -52,6 +52,11 @@ impl ProxyAssignments {
                     return Err(TuliproxError::ConfigProxy(format!("Duplicate alias name '{}'", alias.name)));
                 }
             }
+            if let Some(promoted) = input.batch_promoted_alias.as_ref() {
+                if !alias_names.insert(promoted.as_ref()) || input_names.contains(promoted.as_ref()) {
+                    return Err(TuliproxError::ConfigProxy(format!("Duplicate alias name '{promoted}'")));
+                }
+            }
         }
         let provider_names: HashSet<&str> = sources.provider.iter().map(|provider| provider.name.as_ref()).collect();
 
@@ -91,8 +96,12 @@ impl ProxyAssignments {
         let mut members = HashMap::with_capacity(input_names.len() + alias_names.len());
         for input in &sources.inputs {
             let inherited = input_assignments.get(&input.name).cloned();
-            if let Some(selection) = &inherited {
-                members.insert(Arc::clone(&input.name), selection.clone());
+            // A promoted batch alias is the root account now, so its assignment takes the level
+            // the alias had over the assignment of the input.
+            let promoted =
+                input.batch_promoted_alias.as_ref().and_then(|name| alias_assignments.get(name.as_ref())).cloned();
+            if let Some(selection) = promoted.or_else(|| inherited.clone()) {
+                members.insert(Arc::clone(&input.name), selection);
             }
             for alias in input.aliases.iter().flatten() {
                 if let Some(selection) = alias_assignments.get(&alias.name).or(inherited.as_ref()) {
@@ -107,6 +116,7 @@ impl ProxyAssignments {
             .flat_map(|input| {
                 std::iter::once(Arc::clone(&input.name))
                     .chain(input.aliases.iter().flatten().map(|alias| Arc::clone(&alias.name)))
+                    .chain(input.batch_promoted_alias.iter().cloned())
             })
             .collect();
 
@@ -433,6 +443,18 @@ impl ProxyManager {
         // rcu retries when a full reload swapped the snapshot in between, so its clients are kept.
         self.current.rcu(|current| Arc::new(current.with_assignments(assignments.clone())));
     }
+
+    /// Applies assignments built from `config` to the snapshot of that configuration.
+    ///
+    /// A full reload that published its own snapshot in between keeps its own assignments: they
+    /// belong to the configuration its client sets were built from, so assignments and clients
+    /// never come from different generations.
+    pub fn store_assignments_for_config(&self, config: &Arc<Config>, assignments: &ProxyAssignments) {
+        self.current.rcu(|current| match current.config() {
+            Some(current_config) if !Arc::ptr_eq(current_config, config) => Arc::clone(current),
+            _ => Arc::new(current.with_assignments(assignments.clone())),
+        });
+    }
 }
 
 /// Selection of a context without a client bundle, where only the default route exists.
@@ -707,6 +729,68 @@ mod tests {
         named.inputs = vec![Arc::from("input_a")];
         let assignments = assignments(vec![named], &sources(vec![input("input_a", Some("alias_a"))], &[]), true);
         assert_eq!(assignments.resolve("input_a", Some("alias_a"), None), ProxySelection::Named(Arc::from("by_input")));
+    }
+
+    #[test]
+    fn a_promoted_batch_alias_keeps_its_proxy_assignment() {
+        let alias = |id, name: &str, username: &str| shared::model::ConfigInputAliasDto {
+            id,
+            name: Arc::from(name),
+            url: "http://provider.example".to_string(),
+            username: Some(username.to_string()),
+            password: Some(format!("{username}-pw")),
+            priority: 0,
+            max_connections: 1,
+            exp_date: None,
+            enabled: true,
+            stalker: None,
+        };
+        let mut dto = shared::model::ConfigInputDto {
+            id: 1,
+            name: Arc::from("pool"),
+            input_type: shared::model::InputType::XtreamBatch,
+            aliases: Some(vec![alias(1, "a", "sub_a"), alias(2, "b", "sub_b")]),
+            enabled: true,
+            ..Default::default()
+        };
+        dto.prepare(0, false, &std::collections::HashSet::new(), None).expect("the batch prepares");
+        let mut input = ConfigInput::from(&dto);
+        input.prepare(&[]).expect("the runtime input prepares");
+        assert_eq!(input.batch_promoted_alias.as_deref(), Some("a"), "the promoted alias keeps its name");
+
+        let mut by_alias = proxy("vpn");
+        by_alias.aliases = vec![Arc::from("a")];
+        let assignments = assignments(vec![by_alias], &sources(vec![input], &[]), true);
+        assert_eq!(
+            assignments.resolve("pool", None, None),
+            ProxySelection::Named(Arc::from("vpn")),
+            "the promoted account still takes the route its alias was assigned"
+        );
+    }
+
+    #[test]
+    fn assignments_of_an_older_configuration_do_not_replace_a_newer_snapshot() {
+        let old_config = Arc::new(Config::default());
+        let old_sources = sources(vec![input("old_input", None)], &[]);
+        let stale = ProxyAssignments::from_config(&old_config, &old_sources, false).expect("old assignments");
+
+        let new_config = Arc::new(Config::default());
+        let new_sources = sources(vec![input("new_input", None)], &[]);
+        let fresh = ProxyAssignments::from_config(&new_config, &new_sources, false).expect("new assignments");
+
+        let manager = ProxyManager::new(
+            ProxySnapshot::new(stale.clone(), std::collections::HashMap::new()).with_config(old_config.clone()),
+        );
+        // A full reload publishes the newer configuration and its own assignments in between.
+        manager.store(ProxySnapshot::new(fresh, std::collections::HashMap::new()).with_config(Arc::clone(&new_config)));
+        manager.store_assignments_for_config(&old_config, &stale);
+
+        let snapshot = manager.snapshot();
+        assert!(snapshot.assignments().knows("new_input"));
+        assert!(
+            !snapshot.assignments().knows("old_input"),
+            "a store from an older configuration must not replace the assignments of a newer snapshot"
+        );
     }
 
     fn snapshot_for(proxies: Vec<NamedProxyConfig>, sources: &SourcesConfig) -> ProxySnapshot {

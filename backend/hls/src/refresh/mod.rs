@@ -428,7 +428,11 @@ async fn mark_origin_refresh_started_with_outcome(
                 request.client = clients.client;
                 request.no_redirect_client = clients.no_redirect_client;
                 request.use_manual_redirects = clients.use_manual_redirects;
-                request.origin_entry = request.origin_entry.clone().with_proxy_selection(clients.proxy_selection);
+                let origin_entry = request.origin_entry.clone();
+                request.origin_entry = match clients.proxy_route {
+                    Some(route) => origin_entry.with_proxy_route(route),
+                    None => origin_entry.with_proxy_selection(clients.proxy_selection),
+                };
             }
             Some(Err(_)) => return HlsOriginRefreshTriggerOutcome::SessionUnavailable,
             None => {}

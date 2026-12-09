@@ -446,6 +446,7 @@ async fn origin_refresh_updates_origin_entry_proxy_selection_from_runtime_client
                 no_redirect_client: reqwest::Client::new(),
                 use_manual_redirects: false,
                 proxy_selection: ProxySelection::Named(Arc::from("proxy_b")),
+                proxy_route: None,
             }))
         }
     }

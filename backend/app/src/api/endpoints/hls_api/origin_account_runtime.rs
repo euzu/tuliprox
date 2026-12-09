@@ -55,6 +55,7 @@ pub(in crate::api::endpoints::hls_api) fn clients_for_route(
             &route.selection,
         ),
         proxy_selection: route.selection.clone(),
+        proxy_route: Some(Arc::new(route.clone())),
     }
 }
 
@@ -992,7 +993,7 @@ impl HlsOriginAccountRuntime for AppHlsOriginAccountRuntime {
                 prepared.runtime_provider_config,
             )
             .ok_or(HlsBoundAccountAcquireErrorKind::Unavailable)?
-            .with_proxy_selection(route.selection);
+            .with_proxy_route(Arc::new(route));
             let snapshot = prepared.snapshot;
             let (pending, origin_headers, reservation_ttl_secs, playback_kind, account_runtime) = {
                 let current = session.read().await;
@@ -1197,7 +1198,7 @@ async fn trigger_hls_group_member_handoff_refresh(
     };
     let Some(entry) =
         LiveHlsOriginEntry::parse_with_provider_configs(member_url, url_failover_provider, runtime_provider_config)
-            .map(|entry| entry.with_proxy_selection(route.selection))
+            .map(|entry| entry.with_proxy_route(Arc::new(route)))
     else {
         return;
     };
@@ -1272,7 +1273,7 @@ async fn trigger_current_hls_group_member_refresh(
         prepared.url_failover_provider,
         prepared.runtime_provider_config,
     )
-    .map(|entry| entry.with_proxy_selection(route.selection)) else {
+    .map(|entry| entry.with_proxy_route(Arc::new(route))) else {
         return;
     };
     session.write().await.origin_refresh.next_fetch_allowed_at_ms = 0;

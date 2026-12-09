@@ -346,7 +346,7 @@ pub(in crate::api::endpoints::hls_api) async fn try_hls_cache_canonical_manifest
         return Some(StatusCode::BAD_GATEWAY.into_response());
     };
     let origin_entry =
-        origin_entry.with_profile_recovery_failover(profile_recovery_failover).with_proxy_selection(route.selection);
+        origin_entry.with_profile_recovery_failover(profile_recovery_failover).with_proxy_route(Arc::new(route));
     {
         let session_guard = session.read().await;
         if session_guard.is_gc_marked_for_removal() {

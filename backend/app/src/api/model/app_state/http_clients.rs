@@ -273,23 +273,6 @@ fn build_selection_clients(
     Ok(map)
 }
 
-/// Assignments of the current configuration, checked against the loaded sources (or `sources_override`).
-fn build_assignments(
-    app_config: &AppConfig,
-    sources_override: Option<&SourcesConfig>,
-    strict: bool,
-) -> Result<ProxyAssignments, TuliproxError> {
-    let config = app_config.config.load();
-    let loaded_sources;
-    let sources = if let Some(sources) = sources_override {
-        sources
-    } else {
-        loaded_sources = app_config.sources.load();
-        loaded_sources.as_ref()
-    };
-    ProxyAssignments::from_config(&config, sources, strict)
-}
-
 /// One snapshot of the assignments, the client sets and the identity of the proxies they were built
 /// from, together with the configuration all of them belong to.
 fn snapshot_of(
@@ -386,7 +369,11 @@ pub fn pin_http_clients(
 /// A proxy whose assigned input or alias is gone is warned about and dropped; the
 /// reload itself still applies.
 pub fn reload_proxy_assignments(clients: &HttpClients, app_config: &AppConfig) -> Result<(), TuliproxError> {
-    let assignments = build_assignments(app_config, None, false)?;
-    clients.proxy_manager.store_assignments(&assignments);
+    // The assignments belong to the configuration they were built from. A full reload that
+    // publishes its own snapshot in between keeps its own assignments.
+    let config = app_config.config.load_full();
+    let sources = app_config.sources.load_full();
+    let assignments = ProxyAssignments::from_config(&config, &sources, false)?;
+    clients.proxy_manager.store_assignments_for_config(&config, &assignments);
     Ok(())
 }
