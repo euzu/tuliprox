@@ -136,6 +136,10 @@ async fn download_epg_file<E: EventSink + Clone + 'static, M: MetadataUpdateSink
     }
 
     debug!("Downloading epg for input '{}'", input.name);
+    let proxy_selection = ctx.proxies().map_or(tuliprox_core::model::ProxySelection::Default, |proxies| {
+        proxies.resolve_for_url(input, &epg_source.url)
+    });
+    let client = ctx.client_for_selection(&proxy_selection)?;
     let max_bytes = epg_download_limit(epg_source);
     let request = request::InputEpgFileRequest {
         headers,
@@ -146,12 +150,19 @@ async fn download_epg_file<E: EventSink + Clone + 'static, M: MetadataUpdateSink
     };
     let Some(artifact_path) = epg_artifact_path(storage_dir, &download_key).await else {
         // Without a place to pin it the download is still used, just not shared.
-        return request::get_input_epg_content_as_file(&ctx.config, &ctx.client, input, request).await;
+        return request::get_input_epg_content_as_file(&ctx.config, &client, input, &proxy_selection, request).await;
     };
     // Pinned while the download still holds its write lock: another input with the same persist
     // file cannot swap in its own content between the download and the artifact.
-    let (path, pinned) =
-        request::get_input_epg_content_as_pinned_file(&ctx.config, &ctx.client, input, request, &artifact_path).await?;
+    let (path, pinned) = request::get_input_epg_content_as_pinned_file(
+        &ctx.config,
+        &client,
+        input,
+        &proxy_selection,
+        request,
+        &artifact_path,
+    )
+    .await?;
     if pinned {
         let artifact = Arc::new(EpgArtifact::new(artifact_path));
         ctx.epg_downloads.lock().await.insert(Arc::clone(&download_key), Arc::clone(&artifact));

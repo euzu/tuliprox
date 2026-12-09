@@ -1,5 +1,5 @@
 use super::{get_request_headers, log_proxy_diagnostics};
-use crate::model::{AppConfig, Config, ReverseProxyDisabledHeaderConfig};
+use crate::model::{AppConfig, Config, ProxyConfig, ProxySelection, ReverseProxyDisabledHeaderConfig};
 use log::error;
 use reqwest::redirect::Policy;
 use shared::{error::TuliproxError, model::InputFetchMethod};
@@ -32,10 +32,38 @@ pub fn get_client_request<S: ::std::hash::BuildHasher + Default>(
 }
 
 pub fn create_client_with_redirect(cfg: &AppConfig, redirect_policy: Policy) -> reqwest::ClientBuilder {
-    configured_client(&cfg.config.load(), redirect_policy)
+    let config = cfg.config.load();
+    configured_client(&config, config.proxy.as_ref(), redirect_policy)
 }
 
-fn configured_client(config: &Config, redirect_policy: Policy) -> reqwest::ClientBuilder {
+/// Builds a client builder for a resolved outgoing `ProxySelection`.
+pub fn create_client_for_selection(
+    cfg: &AppConfig,
+    selection: &ProxySelection,
+) -> Result<reqwest::ClientBuilder, TuliproxError> {
+    create_client_with_redirect_for_selection(cfg, selection, Policy::limited(10))
+}
+
+/// Builds a client builder for `selection` with an explicit redirect policy.
+pub fn create_client_with_redirect_for_selection(
+    cfg: &AppConfig,
+    selection: &ProxySelection,
+    redirect_policy: Policy,
+) -> Result<reqwest::ClientBuilder, TuliproxError> {
+    let config = cfg.config.load();
+    match selection {
+        ProxySelection::Default => Ok(configured_client(&config, config.proxy.as_ref(), redirect_policy)),
+        ProxySelection::Direct => Ok(base_client_builder(&config, redirect_policy).no_proxy()),
+        ProxySelection::Named(name) => {
+            let proxy = config
+                .find_proxy(name)
+                .ok_or_else(|| TuliproxError::ConfigProxy(format!("Configured proxy '{name}' does not exist")))?;
+            try_configured_client(&config, Some(proxy), redirect_policy)
+        }
+    }
+}
+
+fn base_client_builder(config: &Config, redirect_policy: Policy) -> reqwest::ClientBuilder {
     log_proxy_diagnostics(config);
     let mut client = reqwest::Client::builder()
         .redirect(redirect_policy)
@@ -43,50 +71,64 @@ fn configured_client(config: &Config, redirect_policy: Policy) -> reqwest::Clien
         .pool_max_idle_per_host(10)
         .danger_accept_invalid_certs(config.accept_insecure_ssl_certificates);
 
-    if let Some(proxy_cfg) = config.proxy.as_ref() {
-        match Url::parse(&proxy_cfg.url) {
-            Ok(mut url) => {
-                let scheme = url.scheme().to_ascii_lowercase();
-
-                match scheme.as_str() {
-                    "socks5" | "socks5h" => {
-                        if let Some(user) = &proxy_cfg.username {
-                            let _ = url.set_username(user);
-                        }
-                        if let Some(pass) = &proxy_cfg.password {
-                            let _ = url.set_password(Some(pass));
-                        }
-                        match reqwest::Proxy::all(url.as_str()) {
-                            Ok(p) => {
-                                client = client.proxy(p);
-                            }
-                            Err(err) => error!("Failed to create SOCKS proxy {url}: {err}"),
-                        }
-                    }
-                    "http" | "https" => match reqwest::Proxy::all(url.as_str()) {
-                        Ok(p) => {
-                            if let (Some(username), Some(password)) = (&proxy_cfg.username, &proxy_cfg.password) {
-                                client = client.proxy(p.basic_auth(username, password));
-                            } else {
-                                client = client.proxy(p);
-                            }
-                        }
-                        Err(err) => error!("Failed to create HTTP proxy {url}: {err}"),
-                    },
-                    _ => {
-                        error!("Unsupported proxy scheme '{scheme}' in URL: {url}");
-                    }
-                }
-            }
-            Err(e) => {
-                error!("Invalid proxy URL '{}': {e}", proxy_cfg.url);
-            }
-        }
-    }
-
     if let Some(rp_config) = config.reverse_proxy.as_ref() {
         if rp_config.disabled_header.as_ref().is_some_and(|d| d.referer_header) {
             client = client.referer(false);
+        }
+    }
+
+    client
+}
+
+fn build_reqwest_proxy(proxy_cfg: &ProxyConfig) -> Result<reqwest::Proxy, String> {
+    let mut url = Url::parse(&proxy_cfg.url).map_err(|err| format!("Invalid proxy URL '{}': {err}", proxy_cfg.url))?;
+    let scheme = url.scheme().to_ascii_lowercase();
+
+    match scheme.as_str() {
+        "socks5" | "socks5h" => {
+            if let Some(user) = &proxy_cfg.username {
+                url.set_username(user).map_err(|()| format!("Invalid username for SOCKS proxy {url}"))?;
+            }
+            if let Some(pass) = &proxy_cfg.password {
+                url.set_password(Some(pass)).map_err(|()| format!("Invalid password for SOCKS proxy {url}"))?;
+            }
+            reqwest::Proxy::all(url.as_str()).map_err(|err| format!("Failed to create SOCKS proxy {url}: {err}"))
+        }
+        "http" | "https" => {
+            let proxy =
+                reqwest::Proxy::all(url.as_str()).map_err(|err| format!("Failed to create HTTP proxy {url}: {err}"))?;
+            if let (Some(username), Some(password)) = (&proxy_cfg.username, &proxy_cfg.password) {
+                Ok(proxy.basic_auth(username, password))
+            } else {
+                Ok(proxy)
+            }
+        }
+        _ => Err(format!("Unsupported proxy scheme '{scheme}' in URL: {url}")),
+    }
+}
+
+fn try_configured_client(
+    config: &Config,
+    proxy: Option<&ProxyConfig>,
+    redirect_policy: Policy,
+) -> Result<reqwest::ClientBuilder, TuliproxError> {
+    let mut client = base_client_builder(config, redirect_policy);
+    if let Some(proxy_cfg) = proxy {
+        let built = build_reqwest_proxy(proxy_cfg).map_err(TuliproxError::ConfigProxy)?;
+        client = client.proxy(built);
+    }
+    Ok(client)
+}
+
+fn configured_client(config: &Config, proxy: Option<&ProxyConfig>, redirect_policy: Policy) -> reqwest::ClientBuilder {
+    let mut client = base_client_builder(config, redirect_policy);
+
+    if let Some(proxy_cfg) = proxy {
+        match build_reqwest_proxy(proxy_cfg) {
+            Ok(built) => {
+                client = client.proxy(built);
+            }
+            Err(err) => error!("{err}"),
         }
     }
 
@@ -105,24 +147,11 @@ pub fn create_tmdb_client(cfg: &AppConfig) -> Result<reqwest::ClientBuilder, Tul
     // The general factory historically logs malformed proxies and continues. TMDB
     // must fail closed, using the same snapshot and proxy transformations instead.
     if let Some(proxy) = &config.proxy {
-        let mut url = Url::parse(&proxy.url).map_err(|_| invalid_proxy())?;
-        match url.scheme() {
-            "socks5" | "socks5h" => {
-                if let Some(user) = &proxy.username {
-                    url.set_username(user).map_err(|()| invalid_proxy())?;
-                }
-                if let Some(pass) = &proxy.password {
-                    url.set_password(Some(pass)).map_err(|()| invalid_proxy())?;
-                }
-            }
-            "http" | "https" => {}
-            _ => return Err(invalid_proxy()),
-        }
-        reqwest::Proxy::all(url.as_str()).map_err(|_| invalid_proxy())?;
+        build_reqwest_proxy(proxy).map_err(|_| invalid_proxy())?;
     }
     // Discovery carries its own Bearer credential: never inherit the generic TLS bypass.
     // Keep configured proxy/auth and trusted roots, including hostname verification.
-    let mut builder = configured_client(&config, Policy::none())
+    let mut builder = configured_client(&config, config.proxy.as_ref(), Policy::none())
         .danger_accept_invalid_certs(false)
         .retry(reqwest::retry::never())
         .http1_only();

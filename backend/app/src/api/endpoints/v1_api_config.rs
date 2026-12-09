@@ -514,6 +514,7 @@ fn mask_sources_plugin_config(
     }
 }
 
+#[allow(clippy::too_many_lines)]
 async fn save_config_main(
     axum::extract::State(app_state): axum::extract::State<Arc<AppState>>,
     headers: HeaderMap,
@@ -573,6 +574,14 @@ async fn save_config_main(
     }
     if !cfg.is_valid() {
         return (axum::http::StatusCode::BAD_REQUEST, axum::Json(json!({"error": "Invalid content"}))).into_response();
+    }
+    {
+        let next_config = crate::model::Config::from(&cfg);
+        let sources = app_state.app_config.sources.load();
+        if let Err(err) = crate::model::ProxyAssignments::from_config(&next_config, &sources, true) {
+            return (axum::http::StatusCode::BAD_REQUEST, axum::Json(json!({"error": err.to_string()})))
+                .into_response();
+        }
     }
     let reload = recording_reload_for(&app_state, &cfg).await;
     if let RecordingReloadOutcome::Refused(refusal) = &reload {
@@ -1064,10 +1073,17 @@ async fn config_batch_content(
     if let Some(config_input) = app_state.app_config.get_input_by_id(input_id) {
         // The url is changed at this point, we need the raw url for the batch file
         if let Some(batch_url) = config_input.t_batch_url.as_ref() {
-            let input_source = InputSource::from(&*config_input).with_url(batch_url.to_owned());
+            let input_source = InputSource::for_request_url(
+                &config_input,
+                batch_url.to_owned(),
+                Some(&app_state.http_clients.proxy_manager),
+            );
+            let Ok(selected_clients) = app_state.http_clients.for_selection(&input_source.proxy_selection) else {
+                return internal_server_error!();
+            };
             return match download_text_content(
                 &app_state.app_config,
-                &app_state.http_clients.default.load(),
+                &selected_clients.default,
                 &input_source,
                 None,
                 None,
@@ -1111,16 +1127,28 @@ async fn get_xtream_login_info(
         let sources = app_state.app_config.sources.load();
         sources.provider.clone()
     };
-    let input_source = match build_xtream_login_input_source(&request, &providers) {
+    let mut input_source = match build_xtream_login_input_source(&request, &providers) {
         Ok(input_source) => input_source,
         Err(err) => {
             error!("Failed to prepare xtream login request: {err}");
             return (StatusCode::BAD_REQUEST, axum::Json(json!({"error": err.to_string()}))).into_response();
         }
     };
-    let http_client = app_state.http_clients.default.load();
-    match xtream_login(&app_state.app_config, &http_client, &app_state.event_manager, &input_source, &request.username)
-        .await
+    if let Some(provider) = input_source.provider.as_ref() {
+        input_source.proxy_selection =
+            app_state.http_clients.proxy_manager.resolve("", None, Some(provider.name.as_ref()));
+    }
+    let Ok(selected_clients) = app_state.http_clients.for_selection(&input_source.proxy_selection) else {
+        return internal_server_error!();
+    };
+    match xtream_login(
+        &app_state.app_config,
+        &selected_clients.default,
+        &app_state.event_manager,
+        &input_source,
+        &request.username,
+    )
+    .await
     {
         Ok(login_info) => axum::Json(login_info.unwrap_or_default()).into_response(),
         Err(err) => {
@@ -1165,6 +1193,7 @@ fn build_xtream_login_input_source(
         password: Some(request.password.clone()),
         method: InputFetchMethod::GET,
         headers: HashMap::new(),
+        proxy_selection: crate::model::ProxySelection::Default,
     })
 }
 

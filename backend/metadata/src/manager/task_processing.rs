@@ -163,23 +163,38 @@ impl InputWorker {
         let pre_live_updates = collector.live.len();
 
         // Determine input to use (may be alias)
+        let allocation_name = config_to_use.as_ref().map(|alloc| Arc::clone(&alloc.name));
         let input_to_use = config_to_use
             .filter(|alloc| alloc.name != input_base.name)
             .and_then(|alloc| input_base.aliases.as_ref()?.iter().find(|a| a.enabled && a.name == alloc.name))
-            .map(|alias_def| {
-                let mut temp_input = (*input_base).clone();
-                temp_input.url.clone_from(&alias_def.url);
-                temp_input.username.clone_from(&alias_def.username);
-                temp_input.password.clone_from(&alias_def.password);
-                Arc::new(temp_input)
-            })
-            .unwrap_or(input_base);
+            .map_or_else(
+                || Arc::clone(&input_base),
+                |alias_def| {
+                    let mut temp_input = (*input_base).clone();
+                    temp_input.url.clone_from(&alias_def.url);
+                    temp_input.username.clone_from(&alias_def.username);
+                    temp_input.password.clone_from(&alias_def.password);
+                    Arc::new(temp_input)
+                },
+            );
 
-        let client = if tuliprox_core::model::should_use_manual_redirects(&ctx.app_config) {
-            ctx.http_clients.no_redirect.load()
-        } else {
-            ctx.http_clients.default.load()
+        let proxy_selection = ctx.http_clients.proxy_manager.resolve_account(&input_base, allocation_name.as_deref());
+
+        let selected_clients = match ctx.http_clients.for_selection(&proxy_selection) {
+            Ok(clients) => clients,
+            Err(err) => {
+                if provider_handle.is_some() {
+                    ctx.connection_manager.release_provider_handle(provider_handle);
+                }
+                return Err(err);
+            }
         };
+        let client =
+            if tuliprox_core::model::should_use_manual_redirects_for_selection(&ctx.app_config, &proxy_selection) {
+                Arc::new(selected_clients.no_redirect.clone())
+            } else {
+                Arc::new(selected_clients.default.clone())
+            };
 
         // Execute task; probe tasks get a reserved provider handle, resolve tasks don't.
         // The hard timeout is applied only to tasks that perform network probing — Probe*
@@ -198,7 +213,7 @@ impl InputWorker {
                             Err(shared::error::TuliproxError::Config(TASK_ERR_PREEMPTED.to_string()))
                         }
 
-                        res = Self::execute_task_inner_static(ctx, &client, &input_to_use, task, item_title.as_deref(), Some(handle), probe_priority, collector, db_handles, failed_clusters) => {
+                        res = Self::execute_task_inner_static(ctx, &client, &proxy_selection, &input_to_use, task, item_title.as_deref(), Some(handle), probe_priority, collector, db_handles, failed_clusters) => {
                             res
                         }
                     }
@@ -206,6 +221,7 @@ impl InputWorker {
                     Self::execute_task_inner_static(
                         ctx,
                         &client,
+                        &proxy_selection,
                         &input_to_use,
                         task,
                         item_title.as_deref(),
@@ -221,6 +237,7 @@ impl InputWorker {
                 Self::execute_task_inner_static(
                     ctx,
                     &client,
+                    &proxy_selection,
                     &input_to_use,
                     task,
                     item_title.as_deref(),
@@ -334,6 +351,7 @@ impl InputWorker {
     async fn execute_task_inner_static<E: EventSink + Clone + 'static>(
         ctx: &MetadataUpdateCtx<E>,
         client: &reqwest::Client,
+        proxy_selection: &tuliprox_core::model::ProxySelection,
         input: &Arc<tuliprox_core::model::ConfigInput>,
         task: &UpdateTask,
         item_title: Option<&str>,
@@ -369,10 +387,13 @@ impl InputWorker {
 
                 let tmdb_and_date_present = AtomicBool::new(false);
                 let probe_pending = AtomicBool::new(false);
+                let tmdb_client = ctx.http_clients.default.load();
                 match update_vod_metadata(
                     &ctx.plugins,
                     &ctx.app_config,
                     client,
+                    proxy_selection,
+                    &tmdb_client,
                     input,
                     id.clone(),
                     active_handle,
@@ -422,10 +443,13 @@ impl InputWorker {
 
                 let tmdb_and_date_present = AtomicBool::new(false);
                 let probe_pending = AtomicBool::new(false);
+                let tmdb_client = ctx.http_clients.default.load();
                 match update_series_metadata(
                     &ctx.plugins,
                     &ctx.app_config,
                     client,
+                    proxy_selection,
+                    &tmdb_client,
                     input,
                     id.clone(),
                     &ctx.active_provider,
@@ -461,6 +485,7 @@ impl InputWorker {
                     &ctx.events,
                     &ctx.app_config,
                     client,
+                    proxy_selection,
                     input,
                     id.clone(),
                     false,
@@ -492,6 +517,7 @@ impl InputWorker {
                         let outcome = probe_generic_stream_metadata(
                             &ctx.app_config,
                             client,
+                            proxy_selection,
                             input.as_ref(),
                             unique_id,
                             url,
@@ -581,6 +607,7 @@ impl InputWorker {
                 let outcome = update_generic_stream_metadata(
                     &ctx.app_config,
                     client,
+                    proxy_selection,
                     input.as_ref(),
                     unique_id,
                     url,

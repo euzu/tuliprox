@@ -15,7 +15,9 @@ use std::{
         Arc,
     },
 };
-use tuliprox_core::model::{AppConfig, ConfigProvider, HlsManifestRecoveryBurstConfig, InputSource, ProviderConfig};
+use tuliprox_core::model::{
+    AppConfig, ConfigProvider, HlsManifestRecoveryBurstConfig, InputSource, ProviderConfig, ProxySelection,
+};
 use url::Url;
 
 pub(super) const DEFAULT_HLS_TARGET_DURATION_SECS: u32 = 15;
@@ -120,6 +122,7 @@ pub struct LiveHlsOriginEntry {
     url_failover_provider: Option<Arc<ConfigProvider>>,
     runtime_provider_config: Option<Arc<ProviderConfig>>,
     profile_recovery_failover: bool,
+    proxy_selection: ProxySelection,
 }
 
 impl LiveHlsOriginEntry {
@@ -142,8 +145,20 @@ impl LiveHlsOriginEntry {
             url_failover_provider,
             runtime_provider_config,
             profile_recovery_failover: false,
+            proxy_selection: ProxySelection::Default,
         })
     }
+
+    /// Binds an outgoing proxy selection to this origin entry snapshot.
+    #[must_use]
+    pub fn with_proxy_selection(mut self, selection: ProxySelection) -> Self {
+        self.proxy_selection = selection;
+        self
+    }
+
+    /// Outgoing proxy selection captured for this origin entry.
+    #[must_use]
+    pub const fn proxy_selection(&self) -> &ProxySelection { &self.proxy_selection }
 
     /// Opt-in mirror recovery; ordinary concrete pinned recovery remains unchanged.
     pub fn with_profile_recovery_failover(mut self, enabled: bool) -> Self {
@@ -174,6 +189,7 @@ impl LiveHlsOriginEntry {
             password: user_info.map(|info| info.password),
             method: InputFetchMethod::GET,
             headers: HashMap::new(),
+            proxy_selection: self.proxy_selection.clone(),
         }
     }
 }
@@ -190,6 +206,7 @@ impl fmt::Debug for LiveHlsOriginEntry {
                 &self.runtime_provider_config.as_ref().map(|provider| provider.name.as_ref()),
             )
             .field("profile_recovery_failover", &self.profile_recovery_failover)
+            .field("proxy_selection", &self.proxy_selection)
             .finish()
     }
 }

@@ -65,13 +65,22 @@ async fn lookup_socket_addrs(host: &str, port: u16) -> std::io::Result<Vec<Socke
 pub(super) fn proxy_hosts(app_config: &AppConfig) -> Vec<Arc<str>> {
     const ENV_KEYS: [&str; 3] = ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"];
     let mut hosts = Vec::new();
+    let push_proxy_host = |hosts: &mut Vec<Arc<str>>, raw_url: &str| {
+        let host = crate::model::parse_proxy_url_with_http_fallback(raw_url)
+            .or_else(|| url::Url::parse(raw_url.trim()).ok())
+            .and_then(|url| url.host_str().map(Arc::from));
+        if let Some(host) = host {
+            if !hosts.contains(&host) {
+                hosts.push(host);
+            }
+        }
+    };
     let config = app_config.config.load();
     if let Some(proxy) = config.proxy.as_ref() {
-        if let Some(host) =
-            crate::model::parse_proxy_url_with_http_fallback(&proxy.url).and_then(|url| url.host_str().map(Arc::from))
-        {
-            hosts.push(host);
-        }
+        push_proxy_host(&mut hosts, &proxy.url);
+    }
+    for proxy in config.proxies.iter().filter_map(|named| named.proxy.as_ref()) {
+        push_proxy_host(&mut hosts, &proxy.url);
     }
     drop(config);
     for (key, value) in std::env::vars_os() {
@@ -81,11 +90,7 @@ pub(super) fn proxy_hosts(app_config: &AppConfig) -> Vec<Arc<str>> {
         if !ENV_KEYS.iter().any(|candidate| candidate.eq_ignore_ascii_case(key)) {
             continue;
         }
-        if let Some(host) =
-            crate::model::parse_proxy_url_with_http_fallback(value).and_then(|url| url.host_str().map(Arc::from))
-        {
-            hosts.push(host);
-        }
+        push_proxy_host(&mut hosts, value);
     }
     hosts
 }
@@ -93,7 +98,13 @@ pub(super) fn proxy_hosts(app_config: &AppConfig) -> Vec<Arc<str>> {
 impl ResourceDestinationResolver {
     /// Resolver that resolves the proxy hosts of this configuration and guards every other name.
     pub fn allowing_proxy_hosts(app_config: &AppConfig) -> Self {
-        Self { allowed_hosts: proxy_hosts(app_config).into() }
+        Self { allowed_hosts: proxy_hosts(app_config).into(), public_only: false }
+    }
+
+    /// Resolver that resolves the proxy hosts of this configuration and requires public addresses
+    /// for every other name.
+    pub fn public_allowing_proxy_hosts(app_config: &AppConfig) -> Self {
+        Self { allowed_hosts: proxy_hosts(app_config).into(), public_only: true }
     }
 }
 
@@ -101,9 +112,12 @@ impl reqwest::dns::Resolve for ResourceDestinationResolver {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
         let host = name.as_str().to_owned();
         let allowed = self.allowed_hosts.iter().any(|allowed| allowed.as_ref().eq_ignore_ascii_case(&host));
+        let public_only = self.public_only;
         Box::pin(async move {
             let addresses = if allowed {
                 lookup_socket_addrs(&host, 0).await
+            } else if public_only {
+                resolve_public_socket_addrs(&host, 0).await
             } else {
                 resolve_resource_socket_addrs(&host, 0).await
             }

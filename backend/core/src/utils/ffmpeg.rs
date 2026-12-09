@@ -1,4 +1,4 @@
-use crate::model::ProxyConfig;
+use crate::model::{ProxyConfig, ResolvedProxy};
 use log::{debug, warn};
 use reqwest::{
     header::{CONTENT_RANGE, RANGE, USER_AGENT},
@@ -118,7 +118,7 @@ impl FfmpegExecutor {
         tokio::fs::read(&output_path).await.map_err(|e| format!("Failed to read thumbnail: {e}"))
     }
 
-    pub async fn probe_url(&self, params: &ProbeParams<'_>, proxy_cfg: Option<&ProxyConfig>) -> ProbeUrlOutcome {
+    pub async fn probe_url(&self, params: &ProbeParams<'_>, proxy: ResolvedProxy<'_>) -> ProbeUrlOutcome {
         let ProbeParams { url, user_agent, analyze_duration, probe_size, timeout_secs } = *params;
         // Determine timeout: Ensure it's at least as long as the analyze duration + buffer,
         // but respect the user setting if it's longer.
@@ -143,7 +143,7 @@ impl FfmpegExecutor {
             .arg("-probesize")
             .arg(probe_size.to_string());
 
-        apply_proxy_to_ffprobe(&mut command, proxy_cfg);
+        apply_proxy_to_ffprobe(&mut command, proxy);
 
         if let Some(ua) = user_agent {
             command.arg("-user_agent").arg(ua);
@@ -214,7 +214,7 @@ impl FfmpegExecutor {
     pub async fn probe_url_with_cancel(
         &self,
         params: &ProbeParams<'_>,
-        proxy_cfg: Option<&ProxyConfig>,
+        proxy: ResolvedProxy<'_>,
         cancel_token: Option<&tokio_util::sync::CancellationToken>,
     ) -> ProbeUrlOutcome {
         if let Some(token) = cancel_token {
@@ -224,10 +224,10 @@ impl FfmpegExecutor {
                     warn!("Probe preempted for {}", shared::utils::sanitize_sensitive_info(params.url));
                     ProbeUrlOutcome::Failed(ProbeFailureKind::Cancelled)
                 }
-                result = self.probe_url(params, proxy_cfg) => result,
+                result = self.probe_url(params, proxy) => result,
             }
         } else {
-            self.probe_url(params, proxy_cfg).await
+            self.probe_url(params, proxy).await
         }
     }
 
@@ -932,20 +932,29 @@ fn build_ffprobe_proxy_url(proxy_cfg: &ProxyConfig) -> Option<String> {
     Some(proxy_url.to_string())
 }
 
-fn apply_proxy_to_ffprobe(command: &mut Command, proxy_cfg: Option<&ProxyConfig>) {
-    let Some(proxy_cfg) = proxy_cfg else {
-        return;
-    };
+const PROXY_ENV_VARS: [&str; 6] = ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"];
 
-    let Some(proxy_url) = build_ffprobe_proxy_url(proxy_cfg) else {
-        warn!("Ignoring invalid ffprobe proxy URL: {}", sanitize_sensitive_info(proxy_cfg.url.as_str()));
-        return;
-    };
+fn apply_proxy_to_ffprobe(command: &mut Command, proxy: ResolvedProxy<'_>) {
+    match proxy {
+        ResolvedProxy::Default => {}
+        ResolvedProxy::Direct => {
+            // Direct must not fail open to ambient proxy env vars.
+            for key in PROXY_ENV_VARS {
+                command.env_remove(key);
+            }
+        }
+        ResolvedProxy::Proxy(proxy_cfg) => {
+            let Some(proxy_url) = build_ffprobe_proxy_url(proxy_cfg) else {
+                warn!("Ignoring invalid ffprobe proxy URL: {}", sanitize_sensitive_info(proxy_cfg.url.as_str()));
+                return;
+            };
 
-    // ffprobe is an external process and does not consume the app's reqwest proxy config.
-    // Export proxy env vars explicitly so all probe requests honor the configured upstream proxy.
-    for key in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"] {
-        command.env(key, proxy_url.as_str());
+            // ffprobe is an external process and does not consume the app's reqwest proxy config.
+            // Export proxy env vars explicitly so all probe requests honor the configured upstream proxy.
+            for key in PROXY_ENV_VARS {
+                command.env(key, proxy_url.as_str());
+            }
+        }
     }
 }
 
@@ -1556,5 +1565,32 @@ mod tests {
         let result = write_probe_bytes_to_stdin(&mut writer, b"abcdef", "https://example.com/live.ts").await;
 
         assert!(matches!(result, Err(ProbeFailureKind::Other)));
+    }
+
+    #[test]
+    fn direct_proxy_removes_env_proxy_vars_from_ffprobe() {
+        let config = crate::model::Config {
+            proxy: Some(ProxyConfig {
+                url: "http://global-proxy.local:8080".to_string(),
+                username: None,
+                password: None,
+            }),
+            ..crate::model::Config::default()
+        };
+        let resolved = config.resolve_proxy(&crate::model::ProxySelection::Direct).expect("direct proxy");
+        let mut command = Command::new("ffprobe");
+        super::apply_proxy_to_ffprobe(&mut command, resolved);
+
+        let envs: Vec<(String, Option<String>)> = command
+            .as_std()
+            .get_envs()
+            .map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(|val| val.to_string_lossy().into_owned())))
+            .collect();
+        for key in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"] {
+            assert!(
+                envs.iter().any(|(k, v)| k == key && v.is_none()),
+                "Direct must explicitly env_remove {key}, got envs={envs:?}"
+            );
+        }
     }
 }

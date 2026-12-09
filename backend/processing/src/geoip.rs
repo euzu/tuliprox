@@ -42,6 +42,7 @@ pub async fn update_geoip_db(
                 password: None,
                 method: InputFetchMethod::GET,
                 headers: HashMap::default(),
+                proxy_selection: tuliprox_core::model::ProxySelection::Default,
             };
             return match download_text_content(app_config, http_client, &input_source, None, None, false).await {
                 Ok((content, _)) => {

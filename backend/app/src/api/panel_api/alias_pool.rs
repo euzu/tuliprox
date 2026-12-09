@@ -340,8 +340,15 @@ pub(super) async fn ensure_alias_pool_min(
                 break;
             };
             if renew_enabled {
-                match panel_client_renew(app_state.as_ref(), panel_cfg, acct.username.as_str(), acct.password.as_str())
-                    .await
+                let acct_selection = app_state.proxy_selection_for_account(input, Some(acct.name.as_ref()));
+                match panel_client_renew(
+                    app_state.as_ref(),
+                    panel_cfg,
+                    &acct_selection,
+                    acct.username.as_str(),
+                    acct.password.as_str(),
+                )
+                .await
                 {
                     Ok(()) => {
                         provisioned = provisioned.saturating_add(1);
@@ -349,6 +356,7 @@ pub(super) async fn ensure_alias_pool_min(
                             if let Err(err) = panel_client_adult_content(
                                 app_state.as_ref(),
                                 panel_cfg,
+                                &acct_selection,
                                 Some((acct.username.as_str(), acct.password.as_str())),
                             )
                             .await
@@ -364,6 +372,7 @@ pub(super) async fn ensure_alias_pool_min(
                         let refreshed_exp = panel_client_info(
                             app_state.as_ref(),
                             panel_cfg,
+                            &acct_selection,
                             acct.username.as_str(),
                             acct.password.as_str(),
                             time_ctx,
@@ -420,7 +429,7 @@ pub(super) async fn ensure_alias_pool_min(
         if !new_enabled {
             break;
         }
-        match panel_client_new(app_state.as_ref(), panel_cfg).await {
+        match panel_client_new(app_state.as_ref(), panel_cfg, &app_state.proxy_selection_for(input)).await {
             Ok((username, password, base_url_from_resp)) => {
                 let base_url = resolve_provisioned_account_base_url(
                     input.url.as_str(),
@@ -433,8 +442,13 @@ pub(super) async fn ensure_alias_pool_min(
                 existing_names.insert(alias_name.clone().into());
 
                 if adult_enabled {
-                    if let Err(err) =
-                        panel_client_adult_content(app_state.as_ref(), panel_cfg, Some((&username, &password))).await
+                    if let Err(err) = panel_client_adult_content(
+                        app_state.as_ref(),
+                        panel_cfg,
+                        &app_state.proxy_selection_for(input),
+                        Some((&username, &password)),
+                    )
+                    .await
                     {
                         debug_if_enabled!(
                             "panel_api client_adult_content failed for {}: {}",
@@ -444,10 +458,17 @@ pub(super) async fn ensure_alias_pool_min(
                     }
                 }
 
-                let exp_date = panel_client_info(app_state.as_ref(), panel_cfg, &username, &password, time_ctx)
-                    .await
-                    .ok()
-                    .flatten();
+                let exp_date = panel_client_info(
+                    app_state.as_ref(),
+                    panel_cfg,
+                    &app_state.proxy_selection_for(input),
+                    &username,
+                    &password,
+                    time_ctx,
+                )
+                .await
+                .ok()
+                .flatten();
 
                 accounts.push(AccountCredentials {
                     name: alias_name.clone().into(),

@@ -554,7 +554,7 @@ pub(in crate::api::api_utils::tests) fn create_test_app_state_for_config(app_cfg
             ),
         ),
         app_config: app_cfg,
-        http_clients: Arc::default(),
+        http_clients: Arc::new(crate::model::HttpClients::unconfigured().expect("unconfigured http clients")),
         cache: Arc::new(ArcSwapOption::default()),
         shared_stream_manager,
         hls: crate::api::model::HlsState::new(Arc::new(crate::api::model::HlsProxyManager::new())),

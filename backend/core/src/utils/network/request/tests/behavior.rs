@@ -6,8 +6,8 @@ use super::{
     send_input_with_retry_and_provider_policy_with_manual_redirects_and_options_result, send_with_retry_and_provider,
     should_try_next_ip_on_connect_error, start_plain_http_server_with_body, start_plain_http_server_with_response,
     start_recording_http_server, test_input_source, test_retry_config, text_response_error_log_label,
-    InputEpgFileRequest, PublicIpResolver, RequestFetchOptions, ResourceDestination, TextContentBodyOptions,
-    TextContentFetchOptions,
+    InputEpgFileRequest, PublicIpResolver, RequestFetchOptions, ResourceDestination, ResourceDestinationResolver,
+    TextContentBodyOptions, TextContentFetchOptions,
 };
 use crate::{
     model::{Config, ConfigInput, ConfigProvider, ResourceRetryConfig, ReverseProxyConfig},
@@ -168,6 +168,7 @@ async fn local_epg_file_respects_max_download_bytes() {
         &app_config,
         &client,
         &input,
+        &crate::model::ProxySelection::Default,
         InputEpgFileRequest {
             headers: None,
             storage_dir: dir.path().to_string_lossy().as_ref(),
@@ -200,6 +201,7 @@ async fn file_url_epg_source_respects_streamed_size_limit() {
         &app_config,
         &client,
         &input,
+        &crate::model::ProxySelection::Default,
         InputEpgFileRequest {
             headers: None,
             storage_dir: dir.path().to_string_lossy().as_ref(),
@@ -231,6 +233,7 @@ async fn local_epg_replace_error_cleans_temp_file() {
         &app_config,
         &client,
         &input,
+        &crate::model::ProxySelection::Default,
         InputEpgFileRequest {
             headers: None,
             storage_dir: dir.path().to_string_lossy().as_ref(),
@@ -261,6 +264,7 @@ async fn local_epg_read_error_preserves_existing_cache_and_cleans_temp_file() {
         &app_config,
         &client,
         &input,
+        &crate::model::ProxySelection::Default,
         InputEpgFileRequest {
             headers: None,
             storage_dir: dir.path().to_string_lossy().as_ref(),
@@ -288,6 +292,7 @@ async fn unsupported_epg_url_scheme_is_rejected_without_network_access() {
         &app_config,
         &client,
         &input,
+        &crate::model::ProxySelection::Default,
         InputEpgFileRequest {
             headers: None,
             storage_dir: dir.path().to_string_lossy().as_ref(),
@@ -321,6 +326,7 @@ async fn absolute_windows_epg_path_is_dispatched_as_local_file() {
         &app_config,
         &client,
         &input,
+        &crate::model::ProxySelection::Default,
         InputEpgFileRequest {
             headers: None,
             storage_dir: dir.path().to_string_lossy().as_ref(),
@@ -357,6 +363,7 @@ async fn remote_epg_size_limit_preserves_existing_cache_and_cleans_temp_file() {
         &app_config,
         &client,
         &input,
+        &crate::model::ProxySelection::Default,
         InputEpgFileRequest {
             headers: None,
             storage_dir: dir.path().to_string_lossy().as_ref(),
@@ -397,6 +404,7 @@ async fn remote_epg_stream_error_preserves_existing_cache_and_cleans_temp_file()
         &app_config,
         &client,
         &input,
+        &crate::model::ProxySelection::Default,
         InputEpgFileRequest {
             headers: None,
             storage_dir: dir.path().to_string_lossy().as_ref(),
@@ -439,6 +447,7 @@ async fn parallel_epg_downloads_to_same_target_are_serialized_and_replace_atomic
         &app_config,
         &client,
         &input,
+        &crate::model::ProxySelection::Default,
         InputEpgFileRequest {
             headers: None,
             storage_dir: storage_dir.as_ref(),
@@ -451,6 +460,7 @@ async fn parallel_epg_downloads_to_same_target_are_serialized_and_replace_atomic
         &app_config,
         &client,
         &input,
+        &crate::model::ProxySelection::Default,
         InputEpgFileRequest {
             headers: None,
             storage_dir: storage_dir.as_ref(),
@@ -614,6 +624,40 @@ async fn public_resolver_rejects_loopback_at_connection_time() {
     assert!(result.is_err());
     assert_eq!(accepted.load(Ordering::SeqCst), 0);
     server.abort();
+}
+
+#[tokio::test]
+async fn public_proxy_resolver_exempts_proxy_hosts_and_rejects_private_and_loopback() {
+    use reqwest::dns::Resolve;
+
+    let resolver =
+        ResourceDestinationResolver { allowed_hosts: vec![Arc::from("localhost")].into(), public_only: true };
+
+    // Non-proxy loopback and private IP literals are refused.
+    let loopback_name: reqwest::dns::Name = "127.0.0.1".parse().expect("valid dns name");
+    assert!(resolver.resolve(loopback_name).await.is_err());
+    let private_name: reqwest::dns::Name = "10.0.0.1".parse().expect("valid dns name");
+    assert!(resolver.resolve(private_name).await.is_err());
+
+    // Public IP literal is allowed.
+    let public_name: reqwest::dns::Name = "93.184.216.34".parse().expect("valid dns name");
+    assert!(resolver.resolve(public_name).await.is_ok());
+
+    // Configured proxy host on loopback (localhost) is allowed when exempt via app_config.
+    let localhost_cfg = Config {
+        proxy: Some(crate::model::ProxyConfig {
+            url: "http://localhost:8118".to_string(),
+            username: None,
+            password: None,
+        }),
+        ..Default::default()
+    };
+    let localhost_resolver =
+        ResourceDestinationResolver::public_allowing_proxy_hosts(&make_test_app_config(localhost_cfg));
+    let localhost_name: reqwest::dns::Name = "localhost".parse().expect("valid dns name");
+    assert!(localhost_resolver.resolve(localhost_name).await.is_ok());
+    let non_proxy_loopback: reqwest::dns::Name = "127.0.0.2".parse().expect("valid dns name");
+    assert!(localhost_resolver.resolve(non_proxy_loopback).await.is_err());
 }
 
 #[test]

@@ -514,6 +514,7 @@ async fn run_playlist_update_job(
             targets,
             Arc::clone(&app_state.event_manager),
         )
+        .with_http_clients(Arc::clone(&app_state.http_clients))
         .with_expected_scope(job.expected_scope)
         .with_replace_target_contents(job.replace_target_contents)
         .with_manual_input_update(job.input_action)

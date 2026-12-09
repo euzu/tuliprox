@@ -462,7 +462,7 @@ async fn a_disabled_input_never_starts_a_sampling_run() {
 
     assert!(SamplingLimits::from_input(&input).is_none(), "the disabled block exposes no limits");
 
-    let report = sample_container_extensions(&app_config, &http, &input, &maintenance, &cancel, None)
+    let report = sample_container_extensions(&app_config, &http, None, &input, &maintenance, &cancel, None)
         .await
         .expect("a disabled input is not an error");
     assert!(report.is_none(), "no run happens, so no portal request is made");
@@ -480,7 +480,7 @@ async fn a_non_stalker_input_never_samples_even_with_the_option_enabled() {
     let input = sampling_input(InputType::Xtream, true, "http://portal.example");
 
     assert!(SamplingLimits::from_input(&input).is_some(), "the option is configured");
-    let report = sample_container_extensions(&app_config, &http, &input, &maintenance, &cancel, None)
+    let report = sample_container_extensions(&app_config, &http, None, &input, &maintenance, &cancel, None)
         .await
         .expect("a non-Stalker input is not an error");
     assert!(report.is_none(), "only a Stalker input has a create_link path to sample");
@@ -498,7 +498,7 @@ async fn an_input_in_maintenance_never_starts_a_sampling_run() {
     let cancel = CancellationToken::new();
     let input = sampling_input(InputType::Stalker, true, "http://portal.example/stalker_portal/c/");
 
-    let report = sample_container_extensions(&app_config, &http, &input, &maintenance, &cancel, None)
+    let report = sample_container_extensions(&app_config, &http, None, &input, &maintenance, &cancel, None)
         .await
         .expect("maintenance is not an error");
     assert!(report.is_none());
@@ -578,7 +578,7 @@ async fn an_unreadable_ledger_path_leaves_file_content_and_published_map_unchang
         std::fs::set_permissions(&ledger_path, std::fs::Permissions::from_mode(0o000)).expect("chmod 000");
     }
 
-    let report = sample_container_extensions(&app_config, &http, &input, &maintenance, &cancel, None)
+    let report = sample_container_extensions(&app_config, &http, None, &input, &maintenance, &cancel, None)
         .await
         .expect("sampling with unreadable ledger returns Ok(None)");
     assert_eq!(report, None);
@@ -641,7 +641,7 @@ async fn an_unreadable_directory_ledger_path_leaves_published_map_unchanged_afte
 
     publish_sampled_container_extensions(Arc::clone(&input.name), HashMap::from([(303, Arc::from("ts"))]));
 
-    let report = sample_container_extensions(&app_config, &http, &input, &maintenance, &cancel, None)
+    let report = sample_container_extensions(&app_config, &http, None, &input, &maintenance, &cancel, None)
         .await
         .expect("sampling with directory ledger path returns Ok(None)");
     assert_eq!(report, None);
@@ -692,7 +692,7 @@ async fn an_unparsable_ledger_file_recovers_to_an_empty_ledger() {
     let ledger_path = storage.join(CONTAINER_EXTENSION_LEDGER_FILE);
     tokio::fs::write(&ledger_path, b"{ not json content").await.expect("write unparsable content");
 
-    let report = sample_container_extensions(&app_config, &http, &input, &maintenance, &cancel, None)
+    let report = sample_container_extensions(&app_config, &http, None, &input, &maintenance, &cancel, None)
         .await
         .expect("sampling run completes after recovering from unparsable ledger");
     assert_eq!(report, None);

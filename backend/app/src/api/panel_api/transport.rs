@@ -4,7 +4,7 @@ use super::{
 };
 use crate::{
     api::model::AppState,
-    model::InputSource,
+    model::{InputSource, ProxySelection},
     utils::{debug_if_enabled, format_http_status, request},
 };
 use axum::http::{header, HeaderMap, StatusCode};
@@ -84,8 +84,13 @@ pub(super) fn panel_api_retry_after_from_headers(headers: &HeaderMap) -> Duratio
         .unwrap_or_else(|| Duration::from_secs(PANEL_API_DEFAULT_RETRY_AFTER_SECS))
 }
 
-pub(super) async fn panel_get_json(app_state: &AppState, url: Url) -> Result<Value, TuliproxError> {
-    let client = app_state.http_clients.default.load();
+pub(super) async fn panel_get_json(
+    app_state: &AppState,
+    proxy_selection: &ProxySelection,
+    url: Url,
+) -> Result<Value, TuliproxError> {
+    let clients = app_state.http_clients.for_selection(proxy_selection)?;
+    let client = &clients.default;
     let sanitized = sanitize_sensitive_info(url.as_str());
     for attempt in 0..PANEL_API_RETRY_ATTEMPTS {
         debug_if_enabled!("panel_api request attempt {} of {}: {}", attempt + 1, PANEL_API_RETRY_ATTEMPTS, sanitized);
@@ -139,7 +144,8 @@ pub(super) async fn user_api_get_json(
     app_state: &AppState,
     input_source: &InputSource,
 ) -> Result<Value, TuliproxError> {
-    let client = app_state.http_clients.default.load();
+    let selected_clients = app_state.http_clients.for_selection(&input_source.proxy_selection)?;
+    let client = &selected_clients.default;
     let url = Url::parse(input_source.url.as_str()).map_err(|e| {
         TuliproxError::ConfigPanelApi(format!(
             "panel_api user_api invalid url {}: {e}",
@@ -162,10 +168,11 @@ pub(super) async fn user_api_get_json(
         disabled_headers.as_ref(),
         default_user_agent.as_deref(),
     );
-    let resp = request::send_with_retry_and_provider(
+    let resp = request::send_with_retry_and_provider_for_selection(
         &app_state.app_config,
         &url,
         input_source.get_provider(),
+        &input_source.proxy_selection,
         false,
         |resolved_url| {
             client.get(resolved_url.clone()).headers(headers.clone()).timeout(std::time::Duration::from_secs(30))

@@ -176,6 +176,7 @@ async fn resolve(app_config: &Arc<AppConfig>, client: &reqwest::Client, template
         password: None,
         method: InputFetchMethod::GET,
         headers: HashMap::default(),
+        proxy_selection: tuliprox_core::model::ProxySelection::Default,
     };
     match download_text_content(app_config, client, &input_source, None, None, false).await {
         Ok((content, _)) => {

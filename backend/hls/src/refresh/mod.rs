@@ -348,6 +348,7 @@ async fn mark_origin_refresh_started(request: &mut OriginRefreshRequest, fetch_s
     )
 }
 
+#[allow(clippy::too_many_lines)]
 async fn mark_origin_refresh_started_with_outcome(
     request: &mut OriginRefreshRequest,
     fetch_started_at_ms: u64,
@@ -374,7 +375,7 @@ async fn mark_origin_refresh_started_with_outcome(
     if request.attempt.as_ref().is_some_and(|attempt| attempt.is_closed()) {
         return HlsOriginRefreshTriggerOutcome::AttemptCompleted;
     }
-    if let Some(io) = request.origin_io.as_ref() {
+    let origin_runtime_prep = if let Some(io) = request.origin_io.as_ref() {
         let needs_prepare = {
             let session = request.session.read().await;
             io.prepared_account.as_ref().is_none_or(|snapshot| !snapshot.matches_session(&session))
@@ -384,22 +385,53 @@ async fn mark_origin_refresh_started_with_outcome(
                             != crate::origin::HlsOriginAccountStatus::Known
                 })
         };
-        if let Some(runtime) = io.account_runtime.as_ref().filter(|_| needs_prepare) {
-            // A replacement result must not inherit an allocation prepared for the old entry.
-            drop(io.take_preacquired_provider_handle());
-            let class =
-                if io.allow_grace { HlsOriginWorkClass::ManifestInteractive } else { HlsOriginWorkClass::Background };
-            let Ok(prepared) = runtime
-                .prepare(&request.session, crate::origin_account_runtime::HlsOriginAccountWork::Manifest, class)
-                .await
-            else {
-                return HlsOriginRefreshTriggerOutcome::SessionUnavailable;
-            };
-            request.origin_provider_session_headers = prepared.snapshot.provider_session_headers.clone();
-            if let Some(io) = request.origin_io.as_mut() {
-                io.prepared_account = Some(prepared.snapshot);
+        if needs_prepare {
+            if let Some(runtime) = io.account_runtime.clone() {
+                // A replacement result must not inherit an allocation prepared for the old entry.
+                drop(io.take_preacquired_provider_handle());
+                let class = if io.allow_grace {
+                    HlsOriginWorkClass::ManifestInteractive
+                } else {
+                    HlsOriginWorkClass::Background
+                };
+                Some((runtime, class))
+            } else {
+                None
             }
-            request.origin_entry = prepared.entry;
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    if let Some((runtime, class)) = origin_runtime_prep {
+        let Ok(prepared) = runtime
+            .prepare(&request.session, crate::origin_account_runtime::HlsOriginAccountWork::Manifest, class)
+            .await
+        else {
+            return HlsOriginRefreshTriggerOutcome::SessionUnavailable;
+        };
+        request.origin_provider_session_headers = prepared.snapshot.provider_session_headers.clone();
+        if let Some(io) = request.origin_io.as_mut() {
+            io.prepared_account = Some(prepared.snapshot);
+        }
+        request.origin_entry = prepared.entry;
+    }
+    let runtime = request.origin_io.as_ref().and_then(|io| io.account_runtime.clone());
+    if let Some(runtime) = runtime {
+        let resolved_clients = {
+            let session = request.session.read().await;
+            runtime.origin_clients(&session)
+        };
+        match resolved_clients {
+            Some(Ok(clients)) => {
+                request.client = clients.client;
+                request.no_redirect_client = clients.no_redirect_client;
+                request.use_manual_redirects = clients.use_manual_redirects;
+                request.origin_entry = request.origin_entry.clone().with_proxy_selection(clients.proxy_selection);
+            }
+            Some(Err(_)) => return HlsOriginRefreshTriggerOutcome::SessionUnavailable,
+            None => {}
         }
     }
     let metrics = Arc::clone(request.segment_worker_pool.metrics());

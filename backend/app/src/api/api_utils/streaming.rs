@@ -415,7 +415,12 @@ pub(super) async fn create_stream_response_details(
 
                             let provider_config = input.get_resolve_provider(url.as_ref());
                             provider_stream_factory_options.set_provider(provider_config);
-                            provider_stream_factory_options.apply_input_options(input);
+                            let proxy_selection = app_state.proxy_selection_for_account_url(
+                                input,
+                                guard_provider_name.as_deref(),
+                                url.as_ref(),
+                            );
+                            provider_stream_factory_options.apply_input_options(input, proxy_selection);
                             if input.input_type.is_stalker() {
                                 provider_stream_factory_options.require_public_destination();
                             }
@@ -489,7 +494,12 @@ pub(super) async fn create_stream_response_details(
                                         options.apply_user_agent_stream_index(stream_index);
                                     }
                                     options.set_provider(input.get_resolve_provider(url.as_ref()));
-                                    options.apply_input_options(input);
+                                    let selection = app_state.proxy_selection_for_account_url(
+                                        input,
+                                        guard_provider_name.as_deref(),
+                                        url.as_ref(),
+                                    );
+                                    options.apply_input_options(input, selection);
                                     options.require_public_destination();
                                     if let Some(m) = streaming_strategy.provider_handle.as_mut() {
                                         let _ = m.renew_opening_tokens();

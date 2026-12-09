@@ -8,7 +8,7 @@ use super::{
     TextContentBodyOptions, TextContentRetryOwner,
 };
 use crate::{
-    model::{AppConfig, ConfigProvider, InputSource, ResourceRetryConfig},
+    model::{AppConfig, ConfigProvider, InputSource, ProxySelection, ResourceRetryConfig},
     utils::content_coding::{content_decoding_error_from_io, is_http_body_transport_error, ContentCodingError},
 };
 use log::{debug, error, log_enabled, warn, Level};
@@ -125,6 +125,7 @@ async fn send_with_provider_failover_only_with_options(
     app_config: &Arc<AppConfig>,
     url: &Url,
     provider: Option<&Arc<ConfigProvider>>,
+    proxy_selection: &ProxySelection,
     allow_redirects: bool,
     options: RequestFetchOptions,
     mut send: impl FnMut(&Url) -> reqwest::RequestBuilder,
@@ -194,7 +195,7 @@ async fn send_with_provider_failover_only_with_options(
                         format!("Request timed out: {}", sanitize_sensitive_info(url.as_str())),
                     ));
                 }
-                result = execute_attempt_request(app_config, base_client, request, &attempt_target) => match result {
+                result = execute_attempt_request(app_config, proxy_selection, base_client, request, &attempt_target) => match result? {
                 Ok(response) => {
                     let status = response.status();
                     if options.stop_on_proxy_authentication_required && status == StatusCode::PROXY_AUTHENTICATION_REQUIRED {
@@ -338,10 +339,31 @@ pub async fn send_with_retry_and_provider(
     allow_redirects: bool,
     send: impl FnMut(&Url) -> reqwest::RequestBuilder,
 ) -> Result<reqwest::Response, std::io::Error> {
-    send_with_retry_and_provider_policy_with_options(
+    send_with_retry_and_provider_for_selection(
         app_config,
         url,
         provider,
+        &ProxySelection::Default,
+        allow_redirects,
+        send,
+    )
+    .await
+}
+
+/// Sends a request with retry logic and optional provider failover support for `proxy_selection`.
+pub async fn send_with_retry_and_provider_for_selection(
+    app_config: &Arc<AppConfig>,
+    url: &Url,
+    provider: Option<&Arc<ConfigProvider>>,
+    proxy_selection: &ProxySelection,
+    allow_redirects: bool,
+    send: impl FnMut(&Url) -> reqwest::RequestBuilder,
+) -> Result<reqwest::Response, std::io::Error> {
+    send_with_retry_and_provider_policy_with_options_for_selection(
+        app_config,
+        url,
+        provider,
+        proxy_selection,
         allow_redirects,
         true,
         RequestFetchOptions::default(),
@@ -391,10 +413,36 @@ pub async fn send_with_retry_and_provider_policy_with_options(
     options: RequestFetchOptions,
     send: impl FnMut(&Url) -> reqwest::RequestBuilder,
 ) -> Result<reqwest::Response, std::io::Error> {
+    send_with_retry_and_provider_policy_with_options_for_selection(
+        app_config,
+        url,
+        provider,
+        &ProxySelection::Default,
+        allow_redirects,
+        retry_enabled,
+        options,
+        send,
+    )
+    .await
+}
+
+/// Sends a request with retry, failover, and explicit outgoing proxy selection.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub async fn send_with_retry_and_provider_policy_with_options_for_selection(
+    app_config: &Arc<AppConfig>,
+    url: &Url,
+    provider: Option<&Arc<ConfigProvider>>,
+    proxy_selection: &ProxySelection,
+    allow_redirects: bool,
+    retry_enabled: bool,
+    options: RequestFetchOptions,
+    send: impl FnMut(&Url) -> reqwest::RequestBuilder,
+) -> Result<reqwest::Response, std::io::Error> {
     send_with_retry_and_provider_policy_with_options_result(
         app_config,
         url,
         provider,
+        proxy_selection,
         allow_redirects,
         retry_enabled,
         options,
@@ -404,11 +452,12 @@ pub async fn send_with_retry_and_provider_policy_with_options(
     .map(|result| result.response)
 }
 
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn send_with_retry_and_provider_policy_with_options_result(
     app_config: &Arc<AppConfig>,
     url: &Url, // Used primarily for logging/context
     provider: Option<&Arc<ConfigProvider>>,
+    proxy_selection: &ProxySelection,
     allow_redirects: bool,
     retry_enabled: bool,
     options: RequestFetchOptions,
@@ -419,6 +468,7 @@ async fn send_with_retry_and_provider_policy_with_options_result(
             app_config,
             url,
             provider,
+            proxy_selection,
             allow_redirects,
             options,
             send,
@@ -526,8 +576,8 @@ async fn send_with_retry_and_provider_policy_with_options_result(
                         ));
                     }
 
-                    result = execute_attempt_request(app_config, base_client, request, &attempt_target) => {
-                        match result {
+                    result = execute_attempt_request(app_config, proxy_selection, base_client, request, &attempt_target) => {
+                        match result? {
                             Ok(response) => {
                                 let status = response.status();
                                 if options.stop_on_proxy_authentication_required && status == StatusCode::PROXY_AUTHENTICATION_REQUIRED {
@@ -722,6 +772,7 @@ pub async fn send_input_with_retry_and_provider_policy_with_options_result(
         app_config,
         url,
         input.get_provider(),
+        &input.proxy_selection,
         false,
         true,
         options,
@@ -881,8 +932,8 @@ pub(super) async fn send_input_with_retry_and_provider_policy_with_manual_redire
                         ));
                     }
 
-                    result = execute_attempt_request(app_config, base_client, request, &attempt_target) => {
-                        match result {
+                    result = execute_attempt_request(app_config, &input.proxy_selection, base_client, request, &attempt_target) => {
+                        match result? {
                             Ok(response) => {
                                 if response.status().is_redirection() {
                                     if remaining_redirects == 0 {

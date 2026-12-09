@@ -282,7 +282,8 @@ pub(super) fn create_deferred_provider_open_future(
         }
     }
     provider_stream_factory_options.set_provider(input.get_resolve_provider(stream_url.as_ref()));
-    provider_stream_factory_options.apply_input_options(&input);
+    let proxy_selection = app_state.proxy_selection_for_account_url(&input, Some(provider_name), stream_url.as_ref());
+    provider_stream_factory_options.apply_input_options(&input, proxy_selection);
 
     let has_custom_video = stream_details_has_custom_video(stream_details);
     let live_edge_trim = if should_apply_live_edge_trim(

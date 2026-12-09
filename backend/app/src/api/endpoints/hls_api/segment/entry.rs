@@ -1020,6 +1020,7 @@ pub(in crate::api) async fn handle_hls_stream_request(
         download_classified_hls_manifest(
             app_state,
             effective_input,
+            selected_provider_name.as_deref(),
             &request_url,
             &headers,
             session_cookie_store.clone(),
@@ -1078,6 +1079,7 @@ pub(in crate::api) async fn handle_hls_stream_request(
                 download_result = download_classified_hls_manifest(
                     app_state,
                     effective_input,
+                    selected_provider_name.as_deref(),
                     &request_url,
                     &headers,
                     session_cookie_store.clone(),
@@ -1113,6 +1115,7 @@ pub(in crate::api) async fn handle_hls_stream_request(
             download_result = super::legacy::resolve_stale_child_master_variant(
                 app_state,
                 effective_input,
+                selected_provider_name.as_deref(),
                 content,
                 response_url,
                 response_headers,
@@ -2065,11 +2068,17 @@ pub(in crate::api::endpoints::hls_api) fn is_rejected_hls_manifest_download(
 async fn download_classified_hls_manifest(
     app_state: &Arc<AppState>,
     input: &ConfigInput,
+    account_name: Option<&str>,
     request_url: &str,
     headers: &HeaderMap,
     cookie_store: Option<Arc<tuliprox_session::ProviderSessionCookieStore>>,
 ) -> Result<ClassifiedHlsManifest, std::io::Error> {
-    let input_source = InputSource::for_request_url(input, request_url.to_string());
+    let input_source = InputSource::for_request_url_for_account(
+        input,
+        request_url.to_string(),
+        Some(&app_state.http_clients.proxy_manager),
+        account_name,
+    );
     let (content, response_url, response_headers) =
         super::legacy::download_legacy_hls_manifest_with_cookie_store(app_state, &input_source, headers, cookie_store)
             .await?;
@@ -2147,9 +2156,9 @@ mod playback_provider_tests {
     #[test]
     fn standard_hls_binds_explicit_profile_for_token_only_mapped_manifest() {
         let input = independent_playlist_input();
-        assert!(InputSource::from(&input).provider.is_none(), "playlist download must remain independent");
+        assert!(InputSource::for_input(&input, None).provider.is_none(), "playlist download must remain independent");
         let url = "provider://cdn/ChannelA/mono.m3u8?token=fixture%2Btoken&keep=1";
-        let source = InputSource::for_request_url(&input, url.into());
+        let source = InputSource::for_request_url(&input, url.into(), None);
         assert_eq!(source.url, url);
         let profile = source.provider.expect("mapped standard-HLS URL must retain its registered CDN profile");
         assert_eq!(profile.name.as_ref(), "cdn");
@@ -2161,7 +2170,7 @@ mod playback_provider_tests {
     fn standard_hls_keeps_plain_http_manifest_unbound() {
         let input = independent_playlist_input();
         let url = "http://pl.example.com/ChannelA/mono.m3u8?token=fixture%2Btoken";
-        let source = InputSource::for_request_url(&input, url.into());
+        let source = InputSource::for_request_url(&input, url.into(), None);
         assert_eq!(source.url, url);
         assert!(source.provider.is_none());
     }
@@ -2170,7 +2179,7 @@ mod playback_provider_tests {
     #[test]
     fn standard_hls_unknown_profile_does_not_borrow_another_profile() {
         let input = independent_playlist_input();
-        let source = InputSource::for_request_url(&input, "provider://unknown/ChannelA/mono.m3u8".into());
+        let source = InputSource::for_request_url(&input, "provider://unknown/ChannelA/mono.m3u8".into(), None);
         assert!(source.provider.is_none());
     }
 
@@ -2179,8 +2188,8 @@ mod playback_provider_tests {
     fn standard_hls_unknown_profile_does_not_reuse_the_playlist_profile() {
         let mut input = independent_playlist_input();
         input.url = "provider://cdn/playlist.m3u?access_key=fixture".into();
-        assert!(InputSource::from(&input).provider.is_some());
-        let source = InputSource::for_request_url(&input, "provider://unknown/ChannelA/mono.m3u8".into());
+        assert!(InputSource::for_input(&input, None).provider.is_some());
+        let source = InputSource::for_request_url(&input, "provider://unknown/ChannelA/mono.m3u8".into(), None);
         assert!(source.provider.is_none(), "an unknown mapped profile must fail closed");
     }
 
@@ -3234,5 +3243,213 @@ mod legacy_rebase_tests {
             LegacyRebasePlan::Serve(None)
         );
         assert_eq!(state, committed, "an identical re-serve changes no timeline");
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn hls_manifest_and_stale_child_use_serving_alias_proxy() {
+        use crate::api::api_utils::tests::group_playback_support::GroupPlaybackEnv;
+        use shared::utils::Internable;
+        use std::net::SocketAddr;
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+        };
+
+        async fn spawn_hls_proxy() -> (SocketAddr, Arc<std::sync::Mutex<Vec<String>>>, tokio::task::JoinHandle<()>) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind proxy");
+            let addr = listener.local_addr().expect("proxy addr");
+            let reqs = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let reqs_clone = Arc::clone(&reqs);
+            let handle = tokio::spawn(async move {
+                loop {
+                    let Ok((mut socket, _)) = listener.accept().await else { break };
+                    let reqs = Arc::clone(&reqs_clone);
+                    tokio::spawn(async move {
+                        let mut raw = Vec::new();
+                        while !raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                            let mut chunk = [0_u8; 512];
+                            match socket.read(&mut chunk).await {
+                                Ok(0) | Err(_) => return,
+                                Ok(n) => raw.extend_from_slice(&chunk[..n]),
+                            }
+                        }
+                        let first = String::from_utf8_lossy(&raw).lines().next().unwrap_or_default().to_string();
+                        let is_variant = first.contains("variant.m3u8");
+                        reqs.lock().expect("lock").push(first);
+                        let body = if is_variant {
+                            "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:10\n#EXTINF:2.0,\nseg10.ts\n"
+                        } else {
+                            "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1280000\nvariant.m3u8\n"
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = socket.write_all(resp.as_bytes()).await;
+                        let _ = socket.shutdown().await;
+                    });
+                }
+            });
+            (addr, reqs, handle)
+        }
+
+        let (global_addr, global_reqs, global_task) = spawn_hls_proxy().await;
+        let (root_addr, root_reqs, root_task) = spawn_hls_proxy().await;
+        let (alias_addr, alias_reqs, alias_task) = spawn_hls_proxy().await;
+
+        let env = GroupPlaybackEnv::builder(&["solis", "korath"]).hls().m3u("solis").m3u("korath").build().await;
+        let korath_origin = env.origins.get("korath").expect("origin").addr;
+        let alias = crate::model::ConfigInputAlias {
+            id: 99,
+            name: Arc::from("korath_alias"),
+            url: format!("http://{korath_origin}/playlist.m3u"),
+            username: None,
+            password: None,
+            priority: 0,
+            max_connections: 1,
+            exp_date: None,
+            enabled: true,
+            stalker: None,
+        };
+        let mut sources = (*env.app_state.app_config.sources.load_full()).clone();
+        for inp in &mut sources.inputs {
+            if inp.name.as_ref() == "korath" {
+                Arc::make_mut(inp).aliases = Some(vec![alias.clone()]);
+            }
+        }
+        env.app_state.app_config.sources.store(Arc::new(sources));
+        let mut cfg = (*env.app_state.app_config.config.load_full()).clone();
+        cfg.proxy =
+            Some(crate::model::ProxyConfig { url: format!("http://{global_addr}"), username: None, password: None });
+        cfg.proxies = vec![
+            crate::model::NamedProxyConfig {
+                name: Arc::from("proxy_root"),
+                direct: false,
+                proxy: Some(crate::model::ProxyConfig {
+                    url: format!("http://{root_addr}"),
+                    username: None,
+                    password: None,
+                }),
+                providers: Vec::new(),
+                inputs: vec![Arc::from("korath")],
+                aliases: Vec::new(),
+            },
+            crate::model::NamedProxyConfig {
+                name: Arc::from("proxy_alias"),
+                direct: false,
+                proxy: Some(crate::model::ProxyConfig {
+                    url: format!("http://{alias_addr}"),
+                    username: None,
+                    password: None,
+                }),
+                providers: Vec::new(),
+                inputs: Vec::new(),
+                aliases: vec![Arc::from("korath_alias")],
+            },
+        ];
+        env.app_state.app_config.config.store(Arc::new(cfg));
+        env.app_state.active_provider.update_config(&env.app_state.app_config);
+        crate::api::model::reload_http_clients(&env.app_state.http_clients, &env.app_state.app_config)
+            .expect("reload http clients");
+
+        let user = env.app_state.app_config.get_user_credentials("viewer").expect("test user");
+        let solis_input = env.app_state.app_config.get_input_by_name(&"solis".intern()).expect("solis input");
+        let korath_input = env.app_state.app_config.get_input_by_name(&"korath".intern()).expect("korath input");
+        let korath_alias_cfg =
+            env.app_state.active_provider.find_provider_config(&"korath_alias".intern()).expect("korath_alias cfg");
+        let addr: SocketAddr = "127.0.0.1:12346".parse().expect("addr");
+        let fingerprint = Fingerprint::new(format!("fp-{addr}"), addr.ip().to_string(), addr);
+        let token = "test-alias-proxy-hls-token";
+
+        env.app_state
+            .active_users
+            .create_user_session(crate::api::model::CreateUserSessionParams {
+                user: &user,
+                session_token: token,
+                virtual_id: env.group_vid,
+                provider: &solis_input.name,
+                stream_url: &format!("http://{}/live/101", env.origins.get("solis").expect("origin").addr),
+                addr: &addr,
+                connection_permission: shared::model::UserConnectionPermission::Allowed,
+                connection_kind: Some(crate::api::model::ConnectionKind::Normal),
+                socket_bound: false,
+            })
+            .await;
+        env.app_state
+            .active_users
+            .bind_member(
+                &user.username,
+                token,
+                tuliprox_session::MemberBinding {
+                    group_vid: env.group_vid,
+                    member_vid: env.group_record.members[1].member_vid.get(),
+                    member_index: 1,
+                    input_name: Arc::clone(&korath_input.name),
+                    member_title: "Korath".intern(),
+                    provider: Arc::clone(&korath_alias_cfg.name),
+                },
+            )
+            .await;
+        env.app_state
+            .active_users
+            .update_session_provider_binding(
+                &user.username,
+                token,
+                Arc::clone(&korath_alias_cfg.name),
+                Arc::from(format!("http://{korath_origin}/live/101")),
+            )
+            .await;
+
+        let session = env.app_state.active_users.get_and_update_user_session(&user.username, token).await;
+        assert!(session.is_some(), "session exists");
+        let stream_source = crate::api::endpoints::hls_api::resolve_hls_virtual_source_for_target(
+            &env.app_state,
+            &env.target,
+            env.group_vid,
+        )
+        .await
+        .expect("source");
+
+        let solis_child_stage = HlsRequestStage::Variant {
+            source: crate::processing::parser::hls::HlsManifestSource::Child,
+            origin_provider: Some("solis"),
+            origin_member_vid: None,
+        };
+
+        let response = handle_hls_stream_request(
+            &fingerprint,
+            &env.app_state,
+            &user,
+            &env.target,
+            session.as_ref(),
+            None,
+            "http://127.0.0.1/solis/child.m3u8",
+            None,
+            stream_source.stream_context,
+            &korath_input,
+            &HeaderMap::new(),
+            shared::model::UserConnectionPermission::Allowed,
+            None,
+            "/iptv/hls/viewer/secret/live/1.m3u8",
+            solis_child_stage,
+        )
+        .await
+        .into_response();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            alias_reqs.lock().expect("lock").clone(),
+            vec![
+                format!("GET http://{korath_origin}/live/101.m3u8 HTTP/1.1"),
+                format!("GET http://{korath_origin}/live/variant.m3u8 HTTP/1.1"),
+            ]
+        );
+        assert!(root_reqs.lock().expect("lock").is_empty());
+        assert!(global_reqs.lock().expect("lock").is_empty());
+
+        global_task.abort();
+        root_task.abort();
+        alias_task.abort();
     }
 }

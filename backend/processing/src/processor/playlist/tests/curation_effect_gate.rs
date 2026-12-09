@@ -56,6 +56,7 @@ pub(super) fn processing_context(
 ) -> PlaylistProcessingContext<NoopSink> {
     PlaylistProcessingContext {
         client: reqwest::Client::new(),
+        http_clients: None,
         run_id: "curation-effect-gate-run".into(),
         execution_order: PlaylistUpdateRunOrder::from(1),
         config: app_config,

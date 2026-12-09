@@ -1,7 +1,10 @@
 use crate::{
     api::{
         api_utils::failover_group_hot_apply::try_hot_apply,
-        model::{update_app_state_config, update_app_state_sources, AppState, EventMessage},
+        model::{
+            update_app_state_config, update_app_state_config_with_sources, update_app_state_sources,
+            update_app_state_sources_with_proxy_reload, AppState, EventMessage,
+        },
     },
     config_loader::{prepare_sources_batch, read_sources_file_with_revision, resolve_failover_source},
     model::{CompiledMappings, Config, ProcessTargets, SourcesConfig},
@@ -52,6 +55,15 @@ enum PreparedFollowUp {
     Unchanged,
     Mapping(Option<PreparedMappingsReload>, Option<Vec<PatternTemplate>>),
     Sources(Box<PreparedSourcesReload>),
+}
+
+impl PreparedFollowUp {
+    fn prepared_sources(&self) -> Option<&SourcesConfig> {
+        match self {
+            Self::Sources(prepared) => Some(&prepared.sources),
+            Self::Unchanged | Self::Mapping(..) => None,
+        }
+    }
 }
 
 /// A failover snapshot published ahead of the config update that moved the failover location.
@@ -122,6 +134,23 @@ fn refresh_forced_targets(current: Arc<ProcessTargets>, sources: &SourcesConfig)
             }
         }
     }
+}
+
+/// Rejects a configuration that assigns a provider, input or alias that the new sources do not have.
+fn validate_proxy_assignments(
+    app_state: &AppState,
+    follow_up: &PreparedFollowUp,
+    config: &Config,
+) -> Result<(), TuliproxError> {
+    let current_sources;
+    let sources = if let PreparedFollowUp::Sources(prepared) = follow_up {
+        &prepared.sources
+    } else {
+        current_sources = app_state.app_config.sources.load();
+        current_sources.as_ref()
+    };
+    crate::model::ProxyAssignments::from_config(config, sources, true)?;
+    Ok(())
 }
 
 impl ConfigFile {
@@ -254,11 +283,13 @@ impl ConfigFile {
     async fn apply_sources_reload(
         app_state: &Arc<AppState>,
         prepared: PreparedSourcesReload,
+        reload_proxies: bool,
     ) -> Result<(), TuliproxError> {
         let current_forced = app_state.playlist_updates.forced_targets.load_full();
         let validated_forced = refresh_forced_targets(current_forced, &prepared.sources);
 
-        update_app_state_sources(app_state, prepared.sources, Some(validated_forced)).await?;
+        update_app_state_sources_with_proxy_reload(app_state, prepared.sources, Some(validated_forced), reload_proxies)
+            .await?;
         Self::apply_mapping_reload(app_state, prepared.mapping);
         Self::apply_user_filter_templates(app_state, prepared.templates)?;
         for (path, revision) in prepared.loaded_revisions {
@@ -276,7 +307,7 @@ impl ConfigFile {
         // PREPARE — no state mutations
         let prepared = Self::prepare_sources_reload_with_config(&config, &paths).await?;
         // APPLY — only reached when preparation fully succeeded
-        Self::apply_sources_reload(app_state, prepared).await
+        Self::apply_sources_reload(app_state, prepared, true).await
     }
 
     // -----------------------------------------------------------------
@@ -421,6 +452,8 @@ impl ConfigFile {
             Some(Self::prepare_failover_reload(app_state, &next_failover_source).await?)
         };
 
+        validate_proxy_assignments(app_state, &follow_up, &config)?;
+
         let previous_config: Config = (*app_state.app_config.config.load_full()).clone();
         let previous_sources: SourcesConfig = (*app_state.app_config.sources.load_full()).clone();
         let previous_forced_targets = app_state.playlist_updates.forced_targets.load_full();
@@ -431,7 +464,7 @@ impl ConfigFile {
         let restore_failover = || failover_swap.iter().for_each(|swap| swap.restore(app_state));
 
         // Update live state only after every dependent value has been prepared.
-        if let Err(err) = update_app_state_config(app_state, config).await {
+        if let Err(err) = update_app_state_config_with_sources(app_state, config, follow_up.prepared_sources()).await {
             error!("Failed to apply config reload: {err}. Attempting config rollback.");
             restore_failover();
             if let Err(rollback_err) = update_app_state_config(app_state, previous_config).await {
@@ -449,14 +482,16 @@ impl ConfigFile {
                 Self::apply_mapping_reload(app_state, prepared);
                 Self::apply_user_filter_templates(app_state, templates)
             }
-            PreparedFollowUp::Sources(prepared) => Self::apply_sources_reload(app_state, *prepared).await,
+            PreparedFollowUp::Sources(prepared) => Self::apply_sources_reload(app_state, *prepared, false).await,
         };
 
         if let Err(err) = follow_up_result {
             error!("Failed to apply dependent reload after config update: {err}. Attempting rollback.");
             restore_failover();
 
-            if let Err(rollback_err) = update_app_state_config(app_state, previous_config).await {
+            if let Err(rollback_err) =
+                update_app_state_config_with_sources(app_state, previous_config, Some(&previous_sources)).await
+            {
                 error!("Failed to rollback config after dependent reload failure: {rollback_err}");
                 error!(
                     "Dependent reload and config rollback both failed; runtime state may be inconsistent. Please restart the service."
@@ -810,5 +845,135 @@ mod tests {
 
         assert!(!refreshed.enabled, "an empty filter must not be left enabled: it would process nothing");
         assert_eq!(refreshed.target_names.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn config_reload_with_template_change_validates_proxies_against_prepared_sources(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let storage = dir.path().join("storage");
+        let config_yml = dir.path().join("config.yml");
+        let sources_yml = dir.path().join("source.yml");
+        let template_a = dir.path().join("template_a.yml");
+        let template_b = dir.path().join("template_b.yml");
+
+        std::fs::write(&template_a, "templates: []\n")?;
+        std::fs::write(&template_b, "templates: []\n")?;
+        std::fs::write(
+            &sources_yml,
+            "inputs:\n  - name: old_input\n    type: m3u\n    url: http://origin.example/list.m3u\nsources:\n  - inputs:\n      - old_input\n    targets:\n      - name: Main\n        filter: 'Group ~ \".*\"'\n        output:\n          - type: m3u\n",
+        )?;
+        let initial_config =
+            format!("{MINIMAL_CONFIG}storage_dir: {}\ntemplate_path: template_a.yml\n", storage.display());
+        std::fs::write(&config_yml, initial_config)?;
+
+        let app_state = app_state_in(dir.path());
+        let mut paths = (*app_state.app_config.paths.load_full()).clone();
+        paths.sources_file_path = sources_yml.to_string_lossy().into_owned();
+        app_state.app_config.paths.store(Arc::new(paths));
+        // Seed initial state with old_input.
+        ConfigFile::load_sources(&app_state).await?;
+        assert!(app_state.app_config.get_input_by_name(&shared::utils::Internable::intern("old_input")).is_some());
+
+        // Update source.yml to introduce new_input and reload config.yml with template_changed = true.
+        std::fs::write(
+            &sources_yml,
+            "inputs:\n  - name: new_input\n    type: m3u\n    url: http://origin.example/list.m3u\nsources:\n  - inputs:\n      - new_input\n    targets:\n      - name: Main\n        filter: 'Group ~ \".*\"'\n        output:\n          - type: m3u\n",
+        )?;
+        let updated_config = format!(
+            "{MINIMAL_CONFIG}storage_dir: {}\ntemplate_path: template_b.yml\nproxies:\n  - name: proxy_new\n    url: http://127.0.0.1:9001\n    inputs:\n      - new_input\n",
+            storage.display()
+        );
+        std::fs::write(&config_yml, updated_config)?;
+
+        ConfigFile::Config.reload(&config_yml, &app_state).await?;
+
+        let new_input = app_state
+            .app_config
+            .get_input_by_name(&shared::utils::Internable::intern("new_input"))
+            .expect("new_input must be loaded from template_b");
+        assert_eq!(
+            app_state.proxy_selection_for(&new_input),
+            crate::model::ProxySelection::Named(Arc::from("proxy_new"))
+        );
+        assert!(app_state
+            .http_clients
+            .for_selection(&crate::model::ProxySelection::Named(Arc::from("proxy_new")))
+            .is_ok());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn config_reload_rollback_validates_previous_config_against_previous_sources(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let storage = dir.path().join("storage");
+        let config_yml = dir.path().join("config.yml");
+        let sources_yml = dir.path().join("source.yml");
+        let api_proxy_yml = dir.path().join("api-proxy.yml");
+        let template_a = dir.path().join("template_a.yml");
+        let template_b = dir.path().join("template_b.yml");
+
+        std::fs::write(&template_a, "templates:\n  - name: ALLOW_ALL\n    value: 'Group ~ \".*\"'\n")?;
+        std::fs::write(&template_b, "templates: []\n")?;
+        std::fs::write(
+            &api_proxy_yml,
+            "server:\n  - name: default\n    protocol: http\n    host: localhost\n    port: 8901\n    timezone: UTC\n    message: ''\n    path: /\nuser:\n  - target: Main\n    credentials:\n      - username: u1\n        password: p1\n        filter: '!ALLOW_ALL!'\n",
+        )?;
+        std::fs::write(
+            &sources_yml,
+            "inputs:\n  - name: old_input\n    type: m3u\n    url: http://origin.example/list.m3u\nsources:\n  - inputs:\n      - old_input\n    targets:\n      - name: Main\n        filter: 'Group ~ \".*\"'\n        output:\n          - type: m3u\n",
+        )?;
+        let initial_config = format!(
+            "{MINIMAL_CONFIG}storage_dir: {}\ntemplate_path: template_a.yml\nproxies:\n  - name: proxy_old\n    url: http://127.0.0.1:9001\n    inputs:\n      - old_input\n",
+            storage.display()
+        );
+        std::fs::write(&config_yml, initial_config)?;
+
+        let app_state = app_state_in(dir.path());
+        let mut paths = (*app_state.app_config.paths.load_full()).clone();
+        paths.sources_file_path = sources_yml.to_string_lossy().into_owned();
+        paths.api_proxy_file_path = api_proxy_yml.to_string_lossy().into_owned();
+        app_state.app_config.paths.store(Arc::new(paths));
+        ConfigFile::Config.reload(&config_yml, &app_state).await?;
+        ConfigFile::ApiProxy.reload(&api_proxy_yml, &app_state).await?;
+        // The applied config stores the resolved template path; a config.yml template change must be
+        // detected from the new config value, so clear the cached path for this reload.
+        let mut paths = (*app_state.app_config.paths.load_full()).clone();
+        paths.template_file_path = None;
+        app_state.app_config.paths.store(Arc::new(paths));
+
+        std::fs::write(
+            &sources_yml,
+            "inputs:\n  - name: new_input\n    type: m3u\n    url: http://origin.example/list.m3u\nsources:\n  - inputs:\n      - new_input\n    targets:\n      - name: Other\n        filter: 'Group ~ \".*\"'\n        output:\n          - type: m3u\n          - type: strm\n            directory: /tmp/tuliprox-strm\n            username: ghost\n",
+        )?;
+        let broken_config = format!(
+            "{MINIMAL_CONFIG}storage_dir: {}\ntemplate_path: template_b.yml\nproxies:\n  - name: proxy_new\n    url: http://127.0.0.1:9002\n    inputs:\n      - new_input\n",
+            storage.display()
+        );
+        std::fs::write(&config_yml, broken_config)?;
+
+        let err = ConfigFile::Config
+            .reload(&config_yml, &app_state)
+            .await
+            .expect_err("a failing dependent reload must be reported");
+        assert_ne!(err.to_string(), "");
+
+        let rolled_back_proxies: Vec<String> =
+            app_state.app_config.config.load().proxies.iter().map(|p| p.name.to_string()).collect();
+        assert_eq!(rolled_back_proxies, vec!["proxy_old"]);
+        let old_input = app_state
+            .app_config
+            .get_input_by_name(&shared::utils::Internable::intern("old_input"))
+            .expect("old_input must be restored");
+        assert_eq!(
+            app_state.proxy_selection_for(&old_input),
+            crate::model::ProxySelection::Named(Arc::from("proxy_old"))
+        );
+        assert!(app_state
+            .http_clients
+            .for_selection(&crate::model::ProxySelection::Named(Arc::from("proxy_old")))
+            .is_ok());
+        Ok(())
     }
 }

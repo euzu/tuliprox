@@ -1,11 +1,17 @@
 use crate::{
-    model::{AppConfig, Config},
-    utils::request::{create_client, create_client_with_redirect, PublicIpResolver, ResourceDestinationResolver},
+    model::{
+        AppConfig, Config, HttpClients, ProxyAssignments, ProxyClientSet, ProxyManager, ProxySelection, ProxySnapshot,
+        SourcesConfig,
+    },
+    utils::request::{
+        create_client, create_client_for_selection, create_client_with_redirect,
+        create_client_with_redirect_for_selection, PublicIpResolver, ResourceDestinationResolver,
+    },
 };
 use log::error;
 use reqwest::Client;
 use shared::error::TuliproxError;
-use std::{sync::Arc, time::Duration};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 /// Creates the default HTTP client.
 ///
@@ -89,11 +95,19 @@ fn create_no_redirect_client(
     )
 }
 
-/// Creates a direct no-redirect client whose connection-time resolver rejects
-/// non-public destinations. It is intentionally separate from the general client so
-/// configured internal providers keep working.
+/// Creates a no-redirect client whose connection-time resolver rejects non-public destinations.
+///
+/// When a global proxy is configured, it routes through that proxy and exempts configured proxy
+/// hosts from the public-address check; otherwise it connects directly with `PublicIpResolver`.
 pub fn create_public_http_client_no_redirect(app_config: &AppConfig) -> Result<Client, TuliproxError> {
     let config = app_config.config.load();
+    if config.proxy.is_some() {
+        drop(config);
+        return create_no_redirect_client(
+            app_config,
+            Some(Arc::new(ResourceDestinationResolver::public_allowing_proxy_hosts(app_config))),
+        );
+    }
     let mut builder = create_client_with_redirect(app_config, reqwest::redirect::Policy::none())
         .no_proxy()
         .dns_resolver(PublicIpResolver)
@@ -157,4 +171,189 @@ fn build_http_client_with_fallback(
 
     error!("{fallback_log}");
     Ok(fallback_client())
+}
+
+fn build_client_with_timeout(
+    mut builder: reqwest::ClientBuilder,
+    connect_timeout_secs: u32,
+    err_context: &str,
+) -> Result<Client, TuliproxError> {
+    if connect_timeout_secs > 0 {
+        builder = builder.connect_timeout(Duration::from_secs(u64::from(connect_timeout_secs)));
+    }
+    builder.build().map_err(|err| TuliproxError::ConfigProxy(format!("{err_context}: {err}")))
+}
+
+fn create_selection_http_clients(
+    app_config: &AppConfig,
+    selection: &ProxySelection,
+    public_resolver: &Arc<dyn reqwest::dns::Resolve>,
+    resource_resolver: &Arc<dyn reqwest::dns::Resolve>,
+) -> Result<ProxyClientSet, TuliproxError> {
+    let connect_timeout_secs = app_config.config.load().connect_timeout_secs;
+    let default_builder = create_client_for_selection(app_config, selection)?.http1_only();
+    let default = build_client_with_timeout(
+        default_builder,
+        connect_timeout_secs,
+        "Failed to build HTTP client for proxy selection",
+    )?;
+    let no_redirect_builder =
+        create_client_with_redirect_for_selection(app_config, selection, reqwest::redirect::Policy::none())?
+            .http1_only();
+    let no_redirect = build_client_with_timeout(
+        no_redirect_builder,
+        connect_timeout_secs,
+        "Failed to build no-redirect HTTP client for proxy selection",
+    )?;
+    let public_no_redirect_builder = match selection {
+        ProxySelection::Direct => {
+            create_client_with_redirect_for_selection(app_config, selection, reqwest::redirect::Policy::none())?
+                .dns_resolver(PublicIpResolver)
+        }
+        ProxySelection::Default if app_config.config.load().proxy.is_none() => {
+            create_client_with_redirect_for_selection(app_config, selection, reqwest::redirect::Policy::none())?
+                .no_proxy()
+                .dns_resolver(PublicIpResolver)
+        }
+        ProxySelection::Default | ProxySelection::Named(_) => {
+            create_client_with_redirect_for_selection(app_config, selection, reqwest::redirect::Policy::none())?
+                .dns_resolver(Arc::clone(public_resolver))
+        }
+    }
+    .http1_only();
+    let public_no_redirect = build_client_with_timeout(
+        public_no_redirect_builder,
+        connect_timeout_secs,
+        "Failed to build public HTTP client for proxy selection",
+    )?;
+    let resource_public_builder =
+        create_client_with_redirect_for_selection(app_config, selection, reqwest::redirect::Policy::none())?
+            .dns_resolver(Arc::clone(resource_resolver))
+            .http1_only();
+    let resource_public_no_redirect = build_client_with_timeout(
+        resource_public_builder,
+        connect_timeout_secs,
+        "Failed to build public resource HTTP client for proxy selection",
+    )?;
+    Ok(ProxyClientSet { default, no_redirect, public_no_redirect, resource_public_no_redirect })
+}
+
+/// Builds the client sets of every selection: the default route, direct, and each named proxy.
+fn build_selection_clients(
+    app_config: &AppConfig,
+    default: &Client,
+    no_redirect: &Client,
+    public_no_redirect: &Client,
+    resource_public_no_redirect: &Client,
+) -> Result<HashMap<ProxySelection, Arc<ProxyClientSet>>, TuliproxError> {
+    let public_resolver: Arc<dyn reqwest::dns::Resolve> =
+        Arc::new(ResourceDestinationResolver::public_allowing_proxy_hosts(app_config));
+    let resource_resolver: Arc<dyn reqwest::dns::Resolve> =
+        Arc::new(ResourceDestinationResolver::allowing_proxy_hosts(app_config));
+    let mut map = HashMap::new();
+    // The default route keeps the general clients, so both share one connection pool.
+    map.insert(
+        ProxySelection::Default,
+        Arc::new(ProxyClientSet {
+            default: default.clone(),
+            no_redirect: no_redirect.clone(),
+            public_no_redirect: public_no_redirect.clone(),
+            resource_public_no_redirect: resource_public_no_redirect.clone(),
+        }),
+    );
+    map.insert(
+        ProxySelection::Direct,
+        Arc::new(create_selection_http_clients(
+            app_config,
+            &ProxySelection::Direct,
+            &public_resolver,
+            &resource_resolver,
+        )?),
+    );
+    let named: Vec<Arc<str>> = {
+        let config = app_config.config.load();
+        config.proxies.iter().filter(|proxy| !proxy.direct).map(|proxy| Arc::clone(&proxy.name)).collect()
+    };
+    for name in named {
+        let selection = ProxySelection::Named(Arc::clone(&name));
+        let set = create_selection_http_clients(app_config, &selection, &public_resolver, &resource_resolver)?;
+        map.insert(selection, Arc::new(set));
+    }
+    Ok(map)
+}
+
+/// Assignments of the current configuration, checked against the loaded sources (or `sources_override`).
+fn build_assignments(
+    app_config: &AppConfig,
+    sources_override: Option<&SourcesConfig>,
+    strict: bool,
+) -> Result<ProxyAssignments, TuliproxError> {
+    let config = app_config.config.load();
+    let loaded_sources;
+    let sources = if let Some(sources) = sources_override {
+        sources
+    } else {
+        loaded_sources = app_config.sources.load();
+        loaded_sources.as_ref()
+    };
+    ProxyAssignments::from_config(&config, sources, strict)
+}
+
+/// Builds the full `HttpClients` bundle, including the proxy assignments and their client sets.
+pub fn build_http_clients(app_config: &AppConfig) -> Result<HttpClients, TuliproxError> {
+    let default = create_http_client(app_config)?;
+    let no_redirect = create_http_client_no_redirect(app_config)?;
+    let public_no_redirect = create_public_http_client_no_redirect(app_config)?;
+    let resource_no_redirect = create_resource_http_client_no_redirect(app_config)?;
+    let resource_public_no_redirect = create_resource_public_http_client_no_redirect(app_config)?;
+    let selection_clients =
+        build_selection_clients(app_config, &default, &no_redirect, &public_no_redirect, &resource_public_no_redirect)?;
+    let assignments = build_assignments(app_config, None, true)?;
+    let manager = Arc::new(ProxyManager::new(ProxySnapshot::new(assignments, selection_clients)));
+    Ok(HttpClients::new(
+        default,
+        no_redirect,
+        public_no_redirect,
+        resource_no_redirect,
+        resource_public_no_redirect,
+        manager,
+    ))
+}
+
+/// Rebuilds every HTTP client and the proxy snapshot, then swaps them in.
+pub fn reload_http_clients(clients: &HttpClients, app_config: &AppConfig) -> Result<(), TuliproxError> {
+    reload_http_clients_with_sources(clients, app_config, None)
+}
+
+/// Rebuilds every HTTP client and the proxy snapshot against `sources_override` when given, then swaps them in.
+pub fn reload_http_clients_with_sources(
+    clients: &HttpClients,
+    app_config: &AppConfig,
+    sources_override: Option<&SourcesConfig>,
+) -> Result<(), TuliproxError> {
+    let default = create_http_client(app_config)?;
+    let no_redirect = create_http_client_no_redirect(app_config)?;
+    let public_no_redirect = create_public_http_client_no_redirect(app_config)?;
+    let resource_no_redirect = create_resource_http_client_no_redirect(app_config)?;
+    let resource_public_no_redirect = create_resource_public_http_client_no_redirect(app_config)?;
+    let selection_clients =
+        build_selection_clients(app_config, &default, &no_redirect, &public_no_redirect, &resource_public_no_redirect)?;
+    let assignments = build_assignments(app_config, sources_override, true)?;
+    clients.default.store(Arc::new(default));
+    clients.no_redirect.store(Arc::new(no_redirect));
+    clients.public_no_redirect.store(Arc::new(public_no_redirect));
+    clients.resource_no_redirect.store(Arc::new(resource_no_redirect));
+    clients.resource_public_no_redirect.store(Arc::new(resource_public_no_redirect));
+    clients.proxy_manager.store(ProxySnapshot::new(assignments, selection_clients));
+    Ok(())
+}
+
+/// Rebuilds the proxy assignments after a sources reload, keeping the client sets.
+///
+/// A proxy whose assigned input or alias is gone is warned about and dropped; the
+/// reload itself still applies.
+pub fn reload_proxy_assignments(clients: &HttpClients, app_config: &AppConfig) -> Result<(), TuliproxError> {
+    let assignments = build_assignments(app_config, None, false)?;
+    clients.proxy_manager.store_assignments(&assignments);
+    Ok(())
 }

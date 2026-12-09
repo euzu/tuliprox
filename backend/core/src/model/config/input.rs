@@ -1201,7 +1201,6 @@ impl From<&ConfigInputDto> for ConfigInput {
     fn from(dto: &ConfigInputDto) -> Self {
         let options =
             dto.options.as_ref().map_or_else(|| ConfigInputOptions::defaults().clone(), ConfigInputOptions::from);
-
         Self {
             id: dto.id,
             name: dto.name.clone(),

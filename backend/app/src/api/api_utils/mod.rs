@@ -321,7 +321,8 @@ pub use self::{
     local_files::serve_file,
     provider_urls::get_stream_alternative_url,
     resources::{
-        is_same_origin, resource_input_for_url, resource_proxy_response, resource_redirect_or_proxy, resource_response,
+        is_same_origin, resource_input_for_url, resource_proxy_response, resource_proxy_response_with_selection,
+        resource_redirect_or_proxy, resource_response,
     },
     response::{
         bin_response, empty_json_list_response, empty_json_response_as_array, empty_json_response_as_object,

@@ -290,7 +290,9 @@ Upstream providers are not always reliable. Tuliprox is designed to preserve usa
 - `playback_provider` binds a provider profile to inputs with plain `http(s)://` playlist URLs, so mapped `provider://` playback URLs fail over too
 - Asynchronous DNS resolution and caching
 - Persisted resolved IPs without overwriting source configuration
-- HTTP, HTTPS, and SOCKS5 outbound proxy support for VPN gateways, corporate proxies, or Gluetun
+- HTTP, HTTPS, and SOCKS5 outbound proxy support (global `proxy:` plus named `proxies:` and `direct:` routes per
+  provider, input, or alias with `alias > input > provider > global proxy` precedence) for VPN gateways, corporate
+  proxies, or Gluetun
 - Effective public IPv4/IPv6 display in the Web UI to verify routing
 - Provider aliases and CSV batch configuration for larger account pools
 - **Per-cluster update quality guards** for Xtream, Stalker, and M3U inputs can reject suspicious Live/VOD/Series refreshes  

@@ -19,8 +19,8 @@ use std::{collections::HashMap, future::Future, io::Error, str::FromStr, sync::A
 use tuliprox_core::{
     model::{
         evaluate_update_quality, is_input_expired, xtream_mapping_option_from_target_options, AppConfig,
-        ClusterForceUpdate, ConfigInput, ConfigInputFlags, ConfigTarget, InputSource, ProxyUserCredentials,
-        XtreamTargetOutput,
+        ClusterForceUpdate, ConfigInput, ConfigInputFlags, ConfigTarget, HttpClients, InputSource, ProxyManager,
+        ProxyUserCredentials, XtreamTargetOutput,
     },
     utils::{prepare_xtream_resource_hosts, request},
 };
@@ -82,6 +82,7 @@ fn parse_provider_series_info(content: &str) -> Result<XtreamSeriesInfo, serde_j
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub async fn get_xtream_stream_info(
     client: &reqwest::Client,
+    proxies: Option<&ProxyManager>,
     app_config: &Arc<AppConfig>,
     playlists: &PlaylistStorageState,
     user: &ProxyUserCredentials,
@@ -105,7 +106,7 @@ pub async fn get_xtream_stream_info(
     }
 
     let resolved_url = input.resolve_url(info_url)?;
-    let input_source = InputSource::from(input).with_url(resolved_url.to_string());
+    let input_source = InputSource::for_request_url(input, resolved_url.to_string(), proxies);
     if let Ok(content) = get_xtream_stream_info_content(app_config, client, &input_source, false).await {
         if content.is_empty() {
             return Err(TuliproxError::ApiXtream(format!(
@@ -1001,6 +1002,7 @@ fn record_unreached_xtream_clusters(
 async fn download_xtream_playlist_with_scope<E: EventSink>(
     app_config: &Arc<AppConfig>,
     client: &reqwest::Client,
+    http_clients: Option<&Arc<HttpClients>>,
     events: &E,
     input: &ConfigInput,
     clusters: Option<&[XtreamCluster]>,
@@ -1028,10 +1030,18 @@ async fn download_xtream_playlist_with_scope<E: EventSink>(
         // rejected account is skipped.
         let mut rejected = Vec::new();
         let mut source_fetch = loop {
-            let source: InputSource = account.as_ref().into();
+            let source =
+                InputSource::for_input(account.as_ref(), http_clients.map(|clients| clients.proxy_manager.as_ref()));
+            let account_client =
+                match HttpClients::resolve_default_client(http_clients, client, &source.proxy_selection) {
+                    Ok(resolved) => resolved,
+                    Err(err) => {
+                        break PlaylistFetch { failed_clusters: main_clusters.clone(), ..PlaylistFetch::failed(err) };
+                    }
+                };
             match download_xtream_from_source(
                 app_config,
-                client,
+                &account_client,
                 events,
                 input,
                 &source,
@@ -1078,9 +1088,23 @@ pub async fn download_xtream_playlist<E: EventSink>(
     clusters: Option<&[XtreamCluster]>,
     quality: UpdateQualityPolicy,
 ) -> PlaylistFetch {
+    download_xtream_playlist_with_clients(app_config, client, None, events, input, clusters, quality).await
+}
+
+/// Downloads an Xtream candidate using per-selection `http_clients` when supplied.
+pub async fn download_xtream_playlist_with_clients<E: EventSink>(
+    app_config: &Arc<AppConfig>,
+    client: &reqwest::Client,
+    http_clients: Option<&Arc<HttpClients>>,
+    events: &E,
+    input: &ConfigInput,
+    clusters: Option<&[XtreamCluster]>,
+    quality: UpdateQualityPolicy,
+) -> PlaylistFetch {
     download_xtream_playlist_with_scope(
         app_config,
         client,
+        http_clients,
         events,
         input,
         clusters,
@@ -1097,7 +1121,29 @@ pub async fn download_xtream_playlist_direct<E: EventSink>(
     input: &ConfigInput,
     clusters: Option<&[XtreamCluster]>,
 ) -> PlaylistFetch {
-    download_xtream_playlist_with_scope(app_config, client, events, input, clusters, XtreamDownloadScope::Direct).await
+    download_xtream_playlist_with_scope(app_config, client, None, events, input, clusters, XtreamDownloadScope::Direct)
+        .await
+}
+
+/// Downloads Xtream data for a direct caller with per-selection `http_clients`.
+pub async fn download_xtream_playlist_direct_with_clients<E: EventSink>(
+    app_config: &Arc<AppConfig>,
+    client: &reqwest::Client,
+    http_clients: Option<&Arc<HttpClients>>,
+    events: &E,
+    input: &ConfigInput,
+    clusters: Option<&[XtreamCluster]>,
+) -> PlaylistFetch {
+    download_xtream_playlist_with_scope(
+        app_config,
+        client,
+        http_clients,
+        events,
+        input,
+        clusters,
+        XtreamDownloadScope::Direct,
+    )
+    .await
 }
 
 fn check_alias_user_state<E: EventSink>(events: &E, input: &ConfigInput) {

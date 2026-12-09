@@ -30,7 +30,9 @@ use std::{
     sync::{Arc, LazyLock, Weak},
     time::{Duration, Instant},
 };
-use tuliprox_core::model::{AppConfig, ConfigInput, ConfigInputFlags, StalkerInputConfig};
+use tuliprox_core::model::{
+    AppConfig, Config, ConfigInput, ConfigInputFlags, ProxyManager, ProxySelection, StalkerInputConfig,
+};
 use tuliprox_iptv::{
     provider::PlaylistFetch,
     stalker::{
@@ -131,9 +133,11 @@ fn cache_resolved_link(key: RuntimeLinkKey, url: Arc<str>) {
 /// Top-level orchestrator. Mirrors the `download_xtream_playlist` signature so the
 /// dispatcher can swap the call in place.
 #[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments)]
 pub async fn download_stalker_playlist(
     app_config: &Arc<AppConfig>,
     client: &reqwest::Client,
+    proxies: Option<&ProxyManager>,
     input: &ConfigInput,
     clusters: Option<&[StalkerCluster]>,
     refresh_mode: StalkerRefreshMode,
@@ -169,7 +173,8 @@ pub async fn download_stalker_playlist(
     };
 
     let identity_fingerprint = stalker_identity_fingerprint(&portal_url, &stalker_cfg);
-    let api_client = match cached_runtime_stalker_client(client, portal_url, &stalker_cfg) {
+    let proxy_fingerprint = proxy_cache_fingerprint(&app_config.config.load(), proxies, input, None);
+    let api_client = match cached_runtime_stalker_client(client, portal_url, &stalker_cfg, &proxy_fingerprint) {
         Ok(client) => client,
         Err(err) => {
             return failed_stalker_acquisition(
@@ -453,13 +458,33 @@ const fn xtream_cluster(cluster: StalkerCluster) -> shared::model::XtreamCluster
 /// trouble - and both counted as worth retrying.
 fn stalker_err_to_repo(err: StalkerError) -> TuliproxError { tuliprox_iptv::error::stalker_error_to_tuliprox(&err) }
 
+fn proxy_cache_fingerprint(
+    config: &Config,
+    proxies: Option<&ProxyManager>,
+    input: &ConfigInput,
+    account_name: Option<&str>,
+) -> String {
+    let selection = proxies.map_or(ProxySelection::Default, |proxies| proxies.resolve_account(input, account_name));
+    match config.resolve_proxy(&selection) {
+        Ok(tuliprox_core::model::ResolvedProxy::Proxy(proxy)) => shared::utils::short_hash(&format!(
+            "proxy:{}\n{}\n{}",
+            proxy.url,
+            proxy.username.as_deref().unwrap_or_default(),
+            proxy.password.as_deref().unwrap_or_default(),
+        )),
+        Ok(tuliprox_core::model::ResolvedProxy::Default) => "default".to_string(),
+        Ok(tuliprox_core::model::ResolvedProxy::Direct) => "direct".to_string(),
+        Err(_) => format!("missing:{selection:?}"),
+    }
+}
+
 /// Cache key for the runtime client map. Built from explicit, non-secret
 /// fields — `StalkerInputConfig` carries the portal account credentials, so
 /// formatting the whole config with `{:?}` would leak username and password
-/// into a long-lived in-memory map key. Credentials still differentiate the
-/// key, but only as a non-reversible short hash.
-fn runtime_client_cache_key(portal_url: &str, cfg: &StalkerInputConfig) -> String {
-    format!("{portal_url}|{:016x}", cfg.identity_fingerprint(portal_url))
+/// into a long-lived in-memory map key. Credentials and outgoing proxy still
+/// differentiate the key, but only as non-reversible short hashes.
+fn runtime_client_cache_key(portal_url: &str, cfg: &StalkerInputConfig, proxy_fingerprint: &str) -> String {
+    format!("{portal_url}|{:016x}|{proxy_fingerprint}", cfg.identity_fingerprint(portal_url))
 }
 
 pub fn stalker_identity_fingerprint(portal_url: &str, cfg: &StalkerInputConfig) -> u64 {
@@ -470,8 +495,9 @@ fn cached_runtime_stalker_client(
     http_client: &reqwest::Client,
     portal_url: String,
     cfg: &StalkerInputConfig,
+    proxy_fingerprint: &str,
 ) -> Result<Arc<StalkerApiClient>, TuliproxError> {
-    let key = runtime_client_cache_key(&portal_url, cfg);
+    let key = runtime_client_cache_key(&portal_url, cfg, proxy_fingerprint);
     if let Some(client) = RUNTIME_STALKER_CLIENTS.lock().get(&key).cloned() {
         return Ok(client);
     }
@@ -535,16 +561,20 @@ pub enum StalkerLinkFailure {
 
 /// Resolves a playable URL for `account_name` (the input itself or one of its aliases).
 /// The catalog is shared and always read through `input`; portal client and link cache use the account.
+#[allow(clippy::too_many_arguments)]
 pub async fn re_resolve_stalker_url(
     app_config: &Arc<AppConfig>,
     http_client: &reqwest::Client,
+    proxies: Option<&ProxyManager>,
     input: &ConfigInput,
     account_name: &str,
     provider_id: u32,
     kind: StalkerStreamKind,
     force_refresh: bool,
 ) -> Result<Option<Arc<str>>, TuliproxError> {
-    match resolve_stalker_link(app_config, http_client, input, account_name, provider_id, kind, force_refresh).await {
+    match resolve_stalker_link(app_config, http_client, proxies, input, account_name, provider_id, kind, force_refresh)
+        .await
+    {
         Ok(url) => Ok(url),
         Err(StalkerLinkFailure::Lookup(err)) => Err(err),
         Err(StalkerLinkFailure::Handshake(err)) => Err(stalker_err_to_repo(err)),
@@ -568,9 +598,11 @@ struct StalkerLinkOptions {
     allow_retries: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn resolve_stalker_link(
     app_config: &Arc<AppConfig>,
     http_client: &reqwest::Client,
+    proxies: Option<&ProxyManager>,
     input: &ConfigInput,
     account_name: &str,
     provider_id: u32,
@@ -580,6 +612,7 @@ async fn resolve_stalker_link(
     resolve_stalker_link_inner(
         app_config,
         http_client,
+        proxies,
         input,
         account_name,
         provider_id,
@@ -589,9 +622,11 @@ async fn resolve_stalker_link(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn resolve_stalker_link_inner(
     app_config: &Arc<AppConfig>,
     http_client: &reqwest::Client,
+    proxies: Option<&ProxyManager>,
     input: &ConfigInput,
     account_name: &str,
     provider_id: u32,
@@ -674,7 +709,8 @@ async fn resolve_stalker_link_inner(
         );
         return Ok(None);
     }
-    let api_client = cached_runtime_stalker_client(http_client, account_portal_url, account_cfg)
+    let proxy_fingerprint = proxy_cache_fingerprint(&app_config.config.load(), proxies, input, Some(account_name));
+    let api_client = cached_runtime_stalker_client(http_client, account_portal_url, account_cfg, &proxy_fingerprint)
         .map_err(StalkerLinkFailure::Lookup)?;
     let series_number = (kind == StalkerStreamKind::Episode).then_some(item.number);
 
@@ -722,9 +758,11 @@ async fn resolve_stalker_link_inner(
 /// Reuses the playback resolution path, account selection, the per-account client and the runtime
 /// link cache, so sampling and playback share one `create_link` implementation and one cached answer,
 /// without retrying sessions or remaining candidates on auth/rate refusals.
+#[allow(clippy::too_many_arguments)]
 pub async fn resolve_stalker_link_for_sampling(
     app_config: &Arc<AppConfig>,
     http_client: &reqwest::Client,
+    proxies: Option<&ProxyManager>,
     input: &ConfigInput,
     account_name: &str,
     provider_id: u32,
@@ -732,6 +770,7 @@ pub async fn resolve_stalker_link_for_sampling(
     resolve_stalker_link_inner(
         app_config,
         http_client,
+        proxies,
         input,
         account_name,
         provider_id,
@@ -901,19 +940,19 @@ mod tests {
     #[test]
     fn runtime_client_cache_key_changes_with_endpoint_preference() {
         let mut cfg = runtime_cfg();
-        let key_a = runtime_client_cache_key("http://portal.example", &cfg);
+        let key_a = runtime_client_cache_key("http://portal.example", &cfg, "direct");
         cfg.endpoint_preference = shared::model::stalker::StalkerEndpointPreference::Portal;
-        let key_b = runtime_client_cache_key("http://portal.example", &cfg);
+        let key_b = runtime_client_cache_key("http://portal.example", &cfg, "direct");
         assert_ne!(key_a, key_b);
     }
 
     #[test]
     fn runtime_client_cache_key_changes_with_size_caps() {
         let mut cfg = runtime_cfg();
-        let key_a = runtime_client_cache_key("http://portal.example", &cfg);
+        let key_a = runtime_client_cache_key("http://portal.example", &cfg, "direct");
         cfg.size_caps =
             Some(tuliprox_core::model::StalkerSizeCaps { create_link_kb: 128, ordered_list_mb: 8, get_epg_mb: 64 });
-        let key_b = runtime_client_cache_key("http://portal.example", &cfg);
+        let key_b = runtime_client_cache_key("http://portal.example", &cfg, "direct");
         assert_ne!(key_a, key_b);
     }
 
@@ -922,26 +961,28 @@ mod tests {
         let mut cfg = runtime_cfg();
         cfg.username = Some("secret_user".to_string());
         cfg.password = Some("secret_pass".to_string());
-        let key = runtime_client_cache_key("http://portal.example", &cfg);
+        let key = runtime_client_cache_key("http://portal.example", &cfg, "direct");
         assert!(!key.contains("secret_user"));
         assert!(!key.contains("secret_pass"));
         // Different credentials must still produce a different cache key so two
         // inputs against the same portal never share a client.
         let mut other = cfg.clone();
         other.password = Some("other_pass".to_string());
-        let other_key = runtime_client_cache_key("http://portal.example", &other);
+        let other_key = runtime_client_cache_key("http://portal.example", &other, "direct");
         assert_ne!(key, other_key);
+        let proxy_key = runtime_client_cache_key("http://portal.example", &cfg, "proxyhash");
+        assert_ne!(key, proxy_key);
     }
 
     #[test]
     fn runtime_client_cache_keeps_session_client_alive() -> Result<(), TuliproxError> {
         let http = reqwest::Client::new();
         let cfg = runtime_cfg();
-        let first = cached_runtime_stalker_client(&http, "http://portal.example".to_string(), &cfg)?;
+        let first = cached_runtime_stalker_client(&http, "http://portal.example".to_string(), &cfg, "direct")?;
         let weak = Arc::downgrade(&first);
         drop(first);
 
-        let second = cached_runtime_stalker_client(&http, "http://portal.example".to_string(), &cfg)?;
+        let second = cached_runtime_stalker_client(&http, "http://portal.example".to_string(), &cfg, "direct")?;
 
         assert!(weak.upgrade().is_some());
         let upgraded = weak.upgrade().ok_or_else(|| TuliproxError::ProviderConnection("client dropped".to_string()))?;
@@ -1138,7 +1179,7 @@ mod tests {
             save_active_manifest(&storage, &manifest).await.expect("manifest");
 
             let http = reqwest::Client::new();
-            let err = resolve_stalker_link_for_sampling(&app_config, &http, &input, &input.name, 500)
+            let err = resolve_stalker_link_for_sampling(&app_config, &http, None, &input, &input.name, 500)
                 .await
                 .expect_err("refusal should return error");
             server.abort();

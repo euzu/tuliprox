@@ -10,7 +10,7 @@ use shared::{
 };
 use std::{collections::HashMap, sync::Arc};
 use tuliprox_core::{
-    model::{AppConfig, ConfigInput, ConfigInputFlags, ProviderHandle, ProviderIdType},
+    model::{AppConfig, ConfigInput, ConfigInputFlags, ProviderHandle, ProviderIdType, ProxySelection},
     utils::{
         debug_if_enabled,
         ffmpeg::{is_supported_probe_url, FfmpegExecutor, ProbeFailureKind, ProbeStreamStats, ProbeUrlOutcome},
@@ -26,6 +26,7 @@ pub async fn update_live_stream_metadata<E: EventSink>(
     events: &E,
     app_config: &Arc<AppConfig>,
     client: &reqwest::Client,
+    proxy_selection: &ProxySelection,
     input: &ConfigInput,
     id: ProviderIdType,
     save: bool,
@@ -159,7 +160,8 @@ pub async fn update_live_stream_metadata<E: EventSink>(
     let probe_result = if is_remote_probe {
         FfmpegExecutor::new().probe_remote_url(client, &probe_params).await
     } else {
-        FfmpegExecutor::new().probe_url(&probe_params, config.proxy.as_ref()).await
+        let proxy = config.resolve_proxy(proxy_selection)?;
+        FfmpegExecutor::new().probe_url(&probe_params, proxy).await
     };
     match probe_result {
         ProbeUrlOutcome::Success(_quality, raw_video, raw_audio, stats) => {

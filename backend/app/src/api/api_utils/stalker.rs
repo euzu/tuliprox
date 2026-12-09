@@ -52,8 +52,19 @@ pub(super) async fn re_resolve_stalker_url_singleflight(
     let account_id = input.alias_by_name(account_name).map_or(input.id, |alias| alias.id);
     let entry_lock = app_state.stalker_resolve_coordinator.guard_for(account_id, provider_id).await;
     let _flight = entry_lock.lock().await;
-    let client = app_state.http_clients.default.load().as_ref().clone();
-    re_resolve_stalker_url(&app_state.app_config, &client, input, account_name, provider_id, kind, force_refresh).await
+    let selection = app_state.proxy_selection_for_account(input, Some(account_name));
+    let client = app_state.http_clients.for_selection(&selection)?.default.clone();
+    re_resolve_stalker_url(
+        &app_state.app_config,
+        &client,
+        Some(&app_state.http_clients.proxy_manager),
+        input,
+        account_name,
+        provider_id,
+        kind,
+        force_refresh,
+    )
+    .await
 }
 
 /// Resolves a link for the named account; a failure is logged and yields `None`.

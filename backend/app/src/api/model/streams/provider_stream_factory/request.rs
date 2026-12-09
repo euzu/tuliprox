@@ -16,7 +16,7 @@ use crate::{
         debug_if_enabled,
         request::{
             is_safe_cross_origin_redirect_header, preview_request_diagnostics_for_logging,
-            send_with_retry_and_provider_policy_with_options, RequestFetchOptions,
+            send_with_retry_and_provider_policy_with_options_for_selection, RequestFetchOptions,
         },
     },
 };
@@ -177,10 +177,11 @@ pub(super) async fn send_with_manual_redirects(
                 .await
                 .map_err(|err| io::Error::new(io::ErrorKind::PermissionDenied, err))?;
         }
-        let result = send_with_retry_and_provider_policy_with_options(
+        let result = send_with_retry_and_provider_policy_with_options_for_selection(
             app_config,
             &current_url,
             provider.as_ref(),
+            stream_options.proxy_selection(),
             true,
             stream_options.should_retry_provider_request(),
             RequestFetchOptions::default().with_http_error_responses(
@@ -235,8 +236,9 @@ async fn provider_stream_request(
     request_client: &reqwest::Client,
     stream_options: &ProviderStreamFactoryOptions,
 ) -> Result<Option<ProviderStreamFactoryResponse>, ProviderStreamRequestFailure> {
+    let selection = stream_options.proxy_selection();
     let use_manual_redirects = stream_options.requires_public_destination()
-        || tuliprox_core::model::should_use_manual_redirects(&ctx.app_config)
+        || tuliprox_core::model::should_use_manual_redirects_for_selection(&ctx.app_config, selection)
         || provider_headers_require_manual_redirects(stream_options.get_headers());
     if log_enabled!(log::Level::Debug) {
         let diagnostics =
@@ -247,22 +249,38 @@ async fn provider_stream_request(
             sanitize_sensitive_info(&diagnostics)
         );
     }
+    let proxy_unavailable = || ProviderStreamRequestFailure::Status {
+        status: StatusCode::BAD_GATEWAY,
+        provider_error_class: "proxy_unavailable",
+        serve_channel_unavailable: true,
+    };
+    let selected_clients = if matches!(selection, crate::model::ProxySelection::Default)
+        && !stream_options.requires_public_destination()
+    {
+        None
+    } else {
+        Some(ctx.http_clients.for_selection(selection).map_err(|_| proxy_unavailable())?)
+    };
     let response_result = if use_manual_redirects {
         let client_no_redirect = if stream_options.requires_public_destination() {
-            ctx.http_clients.public_no_redirect.load()
+            selected_clients.as_ref().ok_or_else(proxy_unavailable)?.public_no_redirect.clone()
+        } else if let Some(clients) = selected_clients.as_ref() {
+            clients.no_redirect.clone()
         } else {
-            ctx.http_clients.no_redirect.load()
+            ctx.http_clients.no_redirect.load().as_ref().clone()
         };
         send_with_manual_redirects(&client_no_redirect, stream_options, &ctx.app_config).await
     } else {
         // Use send_with_retry_and_provider for automatic failover support
         let url = stream_options.get_url();
         let provider = stream_options.get_provider().cloned();
+        let effective_client = selected_clients.as_ref().map_or(request_client, |clients| &clients.default);
 
-        send_with_retry_and_provider_policy_with_options(
+        send_with_retry_and_provider_policy_with_options_for_selection(
             &ctx.app_config,
             url,
             provider.as_ref(),
+            selection,
             false,
             stream_options.should_retry_provider_request(),
             RequestFetchOptions::default().with_http_error_responses(
@@ -271,7 +289,7 @@ async fn provider_stream_request(
             ),
             |resolved_url| {
                 let (client, _partial_content) = prepare_client(
-                    request_client,
+                    effective_client,
                     stream_options,
                     Some(resolved_url),
                     ProviderRequestCredentialState::OriginalOrigin,

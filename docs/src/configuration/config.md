@@ -36,6 +36,7 @@ schedules:
 messaging:
 video:
 proxy:
+proxies:
 ipcheck:
 hdhomerun:
 mcp:
@@ -99,7 +100,8 @@ instead of your mount point.
 | `schedules`       | Automated background tasks (Cronjobs).                                            | [See section](#4-schedules-schedules)                |
 | `messaging`       | Webhooks & Push-Notifications (Telegram, Discord, etc.).                          | [See section](#5-messaging-messaging)                |
 | `video`           | Extension mapping and Web UI download behavior.                                   | [See section](#6-video--web-search-video)            |
-| `proxy`           | SOCKS5/HTTP proxy settings for outgoing requests.                                 | [See section](#7-outgoing-proxy-proxy)               |
+| `proxy`           | Global default SOCKS5/HTTP proxy settings for outgoing requests.                  | [See section](#7-outgoing-proxy-proxy)               |
+| `proxies`         | Named outgoing proxies and direct routes per provider, input, or alias.           | [See section](#named-outgoing-proxies-proxies)       |
 | `ipcheck`         | IP detection to verify in the Web UI which public IP Tuliprox is currently using. | [See section](#8-ip-check-ipcheck)                   |
 | `hdhomerun`       | Virtual DVB-C/T network tuner emulation.                                          | [See section](#9-hdhomerun-emulation-hdhomerun)      |
 | `library`         | Local Media Library integration.                                                  | [See Local Library](./local-library.md)              |
@@ -1420,15 +1422,69 @@ proxy:
   password: "opt_password"
 ```
 
-Setting this forces **every** outgoing request (Playlist downloads, TMDB API calls, FFprobe stream analysis, and
-Reverse-Proxy
-Video Streaming) through this proxy.
+Setting `proxy:` configures the global default outgoing proxy. Requests that belong to no input (such as TMDB, GeoIP,
+IMDb, plugin network calls, and messaging) and any provider, input, or alias without a specific assignment in
+`proxies:` use this default proxy (or direct/environment networking when `proxy:` is omitted).
+
+### Named Outgoing Proxies (`proxies`)
+
+Use `proxies:` to route individual providers, inputs, or aliases through dedicated proxies or directly (`direct: true`)
+without modifying `source.yml`:
+
+```yaml
+proxy:
+  url: socks5h://127.0.0.1:1080
+
+proxies:
+  - name: vpn
+    url: socks5h://127.0.0.1:1081
+    username: "opt_user"
+    password: "opt_password"
+    providers: [prov1]
+    inputs: [input_a]
+    aliases: [alias_x]
+  - name: lan
+    direct: true
+    inputs: [input_b]
+```
+
+| Parameter   | Type         | Required    | Default | Description                                                                                                                   |
+| :---------- | :----------- | :---------: | :------ | :---------------------------------------------------------------------------------------------------------------------------- |
+| `name`      | String       | Yes         |         | Unique proxy identifier. Cannot be empty or `default` (case-insensitive).                                                     |
+| `direct`    | Bool         | No          | `false` | When `true`, connects directly and ignores global `proxy:` and environment proxy variables.                                   |
+| `url`       | String       | Conditional |         | Proxy URL (`http://`, `https://`, `socks5://`, `socks5h://`). Required unless `direct: true`; forbidden when `direct: true`.  |
+| `username`  | String       | No          |         | Optional proxy username. When set, `password` must also be non-empty. Ignored when `direct: true`.                            |
+| `password`  | String       | No          |         | Optional proxy password. When set, `username` must also be non-empty. Ignored when `direct: true`.                            |
+| `providers` | List[String] | No          | `[]`    | Provider names from `source.yml` (`provider[].name`) routed through this proxy. Applies to all URLs of each listed provider.  |
+| `inputs`    | List[String] | No          | `[]`    | Input names from `source.yml` (`inputs[].name`) routed through this proxy.                                                    |
+| `aliases`   | List[String] | No          | `[]`    | Alias names from `source.yml` (`inputs[].aliases[].name`) routed through this proxy.                                          |
+
+#### Precedence and Routing
+
+* **Precedence:** The most specific assignment wins: `alias > input > provider > global proxy:`.
+* **Alias inheritance:** An alias without its own assignment in `proxies:` inherits the assignment of its parent input
+  (or its provider, if the input has none).
+* **Active account routing:** Requests always use the proxy resolved for the account that actually serves the request,
+  including after connection allocation or failover to another alias at stream time.
+* **Redirects and Stalker streams:** Redirect hops (including cross-host redirects) and Stalker portal calls and
+  playback streams follow the assigned proxy. Resource redirects to private or LAN hosts connect directly, while
+  loopback/local host destinations remain blocked.
+
+#### Validation Rules
+
+* Proxy `name` values must be non-empty and unique; `default` (case-insensitive) is reserved.
+* `url` is required unless `direct: true`, and must not be set when `direct: true`.
+* `username` and `password` must either both be set to non-empty values or both be omitted.
+* Each provider, input, or alias name can appear in at most one entry of `proxies:`.
+* Unknown provider, input, or alias names cause a validation error on config load or save, and log a warning on
+  `source.yml` hot reload (where the stale assignment is ignored).
 
 ### Fallback proxies (GOST)
 
-Tuliprox uses exactly one outgoing proxy. To fail over to a second proxy when the first one is unreachable, run a
-local [GOST v3](https://gost.run/) instance and point `proxy.url` at it. GOST keeps a list of upstream SOCKS5 proxies
-and uses the first one until it fails, then the next one.
+Tuliprox does not fail over between upstream proxies for a single route on its own. To fail over to a second proxy
+when the first one is unreachable, run a local [GOST v3](https://gost.run/) instance and point `proxy.url` (or a named
+entry in `proxies[].url`) at it. GOST keeps a list of upstream SOCKS5 proxies and uses the first one until it fails,
+then the next one.
 
 `gost.yml`:
 

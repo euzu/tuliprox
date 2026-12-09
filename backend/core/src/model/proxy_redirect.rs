@@ -5,7 +5,7 @@
 //! configured proxy plus the standard proxy environment variables and nothing
 //! else, which is why it lives here rather than on the server's root state.
 
-use crate::model::AppConfig;
+use crate::model::{AppConfig, ProxySelection};
 use std::ffi::OsStr;
 use url::Url;
 
@@ -15,6 +15,19 @@ pub fn should_use_manual_redirects(app_config: &AppConfig) -> bool {
     let config = app_config.config.load();
     config.proxy.as_ref().is_some_and(|proxy| should_use_manual_redirect_for_proxy(proxy.url.as_str()))
         || proxy_env_present()
+}
+
+/// `true` when requests for `selection` must follow redirects manually.
+#[must_use]
+pub fn should_use_manual_redirects_for_selection(app_config: &AppConfig, selection: &ProxySelection) -> bool {
+    match selection {
+        ProxySelection::Default => should_use_manual_redirects(app_config),
+        ProxySelection::Direct => false,
+        ProxySelection::Named(name) => {
+            let config = app_config.config.load();
+            config.find_proxy(name).is_some_and(|proxy| should_use_manual_redirect_for_proxy(proxy.url.as_str()))
+        }
+    }
 }
 
 pub fn proxy_env_present() -> bool { should_use_manual_redirects_for_env_vars(std::env::vars_os()) }

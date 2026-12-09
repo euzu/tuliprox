@@ -42,10 +42,19 @@ impl MetadataUpdateManager {
             debug!("Container extension sampling for input '{input_name}' skipped: the input no longer exists");
             return;
         };
-        let http_client = ctx.http_clients.default.load().as_ref().clone();
+        let selection = ctx.http_clients.proxy_manager.resolve_input(&input);
+        let clients = match ctx.http_clients.for_selection(&selection) {
+            Ok(clients) => clients,
+            Err(err) => {
+                warn!("Container extension sampling for input '{input_name}' skipped: {err}");
+                return;
+            }
+        };
+        let http_client = clients.default.clone();
         match sample_container_extensions(
             &ctx.app_config,
             &http_client,
+            Some(&ctx.http_clients.proxy_manager),
             &input,
             ctx.maintenance.as_ref(),
             &cancel,

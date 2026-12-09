@@ -673,3 +673,88 @@ async fn transient_unknown_resource_returns_not_found_when_custom_response_disab
     assert_eq!(hls_session_last_media_at_ms(&app_state, &proxy_session_id).await, None);
     assert_no_hls_cache_stream_registered(&app_state).await;
 }
+
+#[tokio::test]
+async fn transient_fetch_fails_closed_when_bound_input_was_removed() {
+    let input = overlap_provider_input();
+    let app_state = test_app_state_with_inputs(vec![Arc::new(input.clone())]);
+    let origin = spawn_test_transient_origin().await;
+    let (proxy_session_id, resource_id) =
+        map_transient_resource(&app_state, &format!("{}/seg.ts", origin.base_url), "ts", true).await;
+    let proxy_session_id_value = ProxySessionId(proxy_session_id.clone());
+    let session = app_state
+        .hls
+        .proxy
+        .sessions()
+        .get_by_proxy_session_id(&proxy_session_id_value)
+        .await
+        .expect("session should exist");
+    {
+        let mut session = session.write().await;
+        session.origin_account_binding = Some(HlsOriginAccountBinding::new(
+            Arc::clone(&input.name),
+            Arc::from("account-a"),
+            &proxy_session_id_value,
+            super::super::current_time_millis(),
+        ));
+    }
+
+    // Remove the input from sources while the existing HLS session still holds its binding.
+    app_state.app_config.sources.store(Arc::new(crate::model::SourcesConfig::default()));
+
+    let Err(err) = super::super::origin_account_runtime::resolve_hls_origin_http_clients(&app_state, &session).await
+    else {
+        panic!("removed input binding must fail closed");
+    };
+    assert!(err.to_string().contains("overlap-input"), "{err}");
+
+    let uri = hls_proxy_uri(&app_state, &proxy_session_id, &format!("r/{resource_id}.ts")).await;
+    let response = get_response(Arc::clone(&app_state), &uri, None).await;
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    assert!(origin.requests.lock().await.is_empty(), "removed input must send no origin request");
+}
+
+#[tokio::test]
+async fn transient_fetch_does_not_borrow_session_input_route_for_removed_bound_input() {
+    let input = overlap_provider_input();
+    let app_state = test_app_state_with_inputs(vec![Arc::new(input.clone())]);
+    let origin = spawn_test_transient_origin().await;
+    let (proxy_session_id, resource_id) =
+        map_transient_resource(&app_state, &format!("{}/seg.ts", origin.base_url), "ts", true).await;
+    let proxy_session_id_value = ProxySessionId(proxy_session_id.clone());
+    let session = app_state
+        .hls
+        .proxy
+        .sessions()
+        .get_by_proxy_session_id(&proxy_session_id_value)
+        .await
+        .expect("session should exist");
+    {
+        let mut session = session.write().await;
+        session.origin_account_binding = Some(HlsOriginAccountBinding::new(
+            Arc::clone(&input.name),
+            Arc::from("account-a"),
+            &proxy_session_id_value,
+            super::super::current_time_millis(),
+        ));
+    }
+
+    // The bound input is gone, but another input now carries the session input id.
+    let mut other = input.clone();
+    other.name = Arc::from("other-input");
+    app_state
+        .app_config
+        .sources
+        .store(Arc::new(crate::model::SourcesConfig { inputs: vec![Arc::new(other)], ..Default::default() }));
+
+    let Err(err) = super::super::origin_account_runtime::resolve_hls_origin_http_clients(&app_state, &session).await
+    else {
+        panic!("removed input binding must fail closed");
+    };
+    assert!(err.to_string().contains("overlap-input"), "{err}");
+
+    let uri = hls_proxy_uri(&app_state, &proxy_session_id, &format!("r/{resource_id}.ts")).await;
+    let response = get_response(Arc::clone(&app_state), &uri, None).await;
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    assert!(origin.requests.lock().await.is_empty(), "removed input must send no origin request");
+}

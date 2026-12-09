@@ -203,7 +203,7 @@ fn panel_api_probe_targets_preserve_provider_failover_context() {
         ..ConfigInput::default()
     };
 
-    let targets = build_panel_api_probe_targets(&input, "probe-user", "probe-pass");
+    let targets = build_panel_api_probe_targets(&input, None, None, "probe-user", "probe-pass");
 
     assert_eq!(targets.len(), 4);
     let PanelApiProbeTarget::PlayerApi { action, input_source } = &targets[0];
@@ -223,7 +223,7 @@ fn panel_api_probe_targets_keep_plain_http_without_provider_context() {
         ..ConfigInput::default()
     };
 
-    let targets = build_panel_api_probe_targets(&input, "probe-user", "probe-pass");
+    let targets = build_panel_api_probe_targets(&input, None, None, "probe-user", "probe-pass");
 
     assert_eq!(targets.len(), 4);
     let PanelApiProbeTarget::PlayerApi { action, input_source } = &targets[0];
@@ -250,7 +250,7 @@ fn user_api_account_info_preserves_provider_failover_context() {
         ..ConfigInput::default()
     };
 
-    let input_source = build_user_api_account_info_input_source(&input, "root-user", "root-pass")
+    let input_source = build_user_api_account_info_input_source(&input, None, "root-user", "root-pass")
         .expect("expected provider account_info input source");
 
     assert_eq!(input_source.provider.as_ref().expect("provider context should be preserved").name.as_ref(), "tivione");
@@ -268,7 +268,7 @@ fn user_api_account_info_keeps_plain_http_without_provider_context() {
         ..ConfigInput::default()
     };
 
-    let input_source = build_user_api_account_info_input_source(&input, "root-user", "root-pass")
+    let input_source = build_user_api_account_info_input_source(&input, None, "root-user", "root-pass")
         .expect("expected plain account_info input source");
 
     assert!(input_source.provider.is_none());
@@ -276,4 +276,132 @@ fn user_api_account_info_keeps_plain_http_without_provider_context() {
     assert!(input_source.url.contains("username=root-user"));
     assert!(input_source.url.contains("password=root-pass"));
     assert!(input_source.url.contains("action=account_info"));
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn wait_for_panel_api_account_ready_routes_via_alias_proxy() {
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+
+    async fn spawn_proxy_counter(
+        status_line: &'static str,
+    ) -> (std::net::SocketAddr, Arc<std::sync::Mutex<Vec<String>>>, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind proxy");
+        let addr = listener.local_addr().expect("proxy addr");
+        let reqs = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let reqs_clone = Arc::clone(&reqs);
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else { break };
+                let reqs = Arc::clone(&reqs_clone);
+                tokio::spawn(async move {
+                    let mut raw = Vec::new();
+                    while !raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                        let mut chunk = [0_u8; 512];
+                        match socket.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => raw.extend_from_slice(&chunk[..n]),
+                        }
+                    }
+                    let head = String::from_utf8_lossy(&raw);
+                    if let Some(first) = head.lines().next() {
+                        reqs.lock().expect("lock").push(first.to_string());
+                    }
+                    let resp = format!("{status_line}\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+        (addr, reqs, handle)
+    }
+
+    let (global_addr, global_reqs, global_task) = spawn_proxy_counter("HTTP/1.1 200 OK").await;
+    let (root_addr, root_reqs, root_task) = spawn_proxy_counter("HTTP/1.1 200 OK").await;
+    let (alias_addr, alias_reqs, alias_task) = spawn_proxy_counter("HTTP/1.1 200 OK").await;
+
+    let alias = crate::model::ConfigInputAlias {
+        id: 2,
+        name: Arc::from("alias_panel"),
+        url: "http://origin.example.test".to_string(),
+        username: Some("alias-u".to_string()),
+        password: Some("alias-p".to_string()),
+        priority: 0,
+        max_connections: 1,
+        exp_date: None,
+        enabled: true,
+        stalker: None,
+    };
+    let input = ConfigInput {
+        id: 1,
+        name: Arc::from("input_panel"),
+        input_type: shared::model::InputType::Xtream,
+        url: "http://origin.example.test".to_string(),
+        aliases: Some(vec![alias]),
+        enabled: true,
+        ..ConfigInput::default()
+    };
+    let named_root = crate::model::NamedProxyConfig {
+        name: Arc::from("proxy_root"),
+        direct: false,
+        proxy: Some(crate::model::ProxyConfig { url: format!("http://{root_addr}"), username: None, password: None }),
+        providers: Vec::new(),
+        inputs: vec![Arc::from("input_panel")],
+        aliases: Vec::new(),
+    };
+    let named_alias = crate::model::NamedProxyConfig {
+        name: Arc::from("proxy_alias"),
+        direct: false,
+        proxy: Some(crate::model::ProxyConfig { url: format!("http://{alias_addr}"), username: None, password: None }),
+        providers: Vec::new(),
+        inputs: Vec::new(),
+        aliases: vec![Arc::from("alias_panel")],
+    };
+    let cfg = crate::model::Config {
+        proxy: Some(crate::model::ProxyConfig { url: format!("http://{global_addr}"), username: None, password: None }),
+        proxies: vec![named_root, named_alias],
+        ..crate::model::Config::default()
+    };
+    let app_state = crate::api::model::create_test_app_state(cfg);
+    app_state
+        .app_config
+        .sources
+        .store(Arc::new(crate::model::SourcesConfig { inputs: vec![Arc::new(input.clone())], ..Default::default() }));
+    crate::api::model::reload_http_clients(&app_state.http_clients, &app_state.app_config)
+        .expect("reload http clients");
+
+    let panel_cfg = crate::model::PanelApiConfig::from(&shared::model::PanelApiConfigDto {
+        enabled: true,
+        url: "http://panel.example.test".to_string(),
+        provisioning: shared::model::PanelApiProvisioningDto {
+            timeout_sec: 1,
+            probe_interval_sec: 1,
+            cooldown_sec: 0,
+            method: shared::model::PanelApiProvisioningMethod::Get,
+            offset: None,
+        },
+        ..Default::default()
+    });
+
+    let ready = super::super::wait_for_panel_api_account_ready(
+        &app_state,
+        &input,
+        &panel_cfg,
+        "alias_panel",
+        "alias-u",
+        "alias-p",
+    )
+    .await;
+
+    assert!(ready);
+    assert_eq!(alias_reqs.lock().expect("lock").len(), 4);
+    assert!(root_reqs.lock().expect("lock").is_empty());
+    assert!(global_reqs.lock().expect("lock").is_empty());
+
+    global_task.abort();
+    root_task.abort();
+    alias_task.abort();
 }

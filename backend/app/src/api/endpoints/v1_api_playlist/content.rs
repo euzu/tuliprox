@@ -131,19 +131,27 @@ pub(super) async fn playlist_series_info(
                             let Ok(resolved_url) = input.resolve_url(&info_url) else {
                                 return axum::http::StatusCode::NO_CONTENT.into_response();
                             };
-                            let input_source = InputSource::from(input.as_ref()).with_url(resolved_url.to_string());
-                            if let Ok(content) = xtream::get_xtream_stream_info_content(
-                                &app_state.app_config,
-                                &app_state.http_clients.default.load(),
-                                &input_source,
-                                false,
-                            )
-                            .await
+                            let input_source = InputSource::for_request_url(
+                                input.as_ref(),
+                                resolved_url.to_string(),
+                                Some(&app_state.http_clients.proxy_manager),
+                            );
+                            if let Ok(selected_clients) =
+                                app_state.http_clients.for_selection(&input_source.proxy_selection)
                             {
-                                return try_unwrap_body!(axum::response::Response::builder()
-                                    .status(axum::http::StatusCode::OK)
-                                    .header(axum::http::header::CONTENT_TYPE, mime::APPLICATION_JSON.to_string())
-                                    .body(axum::body::Body::from(content)));
+                                if let Ok(content) = xtream::get_xtream_stream_info_content(
+                                    &app_state.app_config,
+                                    &selected_clients.default,
+                                    &input_source,
+                                    false,
+                                )
+                                .await
+                                {
+                                    return try_unwrap_body!(axum::response::Response::builder()
+                                        .status(axum::http::StatusCode::OK)
+                                        .header(axum::http::header::CONTENT_TYPE, mime::APPLICATION_JSON.to_string())
+                                        .body(axum::body::Body::from(content)));
+                                }
                             }
                         }
                     }
@@ -156,7 +164,8 @@ pub(super) async fn playlist_series_info(
                 if let Some(info_url) =
                     xtream::get_xtream_player_api_info_url(&input, XtreamCluster::Series, provider_id)
                 {
-                    let input_source = InputSource::from(&input).with_url(info_url);
+                    let input_source =
+                        InputSource::for_request_url(&input, info_url, Some(&app_state.http_clients.proxy_manager));
                     if let Ok(content) = xtream::get_xtream_stream_info_content(
                         &app_state.app_config,
                         &app_state.http_clients.default.load(),

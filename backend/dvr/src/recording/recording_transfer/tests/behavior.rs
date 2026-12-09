@@ -2,8 +2,8 @@ use super::{
     acquire_result_after_wait, acquire_result_for_control, app_config_with_listener, bare_app_config,
     commit_acquired_download, continue_after_pause, download_file, finalize_http_transfer, finish_active_and_promote,
     http_transfer_path, read_request, recording_deadline_instant, requeue_active_download_for_capacity_wait,
-    scheduled_task, serve_range_fixture, slot_queue, start_recording_scheduler, wait_for_provider_slot,
-    DownloadExecutionResult, ProviderAcquireResult, RecordingNotificationPlan,
+    scheduled_task, serve_range_fixture, slot_queue, start_recording_scheduler, test_http_clients,
+    wait_for_provider_slot, DownloadExecutionResult, ProviderAcquireResult, RecordingNotificationPlan,
 };
 #[cfg(unix)]
 use super::{counting_ffmpeg, ensure_recording_worker_running};
@@ -354,8 +354,16 @@ async fn scheduler_starts_a_due_live_capture_while_another_capture_is_running() 
         let stub = StubCapacity::with_room();
         let capacity: Arc<dyn RecordingCapacityPort> = stub.clone();
         let config = RecordingConfig::from(&shared::model::RecordingConfigDto { enabled: true, ..Default::default() });
-        ensure_recording_worker_running(&app_config_with_listener(), &config, &queue, &NoopSink, &capacity, &script)
-            .await?;
+        ensure_recording_worker_running(
+            &app_config_with_listener(),
+            &test_http_clients(),
+            &config,
+            &queue,
+            &NoopSink,
+            &capacity,
+            &script,
+        )
+        .await?;
         tokio::time::timeout(Duration::from_secs(5), async {
             while !dir.path().join("immediate.ts.partial.ready").exists() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -365,6 +373,7 @@ async fn scheduler_starts_a_due_live_capture_while_another_capture_is_running() 
         let cancel = tokio_util::sync::CancellationToken::new();
         start_recording_scheduler(
             Arc::new(app_config_with_listener()),
+            &test_http_clients(),
             config.clone(),
             &queue,
             NoopSink,
@@ -428,6 +437,7 @@ async fn scheduler_starts_a_queued_transfer_after_worker_exit() {
     let cancel = tokio_util::sync::CancellationToken::new();
     start_recording_scheduler(
         Arc::new(bare_app_config()),
+        &test_http_clients(),
         RecordingConfig::from(&shared::model::RecordingConfigDto { enabled: true, ..Default::default() }),
         &queue,
         NoopSink,
@@ -495,6 +505,7 @@ async fn serial_transfers_start_the_next_worker_without_waiting_for_a_tick() -> 
     let capacity: Arc<dyn RecordingCapacityPort> = StubCapacity::with_room();
     start_recording_scheduler(
         app,
+        &test_http_clients(),
         RecordingConfig::from(&shared::model::RecordingConfigDto { enabled: true, ..Default::default() }),
         &queue,
         NoopSink,

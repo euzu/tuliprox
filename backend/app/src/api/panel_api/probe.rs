@@ -67,15 +67,20 @@ pub(super) fn format_probe_target_actions(targets: &[PanelApiProbeTarget]) -> St
 
 pub(super) fn build_panel_api_probe_targets(
     input: &ConfigInput,
+    proxies: Option<&crate::model::ProxyManager>,
+    account_name: Option<&str>,
     username: &str,
     password: &str,
 ) -> Vec<PanelApiProbeTarget> {
+    let proxy_selection =
+        proxies.map_or(crate::model::ProxySelection::Default, |p| p.resolve_account(input, account_name));
     let mut targets = Vec::new();
     for action in ["client_info", "get_live_categories", "get_series_categories", "get_vod_categories"] {
         if let Some(url) = build_player_api_action_url(input.url.as_str(), username, password, action) {
             targets.push(PanelApiProbeTarget::PlayerApi {
                 action,
-                input_source: InputSource::from(input).with_url(url.to_string()),
+                input_source: InputSource::for_request_url(input, url.to_string(), None)
+                    .with_proxy_selection(proxy_selection.clone()),
             });
         }
     }

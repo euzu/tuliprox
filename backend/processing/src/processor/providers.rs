@@ -40,9 +40,14 @@ impl PlaylistProvider for StalkerProvider {
     fn name(&self) -> &'static str { "stalker" }
 
     async fn fetch(&self, request: &PlaylistFetchRequest<'_>) -> PlaylistFetch {
+        let client = match request.client_for_input() {
+            Ok(client) => client,
+            Err(err) => return PlaylistFetch::failed(err),
+        };
         download_stalker_playlist(
             request.app_config,
-            request.client,
+            &client,
+            request.proxies(),
             request.input,
             None,
             self.refresh_mode,
@@ -74,7 +79,11 @@ impl PlaylistProvider for MediaServerProvider {
     fn name(&self) -> &'static str { "media-server" }
 
     async fn fetch(&self, request: &PlaylistFetchRequest<'_>) -> PlaylistFetch {
-        let (groups, errors) = download_media_server_playlist(request.client, request.input).await;
+        let client = match request.client_for_input() {
+            Ok(client) => client,
+            Err(err) => return PlaylistFetch::failed(err),
+        };
+        let (groups, errors) = download_media_server_playlist(&client, request.input).await;
         PlaylistFetch::groups(groups).with_errors(errors)
     }
 }

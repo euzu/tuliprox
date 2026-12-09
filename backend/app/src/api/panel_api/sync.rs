@@ -34,6 +34,9 @@ use std::{
 
 pub(super) fn refresh_internal_sources(app_state: &Arc<AppState>) {
     app_state.active_provider.update_config(&app_state.app_config);
+    if let Err(err) = crate::api::model::reload_proxy_assignments(&app_state.http_clients, &app_state.app_config) {
+        warn!("Failed to reload proxy assignments after internal source refresh: {err}");
+    }
 }
 
 pub(super) fn should_reload_sources_after_internal_write(app_state: &AppState) -> bool {
@@ -124,20 +127,25 @@ pub(super) async fn sync_panel_api_for_input_on_boot(
             (None, None, None)
         };
 
-        let panel_expire_raw =
-            match panel_client_info_raw(app_state.as_ref(), panel_cfg, root_username.as_str(), root_password.as_str())
-                .await
-            {
-                Ok(expire) => expire,
-                Err(err) => {
-                    debug_if_enabled!(
-                        "panel_api root client_info (raw) failed for {}: {}",
-                        sanitize_sensitive_info(&input.name),
-                        sanitize_sensitive_info(&err.to_string())
-                    );
-                    None
-                }
-            };
+        let panel_expire_raw = match panel_client_info_raw(
+            app_state.as_ref(),
+            panel_cfg,
+            &app_state.proxy_selection_for(input),
+            root_username.as_str(),
+            root_password.as_str(),
+        )
+        .await
+        {
+            Ok(expire) => expire,
+            Err(err) => {
+                debug_if_enabled!(
+                    "panel_api root client_info (raw) failed for {}: {}",
+                    sanitize_sensitive_info(&input.name),
+                    sanitize_sensitive_info(&err.to_string())
+                );
+                None
+            }
+        };
 
         let mut expire_mode = resolve_panel_expire_mode(root_exp_date, panel_expire_raw.as_deref(), server_tz);
         let mut server_tz = server_tz;
@@ -198,20 +206,27 @@ pub(super) async fn sync_panel_api_for_input_on_boot(
     }
 
     for acct in &mut accounts {
-        let new_exp =
-            match panel_client_info(app_state.as_ref(), panel_cfg, &acct.username, &acct.password, time_ctx.as_ref())
-                .await
-            {
-                Ok(v) => v,
-                Err(err) => {
-                    debug_if_enabled!(
-                        "panel_api client_info failed for {}: {}",
-                        sanitize_sensitive_info(&acct.name),
-                        sanitize_sensitive_info(&err.to_string())
-                    );
-                    None
-                }
-            };
+        let acct_selection = app_state.proxy_selection_for_account(input, Some(acct.name.as_ref()));
+        let new_exp = match panel_client_info(
+            app_state.as_ref(),
+            panel_cfg,
+            &acct_selection,
+            &acct.username,
+            &acct.password,
+            time_ctx.as_ref(),
+        )
+        .await
+        {
+            Ok(v) => v,
+            Err(err) => {
+                debug_if_enabled!(
+                    "panel_api client_info failed for {}: {}",
+                    sanitize_sensitive_info(&acct.name),
+                    sanitize_sensitive_info(&err.to_string())
+                );
+                None
+            }
+        };
         let Some(new_exp) = new_exp else {
             continue;
         };
@@ -307,6 +322,7 @@ pub(super) async fn sync_panel_api_for_input_on_boot(
                     match panel_client_renew(
                         app_state.as_ref(),
                         panel_cfg,
+                        &app_state.proxy_selection_for(input),
                         old_username.as_str(),
                         old_password.as_str(),
                     )
@@ -323,7 +339,13 @@ pub(super) async fn sync_panel_api_for_input_on_boot(
                                 sanitize_sensitive_info(&err.to_string())
                             );
                             if new_enabled {
-                                match panel_client_new(app_state.as_ref(), panel_cfg).await {
+                                match panel_client_new(
+                                    app_state.as_ref(),
+                                    panel_cfg,
+                                    &app_state.proxy_selection_for(input),
+                                )
+                                .await
+                                {
                                     Ok((new_username, new_password, _base_url_from_resp)) => {
                                         provisioned_root = 1;
                                         // Variant B: if the old root is still valid but within offset window,
@@ -455,7 +477,7 @@ pub(super) async fn sync_panel_api_for_input_on_boot(
                         }
                     }
                 } else if new_enabled {
-                    match panel_client_new(app_state.as_ref(), panel_cfg).await {
+                    match panel_client_new(app_state.as_ref(), panel_cfg, &app_state.proxy_selection_for(input)).await {
                         Ok((new_username, new_password, _base_url_from_resp)) => {
                             provisioned_root = 1;
                             let park_old_root_as_alias = root_expiring && !root_expired && root_exp_date.is_some();
@@ -582,6 +604,7 @@ pub(super) async fn sync_panel_api_for_input_on_boot(
                     if let Err(err) = panel_client_adult_content(
                         app_state.as_ref(),
                         panel_cfg,
+                        &app_state.proxy_selection_for(input),
                         Some((active_username.as_str(), active_password.as_str())),
                     )
                     .await
@@ -597,6 +620,7 @@ pub(super) async fn sync_panel_api_for_input_on_boot(
                 let refreshed_exp = panel_client_info(
                     app_state.as_ref(),
                     panel_cfg,
+                    &app_state.proxy_selection_for(input),
                     active_username.as_str(),
                     active_password.as_str(),
                     time_ctx.as_ref(),
@@ -799,6 +823,7 @@ pub(super) async fn sync_panel_api_for_input_on_boot(
             continue;
         };
         let account_name = acct.name.clone();
+        let acct_selection = app_state.proxy_selection_for_account(input, Some(account_name.as_ref()));
         let old_username = acct.username.clone();
         let old_password = acct.password.clone();
 
@@ -811,7 +836,14 @@ pub(super) async fn sync_panel_api_for_input_on_boot(
         );
 
         let (active_username, active_password, creds_changed) = if renew_enabled {
-            match panel_client_renew(app_state.as_ref(), panel_cfg, old_username.as_str(), old_password.as_str()).await
+            match panel_client_renew(
+                app_state.as_ref(),
+                panel_cfg,
+                &acct_selection,
+                old_username.as_str(),
+                old_password.as_str(),
+            )
+            .await
             {
                 Ok(()) => {
                     provisioned_aliases = provisioned_aliases.saturating_add(1);
@@ -824,7 +856,9 @@ pub(super) async fn sync_panel_api_for_input_on_boot(
                         sanitize_sensitive_info(&err.to_string())
                     );
                     if new_enabled {
-                        match panel_client_new(app_state.as_ref(), panel_cfg).await {
+                        match panel_client_new(app_state.as_ref(), panel_cfg, &app_state.proxy_selection_for(input))
+                            .await
+                        {
                             Ok((new_username, new_password, base_url_from_resp)) => {
                                 let base_url = resolve_provisioned_account_base_url(
                                     input.url.as_str(),
@@ -841,6 +875,7 @@ pub(super) async fn sync_panel_api_for_input_on_boot(
                                     if let Err(err) = panel_client_adult_content(
                                         app_state.as_ref(),
                                         panel_cfg,
+                                        &app_state.proxy_selection_for(input),
                                         Some((new_username.as_str(), new_password.as_str())),
                                     )
                                     .await
@@ -856,6 +891,7 @@ pub(super) async fn sync_panel_api_for_input_on_boot(
                                 let exp_date = panel_client_info(
                                     app_state.as_ref(),
                                     panel_cfg,
+                                    &app_state.proxy_selection_for(input),
                                     new_username.as_str(),
                                     new_password.as_str(),
                                     time_ctx.as_ref(),
@@ -929,7 +965,7 @@ pub(super) async fn sync_panel_api_for_input_on_boot(
                 }
             }
         } else if new_enabled {
-            match panel_client_new(app_state.as_ref(), panel_cfg).await {
+            match panel_client_new(app_state.as_ref(), panel_cfg, &app_state.proxy_selection_for(input)).await {
                 Ok((new_username, new_password, base_url_from_resp)) => {
                     let base_url = resolve_provisioned_account_base_url(
                         input.url.as_str(),
@@ -945,6 +981,7 @@ pub(super) async fn sync_panel_api_for_input_on_boot(
                         if let Err(err) = panel_client_adult_content(
                             app_state.as_ref(),
                             panel_cfg,
+                            &app_state.proxy_selection_for(input),
                             Some((new_username.as_str(), new_password.as_str())),
                         )
                         .await
@@ -960,6 +997,7 @@ pub(super) async fn sync_panel_api_for_input_on_boot(
                     let exp_date = panel_client_info(
                         app_state.as_ref(),
                         panel_cfg,
+                        &app_state.proxy_selection_for(input),
                         new_username.as_str(),
                         new_password.as_str(),
                         time_ctx.as_ref(),
@@ -1036,6 +1074,7 @@ pub(super) async fn sync_panel_api_for_input_on_boot(
             if let Err(err) = panel_client_adult_content(
                 app_state.as_ref(),
                 panel_cfg,
+                &acct_selection,
                 Some((active_username.as_str(), active_password.as_str())),
             )
             .await
@@ -1051,6 +1090,7 @@ pub(super) async fn sync_panel_api_for_input_on_boot(
         let refreshed_exp = panel_client_info(
             app_state.as_ref(),
             panel_cfg,
+            &acct_selection,
             active_username.as_str(),
             active_password.as_str(),
             time_ctx.as_ref(),
@@ -1132,9 +1172,11 @@ pub(super) async fn sync_panel_api_for_input_on_boot(
 
     if adult_enabled {
         for acct in &accounts {
+            let acct_selection = app_state.proxy_selection_for_account(input, Some(acct.name.as_ref()));
             if let Err(err) = panel_client_adult_content(
                 app_state.as_ref(),
                 panel_cfg,
+                &acct_selection,
                 Some((acct.username.as_str(), acct.password.as_str())),
             )
             .await
@@ -1204,7 +1246,7 @@ pub(super) async fn sync_panel_api_for_input_on_boot(
 
     if optional.contains(PanelApiOptionalFlags::AccountInfo) {
         let creds = accounts.first().map(|acct| (acct.username.as_str(), acct.password.as_str()));
-        match panel_account_info(app_state.as_ref(), panel_cfg, creds).await {
+        match panel_account_info(app_state.as_ref(), panel_cfg, &app_state.proxy_selection_for(input), creds).await {
             Ok(Some(credits)) => {
                 let normalized = credits.trim().to_string();
                 if !normalized.is_empty()

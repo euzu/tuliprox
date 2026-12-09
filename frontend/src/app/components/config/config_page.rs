@@ -3,7 +3,8 @@ use shared::{
     model::{
         ApiProxyConfigDto, ConfigApiDto, FailoverGroupsConfig, HdHomeRunConfigDto, IpCheckConfigDto, JobsConfigDto,
         LibraryConfigDto, LogConfigDto, MainConfigDto, McpConfigDto, MessagingConfigDto, MetadataUpdateConfigDto,
-        ProxyConfigDto, ReverseProxyConfigDto, SchedulesConfigDto, SourcesConfigDto, VideoConfigDto, WebUiConfigDto,
+        NamedProxyConfigDto, ProxyConfigDto, ReverseProxyConfigDto, SchedulesConfigDto, SourcesConfigDto,
+        VideoConfigDto, WebUiConfigDto,
     },
 };
 use std::{fmt, str::FromStr};
@@ -185,6 +186,7 @@ pub enum ConfigForm {
     ReverseProxy(bool, ReverseProxyConfigDto),
     HdHomerun(bool, HdHomeRunConfigDto),
     Proxy(bool, ProxyConfigDto),
+    Proxies(bool, Vec<NamedProxyConfigDto>),
     IpCheck(bool, IpCheckConfigDto),
     Mcp(bool, McpConfigDto),
     Panel(bool, SourcesConfigDto, Option<String>),
@@ -207,7 +209,7 @@ impl ConfigForm {
             ConfigForm::WebUi(..) => ConfigPage::WebUi,
             ConfigForm::ReverseProxy(..) => ConfigPage::ReverseProxy,
             ConfigForm::HdHomerun(..) => ConfigPage::HdHomerun,
-            ConfigForm::Proxy(..) => ConfigPage::Proxy,
+            ConfigForm::Proxy(..) | ConfigForm::Proxies(..) => ConfigPage::Proxy,
             ConfigForm::IpCheck(..) => ConfigPage::IpCheck,
             ConfigForm::Mcp(..) => ConfigPage::Mcp,
             ConfigForm::Panel(..) => ConfigPage::Panel,
@@ -232,6 +234,7 @@ impl ConfigForm {
                 | ConfigForm::ReverseProxy(true, _)
                 | ConfigForm::HdHomerun(true, _)
                 | ConfigForm::Proxy(true, _)
+                | ConfigForm::Proxies(true, _)
                 | ConfigForm::IpCheck(true, _)
                 | ConfigForm::Mcp(true, _)
                 | ConfigForm::Panel(true, ..)
@@ -256,6 +259,7 @@ pub struct ConfigFormSlots {
     pub reverse_proxy: Option<ConfigForm>,
     pub hd_homerun: Option<ConfigForm>,
     pub proxy: Option<ConfigForm>,
+    pub proxies: Option<ConfigForm>,
     pub ipcheck: Option<ConfigForm>,
     pub mcp: Option<ConfigForm>,
     pub panel: Option<ConfigForm>,
@@ -281,6 +285,7 @@ impl ConfigFormSlots {
             ConfigForm::ReverseProxy(_, _) => Self::set_form_slot(&mut self.reverse_proxy, form),
             ConfigForm::HdHomerun(_, _) => Self::set_form_slot(&mut self.hd_homerun, form),
             ConfigForm::Proxy(_, _) => Self::set_form_slot(&mut self.proxy, form),
+            ConfigForm::Proxies(_, _) => Self::set_form_slot(&mut self.proxies, form),
             ConfigForm::IpCheck(_, _) => Self::set_form_slot(&mut self.ipcheck, form),
             ConfigForm::Mcp(_, _) => Self::set_form_slot(&mut self.mcp, form),
             ConfigForm::Panel(..) => Self::set_form_slot(&mut self.panel, form),
@@ -290,7 +295,7 @@ impl ConfigFormSlots {
         }
     }
 
-    pub fn all_slots(&self) -> [&Option<ConfigForm>; 18] {
+    pub fn all_slots(&self) -> [&Option<ConfigForm>; 19] {
         [
             &self.main,
             &self.api,
@@ -304,6 +309,7 @@ impl ConfigFormSlots {
             &self.reverse_proxy,
             &self.hd_homerun,
             &self.proxy,
+            &self.proxies,
             &self.ipcheck,
             &self.mcp,
             &self.panel,

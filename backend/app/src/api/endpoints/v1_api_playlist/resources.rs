@@ -1,12 +1,12 @@
 use super::playlist_webplayer;
 use crate::{
     api::{
-        api_utils::{is_same_origin, resource_proxy_response},
+        api_utils::{is_same_origin, resource_proxy_response_with_selection},
         endpoints::api_playlist_utils::STALKER_RESOURCE_SCHEME,
         model::AppState,
     },
     iptv::stalker::client::validate_public_playable_url,
-    model::{ConfigInput, ConfigInputFlags, ConfigInputOptions, SourcesConfig},
+    model::{ConfigInput, ConfigInputFlags, ConfigInputOptions, ProxySelection, SourcesConfig},
     processing::processor::re_resolve_stalker_url,
 };
 use axum::response::IntoResponse;
@@ -123,34 +123,36 @@ fn url_origin_for(input: &ConfigInput, url: &str, resource: &Url) -> Option<Stri
     }
 }
 
-/// The origin URL of `input` or one of its enabled aliases that serves `resource`.
-fn input_origin_for(input: &ConfigInput, resource: &Url) -> Option<String> {
-    url_origin_for(input, &input.url, resource).or_else(|| {
-        input
-            .aliases
-            .as_deref()
-            .unwrap_or_default()
-            .iter()
-            .filter(|alias| alias.enabled)
-            .find_map(|alias| url_origin_for(input, &alias.url, resource))
-    })
+/// The origin URL of `input` or one of its enabled aliases that serves `resource`, plus the
+/// matching alias name when an alias matched.
+fn input_origin_for<'a>(input: &'a ConfigInput, resource: &Url) -> Option<(String, Option<&'a str>)> {
+    if let Some(origin) = url_origin_for(input, &input.url, resource) {
+        return Some((origin, None));
+    }
+    input
+        .aliases
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .filter(|alias| alias.enabled)
+        .find_map(|alias| url_origin_for(input, &alias.url, resource).map(|origin| (origin, Some(alias.name.as_ref()))))
 }
 
-/// The input whose server hosts `resource_url`, so its configured headers (User-Agent, ...) are sent.
-/// The copy is fetched with GET, as image requests always are, and without credential headers.
-/// Its URL is the matched origin, so the proxy's own origin check accepts it.
-fn web_ui_resource_input(app_state: &Arc<AppState>, resource_url: &str) -> Option<Arc<ConfigInput>> {
+/// The input whose server hosts `resource_url`, so its configured headers (User-Agent, ...) are sent,
+/// together with the proxy selection resolved before the URL is rewritten to the HTTP origin.
+fn web_ui_resource_input(app_state: &Arc<AppState>, resource_url: &str) -> Option<(Arc<ConfigInput>, ProxySelection)> {
     let url = shared::model::persisted_resource_url(resource_url)?;
     let resource = Url::parse(url.as_ref()).ok()?;
     let sources = app_state.app_config.sources.load();
     sources.inputs.iter().find_map(|input| {
-        let origin = input_origin_for(input, &resource)?;
+        let (origin, account_name) = input_origin_for(input, &resource)?;
+        let selection = app_state.proxy_selection_for_account(input, account_name);
         // Aliases share the parent's headers and method (`ConfigInput::as_input`).
         let mut prepared = input.as_ref().clone();
         prepared.url = origin;
         prepared.method = shared::model::InputFetchMethod::GET;
         prepared.headers.retain(|name, _| !is_credential_header(name));
-        Some(Arc::new(prepared))
+        Some((Arc::new(prepared), selection))
     })
 }
 
@@ -169,8 +171,20 @@ pub(super) async fn playlist_resource(
         // proxy, while one that is not provably public is fetched directly so the request cannot leave
         // through a proxy that has no route to it.
         let headers = web_ui_resource_headers(&req_headers);
-        let input = web_ui_resource_input(&app_state, &resource_url);
-        resource_proxy_response(&app_state, &resource_url, &headers, input.as_deref()).await.into_response()
+        let matched = web_ui_resource_input(&app_state, &resource_url);
+        let (input, selection) = match matched {
+            Some((input, selection)) => (Some(input), Some(selection)),
+            None => (None, None),
+        };
+        resource_proxy_response_with_selection(
+            &app_state,
+            &resource_url,
+            &headers,
+            input.as_deref(),
+            selection.as_ref(),
+        )
+        .await
+        .into_response()
     } else {
         axum::http::StatusCode::BAD_REQUEST.into_response()
     }
@@ -200,8 +214,22 @@ async fn stalker_resource_response(
         XtreamCluster::Video => StalkerStreamKind::Movie,
         XtreamCluster::Series => StalkerStreamKind::Episode,
     };
-    let client = app_state.http_clients.default.load().as_ref().clone();
-    match re_resolve_stalker_url(&app_state.app_config, &client, &input, &input.name, provider_id, kind, false).await {
+    let selection = app_state.http_clients.proxy_manager.resolve_input(&input);
+    let Ok(selected_clients) = app_state.http_clients.for_selection(&selection) else {
+        return axum::http::StatusCode::BAD_GATEWAY.into_response();
+    };
+    match re_resolve_stalker_url(
+        &app_state.app_config,
+        &selected_clients.default,
+        Some(&app_state.http_clients.proxy_manager),
+        &input,
+        &input.name,
+        provider_id,
+        kind,
+        false,
+    )
+    .await
+    {
         Ok(Some(resolved_url)) => {
             let Ok(url) = Url::parse(&resolved_url) else {
                 return axum::http::StatusCode::BAD_GATEWAY.into_response();
@@ -307,7 +335,8 @@ mod web_ui_resource_tests {
         app_state.app_config.sources.store(Arc::new(sources));
 
         let logo_url = "http://10.0.0.1:8080/logo.png";
-        let matched = web_ui_resource_input(&app_state, logo_url).expect("provider input should resolve and match");
+        let (matched, _) =
+            web_ui_resource_input(&app_state, logo_url).expect("provider input should resolve and match");
 
         // Finding 2: Origin is resolved so resource_input_for_url also matches
         assert!(resource_input_for_url(Some(&matched), logo_url).is_some());
@@ -345,7 +374,7 @@ mod web_ui_resource_tests {
         app_state.app_config.sources.store(Arc::new(sources));
 
         let logo_url = "http://example.com:8080/logo.png";
-        let matched = web_ui_resource_input(&app_state, logo_url).expect("http input should match by origin");
+        let (matched, _) = web_ui_resource_input(&app_state, logo_url).expect("http input should match by origin");
 
         assert!(resource_input_for_url(Some(&matched), logo_url).is_some());
         assert_eq!(matched.headers.get("user-agent").map(String::as_str), Some("CustomUA/2.0"));
@@ -399,10 +428,119 @@ mod web_ui_resource_tests {
         app_state.app_config.sources.store(Arc::new(sources));
 
         for logo_url in ["http://backup.example:8080/logo.png", "http://10.0.0.9:8080/logo.png"] {
-            let matched = web_ui_resource_input(&app_state, logo_url).expect(logo_url);
+            let (matched, _) = web_ui_resource_input(&app_state, logo_url).expect(logo_url);
             assert!(resource_input_for_url(Some(&matched), logo_url).is_some(), "{logo_url}");
             assert_eq!(matched.headers.get("user-agent").map(String::as_str), Some("AliasUA/1.0"), "{logo_url}");
         }
         assert!(web_ui_resource_input(&app_state, "http://disabled.example:8080/logo.png").is_none());
+    }
+
+    #[tokio::test]
+    async fn web_ui_resource_keeps_provider_proxy_after_origin_rewrite() {
+        use axum::response::IntoResponse;
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+        };
+
+        async fn spawn_proxy() -> (std::net::SocketAddr, Arc<std::sync::Mutex<Vec<String>>>, tokio::task::JoinHandle<()>)
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind proxy");
+            let addr = listener.local_addr().expect("proxy addr");
+            let reqs = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let reqs_clone = Arc::clone(&reqs);
+            let handle = tokio::spawn(async move {
+                loop {
+                    let Ok((mut socket, _)) = listener.accept().await else { break };
+                    let reqs = Arc::clone(&reqs_clone);
+                    tokio::spawn(async move {
+                        let mut raw = Vec::new();
+                        while !raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                            let mut chunk = [0_u8; 512];
+                            match socket.read(&mut chunk).await {
+                                Ok(0) | Err(_) => return,
+                                Ok(n) => raw.extend_from_slice(&chunk[..n]),
+                            }
+                        }
+                        if let Some(first) = String::from_utf8_lossy(&raw).lines().next() {
+                            reqs.lock().expect("lock").push(first.to_string());
+                        }
+                        let resp = "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: 3\r\nConnection: close\r\n\r\npng";
+                        let _ = socket.write_all(resp.as_bytes()).await;
+                        let _ = socket.shutdown().await;
+                    });
+                }
+            });
+            (addr, reqs, handle)
+        }
+
+        let (global_addr, global_reqs, global_task) = spawn_proxy().await;
+        let (provider_addr, provider_reqs, provider_task) = spawn_proxy().await;
+
+        let provider = Arc::new(ConfigProvider {
+            name: "demo_prov".into(),
+            urls: vec!["http://origin-prov.invalid:8080".into()],
+            provider_url_selection_policy: ProviderUrlSelectionPolicy::default(),
+            current_url_index: std::sync::atomic::AtomicUsize::new(0),
+            dns: None,
+            dns_cache: Arc::new(ProviderDnsCache::default()),
+        });
+        let input = Arc::new(ConfigInput {
+            id: 1,
+            name: "provider-input".intern(),
+            input_type: InputType::Xtream,
+            url: "provider://demo_prov".to_string(),
+            provider_configs: Some(vec![Arc::clone(&provider)]),
+            enabled: true,
+            ..Default::default()
+        });
+        let proxy_prov = crate::model::NamedProxyConfig {
+            name: Arc::from("proxy_prov"),
+            direct: false,
+            proxy: Some(crate::model::ProxyConfig {
+                url: format!("http://{provider_addr}"),
+                username: None,
+                password: None,
+            }),
+            providers: vec![Arc::from("demo_prov")],
+            inputs: Vec::new(),
+            aliases: Vec::new(),
+        };
+        let cfg = crate::model::Config {
+            proxy: Some(crate::model::ProxyConfig {
+                url: format!("http://{global_addr}"),
+                username: None,
+                password: None,
+            }),
+            proxies: vec![proxy_prov],
+            ..crate::model::Config::default()
+        };
+        let app_state = crate::api::model::create_test_app_state(cfg);
+        app_state.app_config.sources.store(Arc::new(SourcesConfig {
+            inputs: vec![input],
+            provider: vec![provider],
+            ..Default::default()
+        }));
+        crate::api::model::reload_http_clients(&app_state.http_clients, &app_state.app_config)
+            .expect("reload http clients");
+
+        let token = shared::utils::seal_web_ui_resource_url(
+            &app_state.get_encrypt_secret(),
+            "http://origin-prov.invalid:8080/logo.png",
+        );
+        let resp = super::playlist_resource(
+            HeaderMap::new(),
+            axum::extract::Path(token),
+            axum::extract::State(Arc::clone(&app_state)),
+        )
+        .await
+        .into_response();
+
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        assert_eq!(provider_reqs.lock().expect("lock").len(), 1);
+        assert!(global_reqs.lock().expect("lock").is_empty());
+
+        global_task.abort();
+        provider_task.abort();
     }
 }

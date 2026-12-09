@@ -21,9 +21,10 @@ use shared::{
     error::TuliproxError,
     model::{PlaylistGroup, UpdateQualityPolicy, XtreamCluster},
 };
-use std::{future::Future, sync::Arc};
+use std::{borrow::Cow, future::Future, sync::Arc};
 use tuliprox_core::model::{
-    AppConfig, ClusterForceUpdate, ClusterUpdateAcceptance, ClusterUpdateRejection, Config, ConfigInput,
+    AppConfig, ClusterForceUpdate, ClusterUpdateAcceptance, ClusterUpdateRejection, Config, ConfigInput, HttpClients,
+    ProxySelection,
 };
 
 /// What a provider produced for one input.
@@ -149,6 +150,7 @@ pub struct PlaylistFetchRequest<'a> {
     pub app_config: &'a Arc<AppConfig>,
     pub config: &'a Arc<Config>,
     pub client: &'a reqwest::Client,
+    pub http_clients: Option<&'a Arc<HttpClients>>,
     pub input: &'a ConfigInput,
     /// Which Xtream clusters still need fetching. `None` means "whatever the input
     /// allows"; providers that have no clusters ignore it.
@@ -156,6 +158,24 @@ pub struct PlaylistFetchRequest<'a> {
     /// Request-local quality behavior for playlist updates. Direct provider
     /// callers do not construct this request and retain their own scope.
     pub update_quality: UpdateQualityPolicy,
+}
+
+impl PlaylistFetchRequest<'_> {
+    /// Selects the client for `selection` when `http_clients` is available.
+    pub fn client_for_selection(&self, selection: &ProxySelection) -> Result<Cow<'_, reqwest::Client>, TuliproxError> {
+        HttpClients::resolve_default_client(self.http_clients, self.client, selection)
+    }
+
+    /// Proxy assignments of this fetch, if a client bundle is available.
+    pub fn proxies(&self) -> Option<&tuliprox_core::model::ProxyManager> {
+        self.http_clients.map(|clients| clients.proxy_manager.as_ref())
+    }
+
+    /// Selects the client for the account this input stands for.
+    pub fn client_for_input(&self) -> Result<Cow<'_, reqwest::Client>, TuliproxError> {
+        let selection = HttpClients::selection_for_input(self.http_clients, self.input);
+        self.client_for_selection(&selection)
+    }
 }
 
 /// Fetch one input's playlist.
@@ -174,9 +194,10 @@ impl PlaylistProvider for M3uProvider {
     fn name(&self) -> &'static str { "m3u" }
 
     async fn fetch(&self, request: &PlaylistFetchRequest<'_>) -> PlaylistFetch {
-        let (groups, errors) = crate::m3u::download_m3u_playlist_for_update(
+        let (groups, errors) = crate::m3u::download_m3u_playlist_for_update_with_clients(
             request.app_config,
             request.client,
+            request.http_clients,
             request.config,
             request.input,
         )
@@ -199,9 +220,10 @@ impl<E: shared::model::EventSink> PlaylistProvider for XtreamProvider<'_, E> {
     fn name(&self) -> &'static str { "xtream" }
 
     async fn fetch(&self, request: &PlaylistFetchRequest<'_>) -> PlaylistFetch {
-        crate::xtream::download_xtream_playlist(
+        crate::xtream::download_xtream_playlist_with_clients(
             request.app_config,
             request.client,
+            request.http_clients,
             self.events,
             request.input,
             request.xtream_clusters,

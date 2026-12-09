@@ -265,5 +265,6 @@ pub(in crate::utils::network::request::tests) fn test_input_source(
         password: None,
         method: InputFetchMethod::GET,
         headers: HashMap::new(),
+        proxy_selection: crate::model::ProxySelection::Default,
     }
 }

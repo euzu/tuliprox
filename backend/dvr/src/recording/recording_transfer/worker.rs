@@ -28,8 +28,11 @@ use std::{collections::HashMap, path::Path, sync::Arc};
 use tokio::{time, time::Duration};
 use tokio_util::sync::CancellationToken;
 use tuliprox_core::{
-    model::{AppConfig, RecordingConfig},
-    utils::{request, request::create_client},
+    model::{AppConfig, ProxySelection, RecordingConfig},
+    utils::{
+        request,
+        request::{create_client, create_client_with_redirect_for_selection},
+    },
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,6 +44,21 @@ pub(super) enum DownloadExecutionResult {
     SharedJoinUnavailable { message: String, retryable: bool },
     Retryable(String),
     Failed(String),
+}
+
+fn recording_proxy_selection(
+    app_config: &AppConfig,
+    http_clients: &tuliprox_core::model::HttpClients,
+    input_name: &str,
+    provider_handle: Option<&tuliprox_core::model::ProviderHandle>,
+) -> ProxySelection {
+    let account_name =
+        provider_handle.and_then(|handle| handle.allocation.get_provider_config()).map(|cfg| Arc::clone(&cfg.name));
+    let sources = app_config.sources.load();
+    let input_key: Arc<str> = Arc::from(input_name);
+    sources.get_input_by_name(&input_key).map_or(ProxySelection::Default, |input| {
+        http_clients.proxy_manager.resolve_account(input, account_name.as_deref())
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -124,6 +142,7 @@ async fn fail_active_download_worker<E: EventSink + Clone>(
 
 pub async fn ensure_recording_worker_running<E: EventSink + Clone + 'static>(
     cfg: &AppConfig,
+    http_clients: &Arc<tuliprox_core::model::HttpClients>,
     download_cfg: &RecordingConfig,
     download_queue: &Arc<RecordingQueue>,
     event_manager: &E,
@@ -142,8 +161,17 @@ pub async fn ensure_recording_worker_running<E: EventSink + Clone + 'static>(
         .map(|task| task.uuid.clone())
         .collect();
     for uuid in ready {
-        start_recording_worker(cfg, download_cfg, download_queue, event_manager, capacity, recording_binary, uuid)
-            .await?;
+        start_recording_worker(
+            cfg,
+            http_clients,
+            download_cfg,
+            download_queue,
+            event_manager,
+            capacity,
+            recording_binary,
+            uuid,
+        )
+        .await?;
     }
     Ok(())
 }
@@ -151,6 +179,7 @@ pub async fn ensure_recording_worker_running<E: EventSink + Clone + 'static>(
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 async fn start_recording_worker<E: EventSink + Clone + 'static>(
     cfg: &AppConfig,
+    http_clients: &Arc<tuliprox_core::model::HttpClients>,
     download_cfg: &RecordingConfig,
     download_queue: &Arc<RecordingQueue>,
     event_manager: &E,
@@ -179,17 +208,16 @@ async fn start_recording_worker<E: EventSink + Clone + 'static>(
         let download_cfg = download_cfg.clone();
         let recording_binary = recording_binary.to_path_buf();
         let app_config = Arc::new(cfg.clone());
+        let http_clients = Arc::clone(http_clients);
 
         // The listener authenticates through its recording URL and bypasses proxies.
-        // Provider headers stay on the upstream client; proxied listener requests
-        // receive them through the recording input configuration.
-        // Notifications retain the proxy without the recording headers.
+        // Notifications retain the default proxy without recording headers.
+        // External VOD/Series redirect hops build an upstream client per input/alias proxy selection.
         let clients = (
             create_client(cfg).no_proxy().redirect(reqwest::redirect::Policy::none()).build(),
-            create_client(cfg).redirect(reqwest::redirect::Policy::none()).default_headers(upstream_headers).build(),
             create_client(cfg).build(),
         );
-        if let (Ok(transfer_client), Ok(upstream_transfer_client), Ok(client)) = clients {
+        if let (Ok(transfer_client), Ok(client)) = clients {
             if let Some(active) = dq.active.read().await.iter().find(|task| task.uuid == worker_uuid) {
                 info!("Starting download worker for active download {} ({})", active.uuid, active.filename);
             }
@@ -439,6 +467,28 @@ async fn start_recording_worker<E: EventSink + Clone + 'static>(
                                     ) {
                                         Ok(execution) => execution,
                                         Err(error) => break 'http_execution DownloadExecutionResult::Failed(error),
+                                    };
+                                    let selection = recording_proxy_selection(
+                                        &app_config,
+                                        &http_clients,
+                                        &download.recording.source.input_name,
+                                        provider_handle.as_ref(),
+                                    );
+                                    let upstream_transfer_client = match create_client_with_redirect_for_selection(
+                                        &app_config,
+                                        &selection,
+                                        reqwest::redirect::Policy::none(),
+                                    )
+                                    .and_then(|builder| {
+                                        builder
+                                            .default_headers(upstream_headers.clone())
+                                            .build()
+                                            .map_err(|err| shared::error::TuliproxError::ConfigProxy(err.to_string()))
+                                    }) {
+                                        Ok(built) => built,
+                                        Err(err) => {
+                                            break 'http_execution DownloadExecutionResult::Failed(err.to_string())
+                                        }
                                     };
                                     download_file(
                                         Arc::clone(&dq.active),
@@ -880,6 +930,7 @@ pub fn spawn_recording_services<E: EventSink + Clone + 'static>(
 
     start_recording_scheduler(
         Arc::clone(&ctx.app_config),
+        &ctx.http_clients,
         recording_cfg,
         &ctx.recordings,
         ctx.events.clone(),
@@ -900,6 +951,7 @@ pub async fn resume_recording_worker_if_needed<E: EventSink + Clone + 'static>(
 
     ensure_recording_worker_running(
         &ctx.app_config,
+        &ctx.http_clients,
         recording_cfg,
         &ctx.recordings,
         &ctx.events,
@@ -909,8 +961,10 @@ pub async fn resume_recording_worker_if_needed<E: EventSink + Clone + 'static>(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn start_recording_scheduler<E: EventSink + Clone + 'static>(
     app_config: Arc<AppConfig>,
+    http_clients: &Arc<tuliprox_core::model::HttpClients>,
     recording_cfg: RecordingConfig,
     recordings: &Arc<RecordingQueue>,
     event_manager: E,
@@ -923,6 +977,7 @@ pub(super) fn start_recording_scheduler<E: EventSink + Clone + 'static>(
     let bridge_capacity = Arc::clone(&capacity);
     let bridge_recording_cfg = recording_cfg.clone();
     let bridge_app_config = Arc::clone(&app_config);
+    let bridge_http_clients = Arc::clone(http_clients);
     let bridge_cancel_token = cancel_token.clone();
     tokio::spawn(async move {
         loop {
@@ -984,6 +1039,7 @@ pub(super) fn start_recording_scheduler<E: EventSink + Clone + 'static>(
             // interval also checks scheduled windows and retries failed starts.
             if let Err(error) = ensure_recording_worker_running(
                 &app_config,
+                &bridge_http_clients,
                 &recording_cfg,
                 &scheduler_recordings,
                 &event_manager,

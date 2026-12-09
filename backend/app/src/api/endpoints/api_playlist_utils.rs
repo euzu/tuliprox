@@ -259,6 +259,7 @@ fn rewrite_stalker_playback_url(
     item
 }
 
+#[allow(clippy::too_many_lines)]
 pub(in crate::api::endpoints) async fn get_playlist_for_input(
     cfg_input: Option<&Arc<ConfigInput>>,
     app_state: &Arc<AppState>,
@@ -329,10 +330,17 @@ pub(in crate::api::endpoints) async fn get_playlist_for_input(
         } else if input.input_type.is_stalker() {
             // TODO refactor
             let stalker_cluster = stalker_cluster(cluster);
-            let client = app_state.http_clients.default.load();
+            let selected_clients = match app_state.http_clients.for_selection(&app_state.proxy_selection_for(input)) {
+                Ok(clients) => clients,
+                Err(err) => {
+                    return (axum::http::StatusCode::BAD_GATEWAY, axum::Json(json!({"error": err.to_string()})))
+                        .into_response();
+                }
+            };
             let fetch = download_stalker_playlist(
                 &app_state.app_config,
-                client.as_ref(),
+                &selected_clients.default,
+                Some(&app_state.http_clients.proxy_manager),
                 input,
                 Some(&[stalker_cluster]),
                 crate::processing::processor::StalkerRefreshMode::ServerSlice,
@@ -379,14 +387,21 @@ pub(in crate::api::endpoints) async fn get_playlist_for_custom_provider(
         Some(input) => {
             let (result, errors, partial) = match input.persistence_with_plugins(&app_state.plugins) {
                 InputPersistence::M3u => {
-                    let (playlist, errors) =
-                        m3u::download_m3u_playlist(&app_state.app_config, client, &cfg, input).await;
+                    let (playlist, errors) = m3u::download_m3u_playlist_with_clients(
+                        &app_state.app_config,
+                        client,
+                        Some(&app_state.http_clients),
+                        &cfg,
+                        input,
+                    )
+                    .await;
                     (playlist, errors, false)
                 }
                 InputPersistence::Xtream => {
-                    let fetch = xtream::download_xtream_playlist_direct(
+                    let fetch = xtream::download_xtream_playlist_direct_with_clients(
                         &app_state.app_config,
                         client,
+                        Some(&app_state.http_clients),
                         &app_state.event_manager,
                         input,
                         Some(&[cluster]),
@@ -415,6 +430,7 @@ pub(in crate::api::endpoints) async fn get_playlist_for_custom_provider(
                     let fetch = download_stalker_playlist(
                         &app_state.app_config,
                         client,
+                        Some(&app_state.http_clients.proxy_manager),
                         input,
                         Some(&[stalker_cluster]),
                         crate::processing::processor::StalkerRefreshMode::ServerSlice,

@@ -831,7 +831,22 @@ async fn fetch_hls_origin_resource_response_with_timeout(
     let mut cookie_jar = tuliprox_core::utils::request::RedirectCookieJar::new(cookie_store);
     let mut deadline = None;
     let mut remaining_redirects = MAX_MANUAL_REDIRECTS;
-    let client = if clients.use_manual_redirects { &clients.no_redirect_client } else { &clients.client };
+    let refreshed_clients = match &clients.session {
+        Some(session_handle) => {
+            let session = session_handle.read().await;
+            match session.origin_account_runtime.as_ref().and_then(|runtime| runtime.origin_clients(&session)) {
+                Some(Ok(resolved)) => Some(resolved),
+                Some(Err(kind)) => return Err(HlsOriginResourceFetchError::ProviderUnavailable(kind)),
+                None => None,
+            }
+        }
+        None => None,
+    };
+    let (active_client, active_no_redirect, use_manual_redirects) = match refreshed_clients.as_ref() {
+        Some(resolved) => (&resolved.client, &resolved.no_redirect_client, resolved.use_manual_redirects),
+        None => (&clients.client, &clients.no_redirect_client, clients.use_manual_redirects),
+    };
+    let client = if use_manual_redirects { active_no_redirect } else { active_client };
     loop {
         let mut request_headers = headers.clone();
         apply_outbound_content_coding_policy(&mut request_headers, OutboundContentCodingPolicy::Identity);
@@ -852,7 +867,7 @@ async fn fetch_hls_origin_resource_response_with_timeout(
             barrier.as_deref(),
         )
         .await?;
-        if !clients.use_manual_redirects || !response.status().is_redirection() {
+        if !use_manual_redirects || !response.status().is_redirection() {
             let response = classify_hls_origin_resource_response(response, target.byte_range_expectation)?;
             let deadline = deadline
                 .ok_or_else(|| HlsOriginResourceFetchError::Transport("HLS connection deadline unavailable".into()))?;

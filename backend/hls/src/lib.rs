@@ -183,7 +183,7 @@ pub mod api {
         },
         origin_account_runtime::{
             HlsManualSwitchError, HlsMemberHealthPolicy, HlsMemberUnhealthyReason, HlsOriginAccountRuntime,
-            HlsOriginAccountSnapshot, HlsOriginAccountWork, HlsPreparedOriginAccount,
+            HlsOriginAccountSnapshot, HlsOriginAccountWork, HlsOriginHttpClients, HlsPreparedOriginAccount,
         },
         origin_progress::{publication_late_after_ms, HlsOriginPathCondition},
         paths::{HlsMapFile, HlsSegmentFile, TransientResourceFile},

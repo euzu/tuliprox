@@ -73,6 +73,7 @@ pub struct ProviderStreamFactoryOptions {
     completion_token: Option<CancellationToken>,
     close_reason: Option<Arc<AtomicU8>>,
     account: Option<Arc<crate::model::ProviderConfig>>,
+    proxy_selection: crate::model::ProxySelection,
 }
 
 struct ProviderOpenGuard {

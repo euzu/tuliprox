@@ -148,10 +148,15 @@ pub(in crate::api::endpoints::hls_api) async fn download_legacy_hls_manifest_wit
     let body_options = request::TextContentBodyOptions::hls_manifest(MAX_HLS_MANIFEST_BYTES, deadline);
     let options = request::TextContentFetchOptions::new(fetch_options, body_options).with_cookie_store(cookie_store);
 
-    if app_state.should_use_manual_redirects() {
+    let clients = app_state
+        .http_clients
+        .for_selection(&input.proxy_selection)
+        .map_err(|err| shared::error::string_to_io_error(err.to_string()))?;
+
+    if crate::model::should_use_manual_redirects_for_selection(&app_state.app_config, &input.proxy_selection) {
         request::download_text_content_with_manual_redirects_and_headers_and_options(
             &app_state.app_config,
-            &app_state.http_clients.no_redirect.load(),
+            &clients.no_redirect,
             input,
             Some(headers),
             false,
@@ -162,7 +167,7 @@ pub(in crate::api::endpoints::hls_api) async fn download_legacy_hls_manifest_wit
     } else {
         request::download_text_content_with_headers_and_options(
             &app_state.app_config,
-            &app_state.http_clients.default.load(),
+            &clients.default,
             input,
             Some(headers),
             false,
@@ -302,6 +307,7 @@ pub(in crate::api::endpoints::hls_api) fn merge_master_response_cookies(
 pub(in crate::api::endpoints::hls_api) async fn resolve_stale_child_master_variant(
     app_state: &Arc<AppState>,
     input: &ConfigInput,
+    account_name: Option<&str>,
     master_content: &str,
     master_response_url: &str,
     master_response_headers: &HeaderMap,
@@ -319,7 +325,12 @@ pub(in crate::api::endpoints::hls_api) async fn resolve_stale_child_master_varia
         .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))?
         .to_string();
 
-    let mut variant_source = InputSource::for_request_url(input, variant_url);
+    let mut variant_source = InputSource::for_request_url_for_account(
+        input,
+        variant_url,
+        Some(&app_state.http_clients.proxy_manager),
+        account_name,
+    );
     variant_source.headers.retain(|name, _| !name.eq_ignore_ascii_case("user-agent"));
     let (variant_headers, cookie_store) = super::group_start::variant_probe_headers(
         headers,

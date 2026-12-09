@@ -21,6 +21,7 @@ async fn file_url_epg_source_is_copied_to_persist_path() {
         &app_config,
         &client,
         &input,
+        &crate::model::ProxySelection::Default,
         InputEpgFileRequest {
             headers: None,
             storage_dir: dir.path().to_string_lossy().as_ref(),
@@ -65,9 +66,16 @@ async fn a_pin_holds_its_own_download_while_another_input_replaces_the_shared_pe
                     persist_path: &persist,
                     max_bytes: Some(1024),
                 };
-                let (_, pinned) = get_input_epg_content_as_pinned_file(&app_config, &client, &input, request, &pin)
-                    .await
-                    .expect("download");
+                let (_, pinned) = get_input_epg_content_as_pinned_file(
+                    &app_config,
+                    &client,
+                    &input,
+                    &crate::model::ProxySelection::Default,
+                    request,
+                    &pin,
+                )
+                .await
+                .expect("download");
                 assert!(pinned);
                 (body, pin)
             }));

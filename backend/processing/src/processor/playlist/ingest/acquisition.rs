@@ -67,6 +67,7 @@ impl InputAcquisition {
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 async fn playlist_download_from_input<E: EventSink, P: PluginHost>(
     client: &reqwest::Client,
+    http_clients: Option<&Arc<tuliprox_core::model::HttpClients>>,
     app_config: &Arc<AppConfig>,
     events: &E,
     plugins: &P,
@@ -140,10 +141,20 @@ async fn playlist_download_from_input<E: EventSink, P: PluginHost>(
         Vec::new()
     };
 
+    let proxy_selection = tuliprox_core::model::HttpClients::selection_for_input(http_clients, input);
+    let selected_client =
+        match tuliprox_core::model::HttpClients::resolve_default_client(http_clients, client, &proxy_selection) {
+            Ok(resolved) => resolved,
+            Err(err) => {
+                return PlaylistDownloadResult::from(PlaylistFetch::failed(err)).with_pending_status(pending_status);
+            }
+        };
+
     let request = PlaylistFetchRequest {
         app_config,
         config: &app_config.config.load(),
-        client,
+        client: &selected_client,
+        http_clients,
         input,
         xtream_clusters: Some(xtream_clusters_to_download.as_slice()),
         update_quality: refresh_policy.quality,
@@ -440,6 +451,7 @@ async fn download_input_with_policy<E: EventSink + Clone + 'static, M: MetadataU
             report_forced_update_request(ctx, input, refresh_policy);
             playlist_download_from_input(
                 &ctx.client,
+                ctx.http_clients.as_ref(),
                 &ctx.config,
                 &ctx.events,
                 &ctx.plugins,
@@ -494,6 +506,7 @@ async fn download_input_with_policy<E: EventSink + Clone + 'static, M: MetadataU
                     invalidate_input_cache_status(ctx, input).await;
                     playlist_download_result = playlist_download_from_input(
                         &ctx.client,
+                        ctx.http_clients.as_ref(),
                         &ctx.config,
                         &ctx.events,
                         &ctx.plugins,
@@ -1336,6 +1349,7 @@ mod tests {
             let base = PlaylistProcessingContext::for_epg_test(Arc::clone(&app_config), reqwest::Client::new());
             PlaylistProcessingContext {
                 client: base.client,
+                http_clients: base.http_clients,
                 run_id: base.run_id,
                 execution_order: base.execution_order,
                 config: base.config,

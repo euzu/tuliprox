@@ -76,12 +76,14 @@ pub(super) use routing::{
     hls_api_stream, hls_api_stream_resolved, hls_entry_user_session_token, hls_playback_kind,
     hls_stream_context_or_unavailable, resolve_hls_origin_playlist_url, resolve_stream_channel,
 };
+#[cfg(test)]
+pub(super) use segments::build_hls_segment_fetch_context;
 #[allow(unused_imports, reason = "Retains the existing module interface in production and test builds.")]
 pub(super) use segments::{
-    build_hls_segment_fetch_context, demand_fetch_hls_live_segment, demand_fetch_hls_segment_if_needed,
-    hls_effective_origin_acquire_policy, hls_origin_account_reservation_ttl_secs_fallback,
-    hls_origin_account_reservation_ttl_secs_for_session, hls_proxy_segment, hls_proxy_terminal_segment,
-    serve_hls_segment_for_current_lease, validate_hls_segment_entry,
+    demand_fetch_hls_live_segment, demand_fetch_hls_segment_if_needed, hls_effective_origin_acquire_policy,
+    hls_origin_account_reservation_ttl_secs_fallback, hls_origin_account_reservation_ttl_secs_for_session,
+    hls_proxy_segment, hls_proxy_terminal_segment, serve_hls_segment_for_current_lease,
+    try_build_hls_segment_fetch_context, validate_hls_segment_entry,
 };
 #[allow(unused_imports, reason = "Retains the existing module interface in production and test builds.")]
 pub(super) use transient_cache::{

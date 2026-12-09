@@ -7,12 +7,12 @@ use super::{
 use crate::{
     api::model::{tee_stream, AppState, StreamDetails, StreamError, UserSession},
     auth::Fingerprint,
-    model::{ConfigInput, PlaybackKind},
+    model::{ConfigInput, PlaybackKind, ProxySelection},
     utils::{
         async_file_writer, classify_output_resource_url, classify_resource_hop, create_new_file_for_write, request,
         request::{
-            classify_resource_destination, send_with_retry_and_provider_policy_with_options, RequestFetchOptions,
-            ResourceDestination,
+            classify_resource_destination, send_with_retry_and_provider_policy_with_options_for_selection,
+            RequestFetchOptions, ResourceDestination,
         },
         trace_if_enabled, LRUResourceCache, ResourceHop,
     },
@@ -175,33 +175,19 @@ pub(super) async fn build_resource_stream_response(
     try_unwrap_body!(response_builder.body(axum::body::Body::from_stream(byte_stream)))
 }
 
-/// Whether outbound requests of this configuration may leave through a proxy, including one provided by
-/// the environment, because the public resource client honours both.
-pub(super) fn proxy_in_use(app_state: &Arc<AppState>) -> bool {
-    app_state.app_config.config.load().proxy.is_some() || crate::model::proxy_env_present()
+/// Whether outbound requests of this selection may leave through a proxy, including one provided by
+/// the environment for the default selection, because the public resource client honours both.
+pub(super) fn proxy_in_use_for_selection(app_state: &Arc<AppState>, selection: &ProxySelection) -> bool {
+    match selection {
+        ProxySelection::Default => {
+            app_state.app_config.config.load().proxy.is_some() || crate::model::proxy_env_present()
+        }
+        ProxySelection::Direct => false,
+        ProxySelection::Named(_) => true,
+    }
 }
 
-pub(super) async fn fetch_resource_with_retry(
-    app_state: &Arc<AppState>,
-    url: &Url,
-    fetch_policy: ResourceFetchPolicy,
-    resource_url: &str,
-    req_headers: &HashMap<String, Vec<u8>>,
-    input: Option<&ConfigInput>,
-) -> Option<axum::response::Response> {
-    fetch_resource_with_timeout(
-        app_state,
-        url,
-        fetch_policy,
-        resource_url,
-        req_headers,
-        input,
-        RESOURCE_ATTEMPT_TIMEOUT,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_lines)]
+#[cfg(test)]
 pub(super) async fn fetch_resource_with_timeout(
     app_state: &Arc<AppState>,
     url: &Url,
@@ -209,6 +195,30 @@ pub(super) async fn fetch_resource_with_timeout(
     resource_url: &str,
     req_headers: &HashMap<String, Vec<u8>>,
     input: Option<&ConfigInput>,
+    attempt_timeout: Duration,
+) -> Option<axum::response::Response> {
+    fetch_resource_with_timeout_and_selection(
+        app_state,
+        url,
+        fetch_policy,
+        resource_url,
+        req_headers,
+        input,
+        None,
+        attempt_timeout,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+pub(super) async fn fetch_resource_with_timeout_and_selection(
+    app_state: &Arc<AppState>,
+    url: &Url,
+    fetch_policy: ResourceFetchPolicy,
+    resource_url: &str,
+    req_headers: &HashMap<String, Vec<u8>>,
+    input: Option<&ConfigInput>,
+    proxy_selection: Option<&ProxySelection>,
     attempt_timeout: Duration,
 ) -> Option<axum::response::Response> {
     let cache_key = fetch_policy.cache_key(resource_url);
@@ -225,33 +235,46 @@ pub(super) async fn fetch_resource_with_timeout(
         .without_resource_retries()
         .with_header_timeout_only();
 
+    // The route belongs to the account that started the request and survives its redirects, including
+    // one to another host, where only the request headers are reduced.
+    let selection = proxy_selection
+        .cloned()
+        .unwrap_or_else(|| input.map_or(ProxySelection::Default, |i| app_state.proxy_selection_for(i)));
+
     for redirects in 0..=RESOURCE_REDIRECT_LIMIT {
-        // Every hop is routed on its own, so a redirect cannot move a request to an egress the hop
-        // itself would not have used.
-        let hop = classify_resource_hop(current_url.as_str(), proxy_in_use(app_state)).await;
+        // Every hop is classified on its own, so a redirect cannot move a request past the local-address
+        // guard of its destination.
+        let hop = classify_resource_hop(current_url.as_str(), proxy_in_use_for_selection(app_state, &selection)).await;
         if hop == ResourceHop::Blocked {
             debug!("Refused resource destination local to this host: {}", sanitize_sensitive_info(resource_url));
             return None;
         }
         let use_proxy_aware_client = hop == ResourceHop::ViaProxy;
+        let http_client = if use_proxy_aware_client {
+            match app_state.http_clients.for_selection(&selection) {
+                Ok(clients) => clients.resource_public_no_redirect.clone(),
+                Err(err) => {
+                    error!("Resource proxy selection failed for {}: {err}", sanitize_sensitive_info(resource_url));
+                    return None;
+                }
+            }
+        } else {
+            app_state.http_clients.resource_no_redirect.load().as_ref().clone()
+        };
         let provider_config = current_input.and_then(|i| i.get_resolve_provider(current_url.as_str()));
         let permit =
             if let Some(host) = current_url.host_str() { acquire_resource_host_permit(host).await } else { None };
-        let result = send_with_retry_and_provider_policy_with_options(
+        let result = send_with_retry_and_provider_policy_with_options_for_selection(
             &app_state.app_config,
             &current_url,
             provider_config.as_ref(),
+            &selection,
             // Hand redirects back instead of retrying them: the loop below follows them itself, so that
             // every hop is classified and no client-side redirect policy decides where the request ends.
             true,
             true,
             fetch_options,
             |resolved_url| {
-                let http_client = if use_proxy_aware_client {
-                    app_state.http_clients.resource_public_no_redirect.load()
-                } else {
-                    app_state.http_clients.resource_no_redirect.load()
-                };
                 request::get_client_request(
                     &http_client,
                     method,
@@ -342,6 +365,45 @@ pub fn resource_input_for_url<'a>(input: Option<&'a ConfigInput>, resource_url: 
     is_same_origin(&input.url, &resource).then_some(input)
 }
 
+/// The origin URL of `input` that serves `resource`: its own URL, or for a `provider://` URL
+/// the matching URL of its provider.
+fn resource_origin_for(input: &ConfigInput, url: &str, resource: &Url) -> Option<String> {
+    match input.get_resolve_provider(url) {
+        Some(provider) => {
+            provider.urls.iter().find(|provider_url| is_same_origin(provider_url, resource)).map(ToString::to_string)
+        }
+        None => is_same_origin(url, resource).then(|| url.to_string()),
+    }
+}
+
+/// The origin of `input` or one of its enabled aliases that serves `resource`, plus the alias name.
+fn resource_input_origin<'a>(input: &'a ConfigInput, resource: &Url) -> Option<(String, Option<&'a str>)> {
+    if let Some(origin) = resource_origin_for(input, &input.url, resource) {
+        return Some((origin, None));
+    }
+    input.aliases.as_deref().unwrap_or_default().iter().filter(|alias| alias.enabled).find_map(|alias| {
+        resource_origin_for(input, &alias.url, resource).map(|origin| (origin, Some(alias.name.as_ref())))
+    })
+}
+
+/// Narrows `input` to the origin that serves `resource_url` and resolves its account route.
+/// `provider://` and alias origins are matched against the resource before the narrowing.
+fn resource_input_and_selection(
+    app_state: &AppState,
+    input: Option<&ConfigInput>,
+    resource_url: &str,
+) -> (Option<ConfigInput>, Option<ProxySelection>) {
+    let Some(input) = input else { return (None, None) };
+    let Ok(resource) = Url::parse(resource_url) else { return (None, None) };
+    let Some((origin, account_name)) = resource_input_origin(input, &resource) else {
+        return (None, None);
+    };
+    let selection = app_state.proxy_selection_for_account(input, account_name);
+    let mut narrowed = input.clone();
+    narrowed.url = origin;
+    (Some(narrowed), Some(selection))
+}
+
 /// The cached copy of `cache_key`, if the resource cache holds one.
 async fn cached_resource_response(app_state: &Arc<AppState>, cache_key: &str) -> Option<axum::response::Response> {
     let cache = app_state.cache.load();
@@ -389,7 +451,7 @@ pub async fn resource_redirect_or_proxy(
     if classify_resource_destination(host).await == ResourceDestination::Public {
         redirect(resource_url).into_response()
     } else {
-        resource_proxy_response(app_state, resource_url, req_headers, resource_input_for_url(input, resource_url)).await
+        resource_proxy_response(app_state, resource_url, req_headers, input).await
     }
 }
 
@@ -398,6 +460,18 @@ pub async fn resource_proxy_response(
     resource_url: &str,
     req_headers: &HeaderMap,
     input: Option<&ConfigInput>,
+) -> axum::response::Response {
+    let (input, selection) = resource_input_and_selection(app_state, input, resource_url);
+    resource_proxy_response_with_selection(app_state, resource_url, req_headers, input.as_ref(), selection.as_ref())
+        .await
+}
+
+pub async fn resource_proxy_response_with_selection(
+    app_state: &Arc<AppState>,
+    resource_url: &str,
+    req_headers: &HeaderMap,
+    input: Option<&ConfigInput>,
+    proxy_selection: Option<&ProxySelection>,
 ) -> axum::response::Response {
     let Some(resource_url) = shared::model::persisted_resource_url(resource_url) else {
         return StatusCode::BAD_REQUEST.into_response();
@@ -414,16 +488,26 @@ pub async fn resource_proxy_response(
         ResourceOutputPolicy::Direct if shared::model::is_internal_resource_path(resource_url) => {
             redirect(resource_url).into_response()
         }
-        ResourceOutputPolicy::Direct => {
-            resource_response(app_state, ResourceFetchPolicy::Public, resource_url, req_headers, input)
-                .await
-                .into_response()
-        }
-        ResourceOutputPolicy::Proxy => {
-            resource_response(app_state, ResourceFetchPolicy::NonPublic, resource_url, req_headers, input)
-                .await
-                .into_response()
-        }
+        ResourceOutputPolicy::Direct => resource_response_with_selection(
+            app_state,
+            ResourceFetchPolicy::Public,
+            resource_url,
+            req_headers,
+            input,
+            proxy_selection,
+        )
+        .await
+        .into_response(),
+        ResourceOutputPolicy::Proxy => resource_response_with_selection(
+            app_state,
+            ResourceFetchPolicy::NonPublic,
+            resource_url,
+            req_headers,
+            input,
+            proxy_selection,
+        )
+        .await
+        .into_response(),
         ResourceOutputPolicy::Blocked => StatusCode::FORBIDDEN.into_response(),
     }
 }
@@ -437,6 +521,17 @@ pub async fn resource_response(
     resource_url: &str,
     req_headers: &HeaderMap,
     input: Option<&ConfigInput>,
+) -> impl IntoResponse + Send {
+    resource_response_with_selection(app_state, fetch_policy, resource_url, req_headers, input, None).await
+}
+
+async fn resource_response_with_selection(
+    app_state: &Arc<AppState>,
+    fetch_policy: ResourceFetchPolicy,
+    resource_url: &str,
+    req_headers: &HeaderMap,
+    input: Option<&ConfigInput>,
+    proxy_selection: Option<&ProxySelection>,
 ) -> impl IntoResponse + Send {
     if resource_url.is_empty() {
         return StatusCode::NO_CONTENT.into_response();
@@ -476,8 +571,17 @@ pub async fn resource_response(
             debug!("Refused resource destination local to this host: {}", sanitize_sensitive_info(resource_url));
             return StatusCode::FORBIDDEN.into_response();
         }
-        if let Some(resp) =
-            fetch_resource_with_retry(app_state, &url, fetch_policy, resource_url, &req_headers, input).await
+        if let Some(resp) = fetch_resource_with_timeout_and_selection(
+            app_state,
+            &url,
+            fetch_policy,
+            resource_url,
+            &req_headers,
+            input,
+            proxy_selection,
+            RESOURCE_ATTEMPT_TIMEOUT,
+        )
+        .await
         {
             return resp;
         }

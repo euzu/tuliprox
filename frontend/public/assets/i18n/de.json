@@ -742,6 +742,16 @@
       "RETRY_LOAD_RETRY_DELAY": "Wait time before retrying to load saved retry-state data after a read failure.\n\nThis helps when storage is temporarily busy or unavailable.\n\nExamples: `30s`, `1m`, `5m`.",
       "USER_PRIORITY": "Connection priority assigned to probe tasks. lowest priority = 127 (default), highest priority = -128. Do not set less than 1 because default user priority is 0."
     },
+    "NAMED_PROXY": {
+      "ALIASES": "Aliase, die ueber diesen Proxy geleitet werden. Ueberschreibt Eingabe- und Anbieter-Zuweisungen; jeder Alias darf hoechstens einem Proxy zugeordnet sein.",
+      "DIRECT": "Direkt ohne Proxy verbinden (ueberschreibt den globalen Proxy und Proxy-Umgebungsvariablen).",
+      "INPUTS": "Eingaben, die ueber diesen Proxy geleitet werden. Ueberschreibt Anbieter-Zuweisungen; jede Eingabe darf hoechstens einem Proxy zugeordnet sein.",
+      "NAME": "Eindeutiger Name fuer diesen ausgehenden Proxy (\"default\" ist reserviert).",
+      "PASSWORD": "Optionales Passwort fuer die Proxy-Authentifizierung (erfordert einen Benutzernamen).",
+      "PROVIDERS": "Anbieterprofile, die ueber diesen Proxy geleitet werden. Jeder Anbieter darf hoechstens einem Proxy zugeordnet sein.",
+      "URL": "Ausgehende Proxy-URL (z. B. socks5h://127.0.0.1:1080 oder http://proxy:3128).",
+      "USERNAME": "Optionaler Benutzername fuer die Proxy-Authentifizierung (erfordert ein Passwort)."
+    },
     "PROXY_CONFIG": {
       "PASSWORD": "Password or credential used for this account or service.",
       "URL": "Target URL for this setting.",
@@ -1935,6 +1945,11 @@
     "SELECTION_POLICY": "Selection Policy",
     "PROVIDER_URLS": "Provider URLs",
     "PROXY": "Proxy",
+    "ADD_PROXY": "Proxy hinzufuegen",
+    "DIRECT": "Direkt",
+    "GLOBAL_PROXY": "Globaler Proxy",
+    "NAMED_PROXIES": "Benannte Proxys",
+    "PROVIDERS": "Anbieter",
     "PROXY_CONFIG": "Proxy",
     "PUSHOVER": "Pushover",
     "QOS_AGGREGATION": "QoS Aggregation",
@@ -2907,7 +2922,9 @@
       "API_PROXY_SERVER_TITLE": "No server endpoints",
       "API_PROXY_SERVER_HINT": "Add a server entry to define the host and ports your clients use to reach the playlists.",
       "API_PROXY_PLANS_TITLE": "No plans",
-      "API_PROXY_PLANS_HINT": "Add a plan to define reusable capability tiers (clusters, connection limits, content filters) for your users."
+      "API_PROXY_PLANS_HINT": "Add a plan to define reusable capability tiers (clusters, connection limits, content filters) for your users.",
+      "NAMED_PROXIES_TITLE": "Keine benannten Proxys",
+      "NAMED_PROXIES_HINT": "Fuegen Sie einen benannten Proxy oder eine direkte Route hinzu, um ausgehende Verbindungen pro Anbieter, Eingabe oder Alias zuzuweisen."
     },
     "PLAYLIST": {
       "WEBPLAYER_URL_COPY_TO_CLIPBOARD": "The copied WebPlayer url is valid for 30 seconds."
@@ -3169,7 +3186,13 @@
       "PLAYER_FEATURES_NUMBER_GREATER_THAN_ZERO": "Wert muss größer als 0 sein.",
       "NETWORK_ACCESS_COUNTRIES": "Enter one 2-letter ISO country code per entry, for example DE.",
       "NETWORK_ACCESS_NETWORKS": "Enter one CIDR per entry, for example 192.168.0.0/16 or 2001:db8::/32.",
-      "REQUIRED": "This field is required."
+      "REQUIRED": "This field is required.",
+      "PROXY_NAME_REQUIRED": "Proxy-Name ist erforderlich.",
+      "PROXY_NAME_RESERVED": "Der Proxy-Name \"default\" ist reserviert.",
+      "PROXY_NAME_DUPLICATE": "Proxy \"{name}\" existiert bereits.",
+      "PROXY_URL_REQUIRED": "Eine Proxy-URL ist erforderlich, sofern Direkt nicht aktiviert ist.",
+      "PROXY_CREDENTIALS_INCOMPLETE": "Benutzername und Passwort muessen zusammen angegeben werden.",
+      "PROXY_OBJECT_ALREADY_ASSIGNED": "\"{object}\" ist bereits Proxy \"{proxy}\" zugewiesen."
     },
     "GEOIP": {
       "FAIL": "Failed to download Geo-IP db!",
@@ -3423,6 +3446,7 @@
     "TABLE_PLAYLIST_INPUTS": "Playlist inputs",
     "TABLE_PLAYLIST_TARGETS": "Playlist targets",
     "TABLE_CONFIG_API_SERVERS": "API servers",
+    "TABLE_CONFIG_PROXIES": "Proxys",
     "TABLE_CONFIG_USER_PLANS": "User plans",
     "TABLE_RBAC_USERS": "Web UI users",
     "TABLE_RBAC_GROUPS": "Groups",

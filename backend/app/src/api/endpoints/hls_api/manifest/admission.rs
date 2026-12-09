@@ -1,5 +1,8 @@
 use super::{
-    super::origin_refresh_request::{hls_origin_refresh_request, HlsOriginRefreshOptions},
+    super::{
+        origin_account_runtime::proxy_selection_for_binding,
+        origin_refresh_request::{try_hls_origin_refresh_request, HlsOriginRefreshOptions},
+    },
     access::hls_cache_session_key_for_origin,
     clear_hls_provisioning_handoff_consumer, duration_to_millis_saturating,
     effective_hls_url_failover_provider_for_fetch_url, hls_access_lease_timing_for_session, hls_access_lease_ttl_ms,
@@ -334,7 +337,16 @@ pub(in crate::api::endpoints::hls_api) async fn try_hls_cache_canonical_manifest
         origin.input.playback_provider.as_deref().is_some_and(|name| {
             origin_entry.url_failover_provider().is_some_and(|profile| profile.name.as_ref() == name)
         });
-    let origin_entry = origin_entry.with_profile_recovery_failover(profile_recovery_failover);
+    let Ok(selection) = proxy_selection_for_binding(
+        app_state,
+        prepared_origin.snapshot.binding.as_ref(),
+        origin.input.id,
+        Some(origin.raw_request_url),
+    ) else {
+        return Some(StatusCode::BAD_GATEWAY.into_response());
+    };
+    let origin_entry =
+        origin_entry.with_profile_recovery_failover(profile_recovery_failover).with_proxy_selection(selection);
     {
         let session_guard = session.read().await;
         if session_guard.is_gc_marked_for_removal() {
@@ -426,7 +438,7 @@ pub(in crate::api::endpoints::hls_api) async fn try_hls_cache_canonical_manifest
         }
     }
 
-    let refresh_request = hls_origin_refresh_request(
+    let Ok(refresh_request) = try_hls_origin_refresh_request(
         app_state,
         &session,
         tuliprox_hls::api::HlsPreparedOriginAccount { entry: origin_entry, snapshot: prepared_origin.snapshot },
@@ -439,7 +451,9 @@ pub(in crate::api::endpoints::hls_api) async fn try_hls_cache_canonical_manifest
             rewrite_secret: rewrite_secret.to_vec(),
             now_ms,
         },
-    );
+    ) else {
+        return Some(StatusCode::BAD_GATEWAY.into_response());
+    };
     let refresh_ordering = if session_outcome == HlsSessionStoreOutcome::Reused {
         refresh_ordering
     } else {

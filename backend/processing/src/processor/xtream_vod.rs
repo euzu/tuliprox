@@ -34,7 +34,7 @@ use std::{
 use tuliprox_core::{
     model::{
         AppConfig, ConfigInput, ConfigInputFlags, ConfigTarget, InputSource, MetadataUpdateConfig, ProviderHandle,
-        ProviderIdType, ResolveReason, ResolveReasonSet, UpdateTask,
+        ProviderIdType, ProxySelection, ResolveReason, ResolveReasonSet, UpdateTask,
     },
     utils::{
         debug_if_enabled,
@@ -571,9 +571,13 @@ async fn update_vod_info_immediate<E: EventSink + Clone + 'static, M: MetadataUp
         fetch_info || reasons.contains(ResolveReason::Tmdb) || reasons.contains(ResolveReason::Date);
     let resolve_tmdb_rating = reasons.contains(ResolveReason::TmdbRating);
 
+    let proxy_selection = ctx.proxy_selection_for(input);
+    let provider_client = ctx.client_for_selection(&proxy_selection)?;
     update_vod_metadata(
         &ctx.plugins,
         &ctx.config,
+        &provider_client,
+        &proxy_selection,
         &ctx.client,
         input,
         id,
@@ -609,6 +613,8 @@ pub async fn update_vod_metadata<P: PluginHost>(
     plugins: &P,
     app_config: &Arc<AppConfig>,
     client: &reqwest::Client,
+    proxy_selection: &ProxySelection,
+    tmdb_client: &reqwest::Client,
     input: &ConfigInput,
     id: ProviderIdType,
     active_handle: Option<&ProviderHandle>,
@@ -715,7 +721,8 @@ pub async fn update_vod_metadata<P: PluginHost>(
             let info_url = xtream::get_xtream_player_api_info_url(input, XtreamCluster::Video, stream_id)
                 .ok_or_else(|| shared::error::TuliproxError::Config("Failed to build info URL".to_string()))?;
 
-            let input_source = InputSource::from(input).with_url(info_url);
+            let input_source =
+                InputSource::for_request_url(input, info_url, None).with_proxy_selection(proxy_selection.clone());
 
             match xtream::get_xtream_stream_info_content(app_config, client, &input_source, true).await {
                 Ok(content) => {
@@ -801,8 +808,12 @@ pub async fn update_vod_metadata<P: PluginHost>(
             let tmdb_storage = metadata_update_config
                 .filter(|cfg| cfg.tmdb.enabled)
                 .map(|cfg| MetadataStorage::new(std::path::PathBuf::from(&cfg.cache_path)));
-            let meta_resolver =
-                MetadataResolver::from_config(library_config, metadata_update_config, client.clone(), tmdb_storage);
+            let meta_resolver = MetadataResolver::from_config(
+                library_config,
+                metadata_update_config,
+                tmdb_client.clone(),
+                tmdb_storage,
+            );
 
             let mut meta: Option<MediaMetadata> = None;
             let original_name_candidate = properties.details.as_ref().and_then(|d| d.o_name.as_deref());
@@ -937,9 +948,8 @@ pub async fn update_vod_metadata<P: PluginHost>(
                             .probe_remote_seekable_url_with_cancel(client, &probe_params, cancel_token)
                             .await
                     } else {
-                        FfmpegExecutor::new()
-                            .probe_url_with_cancel(&probe_params, config.proxy.as_ref(), cancel_token)
-                            .await
+                        let proxy = config.resolve_proxy(proxy_selection)?;
+                        FfmpegExecutor::new().probe_url_with_cancel(&probe_params, proxy, cancel_token).await
                     };
                     match probe_result {
                         ProbeUrlOutcome::Success(_quality, raw_video, raw_audio, stats) => {

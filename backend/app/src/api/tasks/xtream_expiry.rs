@@ -26,6 +26,7 @@ struct Account {
     password: String,
     exp_date: Option<i64>,
     panel: Arc<str>,
+    proxy_selection: crate::model::ProxySelection,
 }
 
 impl Account {
@@ -281,6 +282,7 @@ fn collect_accounts(app_state: &AppState) -> Vec<Account> {
                     password: password.clone(),
                     exp_date: input.exp_date,
                     panel: Arc::clone(&panel),
+                    proxy_selection: app_state.proxy_selection_for_account(input, None),
                 })
             });
             root.into_iter().chain(input.aliases.iter().flatten().filter(|alias| alias.enabled).filter_map(
@@ -296,6 +298,7 @@ fn collect_accounts(app_state: &AppState) -> Vec<Account> {
                             password: password.clone(),
                             exp_date: alias.exp_date,
                             panel: Arc::clone(&panel),
+                            proxy_selection: app_state.proxy_selection_for_account(input, Some(&alias.name)),
                         })
                     })
                 },
@@ -351,8 +354,12 @@ fn classify_response_status(status: reqwest::StatusCode) -> Result<(), FetchErro
 }
 
 async fn fetch_expiry_date(app_state: &AppState, account: &Account, url: &str) -> Result<i64, FetchError> {
-    let client = app_state.http_clients.default.load();
-    let response = client
+    let selected_clients = app_state.http_clients.for_selection(&account.proxy_selection).map_err(|err| {
+        debug!("Xtream expiry client selection failed: {err}");
+        FetchError::Panel
+    })?;
+    let response = selected_clients
+        .default
         .get(url)
         .headers(request::get_request_headers(Some(&account.headers), None, None, None))
         .send()
@@ -518,6 +525,7 @@ mod tests {
             password: password.to_string(),
             exp_date: None,
             panel: Arc::from("http://panel.example"),
+            proxy_selection: crate::model::ProxySelection::Default,
         }
     }
 
