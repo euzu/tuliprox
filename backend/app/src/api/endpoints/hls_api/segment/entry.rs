@@ -1014,10 +1014,12 @@ pub(in crate::api) async fn handle_hls_stream_request(
         }
     }
 
+    let mut master_route: Option<Arc<crate::model::ProxyRoute>> = None;
     let mut download_result = if let Some(probed) = probed_manifest {
+        master_route = Some(Arc::clone(&probed.route));
         Ok((probed.content, probed.response_url, probed.response_headers, probed.playlist_kind))
     } else {
-        download_classified_hls_manifest(
+        match download_classified_hls_manifest(
             app_state,
             effective_input,
             selected_provider_name.as_deref(),
@@ -1026,6 +1028,13 @@ pub(in crate::api) async fn handle_hls_stream_request(
             session_cookie_store.clone(),
         )
         .await
+        {
+            Ok((manifest, route)) => {
+                master_route = route;
+                Ok(manifest)
+            }
+            Err(err) => Err(err),
+        }
     };
     // A cached Stalker link the portal no longer honors: resolve a fresh one for the pinned account, retry once.
     if let (true, Some((provider_id, kind)), Some(provider)) =
@@ -1076,7 +1085,7 @@ pub(in crate::api) async fn handle_hls_stream_request(
                     };
                     rebind_session_cookie(&mut headers, prior_cookie, fresh_headers);
                 }
-                download_result = download_classified_hls_manifest(
+                download_result = match download_classified_hls_manifest(
                     app_state,
                     effective_input,
                     selected_provider_name.as_deref(),
@@ -1084,7 +1093,14 @@ pub(in crate::api) async fn handle_hls_stream_request(
                     &headers,
                     session_cookie_store.clone(),
                 )
-                .await;
+                .await
+                {
+                    Ok((manifest, route)) => {
+                        master_route = route;
+                        Ok(manifest)
+                    }
+                    Err(err) => Err(err),
+                };
             }
         }
     }
@@ -1112,11 +1128,11 @@ pub(in crate::api) async fn handle_hls_stream_request(
             // The served child replaces the master, but the master's cookies still belong to the
             // provider session; both sets are persisted below.
             let master_response_headers = response_headers.clone();
+            let master_route = master_route.clone();
             download_result = super::legacy::resolve_stale_child_master_variant(
                 app_state,
                 effective_input,
-                selected_provider_name.as_deref(),
-                &request_url,
+                master_route.as_deref(),
                 content,
                 response_url,
                 response_headers,
@@ -2073,7 +2089,7 @@ async fn download_classified_hls_manifest(
     request_url: &str,
     headers: &HeaderMap,
     cookie_store: Option<Arc<tuliprox_session::ProviderSessionCookieStore>>,
-) -> Result<ClassifiedHlsManifest, std::io::Error> {
+) -> Result<(ClassifiedHlsManifest, Option<Arc<crate::model::ProxyRoute>>), std::io::Error> {
     let input_source = InputSource::for_request_url_for_account_in(
         input,
         request_url.to_string(),
@@ -2081,11 +2097,12 @@ async fn download_classified_hls_manifest(
         account_name,
     )
     .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err.to_string()))?;
+    let route = input_source.proxy_route().map(|route| Arc::new(route.clone()));
     let (content, response_url, response_headers) =
         super::legacy::download_legacy_hls_manifest_with_cookie_store(app_state, &input_source, headers, cookie_store)
             .await?;
     let playlist_kind = classify_hls_playlist(&content);
-    Ok((content, response_url, response_headers, playlist_kind))
+    Ok(((content, response_url, response_headers, playlist_kind), route))
 }
 
 /// Stream channel of `virtual_id` in the target's Xtream output, else its M3U output.

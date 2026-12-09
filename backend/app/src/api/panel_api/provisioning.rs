@@ -846,11 +846,11 @@ pub(super) async fn probe_panel_api_test_url(
         disabled_headers.as_ref(),
         default_user_agent.as_deref(),
     );
-    let response = request::send_with_retry_and_provider_for_selection(
+    let response = request::send_with_retry_and_provider_for_route(
         &app_state.app_config,
         &test_url,
         input_source.get_provider(),
-        &route.selection,
+        route,
         false,
         |resolved_url| client.request(request_method.clone(), resolved_url.clone()).headers(headers.clone()),
     )

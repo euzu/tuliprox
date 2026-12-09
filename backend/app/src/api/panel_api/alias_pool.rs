@@ -347,7 +347,14 @@ pub(super) async fn ensure_alias_pool_min(
     // Aliases a reload left without a route; retrying them would only repeat the same failure.
     let mut unroutable: HashSet<Arc<str>> = HashSet::new();
     let max_attempts = usize::from(min_pool).saturating_add(10);
-    for _ in 0..max_attempts {
+    // Only provisioning calls spend the budget. An alias without a route is skipped without
+    // counting, and is excluded from later selection, so the pass still reaches the accounts it
+    // can provision.
+    let mut provisioning_attempts = 0usize;
+    loop {
+        if provisioning_attempts >= max_attempts {
+            break;
+        }
         let current_valid = count_valid_alias_accounts_at(accounts, &input.name, effective_now);
         if current_valid >= usize::from(min_pool) {
             break;
@@ -375,6 +382,7 @@ pub(super) async fn ensure_alias_pool_min(
                     unroutable.insert(Arc::clone(&acct.name));
                     continue;
                 };
+                provisioning_attempts = provisioning_attempts.saturating_add(1);
                 match panel_client_renew(
                     app_state.as_ref(),
                     panel_cfg,
@@ -463,6 +471,7 @@ pub(super) async fn ensure_alias_pool_min(
         if !new_enabled {
             break;
         }
+        provisioning_attempts = provisioning_attempts.saturating_add(1);
         match panel_client_new(app_state.as_ref(), panel_cfg, &input_route).await {
             Ok((username, password, base_url_from_resp)) => {
                 let base_url = resolve_provisioned_account_base_url(

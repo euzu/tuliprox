@@ -171,11 +171,11 @@ pub(super) async fn user_api_get_json(
         disabled_headers.as_ref(),
         default_user_agent.as_deref(),
     );
-    let resp = request::send_with_retry_and_provider_for_selection(
+    let resp = request::send_with_retry_and_provider_for_route(
         &app_state.app_config,
         &url,
         input_source.get_provider(),
-        &route.selection,
+        route,
         false,
         |resolved_url| {
             client.get(resolved_url.clone()).headers(headers.clone()).timeout(std::time::Duration::from_secs(30))

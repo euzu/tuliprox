@@ -240,8 +240,9 @@ pub use self::{
         calculate_retry_backoff, calculate_retry_backoff_with_jitter,
         send_input_with_retry_and_provider_policy_with_manual_redirects_and_options_result,
         send_input_with_retry_and_provider_policy_with_options_result, send_with_retry_and_provider,
-        send_with_retry_and_provider_for_selection, send_with_retry_and_provider_policy,
-        send_with_retry_and_provider_policy_with_options,
+        send_with_retry_and_provider_for_route, send_with_retry_and_provider_for_selection,
+        send_with_retry_and_provider_policy, send_with_retry_and_provider_policy_with_options,
+        send_with_retry_and_provider_policy_with_options_for_route,
         send_with_retry_and_provider_policy_with_options_for_selection, should_trigger_failover,
     },
 };

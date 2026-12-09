@@ -89,6 +89,17 @@ fn epg_source_cache_extension(source_type: EpgSourceType) -> &'static str {
     }
 }
 
+/// Route for an EPG source. An automatic source url is built from one account's base and
+/// credentials, so the route of that account answers it; other urls route by the provider and
+/// input their url selects.
+fn epg_source_route(
+    snapshot: &tuliprox_core::model::ProxySnapshot,
+    input: &ConfigInput,
+    url: &str,
+) -> Result<tuliprox_core::model::ProxyRoute, TuliproxError> {
+    snapshot.route_for_account_url(input, input.account_name_of_url(url), url)
+}
+
 async fn download_epg_file<E: EventSink + Clone + 'static, M: MetadataUpdateSink, P: PluginHost>(
     epg_source: &EpgSource,
     ctx: &PlaylistProcessingContext<E, M, P>,
@@ -116,11 +127,12 @@ async fn download_epg_file<E: EventSink + Clone + 'static, M: MetadataUpdateSink
     }
 
     // The route of the account that serves this EPG URL, and the client it belongs to. It is part of
-    // the download key: two inputs can fetch the same url through different proxies.
+    // the download key: two inputs can fetch the same url through different proxies. An automatic
+    // EPG url carries the credentials of one account, so that account's route answers it.
     let route = ctx
         .http_clients
         .as_ref()
-        .map(|clients| clients.proxy_manager.snapshot().route_for_url(input, &epg_source.url))
+        .map(|clients| epg_source_route(&clients.proxy_manager.snapshot(), input, &epg_source.url))
         .transpose()?
         .map(std::sync::Arc::new);
     let download_key = epg_download_key(epg_source, ctx, input, headers, route.as_deref());
@@ -951,6 +963,64 @@ mod tests {
             inputs: vec![input_name.into()],
             aliases: Vec::new(),
         }
+    }
+
+    #[test]
+    fn an_auto_epg_url_uses_the_route_of_its_alias() {
+        use tuliprox_core::model::{Config, ConfigInputAlias, NamedProxyConfig, ProxySelection, SourcesConfig};
+
+        let alias = ConfigInputAlias {
+            id: 2,
+            name: "alias_a".intern(),
+            url: "http://provider.net".to_string(),
+            username: Some("sub_2".to_string()),
+            password: Some("pw2".to_string()),
+            priority: 0,
+            max_connections: 1,
+            exp_date: None,
+            enabled: true,
+            stalker: None,
+        };
+        let input = ConfigInput {
+            id: 1,
+            name: "input_a".intern(),
+            url: "http://provider.net".to_string(),
+            username: Some("sub_1".to_string()),
+            password: Some("pw1".to_string()),
+            aliases: Some(vec![alias]),
+            ..ConfigInput::default()
+        };
+        let sources = SourcesConfig { inputs: vec![Arc::new(input.clone())], ..SourcesConfig::default() };
+        let input_proxy = named_proxy("vpn-a", "input_a");
+        let alias_proxy = NamedProxyConfig {
+            name: "vpn-b".into(),
+            direct: false,
+            proxy: Some(tuliprox_core::model::ProxyConfig {
+                url: "http://127.0.0.1:99".to_string(),
+                username: None,
+                password: None,
+            }),
+            providers: Vec::new(),
+            inputs: Vec::new(),
+            aliases: vec!["alias_a".into()],
+        };
+        let config = Config { proxies: vec![input_proxy, alias_proxy], ..Config::default() };
+        let clients = epg_clients_for(&config, &sources);
+        let snapshot = clients.proxy_manager.snapshot();
+
+        let alias_url = "http://provider.net/xmltv.php?username=sub_2&password=pw2";
+        assert_eq!(
+            epg_source_route(&snapshot, &input, alias_url).expect("alias route").selection,
+            ProxySelection::Named("vpn-b".into()),
+            "an auto EPG url of an alias must leave through the alias proxy"
+        );
+
+        let root_url = "http://provider.net/xmltv.php?username=sub_1&password=pw1";
+        assert_eq!(
+            epg_source_route(&snapshot, &input, root_url).expect("root route").selection,
+            ProxySelection::Named("vpn-a".into()),
+            "a root EPG url keeps the root route"
+        );
     }
 
     #[tokio::test]

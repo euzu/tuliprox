@@ -87,6 +87,8 @@ pub(in crate::api::endpoints::hls_api) struct ProbedManifest {
     pub response_headers: HeaderMap,
     pub playlist_kind: HlsPlaylistKind,
     pub user_agent_stream_index: Option<u64>,
+    /// Route the served master playlist was fetched with, reused by requests derived from it.
+    pub route: Arc<crate::model::ProxyRoute>,
 }
 
 /// Normalizes and formats the origin playlist URL for an HLS member.
@@ -373,6 +375,9 @@ pub(in crate::api::endpoints::hls_api) async fn probe_selected_manifest(
                         .as_ref()
                         .map_or(HlsPlaylistKind::Invalid, |(content, _, _)| classify_hls_playlist(content));
                     final_request_url = fresh_url;
+                    // The replacement master was fetched with the retry's route; the variant derived
+                    // from it has to leave through the same route.
+                    source = fresh_source;
                 }
             }
         }
@@ -391,6 +396,7 @@ pub(in crate::api::endpoints::hls_api) async fn probe_selected_manifest(
                         response_headers,
                         playlist_kind: HlsPlaylistKind::Media,
                         user_agent_stream_index,
+                        route: Arc::new(source.proxy_route().cloned().ok_or(FailureClass::Transport)?),
                     })
                 } else {
                     Err(FailureClass::Stream)
@@ -433,6 +439,7 @@ pub(in crate::api::endpoints::hls_api) async fn probe_selected_manifest(
                         response_headers,
                         playlist_kind: HlsPlaylistKind::Master,
                         user_agent_stream_index,
+                        route: Arc::new(source.proxy_route().cloned().ok_or(FailureClass::Transport)?),
                     })
                 } else {
                     Err(FailureClass::Stream)

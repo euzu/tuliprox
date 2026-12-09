@@ -1,8 +1,10 @@
 use super::{
-    apply_request_fetch_options, create_client_for_selection, enforce_request_transport_limits, provider_start_index,
-    RequestFetchOptions,
+    apply_request_fetch_options, create_client_for_selection, create_client_with_redirect_for_selection_in,
+    enforce_request_transport_limits, provider_start_index, RequestFetchOptions,
 };
-use crate::model::{resolve_provider_scheme_url_with_provider_index, AppConfig, ConfigProvider, ProxySelection};
+use crate::model::{
+    resolve_provider_scheme_url_with_provider_index, AppConfig, ConfigProvider, ProxyRoute, ProxySelection,
+};
 use log::debug;
 use reqwest::header::{HeaderValue, HOST};
 use shared::{error::string_to_io_error, utils::sanitize_sensitive_info};
@@ -179,14 +181,22 @@ fn apply_attempt_to_request(request: &mut reqwest::Request, target: &AttemptTarg
 fn build_https_attempt_client(
     app_config: &Arc<AppConfig>,
     proxy_selection: &ProxySelection,
+    pinned_config: Option<&Arc<crate::model::Config>>,
     sni_host: &str,
     connect_ip: IpAddr,
     connect_port: u16,
 ) -> Result<Result<reqwest::Client, reqwest::Error>, std::io::Error> {
     let config = app_config.config.load();
-    let mut builder = create_client_for_selection(app_config, proxy_selection)
-        .map_err(|err| string_to_io_error(err.to_string()))?
-        .http1_only();
+    let mut builder = match pinned_config {
+        Some(pinned) => create_client_with_redirect_for_selection_in(
+            pinned.as_ref(),
+            proxy_selection,
+            reqwest::redirect::Policy::limited(10),
+        ),
+        None => create_client_for_selection(app_config, proxy_selection),
+    }
+    .map_err(|err| string_to_io_error(err.to_string()))?
+    .http1_only();
     if config.connect_timeout_secs > 0 {
         builder = builder.connect_timeout(Duration::from_secs(u64::from(config.connect_timeout_secs)));
     }
@@ -198,6 +208,7 @@ fn build_https_attempt_client(
 pub(super) async fn execute_attempt_request(
     app_config: &Arc<AppConfig>,
     proxy_selection: &ProxySelection,
+    proxy_route: Option<&ProxyRoute>,
     base_client: reqwest::Client,
     request: reqwest::Request,
     target: &AttemptTarget,
@@ -208,6 +219,7 @@ pub(super) async fn execute_attempt_request(
             let https_client = match build_https_attempt_client(
                 app_config,
                 proxy_selection,
+                proxy_route.and_then(|route| route.config.as_ref()),
                 sni_host.as_str(),
                 connect_ip,
                 connect_port,

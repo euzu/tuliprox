@@ -8,7 +8,7 @@ use super::{
     TextContentBodyOptions, TextContentRetryOwner,
 };
 use crate::{
-    model::{AppConfig, ConfigProvider, InputSource, ProxySelection, ResourceRetryConfig},
+    model::{AppConfig, ConfigProvider, InputSource, ProxyRoute, ProxySelection, ResourceRetryConfig},
     utils::content_coding::{content_decoding_error_from_io, is_http_body_transport_error, ContentCodingError},
 };
 use log::{debug, error, log_enabled, warn, Level};
@@ -120,12 +120,13 @@ pub(super) fn should_try_next_ip_on_connect_error(
     total_ips > attempted_ips.len()
 }
 
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 async fn send_with_provider_failover_only_with_options(
     app_config: &Arc<AppConfig>,
     url: &Url,
     provider: Option<&Arc<ConfigProvider>>,
     proxy_selection: &ProxySelection,
+    proxy_route: Option<&ProxyRoute>,
     allow_redirects: bool,
     options: RequestFetchOptions,
     mut send: impl FnMut(&Url) -> reqwest::RequestBuilder,
@@ -195,7 +196,7 @@ async fn send_with_provider_failover_only_with_options(
                         format!("Request timed out: {}", sanitize_sensitive_info(url.as_str())),
                     ));
                 }
-                result = execute_attempt_request(app_config, proxy_selection, base_client, request, &attempt_target) => match result? {
+                result = execute_attempt_request(app_config, proxy_selection, proxy_route, base_client, request, &attempt_target) => match result? {
                 Ok(response) => {
                     let status = response.status();
                     if options.stop_on_proxy_authentication_required && status == StatusCode::PROXY_AUTHENTICATION_REQUIRED {
@@ -350,6 +351,28 @@ pub async fn send_with_retry_and_provider(
     .await
 }
 
+/// Sends a request with retry and optional provider failover for a pinned `route`.
+pub async fn send_with_retry_and_provider_for_route(
+    app_config: &Arc<AppConfig>,
+    url: &Url,
+    provider: Option<&Arc<ConfigProvider>>,
+    route: &ProxyRoute,
+    allow_redirects: bool,
+    send: impl FnMut(&Url) -> reqwest::RequestBuilder,
+) -> Result<reqwest::Response, std::io::Error> {
+    send_with_retry_and_provider_policy_with_options_for_route(
+        app_config,
+        url,
+        provider,
+        route,
+        allow_redirects,
+        true,
+        RequestFetchOptions::default(),
+        send,
+    )
+    .await
+}
+
 /// Sends a request with retry logic and optional provider failover support for `proxy_selection`.
 pub async fn send_with_retry_and_provider_for_selection(
     app_config: &Arc<AppConfig>,
@@ -443,6 +466,37 @@ pub async fn send_with_retry_and_provider_policy_with_options_for_selection(
         url,
         provider,
         proxy_selection,
+        None,
+        allow_redirects,
+        retry_enabled,
+        options,
+        send,
+    )
+    .await
+    .map(|result| result.response)
+}
+
+/// Sends a request with retry, failover and the pinned proxy route of the account it serves.
+///
+/// The route's client set serves the request, and a client rebuilt for an HTTPS attempt with DNS
+/// overrides is built from the same configuration generation as that client set.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub async fn send_with_retry_and_provider_policy_with_options_for_route(
+    app_config: &Arc<AppConfig>,
+    url: &Url,
+    provider: Option<&Arc<ConfigProvider>>,
+    route: &ProxyRoute,
+    allow_redirects: bool,
+    retry_enabled: bool,
+    options: RequestFetchOptions,
+    send: impl FnMut(&Url) -> reqwest::RequestBuilder,
+) -> Result<reqwest::Response, std::io::Error> {
+    send_with_retry_and_provider_policy_with_options_result(
+        app_config,
+        url,
+        provider,
+        &route.selection,
+        Some(route),
         allow_redirects,
         retry_enabled,
         options,
@@ -458,6 +512,7 @@ async fn send_with_retry_and_provider_policy_with_options_result(
     url: &Url, // Used primarily for logging/context
     provider: Option<&Arc<ConfigProvider>>,
     proxy_selection: &ProxySelection,
+    proxy_route: Option<&ProxyRoute>,
     allow_redirects: bool,
     retry_enabled: bool,
     options: RequestFetchOptions,
@@ -469,6 +524,7 @@ async fn send_with_retry_and_provider_policy_with_options_result(
             url,
             provider,
             proxy_selection,
+            proxy_route,
             allow_redirects,
             options,
             send,
@@ -576,7 +632,7 @@ async fn send_with_retry_and_provider_policy_with_options_result(
                         ));
                     }
 
-                    result = execute_attempt_request(app_config, proxy_selection, base_client, request, &attempt_target) => {
+                    result = execute_attempt_request(app_config, proxy_selection, proxy_route, base_client, request, &attempt_target) => {
                         match result? {
                             Ok(response) => {
                                 let status = response.status();
@@ -773,6 +829,7 @@ pub async fn send_input_with_retry_and_provider_policy_with_options_result(
         url,
         input.get_provider(),
         input.proxy_selection(),
+        input.proxy_route(),
         false,
         true,
         options,
@@ -932,7 +989,7 @@ pub(super) async fn send_input_with_retry_and_provider_policy_with_manual_redire
                         ));
                     }
 
-                    result = execute_attempt_request(app_config, input.proxy_selection(), base_client, request, &attempt_target) => {
+                    result = execute_attempt_request(app_config, input.proxy_selection(), input.proxy_route(), base_client, request, &attempt_target) => {
                         match result? {
                             Ok(response) => {
                                 if response.status().is_redirection() {

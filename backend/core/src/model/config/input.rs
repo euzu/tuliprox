@@ -681,6 +681,35 @@ pub fn plugin_persistence_override<P: PluginHost>(plugins: &P, input: &ConfigInp
     .then_some(InputPersistence::MediaServer)
 }
 
+/// Whether `url` carries the credentials of an account, in its userinfo, its query or its path
+/// (`.../username/password/...`). A URL without credentials carries none.
+fn url_carries_credentials(url: &Url, username: Option<&String>, password: Option<&String>) -> bool {
+    let (Some(username), Some(password)) = (username, password) else {
+        return false;
+    };
+    if url.username() == username && url.password() == Some(password.as_str()) {
+        return true;
+    }
+    let mut query_username = false;
+    let mut query_password = false;
+    for (key, value) in url.query_pairs() {
+        if key.eq_ignore_ascii_case("username") {
+            query_username = value == username.as_str();
+        } else if key.eq_ignore_ascii_case("password") {
+            query_password = value == password.as_str();
+        }
+    }
+    if query_username && query_password {
+        return true;
+    }
+    url.path_segments().is_some_and(|segments| {
+        let segments: Vec<&str> = segments.collect();
+        segments
+            .windows(2)
+            .any(|pair| pair.first() == Some(&username.as_str()) && pair.get(1) == Some(&password.as_str()))
+    })
+}
+
 impl ConfigInput {
     /// Resolved persistence of the input, taking media-provider plugins into account.
     #[must_use]
@@ -1016,22 +1045,50 @@ impl ConfigInput {
         InputUserInfo::new(self.input_type, self.username.as_deref(), self.password.as_deref(), &self.url)
     }
 
+    /// The account of this input that `url` requests: `Some(Some(name))` for an alias,
+    /// `Some(None)` for the root account and `None` for a URL that matches no account.
+    ///
+    /// Accounts can share a base URL and differ only in their credentials, so the account whose
+    /// credentials the URL carries wins over a longer or shorter base shared with another account.
+    #[allow(clippy::option_option)]
+    fn matched_account_by_url<'a>(&'a self, url: &str) -> Option<Option<&'a str>> {
+        let parsed = Url::parse(url).ok();
+        let mut best: Option<(bool, usize, Option<&'a str>)> = None;
+        let mut consider = |base: &str, username: Option<&String>, password: Option<&String>, name: Option<&'a str>| {
+            if !url.starts_with(base) {
+                return;
+            }
+            let carries_credentials =
+                parsed.as_ref().is_some_and(|parsed| url_carries_credentials(parsed, username, password));
+            let candidate = (carries_credentials, base.len(), name);
+            if best.is_none_or(|best| (candidate.0, candidate.1) > (best.0, best.1)) {
+                best = Some(candidate);
+            }
+        };
+        consider(&self.url, self.username.as_ref(), self.password.as_ref(), None);
+        for alias in self.aliases.iter().flatten() {
+            consider(&alias.url, alias.username.as_ref(), alias.password.as_ref(), Some(alias.name.as_ref()));
+        }
+        best.map(|(_, _, name)| name)
+    }
+
+    /// The alias of this input whose account `url` requests, or `None` for the root account and for
+    /// a URL that matches no account.
+    pub fn account_name_of_url<'a>(&'a self, url: &str) -> Option<&'a str> {
+        self.matched_account_by_url(url).flatten()
+    }
+
     pub fn get_matched_config_by_url<'a>(
         &'a self,
         url: &str,
     ) -> Option<(&'a str, Option<&'a String>, Option<&'a String>)> {
-        if url.starts_with(&self.url) {
-            return Some((&self.url, self.username.as_ref(), self.password.as_ref()));
-        }
-
-        if let Some(aliases) = &self.aliases {
-            for alias in aliases {
-                if url.starts_with(&alias.url) {
-                    return Some((&alias.url, alias.username.as_ref(), alias.password.as_ref()));
-                }
+        match self.matched_account_by_url(url)? {
+            None => Some((&self.url, self.username.as_ref(), self.password.as_ref())),
+            Some(name) => {
+                let alias = self.aliases.iter().flatten().find(|alias| alias.name.as_ref() == name)?;
+                Some((&alias.url, alias.username.as_ref(), alias.password.as_ref()))
             }
         }
-        None
     }
 
     fn prepare_batch(&mut self) -> Option<PathBuf> {

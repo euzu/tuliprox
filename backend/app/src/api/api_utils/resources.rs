@@ -11,8 +11,8 @@ use crate::{
     utils::{
         async_file_writer, classify_output_resource_url, classify_resource_hop, create_new_file_for_write, request,
         request::{
-            classify_resource_destination, send_with_retry_and_provider_policy_with_options_for_selection,
-            RequestFetchOptions, ResourceDestination,
+            classify_resource_destination, send_with_retry_and_provider_policy_with_options_for_route,
+            send_with_retry_and_provider_policy_with_options_for_selection, RequestFetchOptions, ResourceDestination,
         },
         trace_if_enabled, LRUResourceCache, ResourceHop,
     },
@@ -273,29 +273,47 @@ pub(super) async fn fetch_resource_with_timeout_and_selection(
         let provider_config = current_input.and_then(|i| i.get_resolve_provider(current_url.as_str()));
         let permit =
             if let Some(host) = current_url.host_str() { acquire_resource_host_permit(host).await } else { None };
-        let result = send_with_retry_and_provider_policy_with_options_for_selection(
-            &app_state.app_config,
-            &current_url,
-            provider_config.as_ref(),
-            selection,
-            // Hand redirects back instead of retrying them: the loop below follows them itself, so that
-            // every hop is classified and no client-side redirect policy decides where the request ends.
-            true,
-            true,
-            fetch_options,
-            |resolved_url| {
-                request::get_client_request(
-                    &http_client,
-                    method,
-                    current_input.map(|i| &i.headers),
-                    resolved_url,
-                    Some(&current_headers),
-                    disabled_headers.as_ref(),
-                    default_user_agent.as_deref(),
+        let send = |resolved_url: &url::Url| {
+            request::get_client_request(
+                &http_client,
+                method,
+                current_input.map(|i| &i.headers),
+                resolved_url,
+                Some(&current_headers),
+                disabled_headers.as_ref(),
+                default_user_agent.as_deref(),
+            )
+        };
+        let result = match route.as_deref() {
+            Some(route) => {
+                send_with_retry_and_provider_policy_with_options_for_route(
+                    &app_state.app_config,
+                    &current_url,
+                    provider_config.as_ref(),
+                    route,
+                    // Hand redirects back instead of retrying them: the loop below follows them itself, so that
+                    // every hop is classified and no client-side redirect policy decides where the request ends.
+                    true,
+                    true,
+                    fetch_options,
+                    send,
                 )
-            },
-        )
-        .await;
+                .await
+            }
+            None => {
+                send_with_retry_and_provider_policy_with_options_for_selection(
+                    &app_state.app_config,
+                    &current_url,
+                    provider_config.as_ref(),
+                    selection,
+                    true,
+                    true,
+                    fetch_options,
+                    send,
+                )
+                .await
+            }
+        };
         drop(permit);
         let response = match result {
             // The single-attempt path hands HTTP error statuses back as responses; treat them as a failed

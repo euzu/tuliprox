@@ -625,3 +625,150 @@ async fn account_info_without_a_route_keeps_pending_alias_writes() {
     let written = std::fs::read_to_string(&sources_path).expect("read source.yml");
     assert!(!written.contains("expired-alias"), "the expired alias is removed: {written}");
 }
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn a_route_skip_does_not_spend_the_alias_pool_budget() {
+    use crate::{
+        api::panel_api::{ensure_alias_pool_min, AccountCredentials, PanelApiOptionalFlags, PanelApiOptionalFlagsSet},
+        model::{Config, ConfigInputAlias, PanelApiConfig, SourcesConfig},
+    };
+    use shared::model::{PanelApiConfigDto, PanelApiQueryParamDto, PanelApiQueryParametersDto};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+
+    fn param(key: &str, value: &str) -> PanelApiQueryParamDto {
+        PanelApiQueryParamDto { key: Arc::from(key), value: Arc::from(value) }
+    }
+    fn alias(name: &str, exp_date: i64) -> ConfigInputAlias {
+        ConfigInputAlias {
+            id: 0,
+            name: Arc::from(name),
+            url: "http://origin.example.test".to_string(),
+            username: Some(format!("{name}-user")),
+            password: Some(format!("{name}-pass")),
+            priority: 0,
+            max_connections: 1,
+            exp_date: Some(exp_date),
+            enabled: true,
+            stalker: None,
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind panel");
+    let panel_addr = listener.local_addr().expect("panel addr");
+    let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let requests_clone = Arc::clone(&requests);
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else { break };
+            let requests = Arc::clone(&requests_clone);
+            tokio::spawn(async move {
+                let mut raw = Vec::new();
+                while !raw.windows(4).any(|window| window == b"\r\n\r\n") {
+                    let mut chunk = [0_u8; 512];
+                    match socket.read(&mut chunk).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => raw.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                if let Some(first) = String::from_utf8_lossy(&raw).lines().next() {
+                    requests.lock().expect("lock").push(first.to_string());
+                }
+                let body = r#"{"status":true,"expire":"2035-01-01 00:00:00"}"#;
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+
+    let routable = alias("alias_routable", 2_000);
+    let mut aliases: Vec<ConfigInputAlias> =
+        (0..12).map(|index| alias(&format!("alias_stale_{index}"), 1_000 + index)).collect();
+    aliases.push(routable.clone());
+    let input = ConfigInput {
+        id: 1,
+        name: Arc::from("input_pool"),
+        input_type: shared::model::InputType::Xtream,
+        url: "http://origin.example.test".to_string(),
+        username: Some("root-user".to_string()),
+        password: Some("root-pass".to_string()),
+        aliases: Some(aliases),
+        enabled: true,
+        ..ConfigInput::default()
+    };
+    // The routing snapshot knows only the routable alias, as after a reload that dropped the others.
+    let mut routed_input = input.clone();
+    routed_input.aliases = Some(vec![routable]);
+    let app_state = crate::api::model::create_test_app_state(Config::default());
+    app_state
+        .app_config
+        .sources
+        .store(Arc::new(SourcesConfig { inputs: vec![Arc::new(routed_input)], ..SourcesConfig::default() }));
+    crate::api::model::reload_http_clients(&app_state.http_clients, &app_state.app_config).expect("reload clients");
+
+    let panel_cfg = PanelApiConfig::from(&PanelApiConfigDto {
+        enabled: true,
+        url: format!("http://{panel_addr}"),
+        api_key: Some(Arc::from("panel-key")),
+        query_parameter: PanelApiQueryParametersDto {
+            client_renew: vec![
+                param("type", "m3u"),
+                param("api_key", "auto"),
+                param("username", "auto"),
+                param("password", "auto"),
+            ],
+            client_info: vec![param("api_key", "auto"), param("username", "auto"), param("password", "auto")],
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let mut accounts: Vec<AccountCredentials> = input
+        .aliases
+        .iter()
+        .flatten()
+        .map(|alias| AccountCredentials {
+            name: Arc::clone(&alias.name),
+            username: alias.username.clone().unwrap_or_default(),
+            password: alias.password.clone().unwrap_or_default(),
+            exp_date: alias.exp_date,
+        })
+        .collect();
+    let mut patches = Vec::new();
+    let mut optional = PanelApiOptionalFlagsSet::new();
+    optional.set(PanelApiOptionalFlags::ClientRenew);
+
+    let (changed, provisioned) = ensure_alias_pool_min(
+        &app_state,
+        &input,
+        &panel_cfg,
+        &mut accounts,
+        1,
+        None,
+        &mut patches,
+        None,
+        1_700_000_000,
+        optional,
+    )
+    .await;
+
+    assert_eq!(provisioned, 1, "route skips must not use up the provisioning budget");
+    assert!(changed);
+    assert_eq!(requests.lock().expect("lock").len(), 2, "renew and info were requested for the routable alias");
+    assert!(
+        patches.iter().any(|patch| matches!(
+            patch,
+            crate::api::source_yml_patch::SourcesYmlPatch::UpdatePanelAccountExpiry { account_name, .. }
+                if account_name.as_ref() == "alias_routable"
+        )),
+        "the renewed alias keeps its new expiry"
+    );
+
+    server.abort();
+}

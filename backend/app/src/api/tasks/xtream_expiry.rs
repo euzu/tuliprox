@@ -813,6 +813,7 @@ mod tests {
                 selection: ProxySelection::Named(Arc::from("dead")),
                 clients: dead_set,
                 fingerprint: Arc::from("dead"),
+                config: None,
             }),
             ..account("first")
         };
@@ -823,6 +824,7 @@ mod tests {
                 selection: ProxySelection::Default,
                 clients: Arc::new(ProxyClientSet::direct()?),
                 fingerprint: Arc::from("default"),
+                config: None,
             }),
             ..account("second")
         };

@@ -328,18 +328,10 @@ impl InputWorker {
     /// Name of the alias of `input` whose account URL `url` carries, or `None` for the root account
     /// or a URL that matches no account of the input.
     ///
-    /// The credentials have to match as well: several accounts can share one base URL, and only the
-    /// account the URL was resolved with may supply the route.
+    /// The credentials decide when accounts share a base URL: only the account the URL was
+    /// resolved with may supply the route.
     pub(super) fn account_of_url(input: &tuliprox_core::model::ConfigInput, url: &str) -> Option<Arc<str>> {
-        let (base, username, password) = input.get_matched_config_by_url(url)?;
-        input
-            .aliases
-            .iter()
-            .flatten()
-            .find(|alias| {
-                alias.url == base && alias.username.as_ref() == username && alias.password.as_ref() == password
-            })
-            .map(|alias| Arc::clone(&alias.name))
+        input.account_name_of_url(url).map(Arc::from)
     }
 
     pub(super) fn task_needs_provider_connection(task: &UpdateTask, input_type: InputType) -> bool {

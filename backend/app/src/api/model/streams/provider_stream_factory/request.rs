@@ -10,12 +10,13 @@ use super::{
 use crate::{
     api::model::{ProviderContentRepresentationMode, ProviderStreamFactoryResponse},
     iptv::stalker::client::validate_public_playable_url,
-    model::AppConfig,
+    model::{AppConfig, ConfigProvider},
     utils::{
         content_coding::{apply_outbound_content_coding_policy, OutboundContentCodingPolicy},
         debug_if_enabled,
         request::{
             is_safe_cross_origin_redirect_header, preview_request_diagnostics_for_logging,
+            send_with_retry_and_provider_policy_with_options_for_route,
             send_with_retry_and_provider_policy_with_options_for_selection, RequestFetchOptions,
         },
     },
@@ -177,11 +178,11 @@ pub(super) async fn send_with_manual_redirects(
                 .await
                 .map_err(|err| io::Error::new(io::ErrorKind::PermissionDenied, err))?;
         }
-        let result = send_with_retry_and_provider_policy_with_options_for_selection(
+        let result = send_with_stream_route(
             app_config,
             &current_url,
             provider.as_ref(),
-            stream_options.proxy_selection(),
+            stream_options,
             true,
             stream_options.should_retry_provider_request(),
             RequestFetchOptions::default().with_http_error_responses(
@@ -227,6 +228,49 @@ pub(super) async fn send_with_manual_redirects(
             continue;
         }
         return Ok(response);
+    }
+}
+
+/// Sends through the route the stream was planned with; a stream planned without one is sent
+/// through the route its selection resolves now.
+#[allow(clippy::too_many_arguments)]
+async fn send_with_stream_route(
+    app_config: &Arc<AppConfig>,
+    url: &Url,
+    provider: Option<&Arc<ConfigProvider>>,
+    stream_options: &ProviderStreamFactoryOptions,
+    allow_redirects: bool,
+    retry_enabled: bool,
+    options: RequestFetchOptions,
+    send: impl FnMut(&Url) -> reqwest::RequestBuilder,
+) -> Result<reqwest::Response, std::io::Error> {
+    match stream_options.proxy_route() {
+        Some(route) => {
+            send_with_retry_and_provider_policy_with_options_for_route(
+                app_config,
+                url,
+                provider,
+                route,
+                allow_redirects,
+                retry_enabled,
+                options,
+                send,
+            )
+            .await
+        }
+        None => {
+            send_with_retry_and_provider_policy_with_options_for_selection(
+                app_config,
+                url,
+                provider,
+                stream_options.proxy_selection(),
+                allow_redirects,
+                retry_enabled,
+                options,
+                send,
+            )
+            .await
+        }
     }
 }
 
@@ -277,11 +321,11 @@ async fn provider_stream_request(
         let provider = stream_options.get_provider().cloned();
         let effective_client = selected_clients.as_ref().map_or(request_client, |clients| &clients.default);
 
-        send_with_retry_and_provider_policy_with_options_for_selection(
+        send_with_stream_route(
             &ctx.app_config,
             url,
             provider.as_ref(),
-            selection,
+            stream_options,
             false,
             stream_options.should_retry_provider_request(),
             RequestFetchOptions::default().with_http_error_responses(

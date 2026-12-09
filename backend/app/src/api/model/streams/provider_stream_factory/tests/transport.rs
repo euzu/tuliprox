@@ -259,6 +259,7 @@ fn a_planned_global_route_keeps_its_client_set() -> Result<(), Box<dyn std::erro
         selection: crate::model::ProxySelection::Default,
         clients: Arc::new(crate::model::ProxyClientSet::direct()?),
         fingerprint: Arc::from("default"),
+        config: None,
     };
     let input = crate::model::ConfigInput::from(&shared::model::ConfigInputDto {
         name: Arc::from("input_a"),

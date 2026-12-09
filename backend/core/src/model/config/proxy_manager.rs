@@ -179,6 +179,9 @@ pub struct ProxyRoute {
     /// Non-reversible identity of the proxy definition (url and credentials). It changes when the
     /// definition does, so a cache keyed by it never pairs a client with another definition.
     pub fingerprint: Arc<str>,
+    /// The configuration the route's clients were built from. A request that needs a client of its
+    /// own (an HTTPS attempt with DNS overrides) rebuilds it from here, never from a later reload.
+    pub config: Option<Arc<Config>>,
 }
 
 impl ProxyRoute {
@@ -309,7 +312,7 @@ impl ProxySnapshot {
             },
             Arc::clone,
         );
-        Ok(ProxyRoute { selection, clients, fingerprint })
+        Ok(ProxyRoute { selection, clients, fingerprint, config: self.config.clone() })
     }
 
     /// Route for one account of `input`. An input that is not part of this snapshot is refused

@@ -60,7 +60,11 @@ async fn load_xmltv_epg_source_channels(
     }
 
     // The route is read from one snapshot, so the client belongs to the route that was resolved.
-    let route = app_state.http_clients.proxy_manager.snapshot().route_for_url(input, raw_epg_url)?;
+    let route = app_state.http_clients.proxy_manager.snapshot().route_for_account_url(
+        input,
+        input.account_name_of_url(raw_epg_url),
+        raw_epg_url,
+    )?;
     parse_xmltv_for_web_ui_from_url(&app_state.app_config, route.client(), resolved_url).await
 }
 
@@ -104,7 +108,11 @@ async fn load_ics_epg_source_channels(
         }
     }
 
-    let route = app_state.http_clients.proxy_manager.snapshot().route_for_url(input, &epg_source.url)?;
+    let route = app_state.http_clients.proxy_manager.snapshot().route_for_account_url(
+        input,
+        input.account_name_of_url(&epg_source.url),
+        &epg_source.url,
+    )?;
     request::get_input_epg_content_as_file(
         &app_state.app_config,
         route.client(),

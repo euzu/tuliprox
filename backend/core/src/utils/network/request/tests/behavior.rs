@@ -4,10 +4,11 @@ use super::{
     next_provider_url_index, preview_request_diagnostics_for_logging, preview_request_target_for_logging,
     request_header_value, resolve_attempt_target, response_with_body, same_origin,
     send_input_with_retry_and_provider_policy_with_manual_redirects_and_options_result, send_with_retry_and_provider,
-    should_try_next_ip_on_connect_error, start_plain_http_server_with_body, start_plain_http_server_with_response,
-    start_recording_http_server, test_input_source, test_retry_config, text_response_error_log_label,
-    InputEpgFileRequest, PublicIpResolver, RequestFetchOptions, ResourceDestination, ResourceDestinationResolver,
-    TextContentBodyOptions, TextContentFetchOptions,
+    send_with_retry_and_provider_policy_with_options_for_route, should_try_next_ip_on_connect_error,
+    start_plain_http_server_with_body, start_plain_http_server_with_response, start_recording_http_server,
+    test_input_source, test_retry_config, text_response_error_log_label, InputEpgFileRequest, PublicIpResolver,
+    RequestFetchOptions, ResourceDestination, ResourceDestinationResolver, TextContentBodyOptions,
+    TextContentFetchOptions,
 };
 use crate::{
     model::{Config, ConfigInput, ConfigProvider, ResourceRetryConfig, ReverseProxyConfig},
@@ -1016,4 +1017,76 @@ async fn test_on_connect_error_try_next_ip_before_provider_rotation() {
     assert_eq!(accepted.load(Ordering::SeqCst), 1, "server should be reached exactly once");
 
     server_handle.abort();
+}
+
+#[tokio::test]
+async fn an_https_dns_attempt_keeps_the_pinned_proxys_configuration() {
+    use crate::model::{Config, ProxyClientSet, ProxyConfig, ProxyRoute, ProxySelection};
+
+    async fn spawn_connect_proxy() -> std::io::Result<(SocketAddr, Arc<AtomicUsize>, tokio::task::JoinHandle<()>)> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let connects = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&connects);
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else { continue };
+                let counter = Arc::clone(&counter);
+                tokio::spawn(async move {
+                    let mut raw = Vec::new();
+                    while !raw.windows(4).any(|window| window == b"\r\n\r\n") {
+                        let mut chunk = [0_u8; 512];
+                        match socket.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => raw.extend_from_slice(&chunk[..n]),
+                        }
+                    }
+                    if String::from_utf8_lossy(&raw).starts_with("CONNECT ") {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                    }
+                    let _ = socket
+                        .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+        Ok((addr, connects, handle))
+    }
+
+    let (pinned_addr, pinned_connects, pinned_task) = spawn_connect_proxy().await.expect("pinned proxy");
+    let (live_addr, live_connects, live_task) = spawn_connect_proxy().await.expect("live proxy");
+    let pinned_config = Config {
+        proxy: Some(ProxyConfig { url: format!("http://{pinned_addr}"), username: None, password: None }),
+        ..Config::default()
+    };
+    let live_app_config = make_test_app_config(Config {
+        proxy: Some(ProxyConfig { url: format!("http://{live_addr}"), username: None, password: None }),
+        ..Config::default()
+    });
+    let route = ProxyRoute {
+        selection: ProxySelection::Default,
+        clients: Arc::new(ProxyClientSet::direct().expect("clients")),
+        fingerprint: Arc::from("pinned"),
+        config: Some(Arc::new(pinned_config)),
+    };
+    let url = Url::parse("https://example.com/live/stream.ts").expect("url");
+    let provider = make_provider_with_dns(true, OnConnectErrorPolicy::TryNextIp, vec!["127.0.0.1"]);
+    let client = make_epg_test_client();
+    let _ = send_with_retry_and_provider_policy_with_options_for_route(
+        &live_app_config,
+        &url,
+        Some(&provider),
+        &route,
+        false,
+        false,
+        RequestFetchOptions::default(),
+        |resolved| client.get(resolved.clone()),
+    )
+    .await;
+
+    assert_eq!(pinned_connects.load(Ordering::SeqCst), 1, "the DNS attempt must connect through the pinned proxy");
+    assert_eq!(live_connects.load(Ordering::SeqCst), 0, "a reloaded proxy must not serve the planned attempt");
+    pinned_task.abort();
+    live_task.abort();
 }

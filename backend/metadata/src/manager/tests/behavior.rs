@@ -947,9 +947,10 @@ fn probe_url_route_follows_the_account_the_url_carries() {
         InputWorker::account_of_url(&shared, "http://provider.net/movie/sub_1/pw1/1.ts").is_none(),
         "a root URL keeps the root credentials"
     );
-    assert!(
-        InputWorker::account_of_url(&shared, "http://provider.net/movie/sub_2/pw2/1.ts").is_none(),
-        "a URL that cannot be told apart from the root one stays on the root route"
+    assert_eq!(
+        InputWorker::account_of_url(&shared, "http://provider.net/movie/sub_2/pw2/1.ts").as_deref(),
+        Some("alias_shared"),
+        "a shared base keeps the account whose credentials the URL carries"
     );
 }
 
