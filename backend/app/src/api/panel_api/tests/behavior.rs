@@ -203,7 +203,7 @@ fn panel_api_probe_targets_preserve_provider_failover_context() {
         ..ConfigInput::default()
     };
 
-    let targets = build_panel_api_probe_targets(&input, None, None, "probe-user", "probe-pass");
+    let targets = build_panel_api_probe_targets(&input, None, None, "probe-user", "probe-pass").expect("targets");
 
     assert_eq!(targets.len(), 4);
     let PanelApiProbeTarget::PlayerApi { action, input_source } = &targets[0];
@@ -223,7 +223,7 @@ fn panel_api_probe_targets_keep_plain_http_without_provider_context() {
         ..ConfigInput::default()
     };
 
-    let targets = build_panel_api_probe_targets(&input, None, None, "probe-user", "probe-pass");
+    let targets = build_panel_api_probe_targets(&input, None, None, "probe-user", "probe-pass").expect("targets");
 
     assert_eq!(targets.len(), 4);
     let PanelApiProbeTarget::PlayerApi { action, input_source } = &targets[0];
@@ -409,10 +409,10 @@ async fn wait_for_panel_api_account_ready_routes_via_alias_proxy() {
 #[test]
 fn account_info_uses_the_route_of_the_first_credentialed_account() {
     use crate::{
-        api::panel_api::{collect_accounts, sync::account_info_selection},
+        api::panel_api::{collect_accounts, sync::account_info_route},
         model::{
-            Config, ConfigInputAlias, NamedProxyConfig, ProxyAssignments, ProxyConfig, ProxyManager, ProxySelection,
-            SourcesConfig,
+            Config, ConfigInputAlias, NamedProxyConfig, ProxyAssignments, ProxyClientSet, ProxyConfig, ProxySelection,
+            ProxySnapshot, SourcesConfig,
         },
     };
 
@@ -446,11 +446,17 @@ fn account_info_uses_the_route_of_the_first_credentialed_account() {
     let assignments =
         ProxyAssignments::from_config(&Config { proxies: vec![vpn], ..Config::default() }, &sources, true)
             .expect("assignments");
-    let proxies = ProxyManager::default();
-    proxies.store_assignments(&assignments);
+    let mut clients = std::collections::HashMap::new();
+    for selection in [ProxySelection::Default, ProxySelection::Direct, ProxySelection::Named(Arc::from("vpn"))] {
+        clients.insert(selection, Arc::new(ProxyClientSet::direct().expect("client set")));
+    }
+    let snapshot = ProxySnapshot::new(assignments, clients);
 
     let accounts = collect_accounts(&input);
     assert_eq!(accounts.first().map(|account| account.name.as_ref()), Some("alias_a"));
-    assert_eq!(account_info_selection(&proxies, &input, &accounts), ProxySelection::Named(Arc::from("vpn")));
-    assert_eq!(account_info_selection(&proxies, &input, &[]), ProxySelection::Default);
+    assert_eq!(
+        account_info_route(&snapshot, &input, &accounts).expect("route").selection,
+        ProxySelection::Named(Arc::from("vpn"))
+    );
+    assert_eq!(account_info_route(&snapshot, &input, &[]).expect("route").selection, ProxySelection::Default);
 }

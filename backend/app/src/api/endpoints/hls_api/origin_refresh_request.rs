@@ -1,4 +1,4 @@
-use super::{origin_account_runtime::clients_for_proxy_selection, AppState, HlsOriginIoContext, HlsSessionHandle};
+use super::{origin_account_runtime::clients_for_selection, AppState, HlsOriginIoContext, HlsSessionHandle};
 use axum::http::HeaderMap;
 use shared::error::TuliproxError;
 use std::sync::Arc;
@@ -23,7 +23,7 @@ pub(super) fn try_hls_origin_refresh_request(
     prepared: HlsPreparedOriginAccount,
     options: HlsOriginRefreshOptions,
 ) -> Result<OriginRefreshRequest, TuliproxError> {
-    let resolved_clients = clients_for_proxy_selection(app_state, prepared.entry.proxy_selection())?;
+    let resolved_clients = clients_for_selection(app_state, prepared.entry.proxy_selection())?;
     let mut origin_io = options.origin_io;
     let origin_provider_session_headers = prepared.snapshot.provider_session_headers.clone();
     origin_io.prepared_account = Some(prepared.snapshot);

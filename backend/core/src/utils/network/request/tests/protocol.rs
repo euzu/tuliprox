@@ -615,7 +615,7 @@ async fn manual_redirect_provider_failover_restarts_from_provider_entry() {
         password: None,
         method: InputFetchMethod::GET,
         headers: HashMap::default(),
-        proxy_selection: crate::model::ProxySelection::Default,
+        route: crate::model::InputRoute::default(),
     };
     let entry_url = Url::parse(input.url.as_str()).expect("provider URL should parse");
 

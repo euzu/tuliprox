@@ -6,8 +6,8 @@ use super::{
 use crate::{
     api::model::{build_http_clients, reload_http_clients, ConnectionKind, UserSession},
     model::{
-        Config, ConfigInput, ConfigInputAlias, ConfigProvider, NamedProxyConfig, ProxyConfig, ProxySelection,
-        ProxyUserCredentials, SourcesConfig,
+        Config, ConfigInput, ConfigInputAlias, ConfigProvider, HttpClients, NamedProxyConfig, ProxyClientSet,
+        ProxyConfig, ProxySelection, ProxyUserCredentials, SourcesConfig,
     },
 };
 use axum::{http::HeaderMap, response::IntoResponse};
@@ -184,10 +184,16 @@ fn state_with(config: Config, sources: SourcesConfig) -> Arc<crate::api::model::
     app_state
 }
 
+/// Client set of `selection`, read from the snapshot the clients belong to.
+fn clients_for(
+    http_clients: &HttpClients,
+    selection: &ProxySelection,
+) -> Result<Arc<ProxyClientSet>, shared::error::TuliproxError> {
+    http_clients.proxy_manager.snapshot().route(selection.clone()).map(|route| route.clients)
+}
+
 async fn get_text(app_state: &crate::api::model::AppState, url: &str, selection: &ProxySelection) -> bool {
-    app_state
-        .http_clients
-        .for_selection(selection)
+    clients_for(&app_state.http_clients, selection)
         .expect("selected client set")
         .default
         .get(url)
@@ -213,8 +219,7 @@ async fn client_sets_and_reload_follow_the_configured_proxies() {
     let http_clients = build_http_clients(&app_config).expect("build_http_clients");
     let url = format!("http://{origin_addr}/probe");
 
-    assert!(http_clients
-        .for_selection(&ProxySelection::Default)
+    assert!(clients_for(&http_clients, &ProxySelection::Default)
         .expect("default set")
         .default
         .get(&url)
@@ -224,8 +229,7 @@ async fn client_sets_and_reload_follow_the_configured_proxies() {
     assert_eq!(global_reqs.lock().expect("lock").len(), 1);
     assert!(origin_reqs.lock().expect("lock").is_empty());
 
-    assert!(http_clients
-        .for_selection(&ProxySelection::Direct)
+    assert!(clients_for(&http_clients, &ProxySelection::Direct)
         .expect("direct set")
         .default
         .get(&url)
@@ -235,8 +239,7 @@ async fn client_sets_and_reload_follow_the_configured_proxies() {
     assert_eq!(origin_reqs.lock().expect("lock").len(), 1);
     assert_eq!(global_reqs.lock().expect("lock").len(), 1);
 
-    assert!(http_clients
-        .for_selection(&ProxySelection::Named(Arc::from("proxy_a")))
+    assert!(clients_for(&http_clients, &ProxySelection::Named(Arc::from("proxy_a")))
         .expect("named set")
         .default
         .get(&url)
@@ -246,8 +249,7 @@ async fn client_sets_and_reload_follow_the_configured_proxies() {
     assert_eq!(named_reqs.lock().expect("lock").len(), 1);
     assert_eq!(origin_reqs.lock().expect("lock").len(), 1);
 
-    let err = http_clients
-        .for_selection(&ProxySelection::Named(Arc::from("missing")))
+    let err = clients_for(&http_clients, &ProxySelection::Named(Arc::from("missing")))
         .expect_err("unknown proxy name must error");
     assert!(err.to_string().contains("missing"), "{err}");
 
@@ -258,9 +260,8 @@ async fn client_sets_and_reload_follow_the_configured_proxies() {
     )));
     reload_http_clients(&http_clients, &app_config).expect("reload_http_clients");
 
-    assert!(http_clients.for_selection(&ProxySelection::Named(Arc::from("proxy_a"))).is_err());
-    assert!(http_clients
-        .for_selection(&ProxySelection::Named(Arc::from("proxy_b")))
+    assert!(clients_for(&http_clients, &ProxySelection::Named(Arc::from("proxy_a"))).is_err());
+    assert!(clients_for(&http_clients, &ProxySelection::Named(Arc::from("proxy_b")))
         .expect("reloaded proxy_b set")
         .default
         .get(&url)
@@ -461,16 +462,16 @@ async fn the_serving_alias_decides_the_route() {
     );
     let url = format!("http://{origin_addr}/probe");
 
-    let via_a = app_state.proxy_selection_for_account(&input, Some("alias_a"));
-    assert_eq!(via_a, ProxySelection::Named(Arc::from("proxy_x")));
-    assert!(get_text(&app_state, &url, &via_a).await);
+    let via_a = app_state.route_for_account(&input, Some("alias_a")).expect("alias_a route");
+    assert_eq!(via_a.selection, ProxySelection::Named(Arc::from("proxy_x")));
+    assert!(get_text(&app_state, &url, &via_a.selection).await);
     assert_eq!(left_reqs.lock().expect("lock").len(), 1);
     assert!(right_reqs.lock().expect("lock").is_empty());
 
     // Alias A is exhausted, so alias B serves the next request.
-    let via_b = app_state.proxy_selection_for_account(&input, Some("alias_b"));
-    assert_eq!(via_b, ProxySelection::Named(Arc::from("proxy_y")));
-    assert!(get_text(&app_state, &url, &via_b).await);
+    let via_b = app_state.route_for_account(&input, Some("alias_b")).expect("alias_b route");
+    assert_eq!(via_b.selection, ProxySelection::Named(Arc::from("proxy_y")));
+    assert!(get_text(&app_state, &url, &via_b.selection).await);
     assert_eq!(right_reqs.lock().expect("lock").len(), 1);
     assert_eq!(left_reqs.lock().expect("lock").len(), 1);
     assert!(origin_reqs.lock().expect("lock").is_empty());
@@ -569,9 +570,9 @@ async fn reloading_the_assignments_changes_the_route_of_the_next_request() {
 
     let url = format!("http://{origin_addr}/probe");
 
-    let first = app_state.proxy_selection_for(&input);
-    assert_eq!(first, ProxySelection::Named(Arc::from("proxy_x")));
-    assert!(get_text(&app_state, &url, &first).await);
+    let first = app_state.route_for_account(&input, None).expect("route");
+    assert_eq!(first.selection, ProxySelection::Named(Arc::from("proxy_x")));
+    assert!(get_text(&app_state, &url, &first.selection).await);
     assert_eq!(left_reqs.lock().expect("lock").len(), 1);
 
     std::fs::write(&config_yml, render_config("proxy_y", right_addr)).expect("write reloaded config.yml");
@@ -580,9 +581,9 @@ async fn reloading_the_assignments_changes_the_route_of_the_next_request() {
         .await
         .expect("reload config through ConfigFile");
 
-    let second = app_state.proxy_selection_for(&input);
-    assert_eq!(second, ProxySelection::Named(Arc::from("proxy_y")));
-    assert!(get_text(&app_state, &url, &second).await);
+    let second = app_state.route_for_account(&input, None).expect("route");
+    assert_eq!(second.selection, ProxySelection::Named(Arc::from("proxy_y")));
+    assert!(get_text(&app_state, &url, &second.selection).await);
     assert_eq!(right_reqs.lock().expect("lock").len(), 1);
     assert_eq!(left_reqs.lock().expect("lock").len(), 1);
     assert!(global_reqs.lock().expect("lock").is_empty());
@@ -641,21 +642,21 @@ async fn precedence_matrix_routes_alias_input_provider_and_default() {
         state_with(config_with_proxies(global_addr, vec![p_alias, p_input, p_provider], String::new()), sources);
     let url = format!("http://{origin_addr}/probe");
 
-    let sel_alias = app_state.proxy_selection_for_account(&input_a, Some("alias_a"));
-    assert_eq!(sel_alias, ProxySelection::Named(Arc::from("p_alias")));
-    assert!(get_text(&app_state, &url, &sel_alias).await);
+    let sel_alias = app_state.route_for_account(&input_a, Some("alias_a")).expect("alias route");
+    assert_eq!(sel_alias.selection, ProxySelection::Named(Arc::from("p_alias")));
+    assert!(get_text(&app_state, &url, &sel_alias.selection).await);
 
-    let sel_input = app_state.proxy_selection_for_account(&input_a, None);
-    assert_eq!(sel_input, ProxySelection::Named(Arc::from("p_input")));
-    assert!(get_text(&app_state, &url, &sel_input).await);
+    let sel_input = app_state.route_for_account(&input_a, None).expect("input route");
+    assert_eq!(sel_input.selection, ProxySelection::Named(Arc::from("p_input")));
+    assert!(get_text(&app_state, &url, &sel_input.selection).await);
 
-    let sel_provider = app_state.proxy_selection_for_account(&input_prov, None);
-    assert_eq!(sel_provider, ProxySelection::Named(Arc::from("p_provider")));
-    assert!(get_text(&app_state, &url, &sel_provider).await);
+    let sel_provider = app_state.route_for_account(&input_prov, None).expect("provider route");
+    assert_eq!(sel_provider.selection, ProxySelection::Named(Arc::from("p_provider")));
+    assert!(get_text(&app_state, &url, &sel_provider.selection).await);
 
-    let sel_default = app_state.proxy_selection_for_account(&input_default, None);
-    assert_eq!(sel_default, ProxySelection::Default);
-    assert!(get_text(&app_state, &url, &sel_default).await);
+    let sel_default = app_state.route_for_account(&input_default, None).expect("default route");
+    assert_eq!(sel_default.selection, ProxySelection::Default);
+    assert!(get_text(&app_state, &url, &sel_default.selection).await);
 
     assert_eq!(alias_reqs.lock().expect("lock").len(), 1);
     assert_eq!(input_reqs.lock().expect("lock").len(), 1);

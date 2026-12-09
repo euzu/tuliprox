@@ -26,7 +26,9 @@ struct Account {
     password: String,
     exp_date: Option<i64>,
     panel: Arc<str>,
-    proxy_selection: crate::model::ProxySelection,
+    /// Route of the account, taken from one snapshot when the account was collected. `None` when
+    /// the input or account is no longer part of that snapshot.
+    proxy_route: Option<crate::model::ProxyRoute>,
 }
 
 impl Account {
@@ -133,13 +135,11 @@ async fn fetch_due_accounts(
         {
             continue;
         }
-        // Select the route first: without a client set nothing is sent, so no attempt is recorded.
-        let selected_clients = match app_state.http_clients.for_selection(&account.proxy_selection) {
-            Ok(clients) => clients,
-            Err(err) => {
-                debug!("Skipping Xtream expiry request, its route is unavailable: {err}");
-                continue;
-            }
+        // The route was read with the account: without a client set nothing is sent, so no attempt
+        // is recorded.
+        let Some(route) = account.proxy_route.as_ref() else {
+            debug!("Skipping Xtream expiry request, its route is unavailable");
+            continue;
         };
         let previous_account_attempt = state.last_attempt.insert(key.clone(), request_at);
         let previous_panel_attempt = state.panel_last_attempt.insert(panel.clone(), request_at);
@@ -155,7 +155,7 @@ async fn fetch_due_accounts(
         *state_dirty = false;
         let previous_panel_next = panel_next.insert(panel.clone(), tokio::time::Instant::now() + PANEL_INTERVAL);
         app_state.active_provider.clear_account_probe(&account.name);
-        let (urgent, result_changed) = match fetch_expiry_date(app_state, account, &url, &selected_clients).await {
+        let (urgent, result_changed) = match fetch_expiry_date(app_state, account, &url, route).await {
             Ok(exp_date) => {
                 let pending_was_empty = state.pending_expiry.is_empty();
                 state.pending_expiry.insert(key, exp_date);
@@ -285,6 +285,7 @@ fn retain_queryable(app_state: &AppState, accounts: &mut Vec<Account>) {
 }
 
 fn collect_accounts(app_state: &AppState) -> Vec<Account> {
+    let snapshot = app_state.proxy_snapshot();
     let sources = app_state.app_config.sources.load();
     sources
         .inputs
@@ -292,7 +293,9 @@ fn collect_accounts(app_state: &AppState) -> Vec<Account> {
         .filter(|input| input.enabled && input.input_type.is_xtream())
         .flat_map(|input| {
             let panel = Arc::<str>::from(panel_identity(&input.url, &input.name));
+            let alias_snapshot = Arc::clone(&snapshot);
             let root = input.username.as_ref().zip(input.password.as_ref()).and_then(|(username, password)| {
+                let route = snapshot.route_for_account(input, None).ok()?;
                 input.resolve_url(&input.url).ok().map(|url| Account {
                     input_name: Arc::clone(&input.name),
                     name: Arc::clone(&input.name),
@@ -303,12 +306,13 @@ fn collect_accounts(app_state: &AppState) -> Vec<Account> {
                     password: password.clone(),
                     exp_date: input.exp_date,
                     panel: Arc::clone(&panel),
-                    proxy_selection: app_state.proxy_selection_for_account(input, None),
+                    proxy_route: Some(route),
                 })
             });
             root.into_iter().chain(input.aliases.iter().flatten().filter(|alias| alias.enabled).filter_map(
                 move |alias| {
                     alias.username.as_ref().zip(alias.password.as_ref()).and_then(|(username, password)| {
+                        let route = alias_snapshot.route_for_account(input, Some(&alias.name)).ok()?;
                         input.resolve_url(&alias.url).ok().map(|url| Account {
                             input_name: Arc::clone(&input.name),
                             name: Arc::clone(&alias.name),
@@ -319,7 +323,7 @@ fn collect_accounts(app_state: &AppState) -> Vec<Account> {
                             password: password.clone(),
                             exp_date: alias.exp_date,
                             panel: Arc::clone(&panel),
-                            proxy_selection: app_state.proxy_selection_for_account(input, Some(&alias.name)),
+                            proxy_route: Some(route),
                         })
                     })
                 },
@@ -388,9 +392,10 @@ async fn fetch_expiry_date(
     app_state: &AppState,
     account: &Account,
     url: &str,
-    clients: &crate::model::ProxyClientSet,
+    route: &crate::model::ProxyRoute,
 ) -> Result<i64, FetchError> {
-    let response = clients
+    let response = route
+        .clients
         .default
         .get(url)
         .headers(request::get_request_headers(Some(&account.headers), None, None, None))
@@ -398,7 +403,7 @@ async fn fetch_expiry_date(
         .await
         .map_err(|err| {
             debug!("Xtream expiry request failed: {err}");
-            classify_send_error(&account.proxy_selection, &err)
+            classify_send_error(&route.selection, &err)
         })?;
     if let Err(err) = classify_response_status(response.status()) {
         debug!("Xtream expiry request returned {}", response.status());
@@ -557,7 +562,7 @@ mod tests {
             password: password.to_string(),
             exp_date: None,
             panel: Arc::from("http://panel.example"),
-            proxy_selection: crate::model::ProxySelection::Default,
+            proxy_route: None,
         }
     }
 
@@ -753,8 +758,7 @@ mod tests {
     async fn an_account_without_a_route_is_skipped_without_throttles() -> Result<(), Box<dyn std::error::Error>> {
         let (dir, app, _path) = super::super::provider_account_state::tests::fixture(false).await?;
         use_storage_dir(&app, dir.path());
-        let account =
-            Account { proxy_selection: crate::model::ProxySelection::Named(Arc::from("removed")), ..account("pass") };
+        let account = Account { proxy_route: None, ..account("pass") };
         let mut state = ExpiryState::default();
 
         let panel_next = fetch_due(&app, std::slice::from_ref(&account), &mut state).await;
@@ -781,8 +785,9 @@ mod tests {
             public_no_redirect: dead_client.clone(),
             resource_public_no_redirect: dead_client,
         };
+        let dead_set = Arc::new(dead_set);
         let mut sets = HashMap::new();
-        sets.insert(ProxySelection::Named(Arc::from("dead")), Arc::new(dead_set));
+        sets.insert(ProxySelection::Named(Arc::from("dead")), Arc::clone(&dead_set));
         app.http_clients.proxy_manager.store(ProxySnapshot::new(ProxyAssignments::default(), sets));
 
         let panel = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -803,12 +808,22 @@ mod tests {
             }
         });
 
-        let behind_dead_proxy =
-            Account { proxy_selection: ProxySelection::Named(Arc::from("dead")), ..account("first") };
+        let behind_dead_proxy = Account {
+            proxy_route: Some(crate::model::ProxyRoute {
+                selection: ProxySelection::Named(Arc::from("dead")),
+                clients: dead_set,
+                fingerprint: Arc::from("dead"),
+            }),
+            ..account("first")
+        };
         let healthy = Account {
             name: Arc::from("alias_b"),
             url: format!("http://{panel_addr}"),
-            proxy_selection: ProxySelection::Default,
+            proxy_route: Some(crate::model::ProxyRoute {
+                selection: ProxySelection::Default,
+                clients: Arc::new(ProxyClientSet::direct()?),
+                fingerprint: Arc::from("default"),
+            }),
             ..account("second")
         };
         let mut state = ExpiryState::default();

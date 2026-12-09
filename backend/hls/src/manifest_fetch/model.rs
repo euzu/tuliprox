@@ -16,7 +16,8 @@ use std::{
     },
 };
 use tuliprox_core::model::{
-    AppConfig, ConfigProvider, HlsManifestRecoveryBurstConfig, InputSource, ProviderConfig, ProxySelection,
+    AppConfig, ConfigProvider, HlsManifestRecoveryBurstConfig, InputRoute as InputSourceRoute, InputSource,
+    ProviderConfig, ProxySelection,
 };
 use url::Url;
 
@@ -189,7 +190,7 @@ impl LiveHlsOriginEntry {
             password: user_info.map(|info| info.password),
             method: InputFetchMethod::GET,
             headers: HashMap::new(),
-            proxy_selection: self.proxy_selection.clone(),
+            route: InputSourceRoute::Selection(self.proxy_selection.clone()),
         }
     }
 }

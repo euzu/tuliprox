@@ -190,7 +190,13 @@ pub(super) async fn try_renew_expired_account(
         candidates.retain(|acct| acct.name != input.name);
     }
     for acct in &mut candidates {
-        let acct_selection = app_state.proxy_selection_for_account(input, Some(acct.name.as_ref()));
+        let Some(acct_selection) = app_state.route_for_account(input, Some(acct.name.as_ref())).ok() else {
+            warn!(
+                "panel_api account {} has no proxy route; it is not provisioned",
+                sanitize_sensitive_info(&acct.name)
+            );
+            continue;
+        };
         if treat_missing_exp_date_as_expired && acct.exp_date.is_none() {
             acct.exp_date = panel_client_info(
                 app_state,
@@ -214,7 +220,10 @@ pub(super) async fn try_renew_expired_account(
         if !expired {
             continue;
         }
-        let acct_selection = app_state.proxy_selection_for_account(input, Some(acct.name.as_ref()));
+        let Some(acct_selection) = app_state.route_for_account(input, Some(acct.name.as_ref())).ok() else {
+            warn!("panel_api account {} has no proxy route; it is not renewed", sanitize_sensitive_info(&acct.name));
+            continue;
+        };
         match panel_client_renew(app_state, panel_cfg, &acct_selection, acct.username.as_str(), acct.password.as_str())
             .await
         {
@@ -336,6 +345,13 @@ pub(super) async fn try_refresh_root_account_on_exhausted(
         return None;
     }
 
+    let Some(input_route) = app_state.route_for_account(input, None).ok() else {
+        warn!(
+            "panel_api provisioning skipped for {}: the input has no proxy route in the current configuration",
+            sanitize_sensitive_info(&input.name)
+        );
+        return None;
+    };
     let now = get_current_timestamp();
     let offset_secs = panel_cfg
         .provisioning
@@ -356,14 +372,8 @@ pub(super) async fn try_refresh_root_account_on_exhausted(
 
     let (outcome, active_username, active_password, credentials_changed) =
         if renew_enabled && !old_username.is_empty() && !old_password.is_empty() {
-            match panel_client_renew(
-                app_state,
-                panel_cfg,
-                &app_state.proxy_selection_for(input),
-                old_username.as_str(),
-                old_password.as_str(),
-            )
-            .await
+            match panel_client_renew(app_state, panel_cfg, &input_route, old_username.as_str(), old_password.as_str())
+                .await
             {
                 Ok(()) => (PanelApiProvisionOutcome::Renewed, old_username.clone(), old_password.clone(), false),
                 Err(err) => {
@@ -375,7 +385,7 @@ pub(super) async fn try_refresh_root_account_on_exhausted(
                     if !new_enabled {
                         return None;
                     }
-                    match panel_client_new(app_state, panel_cfg, &app_state.proxy_selection_for(input)).await {
+                    match panel_client_new(app_state, panel_cfg, &input_route).await {
                         Ok((username, password, _base_url_from_resp)) => {
                             (PanelApiProvisionOutcome::Created, username, password, true)
                         }
@@ -391,7 +401,7 @@ pub(super) async fn try_refresh_root_account_on_exhausted(
                 }
             }
         } else if new_enabled {
-            match panel_client_new(app_state, panel_cfg, &app_state.proxy_selection_for(input)).await {
+            match panel_client_new(app_state, panel_cfg, &input_route).await {
                 Ok((username, password, _base_url_from_resp)) => {
                     (PanelApiProvisionOutcome::Created, username, password, true)
                 }
@@ -412,7 +422,7 @@ pub(super) async fn try_refresh_root_account_on_exhausted(
         if let Err(err) = panel_client_adult_content(
             app_state,
             panel_cfg,
-            &app_state.proxy_selection_for(input),
+            &input_route,
             Some((active_username.as_str(), active_password.as_str())),
         )
         .await
@@ -442,17 +452,11 @@ pub(super) async fn try_refresh_root_account_on_exhausted(
         return None;
     }
 
-    let refreshed_exp_date = panel_client_info(
-        app_state,
-        panel_cfg,
-        &app_state.proxy_selection_for(input),
-        active_username.as_str(),
-        active_password.as_str(),
-        None,
-    )
-    .await
-    .ok()
-    .flatten();
+    let refreshed_exp_date =
+        panel_client_info(app_state, panel_cfg, &input_route, active_username.as_str(), active_password.as_str(), None)
+            .await
+            .ok()
+            .flatten();
     let exp_date = if credentials_changed { refreshed_exp_date } else { refreshed_exp_date.or(input.exp_date) };
 
     if is_batch {
@@ -539,8 +543,15 @@ pub(super) async fn try_create_new_account(
     if !optional.contains(PanelApiOptionalFlags::ClientNew) {
         return None;
     }
+    let Some(input_route) = app_state.route_for_account(input, None).ok() else {
+        warn!(
+            "panel_api account creation skipped for {}: the input has no proxy route in the current configuration",
+            sanitize_sensitive_info(&input.name)
+        );
+        return None;
+    };
     let adult_enabled = optional.contains(PanelApiOptionalFlags::AdultContent);
-    match panel_client_new(app_state, panel_cfg, &app_state.proxy_selection_for(input)).await {
+    match panel_client_new(app_state, panel_cfg, &input_route).await {
         Ok((username, password, base_url_from_resp)) => {
             let base_url = resolve_provisioned_account_base_url(
                 input.url.as_str(),
@@ -556,13 +567,8 @@ pub(super) async fn try_create_new_account(
             let alias_name = derive_unique_alias_name(&existing_names, &input.name, &username);
 
             if adult_enabled {
-                if let Err(err) = panel_client_adult_content(
-                    app_state,
-                    panel_cfg,
-                    &app_state.proxy_selection_for(input),
-                    Some((&username, &password)),
-                )
-                .await
+                if let Err(err) =
+                    panel_client_adult_content(app_state, panel_cfg, &input_route, Some((&username, &password))).await
                 {
                     debug_if_enabled!(
                         "panel_api client_adult_content failed for {}: {}",
@@ -572,17 +578,8 @@ pub(super) async fn try_create_new_account(
                 }
             }
 
-            let exp_date = panel_client_info(
-                app_state,
-                panel_cfg,
-                &app_state.proxy_selection_for(input),
-                &username,
-                &password,
-                None,
-            )
-            .await
-            .ok()
-            .flatten();
+            let exp_date =
+                panel_client_info(app_state, panel_cfg, &input_route, &username, &password, None).await.ok().flatten();
 
             if !wait_for_panel_api_account_ready(
                 app_state,
@@ -822,11 +819,10 @@ pub(super) async fn probe_panel_api_test_url(
     input_source: &InputSource,
     method: PanelApiProvisioningMethod,
 ) -> Result<StatusCode, io::Error> {
-    let selected_clients = app_state
-        .http_clients
-        .for_selection(&input_source.proxy_selection)
-        .map_err(|err| string_to_io_error(err.to_string()))?;
-    let client = &selected_clients.default;
+    let Some(route) = input_source.proxy_route() else {
+        return Err(string_to_io_error("panel_api probe has no proxy route for its account"));
+    };
+    let client = &route.clients.default;
     let request_method = provisioning_method_to_reqwest(method);
     let test_url = Url::parse(input_source.url.as_str()).map_err(|err| {
         string_to_io_error(format!(
@@ -851,7 +847,7 @@ pub(super) async fn probe_panel_api_test_url(
         &app_state.app_config,
         &test_url,
         input_source.get_provider(),
-        &input_source.proxy_selection,
+        &route.selection,
         false,
         |resolved_url| client.request(request_method.clone(), resolved_url.clone()).headers(headers.clone()),
     )
@@ -885,13 +881,16 @@ pub(crate) async fn wait_for_panel_api_account_ready(
     let probe_interval_secs = panel_cfg.provisioning.probe_interval_sec.max(1);
     let probe_method = panel_cfg.provisioning.method;
 
-    let probe_targets = build_panel_api_probe_targets(
-        input,
-        Some(&app_state.http_clients.proxy_manager),
-        Some(account_name),
-        username,
-        password,
-    );
+    let Ok(probe_targets) =
+        build_panel_api_probe_targets(input, Some(&app_state.proxy_snapshot()), Some(account_name), username, password)
+    else {
+        debug_if_enabled!(
+            "panel_api probe skipped for {} (input={}): the account has no proxy route",
+            sanitize_sensitive_info(account_name),
+            sanitize_sensitive_info(&input.name)
+        );
+        return false;
+    };
     if probe_targets.is_empty() {
         debug_if_enabled!(
             "panel_api probe skipped for {} (input={}): no probe targets",

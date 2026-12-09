@@ -176,7 +176,7 @@ impl ProviderStreamFactoryOptions {
             completion_token: None,
             close_reason: None,
             account: None,
-            proxy_selection: crate::model::ProxySelection::Default,
+            proxy_route: None,
         }
     }
 
@@ -211,15 +211,19 @@ impl ProviderStreamFactoryOptions {
     pub fn apply_input_options(
         &mut self,
         input: &crate::model::ConfigInput,
-        proxy_selection: crate::model::ProxySelection,
+        route: Option<std::sync::Arc<crate::model::ProxyRoute>>,
     ) {
         if input.has_flag(crate::model::ConfigInputFlags::FlussonicHlsAudioTracks) {
             self.flags.set(ProviderStreamFactoryFlags::FlussonicAudioTracks);
         }
-        self.proxy_selection = proxy_selection;
+        self.proxy_route = route;
     }
 
-    pub(super) fn proxy_selection(&self) -> &crate::model::ProxySelection { &self.proxy_selection }
+    pub(super) fn proxy_selection(&self) -> &crate::model::ProxySelection {
+        crate::model::selection_of(self.proxy_route.as_deref())
+    }
+
+    pub(super) fn proxy_route(&self) -> Option<&crate::model::ProxyRoute> { self.proxy_route.as_deref() }
 
     pub fn get_provider(&self) -> Option<&Arc<ConfigProvider>> { self.provider.as_ref() }
 

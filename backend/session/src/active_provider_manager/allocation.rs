@@ -931,9 +931,25 @@ impl ActiveProviderManager {
         Some(handle)
     }
 
-    /// The account a reserved download connection belongs to.
-    pub fn download_provider_config(&self, allocation_id: AllocationId) -> Option<Arc<ProviderConfig>> {
-        self.read_connections().single.get(&allocation_id)?.allocation.get_provider_config()
+    /// The account a reserved download connection belongs to, when it still serves `input_name`.
+    ///
+    /// A caller that received the allocation id from a request must not read another input's
+    /// account through it: the reservation has to be active and belong to the requested input.
+    pub fn download_provider_config(
+        &self,
+        allocation_id: AllocationId,
+        input_name: &Arc<str>,
+    ) -> Option<Arc<ProviderConfig>> {
+        let connections = self.read_connections();
+        let info = connections.single.get(&allocation_id)?;
+        if info.lifecycle != ConnectionLifecycle::Active {
+            return None;
+        }
+        let provider_name = info.allocation.get_provider_name()?;
+        if !self.providers.is_provider_for_input(provider_name.as_ref(), input_name.as_ref()) {
+            return None;
+        }
+        info.allocation.get_provider_config()
     }
 
     // This method is used for redirects to cycle through the provider

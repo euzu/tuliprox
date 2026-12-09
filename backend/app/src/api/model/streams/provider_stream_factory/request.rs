@@ -254,12 +254,18 @@ async fn provider_stream_request(
         provider_error_class: "proxy_unavailable",
         serve_channel_unavailable: true,
     };
+    // The route of the account, from the snapshot the stream was planned with; the current
+    // snapshot serves only a stream that was planned without one.
+    let route_clients = stream_options
+        .proxy_route()
+        .map(|route| std::sync::Arc::clone(&route.clients))
+        .or_else(|| ctx.http_clients.proxy_manager.snapshot().route(selection.clone()).ok().map(|route| route.clients));
     let selected_clients = if matches!(selection, crate::model::ProxySelection::Default)
         && !stream_options.requires_public_destination()
     {
         None
     } else {
-        Some(ctx.http_clients.for_selection(selection).map_err(|_| proxy_unavailable())?)
+        Some(route_clients.ok_or_else(proxy_unavailable)?)
     };
     let response_result = if use_manual_redirects {
         let client_no_redirect = if stream_options.requires_public_destination() {

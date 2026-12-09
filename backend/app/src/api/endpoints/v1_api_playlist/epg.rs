@@ -109,7 +109,7 @@ async fn load_ics_epg_source_channels(
         &app_state.app_config,
         route.client(),
         input,
-        &route.selection,
+        Some(&route),
         request::InputEpgFileRequest {
             headers: None,
             storage_dir,

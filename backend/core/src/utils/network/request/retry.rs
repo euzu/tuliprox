@@ -772,7 +772,7 @@ pub async fn send_input_with_retry_and_provider_policy_with_options_result(
         app_config,
         url,
         input.get_provider(),
-        &input.proxy_selection,
+        input.proxy_selection(),
         false,
         true,
         options,
@@ -932,7 +932,7 @@ pub(super) async fn send_input_with_retry_and_provider_policy_with_manual_redire
                         ));
                     }
 
-                    result = execute_attempt_request(app_config, &input.proxy_selection, base_client, request, &attempt_target) => {
+                    result = execute_attempt_request(app_config, input.proxy_selection(), base_client, request, &attempt_target) => {
                         match result? {
                             Ok(response) => {
                                 if response.status().is_redirection() {

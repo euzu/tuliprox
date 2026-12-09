@@ -34,7 +34,7 @@ use std::{
 use tuliprox_core::{
     model::{
         AppConfig, ConfigInput, ConfigInputFlags, ConfigTarget, InputSource, MetadataUpdateConfig, ProviderHandle,
-        ProviderIdType, ProxySelection, ResolveReason, ResolveReasonSet, UpdateTask,
+        ProviderIdType, ResolveReason, ResolveReasonSet, UpdateTask,
     },
     utils::{
         debug_if_enabled,
@@ -571,13 +571,13 @@ async fn update_vod_info_immediate<E: EventSink + Clone + 'static, M: MetadataUp
         fetch_info || reasons.contains(ResolveReason::Tmdb) || reasons.contains(ResolveReason::Date);
     let resolve_tmdb_rating = reasons.contains(ResolveReason::TmdbRating);
 
-    let proxy_selection = ctx.proxy_selection_for(input);
-    let provider_client = ctx.client_for_selection(&proxy_selection)?;
+    let route = ctx.route_for(input)?;
+    let provider_client = tuliprox_core::model::client_for_route(route.as_deref(), &ctx.client);
     update_vod_metadata(
         &ctx.plugins,
         &ctx.config,
         &provider_client,
-        &proxy_selection,
+        route.as_deref(),
         &ctx.client,
         input,
         id,
@@ -613,7 +613,7 @@ pub async fn update_vod_metadata<P: PluginHost>(
     plugins: &P,
     app_config: &Arc<AppConfig>,
     client: &reqwest::Client,
-    proxy_selection: &ProxySelection,
+    route: Option<&tuliprox_core::model::ProxyRoute>,
     tmdb_client: &reqwest::Client,
     input: &ConfigInput,
     id: ProviderIdType,
@@ -721,8 +721,7 @@ pub async fn update_vod_metadata<P: PluginHost>(
             let info_url = xtream::get_xtream_player_api_info_url(input, XtreamCluster::Video, stream_id)
                 .ok_or_else(|| shared::error::TuliproxError::Config("Failed to build info URL".to_string()))?;
 
-            let input_source =
-                InputSource::for_request_url(input, info_url, None).with_proxy_selection(proxy_selection.clone());
+            let input_source = InputSource::for_request_url(input, info_url, None)?.with_route(route);
 
             match xtream::get_xtream_stream_info_content(app_config, client, &input_source, true).await {
                 Ok(content) => {
@@ -948,7 +947,7 @@ pub async fn update_vod_metadata<P: PluginHost>(
                             .probe_remote_seekable_url_with_cancel(client, &probe_params, cancel_token)
                             .await
                     } else {
-                        let proxy = config.resolve_proxy(proxy_selection)?;
+                        let proxy = config.resolve_proxy(tuliprox_core::model::selection_of(route))?;
                         FfmpegExecutor::new().probe_url_with_cancel(&probe_params, proxy, cancel_token).await
                     };
                     match probe_result {

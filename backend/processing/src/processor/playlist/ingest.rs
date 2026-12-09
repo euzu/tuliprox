@@ -239,22 +239,15 @@ pub struct PlaylistProcessingContext<E: EventSink, M: MetadataUpdateSink = NoopM
 }
 
 impl<E: EventSink, M: MetadataUpdateSink, P: PluginHost> PlaylistProcessingContext<E, M, P> {
-    /// Selects the client for `selection` when `http_clients` is available.
-    pub fn client_for_selection(
+    /// Route for the account that serves `input`, read from one snapshot of this run's clients.
+    pub fn route_for(
         &self,
-        selection: &ProxySelection,
-    ) -> Result<std::borrow::Cow<'_, reqwest::Client>, TuliproxError> {
-        HttpClients::resolve_default_client(self.http_clients.as_ref(), &self.client, selection)
-    }
-
-    /// Proxy assignments of this run, if a client bundle is available.
-    pub fn proxies(&self) -> Option<&ProxyManager> {
-        self.http_clients.as_ref().map(|clients| clients.proxy_manager.as_ref())
-    }
-
-    /// Route for the account that serves `input`.
-    pub fn proxy_selection_for(&self, input: &ConfigInput) -> ProxySelection {
-        HttpClients::selection_for_input(self.http_clients.as_ref(), input)
+        input: &ConfigInput,
+    ) -> Result<Option<Arc<tuliprox_core::model::ProxyRoute>>, TuliproxError> {
+        let Some(clients) = self.http_clients.as_ref() else {
+            return Ok(None);
+        };
+        Ok(Some(Arc::new(clients.proxy_manager.snapshot().route_for_account(input, None)?)))
     }
 
     /// Client for the account that serves `input`.
@@ -262,8 +255,8 @@ impl<E: EventSink, M: MetadataUpdateSink, P: PluginHost> PlaylistProcessingConte
         &self,
         input: &ConfigInput,
     ) -> Result<std::borrow::Cow<'_, reqwest::Client>, TuliproxError> {
-        let selection = self.proxy_selection_for(input);
-        self.client_for_selection(&selection)
+        let route = self.route_for(input)?;
+        Ok(tuliprox_core::model::client_for_route(route.as_deref(), &self.client))
     }
 }
 

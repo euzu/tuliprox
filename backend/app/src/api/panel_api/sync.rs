@@ -34,14 +34,14 @@ use std::{
 
 /// Route of the account whose credentials the account info request sends; the input route when
 /// there is no account.
-pub(super) fn account_info_selection(
-    proxies: &crate::model::ProxyManager,
+pub(super) fn account_info_route(
+    snapshot: &crate::model::ProxySnapshot,
     input: &ConfigInput,
     accounts: &[AccountCredentials],
-) -> crate::model::ProxySelection {
+) -> Result<crate::model::ProxyRoute, TuliproxError> {
     accounts.first().map_or_else(
-        || proxies.resolve_input(input),
-        |account| proxies.resolve_account(input, Some(account.name.as_ref())),
+        || snapshot.route_for_account(input, None),
+        |account| snapshot.route_for_account(input, Some(account.name.as_ref())),
     )
 }
 
@@ -85,6 +85,14 @@ pub(super) async fn sync_panel_api_for_input_on_boot(
         return false;
     }
     let optional = resolve_panel_api_optional_flags(panel_cfg, &input.name);
+    // One route for the input serves every panel request of this sync.
+    let Ok(input_route) = app_state.route_for_account(input, None) else {
+        warn!(
+            "panel_api sync skipped for {}: the input has no proxy route in the current configuration",
+            sanitize_sensitive_info(&input.name)
+        );
+        return false;
+    };
 
     let input_name = &input.name;
     let _input_lock = app_state.app_config.file_locks.write_lock_str(format!("panel_api:{input_name}").as_str()).await;
@@ -143,7 +151,7 @@ pub(super) async fn sync_panel_api_for_input_on_boot(
         let panel_expire_raw = match panel_client_info_raw(
             app_state.as_ref(),
             panel_cfg,
-            &app_state.proxy_selection_for(input),
+            &input_route,
             root_username.as_str(),
             root_password.as_str(),
         )
@@ -219,7 +227,13 @@ pub(super) async fn sync_panel_api_for_input_on_boot(
     }
 
     for acct in &mut accounts {
-        let acct_selection = app_state.proxy_selection_for_account(input, Some(acct.name.as_ref()));
+        let Ok(acct_selection) = app_state.route_for_account(input, Some(acct.name.as_ref())) else {
+            debug_if_enabled!(
+                "panel_api client_info skipped for {}: no proxy route",
+                sanitize_sensitive_info(&acct.name)
+            );
+            continue;
+        };
         let new_exp = match panel_client_info(
             app_state.as_ref(),
             panel_cfg,
@@ -335,7 +349,7 @@ pub(super) async fn sync_panel_api_for_input_on_boot(
                     match panel_client_renew(
                         app_state.as_ref(),
                         panel_cfg,
-                        &app_state.proxy_selection_for(input),
+                        &input_route,
                         old_username.as_str(),
                         old_password.as_str(),
                     )
@@ -352,13 +366,7 @@ pub(super) async fn sync_panel_api_for_input_on_boot(
                                 sanitize_sensitive_info(&err.to_string())
                             );
                             if new_enabled {
-                                match panel_client_new(
-                                    app_state.as_ref(),
-                                    panel_cfg,
-                                    &app_state.proxy_selection_for(input),
-                                )
-                                .await
-                                {
+                                match panel_client_new(app_state.as_ref(), panel_cfg, &input_route).await {
                                     Ok((new_username, new_password, _base_url_from_resp)) => {
                                         provisioned_root = 1;
                                         // Variant B: if the old root is still valid but within offset window,
@@ -490,7 +498,7 @@ pub(super) async fn sync_panel_api_for_input_on_boot(
                         }
                     }
                 } else if new_enabled {
-                    match panel_client_new(app_state.as_ref(), panel_cfg, &app_state.proxy_selection_for(input)).await {
+                    match panel_client_new(app_state.as_ref(), panel_cfg, &input_route).await {
                         Ok((new_username, new_password, _base_url_from_resp)) => {
                             provisioned_root = 1;
                             let park_old_root_as_alias = root_expiring && !root_expired && root_exp_date.is_some();
@@ -617,7 +625,7 @@ pub(super) async fn sync_panel_api_for_input_on_boot(
                     if let Err(err) = panel_client_adult_content(
                         app_state.as_ref(),
                         panel_cfg,
-                        &app_state.proxy_selection_for(input),
+                        &input_route,
                         Some((active_username.as_str(), active_password.as_str())),
                     )
                     .await
@@ -633,7 +641,7 @@ pub(super) async fn sync_panel_api_for_input_on_boot(
                 let refreshed_exp = panel_client_info(
                     app_state.as_ref(),
                     panel_cfg,
-                    &app_state.proxy_selection_for(input),
+                    &input_route,
                     active_username.as_str(),
                     active_password.as_str(),
                     time_ctx.as_ref(),
@@ -836,7 +844,13 @@ pub(super) async fn sync_panel_api_for_input_on_boot(
             continue;
         };
         let account_name = acct.name.clone();
-        let acct_selection = app_state.proxy_selection_for_account(input, Some(account_name.as_ref()));
+        let Ok(acct_selection) = app_state.route_for_account(input, Some(account_name.as_ref())) else {
+            warn!(
+                "panel_api alias account {} has no proxy route; it is not refreshed",
+                sanitize_sensitive_info(&account_name)
+            );
+            continue;
+        };
         let old_username = acct.username.clone();
         let old_password = acct.password.clone();
 
@@ -869,9 +883,7 @@ pub(super) async fn sync_panel_api_for_input_on_boot(
                         sanitize_sensitive_info(&err.to_string())
                     );
                     if new_enabled {
-                        match panel_client_new(app_state.as_ref(), panel_cfg, &app_state.proxy_selection_for(input))
-                            .await
-                        {
+                        match panel_client_new(app_state.as_ref(), panel_cfg, &input_route).await {
                             Ok((new_username, new_password, base_url_from_resp)) => {
                                 let base_url = resolve_provisioned_account_base_url(
                                     input.url.as_str(),
@@ -888,7 +900,7 @@ pub(super) async fn sync_panel_api_for_input_on_boot(
                                     if let Err(err) = panel_client_adult_content(
                                         app_state.as_ref(),
                                         panel_cfg,
-                                        &app_state.proxy_selection_for(input),
+                                        &input_route,
                                         Some((new_username.as_str(), new_password.as_str())),
                                     )
                                     .await
@@ -904,7 +916,7 @@ pub(super) async fn sync_panel_api_for_input_on_boot(
                                 let exp_date = panel_client_info(
                                     app_state.as_ref(),
                                     panel_cfg,
-                                    &app_state.proxy_selection_for(input),
+                                    &input_route,
                                     new_username.as_str(),
                                     new_password.as_str(),
                                     time_ctx.as_ref(),
@@ -978,7 +990,7 @@ pub(super) async fn sync_panel_api_for_input_on_boot(
                 }
             }
         } else if new_enabled {
-            match panel_client_new(app_state.as_ref(), panel_cfg, &app_state.proxy_selection_for(input)).await {
+            match panel_client_new(app_state.as_ref(), panel_cfg, &input_route).await {
                 Ok((new_username, new_password, base_url_from_resp)) => {
                     let base_url = resolve_provisioned_account_base_url(
                         input.url.as_str(),
@@ -994,7 +1006,7 @@ pub(super) async fn sync_panel_api_for_input_on_boot(
                         if let Err(err) = panel_client_adult_content(
                             app_state.as_ref(),
                             panel_cfg,
-                            &app_state.proxy_selection_for(input),
+                            &input_route,
                             Some((new_username.as_str(), new_password.as_str())),
                         )
                         .await
@@ -1010,7 +1022,7 @@ pub(super) async fn sync_panel_api_for_input_on_boot(
                     let exp_date = panel_client_info(
                         app_state.as_ref(),
                         panel_cfg,
-                        &app_state.proxy_selection_for(input),
+                        &input_route,
                         new_username.as_str(),
                         new_password.as_str(),
                         time_ctx.as_ref(),
@@ -1185,7 +1197,13 @@ pub(super) async fn sync_panel_api_for_input_on_boot(
 
     if adult_enabled {
         for acct in &accounts {
-            let acct_selection = app_state.proxy_selection_for_account(input, Some(acct.name.as_ref()));
+            let Ok(acct_selection) = app_state.route_for_account(input, Some(acct.name.as_ref())) else {
+                debug_if_enabled!(
+                    "panel_api client_adult_content skipped for {}: no proxy route",
+                    sanitize_sensitive_info(&acct.name)
+                );
+                continue;
+            };
             if let Err(err) = panel_client_adult_content(
                 app_state.as_ref(),
                 panel_cfg,
@@ -1259,8 +1277,15 @@ pub(super) async fn sync_panel_api_for_input_on_boot(
 
     if optional.contains(PanelApiOptionalFlags::AccountInfo) {
         let creds = accounts.first().map(|acct| (acct.username.as_str(), acct.password.as_str()));
-        let selection = account_info_selection(&app_state.http_clients.proxy_manager, input, &accounts);
-        match panel_account_info(app_state.as_ref(), panel_cfg, &selection, creds).await {
+        let route = account_info_route(&app_state.proxy_snapshot(), input, &accounts);
+        let Ok(route) = route else {
+            debug_if_enabled!(
+                "panel_api account_info skipped for {}: no proxy route",
+                sanitize_sensitive_info(&input.name)
+            );
+            return false;
+        };
+        match panel_account_info(app_state.as_ref(), panel_cfg, &route, creds).await {
             Ok(Some(credits)) => {
                 let normalized = credits.trim().to_string();
                 if !normalized.is_empty()

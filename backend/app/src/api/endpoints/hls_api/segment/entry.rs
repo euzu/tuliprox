@@ -2073,12 +2073,13 @@ async fn download_classified_hls_manifest(
     headers: &HeaderMap,
     cookie_store: Option<Arc<tuliprox_session::ProviderSessionCookieStore>>,
 ) -> Result<ClassifiedHlsManifest, std::io::Error> {
-    let input_source = InputSource::for_request_url_for_account(
+    let input_source = InputSource::for_request_url_for_account_in(
         input,
         request_url.to_string(),
-        Some(&app_state.http_clients.proxy_manager),
+        Some(&app_state.http_clients.proxy_manager.snapshot()),
         account_name,
-    );
+    )
+    .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err.to_string()))?;
     let (content, response_url, response_headers) =
         super::legacy::download_legacy_hls_manifest_with_cookie_store(app_state, &input_source, headers, cookie_store)
             .await?;
@@ -2156,9 +2157,12 @@ mod playback_provider_tests {
     #[test]
     fn standard_hls_binds_explicit_profile_for_token_only_mapped_manifest() {
         let input = independent_playlist_input();
-        assert!(InputSource::for_input(&input, None).provider.is_none(), "playlist download must remain independent");
+        assert!(
+            InputSource::for_input(&input, None).expect("source").provider.is_none(),
+            "playlist download must remain independent"
+        );
         let url = "provider://cdn/ChannelA/mono.m3u8?token=fixture%2Btoken&keep=1";
-        let source = InputSource::for_request_url(&input, url.into(), None);
+        let source = InputSource::for_request_url(&input, url.into(), None).expect("source");
         assert_eq!(source.url, url);
         let profile = source.provider.expect("mapped standard-HLS URL must retain its registered CDN profile");
         assert_eq!(profile.name.as_ref(), "cdn");
@@ -2170,7 +2174,7 @@ mod playback_provider_tests {
     fn standard_hls_keeps_plain_http_manifest_unbound() {
         let input = independent_playlist_input();
         let url = "http://pl.example.com/ChannelA/mono.m3u8?token=fixture%2Btoken";
-        let source = InputSource::for_request_url(&input, url.into(), None);
+        let source = InputSource::for_request_url(&input, url.into(), None).expect("source");
         assert_eq!(source.url, url);
         assert!(source.provider.is_none());
     }
@@ -2179,7 +2183,8 @@ mod playback_provider_tests {
     #[test]
     fn standard_hls_unknown_profile_does_not_borrow_another_profile() {
         let input = independent_playlist_input();
-        let source = InputSource::for_request_url(&input, "provider://unknown/ChannelA/mono.m3u8".into(), None);
+        let source =
+            InputSource::for_request_url(&input, "provider://unknown/ChannelA/mono.m3u8".into(), None).expect("source");
         assert!(source.provider.is_none());
     }
 
@@ -2188,8 +2193,9 @@ mod playback_provider_tests {
     fn standard_hls_unknown_profile_does_not_reuse_the_playlist_profile() {
         let mut input = independent_playlist_input();
         input.url = "provider://cdn/playlist.m3u?access_key=fixture".into();
-        assert!(InputSource::for_input(&input, None).provider.is_some());
-        let source = InputSource::for_request_url(&input, "provider://unknown/ChannelA/mono.m3u8".into(), None);
+        assert!(InputSource::for_input(&input, None).expect("source").provider.is_some());
+        let source =
+            InputSource::for_request_url(&input, "provider://unknown/ChannelA/mono.m3u8".into(), None).expect("source");
         assert!(source.provider.is_none(), "an unknown mapped profile must fail closed");
     }
 

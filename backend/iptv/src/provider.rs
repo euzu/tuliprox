@@ -161,14 +161,12 @@ pub struct PlaylistFetchRequest<'a> {
 }
 
 impl PlaylistFetchRequest<'_> {
-    /// Selects the client for `selection` when `http_clients` is available.
-    pub fn client_for_selection(&self, selection: &ProxySelection) -> Result<Cow<'_, reqwest::Client>, TuliproxError> {
-        HttpClients::resolve_default_client(self.http_clients, self.client, selection)
-    }
-
-    /// Proxy assignments of this fetch, if a client bundle is available.
-    pub fn proxies(&self) -> Option<&tuliprox_core::model::ProxyManager> {
-        self.http_clients.map(|clients| clients.proxy_manager.as_ref())
+    /// Route of the account this input stands for, when a client bundle is available.
+    pub fn route_for_input(&self) -> Result<Option<tuliprox_core::model::ProxyRoute>, TuliproxError> {
+        let Some(clients) = self.http_clients else {
+            return Ok(None);
+        };
+        Ok(Some(clients.proxy_manager.snapshot().route_for_account(self.input, None)?))
     }
 
     /// Client and proxy identity of the account this input stands for, both from one snapshot.
@@ -188,10 +186,12 @@ impl PlaylistFetchRequest<'_> {
         Ok((client, route.fingerprint))
     }
 
-    /// Selects the client for the account this input stands for.
+    /// Client for the account this input stands for.
     pub fn client_for_input(&self) -> Result<Cow<'_, reqwest::Client>, TuliproxError> {
-        let selection = HttpClients::selection_for_input(self.http_clients, self.input);
-        self.client_for_selection(&selection)
+        Ok(match self.route_for_input()? {
+            Some(route) if !matches!(route.selection, ProxySelection::Default) => Cow::Owned(route.client().clone()),
+            Some(_) | None => Cow::Borrowed(self.client),
+        })
     }
 }
 

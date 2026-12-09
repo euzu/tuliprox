@@ -132,15 +132,17 @@ pub(super) async fn playlist_series_info(
                                 return axum::http::StatusCode::NO_CONTENT.into_response();
                             };
                             let snapshot = app_state.http_clients.proxy_manager.snapshot();
-                            let input_source = InputSource::for_request_url_in(
+                            let Ok(input_source) = InputSource::for_request_url_in(
                                 input.as_ref(),
                                 resolved_url.to_string(),
                                 Some(&snapshot),
-                            );
-                            if let Ok(selected_clients) = snapshot.clients(&input_source.proxy_selection) {
+                            ) else {
+                                return axum::http::StatusCode::NO_CONTENT.into_response();
+                            };
+                            if let Some(route) = input_source.proxy_route() {
                                 if let Ok(content) = xtream::get_xtream_stream_info_content(
                                     &app_state.app_config,
-                                    &selected_clients.default,
+                                    &route.clients.default,
                                     &input_source,
                                     false,
                                 )
@@ -163,8 +165,10 @@ pub(super) async fn playlist_series_info(
                 if let Some(info_url) =
                     xtream::get_xtream_player_api_info_url(&input, XtreamCluster::Series, provider_id)
                 {
-                    let input_source =
-                        InputSource::for_request_url(&input, info_url, Some(&app_state.http_clients.proxy_manager));
+                    // A custom login has no configured input, so the default route is the only one it has.
+                    let Ok(input_source) = InputSource::for_request_url(&input, info_url, None) else {
+                        return axum::http::StatusCode::NO_CONTENT.into_response();
+                    };
                     if let Ok(content) = xtream::get_xtream_stream_info_content(
                         &app_state.app_config,
                         &app_state.http_clients.default.load(),

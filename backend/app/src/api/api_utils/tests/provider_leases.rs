@@ -556,6 +556,7 @@ async fn dash_stream_request_remains_redirect_and_preserves_provider_affinity() 
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn recording_redirect_keeps_the_reserved_account() {
     let alias = crate::model::ConfigInputAlias {
         id: 2,
@@ -657,4 +658,19 @@ async fn recording_redirect_keeps_the_reserved_account() {
         .expect("refusal response")
         .into_response();
     assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    // The reservation is checked even when the item URL matches no input account (CDN URL).
+    let cdn_pli = PlaylistItem {
+        header: PlaylistItemHeader {
+            url: "http://cdn.example/movie/user-a/pass-a/1.mpd".intern(),
+            ..pli.header.clone()
+        },
+    };
+    let cdn_params = RedirectParams { item: &cdn_pli, ..params(reserved.allocation_id + 1000) };
+    let resp = redirect_response(&app_state, &cdn_params).await.expect("refusal response").into_response();
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE, "a released allocation must not answer a redirect");
+    assert!(
+        resp.headers().get(axum::http::header::LOCATION).is_none(),
+        "a released allocation must not expose a location"
+    );
 }

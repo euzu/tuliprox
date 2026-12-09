@@ -415,12 +415,10 @@ pub(super) async fn create_stream_response_details(
 
                             let provider_config = input.get_resolve_provider(url.as_ref());
                             provider_stream_factory_options.set_provider(provider_config);
-                            let proxy_selection = app_state.proxy_selection_for_account_url(
-                                input,
-                                guard_provider_name.as_deref(),
-                                url.as_ref(),
-                            );
-                            provider_stream_factory_options.apply_input_options(input, proxy_selection);
+                            let route =
+                                app_state.route_for_account_url(input, guard_provider_name.as_deref(), url.as_ref())?;
+                            provider_stream_factory_options
+                                .apply_input_options(input, Some(std::sync::Arc::new(route)));
                             if input.input_type.is_stalker() {
                                 provider_stream_factory_options.require_public_destination();
                             }
@@ -494,12 +492,12 @@ pub(super) async fn create_stream_response_details(
                                         options.apply_user_agent_stream_index(stream_index);
                                     }
                                     options.set_provider(input.get_resolve_provider(url.as_ref()));
-                                    let selection = app_state.proxy_selection_for_account_url(
+                                    let route = app_state.route_for_account_url(
                                         input,
                                         guard_provider_name.as_deref(),
                                         url.as_ref(),
-                                    );
-                                    options.apply_input_options(input, selection);
+                                    )?;
+                                    options.apply_input_options(input, Some(std::sync::Arc::new(route)));
                                     options.require_public_destination();
                                     if let Some(m) = streaming_strategy.provider_handle.as_mut() {
                                         let _ = m.renew_opening_tokens();
@@ -664,6 +662,16 @@ pub(super) fn is_hop_by_hop_response_header(name: &HeaderName) -> bool {
             | "transfer-encoding"
             | "upgrade"
     )
+}
+
+/// Status of a stream that failed before it could be opened. A stream without a usable proxy route
+/// is an upstream gateway failure; everything else is this server's own.
+pub(crate) fn stream_open_failure_status(err: &shared::error::TuliproxError) -> StatusCode {
+    if err.kind() == shared::error::ErrorKind::ConfigProxy {
+        StatusCode::BAD_GATEWAY
+    } else {
+        StatusCode::INTERNAL_SERVER_ERROR
+    }
 }
 
 pub(super) fn no_custom_video_fallback_status(app_config: &AppConfig) -> StatusCode {
@@ -957,7 +965,7 @@ pub(super) async fn force_stream_response(
                 .release_unbound_session_reservation(&ctx.user.username, &user_session.token, None, false)
                 .await;
             error!("Failed to stream: {err}");
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            return stream_open_failure_status(&err).into_response();
         }
     };
 

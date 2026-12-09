@@ -627,11 +627,16 @@ pub(super) fn get_redirect_alternative_url(
     input: &ConfigInput,
     allocation_id: Option<u64>,
 ) -> Result<Arc<str>, ()> {
+    // A supplied reservation is checked before anything else, so an unmatched URL cannot skip it.
+    let reserved_cfg = match allocation_id {
+        Some(id) => Some(app_state.active_provider.download_provider_config(id, &input.name).ok_or(())?),
+        None => None,
+    };
     let Some((base_url, username, password)) = input.get_matched_config_by_url(redirect_url) else {
         return Ok(redirect_url.clone());
     };
-    let provider_cfg = match allocation_id {
-        Some(id) => Some(app_state.active_provider.download_provider_config(id).ok_or(())?),
+    let provider_cfg = match reserved_cfg {
+        Some(cfg) => Some(cfg),
         None => app_state.active_provider.get_next_provider(&input.name),
     };
     let Some(provider_cfg) = provider_cfg else {

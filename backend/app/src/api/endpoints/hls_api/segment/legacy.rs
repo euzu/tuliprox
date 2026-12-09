@@ -148,15 +148,29 @@ pub(in crate::api::endpoints::hls_api) async fn download_legacy_hls_manifest_wit
     let body_options = request::TextContentBodyOptions::hls_manifest(MAX_HLS_MANIFEST_BYTES, deadline);
     let options = request::TextContentFetchOptions::new(fetch_options, body_options).with_cookie_store(cookie_store);
 
-    let clients = app_state
-        .http_clients
-        .for_selection(&input.proxy_selection)
-        .map_err(|err| shared::error::string_to_io_error(err.to_string()))?;
+    // A source built from a snapshot carries the route and its clients. A source that a caller
+    // built without a bundle can only reach the default route, which keeps the bundle's own client.
+    let (selection, pinned_clients) = match input.proxy_route() {
+        Some(route) => (route.selection.clone(), Some(std::sync::Arc::clone(&route.clients))),
+        None if matches!(input.proxy_selection(), crate::model::ProxySelection::Default) => {
+            (crate::model::ProxySelection::Default, None)
+        }
+        None => {
+            return Err(shared::error::string_to_io_error("HLS manifest input has no proxy route for its account"));
+        }
+    };
+    let (default_client, no_redirect_client) = match pinned_clients {
+        Some(clients) => (clients.default.clone(), clients.no_redirect.clone()),
+        None => (
+            app_state.http_clients.default.load_full().as_ref().clone(),
+            app_state.http_clients.no_redirect.load_full().as_ref().clone(),
+        ),
+    };
 
-    if crate::model::should_use_manual_redirects_for_selection(&app_state.app_config, &input.proxy_selection) {
+    if crate::model::should_use_manual_redirects_for_selection(&app_state.app_config, &selection) {
         request::download_text_content_with_manual_redirects_and_headers_and_options(
             &app_state.app_config,
-            &clients.no_redirect,
+            &no_redirect_client,
             input,
             Some(headers),
             false,
@@ -167,7 +181,7 @@ pub(in crate::api::endpoints::hls_api) async fn download_legacy_hls_manifest_wit
     } else {
         request::download_text_content_with_headers_and_options(
             &app_state.app_config,
-            &clients.default,
+            &default_client,
             input,
             Some(headers),
             false,
@@ -325,12 +339,13 @@ pub(in crate::api::endpoints::hls_api) async fn resolve_stale_child_master_varia
         .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))?
         .to_string();
 
-    let mut variant_source = InputSource::for_request_url_for_account(
+    let mut variant_source = InputSource::for_request_url_for_account_in(
         input,
         variant_url,
-        Some(&app_state.http_clients.proxy_manager),
+        Some(&app_state.http_clients.proxy_manager.snapshot()),
         account_name,
-    );
+    )
+    .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err.to_string()))?;
     variant_source.headers.retain(|name, _| !name.eq_ignore_ascii_case("user-agent"));
     let (variant_headers, cookie_store) = super::group_start::variant_probe_headers(
         headers,

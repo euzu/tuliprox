@@ -109,28 +109,38 @@ impl AppState {
         Ok(sources)
     }
 
-    /// Route for the account that serves `input`.
-    pub fn proxy_selection_for(&self, input: &crate::model::ConfigInput) -> crate::model::ProxySelection {
-        self.http_clients.proxy_manager.resolve_input(input)
+    /// One snapshot of the proxy assignments and the clients they select.
+    pub fn proxy_snapshot(&self) -> std::sync::Arc<crate::model::ProxySnapshot> {
+        self.http_clients.proxy_manager.snapshot()
     }
 
-    /// Route for one account of `input`; `account_name` is the root or an alias.
-    pub fn proxy_selection_for_account(
+    /// Route for one account of `input`; `account_name` is the root or an alias. An input or
+    /// account that is not part of the snapshot is refused instead of routed by default.
+    pub fn route_for_account(
         &self,
         input: &crate::model::ConfigInput,
         account_name: Option<&str>,
-    ) -> crate::model::ProxySelection {
-        self.http_clients.proxy_manager.resolve_account(input, account_name)
+    ) -> Result<crate::model::ProxyRoute, shared::error::TuliproxError> {
+        self.proxy_snapshot().route_for_account(input, account_name)
     }
 
-    /// Route for the account serving a request URL that may select a provider.
-    pub fn proxy_selection_for_account_url(
+    /// Route for the account that serves `input` with a request URL that may select a provider.
+    pub fn route_for_account_url(
         &self,
         input: &crate::model::ConfigInput,
         account_name: Option<&str>,
         request_url: &str,
-    ) -> crate::model::ProxySelection {
-        self.http_clients.proxy_manager.resolve_account_for_url(input, account_name, request_url)
+    ) -> Result<crate::model::ProxyRoute, shared::error::TuliproxError> {
+        self.proxy_snapshot().route_for_account_url(input, account_name, request_url)
+    }
+
+    /// Route for the account that serves `input` with a request URL that may select a provider.
+    pub fn route_for_url(
+        &self,
+        input: &crate::model::ConfigInput,
+        request_url: &str,
+    ) -> Result<crate::model::ProxyRoute, shared::error::TuliproxError> {
+        self.proxy_snapshot().route_for_url(input, request_url)
     }
 
     /// The configured input, unless it is in maintenance: for code that would contact its provider.

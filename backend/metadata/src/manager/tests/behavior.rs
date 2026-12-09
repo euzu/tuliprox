@@ -882,3 +882,43 @@ fn maintenance_check_precedes_probe_connection() {
     let probe = body.find("acquire_connection_for_probe(").expect("probe acquisition");
     assert!(gate < probe, "no provider connection may be taken for an input in maintenance");
 }
+
+#[test]
+fn probe_url_route_follows_the_account_the_url_carries() {
+    use tuliprox_core::model::{ConfigInput, ConfigInputAlias};
+
+    let input = ConfigInput {
+        id: 1,
+        name: Arc::from("input_a"),
+        url: "http://root-a.example".to_string(),
+        username: Some("user-a".to_string()),
+        password: Some("pass-a".to_string()),
+        aliases: Some(vec![ConfigInputAlias {
+            id: 2,
+            name: Arc::from("alias_b"),
+            url: "http://alias-b.example".to_string(),
+            username: Some("user-b".to_string()),
+            password: Some("pass-b".to_string()),
+            priority: 0,
+            max_connections: 1,
+            exp_date: None,
+            enabled: true,
+            stalker: None,
+        }]),
+        ..ConfigInput::default()
+    };
+
+    assert_eq!(
+        InputWorker::account_of_url(&input, "http://alias-b.example/movie/user-b/pass-b/1.ts").as_deref(),
+        Some("alias_b"),
+        "a probe of an alias URL must keep the alias account"
+    );
+    assert!(
+        InputWorker::account_of_url(&input, "http://root-a.example/live/1.ts").is_none(),
+        "a probe of the root URL keeps the root account"
+    );
+    assert!(
+        InputWorker::account_of_url(&input, "http://cdn.example/live/1.ts").is_none(),
+        "a URL that belongs to no account stays on the root route"
+    );
+}

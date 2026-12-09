@@ -136,10 +136,14 @@ async fn download_epg_file<E: EventSink + Clone + 'static, M: MetadataUpdateSink
     }
 
     debug!("Downloading epg for input '{}'", input.name);
-    let proxy_selection = ctx.proxies().map_or(tuliprox_core::model::ProxySelection::Default, |proxies| {
-        proxies.resolve_for_url(input, &epg_source.url)
-    });
-    let client = ctx.client_for_selection(&proxy_selection)?;
+    // The route of the account that serves this EPG URL, and the client it belongs to.
+    let route = ctx
+        .http_clients
+        .as_ref()
+        .map(|clients| clients.proxy_manager.snapshot().route_for_url(input, &epg_source.url))
+        .transpose()?
+        .map(std::sync::Arc::new);
+    let client = tuliprox_core::model::client_for_route(route.as_deref(), &ctx.client);
     let max_bytes = epg_download_limit(epg_source);
     let request = request::InputEpgFileRequest {
         headers,
@@ -150,7 +154,7 @@ async fn download_epg_file<E: EventSink + Clone + 'static, M: MetadataUpdateSink
     };
     let Some(artifact_path) = epg_artifact_path(storage_dir, &download_key).await else {
         // Without a place to pin it the download is still used, just not shared.
-        return request::get_input_epg_content_as_file(&ctx.config, &client, input, &proxy_selection, request).await;
+        return request::get_input_epg_content_as_file(&ctx.config, &client, input, route.as_deref(), request).await;
     };
     // Pinned while the download still holds its write lock: another input with the same persist
     // file cannot swap in its own content between the download and the artifact.
@@ -158,7 +162,7 @@ async fn download_epg_file<E: EventSink + Clone + 'static, M: MetadataUpdateSink
         &ctx.config,
         &client,
         input,
-        &proxy_selection,
+        route.as_deref(),
         request,
         &artifact_path,
     )

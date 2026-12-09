@@ -573,9 +573,17 @@ mod tests {
     use shared::model::ProcessingOrder;
     use std::{path::Path, sync::Arc};
     use tuliprox_core::{
-        model::{FailoverOverrides, TargetOverridesEntry},
+        model::{FailoverOverrides, ProxyClientSet, ProxySelection, TargetOverridesEntry},
         utils::FailoverSource,
     };
+
+    /// Client set of `selection`, read from the snapshot the clients belong to.
+    fn clients_for(
+        http_clients: &crate::model::HttpClients,
+        selection: &ProxySelection,
+    ) -> Result<Arc<ProxyClientSet>, shared::error::TuliproxError> {
+        http_clients.proxy_manager.snapshot().route(selection.clone()).map(|route| route.clients)
+    }
 
     fn section_yaml(target: &str, stream_ids: &[&str]) -> String {
         let excluded = stream_ids
@@ -893,13 +901,12 @@ mod tests {
             .get_input_by_name(&shared::utils::Internable::intern("new_input"))
             .expect("new_input must be loaded from template_b");
         assert_eq!(
-            app_state.proxy_selection_for(&new_input),
+            app_state.route_for_account(&new_input, None)?.selection,
             crate::model::ProxySelection::Named(Arc::from("proxy_new"))
         );
-        assert!(app_state
-            .http_clients
-            .for_selection(&crate::model::ProxySelection::Named(Arc::from("proxy_new")))
-            .is_ok());
+        assert!(
+            clients_for(&app_state.http_clients, &crate::model::ProxySelection::Named(Arc::from("proxy_new"))).is_ok()
+        );
         Ok(())
     }
 
@@ -967,13 +974,12 @@ mod tests {
             .get_input_by_name(&shared::utils::Internable::intern("old_input"))
             .expect("old_input must be restored");
         assert_eq!(
-            app_state.proxy_selection_for(&old_input),
+            app_state.route_for_account(&old_input, None)?.selection,
             crate::model::ProxySelection::Named(Arc::from("proxy_old"))
         );
-        assert!(app_state
-            .http_clients
-            .for_selection(&crate::model::ProxySelection::Named(Arc::from("proxy_old")))
-            .is_ok());
+        assert!(
+            clients_for(&app_state.http_clients, &crate::model::ProxySelection::Named(Arc::from("proxy_old"))).is_ok()
+        );
         Ok(())
     }
 }

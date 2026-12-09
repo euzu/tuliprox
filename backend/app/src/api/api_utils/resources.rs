@@ -7,7 +7,7 @@ use super::{
 use crate::{
     api::model::{tee_stream, AppState, StreamDetails, StreamError, UserSession},
     auth::Fingerprint,
-    model::{ConfigInput, PlaybackKind, ProxySelection},
+    model::{ConfigInput, PlaybackKind, ProxyRoute, ProxySelection},
     utils::{
         async_file_writer, classify_output_resource_url, classify_resource_hop, create_new_file_for_write, request,
         request::{
@@ -218,7 +218,7 @@ pub(super) async fn fetch_resource_with_timeout_and_selection(
     resource_url: &str,
     req_headers: &HashMap<String, Vec<u8>>,
     input: Option<&ConfigInput>,
-    proxy_selection: Option<&ProxySelection>,
+    proxy_route: Option<&ProxyRoute>,
     attempt_timeout: Duration,
 ) -> Option<axum::response::Response> {
     let cache_key = fetch_policy.cache_key(resource_url);
@@ -237,27 +237,36 @@ pub(super) async fn fetch_resource_with_timeout_and_selection(
 
     // The route belongs to the account that started the request and survives its redirects, including
     // one to another host, where only the request headers are reduced.
-    let selection = proxy_selection
-        .cloned()
-        .unwrap_or_else(|| input.map_or(ProxySelection::Default, |i| app_state.proxy_selection_for(i)));
+    let route = match proxy_route {
+        Some(route) => Some(Arc::new(route.clone())),
+        None => match input {
+            Some(input) => match app_state.route_for_account(input, None) {
+                Ok(route) => Some(Arc::new(route)),
+                Err(err) => {
+                    error!("Resource input has no proxy route for {}: {err}", sanitize_sensitive_info(resource_url));
+                    return None;
+                }
+            },
+            None => app_state.proxy_snapshot().route(ProxySelection::Default).ok().map(Arc::new),
+        },
+    };
+    let selection = tuliprox_core::model::selection_of(route.as_deref());
 
     for redirects in 0..=RESOURCE_REDIRECT_LIMIT {
         // Every hop is classified on its own, so a redirect cannot move a request past the local-address
         // guard of its destination.
-        let hop = classify_resource_hop(current_url.as_str(), proxy_in_use_for_selection(app_state, &selection)).await;
+        let hop = classify_resource_hop(current_url.as_str(), proxy_in_use_for_selection(app_state, selection)).await;
         if hop == ResourceHop::Blocked {
             debug!("Refused resource destination local to this host: {}", sanitize_sensitive_info(resource_url));
             return None;
         }
         let use_proxy_aware_client = hop == ResourceHop::ViaProxy;
         let http_client = if use_proxy_aware_client {
-            match app_state.http_clients.for_selection(&selection) {
-                Ok(clients) => clients.resource_public_no_redirect.clone(),
-                Err(err) => {
-                    error!("Resource proxy selection failed for {}: {err}", sanitize_sensitive_info(resource_url));
-                    return None;
-                }
-            }
+            let Some(route) = route.as_ref() else {
+                error!("Resource proxy route is unavailable for {}", sanitize_sensitive_info(resource_url));
+                return None;
+            };
+            route.clients.resource_public_no_redirect.clone()
         } else {
             app_state.http_clients.resource_no_redirect.load().as_ref().clone()
         };
@@ -268,7 +277,7 @@ pub(super) async fn fetch_resource_with_timeout_and_selection(
             &app_state.app_config,
             &current_url,
             provider_config.as_ref(),
-            &selection,
+            selection,
             // Hand redirects back instead of retrying them: the loop below follows them itself, so that
             // every hop is classified and no client-side redirect policy decides where the request ends.
             true,
@@ -388,20 +397,20 @@ fn resource_input_origin<'a>(input: &'a ConfigInput, resource: &Url) -> Option<(
 
 /// Narrows `input` to the origin that serves `resource_url` and resolves its account route.
 /// `provider://` and alias origins are matched against the resource before the narrowing.
-fn resource_input_and_selection(
+fn resource_input_and_route(
     app_state: &AppState,
     input: Option<&ConfigInput>,
     resource_url: &str,
-) -> (Option<ConfigInput>, Option<ProxySelection>) {
-    let Some(input) = input else { return (None, None) };
-    let Ok(resource) = Url::parse(resource_url) else { return (None, None) };
+) -> Result<(Option<ConfigInput>, Option<ProxyRoute>), shared::error::TuliproxError> {
+    let Some(input) = input else { return Ok((None, None)) };
+    let Ok(resource) = Url::parse(resource_url) else { return Ok((None, None)) };
     let Some((origin, account_name)) = resource_input_origin(input, &resource) else {
-        return (None, None);
+        return Ok((None, None));
     };
-    let selection = app_state.proxy_selection_for_account(input, account_name);
+    let route = app_state.route_for_account(input, account_name)?;
     let mut narrowed = input.clone();
     narrowed.url = origin;
-    (Some(narrowed), Some(selection))
+    Ok((Some(narrowed), Some(route)))
 }
 
 /// The cached copy of `cache_key`, if the resource cache holds one.
@@ -461,9 +470,14 @@ pub async fn resource_proxy_response(
     req_headers: &HeaderMap,
     input: Option<&ConfigInput>,
 ) -> axum::response::Response {
-    let (input, selection) = resource_input_and_selection(app_state, input, resource_url);
-    resource_proxy_response_with_selection(app_state, resource_url, req_headers, input.as_ref(), selection.as_ref())
-        .await
+    let Ok((input, route)) = resource_input_and_route(app_state, input, resource_url) else {
+        warn!(
+            "Resource input has no proxy route in the current configuration: {}",
+            sanitize_sensitive_info(resource_url)
+        );
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    resource_proxy_response_with_selection(app_state, resource_url, req_headers, input.as_ref(), route.as_ref()).await
 }
 
 pub async fn resource_proxy_response_with_selection(
@@ -471,7 +485,7 @@ pub async fn resource_proxy_response_with_selection(
     resource_url: &str,
     req_headers: &HeaderMap,
     input: Option<&ConfigInput>,
-    proxy_selection: Option<&ProxySelection>,
+    proxy_route: Option<&ProxyRoute>,
 ) -> axum::response::Response {
     let Some(resource_url) = shared::model::persisted_resource_url(resource_url) else {
         return StatusCode::BAD_REQUEST.into_response();
@@ -494,7 +508,7 @@ pub async fn resource_proxy_response_with_selection(
             resource_url,
             req_headers,
             input,
-            proxy_selection,
+            proxy_route,
         )
         .await
         .into_response(),
@@ -504,7 +518,7 @@ pub async fn resource_proxy_response_with_selection(
             resource_url,
             req_headers,
             input,
-            proxy_selection,
+            proxy_route,
         )
         .await
         .into_response(),
@@ -531,7 +545,7 @@ async fn resource_response_with_selection(
     resource_url: &str,
     req_headers: &HeaderMap,
     input: Option<&ConfigInput>,
-    proxy_selection: Option<&ProxySelection>,
+    proxy_route: Option<&ProxyRoute>,
 ) -> impl IntoResponse + Send {
     if resource_url.is_empty() {
         return StatusCode::NO_CONTENT.into_response();
@@ -578,7 +592,7 @@ async fn resource_response_with_selection(
             resource_url,
             &req_headers,
             input,
-            proxy_selection,
+            proxy_route,
             RESOURCE_ATTEMPT_TIMEOUT,
         )
         .await

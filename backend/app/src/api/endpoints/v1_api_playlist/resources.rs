@@ -6,11 +6,11 @@ use crate::{
         model::AppState,
     },
     iptv::stalker::client::validate_public_playable_url,
-    model::{ConfigInput, ConfigInputFlags, ConfigInputOptions, ProxySelection, SourcesConfig},
+    model::{ConfigInput, ConfigInputFlags, ConfigInputOptions, SourcesConfig},
     processing::processor::re_resolve_stalker_url,
 };
 use axum::response::IntoResponse;
-use log::error;
+use log::{error, warn};
 use shared::{
     model::{stalker::StalkerStreamKind, InputType, PlaylistRequest, PlaylistUrlResolveRequest, XtreamCluster},
     utils::{open_web_ui_resource_url, sanitize_sensitive_info, Internable},
@@ -139,21 +139,31 @@ fn input_origin_for<'a>(input: &'a ConfigInput, resource: &Url) -> Option<(Strin
 }
 
 /// The input whose server hosts `resource_url`, so its configured headers (User-Agent, ...) are sent,
-/// together with the proxy selection resolved before the URL is rewritten to the HTTP origin.
-fn web_ui_resource_input(app_state: &Arc<AppState>, resource_url: &str) -> Option<(Arc<ConfigInput>, ProxySelection)> {
-    let url = shared::model::persisted_resource_url(resource_url)?;
-    let resource = Url::parse(url.as_ref()).ok()?;
+/// together with the proxy route resolved before the URL is rewritten to the HTTP origin.
+fn web_ui_resource_input(
+    app_state: &Arc<AppState>,
+    resource_url: &str,
+) -> Result<Option<(Arc<ConfigInput>, crate::model::ProxyRoute)>, shared::error::TuliproxError> {
+    let Some(url) = shared::model::persisted_resource_url(resource_url) else {
+        return Ok(None);
+    };
+    let Ok(resource) = Url::parse(url.as_ref()) else {
+        return Ok(None);
+    };
     let sources = app_state.app_config.sources.load();
-    sources.inputs.iter().find_map(|input| {
-        let (origin, account_name) = input_origin_for(input, &resource)?;
-        let selection = app_state.proxy_selection_for_account(input, account_name);
+    for input in &sources.inputs {
+        let Some((origin, account_name)) = input_origin_for(input, &resource) else {
+            continue;
+        };
+        let route = app_state.route_for_account(input, account_name)?;
         // Aliases share the parent's headers and method (`ConfigInput::as_input`).
         let mut prepared = input.as_ref().clone();
         prepared.url = origin;
         prepared.method = shared::model::InputFetchMethod::GET;
         prepared.headers.retain(|name, _| !is_credential_header(name));
-        Some((Arc::new(prepared), selection))
-    })
+        return Ok(Some((Arc::new(prepared), route)));
+    }
+    Ok(None)
 }
 
 pub(super) async fn playlist_resource(
@@ -172,19 +182,20 @@ pub(super) async fn playlist_resource(
         // through a proxy that has no route to it.
         let headers = web_ui_resource_headers(&req_headers);
         let matched = web_ui_resource_input(&app_state, &resource_url);
-        let (input, selection) = match matched {
-            Some((input, selection)) => (Some(input), Some(selection)),
-            None => (None, None),
+        let (input, route) = match matched {
+            Ok(Some((input, route))) => (Some(input), Some(route)),
+            Ok(None) => (None, None),
+            Err(err) => {
+                warn!(
+                    "Web UI resource input has no proxy route: {}",
+                    shared::utils::sanitize_sensitive_info(&err.to_string())
+                );
+                return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
+            }
         };
-        resource_proxy_response_with_selection(
-            &app_state,
-            &resource_url,
-            &headers,
-            input.as_deref(),
-            selection.as_ref(),
-        )
-        .await
-        .into_response()
+        resource_proxy_response_with_selection(&app_state, &resource_url, &headers, input.as_deref(), route.as_ref())
+            .await
+            .into_response()
     } else {
         axum::http::StatusCode::BAD_REQUEST.into_response()
     }
@@ -334,8 +345,9 @@ mod web_ui_resource_tests {
         app_state.app_config.sources.store(Arc::new(sources));
 
         let logo_url = "http://10.0.0.1:8080/logo.png";
-        let (matched, _) =
-            web_ui_resource_input(&app_state, logo_url).expect("provider input should resolve and match");
+        let (matched, _) = web_ui_resource_input(&app_state, logo_url)
+            .expect("input lookup")
+            .expect("provider input should resolve and match");
 
         // Finding 2: Origin is resolved so resource_input_for_url also matches
         assert!(resource_input_for_url(Some(&matched), logo_url).is_some());
@@ -373,7 +385,9 @@ mod web_ui_resource_tests {
         app_state.app_config.sources.store(Arc::new(sources));
 
         let logo_url = "http://example.com:8080/logo.png";
-        let (matched, _) = web_ui_resource_input(&app_state, logo_url).expect("http input should match by origin");
+        let (matched, _) = web_ui_resource_input(&app_state, logo_url)
+            .expect("input lookup")
+            .expect("http input should match by origin");
 
         assert!(resource_input_for_url(Some(&matched), logo_url).is_some());
         assert_eq!(matched.headers.get("user-agent").map(String::as_str), Some("CustomUA/2.0"));
@@ -427,11 +441,13 @@ mod web_ui_resource_tests {
         app_state.app_config.sources.store(Arc::new(sources));
 
         for logo_url in ["http://backup.example:8080/logo.png", "http://10.0.0.9:8080/logo.png"] {
-            let (matched, _) = web_ui_resource_input(&app_state, logo_url).expect(logo_url);
+            let (matched, _) = web_ui_resource_input(&app_state, logo_url).expect("input lookup").expect(logo_url);
             assert!(resource_input_for_url(Some(&matched), logo_url).is_some(), "{logo_url}");
             assert_eq!(matched.headers.get("user-agent").map(String::as_str), Some("AliasUA/1.0"), "{logo_url}");
         }
-        assert!(web_ui_resource_input(&app_state, "http://disabled.example:8080/logo.png").is_none());
+        assert!(web_ui_resource_input(&app_state, "http://disabled.example:8080/logo.png")
+            .expect("input lookup")
+            .is_none());
     }
 
     #[tokio::test]

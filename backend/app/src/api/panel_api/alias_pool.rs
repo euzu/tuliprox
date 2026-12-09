@@ -311,6 +311,15 @@ pub(super) async fn ensure_alias_pool_min(
         return (false, 0);
     }
 
+    // One route for the input serves every panel request of this pool run.
+    let Ok(input_route) = app_state.route_for_account(input, None) else {
+        warn!(
+            "panel_api alias pool skipped for {}: the input has no proxy route in the current configuration",
+            sanitize_sensitive_info(&input.name)
+        );
+        return (false, 0);
+    };
+
     let mut changed = false;
     let mut provisioned = 0_u16;
     let max_pool = resolve_alias_pool_limits(app_state.as_ref(), &input.name, panel_cfg).ok().and_then(|(_, max)| max);
@@ -340,7 +349,13 @@ pub(super) async fn ensure_alias_pool_min(
                 break;
             };
             if renew_enabled {
-                let acct_selection = app_state.proxy_selection_for_account(input, Some(acct.name.as_ref()));
+                let Ok(acct_selection) = app_state.route_for_account(input, Some(acct.name.as_ref())) else {
+                    warn!(
+                        "panel_api alias account {} has no proxy route; it is not renewed",
+                        sanitize_sensitive_info(&acct.name)
+                    );
+                    break;
+                };
                 match panel_client_renew(
                     app_state.as_ref(),
                     panel_cfg,
@@ -429,7 +444,7 @@ pub(super) async fn ensure_alias_pool_min(
         if !new_enabled {
             break;
         }
-        match panel_client_new(app_state.as_ref(), panel_cfg, &app_state.proxy_selection_for(input)).await {
+        match panel_client_new(app_state.as_ref(), panel_cfg, &input_route).await {
             Ok((username, password, base_url_from_resp)) => {
                 let base_url = resolve_provisioned_account_base_url(
                     input.url.as_str(),
@@ -445,7 +460,7 @@ pub(super) async fn ensure_alias_pool_min(
                     if let Err(err) = panel_client_adult_content(
                         app_state.as_ref(),
                         panel_cfg,
-                        &app_state.proxy_selection_for(input),
+                        &input_route,
                         Some((&username, &password)),
                     )
                     .await
@@ -458,17 +473,11 @@ pub(super) async fn ensure_alias_pool_min(
                     }
                 }
 
-                let exp_date = panel_client_info(
-                    app_state.as_ref(),
-                    panel_cfg,
-                    &app_state.proxy_selection_for(input),
-                    &username,
-                    &password,
-                    time_ctx,
-                )
-                .await
-                .ok()
-                .flatten();
+                let exp_date =
+                    panel_client_info(app_state.as_ref(), panel_cfg, &input_route, &username, &password, time_ctx)
+                        .await
+                        .ok()
+                        .flatten();
 
                 accounts.push(AccountCredentials {
                     name: alias_name.clone().into(),

@@ -1074,13 +1074,17 @@ async fn config_batch_content(
         // The url is changed at this point, we need the raw url for the batch file
         if let Some(batch_url) = config_input.t_batch_url.as_ref() {
             let snapshot = app_state.http_clients.proxy_manager.snapshot();
-            let input_source = InputSource::for_request_url_in(&config_input, batch_url.to_owned(), Some(&snapshot));
-            let Ok(selected_clients) = snapshot.clients(&input_source.proxy_selection) else {
+            let Ok(input_source) =
+                InputSource::for_request_url_in(&config_input, batch_url.to_owned(), Some(&snapshot))
+            else {
+                return internal_server_error!();
+            };
+            let Some(route) = input_source.proxy_route() else {
                 return internal_server_error!();
             };
             return match download_text_content(
                 &app_state.app_config,
-                &selected_clients.default,
+                &route.clients.default,
                 &input_source,
                 None,
                 None,
@@ -1124,7 +1128,7 @@ async fn get_xtream_login_info(
         let sources = app_state.app_config.sources.load();
         sources.provider.clone()
     };
-    let mut input_source = match build_xtream_login_input_source(&request, &providers) {
+    let input_source = match build_xtream_login_input_source(&request, &providers) {
         Ok(input_source) => input_source,
         Err(err) => {
             error!("Failed to prepare xtream login request: {err}");
@@ -1132,15 +1136,20 @@ async fn get_xtream_login_info(
         }
     };
     let snapshot = app_state.http_clients.proxy_manager.snapshot();
-    if let Some(provider) = input_source.provider.as_ref() {
-        input_source.proxy_selection = snapshot.resolve("", None, Some(provider.name.as_ref()));
-    }
-    let Ok(selected_clients) = snapshot.clients(&input_source.proxy_selection) else {
+    // A login test has no configured input, so only a provider assignment can route it.
+    let route = match input_source.provider.as_ref() {
+        Some(provider) => snapshot.route_for_provider(provider.name.as_ref()),
+        None => input_source
+            .proxy_route()
+            .cloned()
+            .ok_or_else(|| shared::error::TuliproxError::ConfigProxy("xtream login has no proxy route".to_string())),
+    };
+    let Ok(route) = route else {
         return internal_server_error!();
     };
     match xtream_login(
         &app_state.app_config,
-        &selected_clients.default,
+        &route.clients.default,
         &app_state.event_manager,
         &input_source,
         &request.username,
@@ -1190,7 +1199,7 @@ fn build_xtream_login_input_source(
         password: Some(request.password.clone()),
         method: InputFetchMethod::GET,
         headers: HashMap::new(),
-        proxy_selection: crate::model::ProxySelection::Default,
+        route: crate::model::InputRoute::default(),
     })
 }
 

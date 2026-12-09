@@ -208,7 +208,7 @@ async fn local_epg_file_respects_max_download_bytes() {
         &app_config,
         &client,
         &input,
-        &crate::model::ProxySelection::Default,
+        None,
         InputEpgFileRequest {
             headers: None,
             storage_dir: dir.path().to_string_lossy().as_ref(),
@@ -241,7 +241,7 @@ async fn file_url_epg_source_respects_streamed_size_limit() {
         &app_config,
         &client,
         &input,
-        &crate::model::ProxySelection::Default,
+        None,
         InputEpgFileRequest {
             headers: None,
             storage_dir: dir.path().to_string_lossy().as_ref(),
@@ -273,7 +273,7 @@ async fn local_epg_replace_error_cleans_temp_file() {
         &app_config,
         &client,
         &input,
-        &crate::model::ProxySelection::Default,
+        None,
         InputEpgFileRequest {
             headers: None,
             storage_dir: dir.path().to_string_lossy().as_ref(),
@@ -304,7 +304,7 @@ async fn local_epg_read_error_preserves_existing_cache_and_cleans_temp_file() {
         &app_config,
         &client,
         &input,
-        &crate::model::ProxySelection::Default,
+        None,
         InputEpgFileRequest {
             headers: None,
             storage_dir: dir.path().to_string_lossy().as_ref(),
@@ -332,7 +332,7 @@ async fn unsupported_epg_url_scheme_is_rejected_without_network_access() {
         &app_config,
         &client,
         &input,
-        &crate::model::ProxySelection::Default,
+        None,
         InputEpgFileRequest {
             headers: None,
             storage_dir: dir.path().to_string_lossy().as_ref(),
@@ -366,7 +366,7 @@ async fn absolute_windows_epg_path_is_dispatched_as_local_file() {
         &app_config,
         &client,
         &input,
-        &crate::model::ProxySelection::Default,
+        None,
         InputEpgFileRequest {
             headers: None,
             storage_dir: dir.path().to_string_lossy().as_ref(),
@@ -403,7 +403,7 @@ async fn remote_epg_size_limit_preserves_existing_cache_and_cleans_temp_file() {
         &app_config,
         &client,
         &input,
-        &crate::model::ProxySelection::Default,
+        None,
         InputEpgFileRequest {
             headers: None,
             storage_dir: dir.path().to_string_lossy().as_ref(),
@@ -444,7 +444,7 @@ async fn remote_epg_stream_error_preserves_existing_cache_and_cleans_temp_file()
         &app_config,
         &client,
         &input,
-        &crate::model::ProxySelection::Default,
+        None,
         InputEpgFileRequest {
             headers: None,
             storage_dir: dir.path().to_string_lossy().as_ref(),
@@ -487,7 +487,7 @@ async fn parallel_epg_downloads_to_same_target_are_serialized_and_replace_atomic
         &app_config,
         &client,
         &input,
-        &crate::model::ProxySelection::Default,
+        None,
         InputEpgFileRequest {
             headers: None,
             storage_dir: storage_dir.as_ref(),
@@ -500,7 +500,7 @@ async fn parallel_epg_downloads_to_same_target_are_serialized_and_replace_atomic
         &app_config,
         &client,
         &input,
-        &crate::model::ProxySelection::Default,
+        None,
         InputEpgFileRequest {
             headers: None,
             storage_dir: storage_dir.as_ref(),

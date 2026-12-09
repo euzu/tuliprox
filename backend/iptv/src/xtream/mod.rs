@@ -18,9 +18,9 @@ use shared::{
 use std::{collections::HashMap, future::Future, io::Error, str::FromStr, sync::Arc};
 use tuliprox_core::{
     model::{
-        evaluate_update_quality, is_input_expired, xtream_mapping_option_from_target_options, AppConfig,
-        ClusterForceUpdate, ConfigInput, ConfigInputFlags, ConfigTarget, HttpClients, InputSource, ProxyManager,
-        ProxyUserCredentials, XtreamTargetOutput,
+        client_for_route, evaluate_update_quality, is_input_expired, xtream_mapping_option_from_target_options,
+        AppConfig, ClusterForceUpdate, ConfigInput, ConfigInputFlags, ConfigTarget, HttpClients, InputSource,
+        ProxySnapshot, ProxyUserCredentials, XtreamTargetOutput,
     },
     utils::{prepare_xtream_resource_hosts, request},
 };
@@ -82,7 +82,7 @@ fn parse_provider_series_info(content: &str) -> Result<XtreamSeriesInfo, serde_j
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub async fn get_xtream_stream_info(
     client: &reqwest::Client,
-    proxies: Option<&ProxyManager>,
+    snapshot: Option<&ProxySnapshot>,
     app_config: &Arc<AppConfig>,
     playlists: &PlaylistStorageState,
     user: &ProxyUserCredentials,
@@ -106,7 +106,7 @@ pub async fn get_xtream_stream_info(
     }
 
     let resolved_url = input.resolve_url(info_url)?;
-    let input_source = InputSource::for_request_url(input, resolved_url.to_string(), proxies);
+    let input_source = InputSource::for_request_url_in(input, resolved_url.to_string(), snapshot)?;
     if let Ok(content) = get_xtream_stream_info_content(app_config, client, &input_source, false).await {
         if content.is_empty() {
             return Err(TuliproxError::ApiXtream(format!(
@@ -1030,15 +1030,16 @@ async fn download_xtream_playlist_with_scope<E: EventSink>(
         // rejected account is skipped.
         let mut rejected = Vec::new();
         let mut source_fetch = loop {
-            let source =
-                InputSource::for_input(account.as_ref(), http_clients.map(|clients| clients.proxy_manager.as_ref()));
-            let account_client =
-                match HttpClients::resolve_default_client(http_clients, client, &source.proxy_selection) {
-                    Ok(resolved) => resolved,
-                    Err(err) => {
-                        break PlaylistFetch { failed_clusters: main_clusters.clone(), ..PlaylistFetch::failed(err) };
-                    }
-                };
+            let source = match InputSource::for_input(
+                account.as_ref(),
+                http_clients.map(|clients| clients.proxy_manager.as_ref()),
+            ) {
+                Ok(source) => source,
+                Err(err) => {
+                    break PlaylistFetch { failed_clusters: main_clusters.clone(), ..PlaylistFetch::failed(err) }
+                }
+            };
+            let account_client = client_for_route(source.proxy_route(), client);
             match download_xtream_from_source(
                 app_config,
                 &account_client,

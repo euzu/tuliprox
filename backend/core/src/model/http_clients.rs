@@ -1,4 +1,4 @@
-use crate::model::{ConfigInput, ProxyManager, ProxySelection};
+use crate::model::{ProxyManager, ProxyRoute, ProxySelection};
 use arc_swap::ArcSwap;
 use reqwest::Client;
 use shared::error::TuliproxError;
@@ -72,18 +72,23 @@ impl HttpClients {
         }
     }
 
-    /// A copy frozen at the current clients and proxy snapshot, so a long run keeps one consistent
-    /// view of its routes while later reloads only affect new runs.
-    #[must_use]
-    pub fn pinned(&self) -> Self {
-        Self {
-            default: ArcSwap::new(self.default.load_full()),
-            no_redirect: ArcSwap::new(self.no_redirect.load_full()),
-            public_no_redirect: ArcSwap::new(self.public_no_redirect.load_full()),
+    /// A copy frozen at one proxy snapshot, so a long run keeps one consistent view of its routes
+    /// and the clients they use while later reloads only affect new runs.
+    ///
+    /// The general clients come from that snapshot as well, so they cannot predate or postdate the
+    /// routing they are used with. Only `resource_no_redirect` is copied live: it is a direct-only
+    /// client that no route selects.
+    pub fn pinned(&self) -> Result<Self, TuliproxError> {
+        let snapshot = self.proxy_manager.snapshot();
+        let default = snapshot.route(ProxySelection::Default)?.clients;
+        Ok(Self {
+            default: ArcSwap::new(Arc::new(default.default.clone())),
+            no_redirect: ArcSwap::new(Arc::new(default.no_redirect.clone())),
+            public_no_redirect: ArcSwap::new(Arc::new(default.public_no_redirect.clone())),
             resource_no_redirect: ArcSwap::new(self.resource_no_redirect.load_full()),
-            resource_public_no_redirect: ArcSwap::new(self.resource_public_no_redirect.load_full()),
-            proxy_manager: Arc::new(self.proxy_manager.pinned()),
-        }
+            resource_public_no_redirect: ArcSwap::new(Arc::new(default.resource_public_no_redirect.clone())),
+            proxy_manager: Arc::new(ProxyManager::at(Arc::clone(&snapshot))),
+        })
     }
 
     /// Unconfigured clients for contexts built without a server. Every client connects directly,
@@ -116,46 +121,14 @@ impl HttpClients {
             manager,
         ))
     }
+}
 
-    /// Client set for `selection`; a selection without one is an error, never a fallback.
-    ///
-    /// The default route uses the clients swapped in place above, the other routes the matching
-    /// set of the proxy snapshot.
-    pub fn for_selection(&self, selection: &ProxySelection) -> Result<Arc<ProxyClientSet>, TuliproxError> {
-        match selection {
-            ProxySelection::Default => Ok(Arc::new(ProxyClientSet {
-                default: self.default.load().as_ref().clone(),
-                no_redirect: self.no_redirect.load().as_ref().clone(),
-                public_no_redirect: self.public_no_redirect.load().as_ref().clone(),
-                resource_public_no_redirect: self.resource_public_no_redirect.load().as_ref().clone(),
-            })),
-            ProxySelection::Direct | ProxySelection::Named(_) => self.proxy_manager.for_selection(selection),
-        }
-    }
-
-    /// Route for the account that serves `input`.
-    ///
-    /// Without a client bundle only the default route exists, so that is the only answer.
-    pub fn selection_for_input(http_clients: Option<&Arc<Self>>, input: &ConfigInput) -> ProxySelection {
-        http_clients.map_or(ProxySelection::Default, |clients| clients.proxy_manager.resolve_input(input))
-    }
-
-    /// Resolves `selection` from `http_clients`, using `default_client` only for the default route.
-    ///
-    /// Without a client bundle only the default route exists; every other selection is an error.
-    pub fn resolve_default_client<'a>(
-        http_clients: Option<&Arc<Self>>,
-        default_client: &'a Client,
-        selection: &ProxySelection,
-    ) -> Result<Cow<'a, Client>, TuliproxError> {
-        match http_clients {
-            Some(clients) => clients.proxy_manager.client_or(default_client, selection),
-            None if matches!(selection, ProxySelection::Default) => Ok(Cow::Borrowed(default_client)),
-            None => Err(TuliproxError::ConfigProxy(format!(
-                "HTTP client map unavailable for proxy selection {selection:?}"
-            ))),
-        }
-    }
+/// Client of `route` when a snapshot supplied one, else the caller's own client.
+///
+/// A context without a client bundle routes every request through the client it was given, so the
+/// default route is the only one it can reach; this keeps that client beside the route decision.
+pub fn client_for_route<'a>(route: Option<&ProxyRoute>, fallback: &'a Client) -> Cow<'a, Client> {
+    route.map_or(Cow::Borrowed(fallback), |route| Cow::Owned(route.client().clone()))
 }
 
 #[cfg(test)]
@@ -173,33 +146,32 @@ mod tests {
     }
 
     #[test]
-    fn for_selection_resolves_default_direct_named_and_errors_on_unknown() {
+    fn route_resolves_default_direct_named_and_errors_on_unknown() {
         let clients = clients_with(vec![
             (ProxySelection::Default, ProxyClientSet::direct().expect("default set")),
             (ProxySelection::Direct, ProxyClientSet::direct().expect("direct set")),
             (ProxySelection::Named(Arc::from("proxy_a")), ProxyClientSet::direct().expect("named set")),
         ]);
 
-        assert!(clients.for_selection(&ProxySelection::Default).is_ok());
-        assert!(clients.for_selection(&ProxySelection::Direct).is_ok());
-        assert!(clients.for_selection(&ProxySelection::Named(Arc::from("proxy_a"))).is_ok());
+        assert!(clients.proxy_manager.snapshot().route(ProxySelection::Default).is_ok());
+        assert!(clients.proxy_manager.snapshot().route(ProxySelection::Direct).is_ok());
+        assert!(clients.proxy_manager.snapshot().route(ProxySelection::Named(Arc::from("proxy_a"))).is_ok());
         let err = clients
-            .for_selection(&ProxySelection::Named(Arc::from("missing")))
+            .proxy_manager
+            .snapshot()
+            .route(ProxySelection::Named(Arc::from("missing")))
             .expect_err("unknown proxy name must fail");
         assert!(err.to_string().contains("missing"), "{err}");
     }
 
     #[test]
-    fn resolve_default_client_refuses_non_default_without_client_map() {
+    fn client_for_route_uses_the_callers_client_without_a_snapshot() {
         let default = Client::new();
-        let named = ProxySelection::Named(Arc::from("proxy_a"));
-        let err = HttpClients::resolve_default_client(None, &default, &named)
-            .expect_err("a named selection without clients must fail");
-        assert!(err.to_string().contains("proxy_a") || err.to_string().contains("unavailable"), "{err}");
+        assert!(matches!(super::client_for_route(None, &default), std::borrow::Cow::Borrowed(_)));
 
-        let selected = HttpClients::resolve_default_client(None, &default, &ProxySelection::Default)
-            .expect("default route uses the caller's client");
-        assert!(matches!(selected, std::borrow::Cow::Borrowed(_)));
+        let clients = clients_with(vec![(ProxySelection::Default, ProxyClientSet::direct().expect("default set"))]);
+        let route = clients.proxy_manager.snapshot().route(ProxySelection::Default).expect("route");
+        assert!(matches!(super::client_for_route(Some(&route), &default), std::borrow::Cow::Owned(_)));
     }
 
     #[tokio::test]
@@ -237,7 +209,7 @@ mod tests {
         ] {
             assert_eq!(client.get(&url).send().await.expect("no_redirect").status().as_u16(), 302);
         }
-        let direct_set = clients.for_selection(&ProxySelection::Direct).expect("direct set");
+        let direct_set = clients.proxy_manager.snapshot().route(ProxySelection::Direct).expect("direct set").clients;
         assert_eq!(direct_set.no_redirect.get(&url).send().await.expect("set no_redirect").status().as_u16(), 302);
         assert_eq!(
             direct_set.public_no_redirect.get(&url).send().await.expect("set public_no_redirect").status().as_u16(),

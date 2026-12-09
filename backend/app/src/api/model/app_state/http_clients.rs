@@ -290,17 +290,22 @@ fn build_assignments(
     ProxyAssignments::from_config(&config, sources, strict)
 }
 
-/// One snapshot of the assignments, the client sets and the identity of the proxies they were built from.
+/// One snapshot of the assignments, the client sets and the identity of the proxies they were built
+/// from, together with the configuration all of them belong to.
 fn snapshot_of(
-    app_config: &AppConfig,
+    config: &Arc<Config>,
     assignments: ProxyAssignments,
     clients: HashMap<ProxySelection, Arc<ProxyClientSet>>,
 ) -> ProxySnapshot {
-    ProxySnapshot::new(assignments, clients).with_fingerprints(proxy_fingerprints(&app_config.config.load()))
+    ProxySnapshot::new(assignments, clients)
+        .with_fingerprints(proxy_fingerprints(config))
+        .with_config(Arc::clone(config))
 }
 
 /// Builds the full `HttpClients` bundle, including the proxy assignments and their client sets.
 pub fn build_http_clients(app_config: &AppConfig) -> Result<HttpClients, TuliproxError> {
+    // The configuration of one load builds the client sets, the assignments and the snapshot's record.
+    let config = app_config.config.load_full();
     let default = create_http_client(app_config)?;
     let no_redirect = create_http_client_no_redirect(app_config)?;
     let public_no_redirect = create_public_http_client_no_redirect(app_config)?;
@@ -308,8 +313,9 @@ pub fn build_http_clients(app_config: &AppConfig) -> Result<HttpClients, Tulipro
     let resource_public_no_redirect = create_resource_public_http_client_no_redirect(app_config)?;
     let selection_clients =
         build_selection_clients(app_config, &default, &no_redirect, &public_no_redirect, &resource_public_no_redirect)?;
-    let assignments = build_assignments(app_config, None, true)?;
-    let manager = Arc::new(ProxyManager::new(snapshot_of(app_config, assignments, selection_clients)));
+    let sources = app_config.sources.load_full();
+    let assignments = ProxyAssignments::from_config(&config, &sources, true)?;
+    let manager = Arc::new(ProxyManager::new(snapshot_of(&config, assignments, selection_clients)));
     Ok(HttpClients::new(
         default,
         no_redirect,
@@ -331,6 +337,8 @@ pub fn reload_http_clients_with_sources(
     app_config: &AppConfig,
     sources_override: Option<&SourcesConfig>,
 ) -> Result<(), TuliproxError> {
+    // The configuration of one load builds the client sets, the assignments and the snapshot's record.
+    let config = app_config.config.load_full();
     let default = create_http_client(app_config)?;
     let no_redirect = create_http_client_no_redirect(app_config)?;
     let public_no_redirect = create_public_http_client_no_redirect(app_config)?;
@@ -338,25 +346,38 @@ pub fn reload_http_clients_with_sources(
     let resource_public_no_redirect = create_resource_public_http_client_no_redirect(app_config)?;
     let selection_clients =
         build_selection_clients(app_config, &default, &no_redirect, &public_no_redirect, &resource_public_no_redirect)?;
-    let assignments = build_assignments(app_config, sources_override, true)?;
+    let loaded_sources;
+    let sources = if let Some(sources) = sources_override {
+        sources
+    } else {
+        loaded_sources = app_config.sources.load();
+        loaded_sources.as_ref()
+    };
+    let assignments = ProxyAssignments::from_config(&config, sources, true)?;
     clients.default.store(Arc::new(default));
     clients.no_redirect.store(Arc::new(no_redirect));
     clients.public_no_redirect.store(Arc::new(public_no_redirect));
     clients.resource_no_redirect.store(Arc::new(resource_no_redirect));
     clients.resource_public_no_redirect.store(Arc::new(resource_public_no_redirect));
-    clients.proxy_manager.store(snapshot_of(app_config, assignments, selection_clients));
+    clients.proxy_manager.store(snapshot_of(&config, assignments, selection_clients));
     Ok(())
 }
 
-/// Clients for one long run: frozen at the current client sets, with the assignments built for the
+/// Clients for one long run: frozen at the current snapshot, with the assignments built for the
 /// `sources` the run is pinned to. Later reloads reach only runs that start after them.
+///
+/// The assignments come from the configuration the pinned client sets were built from, never from a
+/// configuration that a concurrent reload published after them.
 pub fn pin_http_clients(
     clients: &HttpClients,
     app_config: &AppConfig,
     sources: &SourcesConfig,
 ) -> Result<HttpClients, TuliproxError> {
-    let pinned = clients.pinned();
-    pinned.proxy_manager.store_assignments(&build_assignments(app_config, Some(sources), false)?);
+    let pinned = clients.pinned()?;
+    let snapshot = pinned.proxy_manager.snapshot();
+    let config = snapshot.config().cloned().unwrap_or_else(|| app_config.config.load_full());
+    let assignments = ProxyAssignments::from_config(&config, sources, false)?;
+    pinned.proxy_manager.store_assignments(&assignments);
     Ok(pinned)
 }
 

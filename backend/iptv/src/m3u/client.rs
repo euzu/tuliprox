@@ -1,7 +1,7 @@
 use shared::{error::TuliproxError, model::PlaylistGroup};
 use std::sync::Arc;
 use tuliprox_core::{
-    model::{AppConfig, Config, ConfigInput, HttpClients, InputSource},
+    model::{client_for_route, AppConfig, Config, ConfigInput, HttpClients, InputSource},
     utils::{prepare_file_path, request},
 };
 use tuliprox_parser::m3u;
@@ -74,9 +74,9 @@ async fn download_reader(
                 .ok_or_else(|| TuliproxError::ConfigInput(format!("No available provider account for {}", input.name)))?
                 .as_ref(),
             http_clients.map(|clients| clients.proxy_manager.as_ref()),
-        ),
+        )?,
     };
-    let account_client = HttpClients::resolve_default_client(http_clients, client, &input_source.proxy_selection)?;
+    let account_client = client_for_route(input_source.proxy_route(), client);
     let persist_file_path = prepare_file_path(input.persist.as_deref(), storage_dir, "");
     request::get_input_text_content_as_stream(
         app_config,

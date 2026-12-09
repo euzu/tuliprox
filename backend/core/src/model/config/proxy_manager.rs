@@ -9,7 +9,6 @@ use log::warn;
 use reqwest::Client;
 use shared::error::TuliproxError;
 use std::{
-    borrow::Cow,
     collections::{HashMap, HashSet},
     sync::Arc,
 };
@@ -193,13 +192,27 @@ pub struct ProxySnapshot {
     assignments: ProxyAssignments,
     clients: HashMap<ProxySelection, Arc<ProxyClientSet>>,
     fingerprints: HashMap<ProxySelection, Arc<str>>,
+    /// The configuration the client sets were built from. A run pinned to this snapshot rebuilds
+    /// its assignments from it, never from a configuration published after the clients.
+    config: Option<Arc<Config>>,
 }
 
 impl ProxySnapshot {
     #[must_use]
     pub fn new(assignments: ProxyAssignments, clients: HashMap<ProxySelection, Arc<ProxyClientSet>>) -> Self {
-        Self { assignments, clients, fingerprints: HashMap::new() }
+        Self { assignments, clients, fingerprints: HashMap::new(), config: None }
     }
+
+    /// Records the configuration this snapshot's client sets and fingerprints belong to.
+    #[must_use]
+    pub fn with_config(mut self, config: Arc<Config>) -> Self {
+        self.config = Some(config);
+        self
+    }
+
+    /// The configuration the client sets were built from, when the snapshot carries it.
+    #[must_use]
+    pub fn config(&self) -> Option<&Arc<Config>> { self.config.as_ref() }
 
     /// Adds the identity of each proxy definition this snapshot's client sets were built from.
     #[must_use]
@@ -211,11 +224,31 @@ impl ProxySnapshot {
     /// Keeps the client sets of this snapshot and applies freshly built assignments.
     #[must_use]
     pub fn with_assignments(&self, assignments: ProxyAssignments) -> Self {
-        Self { assignments, clients: self.clients.clone(), fingerprints: self.fingerprints.clone() }
+        Self {
+            assignments,
+            clients: self.clients.clone(),
+            fingerprints: self.fingerprints.clone(),
+            config: self.config.clone(),
+        }
     }
 
     #[must_use]
     pub const fn assignments(&self) -> &ProxyAssignments { &self.assignments }
+
+    /// The client sets of this snapshot, one per selection it serves.
+    #[must_use]
+    pub const fn clients_by_selection(&self) -> &HashMap<ProxySelection, Arc<ProxyClientSet>> { &self.clients }
+
+    /// Keeps the assignments and proxy identities and replaces the client sets.
+    #[must_use]
+    pub fn with_clients(&self, clients: HashMap<ProxySelection, Arc<ProxyClientSet>>) -> Self {
+        Self {
+            assignments: self.assignments.clone(),
+            clients,
+            fingerprints: self.fingerprints.clone(),
+            config: self.config.clone(),
+        }
+    }
 
     /// Most specific level that is set wins: alias, input, provider, then the global `proxy:`.
     #[must_use]
@@ -296,6 +329,39 @@ impl ProxySnapshot {
         self.route(self.resolve_for_url(input, url))
     }
 
+    /// Route for one account of `input`, preferring the provider selected by `request_url`.
+    pub fn route_for_account_url(
+        &self,
+        input: &crate::model::ConfigInput,
+        account_name: Option<&str>,
+        request_url: &str,
+    ) -> Result<ProxyRoute, TuliproxError> {
+        self.ensure_known(input, account_name)?;
+        self.route(self.resolve_account_for_url(input, account_name, request_url))
+    }
+
+    /// Route for `provider_name`, for a caller that has no configured input of its own.
+    ///
+    /// Only a provider assignment can match, so this never hands out an input or alias route.
+    pub fn route_for_provider(&self, provider_name: &str) -> Result<ProxyRoute, TuliproxError> {
+        self.route(self.resolve("", None, Some(provider_name)))
+    }
+
+    /// Route for a named input and alias, for callers that hold names instead of a `ConfigInput`.
+    pub fn route_for_name(
+        &self,
+        input_name: &str,
+        alias_name: Option<&str>,
+        provider_name: Option<&str>,
+    ) -> Result<ProxyRoute, TuliproxError> {
+        if !self.assignments.knows(input_name) || alias_name.is_some_and(|name| !self.assignments.knows(name)) {
+            return Err(TuliproxError::ConfigProxy(format!(
+                "Input '{input_name}' has no proxy route in the current configuration"
+            )));
+        }
+        self.route(self.resolve(input_name, alias_name, provider_name))
+    }
+
     fn ensure_known(&self, input: &crate::model::ConfigInput, account_name: Option<&str>) -> Result<(), TuliproxError> {
         if self.assignments.knows(&input.name) && account_name.is_none_or(|name| self.assignments.knows(name)) {
             Ok(())
@@ -327,7 +393,11 @@ impl ProxyManager {
 
     /// A manager frozen at the current snapshot, for work that must not follow later reloads.
     #[must_use]
-    pub fn pinned(&self) -> Self { Self { current: ArcSwap::new(self.snapshot()) } }
+    pub fn pinned(&self) -> Self { Self::at(self.snapshot()) }
+
+    /// A manager frozen at `snapshot`, for work that already holds the snapshot it belongs to.
+    #[must_use]
+    pub fn at(snapshot: Arc<ProxySnapshot>) -> Self { Self { current: ArcSwap::new(snapshot) } }
 
     /// Snapshot for a context without proxy configuration: the default and direct routes share `clients`.
     #[must_use]
@@ -339,81 +409,26 @@ impl ProxyManager {
         Self::new(ProxySnapshot::new(ProxyAssignments::default(), map))
     }
 
+    /// Replaces the client sets of the current snapshot, keeping its assignments and identities.
+    pub fn store_clients(&self, clients: &HashMap<ProxySelection, Arc<ProxyClientSet>>) {
+        // rcu keeps a concurrent assignment update of the same snapshot.
+        self.current.rcu(|current| Arc::new(current.with_clients(clients.clone())));
+    }
+
     /// Applies new assignments while keeping the current client sets.
     pub fn store_assignments(&self, assignments: &ProxyAssignments) {
         // rcu retries when a full reload swapped the snapshot in between, so its clients are kept.
         self.current.rcu(|current| Arc::new(current.with_assignments(assignments.clone())));
     }
-
-    /// Resolves the route for the account that serves a request.
-    #[must_use]
-    pub fn resolve(&self, input_name: &str, alias_name: Option<&str>, provider_name: Option<&str>) -> ProxySelection {
-        self.current.load().resolve(input_name, alias_name, provider_name)
-    }
-
-    /// Route for the account that serves `input`, using the provider of its url.
-    #[must_use]
-    pub fn resolve_input(&self, input: &crate::model::ConfigInput) -> ProxySelection {
-        self.current.load().resolve_input(input)
-    }
-
-    /// Route for `input` with a specific request URL (used when the URL selects a provider).
-    #[must_use]
-    pub fn resolve_for_url(&self, input: &crate::model::ConfigInput, url: &str) -> ProxySelection {
-        self.current.load().resolve_for_url(input, url)
-    }
-
-    /// Route for one account of `input`; `account_name` is the root or an alias.
-    #[must_use]
-    pub fn resolve_account(&self, input: &crate::model::ConfigInput, account_name: Option<&str>) -> ProxySelection {
-        self.current.load().resolve_account(input, account_name)
-    }
-
-    /// Route for one account of `input`, preferring the provider selected by `request_url`.
-    #[must_use]
-    pub fn resolve_account_for_url(
-        &self,
-        input: &crate::model::ConfigInput,
-        account_name: Option<&str>,
-        request_url: &str,
-    ) -> ProxySelection {
-        self.current.load().resolve_account_for_url(input, account_name, request_url)
-    }
-
-    /// Client set for `selection`; a selection without one is an error, never a fallback.
-    pub fn for_selection(&self, selection: &ProxySelection) -> Result<Arc<ProxyClientSet>, TuliproxError> {
-        self.current.load().clients(selection)
-    }
-
-    /// Client set for the account that serves a request, resolved from one snapshot.
-    pub fn clients_for(
-        &self,
-        input_name: &str,
-        alias_name: Option<&str>,
-        provider_name: Option<&str>,
-    ) -> Result<Arc<ProxyClientSet>, TuliproxError> {
-        let snapshot = self.current.load();
-        snapshot.clients(&snapshot.resolve(input_name, alias_name, provider_name))
-    }
-
-    /// The client for `selection`: the caller's client for the default route, a stored one otherwise.
-    pub fn client_or<'a>(
-        &self,
-        default_client: &'a Client,
-        selection: &ProxySelection,
-    ) -> Result<Cow<'a, Client>, TuliproxError> {
-        if matches!(selection, ProxySelection::Default) {
-            Ok(Cow::Borrowed(default_client))
-        } else {
-            Ok(Cow::Owned(self.for_selection(selection)?.default.clone()))
-        }
-    }
 }
 
-/// Route for `input`, or the default route when no assignments are available.
+/// Selection of a context without a client bundle, where only the default route exists.
+const DEFAULT_ROUTE_SELECTION: ProxySelection = ProxySelection::Default;
+
+/// The selection of `route`, or the default route when the context has no route.
 #[must_use]
-pub fn selection_for_input(proxies: Option<&ProxyManager>, input: &crate::model::ConfigInput) -> ProxySelection {
-    proxies.map_or(ProxySelection::Default, |proxies| proxies.resolve_input(input))
+pub fn selection_of(route: Option<&ProxyRoute>) -> &ProxySelection {
+    route.map_or(&DEFAULT_ROUTE_SELECTION, |route| &route.selection)
 }
 
 /// Identity of the proxy definition behind every selection of `config`.
@@ -727,8 +742,8 @@ mod tests {
         manager.store(snapshot_for(vec![], &sources));
         manager.store_assignments(&ProxyAssignments::default());
 
-        assert_eq!(pinned.resolve("input_a", None, None), ProxySelection::Named(Arc::from("vpn")));
-        assert_eq!(manager.resolve("input_a", None, None), ProxySelection::Default);
+        assert_eq!(pinned.snapshot().resolve("input_a", None, None), ProxySelection::Named(Arc::from("vpn")));
+        assert_eq!(manager.snapshot().resolve("input_a", None, None), ProxySelection::Default);
     }
 
     #[test]

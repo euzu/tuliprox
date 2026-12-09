@@ -178,11 +178,32 @@ impl InputWorker {
                 },
             );
 
-        let snapshot = ctx.http_clients.proxy_manager.snapshot();
-        let proxy_selection = snapshot.resolve_account(&input_base, allocation_name.as_deref());
+        // An account that a reload added after this task read its input is not part of the captured
+        // configuration: its URL and credentials would fall back to the root account while the
+        // request left through the new alias route.
+        if let Some(name) = allocation_name.as_deref() {
+            if name != input_base.name.as_ref() && input_to_use.name.as_ref() == input_base.name.as_ref() {
+                if provider_handle.is_some() {
+                    ctx.connection_manager.release_provider_handle(provider_handle);
+                }
+                return Err(shared::error::TuliproxError::Config(format!(
+                    "Provider account '{name}' is not part of input '{}' any more; the task is retried",
+                    input_base.name
+                )));
+            }
+        }
 
-        let selected_clients = match snapshot.clients(&proxy_selection) {
-            Ok(clients) => clients,
+        let snapshot = ctx.http_clients.proxy_manager.snapshot();
+        // A stored probe URL keeps the route of the account whose URL and credentials it carries;
+        // every other task sends the credentials of the allocated account.
+        let route_account = match task {
+            UpdateTask::ProbeStream { url, .. } => Self::account_of_url(&input_base, url),
+            UpdateTask::ResolveVod { .. } | UpdateTask::ResolveSeries { .. } | UpdateTask::ProbeLive { .. } => {
+                allocation_name.clone()
+            }
+        };
+        let route = match snapshot.route_for_account(&input_base, route_account.as_deref()) {
+            Ok(route) => route,
             Err(err) => {
                 if provider_handle.is_some() {
                     ctx.connection_manager.release_provider_handle(provider_handle);
@@ -191,11 +212,12 @@ impl InputWorker {
             }
         };
         let client =
-            if tuliprox_core::model::should_use_manual_redirects_for_selection(&ctx.app_config, &proxy_selection) {
-                Arc::new(selected_clients.no_redirect.clone())
+            if tuliprox_core::model::should_use_manual_redirects_for_selection(&ctx.app_config, &route.selection) {
+                Arc::new(route.clients.no_redirect.clone())
             } else {
-                Arc::new(selected_clients.default.clone())
+                Arc::new(route.clients.default.clone())
             };
+        let route = Some(&route);
 
         // Execute task; probe tasks get a reserved provider handle, resolve tasks don't.
         // The hard timeout is applied only to tasks that perform network probing — Probe*
@@ -214,7 +236,7 @@ impl InputWorker {
                             Err(shared::error::TuliproxError::Config(TASK_ERR_PREEMPTED.to_string()))
                         }
 
-                        res = Self::execute_task_inner_static(ctx, &client, &proxy_selection, &input_to_use, task, item_title.as_deref(), Some(handle), probe_priority, collector, db_handles, failed_clusters) => {
+                        res = Self::execute_task_inner_static(ctx, &client, route, &input_to_use, task, item_title.as_deref(), Some(handle), probe_priority, collector, db_handles, failed_clusters) => {
                             res
                         }
                     }
@@ -222,7 +244,7 @@ impl InputWorker {
                     Self::execute_task_inner_static(
                         ctx,
                         &client,
-                        &proxy_selection,
+                        route,
                         &input_to_use,
                         task,
                         item_title.as_deref(),
@@ -238,7 +260,7 @@ impl InputWorker {
                 Self::execute_task_inner_static(
                     ctx,
                     &client,
-                    &proxy_selection,
+                    route,
                     &input_to_use,
                     task,
                     item_title.as_deref(),
@@ -291,6 +313,13 @@ impl InputWorker {
             }
             Err(e) => Err(e),
         }
+    }
+
+    /// Name of the alias of `input` whose account URL `url` carries, or `None` for the root account
+    /// or a URL that matches no account of the input.
+    pub(super) fn account_of_url(input: &tuliprox_core::model::ConfigInput, url: &str) -> Option<Arc<str>> {
+        let (base, _, _) = input.get_matched_config_by_url(url)?;
+        input.aliases.iter().flatten().find(|alias| alias.url == base).map(|alias| Arc::clone(&alias.name))
     }
 
     pub(super) fn task_needs_provider_connection(task: &UpdateTask, input_type: InputType) -> bool {
@@ -352,7 +381,7 @@ impl InputWorker {
     async fn execute_task_inner_static<E: EventSink + Clone + 'static>(
         ctx: &MetadataUpdateCtx<E>,
         client: &reqwest::Client,
-        proxy_selection: &tuliprox_core::model::ProxySelection,
+        route: Option<&tuliprox_core::model::ProxyRoute>,
         input: &Arc<tuliprox_core::model::ConfigInput>,
         task: &UpdateTask,
         item_title: Option<&str>,
@@ -393,7 +422,7 @@ impl InputWorker {
                     &ctx.plugins,
                     &ctx.app_config,
                     client,
-                    proxy_selection,
+                    route,
                     &tmdb_client,
                     input,
                     id.clone(),
@@ -449,7 +478,7 @@ impl InputWorker {
                     &ctx.plugins,
                     &ctx.app_config,
                     client,
-                    proxy_selection,
+                    route,
                     &tmdb_client,
                     input,
                     id.clone(),
@@ -486,7 +515,7 @@ impl InputWorker {
                     &ctx.events,
                     &ctx.app_config,
                     client,
-                    proxy_selection,
+                    route,
                     input,
                     id.clone(),
                     false,
@@ -518,7 +547,7 @@ impl InputWorker {
                         let outcome = probe_generic_stream_metadata(
                             &ctx.app_config,
                             client,
-                            proxy_selection,
+                            route,
                             input.as_ref(),
                             unique_id,
                             url,
@@ -608,7 +637,7 @@ impl InputWorker {
                 let outcome = update_generic_stream_metadata(
                     &ctx.app_config,
                     client,
-                    proxy_selection,
+                    route,
                     input.as_ref(),
                     unique_id,
                     url,

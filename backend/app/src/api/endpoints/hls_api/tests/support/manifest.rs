@@ -381,7 +381,7 @@ pub(in crate::api::endpoints::hls_api::tests) fn legacy_manifest_test_input(
         password: None,
         method: shared::model::InputFetchMethod::GET,
         headers: HashMap::from([("Accept-Encoding".to_string(), "gzip".to_string())]),
-        proxy_selection: crate::model::ProxySelection::Default,
+        route: crate::model::InputRoute::default(),
     }
 }
 

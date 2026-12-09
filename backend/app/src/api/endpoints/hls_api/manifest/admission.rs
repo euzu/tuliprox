@@ -1,6 +1,6 @@
 use super::{
     super::{
-        origin_account_runtime::proxy_selection_for_binding,
+        origin_account_runtime::route_for_binding,
         origin_refresh_request::{try_hls_origin_refresh_request, HlsOriginRefreshOptions},
     },
     access::hls_cache_session_key_for_origin,
@@ -337,7 +337,7 @@ pub(in crate::api::endpoints::hls_api) async fn try_hls_cache_canonical_manifest
         origin.input.playback_provider.as_deref().is_some_and(|name| {
             origin_entry.url_failover_provider().is_some_and(|profile| profile.name.as_ref() == name)
         });
-    let Ok(selection) = proxy_selection_for_binding(
+    let Ok(route) = route_for_binding(
         app_state,
         prepared_origin.snapshot.binding.as_ref(),
         origin.input.id,
@@ -346,7 +346,7 @@ pub(in crate::api::endpoints::hls_api) async fn try_hls_cache_canonical_manifest
         return Some(StatusCode::BAD_GATEWAY.into_response());
     };
     let origin_entry =
-        origin_entry.with_profile_recovery_failover(profile_recovery_failover).with_proxy_selection(selection);
+        origin_entry.with_profile_recovery_failover(profile_recovery_failover).with_proxy_selection(route.selection);
     {
         let session_guard = session.read().await;
         if session_guard.is_gc_marked_for_removal() {

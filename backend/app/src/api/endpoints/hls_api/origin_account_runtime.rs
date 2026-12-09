@@ -8,12 +8,12 @@ use shared::{error::TuliproxError, model::StreamInfo};
 use tuliprox_hls::api::{HlsManualSwitchError, HlsOriginHttpClients, HlsSessionKey};
 use tuliprox_repository::failover_group_repository::FailoverGroupRecord;
 
-pub(in crate::api::endpoints::hls_api) fn proxy_selection_for_binding(
+pub(in crate::api::endpoints::hls_api) fn route_for_binding(
     app_state: &AppState,
     binding: Option<&HlsOriginAccountBinding>,
     fallback_input_id: u16,
     request_url: Option<&str>,
-) -> Result<crate::model::ProxySelection, TuliproxError> {
+) -> Result<crate::model::ProxyRoute, TuliproxError> {
     let sources = app_state.app_config.sources.load();
     // A bound account belongs to its own input; never borrow the route of the session input.
     let input = match binding {
@@ -26,40 +26,53 @@ pub(in crate::api::endpoints::hls_api) fn proxy_selection_for_binding(
             None => format!("HLS origin input id {fallback_input_id} is not configured"),
         })
     })?;
-    Ok(match request_url {
-        Some(url) => app_state.proxy_selection_for_account_url(input, binding.map(|b| b.account_name.as_ref()), url),
-        None => app_state.proxy_selection_for_account(input, binding.map(|b| b.account_name.as_ref())),
-    })
+    match request_url {
+        Some(url) => app_state.route_for_account_url(input, binding.map(|b| b.account_name.as_ref()), url),
+        None => app_state.route_for_account(input, binding.map(|b| b.account_name.as_ref())),
+    }
 }
 
-pub(in crate::api::endpoints::hls_api) fn clients_for_proxy_selection(
+/// Clients of a selection that outlived its route, resolved in the current snapshot.
+///
+/// A proxy that is gone from the snapshot is an error, never a fallback client set.
+pub(in crate::api::endpoints::hls_api) fn clients_for_selection(
     app_state: &AppState,
     selection: &crate::model::ProxySelection,
 ) -> Result<HlsOriginHttpClients, TuliproxError> {
-    let clients = app_state.http_clients.for_selection(selection)?;
-    Ok(HlsOriginHttpClients {
-        client: clients.default.clone(),
-        no_redirect_client: clients.no_redirect.clone(),
-        use_manual_redirects: crate::model::should_use_manual_redirects_for_selection(&app_state.app_config, selection),
-        proxy_selection: selection.clone(),
-    })
+    let route = app_state.proxy_snapshot().route(selection.clone())?;
+    Ok(clients_for_route(app_state, &route))
+}
+
+pub(in crate::api::endpoints::hls_api) fn clients_for_route(
+    app_state: &AppState,
+    route: &crate::model::ProxyRoute,
+) -> HlsOriginHttpClients {
+    HlsOriginHttpClients {
+        client: route.clients.default.clone(),
+        no_redirect_client: route.clients.no_redirect.clone(),
+        use_manual_redirects: crate::model::should_use_manual_redirects_for_selection(
+            &app_state.app_config,
+            &route.selection,
+        ),
+        proxy_selection: route.selection.clone(),
+    }
 }
 
 pub(in crate::api::endpoints::hls_api) async fn resolve_hls_origin_http_clients(
     app_state: &AppState,
     session: &HlsSessionHandle,
 ) -> Result<HlsOriginHttpClients, TuliproxError> {
-    let selection = {
+    let route = {
         let guard = session.read().await;
         let request_url = guard.origin_account_runtime.as_ref().and_then(|runtime| runtime.raw_request_url());
-        proxy_selection_for_binding(
+        route_for_binding(
             app_state,
             guard.origin_account_binding.as_ref(),
             guard.origin_source.input_id,
             request_url.as_deref(),
         )?
     };
-    clients_for_proxy_selection(app_state, &selection)
+    Ok(clients_for_route(app_state, &route))
 }
 
 /// Prepares the origin account runtime for HLS origin work. A healthy known binding is reused without the
@@ -765,7 +778,7 @@ impl HlsOriginAccountRuntime for AppHlsOriginAccountRuntime {
     ) -> Option<Result<HlsOriginHttpClients, HlsBoundAccountAcquireErrorKind>> {
         let app_state = self.app_state.upgrade()?;
         let member = self.member.load();
-        let Ok(selection) = proxy_selection_for_binding(
+        let Ok(route) = route_for_binding(
             &app_state,
             session.origin_account_binding.as_ref(),
             member.input_id,
@@ -773,10 +786,7 @@ impl HlsOriginAccountRuntime for AppHlsOriginAccountRuntime {
         ) else {
             return Some(Err(HlsBoundAccountAcquireErrorKind::Unavailable));
         };
-        Some(
-            clients_for_proxy_selection(&app_state, &selection)
-                .map_err(|_| HlsBoundAccountAcquireErrorKind::Unavailable),
-        )
+        Some(Ok(clients_for_route(&app_state, &route)))
     }
 
     fn member_handoff_pending(&self) -> bool { self.handoff_in_flight.load(Ordering::Acquire) }
@@ -969,7 +979,7 @@ impl HlsOriginAccountRuntime for AppHlsOriginAccountRuntime {
             })?;
             // Drop releases unused allocations synchronously, including cancellation after prepare.
             let managed = prepared.preacquired_origin_account_handle;
-            let selection = proxy_selection_for_binding(
+            let route = route_for_binding(
                 &app_state,
                 prepared.snapshot.binding.as_ref(),
                 member.input_id,
@@ -982,7 +992,7 @@ impl HlsOriginAccountRuntime for AppHlsOriginAccountRuntime {
                 prepared.runtime_provider_config,
             )
             .ok_or(HlsBoundAccountAcquireErrorKind::Unavailable)?
-            .with_proxy_selection(selection);
+            .with_proxy_selection(route.selection);
             let snapshot = prepared.snapshot;
             let (pending, origin_headers, reservation_ttl_secs, playback_kind, account_runtime) = {
                 let current = session.read().await;
@@ -1182,14 +1192,12 @@ async fn trigger_hls_group_member_handoff_refresh(
     now_ms: u64,
 ) {
     let fallback_input_id = session.read().await.origin_source.input_id;
-    let Ok(selection) =
-        proxy_selection_for_binding(app_state, snapshot.binding.as_ref(), fallback_input_id, Some(member_url))
-    else {
+    let Ok(route) = route_for_binding(app_state, snapshot.binding.as_ref(), fallback_input_id, Some(member_url)) else {
         return;
     };
     let Some(entry) =
         LiveHlsOriginEntry::parse_with_provider_configs(member_url, url_failover_provider, runtime_provider_config)
-            .map(|entry| entry.with_proxy_selection(selection))
+            .map(|entry| entry.with_proxy_selection(route.selection))
     else {
         return;
     };
@@ -1251,7 +1259,7 @@ async fn trigger_current_hls_group_member_refresh(
     else {
         return;
     };
-    let Ok(selection) = proxy_selection_for_binding(
+    let Ok(route) = route_for_binding(
         app_state,
         prepared.snapshot.binding.as_ref(),
         input.id,
@@ -1264,7 +1272,7 @@ async fn trigger_current_hls_group_member_refresh(
         prepared.url_failover_provider,
         prepared.runtime_provider_config,
     )
-    .map(|entry| entry.with_proxy_selection(selection)) else {
+    .map(|entry| entry.with_proxy_selection(route.selection)) else {
         return;
     };
     session.write().await.origin_refresh.next_fetch_allowed_at_ms = 0;
