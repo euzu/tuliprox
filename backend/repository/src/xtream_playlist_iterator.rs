@@ -1,7 +1,7 @@
 use crate::{
     get_file_path_for_db_index, user_get_bouquet_filter, xtream_get_file_path, xtream_get_item_for_stream_id,
-    xtream_get_storage_path, BPlusTreeQuery, LockedReceiverStream, PlaylistStorageState, UserBouquetFilter,
-    VodCatchupGuide,
+    xtream_get_storage_path, BPlusTreeQuery, LockedReceiverStream, PlaylistStorageState, ReplayAvailability,
+    UserBouquetFilter,
 };
 use futures::{Stream, StreamExt};
 use log::error;
@@ -10,7 +10,7 @@ use shared::{
     model::{ClusterFlags, StreamProperties, TargetType, XtreamCluster, XtreamMappingOptions, XtreamPlaylistItem},
 };
 use std::{
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
@@ -18,8 +18,8 @@ use std::{
 use tokio::{sync::mpsc, task};
 use tuliprox_core::{
     model::{
-        xtream_mapping_option_from_target_options, AppConfig, ConfigTarget, MovieLink, ProxyUserCredentials,
-        VodCatalogueSources,
+        xtream_mapping_option_from_target_options, AppConfig, ConfigTarget, MovieGuideChannels, MovieLink,
+        ProxyUserCredentials, VodCatalogueSources, VodCatchupChannels,
     },
     utils::prepare_xtream_resource_hosts,
 };
@@ -31,6 +31,12 @@ enum XtreamPlaylistIteratorInner {
 
 pub struct XtreamPlaylistIterator {
     inner: XtreamPlaylistIteratorInner,
+}
+
+#[derive(Default)]
+pub(crate) struct LiveGuideScope {
+    pub(crate) metadata_ids: BTreeSet<Arc<str>>,
+    pub(crate) replay_windows: BTreeMap<Arc<str>, u16>,
 }
 
 /// Bouquet and content filter of one user for one Xtream cluster.
@@ -225,34 +231,34 @@ impl XtreamPlaylistIterator {
 
     /// Collect guide keys from this filtered listing. Keep a ready memory listing, but drain
     /// and drop the disk reader before the caller looks up replay.
-    pub(crate) async fn into_guide_scope<K: Ord + Into<Arc<str>>>(
+    pub(crate) async fn into_guide_scope(
         mut self,
-        mut key_for_id: impl FnMut(&Arc<str>) -> Option<K>,
-    ) -> (Option<Self>, Vec<Arc<str>>) {
-        let mut keys = BTreeSet::new();
+        metadata: Option<&MovieGuideChannels<'_>>,
+        replay: Option<&VodCatchupChannels<'_>>,
+    ) -> (Option<Self>, LiveGuideScope) {
+        let mut scope = LiveGuideScope::default();
         let mut collect = |item: &XtreamPlaylistItem| {
-            if let Some(key) = item.epg_channel_id.as_ref().and_then(&mut key_for_id) {
-                keys.insert(key);
+            let Some(id) = &item.epg_channel_id else { return };
+            if let Some(key) = metadata.and_then(|m| m.metadata_key_for_playlist_id(id)) {
+                scope.metadata_ids.insert(key);
+            }
+            if let Some((key, days)) = replay.and_then(|r| r.for_playlist_id(id)) {
+                scope.replay_windows.insert(Arc::from(key), days);
             }
         };
-        let ready = if let XtreamPlaylistIteratorInner::Memory(items) = &self.inner {
+        if let XtreamPlaylistIteratorInner::Memory(items) = &self.inner {
             items.as_slice().iter().for_each(collect);
-            Some(self)
-        } else {
-            // End of stream also means the producer has released its share of the Live guard.
-            while let Some(entry) = self.next().await {
-                // The response's reader will report a storage error in the usual way.
-                let Ok((item, _)) = entry else {
-                    // Drain the channel so the blocking producer finishes and drops its read guard.
-                    while self.next().await.is_some() {}
-                    return (None, Vec::new());
-                };
-                collect(&item);
-            }
-            drop(self);
-            None
-        };
-        (ready, keys.into_iter().map(Into::into).collect())
+            return (Some(self), scope);
+        }
+        while let Some(entry) = self.next().await {
+            let Ok((item, _)) = entry else {
+                // Wait for the producer to release its guard; neither selection is complete.
+                while self.next().await.is_some() {}
+                return (None, LiveGuideScope::default());
+            };
+            collect(&item);
+        }
+        (None, scope)
     }
 }
 
@@ -517,16 +523,16 @@ impl XtreamPlaylistJsonIterator {
         let item_filter = Arc::new(item_filter);
         let raw = XtreamPlaylistIterator::with_filter(app_config, playlists, target, Arc::clone(&item_filter)).await?;
         let channels = if cluster == XtreamCluster::Live { target.vod_catchup_channels() } else { None };
-        let (raw, vod_guide) = match channels {
+        let (raw, replay) = match channels {
             Some(channels) if user.allows_cluster(XtreamCluster::Video) => {
-                let (ready, keys) = raw.into_guide_scope(|id| channels.for_playlist_id(id).map(|(key, _)| key)).await;
-                let guide = crate::XtreamGuideMovies::for_replay_listing(
+                let (ready, scope) = raw.into_guide_scope(None, Some(&channels)).await;
+                let replay = crate::XtreamGuideMovies::for_replay_listing(
                     app_config,
                     playlists,
                     target,
                     user,
                     &channels,
-                    keys,
+                    scope.replay_windows,
                     chrono::Utc::now().timestamp(),
                 )
                 .await;
@@ -535,15 +541,15 @@ impl XtreamPlaylistJsonIterator {
                     Some(memory) => memory,
                     None => XtreamPlaylistIterator::with_filter(app_config, playlists, target, item_filter).await?,
                 };
-                (raw, guide)
+                (raw, replay)
             }
-            Some(channels) => (raw, VodCatchupGuide::configured(&channels)),
-            None => (raw, VodCatchupGuide::default()),
+            Some(channels) => (raw, ReplayAvailability::configured(&channels)),
+            None => (raw, ReplayAvailability::default()),
         };
         let inner = raw.then(move |entry| {
             let options = Arc::clone(&options);
             let entry = entry.map(|(item, has_next)| {
-                let days = item.epg_channel_id.as_deref().and_then(|id| vod_guide.for_playlist_id(id));
+                let days = item.epg_channel_id.as_deref().and_then(|id| replay.for_playlist_id(id));
                 (item, has_next, days)
             });
             async move {
@@ -756,6 +762,37 @@ mod tests {
         assert!(iterator.next().await.is_some_and(|entry| entry.is_ok()));
         assert!(iterator.next().await.is_some_and(|entry| entry.is_err()));
         assert!(iterator.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn terminal_live_error_discards_both_movie_guide_selections() {
+        let mut target = target_with_output("movies", TargetOutput::Xtream(XtreamTargetOutput::default()));
+        let options = &mut target.options.get_or_insert_with(Default::default).epg_output;
+        options.catalog_movie_metadata = ["Cinema"].into();
+        options.vod_catchup.insert("Cinema".into(), 7u16.try_into().unwrap());
+        let metadata = target.movie_guide_channels().unwrap();
+        let replay = target.vod_catchup_channels().unwrap();
+        for fail in [false, true] {
+            let (tx, rx) = mpsc::channel(2);
+            let mut item = xtream_playlist_item(1);
+            item.epg_channel_id = Some("Cinema".intern());
+            tx.send(Ok((item, fail))).await.unwrap();
+            if fail {
+                tx.send(Err(shared::error::TuliproxError::RepositoryXtream("reader failed"))).await.unwrap();
+            }
+            drop(tx);
+            let live = XtreamPlaylistIterator {
+                inner: XtreamPlaylistIteratorInner::Disk(LockedReceiverStream::new_empty(rx)),
+            };
+            let (_, scope) = live.into_guide_scope(Some(&metadata), Some(&replay)).await;
+            if fail {
+                assert!(scope.metadata_ids.is_empty());
+                assert!(scope.replay_windows.is_empty());
+            } else {
+                assert_eq!(scope.metadata_ids, ["Cinema".intern()].into());
+                assert_eq!(scope.replay_windows, [("Cinema".intern(), 7)].into());
+            }
+        }
     }
 
     /// The iterator holds one read lock shared by its stream and its producer. The

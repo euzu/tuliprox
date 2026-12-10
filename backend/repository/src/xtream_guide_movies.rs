@@ -3,15 +3,15 @@ use crate::{
     epg_repository::{
         movie_guide_storage_keys, query_epg_channel, with_epg_storage_reader, with_locked_epg_storage_reader, EpgReader,
     },
-    xtream_get_epg_file_path_for_target, xtream_get_storage_path, PlaylistStorageState, VodCatchupGuide,
-    VodChannelArchive, XtreamPlaylistIterator, XtreamUserItemLookup,
+    xtream_get_epg_file_path_for_target, xtream_get_storage_path, PlaylistStorageState, ReplayAvailability,
+    VodCatchupGuide, VodChannelArchive, XtreamPlaylistIterator, XtreamUserItemLookup,
 };
 use shared::{
     error::TuliproxError,
     model::{CatalogMovieMetadataScope, ClusterFlags, EpgChannel, EpgProgramme, XtreamCluster},
 };
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     path::Path,
     sync::Arc,
 };
@@ -39,11 +39,11 @@ struct GuideCandidates {
     replay: Vec<(Arc<str>, ReplayCandidates)>,
 }
 
-/// Independent reasons to include a published key. An editorial alias never grants replay.
-#[derive(Default, Clone, Copy)]
-struct ChannelMovies {
-    editorial: bool,
-    replay_days: Option<u16>,
+/// An editorial alias never grants replay; the window must come from the Live replay selection.
+#[derive(Clone, Copy)]
+enum ChannelMovies {
+    CatalogMetadata { replay_days: Option<u16> },
+    ReplayOnly { days: u16 },
 }
 
 #[derive(Default)]
@@ -126,25 +126,23 @@ impl XtreamGuideMovies {
                 return Ok(Some(movies));
             }
         };
-        let (_, live_keys) = live
-            .into_guide_scope(|id| {
-                if let Some((key, days)) = replay.as_ref().and_then(|r| r.for_playlist_id(id)) {
-                    movies.visible.entry(Arc::from(key)).or_default().replay_days = Some(days);
-                }
-                channels.metadata_key_for_playlist_id(id)
-            })
-            .await;
-        if live_keys.is_empty() && movies.visible.is_empty() {
+        let (_, scope) = live.into_guide_scope(Some(&channels), replay.as_ref()).await;
+        if scope.metadata_ids.is_empty() && scope.replay_windows.is_empty() {
             return Ok(Some(movies));
         }
-        let selection = channels.visible_metadata_keys(live_keys);
+        let selection = channels.visible_metadata_keys(scope.metadata_ids.into_iter().collect());
         let video = can_read_movies(app, target, user);
         let prepared = with_epg_storage_reader(&app.file_locks, path, move |reader| {
             if reader.snapshot_identity() != publication {
                 return Ok(None);
             }
+            let mut replay_windows = scope.replay_windows;
             for key in movie_guide_storage_keys(reader, selection)? {
-                movies.visible.entry(key).or_default().editorial = true;
+                let replay_days = replay_windows.remove(&key);
+                movies.visible.insert(key, ChannelMovies::CatalogMetadata { replay_days });
+            }
+            for (key, days) in replay_windows {
+                movies.visible.insert(key, ChannelMovies::ReplayOnly { days });
             }
             let mut links = GuideCandidates::default();
             if video {
@@ -166,35 +164,30 @@ impl XtreamGuideMovies {
         target: &ConfigTarget,
         user: &ProxyUserCredentials,
         channels: &VodCatchupChannels<'_>,
-        keys: Vec<Arc<str>>,
+        replay_windows: BTreeMap<Arc<str>, u16>,
         now: i64,
-    ) -> VodCatchupGuide {
-        let guide = Self { replay: VodCatchupGuide::configured(channels), ..Self::default() };
-        if keys.is_empty() || !can_read_movies(app, target, user) {
-            return guide.replay;
+    ) -> ReplayAvailability {
+        if replay_windows.is_empty() || !can_read_movies(app, target, user) {
+            return ReplayAvailability::configured(channels);
         }
-        let Some(storage) = xtream_get_storage_path(&app.config.load(), &target.name) else { return guide.replay };
+        let Some(storage) = xtream_get_storage_path(&app.config.load(), &target.name) else {
+            return ReplayAvailability::configured(channels);
+        };
         let path = xtream_get_epg_file_path_for_target(&storage);
         let result = with_epg_storage_reader(&app.file_locks, &path, move |reader| {
             let mut links = GuideCandidates::default();
-            for key in keys {
-                if let Some(days) = guide.replay.days_for_guide_key(&key) {
-                    links.read_channel(reader, &key, ChannelMovies { editorial: false, replay_days: Some(days) }, now);
-                }
+            for (key, days) in replay_windows {
+                links.read_channel(reader, &key, ChannelMovies::ReplayOnly { days }, now);
             }
-            Ok((guide, links))
+            Ok(links)
         })
         .await;
+        let mut guide = Self { replay: VodCatchupGuide::configured(channels), ..Self::default() };
         match result {
-            Ok((mut guide, links)) => {
-                guide.resolve_editions(app, playlists, target, user, links, now).await;
-                guide.replay
-            }
-            Err(err) => {
-                log::debug!("{err}");
-                VodCatchupGuide::configured(channels)
-            }
+            Ok(links) => guide.resolve_editions(app, playlists, target, user, links, now).await,
+            Err(err) => log::debug!("{err}"),
         }
+        guide.replay.into_availability()
     }
 
     pub fn includes_channel(&self, id: &str) -> bool {
@@ -204,9 +197,7 @@ impl XtreamGuideMovies {
     pub fn has_editions(&self) -> bool { !self.editions.is_empty() }
 
     pub fn edition(&self, channel_id: &str, programme: &EpgProgramme) -> Option<&GuideMovieEdition> {
-        if !self.visible.get(channel_id)?.editorial {
-            return None;
-        }
+        let ChannelMovies::CatalogMetadata { .. } = self.visible.get(channel_id)? else { return None };
         self.editions.get(&MovieLink::from_programme(programme)?)
     }
 
@@ -255,10 +246,14 @@ impl GuideCandidates {
                 return;
             }
         };
-        if role.editorial {
-            self.editorial.extend(channel.programmes.iter().filter_map(MovieLink::from_programme));
-        }
-        if let Some(days) = role.replay_days {
+        let replay_days = match role {
+            ChannelMovies::CatalogMetadata { replay_days } => {
+                self.editorial.extend(channel.programmes.iter().filter_map(MovieLink::from_programme));
+                replay_days
+            }
+            ChannelMovies::ReplayOnly { days } => Some(days),
+        };
+        if let Some(days) = replay_days {
             let candidates = ReplaySchedule::new(&channel.programmes).candidates(days, now);
             if !candidates.is_empty() {
                 self.replay.push((Arc::clone(key), candidates));
