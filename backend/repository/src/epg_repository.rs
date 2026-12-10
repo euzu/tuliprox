@@ -298,10 +298,9 @@ pub(crate) async fn stage_replacement_epg(
     Ok(artifacts)
 }
 
-pub(crate) fn query_epg_channel(
-    reader: &mut BPlusTreeQuery<Arc<str>, EpgChannel>,
-    key: &Arc<str>,
-) -> Result<Option<EpgChannel>, TuliproxError> {
+type EpgReader = BPlusTreeQuery<Arc<str>, EpgChannel>;
+
+pub(crate) fn query_epg_channel(reader: &mut EpgReader, key: &Arc<str>) -> Result<Option<EpgChannel>, TuliproxError> {
     reader.query(key).map_err(|err| cant_query_result!(RepositoryEpg, "epg", reader.filepath(), err))
 }
 
@@ -312,7 +311,7 @@ pub async fn epg_query_channel_by_storage_key(
     storage_key: &Arc<str>,
 ) -> Result<Option<EpgChannel>, TuliproxError> {
     let key = Arc::clone(storage_key);
-    with_epg_storage_reader(file_locks, epg_path, move |reader, _| query_epg_channel(reader, &key)).await
+    with_epg_storage_reader(file_locks, epg_path, move |reader| query_epg_channel(reader, &key)).await
 }
 
 /// Queries EPG channels by exact target-storage keys.
@@ -324,7 +323,7 @@ pub async fn epg_query_channels_by_storage_key(
     epg_path: &Path,
     storage_keys: Vec<Arc<str>>,
 ) -> Result<Vec<(Arc<str>, Option<EpgChannel>)>, TuliproxError> {
-    with_epg_storage_reader(file_locks, epg_path, move |reader, _| {
+    with_epg_storage_reader(file_locks, epg_path, move |reader| {
         let mut rows = Vec::with_capacity(storage_keys.len());
         for key in storage_keys {
             let channel = query_epg_channel(reader, &key)?;
@@ -338,16 +337,18 @@ pub async fn epg_query_channels_by_storage_key(
 /// When the Live playlist keeps its own spelling, only the published guide can supply the exact
 /// storage key. An exact match wins; a case-insensitive alias must identify a single key.
 pub(crate) fn epg_resolve_playlist_aliases(
-    query: &mut BPlusTreeQuery<Arc<str>, EpgChannel>,
-    path: &Path,
+    reader: &mut EpgReader,
     playlist_ids: &[Arc<str>],
-) -> Result<Vec<Arc<str>>, TuliproxError> {
-    let mut unmatched: HashSet<_> = playlist_ids.iter().cloned().collect();
+) -> Result<HashSet<Arc<str>>, TuliproxError> {
+    let mut unmatched: HashSet<&str> = playlist_ids.iter().map(AsRef::as_ref).collect();
     let mut aliases: HashMap<_, _> = unmatched.iter().map(|id| (id.to_ascii_lowercase(), None)).collect();
-    let mut resolved = Vec::new();
-    for key in query.keys() {
-        let key = key.map_err(|e| cant_query_result!(RepositoryEpg, "epg", path, e))?;
-        let exact = unmatched.remove(&key);
+    let mut resolved = HashSet::new();
+    for key in reader.keys() {
+        let key = match key {
+            Ok(key) => key,
+            Err(err) => return Err(cant_query_result!(RepositoryEpg, "epg", reader.filepath(), err)),
+        };
+        let exact = unmatched.remove(key.as_ref());
         // Keep at most one fallback per requested spelling after folding. Once an exact hit supplies
         // the key, or a second published spelling makes the fallback ambiguous, never reinsert it.
         with_folded_epg_id(&key, |folded| {
@@ -360,7 +361,7 @@ pub(crate) fn epg_resolve_playlist_aliases(
             }
         });
         if exact {
-            resolved.push(key);
+            resolved.insert(key);
             if unmatched.is_empty() {
                 return Ok(resolved);
             }
@@ -374,7 +375,7 @@ pub(crate) fn epg_resolve_playlist_aliases(
 pub(crate) async fn with_epg_storage_reader<T: Send + 'static>(
     file_locks: &FileLockManager,
     epg_path: &Path,
-    read: impl FnOnce(&mut BPlusTreeQuery<Arc<str>, EpgChannel>, &Path) -> Result<T, TuliproxError> + Send + 'static,
+    read: impl FnOnce(&mut EpgReader) -> Result<T, TuliproxError> + Send + 'static,
 ) -> Result<T, TuliproxError> {
     with_locked_epg_storage_reader(file_locks, epg_path, read).await.map(|(result, _guard)| result)
 }
@@ -383,15 +384,15 @@ pub(crate) async fn with_epg_storage_reader<T: Send + 'static>(
 pub(crate) async fn with_locked_epg_storage_reader<T: Send + 'static>(
     file_locks: &FileLockManager,
     epg_path: &Path,
-    read: impl FnOnce(&mut BPlusTreeQuery<Arc<str>, EpgChannel>, &Path) -> Result<T, TuliproxError> + Send + 'static,
+    read: impl FnOnce(&mut EpgReader) -> Result<T, TuliproxError> + Send + 'static,
 ) -> Result<(T, FileReadGuard), TuliproxError> {
     let file_lock = file_locks.read_lock(epg_path).await;
     let epg_path = epg_path.to_path_buf();
 
     task::spawn_blocking(move || {
-        let mut query = BPlusTreeQuery::<Arc<str>, EpgChannel>::try_new(&epg_path)
-            .map_err(|e| cant_open_result!(RepositoryEpg, "epg", &epg_path, e))?;
-        Ok((read(&mut query, &epg_path)?, file_lock))
+        let mut reader =
+            EpgReader::try_new(&epg_path).map_err(|e| cant_open_result!(RepositoryEpg, "epg", &epg_path, e))?;
+        Ok((read(&mut reader)?, file_lock))
     })
     .await
     .map_err(|e| TuliproxError::RepositoryEpg(format!("epg query task panicked: {e}")))?
@@ -491,7 +492,7 @@ mod tests {
 
         let keys = ["unreadable".intern(), "missing".intern(), channel.id.clone()];
         let read_keys = keys.clone();
-        let [unreadable, missing, healthy] = with_epg_storage_reader(&locks, &path, move |reader, _| {
+        let [unreadable, missing, healthy] = with_epg_storage_reader(&locks, &path, move |reader| {
             Ok(read_keys.map(|key| query_epg_channel(reader, &key)))
         })
         .await
@@ -519,17 +520,12 @@ mod tests {
         tree.store(&path).unwrap();
         let mut query = BPlusTreeQuery::try_new(&path).unwrap();
         let ids = ["cine", "CINE", "TCM", "tcm", "news", "absent"].map(Internable::intern);
-        let mut keys = epg_resolve_playlist_aliases(&mut query, &path, &ids).unwrap();
-        keys.sort_unstable();
-        assert_eq!(keys, ["Cine".intern(), "TCM".intern()]);
-
-        let exact = ["Tcm".intern()];
-        assert_eq!(epg_resolve_playlist_aliases(&mut query, &path, &exact).unwrap(), ["Tcm".intern()]);
+        let mut resolve = |ids: &[Arc<str>]| epg_resolve_playlist_aliases(&mut query, ids).unwrap();
+        assert_eq!(resolve(&ids), HashSet::from(["Cine".intern(), "TCM".intern()]));
+        assert_eq!(resolve(&["Tcm".intern()]), HashSet::from(["Tcm".intern()]));
 
         let ids = ["TCM", "Tcm", "TCM", "Cine", "cine"].map(Internable::intern);
-        let mut keys = epg_resolve_playlist_aliases(&mut query, &path, &ids).unwrap();
-        keys.sort_unstable();
-        assert_eq!(keys, ["Cine".intern(), "TCM".intern(), "Tcm".intern()]);
+        assert_eq!(resolve(&ids), HashSet::from(["Cine".intern(), "TCM".intern(), "Tcm".intern()]));
     }
 
     fn epg_with_channels(ids: &[&str]) -> Epg {

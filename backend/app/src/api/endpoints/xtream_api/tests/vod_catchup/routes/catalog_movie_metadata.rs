@@ -225,26 +225,11 @@ async fn catalog_movie_metadata_all_respects_the_published_key_for_live_only_vie
         assert_eq!(row.archive.as_deref(), Some("provider-archive"));
     };
     assert_title("Festival.Mix", "Catalogue title").await;
-    let template = crate::repository::epg_query_channel_by_storage_key(
-        &fix.app.app_config.file_locks,
-        &fix.epg_path(),
-        &"Festival.Mix".into(),
-    )
-    .await
-    .unwrap()
-    .unwrap();
+    let template = published_channel(&fix, "Festival.Mix").await;
     let refreshed = guide_during_alias_refresh(&fix, &template, &["Festival.MIX"]).await;
-    let [header] = refreshed.channel.as_slice() else { panic!("expected one channel after refresh") };
-    let [row] = refreshed.programme.as_slice() else { panic!("expected one airing after refresh") };
-    assert_eq!(header.id, "Festival.MIX");
-    assert_eq!(row.channel, header.id);
-    assert_eq!(row.title, "Catalogue title");
+    assert_alias_guide(&refreshed, Some(("Festival.MIX", "Catalogue title", Some("provider-archive"))));
 
-    let mut proxy = (*fix.app.app_config.api_proxy.load_full().unwrap()).clone();
-    let viewer = Arc::make_mut(&mut proxy.user[0].credentials[0]);
-    viewer.raw_output_clusters = Some(shared::model::ClusterFlags::Live);
-    viewer.resolve_plan(&std::collections::HashMap::new());
-    fix.app.app_config.set_api_proxy(proxy).unwrap();
+    restrict_to_live(&fix);
     let reads = fix.app.playlists.observe_video_batches();
     assert_title("Festival.MIX", "Broadcast title").await;
 
@@ -254,40 +239,103 @@ async fn catalog_movie_metadata_all_respects_the_published_key_for_live_only_vie
         (&["FESTIVAL.MIX", "Festival.Mix", "festival.mix"], Some("festival.mix")),
     ] {
         let view = guide_during_alias_refresh(&fix, &template, published).await;
-        let headers: Vec<_> = view.channel.iter().map(|ch| ch.id.as_str()).collect();
-        let programmes: Vec<_> = view.programme.iter().map(|p| p.channel.as_str()).collect();
-        assert_eq!(headers, expected.as_slice(), "channel declarations after publishing {published:?}");
-        assert_eq!(programmes, headers, "programme references must match the declarations");
-        for row in view.programme {
-            assert_eq!(row.title, "Broadcast title");
-            assert_eq!(row.replay.as_deref(), Some("provider-archive"));
-        }
+        assert_alias_guide(&view, expected.map(|id| (id, "Broadcast title", Some("provider-archive"))));
     }
     assert!(reads.try_iter().next().is_none(), "a Live-only viewer must not read the Video catalogue");
 }
 
+#[tokio::test]
+async fn catalog_movie_metadata_all_preserves_configured_replay_when_the_editorial_alias_is_ambiguous() {
+    const XMLTV: &str = "/xmltv.php?username=alice&password=pass&output=xtream";
+    let t = chrono::Utc::now().timestamp() - 7200;
+    let epoch = t.to_string();
+    let fix = Fixture::with_config(&[(t, t + 3600, "movie/1356670")], |target, [live, movie, _], _, channel| {
+        let options = &mut target.options.as_mut().unwrap().epg_output;
+        options.adopt_guide_id_case = false;
+        options.vod_catchup = [("Cine".into(), 7u16.try_into().unwrap())].into();
+        live.epg_channel_id = Some("cine".into());
+        channel.id = "Cine".into();
+        channel.programmes[0].title = Some("Broadcast title".into());
+        movie.title = "Catalogue title".into();
+    })
+    .await;
+    // Normal feed merging folds these spellings. Exercise the XMLTV reader with both keys already published.
+    let template = published_channel(&fix, "Cine").await;
+    publish_guide_ids(&fix, &template, &["Cine", "CINE"]).await;
+    let off = fix.guide_at(XMLTV).await;
+    let airing = off.programme.iter().find(|p| p.channel == "Cine").expect("configured channel with metadata off");
+    assert_eq!(airing.title, "Broadcast title");
+    assert_eq!(airing.replay.as_deref(), Some(epoch.as_str()));
+    fix.assert_replay(&fix.vid, &epoch, Some("feature")).await;
+
+    fix.mutate_sources(|s| {
+        let options = &mut Arc::make_mut(&mut s.sources[0].targets[0]).options.as_mut().unwrap().epg_output;
+        options.catalog_movie_metadata = shared::model::CatalogMovieMetadataScope::All;
+    });
+    assert_alias_guide(&fix.guide_at(XMLTV).await, Some(("Cine", "Broadcast title", Some(&epoch))));
+    fix.assert_replay(&fix.vid, &epoch, Some("feature")).await;
+
+    fix.bouquet("live", "Hidden");
+    assert_alias_guide(&fix.guide_at(XMLTV).await, None);
+
+    fix.bouquet("live", "Sports");
+    restrict_to_live(&fix);
+    let reads = fix.app.playlists.observe_video_batches();
+    assert_alias_guide(&fix.guide_at(XMLTV).await, Some(("Cine", "Broadcast title", None)));
+    assert!(reads.try_iter().next().is_none(), "a Live-only viewer must not read the Video catalogue");
+}
+
+/// These guides have one airing per channel. A hidden alias must appear in neither XMLTV section.
+#[track_caller]
+fn assert_alias_guide(view: &super::XmlGuide, expected: Option<(&str, &str, Option<&str>)>) {
+    let headers: Vec<_> = view.channel.iter().map(|ch| ch.id.as_str()).collect();
+    let airings: Vec<_> =
+        view.programme.iter().map(|p| (p.channel.as_str(), p.title.as_str(), p.replay.as_deref())).collect();
+    assert_eq!(headers, expected.map(|(id, ..)| id).as_slice(), "channel declarations");
+    assert_eq!(airings, expected.as_slice(), "airing channel, title and replay marker");
+}
+
+fn restrict_to_live(fix: &Fixture) {
+    let mut proxy = (*fix.app.app_config.api_proxy.load_full().unwrap()).clone();
+    let viewer = Arc::make_mut(&mut proxy.user[0].credentials[0]);
+    viewer.raw_output_clusters = Some(shared::model::ClusterFlags::Live);
+    viewer.resolve_plan(&std::collections::HashMap::new());
+    fix.app.app_config.set_api_proxy(proxy).unwrap();
+}
+
+async fn published_channel(fix: &Fixture, id: &str) -> EpgChannel {
+    crate::repository::epg_query_channel_by_storage_key(&fix.app.app_config.file_locks, &fix.epg_path(), &id.into())
+        .await
+        .unwrap()
+        .expect("published channel")
+}
+
+async fn publish_guide_ids(fix: &Fixture, template: &EpgChannel, ids: &[&str]) {
+    let children = ids.iter().map(|&id| Arc::new(EpgChannel { id: id.into(), ..template.clone() })).collect();
+    let epg = crate::model::Epg { children, ..Default::default() };
+    crate::repository::epg_write_for_target(
+        &fix.app.app_config.config.load(),
+        &fix.app.app_config.file_locks,
+        &fix.target,
+        fix.dir.path(),
+        Some(&epg),
+        &fix.target.output[0],
+        None,
+    )
+    .await
+    .unwrap();
+}
+
 /// Publish a new EPG after the request has read Live visibility but before it starts its two XMLTV passes.
 async fn guide_during_alias_refresh(fix: &Fixture, template: &EpgChannel, ids: &[&str]) -> super::XmlGuide {
-    use crate::{api::endpoints::xmltv_api::BEFORE_XMLTV_READER, model::Epg, repository::epg_write_for_target};
+    use crate::api::endpoints::xmltv_api::BEFORE_XMLTV_READER;
 
     let barrier = Arc::new(tokio::sync::Barrier::new(2));
     let request = BEFORE_XMLTV_READER
         .scope(barrier.clone(), fix.guide_at("/xmltv.php?username=alice&password=pass&output=xtream"));
     let publish = async {
-        let children = ids.iter().map(|&id| Arc::new(EpgChannel { id: id.into(), ..template.clone() })).collect();
-        let epg = Epg { children, ..Default::default() };
         barrier.wait().await;
-        epg_write_for_target(
-            &fix.app.app_config.config.load(),
-            &fix.app.app_config.file_locks,
-            &fix.target,
-            fix.dir.path(),
-            Some(&epg),
-            &fix.target.output[0],
-            None,
-        )
-        .await
-        .unwrap();
+        publish_guide_ids(fix, template, ids).await;
         barrier.wait().await;
     };
     tokio::time::timeout(std::time::Duration::from_secs(10), async { tokio::join!(request, publish).0 })
