@@ -1,10 +1,10 @@
 use super::{super::playlist_groups, add_second_edition, movie_properties, Fixture, StatusCode};
 use crate::{
-    model::{ConfigTarget, M3uTargetOutput, TargetOutput},
+    model::{ConfigTarget, Epg, M3uTargetOutput, TargetOutput},
     repository::{persist_playlist, TargetPlaylistPersistOptions},
 };
 use serde::Deserialize;
-use shared::model::{EpgCategory, EpgChannel, PlaylistGroup, VideoStreamDetailProperties};
+use shared::model::{CatalogMovieMetadataScope, EpgCategory, EpgChannel, PlaylistGroup, VideoStreamDetailProperties};
 use std::sync::Arc;
 
 mod airings;
@@ -14,6 +14,8 @@ mod categories;
 mod ratings;
 mod refresh;
 mod year;
+
+const XMLTV: &str = "/xmltv.php?username=alice&password=pass&output=xtream";
 
 #[derive(Deserialize)]
 struct Guide {
@@ -119,11 +121,13 @@ fn configure_metadata_only(target: &mut ConfigTarget, channel: &EpgChannel) {
     options.catalog_movie_metadata = [channel.id.as_ref()].into();
 }
 
-async fn republish_catalogue(fix: &Fixture, groups: &mut [PlaylistGroup]) {
+async fn republish_catalogue(fix: &Fixture, groups: &mut [PlaylistGroup]) { republish(fix, groups, None).await; }
+
+async fn republish(fix: &Fixture, groups: &mut [PlaylistGroup], epg: Option<&Epg>) {
     persist_playlist(
         &fix.app.app_config,
         groups,
-        None,
+        epg,
         &fix.target,
         Some(&fix.app.playlists),
         TargetPlaylistPersistOptions::default(),
@@ -208,7 +212,7 @@ async fn catalog_movie_metadata_all_respects_the_published_key_for_live_only_vie
         target.use_memory_cache = false;
         let options = &mut target.options.as_mut().unwrap().epg_output;
         options.vod_catchup.clear();
-        options.catalog_movie_metadata = shared::model::CatalogMovieMetadataScope::All;
+        options.catalog_movie_metadata = CatalogMovieMetadataScope::All;
         options.adopt_guide_id_case = false;
         channel.id = "Festival.Mix".into();
         live.epg_channel_id = Some("festival.mix".into());
@@ -235,7 +239,7 @@ async fn catalog_movie_metadata_publication_change_reloads_the_visible_channel_a
         let mut groups = Vec::new();
         let fix = Fixture::with_config(&[(t, t + 3600, "movie/1356670")], |target, items, _, channel| {
             let options = &mut target.options.as_mut().unwrap().epg_output;
-            options.catalog_movie_metadata = shared::model::CatalogMovieMetadataScope::All;
+            options.catalog_movie_metadata = CatalogMovieMetadataScope::All;
             options.adopt_guide_id_case = adopt;
             options.vod_catchup.clear();
             items[0].epg_channel_id = Some(if adopt { "Cine" } else { "cine" }.into());
@@ -252,33 +256,20 @@ async fn catalog_movie_metadata_publication_change_reloads_the_visible_channel_a
         let row = &mut channel.programmes[0];
         row.title = Some("Broadcaster title".into());
         row.episode_nums[0].value = "movie/71".into();
-        let mut epg = crate::model::Epg { children: vec![Arc::new(channel)], ..Default::default() };
+        let mut epg = Epg { children: vec![Arc::new(channel)], ..Default::default() };
         if adopt {
             groups[0].channels[0].header.epg_channel_id = Some("CINE".into());
             // Cine still has a schedule, but the viewer's new Live listing exposes only CINE.
             // Reusing the previous exact key would disclose the wrong channel.
             epg.children.push(Arc::new(old));
         }
-        let refreshed = guide_during_refresh(&fix, async {
-            persist_playlist(
-                &fix.app.app_config,
-                &mut groups,
-                Some(&epg),
-                &fix.target,
-                Some(&fix.app.playlists),
-                TargetPlaylistPersistOptions::default(),
-            )
-            .await
-            .unwrap();
-        })
-        .await;
+        let refreshed = guide_during_refresh(&fix, republish(&fix, &mut groups, Some(&epg))).await;
         assert_alias_guide(&refreshed, Some(("CINE", "Second film", None)));
     }
 }
 
 #[tokio::test]
 async fn catalog_movie_metadata_all_preserves_configured_replay_when_the_editorial_alias_is_ambiguous() {
-    const XMLTV: &str = "/xmltv.php?username=alice&password=pass&output=xtream";
     let t = chrono::Utc::now().timestamp() - 7200;
     let epoch = t.to_string();
     let fix = Fixture::with_config(&[(t, t + 3600, "movie/1356670")], |target, [live, movie, _], _, channel| {
@@ -302,7 +293,7 @@ async fn catalog_movie_metadata_all_preserves_configured_replay_when_the_editori
 
     fix.mutate_sources(|s| {
         let options = &mut Arc::make_mut(&mut s.sources[0].targets[0]).options.as_mut().unwrap().epg_output;
-        options.catalog_movie_metadata = shared::model::CatalogMovieMetadataScope::All;
+        options.catalog_movie_metadata = CatalogMovieMetadataScope::All;
     });
     assert_alias_guide(&fix.guide_at(XMLTV).await, Some(("Cine", "Broadcast title", Some(&epoch))));
     fix.assert_replay(&fix.vid, &epoch, Some("feature")).await;
@@ -344,7 +335,7 @@ async fn published_channel(fix: &Fixture, id: &str) -> EpgChannel {
 
 async fn publish_guide_ids(fix: &Fixture, template: &EpgChannel, ids: &[&str]) {
     let children = ids.iter().map(|&id| Arc::new(EpgChannel { id: id.into(), ..template.clone() })).collect();
-    let epg = crate::model::Epg { children, ..Default::default() };
+    let epg = Epg { children, ..Default::default() };
     crate::repository::epg_write_for_target(
         &fix.app.app_config.config.load(),
         &fix.app.app_config.file_locks,
@@ -363,8 +354,7 @@ async fn guide_during_refresh(fix: &Fixture, refresh: impl std::future::Future<O
     use crate::repository::BEFORE_XMLTV_DOCUMENT_LOCK;
 
     let barrier = Arc::new(tokio::sync::Barrier::new(2));
-    let request = BEFORE_XMLTV_DOCUMENT_LOCK
-        .scope(barrier.clone(), fix.guide_at("/xmltv.php?username=alice&password=pass&output=xtream"));
+    let request = BEFORE_XMLTV_DOCUMENT_LOCK.scope(Arc::clone(&barrier), fix.guide_at(XMLTV));
     let publish = async {
         barrier.wait().await;
         refresh.await;

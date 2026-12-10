@@ -18,6 +18,8 @@ pub(super) enum TargetPersistenceMode {
     #[cfg(test)]
     FailCacheReloadAt(TargetCacheReloadStage),
     #[cfg(test)]
+    PauseBeforeCacheReload(Arc<tokio::sync::Barrier>),
+    #[cfg(test)]
     FailEmptyReplacementAt(crate::TargetEmptyReplacementFailure),
     #[cfg(test)]
     PauseDuringReplacement(crate::xtream_repository::target_publish::TargetEmptyPublicationHook),

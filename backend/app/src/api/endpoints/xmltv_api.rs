@@ -32,8 +32,9 @@ use shared::{
     concat_string,
     error::TuliproxError,
     model::{
-        ConfigTargetOptions, EpgChannel, EpgProgramme, EpgProgrammeDto, ShortEpgDto, ShortEpgResultDto, StreamEpgEntry,
-        StreamEpgItemRequest, StreamEpgRequest, StreamEpgResponse, TargetType, XtreamArtwork, XtreamMappingFlags,
+        CatalogMovieMetadataScope, ConfigTargetOptions, EpgChannel, EpgProgramme, EpgProgrammeDto, ShortEpgDto,
+        ShortEpgResultDto, StreamEpgEntry, StreamEpgItemRequest, StreamEpgRequest, StreamEpgResponse, TargetType,
+        XtreamArtwork, XtreamMappingFlags,
     },
     utils::{concat_path, concat_path_leading_slash, seal_web_ui_resource_url, Internable},
 };
@@ -354,13 +355,23 @@ async fn serve_epg(
     });
     let generator_info = server_url.unwrap_or_default();
 
-    let visible_epg_ids = crate::api::endpoints::user_visibility::collect_visible_epg_channel_ids(
-        &app_state.app_config,
-        target,
-        user,
-        visibility_output,
-    )
-    .await;
+    let whole_xtream_guide = output == TargetType::Xtream
+        && target
+            .movie_guide_channels()
+            .is_some_and(|channels| matches!(channels.metadata_scope(), CatalogMovieMetadataScope::All));
+    let visible_epg_ids = if whole_xtream_guide {
+        // `includes_channel` checks every key against the publication's filtered Live listing.
+        // Intersecting it with an earlier scan would hide newly visible channels after a retry.
+        None
+    } else {
+        crate::api::endpoints::user_visibility::collect_visible_epg_channel_ids(
+            &app_state.app_config,
+            target,
+            user,
+            visibility_output,
+        )
+        .await
+    };
 
     let (movies, bg_lock) = match lock_xmltv_guide(app_state, output, epg_path, user, target).await {
         Ok(guide) => guide,

@@ -119,7 +119,7 @@ impl XtreamGuideMovies {
         let Some(channels) = target.movie_guide_channels() else { return Ok(Some(Self::default())) };
         let replay = target.vod_catchup_channels();
         let mut movies = Self::configured(channels.metadata_scope(), replay.as_ref());
-        let live = match XtreamPlaylistIterator::new(XtreamCluster::Live, app, playlists, target, None, user).await {
+        let live = match XtreamPlaylistIterator::published_live_for_guide(app, playlists, target, user).await {
             Ok(live) => live,
             Err(err) => {
                 log::debug!("No visible Live guide for {}: {err}", target.name);
@@ -146,11 +146,12 @@ impl XtreamGuideMovies {
             for key in movie_guide_storage_keys(reader, selection)? {
                 movies.visible.entry(key).or_default().editorial = true;
             }
-            let links = if video {
-                GuideCandidates::read(reader, movies.visible.iter().map(|(key, &role)| (key, role)), now)
-            } else {
-                GuideCandidates::default()
-            };
+            let mut links = GuideCandidates::default();
+            if video {
+                for (key, &role) in &movies.visible {
+                    links.read_channel(reader, key, role, now);
+                }
+            }
             Ok(Some((movies, links)))
         })
         .await?;
@@ -175,13 +176,12 @@ impl XtreamGuideMovies {
         let Some(storage) = xtream_get_storage_path(&app.config.load(), &target.name) else { return guide.replay };
         let path = xtream_get_epg_file_path_for_target(&storage);
         let result = with_epg_storage_reader(&app.file_locks, &path, move |reader| {
-            let replay = keys.iter().filter_map(|key| {
-                Some((
-                    key,
-                    ChannelMovies { editorial: false, replay_days: Some(guide.replay.days_for_guide_key(key)?) },
-                ))
-            });
-            let links = GuideCandidates::read(reader, replay, now);
+            let mut links = GuideCandidates::default();
+            for key in keys {
+                if let Some(days) = guide.replay.days_for_guide_key(&key) {
+                    links.read_channel(reader, &key, ChannelMovies { editorial: false, replay_days: Some(days) }, now);
+                }
+            }
             Ok((guide, links))
         })
         .await;
@@ -246,31 +246,24 @@ impl XtreamGuideMovies {
 
 impl GuideCandidates {
     /// Keep the links for Video lookup, not the schedules of every visible channel.
-    fn read<'a>(
-        reader: &mut EpgReader,
-        channels: impl Iterator<Item = (&'a Arc<str>, ChannelMovies)>,
-        now: i64,
-    ) -> Self {
-        let mut links = Self::default();
-        for (key, movies) in channels {
-            let channel = match query_epg_channel(reader, key) {
-                Ok(Some(channel)) => channel,
-                Ok(None) => continue,
-                Err(err) => {
-                    log::warn!("Skipping unreadable EPG channel {key}: {err}");
-                    continue;
-                }
-            };
-            if movies.editorial {
-                links.editorial.extend(channel.programmes.iter().filter_map(MovieLink::from_programme));
+    fn read_channel(&mut self, reader: &mut EpgReader, key: &Arc<str>, role: ChannelMovies, now: i64) {
+        let channel = match query_epg_channel(reader, key) {
+            Ok(Some(channel)) => channel,
+            Ok(None) => return,
+            Err(err) => {
+                log::warn!("Skipping unreadable EPG channel {key}: {err}");
+                return;
             }
-            let Some(days) = movies.replay_days else { continue };
+        };
+        if role.editorial {
+            self.editorial.extend(channel.programmes.iter().filter_map(MovieLink::from_programme));
+        }
+        if let Some(days) = role.replay_days {
             let candidates = ReplaySchedule::new(&channel.programmes).candidates(days, now);
             if !candidates.is_empty() {
-                links.replay.push((Arc::clone(key), candidates));
+                self.replay.push((Arc::clone(key), candidates));
             }
         }
-        links
     }
 }
 

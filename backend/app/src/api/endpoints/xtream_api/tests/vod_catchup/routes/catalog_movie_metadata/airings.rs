@@ -1,4 +1,7 @@
-use super::{add_viewer_without_matching_vod, guide_xml, movie_properties, Fixture, Row};
+use super::{
+    add_viewer_without_matching_vod, assert_alias_guide, guide_during_refresh, guide_xml, movie_properties,
+    restrict_to_live, Fixture, Row, XMLTV,
+};
 use crate::{
     api::{
         endpoints::xtream_api::tests::{
@@ -148,6 +151,55 @@ async fn catalog_movie_metadata_all_includes_a_channel_added_on_the_next_refresh
     assert_airings(&fix, "alice", "m3u", &broadcast).await;
     fix.bouquet("live", "TCM USA");
     assert_airings(&fix, "alice", "xtream", &[tcm]).await;
+}
+
+#[tokio::test]
+async fn catalog_movie_metadata_all_uses_only_filtered_live_channels_for_xtream() {
+    use crate::repository::{xtream_get_file_path, xtream_get_storage_path};
+    use shared::model::XtreamCluster;
+
+    let t = chrono::Utc::now().timestamp() + 86_400;
+    let mut fix = with_channels(t, "all", &[TCM, CINE]).await;
+    fix.set_router(None, None, Some(r#"Group = "TCM USA""#));
+    restrict_to_live(&fix);
+    let expected = Some((TCM, "Murder at the Gallop", None));
+    let storage = xtream_get_storage_path(&fix.app.app_config.config.load(), &fix.target.name).unwrap();
+    let video = xtream_get_file_path(&storage, XtreamCluster::Video);
+    assert!(video.is_file());
+    {
+        let _writer = fix.app.app_config.file_locks.write_lock(&video).await;
+        for use_memory_cache in [true, false] {
+            fix.mutate_sources(|s| Arc::make_mut(&mut s.sources[0].targets[0]).use_memory_cache = use_memory_cache);
+            let view = tokio::time::timeout(std::time::Duration::from_secs(5), fix.guide_at(XMLTV))
+                .await
+                .expect("a filtered Live-only viewer must not wait for Video");
+            assert_alias_guide(&view, expected);
+        }
+    }
+
+    // Without a selector an M3U-first mixed target filters its M3U guide using the Xtream listing.
+    fix.mutate_sources(|s| Arc::make_mut(&mut s.sources[0].targets[0]).output.reverse());
+    for uri in ["/xmltv.php?username=alice&password=pass", "/xmltv.php?username=alice&password=pass&output=m3u"] {
+        assert_alias_guide(&fix.guide_at(uri).await, expected);
+    }
+    // CINE is outside the selection, so only the ordinary content filter can exclude it here.
+    fix.mutate_sources(|s| {
+        Arc::make_mut(&mut s.sources[0].targets[0]).options.as_mut().unwrap().epg_output.catalog_movie_metadata =
+            [TCM].into();
+    });
+    assert_alias_guide(&fix.guide_at(XMLTV).await, expected);
+}
+
+#[tokio::test]
+async fn catalog_movie_metadata_all_applies_the_content_filter_to_the_refreshed_live_listing() {
+    let t = chrono::Utc::now().timestamp() + 86_400;
+    let mut fix = with_channels(t, "all", &[TCM]).await;
+    fix.set_router(None, None, Some(r#"Group != "TCM USA""#));
+    let view = guide_during_refresh(&fix, async {
+        publish_channels(&fix.app, &fix.target, t, &[TCM, CINE]).await;
+    })
+    .await;
+    assert_alias_guide(&view, Some((CINE, "La virgen de agosto", None)));
 }
 
 #[tokio::test]

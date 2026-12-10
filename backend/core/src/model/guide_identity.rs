@@ -76,21 +76,15 @@ impl GuideKeySelection {
         let mut resolved = Vec::new();
         for key in published() {
             let key = key?;
-            let exact = missing.remove(key.as_ref());
-            with_folded_epg_id(&key, |folded| {
-                if exact {
-                    // The exact key is already in the result. No fallback in this class could add
-                    // another key: a different spelling would make the alias ambiguous.
-                    aliases.remove(folded);
-                } else if let Some(alias) = aliases.get_mut(folded) {
-                    alias.observe(key.clone());
-                }
-            });
-            if exact {
+            if missing.remove(key.as_ref()) {
+                // No alias in this class can add another key: it either names this exact hit or is ambiguous.
+                with_folded_epg_id(&key, |folded| aliases.remove(folded));
                 resolved.push(key);
                 if missing.is_empty() {
                     break;
                 }
+            } else if let Some(alias) = with_folded_epg_id(&key, |folded| aliases.get_mut(folded)) {
+                alias.observe(key);
             }
         }
         resolved.extend(aliases.into_values().filter_map(Spelling::unique));

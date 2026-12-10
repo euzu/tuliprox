@@ -9,7 +9,7 @@ use crate::{
     load_m3u_target_storage, load_xtream_target_storage,
     playlist_mem_cache::{PlaylistStorage, PlaylistStorageState},
 };
-use log::info;
+use log::{info, warn};
 use shared::error::TuliproxError;
 use std::sync::Arc;
 use tuliprox_core::model::{AppConfig, ConfigTarget, TargetOutput};
@@ -32,6 +32,15 @@ pub async fn load_target_into_memory_cache(
     target: &Arc<ConfigTarget>,
 ) {
     if target.use_memory_cache {
+        // A startup/config reload must not install a snapshot read before a concurrent target
+        // publication. Keep the read guard from the first file read through the cache insert.
+        let _publication = match crate::playlist_repository::read_target_publication(app_config, target).await {
+            Ok(guard) => guard,
+            Err(err) => {
+                warn!("Cannot load target {} into memory cache: {err}", target.name);
+                return;
+            }
+        };
         info!("Loading target {} into memory cache", target.name);
         for output in &target.output {
             match output {

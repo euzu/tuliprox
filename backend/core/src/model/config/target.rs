@@ -534,23 +534,18 @@ impl<'a> MovieGuideChannels<'a> {
     /// A selected channel names a configured key; whole-guide mode needs the visible Live ID
     /// itself so that the reader can match it against the publication it is about to serve.
     pub fn metadata_key_for_playlist_id(&self, id: &Arc<str>) -> Option<Arc<str>> {
-        match self.metadata_scope() {
-            CatalogMovieMetadataScope::All => {
-                return (!id.is_empty()).then(|| canonicalize_output_epg_id(id, self.output_case))
-            }
-            CatalogMovieMetadataScope::Channels(ids) if ids.is_empty() => return None,
-            CatalogMovieMetadataScope::Channels(_) => {}
+        let Some(selected) = self.metadata_scope().selected_channels() else {
+            return (!id.is_empty()).then(|| canonicalize_output_epg_id(id, self.output_case));
+        };
+        if selected.is_empty() {
+            return None;
         }
         let exact = with_guide_key(self.output_case, id, |key| {
-            self.options
-                .vod_catchup
-                .get_key_value(key)
-                .map(|(id, _)| id)
-                .or_else(|| self.metadata_scope().selected_channels()?.get(key))
-                .map(String::as_str)
-        });
+            self.options.vod_catchup.get_key_value(key).map(|(id, _)| id).or_else(|| selected.get(key))
+        })
+        .map(String::as_str);
         let key = playlist_guide_key(exact, self.explicit_keys(), self.options.allows_playlist_id_aliases(), id)?;
-        self.metadata_scope().covers(key).then(|| if key == id.as_ref() { Arc::clone(id) } else { Arc::from(key) })
+        selected.contains(key).then(|| if key == id.as_ref() { Arc::clone(id) } else { Arc::from(key) })
     }
 
     pub fn archive_for_guide_id(&self, id: &str) -> Option<MovieGuideArchive> {
