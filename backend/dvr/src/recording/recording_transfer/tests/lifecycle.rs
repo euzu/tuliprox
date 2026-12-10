@@ -1,6 +1,8 @@
 #[cfg(unix)]
 use super::ConcurrentLiveFixture;
-use super::{app_config_with_listener, counting_ffmpeg, ensure_recording_worker_running, scheduled_task};
+use super::{
+    app_config_with_listener, counting_ffmpeg, ensure_recording_worker_running, scheduled_task, test_http_clients,
+};
 use crate::recording::{
     recording_capacity::{stub::StubCapacity, RecordingCapacityPort},
     recording_queue::RecordingQueue,
@@ -73,6 +75,7 @@ async fn live_timeout_keeps_the_transfer_cause_without_claiming_the_window_expir
     let capacity: Arc<dyn RecordingCapacityPort> = Arc::clone(&stub) as Arc<dyn RecordingCapacityPort>;
     ensure_recording_worker_running(
         &app_config_with_listener(),
+        &test_http_clients(),
         &RecordingConfig::from(&shared::model::RecordingConfigDto { enabled: true, ..Default::default() }),
         &queue,
         &NoopSink,
@@ -112,6 +115,7 @@ async fn idle_scheduler_does_not_snapshot_recording_history() -> Result<(), Box<
         queue.promote_due_scheduled_now().await;
         ensure_recording_worker_running(
             &app_config_with_listener(),
+            &test_http_clients(),
             &config,
             &queue,
             &NoopSink,
@@ -220,6 +224,7 @@ async fn pre_start_failure_window_closed_emits_recording_finished_failed_event(
     let events = FinishedEventsSink::default();
     ensure_recording_worker_running(
         &app_config_with_listener(),
+        &test_http_clients(),
         &RecordingConfig::from(&shared::model::RecordingConfigDto { enabled: true, ..Default::default() }),
         &queue,
         &events,
@@ -263,6 +268,7 @@ async fn pre_start_failure_maintenance_emits_recording_finished_failed_event() -
     let events = FinishedEventsSink::default();
     ensure_recording_worker_running(
         &app_config_with_listener(),
+        &test_http_clients(),
         &RecordingConfig::from(&shared::model::RecordingConfigDto { enabled: true, ..Default::default() }),
         &queue,
         &events,
@@ -322,7 +328,8 @@ async fn pre_start_failure_refused_before_start_emits_recording_finished_failed_
         recording: Some(rec_cfg.clone()),
     });
     app_config.config.store(Arc::new(config));
-    ensure_recording_worker_running(&app_config, &rec_cfg, &queue, &events, &capacity, &script).await?;
+    ensure_recording_worker_running(&app_config, &test_http_clients(), &rec_cfg, &queue, &events, &capacity, &script)
+        .await?;
     tokio::time::timeout(Duration::from_secs(5), async {
         while queue.finished.read().await.is_empty() {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -359,6 +366,7 @@ async fn execution_failure_emits_recording_finished_failed_event_exactly_once() 
     let events = FinishedEventsSink::default();
     ensure_recording_worker_running(
         &app_config_with_listener(),
+        &test_http_clients(),
         &RecordingConfig::from(&shared::model::RecordingConfigDto { enabled: true, ..Default::default() }),
         &queue,
         &events,
@@ -405,6 +413,7 @@ async fn normal_completion_emits_recording_finished_completed_event_exactly_once
     let events = FinishedEventsSink::default();
     ensure_recording_worker_running(
         &app_config_with_listener(),
+        &test_http_clients(),
         &RecordingConfig::from(&shared::model::RecordingConfigDto { enabled: true, ..Default::default() }),
         &queue,
         &events,

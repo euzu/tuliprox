@@ -775,7 +775,7 @@ impl LibraryProcessor {
                     timeout_secs: ffprobe.timeout.unwrap_or(60),
                 },
                 // Local file probing does not traverse the network, so no proxy config is applied.
-                None,
+                tuliprox_core::model::ResolvedProxy::Default,
             )
             .await
         {

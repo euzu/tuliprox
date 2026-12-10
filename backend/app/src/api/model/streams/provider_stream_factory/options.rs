@@ -176,6 +176,7 @@ impl ProviderStreamFactoryOptions {
             completion_token: None,
             close_reason: None,
             account: None,
+            proxy_route: None,
         }
     }
 
@@ -206,12 +207,27 @@ impl ProviderStreamFactoryOptions {
         self.flags.set(ProviderStreamFactoryFlags::PublicDestinationRequired);
     }
 
-    /// Applies per-input stream options that the generic factory parameters do not carry.
-    pub fn apply_input_options(&mut self, input: &crate::model::ConfigInput) {
+    /// Applies per-input stream options and the route of the account that serves the stream.
+    pub fn apply_input_options(
+        &mut self,
+        input: &crate::model::ConfigInput,
+        route: Option<std::sync::Arc<crate::model::ProxyRoute>>,
+    ) {
         if input.has_flag(crate::model::ConfigInputFlags::FlussonicHlsAudioTracks) {
             self.flags.set(ProviderStreamFactoryFlags::FlussonicAudioTracks);
         }
+        self.proxy_route = route;
     }
+
+    pub(super) fn proxy_selection(&self) -> &crate::model::ProxySelection {
+        crate::model::selection_of(self.proxy_route.as_deref())
+    }
+
+    pub(super) fn proxy_route(&self) -> Option<&crate::model::ProxyRoute> { self.proxy_route.as_deref() }
+
+    /// Whether the request takes its client from a route instead of the caller's client. A planned
+    /// route always does, also for the global selection, whose client set a reload can replace.
+    pub(super) fn uses_route_clients(&self) -> bool { self.proxy_route.is_some() || self.requires_public_destination() }
 
     pub fn get_provider(&self) -> Option<&Arc<ConfigProvider>> { self.provider.as_ref() }
 

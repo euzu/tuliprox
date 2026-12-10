@@ -310,17 +310,73 @@ pub(in crate::api::endpoints::hls_api) async fn demand_fetch_hls_segment_if_need
     preacquired_provider_handle: Option<ProviderHandle>,
     now_ms: u64,
 ) -> SegmentDemandFetchOutcome {
-    let context = build_hls_segment_fetch_context(
+    let Ok(context) = try_build_hls_segment_fetch_context(
         app_state,
         session,
         Some(access_context.lease_id.clone()),
         fingerprint,
         preacquired_provider_handle,
     )
-    .await;
+    .await
+    else {
+        return SegmentDemandFetchOutcome::Unavailable;
+    };
     app_state.hls.proxy.segment_worker_pool().demand_fetch_and_wait(context, segment_file, now_ms).await
 }
 
+pub(in crate::api::endpoints::hls_api) async fn try_build_hls_segment_fetch_context(
+    app_state: &Arc<AppState>,
+    session: &HlsSessionHandle,
+    repair_access_lease_id: Option<HlsAccessLeaseId>,
+    fingerprint: &Fingerprint,
+    preacquired_provider_handle: Option<ProviderHandle>,
+) -> Result<SegmentFetchContext, shared::error::TuliproxError> {
+    let origin_clients =
+        super::super::origin_account_runtime::resolve_hls_origin_http_clients(app_state, session).await?;
+    let preacquired_provider_handle = preacquired_provider_handle
+        .map(|handle| tuliprox_session::ManagedProviderHandle::new(Arc::clone(&app_state.active_provider), handle));
+    let (headers, origin_provider_session_headers, origin_policy, reservation_ttl_secs, playback_kind, account_runtime) = {
+        let session = session.read().await;
+        (
+            session.origin_request_headers.clone(),
+            session.origin_provider_session_headers.clone(),
+            session.effective_origin_acquire_policy_or_default(),
+            session.account_overlap_timing().reservation_ttl_secs(),
+            session.origin_playback_kind(),
+            session.origin_account_runtime.clone(),
+        )
+    };
+    let mut origin_io = HlsOriginIoContext {
+        ctx: app_state.hls_ctx(),
+        client_addr: fingerprint.addr,
+        allow_grace: HlsOriginWorkClass::Demand.allows_grace(),
+        priority: origin_policy.priority,
+        connection_kind: origin_policy.connection_kind,
+        reservation_ttl_secs,
+        preacquired_provider_handle: None,
+        started_generation: None,
+        prepared_account: None,
+        playback_kind,
+        account_runtime,
+    };
+    if let Some(provider_handle) = preacquired_provider_handle {
+        origin_io = origin_io.with_managed_provider_handle(provider_handle);
+    }
+    Ok(SegmentFetchContext {
+        session: Arc::clone(session),
+        segment_cache: Arc::clone(app_state.hls.proxy.segment_cache()),
+        segment_repair: Arc::clone(app_state.hls.proxy.segment_repair()),
+        repair_access_lease_id,
+        headers,
+        origin_provider_session_headers,
+        client: origin_clients.client,
+        no_redirect_client: origin_clients.no_redirect_client,
+        use_manual_redirects: origin_clients.use_manual_redirects,
+        origin_io: Some(origin_io),
+    })
+}
+
+#[cfg(test)]
 pub(in crate::api::endpoints::hls_api) async fn build_hls_segment_fetch_context(
     app_state: &Arc<AppState>,
     session: &HlsSessionHandle,

@@ -186,6 +186,7 @@ impl RecentEpgDownloads {
 pub struct PlaylistProcessingContext<E: EventSink, M: MetadataUpdateSink = NoopMetadataSink, P: PluginHost = NoPlugins>
 {
     pub client: reqwest::Client,
+    pub http_clients: Option<Arc<HttpClients>>,
     pub run_id: PlaylistUpdateRunId,
     pub execution_order: PlaylistUpdateRunOrder,
     pub config: Arc<AppConfig>,
@@ -237,12 +238,42 @@ pub struct PlaylistProcessingContext<E: EventSink, M: MetadataUpdateSink = NoopM
     pub imdb: ImdbRatingRuntime,
 }
 
+impl<E: EventSink, M: MetadataUpdateSink, P: PluginHost> PlaylistProcessingContext<E, M, P> {
+    /// Route for the account that serves `input`, read from one snapshot of this run's clients.
+    pub fn route_for(
+        &self,
+        input: &ConfigInput,
+    ) -> Result<Option<Arc<tuliprox_core::model::ProxyRoute>>, TuliproxError> {
+        let Some(clients) = self.http_clients.as_ref() else {
+            return Ok(None);
+        };
+        Ok(Some(Arc::new(clients.proxy_manager.snapshot().route_for_account(input, None)?)))
+    }
+
+    /// Client for the account that serves `input`.
+    pub fn client_for_input(
+        &self,
+        input: &ConfigInput,
+    ) -> Result<std::borrow::Cow<'_, reqwest::Client>, TuliproxError> {
+        let route = self.route_for(input)?;
+        Ok(tuliprox_core::model::client_for_route(route.as_deref(), &self.client))
+    }
+}
+
 #[cfg(any(test, feature = "test-support"))]
 impl PlaylistProcessingContext<shared::model::NoopSink> {
+    /// Routes this context's requests through a proxy snapshot, as a real run does.
+    #[must_use]
+    pub fn with_http_clients(mut self, clients: Arc<tuliprox_core::model::HttpClients>) -> Self {
+        self.http_clients = Some(clients);
+        self
+    }
+
     /// Builds an isolated acquisition context for cross-crate EPG tests using real configuration.
     pub fn for_epg_test(config: Arc<AppConfig>, client: reqwest::Client) -> Self {
         Self {
             client,
+            http_clients: None,
             run_id: "epg-test".into(),
             execution_order: PlaylistUpdateRunOrder::from(1),
             config,

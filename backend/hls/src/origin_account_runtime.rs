@@ -3,6 +3,7 @@ use crate::{
     HlsSessionHandle,
 };
 use std::{fmt, future::Future, pin::Pin};
+use tuliprox_core::model::ProxySelection;
 use tuliprox_session::failover_group::FailureClass;
 
 /// Why the bound group member was reported unhealthy. The HLS workers call
@@ -81,6 +82,18 @@ pub struct HlsPreparedOriginAccount {
     pub snapshot: HlsOriginAccountSnapshot,
 }
 
+/// Outgoing HTTP clients, redirect setting and proxy route for an HLS origin account.
+#[derive(Clone)]
+pub struct HlsOriginHttpClients {
+    pub client: reqwest::Client,
+    pub no_redirect_client: reqwest::Client,
+    pub use_manual_redirects: bool,
+    pub proxy_selection: ProxySelection,
+    /// The route the clients were taken from. A caller that builds an origin entry keeps it, so a
+    /// request derived from this one rebuilds its client from the same configuration.
+    pub proxy_route: Option<std::sync::Arc<tuliprox_core::model::ProxyRoute>>,
+}
+
 /// Account identity, work generation and provider headers captured together with a resolved entry URL.
 #[derive(Clone)]
 pub struct HlsOriginAccountSnapshot {
@@ -135,6 +148,14 @@ pub trait HlsOriginAccountRuntime: Send + Sync + fmt::Debug {
 
     /// Origin entry URL captured when this runtime was installed, when the app stores one.
     fn entry_url(&self) -> Option<String> { None }
+
+    /// Resolves the outgoing HTTP clients for the account currently bound to `session`.
+    fn origin_clients(
+        &self,
+        _session: &crate::HlsSession,
+    ) -> Option<Result<HlsOriginHttpClients, HlsBoundAccountAcquireErrorKind>> {
+        None
+    }
 
     /// Reports that the currently bound group member is unhealthy and should be handed off.
     ///

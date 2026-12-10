@@ -39,6 +39,8 @@ pub(super) fn merge_epg_channels(mut channels_by_source: Vec<(i16, Vec<EpgChanne
 
 async fn load_xmltv_epg_source_channels(
     app_state: &Arc<AppState>,
+    input: &ConfigInput,
+    raw_epg_url: &str,
     raw_epg_path: &Path,
     resolved_url: &str,
 ) -> Result<Vec<EpgChannel>, TuliproxError> {
@@ -57,7 +59,13 @@ async fn load_xmltv_epg_source_channels(
         }
     }
 
-    parse_xmltv_for_web_ui_from_url(&app_state.app_config, &app_state.http_clients.default.load(), resolved_url).await
+    // The route is read from one snapshot, so the client belongs to the route that was resolved.
+    let route = app_state.http_clients.proxy_manager.snapshot().route_for_account_url(
+        input,
+        input.account_name_of_url(raw_epg_url),
+        raw_epg_url,
+    )?;
+    parse_xmltv_for_web_ui_from_url(&app_state.app_config, route.client(), resolved_url).await
 }
 
 async fn load_ics_epg_source_channels(
@@ -100,11 +108,16 @@ async fn load_ics_epg_source_channels(
         }
     }
 
-    let client = app_state.http_clients.default.load();
+    let route = app_state.http_clients.proxy_manager.snapshot().route_for_account_url(
+        input,
+        input.account_name_of_url(&epg_source.url),
+        &epg_source.url,
+    )?;
     request::get_input_epg_content_as_file(
         &app_state.app_config,
-        &client,
+        route.client(),
         input,
+        Some(&route),
         request::InputEpgFileRequest {
             headers: None,
             storage_dir,
@@ -204,7 +217,7 @@ pub(super) async fn load_epg_channels_for_input(
         let source_result = match epg_source.source_type {
             EpgSourceType::Xmltv => {
                 let resolved_url = resolve_provider_url_with_input(input, &epg_source.url);
-                load_xmltv_epg_source_channels(app_state, &raw_epg_path, &resolved_url).await
+                load_xmltv_epg_source_channels(app_state, input, &epg_source.url, &raw_epg_path, &resolved_url).await
             }
             EpgSourceType::Ics => {
                 load_ics_epg_source_channels(app_state, input, epg_source, &raw_epg_path, &storage_dir).await

@@ -409,3 +409,76 @@ async fn successful_redirected_baseline_binds_the_original_request_entry() {
     assert_eq!(entry.requests.lock().await.as_slice(), ["/live/user/pass/12345.m3u8?token=fixed"]);
     assert_eq!(target.requests.lock().await.as_slice(), ["/redirected/final.m3u8"]);
 }
+
+#[tokio::test]
+async fn origin_refresh_updates_origin_entry_proxy_selection_from_runtime_clients() {
+    use crate::{
+        api::{
+            HlsBoundAccountAcquireErrorKind, HlsOriginAccountRuntime, HlsOriginAccountSnapshot, HlsOriginAccountWork,
+            HlsOriginHttpClients, HlsPreparedOriginAccount,
+        },
+        HlsOriginIoContext, HlsOriginWorkClass,
+    };
+    use std::{future::Future, pin::Pin};
+    use tuliprox_core::model::{Config, PlaybackKind, ProxySelection};
+    use tuliprox_session::ConnectionKind;
+
+    #[derive(Debug)]
+    struct StaticClientsRuntime;
+
+    impl HlsOriginAccountRuntime for StaticClientsRuntime {
+        fn prepare<'a>(
+            &'a self,
+            _session: &'a crate::HlsSessionHandle,
+            _work: HlsOriginAccountWork,
+            _class: HlsOriginWorkClass,
+        ) -> Pin<Box<dyn Future<Output = Result<HlsPreparedOriginAccount, HlsBoundAccountAcquireErrorKind>> + Send + 'a>>
+        {
+            Box::pin(async { Err(HlsBoundAccountAcquireErrorKind::Unavailable) })
+        }
+
+        fn origin_clients(
+            &self,
+            _session: &HlsSession,
+        ) -> Option<Result<HlsOriginHttpClients, HlsBoundAccountAcquireErrorKind>> {
+            Some(Ok(HlsOriginHttpClients {
+                client: reqwest::Client::new(),
+                no_redirect_client: reqwest::Client::new(),
+                use_manual_redirects: false,
+                proxy_selection: ProxySelection::Named(Arc::from("proxy_b")),
+                proxy_route: None,
+            }))
+        }
+    }
+
+    let session = test_session();
+    let mut request = test_origin_refresh_request(Arc::clone(&session));
+    request.origin_entry = LiveHlsOriginEntry::parse("https://origin.example/live/1.m3u8")
+        .expect("entry")
+        .with_proxy_selection(ProxySelection::Named(Arc::from("proxy_a")));
+    let snapshot = HlsOriginAccountSnapshot::from_session(&*session.read().await);
+    let mut origin_io = HlsOriginIoContext {
+        ctx: crate::HlsCtx::for_test(Config::default()),
+        client_addr: "127.0.0.1:1234".parse().expect("test client address"),
+        allow_grace: false,
+        priority: 0,
+        connection_kind: ConnectionKind::Normal,
+        reservation_ttl_secs: 0,
+        preacquired_provider_handle: None,
+        started_generation: None,
+        prepared_account: Some(snapshot),
+        playback_kind: PlaybackKind::LiveHls,
+        account_runtime: Some(Arc::new(StaticClientsRuntime)),
+    };
+    origin_io.prepared_account = Some(HlsOriginAccountSnapshot::from_session(&*session.read().await));
+    request.origin_io = Some(origin_io);
+
+    let outcome = super::mark_origin_refresh_started_with_outcome(&mut request, 1_000).await;
+    assert_eq!(outcome, super::HlsOriginRefreshTriggerOutcome::Started);
+    let context = super::manifest_fetch_context(&request, None);
+    assert_ne!(
+        context.origin_entry.proxy_selection(),
+        &ProxySelection::Named(Arc::from("proxy_a")),
+        "origin_entry proxy_selection must refresh from runtime.origin_clients"
+    );
+}

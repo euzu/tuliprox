@@ -517,6 +517,9 @@ pub(in crate::api::api_utils::tests) fn create_test_dual_provider_app_state_with
 }
 
 pub(in crate::api::api_utils::tests) fn create_test_app_state_for_config(app_cfg: Arc<AppConfig>) -> Arc<AppState> {
+    // A config reload in one test must not point the process temp dir at that test's removed storage dir.
+    static DISABLE_TEMP_DIR_OVERRIDE: std::sync::Once = std::sync::Once::new();
+    DISABLE_TEMP_DIR_OVERRIDE.call_once(|| std::env::set_var("TULIPROX_DISABLE_TEMP_DIR_OVERRIDE", "1"));
     let event_manager = Arc::new(EventManager::new());
     let active_provider = Arc::new(ActiveProviderManager::new(&app_cfg, &event_manager));
     let shared_stream_manager = Arc::new(SharedStreamManager::new(Arc::clone(&active_provider)));
@@ -554,7 +557,7 @@ pub(in crate::api::api_utils::tests) fn create_test_app_state_for_config(app_cfg
             ),
         ),
         app_config: app_cfg,
-        http_clients: Arc::default(),
+        http_clients: Arc::new(crate::model::HttpClients::unconfigured().expect("unconfigured http clients")),
         cache: Arc::new(ArcSwapOption::default()),
         shared_stream_manager,
         hls: crate::api::model::HlsState::new(Arc::new(crate::api::model::HlsProxyManager::new())),

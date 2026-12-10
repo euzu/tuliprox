@@ -77,6 +77,7 @@ fn uses_seekable_remote_probe(item_type: PlaylistItemType, is_remote_probe: bool
 pub async fn update_generic_stream_metadata<E: EventSink>(
     app_config: &Arc<AppConfig>,
     client: &reqwest::Client,
+    route: Option<&tuliprox_core::model::ProxyRoute>,
     input: &ConfigInput,
     unique_id: &str,
     stream_url: &str,
@@ -89,6 +90,7 @@ pub async fn update_generic_stream_metadata<E: EventSink>(
     let prepared = match prepare_generic_stream_metadata(
         app_config,
         client,
+        route,
         input,
         unique_id,
         stream_url,
@@ -115,6 +117,7 @@ pub async fn update_generic_stream_metadata<E: EventSink>(
 pub async fn probe_generic_stream_metadata<E: EventSink>(
     app_config: &Arc<AppConfig>,
     client: &reqwest::Client,
+    route: Option<&tuliprox_core::model::ProxyRoute>,
     input: &ConfigInput,
     unique_id: &str,
     stream_url: &str,
@@ -127,6 +130,7 @@ pub async fn probe_generic_stream_metadata<E: EventSink>(
     let prepared = match prepare_generic_stream_metadata(
         app_config,
         client,
+        route,
         input,
         unique_id,
         stream_url,
@@ -174,6 +178,7 @@ pub(crate) fn emit_probe_failure<E: EventSink>(
 async fn prepare_generic_stream_metadata<E: EventSink>(
     app_config: &Arc<AppConfig>,
     client: &reqwest::Client,
+    route: Option<&tuliprox_core::model::ProxyRoute>,
     input: &ConfigInput,
     unique_id: &str,
     stream_url: &str,
@@ -284,7 +289,8 @@ async fn prepare_generic_stream_metadata<E: EventSink>(
     } else if is_remote_probe {
         FfmpegExecutor::new().probe_remote_url_with_cancel(client, &params, cancel_token).await
     } else {
-        FfmpegExecutor::new().probe_url_with_cancel(&params, config.proxy.as_ref(), cancel_token).await
+        let proxy = config.resolve_proxy(tuliprox_core::model::selection_of(route))?;
+        FfmpegExecutor::new().probe_url_with_cancel(&params, proxy, cancel_token).await
     };
 
     if let Some(handle) = acquired_handle {

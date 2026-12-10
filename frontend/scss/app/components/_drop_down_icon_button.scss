@@ -28,6 +28,18 @@
       background-color: var(--menu-item-hover-background-color);
       color: var(--menu-item-hover-color);
     }
+
+    &:disabled,
+    &.disabled {
+      color: var(--modest-text-color);
+      opacity: 0.55;
+      cursor: not-allowed;
+
+      &:hover {
+        background-color: transparent;
+        color: var(--modest-text-color);
+      }
+    }
   }
 
   &__option-item {

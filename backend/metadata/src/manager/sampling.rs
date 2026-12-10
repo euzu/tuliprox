@@ -42,10 +42,17 @@ impl MetadataUpdateManager {
             debug!("Container extension sampling for input '{input_name}' skipped: the input no longer exists");
             return;
         };
-        let http_client = ctx.http_clients.default.load().as_ref().clone();
+        let route = match ctx.http_clients.proxy_manager.snapshot().route_for_account(&input, None) {
+            Ok(route) => route,
+            Err(err) => {
+                warn!("Container extension sampling for input '{input_name}' skipped: {err}");
+                return;
+            }
+        };
         match sample_container_extensions(
             &ctx.app_config,
-            &http_client,
+            route.client(),
+            &route.fingerprint,
             &input,
             ctx.maintenance.as_ref(),
             &cancel,

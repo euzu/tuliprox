@@ -527,6 +527,7 @@ impl<E: EventSink + Clone, M: MetadataUpdateSink, P: PluginHost> Clone for Playl
     fn clone(&self) -> Self {
         Self {
             client: self.client.clone(),
+            http_clients: self.http_clients.clone(),
             run_id: self.run_id.clone(),
             execution_order: self.execution_order,
             config: Arc::clone(&self.config),

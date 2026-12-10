@@ -641,6 +641,9 @@ pub struct ConfigInput {
     pub t_batch_url: Option<String>,
     /// A configured batch without a CSV, after conversion to its download type.
     pub inline_batch: bool,
+    /// Name of the alias a batch promotion folded into the root account. The account keeps that
+    /// identity, so a proxy assignment for the alias still applies to it.
+    pub batch_promoted_alias: Option<Arc<str>>,
     pub panel_api: Option<PanelApiConfig>,
     pub cache_duration_seconds: u64,
     pub provider_configs: Option<Vec<Arc<ConfigProvider>>>,
@@ -653,6 +656,24 @@ pub struct ConfigInput {
     /// `input-request`. Empty unless `InputType::Plugin`.
     pub plugin_options: Vec<(String, String)>,
     pub managed_channels: Vec<shared::model::PluginRef>,
+    /// Where this input comes from; a request-built input is not part of the loaded sources.
+    pub origin: InputOrigin,
+}
+
+/// Where a [`ConfigInput`] comes from.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum InputOrigin {
+    /// Part of the loaded sources. A reload that removed it makes requests for it fail closed.
+    #[default]
+    Configured,
+    /// Built for one request from a client-supplied url. It is never part of the sources and takes
+    /// the global route.
+    Request,
+}
+
+impl InputOrigin {
+    #[must_use]
+    pub const fn is_request(&self) -> bool { matches!(self, Self::Request) }
 }
 
 /// Storage layout override of a `type: plugin` input served by a media catalog provider:
@@ -661,6 +682,88 @@ pub fn plugin_persistence_override<P: PluginHost>(plugins: &P, input: &ConfigInp
     (input.input_type == InputType::Plugin
         && input.plugin.as_deref().is_some_and(|plugin| plugins.provides(PluginHook::MediaFetch, plugin)))
     .then_some(InputPersistence::MediaServer)
+}
+
+/// Whether `url` carries the credentials of an account, in its userinfo, its query or its path
+/// (`.../username/password/...`). A URL without credentials carries none.
+fn url_carries_credentials(url: &Url, username: Option<&str>, password: Option<&str>) -> bool {
+    let (Some(username), Some(password)) = (username, password) else {
+        return false;
+    };
+    if url.username() == username && url.password() == Some(password) {
+        return true;
+    }
+    let mut query_username = false;
+    let mut query_password = false;
+    for (key, value) in url.query_pairs() {
+        if key.eq_ignore_ascii_case("username") {
+            query_username = value == username;
+        } else if key.eq_ignore_ascii_case("password") {
+            query_password = value == password;
+        }
+    }
+    if query_username && query_password {
+        return true;
+    }
+    url.path_segments().is_some_and(|segments| {
+        let segments: Vec<&str> = segments.collect();
+        let encoded_username = path_segment_form(username);
+        let encoded_password = path_segment_form(password);
+        let matches = |segment: &str, credential: &str, encoded: &str| segment == credential || segment == encoded;
+        segments.windows(2).any(|pair| {
+            pair.first().is_some_and(|segment| matches(segment, username, &encoded_username))
+                && pair.get(1).is_some_and(|segment| matches(segment, password, &encoded_password))
+        })
+    })
+}
+
+/// Whether `url` carries `username` and `password`, in its userinfo, its query or its path
+/// (`.../username/password/...`). Path segments are compared in the form the url stores them, so a
+/// credential with characters that the path encodes matches as well. A URL without credentials
+/// carries none.
+#[must_use]
+pub fn url_carries_account_credentials(url: &str, username: Option<&str>, password: Option<&str>) -> bool {
+    Url::parse(url).is_ok_and(|parsed| url_carries_credentials(&parsed, username, password))
+}
+
+/// The text `url` stores for `credential` in one path segment. A credential that the path already
+/// accepts is kept (`%41` stays `%41`), everything else takes its percent-encoded form (`p q`).
+fn path_segment_form(credential: &str) -> String {
+    let Ok(mut url) = Url::parse("http://invalid.invalid/") else {
+        return credential.to_string();
+    };
+    url.set_path(&format!("/{credential}"));
+    url.path().trim_start_matches('/').to_string()
+}
+
+/// Whether `url` is served under `base`, either as a raw prefix or on the same origin and path
+/// while carrying the account credentials. The second form covers an automatic EPG url, which is
+/// built from the account base without the query that the stored alias url may carry.
+fn url_is_under_account_base(
+    url: &str,
+    base: &str,
+    parsed: Option<&Url>,
+    username: Option<&str>,
+    password: Option<&str>,
+) -> bool {
+    if url.starts_with(base) {
+        return true;
+    }
+    let (Some(parsed), Ok(base_url)) = (parsed, Url::parse(base)) else {
+        return false;
+    };
+    parsed.scheme() == base_url.scheme()
+        && parsed.host_str() == base_url.host_str()
+        && parsed.port_or_known_default() == base_url.port_or_known_default()
+        && path_starts_with_base(parsed.path(), base_url.path())
+        && url_carries_credentials(parsed, username, password)
+}
+
+fn path_starts_with_base(path: &str, base: &str) -> bool {
+    if base.is_empty() || base == "/" {
+        return true;
+    }
+    path.strip_prefix(base).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
 impl ConfigInput {
@@ -998,22 +1101,57 @@ impl ConfigInput {
         InputUserInfo::new(self.input_type, self.username.as_deref(), self.password.as_deref(), &self.url)
     }
 
+    /// The account of this input that `url` requests: `Some(Some(name))` for an alias,
+    /// `Some(None)` for the root account and `None` for a URL that matches no account.
+    ///
+    /// Accounts can share a base URL and differ only in their credentials, so the account whose
+    /// credentials the URL carries wins over a longer or shorter base shared with another account.
+    #[allow(clippy::option_option)]
+    pub fn matched_account_by_url<'a>(&'a self, url: &str) -> Option<Option<&'a str>> {
+        let parsed = Url::parse(url).ok();
+        let mut best: Option<(bool, usize, Option<&'a str>)> = None;
+        let mut consider = |base: &str, username: Option<&String>, password: Option<&String>, name: Option<&'a str>| {
+            if !url_is_under_account_base(
+                url,
+                base,
+                parsed.as_ref(),
+                username.map(String::as_str),
+                password.map(String::as_str),
+            ) {
+                return;
+            }
+            let carries_credentials = parsed.as_ref().is_some_and(|parsed| {
+                url_carries_credentials(parsed, username.map(String::as_str), password.map(String::as_str))
+            });
+            let candidate = (carries_credentials, base.len(), name);
+            if best.is_none_or(|best| (candidate.0, candidate.1) > (best.0, best.1)) {
+                best = Some(candidate);
+            }
+        };
+        consider(&self.url, self.username.as_ref(), self.password.as_ref(), None);
+        for alias in self.aliases.iter().flatten() {
+            consider(&alias.url, alias.username.as_ref(), alias.password.as_ref(), Some(alias.name.as_ref()));
+        }
+        best.map(|(_, _, name)| name)
+    }
+
+    /// The alias of this input whose account `url` requests, or `None` for the root account and for
+    /// a URL that matches no account.
+    pub fn account_name_of_url<'a>(&'a self, url: &str) -> Option<&'a str> {
+        self.matched_account_by_url(url).flatten()
+    }
+
     pub fn get_matched_config_by_url<'a>(
         &'a self,
         url: &str,
     ) -> Option<(&'a str, Option<&'a String>, Option<&'a String>)> {
-        if url.starts_with(&self.url) {
-            return Some((&self.url, self.username.as_ref(), self.password.as_ref()));
-        }
-
-        if let Some(aliases) = &self.aliases {
-            for alias in aliases {
-                if url.starts_with(&alias.url) {
-                    return Some((&alias.url, alias.username.as_ref(), alias.password.as_ref()));
-                }
+        match self.matched_account_by_url(url)? {
+            None => Some((&self.url, self.username.as_ref(), self.password.as_ref())),
+            Some(name) => {
+                let alias = self.aliases.iter().flatten().find(|alias| alias.name.as_ref() == name)?;
+                Some((&alias.url, alias.username.as_ref(), alias.password.as_ref()))
             }
         }
-        None
     }
 
     fn prepare_batch(&mut self) -> Option<PathBuf> {
@@ -1046,6 +1184,7 @@ impl ConfigInput {
 
                         if let Some(index) = aliases.iter().position(|alias| alias.enabled) {
                             let mut first = aliases.remove(index);
+                            self.batch_promoted_alias = Some(Arc::clone(&first.name));
                             let stalker = merge_stalker_config(self.stalker.take(), first.stalker.take());
                             self.id = first.id;
                             self.username = first.username.take();
@@ -1100,6 +1239,7 @@ impl ConfigInput {
             exp_date: None,
             t_batch_url: None,
             inline_batch: false,
+            batch_promoted_alias: None,
             panel_api: self.panel_api.clone(),
             cache_duration_seconds: self.cache_duration_seconds,
             provider_configs: self.provider_configs.clone(),
@@ -1113,6 +1253,7 @@ impl ConfigInput {
             plugin: self.plugin.clone(),
             plugin_options: self.plugin_options.clone(),
             managed_channels: Vec::new(),
+            origin: self.origin,
         }
     }
 
@@ -1201,7 +1342,6 @@ impl From<&ConfigInputDto> for ConfigInput {
     fn from(dto: &ConfigInputDto) -> Self {
         let options =
             dto.options.as_ref().map_or_else(|| ConfigInputOptions::defaults().clone(), ConfigInputOptions::from);
-
         Self {
             id: dto.id,
             name: dto.name.clone(),
@@ -1226,6 +1366,7 @@ impl From<&ConfigInputDto> for ConfigInput {
             staged: dto.staged.as_ref().map(ConfigInputStaged::from),
             t_batch_url: None,
             inline_batch: false,
+            batch_promoted_alias: None,
             panel_api: dto.panel_api.as_ref().map(PanelApiConfig::from),
             cache_duration_seconds: dto.cache_duration_seconds,
             provider_configs: None,
@@ -1237,6 +1378,7 @@ impl From<&ConfigInputDto> for ConfigInput {
             plugin: dto.plugin.clone(),
             plugin_options: shared::model::plugin_options(&dto.plugin_config),
             managed_channels: dto.managed_channels.clone(),
+            origin: InputOrigin::Configured,
         }
     }
 }
@@ -2082,6 +2224,59 @@ mod tests {
         input.account_disabled = false;
         input.exp_date = Some(1);
         assert_eq!(names(&input), ["first", "second"]);
+    }
+
+    fn alias_account(id: u16, name: &str, url: &str, username: &str, password: &str) -> ConfigInputAlias {
+        ConfigInputAlias {
+            id,
+            name: name.into(),
+            url: url.to_string(),
+            username: Some(username.to_string()),
+            password: Some(password.to_string()),
+            priority: 0,
+            max_connections: 0,
+            exp_date: None,
+            enabled: true,
+            stalker: None,
+        }
+    }
+
+    #[test]
+    fn an_alias_credential_with_encoded_characters_selects_the_alias() {
+        let input = ConfigInput {
+            name: "root".into(),
+            url: "http://provider.example".to_string(),
+            username: Some("root".to_string()),
+            password: Some("root-pw".to_string()),
+            aliases: Some(vec![alias_account(2, "alias", "http://provider.example", "sub 2", "p q")]),
+            ..Default::default()
+        };
+
+        let url = "http://provider.example/movie/sub 2/p q/1.mp4";
+        assert_eq!(
+            input.account_name_of_url(url),
+            Some("alias"),
+            "a url whose encoded path segments carry the alias credentials belongs to the alias"
+        );
+    }
+
+    #[test]
+    fn an_auto_epg_url_of_an_alias_with_a_stored_query_selects_the_alias() {
+        let input = ConfigInput {
+            name: "root".into(),
+            url: "http://root.example".to_string(),
+            username: Some("root".to_string()),
+            password: Some("root-pw".to_string()),
+            aliases: Some(vec![alias_account(2, "alias", "http://alias.example?username=b&password=q", "b", "q")]),
+            ..Default::default()
+        };
+
+        let url = "http://alias.example/xmltv.php?username=b&password=q";
+        assert_eq!(
+            input.account_name_of_url(url),
+            Some("alias"),
+            "the automatic EPG url drops the stored query, so the account base has to match without it"
+        );
     }
 
     #[test]

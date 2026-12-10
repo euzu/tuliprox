@@ -148,10 +148,29 @@ pub(in crate::api::endpoints::hls_api) async fn download_legacy_hls_manifest_wit
     let body_options = request::TextContentBodyOptions::hls_manifest(MAX_HLS_MANIFEST_BYTES, deadline);
     let options = request::TextContentFetchOptions::new(fetch_options, body_options).with_cookie_store(cookie_store);
 
-    if app_state.should_use_manual_redirects() {
+    // A source built from a snapshot carries the route and its clients. A source that a caller
+    // built without a bundle can only reach the default route, which keeps the bundle's own client.
+    let (selection, pinned_clients) = match input.proxy_route() {
+        Some(route) => (route.selection.clone(), Some(std::sync::Arc::clone(&route.clients))),
+        None if matches!(input.proxy_selection(), crate::model::ProxySelection::Default) => {
+            (crate::model::ProxySelection::Default, None)
+        }
+        None => {
+            return Err(shared::error::string_to_io_error("HLS manifest input has no proxy route for its account"));
+        }
+    };
+    let (default_client, no_redirect_client) = match pinned_clients {
+        Some(clients) => (clients.default.clone(), clients.no_redirect.clone()),
+        None => (
+            app_state.http_clients.default.load_full().as_ref().clone(),
+            app_state.http_clients.no_redirect.load_full().as_ref().clone(),
+        ),
+    };
+
+    if crate::model::should_use_manual_redirects_for_selection(&app_state.app_config, &selection) {
         request::download_text_content_with_manual_redirects_and_headers_and_options(
             &app_state.app_config,
-            &app_state.http_clients.no_redirect.load(),
+            &no_redirect_client,
             input,
             Some(headers),
             false,
@@ -162,7 +181,7 @@ pub(in crate::api::endpoints::hls_api) async fn download_legacy_hls_manifest_wit
     } else {
         request::download_text_content_with_headers_and_options(
             &app_state.app_config,
-            &app_state.http_clients.default.load(),
+            &default_client,
             input,
             Some(headers),
             false,
@@ -302,6 +321,7 @@ pub(in crate::api::endpoints::hls_api) fn merge_master_response_cookies(
 pub(in crate::api::endpoints::hls_api) async fn resolve_stale_child_master_variant(
     app_state: &Arc<AppState>,
     input: &ConfigInput,
+    master_route: Option<&crate::model::ProxyRoute>,
     master_content: &str,
     master_response_url: &str,
     master_response_headers: &HeaderMap,
@@ -319,7 +339,13 @@ pub(in crate::api::endpoints::hls_api) async fn resolve_stale_child_master_varia
         .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))?
         .to_string();
 
-    let mut variant_source = InputSource::for_request_url(input, variant_url);
+    // The joined variant URL need not select the provider or account that served the master; it is
+    // derived from the master response and leaves through the route that master was fetched with.
+    let mut variant_source = InputSource::for_request_url(input, variant_url, None)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err.to_string()))?;
+    if let Some(master_route) = master_route {
+        variant_source.route = crate::model::InputRoute::Pinned(std::sync::Arc::new(master_route.clone()));
+    }
     variant_source.headers.retain(|name, _| !name.eq_ignore_ascii_case("user-agent"));
     let (variant_headers, cookie_store) = super::group_start::variant_probe_headers(
         headers,
@@ -520,5 +546,89 @@ mod tests {
         let unadorned_uris = "#EXTM3U\nvideo1.m3u8\nvideo2.m3u8\n";
         assert_eq!(parse_master_variants(unadorned_uris), Vec::new());
         assert_eq!(select_master_variant_uri(unadorned_uris, None), None);
+    }
+
+    #[tokio::test]
+    async fn a_stale_child_variant_uses_the_route_of_its_master() {
+        use std::sync::{Arc, Mutex};
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind origin");
+        let addr = listener.local_addr().expect("origin addr");
+        let hits = Arc::new(Mutex::new(Vec::new()));
+        let hits_clone = Arc::clone(&hits);
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else { break };
+                let hits = Arc::clone(&hits_clone);
+                tokio::spawn(async move {
+                    let mut raw = Vec::new();
+                    while !raw.windows(4).any(|window| window == b"\r\n\r\n") {
+                        let mut chunk = [0_u8; 512];
+                        match socket.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => raw.extend_from_slice(&chunk[..n]),
+                        }
+                    }
+                    if let Some(first) = String::from_utf8_lossy(&raw).lines().next() {
+                        hits.lock().expect("lock").push(first.to_string());
+                    }
+                    let body = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:1\n#EXTINF:2.0,\nsegment1.ts\n";
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+
+        // The current snapshot would send the variant through a dead proxy; only the route the
+        // master was fetched with may serve it.
+        let app_state = crate::api::model::create_test_app_state(crate::model::Config {
+            proxy: Some(crate::model::ProxyConfig {
+                url: "http://127.0.0.1:9".to_string(),
+                username: None,
+                password: None,
+            }),
+            ..crate::model::Config::default()
+        });
+        let route = crate::model::ProxyRoute {
+            selection: crate::model::ProxySelection::Direct,
+            clients: Arc::new(crate::model::ProxyClientSet::direct().expect("direct clients")),
+            fingerprint: Arc::from("direct"),
+            config: None,
+        };
+        let input = crate::model::ConfigInput {
+            name: Arc::from("input_master"),
+            url: "http://origin.example".to_string(),
+            ..crate::model::ConfigInput::default()
+        };
+        let master_content = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1280000\nvariant.m3u8\n";
+        let master_response_url = format!("http://{addr}/master.m3u8");
+
+        let variant = super::resolve_stale_child_master_variant(
+            &app_state,
+            &input,
+            Some(&route),
+            master_content,
+            &master_response_url,
+            &HeaderMap::new(),
+            &HeaderMap::new(),
+            None,
+            None,
+        )
+        .await
+        .expect("variant resolves through the master route");
+
+        assert!(variant.0.contains("segment1.ts"));
+        let hits = hits.lock().expect("lock").clone();
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].contains("/variant.m3u8"), "the variant request reached the origin: {hits:?}");
+        server.abort();
     }
 }

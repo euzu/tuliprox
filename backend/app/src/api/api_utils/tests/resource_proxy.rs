@@ -31,6 +31,21 @@ use tokio::{
 };
 use url::Url;
 
+/// Installs `client` as the public resource client of the default route. Routing reads that client
+/// from the proxy snapshot, so a client swapped into the live bundle would not serve a proxied hop.
+fn install_public_resource_client(app_state: &crate::api::model::AppState, client: reqwest::Client) {
+    use crate::model::{ProxyClientSet, ProxySelection};
+    let snapshot = app_state.proxy_snapshot();
+    let mut clients = snapshot.clients_by_selection().clone();
+    let mut set = clients
+        .get(&ProxySelection::Default)
+        .map_or_else(ProxyClientSet::direct, |set| Ok((**set).clone()))
+        .expect("default client set");
+    set.resource_public_no_redirect = client;
+    clients.insert(ProxySelection::Default, Arc::new(set));
+    app_state.http_clients.proxy_manager.store_clients(&clients);
+}
+
 #[test]
 fn media_server_image_error_status_classifies_client_and_upstream_failures() {
     let parse_error = MediaServerError::new(MediaServerErrorKind::MediaServerStreamOpenFailed)
@@ -71,7 +86,7 @@ async fn resource_cache_is_used_only_by_matching_public_fetch_policy() {
     // The destination is public, so the hop is fetched through the public resource client; both resource
     // clients are mocked so the assertion below is about the cache, not about which client performed the
     // request.
-    app_state.http_clients.resource_public_no_redirect.store(Arc::clone(&mock_client));
+    install_public_resource_client(&app_state, mock_client.as_ref().clone());
     app_state.http_clients.resource_no_redirect.store(mock_client);
 
     let public_response =
@@ -160,7 +175,7 @@ async fn an_unresolved_resource_name_is_fetched_through_the_configured_proxy() {
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .expect("mock proxy client");
-    app_state.http_clients.resource_public_no_redirect.store(Arc::new(client));
+    install_public_resource_client(&app_state, client);
 
     let response =
         resource_proxy_response(&app_state, "http://unresolved.invalid/logo.png", &HeaderMap::new(), None).await;
@@ -289,7 +304,7 @@ async fn public_resource_is_fetched_through_the_configured_proxy() {
         .proxy(reqwest::Proxy::all(format!("http://{proxy_addr}")).expect("test proxy"))
         .build()
         .expect("mock proxy client");
-    app_state.http_clients.resource_public_no_redirect.store(Arc::new(client));
+    install_public_resource_client(&app_state, client);
 
     let response = resource_proxy_response(&app_state, "http://8.8.8.8/logo.png", &HeaderMap::new(), None).await;
 
@@ -327,7 +342,7 @@ async fn proxied_resource_follows_a_redirect_into_the_public_network_through_the
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .expect("mock public client");
-    app_state.http_clients.resource_public_no_redirect.store(Arc::new(public_client));
+    install_public_resource_client(&app_state, public_client);
 
     let response = resource_proxy_response(&app_state, "http://10.0.0.1/logo.png", &HeaderMap::new(), None).await;
 
@@ -377,7 +392,7 @@ async fn public_resource_redirect_to_a_destination_local_to_this_host_is_refused
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .expect("mock client");
-    app_state.http_clients.resource_public_no_redirect.store(Arc::new(client));
+    install_public_resource_client(&app_state, client);
 
     let response = resource_proxy_response(&app_state, "http://8.8.8.8/logo.png", &HeaderMap::new(), None).await;
 
@@ -487,7 +502,7 @@ async fn upstream_502_fails_fast_without_retrying() {
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .expect("mock client");
-    app_state.http_clients.resource_public_no_redirect.store(Arc::new(client));
+    install_public_resource_client(&app_state, client);
 
     let response =
         resource_response(&app_state, ResourceFetchPolicy::Public, "http://8.8.8.8/icon.png", &HeaderMap::new(), None)
@@ -518,7 +533,7 @@ async fn unresponsive_upstream_fails_after_attempt_timeout() {
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .expect("mock client");
-    app_state.http_clients.resource_public_no_redirect.store(Arc::new(client));
+    install_public_resource_client(&app_state, client);
 
     let url = Url::parse("http://8.8.8.8/unresponsive.png").expect("valid url");
     let start = std::time::Instant::now();
@@ -564,7 +579,7 @@ async fn resource_fetch_timeout_covers_headers_only_and_delivers_delayed_body() 
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .expect("mock client");
-    app_state.http_clients.resource_public_no_redirect.store(Arc::new(client));
+    install_public_resource_client(&app_state, client);
 
     let url = Url::parse("http://8.8.8.8/delayed_body.png").expect("valid url");
     let resp = fetch_resource_with_timeout(

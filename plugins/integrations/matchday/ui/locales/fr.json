@@ -1,8 +1,5 @@
 {
   "menu.title": "Matchday",
-  "tile.title": "Matchday",
-  "tile.description": "Associe les flux sportifs aux événements des championnats et conserve des chaînes d'événement numérotées dans la playlist.",
-  "tile.open": "Ouvrir la page Matchday",
   "tabs.label": "Sections de Matchday",
   "tab.report": "Rapport des matchs",
   "tab.channels": "Chaînes",

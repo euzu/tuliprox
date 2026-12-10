@@ -1,5 +1,6 @@
 use super::{
-    app_config_with_listener, ensure_recording_worker_running, recording_deadline_instant, scheduled_task, vod_entry,
+    app_config_with_listener, ensure_recording_worker_running, recording_deadline_instant, scheduled_task,
+    test_http_clients, vod_entry,
 };
 use crate::recording::{
     recording_capacity::{stub::StubCapacity, RecordingCapacityPort},
@@ -28,6 +29,7 @@ async fn starting_workers_commits_entries_attached_to_an_already_completed_file(
     let capacity: Arc<dyn RecordingCapacityPort> = stub.clone();
     ensure_recording_worker_running(
         &app_config_with_listener(),
+        &test_http_clients(),
         &RecordingConfig::from(&shared::model::RecordingConfigDto { enabled: true, ..Default::default() }),
         &queue,
         &NoopSink,

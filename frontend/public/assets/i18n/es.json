@@ -741,6 +741,16 @@
       "RETRY_LOAD_RETRY_DELAY": "Tiempo de espera antes de reintentar cargar los datos de estado de reintento guardados tras un fallo de lectura.\n\nEsto ayuda cuando el almacenamiento está temporalmente ocupado o no disponible.\n\nEjemplos: `30s`, `1m`, `5m`.",
       "USER_PRIORITY": "Prioridad de conexión asignada a las tareas de sondeo. prioridad más baja = 127 (por defecto), prioridad más alta = -128. No establezca menos de 1 porque la prioridad de usuario por defecto es 0."
     },
+    "NAMED_PROXY": {
+      "ALIASES": "Alias enrutados a través de este proxy. Anula las asignaciones de entrada y proveedor; cada alias solo puede pertenecer a un proxy.",
+      "DIRECT": "Conectar directamente sin proxy (anula el proxy global y las variables de entorno de proxy).",
+      "INPUTS": "Entradas enrutadas a través de este proxy. Anula las asignaciones de proveedor; cada entrada solo puede pertenecer a un proxy.",
+      "NAME": "Nombre único para este proxy saliente (\"default\" está reservado).",
+      "PASSWORD": "Contraseña opcional de autenticación del proxy (requiere un nombre de usuario).",
+      "PROVIDERS": "Perfiles de proveedor enrutados a través de este proxy. Cada proveedor solo puede pertenecer a un proxy.",
+      "URL": "URL del proxy saliente (por ejemplo, socks5h://127.0.0.1:1080 o http://proxy:3128).",
+      "USERNAME": "Nombre de usuario opcional de autenticación del proxy (requiere una contraseña)."
+    },
     "PROXY_CONFIG": {
       "PASSWORD": "Contraseña o credencial utilizada para esta cuenta o servicio.",
       "URL": "URL de destino para esta configuración.",
@@ -1931,6 +1941,11 @@
     "SELECTION_POLICY": "Política de selección",
     "PROVIDER_URLS": "URL del proveedor",
     "PROXY": "Proxy",
+    "ADD_PROXY": "Añadir proxy",
+    "DIRECT": "Directo",
+    "GLOBAL_PROXY": "Proxy global",
+    "NAMED_PROXIES": "Proxys con nombre",
+    "PROVIDERS": "Proveedores",
     "PROXY_CONFIG": "Proxy",
     "PUSHOVER": "Pushover",
     "QOS_AGGREGATION": "Agregación de QoS",
@@ -2899,7 +2914,9 @@
       "API_PROXY_SERVER_TITLE": "Sin endpoints de servidor",
       "API_PROXY_SERVER_HINT": "Añada una entrada de servidor para definir el host y los puertos que sus clientes usan para acceder a las listas de reproducción.",
       "API_PROXY_PLANS_TITLE": "Sin planes",
-      "API_PROXY_PLANS_HINT": "Añada un plan para definir niveles de capacidad reutilizables (clústeres, límites de conexión, filtros de contenido) para sus usuarios."
+      "API_PROXY_PLANS_HINT": "Añada un plan para definir niveles de capacidad reutilizables (clústeres, límites de conexión, filtros de contenido) para sus usuarios.",
+      "NAMED_PROXIES_TITLE": "Sin proxys con nombre",
+      "NAMED_PROXIES_HINT": "Añada un proxy con nombre o una ruta directa para asignar conexiones salientes por proveedor, entrada o alias."
     },
     "PLAYLIST": {
       "WEBPLAYER_URL_COPY_TO_CLIPBOARD": "La URL de WebPlayer copiada es válida durante 30 segundos."
@@ -3161,7 +3178,13 @@
       "PLAYER_FEATURES_NUMBER_GREATER_THAN_ZERO": "El valor debe ser mayor que 0.",
       "NETWORK_ACCESS_COUNTRIES": "Introduzca un código de país ISO de 2 letras por entrada, por ejemplo DE.",
       "NETWORK_ACCESS_NETWORKS": "Introduzca un CIDR por entrada, por ejemplo 192.168.0.0/16 o 2001:db8::/32.",
-      "REQUIRED": "Este campo es obligatorio."
+      "REQUIRED": "Este campo es obligatorio.",
+      "PROXY_NAME_REQUIRED": "El nombre del proxy es obligatorio.",
+      "PROXY_NAME_RESERVED": "El nombre de proxy \"default\" está reservado.",
+      "PROXY_NAME_DUPLICATE": "El proxy \"{name}\" ya existe.",
+      "PROXY_URL_REQUIRED": "La URL del proxy es obligatoria salvo que Directo esté activado.",
+      "PROXY_CREDENTIALS_INCOMPLETE": "El nombre de usuario y la contraseña deben proporcionarse juntos.",
+      "PROXY_OBJECT_ALREADY_ASSIGNED": "\"{object}\" ya está asignado al proxy \"{proxy}\"."
     },
     "GEOIP": {
       "FAIL": "¡No se pudo descargar la base de datos Geo-IP!",
@@ -3415,6 +3438,7 @@
     "TABLE_PLAYLIST_INPUTS": "Entradas de listas",
     "TABLE_PLAYLIST_TARGETS": "Destinos de listas",
     "TABLE_CONFIG_API_SERVERS": "Servidores API",
+    "TABLE_CONFIG_PROXIES": "Proxys",
     "TABLE_CONFIG_USER_PLANS": "Planes de usuario",
     "TABLE_RBAC_USERS": "Usuarios de la interfaz web",
     "TABLE_RBAC_GROUPS": "Grupos",

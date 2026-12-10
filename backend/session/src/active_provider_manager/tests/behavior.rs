@@ -309,6 +309,32 @@ fn recording_allocation_is_claimed_without_consuming_a_second_slot() {
     assert_eq!(manager.get_provider_connections_count(), 0);
 }
 
+#[test]
+fn download_allocation_is_bound_to_its_requested_input() {
+    let app_cfg = build_test_app_config(None, 1);
+    let event_manager = Arc::new(EventManager::new());
+    let manager = ActiveProviderManager::new(&app_cfg, &event_manager);
+    let input_name = "provider_1".intern();
+    let other_input = "provider_2".intern();
+
+    let reserved = manager.acquire_connection_for_download(&input_name, 0).expect("reservation");
+
+    assert!(
+        manager.download_provider_config(reserved.allocation_id, &other_input).is_none(),
+        "an allocation id of another input must not expose its account"
+    );
+    assert!(
+        manager.download_provider_config(reserved.allocation_id, &input_name).is_some(),
+        "the reservation still serves its own input"
+    );
+
+    manager.complete_release(reserved.allocation_id);
+    assert!(
+        manager.download_provider_config(reserved.allocation_id, &input_name).is_none(),
+        "a released reservation has no account"
+    );
+}
+
 /// A=2 / B=3 pool: five confirmed playbacks exhaust the pool and a sixth start is
 /// rejected; releasing one confirmed playback frees exactly one slot again.
 #[tokio::test]

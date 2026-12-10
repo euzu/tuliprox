@@ -87,6 +87,8 @@ pub(in crate::api::endpoints::hls_api) struct ProbedManifest {
     pub response_headers: HeaderMap,
     pub playlist_kind: HlsPlaylistKind,
     pub user_agent_stream_index: Option<u64>,
+    /// Route the served master playlist was fetched with, reused by requests derived from it.
+    pub route: Arc<crate::model::ProxyRoute>,
 }
 
 /// Normalizes and formats the origin playlist URL for an HLS member.
@@ -323,7 +325,13 @@ pub(in crate::api::endpoints::hls_api) async fn probe_selected_manifest(
         .await
         .ok_or(FailureClass::Transport)?;
 
-        let mut source = InputSource::for_request_url(input, initial_url.clone());
+        let mut source = InputSource::for_request_url_for_account_in(
+            input,
+            initial_url.clone(),
+            Some(&app_state.http_clients.proxy_manager.snapshot()),
+            Some(allocated.as_ref()),
+        )
+        .map_err(|_| FailureClass::Transport)?;
         source.headers.retain(|name, _| !name.eq_ignore_ascii_case("user-agent"));
         let mut download_result = super::legacy::download_legacy_hls_manifest(app_state, &source, &headers).await;
         let mut playlist_kind =
@@ -353,7 +361,13 @@ pub(in crate::api::endpoints::hls_api) async fn probe_selected_manifest(
                 )
                 .await;
                 if fresh_url != initial_url {
-                    let mut fresh_source = InputSource::for_request_url(input, fresh_url.clone());
+                    let mut fresh_source = InputSource::for_request_url_for_account_in(
+                        input,
+                        fresh_url.clone(),
+                        Some(&app_state.http_clients.proxy_manager.snapshot()),
+                        Some(allocated.as_ref()),
+                    )
+                    .map_err(|_| FailureClass::Transport)?;
                     fresh_source.headers.retain(|name, _| !name.eq_ignore_ascii_case("user-agent"));
                     download_result =
                         super::legacy::download_legacy_hls_manifest(app_state, &fresh_source, &headers).await;
@@ -361,6 +375,9 @@ pub(in crate::api::endpoints::hls_api) async fn probe_selected_manifest(
                         .as_ref()
                         .map_or(HlsPlaylistKind::Invalid, |(content, _, _)| classify_hls_playlist(content));
                     final_request_url = fresh_url;
+                    // The replacement master was fetched with the retry's route; the variant derived
+                    // from it has to leave through the same route.
+                    source = fresh_source;
                 }
             }
         }
@@ -379,6 +396,7 @@ pub(in crate::api::endpoints::hls_api) async fn probe_selected_manifest(
                         response_headers,
                         playlist_kind: HlsPlaylistKind::Media,
                         user_agent_stream_index,
+                        route: Arc::new(source.proxy_route().cloned().ok_or(FailureClass::Transport)?),
                     })
                 } else {
                     Err(FailureClass::Stream)
@@ -389,7 +407,16 @@ pub(in crate::api::endpoints::hls_api) async fn probe_selected_manifest(
                 let base = Url::parse(&response_url).map_err(|_| FailureClass::Stream)?;
                 let variant_url = base.join(first_variant_ref).map_err(|_| FailureClass::Stream)?.to_string();
 
-                let mut variant_source = InputSource::for_request_url(input, variant_url);
+                let mut variant_source = InputSource::for_request_url_for_account_in(
+                    input,
+                    variant_url,
+                    Some(&app_state.http_clients.proxy_manager.snapshot()),
+                    Some(allocated.as_ref()),
+                )
+                .map_err(|_| FailureClass::Transport)?;
+                // The variant URL is joined from the master response and need not select the
+                // provider that served the master; keep the route the master was fetched with.
+                variant_source.route = source.route.clone();
                 variant_source.headers.retain(|name, _| !name.eq_ignore_ascii_case("user-agent"));
                 let (variant_headers, cookie_store) =
                     variant_probe_headers(&headers, &base, &response_headers, &mut variant_source, None);
@@ -412,6 +439,7 @@ pub(in crate::api::endpoints::hls_api) async fn probe_selected_manifest(
                         response_headers,
                         playlist_kind: HlsPlaylistKind::Master,
                         user_agent_stream_index,
+                        route: Arc::new(source.proxy_route().cloned().ok_or(FailureClass::Transport)?),
                     })
                 } else {
                     Err(FailureClass::Stream)
@@ -663,6 +691,7 @@ mod tests {
             password: None,
             method: shared::model::InputFetchMethod::GET,
             headers,
+            route: crate::model::InputRoute::default(),
         }
     }
 

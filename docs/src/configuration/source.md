@@ -67,6 +67,9 @@ provider:
 | `provider_url_selection_policy` | Enum   | `resume_last_working` | Controls how a new request chooses its starting URL. `resume_last_working` starts at the last successful URL. `restart_from_first` always begins again at `urls[0]` and only fails over within that request. |
 | `dns`                           | Object | unset                 | Optional DNS/IP rotation settings for the provider. See the table below.                                                                                                                                     |
 
+Note: Outgoing proxy routing for a provider is configured centrally under [`proxies:`](./config.md#named-outgoing-proxies-proxies)
+in `config.yml`, not inside `provider[]`.
+
 ### DNS Rotation Parameters (`provider.dns`)
 
 | Parameter          | Type | Default          | Technical Impact                                                                                                                                                                              |
@@ -263,6 +266,8 @@ logic.
 * **Automatic Type Conversion:** If the input `type` is set to `m3u` or `xtream` but the `url` starts with the
   `batch://` prefix,
   Tuliprox automatically upgrades the input to `m3u_batch` or `xtream_batch` respectively.
+* **Outgoing Proxy Routing:** Per-input outgoing proxy and direct-connection routes are configured centrally under
+  [`proxies:`](./config.md#named-outgoing-proxies-proxies) in `config.yml`.
 * **Batch Constraints:** For `m3u_batch` and `xtream_batch`, only **local** CSV sources are permitted.
   You must use either the `batch://` scheme or a plain absolute/relative filesystem path.
 * **Protocol Restrictions:** To ensure stability in batch processing, URI schemes such as `provider://`, `http(s)://`,
@@ -1128,7 +1133,10 @@ rejected.
 
 Alias entries use the same effective connection attributes as a normal input account. The input-level `headers`,
 `epg`, `options`, `persist`, `method`, `panel_api`, `cache_duration`, and provider failover settings remain inherited
-from the parent input; the alias fields below override the concrete account/connection identity.
+from the parent input; the alias fields below override the concrete account/connection identity. Outgoing proxy routing
+for an alias is configured centrally under [`proxies:`](./config.md#named-outgoing-proxies-proxies) in `config.yml`
+(taking precedence over input and provider assignments; without its own assignment, an alias inherits its parent
+input's proxy, otherwise the proxy of the provider its own URL resolves to).
 
 | Parameter             | Type   | Required | Default | Technical Impact & Details                                                                                                                                                                                                                         |
 |:----------------------|:-------|:--------:|:--------|:---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|

@@ -503,9 +503,25 @@ async fn run_playlist_update_job(
     } else {
         format!("Updating {}", targets.target_names.join(", "))
     });
+    // Routing is pinned with the sources: a reload during the run reaches only later runs.
+    let http_clients =
+        match crate::api::model::pin_http_clients(&app_state.http_clients, &app_state.app_config, &prepared.sources) {
+            Ok(clients) => Arc::new(clients),
+            Err(err) => {
+                let reason = format!("The proxy routes of this update are not valid: {err}");
+                let mut summary = shared::model::PlaylistUpdateSummary::for_run(
+                    job.run_id,
+                    next_playlist_update_run_order(),
+                    PlaylistUpdateState::Failure,
+                );
+                summary.error = Some(reason.clone());
+                app_state.event_manager.send_event(shared::model::EventMessage::PlaylistUpdate(summary));
+                return JobOutcome::failed(reason).without_retry();
+            }
+        };
     let update_guard = app_state.playlist_updates.update_guard.clone();
     let permit = update_guard.acquire_playlist_lock().await;
-    let client = app_state.http_clients.default.load().as_ref().clone();
+    let client = http_clients.default.load().as_ref().clone();
     let outcome = exec_processing(
         ProcessingRun::for_run(
             job.run_id,
@@ -514,6 +530,7 @@ async fn run_playlist_update_job(
             targets,
             Arc::clone(&app_state.event_manager),
         )
+        .with_http_clients(http_clients)
         .with_expected_scope(job.expected_scope)
         .with_replace_target_contents(job.replace_target_contents)
         .with_manual_input_update(job.input_action)

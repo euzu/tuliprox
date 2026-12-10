@@ -75,6 +75,7 @@ pub fn ConfigStep(props: &ConfigStepProps) -> Html {
                 ConfigForm::ReverseProxy(_, _) => setup_ctx.config_forms.slots.reverse_proxy.as_ref(),
                 ConfigForm::HdHomerun(_, _) => setup_ctx.config_forms.slots.hd_homerun.as_ref(),
                 ConfigForm::Proxy(_, _) => setup_ctx.config_forms.slots.proxy.as_ref(),
+                ConfigForm::Proxies(_, _) => setup_ctx.config_forms.slots.proxies.as_ref(),
                 ConfigForm::IpCheck(_, _) => setup_ctx.config_forms.slots.ipcheck.as_ref(),
                 ConfigForm::Mcp(_, _) => setup_ctx.config_forms.slots.mcp.as_ref(),
                 ConfigForm::Panel(..) => setup_ctx.config_forms.slots.panel.as_ref(),

@@ -223,8 +223,20 @@ async fn bind_sampling_test_ctx(
     let connection_manager =
         Arc::new(ConnectionManager::new(&active_users, &active_provider, &shared_stream_manager, &event_manager, None));
     let client = reqwest::Client::new();
-    let http_clients =
-        Arc::new(HttpClients::new(client.clone(), client.clone(), client.clone(), client.clone(), client));
+    let proxy_manager = tuliprox_core::model::ProxyManager::direct_only(tuliprox_core::model::ProxyClientSet {
+        default: client.clone(),
+        no_redirect: client.clone(),
+        public_no_redirect: client.clone(),
+        resource_public_no_redirect: client.clone(),
+    });
+    let http_clients = Arc::new(HttpClients::new(
+        client.clone(),
+        client.clone(),
+        client.clone(),
+        client.clone(),
+        client,
+        Arc::new(proxy_manager),
+    ));
 
     manager
         .set_ctx(crate::ctx::BoundMetadataUpdateCtx {

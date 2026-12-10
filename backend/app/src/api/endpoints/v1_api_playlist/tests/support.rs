@@ -163,7 +163,7 @@ pub(in crate::api::endpoints::v1_api_playlist::tests) fn test_app_state_with_man
             ),
         ),
         app_config: app_cfg,
-        http_clients: Arc::default(),
+        http_clients: Arc::new(crate::model::HttpClients::unconfigured().expect("unconfigured http clients")),
         cache: Arc::new(ArcSwapOption::default()),
         shared_stream_manager,
         hls: crate::api::model::HlsState::new(Arc::new(crate::api::model::HlsProxyManager::new())),

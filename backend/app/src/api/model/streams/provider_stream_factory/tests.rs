@@ -5,7 +5,7 @@ use super::{
 };
 use crate::{
     api::model::{BoxedProviderStream, ProviderStreamFactoryResponse, StreamError},
-    model::{AppConfig, Config, MediaToolCapabilities, SourcesConfig},
+    model::{AppConfig, Config, ConfigInput, ConfigInputAlias, MediaToolCapabilities, SourcesConfig},
     utils::{content_coding::ContentCodingError, FileLockManager},
 };
 use arc_swap::{ArcSwap, ArcSwapOption};
@@ -328,6 +328,34 @@ async fn collect_stream(stream: BoxedProviderStream) -> Result<Vec<u8>, StreamEr
             Ok(bytes)
         })
         .await
+}
+
+#[test]
+fn a_failed_stream_of_an_alias_with_encoded_credentials_is_blamed_on_the_alias() {
+    let input = ConfigInput {
+        name: Arc::from("root"),
+        url: "http://provider.example".to_string(),
+        username: Some("root".to_string()),
+        password: Some("root-pw".to_string()),
+        aliases: Some(vec![ConfigInputAlias {
+            id: 2,
+            name: Arc::from("alias"),
+            url: "http://provider.example".to_string(),
+            username: Some("sub 2".to_string()),
+            password: Some("p q".to_string()),
+            priority: 0,
+            max_connections: 1,
+            exp_date: None,
+            enabled: true,
+            stalker: None,
+        }]),
+        ..Default::default()
+    };
+    let url = Url::parse("http://provider.example/movie/sub 2/p q/1.mp4").expect("stream url");
+    let options = test_options(ProviderContentRepresentationMode::Identity, &url, &HeaderMap::new(), None, None);
+
+    let account = failed_stream_account(&input, &options).expect("the failed account is found");
+    assert_eq!(account.name.as_ref(), "alias", "the encoded path segments carry the alias credentials");
 }
 
 mod eof_release;

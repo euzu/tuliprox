@@ -21,9 +21,10 @@ use shared::{
     error::TuliproxError,
     model::{PlaylistGroup, UpdateQualityPolicy, XtreamCluster},
 };
-use std::{future::Future, sync::Arc};
+use std::{borrow::Cow, future::Future, sync::Arc};
 use tuliprox_core::model::{
-    AppConfig, ClusterForceUpdate, ClusterUpdateAcceptance, ClusterUpdateRejection, Config, ConfigInput,
+    AppConfig, ClusterForceUpdate, ClusterUpdateAcceptance, ClusterUpdateRejection, Config, ConfigInput, HttpClients,
+    ProxySelection,
 };
 
 /// What a provider produced for one input.
@@ -149,6 +150,7 @@ pub struct PlaylistFetchRequest<'a> {
     pub app_config: &'a Arc<AppConfig>,
     pub config: &'a Arc<Config>,
     pub client: &'a reqwest::Client,
+    pub http_clients: Option<&'a Arc<HttpClients>>,
     pub input: &'a ConfigInput,
     /// Which Xtream clusters still need fetching. `None` means "whatever the input
     /// allows"; providers that have no clusters ignore it.
@@ -156,6 +158,41 @@ pub struct PlaylistFetchRequest<'a> {
     /// Request-local quality behavior for playlist updates. Direct provider
     /// callers do not construct this request and retain their own scope.
     pub update_quality: UpdateQualityPolicy,
+}
+
+impl PlaylistFetchRequest<'_> {
+    /// Route of the account this input stands for, when a client bundle is available.
+    pub fn route_for_input(&self) -> Result<Option<tuliprox_core::model::ProxyRoute>, TuliproxError> {
+        let Some(clients) = self.http_clients else {
+            return Ok(None);
+        };
+        Ok(Some(clients.proxy_manager.snapshot().route_for_account(self.input, None)?))
+    }
+
+    /// Client and proxy identity of the account this input stands for, both from one snapshot.
+    ///
+    /// The identity names the proxy definition behind the client, so a cache keyed by it never
+    /// pairs a client with a definition from another reload.
+    pub fn routed_client_for_input(&self) -> Result<(Cow<'_, reqwest::Client>, Arc<str>), TuliproxError> {
+        let Some(clients) = self.http_clients else {
+            return Ok((Cow::Borrowed(self.client), Arc::from("default")));
+        };
+        let route = clients.proxy_manager.snapshot().route_for_account(self.input, None)?;
+        let client = if matches!(route.selection, ProxySelection::Default) {
+            Cow::Borrowed(self.client)
+        } else {
+            Cow::Owned(route.client().clone())
+        };
+        Ok((client, route.fingerprint))
+    }
+
+    /// Client for the account this input stands for.
+    pub fn client_for_input(&self) -> Result<Cow<'_, reqwest::Client>, TuliproxError> {
+        Ok(match self.route_for_input()? {
+            Some(route) if !matches!(route.selection, ProxySelection::Default) => Cow::Owned(route.client().clone()),
+            Some(_) | None => Cow::Borrowed(self.client),
+        })
+    }
 }
 
 /// Fetch one input's playlist.
@@ -174,9 +211,10 @@ impl PlaylistProvider for M3uProvider {
     fn name(&self) -> &'static str { "m3u" }
 
     async fn fetch(&self, request: &PlaylistFetchRequest<'_>) -> PlaylistFetch {
-        let (groups, errors) = crate::m3u::download_m3u_playlist_for_update(
+        let (groups, errors) = crate::m3u::download_m3u_playlist_for_update_with_clients(
             request.app_config,
             request.client,
+            request.http_clients,
             request.config,
             request.input,
         )
@@ -199,9 +237,10 @@ impl<E: shared::model::EventSink> PlaylistProvider for XtreamProvider<'_, E> {
     fn name(&self) -> &'static str { "xtream" }
 
     async fn fetch(&self, request: &PlaylistFetchRequest<'_>) -> PlaylistFetch {
-        crate::xtream::download_xtream_playlist(
+        crate::xtream::download_xtream_playlist_with_clients(
             request.app_config,
             request.client,
+            request.http_clients,
             self.events,
             request.input,
             request.xtream_clusters,

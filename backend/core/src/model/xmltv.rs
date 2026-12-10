@@ -170,6 +170,7 @@ pub async fn parse_xmltv_for_web_ui_from_url(
             password: None,
             method: InputFetchMethod::GET,
             headers: HashMap::default(),
+            route: crate::model::InputRoute::default(),
         };
 
         match get_remote_content_as_stream(app_config, client, &input_source, None, &request_url).await {

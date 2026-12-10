@@ -664,7 +664,9 @@ mod tests {
             app_config,
             recordings: std::sync::Arc::new(crate::recording::recording_queue::RecordingQueue::new()),
             events: shared::model::NoopSink,
-            http_clients: std::sync::Arc::new(tuliprox_core::model::HttpClients::default()),
+            http_clients: std::sync::Arc::new(
+                tuliprox_core::model::HttpClients::unconfigured().expect("unconfigured http clients"),
+            ),
             recording_capacity: crate::recording_capacity::stub::StubCapacity::with_room(),
         }
     }

@@ -101,7 +101,7 @@ where
     C: FnMut(FetchedOriginManifest, HlsManifestCommitAcceptanceMode) -> Fut,
     Fut: Future<Output = Result<T, HlsManifestCommitError>>,
 {
-    retry_hls_origin_manifest_recovery_chain_with_diagnostics(
+    Box::pin(retry_hls_origin_manifest_recovery_chain_with_diagnostics(
         context,
         binding,
         reject_reason,
@@ -110,7 +110,7 @@ where
         acceptance_mode,
         commit,
         &mut HlsManifestRecoveryDiagnostics::default(),
-    )
+    ))
     .await
 }
 

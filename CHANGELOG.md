@@ -257,6 +257,22 @@
 
 ## 🌟 New Features
 
+- **Named outgoing proxies (`proxies:`) with per-provider, per-input, and per-alias routing.** `config.yml` now
+  accepts a `proxies:` list alongside the global `proxy:` default. Each entry defines a named outgoing proxy (`name`,
+  `url`, optional `username`/`password`) or a direct connection (`direct: true`, bypassing both global `proxy:` and
+  process proxy environment variables), and lists the `providers`, `inputs`, and `aliases` it serves (at most one proxy
+  per object). Precedence follows `alias > input > provider > global proxy:`, applied to the account actually serving
+  each request (including after allocation or failover to another alias), and managed in the Web UI under Config ->
+  Proxy with multi-select pickers from the loaded sources. Redirects follow the assigned proxy while resource
+  redirects to private/LAN hosts connect directly. Behavior change: Stalker streams now use the configured proxy
+  (including global `proxy:`) instead of always connecting directly. See
+  [Named Outgoing Proxies](docs/src/configuration/config.md#named-outgoing-proxies-proxies).
+- An invalid global `proxy:` now fails closed for every request and ffprobe probe instead of falling back to a
+  direct connection or process proxy variables, and proxy error messages no longer include proxy credentials.
+- Saving or loading a config with an invalid `proxy:` or `proxies:` url is now rejected with a clear error.
+- Resource images and Xtream expiry checks now follow the credentials in the URL to the owning account route, and a
+  probe URL without a matching account fails for Xtream inputs instead of using the root route.
+
 - **Per-user Xtream category order.** The user bouquet editor in the Web UI has two tabs, whitelist/blacklist and
   category order. The category order tab has a section per Xtream cluster: provider order (default), A-Z, Z-A, or
   custom with drag & drop and move up/down. The Xtream `get_live_categories`, `get_vod_categories`, and
@@ -2158,6 +2174,8 @@
 
 ## 🐛 Fixes
 
+- **Matchday no longer shows a tile in the source editor.** The plugin page stays in the menu; the source editor
+  canvas no longer carries the Matchday frame.
 - **Matchday help names the web UI setting for the channel binding.** The README, the plugin page and the empty
   channel view now say where to add matchday: **Sources**, input or target, **Managed channels**.
 - **XMLTV channel order.** The Xtream and M3U guides from `/xmltv.php` declare all visible channels before the
