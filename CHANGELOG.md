@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **Player sync API renamed to generic sync.** The end-to-end encrypted sync routes moved from
+  `/api/v1/me/vesper-sync` to `/api/v1/me/sync`, the user/plan feature flag is now `player_features.sync`,
+  the capabilities fields are `sync` and `sync_path`, and the app header is now `X-Player-App: <app>/<version>`.
+  The old names (the `/me/vesper-sync` routes, `player_features.vesper_sync` in existing configs, the
+  `X-VesperTV-App` header, and the `vesper_sync`/`vesper_sync_path` capability fields) keep working as
+  deprecated aliases until clients have switched. Rename the flag when you next edit the config; stored
+  sync data is unchanged.
+
 ## ⚠️ Breaking Changes
 
 - **Playlist updates, library scans, GeoIP and IMDb downloads and plugin tasks now run on a job queue.** See

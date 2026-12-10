@@ -106,6 +106,6 @@ pub mod override_repository;
 pub use override_repository::*;
 pub mod override_status;
 pub use override_status::*;
+pub mod sync_repository;
 pub mod user_settings_repository;
-pub mod vesper_sync_repository;
 pub mod watch_progress_repository;

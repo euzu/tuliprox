@@ -790,7 +790,7 @@
       "PLAYER_WATCH_PROGRESS": "Erlaubt dem Player, die Wiedergabeposition von Filmen und Episoden zu speichern und dort fortzusetzen.\n\nErben = Wert aus dem Plan übernehmen; ohne Plan gilt der eingebaute Standard.",
       "PLAYER_EVENT_STREAM": "Erlaubt den persönlichen Event-Stream (WebSocket), der dem Player Änderungen an Streams, Failover und Aufnahmen meldet.\n\nErben = Wert aus dem Plan übernehmen; ohne Plan gilt der eingebaute Standard.",
       "PLAYER_PLUGIN_RPC": "Erlaubt dem Player, die für Player angebotenen Plugin-Funktionen aufzurufen (zum Beispiel Sportereignisse mit ihren Kanälen).\n\nErben = Wert aus dem Plan übernehmen; ohne Plan gilt der eingebaute Standard.",
-      "PLAYER_VESPER_SYNC": "Erlaubt dem Player, Ende-zu-Ende-verschlüsselte VesperTV-Sync-Daten geräteübergreifend zu speichern und zu synchronisieren.\n\nErben = Wert aus dem Plan übernehmen; ohne Plan gilt der eingebaute Standard.",
+      "PLAYER_SYNC": "Erlaubt dem Player, Ende-zu-Ende-verschlüsselte Sync-Daten geräteübergreifend zu speichern und zu synchronisieren.\n\nErben = Wert aus dem Plan übernehmen; ohne Plan gilt der eingebaute Standard.",
       "PLAYER_PRIVATE_RECORDINGS": "Erlaubt dem Player, private Aufnahmen und private wiederkehrende Regeln anzulegen (Standard: aktiviert). Bei `false` und Aufnahmestufe `shared` können nur geteilte Aufnahmen erstellt werden; bestehende private Aufnahmen bleiben lesbar, abbrechbar und löschbar.\n\nErben = Wert aus dem Plan übernehmen; ohne Plan gilt der eingebaute Standard."
     },
     "USER_PLAN": {
@@ -813,7 +813,7 @@
       "WATCH_PROGRESS": "Erlaubt dem Player, die Wiedergabeposition von Filmen und Episoden zu speichern und dort fortzusetzen.\n\nBenutzer dieses Plans ohne eigenen Wert erben diese Einstellung.",
       "EVENT_STREAM": "Erlaubt den persönlichen Event-Stream (WebSocket), der dem Player Änderungen an Streams, Failover und Aufnahmen meldet.\n\nBenutzer dieses Plans ohne eigenen Wert erben diese Einstellung.",
       "PLUGIN_RPC": "Erlaubt dem Player, Plugin-Funktionen aufzurufen, die Playern dieses Plans angeboten werden.\n\nBenutzer dieses Plans ohne eigenen Wert erben diese Einstellung.",
-      "VESPER_SYNC": "Erlaubt dem Player, Ende-zu-Ende-verschlüsselte VesperTV-Sync-Daten geräteübergreifend zu speichern und zu synchronisieren.\n\nBenutzer dieses Plans ohne eigenen Wert erben diese Einstellung.",
+      "SYNC": "Erlaubt dem Player, Ende-zu-Ende-verschlüsselte Sync-Daten geräteübergreifend zu speichern und zu synchronisieren.\n\nBenutzer dieses Plans ohne eigenen Wert erben diese Einstellung.",
       "PRIVATE_RECORDINGS": "Erlaubt dem Player, private Aufnahmen und private wiederkehrende Regeln anzulegen (Standard: aktiviert). Bei `false` und Aufnahmestufe `shared` können nur geteilte Aufnahmen erstellt werden; bestehende private Aufnahmen bleiben lesbar, abbrechbar und löschbar.\n\nBenutzer dieses Plans ohne eigenen Wert erben diese Einstellung."
     },
     "RATE_LIMIT_CONFIG": {
@@ -1986,7 +1986,7 @@
     "WATCH_PROGRESS": "Wiedergabefortschritt",
     "EVENT_STREAM": "Event-Stream",
     "PLUGIN_RPC": "Plugin-Funktionen",
-    "VESPER_SYNC": "Vesper-Sync",
+    "SYNC": "Sync",
     "PRIVATE_RECORDINGS": "Private Aufnahmen",
     "PLAYER_RECORDING_QUOTA": "Aufnahme-Quota",
     "INHERIT": "Vom Plan erben",

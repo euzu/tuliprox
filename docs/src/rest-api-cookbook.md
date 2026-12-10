@@ -639,8 +639,8 @@ Example response:
   "free_shared_joins": true,
   "max_free_shared_joins": 1,
   "watch_progress": true,
-  "vesper_sync": true,
-  "vesper_sync_path": "/api/v1/me/vesper-sync",
+  "sync": true,
+  "sync_path": "/api/v1/me/sync",
   "event_stream": true,
   "stream_split": true,
   "effective_permissions": ["recording.read", "recording.create", "recording.manage", "recording.delete"],
@@ -999,7 +999,7 @@ The Bouquet API allows players to inspect and personalize category listings for 
 > Direct stream URLs for channels outside the bouquet still resolve if permitted by the user's plan. Access control is strictly
 > enforced by the user's and plan's content `filter`.
 
-### 8. Recurring rules, watch progress, events, split, and Vesper sync
+### 8. Recurring rules, watch progress, events, split, and sync
 
 Five player-facing features extend the integration surface. Each is gated by its own `player_features` flag and is
 documented in full, with client flows and the complete error table, in the
@@ -1053,9 +1053,9 @@ two-second cooldown (`429 switch_cooldown`). Close the old connection before ope
 curl -s -X POST "$BASE_URL/api/v1/me/streams/104/split" -H "Authorization: Bearer $TOKEN" | jq .
 ```
 
-**Vesper sync** (`player_features.vesper_sync: true`): store and synchronize end-to-end encrypted VesperTV sync blobs
+**Sync** (`player_features.sync: true`): store and synchronize end-to-end encrypted sync blobs
 (`29` B to `4 MiB`). Create a sync with `If-Match: "0"` and `X-Vault-Token`, then read conditionally with
-`If-None-Match`. See [Vesper sync](./player-api.md#414-vesper-sync).
+`If-None-Match`. See [Sync](./player-api.md#415-sync).
 
 ```bash
 SYNC_ID="sync_0123456789abcdef012345"
@@ -1063,7 +1063,7 @@ VAULT_TOKEN="vault_token_0123456789abcdef0123456789"
 DEVICE_ID="device_alpha_0123456789"
 
 # Create sync blob (returns 204 No Content with ETag: "1")
-curl -s -i -X PUT "$BASE_URL/api/v1/me/vesper-sync/$SYNC_ID" \
+curl -s -i -X PUT "$BASE_URL/api/v1/me/sync/$SYNC_ID" \
     -H "Authorization: Bearer $TOKEN" \
     -H "X-Vault-Token: $VAULT_TOKEN" \
     -H 'If-Match: "0"' \
@@ -1071,7 +1071,7 @@ curl -s -i -X PUT "$BASE_URL/api/v1/me/vesper-sync/$SYNC_ID" \
     --data-binary @sync-blob.bin
 
 # Conditional read (returns 304 Not Modified when ETag is still "1", or 200 with blob)
-curl -s -i "$BASE_URL/api/v1/me/vesper-sync/$SYNC_ID" \
+curl -s -i "$BASE_URL/api/v1/me/sync/$SYNC_ID" \
     -H "Authorization: Bearer $TOKEN" \
     -H "X-Sync-Device: $DEVICE_ID" \
     -H 'If-None-Match: "1"'

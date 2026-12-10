@@ -8,7 +8,7 @@ use crate::{
             log_ws_api::log_ws_api_register,
             m3u_api::m3u_api_register,
             mcp_api::mcp_api_register_if_enabled,
-            me_vesper_sync_api::exec_vesper_sync_sweep,
+            me_sync_api::exec_sync_sweep,
             plugins_ui_api::plugins_ui_frames_register,
             provider_resolve_api::provider_resolve_api_register,
             v1_api::v1_api_register,
@@ -888,7 +888,7 @@ pub async fn start_server(app_config: Arc<AppConfig>, targets: Arc<ProcessTarget
 
     let server_cancel_token = CancellationToken::new();
     exec_xtream_expiry_sync(&app_state, &server_cancel_token);
-    exec_vesper_sync_sweep(&app_state.app_config, &server_cancel_token);
+    exec_sync_sweep(&app_state.app_config, &server_cancel_token);
     let server_cancel_token_signal = server_cancel_token.clone();
     let app_state_signal = Arc::clone(&app_state);
     tokio::spawn(async move {
