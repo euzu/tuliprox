@@ -116,7 +116,7 @@ async fn guide(fix: &Fixture, user: &str, output: &str) -> Guide {
 fn configure_metadata_only(target: &mut ConfigTarget, channel: &EpgChannel) {
     let options = &mut target.options.as_mut().unwrap().epg_output;
     options.vod_catchup.clear();
-    options.catalog_movie_metadata.insert(channel.id.to_string());
+    options.catalog_movie_metadata = [channel.id.as_ref()].into();
 }
 
 async fn republish_catalogue(fix: &Fixture, groups: &mut [PlaylistGroup]) {
@@ -202,6 +202,41 @@ async fn catalog_movie_metadata_presents_the_same_future_airing_to_two_viewers()
 }
 
 #[tokio::test]
+async fn catalog_movie_metadata_all_respects_the_published_key_for_live_only_viewers() {
+    let t = chrono::Utc::now().timestamp() - 7200;
+    let fix = Fixture::with_config(&[(t, t + 3600, "movie/1356670")], |target, [live, movie, _], _, channel| {
+        target.use_memory_cache = false;
+        let options = &mut target.options.as_mut().unwrap().epg_output;
+        options.vod_catchup.clear();
+        options.catalog_movie_metadata = shared::model::CatalogMovieMetadataScope::All;
+        options.adopt_guide_id_case = false;
+        channel.id = "Festival.Mix".into();
+        live.epg_channel_id = Some("festival.mix".into());
+        channel.programmes[0].title = Some("Broadcast title".into());
+        channel.programmes[0].catchup_id = Some("provider-archive".into());
+        movie.title = "Catalogue title".into();
+    })
+    .await;
+    let assert_title = async |title: &str| {
+        let view = guide(&fix, "alice", "xtream").await;
+        let [row] = view.programme.as_slice() else { panic!("expected one visible airing") };
+        assert_eq!(row.channel, "Festival.Mix");
+        assert_eq!(row.title, [title]);
+        assert_eq!(row.archive.as_deref(), Some("provider-archive"));
+    };
+    assert_title("Catalogue title").await;
+
+    let mut proxy = (*fix.app.app_config.api_proxy.load_full().unwrap()).clone();
+    let viewer = Arc::make_mut(&mut proxy.user[0].credentials[0]);
+    viewer.raw_output_clusters = Some(shared::model::ClusterFlags::Live);
+    viewer.resolve_plan(&std::collections::HashMap::new());
+    fix.app.app_config.set_api_proxy(proxy).unwrap();
+    let reads = fix.app.playlists.observe_video_batches();
+    assert_title("Broadcast title").await;
+    assert!(reads.try_iter().next().is_none(), "a Live-only viewer must not read the Video catalogue");
+}
+
+#[tokio::test]
 async fn catalog_movie_metadata_selects_one_edition_before_testing_its_title_or_archive() {
     let now = chrono::Utc::now().timestamp();
     let past = now - 7200;
@@ -210,7 +245,7 @@ async fn catalog_movie_metadata_selects_one_edition_before_testing_its_title_or_
             &[(past, past + 3600, "movie/1356670"), (now + 3600, now + 8000, "movie/1356670")],
             |target, items, inputs, channel| {
                 target.use_memory_cache = memory;
-                target.options.as_mut().unwrap().epg_output.catalog_movie_metadata.insert(channel.id.to_string());
+                target.options.as_mut().unwrap().epg_output.catalog_movie_metadata = [channel.id.as_ref()].into();
                 for row in &mut channel.programmes {
                     row.title = Some("Guide title".into());
                     row.desc = Some("Guide text".into());

@@ -70,7 +70,7 @@ async fn catalog_movie_metadata_star_rating_keeps_a_real_five_point_scale_and_sk
     let fix = Fixture::with_config(
         &[(t, t + 3600, "movie/1356670"), (t + 3600, t + 7200, "movie/71")],
         |target, [_, first, second], _, channel| {
-            target.options.as_mut().unwrap().epg_output.catalog_movie_metadata.insert(channel.id.to_string());
+            target.options.as_mut().unwrap().epg_output.catalog_movie_metadata = [channel.id.as_ref()].into();
             for (item, title, ten, five) in [(first, "Five stars", 0.0, 3.75), (second, "Out of range", 11.0, 5.5)] {
                 item.title = title.into();
                 let video = movie_properties(item);
@@ -139,7 +139,7 @@ async fn catalog_movie_metadata_content_rating_clears_on_catalogue_publication_a
     let t = chrono::Utc::now().timestamp() - 7200;
     let mut groups = Vec::new();
     let fix = Fixture::with_config(&[(t, t + 3600, "movie/1356670")], |target, items, inputs, channel| {
-        target.options.as_mut().unwrap().epg_output.catalog_movie_metadata.insert(channel.id.to_string());
+        target.options.as_mut().unwrap().epg_output.catalog_movie_metadata = [channel.id.as_ref()].into();
         target.output.push(TargetOutput::M3u(M3uTargetOutput::default()));
         channel.programmes[0].title = Some("Broadcast title".into());
         channel.programmes[0].is_new = true;

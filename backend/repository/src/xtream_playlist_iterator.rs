@@ -210,13 +210,13 @@ impl XtreamPlaylistIterator {
 
     /// Collect guide keys from this filtered listing. Keep a ready memory listing, but drain
     /// and drop the disk reader before the caller looks up replay.
-    pub(crate) async fn into_guide_scope<'a>(
+    pub(crate) async fn into_guide_scope<K: Ord + Into<Arc<str>>>(
         mut self,
-        key_for_id: impl Fn(&str) -> Option<&'a str>,
+        key_for_id: impl Fn(&Arc<str>) -> Option<K>,
     ) -> (Option<Self>, Vec<Arc<str>>) {
         let mut keys = BTreeSet::new();
         let mut collect = |item: &XtreamPlaylistItem| {
-            if let Some(key) = item.epg_channel_id.as_deref().and_then(&key_for_id) {
+            if let Some(key) = item.epg_channel_id.as_ref().and_then(&key_for_id) {
                 keys.insert(key);
             }
         };
@@ -237,7 +237,7 @@ impl XtreamPlaylistIterator {
             drop(self);
             None
         };
-        (ready, keys.into_iter().map(Arc::from).collect())
+        (ready, keys.into_iter().map(Into::into).collect())
     }
 }
 

@@ -70,7 +70,7 @@ async fn catalog_movie_metadata_follows_release_date_overrides_without_republish
     let t = chrono::Utc::now().timestamp() - 7200;
     let mut groups = Vec::new();
     let fix = Fixture::with_config(&[(t, t + 3600, "movie/1356670")], |target, items, inputs, channel| {
-        target.options.as_mut().unwrap().epg_output.catalog_movie_metadata.insert(channel.id.to_string());
+        target.options.as_mut().unwrap().epg_output.catalog_movie_metadata = [channel.id.as_ref()].into();
         dated_editions(items, inputs);
         groups = playlist_groups(items);
     })

@@ -17,7 +17,7 @@ use std::{
 use tokio::task;
 use tuliprox_core::{
     model::{Config, ConfigTarget, Epg, TargetOutput},
-    utils::{canonicalize_output_epg_id, debug_if_enabled, EpgIdOutputCase, FileLockManager},
+    utils::{canonicalize_output_epg_id, debug_if_enabled, with_folded_epg_id, EpgIdOutputCase, FileLockManager},
 };
 
 mod guide_publication;
@@ -295,14 +295,21 @@ pub(crate) async fn stage_replacement_epg(
     Ok(artifacts)
 }
 
+pub(crate) fn query_epg_channel(
+    reader: &mut BPlusTreeQuery<Arc<str>, EpgChannel>,
+    key: &Arc<str>,
+) -> Result<Option<EpgChannel>, TuliproxError> {
+    reader.query(key).map_err(|err| cant_query_result!(RepositoryEpg, "epg", reader.filepath(), err))
+}
+
 /// Queries one EPG channel by its exact target-storage key, without folding the key's case.
 pub async fn epg_query_channel_by_storage_key(
     file_locks: &FileLockManager,
     epg_path: &Path,
     storage_key: &Arc<str>,
 ) -> Result<Option<EpgChannel>, TuliproxError> {
-    let mut rows = epg_query_channels_by_storage_key(file_locks, epg_path, vec![Arc::clone(storage_key)]).await?;
-    Ok(rows.pop().and_then(|(_, channel)| channel))
+    let key = Arc::clone(storage_key);
+    with_epg_storage_reader(file_locks, epg_path, move |reader, _| query_epg_channel(reader, &key)).await
 }
 
 /// Queries EPG channels by exact target-storage keys.
@@ -314,29 +321,61 @@ pub async fn epg_query_channels_by_storage_key(
     epg_path: &Path,
     storage_keys: Vec<Arc<str>>,
 ) -> Result<Vec<(Arc<str>, Option<EpgChannel>)>, TuliproxError> {
-    map_epg_channels_by_storage_key(file_locks, epg_path, storage_keys, |key, result| {
-        result.map(|channel| (key, channel))
+    with_epg_storage_reader(file_locks, epg_path, move |reader, _| {
+        let mut rows = Vec::with_capacity(storage_keys.len());
+        for key in storage_keys {
+            let channel = query_epg_channel(reader, &key)?;
+            rows.push((key, channel));
+        }
+        Ok(rows)
     })
     .await
 }
 
-type EpgChannelQueryResult = Result<Option<EpgChannel>, TuliproxError>;
-
-/// Reports missing and unreadable rows per key. A failure to open the database still fails the batch.
-pub(crate) async fn epg_query_channel_results_by_storage_key(
+/// When the Live playlist keeps its own spelling, only the published guide can supply the exact
+/// storage key. An exact match wins; a case-insensitive alias must identify a single key.
+pub(crate) async fn epg_resolve_playlist_aliases(
     file_locks: &FileLockManager,
     epg_path: &Path,
-    storage_keys: Vec<Arc<str>>,
-) -> Result<Vec<(Arc<str>, EpgChannelQueryResult)>, TuliproxError> {
-    map_epg_channels_by_storage_key(file_locks, epg_path, storage_keys, |key, result| Ok((key, result))).await
+    playlist_ids: Vec<Arc<str>>,
+) -> Result<Vec<Arc<str>>, TuliproxError> {
+    with_epg_storage_reader(file_locks, epg_path, move |query, path| {
+        let mut unmatched: HashSet<_> = playlist_ids.into_iter().collect();
+        let mut aliases: HashMap<_, _> = unmatched.iter().map(|id| (id.to_ascii_lowercase(), None)).collect();
+        let mut resolved = Vec::new();
+        for key in query.keys() {
+            let key = key.map_err(|e| cant_query_result!(RepositoryEpg, "epg", path, e))?;
+            let exact = unmatched.remove(&key);
+            // Keep at most one fallback per requested spelling after folding. Once an exact hit supplies
+            // the key, or a second published spelling makes the fallback ambiguous, never reinsert it.
+            with_folded_epg_id(&key, |folded| {
+                if let Some(candidate) = aliases.get_mut(folded) {
+                    if exact || candidate.is_some() {
+                        aliases.remove(folded);
+                    } else {
+                        *candidate = Some(Arc::clone(&key));
+                    }
+                }
+            });
+            if exact {
+                resolved.push(key);
+                if unmatched.is_empty() {
+                    return Ok(resolved);
+                }
+            }
+        }
+        resolved.extend(aliases.into_values().flatten());
+        Ok(resolved)
+    })
+    .await
 }
 
-async fn map_epg_channels_by_storage_key<T: Send + 'static>(
+/// Hold the guide's read lock while the blocking task uses the reader.
+pub(crate) async fn with_epg_storage_reader<T: Send + 'static>(
     file_locks: &FileLockManager,
     epg_path: &Path,
-    storage_keys: Vec<Arc<str>>,
-    map_row: impl Fn(Arc<str>, EpgChannelQueryResult) -> Result<T, TuliproxError> + Send + 'static,
-) -> Result<Vec<T>, TuliproxError> {
+    read: impl FnOnce(&mut BPlusTreeQuery<Arc<str>, EpgChannel>, &Path) -> Result<T, TuliproxError> + Send + 'static,
+) -> Result<T, TuliproxError> {
     let file_lock = file_locks.read_lock(epg_path).await;
     let epg_path = epg_path.to_path_buf();
 
@@ -345,14 +384,7 @@ async fn map_epg_channels_by_storage_key<T: Send + 'static>(
         let mut query = BPlusTreeQuery::<Arc<str>, EpgChannel>::try_new(&epg_path)
             .map_err(|e| cant_open_result!(RepositoryEpg, "epg", &epg_path, e))?;
 
-        storage_keys
-            .into_iter()
-            .map(|storage_key| {
-                let result =
-                    query.query(&storage_key).map_err(|e| cant_query_result!(RepositoryEpg, "epg", &epg_path, e));
-                map_row(storage_key, result)
-            })
-            .collect()
+        read(&mut query, &epg_path)
     })
     .await
     .map_err(|e| TuliproxError::RepositoryEpg(format!("epg query task panicked: {e}")))?
@@ -430,19 +462,13 @@ mod tests {
         tree.store(&path).expect("store epg");
 
         let file_locks = FileLockManager::new();
-        let storage_keys = vec!["ch1".intern(), "ch2".intern(), "ch3".intern()];
-
+        let storage_keys = vec!["ch2".intern(), "ch3".intern(), "ch1".intern(), "ch2".intern()];
         let results = epg_query_channels_by_storage_key(&file_locks, &path, storage_keys)
             .await
             .expect("EPG storage-key query succeeds");
-
-        assert_eq!(results.len(), 3);
-        assert_eq!(results[0].0.as_ref(), "ch1");
-        assert!(results[0].1.is_some());
-        assert_eq!(results[1].0.as_ref(), "ch2");
-        assert!(results[1].1.is_some());
-        assert_eq!(results[2].0.as_ref(), "ch3");
-        assert!(results[2].1.is_none());
+        let rows: Vec<_> =
+            results.iter().map(|(key, row)| (key.as_ref(), row.as_ref().map(|ch| ch.id.as_ref()))).collect();
+        assert_eq!(rows, [("ch2", Some("ch2")), ("ch3", None), ("ch1", Some("ch1")), ("ch2", Some("ch2"))]);
     }
 
     #[tokio::test]
@@ -456,16 +482,47 @@ mod tests {
         tree.insert(channel.id.clone(), serde_json::to_value(&channel).unwrap());
         tree.store(&path).unwrap();
 
-        let keys = vec!["unreadable".intern(), "missing".intern(), channel.id.clone()];
-        let rows = epg_query_channel_results_by_storage_key(&locks, &path, keys.clone()).await.unwrap();
-        assert!(rows.iter().map(|(key, _)| key).eq(&keys));
-        assert!(rows[0].1.is_err());
-        assert!(matches!(rows[1].1, Ok(None)));
-        assert!(matches!(&rows[2].1, Ok(Some(found)) if found.id == channel.id));
-        assert!(epg_query_channels_by_storage_key(&locks, &path, keys.clone()).await.is_err());
-        assert!(epg_query_channel_results_by_storage_key(&locks, &path.with_file_name("absent.db"), keys)
-            .await
-            .is_err());
+        let keys = ["unreadable".intern(), "missing".intern(), channel.id.clone()];
+        let read_keys = keys.clone();
+        let [unreadable, missing, healthy] = with_epg_storage_reader(&locks, &path, move |reader, _| {
+            Ok(read_keys.map(|key| query_epg_channel(reader, &key)))
+        })
+        .await
+        .unwrap();
+        assert!(unreadable.is_err());
+        assert!(matches!(missing, Ok(None)));
+        assert!(matches!(healthy, Ok(Some(found)) if found.id == channel.id));
+
+        for (db, action) in [(path.clone(), "query"), (path.with_file_name("absent.db"), "open")] {
+            let err = epg_query_channels_by_storage_key(&locks, &db, keys.to_vec()).await.unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::RepositoryEpg);
+            assert!(err.message().contains(&format!("failed to {action} epg db {}", db.display())), "{err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn catalog_movie_metadata_all_resolves_only_exact_or_unambiguous_published_ids() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("epg.db");
+        // Alias resolution reads keys, not programmes.
+        let mut tree = BPlusTree::<Arc<str>, bool>::new();
+        for id in ["Cine", "TCM", "Tcm", "News", "NEWS", "NeWs"] {
+            tree.insert(id.intern(), true);
+        }
+        tree.store(&path).unwrap();
+        let locks = FileLockManager::new();
+        let ids = ["cine", "CINE", "TCM", "tcm", "news", "absent"].map(Internable::intern).into();
+        let mut keys = epg_resolve_playlist_aliases(&locks, &path, ids).await.unwrap();
+        keys.sort_unstable();
+        assert_eq!(keys, ["Cine".intern(), "TCM".intern()]);
+
+        let exact = vec!["Tcm".intern()];
+        assert_eq!(epg_resolve_playlist_aliases(&locks, &path, exact).await.unwrap(), ["Tcm".intern()]);
+
+        let ids = ["TCM", "Tcm", "TCM", "Cine", "cine"].map(Internable::intern).into();
+        let mut keys = epg_resolve_playlist_aliases(&locks, &path, ids).await.unwrap();
+        keys.sort_unstable();
+        assert_eq!(keys, ["Cine".intern(), "TCM".intern(), "Tcm".intern()]);
     }
 
     fn epg_with_channels(ids: &[&str]) -> Epg {
@@ -525,24 +582,33 @@ mod tests {
         }
         let mut target = target_with_m3u_and_xtream();
         let options = &mut target.options.get_or_insert_with(Default::default).epg_output;
-        options.catalog_movie_metadata.extend(["metadata".into(), "both".into()]);
         for id in ["archive", "both"] {
             options.vod_catchup.insert(id.into(), 7u16.try_into().unwrap());
         }
         let movies = [published_movies(42)];
-        let xtream = project_guide_for_output(&guide, &target, TargetType::Xtream, &movies, None).await.unwrap();
-        for (channel, (linked, provider_archive)) in
-            xtream.children.iter().zip([(true, true), (true, false), (true, false), (false, true)])
+        for (scope, unlisted_linked) in
+            [(["metadata", "both"].into(), false), (shared::model::CatalogMovieMetadataScope::All, true)]
         {
-            let row = &channel.programmes[0];
-            let expected = [17, 8].map(VirtualId::new);
-            assert_eq!(
-                row.vod_movie_ids.as_ref().map(VodMovieIds::as_slice),
-                linked.then_some(expected.as_slice()),
-                "{}",
-                channel.id
-            );
-            assert_eq!(row.catchup_id.as_deref(), provider_archive.then_some("opaque:provider-17"), "{}", channel.id);
+            target.options.as_mut().unwrap().epg_output.catalog_movie_metadata = scope;
+            let xtream = project_guide_for_output(&guide, &target, TargetType::Xtream, &movies, None).await.unwrap();
+            for (channel, (linked, provider_archive)) in
+                xtream.children.iter().zip([(true, true), (true, false), (true, false), (unlisted_linked, true)])
+            {
+                let row = &channel.programmes[0];
+                let expected = [17, 8].map(VirtualId::new);
+                assert_eq!(
+                    row.vod_movie_ids.as_ref().map(VodMovieIds::as_slice),
+                    linked.then_some(expected.as_slice()),
+                    "{}",
+                    channel.id
+                );
+                assert_eq!(
+                    row.catchup_id.as_deref(),
+                    provider_archive.then_some("opaque:provider-17"),
+                    "{}",
+                    channel.id
+                );
+            }
         }
         let m3u = project_guide_for_output(&guide, &target, TargetType::M3u, &movies, None).await.unwrap();
         for (channel, source) in m3u.children.iter().zip(&guide.children) {
@@ -555,7 +621,7 @@ mod tests {
     #[tokio::test]
     async fn catalog_movie_metadata_does_not_open_retained_video_without_a_configured_channel_in_the_guide() {
         let mut target = target_with_m3u_and_xtream();
-        target.options.get_or_insert_with(Default::default).epg_output.catalog_movie_metadata.insert("cinema".into());
+        target.options.get_or_insert_with(Default::default).epg_output.catalog_movie_metadata = ["cinema"].into();
         let guide = epg_with_channels(&["news"]);
         let dir = TempDir::new().unwrap();
         let video = dir.path().join("video.db");
@@ -572,7 +638,7 @@ mod tests {
     async fn catalog_movie_metadata_does_not_link_a_movie_from_a_lower_priority_sibling() {
         use shared::model::EpgEpisodeNum;
         let mut target = target_with_m3u_and_xtream();
-        target.options.get_or_insert_with(Default::default).epg_output.catalog_movie_metadata.insert("festival".into());
+        target.options.get_or_insert_with(Default::default).epg_output.catalog_movie_metadata = ["festival"].into();
         let mut guide = epg_with_channels(&["festival"]);
         let rows = &mut Arc::make_mut(&mut guide.children[0]).programmes;
         rows[0].title = Some("News".intern());

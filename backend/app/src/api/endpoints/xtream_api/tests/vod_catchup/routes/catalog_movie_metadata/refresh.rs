@@ -134,7 +134,7 @@ async fn cold_refresh(url: &str, metadata_enabled: bool) -> Fixture {
     });
     let mut target = short_epg_target();
     if metadata_enabled {
-        target.options.get_or_insert_with(Default::default).epg_output.catalog_movie_metadata.insert(CHANNEL.into());
+        target.options.get_or_insert_with(Default::default).epg_output.catalog_movie_metadata = [CHANNEL].into();
     }
     let target = Arc::new(target);
     let sources = SourcesConfig {
