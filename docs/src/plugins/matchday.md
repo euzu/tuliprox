@@ -358,6 +358,54 @@ configuration never aborts the instance.
 | `filler.pregame_minutes` | `0` | How much of the create-to-kickoff window to fill; 0 fills all of it. |
 | `filler.postgame_minutes` | `0` | How much of the end-to-delete window to fill; 0 fills all of it. |
 
+#### Custom template example
+
+A template row is a settings object with a `name` and the fields to change; every other field
+defaults to empty, except `game_duration_mode` (defaults to `sport`) and
+`xmltv_video.quality` (defaults to `HDTV`). A row whose `name` matches a built-in starter replaces that starter. The
+built-in starters are `Default Team (Starter)`, `Soccer Team (Starter)`, `College Team (Starter)`,
+`Default Event (Starter)`, `College Event (Starter)`, `Soccer Club Event (Starter)`,
+`Combat Event (Starter)`, `International Event (Starter)`, `Tennis Event (Starter)` and
+`Racing Event (Starter)`. Copy a starter's fields from the plugin's packaged
+`data/templates/defaults.json` and change the formats you care about:
+
+```yaml
+templates:
+  items:
+    - name: "My Event"
+      template_type: event
+      title_format: "{gracenote_category}"
+      subtitle_template: "{team1} {at_vs} {team2}"
+      program_art_url: "{league_id}/{away_team|pascal}/{home_team|pascal}/cover.png?style=6&logo=true&fallback=true"
+      pregame_enabled: true
+      postgame_enabled: true
+      pregame_fallback:
+        title: "Coming up: {gracenote_category} at {game_time}"
+        subtitle: "{team1} {at_vs} {team2}"
+        description: "{game_preview}"
+      postgame_fallback:
+        title: "{gracenote_category}: Final"
+        subtitle: "{team1} {at_vs} {team2}"
+        description: "{event_result_text}"
+  assignments:
+    - template: "My Event"
+      leagues: ["nba"]
+```
+
+Formats use `{variable}` placeholders and `{variable|filter}` with the filters `urlencode`, `url`,
+`lower`, `upper`, `title`, `pascal` and `slug`. The variables a format can use depend on the
+template kind. Event templates commonly use `{team1}` and `{team2}` (the two teams in
+`templates.matchup_order`), `{at_vs}` (the perspective-free connector), `{home_team}` and
+`{away_team}` with their `{home_team_short}`, `{away_team_abbrev}`, `{home_team_logo}` and
+`{away_team_logo}` forms, `{league}`, `{league_id}`, `{sport}`, `{venue}`, `{game_date}`,
+`{game_time}`, `{today_tonight}`, `{game_preview}` and `{event_result_text}`. Team templates
+instead speak from the team's point of view: `{team_name}`, `{team_abbrev}`, `{opponent}`,
+`{opponent_abbrev}`, `{is_home}`, `{is_away}`, `{vs_at}` and `{home_away_text}`. With
+`feed_separation` enabled, an event template renders once per feed and can name the feed with
+`{feed_team}`, `{feed_team_short}`, `{feed_team_abbrev}`, `{feed_home_away}` (Home or Away),
+`{broadcast_feed}` (`Home Team Feed` / `Away Team Feed`) and `{is_home_feed}` / `{is_away_feed}`.
+An unknown variable stays literal as `{name}`, so a typo is visible; a known variable without data renders empty.
+
 ### `teams[]`
 
 | Field | Default | Meaning |
