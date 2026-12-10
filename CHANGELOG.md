@@ -641,6 +641,12 @@
   `x-tuliprox-player-api="<path>"`, so a player that knows only the playlist host finds `/auth/token` and `/api/v1/me`.
   The value appears only when the Web UI and web authentication are enabled and the user's Player API is enabled.
 
+- **Xtream account info also advertises the Player API base as a response header.** `player_api.php` account-info
+  responses (no `action`, `action=get_account_info`, and the playlist error fallback) now carry the
+  `X-Tuliprox-Player-Api-Path` response header with the same value and conditions as the M3U download, exposed through
+  CORS. The header is the primary source; the `server_info.player_api_path` JSON field is deprecated, stays for a
+  transition period, and will be removed in a later release.
+
 - **Private recording rules for playlist users.** API users with `player_features.recording` at `private` or `shared`
   can use `GET`, `POST`, `PATCH`, and `DELETE /api/v1/recording/rules` with their player token, in the same place as
   their recordings. `read` lists own rules plus visible shared rules of the own target, `private` also manages own

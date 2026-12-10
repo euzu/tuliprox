@@ -607,11 +607,12 @@ Requirements:
   requests return `403 Forbidden`.
 - The user's `network_access` rules apply to sign-in, refresh, and every request with the token. From a network the
   rules do not allow, the answer is `403 Forbidden`.
-- A player that only knows the playlist host reads the base path from `server_info.player_api_path` in the Xtream
-  `player_api.php` account info (`/ui` for `web_ui.path: ui`, `/` without a path). Append it to the URL used for
-  `player_api.php` without `/player_api.php`, so a reverse proxy prefix is kept. M3U playlist downloads (`get.php`,
-  `apiget`, `m3u`) advertise the same path in the `X-Tuliprox-Player-Api-Path` response header and `#EXTM3U` attribute
-  `x-tuliprox-player-api="<path>"`.
+- A player that only knows the playlist host reads the base path from the `X-Tuliprox-Player-Api-Path` response
+  header on the Xtream `player_api.php` account info (`/ui` for `web_ui.path: ui`, `/` without a path); the
+  `server_info.player_api_path` JSON field carries the same value and is deprecated (kept for a transition period).
+  Append the path to the URL used for `player_api.php` without `/player_api.php`, so a reverse proxy prefix is kept.
+  M3U playlist downloads (`get.php`, `apiget`, `m3u`) advertise the same path in the `X-Tuliprox-Player-Api-Path`
+  response header and `#EXTM3U` attribute `x-tuliprox-player-api="<path>"`.
 - The token bears the subject `api:<username>`. Permissions and `player_features` are evaluated dynamically from the live
   configuration on every request; changing a plan or user setting takes effect immediately without needing a new token.
 
