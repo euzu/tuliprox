@@ -580,17 +580,28 @@ impl VodCatchupChannels<'_> {
 
     /// Apply only the writer's output casing. A guide ID never uses the playlist's alias lookup.
     pub fn for_guide_id(&self, id: &str) -> Option<(&str, u16)> {
-        let find = |key: &str| self.windows.get_key_value(key).map(|(key, days)| (key.as_str(), days.get()));
-        with_guide_key(self.output_case, id, find)
+        self.window_for_guide_id(id).map(|(key, days)| (key, days.get()))
     }
 
+    fn window_for_guide_id(&self, id: &str) -> Option<(&str, NonZeroU16)> {
+        with_guide_key(self.output_case, id, |key| {
+            self.windows.get_key_value(key).map(|(key, days)| (key.as_str(), *days))
+        })
+    }
+
+    /// The configured window stays positive even when the Live listing advertises zero archive days.
     /// Exact output keys win. Only playlists keeping their own case can use a folded alias.
-    pub fn for_playlist_id(&self, id: &str) -> Option<(&str, u16)> {
-        if let Some(exact) = self.for_guide_id(id) {
+    pub fn window_for_playlist_id(&self, id: &str) -> Option<(&str, NonZeroU16)> {
+        if let Some(exact) = self.window_for_guide_id(id) {
             return Some(exact);
         }
         let key = playlist_guide_key(None, self.published_keys(), self.allow_playlist_id_aliases, id)?;
-        self.for_guide_id(key)
+        self.window_for_guide_id(key)
+    }
+
+    /// The same configured key and window as [`Self::window_for_playlist_id`], in days.
+    pub fn for_playlist_id(&self, id: &str) -> Option<(&str, u16)> {
+        self.window_for_playlist_id(id).map(|(key, days)| (key, days.get()))
     }
 
     /// For streamed listings that outlive their borrowed target configuration.

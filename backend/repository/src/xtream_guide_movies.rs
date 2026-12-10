@@ -12,6 +12,7 @@ use shared::{
 };
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
+    num::NonZeroU16,
     path::Path,
     sync::Arc,
 };
@@ -42,8 +43,8 @@ struct GuideCandidates {
 /// An editorial alias never grants replay; the window must come from the Live replay selection.
 #[derive(Clone, Copy)]
 enum ChannelMovies {
-    CatalogMetadata { replay_days: Option<u16> },
-    ReplayOnly { days: u16 },
+    CatalogMetadata { replay_days: Option<NonZeroU16> },
+    ReplayOnly { days: NonZeroU16 },
 }
 
 #[derive(Default)]
@@ -164,7 +165,7 @@ impl XtreamGuideMovies {
         target: &ConfigTarget,
         user: &ProxyUserCredentials,
         channels: &VodCatchupChannels<'_>,
-        replay_windows: BTreeMap<Arc<str>, u16>,
+        replay_windows: BTreeMap<Arc<str>, NonZeroU16>,
         now: i64,
     ) -> ReplayAvailability {
         if replay_windows.is_empty() || !can_read_movies(app, target, user) {
@@ -254,7 +255,7 @@ impl GuideCandidates {
             ChannelMovies::ReplayOnly { days } => Some(days),
         };
         if let Some(days) = replay_days {
-            let candidates = ReplaySchedule::new(&channel.programmes).candidates(days, now);
+            let candidates = ReplaySchedule::new(&channel.programmes).candidates(days.get(), now);
             if !candidates.is_empty() {
                 self.replay.push((Arc::clone(key), candidates));
             }

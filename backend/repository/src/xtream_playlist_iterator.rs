@@ -11,6 +11,7 @@ use shared::{
 };
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    num::NonZeroU16,
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
@@ -36,7 +37,7 @@ pub struct XtreamPlaylistIterator {
 #[derive(Default)]
 pub(crate) struct LiveGuideScope {
     pub(crate) metadata_ids: BTreeSet<Arc<str>>,
-    pub(crate) replay_windows: BTreeMap<Arc<str>, u16>,
+    pub(crate) replay_windows: BTreeMap<Arc<str>, NonZeroU16>,
 }
 
 /// Bouquet and content filter of one user for one Xtream cluster.
@@ -242,7 +243,7 @@ impl XtreamPlaylistIterator {
             if let Some(key) = metadata.and_then(|m| m.metadata_key_for_playlist_id(id)) {
                 scope.metadata_ids.insert(key);
             }
-            if let Some((key, days)) = replay.and_then(|r| r.for_playlist_id(id)) {
+            if let Some((key, days)) = replay.and_then(|r| r.window_for_playlist_id(id)) {
                 scope.replay_windows.insert(Arc::from(key), days);
             }
         };
@@ -769,7 +770,8 @@ mod tests {
         let mut target = target_with_output("movies", TargetOutput::Xtream(XtreamTargetOutput::default()));
         let options = &mut target.options.get_or_insert_with(Default::default).epg_output;
         options.catalog_movie_metadata = ["Cinema"].into();
-        options.vod_catchup.insert("Cinema".into(), 7u16.try_into().unwrap());
+        let days = 7u16.try_into().unwrap();
+        options.vod_catchup.insert("Cinema".into(), days);
         let metadata = target.movie_guide_channels().unwrap();
         let replay = target.vod_catchup_channels().unwrap();
         for fail in [false, true] {
@@ -790,7 +792,7 @@ mod tests {
                 assert!(scope.replay_windows.is_empty());
             } else {
                 assert_eq!(scope.metadata_ids, ["Cinema".intern()].into());
-                assert_eq!(scope.replay_windows, [("Cinema".intern(), 7)].into());
+                assert_eq!(scope.replay_windows, [("Cinema".intern(), days)].into());
             }
         }
     }
