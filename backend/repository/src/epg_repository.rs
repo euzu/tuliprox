@@ -16,11 +16,8 @@ use std::{
 };
 use tokio::task;
 use tuliprox_core::{
-    model::{Config, ConfigTarget, Epg, TargetOutput},
-    utils::{
-        canonicalize_output_epg_id, debug_if_enabled, with_folded_epg_id, EpgIdOutputCase, FileLockManager,
-        FileReadGuard,
-    },
+    model::{guide_identity::GuideKeySelection, Config, ConfigTarget, Epg, TargetOutput},
+    utils::{canonicalize_output_epg_id, debug_if_enabled, EpgIdOutputCase, FileLockManager, FileReadGuard},
 };
 
 mod guide_publication;
@@ -298,7 +295,7 @@ pub(crate) async fn stage_replacement_epg(
     Ok(artifacts)
 }
 
-type EpgReader = BPlusTreeQuery<Arc<str>, EpgChannel>;
+pub(crate) type EpgReader = BPlusTreeQuery<Arc<str>, EpgChannel>;
 
 pub(crate) fn query_epg_channel(reader: &mut EpgReader, key: &Arc<str>) -> Result<Option<EpgChannel>, TuliproxError> {
     reader.query(key).map_err(|err| cant_query_result!(RepositoryEpg, "epg", reader.filepath(), err))
@@ -334,41 +331,13 @@ pub async fn epg_query_channels_by_storage_key(
     .await
 }
 
-/// When the Live playlist keeps its own spelling, only the published guide can supply the exact
-/// storage key. An exact match wins; a case-insensitive alias must identify a single key.
-pub(crate) fn epg_resolve_playlist_aliases(
+pub(crate) fn movie_guide_storage_keys(
     reader: &mut EpgReader,
-    playlist_ids: &[Arc<str>],
-) -> Result<HashSet<Arc<str>>, TuliproxError> {
-    let mut unmatched: HashSet<&str> = playlist_ids.iter().map(AsRef::as_ref).collect();
-    let mut aliases: HashMap<_, _> = unmatched.iter().map(|id| (id.to_ascii_lowercase(), None)).collect();
-    let mut resolved = HashSet::new();
-    for key in reader.keys() {
-        let key = match key {
-            Ok(key) => key,
-            Err(err) => return Err(cant_query_result!(RepositoryEpg, "epg", reader.filepath(), err)),
-        };
-        let exact = unmatched.remove(key.as_ref());
-        // Keep at most one fallback per requested spelling after folding. Once an exact hit supplies
-        // the key, or a second published spelling makes the fallback ambiguous, never reinsert it.
-        with_folded_epg_id(&key, |folded| {
-            if let Some(candidate) = aliases.get_mut(folded) {
-                if exact || candidate.is_some() {
-                    aliases.remove(folded);
-                } else {
-                    *candidate = Some(Arc::clone(&key));
-                }
-            }
-        });
-        if exact {
-            resolved.insert(key);
-            if unmatched.is_empty() {
-                return Ok(resolved);
-            }
-        }
-    }
-    resolved.extend(aliases.into_values().flatten());
-    Ok(resolved)
+    selection: GuideKeySelection,
+) -> Result<Vec<Arc<str>>, TuliproxError> {
+    selection
+        .storage_keys(|| reader.keys())
+        .map_err(|err| cant_query_result!(RepositoryEpg, "epg", reader.filepath(), err))
 }
 
 /// Hold the guide's read lock while the blocking task uses the reader.
@@ -509,23 +478,16 @@ mod tests {
     }
 
     #[test]
-    fn catalog_movie_metadata_all_resolves_only_exact_or_unambiguous_published_ids() {
+    fn resolving_playlist_aliases_never_decodes_programmes() {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("epg.db");
         // Alias resolution reads keys, not programmes.
         let mut tree = BPlusTree::<Arc<str>, bool>::new();
-        for id in ["Cine", "TCM", "Tcm", "News", "NEWS", "NeWs"] {
-            tree.insert(id.intern(), true);
-        }
+        tree.insert("Cine".intern(), true);
         tree.store(&path).unwrap();
-        let mut query = BPlusTreeQuery::try_new(&path).unwrap();
-        let ids = ["cine", "CINE", "TCM", "tcm", "news", "absent"].map(Internable::intern);
-        let mut resolve = |ids: &[Arc<str>]| epg_resolve_playlist_aliases(&mut query, ids).unwrap();
-        assert_eq!(resolve(&ids), HashSet::from(["Cine".intern(), "TCM".intern()]));
-        assert_eq!(resolve(&["Tcm".intern()]), HashSet::from(["Tcm".intern()]));
-
-        let ids = ["TCM", "Tcm", "TCM", "Cine", "cine"].map(Internable::intern);
-        assert_eq!(resolve(&ids), HashSet::from(["Cine".intern(), "TCM".intern(), "Tcm".intern()]));
+        let mut query = EpgReader::try_new(&path).unwrap();
+        let live = GuideKeySelection::PlaylistAliases(vec!["cine".intern()]);
+        assert_eq!(movie_guide_storage_keys(&mut query, live).unwrap(), ["Cine".intern()]);
     }
 
     fn epg_with_channels(ids: &[&str]) -> Epg {

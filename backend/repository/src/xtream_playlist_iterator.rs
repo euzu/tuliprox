@@ -212,11 +212,11 @@ impl XtreamPlaylistIterator {
     /// and drop the disk reader before the caller looks up replay.
     pub(crate) async fn into_guide_scope<K: Ord + Into<Arc<str>>>(
         mut self,
-        key_for_id: impl Fn(&Arc<str>) -> Option<K>,
+        mut key_for_id: impl FnMut(&Arc<str>) -> Option<K>,
     ) -> (Option<Self>, Vec<Arc<str>>) {
         let mut keys = BTreeSet::new();
         let mut collect = |item: &XtreamPlaylistItem| {
-            if let Some(key) = item.epg_channel_id.as_ref().and_then(&key_for_id) {
+            if let Some(key) = item.epg_channel_id.as_ref().and_then(&mut key_for_id) {
                 keys.insert(key);
             }
         };

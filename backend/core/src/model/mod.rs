@@ -1,4 +1,5 @@
 mod config;
+pub mod guide_identity;
 mod guide_movie;
 mod healthcheck;
 mod http_clients;

@@ -1,11 +1,12 @@
 use crate::{
     model::{
         config::{favourites::ConfigFavourites, trakt::TraktConfig},
+        guide_identity::{playlist_guide_key, GuideKeySelection},
         macros,
         mapping::CompiledMapping,
         ConfigRename, ConfigSort, CurationConfig,
     },
-    utils::{with_folded_epg_id, EpgIdOutputCase},
+    utils::{canonicalize_output_epg_id, with_folded_epg_id, EpgIdOutputCase},
 };
 use arc_swap::ArcSwapOption;
 use shared::{
@@ -504,16 +505,6 @@ fn folded_source_filter(keys: Option<HashSet<String>>) -> impl Fn(&str) -> bool 
     move |id| keys.as_ref().is_none_or(|keys| with_folded_epg_id(id, |folded| keys.contains(folded)))
 }
 
-/// The same key can occur in both options; two different spellings are ambiguous.
-fn playlist_alias<'a>(keys: impl Iterator<Item = &'a str>, allow_aliases: bool, id: &str) -> Option<&'a str> {
-    if !allow_aliases {
-        return None;
-    }
-    let mut matching = keys.filter(|key| key.eq_ignore_ascii_case(id));
-    let key = matching.next()?;
-    matching.all(|other| other == key).then_some(key)
-}
-
 impl<'a> MovieGuideChannels<'a> {
     pub const fn metadata_scope(&self) -> &'a CatalogMovieMetadataScope { &self.options.catalog_movie_metadata }
 
@@ -531,21 +522,35 @@ impl<'a> MovieGuideChannels<'a> {
         folded_source_filter(keys)
     }
 
-    pub fn needs_published_aliases(&self) -> bool {
-        matches!(self.metadata_scope(), CatalogMovieMetadataScope::All) && self.options.allows_playlist_id_aliases()
+    pub fn visible_metadata_keys(&self, ids: Vec<Arc<str>>) -> GuideKeySelection {
+        if matches!(self.metadata_scope(), CatalogMovieMetadataScope::All) && self.options.allows_playlist_id_aliases()
+        {
+            GuideKeySelection::PlaylistAliases(ids)
+        } else {
+            GuideKeySelection::Exact(ids)
+        }
     }
 
-    /// Resolve a Live ID against the explicitly configured keys. Favourites can share a key.
-    pub fn explicit_key_for_playlist_id(&self, id: &str) -> Option<&'a str> {
-        with_guide_key(self.output_case, id, |key| {
+    /// A selected channel names a configured key; whole-guide mode needs the visible Live ID
+    /// itself so that the reader can match it against the publication it is about to serve.
+    pub fn metadata_key_for_playlist_id(&self, id: &Arc<str>) -> Option<Arc<str>> {
+        match self.metadata_scope() {
+            CatalogMovieMetadataScope::All => {
+                return (!id.is_empty()).then(|| canonicalize_output_epg_id(id, self.output_case))
+            }
+            CatalogMovieMetadataScope::Channels(ids) if ids.is_empty() => return None,
+            CatalogMovieMetadataScope::Channels(_) => {}
+        }
+        let exact = with_guide_key(self.output_case, id, |key| {
             self.options
                 .vod_catchup
                 .get_key_value(key)
                 .map(|(id, _)| id)
                 .or_else(|| self.metadata_scope().selected_channels()?.get(key))
                 .map(String::as_str)
-        })
-        .or_else(|| playlist_alias(self.explicit_keys(), self.options.allows_playlist_id_aliases(), id))
+        });
+        let key = playlist_guide_key(exact, self.explicit_keys(), self.options.allows_playlist_id_aliases(), id)?;
+        self.metadata_scope().covers(key).then(|| if key == id.as_ref() { Arc::clone(id) } else { Arc::from(key) })
     }
 
     pub fn archive_for_guide_id(&self, id: &str) -> Option<MovieGuideArchive> {
@@ -586,10 +591,11 @@ impl VodCatchupChannels<'_> {
 
     /// Exact output keys win. Only playlists keeping their own case can use a folded alias.
     pub fn for_playlist_id(&self, id: &str) -> Option<(&str, u16)> {
-        self.for_guide_id(id).or_else(|| {
-            let key = playlist_alias(self.published_keys(), self.allow_playlist_id_aliases, id)?;
-            self.for_guide_id(key)
-        })
+        if let Some(exact) = self.for_guide_id(id) {
+            return Some(exact);
+        }
+        let key = playlist_guide_key(None, self.published_keys(), self.allow_playlist_id_aliases, id)?;
+        self.for_guide_id(key)
     }
 
     /// For streamed listings that outlive their borrowed target configuration.

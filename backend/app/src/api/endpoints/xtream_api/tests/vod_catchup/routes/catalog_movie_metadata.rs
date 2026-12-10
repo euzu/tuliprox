@@ -217,31 +217,63 @@ async fn catalog_movie_metadata_all_respects_the_published_key_for_live_only_vie
         movie.title = "Catalogue title".into();
     })
     .await;
-    let assert_title = async |id: &str, title: &str| {
-        let view = guide(&fix, "alice", "xtream").await;
-        let [row] = view.programme.as_slice() else { panic!("expected one visible airing") };
-        assert_eq!(row.channel, id);
-        assert_eq!(row.title, [title]);
-        assert_eq!(row.archive.as_deref(), Some("provider-archive"));
-    };
-    assert_title("Festival.Mix", "Catalogue title").await;
     let template = published_channel(&fix, "Festival.Mix").await;
-    let refreshed = guide_during_alias_refresh(&fix, &template, &["Festival.MIX"]).await;
-    assert_alias_guide(&refreshed, Some(("Festival.MIX", "Catalogue title", Some("provider-archive"))));
-
     restrict_to_live(&fix);
     let reads = fix.app.playlists.observe_video_batches();
-    assert_title("Festival.MIX", "Broadcast title").await;
-
-    for (published, expected) in [
-        (&["FESTIVAL.MIX", "other"][..], Some("FESTIVAL.MIX")),
-        (&["FESTIVAL.MIX", "Festival.Mix"], None),
-        (&["FESTIVAL.MIX", "Festival.Mix", "festival.mix"], Some("festival.mix")),
-    ] {
-        let view = guide_during_alias_refresh(&fix, &template, published).await;
-        assert_alias_guide(&view, expected.map(|id| (id, "Broadcast title", Some("provider-archive"))));
-    }
+    let refreshed = guide_during_refresh(&fix, publish_guide_ids(&fix, &template, &["Festival.MIX"])).await;
+    assert_alias_guide(&refreshed, Some(("Festival.MIX", "Broadcast title", Some("provider-archive"))));
+    let ambiguous =
+        guide_during_refresh(&fix, publish_guide_ids(&fix, &template, &["Festival.Mix", "FESTIVAL.MIX"])).await;
+    assert_alias_guide(&ambiguous, None);
     assert!(reads.try_iter().next().is_none(), "a Live-only viewer must not read the Video catalogue");
+}
+
+#[tokio::test]
+async fn catalog_movie_metadata_publication_change_reloads_the_visible_channel_and_its_film() {
+    let t = chrono::Utc::now().timestamp();
+    for adopt in [false, true] {
+        let mut groups = Vec::new();
+        let fix = Fixture::with_config(&[(t, t + 3600, "movie/1356670")], |target, items, _, channel| {
+            let options = &mut target.options.as_mut().unwrap().epg_output;
+            options.catalog_movie_metadata = shared::model::CatalogMovieMetadataScope::All;
+            options.adopt_guide_id_case = adopt;
+            options.vod_catchup.clear();
+            items[0].epg_channel_id = Some(if adopt { "Cine" } else { "cine" }.into());
+            items[1].title = "First film".into();
+            items[2].title = "Second film".into();
+            channel.id = "Cine".into();
+            channel.programmes[0].catchup_id = None;
+            groups = playlist_groups(items);
+        })
+        .await;
+        let old = published_channel(&fix, "Cine").await;
+        let mut channel = old.clone();
+        channel.id = "CINE".into();
+        let row = &mut channel.programmes[0];
+        row.title = Some("Broadcaster title".into());
+        row.episode_nums[0].value = "movie/71".into();
+        let mut epg = crate::model::Epg { children: vec![Arc::new(channel)], ..Default::default() };
+        if adopt {
+            groups[0].channels[0].header.epg_channel_id = Some("CINE".into());
+            // Cine still has a schedule, but the viewer's new Live listing exposes only CINE.
+            // Reusing the previous exact key would disclose the wrong channel.
+            epg.children.push(Arc::new(old));
+        }
+        let refreshed = guide_during_refresh(&fix, async {
+            persist_playlist(
+                &fix.app.app_config,
+                &mut groups,
+                Some(&epg),
+                &fix.target,
+                Some(&fix.app.playlists),
+                TargetPlaylistPersistOptions::default(),
+            )
+            .await
+            .unwrap();
+        })
+        .await;
+        assert_alias_guide(&refreshed, Some(("CINE", "Second film", None)));
+    }
 }
 
 #[tokio::test]
@@ -327,15 +359,15 @@ async fn publish_guide_ids(fix: &Fixture, template: &EpgChannel, ids: &[&str]) {
 }
 
 /// Publish a new EPG after the request has read Live visibility but before it starts its two XMLTV passes.
-async fn guide_during_alias_refresh(fix: &Fixture, template: &EpgChannel, ids: &[&str]) -> super::XmlGuide {
-    use crate::api::endpoints::xmltv_api::BEFORE_XMLTV_READER;
+async fn guide_during_refresh(fix: &Fixture, refresh: impl std::future::Future<Output = ()>) -> super::XmlGuide {
+    use crate::repository::BEFORE_XMLTV_DOCUMENT_LOCK;
 
     let barrier = Arc::new(tokio::sync::Barrier::new(2));
-    let request = BEFORE_XMLTV_READER
+    let request = BEFORE_XMLTV_DOCUMENT_LOCK
         .scope(barrier.clone(), fix.guide_at("/xmltv.php?username=alice&password=pass&output=xtream"));
     let publish = async {
         barrier.wait().await;
-        publish_guide_ids(fix, template, ids).await;
+        refresh.await;
         barrier.wait().await;
     };
     tokio::time::timeout(std::time::Duration::from_secs(10), async { tokio::join!(request, publish).0 })

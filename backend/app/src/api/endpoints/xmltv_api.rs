@@ -51,11 +51,6 @@ use url::Url;
 mod catalogue_artwork;
 mod document;
 
-#[cfg(test)]
-tokio::task_local! {
-    pub(super) static BEFORE_XMLTV_READER: Arc<tokio::sync::Barrier>;
-}
-
 const XMLTV_RESOURCE_TOKEN_DOMAIN: &[u8] = b"tuliprox.xmltv.resource.v1";
 /// Largest accepted token, checked against the encoded form before it is decoded.
 const MAX_XMLTV_RESOURCE_TOKEN_LEN: usize = 16_384;
@@ -313,7 +308,7 @@ impl EpgIconOutput<'_> {
     }
 }
 
-/// Resolve the viewer's movie links before holding the guard that pins channel visibility for the document.
+/// The document reader inherits the guard of the view it is about to serialize.
 async fn lock_xmltv_guide(
     app: &AppState,
     output: TargetType,
@@ -321,18 +316,19 @@ async fn lock_xmltv_guide(
     user: &ProxyUserCredentials,
     target: &ConfigTarget,
 ) -> Result<(Arc<XtreamGuideMovies>, utils::FileReadGuard), TuliproxError> {
-    let mut movies = if output == TargetType::Xtream {
-        XtreamGuideMovies::for_xmltv(&app.app_config, &app.playlists, target, user, chrono::Utc::now().timestamp())
-            .await
+    let (movies, guard) = if output == TargetType::Xtream {
+        XtreamGuideMovies::for_xmltv(
+            &app.app_config,
+            &app.playlists,
+            target,
+            user,
+            path,
+            chrono::Utc::now().timestamp(),
+        )
+        .await?
     } else {
-        XtreamGuideMovies::default()
+        (XtreamGuideMovies::default(), app.app_config.file_locks.read_lock(path).await)
     };
-    #[cfg(test)]
-    if let Ok(barrier) = BEFORE_XMLTV_READER.try_with(Arc::clone) {
-        barrier.wait().await;
-        barrier.wait().await;
-    }
-    let guard = movies.lock_xmltv_publication(&app.app_config.file_locks, path).await?;
     Ok((Arc::new(movies), guard))
 }
 
