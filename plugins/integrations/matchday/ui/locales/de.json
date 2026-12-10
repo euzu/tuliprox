@@ -1,8 +1,5 @@
 {
   "menu.title": "Matchday",
-  "tile.title": "Matchday",
-  "tile.description": "Ordnet Sport-Streams Liga-Events zu und hält nummerierte Event-Kanäle in der Playlist.",
-  "tile.open": "Matchday-Seite öffnen",
   "tabs.label": "Matchday-Bereiche",
   "tab.report": "Spielbericht",
   "tab.channels": "Kanäle",

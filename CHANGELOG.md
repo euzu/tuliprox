@@ -2153,6 +2153,8 @@
 
 ## 🐛 Fixes
 
+- **Matchday no longer shows a tile in the source editor.** The plugin page stays in the menu; the source editor
+  canvas no longer carries the Matchday frame.
 - **Matchday help names the web UI setting for the channel binding.** The README, the plugin page and the empty
   channel view now say where to add matchday: **Sources**, input or target, **Managed channels**.
 - **XMLTV channel order.** The Xtream and M3U guides from `/xmltv.php` declare all visible channels before the

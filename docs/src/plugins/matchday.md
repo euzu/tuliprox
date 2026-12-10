@@ -402,9 +402,9 @@ in 2025 and is `ffb1` in 2026), so the row is updated when OpenLigaDB renames it
   start, delete time and members), **Events** (the cached events for a league and date range, with the days that
   are not cached yet) and **Aliases & corrections** (team aliases and per-stream corrections). The page follows the
   host locale; `ui/locales` holds `ar`, `de`, `en`, `es`, `fr`, `ru` and `tr`.
-- **Source-editor tile**: a **Matchday** tile in the source editor opens the plugin page. Channel bindings are edited on
-  the target or input itself, in its **Managed channels** section. The settings form in the Plugin Manager is built
-  from `config-schema.json`, and every `title` and `description` there is a locale key.
+- Channel bindings are edited on the target or input itself, in its **Managed channels** section. The settings
+  form in the Plugin Manager is built from `config-schema.json`, and every `title` and `description` there is a
+  locale key.
 
 ## RPC and MCP tools
 

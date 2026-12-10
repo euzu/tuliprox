@@ -41,10 +41,6 @@ ui:
       title_key: menu.title
       icon: Throphy
       element: ui/menu.html
-    - slot: source-editor-tile
-      title: Matchday
-      title_key: tile.title
-      element: ui/tile.html
   rpc_exports:
     - name: get-events
       kind: read

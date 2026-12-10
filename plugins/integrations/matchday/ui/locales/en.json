@@ -1,8 +1,5 @@
 {
   "menu.title": "Matchday",
-  "tile.title": "Matchday",
-  "tile.description": "Matches sports streams to league events and keeps numbered event channels in the playlist.",
-  "tile.open": "Open the Matchday page",
   "tabs.label": "Matchday sections",
   "tab.report": "Match report",
   "tab.channels": "Channels",
