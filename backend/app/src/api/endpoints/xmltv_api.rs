@@ -51,6 +51,11 @@ use url::Url;
 mod catalogue_artwork;
 mod document;
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(super) static BEFORE_XMLTV_READER: Arc<tokio::sync::Barrier>;
+}
+
 const XMLTV_RESOURCE_TOKEN_DOMAIN: &[u8] = b"tuliprox.xmltv.resource.v1";
 /// Largest accepted token, checked against the encoded form before it is decoded.
 const MAX_XMLTV_RESOURCE_TOKEN_LEN: usize = 16_384;
@@ -308,6 +313,29 @@ impl EpgIconOutput<'_> {
     }
 }
 
+/// Resolve the viewer's movie links before holding the guard that pins channel visibility for the document.
+async fn lock_xmltv_guide(
+    app: &AppState,
+    output: TargetType,
+    path: &Path,
+    user: &ProxyUserCredentials,
+    target: &ConfigTarget,
+) -> Result<(Arc<XtreamGuideMovies>, utils::FileReadGuard), TuliproxError> {
+    let mut movies = if output == TargetType::Xtream {
+        XtreamGuideMovies::for_xmltv(&app.app_config, &app.playlists, target, user, chrono::Utc::now().timestamp())
+            .await
+    } else {
+        XtreamGuideMovies::default()
+    };
+    #[cfg(test)]
+    if let Ok(barrier) = BEFORE_XMLTV_READER.try_with(Arc::clone) {
+        barrier.wait().await;
+        barrier.wait().await;
+    }
+    let guard = movies.lock_xmltv_publication(&app.app_config.file_locks, path).await?;
+    Ok((Arc::new(movies), guard))
+}
+
 async fn serve_epg(
     app_state: &Arc<AppState>,
     output: TargetType,
@@ -338,24 +366,18 @@ async fn serve_epg(
     )
     .await;
 
-    let movies = Arc::new(if output == TargetType::Xtream {
-        XtreamGuideMovies::for_xmltv(
-            &app_state.app_config,
-            &app_state.playlists,
-            target,
-            user,
-            chrono::Utc::now().timestamp(),
-        )
-        .await
-    } else {
-        XtreamGuideMovies::default()
-    });
+    let (movies, bg_lock) = match lock_xmltv_guide(app_state, output, epg_path, user, target).await {
+        Ok(guide) => guide,
+        Err(err) => {
+            error!("Failed to resolve EPG channel visibility for {}: {err}", target.name);
+            return get_empty_epg_response();
+        }
+    };
     let catalogue = target.get_xtream_output().filter(|_| movies.has_editions()).and_then(|xtream| {
         xtream_mapping_option_from_target_options(target, xtream, &app_state.app_config, user, options.encrypt_secret)
             .ok()
             .map(|mapping| catalogue_artwork::CatalogueIcons { target: target.name.clone(), mapping })
     });
-    let bg_lock = app_state.app_config.file_locks.read_lock(epg_path).await;
     let epg_path = epg_path.to_path_buf();
     let (header_tx, headers) = mpsc::channel::<document::ChannelHeader>(8);
     // One queued channel can contain days of programmes. Keep read-ahead bounded during the schedule pass.

@@ -1,6 +1,8 @@
 //! Request-scoped resolution of published guide links against the viewer's Live and Video listings.
 use crate::{
-    epg_repository::{epg_resolve_playlist_aliases, query_epg_channel, with_epg_storage_reader},
+    epg_repository::{
+        epg_resolve_playlist_aliases, query_epg_channel, with_epg_storage_reader, with_locked_epg_storage_reader,
+    },
     xtream_get_epg_file_path_for_target, xtream_get_storage_path, PlaylistStorageState, VodCatchupGuide,
     VodChannelArchive, XtreamPlaylistIterator, XtreamUserItemLookup,
 };
@@ -18,7 +20,7 @@ use tuliprox_core::{
         vod_replay::{ReplayCandidates, ReplaySchedule},
         AppConfig, ConfigTarget, GuideMovieEdition, MovieLink, ProxyUserCredentials, VodCatchupChannels,
     },
-    utils::{canonicalize_output_epg_id, FileLockManager},
+    utils::{canonicalize_output_epg_id, FileLockManager, FileReadGuard},
 };
 
 fn guide_path(app: &AppConfig, target: &ConfigTarget) -> Option<PathBuf> {
@@ -32,12 +34,19 @@ struct GuideCandidates {
     replay: Vec<(Arc<str>, ReplayCandidates)>,
 }
 
+/// The viewer's Live spellings survive a refresh; their resolved guide keys do not.
+struct PlaylistAliases {
+    live_ids: Arc<[Arc<str>]>,
+    resolved_in: Option<([u8; 16], u64)>,
+}
+
 #[derive(Default)]
 pub struct XtreamGuideMovies {
     replay: VodCatchupGuide,
     metadata_scope: CatalogMovieMetadataScope,
     /// A channel covered by the scope must be proven visible even for a viewer without VOD.
     visible_metadata: HashSet<Arc<str>>,
+    aliases: Option<PlaylistAliases>,
     editions: HashMap<MovieLink, GuideMovieEdition>,
 }
 
@@ -75,16 +84,16 @@ impl XtreamGuideMovies {
             }
         };
         if !keys.is_empty() && channels.needs_published_aliases() {
+            guide.aliases = Some(PlaylistAliases { live_ids: keys.into(), resolved_in: None });
             let Some(path) = guide_path(app, target) else { return guide };
-            keys = match epg_resolve_playlist_aliases(&app.file_locks, &path, keys).await {
-                Ok(keys) => keys,
-                Err(err) => {
-                    log::debug!("{err}");
-                    return guide;
-                }
-            };
+            if let Err(err) = guide.lock_xmltv_publication(&app.file_locks, &path).await {
+                log::debug!("{err}");
+                return guide;
+            }
+            keys = guide.visible_metadata.iter().cloned().collect();
+        } else {
+            guide.visible_metadata = keys.iter().filter(|id| guide.metadata_scope.covers(id)).cloned().collect();
         }
-        guide.visible_metadata = keys.iter().filter(|id| guide.metadata_scope.covers(id)).cloned().collect();
         guide.resolve(app, playlists, target, user, keys, now).await;
         guide
     }
@@ -101,6 +110,33 @@ impl XtreamGuideMovies {
         let mut guide = Self { replay: VodCatchupGuide::configured(channels), ..Self::default() };
         guide.resolve(app, playlists, target, user, keys, now).await;
         guide.replay
+    }
+
+    /// Bind visibility to the EPG that XMLTV will read. Keep the guard through both document passes.
+    pub async fn lock_xmltv_publication(
+        &mut self,
+        locks: &FileLockManager,
+        path: &Path,
+    ) -> Result<FileReadGuard, TuliproxError> {
+        let Some(aliases) = &mut self.aliases else { return Ok(locks.read_lock(path).await) };
+        let previous = aliases.resolved_in;
+        let live_ids = Arc::clone(&aliases.live_ids);
+        let ((publication, keys), guard) = with_locked_epg_storage_reader(locks, path, move |reader, path| {
+            let publication = reader.snapshot_identity();
+            // A new database can start at the same generation. Compare its ID as well before reusing aliases.
+            let keys = if previous == Some(publication) {
+                None
+            } else {
+                Some(epg_resolve_playlist_aliases(reader, path, &live_ids)?)
+            };
+            Ok((publication, keys))
+        })
+        .await?;
+        if let Some(keys) = keys {
+            self.visible_metadata = keys.into_iter().collect();
+            aliases.resolved_in = Some(publication);
+        }
+        Ok(guard)
     }
 
     pub fn includes_channel(&self, id: &str) -> bool {

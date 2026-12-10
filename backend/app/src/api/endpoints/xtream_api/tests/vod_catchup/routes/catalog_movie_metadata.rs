@@ -217,14 +217,28 @@ async fn catalog_movie_metadata_all_respects_the_published_key_for_live_only_vie
         movie.title = "Catalogue title".into();
     })
     .await;
-    let assert_title = async |title: &str| {
+    let assert_title = async |id: &str, title: &str| {
         let view = guide(&fix, "alice", "xtream").await;
         let [row] = view.programme.as_slice() else { panic!("expected one visible airing") };
-        assert_eq!(row.channel, "Festival.Mix");
+        assert_eq!(row.channel, id);
         assert_eq!(row.title, [title]);
         assert_eq!(row.archive.as_deref(), Some("provider-archive"));
     };
-    assert_title("Catalogue title").await;
+    assert_title("Festival.Mix", "Catalogue title").await;
+    let template = crate::repository::epg_query_channel_by_storage_key(
+        &fix.app.app_config.file_locks,
+        &fix.epg_path(),
+        &"Festival.Mix".into(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let refreshed = guide_during_alias_refresh(&fix, &template, &["Festival.MIX"]).await;
+    let [header] = refreshed.channel.as_slice() else { panic!("expected one channel after refresh") };
+    let [row] = refreshed.programme.as_slice() else { panic!("expected one airing after refresh") };
+    assert_eq!(header.id, "Festival.MIX");
+    assert_eq!(row.channel, header.id);
+    assert_eq!(row.title, "Catalogue title");
 
     let mut proxy = (*fix.app.app_config.api_proxy.load_full().unwrap()).clone();
     let viewer = Arc::make_mut(&mut proxy.user[0].credentials[0]);
@@ -232,8 +246,53 @@ async fn catalog_movie_metadata_all_respects_the_published_key_for_live_only_vie
     viewer.resolve_plan(&std::collections::HashMap::new());
     fix.app.app_config.set_api_proxy(proxy).unwrap();
     let reads = fix.app.playlists.observe_video_batches();
-    assert_title("Broadcast title").await;
+    assert_title("Festival.MIX", "Broadcast title").await;
+
+    for (published, expected) in [
+        (&["FESTIVAL.MIX", "other"][..], Some("FESTIVAL.MIX")),
+        (&["FESTIVAL.MIX", "Festival.Mix"], None),
+        (&["FESTIVAL.MIX", "Festival.Mix", "festival.mix"], Some("festival.mix")),
+    ] {
+        let view = guide_during_alias_refresh(&fix, &template, published).await;
+        let headers: Vec<_> = view.channel.iter().map(|ch| ch.id.as_str()).collect();
+        let programmes: Vec<_> = view.programme.iter().map(|p| p.channel.as_str()).collect();
+        assert_eq!(headers, expected.as_slice(), "channel declarations after publishing {published:?}");
+        assert_eq!(programmes, headers, "programme references must match the declarations");
+        for row in view.programme {
+            assert_eq!(row.title, "Broadcast title");
+            assert_eq!(row.replay.as_deref(), Some("provider-archive"));
+        }
+    }
     assert!(reads.try_iter().next().is_none(), "a Live-only viewer must not read the Video catalogue");
+}
+
+/// Publish a new EPG after the request has read Live visibility but before it starts its two XMLTV passes.
+async fn guide_during_alias_refresh(fix: &Fixture, template: &EpgChannel, ids: &[&str]) -> super::XmlGuide {
+    use crate::{api::endpoints::xmltv_api::BEFORE_XMLTV_READER, model::Epg, repository::epg_write_for_target};
+
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let request = BEFORE_XMLTV_READER
+        .scope(barrier.clone(), fix.guide_at("/xmltv.php?username=alice&password=pass&output=xtream"));
+    let publish = async {
+        let children = ids.iter().map(|&id| Arc::new(EpgChannel { id: id.into(), ..template.clone() })).collect();
+        let epg = Epg { children, ..Default::default() };
+        barrier.wait().await;
+        epg_write_for_target(
+            &fix.app.app_config.config.load(),
+            &fix.app.app_config.file_locks,
+            &fix.target,
+            fix.dir.path(),
+            Some(&epg),
+            &fix.target.output[0],
+            None,
+        )
+        .await
+        .unwrap();
+        barrier.wait().await;
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(10), async { tokio::join!(request, publish).0 })
+        .await
+        .expect("XMLTV and the guide publisher must both make progress")
 }
 
 #[tokio::test]
