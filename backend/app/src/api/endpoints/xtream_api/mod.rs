@@ -246,6 +246,22 @@ async fn get_user_info(user: &ProxyUserCredentials, app_state: &AppState) -> Opt
     ))
 }
 
+async fn account_info_response(user: &ProxyUserCredentials, app_state: &AppState) -> axum::response::Response {
+    let Some(info) = get_user_info(user, app_state).await else {
+        return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let player_api_path = info.server_info.player_api_path.clone();
+    let mut response = axum::response::Json(info).into_response();
+    if let Some(path) = player_api_path {
+        if let Ok(value) = axum::http::HeaderValue::from_str(&path) {
+            response
+                .headers_mut()
+                .insert(axum::http::HeaderName::from_static(shared::model::HEADER_TULIPROX_PLAYER_API_PATH), value);
+        }
+    }
+    response
+}
+
 async fn lookup_catchup_parent_virtual_id(
     app_state: &Arc<AppState>,
     target: &ConfigTarget,
@@ -2376,18 +2392,12 @@ async fn xtream_player_api(
         return e.into_player_response(auth_status);
     }
     if !target.has_output(TargetType::Xtream) {
-        return get_user_info(&user, app_state).await.map_or_else(
-            || axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response(),
-            |info| axum::response::Json(info).into_response(),
-        );
+        return account_info_response(&user, app_state).await;
     }
 
     let action = api_req.action.trim();
     if action.is_empty() {
-        return get_user_info(&user, app_state).await.map_or_else(
-            || axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response(),
-            |info| axum::response::Json(info).into_response(),
-        );
+        return account_info_response(&user, app_state).await;
     }
 
     if user.permission_denied(&app_state.app_config) {
@@ -2404,10 +2414,7 @@ async fn xtream_player_api(
 
     match action {
         crate::model::XC_ACTION_GET_ACCOUNT_INFO => {
-            return get_user_info(&user, app_state).await.map_or_else(
-                || axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response(),
-                |info| axum::response::Json(info).into_response(),
-            );
+            return account_info_response(&user, app_state).await;
         }
         crate::model::XC_ACTION_GET_SERIES_INFO => {
             skip_json_response_if_flag_set!(
@@ -2544,10 +2551,7 @@ async fn xtream_player_api(
             },
             Err(err) => {
                 error!("Failed response for xtream target: {} action: {} error: {}", target.name, action, err);
-                get_user_info(&user, app_state).await.map_or_else(
-                    || axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response(),
-                    |info| axum::response::Json(info).into_response(),
-                )
+                account_info_response(&user, app_state).await
             }
         },
         None => match recording_vod_documents {

@@ -2854,7 +2854,8 @@ paths:
         and content filters. `/apiget` and `/m3u` serve the same playlist, and `POST` takes the same parameters in the
         query or the request body. For users with Player API access, the `#EXTM3U` line carries
         `x-tuliprox-player-api="<path>"` and the response carries `X-Tuliprox-Player-Api-Path` (same value as
-        `server_info.player_api_path` in `player_api.php`).
+        the `X-Tuliprox-Player-Api-Path` header on `player_api.php` account info; the `server_info.player_api_path`
+        JSON field there is deprecated).
       parameters:
         - name: username
           in: query
@@ -2916,8 +2917,10 @@ paths:
         Emulates the Xtream Codes `player_api.php` protocol.
         Without an `action` parameter, returns user authentication and server info.
         With `action`, returns live streams, VOD streams, series, categories, VOD info, or EPG listings.
-        When `action=get_account_info` or `action` is omitted, the `server_info` object includes `player_api_path`
-        (e.g. `/ui` or `/`) advertising the Player API base path prefix when Web UI, web authentication, and Player API access are enabled.
+        When `action=get_account_info` or `action` is omitted, the response carries the `X-Tuliprox-Player-Api-Path`
+        header (e.g. `/ui` or `/`) advertising the Player API base path prefix when Web UI, web authentication, and
+        Player API access are enabled; this header is the primary source. The `server_info.player_api_path` JSON
+        field carries the same value, is deprecated, and will be removed in a later release.
 
         **Recordings in Xtream VOD (Feature F2)**:
         - Prerequisites: Global DVR enabled (`video.recording.enabled: true`), API proxy user
@@ -2995,6 +2998,9 @@ paths:
       responses:
         '200':
           description: JSON object or array matching requested Xtream Codes action.
+          headers:
+            X-Tuliprox-Player-Api-Path:
+              $ref: '#/components/headers/X-Tuliprox-Player-Api-Path'
           content:
             application/json:
               schema:
@@ -3007,6 +3013,7 @@ paths:
                 server_info:
                   url: localhost
                   port: 8901
+                  # Deprecated: use the X-Tuliprox-Player-Api-Path response header instead.
                   player_api_path: /ui
         '401':
           $ref: '#/components/responses/UnauthorizedError'
@@ -3057,7 +3064,9 @@ components:
   headers:
     X-Tuliprox-Player-Api-Path:
       description: |
-        Player API base path prefix advertised on M3U playlist download responses (e.g. `/ui` or `/`).
+        Player API base path prefix advertised on M3U playlist download responses and on `player_api.php`
+        account-info responses (`action=get_account_info` or no `action`) (e.g. `/ui` or `/`) - the primary source
+        there; the `server_info.player_api_path` JSON field is deprecated.
         Present only when Web UI, web authentication, and Player API access are enabled for the user.
       schema:
         type: string

@@ -48,8 +48,8 @@ The path comes from `web_ui.path` in `config.yml`; the default (`/`, an empty va
 | `tuliprox`    | `POST /tuliprox/auth/token` | `GET /tuliprox/api/v1/me/streams`   | `POST /tuliprox/mcp` |
 
 The WebSocket is `GET {BASE_URL}/ws`; playback routes (`player_api.php`, `get.php`, `live/`, `m3u-stream/`, ...) are
-mounted at the server root and do **not** use `web_ui_path`. Xtream and M3U players read `BASE_URL` from
-`player_api_path` (see [Base URL discovery](#base-url-discovery)).
+mounted at the server root and do **not** use `web_ui_path`. Xtream and M3U players read `BASE_URL` from the
+`X-Tuliprox-Player-Api-Path` header (see [Base URL discovery](#base-url-discovery)).
 
 ### Prerequisites and access control
 
@@ -344,7 +344,10 @@ and M3U endpoints:
 
 #### Xtream account info
 
-`player_api.php` (`action=get_account_info` or no `action`) advertises the path as `server_info.player_api_path`:
+`player_api.php` (`action=get_account_info` or no `action`) advertises the path in the
+`X-Tuliprox-Player-Api-Path` response header (exposed through CORS). This header is the primary source.
+The same value also appears as `server_info.player_api_path` in the JSON body; that field is deprecated,
+is kept for a transition period, and will be removed in a later release:
 
 ```json
 {
