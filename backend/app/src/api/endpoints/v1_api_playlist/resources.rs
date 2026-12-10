@@ -1,7 +1,7 @@
 use super::playlist_webplayer;
 use crate::{
     api::{
-        api_utils::{is_same_origin, resource_proxy_response_with_selection},
+        api_utils::{resource_input_match, resource_proxy_response_with_selection},
         endpoints::api_playlist_utils::STALKER_RESOURCE_SCHEME,
         model::AppState,
     },
@@ -114,34 +114,10 @@ fn is_credential_header(name: &str) -> bool {
         || ["auth", "token", "secret", "api-key", "apikey"].iter().any(|part| name.contains(part))
 }
 
-/// The origin URL of `input` that serves `resource`: its own URL, or for a `provider://` URL
-/// the matching URL of its provider.
-fn url_origin_for(input: &ConfigInput, url: &str, resource: &Url) -> Option<String> {
-    match input.get_resolve_provider(url) {
-        Some(provider) => {
-            provider.urls.iter().find(|provider_url| is_same_origin(provider_url, resource)).map(ToString::to_string)
-        }
-        None => is_same_origin(url, resource).then(|| url.to_string()),
-    }
-}
-
-/// The origin URL of `input` or one of its enabled aliases that serves `resource`, plus the
-/// matching alias name when an alias matched.
-fn input_origin_for<'a>(input: &'a ConfigInput, resource: &Url) -> Option<(String, Option<&'a str>)> {
-    if let Some(origin) = url_origin_for(input, &input.url, resource) {
-        return Some((origin, None));
-    }
-    input
-        .aliases
-        .as_deref()
-        .unwrap_or_default()
-        .iter()
-        .filter(|alias| alias.enabled)
-        .find_map(|alias| url_origin_for(input, &alias.url, resource).map(|origin| (origin, Some(alias.name.as_ref()))))
-}
-
 /// The input whose server hosts `resource_url`, so its configured headers (User-Agent, ...) are sent,
 /// together with the proxy route resolved before the URL is rewritten to the HTTP origin.
+/// A credential match owns the URL and beats an origin-only match; on a tie the earlier
+/// input wins. The route is resolved for the owner only.
 fn web_ui_resource_input(
     app_state: &Arc<AppState>,
     resource_url: &str,
@@ -153,19 +129,34 @@ fn web_ui_resource_input(
         return Ok(None);
     };
     let sources = app_state.app_config.sources.load();
+    let mut best: Option<(bool, Arc<ConfigInput>, String, Option<String>)> = None;
     for input in &sources.inputs {
-        let Some((origin, account_name)) = input_origin_for(input, &resource) else {
+        let Some(matched) = resource_input_match(input, &resource) else {
             continue;
         };
-        let route = app_state.route_for_account(input, account_name)?;
-        // Aliases share the parent's headers and method (`ConfigInput::as_input`).
-        let mut prepared = input.as_ref().clone();
-        prepared.url = origin;
-        prepared.method = shared::model::InputFetchMethod::GET;
-        prepared.headers.retain(|name, _| !is_credential_header(name));
-        return Ok(Some((Arc::new(prepared), route)));
+        let replaces = best.as_ref().is_none_or(|(credential_match, ..)| matched.credential_match && !credential_match);
+        if replaces {
+            best = Some((
+                matched.credential_match,
+                Arc::clone(input),
+                matched.origin,
+                matched.account_name.map(ToString::to_string),
+            ));
+        }
+        if matched.credential_match {
+            break;
+        }
     }
-    Ok(None)
+    let Some((_, input, origin, account_name)) = best else {
+        return Ok(None);
+    };
+    let route = app_state.route_for_account(&input, account_name.as_deref())?;
+    // Aliases share the parent's headers and method (`ConfigInput::as_input`).
+    let mut prepared = input.as_ref().clone();
+    prepared.url = origin;
+    prepared.method = shared::model::InputFetchMethod::GET;
+    prepared.headers.retain(|name, _| !is_credential_header(name));
+    Ok(Some((Arc::new(prepared), route)))
 }
 
 pub(super) async fn playlist_resource(
@@ -450,6 +441,152 @@ mod web_ui_resource_tests {
         assert!(web_ui_resource_input(&app_state, "http://disabled.example:8080/logo.png")
             .expect("input lookup")
             .is_none());
+    }
+
+    fn credential_alias(id: u16, name: &str, username: &str, password: &str) -> crate::model::ConfigInputAlias {
+        crate::model::ConfigInputAlias {
+            id,
+            name: name.intern(),
+            url: "http://provider.example:8080".to_string(),
+            username: Some(username.to_string()),
+            password: Some(password.to_string()),
+            priority: 0,
+            max_connections: 0,
+            exp_date: None,
+            enabled: true,
+            stalker: None,
+        }
+    }
+
+    fn shared_credential_input() -> Arc<ConfigInput> {
+        Arc::new(ConfigInput {
+            id: 10,
+            name: "input_shared".intern(),
+            input_type: InputType::Xtream,
+            url: "http://provider.example:8080".to_string(),
+            username: Some("sub_1".to_string()),
+            password: Some("pw1".to_string()),
+            aliases: Some(vec![credential_alias(11, "alias_shared", "sub_2", "pw2")]),
+            enabled: true,
+            ..Default::default()
+        })
+    }
+
+    fn proxy_config(proxies: Vec<crate::model::NamedProxyConfig>) -> crate::model::Config {
+        crate::model::Config {
+            proxy: Some(crate::model::ProxyConfig {
+                url: "http://127.0.0.1:9".to_string(),
+                username: None,
+                password: None,
+            }),
+            proxies,
+            ..crate::model::Config::default()
+        }
+    }
+
+    fn named_proxy(name: &str, inputs: Vec<Arc<str>>, aliases: Vec<Arc<str>>) -> crate::model::NamedProxyConfig {
+        crate::model::NamedProxyConfig {
+            name: Arc::from(name),
+            direct: false,
+            proxy: Some(crate::model::ProxyConfig {
+                url: "http://127.0.0.1:9".to_string(),
+                username: None,
+                password: None,
+            }),
+            providers: Vec::new(),
+            inputs,
+            aliases,
+        }
+    }
+
+    #[tokio::test]
+    async fn alias_credentials_on_a_shared_origin_select_the_alias_route() {
+        let input = shared_credential_input();
+        let cfg = proxy_config(vec![named_proxy("alias_proxy", Vec::new(), vec![Arc::from("alias_shared")])]);
+        let app_state = crate::api::model::create_test_app_state(cfg);
+        app_state
+            .app_config
+            .sources
+            .store(Arc::new(SourcesConfig { inputs: vec![Arc::clone(&input)], ..Default::default() }));
+        crate::api::model::reload_http_clients(&app_state.http_clients, &app_state.app_config)
+            .expect("reload http clients");
+
+        let (_, route) = web_ui_resource_input(&app_state, "http://provider.example:8080/movie/sub_2/pw2/logo.png")
+            .expect("input lookup")
+            .expect("alias url matches");
+        assert_eq!(route.selection, crate::model::ProxySelection::Named(Arc::from("alias_proxy")));
+
+        let (_, route) = web_ui_resource_input(&app_state, "http://provider.example:8080/movie/sub_1/pw1/logo.png")
+            .expect("input lookup")
+            .expect("root url matches");
+        assert_eq!(route.selection, crate::model::ProxySelection::Default);
+    }
+
+    #[tokio::test]
+    async fn credential_owner_beats_an_earlier_origin_only_input_without_a_route() {
+        let first = Arc::new(ConfigInput {
+            id: 20,
+            name: "first_origin".intern(),
+            input_type: InputType::Xtream,
+            url: "http://provider.example:8080".to_string(),
+            username: Some("other".to_string()),
+            password: Some("otherpw".to_string()),
+            enabled: true,
+            ..Default::default()
+        });
+        let second = shared_credential_input();
+        let cfg = proxy_config(vec![named_proxy("alias_proxy", Vec::new(), vec![Arc::from("alias_shared")])]);
+        let app_state = crate::api::model::create_test_app_state(cfg);
+        // The snapshot knows only the second input; the first one has no route in it.
+        app_state
+            .app_config
+            .sources
+            .store(Arc::new(SourcesConfig { inputs: vec![Arc::clone(&second)], ..Default::default() }));
+        crate::api::model::reload_http_clients(&app_state.http_clients, &app_state.app_config)
+            .expect("reload http clients");
+        app_state
+            .app_config
+            .sources
+            .store(Arc::new(SourcesConfig { inputs: vec![first, Arc::clone(&second)], ..Default::default() }));
+
+        let (matched, route) =
+            web_ui_resource_input(&app_state, "http://provider.example:8080/movie/sub_2/pw2/logo.png")
+                .expect("input lookup")
+                .expect("credential owner matches");
+        assert_eq!(matched.name.as_ref(), "input_shared");
+        assert_eq!(route.selection, crate::model::ProxySelection::Named(Arc::from("alias_proxy")));
+    }
+
+    #[tokio::test]
+    async fn origin_only_tie_keeps_the_first_input() {
+        let first = Arc::new(ConfigInput {
+            id: 20,
+            name: "first_origin".intern(),
+            input_type: InputType::Xtream,
+            url: "http://provider.example:8080".to_string(),
+            username: Some("other".to_string()),
+            password: Some("otherpw".to_string()),
+            enabled: true,
+            ..Default::default()
+        });
+        let second = shared_credential_input();
+        let cfg = proxy_config(vec![
+            named_proxy("proxy_first", vec![Arc::from("first_origin")], Vec::new()),
+            named_proxy("proxy_second", vec![Arc::from("input_shared")], Vec::new()),
+        ]);
+        let app_state = crate::api::model::create_test_app_state(cfg);
+        app_state
+            .app_config
+            .sources
+            .store(Arc::new(SourcesConfig { inputs: vec![first, Arc::clone(&second)], ..Default::default() }));
+        crate::api::model::reload_http_clients(&app_state.http_clients, &app_state.app_config)
+            .expect("reload http clients");
+
+        let (matched, route) = web_ui_resource_input(&app_state, "http://provider.example:8080/logo.png")
+            .expect("input lookup")
+            .expect("origin matches");
+        assert_eq!(matched.name.as_ref(), "first_origin");
+        assert_eq!(route.selection, crate::model::ProxySelection::Named(Arc::from("proxy_first")));
     }
 
     #[tokio::test]

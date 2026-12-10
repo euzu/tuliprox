@@ -4,11 +4,11 @@ use crate::{
         ProxySelection, ProxySnapshot, SourcesConfig,
     },
     utils::request::{
-        create_client, create_client_for_selection, create_client_with_redirect,
-        create_client_with_redirect_for_selection, PublicIpResolver, ResourceDestinationResolver,
+        create_client_for_selection_in, create_client_in, create_client_with_redirect_for_selection_in,
+        create_client_with_redirect_in, PublicIpResolver, ResourceDestinationResolver,
     },
 };
-use log::error;
+use log::{error, warn};
 use reqwest::Client;
 use shared::error::TuliproxError;
 use std::{collections::HashMap, sync::Arc, time::Duration};
@@ -17,11 +17,15 @@ use std::{collections::HashMap, sync::Arc, time::Duration};
 ///
 /// Fails if proxy configuration is present but the client cannot be built.
 pub fn create_http_client(app_config: &AppConfig) -> Result<Client, TuliproxError> {
-    let builder = create_client(app_config).http1_only();
-    let config = app_config.config.load();
+    let config = app_config.config.load_full();
+    create_http_client_in(&config)
+}
+
+fn create_http_client_in(config: &Config) -> Result<Client, TuliproxError> {
+    let builder = create_client_in(config).http1_only();
     build_http_client_with_fallback(
         builder,
-        &config,
+        config,
         "Failed to create HTTP client with proxy configuration; refusing to fall back to unconfigured client",
         "HTTP client creation failed with proxy configured",
         "Failed to create HTTP client, using unconfigured http client",
@@ -35,7 +39,12 @@ pub fn create_http_client(app_config: &AppConfig) -> Result<Client, TuliproxErro
 ///
 /// Handling Streaming and Proxy with http/2 is hard, so we strictly use only http/1.1
 pub fn create_http_client_no_redirect(app_config: &AppConfig) -> Result<Client, TuliproxError> {
-    create_no_redirect_client(app_config, None)
+    let config = app_config.config.load_full();
+    create_http_client_no_redirect_in(&config)
+}
+
+fn create_http_client_no_redirect_in(config: &Config) -> Result<Client, TuliproxError> {
+    create_no_redirect_client_in(config, None)
 }
 
 /// Creates the no-redirect client used for a resource hop that can be reached only from the local
@@ -46,8 +55,12 @@ pub fn create_http_client_no_redirect(app_config: &AppConfig) -> Result<Client, 
 /// while the connection is built. Private network destinations stay allowed, because self-hosted
 /// media servers are the reason this route exists.
 pub fn create_resource_http_client_no_redirect(app_config: &AppConfig) -> Result<Client, TuliproxError> {
-    let config = app_config.config.load();
-    let mut builder = create_client_with_redirect(app_config, reqwest::redirect::Policy::none())
+    let config = app_config.config.load_full();
+    create_resource_http_client_no_redirect_in(&config)
+}
+
+fn create_resource_http_client_no_redirect_in(config: &Config) -> Result<Client, TuliproxError> {
+    let mut builder = create_client_with_redirect_in(config, reqwest::redirect::Policy::none())
         .no_proxy()
         .dns_resolver(ResourceDestinationResolver::default())
         .http1_only();
@@ -64,21 +77,25 @@ pub fn create_resource_http_client_no_redirect(app_config: &AppConfig) -> Result
 /// addresses local to this host, so a name that was classified as public cannot resolve to a local
 /// address while the connection is built.
 pub fn create_resource_public_http_client_no_redirect(app_config: &AppConfig) -> Result<Client, TuliproxError> {
-    create_no_redirect_client(app_config, Some(Arc::new(ResourceDestinationResolver::allowing_proxy_hosts(app_config))))
+    let config = app_config.config.load_full();
+    create_resource_public_http_client_no_redirect_in(&config)
 }
 
-fn create_no_redirect_client(
-    app_config: &AppConfig,
+fn create_resource_public_http_client_no_redirect_in(config: &Config) -> Result<Client, TuliproxError> {
+    create_no_redirect_client_in(config, Some(Arc::new(ResourceDestinationResolver::allowing_proxy_hosts_in(config))))
+}
+
+fn create_no_redirect_client_in(
+    config: &Config,
     resolver: Option<Arc<dyn reqwest::dns::Resolve>>,
 ) -> Result<Client, TuliproxError> {
-    let mut builder = create_client_with_redirect(app_config, reqwest::redirect::Policy::none()).http1_only();
+    let mut builder = create_client_with_redirect_in(config, reqwest::redirect::Policy::none()).http1_only();
     if let Some(resolver) = resolver.clone() {
         builder = builder.dns_resolver(resolver);
     }
-    let config = app_config.config.load();
     build_http_client_with_fallback(
         builder,
-        &config,
+        config,
         "Failed to create HTTP client (no redirect) with proxy configuration; refusing to fall back to unconfigured client",
         "HTTP client (no redirect) creation failed with proxy configured",
         "Failed to create HTTP client (no redirect), using unconfigured http client",
@@ -100,15 +117,18 @@ fn create_no_redirect_client(
 /// When a global proxy is configured, it routes through that proxy and exempts configured proxy
 /// hosts from the public-address check; otherwise it connects directly with `PublicIpResolver`.
 pub fn create_public_http_client_no_redirect(app_config: &AppConfig) -> Result<Client, TuliproxError> {
-    let config = app_config.config.load();
+    let config = app_config.config.load_full();
+    create_public_http_client_no_redirect_in(&config)
+}
+
+fn create_public_http_client_no_redirect_in(config: &Config) -> Result<Client, TuliproxError> {
     if config.proxy.is_some() {
-        drop(config);
-        return create_no_redirect_client(
-            app_config,
-            Some(Arc::new(ResourceDestinationResolver::public_allowing_proxy_hosts(app_config))),
+        return create_no_redirect_client_in(
+            config,
+            Some(Arc::new(ResourceDestinationResolver::public_allowing_proxy_hosts_in(config))),
         );
     }
-    let mut builder = create_client_with_redirect(app_config, reqwest::redirect::Policy::none())
+    let mut builder = create_client_with_redirect_in(config, reqwest::redirect::Policy::none())
         .no_proxy()
         .dns_resolver(PublicIpResolver)
         .http1_only();
@@ -136,8 +156,8 @@ pub fn create_public_http_client_no_redirect(app_config: &AppConfig) -> Result<C
 /// the caller. Unlike the general clients it never falls back to an unconfigured client: if the
 /// configured proxy or TLS setup cannot be built, construction fails.
 pub fn create_plugin_http_client_no_redirect(app_config: &AppConfig) -> Result<Client, TuliproxError> {
-    let config = app_config.config.load();
-    let mut builder = create_client_with_redirect(app_config, reqwest::redirect::Policy::none())
+    let config = app_config.config.load_full();
+    let mut builder = create_client_with_redirect_in(&config, reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
         .http1_only();
     if config.connect_timeout_secs > 0 {
@@ -148,7 +168,7 @@ pub fn create_plugin_http_client_no_redirect(app_config: &AppConfig) -> Result<C
 
 fn build_http_client_with_fallback(
     mut builder: reqwest::ClientBuilder,
-    config: &Arc<Config>,
+    config: &Config,
     proxy_error_log: &str,
     proxy_error_msg: &str,
     fallback_log: &str,
@@ -184,24 +204,24 @@ fn build_client_with_timeout(
     builder.build().map_err(|err| TuliproxError::ConfigProxy(format!("{err_context}: {err}")))
 }
 
-fn create_selection_http_clients(
-    app_config: &AppConfig,
+fn create_selection_http_clients_in(
+    config: &Config,
     selection: &ProxySelection,
 ) -> Result<ProxyClientSet, TuliproxError> {
     // The resolvers exempt only the proxy this selection connects through.
     let public_resolver: Arc<dyn reqwest::dns::Resolve> =
-        Arc::new(ResourceDestinationResolver::for_selection(app_config, selection, true));
+        Arc::new(ResourceDestinationResolver::for_selection_in(config, selection, true));
     let resource_resolver: Arc<dyn reqwest::dns::Resolve> =
-        Arc::new(ResourceDestinationResolver::for_selection(app_config, selection, false));
-    let connect_timeout_secs = app_config.config.load().connect_timeout_secs;
-    let default_builder = create_client_for_selection(app_config, selection)?.http1_only();
+        Arc::new(ResourceDestinationResolver::for_selection_in(config, selection, false));
+    let connect_timeout_secs = config.connect_timeout_secs;
+    let default_builder = create_client_for_selection_in(config, selection)?.http1_only();
     let default = build_client_with_timeout(
         default_builder,
         connect_timeout_secs,
         "Failed to build HTTP client for proxy selection",
     )?;
     let no_redirect_builder =
-        create_client_with_redirect_for_selection(app_config, selection, reqwest::redirect::Policy::none())?
+        create_client_with_redirect_for_selection_in(config, selection, reqwest::redirect::Policy::none())?
             .http1_only();
     let no_redirect = build_client_with_timeout(
         no_redirect_builder,
@@ -210,16 +230,16 @@ fn create_selection_http_clients(
     )?;
     let public_no_redirect_builder = match selection {
         ProxySelection::Direct => {
-            create_client_with_redirect_for_selection(app_config, selection, reqwest::redirect::Policy::none())?
+            create_client_with_redirect_for_selection_in(config, selection, reqwest::redirect::Policy::none())?
                 .dns_resolver(PublicIpResolver)
         }
-        ProxySelection::Default if app_config.config.load().proxy.is_none() => {
-            create_client_with_redirect_for_selection(app_config, selection, reqwest::redirect::Policy::none())?
+        ProxySelection::Default if config.proxy.is_none() => {
+            create_client_with_redirect_for_selection_in(config, selection, reqwest::redirect::Policy::none())?
                 .no_proxy()
                 .dns_resolver(PublicIpResolver)
         }
         ProxySelection::Default | ProxySelection::Named(_) => {
-            create_client_with_redirect_for_selection(app_config, selection, reqwest::redirect::Policy::none())?
+            create_client_with_redirect_for_selection_in(config, selection, reqwest::redirect::Policy::none())?
                 .dns_resolver(public_resolver)
         }
     }
@@ -230,7 +250,7 @@ fn create_selection_http_clients(
         "Failed to build public HTTP client for proxy selection",
     )?;
     let resource_public_builder =
-        create_client_with_redirect_for_selection(app_config, selection, reqwest::redirect::Policy::none())?
+        create_client_with_redirect_for_selection_in(config, selection, reqwest::redirect::Policy::none())?
             .dns_resolver(resource_resolver)
             .http1_only();
     let resource_public_no_redirect = build_client_with_timeout(
@@ -242,8 +262,8 @@ fn create_selection_http_clients(
 }
 
 /// Builds the client sets of every selection: the default route, direct, and each named proxy.
-fn build_selection_clients(
-    app_config: &AppConfig,
+fn build_selection_clients_in(
+    config: &Config,
     default: &Client,
     no_redirect: &Client,
     public_no_redirect: &Client,
@@ -260,14 +280,12 @@ fn build_selection_clients(
             resource_public_no_redirect: resource_public_no_redirect.clone(),
         }),
     );
-    map.insert(ProxySelection::Direct, Arc::new(create_selection_http_clients(app_config, &ProxySelection::Direct)?));
-    let named: Vec<Arc<str>> = {
-        let config = app_config.config.load();
-        config.proxies.iter().filter(|proxy| !proxy.direct).map(|proxy| Arc::clone(&proxy.name)).collect()
-    };
+    map.insert(ProxySelection::Direct, Arc::new(create_selection_http_clients_in(config, &ProxySelection::Direct)?));
+    let named: Vec<Arc<str>> =
+        config.proxies.iter().filter(|proxy| !proxy.direct).map(|proxy| Arc::clone(&proxy.name)).collect();
     for name in named {
         let selection = ProxySelection::Named(Arc::clone(&name));
-        let set = create_selection_http_clients(app_config, &selection)?;
+        let set = create_selection_http_clients_in(config, &selection)?;
         map.insert(selection, Arc::new(set));
     }
     Ok(map)
@@ -285,28 +303,77 @@ fn snapshot_of(
         .with_config(Arc::clone(config))
 }
 
-/// Builds the full `HttpClients` bundle, including the proxy assignments and their client sets.
-pub fn build_http_clients(app_config: &AppConfig) -> Result<HttpClients, TuliproxError> {
-    // The configuration of one load builds the client sets, the assignments and the snapshot's record.
-    let config = app_config.config.load_full();
-    let default = create_http_client(app_config)?;
-    let no_redirect = create_http_client_no_redirect(app_config)?;
-    let public_no_redirect = create_public_http_client_no_redirect(app_config)?;
-    let resource_no_redirect = create_resource_http_client_no_redirect(app_config)?;
-    let resource_public_no_redirect = create_resource_public_http_client_no_redirect(app_config)?;
+/// The general clients and the selection client sets, all built from one configuration.
+struct BuiltHttpClients {
+    default: Client,
+    no_redirect: Client,
+    public_no_redirect: Client,
+    resource_no_redirect: Client,
+    resource_public_no_redirect: Client,
+    selection_clients: HashMap<ProxySelection, Arc<ProxyClientSet>>,
+}
+
+/// Builds every client from `config` alone, so no client follows a later reload.
+fn build_http_clients_in(config: &Config) -> Result<BuiltHttpClients, TuliproxError> {
+    let default = create_http_client_in(config)?;
+    let no_redirect = create_http_client_no_redirect_in(config)?;
+    let public_no_redirect = create_public_http_client_no_redirect_in(config)?;
+    let resource_no_redirect = create_resource_http_client_no_redirect_in(config)?;
+    let resource_public_no_redirect = create_resource_public_http_client_no_redirect_in(config)?;
     let selection_clients =
-        build_selection_clients(app_config, &default, &no_redirect, &public_no_redirect, &resource_public_no_redirect)?;
-    let sources = app_config.sources.load_full();
-    let assignments = ProxyAssignments::from_config(&config, &sources, true)?;
-    let manager = Arc::new(ProxyManager::new(snapshot_of(&config, assignments, selection_clients)));
-    Ok(HttpClients::new(
+        build_selection_clients_in(config, &default, &no_redirect, &public_no_redirect, &resource_public_no_redirect)?;
+    Ok(BuiltHttpClients {
         default,
         no_redirect,
         public_no_redirect,
         resource_no_redirect,
         resource_public_no_redirect,
+        selection_clients,
+    })
+}
+
+/// Builds the full `HttpClients` bundle, including the proxy assignments and their client sets.
+pub fn build_http_clients(app_config: &AppConfig) -> Result<HttpClients, TuliproxError> {
+    // The configuration of one load builds the client sets, the assignments and the snapshot's record.
+    let config = app_config.config.load_full();
+    let built = build_http_clients_in(&config)?;
+    let sources = app_config.sources.load_full();
+    let assignments = ProxyAssignments::from_config(&config, &sources, true)?;
+    let manager = Arc::new(ProxyManager::new(snapshot_of(&config, assignments, built.selection_clients)));
+    Ok(HttpClients::new(
+        built.default,
+        built.no_redirect,
+        built.public_no_redirect,
+        built.resource_no_redirect,
+        built.resource_public_no_redirect,
         manager,
     ))
+}
+
+/// Publishes one built generation: the snapshot first, then the general clients inside the same
+/// gated section. Returns `false` without touching any field when `config` is no longer current.
+fn publish_http_clients(
+    clients: &HttpClients,
+    app_config: &AppConfig,
+    config: &Arc<Config>,
+    built: BuiltHttpClients,
+    assignments: ProxyAssignments,
+) -> bool {
+    let current = app_config.config.load_full();
+    if !Arc::ptr_eq(config, &current) {
+        warn!("Dropping HTTP client reload built from a superseded configuration");
+        return false;
+    }
+    let snapshot = snapshot_of(config, assignments, built.selection_clients);
+    if !clients.proxy_manager.store_for_config(&current, snapshot) {
+        return false;
+    }
+    clients.default.store(Arc::new(built.default));
+    clients.no_redirect.store(Arc::new(built.no_redirect));
+    clients.public_no_redirect.store(Arc::new(built.public_no_redirect));
+    clients.resource_no_redirect.store(Arc::new(built.resource_no_redirect));
+    clients.resource_public_no_redirect.store(Arc::new(built.resource_public_no_redirect));
+    true
 }
 
 /// Rebuilds every HTTP client and the proxy snapshot, then swaps them in.
@@ -320,29 +387,20 @@ pub fn reload_http_clients_with_sources(
     app_config: &AppConfig,
     sources_override: Option<&SourcesConfig>,
 ) -> Result<(), TuliproxError> {
+    // One gate serializes reloads: build and publish never interleave with another reload.
+    let _reload_guard = clients.reload_guard();
     // The configuration of one load builds the client sets, the assignments and the snapshot's record.
     let config = app_config.config.load_full();
-    let default = create_http_client(app_config)?;
-    let no_redirect = create_http_client_no_redirect(app_config)?;
-    let public_no_redirect = create_public_http_client_no_redirect(app_config)?;
-    let resource_no_redirect = create_resource_http_client_no_redirect(app_config)?;
-    let resource_public_no_redirect = create_resource_public_http_client_no_redirect(app_config)?;
-    let selection_clients =
-        build_selection_clients(app_config, &default, &no_redirect, &public_no_redirect, &resource_public_no_redirect)?;
+    let built = build_http_clients_in(&config)?;
     let loaded_sources;
     let sources = if let Some(sources) = sources_override {
         sources
     } else {
-        loaded_sources = app_config.sources.load();
-        loaded_sources.as_ref()
+        loaded_sources = app_config.sources.load_full();
+        &loaded_sources
     };
     let assignments = ProxyAssignments::from_config(&config, sources, true)?;
-    clients.default.store(Arc::new(default));
-    clients.no_redirect.store(Arc::new(no_redirect));
-    clients.public_no_redirect.store(Arc::new(public_no_redirect));
-    clients.resource_no_redirect.store(Arc::new(resource_no_redirect));
-    clients.resource_public_no_redirect.store(Arc::new(resource_public_no_redirect));
-    clients.proxy_manager.store(snapshot_of(&config, assignments, selection_clients));
+    publish_http_clients(clients, app_config, &config, built, assignments);
     Ok(())
 }
 
@@ -376,4 +434,160 @@ pub fn reload_proxy_assignments(clients: &HttpClients, app_config: &AppConfig) -
     let assignments = ProxyAssignments::from_config(&config, &sources, false)?;
     clients.proxy_manager.store_assignments_for_config(&config, &assignments);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{build_http_clients_in, publish_http_clients, snapshot_of};
+    use crate::{
+        model::{
+            proxy_fingerprints, AppConfig, Config, ConfigInput, MediaToolCapabilities, NamedProxyConfig, ProxyConfig,
+            ProxySelection, SourcesConfig,
+        },
+        utils::FileLockManager,
+    };
+    use arc_swap::{ArcSwap, ArcSwapOption};
+    use shared::model::ConfigPaths;
+    use std::sync::Arc;
+
+    fn named(name: &str, port: u16, inputs: &[&str]) -> NamedProxyConfig {
+        NamedProxyConfig {
+            name: Arc::from(name),
+            direct: false,
+            proxy: Some(ProxyConfig { url: format!("http://127.0.0.1:{port}"), username: None, password: None }),
+            providers: Vec::new(),
+            inputs: inputs.iter().map(|input| Arc::from(*input)).collect(),
+            aliases: Vec::new(),
+        }
+    }
+
+    fn sources_with(inputs: &[&str]) -> SourcesConfig {
+        SourcesConfig {
+            inputs: inputs
+                .iter()
+                .map(|name| Arc::new(ConfigInput { name: Arc::from(*name), ..ConfigInput::default() }))
+                .collect(),
+            ..SourcesConfig::default()
+        }
+    }
+
+    fn app_config_with(config: Config, sources: SourcesConfig) -> AppConfig {
+        AppConfig {
+            config: Arc::new(ArcSwap::from_pointee(config)),
+            sources: Arc::new(ArcSwap::from_pointee(sources)),
+            hdhomerun: Arc::new(ArcSwapOption::default()),
+            plugins: Arc::default(),
+            api_proxy: Arc::new(ArcSwapOption::default()),
+            file_locks: Arc::new(FileLockManager::default()),
+            paths: Arc::new(ArcSwap::from_pointee(ConfigPaths {
+                home_path: String::new(),
+                config_path: String::new(),
+                storage_path: String::new(),
+                config_file_path: String::new(),
+                sources_file_path: String::new(),
+                mapping_file_path: None,
+                mapping_files_used: None,
+                template_file_path: None,
+                template_files_used: None,
+                failover_file_path: None,
+                api_proxy_file_path: String::new(),
+                custom_stream_response_path: None,
+            })),
+            custom_stream_response: Arc::new(ArcSwapOption::default()),
+            access_token_secret: [0; 32],
+            encrypt_secret: [0; 16],
+            media_tools: Arc::new(MediaToolCapabilities::new()),
+            failover: Arc::default(),
+        }
+    }
+
+    fn fingerprint_of(config: &Config, selection: &ProxySelection) -> Arc<str> {
+        Arc::clone(&proxy_fingerprints(config)[selection])
+    }
+
+    #[test]
+    fn reload_with_several_named_proxies_publishes_the_current_snapshot() {
+        let app_config = app_config_with(
+            Config {
+                proxies: vec![named("vpn1", 18081, &["input_a"]), named("vpn2", 18082, &["input_b"])],
+                ..Config::default()
+            },
+            sources_with(&["input_a", "input_b"]),
+        );
+        let clients = super::build_http_clients(&app_config).expect("build clients");
+        super::reload_http_clients(&clients, &app_config).expect("reload clients");
+
+        let stored = app_config.config.load_full();
+        let snapshot = clients.proxy_manager.snapshot();
+        assert!(snapshot.config().is_some_and(|current| Arc::ptr_eq(current, &stored)));
+        assert_eq!(snapshot.clients_by_selection().len(), 4);
+        for selection in [
+            ProxySelection::Default,
+            ProxySelection::Direct,
+            ProxySelection::Named(Arc::from("vpn1")),
+            ProxySelection::Named(Arc::from("vpn2")),
+        ] {
+            let route = snapshot.route(selection.clone()).expect("route of the current snapshot");
+            assert_eq!(route.selection, selection);
+            assert_eq!(route.fingerprint, fingerprint_of(&stored, &selection));
+        }
+    }
+
+    #[test]
+    fn clients_are_built_from_the_pinned_config_not_the_live_one() {
+        let pinned = Arc::new(Config { proxies: vec![named("vpn", 18083, &["input_a"])], ..Config::default() });
+        let live = Arc::new(Config {
+            proxies: vec![named("vpn", 18084, &["input_a"]), named("live_only", 18085, &["input_b"])],
+            ..Config::default()
+        });
+        let app_config = app_config_with((*live).clone(), sources_with(&["input_a", "input_b"]));
+        app_config.config.store(Arc::clone(&live));
+
+        let sources = sources_with(&["input_a"]);
+        let built = build_http_clients_in(&pinned).expect("build from the pinned config");
+        let assignments =
+            crate::model::ProxyAssignments::from_config(&pinned, &sources, true).expect("pinned assignments");
+        let snapshot = snapshot_of(&pinned, assignments, built.selection_clients);
+
+        assert_eq!(snapshot.clients_by_selection().len(), 3);
+        let selection = ProxySelection::Named(Arc::from("vpn"));
+        let route = snapshot.route(selection.clone()).expect("pinned route");
+        assert_eq!(route.fingerprint, fingerprint_of(&pinned, &selection));
+        assert_ne!(route.fingerprint, fingerprint_of(&live, &selection));
+        assert!(snapshot.clients(&ProxySelection::Named(Arc::from("live_only"))).is_err());
+    }
+
+    #[test]
+    fn stale_publish_does_not_overwrite_the_newer_snapshot() {
+        let old_config = Arc::new(Config { proxies: vec![named("vpn", 18086, &["input_a"])], ..Config::default() });
+        let new_config = Arc::new(Config { proxies: vec![named("vpn", 18087, &["input_a"])], ..Config::default() });
+        let sources = sources_with(&["input_a"]);
+        let app_config = app_config_with((*new_config).clone(), sources.clone());
+        app_config.config.store(Arc::clone(&new_config));
+        let clients = super::build_http_clients(&app_config).expect("build clients from the new config");
+        let default_before = clients.default.load_full();
+
+        // The older reload finishes last: its build belongs to the old configuration.
+        let built_old = build_http_clients_in(&old_config).expect("build from the old config");
+        let assignments_old =
+            crate::model::ProxyAssignments::from_config(&old_config, &sources, true).expect("old assignments");
+        let published = publish_http_clients(&clients, &app_config, &old_config, built_old, assignments_old);
+        assert!(!published);
+
+        let snapshot = clients.proxy_manager.snapshot();
+        assert!(snapshot.config().is_some_and(|current| Arc::ptr_eq(current, &new_config)));
+        let selection = ProxySelection::Named(Arc::from("vpn"));
+        let route = snapshot.route(selection.clone()).expect("new route");
+        assert_eq!(route.fingerprint, fingerprint_of(&new_config, &selection));
+        assert_ne!(route.fingerprint, fingerprint_of(&old_config, &selection));
+        assert!(Arc::ptr_eq(&clients.default.load_full(), &default_before));
+
+        // A publish of the current configuration still applies.
+        let built_new = build_http_clients_in(&new_config).expect("build from the new config");
+        let assignments_new =
+            crate::model::ProxyAssignments::from_config(&new_config, &sources, true).expect("new assignments");
+        let published = publish_http_clients(&clients, &app_config, &new_config, built_new, assignments_new);
+        assert!(published);
+        assert!(!Arc::ptr_eq(&clients.default.load_full(), &default_before));
+    }
 }

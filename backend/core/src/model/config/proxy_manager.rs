@@ -425,6 +425,23 @@ impl ProxyManager {
 
     pub fn store(&self, snapshot: ProxySnapshot) { self.current.store(Arc::new(snapshot)); }
 
+    /// Stores `snapshot` only when it was built from `current`, the configuration that is current
+    /// at publish time. A snapshot of an older configuration is dropped, because a newer reload
+    /// publishes its own. Returns whether the snapshot was stored.
+    pub fn store_for_config(&self, current: &Arc<Config>, snapshot: ProxySnapshot) -> bool {
+        let matches = snapshot.config().is_some_and(|built| Arc::ptr_eq(built, current));
+        if !matches {
+            return false;
+        }
+        let snapshot = Arc::new(snapshot);
+        let mut stored = false;
+        self.current.rcu(|_| {
+            stored = true;
+            Arc::clone(&snapshot)
+        });
+        stored
+    }
+
     /// The current snapshot. A caller that needs the selection, the client and the proxy identity
     /// of one operation reads all three from this one value.
     #[must_use]
@@ -909,5 +926,43 @@ mod tests {
         // A configured input removed by a reload is still refused.
         let removed = ConfigInput { name: Arc::from("input_gone"), ..ConfigInput::default() };
         assert!(snapshot.route_for_account(&removed, None).is_err());
+    }
+
+    fn snapshot_for_config(config: &Arc<Config>, sources: &SourcesConfig) -> ProxySnapshot {
+        let assignments = ProxyAssignments::from_config(config, sources, true).expect("assignments are valid");
+        let mut clients = std::collections::HashMap::new();
+        for selection in [ProxySelection::Default, ProxySelection::Direct, ProxySelection::Named(Arc::from("vpn"))] {
+            clients.insert(selection, Arc::new(ProxyClientSet::direct().expect("client set")));
+        }
+        ProxySnapshot::new(assignments, clients)
+            .with_fingerprints(proxy_fingerprints(config))
+            .with_config(Arc::clone(config))
+    }
+
+    #[test]
+    fn store_for_config_drops_a_snapshot_of_an_older_configuration() {
+        let old_config = Arc::new(Config { proxies: vec![vpn_at("8001", "old_input")], ..Config::default() });
+        let old_sources = sources(vec![input("old_input", None)], &[]);
+        let new_config = Arc::new(Config { proxies: vec![vpn_at("8002", "new_input")], ..Config::default() });
+        let new_sources = sources(vec![input("new_input", None)], &[]);
+
+        let manager = ProxyManager::new(snapshot_for_config(&new_config, &new_sources));
+        // The older reload finishes last: its snapshot belongs to the old configuration.
+        let stored = manager.store_for_config(&new_config, snapshot_for_config(&old_config, &old_sources));
+        assert!(!stored);
+
+        let snapshot = manager.snapshot();
+        assert!(snapshot.config().is_some_and(|current| Arc::ptr_eq(current, &new_config)));
+        assert!(snapshot.assignments().knows("new_input"));
+        assert!(!snapshot.assignments().knows("old_input"));
+        let fingerprints = proxy_fingerprints(&new_config);
+        let expected = fingerprints.get(&ProxySelection::Named(Arc::from("vpn"))).expect("new fingerprint");
+        let route = snapshot.route(ProxySelection::Named(Arc::from("vpn"))).expect("new route");
+        assert_eq!(&route.fingerprint, expected);
+
+        // A snapshot of the current configuration is stored.
+        let stored = manager.store_for_config(&new_config, snapshot_for_config(&new_config, &new_sources));
+        assert!(stored);
+        assert!(manager.snapshot().config().is_some_and(|current| Arc::ptr_eq(current, &new_config)));
     }
 }

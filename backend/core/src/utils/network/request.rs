@@ -167,7 +167,7 @@ mod retry;
 use self::attempt::resolve_attempt_target;
 pub(crate) use self::destination::classify_host;
 #[cfg(test)]
-use self::destination::{proxy_hosts_for_selection, verdict_for_addresses};
+use self::destination::{proxy_hosts_for_selection, proxy_hosts_for_selection_in, verdict_for_addresses};
 #[cfg(test)]
 use self::download::create_atomic_download_file;
 #[cfg(test)]
@@ -199,8 +199,9 @@ pub use self::{
         DEFAULT_MAX_BULKHEAD_KEYS,
     },
     client::{
-        create_client, create_client_for_selection, create_client_with_redirect,
-        create_client_with_redirect_for_selection, create_client_with_redirect_for_selection_in, create_tmdb_client,
+        create_client, create_client_for_selection, create_client_for_selection_in, create_client_in,
+        create_client_with_redirect, create_client_with_redirect_for_selection,
+        create_client_with_redirect_for_selection_in, create_client_with_redirect_in, create_tmdb_client,
         get_client_request,
     },
     destination::{classify_ip, is_public_ip, resolve_public_socket_addrs, resolve_resource_socket_addrs},

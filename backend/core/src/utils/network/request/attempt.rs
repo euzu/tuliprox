@@ -1,6 +1,6 @@
 use super::{
-    apply_request_fetch_options, create_client_for_selection, create_client_with_redirect_for_selection_in,
-    enforce_request_transport_limits, provider_start_index, RequestFetchOptions,
+    apply_request_fetch_options, create_client_with_redirect_for_selection_in, enforce_request_transport_limits,
+    provider_start_index, RequestFetchOptions,
 };
 use crate::model::{
     resolve_provider_scheme_url_with_provider_index, AppConfig, ConfigProvider, ProxyRoute, ProxySelection,
@@ -182,25 +182,26 @@ fn build_https_attempt_client(
     app_config: &Arc<AppConfig>,
     proxy_selection: &ProxySelection,
     pinned_config: Option<&Arc<crate::model::Config>>,
+    redirect_policy: reqwest::redirect::Policy,
     sni_host: &str,
     connect_ip: IpAddr,
     connect_port: u16,
 ) -> Result<Result<reqwest::Client, reqwest::Error>, std::io::Error> {
-    let config = app_config.config.load();
-    let mut builder = match pinned_config {
-        Some(pinned) => create_client_with_redirect_for_selection_in(
-            pinned.as_ref(),
-            proxy_selection,
-            reqwest::redirect::Policy::limited(10),
-        ),
-        None => create_client_for_selection(app_config, proxy_selection),
-    }
-    .map_err(|err| string_to_io_error(err.to_string()))?
-    .http1_only();
+    // Pinned work keeps the generation it was routed with. Unpinned work takes one snapshot
+    // and builds the proxy selection and the connect timeout from it.
+    let loaded_config;
+    let config: &crate::model::Config = if let Some(pinned) = pinned_config {
+        pinned.as_ref()
+    } else {
+        loaded_config = app_config.config.load();
+        &loaded_config
+    };
+    let mut builder = create_client_with_redirect_for_selection_in(config, proxy_selection, redirect_policy)
+        .map_err(|err| string_to_io_error(err.to_string()))?
+        .http1_only();
     if config.connect_timeout_secs > 0 {
         builder = builder.connect_timeout(Duration::from_secs(u64::from(config.connect_timeout_secs)));
     }
-    drop(config);
     builder = builder.resolve_to_addrs(sni_host, &[SocketAddr::new(connect_ip, connect_port)]);
     Ok(builder.build())
 }
@@ -209,6 +210,7 @@ pub(super) async fn execute_attempt_request(
     app_config: &Arc<AppConfig>,
     proxy_selection: &ProxySelection,
     proxy_route: Option<&ProxyRoute>,
+    redirect_policy: reqwest::redirect::Policy,
     base_client: reqwest::Client,
     request: reqwest::Request,
     target: &AttemptTarget,
@@ -220,6 +222,7 @@ pub(super) async fn execute_attempt_request(
                 app_config,
                 proxy_selection,
                 proxy_route.and_then(|route| route.config.as_ref()),
+                redirect_policy,
                 sni_host.as_str(),
                 connect_ip,
                 connect_port,

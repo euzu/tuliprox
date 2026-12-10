@@ -192,7 +192,19 @@ impl InputWorker {
         // A stored probe URL keeps the route of the account whose URL and credentials it carries;
         // every other task sends the credentials of the allocated account.
         let route_account = match task {
-            UpdateTask::ProbeStream { url, .. } => Self::account_of_url(&input_base, url),
+            UpdateTask::ProbeStream { url, .. } => {
+                if let Ok(account) = Self::account_of_url(&input_base, url) {
+                    account
+                } else {
+                    if provider_handle.is_some() {
+                        ctx.connection_manager.release_provider_handle(provider_handle);
+                    }
+                    return Err(shared::error::TuliproxError::Config(format!(
+                        "Probe URL for input '{}' matches no account of the input any more; the task is retried",
+                        input_base.name
+                    )));
+                }
+            }
             UpdateTask::ResolveVod { .. } | UpdateTask::ResolveSeries { .. } | UpdateTask::ProbeLive { .. } => {
                 allocation_name.clone()
             }
@@ -325,13 +337,19 @@ impl InputWorker {
         input.aliases.iter().flatten().find(|alias| alias.enabled && alias.name.as_ref() == name).map(Some).ok_or(())
     }
 
-    /// Name of the alias of `input` whose account URL `url` carries, or `None` for the root account
-    /// or a URL that matches no account of the input.
+    /// Name of the alias of `input` whose account URL `url` carries, or `None` for the root
+    /// account. `Err` means an Xtream URL matches no account of the input any more.
     ///
     /// The credentials decide when accounts share a base URL: only the account the URL was
-    /// resolved with may supply the route.
-    pub(super) fn account_of_url(input: &tuliprox_core::model::ConfigInput, url: &str) -> Option<Arc<str>> {
-        input.account_name_of_url(url).map(Arc::from)
+    /// resolved with may supply the route. Xtream stream URLs are built from an account base
+    /// and its credentials, so an unmatched URL has no route to probe through. Other input
+    /// types keep stream URLs on foreign hosts and probe through the root account route.
+    pub(super) fn account_of_url(input: &tuliprox_core::model::ConfigInput, url: &str) -> Result<Option<Arc<str>>, ()> {
+        match input.matched_account_by_url(url) {
+            Some(Some(name)) => Ok(Some(Arc::from(name))),
+            None if input.input_type.is_xtream() => Err(()),
+            Some(None) | None => Ok(None),
+        }
     }
 
     pub(super) fn task_needs_provider_connection(task: &UpdateTask, input_type: InputType) -> bool {

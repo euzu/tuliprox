@@ -378,13 +378,19 @@ fn classify_response_status(status: reqwest::StatusCode) -> Result<(), FetchErro
     }
 }
 
-/// A connect failure through a named proxy is a route failure; anything else that stops the
-/// request is held against the panel.
-fn classify_send_error(selection: &crate::model::ProxySelection, err: &reqwest::Error) -> FetchError {
-    if matches!(selection, crate::model::ProxySelection::Named(_)) && err.is_connect() {
-        FetchError::Route
-    } else {
-        FetchError::Panel
+/// A connect failure is a route failure when the request egresses through a proxy: a named
+/// proxy, or the default route with a global proxy in the route's pinned config. Anything
+/// else that stops the request is held against the panel.
+fn classify_send_error(route: &crate::model::ProxyRoute, err: &reqwest::Error) -> FetchError {
+    if !err.is_connect() {
+        return FetchError::Panel;
+    }
+    match &route.selection {
+        crate::model::ProxySelection::Named(_) => FetchError::Route,
+        crate::model::ProxySelection::Default if route.config.as_ref().is_some_and(|config| config.proxy.is_some()) => {
+            FetchError::Route
+        }
+        _ => FetchError::Panel,
     }
 }
 
@@ -403,7 +409,7 @@ async fn fetch_expiry_date(
         .await
         .map_err(|err| {
             debug!("Xtream expiry request failed: {err}");
-            classify_send_error(&route.selection, &err)
+            classify_send_error(route, &err)
         })?;
     if let Err(err) = classify_response_status(response.status()) {
         debug!("Xtream expiry request returned {}", response.status());
@@ -541,8 +547,8 @@ async fn save_state_to_path(path: &std::path::Path, state: &ExpiryState) -> Resu
 #[cfg(test)]
 mod tests {
     use super::{
-        account_key, classify_response_status, load_state_from_path, parse_expiry_date, save_state_to_path, Account,
-        ExpiryState, FetchError,
+        account_key, classify_response_status, classify_send_error, load_state_from_path, parse_expiry_date,
+        save_state_to_path, Account, ExpiryState, FetchError,
     };
     use reqwest::StatusCode;
     use shared::model::{ConfigInputAliasDto, ConfigInputDto};
@@ -841,6 +847,138 @@ mod tests {
             })),
             "the account on a working route is still asked"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn connect_errors_are_route_failures_only_through_a_proxy() -> Result<(), Box<dyn std::error::Error>> {
+        use crate::model::{ProxyClientSet, ProxySelection};
+
+        let unused = tokio::net::TcpListener::bind("127.0.0.1:0").await?.local_addr()?;
+        let dead_client = reqwest::Client::builder().proxy(reqwest::Proxy::all(format!("http://{unused}"))?).build()?;
+        let err = dead_client.get("http://panel.example/player_api.php").send().await.expect_err("dead proxy");
+        assert!(err.is_connect(), "the fixture error is a connect error: {err}");
+
+        let clients = Arc::new(ProxyClientSet::direct()?);
+        let route = |selection: ProxySelection, config: Option<Arc<crate::model::Config>>| crate::model::ProxyRoute {
+            selection,
+            clients: Arc::clone(&clients),
+            fingerprint: Arc::from("test"),
+            config,
+        };
+        let global = Some(Arc::new(crate::model::Config {
+            proxy: Some(crate::model::ProxyConfig { url: format!("http://{unused}"), username: None, password: None }),
+            ..crate::model::Config::default()
+        }));
+
+        assert_eq!(
+            classify_send_error(&route(ProxySelection::Named(Arc::from("dead")), None), &err),
+            FetchError::Route
+        );
+        assert_eq!(classify_send_error(&route(ProxySelection::Default, global), &err), FetchError::Route);
+        assert_eq!(classify_send_error(&route(ProxySelection::Default, None), &err), FetchError::Panel);
+        assert_eq!(classify_send_error(&route(ProxySelection::Direct, None), &err), FetchError::Panel);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_dead_global_proxy_is_a_route_failure_for_a_default_account() -> Result<(), Box<dyn std::error::Error>> {
+        use crate::model::{ProxyClientSet, ProxySelection};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (dir, app, _path) = super::super::provider_account_state::tests::fixture(false).await?;
+        use_storage_dir(&app, dir.path());
+        let unused = tokio::net::TcpListener::bind("127.0.0.1:0").await?.local_addr()?;
+        let dead_client = reqwest::Client::builder().proxy(reqwest::Proxy::all(format!("http://{unused}"))?).build()?;
+        let dead_set = Arc::new(ProxyClientSet {
+            default: dead_client.clone(),
+            no_redirect: dead_client.clone(),
+            public_no_redirect: dead_client.clone(),
+            resource_public_no_redirect: dead_client,
+        });
+        let global_config = Arc::new(crate::model::Config {
+            proxy: Some(crate::model::ProxyConfig { url: format!("http://{unused}"), username: None, password: None }),
+            ..crate::model::Config::default()
+        });
+
+        let panel = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let panel_addr = panel.local_addr()?;
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = panel.accept().await else { return };
+                tokio::spawn(async move {
+                    let mut buf = [0_u8; 2048];
+                    let _ = socket.read(&mut buf).await;
+                    let body = r#"{"user_info":{"exp_date":"4102444800","status":"Active"}}"#;
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+
+        let behind_dead_global_proxy = Account {
+            proxy_route: Some(crate::model::ProxyRoute {
+                selection: ProxySelection::Default,
+                clients: dead_set,
+                fingerprint: Arc::from("default"),
+                config: Some(global_config),
+            }),
+            ..account("first")
+        };
+        let healthy = Account {
+            name: Arc::from("alias_b"),
+            url: format!("http://{panel_addr}"),
+            proxy_route: Some(crate::model::ProxyRoute {
+                selection: ProxySelection::Direct,
+                clients: Arc::new(ProxyClientSet::direct()?),
+                fingerprint: Arc::from("direct"),
+                config: None,
+            }),
+            ..account("second")
+        };
+        let mut state = ExpiryState::default();
+
+        fetch_due(&app, &[behind_dead_global_proxy, healthy], &mut state).await;
+
+        assert!(state.cooldown_until.is_empty(), "a dead global proxy must not start the panel cooldown");
+        assert!(
+            state.pending_expiry.contains_key(&account_key(&Account {
+                name: Arc::from("alias_b"),
+                url: format!("http://{panel_addr}"),
+                ..account("second")
+            })),
+            "the account on a working route is still asked"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_direct_connect_error_is_a_panel_failure() -> Result<(), Box<dyn std::error::Error>> {
+        use crate::model::{ProxyClientSet, ProxySelection};
+
+        let (dir, app, _path) = super::super::provider_account_state::tests::fixture(false).await?;
+        use_storage_dir(&app, dir.path());
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await?.local_addr()?;
+        let direct = Account {
+            url: format!("http://{closed}"),
+            proxy_route: Some(crate::model::ProxyRoute {
+                selection: ProxySelection::Direct,
+                clients: Arc::new(ProxyClientSet::direct()?),
+                fingerprint: Arc::from("direct"),
+                config: None,
+            }),
+            ..account("pass")
+        };
+        let mut state = ExpiryState::default();
+
+        let panel_next = fetch_due(&app, std::slice::from_ref(&direct), &mut state).await;
+
+        assert_eq!(state.cooldown_until.len(), 1, "a direct connect error counts against the panel");
+        assert!(state.cooldown_until.contains_key("http://panel.example"));
+        assert_eq!(panel_next.len(), 1, "the panel spacing stays in place for a panel failure");
         Ok(())
     }
 

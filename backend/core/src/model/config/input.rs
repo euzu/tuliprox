@@ -1107,7 +1107,7 @@ impl ConfigInput {
     /// Accounts can share a base URL and differ only in their credentials, so the account whose
     /// credentials the URL carries wins over a longer or shorter base shared with another account.
     #[allow(clippy::option_option)]
-    fn matched_account_by_url<'a>(&'a self, url: &str) -> Option<Option<&'a str>> {
+    pub fn matched_account_by_url<'a>(&'a self, url: &str) -> Option<Option<&'a str>> {
         let parsed = Url::parse(url).ok();
         let mut best: Option<(bool, usize, Option<&'a str>)> = None;
         let mut consider = |base: &str, username: Option<&String>, password: Option<&String>, name: Option<&'a str>| {

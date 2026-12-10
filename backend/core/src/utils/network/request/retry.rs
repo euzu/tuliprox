@@ -35,6 +35,15 @@ pub(super) fn provider_start_index(provider: Option<&Arc<ConfigProvider>>) -> us
     })
 }
 
+// Callers that surface redirect responses run their own loop and must not let reqwest follow.
+fn redirect_policy_for_attempt(allow_redirects: bool) -> reqwest::redirect::Policy {
+    if allow_redirects {
+        reqwest::redirect::Policy::none()
+    } else {
+        reqwest::redirect::Policy::limited(10)
+    }
+}
+
 pub(super) fn next_provider_url_index(
     current_index: usize,
     provider_url_count: usize,
@@ -196,7 +205,15 @@ async fn send_with_provider_failover_only_with_options(
                         format!("Request timed out: {}", sanitize_sensitive_info(url.as_str())),
                     ));
                 }
-                result = execute_attempt_request(app_config, proxy_selection, proxy_route, base_client, request, &attempt_target) => match result? {
+                result = execute_attempt_request(
+                    app_config,
+                    proxy_selection,
+                    proxy_route,
+                    redirect_policy_for_attempt(allow_redirects),
+                    base_client,
+                    request,
+                    &attempt_target,
+                ) => match result? {
                 Ok(response) => {
                     let status = response.status();
                     if options.stop_on_proxy_authentication_required && status == StatusCode::PROXY_AUTHENTICATION_REQUIRED {
@@ -632,7 +649,15 @@ async fn send_with_retry_and_provider_policy_with_options_result(
                         ));
                     }
 
-                    result = execute_attempt_request(app_config, proxy_selection, proxy_route, base_client, request, &attempt_target) => {
+                    result = execute_attempt_request(
+                        app_config,
+                        proxy_selection,
+                        proxy_route,
+                        redirect_policy_for_attempt(allow_redirects),
+                        base_client,
+                        request,
+                        &attempt_target,
+                    ) => {
                         match result? {
                             Ok(response) => {
                                 let status = response.status();
@@ -989,7 +1014,15 @@ pub(super) async fn send_input_with_retry_and_provider_policy_with_manual_redire
                         ));
                     }
 
-                    result = execute_attempt_request(app_config, input.proxy_selection(), input.proxy_route(), base_client, request, &attempt_target) => {
+                    result = execute_attempt_request(
+                        app_config,
+                        input.proxy_selection(),
+                        input.proxy_route(),
+                        reqwest::redirect::Policy::none(),
+                        base_client,
+                        request,
+                        &attempt_target,
+                    ) => {
                         match result? {
                             Ok(response) => {
                                 if response.status().is_redirection() {

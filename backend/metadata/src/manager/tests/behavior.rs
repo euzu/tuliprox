@@ -890,6 +890,7 @@ fn probe_url_route_follows_the_account_the_url_carries() {
     let input = ConfigInput {
         id: 1,
         name: Arc::from("input_a"),
+        input_type: InputType::Xtream,
         url: "http://root-a.example".to_string(),
         username: Some("user-a".to_string()),
         password: Some("pass-a".to_string()),
@@ -909,17 +910,29 @@ fn probe_url_route_follows_the_account_the_url_carries() {
     };
 
     assert_eq!(
-        InputWorker::account_of_url(&input, "http://alias-b.example/movie/user-b/pass-b/1.ts").as_deref(),
+        InputWorker::account_of_url(&input, "http://alias-b.example/movie/user-b/pass-b/1.ts")
+            .expect("alias url matches")
+            .as_deref(),
         Some("alias_b"),
         "a probe of an alias URL must keep the alias account"
     );
-    assert!(
-        InputWorker::account_of_url(&input, "http://root-a.example/live/1.ts").is_none(),
+    assert_eq!(
+        InputWorker::account_of_url(&input, "http://root-a.example/live/1.ts").expect("root url matches"),
+        None,
         "a probe of the root URL keeps the root account"
     );
     assert!(
-        InputWorker::account_of_url(&input, "http://cdn.example/live/1.ts").is_none(),
-        "a URL that belongs to no account stays on the root route"
+        InputWorker::account_of_url(&input, "http://cdn.example/live/1.ts").is_err(),
+        "an Xtream URL that belongs to no account has no account to probe through"
+    );
+
+    let mut m3u_input = input.clone();
+    m3u_input.input_type = InputType::M3u;
+    assert_eq!(
+        InputWorker::account_of_url(&m3u_input, "http://cdn.example/live/1.ts")
+            .expect("a foreign M3U url uses the root route"),
+        None,
+        "M3U stream URLs live on foreign hosts and probe through the root account"
     );
 
     // Several accounts can share one base URL and differ only in their credentials.
@@ -943,15 +956,180 @@ fn probe_url_route_follows_the_account_the_url_carries() {
         }]),
         ..ConfigInput::default()
     };
-    assert!(
-        InputWorker::account_of_url(&shared, "http://provider.net/movie/sub_1/pw1/1.ts").is_none(),
+    assert_eq!(
+        InputWorker::account_of_url(&shared, "http://provider.net/movie/sub_1/pw1/1.ts").expect("root url matches"),
+        None,
         "a root URL keeps the root credentials"
     );
     assert_eq!(
-        InputWorker::account_of_url(&shared, "http://provider.net/movie/sub_2/pw2/1.ts").as_deref(),
+        InputWorker::account_of_url(&shared, "http://provider.net/movie/sub_2/pw2/1.ts")
+            .expect("alias url matches")
+            .as_deref(),
         Some("alias_shared"),
         "a shared base keeps the account whose credentials the URL carries"
     );
+}
+
+#[allow(clippy::too_many_lines)]
+async fn run_foreign_probe_stream_task(input_type: InputType) -> (Result<bool, String>, usize, bool) {
+    use arc_swap::{ArcSwap, ArcSwapOption};
+    use shared::model::ConfigPaths;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tuliprox_core::{
+        model::{
+            AppConfig, ConfigInput, HttpClients, MaintenanceRegistry, MediaToolCapabilities, ProxyManager,
+            SourcesConfig, UpdateGuard,
+        },
+        utils::FileLockManager,
+    };
+    use tuliprox_repository::PlaylistStorageState;
+    use tuliprox_session::{
+        ActiveProviderManager, ActiveUserManager, ConnectionManager, EventManager, SharedStreamManager,
+    };
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind listener");
+    let listener_addr = listener.local_addr().expect("listener addr");
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_clone = Arc::clone(&hits);
+    let listener_handle = tokio::spawn(async move {
+        loop {
+            let Ok((socket, _)) = listener.accept().await else { return };
+            hits_clone.fetch_add(1, Ordering::SeqCst);
+            drop(socket);
+        }
+    });
+
+    let input = Arc::new(ConfigInput {
+        id: 1,
+        name: Arc::from("input_a"),
+        input_type,
+        url: "http://root-a.example".to_string(),
+        username: Some("user-a".to_string()),
+        password: Some("pass-a".to_string()),
+        max_connections: 1,
+        enabled: true,
+        ..ConfigInput::default()
+    });
+    let input_name = Arc::clone(&input.name);
+    let config = tuliprox_core::model::Config {
+        storage_dir: dir.path().display().to_string(),
+        ..tuliprox_core::model::Config::default()
+    };
+    let app_config = Arc::new(AppConfig {
+        config: Arc::new(ArcSwap::from_pointee(config.clone())),
+        sources: Arc::new(ArcSwap::from_pointee(SourcesConfig {
+            inputs: vec![Arc::clone(&input)],
+            ..SourcesConfig::default()
+        })),
+        hdhomerun: Arc::new(ArcSwapOption::default()),
+        plugins: Arc::default(),
+        api_proxy: Arc::new(ArcSwapOption::default()),
+        file_locks: Arc::new(FileLockManager::default()),
+        paths: Arc::new(ArcSwap::from_pointee(ConfigPaths {
+            home_path: dir.path().display().to_string(),
+            config_path: dir.path().display().to_string(),
+            storage_path: dir.path().display().to_string(),
+            config_file_path: String::new(),
+            sources_file_path: String::new(),
+            mapping_file_path: None,
+            mapping_files_used: None,
+            template_file_path: None,
+            template_files_used: None,
+            failover_file_path: None,
+            api_proxy_file_path: String::new(),
+            custom_stream_response_path: None,
+        })),
+        custom_stream_response: Arc::new(ArcSwapOption::default()),
+        access_token_secret: [0; 32],
+        encrypt_secret: [0; 16],
+        media_tools: Arc::new(MediaToolCapabilities::new()),
+        failover: Arc::default(),
+    });
+    let event_manager = Arc::new(EventManager::new());
+    let active_provider = Arc::new(ActiveProviderManager::new(&app_config, &event_manager));
+    let shared_stream_manager = Arc::new(SharedStreamManager::new(Arc::clone(&active_provider)));
+    let geoip = Arc::new(ArcSwapOption::default());
+    let active_users = Arc::new(ActiveUserManager::new(&config, &geoip, &event_manager));
+    let connection_manager =
+        Arc::new(ConnectionManager::new(&active_users, &active_provider, &shared_stream_manager, &event_manager, None));
+    let client = reqwest::Client::new();
+    let proxy_manager = ProxyManager::direct_only(tuliprox_core::model::ProxyClientSet {
+        default: client.clone(),
+        no_redirect: client.clone(),
+        public_no_redirect: client.clone(),
+        resource_public_no_redirect: client.clone(),
+    });
+    let http_clients = Arc::new(HttpClients::new(
+        client.clone(),
+        client.clone(),
+        client.clone(),
+        client.clone(),
+        client,
+        Arc::new(proxy_manager),
+    ));
+    let ctx = crate::ctx::BoundMetadataUpdateCtx {
+        app_config,
+        active_provider: Arc::clone(&active_provider),
+        connection_manager: Arc::clone(&connection_manager),
+        events: event_manager,
+        playlists: Arc::new(PlaylistStorageState::new()),
+        update_guard: UpdateGuard::new(),
+        http_clients,
+        maintenance: Arc::new(MaintenanceRegistry::in_memory()),
+        plugins: crate::ctx::WorkerPlugins::default(),
+    };
+
+    let task = UpdateTask::ProbeStream {
+        probe_scope: Arc::clone(&input_name),
+        unique_id: "42".to_string(),
+        url: format!("http://{listener_addr}/movie/dead-user/dead-pass/42.ts"),
+        item_type: PlaylistItemType::Video,
+        reason: ResolveReason::MissingDetails.into(),
+        delay: 0,
+    };
+    let mut collector = BatchResultCollector::default();
+    let mut db_handles = HashMap::new();
+    let mut failed_clusters = std::collections::HashSet::new();
+    let result = InputWorker::process_task_static(
+        &input_name,
+        Some(&ctx),
+        &task,
+        &mut collector,
+        &mut db_handles,
+        &mut failed_clusters,
+    )
+    .await;
+
+    let hits = hits.load(Ordering::SeqCst);
+    let reacquired =
+        active_provider.acquire_connection_for_probe(&input_name, shared::defaults::default_probe_user_priority());
+    let released = reacquired.is_some();
+    connection_manager.release_provider_handle(reacquired);
+    listener_handle.abort();
+    (result.map(|outcome| outcome.task_changed).map_err(|err| err.to_string()), hits, released)
+}
+
+#[tokio::test]
+async fn a_probe_stream_without_a_matching_account_fails_closed_and_releases_the_handle() {
+    let (result, hits, released) = run_foreign_probe_stream_task(InputType::Xtream).await;
+    assert_eq!(
+        result,
+        Err(
+            "config error: Probe URL for input 'input_a' matches no account of the input any more; the task is retried"
+                .to_string()
+        )
+    );
+    assert_eq!(hits, 0, "no probe request was sent");
+    assert!(released, "the probe handle was released");
+}
+
+#[tokio::test]
+async fn a_probe_stream_on_a_foreign_host_uses_the_root_route_for_m3u_inputs() {
+    let (result, hits, released) = run_foreign_probe_stream_task(InputType::M3u).await;
+    assert_eq!(result, Ok(true), "an M3U probe on a foreign host runs through the root route");
+    assert_eq!(hits, 0, "ffprobe is disabled in this setup, so no probe request is sent");
+    assert!(released, "the probe handle was released");
 }
 
 #[test]

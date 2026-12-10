@@ -1,6 +1,6 @@
 use crate::{
     defaults::is_false,
-    error::TuliproxError,
+    error::{ErrorKind, TuliproxError},
     utils::{is_blank_optional_str, is_blank_optional_string},
 };
 
@@ -62,6 +62,43 @@ fn prepare_proxy_fields(
     Ok(())
 }
 
+/// Validates one proxy url: it must parse, name a host and use a supported scheme.
+///
+/// Error text names only scheme, host and port so proxy credentials stay out of errors and logs.
+pub fn validate_proxy_url(raw_url: &str) -> Result<(), TuliproxError> {
+    let url = url::Url::parse(raw_url.trim())
+        .map_err(|err| TuliproxError::ConfigProxy(format!("Invalid proxy URL: {err}")))?;
+    let scheme = url.scheme().to_ascii_lowercase();
+    if !matches!(scheme.as_str(), "http" | "https" | "socks5" | "socks5h") {
+        return Err(TuliproxError::ConfigProxy(format!(
+            "Unsupported proxy scheme '{scheme}' in URL: {}",
+            proxy_url_target(&url, &scheme)
+        )));
+    }
+    if url.host_str().is_none_or(str::is_empty) {
+        return Err(TuliproxError::ConfigProxy("Invalid proxy URL: empty host".to_string()));
+    }
+    Ok(())
+}
+
+fn proxy_url_target(url: &url::Url, scheme: &str) -> String {
+    match url.host_str() {
+        Some(host) => match url.port_or_known_default() {
+            Some(port) => format!("{scheme}://{host}:{port}"),
+            None => format!("{scheme}://{host}"),
+        },
+        None => scheme.to_string(),
+    }
+}
+
+fn prefix_proxy_error(err: TuliproxError, proxy_name: &str) -> TuliproxError {
+    if err.kind() == ErrorKind::ConfigProxy {
+        TuliproxError::ConfigProxy(format!("Proxy '{proxy_name}': {}", err.message()))
+    } else {
+        err
+    }
+}
+
 fn trim_assignment_names(names: &mut [String]) {
     for name in names.iter_mut() {
         *name = name.trim().to_string();
@@ -85,7 +122,8 @@ impl ProxyConfigDto {
     }
 
     pub fn prepare(&mut self) -> Result<(), TuliproxError> {
-        prepare_proxy_fields(&mut self.url, &mut self.username, &mut self.password)
+        prepare_proxy_fields(&mut self.url, &mut self.username, &mut self.password)?;
+        validate_proxy_url(&self.url)
     }
 }
 
@@ -113,10 +151,93 @@ impl NamedProxyConfigDto {
                 return Err(TuliproxError::ConfigProxy(format!("Proxy '{}' requires a url", self.name)));
             };
             prepare_proxy_fields(url, &mut self.username, &mut self.password)?;
+            validate_proxy_url(url).map_err(|err| prefix_proxy_error(err, &self.name))?;
         }
         trim_assignment_names(&mut self.providers);
         trim_assignment_names(&mut self.inputs);
         trim_assignment_names(&mut self.aliases);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{NamedProxyConfigDto, ProxyConfigDto};
+    use crate::{
+        error::{ErrorKind, TuliproxError},
+        model::ConfigDto,
+    };
+
+    fn global(url: &str) -> ProxyConfigDto { ProxyConfigDto { url: url.to_string(), username: None, password: None } }
+
+    fn named(url: &str) -> NamedProxyConfigDto {
+        NamedProxyConfigDto {
+            name: "vpn".to_string(),
+            url: Some(url.to_string()),
+            username: None,
+            password: None,
+            direct: false,
+            providers: Vec::new(),
+            inputs: Vec::new(),
+            aliases: Vec::new(),
+        }
+    }
+
+    fn assert_proxy_error(err: &TuliproxError, message: &str) {
+        assert_eq!(err.kind(), ErrorKind::ConfigProxy);
+        assert_eq!(err.message(), message);
+    }
+
+    #[test]
+    fn prepare_rejects_proxy_url_with_invalid_port() {
+        let mut dto = global("http://proxy.local:99999");
+        let err = dto.prepare().expect_err("invalid port must be rejected");
+        assert_proxy_error(&err, "Invalid proxy URL: invalid port number");
+    }
+
+    #[test]
+    fn prepare_rejects_unsupported_proxy_scheme_without_credentials() {
+        let mut dto = global("ftp://alice:s3cr3tpass@proxy.local:2121");
+        let err = dto.prepare().expect_err("unsupported scheme must be rejected");
+        assert_proxy_error(&err, "Unsupported proxy scheme 'ftp' in URL: ftp://proxy.local:2121");
+    }
+
+    #[test]
+    fn prepare_rejects_proxy_url_without_host_without_credentials() {
+        let mut dto = global("socks5://alice:s3cr3tpass@:1080");
+        let err = dto.prepare().expect_err("empty host must be rejected");
+        assert_proxy_error(&err, "Invalid proxy URL: empty host");
+
+        let mut dto = global("socks5:opaque");
+        let err = dto.prepare().expect_err("hostless proxy url must be rejected");
+        assert_proxy_error(&err, "Invalid proxy URL: empty host");
+    }
+
+    #[test]
+    fn prepare_accepts_supported_proxy_schemes() {
+        for url in [
+            "http://localhost:8118",
+            "https://proxy.example:8443",
+            "socks5://127.0.0.1:1080",
+            "socks5h://proxy.example",
+            "HTTP://proxy.example:8080",
+        ] {
+            let mut dto = global(url);
+            assert!(dto.prepare().is_ok(), "{url} must be accepted");
+        }
+    }
+
+    #[test]
+    fn named_prepare_rejects_invalid_url_with_proxy_name() {
+        let mut dto = named("http://proxy.local:99999");
+        let err = dto.prepare().expect_err("invalid named proxy url must be rejected");
+        assert_proxy_error(&err, "Proxy 'vpn': Invalid proxy URL: invalid port number");
+    }
+
+    #[test]
+    fn config_prepare_rejects_invalid_named_proxy_url_at_save_time() {
+        let mut dto = ConfigDto { proxies: Some(vec![named("http://proxy.local:99999")]), ..ConfigDto::default() };
+        let err = dto.prepare(false).expect_err("save-time prepare must reject the invalid proxy url");
+        assert_proxy_error(&err, "Proxy 'vpn': Invalid proxy URL: invalid port number");
     }
 }

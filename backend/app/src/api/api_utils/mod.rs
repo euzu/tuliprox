@@ -361,7 +361,7 @@ pub(crate) use self::{
         recording_vod_applies, recording_vod_documents, recording_vod_info, serve_recording_vod,
         visible_recording_by_vod_id, AppendRecordingVod,
     },
-    resources::force_hls_resource_response,
+    resources::{force_hls_resource_response, resource_input_match},
     response::admission_failure_response,
     serialization::coalesce_byte_stream,
     session_identity::{

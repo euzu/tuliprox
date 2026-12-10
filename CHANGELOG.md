@@ -267,6 +267,11 @@
   redirects to private/LAN hosts connect directly. Behavior change: Stalker streams now use the configured proxy
   (including global `proxy:`) instead of always connecting directly. See
   [Named Outgoing Proxies](docs/src/configuration/config.md#named-outgoing-proxies-proxies).
+- An invalid global `proxy:` now fails closed for every request and ffprobe probe instead of falling back to a
+  direct connection or process proxy variables, and proxy error messages no longer include proxy credentials.
+- Saving or loading a config with an invalid `proxy:` or `proxies:` url is now rejected with a clear error.
+- Resource images and Xtream expiry checks now follow the credentials in the URL to the owning account route, and a
+  probe URL without a matching account fails for Xtream inputs instead of using the root route.
 
 - **Per-user Xtream category order.** The user bouquet editor in the Web UI has two tabs, whitelist/blacklist and
   category order. The category order tab has a section per Xtream cluster: provider order (default), A-Z, Z-A, or

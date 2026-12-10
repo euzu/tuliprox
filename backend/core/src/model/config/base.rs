@@ -220,6 +220,10 @@ impl Config {
             recording.directory = resolve_recording_directory(&recording.directory, home_path);
         }
 
+        if let Some(proxy) = &self.proxy {
+            shared::model::validate_proxy_url(&proxy.url)?;
+        }
+
         let mut seen_proxy_names = std::collections::HashSet::with_capacity(self.proxies.len());
         for named in &self.proxies {
             let trimmed = named.name.trim();
@@ -237,6 +241,10 @@ impl Config {
             }
             if !named.direct && named.proxy.is_none() {
                 return Err(TuliproxError::ConfigProxy(format!("Proxy '{trimmed}' requires a url")));
+            }
+            if let Some(proxy) = &named.proxy {
+                shared::model::validate_proxy_url(&proxy.url)
+                    .map_err(|err| TuliproxError::ConfigProxy(format!("Proxy '{trimmed}': {}", err.message())))?;
             }
         }
 
@@ -456,8 +464,9 @@ impl From<&ConfigDto> for Config {
 
 #[cfg(test)]
 mod tests {
-    use super::{resolve_recording_directory, Config};
+    use super::{resolve_recording_directory, Config, NamedProxyConfig, ProxyConfig};
     use shared::model::{ConfigDto, GeoIpUnavailablePolicy, RecordingConfigDto, VideoConfigDto};
+    use std::sync::Arc;
     use tempfile::tempdir;
 
     #[test]
@@ -636,5 +645,48 @@ mod tests {
         };
         let config_custom = Config::from(&custom);
         assert_eq!(config_custom.shared_burst_secs(), 15);
+    }
+
+    #[test]
+    fn prepare_rejects_invalid_global_proxy_url() {
+        let temp_dir = tempdir().expect("temp dir");
+        let mut config = Config {
+            proxy: Some(ProxyConfig { url: "http://proxy.local:99999".to_string(), username: None, password: None }),
+            ..Config::default()
+        };
+        let err = config
+            .prepare(
+                temp_dir.path().join("config.yml").to_string_lossy().as_ref(),
+                temp_dir.path().to_string_lossy().as_ref(),
+            )
+            .expect_err("invalid global proxy url must be rejected");
+        assert_eq!(err.message(), "Invalid proxy URL: invalid port number");
+    }
+
+    #[test]
+    fn prepare_rejects_invalid_named_proxy_url() {
+        let temp_dir = tempdir().expect("temp dir");
+        let mut config = Config {
+            proxies: vec![NamedProxyConfig {
+                name: Arc::from("vpn"),
+                direct: false,
+                proxy: Some(ProxyConfig {
+                    url: "ftp://alice:s3cr3tpass@proxy.local:2121".to_string(),
+                    username: None,
+                    password: None,
+                }),
+                providers: Vec::new(),
+                inputs: Vec::new(),
+                aliases: Vec::new(),
+            }],
+            ..Config::default()
+        };
+        let err = config
+            .prepare(
+                temp_dir.path().join("config.yml").to_string_lossy().as_ref(),
+                temp_dir.path().to_string_lossy().as_ref(),
+            )
+            .expect_err("invalid named proxy url must be rejected");
+        assert_eq!(err.message(), "Proxy 'vpn': Unsupported proxy scheme 'ftp' in URL: ftp://proxy.local:2121");
     }
 }

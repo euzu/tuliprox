@@ -1,13 +1,13 @@
 use super::{
-    atomic_download_temp_files, download_text_content_with_headers_and_options, get_input_epg_content_as_file,
-    identity_fetch_options, make_epg_test_client, make_provider_with_dns, make_test_app_config,
-    next_provider_url_index, preview_request_diagnostics_for_logging, preview_request_target_for_logging,
-    request_header_value, resolve_attempt_target, response_with_body, same_origin,
+    atomic_download_temp_files, download_text_content_with_headers_and_options, execute_attempt_request,
+    get_input_epg_content_as_file, identity_fetch_options, make_epg_test_client, make_provider_with_dns,
+    make_test_app_config, next_provider_url_index, preview_request_diagnostics_for_logging,
+    preview_request_target_for_logging, request_header_value, resolve_attempt_target, response_with_body, same_origin,
     send_input_with_retry_and_provider_policy_with_manual_redirects_and_options_result, send_with_retry_and_provider,
     send_with_retry_and_provider_policy_with_options_for_route, should_try_next_ip_on_connect_error,
     start_plain_http_server_with_body, start_plain_http_server_with_response, start_recording_http_server,
-    test_input_source, test_retry_config, text_response_error_log_label, InputEpgFileRequest, PublicIpResolver,
-    RequestFetchOptions, ResourceDestination, ResourceDestinationResolver, TextContentBodyOptions,
+    test_input_source, test_retry_config, text_response_error_log_label, AttemptTarget, InputEpgFileRequest,
+    PublicIpResolver, RequestFetchOptions, ResourceDestination, ResourceDestinationResolver, TextContentBodyOptions,
     TextContentFetchOptions,
 };
 use crate::{
@@ -1089,4 +1089,115 @@ async fn an_https_dns_attempt_keeps_the_pinned_proxys_configuration() {
     assert_eq!(live_connects.load(Ordering::SeqCst), 0, "a reloaded proxy must not serve the planned attempt");
     pinned_task.abort();
     live_task.abort();
+}
+
+async fn start_tls_redirect_server() -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    let cert = rcgen::generate_simple_self_signed(vec!["origin.test".to_string()]).expect("self-signed cert");
+    let config = tokio_rustls::rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![cert.cert.der().clone()],
+            tokio_rustls::rustls::pki_types::PrivateKeyDer::Pkcs8(cert.signing_key.serialize_der().clone().into()),
+        )
+        .expect("tls server config");
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind tls server");
+    let addr = listener.local_addr().expect("tls server addr");
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((socket, _)) = listener.accept().await else {
+                continue;
+            };
+            let acceptor = acceptor.clone();
+            tokio::spawn(async move {
+                let Ok(mut tls_stream) = acceptor.accept(socket).await else {
+                    return;
+                };
+                let mut buf = vec![0_u8; 4096];
+                let Ok(read) = tls_stream.read(&mut buf).await else {
+                    return;
+                };
+                let request = String::from_utf8_lossy(&buf[..read]).into_owned();
+                let response = if request.starts_with("GET /start") {
+                    "HTTP/1.1 302 Found\r\nLocation: /final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                } else {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                };
+                let _ = tls_stream.write_all(response.as_bytes()).await;
+                let _ = tls_stream.shutdown().await;
+            });
+        }
+    });
+    (addr, handle)
+}
+
+#[tokio::test]
+async fn https_dns_override_attempt_keeps_no_redirect_intent() {
+    use crate::model::ProxySelection;
+
+    let (addr, server) = start_tls_redirect_server().await;
+    let app_config = make_test_app_config(Config { accept_insecure_ssl_certificates: true, ..Config::default() });
+    let url = Url::parse(&format!("https://origin.test:{}/start", addr.port())).expect("test url");
+    let target = AttemptTarget {
+        request_url: url.clone(),
+        effective_url: url.clone(),
+        host_header: None,
+        sni_host: Some("origin.test".to_string()),
+        connect_ip: Some(IpAddr::from([127, 0, 0, 1])),
+        dns_host: Some("origin.test".to_string()),
+    };
+    let base_client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .danger_accept_invalid_certs(true)
+        .build()
+        .expect("base client");
+    let request = base_client.get(url.clone()).build().expect("request");
+    let response = execute_attempt_request(
+        &app_config,
+        &ProxySelection::Direct,
+        None,
+        reqwest::redirect::Policy::none(),
+        base_client,
+        request,
+        &target,
+    )
+    .await
+    .expect("attempt io error")
+    .expect("attempt request error");
+    assert_eq!(response.status(), reqwest::StatusCode::FOUND);
+    server.abort();
+}
+
+#[test]
+fn proxy_hosts_for_selection_in_uses_the_pinned_config_not_the_live_one() {
+    use crate::{
+        model::{Config, NamedProxyConfig, ProxySelection},
+        utils::request::{proxy_hosts_for_selection, proxy_hosts_for_selection_in},
+    };
+
+    fn config_with_vpn(host: &str) -> Config {
+        Config {
+            proxies: vec![NamedProxyConfig {
+                name: Arc::from("vpn"),
+                direct: false,
+                proxy: Some(crate::model::ProxyConfig {
+                    url: format!("http://{host}:8118"),
+                    username: None,
+                    password: None,
+                }),
+                providers: Vec::new(),
+                inputs: Vec::new(),
+                aliases: Vec::new(),
+            }],
+            ..Config::default()
+        }
+    }
+
+    let app_config = make_test_app_config(config_with_vpn("live-proxy.example"));
+    let pinned = config_with_vpn("pinned-proxy.example");
+    let selection = ProxySelection::Named(Arc::from("vpn"));
+
+    assert_eq!(proxy_hosts_for_selection(&app_config, &selection), vec![Arc::from("live-proxy.example")]);
+    assert_eq!(proxy_hosts_for_selection_in(&pinned, &selection), vec![Arc::from("pinned-proxy.example")]);
 }

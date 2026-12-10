@@ -3,7 +3,7 @@ use super::{
     RESOURCE_DESTINATION_LOOKUP_TIMEOUT, RESOURCE_DESTINATION_PRIVATE_TTL, RESOURCE_DESTINATION_PUBLIC_TTL,
     RESOURCE_DESTINATION_UNANSWERED_TTL,
 };
-use crate::model::{AppConfig, ProxySelection};
+use crate::model::{AppConfig, Config, ProxySelection};
 use lru::LruCache;
 use std::{
     io::{Error, ErrorKind},
@@ -64,6 +64,13 @@ async fn lookup_socket_addrs(host: &str, port: u16) -> std::io::Result<Vec<Socke
 /// commonly lives on the loopback interface (`http://localhost:8118`). That name is exempt from the
 /// local-address guard, because a proxy on this host is a valid destination for this host.
 pub(super) fn proxy_hosts_for_selection(app_config: &AppConfig, selection: &ProxySelection) -> Vec<Arc<str>> {
+    let config = app_config.config.load();
+    proxy_hosts_for_selection_in(&config, selection)
+}
+
+/// Hosts of `selection` from one configuration, for work that keeps the proxy definitions it was
+/// routed with rather than following later reloads.
+pub(super) fn proxy_hosts_for_selection_in(config: &Config, selection: &ProxySelection) -> Vec<Arc<str>> {
     const ENV_KEYS: [&str; 3] = ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"];
     let mut hosts = Vec::new();
     let push_proxy_host = |hosts: &mut Vec<Arc<str>>, raw_url: &str| {
@@ -79,12 +86,12 @@ pub(super) fn proxy_hosts_for_selection(app_config: &AppConfig, selection: &Prox
     match selection {
         ProxySelection::Direct => {}
         ProxySelection::Named(name) => {
-            if let Some(proxy) = app_config.config.load().find_proxy(name) {
+            if let Some(proxy) = config.find_proxy(name) {
                 push_proxy_host(&mut hosts, &proxy.url);
             }
         }
         ProxySelection::Default => {
-            if let Some(proxy) = app_config.config.load().proxy.as_ref() {
+            if let Some(proxy) = config.proxy.as_ref() {
                 push_proxy_host(&mut hosts, &proxy.url);
             }
             for (key, value) in std::env::vars_os() {
@@ -108,15 +115,30 @@ impl ResourceDestinationResolver {
         Self::for_selection(app_config, &ProxySelection::Default, false)
     }
 
+    /// Resolver for the default route from one configuration. See [`Self::allowing_proxy_hosts`].
+    pub fn allowing_proxy_hosts_in(config: &Config) -> Self {
+        Self::for_selection_in(config, &ProxySelection::Default, false)
+    }
+
     /// Resolver for the default route that requires public addresses for every name but the proxy hosts.
     pub fn public_allowing_proxy_hosts(app_config: &AppConfig) -> Self {
         Self::for_selection(app_config, &ProxySelection::Default, true)
+    }
+
+    /// Resolver for the default route that requires public addresses, from one configuration.
+    pub fn public_allowing_proxy_hosts_in(config: &Config) -> Self {
+        Self::for_selection_in(config, &ProxySelection::Default, true)
     }
 
     /// Resolver for a client on `selection`. Only the proxy that client connects through is exempt
     /// from the local-address guard; a direct client exempts nothing.
     pub fn for_selection(app_config: &AppConfig, selection: &ProxySelection, public_only: bool) -> Self {
         Self { allowed_hosts: proxy_hosts_for_selection(app_config, selection).into(), public_only }
+    }
+
+    /// Resolver for a client on `selection` from one configuration.
+    pub fn for_selection_in(config: &Config, selection: &ProxySelection, public_only: bool) -> Self {
+        Self { allowed_hosts: proxy_hosts_for_selection_in(config, selection).into(), public_only }
     }
 }
 

@@ -403,14 +403,71 @@ fn resource_origin_for(input: &ConfigInput, url: &str, resource: &Url) -> Option
     }
 }
 
-/// The origin of `input` or one of its enabled aliases that serves `resource`, plus the alias name.
-fn resource_input_origin<'a>(input: &'a ConfigInput, resource: &Url) -> Option<(String, Option<&'a str>)> {
-    if let Some(origin) = resource_origin_for(input, &input.url, resource) {
-        return Some((origin, None));
+/// The account of an input that serves a resource: the origin to narrow the input to, the
+/// account the resource belongs to and whether the resource carries that account's credentials.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ResourceInputMatch<'a> {
+    pub origin: String,
+    pub account_name: Option<&'a str>,
+    pub credential_match: bool,
+}
+
+/// The account of `input` that serves `resource`. The credentials the resource carries decide
+/// the account when accounts share an origin; without them the first origin match wins, with
+/// the more specific account base of the core matcher ahead of it.
+pub(crate) fn resource_input_match<'a>(input: &'a ConfigInput, resource: &Url) -> Option<ResourceInputMatch<'a>> {
+    let mut first_origin: Option<ResourceInputMatch<'a>> = None;
+    let mut credential_origin: Option<ResourceInputMatch<'a>> = None;
+    let mut consider_origin =
+        |base: &str, username: Option<&String>, password: Option<&String>, account_name: Option<&'a str>| {
+            let Some(origin) = resource_origin_for(input, base, resource) else { return };
+            let credential_match = crate::model::url_carries_account_credentials(
+                resource.as_str(),
+                username.map(String::as_str),
+                password.map(String::as_str),
+            );
+            let candidate = ResourceInputMatch { origin, account_name, credential_match };
+            if credential_match {
+                if credential_origin.is_none() {
+                    credential_origin = Some(candidate);
+                }
+            } else if first_origin.is_none() {
+                first_origin = Some(candidate);
+            }
+        };
+    consider_origin(&input.url, input.username.as_ref(), input.password.as_ref(), None);
+    for alias in input.aliases.as_deref().unwrap_or_default().iter().filter(|alias| alias.enabled) {
+        consider_origin(&alias.url, alias.username.as_ref(), alias.password.as_ref(), Some(alias.name.as_ref()));
     }
-    input.aliases.as_deref().unwrap_or_default().iter().filter(|alias| alias.enabled).find_map(|alias| {
-        resource_origin_for(input, &alias.url, resource).map(|origin| (origin, Some(alias.name.as_ref())))
-    })
+
+    let mut core_match: Option<ResourceInputMatch<'a>> = None;
+    if let Some(matched) = input.matched_account_by_url(resource.as_str()) {
+        let usable = matched.is_none_or(|name| {
+            input
+                .aliases
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .any(|alias| alias.enabled && alias.name.as_ref() == name)
+        });
+        if usable {
+            if let Some((base, username, password)) = input.get_matched_config_by_url(resource.as_str()) {
+                core_match = Some(ResourceInputMatch {
+                    origin: resource_origin_for(input, base, resource).unwrap_or_else(|| base.to_string()),
+                    account_name: matched,
+                    credential_match: crate::model::url_carries_account_credentials(
+                        resource.as_str(),
+                        username.map(String::as_str),
+                        password.map(String::as_str),
+                    ),
+                });
+            }
+        }
+    }
+    if core_match.as_ref().is_some_and(|matched| matched.credential_match) {
+        return core_match;
+    }
+    credential_origin.or(core_match).or(first_origin)
 }
 
 /// Narrows `input` to the origin that serves `resource_url` and resolves its account route.
@@ -422,12 +479,12 @@ fn resource_input_and_route(
 ) -> Result<(Option<ConfigInput>, Option<ProxyRoute>), shared::error::TuliproxError> {
     let Some(input) = input else { return Ok((None, None)) };
     let Ok(resource) = Url::parse(resource_url) else { return Ok((None, None)) };
-    let Some((origin, account_name)) = resource_input_origin(input, &resource) else {
+    let Some(matched) = resource_input_match(input, &resource) else {
         return Ok((None, None));
     };
-    let route = app_state.route_for_account(input, account_name)?;
+    let route = app_state.route_for_account(input, matched.account_name)?;
     let mut narrowed = input.clone();
-    narrowed.url = origin;
+    narrowed.url = matched.origin;
     Ok((Some(narrowed), Some(route)))
 }
 

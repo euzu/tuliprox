@@ -144,7 +144,10 @@ impl FfmpegExecutor {
             .arg("-probesize")
             .arg(probe_size.to_string());
 
-        apply_proxy_to_ffprobe(&mut command, proxy);
+        if apply_proxy_to_ffprobe(&mut command, proxy).is_err() {
+            warn!("Invalid ffprobe proxy configuration for {}", sanitize_sensitive_info(url));
+            return ProbeUrlOutcome::Failed(ProbeFailureKind::Other);
+        }
 
         if let Some(ua) = user_agent {
             command.arg("-user_agent").arg(ua);
@@ -944,39 +947,39 @@ async fn run_ffprobe_with_stdin(mut child: tokio::process::Child, probe_bytes: &
     }
 }
 
-fn build_ffprobe_proxy_url(proxy_cfg: &ProxyConfig) -> Option<String> {
-    let mut proxy_url = Url::parse(proxy_cfg.url.as_str()).ok()?;
+fn build_ffprobe_proxy_url(proxy_cfg: &ProxyConfig) -> Result<String, ()> {
+    let mut proxy_url = Url::parse(proxy_cfg.url.as_str()).map_err(|_| ())?;
     if let Some(username) = proxy_cfg.username.as_deref() {
-        let _ = proxy_url.set_username(username);
+        proxy_url.set_username(username)?;
         if let Some(password) = proxy_cfg.password.as_deref() {
-            let _ = proxy_url.set_password(Some(password));
+            proxy_url.set_password(Some(password))?;
         }
     }
-    Some(proxy_url.to_string())
+    Ok(proxy_url.to_string())
 }
 
 const PROXY_ENV_VARS: [&str; 6] = ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"];
 
-fn apply_proxy_to_ffprobe(command: &mut Command, proxy: ResolvedProxy<'_>) {
+// An unusable proxy config fails closed instead of falling back to ambient proxy env vars.
+fn apply_proxy_to_ffprobe(command: &mut Command, proxy: ResolvedProxy<'_>) -> Result<(), ()> {
     match proxy {
-        ResolvedProxy::Default => {}
+        ResolvedProxy::Default => Ok(()),
         ResolvedProxy::Direct => {
             // Direct must not fail open to ambient proxy env vars.
             for key in PROXY_ENV_VARS {
                 command.env_remove(key);
             }
+            Ok(())
         }
         ResolvedProxy::Proxy(proxy_cfg) => {
-            let Some(proxy_url) = build_ffprobe_proxy_url(proxy_cfg) else {
-                warn!("Ignoring invalid ffprobe proxy URL: {}", sanitize_sensitive_info(proxy_cfg.url.as_str()));
-                return;
-            };
+            let proxy_url = build_ffprobe_proxy_url(proxy_cfg)?;
 
             // ffprobe is an external process and does not consume the app's reqwest proxy config.
             // Export proxy env vars explicitly so all probe requests honor the configured upstream proxy.
             for key in PROXY_ENV_VARS {
                 command.env(key, proxy_url.as_str());
             }
+            Ok(())
         }
     }
 }
@@ -1132,9 +1135,10 @@ mod tests {
         build_ffprobe_proxy_url, build_thumbnail_args, build_thumbnail_scale_filter, ensure_probe_file_length,
         extract_probe_stream_stats, fetch_probe_bytes, format_ffmpeg_timeout_error, parse_content_range_total_length,
         run_ffprobe_with_stdin, seekable_probe_window_bytes, stage_seekable_probe_file, stream_probe_bytes_to_stdin,
-        write_probe_bytes_to_stdin, ProbeFailureKind, ProbeStreamStats, ProbeUrlOutcome, FFMPEG_TIMEOUT,
+        write_probe_bytes_to_stdin, FfmpegExecutor, ProbeFailureKind, ProbeParams, ProbeStreamStats, ProbeUrlOutcome,
+        FFMPEG_TIMEOUT,
     };
-    use crate::model::ProxyConfig;
+    use crate::model::{ProxyConfig, ResolvedProxy};
     use serde_json::json;
     use shared::defaults::{default_thumbnail_height, default_thumbnail_width};
     use std::{
@@ -1345,6 +1349,38 @@ mod tests {
             ProxyConfig { url: "socks5://bob:pass@proxy.local:1080".to_string(), username: None, password: None };
         let resolved = build_ffprobe_proxy_url(&proxy_cfg).expect("proxy url should parse");
         assert!(resolved.contains("bob:pass@proxy.local:1080"));
+    }
+
+    #[test]
+    fn build_ffprobe_proxy_url_rejects_unusable_credentials() {
+        let proxy_cfg = ProxyConfig {
+            url: "socks5:opaque".to_string(),
+            username: Some("alice".to_string()),
+            password: Some("secret".to_string()),
+        };
+        assert_eq!(build_ffprobe_proxy_url(&proxy_cfg), Err(()));
+    }
+
+    #[tokio::test]
+    async fn probe_url_with_invalid_proxy_does_not_spawn_ffprobe() {
+        let (url, _capture, accepted, server) =
+            start_test_http_server("HTTP/1.1 200 OK", b"garbage-data").await.expect("test server");
+        let proxy_cfg = ProxyConfig { url: "socks5://alice:secret@:1080".to_string(), username: None, password: None };
+        let outcome = FfmpegExecutor::new()
+            .probe_url(
+                &ProbeParams {
+                    url: &url,
+                    user_agent: None,
+                    analyze_duration: 1_000_000,
+                    probe_size: 1024,
+                    timeout_secs: 5,
+                },
+                ResolvedProxy::Proxy(&proxy_cfg),
+            )
+            .await;
+        assert!(matches!(outcome, ProbeUrlOutcome::Failed(ProbeFailureKind::Other)));
+        assert_eq!(accepted.load(Ordering::SeqCst), 0, "unusable proxy config must not spawn ffprobe");
+        server.abort();
     }
 
     #[test]
@@ -1664,7 +1700,7 @@ mod tests {
         };
         let resolved = config.resolve_proxy(&crate::model::ProxySelection::Direct).expect("direct proxy");
         let mut command = Command::new("ffprobe");
-        super::apply_proxy_to_ffprobe(&mut command, resolved);
+        super::apply_proxy_to_ffprobe(&mut command, resolved).expect("direct proxy applies");
 
         let envs: Vec<(String, Option<String>)> = command
             .as_std()
