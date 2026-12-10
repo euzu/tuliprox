@@ -18,7 +18,10 @@ use shared::{
 };
 use std::{
     collections::{HashMap, HashSet},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
 };
 use tokio::io::AsyncRead;
 use tuliprox_core::{
@@ -304,18 +307,7 @@ impl TVGuide {
 
     /// Parses and filters a compressed EPG XML file, extracting relevant channel and program tags based on smart and fuzzy matching criteria.
     ///
-    /// Returns an `Epg` containing filtered tags and TV attributes if any matching channels are found; otherwise, returns `None`.
-    /// The returned `Epg` will include the priority from the source, which is used for merging multiple EPG sources.
-    ///
-    /// # Examples
-    ///
-    /// ```text
-    /// let mut id_cache = EpgIdCache::default();
-    /// let epg_source = PersistedEpgSource { file_path: Path::new("guide.xml.gz"), priority: 0 };
-    /// if let Some(epg) = process_epg_file(&mut id_cache, &epg_source) {
-    ///     assert!(!epg.children.is_empty());
-    /// }
-    /// ```
+    /// Returns the number of accepted channels and accepted programmes for this source.
     ///
     /// `plugins` runs `on-epg-loaded` once over the source's channel list, before
     /// any channel reaches the matcher, and `transform-programmes` over bounded
@@ -328,20 +320,25 @@ impl TVGuide {
         epg_source: &PersistedEpgSource,
         source_order: usize,
         accumulator: &mut EpgMergeAccumulator,
-    ) -> bool {
+    ) -> (usize, usize) {
         let attribs = GuideAttribs::new();
         let hooks = GuideHooks::probe(plugins, id_cache);
 
         match CompressedFileReaderAsync::new(&epg_source.file_path).await {
             Ok(mut reader) => {
-                let accepted_channels = if hooks.any() {
+                if hooks.any() {
                     let input = id_cache.hooks.input.clone();
                     HookedPass::new(plugins, hooks, id_cache, accumulator, epg_source, source_order, &input)
                         .run(reader)
                         .await
                 } else {
-                    let mut source_processed: HashSet<Arc<str>> = HashSet::with_capacity(5000);
+                    let source_processed = Arc::new(Mutex::new(HashSet::with_capacity(5000)));
+                    let predicate_processed = Arc::clone(&source_processed);
+                    let skip_programme = move |channel: &str| {
+                        with_folded_epg_id(channel, |folded| lock_processed_set(&predicate_processed).contains(folded))
+                    };
                     let mut accepted_channels = 0usize;
+                    let mut accepted_programmes = 0usize;
                     let mut filter_tags = |mut tag: XmlTag| match tag.name.as_ref() {
                         EPG_TAG_CHANNEL => {
                             if Self::accept_channel(
@@ -349,7 +346,7 @@ impl TVGuide {
                                 accumulator,
                                 epg_source,
                                 source_order,
-                                &mut source_processed,
+                                &mut lock_processed_set(&source_processed),
                                 &attribs,
                                 &mut tag,
                             ) {
@@ -357,7 +354,10 @@ impl TVGuide {
                             }
                         }
                         EPG_TAG_PROGRAMME => {
-                            if let Some(programme) = Self::accepted_programme(&tag, &source_processed, &attribs) {
+                            if let Some(programme) =
+                                Self::accepted_programme(&tag, &lock_processed_set(&source_processed), &attribs)
+                            {
+                                accepted_programmes += 1;
                                 accumulator.push_programme(epg_source.priority, source_order, programme);
                             }
                         }
@@ -367,14 +367,13 @@ impl TVGuide {
                         _ => {}
                     };
 
-                    parse_tvguide(&mut reader, &mut filter_tags).await;
-                    accepted_channels
-                };
-                accepted_channels > 0
+                    parse_tvguide(&mut reader, &mut filter_tags, Some(&skip_programme)).await;
+                    (accepted_channels, accepted_programmes)
+                }
             }
             Err(e) => {
                 log::warn!("Failed to process EPG file {}: {e}", epg_source.file_path.display());
-                false
+                (0, 0)
             }
         }
     }
@@ -515,8 +514,9 @@ struct HookedPass<'a, P: PluginHost> {
     source_order: usize,
     attribs: GuideAttribs,
     ctx: HookCtx<'a>,
-    source_processed: HashSet<Arc<str>>,
+    source_processed: Arc<Mutex<HashSet<Arc<str>>>>,
     accepted: usize,
+    accepted_programmes: usize,
     batch: Vec<EpgProgramme>,
     report: PluginRunReport,
 }
@@ -542,16 +542,27 @@ impl<'a, P: PluginHost> HookedPass<'a, P> {
             source_order,
             attribs: GuideAttribs::new(),
             ctx: HookCtx::new("").with_input(input),
-            source_processed: HashSet::with_capacity(5000),
+            source_processed: Arc::new(Mutex::new(HashSet::with_capacity(5000))),
             accepted: 0,
+            accepted_programmes: 0,
             batch: Vec::with_capacity(EPG_HOOK_BATCH),
             report: PluginRunReport::default(),
         }
     }
 
-    /// Streams the source. Returns how many channels were accepted.
-    async fn run<R: AsyncRead + Unpin>(mut self, content: R) -> usize {
-        let mut stream = TvGuideStream::new(content);
+    /// Streams the source. Returns how many channels and programmes were accepted.
+    async fn run<R: AsyncRead + Unpin>(mut self, content: R) -> (usize, usize) {
+        // While the channel list is buffered for the hooks below, programmes
+        // must pass the parser untouched: their channels are accepted only
+        // after the hooks ran. The live predicate takes over afterwards.
+        let live = Arc::new(AtomicBool::new(!(self.hooks.loaded || self.hooks.early_match)));
+        let predicate_live = Arc::clone(&live);
+        let processed = Arc::clone(&self.source_processed);
+        let predicate: Arc<ProgrammeSkipPredicate> = Arc::new(move |channel: &str| {
+            !predicate_live.load(Ordering::SeqCst)
+                || with_folded_epg_id(channel, |folded| lock_processed_set(&processed).contains(folded))
+        });
+        let mut stream = TvGuideStream::new(content, Some(predicate));
         let mut tags: Vec<XmlTag> = Vec::new();
         let mut open = true;
 
@@ -587,6 +598,7 @@ impl<'a, P: PluginHost> HookedPass<'a, P> {
                     self.accept_channel(&mut tag);
                 }
             }
+            live.store(true, Ordering::SeqCst);
             for tag in held {
                 self.tag(tag).await;
             }
@@ -603,9 +615,9 @@ impl<'a, P: PluginHost> HookedPass<'a, P> {
         }
         self.flush().await;
 
-        let Self { id_cache, report, accepted, .. } = self;
+        let Self { id_cache, report, accepted, accepted_programmes, .. } = self;
         id_cache.hooks.report.merge(report);
-        accepted
+        (accepted, accepted_programmes)
     }
 
     fn set_attributes(&mut self, tag: XmlTag) {
@@ -618,7 +630,7 @@ impl<'a, P: PluginHost> HookedPass<'a, P> {
             self.accumulator,
             self.epg_source,
             self.source_order,
-            &mut self.source_processed,
+            &mut lock_processed_set(&self.source_processed),
             &self.attribs,
             tag,
         );
@@ -713,7 +725,7 @@ impl<'a, P: PluginHost> HookedPass<'a, P> {
                     self.accumulator,
                     self.epg_source,
                     self.source_order,
-                    &mut self.source_processed,
+                    &mut lock_processed_set(&self.source_processed),
                     &epg_id,
                     tag,
                 );
@@ -731,8 +743,13 @@ impl<'a, P: PluginHost> HookedPass<'a, P> {
                 self.accept_channel(&mut tag);
             }
             EPG_TAG_PROGRAMME => {
-                if let Some(programme) = TVGuide::accepted_programme(&tag, &self.source_processed, &self.attribs) {
+                let programme = {
+                    let processed = lock_processed_set(&self.source_processed);
+                    TVGuide::accepted_programme(&tag, &processed, &self.attribs)
+                };
+                if let Some(programme) = programme {
                     self.batch.push(programme);
+                    self.accepted_programmes += 1;
                     if self.batch.len() >= EPG_HOOK_BATCH {
                         self.flush().await;
                     }
@@ -800,16 +817,20 @@ struct TvGuideStream<R: AsyncRead + Unpin> {
     stack: Vec<XmlTag>,
     text: String,
     buf: Vec<u8>,
+    skip_depth: usize,
+    skip_programme: Option<Arc<ProgrammeSkipPredicate>>,
 }
 
 impl<R: AsyncRead + Unpin> TvGuideStream<R> {
-    fn new(content: R) -> Self {
+    fn new(content: R, skip_programme: Option<Arc<ProgrammeSkipPredicate>>) -> Self {
         Self {
             reader: quick_xml::reader::Reader::from_reader(async_file_reader(content)),
             stack: Vec::new(),
             text: String::new(),
             // See `parse_tvguide` for the size.
             buf: Vec::with_capacity(64 * 1024),
+            skip_depth: 0,
+            skip_programme,
         }
     }
 
@@ -820,7 +841,14 @@ impl<R: AsyncRead + Unpin> TvGuideStream<R> {
             let before = out.len();
             match self.reader.read_event_into_async(&mut self.buf).await {
                 Ok(Event::Eof) => return false,
-                Ok(event) => dispatch_event(event, &mut |tag| out.push(tag), &mut self.stack, &mut self.text),
+                Ok(event) => dispatch_event(
+                    event,
+                    &mut |tag| out.push(tag),
+                    &mut self.stack,
+                    &mut self.text,
+                    &mut self.skip_depth,
+                    self.skip_programme.as_deref(),
+                ),
                 Err(_) => {}
             }
             self.buf.clear();
@@ -831,18 +859,96 @@ impl<R: AsyncRead + Unpin> TvGuideStream<R> {
     }
 }
 
-fn dispatch_event<F>(event: Event<'_>, callback: &mut F, stack: &mut Vec<XmlTag>, text: &mut String)
-where
+/// Predicate over the raw `channel` attribute of a `<programme>` start tag:
+/// `true` keeps the programme, `false` skips its whole subtree.
+type ProgrammeSkipPredicate = dyn Fn(&str) -> bool + Send + Sync;
+
+/// Programme children read by `extract_programme`; any other child subtree is skipped.
+const PROGRAMME_READ_TAGS: [&str; 9] = [
+    EPG_TAG_TITLE,
+    EPG_TAG_SUB_TITLE,
+    EPG_TAG_DESC,
+    EPG_TAG_ICON,
+    EPG_TAG_CATEGORY,
+    EPG_TAG_EPISODE_NUM,
+    EPG_TAG_LIVE,
+    EPG_TAG_NEW,
+    EPG_TAG_PREVIOUSLY_SHOWN,
+];
+
+/// Channel children read by `prepare_tag`; any other child subtree is skipped.
+const CHANNEL_READ_TAGS: [&str; 3] = [EPG_TAG_DISPLAY_NAME, EPG_TAG_ICON, EPG_TAG_LCN];
+
+/// Lock the shared accepted-channel set, recovering the guard if a previous
+/// holder panicked while holding it.
+fn lock_processed_set(set: &Mutex<HashSet<Arc<str>>>) -> std::sync::MutexGuard<'_, HashSet<Arc<str>>> {
+    match set.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+/// The raw `channel` attribute of a `<programme>` start tag, without interning it.
+fn programme_channel_attr<'a>(e: &'a BytesStart<'a>) -> Option<std::borrow::Cow<'a, str>> {
+    let attribute = e.try_get_attribute(EPG_ATTRIB_CHANNEL).ok().flatten()?;
+    attribute.normalized_value(quick_xml::XmlVersion::Implicit1_0).ok().filter(|value| !value.is_empty())
+}
+
+/// Whether the start tag `e` opens a subtree the guide parser never reads: a
+/// `<programme>` the predicate rejects, or a child of `<programme>`/`<channel>`
+/// outside the read sets above.
+fn should_skip_tag(stack: &[XmlTag], e: &BytesStart, skip_programme: Option<&ProgrammeSkipPredicate>) -> bool {
+    let name_binding = e.name();
+    let name: &str = name_binding.as_ref();
+    if name == EPG_TAG_PROGRAMME
+        && skip_programme.is_some_and(|predicate| match programme_channel_attr(e) {
+            Some(channel) => !predicate(&channel),
+            None => true,
+        })
+    {
+        return true;
+    }
+    let parent = stack.last().map(|tag| tag.name.as_ref());
+    (parent == Some(EPG_TAG_PROGRAMME) && !PROGRAMME_READ_TAGS.contains(&name))
+        || (parent == Some(EPG_TAG_CHANNEL) && !CHANNEL_READ_TAGS.contains(&name))
+}
+
+fn dispatch_event<F>(
+    event: Event<'_>,
+    callback: &mut F,
+    stack: &mut Vec<XmlTag>,
+    text: &mut String,
+    skip_depth: &mut usize,
+    skip_programme: Option<&ProgrammeSkipPredicate>,
+) where
     F: FnMut(XmlTag),
 {
+    if *skip_depth > 0 {
+        match event {
+            Event::Start(_) => *skip_depth += 1,
+            Event::End(_) => *skip_depth = skip_depth.saturating_sub(1),
+            _ => {}
+        }
+        text.clear();
+        return;
+    }
     // quick-xml splits references out of the text. Trim the joined value, not each fragment.
     if matches!(event, Event::Start(_) | Event::Empty(_) | Event::End(_)) {
         append_tag_text(stack, text.trim());
         text.clear();
     }
     match event {
-        Event::Start(e) => handle_tag_start(callback, stack, &e),
+        Event::Start(e) => {
+            if should_skip_tag(stack, &e, skip_programme) {
+                *skip_depth = 1;
+                return;
+            }
+            handle_tag_start(callback, stack, &e);
+        }
         Event::Empty(e) => {
+            if should_skip_tag(stack, &e, skip_programme) {
+                return;
+            }
             handle_tag_start(callback, stack, &e);
             handle_tag_end(callback, stack);
         }
@@ -870,7 +976,6 @@ where
         _ => {}
     }
 }
-
 fn handle_tag_start<F>(callback: &mut F, stack: &mut Vec<XmlTag>, e: &BytesStart)
 where
     F: FnMut(XmlTag),
@@ -930,13 +1035,14 @@ fn append_tag_text(stack: &mut [XmlTag], text: &str) {
     }
 }
 
-pub async fn parse_tvguide<R, F>(content: R, callback: &mut F)
+pub async fn parse_tvguide<R, F>(content: R, callback: &mut F, skip_programme: Option<&ProgrammeSkipPredicate>)
 where
     R: AsyncRead + Unpin,
     F: FnMut(XmlTag),
 {
     let mut stack: Vec<XmlTag> = vec![];
     let mut text = String::new();
+    let mut skip_depth = 0usize;
     let mut xml_reader = quick_xml::reader::Reader::from_reader(async_file_reader(content));
     // Pre-allocate so the first giant `<programme>` block does not trigger a
     // chain of `Vec::grow` reallocs. The buffer is monotonically grown by
@@ -947,7 +1053,7 @@ where
     loop {
         match xml_reader.read_event_into_async(&mut buf).await {
             Ok(Event::Eof) => break,
-            Ok(event) => dispatch_event(event, callback, &mut stack, &mut text),
+            Ok(event) => dispatch_event(event, callback, &mut stack, &mut text, &mut skip_depth, skip_programme),
             Err(_) => {}
         }
         // quick_xml does not clear the buffer between events — the borrow
@@ -981,10 +1087,10 @@ mod tests {
             <programme start="20300101090000 +0000" channel="c1">{fields}</programme></tv>"#
         );
         let mut parsed = Vec::new();
-        parse_tvguide(xml.as_bytes(), &mut |tag| parsed.push(tag)).await;
+        parse_tvguide(xml.as_bytes(), &mut |tag| parsed.push(tag), None).await;
 
         let mut streamed = Vec::new();
-        let mut stream = TvGuideStream::new(xml.as_bytes());
+        let mut stream = TvGuideStream::new(xml.as_bytes(), None);
         while stream.next_tags(&mut streamed).await {}
 
         [parsed, streamed]
@@ -1025,7 +1131,7 @@ mod tests {
             <episode-num system="self_closing"/>
         </programme></tv>"#;
         let mut parsed = Vec::new();
-        parse_tvguide(xml.as_bytes(), &mut |tag| parsed.push(tag)).await;
+        parse_tvguide(xml.as_bytes(), &mut |tag| parsed.push(tag), None).await;
         let prog_tag = parsed.into_iter().find(|tag| tag.name.as_ref() == EPG_TAG_PROGRAMME).expect("programme tag");
         let channel_id = "c1".intern();
         let start_attr = "start".intern();
@@ -1103,12 +1209,216 @@ mod tests {
             accepted_at_step_2: Arc::clone(&accepted_at_step_2),
         };
 
-        let accepted = pass.run(reader).await;
+        let (accepted, accepted_programmes) = pass.run(reader).await;
         assert_eq!(accepted, 1);
+        assert_eq!(accepted_programmes, 1);
         assert_eq!(
             accepted_at_step_2.load(Ordering::SeqCst),
             1,
             "channel must be accepted while streaming before programme chunk is read"
         );
+    }
+
+    async fn collect_guide(xml: &str, use_predicate: bool) -> (Vec<Arc<str>>, Vec<EpgProgramme>, usize) {
+        let mut id_cache = EpgIdCache::new(None);
+        id_cache.insert_channel_epg_id("accepted.channel");
+        let mut accumulator = EpgMergeAccumulator::new();
+        let epg_source = PersistedEpgSource {
+            file_path: PathBuf::from("guide.xml"),
+            priority: 0,
+            logo_override: false,
+            kind: PersistedEpgSourceKind::Xmltv,
+            source_idx: 0,
+        };
+        let attribs = GuideAttribs::new();
+        let source_processed = Arc::new(Mutex::new(HashSet::new()));
+        let predicate_processed = Arc::clone(&source_processed);
+        let predicate = move |channel: &str| {
+            with_folded_epg_id(channel, |folded| lock_processed_set(&predicate_processed).contains(folded))
+        };
+        let skip_programme: Option<&ProgrammeSkipPredicate> = if use_predicate { Some(&predicate) } else { None };
+        let mut accepted_channels: Vec<Arc<str>> = Vec::new();
+        let mut programmes: Vec<EpgProgramme> = Vec::new();
+        let mut raw_programmes = 0usize;
+        parse_tvguide(
+            xml.as_bytes(),
+            &mut |mut tag: XmlTag| match tag.name.as_ref() {
+                EPG_TAG_CHANNEL => {
+                    if TVGuide::accept_channel(
+                        &mut id_cache,
+                        &mut accumulator,
+                        &epg_source,
+                        0,
+                        &mut lock_processed_set(&source_processed),
+                        &attribs,
+                        &mut tag,
+                    ) {
+                        if let Some(id) = tag.get_attribute_value(&attribs.id).cloned() {
+                            accepted_channels.push(id);
+                        }
+                    }
+                }
+                EPG_TAG_PROGRAMME => {
+                    raw_programmes += 1;
+                    if let Some(programme) =
+                        TVGuide::accepted_programme(&tag, &lock_processed_set(&source_processed), &attribs)
+                    {
+                        programmes.push(programme);
+                    }
+                }
+                _ => {}
+            },
+            skip_programme,
+        )
+        .await;
+        (accepted_channels, programmes, raw_programmes)
+    }
+
+    #[tokio::test]
+    async fn skip_predicate_preserves_accepted_programmes() {
+        let xml = r#"<tv>
+            <channel id="accepted.channel"><display-name>Accepted One</display-name><url>https://example.invalid/channel</url><icon src="https://example.invalid/a.png"/><lcn>5</lcn></channel>
+            <channel id="rejected.channel"><display-name>Rejected One</display-name></channel>
+            <programme channel="accepted.channel" start="20300101090000 +0000" stop="20300101100000 +0000" catchup-id="catch1">
+                <title>Morning News</title>
+                <sub-title>Bulletin</sub-title>
+                <desc>Daily bulletin.</desc>
+                <icon src="https://example.invalid/news.png"/>
+                <category lang="en">News</category>
+                <category>General</category>
+                <episode-num system="xmltv_ns">1.2.</episode-num>
+                <episode-num system="onscreen">S01E02</episode-num>
+                <video><quality>HD</quality></video>
+                <rating system="MPAA"><value>TV-PG</value></rating>
+                <url>https://example.invalid/show</url>
+            </programme>
+            <programme channel="rejected.channel" start="20300101090000 +0000" stop="20300101100000 +0000">
+                <title>Rejected Show</title>
+                <desc>Must not appear</desc>
+            </programme>
+            <programme channel="accepted.channel" start="20300101100000 +0000" stop="20300101110000 +0000">
+                <title>Evening Show</title>
+                <live/>
+                <new/>
+                <previously-shown/>
+            </programme>
+        </tv>"#;
+
+        let (channels, programmes, raw) = collect_guide(xml, true).await;
+        let (channels_plain, programmes_plain, raw_plain) = collect_guide(xml, false).await;
+
+        assert_eq!(raw, 2, "predicate must skip the rejected programme at parse time");
+        assert_eq!(raw_plain, 3);
+        assert_eq!(channels, channels_plain);
+        assert_eq!(channels, vec!["accepted.channel".intern()]);
+        assert_eq!(programmes.len(), programmes_plain.len());
+        assert_eq!(programmes.len(), 2);
+        for (actual, expected) in programmes.iter().zip(&programmes_plain) {
+            assert_eq!(actual.start, expected.start);
+            assert_eq!(actual.stop, expected.stop);
+            assert_eq!(actual.get_transient_channel_id(), expected.get_transient_channel_id());
+            assert_eq!(actual.title, expected.title);
+            assert_eq!(actual.sub_title, expected.sub_title);
+            assert_eq!(actual.desc, expected.desc);
+            assert_eq!(actual.catchup_id, expected.catchup_id);
+            assert_eq!(actual.icon, expected.icon);
+            assert_eq!(actual.categories, expected.categories);
+            assert_eq!(actual.episode_nums.len(), expected.episode_nums.len());
+            for (actual_num, expected_num) in actual.episode_nums.iter().zip(&expected.episode_nums) {
+                assert_eq!(actual_num.system, expected_num.system);
+                assert_eq!(actual_num.value, expected_num.value);
+            }
+            assert_eq!(actual.is_live, expected.is_live);
+            assert_eq!(actual.is_new, expected.is_new);
+            assert_eq!(actual.previously_shown, expected.previously_shown);
+        }
+        assert_eq!(programmes[0].title.as_deref(), Some("Morning News"));
+        assert_eq!(programmes[0].desc.as_deref(), Some("Daily bulletin."));
+        assert_eq!(programmes[0].categories.len(), 2);
+        assert_eq!(programmes[0].episode_nums.len(), 2);
+        assert_eq!(programmes[1].title.as_deref(), Some("Evening Show"));
+        assert!(programmes[1].is_live && programmes[1].is_new && programmes[1].previously_shown);
+        assert!(
+            programmes.iter().all(|programme| programme.get_transient_channel_id().as_ref() != "rejected.channel"),
+            "rejected channel programme leaked into the output"
+        );
+    }
+
+    #[tokio::test]
+    async fn predicate_skip_keeps_channels_and_leaves_no_stack_residue() {
+        let xml = r#"<tv><channel id="c1"><display-name>One</display-name></channel><channel id="c2"><display-name>Two</display-name></channel><programme channel="c1" start="20300101090000 +0000" stop="20300101100000 +0000"><title>Skipped</title><video><quality>HD</quality></video></programme><programme channel="c2" start="20300101100000 +0000" stop="20300101110000 +0000"><title>Kept</title><desc>After the skip</desc></programme></tv>"#;
+
+        let reject_all = |_: &str| false;
+        let mut tags = Vec::new();
+        parse_tvguide(xml.as_bytes(), &mut |tag| tags.push(tag), Some(&reject_all)).await;
+        assert_eq!(tags.iter().filter(|tag| tag.name.as_ref() == EPG_TAG_PROGRAMME).count(), 0);
+        assert_eq!(tags.iter().filter(|tag| tag.name.as_ref() == EPG_TAG_CHANNEL).count(), 2);
+
+        let only_c2 = |channel: &str| channel == "c2";
+        let mut tags = Vec::new();
+        parse_tvguide(xml.as_bytes(), &mut |tag| tags.push(tag), Some(&only_c2)).await;
+        let programmes: Vec<&XmlTag> = tags.iter().filter(|tag| tag.name.as_ref() == EPG_TAG_PROGRAMME).collect();
+        assert_eq!(programmes.len(), 1);
+        let children = programmes[0].children.as_deref().expect("kept programme has children");
+        let title =
+            children.iter().find(|child| child.name.as_ref() == EPG_TAG_TITLE).expect("kept programme has a title");
+        assert_eq!(title.value.as_deref(), Some("Kept"));
+        let desc =
+            children.iter().find(|child| child.name.as_ref() == EPG_TAG_DESC).expect("kept programme has a desc");
+        assert_eq!(desc.value.as_deref(), Some("After the skip"));
+    }
+
+    #[tokio::test]
+    async fn malformed_xmltv_inputs_terminate() {
+        let cases: Vec<(&str, Vec<u8>)> = vec![
+            ("missing_closing_tv", br#"<tv><channel id="c1"><display-name>Demo</display-name></channel><programme channel="c1" start="20260101000000 +0000" stop="20260101010000 +0000"><title>Show</title></programme>"#.to_vec()),
+            ("trailing_junk_after_tv", br#"<tv><channel id="c1"><display-name>Demo</display-name></channel></tv>garbage <<< not xml at all ### more"#.to_vec()),
+            ("truncated_mid_tag", br#"<tv><channel id="c1"><display-name>Demo</display-name></chan"#.to_vec()),
+            ("truncated_mid_programme_tag", br#"<tv><programme channel="c1" start="2026"#.to_vec()),
+            ("truncated_mid_text", br#"<tv><channel id="c1"><display-name>Dem"#.to_vec()),
+            ("extra_closing_tags", br#"<tv><channel id="c1"><display-name>Demo</display-name></channel></tv></tv></channel></programme>"#.to_vec()),
+            ("mismatched_end_tags", br#"<tv><channel id="c1"><display-name>Demo</channel></display-name><programme channel="c1" start="20260101000000 +0000" stop="20260101010000 +0000"><title>Show</programme></title></tv>"#.to_vec()),
+            ("invalid_bytes", b"<tv><channel id=\"c1\"><display-name>\xff\xfe invalid</display-name></channel></tv>".to_vec()),
+            ("only_open_tv", b"<tv>".to_vec()),
+            ("empty", b"".to_vec()),
+            ("unterminated_comment", br"<tv><!-- never closed".to_vec()),
+            ("unterminated_cdata", br#"<tv><channel id="c1"><display-name><![CDATA[never closed"#.to_vec()),
+            ("bad_entity", br#"<tv><channel id="c1"><display-name>A &undefinedentity; B</display-name></channel></tv>"#.to_vec()),
+            ("bare_ampersand", br#"<tv><channel id="c1"><display-name>Fish & Chips</display-name></channel></tv>"#.to_vec()),
+            ("lt_in_text", br#"<tv><channel id="c1"><display-name>a < b</display-name></channel></tv>"#.to_vec()),
+        ];
+        let reject_all = |_: &str| false;
+        let reject_all_arc: Arc<dyn Fn(&str) -> bool + Send + Sync> = Arc::new(|_: &str| false);
+        for (name, input) in &cases {
+            let parsed = tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                parse_tvguide(input.as_slice(), &mut |_tag| {}, None),
+            )
+            .await;
+            assert!(parsed.is_ok(), "parse_tvguide did not terminate for {name}");
+
+            let skipped = tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                parse_tvguide(input.as_slice(), &mut |_tag| {}, Some(&reject_all)),
+            )
+            .await;
+            assert!(skipped.is_ok(), "parse_tvguide with predicate did not terminate for {name}");
+
+            let streamed = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                let mut stream = TvGuideStream::new(input.as_slice(), None);
+                let mut out: Vec<XmlTag> = Vec::new();
+                while stream.next_tags(&mut out).await {}
+            })
+            .await;
+            assert!(streamed.is_ok(), "TvGuideStream did not terminate for {name}");
+
+            let streamed_skipped = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                let mut stream = TvGuideStream::new(input.as_slice(), Some(Arc::clone(&reject_all_arc)));
+                let mut out: Vec<XmlTag> = Vec::new();
+                while stream.next_tags(&mut out).await {}
+            })
+            .await;
+            assert!(streamed_skipped.is_ok(), "TvGuideStream with predicate did not terminate for {name}");
+        }
     }
 }
