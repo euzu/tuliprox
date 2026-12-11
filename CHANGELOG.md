@@ -10,6 +10,12 @@
   deprecated aliases until clients have switched. Rename the flag when you next edit the config; stored
   sync data is unchanged.
 
+- **Large external EPG guides no longer stall playlist updates.** The XMLTV parser now skips
+  programmes of channels the playlist does not use, and programme/channel children nothing reads,
+  while streaming instead of building them first. Updates with multi-hundred-megabyte guides such
+  as the epg.guru 7-day feeds finish much sooner, and each XMLTV source now logs when its parse
+  starts and how long it took, with the accepted channel/programme counts, at debug level.
+
 ## ⚠️ Breaking Changes
 
 - **Playlist updates, library scans, GeoIP and IMDb downloads and plugin tasks now run on a job queue.** See
