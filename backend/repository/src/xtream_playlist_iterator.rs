@@ -143,21 +143,6 @@ impl XtreamPlaylistIterator {
         Self::with_filter(app_config, playlists, target, Arc::new(item_filter)).await
     }
 
-    /// Open the viewer's Live listing between target publications. The lock ends here: the
-    /// memory iterator owns its items, and the disk iterator has acquired its own Live guard.
-    pub(crate) async fn published_live_for_guide(
-        app: &AppConfig,
-        playlists: &PlaylistStorageState,
-        target: &ConfigTarget,
-        user: &ProxyUserCredentials,
-    ) -> Result<Self, TuliproxError> {
-        let Some(filter) = XtreamItemFilter::new(app, target, XtreamCluster::Live, None, user).await else {
-            return Ok(Self::empty());
-        };
-        let _publication = crate::playlist_repository::read_target_publication(app, target).await?;
-        Self::with_filter(app, playlists, target, Arc::new(filter)).await
-    }
-
     async fn with_filter(
         app_config: &AppConfig,
         playlists: &PlaylistStorageState,

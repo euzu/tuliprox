@@ -15,6 +15,7 @@ mod epg_repository;
 pub mod failover_group_repository;
 mod failover_repository;
 mod geoip;
+mod guide_visibility;
 mod imdb;
 mod library_repository;
 mod lineup_guide_index;

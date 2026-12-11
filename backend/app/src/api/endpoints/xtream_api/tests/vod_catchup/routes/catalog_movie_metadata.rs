@@ -11,6 +11,7 @@ mod airings;
 mod artwork;
 mod batches;
 mod categories;
+mod publication;
 mod ratings;
 mod refresh;
 mod year;

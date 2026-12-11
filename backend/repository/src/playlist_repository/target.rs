@@ -10,7 +10,7 @@ use shared::{
     error::TuliproxError,
     model::{M3uPlaylistItem, PlaylistGroup, VirtualId, XtreamCluster, XtreamPlaylistItem},
 };
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use tuliprox_core::{
     model::{AppConfig, ConfigTarget, TargetOutput},
     utils,
@@ -26,6 +26,19 @@ pub(crate) async fn read_target_publication(
     let path = get_target_storage_path(&app.config.load(), &target.name)
         .ok_or_else(|| TuliproxError::RepositoryPlaylist(format!("No storage path for target {}", target.name)))?;
     Ok(app.file_locks.read_lock(&get_target_id_mapping_file(&path)).await)
+}
+
+// A mapping write for an individual catch-up ID is not a target publication. The guide
+// reader observes only playlist publications, including the interval before the cache swap.
+pub(super) fn guide_publication_path(target_path: &Path) -> PathBuf { target_path.join(".guide-publication") }
+
+pub(crate) async fn observe_guide_publication(
+    app: &AppConfig,
+    target: &ConfigTarget,
+) -> Result<utils::FileReadVersion, TuliproxError> {
+    let path = get_target_storage_path(&app.config.load(), &target.name)
+        .ok_or_else(|| TuliproxError::RepositoryPlaylist(format!("No storage path for target {}", target.name)))?;
+    Ok(app.file_locks.observe_writes(&guide_publication_path(&path)).await)
 }
 
 pub async fn get_target_id_mapping(

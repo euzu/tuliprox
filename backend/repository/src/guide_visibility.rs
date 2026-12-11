@@ -1,14 +1,12 @@
-use crate::{
-    model::{AppConfig, ConfigTarget, ProxyUserCredentials},
-    repository::{iter_raw_m3u_target_playlist, iter_raw_xtream_target_playlist},
-};
+use crate::{iter_raw_m3u_target_playlist, iter_raw_xtream_target_playlist};
 use shared::model::{PlaylistItem, TargetType, XtreamCluster};
 use std::collections::HashSet;
 use tokio_stream::StreamExt;
+use tuliprox_core::model::{AppConfig, ConfigTarget, ProxyUserCredentials};
 
 /// Lowercased EPG channel ids of items visible to the user's content filter,
 /// across all clusters of the selected output. `None` when the user has no filter.
-pub(in crate::api) async fn collect_visible_epg_channel_ids(
+pub(crate) async fn collect_visible_epg_channel_ids(
     app_config: &AppConfig,
     target: &ConfigTarget,
     user: &ProxyUserCredentials,

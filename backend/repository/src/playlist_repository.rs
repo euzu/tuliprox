@@ -48,5 +48,5 @@ pub use publication::{
 };
 pub(crate) use replacement::OrdinaryPublication;
 pub use replacement::{Interrupted, StagePluginOutputs, StagedPluginOutput, TargetReplacementDeadline};
-pub(crate) use target::read_target_publication;
 pub use target::{get_target_id_mapping, load_m3u_target_storage, load_xtream_target_storage};
+pub(crate) use target::{observe_guide_publication, read_target_publication};

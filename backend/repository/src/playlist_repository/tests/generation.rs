@@ -157,19 +157,18 @@ async fn catalog_movie_metadata_waits_for_the_published_live_view() {
     );
     let reader = async {
         swap.wait().await;
-        let (publication, mut keys) = with_epg_storage_reader(&app.file_locks, &path, |r| {
-            Ok((r.snapshot_identity(), r.keys().collect::<Result<Vec<_>, _>>().unwrap()))
-        })
-        .await
-        .unwrap();
+        let mut keys =
+            with_epg_storage_reader(&app.file_locks, &path, |r| Ok(r.keys().collect::<Result<Vec<_>, _>>().unwrap()))
+                .await
+                .unwrap();
         assert_eq!(keys, ["CINE".intern(), "Cine".intern()], "both schedules are on disk before the read");
         let mut viewer = ProxyUserCredentials::default();
         viewer.output_clusters = ClusterFlags::Live;
-        let read = XtreamGuideMovies::prepare_xmltv(&app, &state, &target, &viewer, &path, 100, publication);
+        let read = XtreamGuideMovies::for_xmltv(&app, &state, &target, &viewer, &path, 100);
         // Start the Live read while the EPG is already new and the cache still holds Cine.
         // There is no bouquet file or disk Live scan in this memory-only fixture.
         let (view, _) = tokio::join!(biased; read, swap.wait());
-        let view = view.unwrap().expect("the EPG did not change during the read");
+        let (view, _guard) = view.unwrap();
         keys.retain(|id| view.includes_channel(id));
         assert_eq!(keys, ["CINE".intern()], "only the newly listed channel's schedule may be served");
     };
