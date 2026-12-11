@@ -889,8 +889,12 @@ fn lock_processed_set(set: &Mutex<HashSet<Arc<str>>>) -> std::sync::MutexGuard<'
 }
 
 /// The raw `channel` attribute of a `<programme>` start tag, without interning it.
+///
+/// Malformed attributes are skipped like in `collect_tag_attributes`, so a broken
+/// attribute before `channel` does not hide it.
 fn programme_channel_attr<'a>(e: &'a BytesStart<'a>) -> Option<std::borrow::Cow<'a, str>> {
-    let attribute = e.try_get_attribute(EPG_ATTRIB_CHANNEL).ok().flatten()?;
+    let attribute =
+        e.attributes().filter_map(Result::ok).find(|attribute| attribute.key.as_ref() == EPG_ATTRIB_CHANNEL)?;
     attribute.normalized_value(quick_xml::XmlVersion::Implicit1_0).ok().filter(|value| !value.is_empty())
 }
 
@@ -1272,6 +1276,24 @@ mod tests {
         )
         .await;
         (accepted_channels, programmes, raw_programmes)
+    }
+
+    #[tokio::test]
+    async fn skip_predicate_finds_channel_after_malformed_attribute() {
+        let xml = r#"<tv>
+            <channel id="accepted.channel"><display-name>Accepted One</display-name></channel>
+            <programme broken channel="accepted.channel" start="20300101090000 +0000" stop="20300101100000 +0000">
+                <title>Morning News</title>
+            </programme>
+        </tv>"#;
+
+        let (_, programmes, raw) = collect_guide(xml, true).await;
+        let (_, programmes_plain, raw_plain) = collect_guide(xml, false).await;
+
+        assert_eq!(raw_plain, 1);
+        assert_eq!(programmes_plain.len(), 1);
+        assert_eq!(raw, 1, "a malformed attribute must not hide the channel attribute");
+        assert_eq!(programmes.len(), 1);
     }
 
     #[tokio::test]
