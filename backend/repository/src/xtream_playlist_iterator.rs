@@ -25,6 +25,30 @@ use tuliprox_core::{
     utils::prepare_xtream_resource_hosts,
 };
 
+#[cfg(feature = "test-support")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReplayListingStage {
+    SelectedLive,
+    ResolvedReplay,
+}
+
+#[cfg(feature = "test-support")]
+tokio::task_local! {
+    pub static REPLAY_LISTING_PAUSE: (ReplayListingStage, usize, Arc<tokio::sync::Barrier>);
+}
+
+#[cfg(feature = "test-support")]
+impl ReplayListingStage {
+    async fn pause(self, attempt: usize) {
+        if let Ok(Some(barrier)) = REPLAY_LISTING_PAUSE
+            .try_with(|(stage, until, barrier)| (*stage == self && attempt <= *until).then(|| Arc::clone(barrier)))
+        {
+            barrier.wait().await;
+            barrier.wait().await;
+        }
+    }
+}
+
 enum XtreamPlaylistIteratorInner {
     Disk(LockedReceiverStream<Result<(XtreamPlaylistItem, bool), TuliproxError>>),
     Memory(std::vec::IntoIter<XtreamPlaylistItem>),
@@ -143,19 +167,61 @@ impl XtreamPlaylistIterator {
         Self::with_filter(app_config, playlists, target, Arc::new(item_filter)).await
     }
 
-    /// Open the viewer's Live listing between target publications. The lock ends here: the
-    /// memory iterator owns its items, and the disk iterator has acquired its own Live guard.
-    pub(crate) async fn published_live_for_guide(
-        app: &AppConfig,
+    /// Keep the rows and their archive flags from one publication. The disk scan must finish
+    /// before the EPG/Video lookup; its second reader pins Live for the streamed response.
+    async fn with_replay(
+        app: &Arc<AppConfig>,
         playlists: &PlaylistStorageState,
         target: &ConfigTarget,
         user: &ProxyUserCredentials,
-    ) -> Result<Self, TuliproxError> {
-        let Some(filter) = XtreamItemFilter::new(app, target, XtreamCluster::Live, None, user).await else {
-            return Ok(Self::empty());
-        };
-        let _publication = crate::playlist_repository::read_target_publication(app, target).await?;
-        Self::with_filter(app, playlists, target, Arc::new(filter)).await
+        filter: &Arc<XtreamItemFilter>,
+        channels: &VodCatchupChannels<'_>,
+    ) -> Result<(Self, ReplayAvailability), TuliproxError> {
+        let open = || Self::with_filter(app, playlists, target, Arc::clone(filter));
+        let now = chrono::Utc::now().timestamp();
+        let mut attempt = 1;
+        loop {
+            // The observation waits until a running target publication is complete: the publisher
+            // holds the guide publication lock from its first file write to the memory cache swap.
+            // A Live listing with VOD replay may therefore wait for the whole publish, so rows and
+            // replay flags come from one publication.
+            let publication = match crate::playlist_repository::observe_guide_publication(app, target).await {
+                Ok(publication) => publication,
+                Err(err) => {
+                    log::debug!("Cannot observe the guide publication for {}: {err}", target.name);
+                    return Ok((open().await?, ReplayAvailability::configured(channels)));
+                }
+            };
+            let (ready, scope) = open().await?.into_guide_scope(None, Some(channels)).await;
+            #[cfg(feature = "test-support")]
+            ReplayListingStage::SelectedLive.pause(attempt).await;
+            let read = crate::XtreamGuideMovies::for_replay_listing(
+                app,
+                playlists,
+                target,
+                user,
+                channels,
+                scope.replay_windows,
+                now,
+            )
+            .await;
+            #[cfg(feature = "test-support")]
+            ReplayListingStage::ResolvedReplay.pause(attempt).await;
+            // Never open the guide while holding the final disk Live guard.
+            let replay = read.checked(app).await;
+            let rows = match ready {
+                Some(memory) => memory,
+                None => open().await?,
+            };
+            if let Some(replay) = replay.filter(|_| publication.is_current()) {
+                return Ok((rows, replay));
+            }
+            log::debug!("Guide for {} changed during Live listing (attempt {attempt})", target.name);
+            if attempt == 2 {
+                return Ok((rows, ReplayAvailability::configured(channels)));
+            }
+            attempt += 1;
+        }
     }
 
     async fn with_filter(
@@ -522,30 +588,16 @@ impl XtreamPlaylistJsonIterator {
             return Ok(Self { inner: Box::pin(futures::stream::empty()) });
         };
         let item_filter = Arc::new(item_filter);
-        let raw = XtreamPlaylistIterator::with_filter(app_config, playlists, target, Arc::clone(&item_filter)).await?;
         let channels = if cluster == XtreamCluster::Live { target.vod_catchup_channels() } else { None };
         let (raw, replay) = match channels {
             Some(channels) if user.allows_cluster(XtreamCluster::Video) => {
-                let (ready, scope) = raw.into_guide_scope(None, Some(&channels)).await;
-                let replay = crate::XtreamGuideMovies::for_replay_listing(
-                    app_config,
-                    playlists,
-                    target,
-                    user,
-                    &channels,
-                    scope.replay_windows,
-                    chrono::Utc::now().timestamp(),
-                )
-                .await;
-                // Reopen the disk listing to keep the response streamed, not buffered in memory.
-                let raw = match ready {
-                    Some(memory) => memory,
-                    None => XtreamPlaylistIterator::with_filter(app_config, playlists, target, item_filter).await?,
-                };
-                (raw, replay)
+                XtreamPlaylistIterator::with_replay(app_config, playlists, target, user, &item_filter, &channels)
+                    .await?
             }
-            Some(channels) => (raw, ReplayAvailability::configured(&channels)),
-            None => (raw, ReplayAvailability::default()),
+            other => (
+                XtreamPlaylistIterator::with_filter(app_config, playlists, target, item_filter).await?,
+                other.as_ref().map(ReplayAvailability::configured).unwrap_or_default(),
+            ),
         };
         let inner = raw.then(move |entry| {
             let options = Arc::clone(&options);

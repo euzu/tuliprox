@@ -32,9 +32,8 @@ use shared::{
     concat_string,
     error::TuliproxError,
     model::{
-        CatalogMovieMetadataScope, ConfigTargetOptions, EpgChannel, EpgProgramme, EpgProgrammeDto, ShortEpgDto,
-        ShortEpgResultDto, StreamEpgEntry, StreamEpgItemRequest, StreamEpgRequest, StreamEpgResponse, TargetType,
-        XtreamArtwork, XtreamMappingFlags,
+        ConfigTargetOptions, EpgChannel, EpgProgramme, EpgProgrammeDto, ShortEpgDto, ShortEpgResultDto, StreamEpgEntry,
+        StreamEpgItemRequest, StreamEpgRequest, StreamEpgResponse, TargetType, XtreamArtwork, XtreamMappingFlags,
     },
     utils::{concat_path, concat_path_leading_slash, seal_web_ui_resource_url, Internable},
 };
@@ -313,6 +312,7 @@ impl EpgIconOutput<'_> {
 async fn lock_xmltv_guide(
     app: &AppState,
     output: TargetType,
+    visibility_output: TargetType,
     path: &Path,
     user: &ProxyUserCredentials,
     target: &ConfigTarget,
@@ -328,7 +328,7 @@ async fn lock_xmltv_guide(
         )
         .await?
     } else {
-        (XtreamGuideMovies::default(), app.app_config.file_locks.read_lock(path).await)
+        XtreamGuideMovies::for_broadcast_xmltv(&app.app_config, target, user, visibility_output, path).await?
     };
     Ok((Arc::new(movies), guard))
 }
@@ -355,25 +355,7 @@ async fn serve_epg(
     });
     let generator_info = server_url.unwrap_or_default();
 
-    let whole_xtream_guide = output == TargetType::Xtream
-        && target
-            .movie_guide_channels()
-            .is_some_and(|channels| matches!(channels.metadata_scope(), CatalogMovieMetadataScope::All));
-    let visible_epg_ids = if whole_xtream_guide {
-        // `includes_channel` checks every key against the publication's filtered Live listing.
-        // Intersecting it with an earlier scan would hide newly visible channels after a retry.
-        None
-    } else {
-        crate::api::endpoints::user_visibility::collect_visible_epg_channel_ids(
-            &app_state.app_config,
-            target,
-            user,
-            visibility_output,
-        )
-        .await
-    };
-
-    let (movies, bg_lock) = match lock_xmltv_guide(app_state, output, epg_path, user, target).await {
+    let (movies, bg_lock) = match lock_xmltv_guide(app_state, output, visibility_output, epg_path, user, target).await {
         Ok(guide) => guide,
         Err(err) => {
             error!("Failed to resolve EPG channel visibility for {}: {err}", target.name);
@@ -393,10 +375,7 @@ async fn serve_epg(
     let reader = task::spawn_blocking(move || {
         // Both sections see the same sorted EPG publication, even if a refresh is waiting to replace it.
         let _guard = bg_lock;
-        let visible = |id: &str| {
-            reader_movies.includes_channel(id)
-                && visible_epg_ids.as_ref().is_none_or(|ids| ids.contains(&id.to_lowercase()))
-        };
+        let visible = |id: &str| reader_movies.includes_channel(id);
         document::read_section(&epg_path, visible, header_tx)?;
         document::read_section(&epg_path, visible, channel_tx)
     });

@@ -15,6 +15,7 @@ mod epg_repository;
 pub mod failover_group_repository;
 mod failover_repository;
 mod geoip;
+mod guide_visibility;
 mod imdb;
 mod library_repository;
 mod lineup_guide_index;
@@ -100,7 +101,7 @@ pub use user_repository::*;
 pub use vod_catchup::*;
 pub use xtream_guide_movies::XtreamGuideMovies;
 #[cfg(feature = "test-support")]
-pub use xtream_guide_movies::BEFORE_XMLTV_DOCUMENT_LOCK;
+pub use xtream_guide_movies::{BEFORE_XMLTV_DOCUMENT_LOCK, XMLTV_ATTEMPT_COUNT, XMLTV_DOCUMENT_LOCK_PAUSE_ATTEMPTS};
 pub use xtream_playlist_iterator::*;
 pub use xtream_repository::*;
 

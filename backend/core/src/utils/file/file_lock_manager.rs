@@ -20,7 +20,7 @@ enum LockKey {
 
 #[derive(Clone)]
 pub struct FileLockManager {
-    locks: Arc<Mutex<HashMap<LockKey, Weak<RwLock<()>>>>>,
+    locks: Arc<Mutex<HashMap<LockKey, Weak<RwLock<u64>>>>>,
     internal_write_revisions: Arc<Mutex<HashMap<PathBuf, blake3::Hash>>>,
 }
 
@@ -34,7 +34,7 @@ impl FileLockManager {
 
     /// Removes all entries from the internal locks map whose `RwLock` has been dropped.
     ///
-    /// Each entry in the `HashMap` is stored as a `Weak<RwLock<()>>`. This method iterates
+    /// Each entry in the `HashMap` is stored as a `Weak<RwLock<u64>>`. This method iterates
     /// over all keys and removes the ones that cannot be upgraded to a strong `Arc` anymore.
     /// This helps prevent unbounded growth of the locks map for dynamic string keys.
     pub async fn prune_unused_locks(&self) {
@@ -114,6 +114,14 @@ impl FileLockManager {
         FileReadGuard::new(guard)
     }
 
+    /// Observe a completed write without holding a read lock across subsequent I/O.
+    /// Keeping the lock object alive makes its revision comparable for this observation only.
+    pub async fn observe_writes(&self, path: &Path) -> FileReadVersion {
+        let lock = self.get_or_create_lock(Self::get_lock_key_for_path(path)).await;
+        let revision = *lock.read().await;
+        FileReadVersion { lock, revision }
+    }
+
     // Acquires a write lock for the specified file and returns a FileWriteGuard.
     pub async fn write_lock(&self, path: &Path) -> FileWriteGuard {
         let file_lock = self.get_or_create_lock(Self::get_lock_key_for_path(path)).await;
@@ -165,7 +173,7 @@ impl FileLockManager {
     }
 
     // Helper function: retrieves or creates a lock for a file.
-    async fn get_or_create_lock(&self, lock_key: LockKey) -> Arc<RwLock<()>> {
+    async fn get_or_create_lock(&self, lock_key: LockKey) -> Arc<RwLock<u64>> {
         let mut locks = self.locks.lock().await;
 
         if let Some(weak_lock) = locks.get(&lock_key) {
@@ -175,7 +183,7 @@ impl FileLockManager {
             locks.remove(&lock_key);
         }
 
-        let file_lock = Arc::new(RwLock::new(()));
+        let file_lock = Arc::new(RwLock::new(0));
         locks.insert(lock_key, Arc::downgrade(&file_lock));
         file_lock
     }
@@ -193,22 +201,34 @@ impl fmt::Debug for FileLockManager {
     }
 }
 
-// Define FileReadGuard to hold both the lock reference and the actual read guard.
+pub struct FileReadVersion {
+    lock: Arc<RwLock<u64>>,
+    revision: u64,
+}
+
+impl FileReadVersion {
+    /// Never queue behind a writer: the caller may already hold a guard the writer needs.
+    pub fn is_current(&self) -> bool { self.lock.try_read().is_ok_and(|revision| *revision == self.revision) }
+}
+
 pub struct FileReadGuard {
-    _guard: OwnedRwLockReadGuard<()>,
+    _guard: OwnedRwLockReadGuard<u64>,
 }
 
 impl FileReadGuard {
-    fn new(guard: OwnedRwLockReadGuard<()>) -> Self { Self { _guard: guard } }
+    fn new(guard: OwnedRwLockReadGuard<u64>) -> Self { Self { _guard: guard } }
 }
 
 // Define FileWriteGuard to hold both the lock reference and the actual write guard.
 pub struct FileWriteGuard {
-    _guard: OwnedRwLockWriteGuard<()>,
+    _guard: OwnedRwLockWriteGuard<u64>,
 }
 
 impl FileWriteGuard {
-    fn new(guard: OwnedRwLockWriteGuard<()>) -> Self { Self { _guard: guard } }
+    fn new(mut guard: OwnedRwLockWriteGuard<u64>) -> Self {
+        *guard = guard.wrapping_add(1);
+        Self { _guard: guard }
+    }
 }
 
 fn normalize_path(path: &Path) -> PathBuf {
@@ -245,7 +265,7 @@ pub fn exec_file_lock_prune(app_config: &Arc<AppConfig>) {
 #[cfg(test)]
 mod tests {
     use super::{revision_is_missing, FileLockManager};
-    use std::io;
+    use std::{io, time::Duration};
 
     #[cfg(unix)]
     #[tokio::test]
@@ -276,6 +296,51 @@ mod tests {
         tokio::fs::write(&path, "external").await?;
         locks.record_loaded_revision(&path, blake3::hash(b"loaded")).await;
         assert!(!locks.is_internal_write_revision(&path).await);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_write_observation_detects_pending_and_completed_changes_to_its_path() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("publication");
+        let locks = FileLockManager::new();
+        let observed = locks.observe_writes(&path).await;
+        locks.prune_unused_locks().await;
+        let _other = locks.write_lock(&dir.path().join("other")).await;
+        assert!(observed.is_current());
+        let writer = locks.try_write_lock(&path).await?;
+        assert!(!observed.is_current());
+        drop(writer);
+        assert!(!observed.is_current());
+        assert!(locks.observe_writes(&path).await.is_current());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_queued_writer_invalidates_a_write_observation() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("publication");
+        let locks = FileLockManager::new();
+        let observed = locks.observe_writes(&path).await;
+        let reader = locks.read_lock(&path).await;
+        let writer_locks = locks.clone();
+        let writer_path = path.clone();
+        let writer = tokio::spawn(async move { writer_locks.write_lock(&writer_path).await });
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while observed.is_current() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the queued writer must invalidate the observation");
+        assert!(!observed.is_current());
+        drop(reader);
+        let write_guard = tokio::time::timeout(Duration::from_secs(1), writer)
+            .await
+            .expect("the writer must acquire the lock")
+            .expect("the writer task must not panic");
+        assert!(!observed.is_current());
+        drop(write_guard);
         Ok(())
     }
 

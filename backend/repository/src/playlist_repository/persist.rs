@@ -6,7 +6,7 @@ use super::{
         validate_force_empty_output_filters, validate_target_playlist_persistence, TargetPersistenceMode,
     },
     replacement::{OrdinaryPublication, StagePluginOutputs, TargetReplacement, TargetReplacementDeadline},
-    target::load_target_memory_cache_snapshot,
+    target::{guide_publication_path, load_target_memory_cache_snapshot},
     PlaylistStorageState, TargetPlaylistPersistOptions,
 };
 use crate::{
@@ -457,6 +457,7 @@ async fn persist_locked_playlist_views(
             }
         };
 
+    let guide_path = guide_publication_path(&target_path);
     if let Some(mut replacement) = replacement {
         let outputs = replacement
             .stage_outputs(
@@ -480,6 +481,8 @@ async fn persist_locked_playlist_views(
             }
             _ => TargetEmptyReplacementMode::Persist,
         };
+        // Staging hasn't touched the published guide. Readers can use it until the replacement starts.
+        let publication_locks = (file_lock, app_config.file_locks.write_lock(&guide_path).await);
         return replacement
             .publish(
                 app_config,
@@ -487,7 +490,7 @@ async fn persist_locked_playlist_views(
                 outputs,
                 playlist_state,
                 target_id_mapping,
-                file_lock,
+                publication_locks,
                 staged_groups,
                 mode,
                 options.replacement_deadline,
@@ -496,6 +499,9 @@ async fn persist_locked_playlist_views(
             .map_err(|err| vec![err]);
     }
 
+    // Ordinary outputs change one at a time. Invalidate guide readers before the first
+    // write and keep the guard until the memory cache also holds the published rows.
+    let publication_locks = (file_lock, app_config.file_locks.write_lock(&guide_path).await);
     // Only the view `lineup.json` is published from keeps a guide index. Any other index would
     // describe a playlist the reader no longer asks, and a later re-configuration could mistake it
     // for a current one.
@@ -705,7 +711,7 @@ async fn persist_locked_playlist_views(
             playlist_storage.drop_item_index(&target.name);
         }
     }
-    drop(file_lock);
+    drop(publication_locks);
 
     if errors.is_empty() {
         Ok(())

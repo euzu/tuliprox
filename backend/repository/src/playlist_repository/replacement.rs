@@ -419,7 +419,7 @@ impl TargetReplacement {
         outputs: StagedTargetViews,
         state: Option<&Arc<PlaylistStorageState>>,
         mut mapping: TargetIdMapping,
-        mapping_lock: Arc<FileWriteGuard>,
+        publication_locks: (Arc<FileWriteGuard>, FileWriteGuard),
         groups: FailoverGroupStagedPublication,
         mode: TargetEmptyReplacementMode,
         deadline: Option<Arc<TargetReplacementDeadline>>,
@@ -485,7 +485,7 @@ impl TargetReplacement {
         tokio::task::spawn_blocking(move || {
             let mut publication = deadline.as_deref().map(TargetReplacementDeadline::try_begin).transpose()?;
             let result = (|| {
-                let _guards = (mapping_lock, category_view, locks, groups, export_ownership_lock);
+                let _guards = (publication_locks, category_view, locks, groups, export_ownership_lock);
                 let cache = new_cache;
                 publish_prepared_target_file_replacements(&mut files, &mode)?;
                 if let Some((mut cache, storage)) = cache {
