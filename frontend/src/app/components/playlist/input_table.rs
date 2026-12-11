@@ -1,7 +1,8 @@
 use crate::{
     app::components::{
         convert_bool_to_chip_style, make_translated_header_callback, AppIcon, BatchInputContentView, Chip,
-        EpgConfigView, HideContent, InputHeaders, InputOptions, InputTypeView, RevealContent, Table, TableDefinition,
+        EpgConfigView, HideContent, IconButton, InputHeaders, InputOptions, InputTypeView, RevealContent, Table,
+        TableDefinition,
     },
     html_if,
     i18n::use_translation,
@@ -97,14 +98,15 @@ pub fn InputTable(props: &InputTableProps) -> Html {
                             let enabled_slots = slots.iter().filter(|slot| slot.enabled).count();
                             html! {
                                 <div class="tp__input-table__pool-header">
-                                    <button type="button" class="tp__input-table__collapse-btn"
-                                        aria-expanded={(!is_collapsed).to_string()}
-                                        onclick={Callback::from(move |event: MouseEvent| {
+                                    <IconButton
+                                        name="toggle_pool"
+                                        icon={if is_collapsed { "ChevronRight" } else { "ChevronDown" }}
+                                        aria_expanded={Some(!is_collapsed)}
+                                        onclick={Callback::from(move |(_name, event): (String, MouseEvent)| {
                                             event.stop_propagation();
                                             toggle.emit(input_id);
-                                        })}>
-                                        <AppIcon name={if is_collapsed { "ChevronRight" } else { "ChevronDown" }} />
-                                    </button>
+                                        })}
+                                    />
                                     <span>{ dto.name.as_ref() }</span>
                                     <Chip class="alias" label={format!("{enabled_slots}/{}", slots.len())} />
                                 </div>
@@ -164,7 +166,7 @@ pub fn InputTable(props: &InputTableProps) -> Html {
                           />
                     },
                     Some(InputColumn::Name) => html! {
-                        <span class="tp__input-table__alias-name">{ format!("↳ {}", alias.name) }</span>
+                        <span class="tp__input-table__alias-name">{ alias.name.as_ref() }</span>
                     },
                     Some(InputColumn::Url) => html! { alias.url.as_str() },
                     Some(InputColumn::Username) => alias.username.as_ref().map_or_else(|| html! {}, |u| html! {u}),

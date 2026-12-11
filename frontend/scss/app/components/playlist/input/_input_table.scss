@@ -14,14 +14,6 @@
     align-items: center;
     gap: var(--margin-default);
   }
-  &__collapse-btn {
-    display: inline-flex;
-    padding: 0;
-    border: none;
-    background: none;
-    color: inherit;
-    cursor: pointer;
-  }
   &__alias-name {
     padding-inline-start: 1.5rem;
   }
