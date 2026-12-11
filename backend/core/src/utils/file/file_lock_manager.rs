@@ -308,7 +308,7 @@ mod tests {
         locks.prune_unused_locks().await;
         let _other = locks.write_lock(&dir.path().join("other")).await;
         assert!(observed.is_current());
-        let writer = locks.try_write_lock(&path)?;
+        let writer = locks.try_write_lock(&path).await?;
         assert!(!observed.is_current());
         drop(writer);
         assert!(!observed.is_current());
