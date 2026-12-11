@@ -23,7 +23,7 @@ use std::{
 };
 use tuliprox_core::{
     model::is_input_expired,
-    utils::{file_reader, request::get_local_file_content, EnvResolvingReader},
+    utils::{file_reader, request::get_local_file_content, resolve_env_var},
 };
 use url::Url;
 #[cfg(windows)]
@@ -40,11 +40,16 @@ fn has_quoted_fields_marker(line: &str) -> bool { line.trim_end() == QUOTED_FIEL
 
 /// Appends one batch CSV field. A field that contains the separator or a double quote is wrapped in
 /// double quotes with inner quotes doubled (RFC 4180), so passwords and URLs may contain `;` or `"`.
+/// A field with an env placeholder is also quoted, because the expanded value may contain either one.
 /// Line breaks are not supported in batch CSV values and are written as-is, as before.
 fn push_csv_field(content: &mut String, field: &str, quoted: bool) {
     if !quoted {
         content.push_str(field);
-    } else if field.contains(CSV_SEPARATOR) || field.contains('"') || field.starts_with(HEADER_PREFIX) {
+    } else if field.contains(CSV_SEPARATOR)
+        || field.contains('"')
+        || field.contains("${env:")
+        || field.starts_with(HEADER_PREFIX)
+    {
         content.push('"');
         for ch in field.chars() {
             if ch == '"' {
@@ -366,6 +371,8 @@ pub fn csv_read_inputs_from_reader(
         };
 
         let columns = split_csv_line(&line, quoted);
+        // Expand env placeholders per field, after the split, so an expanded separator or quote stays in its field.
+        let columns: Vec<String> = columns.iter().map(|field| resolve_env_var(field.as_str())).collect();
         let mut invalid = false;
         for (&header, value) in default_columns.iter().zip(columns.iter()) {
             if let Err(err) = csv_assign_config_input_column(&mut config_input, input_type, header, value) {
@@ -391,10 +398,9 @@ async fn csv_read_inputs_from_path(
     file_path: &Path,
 ) -> Result<(PathBuf, Vec<ConfigInputAliasDto>), Error> {
     match get_local_file_content(file_path).await {
-        Ok(content) => Ok((
-            file_path.to_path_buf(),
-            csv_read_inputs_from_reader(input_type, EnvResolvingReader::new(file_reader(Cursor::new(content))))?,
-        )),
+        Ok(content) => {
+            Ok((file_path.to_path_buf(), csv_read_inputs_from_reader(input_type, file_reader(Cursor::new(content)))?))
+        }
         Err(err) => Err(err),
     }
 }
@@ -828,9 +834,9 @@ fn match_csv_account_credentials<'a>(
     let username = columns.iter().position(|column| column == FIELD_USERNAME).and_then(|index| values.get(index))?;
     let password = columns.iter().position(|column| column == FIELD_PASSWORD).and_then(|index| values.get(index))?;
     let url = columns.iter().position(|column| column == FIELD_URL).and_then(|index| values.get(index));
-    let username = tuliprox_core::utils::resolve_env_var(username);
-    let password = tuliprox_core::utils::resolve_env_var(password);
-    let url = url.map(|url| tuliprox_core::utils::resolve_env_var(url));
+    let username = resolve_env_var(username);
+    let password = resolve_env_var(password);
+    let url = url.map(|url| resolve_env_var(url));
     updates.iter().find(|update| {
         update.username.as_deref() == Some(username.as_str())
             && update.password.as_deref() == Some(password.as_str())
@@ -899,8 +905,8 @@ pub async fn csv_patch_batch_update_account_states(
         }
         let update = name_index
             .and_then(|index| values.get(index))
-            .and_then(|name| updates_by_name.get(name.as_str()))
-            .copied()
+            .map(|name| resolve_env_var(name.as_str()))
+            .and_then(|name| updates_by_name.get(name.as_str()).copied())
             .filter(|update| {
                 (update.username.is_none() && update.password.is_none())
                     || match_csv_account_credentials(&columns, &values, std::slice::from_ref(*update)).is_some()
@@ -1138,6 +1144,66 @@ mod tests {
     #[test]
     fn split_csv_line_falls_back_to_plain_split_on_unterminated_quote() {
         assert_eq!(super::split_csv_line(r#"a;"b;c"#, true), vec!["a", "\"b", "c"]);
+    }
+
+    #[test]
+    fn quoted_env_template_expands_after_the_field_split() {
+        std::env::set_var("TULIPROX_TEST_CSV1_PASS_7F3A", "p;w");
+        let content = "#name;username;password;url\n#!quoted-fields\nacct;user;\"${env:TULIPROX_TEST_CSV1_PASS_7F3A}\";http://p.example:8080\n";
+        let aliases = csv_read_inputs_from_reader(InputType::XtreamBatch, content.as_bytes())
+            .expect("marked batch with env template reads");
+        assert_eq!(aliases.len(), 1);
+        assert_eq!(aliases[0].password.as_deref(), Some("p;w"));
+        assert_eq!(aliases[0].url, "http://p.example:8080");
+        std::env::remove_var("TULIPROX_TEST_CSV1_PASS_7F3A");
+    }
+
+    #[test]
+    fn env_value_with_a_quote_stays_a_literal_password_character() {
+        std::env::set_var("TULIPROX_TEST_CSV3_PASS_9C5D", "p\"w;q");
+        let content = "#name;username;password;url\n#!quoted-fields\nacct;user;\"${env:TULIPROX_TEST_CSV3_PASS_9C5D}\";http://p.example:8080\n";
+        let aliases = csv_read_inputs_from_reader(InputType::XtreamBatch, content.as_bytes())
+            .expect("marked batch with quoted env value reads");
+        assert_eq!(aliases.len(), 1);
+        assert_eq!(aliases[0].password.as_deref(), Some("p\"w;q"));
+        assert_eq!(aliases[0].url, "http://p.example:8080");
+        std::env::remove_var("TULIPROX_TEST_CSV3_PASS_9C5D");
+    }
+
+    #[tokio::test]
+    async fn expiry_patch_keeps_quoted_env_template_and_reloads_password() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let csv_path = dir.path().join("aliases.csv");
+        let backup_dir = dir.path().join("backups");
+        std::env::set_var("TULIPROX_TEST_CSV2_PASS_8E4B", "p;w");
+        let raw = "#name;username;password;url;enabled;exp_date\n#!quoted-fields\nacct;user;\"${env:TULIPROX_TEST_CSV2_PASS_8E4B}\";http://p.example:8080;1;2020-01-01 00:00:00\n";
+        tokio::fs::write(&csv_path, raw).await?;
+        let update = BatchAccountStateUpdate {
+            identity: ProviderAccountIdentity::new("provider/acct", None, None),
+            account_name: "acct".into(),
+            username: None,
+            password: None,
+            url: None,
+            exp_date: Some(2_000_000_000),
+            disable: false,
+        };
+        let result = csv_patch_batch_update_account_states(
+            InputType::XtreamBatch,
+            &csv_path,
+            &[update],
+            backup_dir.to_string_lossy().as_ref(),
+        )
+        .await?;
+        assert!(result.changed);
+        assert_eq!(result.matched, vec![ProviderAccountIdentity::new("provider/acct", None, None)]);
+        let written = tokio::fs::read_to_string(&csv_path).await?;
+        assert!(written.contains("\"${env:TULIPROX_TEST_CSV2_PASS_8E4B}\""));
+        let (_, aliases) = csv_read_inputs_from_path(InputType::XtreamBatch, &csv_path).await?;
+        assert_eq!(aliases.len(), 1);
+        assert_eq!(aliases[0].password.as_deref(), Some("p;w"));
+        assert_eq!(aliases[0].url, "http://p.example:8080");
+        std::env::remove_var("TULIPROX_TEST_CSV2_PASS_8E4B");
+        Ok(())
     }
 
     #[test]
