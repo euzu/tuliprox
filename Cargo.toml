@@ -7,7 +7,7 @@ resolver = "2"
 reqwest = { path = "vendor/reqwest" }
 
 [workspace.package]
-version = "3.3.235"
+version = "3.3.236"
 edition = "2021"
 rust-version = "1.95.0"
 
