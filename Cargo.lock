@@ -5453,6 +5453,7 @@ dependencies = [
 name = "tuliprox-iptv"
 version = "3.3.237"
 dependencies = [
+ "arc-swap",
  "base64 0.23.1",
  "bytes",
  "chrono",

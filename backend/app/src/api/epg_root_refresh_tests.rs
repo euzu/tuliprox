@@ -297,9 +297,7 @@ impl Fixture {
                 let parse = |text: &str| {
                     crate::repository::csv_read_inputs_from_reader(
                         InputType::Xtream,
-                        crate::utils::EnvResolvingReader::new(std::io::BufReader::new(std::io::Cursor::new(
-                            text.as_bytes(),
-                        ))),
+                        std::io::BufReader::new(std::io::Cursor::new(text.as_bytes())),
                     )
                     .unwrap()
                 };

@@ -245,6 +245,14 @@
    overflow: hidden;
 }
 
+// A long list (many aliases) scrolls on its own, so the toolbar below it (Add Alias) stays reachable
+// instead of being pushed out of the clipped panel.
+.tp__form-list__items {
+   max-height: min(45vh, 26rem);
+   overflow-y: auto;
+   overscroll-behavior: contain;
+}
+
 .tp__form-list__item-arrow-btn {
    svg {
       transform: scale(2);

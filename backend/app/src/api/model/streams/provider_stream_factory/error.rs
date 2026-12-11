@@ -68,8 +68,17 @@ pub(super) fn should_reject_success_response_content_type(
 
 #[derive(Debug)]
 pub(super) enum ProviderStreamRequestFailure {
-    HlsStatus { status: StatusCode, headers: Vec<(String, String)> },
-    Status { status: StatusCode, provider_error_class: &'static str, serve_channel_unavailable: bool },
+    HlsStatus {
+        status: StatusCode,
+        headers: Vec<(String, String)>,
+    },
+    Status {
+        status: StatusCode,
+        provider_error_class: &'static str,
+        serve_channel_unavailable: bool,
+        /// The status the provider itself answered with, when the failure is a provider refusal rather than a local one.
+        upstream_status: Option<StatusCode>,
+    },
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -103,6 +112,17 @@ impl ProviderStreamRequestFailure {
     pub(super) fn status(&self) -> StatusCode {
         match self {
             Self::Status { status, .. } | Self::HlsStatus { status, .. } => *status,
+        }
+    }
+
+    /// Only a stream open that the provider refused with 401, 403 or 429 cools the account down.
+    /// HLS resource failures and server-side errors shared by the whole pool do not.
+    pub(super) fn starts_account_cooldown(&self) -> bool {
+        match self {
+            Self::Status { upstream_status: Some(status), .. } => {
+                matches!(*status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::TOO_MANY_REQUESTS)
+            }
+            Self::Status { upstream_status: None, .. } | Self::HlsStatus { .. } => false,
         }
     }
 
@@ -196,4 +216,59 @@ pub(super) fn failed_stream_account(
         return None;
     }
     Some(account)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn status_failure(status: StatusCode, upstream_status: Option<StatusCode>) -> ProviderStreamRequestFailure {
+        ProviderStreamRequestFailure::Status {
+            status,
+            provider_error_class: "test",
+            serve_channel_unavailable: false,
+            upstream_status,
+        }
+    }
+
+    #[test]
+    fn only_401_403_429_open_failures_start_a_cooldown() {
+        for status in [StatusCode::UNAUTHORIZED, StatusCode::FORBIDDEN, StatusCode::TOO_MANY_REQUESTS] {
+            assert!(
+                status_failure(status, Some(status)).starts_account_cooldown(),
+                "{status} must cool the account down"
+            );
+        }
+        for status in [StatusCode::BAD_GATEWAY, StatusCode::INTERNAL_SERVER_ERROR, StatusCode::NOT_FOUND] {
+            assert!(
+                !status_failure(status, Some(status)).starts_account_cooldown(),
+                "{status} is shared by the whole pool and must not cool the account down"
+            );
+        }
+        assert!(!status_failure(StatusCode::SERVICE_UNAVAILABLE, None).starts_account_cooldown());
+    }
+
+    #[test]
+    fn hls_resource_failures_never_start_a_cooldown() {
+        for status in [StatusCode::UNAUTHORIZED, StatusCode::FORBIDDEN, StatusCode::TOO_MANY_REQUESTS] {
+            let failure = ProviderStreamRequestFailure::HlsStatus { status, headers: Vec::new() };
+            assert!(!failure.starts_account_cooldown(), "an HLS resource fetch must not cool the account down");
+        }
+    }
+
+    #[test]
+    fn transport_error_status_mapping_starts_a_cooldown() {
+        use crate::utils::request::request_failed_status;
+
+        // A plain stream gets no HTTP response; the status only survives in the transport message.
+        for status in [StatusCode::UNAUTHORIZED, StatusCode::FORBIDDEN, StatusCode::TOO_MANY_REQUESTS] {
+            let message = format!("Request failed ({status}): http://provider.example/live/1.ts");
+            assert_eq!(request_failed_status(&message), Some(status));
+            let failure = status_failure(StatusCode::SERVICE_UNAVAILABLE, request_failed_status(&message));
+            assert!(failure.starts_account_cooldown(), "a transport {status} must cool the account down");
+        }
+        let message = "Request failed (502 Bad Gateway): http://provider.example/live/1.ts";
+        let failure = status_failure(StatusCode::SERVICE_UNAVAILABLE, request_failed_status(message));
+        assert!(!failure.starts_account_cooldown(), "a transport 502 must not cool the account down");
+    }
 }

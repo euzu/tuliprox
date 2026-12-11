@@ -71,11 +71,8 @@ fn sync_runtime_csv_accounts(
 fn backup_dir(app_state: &AppState) -> String { app_state.app_config.config.load().get_backup_dir().into_owned() }
 
 fn parse_csv(input_type: InputType, content: &[u8]) -> Result<Vec<ConfigInputAliasDto>, TuliproxError> {
-    repository::csv_read_inputs_from_reader(
-        input_type,
-        crate::utils::EnvResolvingReader::new(std::io::BufReader::new(std::io::Cursor::new(content))),
-    )
-    .map_err(|err| TuliproxError::ConfigInput(err.to_string()))
+    repository::csv_read_inputs_from_reader(input_type, std::io::BufReader::new(std::io::Cursor::new(content)))
+        .map_err(|err| TuliproxError::ConfigInput(err.to_string()))
 }
 
 /// Runs a repository CSV mutation under the caller's write lock and mirrors the result into the
@@ -244,4 +241,20 @@ pub(crate) async fn csv_patch_batch_sort_by_exp_date(
     let backup_dir = backup_dir(app_state);
     let mutation = repository::csv_patch_batch_sort_by_exp_date(input_type, csv_path, order, &backup_dir);
     mutate_csv(app_state, guard, input_type, csv_path, mutation, None).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_csv_expands_env_after_the_field_split() {
+        std::env::set_var("TULIPROX_TEST_CSV4_PASS_6A8E", "p\"w;q");
+        let content = "#name;username;password;url\n#!quoted-fields\nacct;user;\"${env:TULIPROX_TEST_CSV4_PASS_6A8E}\";http://p.example:8080\n";
+        let aliases = parse_csv(InputType::XtreamBatch, content.as_bytes()).expect("marked batch parses");
+        assert_eq!(aliases.len(), 1);
+        assert_eq!(aliases[0].password.as_deref(), Some("p\"w;q"));
+        assert_eq!(aliases[0].url, "http://p.example:8080");
+        std::env::remove_var("TULIPROX_TEST_CSV4_PASS_6A8E");
+    }
 }

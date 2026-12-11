@@ -1269,6 +1269,8 @@
   },
   "LABEL": {
     "EXPAND_COLLAPSE": "Auf- oder zuklappen",
+    "COLLAPSE_ALIASES": "Aliasse von {name} einklappen",
+    "EXPAND_ALIASES": "Aliasse von {name} ausklappen",
     "CATEGORY_FILTER": "Whitelist / Blacklist",
     "CATEGORY_ORDER": "Kategorie-Reihenfolge (Xtream)",
     "CATEGORY_ORDER_HINT": "Gilt für die Xtream-Kategorielisten. Player, die nach diesen Listen sortieren, zeigen deine Reihenfolge; M3U-Playlisten behalten die Provider-Reihenfolge.",
@@ -1480,6 +1482,7 @@
     "EDIT": "Edit",
     "EMPTY": "",
     "ENABLED": "Enabled",
+    "ACCOUNT_DISABLED": "Konto deaktiviert",
     "EPG": "Epg",
     "EPG_GROUPS": "Groups",
     "EDIT_EPG_SMART_MATCH": "Edit EPG Smart Match",
