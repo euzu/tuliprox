@@ -219,19 +219,21 @@ impl ConfigInputDto {
 #[cfg(test)]
 mod tests;
 
+mod account_slot;
 mod aliases;
 mod kind;
 mod options;
 mod prepare;
 mod provider;
 mod stalker;
+pub use account_slot::InputAccountSlotDto;
 pub use aliases::ConfigInputAliasDto;
 pub use kind::{
     ConfigInputStagedDto, InputCapabilities, InputFetchMethod, InputPersistence, InputType, StagedInputType,
 };
 pub use options::{
     default_flussonic_hls_catchup_max_duration_secs, ConfigInputOptionsDto, ContainerExtensionSamplingDto,
-    FlussonicHlsCatchup, DEFAULT_CONTAINER_EXTENSION_SAMPLING_MAX_CALLS,
+    FlussonicHlsCatchup, ProviderPoolStrategy, DEFAULT_CONTAINER_EXTENSION_SAMPLING_MAX_CALLS,
     DEFAULT_CONTAINER_EXTENSION_SAMPLING_MIN_INTERVAL_SECS, DEFAULT_CONTAINER_EXTENSION_SAMPLING_STOP_AFTER_REFUSALS,
     MAX_CONTAINER_EXTENSION_SAMPLING_CALLS,
 };

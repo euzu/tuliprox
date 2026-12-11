@@ -297,6 +297,7 @@ async fn provider_stream_request(
         status: StatusCode::BAD_GATEWAY,
         provider_error_class: "proxy_unavailable",
         serve_channel_unavailable: true,
+        upstream_status: None,
     };
     // The route of the account, from the snapshot the stream was planned with; the current
     // snapshot serves only a stream that was planned without one.
@@ -372,6 +373,7 @@ async fn provider_stream_request(
                         status: StatusCode::BAD_GATEWAY,
                         provider_error_class: "unexpected_content_type",
                         serve_channel_unavailable: true,
+                        upstream_status: None,
                     });
                 }
                 let response = prepare_provider_stream_response_for_request(response, stream_options).await;
@@ -383,6 +385,7 @@ async fn provider_stream_request(
                             status: StatusCode::BAD_GATEWAY,
                             provider_error_class,
                             serve_channel_unavailable: true,
+                            upstream_status: None,
                         });
                     }
                 };
@@ -429,11 +432,13 @@ async fn provider_stream_request(
                         status,
                         provider_error_class: classify_provider_status_error(status),
                         serve_channel_unavailable: true,
+                        upstream_status: Some(status),
                     }),
                     _ => Err(ProviderStreamRequestFailure::Status {
                         status,
                         provider_error_class: classify_provider_status_error(status),
                         serve_channel_unavailable: false,
+                        upstream_status: Some(status),
                     }),
                 };
             }
@@ -447,11 +452,13 @@ async fn provider_stream_request(
                         status,
                         provider_error_class: classify_provider_status_error(status),
                         serve_channel_unavailable: true,
+                        upstream_status: Some(status),
                     }),
                     _ => Err(ProviderStreamRequestFailure::Status {
                         status,
                         provider_error_class: classify_provider_status_error(status),
                         serve_channel_unavailable: false,
+                        upstream_status: Some(status),
                     }),
                 };
             }
@@ -459,6 +466,7 @@ async fn provider_stream_request(
                 status,
                 provider_error_class: classify_provider_status_error(status),
                 serve_channel_unavailable: false,
+                upstream_status: Some(status),
             })
         }
         Err(err) => {
@@ -473,6 +481,8 @@ async fn provider_stream_request(
                 status: StatusCode::SERVICE_UNAVAILABLE,
                 provider_error_class: classify_provider_io_error(&err),
                 serve_channel_unavailable: true,
+                // Plain streams get no HTTP error response from the transport, only its message.
+                upstream_status: crate::utils::request::request_failed_status(&err.to_string()),
             })
         }
     }
@@ -494,6 +504,49 @@ fn request_provider_account_probe(ctx: &ProviderStreamCtx, options: &ProviderStr
     }
     if let Some(account) = failed_stream_account(input, options) {
         ctx.active_provider.request_account_probe(&account.name);
+    }
+}
+
+/// The account this stream request was sent with, as name and identity for a cooldown report.
+/// The allocated account is used directly when present, so a failover-group member of another
+/// input is reachable; without it the account is resolved from the channel input as before.
+fn report_account_name_and_identity(
+    ctx: &ProviderStreamCtx,
+    options: &ProviderStreamFactoryOptions,
+) -> Option<(Arc<str>, shared::model::ProviderAccountIdentity)> {
+    if let Some(account) = &options.account {
+        return Some((Arc::clone(&account.name), account.account_identity()));
+    }
+    let channel = options.stream_channel.as_ref()?;
+    let sources = ctx.app_config.sources.load_full();
+    let input = sources.get_input_by_name(&channel.input_name)?;
+    let account = failed_stream_account(input, options)?;
+    let identity = account.account_identity();
+    Some((account.name, identity))
+}
+
+/// A stream open on this account was refused for a transient reason. The account takes no new streams
+/// for a short, growing cooldown, so new requests fail over to the rest of its pool.
+pub(super) fn report_transient_account_failure(ctx: &ProviderStreamCtx, options: &ProviderStreamFactoryOptions) {
+    if let Some((name, identity)) = report_account_name_and_identity(ctx, options) {
+        ctx.active_provider.report_provider_transient_failure(&name, identity);
+    }
+}
+
+/// Ends any cooldown on the account a stream just opened with. An account without cooldown state
+/// skips the report entirely, so a plain successful open costs one read of its own state. An HLS
+/// resource fetch is not a new stream open, so it never ends a cooldown.
+pub(super) fn report_account_stream_success(ctx: &ProviderStreamCtx, options: &ProviderStreamFactoryOptions) {
+    if options.flags.contains(ProviderStreamFactoryFlags::HlsResource) {
+        return;
+    }
+    if let Some(account) = &options.account {
+        if !account.has_transient_failures() {
+            return;
+        }
+    }
+    if let Some((name, identity)) = report_account_name_and_identity(ctx, options) {
+        ctx.active_provider.report_provider_stream_success(&name, identity);
     }
 }
 
@@ -535,6 +588,7 @@ pub(super) async fn get_provider_stream(
                         status: StatusCode::BAD_GATEWAY,
                         provider_error_class: "cancelled",
                         serve_channel_unavailable: false,
+                upstream_status: None,
                     });
                 }
                 res = request_future => res,
@@ -544,6 +598,7 @@ pub(super) async fn get_provider_stream(
         };
         match request_res {
             Ok(Some(stream_response)) => {
+                report_account_stream_success(ctx, stream_options);
                 return Ok(Some(stream_response));
             }
             Ok(None) => {
@@ -558,6 +613,11 @@ pub(super) async fn get_provider_stream(
             Err(failure) => {
                 if matches!(failure.status(), StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
                     request_provider_account_probe(ctx, stream_options);
+                }
+                if !stream_options.flags.contains(ProviderStreamFactoryFlags::HlsResource)
+                    && failure.starts_account_cooldown()
+                {
+                    report_transient_account_failure(ctx, stream_options);
                 }
                 if stream_options.flags.contains(ProviderStreamFactoryFlags::HlsResource)
                     || failure.should_serve_channel_unavailable()
@@ -626,6 +686,7 @@ pub(super) async fn get_provider_stream(
         status: StatusCode::SERVICE_UNAVAILABLE,
         provider_error_class: "service_unavailable",
         serve_channel_unavailable: true,
+        upstream_status: None,
     })
 }
 

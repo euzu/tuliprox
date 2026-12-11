@@ -67,6 +67,7 @@ const LABEL_PASSWORD: &str = "LABEL.PASSWORD";
 const LABEL_PERSIST: &str = "LABEL.PERSIST";
 const LABEL_PLAYBACK_PROVIDER: &str = "LABEL.PLAYBACK_PROVIDER";
 const LABEL_ENABLED: &str = "LABEL.ENABLED";
+const LABEL_ACCOUNT_DISABLED: &str = "LABEL.ACCOUNT_DISABLED";
 const LABEL_DISABLED: &str = "LABEL.DISABLED";
 const LABEL_ALIASES: &str = "LABEL.ALIASES";
 const LABEL_PRIORITY: &str = "LABEL.PRIORITY";
@@ -431,6 +432,7 @@ generate_form_reducer!(
         Persist => persist: Option<String>,
         PlaybackProvider => playback_provider: Option<String>,
         Enabled => enabled: bool,
+        AccountDisabled => account_disabled: bool,
         Priority => priority: i16,
         MaxConnections => max_connections: u16,
         SequentialGroup => sequential_group: Option<u32>,

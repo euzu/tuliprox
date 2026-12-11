@@ -19,7 +19,22 @@
   as the epg.guru 7-day feeds finish much sooner, and each XMLTV source now logs when its parse
   starts and how long it took, with the accepted channel/programme counts, at debug level.
 
+- **Multiple accounts of one input now form a pool.** Tuliprox reads the root account and its aliases as account
+  slots of one input, tracked per account. The new `pool_strategy` option picks the account for a new stream in a
+  priority group, a refused account cools down briefly, and M3U downloads move on only after HTTP 401 or 403. The
+  editor gains an **Account disabled** toggle and collapsible alias rows; the health banner shows one row per pool
+  with a row per member.
+
+- **Alias, connection and batch CSV fixes.** Refreshed expiry dates are kept on aliases, active connections are
+  reported per account, and Stalker alias presets are inherited from the input unless set on the alias. Batch CSV
+  values with separators are now quoted (marker line `#!quoted-fields`), and `${env:...}` placeholders expand
+  per field after the split.
+
 ## ⚠️ Breaking Changes
+
+- **Duplicate input or alias names across inputs now fail config loading.** Connection counters and health are
+  keyed by account name, so a repeated name would silently share state. Rename the duplicate input or alias; the
+  error names both inputs.
 
 - **Playlist updates, library scans, GeoIP and IMDb downloads and plugin tasks now run on a job queue.** See
   [Background Job Queue](docs/src/configuration/jobs.md). What clients see changes in these places:

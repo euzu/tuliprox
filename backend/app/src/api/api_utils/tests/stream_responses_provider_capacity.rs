@@ -234,7 +234,9 @@ async fn ts_direct_capacity_spreads_across_priority_groups_then_rejects_sixth() 
     assert!(sixth.is_none(), "sixth start must be rejected once A(2)+B(3) are exhausted");
 
     let active = app.active_provider.active_connections().expect("active connection map present");
-    assert_eq!(active.get("provider_a").copied(), Some(5), "multi lineup must hold five allocations in total");
+    assert_eq!(active.get("provider_a").copied(), Some(2), "each account reports its own connections");
+    assert_eq!(active.get("provider_b").copied(), Some(3), "each account reports its own connections");
+    assert_eq!(active.values().sum::<usize>(), 5, "the five allocations are the sum over accounts");
 
     let capacities = app.active_provider.provider_capacities_for_input(&input.name);
     let current_of = |name: &str| capacities.iter().find(|(n, _, _)| n.as_ref() == name).map(|(_, cur, _)| *cur);

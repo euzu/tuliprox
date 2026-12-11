@@ -293,41 +293,29 @@ fn collect_accounts(app_state: &AppState) -> Vec<Account> {
         .filter(|input| input.enabled && input.input_type.is_xtream())
         .flat_map(|input| {
             let panel = Arc::<str>::from(panel_identity(&input.url, &input.name));
-            let alias_snapshot = Arc::clone(&snapshot);
-            let root = input.username.as_ref().zip(input.password.as_ref()).and_then(|(username, password)| {
-                let route = snapshot.route_for_account(input, None).ok()?;
-                input.resolve_url(&input.url).ok().map(|url| Account {
-                    input_name: Arc::clone(&input.name),
-                    name: Arc::clone(&input.name),
-                    url: url.into_owned(),
-                    source_url: input.url.clone(),
-                    headers: input.headers.clone(),
-                    username: username.clone(),
-                    password: password.clone(),
-                    exp_date: input.exp_date,
-                    panel: Arc::clone(&panel),
-                    proxy_route: Some(route),
-                })
-            });
-            root.into_iter().chain(input.aliases.iter().flatten().filter(|alias| alias.enabled).filter_map(
-                move |alias| {
-                    alias.username.as_ref().zip(alias.password.as_ref()).and_then(|(username, password)| {
-                        let route = alias_snapshot.route_for_account(input, Some(&alias.name)).ok()?;
-                        input.resolve_url(&alias.url).ok().map(|url| Account {
-                            input_name: Arc::clone(&input.name),
-                            name: Arc::clone(&alias.name),
-                            url: url.into_owned(),
-                            source_url: alias.url.clone(),
-                            headers: input.headers.clone(),
-                            username: username.clone(),
-                            password: password.clone(),
-                            exp_date: alias.exp_date,
-                            panel: Arc::clone(&panel),
-                            proxy_route: Some(route),
-                        })
+            let snapshot = Arc::clone(&snapshot);
+            input
+                .account_slots()
+                // A disabled root is still probed: a renewed line is what re-enables it. Aliases need their own flag.
+                .filter(|slot| slot.is_root || slot.account_enabled)
+                .filter_map(move |slot| {
+                    let (username, password) = slot.username.zip(slot.password)?;
+                    let route =
+                        snapshot.route_for_account(input, (!slot.is_root).then_some(slot.name.as_ref())).ok()?;
+                    let url = input.resolve_url(slot.url).ok()?.into_owned();
+                    Some(Account {
+                        input_name: Arc::clone(&input.name),
+                        name: Arc::clone(slot.name),
+                        url,
+                        source_url: slot.url.to_string(),
+                        headers: input.headers.clone(),
+                        username: username.to_string(),
+                        password: password.to_string(),
+                        exp_date: slot.exp_date,
+                        panel: Arc::clone(&panel),
+                        proxy_route: Some(route),
                     })
-                },
-            ))
+                })
         })
         .collect()
 }

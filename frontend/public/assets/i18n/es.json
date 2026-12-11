@@ -1261,6 +1261,8 @@
   },
   "LABEL": {
     "EXPAND_COLLAPSE": "Expandir o contraer",
+    "COLLAPSE_ALIASES": "Contraer los alias de {name}",
+    "EXPAND_ALIASES": "Expandir los alias de {name}",
     "CATEGORY_FILTER": "Lista blanca / lista negra",
     "CATEGORY_ORDER": "Orden de categorías (Xtream)",
     "CATEGORY_ORDER_HINT": "Se aplica a las listas de categorías Xtream. Los reproductores que ordenan por estas listas muestran tu orden; las listas M3U mantienen el orden del proveedor.",
@@ -1474,6 +1476,7 @@
     "EDIT": "Editar",
     "EMPTY": "",
     "ENABLED": "Habilitado",
+    "ACCOUNT_DISABLED": "Cuenta deshabilitada",
     "EPG": "Epg",
     "EPG_GROUPS": "Grupos",
     "EDIT_EPG_SMART_MATCH": "Editar coincidencia inteligente de EPG",

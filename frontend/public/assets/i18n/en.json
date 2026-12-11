@@ -1269,6 +1269,8 @@
   },
   "LABEL": {
     "EXPAND_COLLAPSE": "Expand or collapse",
+    "COLLAPSE_ALIASES": "Collapse aliases of {name}",
+    "EXPAND_ALIASES": "Expand aliases of {name}",
     "CATEGORY_FILTER": "Whitelist / Blacklist",
     "CATEGORY_ORDER": "Category order (Xtream)",
     "CATEGORY_ORDER_HINT": "Applies to the Xtream category lists. Players that sort by these lists show your order; M3U playlists keep the provider order.",
@@ -1485,6 +1487,7 @@
     "EDIT": "Edit",
     "EMPTY": "",
     "ENABLED": "Enabled",
+    "ACCOUNT_DISABLED": "Account disabled",
     "EPG": "Epg",
     "EPG_GROUPS": "Groups",
     "EDIT_EPG_SMART_MATCH": "Edit EPG Smart Match",

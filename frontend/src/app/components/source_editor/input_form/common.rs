@@ -1,7 +1,7 @@
 use super::{
     input_persist_hint_key, input_url_hint_key, ConfigInputFormAction, ConfigInputFormState,
-    ConfigInputOptionsDtoFormState, ConfigInputOptionsFormAction, LABEL_CACHE_DURATION, LABEL_CONTAINER_EXTENSION,
-    LABEL_CONTAINER_EXTENSION_SAMPLING, LABEL_CONTAINER_EXTENSION_SAMPLING_MAX_CALLS,
+    ConfigInputOptionsDtoFormState, ConfigInputOptionsFormAction, LABEL_ACCOUNT_DISABLED, LABEL_CACHE_DURATION,
+    LABEL_CONTAINER_EXTENSION, LABEL_CONTAINER_EXTENSION_SAMPLING, LABEL_CONTAINER_EXTENSION_SAMPLING_MAX_CALLS,
     LABEL_CONTAINER_EXTENSION_SAMPLING_MIN_INTERVAL, LABEL_CONTAINER_EXTENSION_SAMPLING_STOP_AFTER_REFUSALS,
     LABEL_DISABLE_HLS_STREAMING, LABEL_ENABLED, LABEL_EXP_DATE, LABEL_FETCH_METHOD, LABEL_FLUSSONIC_HLS_AUDIO_TRACKS,
     LABEL_HEADERS, LABEL_LIVE, LABEL_LIVE_STREAMS, LABEL_MAX_CONNECTIONS, LABEL_METADATA, LABEL_NAME, LABEL_PASSWORD,
@@ -150,6 +150,9 @@ pub(super) fn CommonInputForm(props: &CommonInputFormProps) -> Html {
                 })}
                 { html_if!(connection, {
                     <>
+                        <div class="tp__config-view__cols-2">
+                            { edit_field_bool!(state, translate.t(LABEL_ACCOUNT_DISABLED), account_disabled, ConfigInputFormAction::AccountDisabled) }
+                        </div>
                         <div class="tp__config-view__cols-2">
                             { edit_field_number_u16!(state, translate.t(LABEL_MAX_CONNECTIONS), max_connections, ConfigInputFormAction::MaxConnections) }
                             { edit_field_number_i16!(state, translate.t(LABEL_PRIORITY), priority, ConfigInputFormAction::Priority) }

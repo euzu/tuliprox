@@ -1261,6 +1261,8 @@
   },
   "LABEL": {
     "EXPAND_COLLAPSE": "توسيع أو طي",
+    "COLLAPSE_ALIASES": "طي أسماء {name} المستعارة",
+    "EXPAND_ALIASES": "توسيع أسماء {name} المستعارة",
     "CATEGORY_FILTER": "القائمة البيضاء / القائمة السوداء",
     "CATEGORY_ORDER": "ترتيب الفئات (Xtream)",
     "CATEGORY_ORDER_HINT": "ينطبق على قوائم فئات Xtream. المشغلات التي ترتب حسب هذه القوائم تعرض ترتيبك؛ وتحتفظ قوائم M3U بترتيب المزود.",
@@ -1473,6 +1475,7 @@
     "EDIT": "تحرير",
     "EMPTY": "",
     "ENABLED": "مفعّل",
+    "ACCOUNT_DISABLED": "الحساب معطّل",
     "EPG": "EPG",
     "EPG_GROUPS": "المجموعات",
     "EDIT_EPG_SMART_MATCH": "تحرير المطابقة الذكية لـ EPG",
