@@ -849,7 +849,7 @@ impl<R: AsyncRead + Unpin> TvGuideStream<R> {
                     &mut self.skip_depth,
                     self.skip_programme.as_deref(),
                 ),
-                Err(_) => {}
+                Err(e) => note_read_error(&e, &mut self.skip_depth),
             }
             self.buf.clear();
             if out.len() > before {
@@ -915,6 +915,16 @@ fn should_skip_tag(stack: &[XmlTag], e: &BytesStart, skip_programme: Option<&Pro
     let parent = stack.last().map(|tag| tag.name.as_ref());
     (parent == Some(EPG_TAG_PROGRAMME) && !PROGRAMME_READ_TAGS.contains(&name))
         || (parent == Some(EPG_TAG_CHANNEL) && !CHANNEL_READ_TAGS.contains(&name))
+}
+
+/// quick-xml consumes a mismatched end tag and returns an error instead of an
+/// End event, so a skipped subtree loses one depth level here.
+fn note_read_error(err: &quick_xml::Error, skip_depth: &mut usize) {
+    if *skip_depth > 0
+        && matches!(err, quick_xml::Error::IllFormed(quick_xml::errors::IllFormedError::MismatchedEndTag { .. }))
+    {
+        *skip_depth = skip_depth.saturating_sub(1);
+    }
 }
 
 fn dispatch_event<F>(
@@ -1058,7 +1068,7 @@ where
         match xml_reader.read_event_into_async(&mut buf).await {
             Ok(Event::Eof) => break,
             Ok(event) => dispatch_event(event, callback, &mut stack, &mut text, &mut skip_depth, skip_programme),
-            Err(_) => {}
+            Err(e) => note_read_error(&e, &mut skip_depth),
         }
         // quick_xml does not clear the buffer between events — the borrow
         // returned by `read_event_into_async` is dropped at the end of each
@@ -1294,6 +1304,68 @@ mod tests {
         assert_eq!(programmes_plain.len(), 1);
         assert_eq!(raw, 1, "a malformed attribute must not hide the channel attribute");
         assert_eq!(programmes.len(), 1);
+    }
+
+    const MISMATCHED_REJECTED_XML: &str = r#"<tv>
+            <channel id="accepted.channel"><display-name>Accepted One</display-name></channel>
+            <programme channel="rejected.channel" start="20300101090000 +0000" stop="20300101100000 +0000">
+                <title>Rejected Show</titel>
+                <desc>Rejected description</descc>
+            </programme>
+            <programme channel="accepted.channel" start="20300101100000 +0000" stop="20300101110000 +0000">
+                <title>Accepted Show</title>
+            </programme>
+        </tv>"#;
+
+    #[tokio::test]
+    async fn skip_predicate_recovers_after_mismatched_tag_in_rejected_programme() {
+        let (_, programmes, raw) = collect_guide(MISMATCHED_REJECTED_XML, true).await;
+        let (_, programmes_plain, _) = collect_guide(MISMATCHED_REJECTED_XML, false).await;
+
+        assert_eq!(raw, 1, "predicate must emit only the accepted programme");
+        assert_eq!(programmes.len(), 1);
+        assert_eq!(programmes_plain.len(), 1, "without the predicate the accepted programme is emitted");
+        assert_eq!(programmes[0].title, programmes_plain[0].title);
+        assert_eq!(programmes[0].start, programmes_plain[0].start);
+        assert_eq!(programmes[0].stop, programmes_plain[0].stop);
+        assert_eq!(programmes[0].get_transient_channel_id(), programmes_plain[0].get_transient_channel_id());
+        assert_eq!(programmes[0].title.as_deref(), Some("Accepted Show"));
+    }
+
+    #[tokio::test]
+    async fn skip_predicate_recovers_after_mismatched_tag_in_unread_child() {
+        let xml = r#"<tv>
+            <channel id="accepted.channel"><display-name>Accepted One</display-name></channel>
+            <programme channel="accepted.channel" start="20300101090000 +0000" stop="20300101100000 +0000">
+                <title>First Show</title>
+                <credits><actor>Alice</actr></credits>
+            </programme>
+            <programme channel="accepted.channel" start="20300101100000 +0000" stop="20300101110000 +0000">
+                <title>Second Show</title>
+            </programme>
+        </tv>"#;
+
+        let (_, programmes, raw) = collect_guide(xml, true).await;
+
+        assert_eq!(raw, 2, "both accepted programmes must be emitted");
+        assert_eq!(programmes.len(), 2);
+        assert_eq!(programmes[0].title.as_deref(), Some("First Show"));
+        assert_eq!(programmes[1].title.as_deref(), Some("Second Show"));
+    }
+
+    #[tokio::test]
+    async fn tv_guide_stream_recovers_after_mismatched_tag_in_rejected_programme() {
+        let predicate: Arc<ProgrammeSkipPredicate> = Arc::new(|channel: &str| channel == "accepted.channel");
+        let mut tags = Vec::new();
+        let mut stream = TvGuideStream::new(MISMATCHED_REJECTED_XML.as_bytes(), Some(Arc::clone(&predicate)));
+        while stream.next_tags(&mut tags).await {}
+
+        let programmes: Vec<&XmlTag> = tags.iter().filter(|tag| tag.name.as_ref() == EPG_TAG_PROGRAMME).collect();
+        assert_eq!(programmes.len(), 1, "stream must emit the accepted programme exactly once");
+        assert_eq!(
+            programmes[0].get_attribute_value(&EPG_ATTRIB_CHANNEL.intern()).map(|value| &**value),
+            Some("accepted.channel")
+        );
     }
 
     #[tokio::test]
