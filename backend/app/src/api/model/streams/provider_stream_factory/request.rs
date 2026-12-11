@@ -507,29 +507,42 @@ fn request_provider_account_probe(ctx: &ProviderStreamCtx, options: &ProviderStr
     }
 }
 
-/// The account this stream request was sent with, if it can be resolved.
-fn stream_account(
+/// The account this stream request was sent with, as name and identity for a cooldown report.
+/// The allocated account is used directly when present, so a failover-group member of another
+/// input is reachable; without it the account is resolved from the channel input as before.
+fn report_account_name_and_identity(
     ctx: &ProviderStreamCtx,
     options: &ProviderStreamFactoryOptions,
-) -> Option<crate::model::ConfigInput> {
+) -> Option<(Arc<str>, shared::model::ProviderAccountIdentity)> {
+    if let Some(account) = &options.account {
+        return Some((Arc::clone(&account.name), account.account_identity()));
+    }
     let channel = options.stream_channel.as_ref()?;
     let sources = ctx.app_config.sources.load_full();
     let input = sources.get_input_by_name(&channel.input_name)?;
-    failed_stream_account(input, options)
+    let account = failed_stream_account(input, options)?;
+    let identity = account.account_identity();
+    Some((account.name, identity))
 }
 
 /// A stream open on this account was refused for a transient reason. The account takes no new streams
 /// for a short, growing cooldown, so new requests fail over to the rest of its pool.
-fn report_transient_account_failure(ctx: &ProviderStreamCtx, options: &ProviderStreamFactoryOptions) {
-    if let Some(account) = stream_account(ctx, options) {
-        ctx.active_provider.report_provider_transient_failure(&account.name, account.account_identity());
+pub(super) fn report_transient_account_failure(ctx: &ProviderStreamCtx, options: &ProviderStreamFactoryOptions) {
+    if let Some((name, identity)) = report_account_name_and_identity(ctx, options) {
+        ctx.active_provider.report_provider_transient_failure(&name, identity);
     }
 }
 
-/// Ends any cooldown on the account a stream just opened with.
-fn report_account_stream_success(ctx: &ProviderStreamCtx, options: &ProviderStreamFactoryOptions) {
-    if let Some(account) = stream_account(ctx, options) {
-        ctx.active_provider.report_provider_stream_success(&account.name, account.account_identity());
+/// Ends any cooldown on the account a stream just opened with. An account without cooldown state
+/// skips the report entirely, so a plain successful open costs one read of its own state.
+pub(super) fn report_account_stream_success(ctx: &ProviderStreamCtx, options: &ProviderStreamFactoryOptions) {
+    if let Some(account) = &options.account {
+        if !account.has_transient_failures() {
+            return;
+        }
+    }
+    if let Some((name, identity)) = report_account_name_and_identity(ctx, options) {
+        ctx.active_provider.report_provider_stream_success(&name, identity);
     }
 }
 

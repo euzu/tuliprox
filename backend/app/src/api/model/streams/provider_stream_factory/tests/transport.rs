@@ -85,6 +85,86 @@ fn auth_failure_selects_origin_and_allocated_account() -> Result<(), Box<dyn std
     Ok(())
 }
 
+#[tokio::test]
+async fn report_for_an_account_of_another_input_changes_that_accounts_cooldown(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let pool_dto = shared::model::ConfigInputDto {
+        name: Arc::from("pool"),
+        url: "http://pool.example".to_string(),
+        username: Some("pool_user".to_string()),
+        password: Some("pool_pass".to_string()),
+        max_connections: 1,
+        aliases: Some(vec![shared::model::ConfigInputAliasDto {
+            name: Arc::from("pool_alias"),
+            url: "http://pool-alias.example".to_string(),
+            username: Some("alias_user".to_string()),
+            password: Some("alias_pass".to_string()),
+            max_connections: 1,
+            enabled: true,
+            ..shared::model::ConfigInputAliasDto::default()
+        }]),
+        ..shared::model::ConfigInputDto::default()
+    };
+    let pool_input = crate::model::ConfigInput::from(&pool_dto);
+    let channel_dto = shared::model::ConfigInputDto {
+        name: Arc::from("channel_input"),
+        url: "http://channel.example".to_string(),
+        username: Some("channel_user".to_string()),
+        password: Some("channel_pass".to_string()),
+        ..shared::model::ConfigInputDto::default()
+    };
+    let channel_input = crate::model::ConfigInput::from(&channel_dto);
+
+    let app_config = test_app_config();
+    app_config.sources.store(Arc::new(SourcesConfig {
+        inputs: vec![Arc::new(channel_input), Arc::new(pool_input.clone())],
+        ..SourcesConfig::default()
+    }));
+    let event_manager = Arc::new(crate::api::model::EventManager::new());
+    let active_provider = Arc::new(crate::api::model::ActiveProviderManager::new(&app_config, &event_manager));
+    let shared_stream_manager = Arc::new(crate::api::model::SharedStreamManager::new(Arc::clone(&active_provider)));
+    active_provider.set_shared_stream_manager(&shared_stream_manager);
+    let geo_ip = Arc::new(ArcSwapOption::<crate::repository::GeoIp>::default());
+    let active_users =
+        Arc::new(crate::api::model::ActiveUserManager::new(&app_config.config.load(), &geo_ip, &event_manager));
+    let connection_manager = Arc::new(crate::api::model::ConnectionManager::new(
+        &active_users,
+        &active_provider,
+        &shared_stream_manager,
+        &event_manager,
+        None,
+    ));
+    let ctx = tuliprox_session::stream_ctx::ProviderStreamCtx {
+        active_provider,
+        app_config: Arc::clone(&app_config),
+        connection_manager,
+        http_clients: Arc::new(crate::model::HttpClients::unconfigured().expect("unconfigured http clients")),
+    };
+
+    // The stream opened on the pool alias, but the channel still names the other input: failover-group shape.
+    let mut options = redirect_test_options(&Url::parse("http://pool-alias.example/live/alias_user/alias_pass/1.ts")?);
+    let provider = ctx.active_provider.find_provider_config(&Arc::from("pool_alias")).ok_or("pool alias config")?;
+    options.account = Some(Arc::clone(&provider));
+    options.stream_channel = Some(StreamChannel { input_name: Arc::from("channel_input"), ..Default::default() });
+    assert!(matches!(
+        provider.probe_capacity(false, 0, true),
+        tuliprox_core::model::ProviderConfigAllocation::Available
+    ));
+
+    super::super::request::report_transient_account_failure(&ctx, &options);
+    assert!(
+        matches!(provider.probe_capacity(false, 0, true), tuliprox_core::model::ProviderConfigAllocation::Exhausted),
+        "the failure report must cool down the pool alias although the channel names another input"
+    );
+
+    super::super::request::report_account_stream_success(&ctx, &options);
+    assert!(
+        matches!(provider.probe_capacity(false, 0, true), tuliprox_core::model::ProviderConfigAllocation::Available),
+        "the success report must end the pool alias cooldown"
+    );
+    Ok(())
+}
+
 #[test]
 fn cross_origin_provider_requests_keep_only_redirect_safe_headers() {
     let stream_url = Url::parse("http://provider-a.example/live/segment.ts").unwrap();

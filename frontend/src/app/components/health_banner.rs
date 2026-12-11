@@ -58,7 +58,8 @@ const CAPACITY_WARN_RATIO: f64 = 0.8;
 struct ProviderRow {
     name: Arc<str>,
     current: usize,
-    max: u16,
+    /// `None` when the account is not in the capacity lookup (its limit is unknown), `Some(0)` when unlimited.
+    max: Option<u16>,
     signal: Signal,
 }
 
@@ -103,7 +104,9 @@ fn group_provider_rows(
             };
             if capacity.is_empty() {
                 // Not in the capacity lookup (e.g. its input was reloaded): judge the pool by its active members.
-                capacity = members.iter().map(|row| row.max).collect();
+                // An unknown member limit counts as unlimited for the pool sum; the member row itself
+                // still shows no limit.
+                capacity = members.iter().map(|row| row.max.unwrap_or(0)).collect();
             }
             let capacity_len = capacity.len();
             let unlimited = capacity.contains(&0);
@@ -127,7 +130,7 @@ fn group_provider_rows(
                     })
                     .sum()
             } else {
-                members.iter().map(|row| row.current.min(usize::from(row.max))).sum()
+                members.iter().map(|row| row.current.min(usize::from(row.max.unwrap_or(0)))).sum()
             };
             let signal = if unlimited {
                 Signal::Ok
@@ -157,6 +160,16 @@ fn group_provider_rows(
             ProviderGroupRow { name: key, current, max, unlimited, signal, members }
         })
         .collect()
+}
+
+/// Formats one provider value. `None` is an unknown limit (the account is not in the capacity
+/// lookup), `Some(0)` is unlimited, and `Some(limit)` is a finite limit.
+fn format_provider_value(current: usize, max: Option<u32>) -> String {
+    match max {
+        None => format!("{current} / -"),
+        Some(0) => format!("{current} / \u{221e}"),
+        Some(limit) => format!("{current} / {limit}"),
+    }
 }
 
 /// Slots are built from the configured enabled members, not from the live
@@ -287,21 +300,22 @@ pub fn HealthBanner() -> Html {
         Some(stats) => {
             if let Some(map) = &stats.active_provider_connections {
                 for (name, current) in map {
-                    let max = max_lookup.get(name.as_ref()).copied().unwrap_or(0);
-                    if *current == 0 && max == 0 {
+                    let max = max_lookup.get(name.as_ref()).copied();
+                    if *current == 0 && max.is_none_or(|limit| limit == 0) {
                         continue;
                     }
-                    let signal = if max == 0 {
-                        Signal::Ok
-                    } else {
-                        let ratio = *current as f64 / f64::from(max);
-                        if ratio >= 1.0 {
-                            Signal::Bad
-                        } else if ratio >= CAPACITY_WARN_RATIO {
-                            Signal::Warn
-                        } else {
-                            Signal::Ok
+                    let signal = match max {
+                        Some(limit) if limit > 0 => {
+                            let ratio = *current as f64 / f64::from(limit);
+                            if ratio >= 1.0 {
+                                Signal::Bad
+                            } else if ratio >= CAPACITY_WARN_RATIO {
+                                Signal::Warn
+                            } else {
+                                Signal::Ok
+                            }
                         }
+                        _ => Signal::Ok,
                     };
                     provider_rows.push(ProviderRow { name: name.clone(), current: *current, max, signal });
                 }
@@ -497,9 +511,12 @@ pub fn HealthBanner() -> Html {
         }
     };
 
-    let provider_line = |name: &Arc<str>, current: usize, max: u32, unlimited: bool, signal: Signal, member: bool| {
-        let ratio = if unlimited || max == 0 { 0.0 } else { (current as f64 / f64::from(max)).clamp(0.0, 1.0) };
-        let value = if unlimited { format!("{current} / ∞") } else { format!("{current} / {max}") };
+    let provider_line = |name: &Arc<str>, current: usize, limit: Option<u32>, signal: Signal, member: bool| {
+        let ratio = match limit {
+            Some(limit) if limit > 0 => (current as f64 / f64::from(limit)).clamp(0.0, 1.0),
+            _ => 0.0,
+        };
+        let value = format_provider_value(current, limit);
         let class = if member {
             "tp__health-banner__provider tp__health-banner__provider--member"
         } else {
@@ -520,9 +537,15 @@ pub fn HealthBanner() -> Html {
         .map(|group| {
             html! {
                 <>
-                    { provider_line(&group.name, group.current, group.max, group.unlimited, group.signal, false) }
+                    { provider_line(
+                        &group.name,
+                        group.current,
+                        if group.unlimited { Some(0) } else { Some(group.max) },
+                        group.signal,
+                        false,
+                    ) }
                     { for group.members.iter().map(|row| {
-                        provider_line(&row.name, row.current, u32::from(row.max), row.max == 0, row.signal, true)
+                        provider_line(&row.name, row.current, row.max.map(u32::from), row.signal, true)
                     }) }
                 </>
             }
@@ -659,7 +682,7 @@ mod tests {
         let capacity = std::collections::HashMap::from([(name("pool"), 5_u16), (name("pool_alias"), 1_u16)]);
         let group_lookup =
             std::collections::HashMap::from([(name("pool"), name("pool")), (name("pool_alias"), name("pool"))]);
-        let rows = vec![ProviderRow { name: name("pool_alias"), current: 1, max: 1, signal: Signal::Bad }];
+        let rows = vec![ProviderRow { name: name("pool_alias"), current: 1, max: Some(1), signal: Signal::Bad }];
 
         let groups = group_provider_rows(&rows, &capacity, &group_lookup);
         assert_eq!(groups.len(), 1);
@@ -678,7 +701,7 @@ mod tests {
         let capacity = std::collections::HashMap::from([(name("pool_alias"), 1_u16)]);
         let group_lookup =
             std::collections::HashMap::from([(name("pool"), name("pool")), (name("pool_alias"), name("pool"))]);
-        let rows = vec![ProviderRow { name: name("pool"), current: 2, max: 5, signal: Signal::Ok }];
+        let rows = vec![ProviderRow { name: name("pool"), current: 2, max: None, signal: Signal::Ok }];
 
         let groups = group_provider_rows(&rows, &capacity, &group_lookup);
         assert_eq!(groups[0].current, 0, "draining root streams are not pool utilization");
@@ -693,7 +716,7 @@ mod tests {
         let name: Arc<str> = Arc::from("solo");
         let capacity = std::collections::HashMap::from([(name.clone(), 2_u16)]);
         let group_lookup = std::collections::HashMap::from([(name.clone(), name.clone())]);
-        let rows = vec![ProviderRow { name: name.clone(), current: 2, max: 2, signal: Signal::Bad }];
+        let rows = vec![ProviderRow { name: name.clone(), current: 2, max: Some(2), signal: Signal::Bad }];
 
         let groups = group_provider_rows(&rows, &capacity, &group_lookup);
         assert!(matches!(groups[0].signal, Signal::Bad), "2 of 2 in use is saturated");
@@ -710,8 +733,8 @@ mod tests {
         let group_lookup =
             std::collections::HashMap::from([(name("pool"), name("pool")), (name("pool_alias"), name("pool"))]);
         let rows = vec![
-            ProviderRow { name: name("pool"), current: 2, max: 0, signal: Signal::Ok },
-            ProviderRow { name: name("pool_alias"), current: 0, max: 1, signal: Signal::Ok },
+            ProviderRow { name: name("pool"), current: 2, max: None, signal: Signal::Ok },
+            ProviderRow { name: name("pool_alias"), current: 0, max: Some(1), signal: Signal::Ok },
         ];
 
         let groups = group_provider_rows(&rows, &capacity, &group_lookup);
@@ -722,6 +745,7 @@ mod tests {
         assert_eq!(groups[0].members.len(), 2, "member rows stay visible for the draining root");
         assert_eq!(groups[0].members[0].name.as_ref(), "pool");
         assert_eq!(groups[0].members[0].current, 2);
+        assert_eq!(groups[0].members[0].max, None, "the draining root has no limit to show");
     }
 
     #[test]
@@ -733,8 +757,8 @@ mod tests {
         let group_lookup =
             std::collections::HashMap::from([(name("pool"), name("pool")), (name("pool_alias"), name("pool"))]);
         let rows = vec![
-            ProviderRow { name: name("pool"), current: 0, max: 1, signal: Signal::Ok },
-            ProviderRow { name: name("pool_alias"), current: 2, max: 1, signal: Signal::Bad },
+            ProviderRow { name: name("pool"), current: 0, max: Some(1), signal: Signal::Ok },
+            ProviderRow { name: name("pool_alias"), current: 2, max: Some(1), signal: Signal::Bad },
         ];
 
         let groups = group_provider_rows(&rows, &capacity, &group_lookup);
@@ -754,8 +778,8 @@ mod tests {
         let group_lookup =
             std::collections::HashMap::from([(name("pool"), name("pool")), (name("pool_alias"), name("pool"))]);
         let rows = vec![
-            ProviderRow { name: name("pool"), current: 1, max: 1, signal: Signal::Bad },
-            ProviderRow { name: name("pool_alias"), current: 1, max: 1, signal: Signal::Bad },
+            ProviderRow { name: name("pool"), current: 1, max: Some(1), signal: Signal::Bad },
+            ProviderRow { name: name("pool_alias"), current: 1, max: Some(1), signal: Signal::Bad },
         ];
 
         let groups = group_provider_rows(&rows, &capacity, &group_lookup);
@@ -804,6 +828,14 @@ mod tests {
         assert!(!compute_saturated(&capacity, Some(&connections), &groups));
         connections.insert(Arc::from("fallback"), 5usize);
         assert!(compute_saturated(&capacity, Some(&connections), &groups));
+    }
+
+    #[test]
+    fn provider_value_without_a_limit_is_not_shown_as_unlimited() {
+        use super::format_provider_value;
+        assert_eq!(format_provider_value(2, None), "2 / -");
+        assert_eq!(format_provider_value(2, Some(0)), "2 / \u{221e}");
+        assert_eq!(format_provider_value(2, Some(5)), "2 / 5");
     }
 }
 

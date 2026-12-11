@@ -223,30 +223,40 @@ impl SingleProviderLineup {
         }
     }
 
+    /// Tries the allocation passes in order: (no grace, honor cooldown), (no grace, ignore it),
+    /// (grace, honor it), (grace, ignore it). Grace passes run only when `with_grace` is set.
+    fn scan<T>(with_grace: bool, mut select: impl FnMut(bool, bool) -> Option<T>) -> Option<T> {
+        for (grace, honor_cooldown) in [(false, true), (false, false), (true, true), (true, false)] {
+            if grace && !with_grace {
+                continue;
+            }
+            if let Some(item) = select(grace, honor_cooldown) {
+                return Some(item);
+            }
+        }
+        None
+    }
+
     fn get_next(&self, grace_period_timeout_secs: u64) -> Option<Arc<ProviderConfig>> {
-        [true, false]
-            .into_iter()
-            .find_map(|honor_cooldown| self.provider.get_next(false, grace_period_timeout_secs, honor_cooldown))
+        Self::scan(false, |grace, honor_cooldown| {
+            self.provider.get_next(grace, grace_period_timeout_secs, honor_cooldown)
+        })
     }
 
     fn acquire(&self, with_grace: bool, grace_period_timeout_secs: u64) -> ProviderAllocation {
-        [true, false]
-            .into_iter()
-            .find_map(|honor_cooldown| {
-                let allocation = self.provider.try_allocate(with_grace, grace_period_timeout_secs, honor_cooldown);
-                (!matches!(allocation, ProviderAllocation::Exhausted)).then_some(allocation)
-            })
-            .unwrap_or(ProviderAllocation::Exhausted)
+        Self::scan(with_grace, |grace, honor_cooldown| {
+            let allocation = self.provider.try_allocate(grace, grace_period_timeout_secs, honor_cooldown);
+            (!matches!(allocation, ProviderAllocation::Exhausted)).then_some(allocation)
+        })
+        .unwrap_or(ProviderAllocation::Exhausted)
     }
 
     fn probe(&self, with_grace: bool, grace_period_timeout_secs: u64) -> ProviderAllocation {
-        [true, false]
-            .into_iter()
-            .find_map(|honor_cooldown| {
-                let allocation = self.provider.probe_capacity(with_grace, grace_period_timeout_secs, honor_cooldown);
-                (!matches!(allocation, ProviderAllocation::Exhausted)).then_some(allocation)
-            })
-            .unwrap_or(ProviderAllocation::Exhausted)
+        Self::scan(with_grace, |grace, honor_cooldown| {
+            let allocation = self.provider.probe_capacity(grace, grace_period_timeout_secs, honor_cooldown);
+            (!matches!(allocation, ProviderAllocation::Exhausted)).then_some(allocation)
+        })
+        .unwrap_or(ProviderAllocation::Exhausted)
     }
 
     #[cfg(test)]
@@ -537,44 +547,26 @@ impl MultiProviderLineup {
         self.acquire_excluding(with_grace, grace_period_timeout_secs, &std::collections::HashSet::new())
     }
 
-    fn scan_priority_groups<T>(
-        &self,
-        with_grace: bool,
-        mut select: impl FnMut(&ProviderPriorityGroup, bool) -> Option<T>,
-    ) -> Option<T> {
-        // Prefer providers with available capacity (no grace allocations),
-        // scanning priority groups from highest -> lowest.
-        for priority_group in &self.providers {
-            if let Some(item) = select(priority_group, false) {
-                return Some(item);
-            }
-        }
-
-        if !with_grace {
-            return None;
-        }
-
-        // If every provider is at capacity, allow grace allocations while respecting priority order.
-        for priority_group in &self.providers {
-            if let Some(item) = select(priority_group, true) {
-                return Some(item);
-            }
-        }
-
-        None
-    }
-
-    /// Scans the pool with cooldowns respected first; only when that finds nothing, scans it again
-    /// with cooldowns ignored. A cooldown steers new streams away from a refused account but must
-    /// never let the pool refuse a stream that capacity allows.
+    /// Scans the pool in pass order: (no grace, honor cooldown), (no grace, ignore it),
+    /// (grace, honor it), (grace, ignore it), scanning priority groups from highest to lowest
+    /// within each pass. A free cooling account therefore wins over a grace slot on a busy
+    /// account, and a cooldown never refuses a stream that pool capacity allows.
     fn scan_with_cooldown_fallback<T>(
         &self,
         with_grace: bool,
         mut select: impl FnMut(&ProviderPriorityGroup, bool, bool) -> Option<T>,
     ) -> Option<T> {
-        [true, false].into_iter().find_map(|honor_cooldown| {
-            self.scan_priority_groups(with_grace, |group, grace| select(group, grace, honor_cooldown))
-        })
+        for (grace, honor_cooldown) in [(false, true), (false, false), (true, true), (true, false)] {
+            if grace && !with_grace {
+                continue;
+            }
+            for priority_group in &self.providers {
+                if let Some(item) = select(priority_group, grace, honor_cooldown) {
+                    return Some(item);
+                }
+            }
+        }
+        None
     }
 
     fn acquire_excluding(
@@ -1822,6 +1814,50 @@ mod tests {
             }
             _ => panic!("the pool must still serve a stream while every account is cooling down"),
         }
+    }
+
+    #[test]
+    fn grace_does_not_overtake_a_free_cooling_account() {
+        let mut input = create_config_input(1, &"provider_root".intern(), 0, 1);
+        input.aliases = Some(vec![create_config_input_alias(2, "http://alias.example.com", 0, 1)]);
+        let change_callback: ProviderConnectionChangeCallback = Arc::new(dummy_callback);
+        let provider_connections: DashMap<Arc<str>, Arc<std::sync::RwLock<ProviderConfigConnection>>> = DashMap::new();
+        let lineup = MultiProviderLineup::new(&input, &provider_connections, &change_callback);
+
+        // Fill both accounts, then free the root and put it into cooldown: root 0/1 cooling, alias 1/1.
+        match lineup.acquire(false, 5) {
+            ProviderAllocation::Available(provider) => assert_eq!(provider.id, 1),
+            _ => panic!("expected the root to take the first stream"),
+        }
+        match lineup.acquire(false, 5) {
+            ProviderAllocation::Available(provider) => assert_eq!(provider.id, 2),
+            _ => panic!("expected the alias to take the second stream"),
+        }
+        lineup.release(&"provider_root".intern());
+        lineup.for_each_account_named("provider_root", input.account_identity(), &|account| {
+            account.report_transient_failure();
+        });
+
+        // Probe, get_next and acquire must all take the free cooling root before any grace slot.
+        match lineup.probe_excluding(true, 5, &std::collections::HashSet::new()) {
+            ProviderAllocation::Available(provider) => assert_eq!(provider.id, 1),
+            other => panic!("expected the free cooling root, got {other:?}"),
+        }
+        assert_eq!(lineup.get_next(5).map(|provider| provider.id), Some(1));
+        match lineup.acquire(true, 5) {
+            ProviderAllocation::Available(provider) => assert_eq!(provider.id, 1),
+            other => panic!("expected the free cooling root, got {other:?}"),
+        }
+        lineup.for_each_account_named("provider_root", input.account_identity(), &|account| {
+            assert_eq!(account.get_current_connections(), 1);
+        });
+        lineup.for_each_account_named(
+            "alias_2",
+            input.aliases.as_ref().expect("alias").first().expect("alias").account_identity(),
+            &|account| {
+                assert_eq!(account.get_current_connections(), 1, "the alias must not take a grace slot");
+            },
+        );
     }
 
     #[test]

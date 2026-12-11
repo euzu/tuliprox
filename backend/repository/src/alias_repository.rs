@@ -7,8 +7,8 @@ use shared::{
         StalkerEndpointPreference, StalkerInputConfigDto, StalkerMagPreset,
     },
     utils::{
-        get_credentials_from_url, get_credentials_from_url_str, parse_timestamp, sanitize_sensitive_info, Internable,
-        PROVIDER_SCHEME_PREFIX,
+        get_credentials_from_url, get_credentials_from_url_str, has_quoted_fields_marker, parse_timestamp,
+        sanitize_sensitive_info, split_csv_line, Internable, PROVIDER_SCHEME_PREFIX, QUOTED_FIELDS_MARKER,
     },
 };
 use std::{
@@ -31,13 +31,6 @@ use uuid::Uuid;
 
 const CSV_SEPARATOR: char = ';';
 const HEADER_PREFIX: char = '#';
-/// Line of a batch file (right after the header) whose fields may be double-quoted (RFC 4180). A file without it is read
-/// and patched as plain `;`-separated text, so quotes in older files stay literal characters. Writing
-/// the whole file always adds the marker, which migrates an older file to the quoted format.
-const QUOTED_FIELDS_MARKER: &str = "#!quoted-fields";
-
-fn has_quoted_fields_marker(line: &str) -> bool { line.trim_end() == QUOTED_FIELDS_MARKER }
-
 /// Appends one batch CSV field. A field that contains the separator or a double quote is wrapped in
 /// double quotes with inner quotes doubled (RFC 4180), so passwords and URLs may contain `;` or `"`.
 /// A field with an env placeholder is also quoted, because the expanded value may contain either one.
@@ -63,44 +56,6 @@ fn push_csv_field(content: &mut String, field: &str, quoted: bool) {
     }
 }
 
-/// Splits one batch CSV row into its unescaped fields.
-///
-/// A quote opens a quoted field only at the start of a field, and `""` inside quotes is a literal quote.
-/// A row with an unterminated quote is split as plain text, so rows written before quoting existed still load.
-fn split_csv_line(line: &str, quoted: bool) -> Vec<String> {
-    if !quoted {
-        return line.split(CSV_SEPARATOR).map(ToString::to_string).collect();
-    }
-    let mut fields = Vec::new();
-    let mut current = String::new();
-    let mut chars = line.chars().peekable();
-    let mut in_quotes = false;
-    while let Some(ch) = chars.next() {
-        if in_quotes {
-            if ch == '"' {
-                if chars.peek() == Some(&'"') {
-                    current.push('"');
-                    chars.next();
-                } else {
-                    in_quotes = false;
-                }
-            } else {
-                current.push(ch);
-            }
-        } else if ch == '"' && current.is_empty() {
-            in_quotes = true;
-        } else if ch == CSV_SEPARATOR {
-            fields.push(std::mem::take(&mut current));
-        } else {
-            current.push(ch);
-        }
-    }
-    if in_quotes {
-        return line.split(CSV_SEPARATOR).map(ToString::to_string).collect();
-    }
-    fields.push(current);
-    fields
-}
 const FIELD_MAX_CON: &str = "max_connections";
 const FIELD_PRIO: &str = "priority";
 const FIELD_URL: &str = "url";
@@ -370,7 +325,7 @@ pub fn csv_read_inputs_from_reader(
             stalker: None,
         };
 
-        let columns = split_csv_line(&line, quoted);
+        let columns = split_csv_line(&line, CSV_SEPARATOR, quoted);
         // Expand env placeholders per field, after the split, so an expanded separator or quote stays in its field.
         let columns: Vec<String> = columns.iter().map(|field| resolve_env_var(field.as_str())).collect();
         let mut invalid = false;
@@ -899,7 +854,7 @@ pub async fn csv_patch_batch_update_account_states(
         let name_index = columns.iter().position(|column| column == FIELD_NAME);
         let exp_index = columns.iter().position(|column| column == FIELD_EXP_DATE);
         let enabled_index = columns.iter().position(|column| column == FIELD_ENABLED);
-        let mut values = split_csv_line(line, quoted);
+        let mut values = split_csv_line(line, CSV_SEPARATOR, quoted);
         if header_extended && values.len() < columns.len() {
             values.resize(columns.len(), String::new());
         }
@@ -1114,13 +1069,16 @@ mod tests {
         let mut row = String::new();
         super::push_csv_field(&mut row, "#acct", true);
         assert_eq!(row, "\"#acct\"");
-        assert_eq!(super::split_csv_line(&row, true), vec!["#acct".to_string()]);
+        assert_eq!(super::split_csv_line(&row, super::CSV_SEPARATOR, true), vec!["#acct".to_string()]);
     }
 
     #[test]
     fn split_csv_line_keeps_quoted_separators_and_unescapes_quotes() {
-        assert_eq!(super::split_csv_line(r#"a;"p;w""d";"x""y""#, true), vec!["a", r#"p;w"d"#, r#"x"y"#]);
-        assert_eq!(super::split_csv_line("a;b;", true), vec!["a", "b", ""]);
+        assert_eq!(
+            super::split_csv_line(r#"a;"p;w""d";"x""y""#, super::CSV_SEPARATOR, true),
+            vec!["a", r#"p;w"d"#, r#"x"y"#]
+        );
+        assert_eq!(super::split_csv_line("a;b;", super::CSV_SEPARATOR, true), vec!["a", "b", ""]);
     }
 
     #[test]
@@ -1143,7 +1101,7 @@ mod tests {
 
     #[test]
     fn split_csv_line_falls_back_to_plain_split_on_unterminated_quote() {
-        assert_eq!(super::split_csv_line(r#"a;"b;c"#, true), vec!["a", "\"b", "c"]);
+        assert_eq!(super::split_csv_line(r#"a;"b;c"#, super::CSV_SEPARATOR, true), vec!["a", "\"b", "c"]);
     }
 
     #[test]

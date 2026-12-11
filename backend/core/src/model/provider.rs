@@ -216,9 +216,14 @@ impl ProviderConfigConnection {
     #[must_use]
     pub fn is_in_cooldown(&self, now: Instant) -> bool { self.cooldown_until.is_some_and(|until| now < until) }
 
-    /// Records one transient failure and starts the next, longer cooldown.
+    /// Records one transient failure and starts the next, longer cooldown. A failure that arrives at
+    /// least [`TRANSIENT_COOLDOWN_MAX`] after the previous cooldown ended restarts the count at 1, so
+    /// sporadic refusals far apart do not escalate to the cap; a refusal right after a cooldown does.
     pub fn record_transient_failure(&mut self, now: Instant) {
-        self.transient_failures = self.transient_failures.saturating_add(1);
+        let quiet_window_over = self.cooldown_until.is_some_and(|until| {
+            until.checked_add(Self::TRANSIENT_COOLDOWN_MAX).is_some_and(|restart_after| now >= restart_after)
+        });
+        self.transient_failures = if quiet_window_over { 1 } else { self.transient_failures.saturating_add(1) };
         let shift = self.transient_failures.saturating_sub(1).min(16);
         let delay =
             Self::TRANSIENT_COOLDOWN_BASE.saturating_mul(1_u32 << shift.min(31)).min(Self::TRANSIENT_COOLDOWN_MAX);
@@ -345,13 +350,15 @@ impl ProviderConfig {
         guard.record_transient_failure(Instant::now());
     }
 
+    /// Whether the account carries cooldown state that a successful stream open must clear.
+    pub fn has_transient_failures(&self) -> bool {
+        let connection = self.read_connection();
+        connection.transient_failures != 0 || connection.cooldown_until.is_some()
+    }
+
     /// Ends any cooldown after a stream opened successfully on this account.
     pub fn clear_transient_failures(&self) {
-        let already_clear = {
-            let connection = self.read_connection();
-            connection.transient_failures == 0 && connection.cooldown_until.is_none()
-        };
-        if !already_clear {
+        if self.has_transient_failures() {
             self.write_connection().clear_transient_failures();
         }
     }
@@ -877,6 +884,32 @@ mod tests {
     }
 
     #[test]
+    fn transient_failures_restart_after_a_long_quiet_window() {
+        use std::time::Duration;
+        let mut conn = ProviderConfigConnection::default();
+        let start = Instant::now();
+
+        conn.record_transient_failure(start);
+        assert_eq!(conn.transient_failures, 1);
+        conn.record_transient_failure(start);
+        assert_eq!(conn.transient_failures, 2);
+
+        // The second cooldown ends 30s after the start. A refusal right after it still escalates.
+        let after_cooldown = start + Duration::from_secs(31);
+        conn.record_transient_failure(after_cooldown);
+        assert_eq!(conn.transient_failures, 3);
+        assert!(conn.is_in_cooldown(after_cooldown + Duration::from_secs(59)));
+        assert!(!conn.is_in_cooldown(after_cooldown + Duration::from_secs(60)));
+
+        // That cooldown ends 60s later. A refusal exactly one max cooldown after its end restarts the count.
+        let restart_at = after_cooldown + Duration::from_mins(1) + ProviderConfigConnection::TRANSIENT_COOLDOWN_MAX;
+        conn.record_transient_failure(restart_at);
+        assert_eq!(conn.transient_failures, 1, "a refusal after a long quiet window starts over at the base cooldown");
+        assert!(conn.is_in_cooldown(restart_at + Duration::from_secs(14)));
+        assert!(!conn.is_in_cooldown(restart_at + Duration::from_secs(15)));
+    }
+
+    #[test]
     fn cooldown_does_not_block_a_running_session_check() {
         let provider = build_test_config(1);
         provider.report_transient_failure();
@@ -888,6 +921,7 @@ mod tests {
     #[test]
     fn cooldown_only_skips_new_allocations_when_asked() {
         let provider = build_test_config(1);
+        assert!(!provider.has_transient_failures());
         provider.report_transient_failure();
 
         assert!(matches!(provider.probe_capacity(false, 0, true), ProviderConfigAllocation::Exhausted));
@@ -898,8 +932,10 @@ mod tests {
         assert!(matches!(provider.probe_capacity(false, 0, false), ProviderConfigAllocation::Available));
         assert!(provider.get_next(false, 0, false));
         assert!(matches!(provider.try_allocate(false, 0, false), ProviderConfigAllocation::Available));
+        assert!(provider.has_transient_failures());
 
         provider.clear_transient_failures();
+        assert!(!provider.has_transient_failures());
         assert!(!provider.read_connection().is_in_cooldown(Instant::now()));
     }
 

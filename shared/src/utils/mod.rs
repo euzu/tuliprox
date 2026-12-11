@@ -1,5 +1,6 @@
 mod bitset;
 mod crypto;
+mod csv;
 mod directed_graph;
 pub mod flags;
 mod hash_utils;
@@ -24,6 +25,7 @@ pub mod constants;
 pub use self::{
     constants::*,
     crypto::*,
+    csv::*,
     directed_graph::*,
     flags::{country_code_to_index, index_to_country_code, FlagEntry, FlagsLoader, DEFAULT_COMPRESSION_LEVEL},
     hash_utils::*,
