@@ -1,8 +1,9 @@
 use crate::{
     model::{
         macros, ConfigApi, HdHomeRunConfig, HdHomeRunFlags, IpCheckConfig, LibraryConfig, LogConfig, McpConfig,
-        MessagingConfig, MetadataUpdateConfig, PluginsConfig, ProxyConfig, RecordingConfig, ReverseProxyConfig,
-        ReverseProxyDisabledHeaderConfig, ScheduleConfig, VideoConfig, WebUiConfig,
+        MessagingConfig, MetadataUpdateConfig, NamedProxyConfig, PluginsConfig, ProxyAssignments, ProxyConfig,
+        ProxySelection, RecordingConfig, ReverseProxyConfig, ReverseProxyDisabledHeaderConfig, ScheduleConfig,
+        SourcesConfig, VideoConfig, WebUiConfig,
     },
     utils,
     utils::get_default_path_for_home,
@@ -114,11 +115,15 @@ pub struct Config {
     pub reverse_proxy: Option<ReverseProxyConfig>,
     pub hdhomerun: Option<HdHomeRunConfig>,
     pub proxy: Option<ProxyConfig>,
+    pub proxies: Vec<NamedProxyConfig>,
     pub ipcheck: Option<IpCheckConfig>,
     pub library: Option<LibraryConfig>,
     pub failover_groups: FailoverGroupsConfig,
     pub mcp: Option<McpConfig>,
     pub plugins: Option<PluginsConfig>,
+    /// Background job queues. The wire type is used as is: every field is a plain
+    /// limit, and the queue itself converts it into its settings.
+    pub jobs: shared::model::JobsConfigDto,
 }
 
 /// Resolve a configured recording directory the way `Config::prepare` does:
@@ -142,6 +147,10 @@ pub fn resolve_recording_directory(directory: &str, home_path: &str) -> String {
 }
 
 impl Config {
+    pub fn replace_xtream_rating(&self) -> bool {
+        self.metadata_update.as_ref().is_some_and(|update| update.imdb.replace_rating)
+    }
+
     pub fn recording(&self) -> Option<&RecordingConfig> {
         self.video.as_ref().and_then(|video| video.recording.as_ref())
     }
@@ -213,6 +222,34 @@ impl Config {
 
         if let Some(recording) = self.video.as_mut().and_then(|video| video.recording.as_mut()) {
             recording.directory = resolve_recording_directory(&recording.directory, home_path);
+        }
+
+        if let Some(proxy) = &self.proxy {
+            shared::model::validate_proxy_url(&proxy.url)?;
+        }
+
+        let mut seen_proxy_names = std::collections::HashSet::with_capacity(self.proxies.len());
+        for named in &self.proxies {
+            let trimmed = named.name.trim();
+            if trimmed.is_empty() {
+                return Err(TuliproxError::ConfigProxy("Proxy name missing".to_string()));
+            }
+            if trimmed.eq_ignore_ascii_case("default") {
+                return Err(TuliproxError::ConfigProxy(format!("Proxy name '{trimmed}' is reserved")));
+            }
+            if !seen_proxy_names.insert(trimmed) {
+                return Err(TuliproxError::ConfigProxy(format!("Duplicate proxy name '{trimmed}'")));
+            }
+            if named.direct && named.proxy.is_some() {
+                return Err(TuliproxError::ConfigProxy(format!("Proxy '{trimmed}' is direct and must not set a url")));
+            }
+            if !named.direct && named.proxy.is_none() {
+                return Err(TuliproxError::ConfigProxy(format!("Proxy '{trimmed}' requires a url")));
+            }
+            if let Some(proxy) = &named.proxy {
+                shared::model::validate_proxy_url(&proxy.url)
+                    .map_err(|err| TuliproxError::ConfigProxy(format!("Proxy '{trimmed}': {}", err.message())))?;
+            }
         }
 
         Ok(())
@@ -345,6 +382,40 @@ impl Config {
             }
         })
     }
+
+    pub fn find_proxy(&self, name: &str) -> Option<&ProxyConfig> {
+        self.proxies.iter().find(|p| p.name.as_ref() == name).and_then(|p| p.proxy.as_ref())
+    }
+
+    /// Assignment maps of `proxies:`, checked against `sources`.
+    ///
+    /// Unknown names are an error while a configuration is loaded and only a warning
+    /// while sources are reloaded.
+    pub fn proxy_assignments(&self, sources: &SourcesConfig, strict: bool) -> Result<ProxyAssignments, TuliproxError> {
+        ProxyAssignments::from_config(self, sources, strict)
+    }
+
+    pub fn resolve_proxy(&self, selection: &ProxySelection) -> Result<ResolvedProxy<'_>, TuliproxError> {
+        match selection {
+            ProxySelection::Default => Ok(self.proxy.as_ref().map_or(ResolvedProxy::Default, ResolvedProxy::Proxy)),
+            ProxySelection::Direct => Ok(ResolvedProxy::Direct),
+            ProxySelection::Named(name) => self
+                .find_proxy(name.as_ref())
+                .map(ResolvedProxy::Proxy)
+                .ok_or_else(|| TuliproxError::ConfigProxy(format!("Unknown proxy '{name}'"))),
+        }
+    }
+}
+
+/// Outgoing proxy resolved for external tools such as `ffprobe`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResolvedProxy<'a> {
+    /// Inherit process environment proxy settings when global `proxy:` is unset.
+    Default,
+    /// Explicitly bypass all proxies, including process environment variables.
+    Direct,
+    /// Route through the given proxy configuration.
+    Proxy(&'a ProxyConfig),
 }
 
 macros::from_impl!(Config);
@@ -384,19 +455,22 @@ impl From<&ConfigDto> for Config {
             reverse_proxy: dto.reverse_proxy.as_ref().map(Into::into),
             hdhomerun: dto.hdhomerun.as_ref().map(Into::into),
             proxy: dto.proxy.as_ref().map(Into::into),
+            proxies: dto.proxies.as_ref().map(|list| list.iter().map(Into::into).collect()).unwrap_or_default(),
             ipcheck: dto.ipcheck.as_ref().map(Into::into),
             library: dto.library.as_ref().map(Into::into),
             failover_groups: dto.failover_groups.clone().unwrap_or_default(),
             mcp: dto.mcp.as_ref().map(Into::into),
             plugins: dto.plugins.as_ref().map(Into::into),
+            jobs: dto.jobs.clone().unwrap_or_default(),
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{resolve_recording_directory, Config};
+    use super::{resolve_recording_directory, Config, NamedProxyConfig, ProxyConfig};
     use shared::model::{ConfigDto, GeoIpUnavailablePolicy, RecordingConfigDto, VideoConfigDto};
+    use std::sync::Arc;
     use tempfile::tempdir;
 
     #[test]
@@ -575,5 +649,48 @@ mod tests {
         };
         let config_custom = Config::from(&custom);
         assert_eq!(config_custom.shared_burst_secs(), 15);
+    }
+
+    #[test]
+    fn prepare_rejects_invalid_global_proxy_url() {
+        let temp_dir = tempdir().expect("temp dir");
+        let mut config = Config {
+            proxy: Some(ProxyConfig { url: "http://proxy.local:99999".to_string(), username: None, password: None }),
+            ..Config::default()
+        };
+        let err = config
+            .prepare(
+                temp_dir.path().join("config.yml").to_string_lossy().as_ref(),
+                temp_dir.path().to_string_lossy().as_ref(),
+            )
+            .expect_err("invalid global proxy url must be rejected");
+        assert_eq!(err.message(), "Invalid proxy URL: invalid port number");
+    }
+
+    #[test]
+    fn prepare_rejects_invalid_named_proxy_url() {
+        let temp_dir = tempdir().expect("temp dir");
+        let mut config = Config {
+            proxies: vec![NamedProxyConfig {
+                name: Arc::from("vpn"),
+                direct: false,
+                proxy: Some(ProxyConfig {
+                    url: "ftp://alice:s3cr3tpass@proxy.local:2121".to_string(),
+                    username: None,
+                    password: None,
+                }),
+                providers: Vec::new(),
+                inputs: Vec::new(),
+                aliases: Vec::new(),
+            }],
+            ..Config::default()
+        };
+        let err = config
+            .prepare(
+                temp_dir.path().join("config.yml").to_string_lossy().as_ref(),
+                temp_dir.path().to_string_lossy().as_ref(),
+            )
+            .expect_err("invalid named proxy url must be rejected");
+        assert_eq!(err.message(), "Proxy 'vpn': Unsupported proxy scheme 'ftp' in URL: ftp://proxy.local:2121");
     }
 }

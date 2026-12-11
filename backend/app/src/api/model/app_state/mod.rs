@@ -25,26 +25,35 @@ mod network_access;
 mod override_state;
 mod player_rpc_windows;
 mod playlist_update_control;
+#[cfg(feature = "plugins")]
+mod plugin_jobs;
 mod plugin_state;
 mod recording_state;
 mod reload;
 mod resource_cache;
+mod system_jobs;
 #[cfg(test)]
 mod test_support;
 #[cfg(test)]
 mod tests;
 mod view;
 
+#[cfg(feature = "plugins")]
+pub use self::plugin_jobs::AppPluginJobs;
 #[cfg(all(test, feature = "plugins"))]
 pub use self::test_support::create_test_plugin_system;
 #[cfg(test)]
 pub use self::test_support::{
     counting_runtime, create_test_app_state, create_test_app_state_with_manual_update_sender,
-    create_test_app_state_with_plugins, create_test_maintenance, lock_sanitize_flag,
+    create_test_app_state_with_playlist_lane, create_test_app_state_with_playlist_updates,
+    create_test_app_state_with_plugins, create_test_app_state_with_system_jobs,
+    create_test_app_state_with_unbound_system_jobs, create_test_maintenance, lock_sanitize_flag, sample_job_alert,
+    sample_job_changed_event, sample_job_changed_event_job,
 };
 pub use self::{
     auth_state::*, cancel_tokens::*, hls_state::*, http_clients::*, override_state::*, player_rpc_windows::*,
-    playlist_update_control::*, plugin_state::*, recording_state::*, reload::*, resource_cache::*, view::*,
+    playlist_update_control::*, plugin_state::*, recording_state::*, reload::*, resource_cache::*, system_jobs::*,
+    view::*,
 };
 
 /// Root server state. It always lives behind one `Arc<AppState>` and is never
@@ -70,6 +79,10 @@ pub struct AppState {
     pub metadata_manager: Arc<MetadataUpdateManager>,
     pub auth: AuthState,
     pub playlist_updates: PlaylistUpdateControl,
+    /// Every background job lane, for the jobs API.
+    pub jobs: tuliprox_jobs::JobRegistry,
+    /// The library scan, `GeoIp` and `IMDb` lanes.
+    pub system_jobs: SystemJobs,
     /// Manual override files and the applied-revision store, shared by every request.
     pub overrides: OverrideState,
     /// Inputs taken out of service; read on every new stream request.
@@ -94,6 +107,40 @@ impl AppState {
             return Err(axum::http::StatusCode::PRECONDITION_FAILED);
         }
         Ok(sources)
+    }
+
+    /// One snapshot of the proxy assignments and the clients they select.
+    pub fn proxy_snapshot(&self) -> std::sync::Arc<crate::model::ProxySnapshot> {
+        self.http_clients.proxy_manager.snapshot()
+    }
+
+    /// Route for one account of `input`; `account_name` is the root or an alias. An input or
+    /// account that is not part of the snapshot is refused instead of routed by default.
+    pub fn route_for_account(
+        &self,
+        input: &crate::model::ConfigInput,
+        account_name: Option<&str>,
+    ) -> Result<crate::model::ProxyRoute, shared::error::TuliproxError> {
+        self.proxy_snapshot().route_for_account(input, account_name)
+    }
+
+    /// Route for the account that serves `input` with a request URL that may select a provider.
+    pub fn route_for_account_url(
+        &self,
+        input: &crate::model::ConfigInput,
+        account_name: Option<&str>,
+        request_url: &str,
+    ) -> Result<crate::model::ProxyRoute, shared::error::TuliproxError> {
+        self.proxy_snapshot().route_for_account_url(input, account_name, request_url)
+    }
+
+    /// Route for the account that serves `input` with a request URL that may select a provider.
+    pub fn route_for_url(
+        &self,
+        input: &crate::model::ConfigInput,
+        request_url: &str,
+    ) -> Result<crate::model::ProxyRoute, shared::error::TuliproxError> {
+        self.proxy_snapshot().route_for_url(input, request_url)
     }
 
     /// The configured input, unless it is in maintenance: for code that would contact its provider.

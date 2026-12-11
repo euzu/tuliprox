@@ -1,6 +1,7 @@
 use super::{
     app_config_with_listener, counting_ffmpeg, download_file, ensure_recording_worker_running, http_transfer_path,
-    read_request, scheduled_task, serve_range_fixture, spawn_count, DownloadExecutionResult, DISK_GONE_BEFORE_START,
+    read_request, scheduled_task, serve_range_fixture, spawn_count, test_http_clients, DownloadExecutionResult,
+    DISK_GONE_BEFORE_START,
 };
 use crate::recording::{
     recording_capacity::{stub::StubCapacity, RecordingCapacityPort},
@@ -241,7 +242,7 @@ async fn a_recording_whose_disk_filled_while_it_waited_never_opens_a_destination
 
     let stub = StubCapacity::with_room();
     let capacity: Arc<dyn RecordingCapacityPort> = Arc::clone(&stub) as Arc<dyn RecordingCapacityPort>;
-    ensure_recording_worker_running(&app_config, &rec_cfg, &queue, &NoopSink, &capacity, &script)
+    ensure_recording_worker_running(&app_config, &test_http_clients(), &rec_cfg, &queue, &NoopSink, &capacity, &script)
         .await
         .expect("worker started");
 

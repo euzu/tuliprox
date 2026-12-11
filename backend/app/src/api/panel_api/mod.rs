@@ -74,8 +74,8 @@ use self::{
         validate_client_renew_params, validate_panel_api_config, AccountCredentials,
     },
     probe::{
-        build_panel_api_probe_targets, build_player_api_action_url, format_probe_target_actions,
-        provisioning_method_to_reqwest, PanelApiProbeTarget,
+        build_panel_api_probe_targets, build_player_api_action_url, build_probe_targets_for_route,
+        format_probe_target_actions, provisioning_method_to_reqwest, PanelApiProbeTarget,
     },
     provisioning::{
         aliases_need_sort_config, is_date_only_yyyy_mm_dd, parse_panel_api_provisioning_offset_secs,

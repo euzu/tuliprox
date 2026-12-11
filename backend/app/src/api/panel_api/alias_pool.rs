@@ -287,6 +287,26 @@ pub(crate) fn is_alias_pool_max_reached(app_state: &AppState, input: &ConfigInpu
     false
 }
 
+/// Index of the earliest expired alias that still has a route. `unroutable` holds accounts a
+/// reload removed, so a pool pass neither retries them nor stops on them.
+fn next_expired_alias(
+    accounts: &[AccountCredentials],
+    input_name: &Arc<str>,
+    effective_now: u64,
+    unroutable: &HashSet<Arc<str>>,
+) -> Option<usize> {
+    accounts
+        .iter()
+        .enumerate()
+        .filter(|(_, acct)| {
+            acct.name != *input_name
+                && !unroutable.contains(&acct.name)
+                && is_input_expired_at(acct.exp_date, effective_now)
+        })
+        .min_by_key(|(_, acct)| acct.exp_date.unwrap_or(i64::MAX))
+        .map(|(idx, _)| idx)
+}
+
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 pub(super) async fn ensure_alias_pool_min(
     app_state: &Arc<AppState>,
@@ -311,12 +331,30 @@ pub(super) async fn ensure_alias_pool_min(
         return (false, 0);
     }
 
+    // One route for the input serves every panel request of this pool run.
+    let Ok(input_route) = app_state.route_for_account(input, None) else {
+        warn!(
+            "panel_api alias pool skipped for {}: the input has no proxy route in the current configuration",
+            sanitize_sensitive_info(&input.name)
+        );
+        return (false, 0);
+    };
+
     let mut changed = false;
     let mut provisioned = 0_u16;
     let max_pool = resolve_alias_pool_limits(app_state.as_ref(), &input.name, panel_cfg).ok().and_then(|(_, max)| max);
     let mut existing_names: HashSet<Arc<str>> = accounts.iter().map(|a| a.name.clone()).collect();
+    // Aliases a reload left without a route; retrying them would only repeat the same failure.
+    let mut unroutable: HashSet<Arc<str>> = HashSet::new();
     let max_attempts = usize::from(min_pool).saturating_add(10);
-    for _ in 0..max_attempts {
+    // Only provisioning calls spend the budget. An alias without a route is skipped without
+    // counting, and is excluded from later selection, so the pass still reaches the accounts it
+    // can provision.
+    let mut provisioning_attempts = 0usize;
+    loop {
+        if provisioning_attempts >= max_attempts {
+            break;
+        }
         let current_valid = count_valid_alias_accounts_at(accounts, &input.name, effective_now);
         if current_valid >= usize::from(min_pool) {
             break;
@@ -327,12 +365,7 @@ pub(super) async fn ensure_alias_pool_min(
             }
         }
 
-        let expired_index = accounts
-            .iter()
-            .enumerate()
-            .filter(|(_, acct)| acct.name != input.name && is_input_expired_at(acct.exp_date, effective_now))
-            .min_by_key(|(_, acct)| acct.exp_date.unwrap_or(i64::MAX))
-            .map(|(idx, _)| idx);
+        let expired_index = next_expired_alias(accounts, &input.name, effective_now, &unroutable);
 
         if let Some(idx) = expired_index {
             let acct = accounts.get(idx).cloned();
@@ -340,8 +373,24 @@ pub(super) async fn ensure_alias_pool_min(
                 break;
             };
             if renew_enabled {
-                match panel_client_renew(app_state.as_ref(), panel_cfg, acct.username.as_str(), acct.password.as_str())
-                    .await
+                let Ok(acct_selection) = app_state.route_for_account(input, Some(acct.name.as_ref())) else {
+                    warn!(
+                        "panel_api alias account {} has no proxy route; the pool continues with the next account",
+                        sanitize_sensitive_info(&acct.name)
+                    );
+                    // Keep the pass going: the other expired aliases may still have a route.
+                    unroutable.insert(Arc::clone(&acct.name));
+                    continue;
+                };
+                provisioning_attempts = provisioning_attempts.saturating_add(1);
+                match panel_client_renew(
+                    app_state.as_ref(),
+                    panel_cfg,
+                    &acct_selection,
+                    acct.username.as_str(),
+                    acct.password.as_str(),
+                )
+                .await
                 {
                     Ok(()) => {
                         provisioned = provisioned.saturating_add(1);
@@ -349,6 +398,7 @@ pub(super) async fn ensure_alias_pool_min(
                             if let Err(err) = panel_client_adult_content(
                                 app_state.as_ref(),
                                 panel_cfg,
+                                &acct_selection,
                                 Some((acct.username.as_str(), acct.password.as_str())),
                             )
                             .await
@@ -364,6 +414,7 @@ pub(super) async fn ensure_alias_pool_min(
                         let refreshed_exp = panel_client_info(
                             app_state.as_ref(),
                             panel_cfg,
+                            &acct_selection,
                             acct.username.as_str(),
                             acct.password.as_str(),
                             time_ctx,
@@ -420,7 +471,8 @@ pub(super) async fn ensure_alias_pool_min(
         if !new_enabled {
             break;
         }
-        match panel_client_new(app_state.as_ref(), panel_cfg).await {
+        provisioning_attempts = provisioning_attempts.saturating_add(1);
+        match panel_client_new(app_state.as_ref(), panel_cfg, &input_route).await {
             Ok((username, password, base_url_from_resp)) => {
                 let base_url = resolve_provisioned_account_base_url(
                     input.url.as_str(),
@@ -433,8 +485,13 @@ pub(super) async fn ensure_alias_pool_min(
                 existing_names.insert(alias_name.clone().into());
 
                 if adult_enabled {
-                    if let Err(err) =
-                        panel_client_adult_content(app_state.as_ref(), panel_cfg, Some((&username, &password))).await
+                    if let Err(err) = panel_client_adult_content(
+                        app_state.as_ref(),
+                        panel_cfg,
+                        &input_route,
+                        Some((&username, &password)),
+                    )
+                    .await
                     {
                         debug_if_enabled!(
                             "panel_api client_adult_content failed for {}: {}",
@@ -444,10 +501,11 @@ pub(super) async fn ensure_alias_pool_min(
                     }
                 }
 
-                let exp_date = panel_client_info(app_state.as_ref(), panel_cfg, &username, &password, time_ctx)
-                    .await
-                    .ok()
-                    .flatten();
+                let exp_date =
+                    panel_client_info(app_state.as_ref(), panel_cfg, &input_route, &username, &password, time_ctx)
+                        .await
+                        .ok()
+                        .flatten();
 
                 accounts.push(AccountCredentials {
                     name: alias_name.clone().into(),
@@ -575,5 +633,36 @@ pub(crate) async fn sync_panel_api_alias_pool_for_target(app_state: &Arc<AppStat
 
     if any_change && should_reload_sources_after_internal_write(app_state.as_ref()) {
         refresh_internal_sources(app_state);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{next_expired_alias, AccountCredentials};
+    use std::{collections::HashSet, sync::Arc};
+
+    fn account(name: &str, exp_date: i64) -> AccountCredentials {
+        AccountCredentials {
+            name: Arc::from(name),
+            username: format!("{name}-user"),
+            password: format!("{name}-pass"),
+            exp_date: Some(exp_date),
+        }
+    }
+
+    #[test]
+    fn an_unroutable_alias_does_not_stop_the_pool_pass() {
+        let accounts = vec![account("alias_a", 10), account("alias_b", 20)];
+        let input_name: Arc<str> = Arc::from("root");
+        let mut unroutable = HashSet::new();
+
+        assert_eq!(next_expired_alias(&accounts, &input_name, 1_000, &unroutable), Some(0));
+        unroutable.insert(Arc::from("alias_a"));
+
+        assert_eq!(
+            next_expired_alias(&accounts, &input_name, 1_000, &unroutable),
+            Some(1),
+            "the next expired alias is still selected"
+        );
     }
 }

@@ -1,11 +1,12 @@
 use super::{
     build_pages, invalid_data, invalid_input, mark_verified, publish_database_and_invalidate_sorted_index,
     recover_pending_under_existing_lock, sync_parent_directory, temporary_path, verify_full, with_exclusive_sidecar,
-    BPlusTree, BPlusTreeMetadata, BPlusTreeQuery, DatabaseHeader, PageSink, StoredDatabase, VerificationReport,
-    VerifiedIdentity,
+    BPlusTree, BPlusTreeMetadata, BPlusTreeQuery, DatabaseHeader, LeafIndexCollector, Locator, NoLeafIndex, PageSink,
+    SortedLeafIndexCollector, StoredDatabase, VerificationReport, VerifiedIdentity,
 };
 use serde::{Deserialize, Serialize};
 use std::{
+    borrow::Borrow,
     collections::BTreeMap,
     fs::{File, OpenOptions},
     io,
@@ -84,19 +85,94 @@ where
         filepath: &Path,
         sync_published_directory: impl FnOnce(&Path) -> io::Result<()>,
     ) -> io::Result<StoredDatabase> {
+        let (stored, _) = Self::store_stream_exclusive_with_directory_sync(
+            filepath,
+            self.metadata.clone(),
+            self.entries.iter(),
+            &mut NoLeafIndex,
+            sync_published_directory,
+        )?;
+        self.dirty = false;
+        Ok(stored)
+    }
+
+    pub fn store_sorted(
+        filepath: &Path,
+        metadata: BPlusTreeMetadata,
+        entries: impl IntoIterator<Item = (K, V)>,
+    ) -> io::Result<u64> {
+        with_exclusive_sidecar(filepath, || {
+            recover_pending_under_existing_lock(filepath)?;
+            let (stored, _) = Self::store_stream_exclusive_with_directory_sync(
+                filepath,
+                metadata,
+                entries,
+                &mut NoLeafIndex,
+                sync_parent_directory,
+            )?;
+            Ok(stored.root_page_id)
+        })
+    }
+
+    pub fn store_sorted_with_index<SortKey: Ord + Serialize>(
+        filepath: &Path,
+        metadata: BPlusTreeMetadata,
+        entries: impl IntoIterator<Item = (K, V)>,
+        sort_key_extractor: impl Fn(&V) -> SortKey,
+    ) -> io::Result<u64> {
+        with_exclusive_sidecar(filepath, || {
+            recover_pending_under_existing_lock(filepath)?;
+            let iter = entries.into_iter();
+            let capacity_hint = match iter.size_hint() {
+                (lower, Some(upper)) if lower == upper => lower,
+                _ => 0,
+            };
+            let mut collector = SortedLeafIndexCollector::new(sort_key_extractor, capacity_hint);
+            let (stored, identity) = Self::store_stream_exclusive_with_directory_sync(
+                filepath,
+                metadata,
+                iter,
+                &mut collector,
+                sync_parent_directory,
+            )?;
+            let mut index_entries = collector.into_entries();
+            Self::publish_sorted_index_entries(
+                filepath,
+                identity.database_id,
+                identity.generation,
+                stored.verification.live_entries,
+                &mut index_entries,
+            )?;
+            Ok(stored.root_page_id)
+        })
+    }
+
+    fn store_stream_exclusive_with_directory_sync<KB, VB, I, C>(
+        filepath: &Path,
+        metadata: BPlusTreeMetadata,
+        entries: I,
+        collector: &mut C,
+        sync_published_directory: impl FnOnce(&Path) -> io::Result<()>,
+    ) -> io::Result<(StoredDatabase, VerifiedIdentity)>
+    where
+        KB: Borrow<K>,
+        VB: Borrow<V>,
+        I: IntoIterator<Item = (KB, VB)>,
+        C: LeafIndexCollector<K, V>,
+    {
         let temp_path = temporary_path(filepath)?;
-        // The builder streams into the temp file, so it exists from here on — every error
+        // The builder streams into the temp file, so it exists from here on - every error
         // path below has to remove it again.
         let prepared = (|| {
             let mut sink = PageSink::new(OpenOptions::new().write(true).create_new(true).open(&temp_path)?);
-            let root_page_id = build_pages(&self.entries, &mut sink)?;
+            let root_page_id = build_pages(entries, &mut sink, collector)?;
             let header = DatabaseHeader {
                 root_page_id,
                 next_page_id: sink.next_page_id,
                 free_page_head: 0,
                 generation: 1,
                 database_id: *uuid::Uuid::new_v4().as_bytes(),
-                metadata: self.metadata.clone(),
+                metadata,
             }
             .encode()?;
             sink.write(0, &header)?;
@@ -117,8 +193,7 @@ where
         };
         publish_database_and_invalidate_sorted_index(&temp_path, filepath, sync_published_directory)?;
         mark_verified(filepath, identity);
-        self.dirty = false;
-        Ok(StoredDatabase { root_page_id, verification })
+        Ok((StoredDatabase { root_page_id, verification }, identity))
     }
 
     pub fn store_with_index<SortKey, F>(&mut self, filepath: &Path, sort_key_extractor: F) -> io::Result<u64>
@@ -180,16 +255,27 @@ where
             .into_iter()
             .map(|(key, value, locator)| (sort_key_extractor(&value), key, locator))
             .collect::<Vec<_>>();
+        drop(query);
+
+        Self::publish_sorted_index_entries(filepath, database_id, generation, expected_entries, &mut entries)
+    }
+
+    fn publish_sorted_index_entries<SortKey: Ord + Serialize>(
+        filepath: &Path,
+        database_id: [u8; 16],
+        generation: u64,
+        expected_entries: u64,
+        entries: &mut [(SortKey, K, Locator)],
+    ) -> io::Result<()> {
         if u64::try_from(entries.len()).map_err(|_| invalid_data("sorted-index entry count exceeds u64"))?
             != expected_entries
         {
             return Err(invalid_data("sorted-index source entry count differs from verified database"));
         }
         entries.sort_unstable_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
-        drop(query);
 
         let index_path = crate::common::get_file_path_for_db_index(filepath);
-        crate::sorted_index::publish_index(&index_path, database_id, generation, &entries)
+        crate::sorted_index::publish_index(&index_path, database_id, generation, entries.iter())
     }
 }
 

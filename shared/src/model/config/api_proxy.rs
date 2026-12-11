@@ -99,8 +99,8 @@ pub struct PlayerFeaturesDto {
     /// Player-audience plugin functions (`POST /api/v1/me/plugins/{id}/rpc/{method}`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plugin_rpc: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub vesper_sync: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "vesper_sync")]
+    pub sync: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_enabled: Option<bool>,
     /// Whether the user may create private recordings and private recurring rules. Unset means
@@ -689,14 +689,15 @@ mod tests {
             watch_progress: Some(true),
             event_stream: Some(false),
             plugin_rpc: Some(true),
-            vesper_sync: Some(true),
+            sync: Some(true),
             api_enabled: Some(true),
             private_recordings: Some(false),
         };
         let json = serde_json::to_string(&dto).expect("serialize should succeed");
         assert!(json.contains("\"recording\":\"private\""));
         assert!(json.contains("\"plugin_rpc\":true"));
-        assert!(json.contains("\"vesper_sync\":true"));
+        assert!(json.contains("\"sync\":true"));
+        assert!(!json.contains("vesper_sync"));
         assert!(json.contains("\"private_recordings\":false"));
         let deserialized: PlayerFeaturesDto = serde_json::from_str(&json).expect("deserialize should succeed");
         assert_eq!(dto, deserialized);
@@ -704,7 +705,13 @@ mod tests {
         let default_json = serde_json::to_string(&PlayerFeaturesDto::default()).expect("serialize default");
         assert_eq!(default_json, "{}");
         let parsed_default: PlayerFeaturesDto = serde_json::from_str("{}").expect("deserialize empty");
-        assert_eq!(parsed_default.vesper_sync, None);
+        assert_eq!(parsed_default.sync, None);
+        let parsed_alias: PlayerFeaturesDto =
+            serde_json::from_str("{\"vesper_sync\":true}").expect("deserialize deprecated alias");
+        assert_eq!(parsed_alias.sync, Some(true));
+        // Both spellings in one object are a duplicate-field error; configs must use one spelling.
+        let duplicate: Result<PlayerFeaturesDto, _> = serde_json::from_str("{\"sync\":true,\"vesper_sync\":true}");
+        assert!(duplicate.is_err());
 
         for (level, expected_name) in [
             (PlayerRecordingLevel::None, "none"),

@@ -599,9 +599,8 @@ async fn recording_force_redirect_keeps_vod_and_series_on_the_provider_proxy() -
         let mut config = (*app_state.app_config.config.load_full()).clone();
         config.proxy = Some(crate::model::ProxyConfig { url: proxy_url, username: None, password: None });
         app_state.app_config.config.store(Arc::new(config));
-        let client = crate::utils::request::create_client(&app_state.app_config).build()?;
-        app_state.http_clients.default.store(Arc::new(client.clone()));
-        app_state.http_clients.no_redirect.store(Arc::new(client));
+        // Rebuild the route clients from this config, as a reload does, so the proxy is in the route.
+        crate::api::model::reload_http_clients(&app_state.http_clients, &app_state.app_config)?;
         let mut item = test_m3u_hls_item(&input, 12345, "12345", &provider_url);
         item.item_type = item_type;
         cache_recording_test_item(&app_state, &target, item).await?;

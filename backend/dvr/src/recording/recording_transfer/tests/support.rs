@@ -1,3 +1,4 @@
+use super::test_http_clients;
 #[cfg(unix)]
 use super::{ensure_recording_worker_running, start_recording_scheduler};
 #[cfg(unix)]
@@ -319,6 +320,7 @@ impl ConcurrentLiveFixture {
         };
         start_recording_scheduler(
             fixture.app.clone(),
+            &test_http_clients(),
             fixture.config.clone(),
             &fixture.queue,
             NoopSink,
@@ -331,7 +333,16 @@ impl ConcurrentLiveFixture {
 
     pub(in crate::recording::recording_transfer::tests) async fn start(&self) -> Result<(), String> {
         let capacity: Arc<dyn RecordingCapacityPort> = self.capacity.clone();
-        ensure_recording_worker_running(&self.app, &self.config, &self.queue, &NoopSink, &capacity, &self.script).await
+        ensure_recording_worker_running(
+            &self.app,
+            &test_http_clients(),
+            &self.config,
+            &self.queue,
+            &NoopSink,
+            &capacity,
+            &self.script,
+        )
+        .await
     }
 
     pub(in crate::recording::recording_transfer::tests) async fn wait_for_running(

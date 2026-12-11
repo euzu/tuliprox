@@ -624,6 +624,7 @@ pub(in crate::api) async fn m3u_api_stream_loaded_dedicated(
         stream_ext: effective_stream_ext,
         req_context: context,
         action_path: "", // TODO is there timeshift or something like that ?
+        provider_allocation_id,
     };
 
     if let Some(response) = redirect_response(app_state, &redirect_params).await {

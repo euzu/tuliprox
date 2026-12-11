@@ -115,13 +115,13 @@ pub(in crate::api::endpoints::v1_api_playlist::tests) fn test_app_config(
 }
 
 pub(in crate::api::endpoints::v1_api_playlist::tests) fn test_app_state(app_cfg: Arc<AppConfig>) -> Arc<AppState> {
-    let (manual_update_sender, _) = mpsc::channel::<crate::api::model::ManualPlaylistUpdateRequest>(1);
+    let (manual_update_sender, _) = mpsc::channel::<crate::api::model::PlaylistUpdateJob>(1);
     test_app_state_with_manual_update_sender(app_cfg, manual_update_sender)
 }
 
 pub(in crate::api::endpoints::v1_api_playlist::tests) fn test_app_state_with_manual_update_sender(
     app_cfg: Arc<AppConfig>,
-    manual_update_sender: mpsc::Sender<crate::api::model::ManualPlaylistUpdateRequest>,
+    manual_update_sender: mpsc::Sender<crate::api::model::PlaylistUpdateJob>,
 ) -> Arc<AppState> {
     let event_manager = Arc::new(EventManager::new());
     let active_provider = Arc::new(ActiveProviderManager::new(&app_cfg, &event_manager));
@@ -163,7 +163,7 @@ pub(in crate::api::endpoints::v1_api_playlist::tests) fn test_app_state_with_man
             ),
         ),
         app_config: app_cfg,
-        http_clients: Arc::default(),
+        http_clients: Arc::new(crate::model::HttpClients::unconfigured().expect("unconfigured http clients")),
         cache: Arc::new(ArcSwapOption::default()),
         shared_stream_manager,
         hls: crate::api::model::HlsState::new(Arc::new(crate::api::model::HlsProxyManager::new())),
@@ -178,6 +178,8 @@ pub(in crate::api::endpoints::v1_api_playlist::tests) fn test_app_state_with_man
         geoip,
         metadata_manager,
         auth: crate::api::model::AuthState::for_tests(),
+        jobs: tuliprox_jobs::JobRegistry::new(),
+        system_jobs: crate::api::model::SystemJobs::unavailable(),
         playlist_updates: crate::api::model::PlaylistUpdateControl::for_tests_with_sender(manual_update_sender),
         overrides: crate::api::model::OverrideState::default(),
         maintenance: crate::api::model::create_test_maintenance(""),

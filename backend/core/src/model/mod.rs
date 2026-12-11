@@ -1,4 +1,6 @@
 mod config;
+pub mod guide_identity;
+mod guide_movie;
 mod healthcheck;
 mod http_clients;
 mod input_source;
@@ -37,9 +39,9 @@ pub mod vod_replay;
 pub mod xtream_response;
 
 pub use self::{
-    auth_rejection::*, batch_result_collector::*, config::*, custom_stream_flags::*, fingerprint::*, healthcheck::*,
-    http_clients::*, input_source::*, maintenance::*, mapping::*, messaging::*, notification::*, overrides::*,
-    playback::*, playlist_filter::*, playlist_key::*, provider::*, proxy_redirect::*, stalker_record::*,
+    auth_rejection::*, batch_result_collector::*, config::*, custom_stream_flags::*, fingerprint::*, guide_movie::*,
+    healthcheck::*, http_clients::*, input_source::*, maintenance::*, mapping::*, messaging::*, notification::*,
+    overrides::*, playback::*, playlist_filter::*, playlist_key::*, provider::*, proxy_redirect::*, stalker_record::*,
     stream_error::*, stream_history::*, target_bouquet::*, update_guard::*, update_quality::*, update_task::*,
     vod_catalogue::VodCatalogueSources, xmltv::*, xtream::*,
 };

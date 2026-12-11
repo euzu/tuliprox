@@ -147,7 +147,8 @@ pub(super) use self::{
 };
 use self::{
     bulk_store::{
-        build_pages, internal_page, leaf_page, verify_internal_page, verify_leaf_page, PageSink, StoredDatabase,
+        build_pages, internal_page, leaf_page, verify_internal_page, verify_leaf_page, LeafIndexCollector, NoLeafIndex,
+        PageSink, SortedLeafIndexCollector, StoredDatabase,
     },
     error::{invalid_data, invalid_input},
     iterators::{record_page_visit, ChainGuard, CursorState},

@@ -1477,6 +1477,7 @@ mod tests {
             exp_date: None,
             t_batch_url: None,
             inline_batch: false,
+            batch_promoted_alias: None,
             panel_api: None,
             provider_configs: None,
             playback_provider: None,
@@ -1485,6 +1486,7 @@ mod tests {
             plugin: None,
             plugin_options: Vec::new(),
             managed_channels: Vec::new(),
+            origin: tuliprox_core::model::InputOrigin::Configured,
         }
     }
 

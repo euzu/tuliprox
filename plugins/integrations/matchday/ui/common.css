@@ -404,21 +404,3 @@ tbody tr:hover {
   margin-top: 12px;
 }
 
-.button-link {
-  display: inline-block;
-  padding: 5px 12px;
-  border: 1px solid var(--md-accent);
-  border-radius: var(--md-radius);
-  color: var(--md-accent);
-  text-decoration: none;
-}
-
-.button-link:hover {
-  border-color: var(--md-accent-hover);
-  color: var(--md-accent-hover);
-}
-
-body.tile p {
-  margin: 4px 0 8px;
-}
-

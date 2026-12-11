@@ -189,7 +189,17 @@ impl ItemIndexCache {
     }
 }
 
+/// The Video reader that received a batch of candidate VIDs in a fixture.
+#[cfg(feature = "test-support")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VideoBatchBackend {
+    Memory,
+    Disk,
+}
+
 pub struct PlaylistStorageState {
+    #[cfg(feature = "test-support")]
+    pub(crate) video_batch_reads: std::sync::OnceLock<std::sync::mpsc::Sender<(VideoBatchBackend, Vec<u32>)>>,
     pub data: Arc<RwLock<TargetPlaylistStorageMap>>,
     /// Generation of the persisted failover groups per target name; a missing entry is generation 0.
     failover_group_generations: Mutex<HashMap<String, u64>>,
@@ -205,11 +215,24 @@ impl Default for PlaylistStorageState {
 impl PlaylistStorageState {
     pub fn new() -> Self {
         Self {
+            #[cfg(feature = "test-support")]
+            video_batch_reads: std::sync::OnceLock::new(),
             data: Arc::new(RwLock::new(HashMap::new())),
             failover_group_generations: Mutex::new(HashMap::new()),
             item_indexes: Mutex::new(ItemIndexCache::default()),
             failover_groups: crate::FailoverGroupCache::new(),
         }
+    }
+
+    /// Observe batches for this fixture only, starting before the first request.
+    ///
+    /// # Panics
+    /// If this fixture already has an observer.
+    #[cfg(feature = "test-support")]
+    pub fn observe_video_batches(&self) -> std::sync::mpsc::Receiver<(VideoBatchBackend, Vec<u32>)> {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        self.video_batch_reads.set(sender).expect("Video batch observer already installed");
+        receiver
     }
 
     /// Publishes a new failover group generation of `target_name` and lapses every index built

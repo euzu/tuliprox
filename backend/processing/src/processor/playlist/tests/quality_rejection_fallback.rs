@@ -220,6 +220,7 @@ fn processing_context_with_events<E: EventSink>(storage_dir: &Path, events: E) -
     };
     PlaylistProcessingContext {
         client: reqwest::Client::new(),
+        http_clients: None,
         run_id: "xtream-quality-test-run".into(),
         execution_order: PlaylistUpdateRunOrder::from(1),
         config: Arc::new(config),
@@ -234,7 +235,6 @@ fn processing_context_with_events<E: EventSink>(storage_dir: &Path, events: E) -
         disabled_headers: None,
         processed_inputs: Arc::default(),
         input_completions: Arc::new(Mutex::new(HashMap::new())),
-        input_locks: Arc::new(Mutex::new(HashMap::new())),
         epg_downloads: Arc::default(),
         provider_manager: None,
         metadata_manager: None,
@@ -814,6 +814,7 @@ async fn coderabbit_stalker_global_failures_mark_only_requested_non_skipped_clus
             let fetch = download_stalker_playlist(
                 &ctx.config,
                 &ctx.client,
+                "default",
                 &input,
                 requested.as_deref(),
                 StalkerRefreshMode::Complete,

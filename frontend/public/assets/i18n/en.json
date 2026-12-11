@@ -581,6 +581,20 @@
       "URL_IPV4": "Dedicated URL to fetch the current public IPv4 address (e.g. https://ipinfo.io/ip).",
       "URL_IPV6": "Dedicated URL to fetch the current public IPv6 address."
     },
+    "JOB_LANE_CONFIG": {
+      "QUEUE_SIZE": "How many jobs may wait in this lane at once (1–1024, default 16). A request beyond that is refused as \"queue full\" until a slot frees up.",
+      "HISTORY_SIZE": "How many finished jobs are kept for the history list and the status endpoint (0–1000, default 30).",
+      "MAX_PARALLEL": "How many jobs of this lane may run at the same time (1–16, default 1; 4 for plugin tasks). Playlist updates that share a target or an input still run one at a time; values above 1 run updates of unrelated targets concurrently, which needs more memory, CPU and provider connections. The library scan, GeoIP and IMDb lanes always run one job at a time, whatever the value. In the plugin task lane, different tasks run side by side, but one task never runs twice at once.",
+      "PENDING_TTL_SECS": "Drops a waiting job that has not started after this many seconds. 0 keeps it until it runs.",
+      "PER_SOURCE_LIMIT": "How many waiting jobs one source (a plugin, a user, a schedule) may have at once, so a single busy source cannot fill the queue. 0 means no limit; the value must not exceed the queue size.",
+      "PER_PLUGIN_LIMIT": "How many waiting jobs one plugin may have at once when it queues work itself. 0 means no plugin-specific limit; the per-source limit, when lower, still applies. Must not exceed the queue size.",
+      "PERSIST_PENDING": "Saves waiting jobs to disk so they are queued again after a restart. A playlist update whose sources changed meanwhile is resolved again by target name when it starts; one that pinned an input action, a contents replacement or a scope fails instead.",
+      "PERSIST_HISTORY": "Saves the finished jobs to disk, so the history still shows why an overnight run failed after a restart. A job loaded after a restart cannot be queued again with Retry.",
+      "MAX_RUN_SECS": "Marks a job that has run this long as timed out and stops it; it is then recorded as failed and not retried. A job that cannot be stopped midway (library scan, database downloads) is only flagged and reported. 0 lets a job run as long as it needs.",
+      "RETRY_ATTEMPTS": "How many extra times a failed job is run again (0–10). Only a failure is retried: not a cancelled, partial or timed-out job. 0 never retries.",
+      "RETRY_BACKOFF_SECS": "How long a failed job waits before its first retry. Each further retry waits twice as long, never more than an hour. Used only when retry attempts is above 0.",
+      "WAIT_ALERT_SECS": "Raises a job alert notification when a job has waited this long without starting. 0 never alerts."
+    },
     "LIBRARY_CONFIG": {
       "ENABLED": "Globally enables or disables the local media library feature.",
       "FORMATS": "List of metadata formats to write (e.g. 'nfo' for Kodi-compatible sidecars).",
@@ -735,6 +749,16 @@
       "RETRY_LOAD_RETRY_DELAY": "Wait time before retrying to load saved retry-state data after a read failure.\n\nThis helps when storage is temporarily busy or unavailable.\n\nExamples: `30s`, `1m`, `5m`.",
       "USER_PRIORITY": "Connection priority assigned to probe tasks. lowest priority = 127 (default), highest priority = -128. Do not set less than 1 because default user priority is 0."
     },
+    "NAMED_PROXY": {
+      "ALIASES": "Aliases routed through this proxy. Overrides input and provider assignments; each alias can belong to at most one proxy.",
+      "DIRECT": "Connect directly without any proxy (overrides the global proxy and environment proxy variables).",
+      "INPUTS": "Inputs routed through this proxy. Overrides provider assignments; each input can belong to at most one proxy.",
+      "NAME": "Unique name for this outgoing proxy (\"default\" is reserved).",
+      "PASSWORD": "Optional proxy authentication password (requires a username).",
+      "PROVIDERS": "Provider profiles routed through this proxy. Each provider can belong to at most one proxy.",
+      "URL": "Outgoing proxy URL (for example socks5h://127.0.0.1:1080 or http://proxy:3128).",
+      "USERNAME": "Optional proxy authentication username (requires a password)."
+    },
     "PROXY_CONFIG": {
       "PASSWORD": "Password or credential used for this account or service.",
       "URL": "Target URL for this setting.",
@@ -773,7 +797,7 @@
       "PLAYER_WATCH_PROGRESS": "Allows the player to store and resume the playback position of movies and episodes.\n\nInherit = take the value from the plan; without a plan, the built-in default applies.",
       "PLAYER_EVENT_STREAM": "Allows the personal event stream (WebSocket) that reports stream, failover and recording changes to the player.\n\nInherit = take the value from the plan; without a plan, the built-in default applies.",
       "PLAYER_PLUGIN_RPC": "Allows the player to call the plugin functions offered to players (for example sports events with their channels).\n\nInherit = take the value from the plan; without a plan, the built-in default applies.",
-      "PLAYER_VESPER_SYNC": "Allows the player to store and synchronize end-to-end encrypted VesperTV sync data across devices.\n\nInherit = take the value from the plan; without a plan, the built-in default applies.",
+      "PLAYER_SYNC": "Allows the player to store and synchronize end-to-end encrypted sync data across devices.\n\nInherit = take the value from the plan; without a plan, the built-in default applies.",
       "PLAYER_PRIVATE_RECORDINGS": "Allows the player to create private recordings and private recurring rules (default: enabled). With `false` and recording level `shared`, only shared recordings can be created; existing private recordings stay readable, cancellable and deletable.\n\nInherit = take the value from the plan; without a plan, the built-in default applies."
     },
     "USER_PLAN": {
@@ -796,7 +820,7 @@
       "WATCH_PROGRESS": "Allows the player to store and resume the playback position of movies and episodes.\n\nUsers of this plan without an own value inherit this setting.",
       "EVENT_STREAM": "Allows the personal event stream (WebSocket) that reports stream, failover and recording changes to the player.\n\nUsers of this plan without an own value inherit this setting.",
       "PLUGIN_RPC": "Allows the player to call plugin functions that are offered to players of this plan.\n\nUsers of this plan without an own value inherit this setting.",
-      "VESPER_SYNC": "Allows the player to store and synchronize end-to-end encrypted VesperTV sync data across devices.\n\nUsers of this plan without an own value inherit this setting.",
+      "SYNC": "Allows the player to store and synchronize end-to-end encrypted sync data across devices.\n\nUsers of this plan without an own value inherit this setting.",
       "PRIVATE_RECORDINGS": "Allows the player to create private recordings and private recurring rules (default: enabled). With `false` and recording level `shared`, only shared recordings can be created; existing private recordings stay readable, cancellable and deletable.\n\nUsers of this plan without an own value inherit this setting."
     },
     "RATE_LIMIT_CONFIG": {
@@ -1244,6 +1268,15 @@
     "FAILOVER_GROUPS_TARGET": "Turns failover groups on for this target. Settings left on \"Global\" use Settings > Failover groups."
   },
   "LABEL": {
+    "EXPAND_COLLAPSE": "Expand or collapse",
+    "CATEGORY_FILTER": "Whitelist / Blacklist",
+    "CATEGORY_ORDER": "Category order (Xtream)",
+    "CATEGORY_ORDER_HINT": "Applies to the Xtream category lists. Players that sort by these lists show your order; M3U playlists keep the provider order.",
+    "CATEGORY_ORDER_PROVIDER": "Provider order",
+    "CATEGORY_ORDER_ASC": "A-Z",
+    "CATEGORY_ORDER_DESC": "Z-A",
+    "CATEGORY_ORDER_CUSTOM": "Custom",
+    "CATEGORY_ORDER_DRAG": "Drag to reorder",
     "MANAGED_CHANNELS": "Managed channels",
     "PLUGIN_REFERENCE_INPUT_MANAGED": "Input managed channels",
     "PLUGIN_REFERENCE_TARGET_MANAGED": "Target managed channels",
@@ -1920,6 +1953,11 @@
     "SELECTION_POLICY": "Selection Policy",
     "PROVIDER_URLS": "Provider URLs",
     "PROXY": "Proxy",
+    "ADD_PROXY": "Add Proxy",
+    "DIRECT": "Direct",
+    "GLOBAL_PROXY": "Global Proxy",
+    "NAMED_PROXIES": "Named Proxies",
+    "PROVIDERS": "Providers",
     "PROXY_CONFIG": "Proxy",
     "PUSHOVER": "Pushover",
     "QOS_AGGREGATION": "QoS Aggregation",
@@ -1956,7 +1994,7 @@
     "WATCH_PROGRESS": "Watch progress",
     "EVENT_STREAM": "Event stream",
     "PLUGIN_RPC": "Plugin functions",
-    "VESPER_SYNC": "Vesper sync",
+    "SYNC": "Sync",
     "PRIVATE_RECORDINGS": "Private recordings",
     "PLAYER_RECORDING_QUOTA": "Recording quota",
     "INHERIT": "Inherit from plan",
@@ -2466,6 +2504,8 @@
     "FAILOVER_GROUPS_MATCH_BY": "Match by",
     "FAILOVER_GROUPS_ALLOW_PROVIDER_GRACE": "Allow provider grace",
     "FAILOVER_GROUPS_CONFIG": "Failover groups",
+    "JOBS_CONFIG": "Jobs",
+    "JOBS": "Jobs",
     "FAILOVER_GROUPS_GLOBAL": "Global",
     "FAILOVER_GROUPS_MATCH_AS_ASCII": "Compare as ASCII",
     "FAILOVER_GROUPS_STRIP_REGEX": "Remove from name (regex)",
@@ -2835,7 +2875,8 @@
     "PLUGIN_IMPORT_STEP_VALIDATE": "Validate",
     "PLUGIN_IMPORT_STEP_COMPILE": "Compile",
     "PLUGIN_IMPORT_STEP_INSTALL": "Install",
-    "PLUGIN_IMPORT_STEP_RELOAD": "Reload"
+    "PLUGIN_IMPORT_STEP_RELOAD": "Reload",
+    "MSG_KIND_JOB_ALERT": "Job Alert"
   },
   "MESSAGES": {
     "CLIPBOARD_NOT_SUPPORTED": "Clipboard not supported.\nYour browser or current context does not allow clipboard access.\nPlease use HTTPS or localhost.",
@@ -2856,7 +2897,12 @@
     },
     "LOGIN": {
       "MESSAGE": "Enter Your Credentials",
-      "FAILED": "Failed to login"
+      "FAILED": "Failed to login",
+      "ACCOUNT_EXPIRED": "Your account has expired",
+      "ACCOUNT_DISABLED": "Your account is disabled",
+      "ACCOUNT_BANNED": "Your account is banned",
+      "ACCOUNT_INACTIVE": "Your account is not active yet",
+      "ACCOUNT_UNAVAILABLE": "Your account is currently unavailable, contact the administrator"
     },
     "MAINTENANCE": {
       "LOAD_FAILED": "Could not load maintenance state",
@@ -2877,7 +2923,9 @@
       "API_PROXY_SERVER_TITLE": "No server endpoints",
       "API_PROXY_SERVER_HINT": "Add a server entry to define the host and ports your clients use to reach the playlists.",
       "API_PROXY_PLANS_TITLE": "No plans",
-      "API_PROXY_PLANS_HINT": "Add a plan to define reusable capability tiers (clusters, connection limits, content filters) for your users."
+      "API_PROXY_PLANS_HINT": "Add a plan to define reusable capability tiers (clusters, connection limits, content filters) for your users.",
+      "NAMED_PROXIES_TITLE": "No named proxies",
+      "NAMED_PROXIES_HINT": "Add a named proxy or direct route to assign outgoing connections per provider, input, or alias."
     },
     "PLAYLIST": {
       "WEBPLAYER_URL_COPY_TO_CLIPBOARD": "The copied WebPlayer url is valid for 30 seconds."
@@ -3030,6 +3078,7 @@
       "INPUT_BUSY": "Another update is already running or queued. {action} for {input} was not started.",
       "INPUT_DISABLED": "This input is disabled in configuration and cannot be updated.",
       "INPUT_FAILED": "{action} for {input} could not be started.",
+      "INPUT_REJECTED": "{action} for {input} was not started.",
       "LIBRARY_DESCRIPTION": "Rescan the local library and rebuild the selected targets with all required input data.",
       "LIBRARY_CATALOG": "Library catalog",
       "LIBRARY_MOVIES": "Movies",
@@ -3138,7 +3187,13 @@
       "PLAYER_FEATURES_NUMBER_GREATER_THAN_ZERO": "Value must be greater than 0.",
       "NETWORK_ACCESS_COUNTRIES": "Enter one 2-letter ISO country code per entry, for example DE.",
       "NETWORK_ACCESS_NETWORKS": "Enter one CIDR per entry, for example 192.168.0.0/16 or 2001:db8::/32.",
-      "REQUIRED": "This field is required."
+      "REQUIRED": "This field is required.",
+      "PROXY_NAME_REQUIRED": "Proxy name is required.",
+      "PROXY_NAME_RESERVED": "Proxy name \"default\" is reserved.",
+      "PROXY_NAME_DUPLICATE": "Proxy \"{name}\" already exists.",
+      "PROXY_URL_REQUIRED": "Proxy URL is required unless Direct is enabled.",
+      "PROXY_CREDENTIALS_INCOMPLETE": "Both username and password must be provided together.",
+      "PROXY_OBJECT_ALREADY_ASSIGNED": "\"{object}\" is already assigned to proxy \"{proxy}\"."
     },
     "GEOIP": {
       "FAIL": "Failed to download Geo-IP db!",
@@ -3146,11 +3201,14 @@
     },
     "IMDB": {
       "ALREADY_RUNNING": "IMDb ratings update is already running.",
+      "CANCELLED": "IMDb ratings update was cancelled before it ran.",
+      "EXPIRED": "IMDb ratings update expired while waiting in the queue.",
       "FAIL": "Failed to update IMDb ratings!",
       "SUCCESS": "Successfully updated IMDb ratings ({rows} rows)"
     },
     "USER_BOUQUET": {
-      "FAIL": "Failed to download user bouquets!"
+      "FAIL": "Failed to download user bouquets!",
+      "WHITELIST_HIDES_CLUSTER": "A whitelist cannot hide every group of a category. In each category where all groups are hidden, uncheck at least one group, then switch to whitelist."
     },
     "FAILOVER_GROUPS_APPLY_BUSY": "A playlist update is already queued for this target.",
     "FAILOVER_GROUPS_APPLY_HINT": "Apply starts a playlist update; the input cache is respected.",
@@ -3389,6 +3447,7 @@
     "TABLE_PLAYLIST_INPUTS": "Playlist inputs",
     "TABLE_PLAYLIST_TARGETS": "Playlist targets",
     "TABLE_CONFIG_API_SERVERS": "API servers",
+    "TABLE_CONFIG_PROXIES": "Proxies",
     "TABLE_CONFIG_USER_PLANS": "User plans",
     "TABLE_RBAC_USERS": "Web UI users",
     "TABLE_RBAC_GROUPS": "Groups",
@@ -3420,5 +3479,153 @@
     "too_many_groups": "Too many groups in order list",
     "empty_group_name": "Group name cannot be empty",
     "duplicate_group_name": "Duplicate group name"
+  },
+  "JOBS": {
+    "LANE": {
+      "PLAYLIST_UPDATE": "Playlist updates",
+      "LIBRARY_SCAN": "Library scans",
+      "GEOIP_UPDATE": "GeoIP updates",
+      "IMDB_RATINGS_UPDATE": "IMDb ratings updates",
+      "PLUGIN_TASK": "Plugin tasks"
+    },
+    "CONFIG": {
+      "QUEUE_SIZE": "Queue size",
+      "HISTORY_SIZE": "History size",
+      "MAX_PARALLEL": "Max parallel jobs",
+      "PENDING_TTL_SECS": "Pending expiry (seconds)",
+      "PER_SOURCE_LIMIT": "Per-source limit",
+      "PER_PLUGIN_LIMIT": "Per-plugin limit",
+      "PERSIST_PENDING": "Keep pending jobs across restarts",
+      "NEVER": "Never",
+      "NO_LIMIT": "No limit",
+      "MAX_PARALLEL_INFO": "Jobs that share a target or an input always run one at a time. A value above 1 lets playlist updates of unrelated targets run concurrently.",
+      "SERIAL_LANE_INFO": "This lane always runs one job at a time: all its jobs work on the same database, so Max parallel jobs has no effect here.",
+      "PLUGIN_TASK_LANE_INFO": "Different plugin tasks run side by side, up to Max parallel jobs; one task never runs twice at once.",
+      "PARALLEL_MODE_OFF_INFO": "Parallel mode (process_parallel in the main settings) is off, so playlist updates run one at a time and this value has no effect. Turn parallel mode on to run updates of unrelated targets side by side.",
+      "ZERO_VALUES_INFO": "0 turns the pending expiry and the per-source limit off.",
+      "PERSIST_HISTORY": "Keep job history across restarts",
+      "MAX_RUN_SECS": "Run-time limit (seconds)",
+      "RETRY_ATTEMPTS": "Retry attempts",
+      "RETRY_BACKOFF_SECS": "Retry backoff (seconds)",
+      "WAIT_ALERT_SECS": "Waiting alert (seconds)",
+      "OFF": "Off"
+    },
+    "QUEUE": {
+      "RUNNING": "Running",
+      "QUEUED": "Waiting",
+      "HISTORY": "History ({count})",
+      "EMPTY_RUNNING": "Nothing is running.",
+      "EMPTY_QUEUED": "No jobs are waiting.",
+      "EMPTY_HISTORY": "No finished jobs yet.",
+      "CANCEL": "Cancel",
+      "MOVE_TO_FRONT": "Move to front",
+      "STOPPING": "Stopping…",
+      "NOT_CANCELLABLE": "Runs to completion",
+      "SOURCE": "Source",
+      "STARTED": "Started",
+      "ELAPSED": "Elapsed",
+      "WAITED": "Waiting for",
+      "EXPIRES_IN": "Expires in",
+      "MERGED": "+{count} merged",
+      "QUEUED_AT": "Queued",
+      "FINISHED": "Finished",
+      "WAIT": "Wait",
+      "RUN": "Run",
+      "LOAD_FAILED": "The job queue could not be loaded.",
+      "CANCEL_RUNNING_CONFIRM": "Stop the running job \"{summary}\"?",
+      "CANCEL_REQUESTED": "Stop requested. The job ends shortly.",
+      "CANCELLED": "Job cancelled.",
+      "PROMOTED": "Job moved to the front of the queue.",
+      "JOB_GONE": "The job no longer exists.",
+      "JOB_MOVED_ON": "The job has already moved on; the queue was refreshed.",
+      "ACTION_FAILED": "The action failed: {error}",
+      "RETRY": "Retry",
+      "RETRY_QUEUED": "Job queued again.",
+      "RETRY_MERGED": "Retry joined a job that is already waiting.",
+      "RETRY_UNAVAILABLE": "This job can no longer be queued again; the server restarted since it ran.",
+      "CLEAR_HISTORY": "Clear history",
+      "CLEAR_HISTORY_CONFIRM": "Forget all {count} finished jobs of this queue?",
+      "HISTORY_CLEARED": "History cleared.",
+      "ATTEMPT": "Attempt {attempt}",
+      "RETRYING_IN": "Retrying in {time}",
+      "LAST_ERROR": "Last error",
+      "TIMED_OUT": "Timed out",
+      "OVER_LIMIT": "Over its time limit",
+      "IDLE": "Idle",
+      "NO_FAILED": "No failed jobs.",
+      "STATUS_BUSY": "{running} running · {waiting} waiting",
+      "DETAILS": "Statistics"
+    },
+    "STATE": {
+      "QUEUED": "Queued",
+      "RUNNING": "Running",
+      "SUCCEEDED": "Succeeded",
+      "PARTIAL": "Partial",
+      "FAILED": "Failed",
+      "CANCELLED": "Cancelled",
+      "EXPIRED": "Expired"
+    },
+    "RESULT": {
+      "LIBRARY_SCAN": "{scanned} files scanned: {added} added, {updated} updated, {removed} removed",
+      "LIBRARY_SCAN_ERRORS": "{errors} errors",
+      "IMDB_ROWS": "{rows} ratings loaded",
+      "SKIPPED_REASON": "Skipped: {reason}",
+      "ERROR_KIND": {
+        "DISABLED": "The feature is turned off.",
+        "DOWNLOAD_FAILED": "The download failed.",
+        "ALREADY_RUNNING": "Another update was already running.",
+        "SCAN_FAILED": "The scan failed.",
+        "SKIPPED": "The job was skipped.",
+        "UNKNOWN": "The plugin or task does not exist, or plugins are off.",
+        "FAILED": "The job failed."
+      }
+    },
+    "PRIORITY": {
+      "LOW": "Low",
+      "NORMAL": "Normal",
+      "HIGH": "High"
+    },
+    "SOURCE": {
+      "API": "Web UI / API",
+      "MCP": "MCP",
+      "MEDIA_SERVER": "Media server",
+      "FAILOVER": "Failover",
+      "PLUGIN": "Plugin",
+      "SCHEDULE": "Schedule",
+      "BOOT": "Startup",
+      "METADATA_TRIGGER": "Metadata update",
+      "SYSTEM": "System"
+    },
+    "REJECTED": {
+      "QUEUE_FULL": "Queue full ({queued}/{queue_size}).",
+      "SOURCE_LIMIT": "This source already has its maximum of waiting jobs ({queued}/{queue_size} queued).",
+      "CLOSED": "The job queue is shutting down.",
+      "RETRY_IN": "Retry in ~{secs} s."
+    },
+    "METRICS": {
+      "QUEUED": "Waiting",
+      "RUNNING": "Running",
+      "WITH_PEAK": "{now} (peak {peak})",
+      "SUCCESS_RATE": "Success rate",
+      "WAIT": "Wait",
+      "RUN": "Run",
+      "AVG_P95": "avg {avg} · p95 {p95}",
+      "ACCEPTED": "Accepted",
+      "MERGED": "Merged",
+      "REJECTED": "Rejected",
+      "REJECTED_DETAIL": "{total} (full {full} · source limit {source})",
+      "EXPIRED": "Expired",
+      "CANCELLED": "Cancelled",
+      "LAST_SUCCESS": "Last success"
+    },
+    "VIEW": {
+      "NO_LANES": "This account may not see any job queue.",
+      "SUMMARY_RUNNING": "Running",
+      "SUMMARY_WAITING": "Waiting",
+      "SUMMARY_FAILED": "Failed (24 h)",
+      "FILTER_ALL": "All queues",
+      "FAILED_ONLY": "Failed only",
+      "NO_MATCH": "No queue matches this filter."
+    }
   }
 }

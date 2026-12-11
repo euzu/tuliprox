@@ -6,7 +6,7 @@ use super::{
     TextContentFetchOptions, TextContentRetryOwner, STREAM_IDLE_TIMEOUT,
 };
 use crate::{
-    model::{AppConfig, ConfigInput, InputSource},
+    model::{AppConfig, ConfigInput, InputSource, ProxyRoute},
     utils::{
         async_file_reader, async_file_writer,
         compression::compression_utils::is_gzip,
@@ -90,6 +90,48 @@ pub async fn get_input_epg_content_as_file(
     app_config: &Arc<AppConfig>,
     client: &reqwest::Client,
     input: &ConfigInput,
+    route: Option<&ProxyRoute>,
+    request: InputEpgFileRequest<'_>,
+) -> Result<PathBuf, TuliproxError> {
+    // This is the single write-lock boundary for EPG cache population. Callers must
+    // not hold a lock for `persist_path` while invoking this function.
+    let _persist_lock = app_config.file_locks.write_lock(request.persist_path).await;
+    fetch_input_epg_file(app_config, client, input, route, request).await
+}
+
+/// Like [`get_input_epg_content_as_file`], and links the result to `pin_path` before the
+/// write lock is released, so `pin_path` holds exactly what this call fetched even when
+/// another caller replaces the persist file right after. Answers whether the pin was made.
+pub async fn get_input_epg_content_as_pinned_file(
+    app_config: &Arc<AppConfig>,
+    client: &reqwest::Client,
+    input: &ConfigInput,
+    route: Option<&ProxyRoute>,
+    request: InputEpgFileRequest<'_>,
+    pin_path: &Path,
+) -> Result<(PathBuf, bool), TuliproxError> {
+    let _persist_lock = app_config.file_locks.write_lock(request.persist_path).await;
+    let path = fetch_input_epg_file(app_config, client, input, route, request).await?;
+    let pinned = match tokio::fs::hard_link(&path, pin_path).await {
+        Ok(()) => true,
+        Err(link_err) => match tokio::fs::copy(&path, pin_path).await {
+            Ok(_) => true,
+            Err(copy_err) => {
+                debug!("Could not pin epg file {} ({link_err}; {copy_err})", path.display());
+                // A copy that failed midway leaves a partial file nobody would remove.
+                let _ = tokio::fs::remove_file(pin_path).await;
+                false
+            }
+        },
+    };
+    Ok((path, pinned))
+}
+
+async fn fetch_input_epg_file(
+    app_config: &Arc<AppConfig>,
+    client: &reqwest::Client,
+    input: &ConfigInput,
+    route: Option<&ProxyRoute>,
     request: InputEpgFileRequest<'_>,
 ) -> Result<PathBuf, TuliproxError> {
     let InputEpgFileRequest { headers, storage_dir, url: url_str, persist_path, max_bytes } = request;
@@ -99,14 +141,12 @@ pub async fn get_input_epg_content_as_file(
         sanitize_sensitive_info(url_str)
     );
 
-    // This is the single write-lock boundary for EPG cache population. Callers must
-    // not hold a lock for `persist_path` while invoking this function.
-    let _persist_lock = app_config.file_locks.write_lock(persist_path).await;
-
     // On Windows, drive-letter paths also parse as URLs (with `c` as the scheme).
     // Interpret an absolute platform path before attempting URL parsing.
     if !Path::new(url_str).is_absolute() && url_str.parse::<url::Url>().is_ok() {
-        match download_epg_content_as_file(app_config, client, input, headers, url_str, persist_path, max_bytes).await {
+        match download_epg_content_as_file(app_config, client, input, route, headers, url_str, persist_path, max_bytes)
+            .await
+        {
             Ok(content) => Ok(content),
             Err(e) => {
                 error!(
@@ -266,6 +306,7 @@ pub async fn get_remote_content_as_file(
     app_config: &Arc<AppConfig>,
     client: &reqwest::Client,
     input: &ConfigInput,
+    route: Option<&ProxyRoute>,
     headers: Option<&HeaderMap>,
     url: &Url,
     file_path: &Path,
@@ -274,6 +315,7 @@ pub async fn get_remote_content_as_file(
         app_config,
         client,
         input,
+        route,
         headers,
         url,
         file_path,
@@ -282,10 +324,12 @@ pub async fn get_remote_content_as_file(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn get_remote_content_as_file_with_options(
     app_config: &Arc<AppConfig>,
     client: &reqwest::Client,
     input: &ConfigInput,
+    route: Option<&ProxyRoute>,
     headers: Option<&HeaderMap>,
     url: &Url,
     file_path: &Path,
@@ -299,7 +343,9 @@ pub async fn get_remote_content_as_file_with_options(
         password: input.password.clone(),
         method: input.method,
         headers: input.headers.clone(),
-    };
+        route: crate::model::InputRoute::default(),
+    }
+    .with_route(route);
 
     let response = send_input_with_retry_and_provider_policy_with_manual_redirects_and_options_result(
         app_config,
@@ -468,10 +514,12 @@ async fn copy_local_epg_file_to_persist(
     Ok(persist_filepath.to_path_buf())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn download_epg_content_as_file(
     app_config: &Arc<AppConfig>,
     client: &reqwest::Client,
     input: &ConfigInput,
+    route: Option<&ProxyRoute>,
     headers: Option<&HeaderMap>,
     url_str: &str,
     persist_filepath: &Path,
@@ -494,6 +542,7 @@ async fn download_epg_content_as_file(
                     app_config,
                     client,
                     input,
+                    route,
                     headers,
                     &url,
                     persist_filepath,

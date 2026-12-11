@@ -4,7 +4,7 @@
 use super::create_plugin_http_client_no_redirect;
 #[cfg(feature = "plugins")]
 use crate::model::{ProcessTargets, SourcesConfig};
-use crate::{api::model::ManualPlaylistUpdateRequest, model::AppConfig};
+use crate::{api::model::PlaylistUpdateSubmit, model::AppConfig};
 use arc_swap::ArcSwapOption;
 use std::sync::Arc;
 use tokio::sync::RwLock;
@@ -181,12 +181,12 @@ fn warn_crash_knob() {
 /// and enqueue one manual update.
 #[cfg(feature = "plugins")]
 fn playlist_update_handler(
-    sender: tokio::sync::mpsc::Sender<ManualPlaylistUpdateRequest>,
+    queue: Arc<dyn PlaylistUpdateSubmit>,
     app_config: Arc<AppConfig>,
 ) -> tuliprox_plugins::RequestPlaylistUpdate {
     Arc::new(move |request: tuliprox_plugins::PlaylistUpdateRequest| {
         let sources = app_config.sources.load_full();
-        enqueue_plugin_playlist_update(&sources, &sender, &request)
+        enqueue_plugin_playlist_update(&sources, queue.as_ref(), &request)
     })
 }
 
@@ -195,19 +195,77 @@ fn playlist_update_handler(
 /// The scope pin makes a config reload between resolution and the run reject the run instead of
 /// updating the targets that now own the resolved ids.
 #[cfg(feature = "plugins")]
-fn enqueue_plugin_playlist_update(
+pub(super) fn enqueue_plugin_playlist_update(
     sources: &SourcesConfig,
-    sender: &tokio::sync::mpsc::Sender<ManualPlaylistUpdateRequest>,
+    queue: &dyn PlaylistUpdateSubmit,
     request: &tuliprox_plugins::PlaylistUpdateRequest,
 ) -> Result<String, tuliprox_plugins::PlaylistUpdateRequestError> {
+    // `request-playlist-update` (host-v1-2) has one answer for every refusal of
+    // the queue: a full queue and a used-up plugin share both mean "try again later".
+    submit_plugin_playlist_update(sources, queue, request).map_err(|error| match error {
+        PluginPlaylistUpdateError::Resolve(error) => error,
+        PluginPlaylistUpdateError::Queue(rejection) if rejection.reason == shared::model::JobRejectReason::Closed => {
+            tuliprox_plugins::PlaylistUpdateRequestError::Unavailable
+        }
+        PluginPlaylistUpdateError::Queue(_) => tuliprox_plugins::PlaylistUpdateRequestError::Busy,
+    })
+}
+
+/// Why a plugin's playlist update was not queued.
+#[cfg(feature = "plugins")]
+pub(super) enum PluginPlaylistUpdateError {
+    /// The targets did not resolve, or the plugin may not update them.
+    Resolve(tuliprox_plugins::PlaylistUpdateRequestError),
+    /// The queue refused it; `host-v1-3` reports the reason as is.
+    Queue(tuliprox_jobs::JobRejection),
+}
+
+/// Resolves a plugin's playlist update against one sources snapshot and queues it pinned to that snapshot.
+#[cfg(feature = "plugins")]
+pub(super) fn submit_plugin_playlist_update(
+    sources: &SourcesConfig,
+    queue: &dyn PlaylistUpdateSubmit,
+    request: &tuliprox_plugins::PlaylistUpdateRequest,
+) -> Result<String, PluginPlaylistUpdateError> {
     use crate::api::endpoints::v1_api_playlist::{enqueue_manual_playlist_update, ManualUpdateEnqueueError};
-    let targets = resolve_plugin_update_targets(sources, &request.plugin_id, &request.targets)?;
-    enqueue_manual_playlist_update(sender, Arc::new(targets), None, Some(sources.playlist_update_scope()), false)
+    let targets = resolve_plugin_update_targets(sources, &request.plugin_id, &request.targets)
+        .map_err(PluginPlaylistUpdateError::Resolve)?;
+    let source = shared::model::JobSourceDto::with_id(shared::model::JobSourceKind::Plugin, request.plugin_id.as_ref());
+    let scope = Some(sources.playlist_update_scope());
+    if request.stored_inputs {
+        // Same job as a manual update, but every input loads its stored playlist (EPG still runs normally).
+        let mut job = super::PlaylistUpdateJob::new(Arc::new(targets.clone())).resolved_against(sources);
+        job.expected_scope = scope;
+        job.pre_processed_inputs = Some(stored_input_names(sources, &targets));
+        return queue
+            .submit(source, job)
+            .map(|accepted| shared::model::PlaylistUpdateRunId::from(accepted.id).to_string())
+            .map_err(PluginPlaylistUpdateError::Queue);
+    }
+    enqueue_manual_playlist_update(queue, source, Arc::new(targets), sources, None, scope, false)
         .map(|run_id| run_id.to_string())
-        .map_err(|error| match error {
-            ManualUpdateEnqueueError::Busy => tuliprox_plugins::PlaylistUpdateRequestError::Busy,
-            ManualUpdateEnqueueError::Unavailable => tuliprox_plugins::PlaylistUpdateRequestError::Unavailable,
-        })
+        .map_err(|ManualUpdateEnqueueError::Rejected(rejection)| PluginPlaylistUpdateError::Queue(rejection))
+}
+
+/// Every input (and input alias) the selected targets read, by name.
+#[cfg(feature = "plugins")]
+fn stored_input_names(sources: &SourcesConfig, targets: &ProcessTargets) -> std::collections::HashSet<Arc<str>> {
+    let mut names = std::collections::HashSet::new();
+    for source in &sources.sources {
+        if !source.targets.iter().any(|target| targets.has_target(target.id)) {
+            continue;
+        }
+        for input in sources.inputs.iter().filter(|input| source.inputs.contains(&input.name)) {
+            if !targets.has_input(input.id) {
+                continue;
+            }
+            names.insert(Arc::clone(&input.name));
+            for alias in input.aliases.iter().flatten() {
+                names.insert(Arc::clone(&alias.name));
+            }
+        }
+    }
+    names
 }
 
 /// Named targets go through the manual-update resolver; an empty list resolves
@@ -347,14 +405,16 @@ fn managed_binding_targets(
 /// kill are recovered ([`tuliprox_plugins::recover_activations`]).
 ///
 /// `resource_cache` is the server's resource cache; the CLI passes `None`, and
-/// `cache-image` then returns `Err`. `manual_update_sender` is the server's
+/// `cache-image` then returns `Err`. `playlist_update_queue` is the server's
 /// manual playlist update queue; `None` (a CLI run) makes
-/// `request-playlist-update` return `unavailable`.
+/// `request-playlist-update` return `unavailable`. `jobs` hands the job lanes to
+/// `host-v1-3`; `None` makes its calls `unavailable` too.
 #[cfg(feature = "plugins")]
 pub async fn load_plugins(
     app_config: &Arc<AppConfig>,
     resource_cache: Option<&ResourceCacheHandle>,
-    manual_update_sender: Option<tokio::sync::mpsc::Sender<ManualPlaylistUpdateRequest>>,
+    playlist_update_queue: Option<Arc<dyn PlaylistUpdateSubmit>>,
+    jobs: Option<&super::AppStateBinding>,
 ) -> AppPlugins {
     let config = app_config.plugins.load_full()?;
     let config = (*config).clone();
@@ -380,8 +440,15 @@ pub async fn load_plugins(
         });
         services = services.with_resource_cache(Arc::clone(cache), seal);
     }
-    if let Some(sender) = manual_update_sender {
-        services = services.with_request_playlist_update(playlist_update_handler(sender, Arc::clone(app_config)));
+    if let Some(queue) = playlist_update_queue {
+        services = services.with_request_playlist_update(playlist_update_handler(queue, Arc::clone(app_config)));
+    }
+    if let Some(binding) = jobs {
+        services = services.with_jobs(Arc::new(super::AppPluginJobs::new(binding.clone())));
+    } else {
+        // CLI one-shot runs have no job bridge; run background playlist.loaded hooks inline
+        // so managed-channel acquisition sees fresh plugin outputs.
+        services = services.with_inline_background_loaded(true);
     }
     if tuliprox_core::model::marketplace_allow_http() {
         log::warn!(
@@ -423,7 +490,8 @@ pub async fn load_plugins(
 pub async fn load_plugins(
     _app_config: &Arc<AppConfig>,
     _resource_cache: Option<&ResourceCacheHandle>,
-    _manual_update_sender: Option<tokio::sync::mpsc::Sender<ManualPlaylistUpdateRequest>>,
+    _playlist_update_queue: Option<Arc<dyn PlaylistUpdateSubmit>>,
+    _jobs: Option<&super::AppStateBinding>,
 ) -> AppPlugins {
     shared::model::NoPlugins
 }
@@ -466,9 +534,10 @@ pub async fn reload_plugins(_plugins: &AppPlugins, _app_config: &AppConfig) {}
 pub async fn load_validated_plugins(
     app_config: &Arc<AppConfig>,
     resource_cache: Option<&ResourceCacheHandle>,
-    manual_update_sender: Option<tokio::sync::mpsc::Sender<ManualPlaylistUpdateRequest>>,
+    playlist_update_queue: Option<Arc<dyn PlaylistUpdateSubmit>>,
+    jobs: Option<&super::AppStateBinding>,
 ) -> AppPlugins {
-    let plugins = load_plugins(app_config, resource_cache, manual_update_sender).await;
+    let plugins = load_plugins(app_config, resource_cache, playlist_update_queue, jobs).await;
     report_unsatisfied_plugin_refs(
         &plugins,
         app_config.sources.load().as_ref(),
@@ -806,9 +875,14 @@ mod tests {
 
         let sources = plugin_update_sources();
         let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
-        let request = tuliprox_plugins::PlaylistUpdateRequest { plugin_id: "sports".into(), targets: vec![] };
+        let request = tuliprox_plugins::PlaylistUpdateRequest {
+            plugin_id: "sports".into(),
+            targets: vec![],
+            stored_inputs: false,
+        };
 
-        let run_id = enqueue_plugin_playlist_update(&sources, &sender, &request).expect("binding resolves");
+        let queue = crate::api::model::ChannelSubmit(sender);
+        let run_id = enqueue_plugin_playlist_update(&sources, &queue, &request).expect("binding resolves");
         let queued = receiver.recv().await.expect("request queued");
 
         assert_eq!(queued.targets.targets, [1]);
@@ -818,6 +892,30 @@ mod tests {
             Some(sources.playlist_update_scope().revision()),
             "the run is pinned to the resolved sources snapshot"
         );
+        assert_eq!(queued.run_id.to_string(), run_id);
+        assert_eq!(queued.pre_processed_inputs, None, "a plain request asks the providers");
+    }
+
+    #[cfg(feature = "plugins")]
+    #[tokio::test]
+    async fn a_stored_inputs_request_loads_every_input_it_reads_from_storage() {
+        let sources = plugin_update_sources();
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+        let request = tuliprox_plugins::PlaylistUpdateRequest {
+            plugin_id: "sports".into(),
+            targets: vec![],
+            stored_inputs: true,
+        };
+
+        let queue = crate::api::model::ChannelSubmit(sender);
+        let run_id = enqueue_plugin_playlist_update(&sources, &queue, &request).expect("binding resolves");
+        let queued = receiver.recv().await.expect("request queued");
+
+        assert_eq!(queued.targets.targets, [1]);
+        let stored: Vec<String> =
+            queued.pre_processed_inputs.iter().flatten().map(std::string::ToString::to_string).collect();
+        assert_eq!(stored, ["provider"], "the input the target reads loads its stored playlist");
+        assert!(queued.expected_scope.is_some(), "the run is still pinned to the resolved sources");
         assert_eq!(queued.run_id.to_string(), run_id);
     }
 

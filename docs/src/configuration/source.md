@@ -67,6 +67,9 @@ provider:
 | `provider_url_selection_policy` | Enum   | `resume_last_working` | Controls how a new request chooses its starting URL. `resume_last_working` starts at the last successful URL. `restart_from_first` always begins again at `urls[0]` and only fails over within that request. |
 | `dns`                           | Object | unset                 | Optional DNS/IP rotation settings for the provider. See the table below.                                                                                                                                     |
 
+Note: Outgoing proxy routing for a provider is configured centrally under [`proxies:`](./config.md#named-outgoing-proxies-proxies)
+in `config.yml`, not inside `provider[]`.
+
 ### DNS Rotation Parameters (`provider.dns`)
 
 | Parameter          | Type | Default          | Technical Impact                                                                                                                                                                              |
@@ -198,7 +201,7 @@ inputs:
 | `url`                   | String | Yes      |         | The Provider URL. Tuliprox supports magic scheme prefixes: `http(s)://`, `file://`, `batch://`, and **`provider://my_failover_provider`** (for the Failover System above).                                                                                                                                                                                                                                                               |
 | `username` / `password` | String | Often    |         | Mandatory for `xtream` and for Stalker inputs using `credentials_only` or `mac_plus_credentials`. Stalker inputs using `mac_only` do not need them. `emby`, `jellyfin` and `silo` inputs may use them instead of a token (login bootstrap).                                                                                                                                                                                              |
 | `enabled`               | Bool   | No       | `true`  | If `false`, this input is completely ignored in all processing.                                                                                                                                                                                                                                                                                                                                                                          |
-| `sequential_group`      | Int    | No       |         | Optional non-zero process-wide group ID. With `process_parallel: true`, complete refreshes of inputs sharing an ID run one after another, including all Stalker page slices. Different groups and ungrouped inputs may overlap. Not valid for `staged` inputs; a staged overlay inherits its provider job.                                                                                                                               |
+| `sequential_group`      | Int    | No       |         | Optional non-zero process-wide group ID. Complete refreshes of inputs sharing an ID run one after another, including all Stalker page slices, in one update and across concurrent updates. Different groups and ungrouped inputs may overlap. Not valid for `staged` inputs; a staged overlay inherits its provider job.                                                                                                                 |
 | `cache_duration`        | String | No       | `0`     | **Crucial:** Determines how often Tuliprox actually downloads the raw list from the provider. At `1d` (1 day), Tuliprox serves from its local `.db` for 24 hours, even if you trigger hourly updates. This heavily protects against provider bans! Supported units are `s`, `m`, `h`, and `d`. If `cache_duration` is set, the cached provider playlist stored on disk is reused for subsequent updates instead of downloading it again. |
 | `persist`               | String | No       |         | Optional path template (e.g., `./playlist_{}.m3u`) to permanently store the downloaded raw provider list locally on your disk. The `{}` in the filename is filled with the current timestamp. For `m3u` use a full filename. For `xtream` use a prefix like `./playlist_`.                                                                                                                                                               |
 | `playback_provider`     | String | No       |         | Name of a global `provider` profile bound to this input for `provider://` URLs created by a mapping. Only needed when input and alias `url` values are plain `http(s)://`; see [Binding a provider to an independent playlist](#binding-a-provider-to-an-independent-playlist). Startup fails for unknown names.                                                                                                                         |
@@ -263,6 +266,8 @@ logic.
 * **Automatic Type Conversion:** If the input `type` is set to `m3u` or `xtream` but the `url` starts with the
   `batch://` prefix,
   Tuliprox automatically upgrades the input to `m3u_batch` or `xtream_batch` respectively.
+* **Outgoing Proxy Routing:** Per-input outgoing proxy and direct-connection routes are configured centrally under
+  [`proxies:`](./config.md#named-outgoing-proxies-proxies) in `config.yml`.
 * **Batch Constraints:** For `m3u_batch` and `xtream_batch`, only **local** CSV sources are permitted.
   You must use either the `batch://` scheme or a plain absolute/relative filesystem path.
 * **Protocol Restrictions:** To ensure stability in batch processing, URI schemes such as `provider://`, `http(s)://`,
@@ -494,10 +499,80 @@ The `epg.sources` list supports the following source types:
 
 Tuliprox aggregates all configured EPG sources and assigns EPG data based on priority and matching rules.
 
+In both the Xtream and M3U XMLTV guides, `/xmltv.php` lists all visible `<channel>` elements before the first
+`<programme>`. The programmes follow the same channel order.
+
 From each XMLTV `<programme>`, Tuliprox keeps `title`, the first `sub-title`, `desc`, `category` (with `lang`),
 `icon`, every `episode-num` and the `live`, `new` and `previously-shown` flags. The `xmltv.php` output writes them
 back under the same programme. `episode-num` elements keep their `system` attribute and text unchanged and in source
 order (for example `xmltv_ns`, `onscreen` or `themoviedb.org`). Other programme elements are not passed through.
+
+#### Show catalogue movie details in the Xtream guide
+
+To show film details from a viewer's VOD edition across a target's Xtream guide, set `catalog_movie_metadata` to
+`all` and refresh the target. Channels added on later refreshes are included without editing the setting.
+
+```yaml
+options:
+  epg_output:
+    catalog_movie_metadata: all
+```
+
+To enable it only for selected channels, keep using a list of published guide IDs, for example
+`catalog_movie_metadata: [cine-plus-festival.test]`. A list containing `[all]` selects a channel whose ID is `all`.
+
+In `/xmltv.php?output=xtream`, an airing with its own `themoviedb.org` reference to `movie/562299` might show
+*La virgen de agosto* to a viewer who has that edition, and the guide's *Eva en août* to one who does not. When
+several editions match, the first visible one in the target's VOD order wins. A distinct original title stored on
+that edition is a second `<title>`. If no edition matches, or the selected edition has no usable title, the viewer
+gets the broadcaster's entry, including its category labels and their `lang` attributes. Viewers who cannot see the
+configured Live channel do not see its listings.
+
+The guide uses the selected edition's synopsis and credits when available. It lists directors first, then one
+`<actor>` per name in the edition's `cast`, in the stored order and without a `role` attribute. If `cast` is empty,
+no actors are listed, even if the provider's separate `actors` field has names. Missing details are not filled from
+another edition or from the broadcast listing.
+
+`<date>` gives the film year shown in `get_vod_streams`, not the date of the airing. An edition with `year: 2019`
+and `details.release_date: 2020-01-10` gets `<date>2019</date>`. Without a valid `year`, the guide uses only the
+year from the stored release date. If neither supplies a year, the guide omits `<date>`. To change the year,
+override `release_date` and republish the catalogue; use `release_date: null` to clear it. No EPG refresh is needed.
+
+The programme uses the VOD listing's poster: `logo`, or `logo_small` if `logo` is empty. The `src` on `<icon>`
+reappears as the text of `<image type="poster">` (XMLTV 1.4). If the edition has no usable poster, neither
+appears. A broadcaster's entry keeps its icon without adding catalogue artwork.
+
+At the end of the programme, the guide lists the poster first if present, then one `<image type="backdrop">` per
+usable path in the edition's `video.details.backdrop_path`. Backdrops keep their catalogue order; blank and repeated
+paths are skipped. A film can have backdrops without a poster. A poster alone never supplies a backdrop.
+With resource rewriting enabled, the guide hides the source URLs of both kinds of artwork. When a player opens a
+proxied HTTP image, Tuliprox checks that the edition is still visible. Only an image on the input's own origin
+receives its configured headers; a redirect to another origin drops them. A stored Plex image links to the
+movie's Xtream resource; Tuliprox contacts Plex only when the player opens the image.
+
+If the edition has no genre, its only `<category>` is `Film`, even if the broadcaster calls it `Documental`.
+An edition with `Drama` gets `Film`, then `Drama`. If its comma-separated `genre` lists `Documental` or `Documentary`,
+the guide writes `Documentary` first, then `Film`. Other genres follow in catalogue order, one tag per label, without
+blanks or duplicates. Catalogue categories have no `lang`. To correct a genre, change it at the source or set a
+[playlist item override](playlist-overrides.md) and republish the catalogue. The EPG need not change.
+
+A film with a VOD listing score of `7.6` gets `<star-rating><value>7.6/10</value></star-rating>`. With
+[`metadata_update.imdb.replace_rating`](metadata-update.md#xtream-output) enabled, the guide uses the stored
+effective score when the listing does. Changing the setting takes effect on the next request; the EPG need not be
+republished. If the replacement is outside the ten-point scale or the listing prints it as zero, the guide omits
+`<star-rating>` even if the edition has a stored five-point score. Without a replacement, a valid `rating_5based`
+can supply the score (for example `3.75/5`) when the ten-point value is missing or unusable. An unrated edition
+has no `<star-rating>`. The guide does not attribute the score to IMDb or use it as an age classification.
+
+An edition with `details.mpaa_rating: PG-13` gets `<rating><value>PG-13</value></rating>` even if it has no star
+score. The field can hold labels from different rating systems (Plex supplies its `contentRating` here), so the
+guide leaves off the `system` attribute. If the label is missing or blank, the guide omits `<rating>`; it does not
+infer a classification from `age` or `is_adult`.
+
+Omitting the setting or specifying `[]` leaves it off. Neither `all` nor a list enables `vod_catchup`: a future airing
+can show its film title without a replay marker. A metadata-only channel keeps its provider `catchup-id`. The option uses
+published data without fetching movie details. On a mixed target, M3U playlists link explicitly to `output=m3u`
+so their players still see the broadcaster's guide. The default for requests without a selector stays the same.
 
 #### Use the VOD catalogue as an Xtream archive
 
@@ -630,6 +705,10 @@ Within one playlist update, Tuliprox downloads each EPG source only once when se
 type, request method, headers and ICS size limit (for example one EPG service configured on many inputs). The other inputs get a
 hard link of the downloaded file in their own cache directory, or a copy when a hard link is not possible. The input
 `cache_duration` still applies first: an input with a fresh cached file does not download it again.
+
+Playlist updates share EPG downloads too, parallel or not: a run reuses a download of the same EPG source that
+another run finished in the last two minutes. Two manual updates started one after the other within two minutes get
+the same file. An input with `cache_duration: 0` can therefore get an EPG file that is up to two minutes old.
 
 #### XMLTV Sources
 
@@ -1058,7 +1137,10 @@ rejected.
 
 Alias entries use the same effective connection attributes as a normal input account. The input-level `headers`,
 `epg`, `options`, `persist`, `method`, `panel_api`, `cache_duration`, and provider failover settings remain inherited
-from the parent input; the alias fields below override the concrete account/connection identity.
+from the parent input; the alias fields below override the concrete account/connection identity. Outgoing proxy routing
+for an alias is configured centrally under [`proxies:`](./config.md#named-outgoing-proxies-proxies) in `config.yml`
+(taking precedence over input and provider assignments; without its own assignment, an alias inherits its parent
+input's proxy, otherwise the proxy of the provider its own URL resolves to).
 
 | Parameter             | Type   | Required | Default | Technical Impact & Details                                                                                                                                                                                                                         |
 |:----------------------|:-------|:--------:|:--------|:---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|

@@ -29,7 +29,7 @@ use shared::{
 };
 use std::sync::Arc;
 use tokio_stream::StreamExt;
-use tuliprox_core::model::ImdbConfig;
+use tuliprox_core::{model::ImdbConfig, utils::memory::release_free_heap};
 
 pub(in crate::api::endpoints) const STALKER_RESOURCE_SCHEME: &str = "stalker://";
 
@@ -259,6 +259,7 @@ fn rewrite_stalker_playback_url(
     item
 }
 
+#[allow(clippy::too_many_lines)]
 pub(in crate::api::endpoints) async fn get_playlist_for_input(
     cfg_input: Option<&Arc<ConfigInput>>,
     app_state: &Arc<AppState>,
@@ -329,10 +330,17 @@ pub(in crate::api::endpoints) async fn get_playlist_for_input(
         } else if input.input_type.is_stalker() {
             // TODO refactor
             let stalker_cluster = stalker_cluster(cluster);
-            let client = app_state.http_clients.default.load();
+            let route = match app_state.http_clients.proxy_manager.snapshot().route_for_account(input, None) {
+                Ok(route) => route,
+                Err(err) => {
+                    return (axum::http::StatusCode::BAD_GATEWAY, axum::Json(json!({"error": err.to_string()})))
+                        .into_response();
+                }
+            };
             let fetch = download_stalker_playlist(
                 &app_state.app_config,
-                client.as_ref(),
+                route.client(),
+                &route.fingerprint,
                 input,
                 Some(&[stalker_cluster]),
                 crate::processing::processor::StalkerRefreshMode::ServerSlice,
@@ -358,6 +366,7 @@ pub(in crate::api::endpoints) async fn get_playlist_for_input(
                 .map(|item| preview_item(&encrypt_secret, &resource_url, input.id, UiPlaylistItem::from(item)))
                 .collect();
             interner_gc();
+            release_free_heap();
             if explorer {
                 apply_overlay_input(&mut channels, input, app_state).await;
             }
@@ -379,14 +388,21 @@ pub(in crate::api::endpoints) async fn get_playlist_for_custom_provider(
         Some(input) => {
             let (result, errors, partial) = match input.persistence_with_plugins(&app_state.plugins) {
                 InputPersistence::M3u => {
-                    let (playlist, errors) =
-                        m3u::download_m3u_playlist(&app_state.app_config, client, &cfg, input).await;
+                    let (playlist, errors) = m3u::download_m3u_playlist_with_clients(
+                        &app_state.app_config,
+                        client,
+                        Some(&app_state.http_clients),
+                        &cfg,
+                        input,
+                    )
+                    .await;
                     (playlist, errors, false)
                 }
                 InputPersistence::Xtream => {
-                    let fetch = xtream::download_xtream_playlist_direct(
+                    let fetch = xtream::download_xtream_playlist_direct_with_clients(
                         &app_state.app_config,
                         client,
+                        Some(&app_state.http_clients),
                         &app_state.event_manager,
                         input,
                         Some(&[cluster]),
@@ -410,11 +426,22 @@ pub(in crate::api::endpoints) async fn get_playlist_for_custom_provider(
                 }
                 InputPersistence::Stalker => {
                     let stalker_cluster = stalker_cluster(cluster);
+                    let route = match app_state.http_clients.proxy_manager.snapshot().route_for_account(input, None) {
+                        Ok(route) => route,
+                        Err(err) => {
+                            return (
+                                axum::http::StatusCode::BAD_GATEWAY,
+                                axum::Json(json!({"error": err.to_string()})),
+                            )
+                                .into_response();
+                        }
+                    };
                     // A live preview materializes the requested active cluster; provider-side
                     // persistence remains an implementation detail of the named fetch result.
                     let fetch = download_stalker_playlist(
                         &app_state.app_config,
-                        client,
+                        route.client(),
+                        &route.fingerprint,
                         input,
                         Some(&[stalker_cluster]),
                         crate::processing::processor::StalkerRefreshMode::ServerSlice,

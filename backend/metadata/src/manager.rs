@@ -66,6 +66,9 @@ pub struct MetadataUpdateManager {
     /// - Background metadata/probe tasks hold READ lock per task.
     ///   This guarantees that no background task runs while an update is active.
     update_pause_gate: Arc<RwLock<()>>,
+    /// The write guard over `update_pause_gate` while any update holds it, so
+    /// updates running in parallel share one pause instead of queueing on it.
+    update_pause_holder: tokio::sync::Mutex<std::sync::Weak<tokio::sync::OwnedRwLockWriteGuard<()>>>,
     /// Global cancellation token for shutdown
     cancel_token: ArcSwap<CancellationToken>,
     /// Monotonic worker generation id used to avoid removing a newly spawned worker context.

@@ -36,6 +36,7 @@ schedules:
 messaging:
 video:
 proxy:
+proxies:
 ipcheck:
 hdhomerun:
 mcp:
@@ -49,7 +50,7 @@ failover_groups:
 
 | Parameter                             | Type   | Required | Default                | Technical Impact & Background                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
 | :------------------------------------ | :----- | :------: | :--------------------- | :---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `process_parallel`                    | Bool   | No       | `false`                | Enables dependency-aware parallel updates. Inputs from the same source and independent sources may download concurrently. A source's targets start as soon as all of its enabled inputs are ready; disjoint target outputs may then finalize concurrently. With `false`, inputs and targets keep configured sequential order. Use `inputs[].sequential_group` to serialize credentials that must never overlap.                                                                                                         |
+| `process_parallel`                    | Bool   | No       | `false`                | Enables dependency-aware parallel updates. Inputs from the same source and independent sources may download concurrently. A source's targets start as soon as all of its enabled inputs are ready; disjoint target outputs may then finalize concurrently. With `false`, inputs and targets keep configured order and updates run one at a time, whatever `jobs.playlist_update.max_parallel` says ([Job Queue](./jobs.md)). Use `inputs[].sequential_group` to serialize credentials that must never overlap.          |
 | `disk_based_processing`               | Bool   | No       | `false`                | **Tradeoff Guidance:** Normally, Tuliprox loads playlists into RAM. With `true`, every chunk is manipulated directly on disk (using a B+Tree database). **Use this on low-end hardware (e.g., Raspberry Pi) or with massive playlists (>500k streams)** to prevent Out-Of-Memory crashes. It significantly increases Disk I/O load, so it is slower but much safer for tight memory footprints.                                                                                                                         |
 | `storage_dir`                         | String | No       | `./data`               | Root directory for all runtime data (B+Tree databases, downloads, caches). Relative paths are resolved against the Tuliprox Home Directory. Be aware that different configurations (e.g. user bouquets) alongside the playlists are stored in this directory.                                                                                                                                                                                                                                                           |
 | `default_user_agent`                  | String | No       | `Tuliprox/...`         | Fallback HTTP `User-Agent` used for upstream provider requests if the input definition or client request does not explicitly provide one.                                                                                                                                                                                                                                                                                                                                                                               |
@@ -99,13 +100,15 @@ instead of your mount point.
 | `schedules`       | Automated background tasks (Cronjobs).                                            | [See section](#4-schedules-schedules)                |
 | `messaging`       | Webhooks & Push-Notifications (Telegram, Discord, etc.).                          | [See section](#5-messaging-messaging)                |
 | `video`           | Extension mapping and Web UI download behavior.                                   | [See section](#6-video--web-search-video)            |
-| `proxy`           | SOCKS5/HTTP proxy settings for outgoing requests.                                 | [See section](#7-outgoing-proxy-proxy)               |
+| `proxy`           | Global default SOCKS5/HTTP proxy settings for outgoing requests.                  | [See section](#7-outgoing-proxy-proxy)               |
+| `proxies`         | Named outgoing proxies and direct routes per provider, input, or alias.           | [See section](#named-outgoing-proxies-proxies)       |
 | `ipcheck`         | IP detection to verify in the Web UI which public IP Tuliprox is currently using. | [See section](#8-ip-check-ipcheck)                   |
 | `hdhomerun`       | Virtual DVB-C/T network tuner emulation.                                          | [See section](#9-hdhomerun-emulation-hdhomerun)      |
 | `library`         | Local Media Library integration.                                                  | [See Local Library](./local-library.md)              |
 | `reverse_proxy`   | Streaming buffers, rate limits, caching.                                          | [See Reverse Proxy](./reverse-proxy.md)              |
 | `metadata_update` | TMDB matching, FFprobe processing, Job Queues.                                    | [See Metadata Update](./metadata-update.md)          |
 | `failover_groups` | Matching, source selection and failover of failover groups.                       | [See Failover Groups](./failover-groups-settings.md) |
+| `jobs`            | Background job queues: queue size, parallel updates, history, persistence.        | [See Job Queue](./jobs.md)                           |
 
 *(Note: The advanced topics **Local Library**, **Reverse Proxy** and **Metadata Update** are extremely extensive and
 have their own
@@ -737,6 +740,8 @@ schedules:
 
 * **`PlaylistUpdate`**: Triggers the processing pipeline for your target playlists.
   It downloads provider data, applies filters/maps, and updates the local databases.
+  Each fire queues a job in the [playlist update queue](./jobs.md); a fire while the
+  schedule's previous job is still waiting is merged into it.
 * **`LibraryScan`**: Initiates a scan of the local media library.
   *Note: This requires the `library` configuration to be enabled.*
 * **`GeoIpUpdate`**: Downloads the latest MaxMind/Geo-IP database and rebuilds
@@ -745,6 +750,10 @@ schedules:
   The aliases `imdb_ratings_update` and `imdb` are accepted.
   *Note: Requires `metadata_update.imdb.enabled: true`.* A daily run is the recommended default.
   See [IMDb Ratings](metadata-update.md#5-imdb-ratings-imdb).
+
+`LibraryScan`, `GeoIpUpdate` and `ImdbRatingsUpdate` fires also queue a job, in the
+`library_scan`, `geoip_update` and `imdb_ratings_update` lanes of the [job queue](./jobs.md).
+A fire while the previous run still waits is folded into it.
 
 ---
 
@@ -818,6 +827,7 @@ negative pattern does, so `["*", "!system.info"]` reads the way it looks.
 | `recording.rules.changed`         | info             | The recording rule set changed.                                                                                                                  |
 | `maintenance.changed`             | warn             | An input was put into or taken out of maintenance mode.                                                                                          |
 | `scheduled_task.failed`           | error            | A scheduled task could not complete.                                                                                                             |
+| `job.alert`                       | warn             | A background job ran past its time limit, waited too long, or failed every attempt.                                                              |
 | `plugin.update.available`         | info             | A plugin update is staged and waits for an admin.                                                                                                |
 | `plugin.update.applied`           | info             | A plugin was updated to a newer release.                                                                                                         |
 | `plugin.update.failed`            | warn             | A plugin update was rejected or rolled back; the previous version still runs.                                                                    |
@@ -1412,15 +1422,71 @@ proxy:
   password: "opt_password"
 ```
 
-Setting this forces **every** outgoing request (Playlist downloads, TMDB API calls, FFprobe stream analysis, and
-Reverse-Proxy
-Video Streaming) through this proxy.
+Setting `proxy:` configures the global default outgoing proxy. Requests that belong to no input (such as TMDB, GeoIP,
+IMDb, plugin network calls, and messaging) and any provider, input, or alias without a specific assignment in
+`proxies:` use this default proxy (or direct/environment networking when `proxy:` is omitted).
+
+### Named Outgoing Proxies (`proxies`)
+
+Use `proxies:` to route individual providers, inputs, or aliases through dedicated proxies or directly (`direct: true`)
+without modifying `source.yml`:
+
+```yaml
+proxy:
+  url: socks5h://127.0.0.1:1080
+
+proxies:
+  - name: vpn
+    url: socks5h://127.0.0.1:1081
+    username: "opt_user"
+    password: "opt_password"
+    providers: [prov1]
+    inputs: [input_a]
+    aliases: [alias_x]
+  - name: lan
+    direct: true
+    inputs: [input_b]
+```
+
+| Parameter   | Type         | Required    | Default | Description                                                                                                                   |
+| :---------- | :----------- | :---------: | :------ | :---------------------------------------------------------------------------------------------------------------------------- |
+| `name`      | String       | Yes         |         | Unique, case-sensitive identifier. Cannot be empty or `default` (any case).                                                   |
+| `direct`    | Bool         | No          | `false` | When `true`, connects directly and ignores global `proxy:` and environment proxy variables.                                   |
+| `url`       | String       | Conditional |         | Proxy URL (`http://`, `https://`, `socks5://`, `socks5h://`). Required unless `direct: true`; forbidden when `direct: true`.  |
+| `username`  | String       | No          |         | Optional proxy username. When set, `password` must also be non-empty. Ignored when `direct: true`.                            |
+| `password`  | String       | No          |         | Optional proxy password. When set, `username` must also be non-empty. Ignored when `direct: true`.                            |
+| `providers` | List[String] | No          | `[]`    | Provider names from `source.yml` (`provider[].name`) routed through this proxy. Applies to all URLs of each listed provider.  |
+| `inputs`    | List[String] | No          | `[]`    | Input names from `source.yml` (`inputs[].name`) routed through this proxy.                                                    |
+| `aliases`   | List[String] | No          | `[]`    | Alias names from `source.yml` (`inputs[].aliases[].name`) routed through this proxy.                                          |
+
+#### Precedence and Routing
+
+* **Precedence:** The most specific assignment wins: `alias > input > provider > global proxy:`.
+* **Alias inheritance:** An alias without its own assignment in `proxies:` inherits the assignment of its parent input.
+  If the input has none, the alias uses the assignment of the provider that its own URL (`provider://name`) resolves
+  to, which can differ from the input's provider. Without any assignment it uses the global route.
+* **Active account routing:** Requests always use the proxy resolved for the account that actually serves the request,
+  including after connection allocation or failover to another alias at stream time.
+* **Redirects and Stalker streams:** Redirect hops (including cross-host redirects) and Stalker portal calls and
+  playback streams follow the assigned proxy. Resource redirects to private or LAN hosts connect directly, while
+  loopback/local host destinations remain blocked.
+
+#### Validation Rules
+
+* Proxy `name` values must be non-empty and unique (names are compared case-sensitively, so `VPN` and `vpn` are
+  different); `default` is reserved in any letter case.
+* `url` is required unless `direct: true`, and must not be set when `direct: true`.
+* `username` and `password` must either both be set to non-empty values or both be omitted.
+* Each provider, input, or alias name can appear in at most one entry of `proxies:`.
+* Unknown provider, input, or alias names cause a validation error on config load or save, and log a warning on
+  `source.yml` hot reload (where the stale assignment is ignored).
 
 ### Fallback proxies (GOST)
 
-Tuliprox uses exactly one outgoing proxy. To fail over to a second proxy when the first one is unreachable, run a
-local [GOST v3](https://gost.run/) instance and point `proxy.url` at it. GOST keeps a list of upstream SOCKS5 proxies
-and uses the first one until it fails, then the next one.
+Tuliprox does not fail over between upstream proxies for a single route on its own. To fail over to a second proxy
+when the first one is unreachable, run a local [GOST v3](https://gost.run/) instance and point `proxy.url` (or a named
+entry in `proxies[].url`) at it. GOST keeps a list of upstream SOCKS5 proxies and uses the first one until it fails,
+then the next one.
 
 `gost.yml`:
 

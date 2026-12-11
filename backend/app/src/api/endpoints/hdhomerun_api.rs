@@ -1374,6 +1374,7 @@ mod tests {
         let bouquet = PlaylistBouquetDto {
             xtream: None,
             m3u: Some(PlaylistClusterBouquetDto { live: Some(vec!["News".to_string()]), ..Default::default() }),
+            ..Default::default()
         };
         save_user_bouquet(&state.app_state.app_config, "default", "hdhr", &bouquet).await.expect("bouquet saved");
 
@@ -1414,6 +1415,7 @@ mod tests {
         let bouquet = PlaylistBouquetDto {
             xtream: None,
             m3u: Some(PlaylistClusterBouquetDto { live: Some(vec!["News".to_string()]), ..Default::default() }),
+            ..Default::default()
         };
         save_user_bouquet(&state.app_state.app_config, "default", "hdhr", &bouquet).await.expect("bouquet saved");
 
@@ -1543,6 +1545,7 @@ mod tests {
         let bouquet = PlaylistBouquetDto {
             xtream: None,
             m3u: Some(PlaylistClusterBouquetDto { live: Some(vec!["News".to_string()]), ..Default::default() }),
+            ..Default::default()
         };
         save_user_bouquet(&state.app_state.app_config, "default", "hdhr", &bouquet).await.expect("bouquet saved");
 

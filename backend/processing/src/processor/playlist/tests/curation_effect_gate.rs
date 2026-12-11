@@ -56,6 +56,7 @@ pub(super) fn processing_context(
 ) -> PlaylistProcessingContext<NoopSink> {
     PlaylistProcessingContext {
         client: reqwest::Client::new(),
+        http_clients: None,
         run_id: "curation-effect-gate-run".into(),
         execution_order: PlaylistUpdateRunOrder::from(1),
         config: app_config,
@@ -70,7 +71,6 @@ pub(super) fn processing_context(
         disabled_headers: None,
         processed_inputs: Arc::default(),
         input_completions: Arc::new(Mutex::new(HashMap::new())),
-        input_locks: Arc::new(Mutex::new(HashMap::new())),
         epg_downloads: Arc::default(),
         provider_manager: None,
         metadata_manager: None,

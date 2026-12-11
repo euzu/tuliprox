@@ -607,11 +607,12 @@ Requirements:
   requests return `403 Forbidden`.
 - The user's `network_access` rules apply to sign-in, refresh, and every request with the token. From a network the
   rules do not allow, the answer is `403 Forbidden`.
-- A player that only knows the playlist host reads the base path from `server_info.player_api_path` in the Xtream
-  `player_api.php` account info (`/ui` for `web_ui.path: ui`, `/` without a path). Append it to the URL used for
-  `player_api.php` without `/player_api.php`, so a reverse proxy prefix is kept. M3U playlist downloads (`get.php`,
-  `apiget`, `m3u`) advertise the same path in the `X-Tuliprox-Player-Api-Path` response header and `#EXTM3U` attribute
-  `x-tuliprox-player-api="<path>"`.
+- A player that only knows the playlist host reads the base path from the `X-Tuliprox-Player-Api-Path` response
+  header on the Xtream `player_api.php` account info (`/ui` for `web_ui.path: ui`, `/` without a path); the
+  `server_info.player_api_path` JSON field carries the same value and is deprecated (kept for a transition period).
+  Append the path to the URL used for `player_api.php` without `/player_api.php`, so a reverse proxy prefix is kept.
+  M3U playlist downloads (`get.php`, `apiget`, `m3u`) advertise the same path in the `X-Tuliprox-Player-Api-Path`
+  response header and `#EXTM3U` attribute `x-tuliprox-player-api="<path>"`.
 - The token bears the subject `api:<username>`. Permissions and `player_features` are evaluated dynamically from the live
   configuration on every request; changing a plan or user setting takes effect immediately without needing a new token.
 
@@ -639,8 +640,8 @@ Example response:
   "free_shared_joins": true,
   "max_free_shared_joins": 1,
   "watch_progress": true,
-  "vesper_sync": true,
-  "vesper_sync_path": "/api/v1/me/vesper-sync",
+  "sync": true,
+  "sync_path": "/api/v1/me/sync",
   "event_stream": true,
   "stream_split": true,
   "effective_permissions": ["recording.read", "recording.create", "recording.manage", "recording.delete"],
@@ -999,7 +1000,7 @@ The Bouquet API allows players to inspect and personalize category listings for 
 > Direct stream URLs for channels outside the bouquet still resolve if permitted by the user's plan. Access control is strictly
 > enforced by the user's and plan's content `filter`.
 
-### 8. Recurring rules, watch progress, events, split, and Vesper sync
+### 8. Recurring rules, watch progress, events, split, and sync
 
 Five player-facing features extend the integration surface. Each is gated by its own `player_features` flag and is
 documented in full, with client flows and the complete error table, in the
@@ -1053,9 +1054,9 @@ two-second cooldown (`429 switch_cooldown`). Close the old connection before ope
 curl -s -X POST "$BASE_URL/api/v1/me/streams/104/split" -H "Authorization: Bearer $TOKEN" | jq .
 ```
 
-**Vesper sync** (`player_features.vesper_sync: true`): store and synchronize end-to-end encrypted VesperTV sync blobs
+**Sync** (`player_features.sync: true`): store and synchronize end-to-end encrypted sync blobs
 (`29` B to `4 MiB`). Create a sync with `If-Match: "0"` and `X-Vault-Token`, then read conditionally with
-`If-None-Match`. See [Vesper sync](./player-api.md#414-vesper-sync).
+`If-None-Match`. See [Sync](./player-api.md#415-sync).
 
 ```bash
 SYNC_ID="sync_0123456789abcdef012345"
@@ -1063,7 +1064,7 @@ VAULT_TOKEN="vault_token_0123456789abcdef0123456789"
 DEVICE_ID="device_alpha_0123456789"
 
 # Create sync blob (returns 204 No Content with ETag: "1")
-curl -s -i -X PUT "$BASE_URL/api/v1/me/vesper-sync/$SYNC_ID" \
+curl -s -i -X PUT "$BASE_URL/api/v1/me/sync/$SYNC_ID" \
     -H "Authorization: Bearer $TOKEN" \
     -H "X-Vault-Token: $VAULT_TOKEN" \
     -H 'If-Match: "0"' \
@@ -1071,7 +1072,7 @@ curl -s -i -X PUT "$BASE_URL/api/v1/me/vesper-sync/$SYNC_ID" \
     --data-binary @sync-blob.bin
 
 # Conditional read (returns 304 Not Modified when ETag is still "1", or 200 with blob)
-curl -s -i "$BASE_URL/api/v1/me/vesper-sync/$SYNC_ID" \
+curl -s -i "$BASE_URL/api/v1/me/sync/$SYNC_ID" \
     -H "Authorization: Bearer $TOKEN" \
     -H "X-Sync-Device: $DEVICE_ID" \
     -H 'If-None-Match: "1"'
@@ -1087,7 +1088,7 @@ several of these routes as tools for AI assistants; see the [MCP operator refere
 ### System and diagnostics
 
 | Method | Path                                          | Purpose                                                                                                                     |
-|--------|-----------------------------------------------|-----------------------------------------------------------------------------------------------------------------------------|
+| ------ | --------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
 | `GET`  | `/healthcheck`                                | Liveness probe — 200 while the process is running. Used by Docker via the `--healthcheck` CLI flag.                         |
 | `GET`  | `/ready`                                      | Readiness probe — 200 when at least one input group has spare connection capacity; 503 when every input group is exhausted. |
 | `GET`  | `/api/v1/status`                              | Server status, version, active users, provider connections, cache state                                                     |
@@ -1098,7 +1099,7 @@ several of these routes as tools for AI assistants; see the [MCP operator refere
 | `GET`  | `/api/v1/stream-history/summary`              | Aggregated stream history summary                                                                                           |
 | `GET`  | `/api/v1/qos-snapshots`                       | List QoS snapshots                                                                                                          |
 | `GET`  | `/api/v1/qos-snapshots/{stream_identity_key}` | QoS detail for one stream                                                                                                   |
-| `GET`  | `/api/v1/geoip/update`                        | Trigger GeoIP DB update                                                                                                     |
+| `GET`  | `/api/v1/geoip/update`                        | Queue a GeoIP DB update (`geoip_update` job) and answer when it finished                                                    |
 
 ### Maintenance mode
 
@@ -1196,24 +1197,33 @@ form's scheduled interval, never as a hard block.
 
 ### Playlist and web-player helpers
 
-| Method | Path                                                      | Purpose                                                                                             |
-|--------|-----------------------------------------------------------|-----------------------------------------------------------------------------------------------------|
-| `POST` | `/api/v1/playlist/live`                                   | Query live playlist content for the Web UI, including Stalker inputs                                |
-| `POST` | `/api/v1/playlist/vod`                                    | Query VOD playlist content                                                                          |
-| `POST` | `/api/v1/playlist/series`                                 | Query series playlist content                                                                       |
-| `POST` | `/api/v1/playlist/resolve_url`                            | Resolve provider-backed stream URLs                                                                 |
-| `POST` | `/api/v1/playlist/update`                                 | Trigger target updates                                                                              |
-| `POST` | `/api/v1/playlist/epg`                                    | Query EPG data for the Web UI                                                                       |
-| `GET`  | `/api/v1/playlist/sources`                                | Targets and inputs whose stored playlists can be inspected, with EPG availability (`playlist.read`) |
-| `GET`  | `/api/v1/playlist/items`                                  | Paged, filtered stored records of one target or input (`playlist.read`)                             |
-| `GET`  | `/api/v1/playlist/epg/channels`                           | Paged EPG channels of a target with issue filters (`playlist.read`)                                 |
-| `GET`  | `/api/v1/playlist/epg/channel`                            | Programmes of one EPG channel of a target (`playlist.read`)                                         |
-| `GET`  | `/api/v1/playlist/analytics`                              | Target content and EPG analytics with next scheduled runs (`playlist.read`)                         |
-| `GET`  | `/api/v1/playlist/analytics/{target_id}/unmapped.csv`     | Export unmapped live channels for a target as CSV (`playlist.read`)                                 |
-| `POST` | `/api/v1/playlist/series_info/{virtual_id}/{provider_id}` | Series metadata lookup                                                                              |
-| `POST` | `/api/v1/playlist/series/episode/{virtual_id}`            | Episode item lookup                                                                                 |
-| `POST` | `/api/v1/playlist/filter/preview`                         | Dry-run a filter DSL expression against a target's stored playlist                                  |
-| `GET`  | `/api/v1/playlist/resource/{resource}`                    | Public resource access for playlist-related assets                                                  |
+| Method   | Path                                                      | Purpose                                                                                                                 |
+| -------- | --------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------- |
+| `POST`   | `/api/v1/playlist/live`                                   | Query live playlist content for the Web UI, including Stalker inputs                                                    |
+| `POST`   | `/api/v1/playlist/vod`                                    | Query VOD playlist content                                                                                              |
+| `POST`   | `/api/v1/playlist/series`                                 | Query series playlist content                                                                                           |
+| `POST`   | `/api/v1/playlist/resolve_url`                            | Resolve provider-backed stream URLs                                                                                     |
+| `POST`   | `/api/v1/playlist/update`                                 | Queue a target update; `409` when the queue is full, `429` when your share is used ([Job Queue](configuration/jobs.md)) |
+| `GET`    | `/api/v1/jobs`                                            | Job queues you may read: waiting and running jobs, history and metrics (permission per lane, below)                     |
+| `DELETE` | `/api/v1/jobs/{lane}/{id}`                                | Cancel a waiting job, or stop a running playlist update or plugin task (permission per lane)                            |
+| `POST`   | `/api/v1/jobs/{lane}/{id}/promote`                        | Move a waiting job to the front (permission per lane)                                                                   |
+| `POST`   | `/api/v1/playlist/epg`                                    | Query EPG data for the Web UI                                                                                           |
+| `GET`    | `/api/v1/playlist/sources`                                | Targets and inputs whose stored playlists can be inspected, with EPG availability (`playlist.read`)                     |
+| `GET`    | `/api/v1/playlist/items`                                  | Paged, filtered stored records of one target or input (`playlist.read`)                                                 |
+| `GET`    | `/api/v1/playlist/epg/channels`                           | Paged EPG channels of a target with issue filters (`playlist.read`)                                                     |
+| `GET`    | `/api/v1/playlist/epg/channel`                            | Programmes of one EPG channel of a target (`playlist.read`)                                                             |
+| `GET`    | `/api/v1/playlist/analytics`                              | Target content and EPG analytics with next scheduled runs (`playlist.read`)                                             |
+| `GET`    | `/api/v1/playlist/analytics/{target_id}/unmapped.csv`     | Export unmapped live channels for a target as CSV (`playlist.read`)                                                     |
+| `POST`   | `/api/v1/playlist/series_info/{virtual_id}/{provider_id}` | Series metadata lookup                                                                                                  |
+| `POST`   | `/api/v1/playlist/series/episode/{virtual_id}`            | Episode item lookup                                                                                                     |
+| `POST`   | `/api/v1/playlist/filter/preview`                         | Dry-run a filter DSL expression against a target's stored playlist                                                      |
+| `GET`    | `/api/v1/playlist/resource/{resource}`                    | Public resource access for playlist-related assets                                                                      |
+
+Job routes check the permission of the lane they touch: `playlist_update` needs `playlist.read` to read and
+`playlist.write` to cancel or move a job, `library_scan` `library.read` / `library.write`, and `geoip_update`,
+`imdb_ratings_update` and `plugin_task` `system.read` / `system.write`. `GET /api/v1/jobs` lists only the lanes you
+may read, and with web auth on every job route needs a login. A running library scan, GeoIP or IMDb download cannot
+be stopped; cancelling one answers `409`. See [Background Job Queue](configuration/jobs.md#rest-api).
 
 ### Media-server inputs
 
@@ -1417,11 +1427,11 @@ recurring recording rule they own.
 
 ### Library
 
-| Method | Path                               | Purpose                    |
-|--------|------------------------------------|----------------------------|
-| `GET`  | `/api/v1/library/status`           | Local library status       |
-| `POST` | `/api/v1/library/scan`             | Trigger a library scan     |
-| `GET`  | `/api/v1/library/thumbnail/{uuid}` | Read a generated thumbnail |
+| Method | Path                               | Purpose                                                        |
+| ------ | ---------------------------------- | -------------------------------------------------------------- |
+| `GET`  | `/api/v1/library/status`           | Local library status                                           |
+| `POST` | `/api/v1/library/scan`             | Queue a library scan (`library_scan` job); `202` with `job_id` |
+| `GET`  | `/api/v1/library/thumbnail/{uuid}` | Read a generated thumbnail                                     |
 
 ### RBAC management
 

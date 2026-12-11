@@ -10,13 +10,14 @@ use super::{
 use crate::{
     api::model::{ProviderContentRepresentationMode, ProviderStreamFactoryResponse},
     iptv::stalker::client::validate_public_playable_url,
-    model::AppConfig,
+    model::{AppConfig, ConfigProvider},
     utils::{
         content_coding::{apply_outbound_content_coding_policy, OutboundContentCodingPolicy},
         debug_if_enabled,
         request::{
             is_safe_cross_origin_redirect_header, preview_request_diagnostics_for_logging,
-            send_with_retry_and_provider_policy_with_options, RequestFetchOptions,
+            send_with_retry_and_provider_policy_with_options_for_route,
+            send_with_retry_and_provider_policy_with_options_for_selection, RequestFetchOptions,
         },
     },
 };
@@ -177,10 +178,11 @@ pub(super) async fn send_with_manual_redirects(
                 .await
                 .map_err(|err| io::Error::new(io::ErrorKind::PermissionDenied, err))?;
         }
-        let result = send_with_retry_and_provider_policy_with_options(
+        let result = send_with_stream_route(
             app_config,
             &current_url,
             provider.as_ref(),
+            stream_options,
             true,
             stream_options.should_retry_provider_request(),
             RequestFetchOptions::default().with_http_error_responses(
@@ -229,14 +231,58 @@ pub(super) async fn send_with_manual_redirects(
     }
 }
 
+/// Sends through the route the stream was planned with; a stream planned without one is sent
+/// through the route its selection resolves now.
+#[allow(clippy::too_many_arguments)]
+async fn send_with_stream_route(
+    app_config: &Arc<AppConfig>,
+    url: &Url,
+    provider: Option<&Arc<ConfigProvider>>,
+    stream_options: &ProviderStreamFactoryOptions,
+    allow_redirects: bool,
+    retry_enabled: bool,
+    options: RequestFetchOptions,
+    send: impl FnMut(&Url) -> reqwest::RequestBuilder,
+) -> Result<reqwest::Response, std::io::Error> {
+    match stream_options.proxy_route() {
+        Some(route) => {
+            send_with_retry_and_provider_policy_with_options_for_route(
+                app_config,
+                url,
+                provider,
+                route,
+                allow_redirects,
+                retry_enabled,
+                options,
+                send,
+            )
+            .await
+        }
+        None => {
+            send_with_retry_and_provider_policy_with_options_for_selection(
+                app_config,
+                url,
+                provider,
+                stream_options.proxy_selection(),
+                allow_redirects,
+                retry_enabled,
+                options,
+                send,
+            )
+            .await
+        }
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 async fn provider_stream_request(
     ctx: &ProviderStreamCtx,
     request_client: &reqwest::Client,
     stream_options: &ProviderStreamFactoryOptions,
 ) -> Result<Option<ProviderStreamFactoryResponse>, ProviderStreamRequestFailure> {
+    let selection = stream_options.proxy_selection();
     let use_manual_redirects = stream_options.requires_public_destination()
-        || tuliprox_core::model::should_use_manual_redirects(&ctx.app_config)
+        || tuliprox_core::model::should_use_manual_redirects_for_selection(&ctx.app_config, selection)
         || provider_headers_require_manual_redirects(stream_options.get_headers());
     if log_enabled!(log::Level::Debug) {
         let diagnostics =
@@ -247,22 +293,40 @@ async fn provider_stream_request(
             sanitize_sensitive_info(&diagnostics)
         );
     }
+    let proxy_unavailable = || ProviderStreamRequestFailure::Status {
+        status: StatusCode::BAD_GATEWAY,
+        provider_error_class: "proxy_unavailable",
+        serve_channel_unavailable: true,
+        upstream_status: None,
+    };
+    // The route of the account, from the snapshot the stream was planned with; the current
+    // snapshot serves only a stream that was planned without one.
+    let route_clients = stream_options
+        .proxy_route()
+        .map(|route| std::sync::Arc::clone(&route.clients))
+        .or_else(|| ctx.http_clients.proxy_manager.snapshot().route(selection.clone()).ok().map(|route| route.clients));
+    let selected_clients =
+        if stream_options.uses_route_clients() { Some(route_clients.ok_or_else(proxy_unavailable)?) } else { None };
     let response_result = if use_manual_redirects {
         let client_no_redirect = if stream_options.requires_public_destination() {
-            ctx.http_clients.public_no_redirect.load()
+            selected_clients.as_ref().ok_or_else(proxy_unavailable)?.public_no_redirect.clone()
+        } else if let Some(clients) = selected_clients.as_ref() {
+            clients.no_redirect.clone()
         } else {
-            ctx.http_clients.no_redirect.load()
+            ctx.http_clients.no_redirect.load().as_ref().clone()
         };
         send_with_manual_redirects(&client_no_redirect, stream_options, &ctx.app_config).await
     } else {
         // Use send_with_retry_and_provider for automatic failover support
         let url = stream_options.get_url();
         let provider = stream_options.get_provider().cloned();
+        let effective_client = selected_clients.as_ref().map_or(request_client, |clients| &clients.default);
 
-        send_with_retry_and_provider_policy_with_options(
+        send_with_stream_route(
             &ctx.app_config,
             url,
             provider.as_ref(),
+            stream_options,
             false,
             stream_options.should_retry_provider_request(),
             RequestFetchOptions::default().with_http_error_responses(
@@ -271,7 +335,7 @@ async fn provider_stream_request(
             ),
             |resolved_url| {
                 let (client, _partial_content) = prepare_client(
-                    request_client,
+                    effective_client,
                     stream_options,
                     Some(resolved_url),
                     ProviderRequestCredentialState::OriginalOrigin,

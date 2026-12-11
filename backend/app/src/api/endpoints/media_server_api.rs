@@ -14,7 +14,6 @@ use crate::{
         auth_middleware::permission_layer,
         endpoints::v1_api_playlist::{
             enqueue_manual_playlist_update, resolve_manual_playlist_update_targets, ManualUpdateEnqueueError,
-            QUEUE_BUSY_MESSAGE,
         },
         model::AppState,
     },
@@ -76,24 +75,25 @@ pub fn media_server_api_register_with_permissions(
 }
 
 #[derive(Debug)]
-struct ApiError {
-    status: StatusCode,
-    error: String,
-    detail: Option<String>,
-    provider: Option<&'static str>,
+enum ApiError {
+    /// An error answer built from these fields.
+    Fields { status: StatusCode, error: String, detail: Option<String>, provider: Option<&'static str> },
+    /// The queue refused the work: a `JobRejectedDto` body and `Retry-After`, as the REST
+    /// playlist endpoints answer.
+    Rejected(ManualUpdateEnqueueError),
 }
 
 impl ApiError {
-    fn bad_request(error: impl Into<String>) -> Self {
-        Self { status: StatusCode::BAD_REQUEST, error: error.into(), detail: None, provider: None }
+    fn fields(status: StatusCode, error: impl Into<String>) -> Self {
+        Self::Fields { status, error: error.into(), detail: None, provider: None }
     }
 
-    fn not_found(error: impl Into<String>) -> Self {
-        Self { status: StatusCode::NOT_FOUND, error: error.into(), detail: None, provider: None }
-    }
+    fn bad_request(error: impl Into<String>) -> Self { Self::fields(StatusCode::BAD_REQUEST, error) }
+
+    fn not_found(error: impl Into<String>) -> Self { Self::fields(StatusCode::NOT_FOUND, error) }
 
     fn timeout(input: &str) -> Self {
-        Self {
+        Self::Fields {
             status: StatusCode::GATEWAY_TIMEOUT,
             error: "media_server_timeout".to_string(),
             detail: Some(format!(
@@ -107,7 +107,7 @@ impl ApiError {
     /// A failed client call, with the stable error kind and the redacted detail
     /// the media-server layer already produced.
     fn media_server(err: &MediaServerError) -> Self {
-        Self {
+        Self::Fields {
             status: StatusCode::BAD_GATEWAY,
             error: media_server_error_code(err.kind).to_string(),
             detail: err.detail_text().map(str::to_string),
@@ -117,7 +117,7 @@ impl ApiError {
 
     /// A client that cannot even be built from the input configuration.
     fn config(err: &MediaServerError) -> Self {
-        Self {
+        Self::Fields {
             status: StatusCode::BAD_REQUEST,
             error: "media_server_config".to_string(),
             detail: err.detail_text().map(str::to_string),
@@ -128,14 +128,18 @@ impl ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        let mut body = json!({ "error": self.error });
-        if let Some(detail) = self.detail {
+        let (status, error, detail, provider) = match self {
+            Self::Rejected(rejected) => return rejected.into_response(),
+            Self::Fields { status, error, detail, provider } => (status, error, detail, provider),
+        };
+        let mut body = json!({ "error": error });
+        if let Some(detail) = detail {
             body["detail"] = Value::from(detail);
         }
-        if let Some(provider) = self.provider {
+        if let Some(provider) = provider {
             body["provider"] = Value::from(provider);
         }
-        (self.status, Json(body)).into_response()
+        (status, Json(body)).into_response()
     }
 }
 
@@ -171,7 +175,13 @@ fn resolve_input(app_state: &AppState, input_name: &str) -> Result<Arc<ConfigInp
 }
 
 fn catalog_client(app_state: &AppState, input: &ConfigInput) -> Result<AnyMediaServerCatalogClient, ApiError> {
-    let http = MediaServerHttpClient::new(app_state.http_clients.default.load().as_ref().clone());
+    let route = app_state.route_for_account(input, None).map_err(|err| ApiError::Fields {
+        status: StatusCode::BAD_REQUEST,
+        error: "media_server_config".to_string(),
+        detail: Some(err.to_string()),
+        provider: None,
+    })?;
+    let http = MediaServerHttpClient::new(route.clients.default.clone());
     input.media_server_catalog_client(http).map_err(|err| ApiError::config(&err))
 }
 
@@ -306,28 +316,19 @@ fn run_refresh(
         .map_err(|err| ApiError::bad_request(err.to_string()))?;
     let input_action = InputUpdateRequest { input_id: input.id, action: InputUpdateAction::Provider(policy) };
     match enqueue_manual_playlist_update(
-        &app_state.playlist_updates.manual_update_sender,
+        app_state.playlist_updates.queue.as_ref(),
+        shared::model::JobSourceDto::with_id(shared::model::JobSourceKind::MediaServer, input_name),
         Arc::new(process_targets),
+        &sources,
         Some(input_action),
         None,
         false,
     ) {
         Ok(run_id) => Ok(run_id),
-        Err(ManualUpdateEnqueueError::Busy) => {
-            debug!("Media-server refresh rejected: another update is already queued");
-            Err(ApiError {
-                status: StatusCode::CONFLICT,
-                error: QUEUE_BUSY_MESSAGE.to_string(),
-                detail: None,
-                provider: None,
-            })
+        Err(rejected) => {
+            debug!("Media-server refresh not queued: {rejected:?}");
+            Err(ApiError::Rejected(rejected))
         }
-        Err(ManualUpdateEnqueueError::Unavailable) => Err(ApiError {
-            status: StatusCode::SERVICE_UNAVAILABLE,
-            error: "playlist_update_unavailable".to_string(),
-            detail: None,
-            provider: None,
-        }),
     }
 }
 

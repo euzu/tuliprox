@@ -30,6 +30,7 @@ mod header;
 mod item;
 mod kind;
 mod m3u;
+mod ratings;
 mod xtream;
 pub use fields::{FieldGet, FieldGetAccessor, FieldRef, FieldSet, FieldSetAccessor};
 pub use group::PlaylistGroup;
@@ -38,6 +39,6 @@ pub use item::{PlaylistEntry, PlaylistItem};
 pub use kind::{PlaylistItemType, XtreamCluster};
 pub use m3u::M3uPlaylistItem;
 pub use xtream::{
-    ResourceOutputPolicy, SeriesListProjection, XtreamMappingFlags, XtreamMappingFlagsSet, XtreamMappingOptions,
-    XtreamPlaylistItem,
+    ResourceOutputPolicy, SeriesListProjection, XtreamArtwork, XtreamMappingFlags, XtreamMappingFlagsSet,
+    XtreamMappingOptions, XtreamPlaylistItem,
 };

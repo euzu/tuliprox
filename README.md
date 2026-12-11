@@ -290,7 +290,9 @@ Upstream providers are not always reliable. Tuliprox is designed to preserve usa
 - `playback_provider` binds a provider profile to inputs with plain `http(s)://` playlist URLs, so mapped `provider://` playback URLs fail over too
 - Asynchronous DNS resolution and caching
 - Persisted resolved IPs without overwriting source configuration
-- HTTP, HTTPS, and SOCKS5 outbound proxy support for VPN gateways, corporate proxies, or Gluetun
+- HTTP, HTTPS, and SOCKS5 outbound proxy support (global `proxy:` plus named `proxies:` and `direct:` routes per
+  provider, input, or alias with `alias > input > provider > global proxy` precedence) for VPN gateways, corporate
+  proxies, or Gluetun
 - Effective public IPv4/IPv6 display in the Web UI to verify routing
 - Provider aliases and CSV batch configuration for larger account pools
 - **Per-cluster update quality guards** for Xtream, Stalker, and M3U inputs can reject suspicious Live/VOD/Series refreshes  
@@ -346,7 +348,8 @@ Expose one Tuliprox instance to multiple users without giving everyone identical
 - Advertise different LAN/public server profiles per user
 - Choose reverse-proxy or redirect behavior per account
 - Restrict Live, VOD, and Series independently through per-user output clusters
-- Select allowed categories/bouquets
+- Select allowed categories/bouquets as whitelist or blacklist, and order the Xtream categories per user (provider
+  order, A-Z, Z-A, or custom drag & drop)
 - Configure normal and soft connection limits
 - Configure connection priority and soft priority
 - Reusable **plans** for capability tiers, cluster access, connection limits, and enforced filters

@@ -102,11 +102,14 @@ fn runtime_config_to_dto(config: &Config) -> ConfigDto {
         reverse_proxy: config.reverse_proxy.as_ref().map(shared::model::ReverseProxyConfigDto::from),
         hdhomerun: config.hdhomerun.as_ref().map(hdhomerun_config_to_dto),
         proxy: config.proxy.as_ref().map(shared::model::ProxyConfigDto::from),
+        proxies: (!config.proxies.is_empty())
+            .then(|| config.proxies.iter().map(shared::model::NamedProxyConfigDto::from).collect()),
         ipcheck: config.ipcheck.as_ref().map(shared::model::IpCheckConfigDto::from),
         library: config.library.as_ref().map(library_config_to_dto),
         failover_groups: (!config.failover_groups.is_default()).then(|| config.failover_groups.clone()),
         mcp: config.mcp.as_ref().map(shared::model::McpConfigDto::from),
         plugins: config.plugins.as_ref().map(shared::model::PluginsConfigDto::from),
+        jobs: (!config.jobs.is_default()).then(|| config.jobs.clone()),
     }
 }
 

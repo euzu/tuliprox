@@ -545,6 +545,7 @@ fn to_protocol_message(event: EventMessage) -> Option<(ProtocolMessage, &'static
         EventMessage::PluginImportProgress(progress) => {
             (ProtocolMessage::PluginImportProgressResponse(progress), "Plugin import progress event")
         }
+        EventMessage::JobChanged(event) => (ProtocolMessage::JobChangedResponse(unwrap_or_clone(event)), "Job changed event"),
 
         // Handled by `handle_event_message`, not translatable here:
         // `RecordingChanged` needs a per-session snapshot re-fetch, and the
@@ -580,6 +581,8 @@ fn to_protocol_message(event: EventMessage) -> Option<(ProtocolMessage, &'static
         // not a Web UI one, and there is no panel that renders it.
         | EventMessage::NotificationDeadLettered(_)
         | EventMessage::ScheduledTaskFailed(_)
+        // Reaches notification channels and plugins; the Jobs page reads `job.changed`.
+        | EventMessage::JobAlert(_)
         // The Plugin Manager re-reads its list when it acts; the outcome of a
         // boot update is in the boot report.
         | EventMessage::PluginUpdate(_)
@@ -813,12 +816,13 @@ mod tests {
         // every notification-only kind against `expected = true` and the
         // test failed on `DiskAlert` - it has been red since the lifecycle
         // events joined the bus.
-        const NOT_ON_THE_WIRE: [EventKind; 36] = [
+        const NOT_ON_THE_WIRE: [EventKind; 37] = [
             EventKind::ConnectionDenied,
             EventKind::PluginUpdateAvailable,
             EventKind::PluginUpdateApplied,
             EventKind::PluginUpdateFailed,
             EventKind::ScheduledTaskFailed,
+            EventKind::JobAlert,
             EventKind::ProviderFetchFailed,
             EventKind::ProviderPoolExhausted,
             EventKind::ProviderPriorityFallback,
@@ -1093,6 +1097,8 @@ mod tests {
                 None,
                 None,
             )),
+            crate::api::model::sample_job_changed_event(),
+            EventMessage::JobAlert(crate::api::model::sample_job_alert()),
         ];
         assert_eq!(samples.len(), EventKind::ALL.len(), "add the new variant to this list");
         samples

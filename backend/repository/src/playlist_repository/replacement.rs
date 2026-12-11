@@ -157,10 +157,31 @@ impl TargetReplacementDeadline {
     /// Wait for started publications before reporting the end of processing.
     /// At the deadline, cancel pending processing and return successfully replaced targets.
     pub async fn run<F: std::future::Future>(&self, operation: F) -> Result<F::Output, Vec<String>> {
-        let result = timeout_at(self.at, operation).await;
-        let published = self.close_and_drain().await;
-        result.map_err(|_| published)
+        self.run_until(operation, std::future::pending()).await.map_err(|interrupted| interrupted.published)
     }
+
+    /// Like [`Self::run`], but `stop` ends processing early the same way the deadline does:
+    /// work still preparing is abandoned and publications already writing are drained.
+    pub async fn run_until<F, S>(&self, operation: F, stop: S) -> Result<F::Output, Interrupted>
+    where
+        F: std::future::Future,
+        S: std::future::Future<Output = ()>,
+    {
+        let result = tokio::select! {
+            result = timeout_at(self.at, operation) => result.map_err(|_| false),
+            () = stop => Err(true),
+        };
+        let published = self.close_and_drain().await;
+        result.map_err(|stopped| Interrupted { published, stopped })
+    }
+}
+
+/// Why processing ended before its operation did, and which targets were published by then.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Interrupted {
+    pub published: Vec<String>,
+    /// `true` when `stop` fired; `false` when the deadline passed.
+    pub stopped: bool,
 }
 
 pub(crate) struct OrdinaryPublication {
@@ -347,7 +368,7 @@ impl TargetReplacement {
                 TargetOutput::M3u(m3u_output) => {
                     let (m3u, files) =
                         stage_m3u_playlist(app, target, m3u_output, target_path, playlist, self.token).await?;
-                    staged.m3u = target.use_memory_cache.then_some(m3u);
+                    staged.m3u = m3u;
                     self.files.extend(files);
                     staged.lock_paths.push(m3u_get_file_path_for_db(target_path));
                     let epg_path = m3u_get_epg_file_path_for_target(target_path);

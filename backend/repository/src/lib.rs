@@ -47,6 +47,7 @@ pub mod token_revocations;
 mod user_db_repair;
 mod user_repository;
 mod vod_catchup;
+mod xtream_guide_movies;
 mod xtream_playlist_iterator;
 mod xtream_repository;
 
@@ -97,6 +98,9 @@ pub use tuliprox_btree::*;
 pub use user_db_repair::*;
 pub use user_repository::*;
 pub use vod_catchup::*;
+pub use xtream_guide_movies::XtreamGuideMovies;
+#[cfg(feature = "test-support")]
+pub use xtream_guide_movies::BEFORE_XMLTV_DOCUMENT_LOCK;
 pub use xtream_playlist_iterator::*;
 pub use xtream_repository::*;
 
@@ -104,6 +108,6 @@ pub mod override_repository;
 pub use override_repository::*;
 pub mod override_status;
 pub use override_status::*;
+pub mod sync_repository;
 pub mod user_settings_repository;
-pub mod vesper_sync_repository;
 pub mod watch_progress_repository;

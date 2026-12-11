@@ -1,7 +1,7 @@
 use super::{
-    build_segment_origin_headers, commit_failed_segment_fetch, take_queued_segment_fetch_candidate,
-    wait_for_segment_key_dependency, HlsSegmentFetchWorkload, SegmentFetchContext, SegmentFetchPolicy,
-    SegmentFetchPriority,
+    build_segment_origin_headers, commit_failed_segment_fetch, key_dependency_fetch_request,
+    take_queued_segment_fetch_candidate, wait_for_segment_key_dependency, HlsSegmentFetchWorkload, SegmentFetchContext,
+    SegmentFetchPolicy, SegmentFetchPriority,
 };
 
 mod admission;

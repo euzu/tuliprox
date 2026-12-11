@@ -361,7 +361,7 @@ pub fn PlansView() -> Html {
     let handle_event_stream_change = make_feature_toggle_handler(&dialog_form, |f, val| f.event_stream = val);
     let handle_plugin_rpc_change = make_feature_toggle_handler(&dialog_form, |f, val| f.plugin_rpc = val);
 
-    let handle_vesper_sync_change = make_feature_toggle_handler(&dialog_form, |f, val| f.vesper_sync = val);
+    let handle_sync_change = make_feature_toggle_handler(&dialog_form, |f, val| f.sync = val);
 
     let handle_private_recordings_change =
         make_feature_toggle_handler_with_default(&dialog_form, true, |f, val| f.private_recordings = val);
@@ -684,11 +684,11 @@ pub fn PlansView() -> Html {
                                 />
                             }
                         }) }
-                        { config_field_child!(translate.t("LABEL.VESPER_SYNC"), "USER_PLAN.VESPER_SYNC", {
+                        { config_field_child!(translate.t("LABEL.SYNC"), "USER_PLAN.SYNC", {
                             html! {
                                 <ToggleSwitch
-                                    value={dialog_form.player_features.as_ref().and_then(|f| f.vesper_sync).unwrap_or(false)}
-                                    on_change={handle_vesper_sync_change.clone()}
+                                    value={dialog_form.player_features.as_ref().and_then(|f| f.sync).unwrap_or(false)}
+                                    on_change={handle_sync_change.clone()}
                                 />
                             }
                         }) }
@@ -842,14 +842,14 @@ mod tests {
     }
 
     #[test]
-    fn plan_player_features_vesper_sync_retained() {
+    fn plan_player_features_sync_retained() {
         let mut plan = UserPlanDto {
-            name: "plan_vesper_sync".to_string(),
-            player_features: Some(PlayerFeaturesDto { vesper_sync: Some(true), ..Default::default() }),
+            name: "plan_sync".to_string(),
+            player_features: Some(PlayerFeaturesDto { sync: Some(true), ..Default::default() }),
             ..Default::default()
         };
         assert!(plan.prepare().is_ok());
-        assert_eq!(plan.player_features.unwrap().vesper_sync, Some(true));
+        assert_eq!(plan.player_features.unwrap().sync, Some(true));
     }
 
     #[test]

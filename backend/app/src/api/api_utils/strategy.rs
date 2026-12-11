@@ -217,7 +217,11 @@ where
             };
             let redirect_url =
                 if is_dash_request { replace_url_extension(&redirect_url, DASH_EXT).into() } else { redirect_url };
-            let redirect_url = get_redirect_alternative_url(app_state, &redirect_url, params.input);
+            let Ok(redirect_url) =
+                get_redirect_alternative_url(app_state, &redirect_url, params.input, params.provider_allocation_id)
+            else {
+                return Some(StatusCode::SERVICE_UNAVAILABLE.into_response());
+            };
             let redirect_url = match resolve_redirect_location(Some(params.input), &redirect_url) {
                 Ok(url) => url,
                 Err(err) => {

@@ -185,13 +185,8 @@ pub(super) fn failed_stream_account(
     options: &ProviderStreamFactoryOptions,
 ) -> Option<crate::model::ConfigInput> {
     let url = &options.url;
-    let credentials = shared::utils::get_credentials_from_url(url);
-    let segments: Vec<_> = url.path_segments().into_iter().flatten().collect();
     let matches = |username: Option<&str>, password: Option<&str>| {
-        username.zip(password).is_some_and(|(username, password)| {
-            credentials.0.as_deref() == Some(username) && credentials.1.as_deref() == Some(password)
-                || segments.windows(2).any(|pair| pair[0] == username && pair[1] == password)
-        })
+        crate::model::url_carries_account_credentials(url.as_str(), username, password)
     };
     let matches_origin = |base: &str| {
         input

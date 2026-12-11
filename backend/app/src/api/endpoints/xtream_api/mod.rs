@@ -45,9 +45,9 @@ use crate::{
         ProxyUserCredentials,
     },
     repository::{
-        get_target_id_mapping, get_target_id_mapping_file, get_target_storage_path, user_get_xtream_bouquet_names,
-        xtream_get_item_for_stream_id, xtream_load_rewrite_playlist, xtream_read_playlist_categories, BPlusTreeQuery,
-        GroupMember, VirtualIdRecord,
+        get_target_id_mapping, get_target_id_mapping_file, get_target_storage_path, user_get_bouquet_filter,
+        user_get_category_order, xtream_get_item_for_stream_id, xtream_load_rewrite_playlist,
+        xtream_read_playlist_categories, BPlusTreeQuery, GroupMember, VirtualIdRecord,
     },
     utils::{
         apply_timeshift, debug_if_enabled, file_exists_async, parse_timeshift, prepare_xtream_resource_hosts, request,
@@ -244,6 +244,22 @@ async fn get_user_info(user: &ProxyUserCredentials, app_state: &AppState) -> Opt
         config.user_access_control,
         player_api_path,
     ))
+}
+
+async fn account_info_response(user: &ProxyUserCredentials, app_state: &AppState) -> axum::response::Response {
+    let Some(info) = get_user_info(user, app_state).await else {
+        return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let player_api_path = info.server_info.player_api_path.clone();
+    let mut response = axum::response::Json(info).into_response();
+    if let Some(path) = player_api_path {
+        if let Ok(value) = axum::http::HeaderValue::from_str(&path) {
+            response
+                .headers_mut()
+                .insert(axum::http::HeaderName::from_static(shared::model::HEADER_TULIPROX_PLAYER_API_PATH), value);
+        }
+    }
+    response
 }
 
 async fn lookup_catchup_parent_virtual_id(
@@ -913,6 +929,7 @@ async fn xtream_player_api_stream_with_query(
             stream_ext,
             req_context: context,
             action_path: stream_req.action_path,
+            provider_allocation_id: None,
         };
         if let Some(response) = redirect_response(app_state, &redirect_params).await {
             return response.into_response();
@@ -1841,8 +1858,13 @@ pub async fn xtream_get_stream_info_response(
                 }
 
                 // fetch info from the upstream provider
+                let snapshot = app_state.http_clients.proxy_manager.snapshot();
+                let Ok(route) = snapshot.route_for_account(&input, None) else {
+                    return axum::http::StatusCode::BAD_GATEWAY.into_response();
+                };
                 if let Ok(content) = xtream::get_xtream_stream_info(
-                    &app_state.http_clients.default.load(),
+                    route.client(),
+                    Some(&snapshot),
                     &app_state.app_config,
                     &app_state.playlists,
                     user,
@@ -1931,10 +1953,17 @@ async fn xtream_get_short_epg(
                             };
                         }
 
-                        let input_source = InputSource::from(&*input).with_url(info_url);
+                        let snapshot = app_state.http_clients.proxy_manager.snapshot();
+                        let Ok(input_source) = InputSource::for_request_url_in(&input, info_url, Some(&snapshot))
+                        else {
+                            return axum::http::StatusCode::BAD_GATEWAY.into_response();
+                        };
+                        let Some(route) = input_source.proxy_route() else {
+                            return axum::http::StatusCode::BAD_GATEWAY.into_response();
+                        };
                         return match request::download_text_content(
                             &app_state.app_config,
-                            &app_state.http_clients.default.load(),
+                            &route.clients.default,
                             &input_source,
                             None,
                             None,
@@ -2007,17 +2036,18 @@ async fn xtream_player_api_handle_content_action(
     let (mut categories, provider_owns_recording_category) =
         match xtream_read_playlist_categories(&app_state.app_config, target_name, cluster).await {
             Ok(content) => {
-                let bouquet_names = user_get_xtream_bouquet_names(&config, &user.username, cluster).await;
+                let bouquet_filter =
+                    user_get_bouquet_filter(&app_state.app_config, &user.username, TargetType::Xtream, cluster).await;
                 let requested_category_id = category_id.filter(|&cid| cid > 0);
                 match serde_json::from_str::<Vec<XtreamCategoryEntry>>(&content) {
                     Ok(mut categories) => {
                         let provider_owns_recording_category = provider_publishes_reserved_vod_category(&categories);
-                        if requested_category_id.is_some() || bouquet_names.is_some() {
+                        if requested_category_id.is_some() || bouquet_filter.is_some() {
                             categories.retain(|category| {
                                 requested_category_id.is_none_or(|cid| category.category_id.parse::<u32>() == Ok(cid))
-                                    && bouquet_names
+                                    && bouquet_filter
                                         .as_ref()
-                                        .is_none_or(|names| names.contains(category.category_name.as_str()))
+                                        .is_none_or(|filter| filter.allows(&category.category_name))
                             });
                         }
                         if check_streams && !categories.is_empty() {
@@ -2055,8 +2085,14 @@ async fn xtream_player_api_handle_content_action(
             }
         };
 
-    // Appended after the filters: the recording category is reserved for the
-    // synthetic entries, and a provider category carrying the same id wins.
+    if categories.len() > 1 {
+        if let Some(order) = user_get_category_order(&app_state.app_config, &user.username, cluster).await {
+            order.sort_by_name(&mut categories, |category| category.category_name.as_str());
+        }
+    }
+
+    // Appended after the filters and the user order: the recording category is reserved
+    // for the synthetic entries, and a provider category carrying the same id wins.
     if cluster == XtreamCluster::Video
         && !provider_owns_recording_category
         && recording_vod_applies(app_state, user, target)
@@ -2230,15 +2266,14 @@ async fn xtream_get_catchup_response(
         }
     }
 
-    let input_source = InputSource::from(&*input).with_url(info_url);
+    let snapshot = app_state.http_clients.proxy_manager.snapshot();
+    let input_source = try_result_bad_request!(InputSource::for_request_url_in(&input, info_url, Some(&snapshot)));
+    let Some(route) = input_source.proxy_route() else {
+        return axum::http::StatusCode::BAD_GATEWAY.into_response();
+    };
     let content = try_result_bad_request!(
-        xtream::get_xtream_stream_info_content(
-            &app_state.app_config,
-            &app_state.http_clients.default.load(),
-            &input_source,
-            false,
-        )
-        .await
+        xtream::get_xtream_stream_info_content(&app_state.app_config, &route.clients.default, &input_source, false,)
+            .await
     );
 
     let mut doc: Map<String, Value> = try_result_bad_request!(serde_json::from_str(&content));
@@ -2357,18 +2392,12 @@ async fn xtream_player_api(
         return e.into_player_response(auth_status);
     }
     if !target.has_output(TargetType::Xtream) {
-        return get_user_info(&user, app_state).await.map_or_else(
-            || axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response(),
-            |info| axum::response::Json(info).into_response(),
-        );
+        return account_info_response(&user, app_state).await;
     }
 
     let action = api_req.action.trim();
     if action.is_empty() {
-        return get_user_info(&user, app_state).await.map_or_else(
-            || axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response(),
-            |info| axum::response::Json(info).into_response(),
-        );
+        return account_info_response(&user, app_state).await;
     }
 
     if user.permission_denied(&app_state.app_config) {
@@ -2385,10 +2414,7 @@ async fn xtream_player_api(
 
     match action {
         crate::model::XC_ACTION_GET_ACCOUNT_INFO => {
-            return get_user_info(&user, app_state).await.map_or_else(
-                || axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response(),
-                |info| axum::response::Json(info).into_response(),
-            );
+            return account_info_response(&user, app_state).await;
         }
         crate::model::XC_ACTION_GET_SERIES_INFO => {
             skip_json_response_if_flag_set!(
@@ -2525,10 +2551,7 @@ async fn xtream_player_api(
             },
             Err(err) => {
                 error!("Failed response for xtream target: {} action: {} error: {}", target.name, action, err);
-                get_user_info(&user, app_state).await.map_or_else(
-                    || axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response(),
-                    |info| axum::response::Json(info).into_response(),
-                )
+                account_info_response(&user, app_state).await
             }
         },
         None => match recording_vod_documents {

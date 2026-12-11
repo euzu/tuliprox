@@ -11,7 +11,7 @@
 FROM mwader/static-ffmpeg:9.1@sha256:dd09509d8c2152bfa601c8c20e3dd166bde906d37951b9f7e8bbd922267f5ac9 AS ffmpeg-static
 
 # Workspace skeleton shared by the backend and frontend dependency builds.
-FROM rust:1.100.0-trixie@sha256:e84068000361bf3d4a5ba2b7647f62893528b1eb9f847d7a23b493f5ce8ea254 AS workspace-skeleton
+FROM rust:1.100.1-trixie@sha256:df62ac7989cb1de3fe91497ed50fdb5148534baafcb75bdabef0a5f7b965f7a2 AS workspace-skeleton
 
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
@@ -30,6 +30,7 @@ COPY backend/curation/Cargo.toml ./backend/curation/
 COPY backend/dvr/Cargo.toml ./backend/dvr/
 COPY backend/hls/Cargo.toml ./backend/hls/
 COPY backend/iptv/Cargo.toml ./backend/iptv/
+COPY backend/jobs/Cargo.toml ./backend/jobs/
 COPY backend/library/Cargo.toml ./backend/library/
 COPY backend/media-server/Cargo.toml ./backend/media-server/
 COPY backend/metadata/Cargo.toml ./backend/metadata/
@@ -49,7 +50,7 @@ RUN mkdir -p frontend/src backend/app/src/tools tools/tuliprox-testkit/src && \
     printf 'fn main() {}\n' > backend/app/src/tools/flags_builder.rs && \
     printf '\n' > tools/tuliprox-testkit/src/lib.rs && \
     printf 'fn main() {}\n' > tools/tuliprox-testkit/src/main.rs && \
-    for crate in auth btree config-loader core curation dvr hls iptv library media-server metadata messaging mpegts parser plugins processing repository scripting session; do \
+    for crate in auth btree config-loader core curation dvr hls iptv jobs library media-server metadata messaging mpegts parser plugins processing repository scripting session; do \
       mkdir -p "backend/${crate}/src"; \
       printf '\n' > "backend/${crate}/src/lib.rs"; \
     done && \
@@ -157,7 +158,7 @@ RUN set -eu; \
 # -----------------------------------------------------------------
 # Stage 4: Prepare timezone data
 # -----------------------------------------------------------------
-FROM alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS tz-prep
+FROM alpine:3.25.0@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc AS tz-prep
 
 ARG TZ=UTC
 ENV TZ=${TZ}
@@ -172,7 +173,7 @@ RUN apk add --no-cache tzdata \
 # -----------------------------------------------------------------
 # Stage 5: Build official plugins
 # -----------------------------------------------------------------
-FROM rust:1.100.0-trixie@sha256:e84068000361bf3d4a5ba2b7647f62893528b1eb9f847d7a23b493f5ce8ea254 AS plugin-build
+FROM rust:1.100.1-trixie@sha256:df62ac7989cb1de3fe91497ed50fdb5148534baafcb75bdabef0a5f7b965f7a2 AS plugin-build
 
 WORKDIR /src
 COPY . .
@@ -189,7 +190,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends unzip make pyth
 # -----------------------------------------------------------------
 # Final Image #1: Debugging Environment (Alpine-based)
 # -----------------------------------------------------------------
-FROM rust:1.100.0-alpine3.24@sha256:8d0e82abfdf9a38071e07cabc5afba4ddbe077631a80e4e742a760c38beadc33 AS debug
+FROM rust:1.100.1-alpine3.24@sha256:18f976945a72e7862f00f6aa3b3c96e4abb0db4316dbb098498b0eb1b936c915 AS debug
 
 # Make the build-time argument available as a run-time environment variable
 ARG RUST_TARGET=x86_64-unknown-linux-musl
@@ -260,7 +261,7 @@ CMD ["-s", "-p", "/app/config"]
 # -----------------------------------------------------------------
 # Final Image #3: Production image based on Alpine
 # -----------------------------------------------------------------
-FROM alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS alpine-final
+FROM alpine:3.25.0@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc AS alpine-final
 
 ARG RUST_TARGET=x86_64-unknown-linux-musl
 ARG TZ=UTC

@@ -87,6 +87,10 @@ pub struct PluginServices {
     /// The app's `request-playlist-update`: `None` makes the host function
     /// return `unavailable` (CLI mode, or no update queue).
     pub request_playlist_update: Option<RequestPlaylistUpdate>,
+    /// The app's job queue for `host-v1-3`: `None` makes every call `unavailable`.
+    pub jobs: Option<Arc<dyn crate::jobs::PluginJobs>>,
+    /// Run background `playlist.loaded` passes inline instead of detached (CLI one-shot mode).
+    pub inline_background_loaded: bool,
 }
 
 impl PluginServices {
@@ -101,6 +105,8 @@ impl PluginServices {
             seal_resource_url: Arc::new(|_url: &str| String::new()),
             clock: HostClock::default(),
             request_playlist_update: None,
+            jobs: None,
+            inline_background_loaded: false,
         }
     }
 
@@ -126,6 +132,18 @@ impl PluginServices {
         self.request_playlist_update = Some(handler);
         self
     }
+
+    #[must_use]
+    pub fn with_jobs(mut self, jobs: Arc<dyn crate::jobs::PluginJobs>) -> Self {
+        self.jobs = Some(jobs);
+        self
+    }
+
+    #[must_use]
+    pub const fn with_inline_background_loaded(mut self, inline: bool) -> Self {
+        self.inline_background_loaded = inline;
+        self
+    }
 }
 
 /// The services shared by every plugin, built once from [`PluginServices`].
@@ -142,14 +160,24 @@ pub(crate) struct Shared {
     /// handles ([`PluginEnv::kv_generation`]).
     kv_generations: Mutex<HashMap<Arc<str>, Arc<AtomicU64>>>,
     pub(crate) request_playlist_update: Option<RequestPlaylistUpdate>,
+    pub(crate) jobs: Option<Arc<dyn crate::jobs::PluginJobs>>,
+    pub(crate) inline_background_loaded: bool,
     /// Per-plugin request slots, kept across reloads like the KV handles.
     pub(crate) playlist_updates: Arc<PlaylistUpdateLimiter>,
 }
 
 impl Shared {
     pub(crate) fn new(services: PluginServices) -> Self {
-        let PluginServices { client, data_dir, resource_cache, seal_resource_url, clock, request_playlist_update } =
-            services;
+        let PluginServices {
+            client,
+            data_dir,
+            resource_cache,
+            seal_resource_url,
+            clock,
+            request_playlist_update,
+            jobs,
+            inline_background_loaded,
+        } = services;
         Self {
             kv: KvStores::new(data_dir.clone()),
             data_dir,
@@ -159,6 +187,8 @@ impl Shared {
             logs: LogRegistry::default(),
             kv_generations: Mutex::new(HashMap::new()),
             request_playlist_update,
+            jobs,
+            inline_background_loaded,
             playlist_updates: Arc::new(PlaylistUpdateLimiter::new()),
         }
     }
@@ -190,7 +220,13 @@ impl Shared {
             capabilities,
             hooks,
             clock: self.clock.clone(),
-            host: PluginHostEnv::new(log, kv, self.request_playlist_update.clone(), Arc::clone(&self.playlist_updates)),
+            host: PluginHostEnv::new(
+                log,
+                kv,
+                self.request_playlist_update.clone(),
+                Arc::clone(&self.playlist_updates),
+                self.jobs.clone(),
+            ),
             http,
             images,
             kv_generation: self.kv_generation(id),

@@ -27,11 +27,14 @@
 use crate::{
     convert::{apply_channel, item_to_channel},
     host_fns,
-    manifest::FailMode,
+    loaded_spool::SpoolView,
+    manifest::{FailMode, PlaylistLoadedMode},
     registry::{sha256_hex, LoadedPlugin, PluginRecord, RegistrySnapshot, SourceHooksBinding},
     runtime::{call_with_deadline, CallError, LiveInstance, PreparedPlugin, Runtime},
 };
-use shared::model::{HookCtx, PlaylistItem, PluginAbort, PluginHook, PluginHookStats, PluginRunReport, PluginScopes};
+use shared::model::{
+    HookCtx, PlaylistItem, PluginAbort, PluginHook, PluginHookStats, PluginRunReport, PluginScope, PluginScopes,
+};
 use std::{
     fmt::Write as _,
     sync::{
@@ -126,8 +129,15 @@ impl<'a> HookDispatcher<'a> {
 
     /// The combined fingerprint of the plugins that run `hook`: the single
     /// plugin's digest, or a digest over every (id, digest) in run order.
+    ///
+    /// A background `playlist.loaded` plugin never changes the playlist, so it
+    /// is left out of that hook's fingerprint.
     pub(crate) fn fingerprint(&self, hook: PluginHook) -> Option<String> {
-        let digests: Vec<_> = self.runnable(hook).map(|(_, loaded)| loaded.current_fingerprint()).collect();
+        let digests: Vec<_> = self
+            .runnable(hook)
+            .filter(|(_, loaded)| !(hook == PluginHook::PlaylistLoaded && runs_in_background(loaded)))
+            .map(|(_, loaded)| loaded.current_fingerprint())
+            .collect();
         match digests.as_slice() {
             [] => None,
             [only] => Some(only.digest.clone()),
@@ -141,10 +151,24 @@ impl<'a> HookDispatcher<'a> {
         }
     }
 
-    /// The union of the scopes of the plugins that run `hook`.
+    /// The union of the scopes of the plugins that run `hook` inside the
+    /// update. Background `playlist.loaded` plugins are not part of it: they
+    /// never need the playlist in memory.
     pub(crate) fn scope(&self, hook: PluginHook) -> Option<PluginScopes> {
-        let scopes: Vec<_> = self.runnable(hook).map(|(_, loaded)| Arc::clone(&loaded.scope)).collect();
+        let scopes: Vec<_> = self
+            .runnable(hook)
+            .filter(|(_, loaded)| hook != PluginHook::PlaylistLoaded || !runs_in_background(loaded))
+            .map(|(_, loaded)| Arc::clone(&loaded.scope))
+            .collect();
         (!scopes.is_empty()).then_some(PluginScopes(scopes))
+    }
+
+    /// The background `playlist.loaded` plugins, with their scopes, in run order.
+    pub(crate) fn background_loaded(&self) -> Vec<(Arc<str>, Arc<PluginScope>)> {
+        self.runnable(PluginHook::PlaylistLoaded)
+            .filter(|(_, loaded)| runs_in_background(loaded))
+            .map(|(plugin, loaded)| (Arc::clone(&plugin.id), Arc::clone(&loaded.scope)))
+            .collect()
     }
 
     /// Run a stage hook over the items of one input of a target.
@@ -170,6 +194,57 @@ impl<'a> HookDispatcher<'a> {
         report: &mut PluginRunReport,
     ) -> Result<(), PluginAbort> {
         self.run(PluginHook::PlaylistLoaded, Call::Loaded, ctx, items, report).await
+    }
+
+    /// Run a background plugin's `playlist.loaded` over its share of a
+    /// spooled load. The plugin only observes: its changes are dropped. Stats
+    /// and the circuit breaker are kept as for an inline run.
+    pub(crate) async fn observe_playlist_loaded(&self, plugin: &str, input: &str, view: SpoolView) {
+        let Some((record, loaded)) = self.named(PluginHook::PlaylistLoaded, plugin) else {
+            return;
+        };
+        if !runs_in_background(loaded) {
+            return;
+        }
+        let mut reader = match view.open() {
+            Ok(reader) => reader,
+            Err(err) => {
+                log::warn!("[plugin:{plugin}] playlist.loaded on `{input}`: cannot read the spooled load: {err}");
+                return;
+            }
+        };
+        let ctx = HookCtx::new("").with_input(input);
+        let started = Instant::now();
+        let mut stats = PluginHookStats::new(&record.id, PluginHook::PlaylistLoaded);
+        stats.kept = count(view.count());
+        let batch_size = self.batch_size();
+        let batches = view.count().div_ceil(batch_size);
+        let next = move || {
+            reader
+                .next_batch(batch_size)
+                .map_err(|err| CallError::Trap(format!("cannot read the spooled load: {err}")))
+                .map(|batch| {
+                    batch
+                        .into_iter()
+                        .enumerate()
+                        // A batch never exceeds MAX_PLUGINS_BATCH_SIZE, which fits in u32.
+                        .map(|(handle, item)| item.into_channel(u32::try_from(handle).unwrap_or(u32::MAX)))
+                        .collect()
+                })
+        };
+        // A background plugin only observes: its changes are dropped batch by batch.
+        let outcome = self.run_batches(loaded, Call::Loaded, &ctx, batches, next, drop).await;
+        // `settle` never aborts a background pass, whatever `fail_mode` says.
+        let _ = Self::settle(
+            record,
+            loaded,
+            PluginHook::PlaylistLoaded,
+            &ctx,
+            stats,
+            started,
+            outcome.as_ref().copied(),
+            &mut PluginRunReport::default(),
+        );
     }
 
     /// A fresh instance of `loaded` with `init` already run: memory-budget
@@ -225,7 +300,7 @@ impl<'a> HookDispatcher<'a> {
                     "[plugin:{}] {} on `{}`: {} kept, {} modified, {} dropped",
                     plugin.id,
                     hook.as_str(),
-                    ctx.target,
+                    scope_name(ctx),
                     stats.kept,
                     stats.modified,
                     stats.dropped
@@ -234,12 +309,14 @@ impl<'a> HookDispatcher<'a> {
             }
             Err(err) => {
                 stats.errors = 1;
-                let abort = loaded.fail_mode == FailMode::AbortTarget;
+                // A background pass has no target left to abort: it always fails open.
+                let background = hook == PluginHook::PlaylistLoaded && runs_in_background(loaded);
+                let abort = loaded.fail_mode == FailMode::AbortTarget && !background;
                 log::error!(
                     "[plugin:{}] {} on `{}` failed, {}: {err}",
                     plugin.id,
                     hook.as_str(),
-                    ctx.target,
+                    scope_name(ctx),
                     if abort { "aborting the target (fail_mode: abort-target)" } else { "host default kept" }
                 );
                 abort.then(|| PluginAbort { plugin: Arc::clone(&plugin.id), hook, reason: err.to_string() })
@@ -261,6 +338,9 @@ impl<'a> HookDispatcher<'a> {
     ) -> Result<(), PluginAbort> {
         let batch_size = self.batch_size();
         for (plugin, loaded) in self.runnable(hook) {
+            if matches!(call, Call::Loaded) && runs_in_background(loaded) {
+                continue;
+            }
             let scoped = scoped_indices(loaded, items);
             if scoped.is_empty() {
                 continue;
@@ -302,6 +382,38 @@ impl<'a> HookDispatcher<'a> {
         scoped: &[usize],
         batch_size: usize,
     ) -> Result<Vec<Vec<ChannelChange>>, CallError> {
+        let mut chunks = scoped.chunks(batch_size);
+        let next = || {
+            Ok(chunks.next().map_or_else(Vec::new, |chunk| {
+                chunk
+                    .iter()
+                    .enumerate()
+                    // A batch never exceeds MAX_PLUGINS_BATCH_SIZE, which fits in u32.
+                    .map(|(handle, &index)| item_to_channel(u32::try_from(handle).unwrap_or(u32::MAX), &items[index]))
+                    .collect()
+            }))
+        };
+        let batches = scoped.len().div_ceil(batch_size);
+        let mut results = Vec::with_capacity(batches);
+        self.run_batches(loaded, call, ctx, batches, next, |changes| results.push(changes)).await?;
+        Ok(results)
+    }
+
+    /// Runs `call` of `loaded` over `batches` batches that `next` hands out in
+    /// order, in one instance, and hands each batch's changes to `on_changes`.
+    async fn run_batches<N, C>(
+        &self,
+        loaded: &LoadedPlugin,
+        call: Call,
+        ctx: &HookCtx<'_>,
+        batches: usize,
+        mut next: N,
+        mut on_changes: C,
+    ) -> Result<(), CallError>
+    where
+        N: FnMut() -> Result<Vec<Channel>, CallError> + Send,
+        C: FnMut(Vec<ChannelChange>) + Send,
+    {
         let mut live = self.open(loaded).await?;
         let instance = live.instance();
 
@@ -326,15 +438,12 @@ impl<'a> HookDispatcher<'a> {
             Call::Loaded => next_pass(),
             Call::Stage(_) => 0,
         };
-        let count = u32::try_from(scoped.len().div_ceil(batch_size)).unwrap_or(u32::MAX);
-        let mut results = Vec::with_capacity(scoped.len().div_ceil(batch_size));
-        for (batch_index, chunk) in scoped.chunks(batch_size).enumerate() {
-            let channels: Vec<Channel> = chunk
-                .iter()
-                .enumerate()
-                // A batch never exceeds MAX_PLUGINS_BATCH_SIZE, which fits in u32.
-                .map(|(handle, &index)| item_to_channel(u32::try_from(handle).unwrap_or(u32::MAX), &items[index]))
-                .collect();
+        let count = u32::try_from(batches).unwrap_or(u32::MAX);
+        for batch_index in 0..batches {
+            let channels = next()?;
+            if channels.is_empty() {
+                break;
+            }
             let limits = live.limits();
             let changes = match &guest {
                 Guest::Stage(stage, hooks) => {
@@ -359,13 +468,25 @@ impl<'a> HookDispatcher<'a> {
                 }
             };
             host_fns::end_call(live.store_mut().data_mut()).await;
-            results.push(changes?.map_err(|err| CallError::Trap(format!("hook returned err: {err}")))?);
+            on_changes(changes?.map_err(|err| CallError::Trap(format!("hook returned err: {err}")))?);
         }
-        Ok(results)
+        Ok(())
     }
 }
 
 pub(crate) fn count(value: usize) -> u64 { u64::try_from(value).unwrap_or(u64::MAX) }
+
+/// The target a hook ran for, or its input when the hook has no target.
+fn scope_name<'a>(ctx: &HookCtx<'a>) -> &'a str {
+    if ctx.target.is_empty() {
+        ctx.input.unwrap_or_default()
+    } else {
+        ctx.target
+    }
+}
+
+/// Whether `loaded` runs `playlist.loaded` in the background, after the update.
+fn runs_in_background(loaded: &LoadedPlugin) -> bool { loaded.playlist_loaded == PlaylistLoadedMode::Background }
 
 /// Indices into `items` of what `loaded`'s scope matches, in order.
 fn scoped_indices(loaded: &LoadedPlugin, items: &[PlaylistItem]) -> Vec<usize> {

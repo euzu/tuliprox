@@ -12,6 +12,7 @@
 
 mod activation;
 mod api;
+mod background_loaded;
 mod boot_update;
 mod convert;
 mod convert_epg;
@@ -27,7 +28,9 @@ mod http_routes;
 mod image_cache;
 mod input_provider;
 mod install;
+pub mod jobs;
 mod kv;
+mod loaded_spool;
 mod logs;
 mod managed_channels;
 mod manifest;
@@ -59,6 +62,7 @@ pub use api::{is_env_reference, mask_settings};
 pub use boot_update::{boot_report_path, read_boot_report, record_recovered, run_boot_update};
 pub use http_routes::{HostAuthorization, HttpRouteRequest, HttpRouteResponse};
 pub use install::{ActivatedUpdate, ImportProgressCallback, InstallGuard, InstallRejection, MarketplaceExpect};
+pub use jobs::{PluginJobError, PluginJobRequest, PluginJobs};
 pub use managed_channels::managed_item_id;
 pub use manifest::secrets::secret_property_paths;
 pub use marketplace::{

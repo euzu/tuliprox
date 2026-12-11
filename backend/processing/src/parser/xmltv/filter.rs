@@ -37,7 +37,15 @@ impl TVGuide {
             };
             match &epg_source.kind {
                 PersistedEpgSourceKind::Xmltv => {
-                    Self::process_epg_file(plugins, id_cache, epg_source, source_order, &mut accumulator).await;
+                    log::debug!("Parsing XMLTV source {}", epg_source.file_path.display());
+                    let started = std::time::Instant::now();
+                    let (channels, programmes) =
+                        Self::process_epg_file(plugins, id_cache, epg_source, source_order, &mut accumulator).await;
+                    log::debug!(
+                        "Parsed XMLTV source {} in {:.1}s: {channels} channels, {programmes} programmes accepted",
+                        epg_source.file_path.display(),
+                        started.elapsed().as_secs_f64()
+                    );
                 }
                 PersistedEpgSourceKind::Ics { channel_id, channel_title, match_names, config } => {
                     Self::process_ics_file(

@@ -1,7 +1,6 @@
 use super::{
     change_detection::{TargetCacheState, TargetChanges, TargetStatus, UpdateChanges, UpdateChangesFlags},
-    create_cache, create_http_client, create_http_client_no_redirect, create_public_http_client_no_redirect,
-    create_resource_http_client_no_redirect, create_resource_public_http_client_no_redirect, AppState, CancelTokens,
+    create_cache, reload_http_clients_with_sources, reload_proxy_assignments, AppState, CancelTokens,
 };
 use crate::{
     api::{
@@ -9,7 +8,6 @@ use crate::{
         tasks::{exec_config_watch, exec_scheduler},
     },
     model::{Config, ProcessTargets, SourcesConfig},
-    processing::imdb::spawn_imdb_ratings_update,
     repository::{get_geoip_path, get_imdb_ratings_path, GeoIp},
     utils::reload_logger,
 };
@@ -64,15 +62,49 @@ async fn update_target_caches(app_state: &Arc<AppState>, target_changes: Option<
 }
 
 pub async fn update_app_state_config(app_state: &Arc<AppState>, config: Config) -> Result<(), TuliproxError> {
-    let updates = app_state.set_config(config).await?;
+    update_app_state_config_with_sources(app_state, config, None).await
+}
+
+pub async fn update_app_state_config_with_sources(
+    app_state: &Arc<AppState>,
+    config: Config,
+    sources_override: Option<&SourcesConfig>,
+) -> Result<(), TuliproxError> {
+    let updates = app_state.set_config_with_sources(config, sources_override).await?;
+    apply_job_settings(app_state);
     restart_services(app_state, &updates);
     Ok(())
+}
+
+/// Hands every job lane its settings from the current config. Takes effect at
+/// once: a higher parallel limit starts waiting jobs, a smaller queue refuses
+/// new ones, and no waiting or running job is dropped.
+fn apply_job_settings(app_state: &AppState) {
+    let config = app_state.app_config.config.load_full();
+    for (name, lane_config) in config.jobs.lanes() {
+        if let Some(lane) = app_state.jobs.lane(name) {
+            let settings = super::effective_lane_settings(&config, name, lane_config);
+            if lane.settings() != settings {
+                log::info!("Applying new settings to job lane {name}: {settings:?}");
+                lane.reconfigure(settings);
+            }
+        }
+    }
 }
 
 pub async fn update_app_state_sources(
     app_state: &Arc<AppState>,
     sources: SourcesConfig,
     prevalidated_targets: Option<Arc<ProcessTargets>>,
+) -> Result<(), TuliproxError> {
+    update_app_state_sources_with_proxy_reload(app_state, sources, prevalidated_targets, true).await
+}
+
+pub async fn update_app_state_sources_with_proxy_reload(
+    app_state: &Arc<AppState>,
+    sources: SourcesConfig,
+    prevalidated_targets: Option<Arc<ProcessTargets>>,
+    reload_proxies: bool,
 ) -> Result<(), TuliproxError> {
     // Before any state changes, so a rejected reload leaves everything as it was. Only references this
     // reload introduces are rejected; one a deleted or disabled plugin already broke is carried over.
@@ -84,7 +116,8 @@ pub async fn update_app_state_sources(
         Arc::new(targets)
     };
     app_state.playlist_updates.forced_targets.store(targets);
-    let updates = app_state.set_sources(sources)?;
+    let updates = app_state.set_sources_with_proxy_reload(sources, reload_proxies)?;
+    app_state.playlist_updates.queue.sources_changed();
     let known = app_state.known_input_names();
     let known: Vec<&str> = known.iter().map(AsRef::as_ref).collect();
     if let Err(err) = app_state.publish_maintenance(app_state.maintenance.retain_known(&known).await) {
@@ -147,11 +180,7 @@ fn start_services(app_state: &Arc<AppState>, changes: &UpdateChanges) {
         return;
     }
     if changes.flags.contains(UpdateChangesFlags::Scheduler) {
-        exec_scheduler(
-            &Arc::clone(&app_state.http_clients.default.load()),
-            app_state,
-            &app_state.cancel_tokens.load().scheduler,
-        );
+        exec_scheduler(app_state, &app_state.cancel_tokens.load().scheduler);
     }
 
     if changes.flags.contains(UpdateChangesFlags::Hdhomerun) && app_state.app_config.api_proxy.load().is_some() {
@@ -206,7 +235,16 @@ fn start_services(app_state: &Arc<AppState>, changes: &UpdateChanges) {
 }
 
 impl AppState {
+    #[cfg(test)]
     pub(in crate::api::model) async fn set_config(&self, config: Config) -> Result<UpdateChanges, TuliproxError> {
+        self.set_config_with_sources(config, None).await
+    }
+
+    pub(in crate::api::model) async fn set_config_with_sources(
+        &self,
+        config: Config,
+        sources_override: Option<&SourcesConfig>,
+    ) -> Result<UpdateChanges, TuliproxError> {
         let current_config = self.app_config.config.load();
         let current_web_auth =
             current_config.web_ui.as_ref().and_then(|web_ui| web_ui.auth.as_ref()).map(WebAuthConfigDto::from);
@@ -234,7 +272,7 @@ impl AppState {
         reload_logger(log_dto.as_ref());
         self.active_provider.update_config(&self.app_config);
         self.hls.proxy.update_config(&self.app_config).await;
-        self.update_config().await?;
+        self.update_config(sources_override).await?;
         crate::api::model::reload_plugins(&self.plugins, &self.app_config).await;
         // The plugin config is applied by now and has no rollback, so a target
         // that lost its plugin is reported, and fails open at its hook sites.
@@ -274,16 +312,9 @@ impl AppState {
         Ok(changes)
     }
 
-    async fn update_config(&self) -> Result<(), TuliproxError> {
+    async fn update_config(&self, sources_override: Option<&SourcesConfig>) -> Result<(), TuliproxError> {
         // client
-        let clients = &self.http_clients;
-        clients.default.store(Arc::new(create_http_client(&self.app_config)?));
-        clients.no_redirect.store(Arc::new(create_http_client_no_redirect(&self.app_config)?));
-        clients.public_no_redirect.store(Arc::new(create_public_http_client_no_redirect(&self.app_config)?));
-        clients.resource_no_redirect.store(Arc::new(create_resource_http_client_no_redirect(&self.app_config)?));
-        clients
-            .resource_public_no_redirect
-            .store(Arc::new(create_resource_public_http_client_no_redirect(&self.app_config)?));
+        reload_http_clients_with_sources(&self.http_clients, &self.app_config, sources_override)?;
 
         // cache
         let config = self.app_config.config.load();
@@ -306,7 +337,11 @@ impl AppState {
         Ok(())
     }
 
-    pub(in crate::api::model) fn set_sources(&self, sources: SourcesConfig) -> Result<UpdateChanges, TuliproxError> {
+    pub(in crate::api::model) fn set_sources_with_proxy_reload(
+        &self,
+        sources: SourcesConfig,
+        reload_proxies: bool,
+    ) -> Result<UpdateChanges, TuliproxError> {
         let changes = self.detect_changes_for_sources(&sources);
         // Carry over DNS caches from old providers so resolved IPs survive hot-reloads
         // without waiting for the background resolver or the persisted-file seed.
@@ -327,6 +362,11 @@ impl AppState {
         // Plugin references were checked by `update_app_state_sources` before anything was stored.
         self.app_config.set_sources(sources)?;
         self.active_provider.update_config(&self.app_config);
+        if reload_proxies {
+            // Proxy assignments name inputs and aliases, so a sources reload can change the route.
+            // A name that no longer exists is warned about and dropped, never an error here.
+            reload_proxy_assignments(&self.http_clients, &self.app_config)?;
+        }
 
         shared::model::REGEX_CACHE.sweep();
         Ok(changes)
@@ -348,6 +388,9 @@ impl AppState {
             }
             info!("No stored IMDb ratings table; starting a download");
         }
-        spawn_imdb_ratings_update(Arc::clone(&self.app_config), self.http_clients.default.load().as_ref().clone());
+        let source = shared::model::JobSourceDto::new(shared::model::JobSourceKind::System);
+        if let Err(rejection) = self.system_jobs.submit_imdb_update(source) {
+            log::warn!("The IMDb ratings download was not queued: {}", rejection.message());
+        }
     }
 }

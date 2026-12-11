@@ -7,7 +7,8 @@ use crate::{
     auth::AuthBearer,
     model::{AppConfig, ConfigTarget, PlaylistXtreamCategory},
     repository::{
-        iter_raw_m3u_target_playlist, load_user_bouquet_as_json, save_user_bouquet, xtream_get_playlist_categories,
+        iter_raw_m3u_target_playlist, load_user_bouquet, load_user_category_order, save_user_bouquet,
+        xtream_get_playlist_categories,
     },
 };
 use axum::response::IntoResponse;
@@ -109,11 +110,8 @@ async fn playlist_categories(
             };
 
             let m3u_stream = if target.has_output(TargetType::M3u) {
-                let live_categories = if user.allows_cluster(XtreamCluster::Live) {
-                    get_categories_from_m3u_playlist(&target, &app_state.app_config, &user).await
-                } else {
-                    Vec::new()
-                };
+                // One list for all item types; the per-item permission check happens inside.
+                let live_categories = get_categories_from_m3u_playlist(&target, &app_state.app_config, &user).await;
                 stream::iter(vec![
                     Ok::<Bytes, String>(Bytes::from(r#"{"live": "#)),
                     Ok::<Bytes, String>(Bytes::from(
@@ -182,17 +180,28 @@ async fn playlist_bouquet(
             if user.permission_denied(&app_state.app_config) {
                 return axum::http::StatusCode::FORBIDDEN.into_response();
             }
-            let config = &app_state.app_config.config.load();
-            let xtream = load_user_bouquet_as_json(config, &username, TargetType::Xtream).await;
-            let m3u = load_user_bouquet_as_json(config, &username, TargetType::M3u).await;
-            return try_unwrap_body!(axum::response::Response::builder()
-                .status(axum::http::StatusCode::OK)
-                .header("Content-Type", mime::APPLICATION_JSON.to_string())
-                .body(axum::body::Body::from(format!(
-                    r#"{{"xtream": {}, "m3u": {} }}"#,
-                    xtream.unwrap_or("null".to_string()),
-                    m3u.unwrap_or("null".to_string())
-                ))));
+            let loaded = match (
+                load_user_bouquet(&app_state.app_config, &username, TargetType::Xtream).await,
+                load_user_bouquet(&app_state.app_config, &username, TargetType::M3u).await,
+                load_user_category_order(&app_state.app_config, &username).await,
+            ) {
+                (Ok(xtream), Ok(m3u), Ok(order)) => (xtream, m3u, order),
+                (Err(err), _, _) | (_, Err(err), _) | (_, _, Err(err)) => {
+                    // The editor must not offer a selection that would overwrite an unreadable file.
+                    error!("Loading bouquet for {username} failed: {err}");
+                    return axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                }
+            };
+            let (xtream_mode, xtream) = loaded.0.unzip();
+            let (m3u_mode, m3u) = loaded.1.unzip();
+            return axum::Json(PlaylistBouquetDto {
+                xtream,
+                m3u,
+                xtream_mode: xtream_mode.unwrap_or_default(),
+                m3u_mode: m3u_mode.unwrap_or_default(),
+                xtream_order: loaded.2,
+            })
+            .into_response();
         }
     }
     try_unwrap_body!(axum::response::Response::builder()

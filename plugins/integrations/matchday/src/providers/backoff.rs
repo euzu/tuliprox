@@ -64,6 +64,10 @@ impl Gate {
     /// single 403 starts the wait).
     pub const JOLPICA: Self = Self { key: "jolpica:backoff", label: "jolpica", forbidden_streak_limit: 1 };
 
+    /// The wait shared by every TheSportsDB endpoint (one shared API host and
+    /// key, so a single 403 starts the wait).
+    pub const THESPORTSDB: Self = Self { key: "thesportsdb:backoff", label: "thesportsdb", forbidden_streak_limit: 1 };
+
     /// A gate stored under `key` and named `label` in log messages.
     #[must_use]
     pub const fn new(key: &'static str, label: &'static str) -> Self {
@@ -245,15 +249,22 @@ mod tests {
         assert_eq!(Gate::JOLPICA.key(), "jolpica:backoff");
         assert_eq!(Gate::JOLPICA.label(), "jolpica");
         assert_eq!(Gate::JOLPICA.forbidden_limit(), 1);
+        assert_eq!(Gate::THESPORTSDB.key(), "thesportsdb:backoff");
+        assert_eq!(Gate::THESPORTSDB.label(), "thesportsdb");
+        assert_eq!(Gate::THESPORTSDB.forbidden_limit(), 1);
         assert_eq!(Gate::ESPN.start(NOW, None), NOW + FIRST_WAIT_SECS);
         assert_eq!(Gate::ESPN.active(NOW), Some(NOW + FIRST_WAIT_SECS));
         assert_eq!(other.active(NOW), None, "an espn wait never blocks another provider");
         assert_eq!(Gate::JOLPICA.active(NOW), None, "an espn wait never blocks jolpica");
+        assert_eq!(Gate::THESPORTSDB.active(NOW), None, "an espn wait never blocks thesportsdb");
 
         assert_eq!(other.record_forbidden("bl3", NOW, None), None);
         Gate::ESPN.reset();
         assert_eq!(other.load().forbidden_routes, ["bl3"], "resetting espn leaves another provider untouched");
         assert_eq!(Gate::JOLPICA.record_forbidden("2026/races.json", NOW, None), Some(NOW + FIRST_WAIT_SECS));
         assert_eq!(other.active(NOW), None, "a jolpica wait never blocks openligadb");
+        assert_eq!(Gate::THESPORTSDB.active(NOW), None, "a jolpica wait never blocks thesportsdb");
+        assert_eq!(Gate::THESPORTSDB.record_forbidden("4415", NOW, None), Some(NOW + FIRST_WAIT_SECS));
+        assert_eq!(other.active(NOW), None, "a thesportsdb wait never blocks openligadb");
     }
 }

@@ -24,7 +24,6 @@ use crate::{
         },
         model::AppState,
     },
-    processing::geoip::GeoIpUpdateError,
     utils::ip_checker::get_ips,
     VERSION,
 };
@@ -141,16 +140,32 @@ async fn streams(
     json_or_bin_response(accept.as_deref(), &streams).into_response()
 }
 
+/// Queues a `GeoIp` database update and answers once it finished, as before the queue.
 async fn geoip_update(
     axum::extract::State(app_state): axum::extract::State<Arc<AppState>>,
+    claims: Option<axum::Extension<crate::api::auth_middleware::VerifiedClaims>>,
 ) -> axum::response::Response {
-    match app_state.update_geoip_db().await {
-        Ok(()) => axum::http::StatusCode::OK.into_response(),
-        Err(GeoIpUpdateError::Disabled | GeoIpUpdateError::DownloadFailed(_)) => {
+    use shared::model::{JobState, JOB_LANE_GEOIP_UPDATE};
+    if !app_state.app_config.config.load().is_geoip_enabled() {
+        return axum::http::StatusCode::BAD_REQUEST.into_response();
+    }
+    let source = super::jobs_api::api_job_source(claims.as_ref());
+    let (_, completion) = match app_state.system_jobs.submit_geoip_update_and_wait(source) {
+        Ok(submitted) => submitted,
+        Err(rejection) => return super::jobs_api::job_rejection_response(JOB_LANE_GEOIP_UPDATE, &rejection),
+    };
+    let job = completion.await;
+    match job {
+        Some(job) if job.state == JobState::Succeeded => axum::http::StatusCode::OK.into_response(),
+        // Cancelled while waiting, or waited too long: the download did not run.
+        Some(job) if matches!(job.state, JobState::Cancelled | JobState::Expired) => {
+            axum::http::StatusCode::CONFLICT.into_response()
+        }
+        Some(job) if matches!(crate::api::model::job_error_kind(&job), Some("disabled" | "download_failed")) => {
             axum::http::StatusCode::BAD_REQUEST.into_response()
         }
-        Err(err) => {
-            log::error!("GeoIp update failed: {err}");
+        job => {
+            log::error!("GeoIp update failed: {}", job.and_then(|job| job.error).unwrap_or_default());
             internal_server_error!()
         }
     }
@@ -214,6 +229,7 @@ pub fn v1_api_register(
             .merge(library_api_register(axum::routing::Router::new(), Some(app_state)))
             .merge(target_bouquet_api_register_with_permissions(app_state))
             .merge(failover_api_register_with_permissions(app_state))
+            .merge(super::jobs_api::jobs_api_register_with_permissions(app_state))
             .merge(super::maintenance_api::maintenance_api_register_with_permissions(app_state))
             .merge(super::plugins_api::plugins_api_register_with_permissions(app_state))
             .merge(super::plugins_rpc_api::plugins_rpc_api_register_with_permissions(app_state))
@@ -240,6 +256,7 @@ pub fn v1_api_register(
             .merge(library_api_register(axum::routing::Router::new(), None))
             .merge(target_bouquet_api_register_unprotected())
             .merge(failover_api_register_unprotected())
+            .merge(super::jobs_api::jobs_api_register_unprotected())
             .merge(super::maintenance_api::maintenance_api_register_unprotected())
             .merge(super::plugins_api::plugins_api_register_unprotected())
             .merge(super::plugins_rpc_api::plugins_rpc_api_register_unprotected())

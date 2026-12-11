@@ -67,6 +67,7 @@ impl InputAcquisition {
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 async fn playlist_download_from_input<E: EventSink, P: PluginHost>(
     client: &reqwest::Client,
+    http_clients: Option<&Arc<tuliprox_core::model::HttpClients>>,
     app_config: &Arc<AppConfig>,
     events: &E,
     plugins: &P,
@@ -143,7 +144,10 @@ async fn playlist_download_from_input<E: EventSink, P: PluginHost>(
     let request = PlaylistFetchRequest {
         app_config,
         config: &app_config.config.load(),
+        // The default route's client. Each provider selects the client of the account it asks, so an
+        // account without an assignment must not inherit the input's route.
         client,
+        http_clients,
         input,
         xtream_clusters: Some(xtream_clusters_to_download.as_slice()),
         update_quality: refresh_policy.quality,
@@ -412,6 +416,7 @@ async fn download_input_with_policy<E: EventSink + Clone + 'static, M: MetadataU
     let mut input_lock = if need_download { Some(ctx.get_input_lock(&input.name).await) } else { None };
     let mut mark_as_processed = false;
     let refresh_policy = ctx.refresh_policy(policy_input_id);
+    let is_pre_processed = ctx.pre_processed_inputs.as_ref().is_some_and(|s| s.contains(&input.name));
 
     let mut playlist_download_result = if need_download {
         // Check again after lock: a parallel source may have finished the input meanwhile.
@@ -429,7 +434,7 @@ async fn download_input_with_policy<E: EventSink + Clone + 'static, M: MetadataU
             debug!("Input '{}' is in maintenance; using its persisted playlist", input.name);
             mark_as_processed = true;
             cached_playlist_download_result(input, refresh_policy)
-        } else if ctx.pre_processed_inputs.as_ref().is_some_and(|s| s.contains(&input.name)) {
+        } else if is_pre_processed {
             // Input was already processed in a prior session; skip download and load from disk.
             // Mark only after load succeeds (or fails) to avoid exposing a half-ready state.
             mark_as_processed = true;
@@ -439,6 +444,7 @@ async fn download_input_with_policy<E: EventSink + Clone + 'static, M: MetadataU
             report_forced_update_request(ctx, input, refresh_policy);
             playlist_download_from_input(
                 &ctx.client,
+                ctx.http_clients.as_ref(),
                 &ctx.config,
                 &ctx.events,
                 &ctx.plugins,
@@ -479,6 +485,12 @@ async fn download_input_with_policy<E: EventSink + Clone + 'static, M: MetadataU
                 if locked_retry_error.is_none() {
                     warn!("Input '{}' cache became readable after lock re-check; skipping refresh", input.name);
                     preloaded_playlist = Some((locked_retry_playlist, None));
+                } else if is_pre_processed {
+                    warn!(
+                        "Input '{}' stored playlist is unreadable; skipping provider refresh for stored-only run",
+                        input.name
+                    );
+                    preloaded_playlist = Some((locked_retry_playlist, locked_retry_error));
                 } else {
                     warn!(
                         "Input '{}' cached playlist remained unreadable after retry and lock re-check; invalidating cache and forcing refresh",
@@ -487,6 +499,7 @@ async fn download_input_with_policy<E: EventSink + Clone + 'static, M: MetadataU
                     invalidate_input_cache_status(ctx, input).await;
                     playlist_download_result = playlist_download_from_input(
                         &ctx.client,
+                        ctx.http_clients.as_ref(),
                         &ctx.config,
                         &ctx.events,
                         &ctx.plugins,
@@ -794,12 +807,29 @@ const DISK_PLAYLIST_HOOK_CEILING: usize = 250_000;
 async fn apply_playlist_loaded_hook_within<P: PluginHost>(
     plugins: &P,
     input_name: &str,
-    mut playlist: PlaylistSource,
+    playlist: PlaylistSource,
     report: &mut PluginRunReport,
     disk_ceiling: usize,
 ) -> Result<PlaylistSource, (PlaylistSource, PluginAbort)> {
     let ctx = HookCtx::new("").with_input(input_name);
-    let Some(scopes) = plugins.scope(PluginHook::PlaylistLoaded, &ctx) else {
+    let mut playlist = apply_inline_playlist_loaded_hook(plugins, &ctx, playlist, report, disk_ceiling).await?;
+    // Background plugins see what the inline ones left. The items are streamed
+    // to a spool file, so a disk-backed playlist stays on disk.
+    if plugins.background_loaded_scope(&ctx).is_some() {
+        plugins.observe_playlist_loaded(&ctx, &mut playlist.items()).await;
+    }
+    Ok(playlist)
+}
+
+async fn apply_inline_playlist_loaded_hook<P: PluginHost>(
+    plugins: &P,
+    ctx: &HookCtx<'_>,
+    mut playlist: PlaylistSource,
+    report: &mut PluginRunReport,
+    disk_ceiling: usize,
+) -> Result<PlaylistSource, (PlaylistSource, PluginAbort)> {
+    let input_name = ctx.input.unwrap_or_default();
+    let Some(scopes) = plugins.scope(PluginHook::PlaylistLoaded, ctx) else {
         return Ok(playlist);
     };
     // Checked before the scope scan, which would read a huge disk playlist in full.
@@ -838,7 +868,7 @@ async fn apply_playlist_loaded_hook_within<P: PluginHost>(
         }
     }
 
-    let outcome = plugins.on_playlist_loaded(&ctx, &mut selected, report).await;
+    let outcome = plugins.on_playlist_loaded(ctx, &mut selected, report).await;
     if let Err(abort) = outcome {
         // The input fails; hand back whatever is left so nothing is lost.
         for mut item in selected {
@@ -1032,6 +1062,99 @@ mod tests {
         assert_eq!(empty.get_channel_count(), 1, "empty provider playlists still accept managed channels");
     }
 
+    /// A host with background `playlist.loaded` plugins only, plus an inline
+    /// one when `inline_drop` names an item to drop.
+    #[derive(Clone, Default)]
+    struct Observing {
+        inline_drop: Option<&'static str>,
+        inline_calls: Arc<std::sync::Mutex<usize>>,
+        observed: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    #[allow(clippy::unused_async_trait_impl, reason = "a scripted host answers without awaiting")]
+    impl PluginHost for Observing {
+        fn scope(&self, hook: PluginHook, _ctx: &HookCtx<'_>) -> Option<shared::model::PluginScopes> {
+            (hook == PluginHook::PlaylistLoaded && self.inline_drop.is_some())
+                .then(|| shared::model::PluginScopes(vec![Arc::new(shared::model::PluginScope::default())]))
+        }
+
+        async fn on_playlist_loaded(
+            &self,
+            _ctx: &HookCtx<'_>,
+            items: &mut Vec<PlaylistItem>,
+            _report: &mut PluginRunReport,
+        ) -> Result<(), PluginAbort> {
+            *self.inline_calls.lock().unwrap() += 1;
+            if let Some(name) = self.inline_drop {
+                items.retain(|item| &*item.header.name != name);
+            }
+            Ok(())
+        }
+
+        fn background_loaded_scope(&self, _ctx: &HookCtx<'_>) -> Option<shared::model::PluginScopes> {
+            Some(shared::model::PluginScopes(vec![Arc::new(shared::model::PluginScope::default())]))
+        }
+
+        fn observe_playlist_loaded(
+            &self,
+            ctx: &HookCtx<'_>,
+            items: &mut dyn Iterator<Item = std::borrow::Cow<'_, PlaylistItem>>,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+            assert_eq!(ctx.input, Some("provider"));
+            self.observed.lock().unwrap().extend(items.map(|item| item.header.name.to_string()));
+            Box::pin(std::future::ready(()))
+        }
+    }
+
+    fn named_items(names: &[&str]) -> PlaylistSource {
+        let items = names
+            .iter()
+            .map(|name| PlaylistItem {
+                header: shared::model::PlaylistItemHeader {
+                    name: (*name).into(),
+                    group: "News".into(),
+                    ..Default::default()
+                },
+            })
+            .collect();
+        MemoryPlaylistSource::new(group_mapped_items(items)).into_source()
+    }
+
+    #[tokio::test]
+    async fn background_plugins_get_the_items_streamed_without_an_inline_pass() {
+        let host = Observing::default();
+        // Through the runtime-chosen `Option` host, as the update calls it.
+        let mut playlist = apply_playlist_loaded_hook(
+            &Some(host.clone()),
+            "provider",
+            named_items(&["a", "b"]),
+            &mut PluginRunReport::default(),
+        )
+        .await
+        .ok()
+        .unwrap();
+        assert_eq!(*host.inline_calls.lock().unwrap(), 0, "no inline plugin, so nothing is collected in memory");
+        assert_eq!(*host.observed.lock().unwrap(), ["a", "b"]);
+        assert_eq!(playlist.get_channel_count(), 2, "the playlist is handed back untouched");
+    }
+
+    #[tokio::test]
+    async fn background_plugins_see_what_the_inline_ones_left() {
+        let host = Observing { inline_drop: Some("b"), ..Observing::default() };
+        let mut playlist = apply_playlist_loaded_hook(
+            &host,
+            "provider",
+            named_items(&["a", "b", "c"]),
+            &mut PluginRunReport::default(),
+        )
+        .await
+        .ok()
+        .unwrap();
+        assert_eq!(*host.inline_calls.lock().unwrap(), 1);
+        assert_eq!(*host.observed.lock().unwrap(), ["a", "c"]);
+        assert_eq!(playlist.get_channel_count(), 2);
+    }
+
     fn plugin_input(plugin: Option<&str>) -> ConfigInput {
         ConfigInput {
             name: Arc::from("youtbepl"),
@@ -1219,6 +1342,7 @@ mod tests {
             let base = PlaylistProcessingContext::for_epg_test(Arc::clone(&app_config), reqwest::Client::new());
             PlaylistProcessingContext {
                 client: base.client,
+                http_clients: base.http_clients,
                 run_id: base.run_id,
                 execution_order: base.execution_order,
                 config: base.config,
@@ -1228,7 +1352,6 @@ mod tests {
                 disabled_headers: base.disabled_headers,
                 processed_inputs: base.processed_inputs,
                 input_completions: base.input_completions,
-                input_locks: base.input_locks,
                 epg_downloads: base.epg_downloads,
                 provider_manager: base.provider_manager,
                 metadata_manager: base.metadata_manager,
@@ -1263,5 +1386,198 @@ mod tests {
         assert_eq!(live_calls.load(Ordering::SeqCst), 1);
         assert_eq!(live.managed_epg.as_deref().map(<[_]>::len), Some(1));
         assert_eq!(live.source.get_channel_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn stored_only_input_does_not_download_from_provider_when_persisted_playlist_is_unreadable() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let requests = Arc::new(AtomicUsize::new(0));
+        let requests_server = Arc::clone(&requests);
+        let server = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                requests_server.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 1024];
+                let _ = socket.read(&mut buf).await;
+                let body = b"#EXTM3U\n#EXTINF:-1,Live\nhttp://example.com/1.ts\n";
+                let headers = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                let _ = socket.write_all(headers.as_bytes()).await;
+                let _ = socket.write_all(body).await;
+            }
+        });
+
+        let temp = tempfile::tempdir().unwrap();
+        let app_config = test_app_config(temp.path());
+        let input = Arc::new(ConfigInput {
+            id: 1,
+            name: Arc::from("provider"),
+            input_type: InputType::M3u,
+            url: format!("http://{addr}/playlist.m3u"),
+            enabled: true,
+            ..ConfigInput::default()
+        });
+
+        // Write corrupt bytes to the persisted M3U database so `load_cached_input_playlist` fails.
+        let m3u_path = tuliprox_repository::get_input_m3u_playlist_file_path(
+            &{
+                let storage_path =
+                    input_cache::resolve_input_storage_path(&temp.path().to_string_lossy(), &input.name).await;
+                std::fs::create_dir_all(&storage_path).unwrap();
+                storage_path
+            },
+            &input.name,
+        );
+        std::fs::write(&m3u_path, b"corrupt-btree").unwrap();
+
+        let mut ctx = PlaylistProcessingContext::for_epg_test(Arc::clone(&app_config), reqwest::Client::new());
+        let mut stored_set = std::collections::HashSet::new();
+        stored_set.insert(Arc::clone(&input.name));
+        ctx.pre_processed_inputs = Some(Arc::new(stored_set));
+
+        let result = download_input(&ctx, &input, false).await;
+        assert_eq!(requests.load(Ordering::SeqCst), 0, "stored-only run must never contact the provider");
+        assert!(result.storage_error.is_some(), "unreadable stored database must be reported as storage_error");
+
+        server.abort();
+    }
+
+    /// Counts the requests it answers with a one-channel playlist.
+    async fn counting_playlist_server() -> (std::net::SocketAddr, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::Ordering;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&requests);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else { return };
+                let counter = Arc::clone(&counter);
+                tokio::spawn(async move {
+                    let mut buf = [0_u8; 2048];
+                    let _ = socket.read(&mut buf).await;
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    let body = "#EXTM3U\n#EXTINF:-1,Channel\nhttp://stream.test/1.ts\n";
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: audio/x-mpegurl\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        (addr, requests)
+    }
+
+    #[tokio::test]
+    async fn an_unassigned_alias_with_a_literal_url_uses_the_default_route_not_the_input_route() {
+        use std::{collections::HashMap, sync::atomic::Ordering};
+        use tuliprox_core::model::{
+            Config, ConfigInputAlias, ConfigProvider, HttpClients, NamedProxyConfig, ProxyAssignments, ProxyClientSet,
+            ProxyConfig, ProxyManager, ProxySelection, ProxySnapshot, SourcesConfig,
+        };
+
+        let (origin, origin_requests) = counting_playlist_server().await;
+        let (proxy, proxy_requests) = counting_playlist_server().await;
+        let temp = tempfile::tempdir().unwrap();
+        let app_config = test_app_config(temp.path());
+
+        let provider = Arc::new(ConfigProvider::from(&shared::model::ConfigProviderDto {
+            name: Arc::from("tivione"),
+            urls: vec![Arc::from("http://provider.invalid")],
+            provider_url_selection_policy: shared::model::ProviderUrlSelectionPolicy::default(),
+            dns: None,
+        }));
+        // The root account is disabled; the alias has a literal url and no assignment of its own.
+        let input = ConfigInput {
+            id: 1,
+            name: Arc::from("input_a"),
+            input_type: InputType::M3u,
+            url: "provider://tivione/playlist.m3u".to_string(),
+            enabled: true,
+            account_disabled: true,
+            provider_configs: Some(vec![Arc::clone(&provider)]),
+            aliases: Some(vec![ConfigInputAlias {
+                id: 2,
+                name: Arc::from("alias_a"),
+                url: format!("http://{origin}/playlist.m3u"),
+                username: None,
+                password: None,
+                priority: 0,
+                max_connections: 1,
+                exp_date: None,
+                enabled: true,
+                stalker: None,
+            }]),
+            ..ConfigInput::default()
+        };
+        let named = NamedProxyConfig {
+            name: Arc::from("via_proxy"),
+            direct: false,
+            proxy: Some(ProxyConfig { url: format!("http://{proxy}"), username: None, password: None }),
+            providers: vec![Arc::from("tivione")],
+            inputs: Vec::new(),
+            aliases: Vec::new(),
+        };
+        let sources = SourcesConfig {
+            inputs: vec![Arc::new(input.clone())],
+            provider: vec![provider],
+            ..SourcesConfig::default()
+        };
+        let assignments =
+            ProxyAssignments::from_config(&Config { proxies: vec![named], ..Config::default() }, &sources, true)
+                .unwrap();
+        let routed_set = {
+            let client = reqwest::Client::builder()
+                .proxy(reqwest::Proxy::all(format!("http://{proxy}")).unwrap())
+                .build()
+                .unwrap();
+            ProxyClientSet {
+                default: client.clone(),
+                no_redirect: client.clone(),
+                public_no_redirect: client.clone(),
+                resource_public_no_redirect: client,
+            }
+        };
+        let direct = || ProxyClientSet::direct().unwrap();
+        let mut sets = HashMap::new();
+        sets.insert(ProxySelection::Default, Arc::new(direct()));
+        sets.insert(ProxySelection::Direct, Arc::new(direct()));
+        sets.insert(ProxySelection::Named(Arc::from("via_proxy")), Arc::new(routed_set));
+        let manager = Arc::new(ProxyManager::new(ProxySnapshot::new(assignments, sets)));
+        let default_client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let http_clients = Arc::new(HttpClients::new(
+            default_client.clone(),
+            default_client.clone(),
+            default_client.clone(),
+            default_client.clone(),
+            default_client.clone(),
+            manager,
+        ));
+
+        let result = playlist_download_from_input(
+            &default_client,
+            Some(&http_clients),
+            &app_config,
+            &shared::model::NoopSink,
+            &NoPlugins,
+            PlaylistUpdateExecutionRef {
+                run_id: &shared::model::PlaylistUpdateRunId::from("test"),
+                execution_order: 1.into(),
+            },
+            &input,
+            StalkerRefreshMode::Complete,
+            InputAcquisition::Provider(InputRefreshPolicy::NORMAL),
+        )
+        .await;
+
+        assert!(result.download_err.is_empty(), "download failed: {:?}", result.download_err);
+        assert_eq!(proxy_requests.load(Ordering::SeqCst), 0, "the alias must not use the input's proxy");
+        assert_eq!(origin_requests.load(Ordering::SeqCst), 1);
     }
 }

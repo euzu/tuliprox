@@ -7,7 +7,7 @@ use shared::{
     model::{
         permission::{Permission, PermissionSet},
         Claims, ClusterFlags, NetworkAccessDto, PlayerFeaturesDto, PlayerRecordingLevel, ProxyType,
-        ProxyUserCredentialsDto, ProxyUserStatus, RoleSet, TargetUserDto, UserId, XtreamCluster,
+        ProxyUserCredentialsDto, ProxyUserStatus, RoleSet, SignInDenyReason, TargetUserDto, UserId, XtreamCluster,
         CURRENT_PERMISSION_SCHEMA_VERSION,
     },
 };
@@ -23,6 +23,22 @@ pub enum ProxyUserPermissionDenyReason {
     Inactive,
     UnresolvedPlan,
     InvalidFilter,
+}
+
+impl From<&ProxyUserPermissionDenyReason> for SignInDenyReason {
+    fn from(reason: &ProxyUserPermissionDenyReason) -> Self {
+        match reason {
+            ProxyUserPermissionDenyReason::Expired | ProxyUserPermissionDenyReason::ExpiredStatus => {
+                Self::AccountExpired
+            }
+            ProxyUserPermissionDenyReason::Disabled => Self::AccountDisabled,
+            ProxyUserPermissionDenyReason::Banned => Self::AccountBanned,
+            ProxyUserPermissionDenyReason::Inactive => Self::AccountInactive,
+            ProxyUserPermissionDenyReason::UnresolvedPlan | ProxyUserPermissionDenyReason::InvalidFilter => {
+                Self::AccountUnavailable
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -108,7 +124,7 @@ pub struct PlayerFeatures {
     pub event_stream: bool,
     /// Player-audience plugin functions the plan allows.
     pub plugin_rpc: bool,
-    pub vesper_sync: bool,
+    pub sync: bool,
     pub api_enabled: Option<bool>,
     /// Whether the user may create private recordings and private rules.
     pub private_recordings: bool,
@@ -128,7 +144,7 @@ impl Default for PlayerFeatures {
             watch_progress: false,
             event_stream: false,
             plugin_rpc: false,
-            vesper_sync: false,
+            sync: false,
             api_enabled: None,
             private_recordings: true,
         }
@@ -327,7 +343,7 @@ fn resolve_player_features(
     let watch_progress = pick!(watch_progress).unwrap_or(default.watch_progress);
     let event_stream = pick!(event_stream).unwrap_or(default.event_stream);
     let plugin_rpc = pick!(plugin_rpc).unwrap_or(default.plugin_rpc);
-    let vesper_sync = pick!(vesper_sync).unwrap_or(default.vesper_sync);
+    let sync = pick!(sync).unwrap_or(default.sync);
     let api_enabled = pick!(api_enabled);
     let private_recordings = pick!(private_recordings).unwrap_or(default.private_recordings);
 
@@ -343,7 +359,7 @@ fn resolve_player_features(
         watch_progress,
         event_stream,
         plugin_rpc,
-        vesper_sync,
+        sync,
         api_enabled,
         private_recordings,
     }
@@ -565,6 +581,22 @@ mod tests {
     use shared::model::UserPlanDto;
 
     #[test]
+    fn every_deny_reason_maps_to_a_sign_in_reason() {
+        use super::ProxyUserPermissionDenyReason as Deny;
+        for (deny, expected) in [
+            (Deny::Expired, SignInDenyReason::AccountExpired),
+            (Deny::ExpiredStatus, SignInDenyReason::AccountExpired),
+            (Deny::Disabled, SignInDenyReason::AccountDisabled),
+            (Deny::Banned, SignInDenyReason::AccountBanned),
+            (Deny::Inactive, SignInDenyReason::AccountInactive),
+            (Deny::UnresolvedPlan, SignInDenyReason::AccountUnavailable),
+            (Deny::InvalidFilter, SignInDenyReason::AccountUnavailable),
+        ] {
+            assert_eq!(SignInDenyReason::from(&deny), expected, "{deny:?}");
+        }
+    }
+
+    #[test]
     fn user_filter_recompiles_with_changed_templates_and_preserves_raw_dto() {
         use shared::model::{PatternTemplate, PlaylistItem, PlaylistItemHeader, TemplateValue};
         let raw = r#"Group = "!groups!""#;
@@ -647,7 +679,7 @@ mod tests {
                 watch_progress: Some(false),
                 event_stream: Some(false),
                 plugin_rpc: Some(false),
-                vesper_sync: Some(false),
+                sync: Some(false),
                 api_enabled: None,
                 private_recordings: Some(true),
             }),
@@ -672,7 +704,7 @@ mod tests {
                 watch_progress: Some(true),
                 event_stream: Some(true),
                 plugin_rpc: Some(true),
-                vesper_sync: Some(true),
+                sync: Some(true),
                 api_enabled: None,
                 private_recordings: Some(true),
             }),
@@ -694,7 +726,7 @@ mod tests {
                 watch_progress: true,
                 event_stream: true,
                 plugin_rpc: true,
-                vesper_sync: true,
+                sync: true,
                 api_enabled: None,
                 private_recordings: true,
             }
@@ -717,7 +749,7 @@ mod tests {
                 watch_progress: Some(true),
                 event_stream: Some(true),
                 plugin_rpc: Some(true),
-                vesper_sync: Some(true),
+                sync: Some(true),
                 api_enabled: None,
                 private_recordings: Some(true),
             }),
@@ -749,7 +781,7 @@ mod tests {
                 watch_progress: true,
                 event_stream: true,
                 plugin_rpc: true,
-                vesper_sync: true,
+                sync: true,
                 api_enabled: None,
                 private_recordings: true,
             }
@@ -785,7 +817,7 @@ mod tests {
                 watch_progress: false,
                 event_stream: false,
                 plugin_rpc: false,
-                vesper_sync: false,
+                sync: false,
                 api_enabled: None,
                 private_recordings: true,
             }
@@ -824,7 +856,7 @@ mod tests {
                 max_recording_rules: Some(25),
                 watch_progress: Some(true),
                 event_stream: Some(true),
-                vesper_sync: Some(true),
+                sync: Some(true),
                 ..Default::default()
             }),
             ..Default::default()
@@ -845,22 +877,22 @@ mod tests {
         assert_eq!(user.player_features.max_recording_rules, 25);
         assert!(!user.player_features.watch_progress);
         assert!(user.player_features.event_stream);
-        assert!(user.player_features.vesper_sync);
+        assert!(user.player_features.sync);
 
-        // User overrides only vesper_sync
-        let user_vesper_dto = ProxyUserCredentialsDto {
-            username: "u_override_vesper".to_string(),
+        // User overrides only sync
+        let user_sync_dto = ProxyUserCredentialsDto {
+            username: "u_override_sync".to_string(),
             password: "p".to_string(),
             plan: Some("plan_test".to_string()),
-            player_features: Some(PlayerFeaturesDto { vesper_sync: Some(false), ..Default::default() }),
+            player_features: Some(PlayerFeaturesDto { sync: Some(false), ..Default::default() }),
             ..Default::default()
         };
-        let mut user_vesper = ProxyUserCredentials::from(&user_vesper_dto);
-        user_vesper.resolve_plan(&plans);
-        assert_eq!(user_vesper.player_features.max_recording_rules, 25);
-        assert!(user_vesper.player_features.watch_progress);
-        assert!(user_vesper.player_features.event_stream);
-        assert!(!user_vesper.player_features.vesper_sync);
+        let mut user_sync = ProxyUserCredentials::from(&user_sync_dto);
+        user_sync.resolve_plan(&plans);
+        assert_eq!(user_sync.player_features.max_recording_rules, 25);
+        assert!(user_sync.player_features.watch_progress);
+        assert!(user_sync.player_features.event_stream);
+        assert!(!user_sync.player_features.sync);
 
         // User overrides only max_recording_rules with no plan
         let user_dto2 = ProxyUserCredentialsDto {
@@ -874,7 +906,7 @@ mod tests {
         assert_eq!(user2.player_features.max_recording_rules, 5);
         assert!(!user2.player_features.watch_progress);
         assert!(!user2.player_features.event_stream);
-        assert!(!user2.player_features.vesper_sync);
+        assert!(!user2.player_features.sync);
     }
 
     #[test]

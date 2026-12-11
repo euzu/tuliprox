@@ -47,7 +47,12 @@ fn media_server_catalog_client_for_input(
             .provider("media-server")
             .detail(not_media_server_detail));
     }
-    let http_client = MediaServerHttpClient::new(app_state.http_clients.default.load().as_ref().clone());
+    let route = app_state.route_for_account(input, None).map_err(|err| {
+        MediaServerError::new(MediaServerErrorKind::MediaServerStreamOpenFailed)
+            .provider("media-server")
+            .detail(err.to_string())
+    })?;
+    let http_client = MediaServerHttpClient::new(route.clients.default.clone());
     input.media_server_catalog_client(http_client)
 }
 
@@ -78,12 +83,26 @@ fn ensure_plugin_media_provider(
 
 /// Opens the upstream target a media provider plugin resolved. The plugin's
 /// headers were screened by the host; only safe response headers are kept.
+#[cfg(test)]
 async fn open_plugin_target(
     app_state: &AppState,
     target: &PluginStreamTarget,
     range: Option<&str>,
 ) -> Result<(StatusCode, HeaderMap, BoxedProviderStream), MediaServerError> {
-    let client = app_state.http_clients.default.load();
+    let route = app_state
+        .proxy_snapshot()
+        .route(crate::model::ProxySelection::Default)
+        .map_err(|err| plugin_media_error(MediaServerErrorKind::MediaServerStreamOpenFailed, err.to_string()))?;
+    open_plugin_target_for_selection(app_state, target, range, &route).await
+}
+
+async fn open_plugin_target_for_selection(
+    _app_state: &AppState,
+    target: &PluginStreamTarget,
+    range: Option<&str>,
+    route: &crate::model::ProxyRoute,
+) -> Result<(StatusCode, HeaderMap, BoxedProviderStream), MediaServerError> {
+    let client = &route.clients.default;
     let mut request = client.get(&target.url);
     if let Some(range) = range {
         request = request.header(header::RANGE, range);
@@ -144,7 +163,10 @@ async fn open_plugin_stream_for_input(
         .resolve_stream(plugin_id, &ctx, &request)
         .await
         .map_err(|err| plugin_resolve_error("stream", &err))?;
-    let (status, headers, body) = open_plugin_target(app_state, &target, range).await?;
+    let route = app_state
+        .route_for_account(input, None)
+        .map_err(|err| plugin_media_error(MediaServerErrorKind::MediaServerStreamOpenFailed, err.to_string()))?;
+    let (status, headers, body) = open_plugin_target_for_selection(app_state, &target, range, &route).await?;
     Ok((body, Some((header_pairs(&headers), status, None, None))))
 }
 
@@ -174,7 +196,10 @@ async fn open_plugin_image_resource(
         .resolve_image(plugin_id, &ctx, &request)
         .await
         .map_err(|err| plugin_resolve_error("image", &err))?;
-    let (status, headers, body) = open_plugin_target(app_state, &target, None).await?;
+    let route = app_state
+        .route_for_account(&input, None)
+        .map_err(|err| plugin_media_error(MediaServerErrorKind::MediaServerStreamOpenFailed, err.to_string()))?;
+    let (status, headers, body) = open_plugin_target_for_selection(app_state, &target, None, &route).await?;
     build_image_response(status, &headers, body, "plugin")
 }
 

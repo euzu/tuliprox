@@ -26,26 +26,37 @@ update through `host-v1-2` when a lifecycle window opens or closes (see
   For Jolpica-F1 (`f1-jolpica`, `https://api.jolpi.ca/ergast/f1`, Ergast-compatible, no API key), it fetches the season
   calendar (`<season>/races.json`) once per needed season when a window day is stale and requests qualifying, sprint,
   race results or driver-standings rosters only for races overlapping stale window days.
-  Team stats and records run for ESPN leagues only and are not available for OpenLigaDB or Jolpica-F1 leagues. When the set of
+  For TheSportsDB (`super-league`, `rfl-championship`, `https://www.thesportsdb.com/api/v1/json`), it fetches
+  `eventsday.php` once per stale window day, completes capped days (3 or more events) and forward team schedules
+  (`team_schedule_days_ahead`, up to 8 rounds per run) via `eventsround.php`, and for configured team channels fetches
+  `search_all_teams.php` once per league merged with cached event teams (the default free key `123` caps
+  `eventsday.php` at 3 events and lists at 10; a premium `thesportsdb_api_key` avoids the caps).
+  Team stats and records run for ESPN leagues only and are not available for OpenLigaDB, Jolpica-F1 or TheSportsDB leagues. When the set of
   events whose create window opened or whose delete time passed — or a configured team's game window — changed since
   the last run, the task asks the host for a playlist update. `busy` and `rate-limited` are normal answers and never
   fail the run.
 - **Provider backoff**: an HTTP 429 or 403 from a provider is not retried. A 429 on any provider, 403 answers from
-  three different leagues in a row on ESPN, or a single 403 on OpenLigaDB or Jolpica-F1 starts one wait for every
-  request to that provider (on ESPN the limit is per IP, where a single league that answers 403 is only a failed day;
-  OpenLigaDB and Jolpica-F1 each share one host without per-league access rules). The wait is the `Retry-After` value,
-  kept between 60 s and 6 h, or without that header 300 s, doubled for each repeat up to 6 h. ESPN stores its wait in KV
-  key `espn:backoff`, OpenLigaDB in `openligadb:backoff` and Jolpica-F1 in `jolpica:backoff`, so the wait outlasts the
-  run and a restart, and a wait of one provider never stops another. While a provider's wait runs, the task fetches
-  nothing from it, keeps the cached days and reports `espn backoff until <time>`, `openligadb backoff until <time>` or
-  `jolpica backoff until <time>`; a successful answer resets the doubling.
-  Timeouts and 5xx answers are still tried up to three times.
+  three different leagues in a row on ESPN, or a single 403 on OpenLigaDB, Jolpica-F1 or TheSportsDB starts one wait
+  for every request to that provider (on ESPN the limit is per IP, where a single league that answers 403 is only a
+  failed day; OpenLigaDB, Jolpica-F1 and TheSportsDB each share one host without per-league access rules). The wait is
+  the `Retry-After` value, kept between 60 s and 6 h, or without that header 300 s, doubled for each repeat up to 6 h.
+  ESPN stores its wait in KV key `espn:backoff`, OpenLigaDB in `openligadb:backoff`, Jolpica-F1 in `jolpica:backoff`
+  and TheSportsDB in `thesportsdb:backoff`, so the wait outlasts the run and a restart, and a wait of one provider
+  never stops another. While a provider's wait runs, the task fetches nothing from it, keeps the cached days and
+  reports `espn backoff until <time>`, `openligadb backoff until <time>`, `jolpica backoff until <time>` or
+  `thesportsdb backoff until <time>`; a successful answer resets the doubling. Timeouts and 5xx answers are still
+  tried up to three times.
 - **`playlist.loaded` hook** (`source-hooks-v1-1`): for the inputs named in `sources`, snapshots the live channels of
   the configured groups, matches them against the cached events, and stores the inventory and the match results in
   KV. The host calls the hook once per batch of `plugins.batch_size` channels; the plugin merges the batches of one
   load into one inventory (at most 20,000 streams) and removes the streams the load no longer contains when its
   last batch is done. Inventory scanning is bounded to 1 s of whole host-clock seconds (up to one second more) and
-  matching to 4,000 streams and 3 s from hook entry, leaving the rest of the 5 s hook deadline for KV writes. It never changes the playlist.
+  matching to 4,000 streams and 3 s from hook entry, leaving the rest of the 5 s hook deadline for KV writes.
+  It never changes the playlist, so it runs in the background (`resources.playlist_loaded: background`): the
+  playlist update does not wait for it, and the managed channels of an update use the match results of the
+  previous load. When a completed pass changes which stream feeds which event, and `auto_update` is on, the plugin
+  queues one more playlist update that builds from the stored playlists (`stored_inputs`), so no provider is asked
+  again, whatever the input's `cache_duration`. That update finds the same matches and queues nothing more.
 - **`playlist.managed-channels` hook** (`managed-channel-hooks-v1-1`): plans the channels with the lifecycle rules at
   the host clock, assigns numbers, renders names, groups and logos through the templates, renders the event programme
   and the pregame/postgame filler, and returns the channels and programmes. The plan is stored per binding, which is
@@ -61,10 +72,11 @@ update through `host-v1-2` when a lifecycle window opens or closes (see
   invalid with ``it needs tuliprox 3.3.214 or newer, this is <version>``.
 - The host contract `managed-channel-hooks-v1-1`, the host import `host-v1-2` and plugin SDK 1.1.0.
 - Outbound HTTPS to the ESPN site API (`https://site.api.espn.com/apis/site/v2/sports`, or `espn_base_url`), the
-  OpenLigaDB REST API (`https://api.openligadb.de`, or `openligadb_base_url`, no API key) and the Jolpica-F1 API
-  (`https://api.jolpi.ca/ergast/f1`, or `jolpica_base_url`, no API key), configurable for a proxy or a test server.
+  OpenLigaDB REST API (`https://api.openligadb.de`, or `openligadb_base_url`, no API key), the Jolpica-F1 API
+  (`https://api.jolpi.ca/ergast/f1`, or `jolpica_base_url`, no API key) and the TheSportsDB API
+  (`https://www.thesportsdb.com/api/v1/json`, or `thesportsdb_base_url`), configurable for a proxy or a test server.
 - Only live streams are managed: live, live-unknown, HLS and DASH in the live cluster.
-- Capabilities: `network` (ESPN, OpenLigaDB and Jolpica-F1), `storage` (KV state), `playlist_write` (managed channels and the
+- Capabilities: `network` (ESPN, OpenLigaDB, Jolpica-F1 and TheSportsDB), `storage` (KV state), `playlist_write` (managed channels and the
   update request) and `image_cache` (logos served from this server's resource cache).
 
 ## Install
@@ -90,7 +102,13 @@ The build needs the `wasm32-wasip2` target (`rustup target add wasm32-wasip2`).
 
 ## Setup
 
-### 1. Bind the plugin in `source.yml`
+### 1. Bind the plugin to an input or target
+
+Without a binding matchday still matches events, but its channels reach no playlist, and the follow-up update
+after a background run is rejected. In the web UI open **Sources**, edit the input or target and add matchday under
+**Managed channels**. The editor offers matchday only after the plugin is approved and enabled (see
+[First run](#5-first-run)), so do that first when you bind it in the web UI. In `source.yml` the same setting is the
+`managed_channels` key.
 
 A managed-channel binding is a list entry on the target (or on the input). A target binding with
 `stage: after_filter` adds the channels after the target's processing filter, so they bypass it; only this target
@@ -252,12 +270,14 @@ configuration never aborts the instance.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `leagues` | `[]` | League codes to track (`nfl`, `nba`, `eng.1`, `ger.3`, `ger.w.1`, `f1-jolpica`) from the built-in table, or dotted ESPN soccer slugs. Empty tracks nothing. At most 40. |
+| `leagues` | `[]` | League codes to track (`nfl`, `nba`, `eng.1`, `ger.3`, `ger.w.1`, `f1-jolpica`, `super-league`, `rfl-championship`) from the built-in table, or dotted ESPN soccer slugs. Empty tracks nothing. At most 40. |
 | `days_ahead` | `3` | Days of schedules after today, 1 to 14. |
-| `timezone` | `UTC` | IANA timezone name. It decides which calendar day an event belongs to. |
+| `timezone` | `UTC` | IANA timezone name (`Europe/Berlin`) or a whole-hour offset (`UTC+1`, `GMT-5`, `+02:00`). It decides which calendar day an event belongs to. Offsets have no daylight saving time; prefer the IANA name. |
 | `espn_base_url` | `https://site.api.espn.com/apis/site/v2/sports` | ESPN site API base URL, for a proxy or a test server. |
 | `openligadb_base_url` | `https://api.openligadb.de` | OpenLigaDB REST API base URL, for a proxy or a test server. |
 | `jolpica_base_url` | `https://api.jolpi.ca/ergast/f1` | Jolpica-F1 Ergast-compatible API base URL, for a proxy or a test server. |
+| `thesportsdb_base_url` | `https://www.thesportsdb.com/api/v1/json` | TheSportsDB JSON API base URL (without the API key segment), for a proxy or a test server. |
+| `thesportsdb_api_key` | `123` (when blank) | TheSportsDB API key (write-only credential, redacted from logs). Blank uses the free key `123` (caps `eventsday.php` at 3 events and lists at 10); a premium key avoids the caps. |
 | `sources` | `[]` | Inputs to scan, see below. |
 | `teams` | `[]` | Team channels, see below. At most 200. |
 | `team_schedule_days_ahead` | `30` | Days of team schedules to fetch, 1 to 365. |
@@ -299,7 +319,7 @@ configuration never aborts the instance.
 | `duplicate_mode` | `consolidate` | `consolidate` merges every stream of an event into one channel, `separate` gives each stream its own, `ignore` keeps the first. |
 | `keywords` | `[]` | Exception keywords that override the consolidation mode per stream. A row has `label` (required), `terms`, `stream_pattern`, `group_pattern`, `group_names`, `stream_keys`, `behavior`, `sort_order`, `enabled`. |
 | `race_feed_keywords` | `{}` | League code to its own keyword rows, added before the global ones. |
-| `feed_separation` | `{enabled: false, sports: [], label_style: team_name, unlabeled: separate}` | Put home and away feeds of one event on their own channels. |
+| `feed_separation` | `{enabled: false, sports: [], label_style: team_name, unlabeled: separate}` | Put home and away feeds of one event on their own channels. The channel name gets `(<label>)` appended per `label_style` unless the template already uses a feed variable. |
 | `ordering` | `{rules: [], pin_top_stream_while_live: true}` | Which stream of a channel plays first. |
 | `untagged_keyword_label` | `null` | The `{exception_keyword}` value of a channel no keyword matched. |
 | `timezone` | `""` | Empty follows the plugin `timezone`. |
@@ -338,6 +358,58 @@ configuration never aborts the instance.
 | `filler.pregame_minutes` | `0` | How much of the create-to-kickoff window to fill; 0 fills all of it. |
 | `filler.postgame_minutes` | `0` | How much of the end-to-delete window to fill; 0 fills all of it. |
 
+#### Custom template example
+
+A template row is a settings object with a `name` and the fields to change; every other field
+defaults to empty, except `game_duration_mode` (defaults to `sport`) and
+`xmltv_video.quality` (defaults to `HDTV`). A row whose `name` matches a built-in starter replaces that starter. The
+built-in starters are `Default Team (Starter)`, `Soccer Team (Starter)`, `College Team (Starter)`,
+`Default Event (Starter)`, `College Event (Starter)`, `Soccer Club Event (Starter)`,
+`Combat Event (Starter)`, `International Event (Starter)`, `Tennis Event (Starter)` and
+`Racing Event (Starter)`. They are compiled into the plugin; copy a starter's fields from
+[`plugins/integrations/matchday/data/templates/defaults.json`](https://github.com/euzu/tuliprox/blob/develop/plugins/integrations/matchday/data/templates/defaults.json)
+in the tuliprox repository and change the formats you care about:
+
+```yaml
+templates:
+  # Relative art paths are prefixed with this base; absolute URLs stay unchanged.
+  art_base_url: "https://art.example.com"
+  items:
+    - name: "My Event"
+      template_type: event
+      event_channel_name: "{league}: {team1} {at_vs} {team2}"
+      title_format: "{gracenote_category}"
+      subtitle_template: "{team1} {at_vs} {team2}"
+      program_art_url: "{league_id}/{away_team|pascal}/{home_team|pascal}/cover.png?style=6&logo=true&fallback=true"
+      pregame_enabled: true
+      postgame_enabled: true
+      pregame_fallback:
+        title: "Coming up: {gracenote_category} at {game_time}"
+        subtitle: "{team1} {at_vs} {team2}"
+        description: "{game_preview}"
+      postgame_fallback:
+        title: "{gracenote_category}: Final"
+        subtitle: "{team1} {at_vs} {team2}"
+        description: "{event_result_text}"
+  assignments:
+    - template: "My Event"
+      leagues: ["nba"]
+```
+
+Formats use `{variable}` placeholders and `{variable|filter}` with the filters `urlencode`, `url`,
+`lower`, `upper`, `title`, `pascal` and `slug`. The variables a format can use depend on the
+template kind. Event templates commonly use `{team1}` and `{team2}` (the two teams in
+`templates.matchup_order`), `{at_vs}` (the perspective-free connector), `{home_team}` and
+`{away_team}` with their `{home_team_short}`, `{away_team_abbrev}`, `{home_team_logo}` and
+`{away_team_logo}` forms, `{league}`, `{league_id}`, `{sport}`, `{venue}`, `{game_date}`,
+`{game_time}`, `{today_tonight}`, `{game_preview}` and `{event_result_text}`. Team templates
+instead speak from the team's point of view: `{team_name}`, `{team_abbrev}`, `{opponent}`,
+`{opponent_abbrev}`, `{is_home}`, `{is_away}`, `{vs_at}` and `{home_away_text}`. With
+`feed_separation` enabled, an event template renders once per feed and can name the feed with
+`{feed_team}`, `{feed_team_short}`, `{feed_team_abbrev}`, `{feed_home_away}` (Home or Away),
+`{broadcast_feed}` (`Home Team Feed` / `Away Team Feed`) and `{is_home_feed}` / `{is_away_feed}`.
+An unknown variable stays literal as `{name}`, so a typo is visible; a known variable without data renders empty.
+
 ### `teams[]`
 
 | Field | Default | Meaning |
@@ -349,20 +421,29 @@ configuration never aborts the instance.
 | `lifecycle` | `persistent` | `persistent`, `in_season` or `game_days`. |
 | `template` | starter for the sport | The team template name. |
 
-### Providers, OpenLigaDB and Jolpica-F1 leagues
+### Providers, OpenLigaDB, Jolpica-F1 and TheSportsDB leagues
 
 Each row in `data/leagues.json` names its provider; ESPN (`espn`) stays the default, and unknown dotted codes route
-to ESPN soccer. OpenLigaDB (`openligadb`, `https://api.openligadb.de`, no API key) serves two built-in leagues, and
+to ESPN soccer. OpenLigaDB (`openligadb`, `https://api.openligadb.de`, no API key) serves two built-in leagues,
 Jolpica-F1 (`jolpica`, `https://api.jolpi.ca/ergast/f1`, Ergast-compatible, no API key) serves Formula 1 with full
-session calendars, qualifying grids, sprint/race classifications and pre-race driver rosters:
+session calendars, qualifying grids, sprint/race classifications and pre-race driver rosters, and TheSportsDB
+(`thesportsdb`, `https://www.thesportsdb.com/api/v1/json`) serves Rugby League Super League and the RFL Championship:
 
 | League code | League | Provider / ID |
 | --- | --- | --- |
 | `ger.3` | 3. Liga | `openligadb` (`bl3`) |
 | `ger.w.1` | Frauen-Bundesliga | `openligadb` (`ffb1`) |
 | `f1-jolpica` | Formula 1 (Jolpica) | `jolpica` (`f1`) |
+| `super-league` | Super League | `thesportsdb` (`4415`, `English Rugby League Super League`) |
+| `rfl-championship` | RFL Championship | `thesportsdb` (`4589`, `English RFL Championship`) |
 
-Team stats and records are not available for OpenLigaDB or Jolpica-F1 leagues (the stats step runs for ESPN leagues only).
+The default free TheSportsDB API key (`123`) caps `eventsday.php` at 3 events and lists at 10; Matchday completes
+capped days and forward team schedules via `eventsround.php`, merges `search_all_teams.php` with the home and away
+teams of cached events (deduplicated by team id), and configuring a premium `thesportsdb_api_key` avoids the caps.
+Forward rounds start from a round seen in the window or in the stored team schedule, so a team schedule first set up in
+a break week (no game in the window) fills once the next game enters the window. Team
+stats and records are not available for OpenLigaDB, Jolpica-F1 or TheSportsDB leagues (the stats step runs for ESPN
+leagues only).
 OpenLigaDB is community-maintained, and a league shortcut can change between seasons (the Frauen-Bundesliga was `fbl1`
 in 2025 and is `ffb1` in 2026), so the row is updated when OpenLigaDB renames it.
 
@@ -373,9 +454,9 @@ in 2025 and is `ffb1` in 2026), so the row is updated when OpenLigaDB renames it
   start, delete time and members), **Events** (the cached events for a league and date range, with the days that
   are not cached yet) and **Aliases & corrections** (team aliases and per-stream corrections). The page follows the
   host locale; `ui/locales` holds `ar`, `de`, `en`, `es`, `fr`, `ru` and `tr`.
-- **Source-editor tile**: a **Matchday** tile in the source editor opens the plugin page. Channel bindings are edited on
-  the target or input itself, in its **Managed channels** section. The settings form in the Plugin Manager is built
-  from `config-schema.json`, and every `title` and `description` there is a locale key.
+- Channel bindings are edited on the target or input itself, in its **Managed channels** section. The settings
+  form in the Plugin Manager is built from `config-schema.json`, and every `title` and `description` there is a
+  locale key.
 
 ## RPC and MCP tools
 
@@ -595,7 +676,7 @@ its task or its network calls.
 ### A provider is unreachable
 
 The task keeps the cached schedules until their TTL and the reconcile hook keeps serving the previous plan. Point
-`espn_base_url`, `openligadb_base_url` or `jolpica_base_url` at a proxy or a test server, and check that the plugin has
+`espn_base_url`, `openligadb_base_url`, `jolpica_base_url` or `thesportsdb_base_url` at a proxy or a test server, and check that the plugin has
 the `network` capability and that the host's outbound HTTP limits are not exhausted by other plugins.
 
 ## License and credits
@@ -615,7 +696,7 @@ comes from Teamarr's league seed and the default templates from its template see
 ## Not yet supported
 
 - **EPG-title matching**: matching a stream through the programme titles of a real guide instead of its name.
-- **Further providers**: ESPN, OpenLigaDB and Jolpica-F1 are implemented. Other Teamarr providers (TheSportsDB, MLB Stats API,
+- **Further providers**: ESPN, OpenLigaDB, Jolpica-F1 and TheSportsDB are implemented. Other Teamarr providers (MLB Stats API,
   HockeyTech, NASCAR, Squiggle, Bell Media) and their extra sports are follow-ups.
 - **DVR recordings**: Matchday does not schedule recordings of the events it knows.
 - **Teamarr configuration import**: settings are not migrated from a Teamarr installation.

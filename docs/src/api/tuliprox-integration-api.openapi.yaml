@@ -24,7 +24,7 @@ info:
     2. **Player API (`/api/v1/me/*`)**: User capability discovery, stream inspection, stream
        termination, failover group source member discovery, manual source switching, split of shared
        streams into dedicated connections, joinable shared streams (including compatible streams of
-       other targets), personal watch progress, Vesper sync blob storage, the JSON event WebSocket, and filtered live
+       other targets), personal watch progress, sync blob storage, the JSON event WebSocket, and filtered live
        channel/EPG queries. All `/api/v1/me/*` routes require the effective Player API switches
        (`web_ui.player_api_enabled`, unset follows `user_ui_enabled`; `player_features.api_enabled`, unset
        follows `ui_enabled`); otherwise the server returns `403 Forbidden`.
@@ -173,6 +173,10 @@ paths:
           `player_features.api_enabled` must be true (Player API access). If neither Web UI nor Player API access
           is permitted, or if the client IP is denied by configured `network_access` rules, the server returns `403 Forbidden`. Global switches (`user_ui_enabled` and `player_api_enabled`)
           are checked per route, not at sign-in.
+        - If the credentials are correct but the account state forbids access, returns `403 Forbidden` with an
+          `ErrorResponse` whose `error` names the reason: `account_expired`, `account_disabled`, `account_banned`,
+          `account_inactive` (status `Pending`) or `account_unavailable` (unresolved plan or invalid filter). Status
+          and `exp_date` are checked only with `user_access_control: true`; a broken plan or filter always refuses.
         - If credentials are invalid or unknown, returns `401 Unauthorized`.
         - If sign-in attempts exceed the rate limit, returns `429 Too Many Requests` with a `Retry-After` header.
         - The token subject is `api:<username>`. Effective permissions are evaluated dynamically from the live
@@ -214,7 +218,8 @@ paths:
         Refreshes an active JWT Bearer token. The caller sends their current token in the `Authorization: Bearer <token>`
         header. Revoked tokens are rejected with `401 Unauthorized`. If neither `ui_enabled` nor effective
         `player_features.api_enabled` is true since issuance, or if the client IP is denied by configured
-        `network_access` rules, returns `403 Forbidden`.
+        `network_access` rules, returns `403 Forbidden`. An account state that forbids access returns `403 Forbidden`
+        with the same `error` reasons as `/auth/token`.
       security:
         - bearerAuth: []
       responses:
@@ -262,8 +267,8 @@ paths:
                 max_free_shared_joins: 1
                 watch_progress: true
                 event_stream: true
-                vesper_sync: true
-                vesper_sync_path: /api/v1/me/vesper-sync
+                sync: true
+                sync_path: /api/v1/me/sync
                 stream_split: true
                 effective_permissions:
                   - recording.read
@@ -1143,7 +1148,7 @@ paths:
         '403':
           $ref: '#/components/responses/ForbiddenError'
 
-  /api/v1/me/vesper-sync/{id}:
+  /api/v1/me/sync/{id}:
     parameters:
       - name: id
         in: path
@@ -1158,19 +1163,19 @@ paths:
     get:
       tags:
         - Player API
-      operationId: getMeVesperSync
-      summary: Read the current encrypted Vesper sync blob
+      operationId: getMeSync
+      summary: Read the current encrypted sync blob
       description: |
         Returns the current encrypted sync blob for `id`, or `304 Not Modified` when `If-None-Match` matches the
         stored version. Records the caller device (unless the sync is revoked) and refreshes access retention at most daily.
         Shared across tuliprox accounts that know `id`.
 
         **Requirements**:
-        - Requires `player_features.vesper_sync: true`. If disabled, returns `403 Forbidden` (`feature_disabled`).
-        - Subject to the per-user rate limit of 1200 requests per hour across all Vesper sync routes.
+        - Requires `player_features.sync: true`. If disabled, returns `403 Forbidden` (`feature_disabled`).
+        - Subject to the per-user rate limit of 1200 requests per hour across all sync routes.
       security:
         - bearerAuth: []
-      x-required-feature: vesper_sync
+      x-required-feature: sync
       parameters:
         - name: X-Sync-Device
           in: header
@@ -1196,10 +1201,10 @@ paths:
           schema:
             type: string
           example: '"1"'
-        - name: X-VesperTV-App
+        - name: X-Player-App
           in: header
           required: false
-          description: Optional client app version logged at debug level.
+          description: Optional client app identifier (`<app>/<version>`) logged at debug level.
           schema:
             type: string
       responses:
@@ -1251,19 +1256,19 @@ paths:
     put:
       tags:
         - Player API
-      operationId: putMeVesperSync
-      summary: Create, update, or revoke a Vesper sync blob
+      operationId: putMeSync
+      summary: Create, update, or revoke a sync blob
       description: |
-        Creates (`If-Match: "0"`) or updates a Vesper sync blob with optimistic concurrency control (`If-Match`).
+        Creates (`If-Match: "0"`) or updates a sync blob with optimistic concurrency control (`If-Match`).
         Sending `X-Sync-Revoke: 1` writes the final blob, clears all device records/labels/blocks, marks the sync
         revoked (shortening retention to exactly 30 days), and causes later `PUT`, device list, and slot removal calls to return `410`.
 
         **Requirements**:
-        - Requires `player_features.vesper_sync: true`. If disabled, returns `403 Forbidden` (`feature_disabled`).
-        - Subject to the per-user rate limit of 1200 requests per hour across all Vesper sync routes.
+        - Requires `player_features.sync: true`. If disabled, returns `403 Forbidden` (`feature_disabled`).
+        - Subject to the per-user rate limit of 1200 requests per hour across all sync routes.
       security:
         - bearerAuth: []
-      x-required-feature: vesper_sync
+      x-required-feature: sync
       parameters:
         - name: X-Vault-Token
           in: header
@@ -1306,10 +1311,10 @@ paths:
             type: string
             enum:
               - '1'
-        - name: X-VesperTV-App
+        - name: X-Player-App
           in: header
           required: false
-          description: Optional client app version logged at debug level.
+          description: Optional client app identifier (`<app>/<version>`) logged at debug level.
           schema:
             type: string
       requestBody:
@@ -1372,16 +1377,16 @@ paths:
     delete:
       tags:
         - Player API
-      operationId: deleteMeVesperSync
-      summary: Delete a Vesper sync and all stored data
+      operationId: deleteMeSync
+      summary: Delete a sync and all stored data
       description: |
         Deletes the entire sync directory (`<storage_dir>/sync/<sha256(sync id)>/`), including revoked syncs.
 
         **Requirements**:
-        - Requires `player_features.vesper_sync: true`. If disabled, returns `403 Forbidden` (`feature_disabled`).
+        - Requires `player_features.sync: true`. If disabled, returns `403 Forbidden` (`feature_disabled`).
       security:
         - bearerAuth: []
-      x-required-feature: vesper_sync
+      x-required-feature: sync
       parameters:
         - name: X-Vault-Token
           in: header
@@ -1392,10 +1397,10 @@ paths:
             minLength: 32
             maxLength: 128
             pattern: '^[A-Za-z0-9_-]{32,128}$'
-        - name: X-VesperTV-App
+        - name: X-Player-App
           in: header
           required: false
-          description: Optional client app version logged at debug level.
+          description: Optional client app identifier (`<app>/<version>`) logged at debug level.
           schema:
             type: string
       responses:
@@ -1414,7 +1419,7 @@ paths:
         '500':
           description: Server I/O error.
 
-  /api/v1/me/vesper-sync/{id}/device:
+  /api/v1/me/sync/{id}/device:
     parameters:
       - name: id
         in: path
@@ -1428,17 +1433,17 @@ paths:
     delete:
       tags:
         - Player API
-      operationId: deleteMeVesperSyncOwnDevice
-      summary: Free the caller device slot from a Vesper sync
+      operationId: deleteMeSyncOwnDevice
+      summary: Free the caller device slot from a sync
       description: |
         Removes the caller's device slot without adding it to the 30-day removed-device blocklist.
         Succeeds even if the device is not listed or the sync is revoked.
 
         **Requirements**:
-        - Requires `player_features.vesper_sync: true`. If disabled, returns `403 Forbidden` (`feature_disabled`).
+        - Requires `player_features.sync: true`. If disabled, returns `403 Forbidden` (`feature_disabled`).
       security:
         - bearerAuth: []
-      x-required-feature: vesper_sync
+      x-required-feature: sync
       parameters:
         - name: X-Vault-Token
           in: header
@@ -1458,10 +1463,10 @@ paths:
             minLength: 16
             maxLength: 64
             pattern: '^[A-Za-z0-9_-]{16,64}$'
-        - name: X-VesperTV-App
+        - name: X-Player-App
           in: header
           required: false
-          description: Optional client app version logged at debug level.
+          description: Optional client app identifier (`<app>/<version>`) logged at debug level.
           schema:
             type: string
       responses:
@@ -1480,7 +1485,7 @@ paths:
         '500':
           description: Server I/O error.
 
-  /api/v1/me/vesper-sync/{id}/devices:
+  /api/v1/me/sync/{id}/devices:
     parameters:
       - name: id
         in: path
@@ -1494,17 +1499,17 @@ paths:
     get:
       tags:
         - Player API
-      operationId: getMeVesperSyncDevices
-      summary: List active devices for a Vesper sync
+      operationId: getMeSyncDevices
+      summary: List active devices for a sync
       description: |
         Returns active devices sorted by `seen` descending without recording the caller.
         An absent or malformed `X-Sync-Device` sets `you: false` on all entries.
 
         **Requirements**:
-        - Requires `player_features.vesper_sync: true`. If disabled, returns `403 Forbidden` (`feature_disabled`).
+        - Requires `player_features.sync: true`. If disabled, returns `403 Forbidden` (`feature_disabled`).
       security:
         - bearerAuth: []
-      x-required-feature: vesper_sync
+      x-required-feature: sync
       parameters:
         - name: X-Vault-Token
           in: header
@@ -1521,10 +1526,10 @@ paths:
           description: Optional caller device identifier (`[A-Za-z0-9_-]`, 16-64 bytes) used to mark `you`.
           schema:
             type: string
-        - name: X-VesperTV-App
+        - name: X-Player-App
           in: header
           required: false
-          description: Optional client app version logged at debug level.
+          description: Optional client app identifier (`<app>/<version>`) logged at debug level.
           schema:
             type: string
       responses:
@@ -1538,7 +1543,7 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/VesperDeviceList'
+                $ref: '#/components/schemas/SyncDeviceList'
         '400':
           description: Invalid `id` or missing/invalid `X-Vault-Token`.
         '401':
@@ -1554,7 +1559,7 @@ paths:
         '500':
           description: Server I/O error.
 
-  /api/v1/me/vesper-sync/{id}/devices/{slot}:
+  /api/v1/me/sync/{id}/devices/{slot}:
     parameters:
       - name: id
         in: path
@@ -1578,17 +1583,17 @@ paths:
     delete:
       tags:
         - Player API
-      operationId: deleteMeVesperSyncDeviceSlot
+      operationId: deleteMeSyncDeviceSlot
       summary: Remove and block a device slot for 30 days
       description: |
         Removes `{slot}` and its label (if present) and blocks that device hash for 30 days (even if not currently
         listed). Blocked devices receive `403` with `X-Sync-Error: device-removed` on `GET` and non-revoke `PUT`.
 
         **Requirements**:
-        - Requires `player_features.vesper_sync: true`. If disabled, returns `403 Forbidden` (`feature_disabled`).
+        - Requires `player_features.sync: true`. If disabled, returns `403 Forbidden` (`feature_disabled`).
       security:
         - bearerAuth: []
-      x-required-feature: vesper_sync
+      x-required-feature: sync
       parameters:
         - name: X-Vault-Token
           in: header
@@ -1599,10 +1604,10 @@ paths:
             minLength: 32
             maxLength: 128
             pattern: '^[A-Za-z0-9_-]{32,128}$'
-        - name: X-VesperTV-App
+        - name: X-Player-App
           in: header
           required: false
-          description: Optional client app version logged at debug level.
+          description: Optional client app identifier (`<app>/<version>`) logged at debug level.
           schema:
             type: string
       responses:
@@ -1694,6 +1699,8 @@ paths:
           $ref: '#/components/responses/UnauthorizedError'
         '403':
           $ref: '#/components/responses/ForbiddenError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
     post:
       tags:
         - User Playlist
@@ -2847,7 +2854,8 @@ paths:
         and content filters. `/apiget` and `/m3u` serve the same playlist, and `POST` takes the same parameters in the
         query or the request body. For users with Player API access, the `#EXTM3U` line carries
         `x-tuliprox-player-api="<path>"` and the response carries `X-Tuliprox-Player-Api-Path` (same value as
-        `server_info.player_api_path` in `player_api.php`).
+        the `X-Tuliprox-Player-Api-Path` header on `player_api.php` account info; the `server_info.player_api_path`
+        JSON field there is deprecated).
       parameters:
         - name: username
           in: query
@@ -2909,8 +2917,10 @@ paths:
         Emulates the Xtream Codes `player_api.php` protocol.
         Without an `action` parameter, returns user authentication and server info.
         With `action`, returns live streams, VOD streams, series, categories, VOD info, or EPG listings.
-        When `action=get_account_info` or `action` is omitted, the `server_info` object includes `player_api_path`
-        (e.g. `/ui` or `/`) advertising the Player API base path prefix when Web UI, web authentication, and Player API access are enabled.
+        When `action=get_account_info` or `action` is omitted, the response carries the `X-Tuliprox-Player-Api-Path`
+        header (e.g. `/ui` or `/`) advertising the Player API base path prefix when Web UI, web authentication, and
+        Player API access are enabled; this header is the primary source. The `server_info.player_api_path` JSON
+        field carries the same value, is deprecated, and will be removed in a later release.
 
         **Recordings in Xtream VOD (Feature F2)**:
         - Prerequisites: Global DVR enabled (`video.recording.enabled: true`), API proxy user
@@ -2988,6 +2998,9 @@ paths:
       responses:
         '200':
           description: JSON object or array matching requested Xtream Codes action.
+          headers:
+            X-Tuliprox-Player-Api-Path:
+              $ref: '#/components/headers/X-Tuliprox-Player-Api-Path'
           content:
             application/json:
               schema:
@@ -3000,6 +3013,7 @@ paths:
                 server_info:
                   url: localhost
                   port: 8901
+                  # Deprecated: use the X-Tuliprox-Player-Api-Path response header instead.
                   player_api_path: /ui
         '401':
           $ref: '#/components/responses/UnauthorizedError'
@@ -3050,7 +3064,9 @@ components:
   headers:
     X-Tuliprox-Player-Api-Path:
       description: |
-        Player API base path prefix advertised on M3U playlist download responses (e.g. `/ui` or `/`).
+        Player API base path prefix advertised on M3U playlist download responses and on `player_api.php`
+        account-info responses (`action=get_account_info` or no `action`) (e.g. `/ui` or `/`) - the primary source
+        there; the `server_info.player_api_path` JSON field is deprecated.
         Present only when Web UI, web authentication, and Player API access are enabled for the user.
       schema:
         type: string
@@ -3263,7 +3279,7 @@ components:
         - max_free_shared_joins
         - watch_progress
         - event_stream
-        - vesper_sync
+        - sync
         - stream_split
         - effective_permissions
         - max_connections
@@ -3314,14 +3330,14 @@ components:
           type: boolean
           description: Whether real-time user event stream WebSocket is permitted.
           example: true
-        vesper_sync:
+        sync:
           type: boolean
-          description: Whether end-to-end encrypted Vesper sync blob storage under `/api/v1/me/vesper-sync` is permitted.
+          description: Whether end-to-end encrypted sync blob storage under `/api/v1/me/sync` is permitted.
           example: true
-        vesper_sync_path:
+        sync_path:
           type: string
-          description: Base path for Vesper sync routes (`{web_ui_path}/api/v1/me/vesper-sync`), omitted when `vesper_sync` is `false`.
-          example: /api/v1/me/vesper-sync
+          description: Base path for sync routes (`{web_ui_path}/api/v1/me/sync`), omitted when `sync` is `false`.
+          example: /api/v1/me/sync
         stream_split:
           type: boolean
           description: Whether stream splitting is permitted (mirrors source_switch).
@@ -3486,9 +3502,9 @@ components:
           description: Server timestamp of the last write in Unix seconds.
           example: 1763678400
 
-    VesperDeviceInfo:
+    SyncDeviceInfo:
       type: object
-      description: Active device entry returned by `GET /api/v1/me/vesper-sync/{id}/devices`.
+      description: Active device entry returned by `GET /api/v1/me/sync/{id}/devices`.
       required:
         - id
         - seen
@@ -3512,9 +3528,9 @@ components:
           description: Sealed client device label (omitted when unset).
           example: sealed_device_label_0123456789abcdef0123456789abcdef
 
-    VesperDeviceList:
+    SyncDeviceList:
       type: object
-      description: Device list response returned by `GET /api/v1/me/vesper-sync/{id}/devices`.
+      description: Device list response returned by `GET /api/v1/me/sync/{id}/devices`.
       required:
         - max
         - idle
@@ -3539,7 +3555,7 @@ components:
           type: array
           description: Active devices sorted by `seen` descending.
           items:
-            $ref: '#/components/schemas/VesperDeviceInfo'
+            $ref: '#/components/schemas/SyncDeviceInfo'
 
     PlayerEvent:
       type: object
@@ -4020,12 +4036,74 @@ components:
 
     PlaylistBouquetDto:
       type: object
-      description: User bouquet filter configuration.
+      description: >-
+        User bouquet filter configuration. In whitelist mode only the listed groups are visible (an empty or missing
+        list means unrestricted); in blacklist mode the listed groups are hidden and every other group, including
+        groups the target publishes later, is visible. For `m3u` only `live` is used: the M3U category list
+        holds the groups of all item types.
       properties:
         xtream:
           $ref: '#/components/schemas/PlaylistClusterBouquetDto'
         m3u:
           $ref: '#/components/schemas/PlaylistClusterBouquetDto'
+        xtream_mode:
+          $ref: '#/components/schemas/UserBouquetMode'
+        m3u_mode:
+          $ref: '#/components/schemas/UserBouquetMode'
+        xtream_order:
+          $ref: '#/components/schemas/PlaylistClusterCategoryOrderDto'
+
+    PlaylistClusterCategoryOrderDto:
+      type: object
+      description: >-
+        Per-user order of the Xtream category lists. A missing cluster keeps the provider order. On save, an omitted
+        `xtream_order` keeps the stored order and an empty object removes it.
+      additionalProperties: false
+      properties:
+        live:
+          $ref: '#/components/schemas/UserCategoryOrder'
+        vod:
+          $ref: '#/components/schemas/UserCategoryOrder'
+        series:
+          $ref: '#/components/schemas/UserCategoryOrder'
+
+    UserCategoryOrder:
+      description: >-
+        `asc` (A-Z) and `desc` (Z-A) sort by name ignoring case and include later categories; `custom` lists the
+        categories first in the given order, other categories follow in provider order.
+      oneOf:
+        - type: object
+          required:
+            - mode
+          additionalProperties: false
+          properties:
+            mode:
+              type: string
+              enum:
+                - asc
+                - desc
+        - type: object
+          required:
+            - mode
+            - names
+          additionalProperties: false
+          properties:
+            mode:
+              type: string
+              enum:
+                - custom
+            names:
+              type: array
+              items:
+                type: string
+
+    UserBouquetMode:
+      type: string
+      description: Whether the listed groups are shown (`whitelist`) or hidden (`blacklist`).
+      enum:
+        - whitelist
+        - blacklist
+      default: whitelist
 
     XtreamCluster:
       type: string

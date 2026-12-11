@@ -535,6 +535,7 @@ async fn dash_stream_request_remains_redirect_and_preserves_provider_affinity() 
             stream_ext: Some(shared::defaults::DASH_EXT),
             req_context: crate::api::endpoints::xtream_api::ApiStreamContext::Live,
             action_path: "",
+            provider_allocation_id: None,
         };
 
         let resp = redirect_response(&app_state, &redirect_params)
@@ -552,4 +553,124 @@ async fn dash_stream_request_remains_redirect_and_preserves_provider_affinity() 
 
     let dash_ttl = get_session_reservation_ttl_secs(&app_state, PlaylistItemType::LiveDash);
     assert_eq!(dash_ttl, default_hls_session_ttl_secs(), "DASH preserves provider affinity TTL");
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn recording_redirect_keeps_the_reserved_account() {
+    let alias = crate::model::ConfigInputAlias {
+        id: 2,
+        name: "alias_b".intern(),
+        url: "http://alias-b.example".to_string(),
+        username: Some("user-b".to_string()),
+        password: Some("pass-b".to_string()),
+        priority: 0,
+        max_connections: 1,
+        exp_date: None,
+        enabled: true,
+        stalker: None,
+    };
+    let input = Arc::new(ConfigInput {
+        id: 1,
+        name: "provider_rec".intern(),
+        input_type: InputType::Xtream,
+        url: "http://root-a.example".to_string(),
+        username: Some("user-a".to_string()),
+        password: Some("pass-a".to_string()),
+        enabled: true,
+        max_connections: 1,
+        aliases: Some(vec![alias]),
+        ..ConfigInput::default()
+    });
+    let target = Arc::new(ConfigTarget {
+        managed_channels: Vec::new(),
+        curation: None,
+        id: 1,
+        name: "target_rec".to_string(),
+        enabled: true,
+        options: None,
+        sort: None,
+        filter: Filter::default().into(),
+        output: Vec::new(),
+        rename: None,
+        mapping_ids: None,
+        mapping: Arc::new(ArcSwapOption::default()),
+        favourites: None,
+        processing_order: ProcessingOrder::default(),
+        execution_plan: tuliprox_core::model::TargetExecutionPlan::default(),
+        watch: None,
+        use_memory_cache: false,
+    });
+    let mut app_cfg = create_test_provider_app_config();
+    app_cfg.sources =
+        Arc::new(ArcSwap::from_pointee(SourcesConfig { inputs: vec![Arc::clone(&input)], ..SourcesConfig::default() }));
+    let app_state = create_test_app_state_for_config(Arc::new(app_cfg));
+
+    let reserved = app_state.active_provider.acquire_connection_for_download(&input.name, 0).expect("reservation");
+    let reserved_host = match reserved.allocation.get_provider_name().as_deref() {
+        Some("alias_b") => "alias-b.example",
+        _ => "root-a.example",
+    };
+
+    let pli = PlaylistItem {
+        header: PlaylistItemHeader {
+            id: "1".intern(),
+            name: "Movie".intern(),
+            group: "Vod".intern(),
+            title: "Movie".intern(),
+            url: "http://root-a.example/movie/user-a/pass-a/1.mpd".intern(),
+            item_type: PlaylistItemType::Video,
+            xtream_cluster: XtreamCluster::Video,
+            virtual_id: shared::model::VirtualId(1),
+            ..PlaylistItemHeader::default()
+        },
+    };
+    let mut user = load_test_user("recorder");
+    user.proxy = ProxyType::Reverse(None);
+
+    let params = |allocation_id: u64| RedirectParams {
+        item: &pli,
+        provider_id: pli.get_provider_id(),
+        cluster: XtreamCluster::Video,
+        target_type: TargetType::M3u,
+        target: &target,
+        input: &input,
+        user: &user,
+        stream_ext: Some(shared::defaults::DASH_EXT),
+        req_context: crate::api::endpoints::xtream_api::ApiStreamContext::Movie,
+        action_path: "",
+        provider_allocation_id: Some(allocation_id),
+    };
+
+    // The lineup rotates between calls; a reserved download stays on its account every time.
+    for _ in 0..3 {
+        let resp = redirect_response(&app_state, &params(reserved.allocation_id))
+            .await
+            .expect("DASH must return a redirect response")
+            .into_response();
+        let location = resp.headers().get(axum::http::header::LOCATION).expect("location").to_str().expect("str");
+        assert!(location.contains(reserved_host), "redirect must keep {reserved_host}, got {location}");
+    }
+
+    // A reservation that is gone is refused instead of redirecting through another account.
+    let resp = redirect_response(&app_state, &params(reserved.allocation_id + 1000))
+        .await
+        .expect("refusal response")
+        .into_response();
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    // The reservation is checked even when the item URL matches no input account (CDN URL).
+    let cdn_pli = PlaylistItem {
+        header: PlaylistItemHeader {
+            url: "http://cdn.example/movie/user-a/pass-a/1.mpd".intern(),
+            ..pli.header.clone()
+        },
+    };
+    let cdn_params = RedirectParams { item: &cdn_pli, ..params(reserved.allocation_id + 1000) };
+    let resp = redirect_response(&app_state, &cdn_params).await.expect("refusal response").into_response();
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE, "a released allocation must not answer a redirect");
+    assert!(
+        resp.headers().get(axum::http::header::LOCATION).is_none(),
+        "a released allocation must not expose a location"
+    );
 }

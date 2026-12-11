@@ -782,6 +782,7 @@ mod tests {
             hooks: vec![PluginHook::ManagedChannels],
             scope: Arc::new(PluginScope::new(&[], &[]).unwrap()),
             fail_mode: FailMode::Continue,
+            playlist_loaded: crate::manifest::PlaylistLoadedMode::Inline,
             fingerprint: PluginFingerprint {
                 id: Arc::clone(&id),
                 version: "1.0.0".to_string(),

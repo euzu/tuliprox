@@ -3,8 +3,8 @@ use shared::{
     defaults::is_default_supported_library_extensions,
     error::TuliproxError,
     model::{
-        ConfigDto, HdHomeRunConfigDto, LibraryConfigDto, LibraryMetadataConfigDto, LibraryPlaylistConfigDto,
-        McpConfigDto, ThumbnailConfigDto, WebUiConfigDto,
+        ConfigDto, HdHomeRunConfigDto, JobsConfigDto, LibraryConfigDto, LibraryMetadataConfigDto,
+        LibraryPlaylistConfigDto, McpConfigDto, ThumbnailConfigDto, WebUiConfigDto,
     },
 };
 
@@ -38,6 +38,11 @@ fn update_hdhomerun_field(config: &mut ConfigDto, mut hdhr_cfg: HdHomeRunConfigD
 
 pub(crate) fn update_mcp_field(config: &mut ConfigDto, mcp_cfg: McpConfigDto) {
     config.mcp = if mcp_cfg == McpConfigDto::default() { None } else { Some(mcp_cfg) };
+}
+
+/// Stores the job queue settings; a form left on every default is stored as absent.
+pub(crate) fn update_jobs_field(config: &mut ConfigDto, jobs_cfg: JobsConfigDto) {
+    config.jobs = if jobs_cfg.is_default() { None } else { Some(jobs_cfg) };
 }
 
 fn update_library_field(config: &mut ConfigDto, mut library_cfg: LibraryConfigDto) {
@@ -149,12 +154,14 @@ pub fn update_config(config: &mut ConfigDto, forms: Vec<ConfigForm>) {
             }
             ConfigForm::HdHomerun(_, hdhr_cfg) => update_hdhomerun_field(config, hdhr_cfg),
             ConfigForm::Proxy(_, mut proxy_cfg) => set_config_field!(config, proxy_cfg, proxy),
+            ConfigForm::Proxies(_, proxies) => config.proxies = (!proxies.is_empty()).then_some(proxies),
             ConfigForm::IpCheck(_, mut ipcheck_cfg) => set_config_field!(config, ipcheck_cfg, ipcheck),
             ConfigForm::Mcp(_, mcp_cfg) => update_mcp_field(config, mcp_cfg),
             ConfigForm::Library(_, library_cfg) => update_library_field(config, library_cfg),
             ConfigForm::FailoverGroups(_, failover_groups_cfg) => {
                 config.failover_groups = (!failover_groups_cfg.is_default()).then_some(failover_groups_cfg);
             }
+            ConfigForm::Jobs(_, jobs_cfg) => update_jobs_field(config, jobs_cfg),
             ConfigForm::Panel(..) => {}
             ConfigForm::ApiProxy(_, _) => {}
         }
@@ -172,10 +179,10 @@ mod tests {
     use crate::app::components::config::config_page::ConfigForm;
     use shared::model::{
         view_type::ViewType, ConfigDto, ContentSecurityPolicyConfigDto, DiskAlertConfigDto, HdHomeRunConfigDto,
-        HdHomeRunDeviceConfigDto, LibraryConfigDto, LibraryScanDirectoryDto, McpConfigDto, MessagingConfigDto,
-        MetadataUpdateConfigDto, ProxyConfigDto, RecordingConfigDto, RecordingDiskConfigDto,
-        RecordingNotificationConfigDto, RecordingQuotaConfigDto, RecordingRetentionConfigDto, StreamInfoConfigDto,
-        VideoConfigDto, WebAuthConfigDto, WebUiConfigDto,
+        HdHomeRunDeviceConfigDto, JobLaneConfigDto, JobsConfigDto, LibraryConfigDto, LibraryScanDirectoryDto,
+        McpConfigDto, MessagingConfigDto, MetadataUpdateConfigDto, ProxyConfigDto, RecordingConfigDto,
+        RecordingDiskConfigDto, RecordingNotificationConfigDto, RecordingQuotaConfigDto, RecordingRetentionConfigDto,
+        StreamInfoConfigDto, VideoConfigDto, WebAuthConfigDto, WebUiConfigDto,
     };
 
     #[test]
@@ -335,6 +342,145 @@ mod tests {
     }
 
     #[test]
+    fn update_config_jobs_default_form_clears_block() {
+        let mut config = ConfigDto {
+            jobs: Some(JobsConfigDto {
+                playlist_update: JobLaneConfigDto { max_parallel: 4, ..JobLaneConfigDto::default() },
+                library_scan: JobLaneConfigDto { queue_size: 4, ..JobLaneConfigDto::default() },
+                ..JobsConfigDto::default()
+            }),
+            ..ConfigDto::default()
+        };
+
+        update_config(&mut config, vec![ConfigForm::Jobs(true, JobsConfigDto::default())]);
+
+        assert!(config.jobs.is_none(), "a form left on the defaults must be stored as absent");
+    }
+
+    #[test]
+    fn update_config_jobs_default_form_keeps_absent_block_absent() {
+        let mut config = ConfigDto::default();
+
+        update_config(&mut config, vec![ConfigForm::Jobs(true, JobsConfigDto::default())]);
+
+        assert!(config.jobs.is_none());
+    }
+
+    #[test]
+    fn update_config_jobs_changed_form_is_stored() {
+        let jobs = JobsConfigDto {
+            playlist_update: JobLaneConfigDto {
+                queue_size: 32,
+                history_size: 50,
+                max_parallel: 2,
+                pending_ttl_secs: 600,
+                per_source_limit: 4,
+                per_plugin_limit: 2,
+                persist_pending: true,
+                ..JobLaneConfigDto::default()
+            },
+            ..JobsConfigDto::default()
+        };
+        let mut config = ConfigDto::default();
+
+        update_config(&mut config, vec![ConfigForm::Jobs(true, jobs.clone())]);
+
+        assert_eq!(config.jobs, Some(jobs));
+    }
+
+    #[test]
+    fn update_config_jobs_stores_a_change_to_a_maintenance_lane_alone() {
+        let jobs = JobsConfigDto {
+            imdb_ratings_update: JobLaneConfigDto {
+                history_size: 5,
+                pending_ttl_secs: 60,
+                ..JobLaneConfigDto::default()
+            },
+            ..JobsConfigDto::default()
+        };
+        let mut config = ConfigDto::default();
+
+        update_config(&mut config, vec![ConfigForm::Jobs(true, jobs.clone())]);
+
+        assert_eq!(config.jobs, Some(jobs));
+        let stored = config.jobs.unwrap_or_default();
+        assert!(stored.playlist_update.is_default());
+        assert!(stored.library_scan.is_default());
+        assert!(stored.geoip_update.is_default());
+        assert!(stored.plugin_task.is_plugin_task_default());
+    }
+
+    #[test]
+    fn update_config_jobs_compares_the_plugin_task_lane_with_its_own_default() {
+        // Four parallel tasks is the plugin task lane's default: nothing to store.
+        let mut config = ConfigDto::default();
+        let defaults = JobsConfigDto {
+            plugin_task: JobLaneConfigDto::default_for(shared::model::JOB_LANE_PLUGIN_TASK),
+            ..JobsConfigDto::default()
+        };
+        update_config(&mut config, vec![ConfigForm::Jobs(true, defaults)]);
+        assert!(config.jobs.is_none(), "the plugin task lane on its own default must be stored as absent");
+
+        // The other lanes' default of one at a time is a change for this lane.
+        let serial = JobsConfigDto { plugin_task: JobLaneConfigDto::default(), ..JobsConfigDto::default() };
+        update_config(&mut config, vec![ConfigForm::Jobs(true, serial.clone())]);
+        assert_eq!(config.jobs, Some(serial));
+    }
+
+    #[test]
+    fn update_config_keeps_existing_jobs_block() {
+        let jobs = JobsConfigDto {
+            geoip_update: JobLaneConfigDto { max_parallel: 3, ..JobLaneConfigDto::default() },
+            ..JobsConfigDto::default()
+        };
+        let mut config = ConfigDto { jobs: Some(jobs.clone()), ..ConfigDto::default() };
+
+        update_config(&mut config, vec![ConfigForm::Proxy(true, ProxyConfigDto::default())]);
+
+        assert_eq!(config.jobs, Some(jobs));
+    }
+
+    #[test]
+    fn apply_and_prepare_config_rejects_invalid_job_lane_settings() {
+        for (lane, field) in [
+            (JobLaneConfigDto { max_parallel: 0, ..JobLaneConfigDto::default() }, "max_parallel"),
+            (JobLaneConfigDto { queue_size: 0, ..JobLaneConfigDto::default() }, "queue_size"),
+            (
+                JobLaneConfigDto { queue_size: 4, per_source_limit: 5, ..JobLaneConfigDto::default() },
+                "per_source_limit",
+            ),
+        ] {
+            let mut config = ConfigDto::default();
+            let result = apply_and_prepare_config(
+                &mut config,
+                vec![ConfigForm::Jobs(true, JobsConfigDto { playlist_update: lane, ..JobsConfigDto::default() })],
+            );
+            let Err(error) = result else {
+                panic!("an invalid `{field}` must be rejected");
+            };
+            assert!(error.to_string().contains(field), "the error must name `{field}`: {error}");
+        }
+
+        let mut config = ConfigDto::default();
+        let bad_scan = JobsConfigDto {
+            library_scan: JobLaneConfigDto { queue_size: 0, ..JobLaneConfigDto::default() },
+            ..JobsConfigDto::default()
+        };
+        let Err(error) = apply_and_prepare_config(&mut config, vec![ConfigForm::Jobs(true, bad_scan)]) else {
+            panic!("an invalid maintenance lane must be rejected too");
+        };
+        assert!(error.to_string().contains("library_scan"), "the error must name the lane: {error}");
+
+        let mut config = ConfigDto::default();
+        let valid = JobsConfigDto {
+            playlist_update: JobLaneConfigDto { max_parallel: 4, ..JobLaneConfigDto::default() },
+            ..JobsConfigDto::default()
+        };
+        assert!(apply_and_prepare_config(&mut config, vec![ConfigForm::Jobs(true, valid.clone())]).is_ok());
+        assert_eq!(config.jobs, Some(valid));
+    }
+
+    #[test]
     fn update_config_keeps_proxy_empty_as_none() {
         let mut config = ConfigDto {
             proxy: Some(ProxyConfigDto { url: "http://proxy.local".to_string(), username: None, password: None }),
@@ -344,6 +490,30 @@ mod tests {
         update_config(&mut config, vec![ConfigForm::Proxy(true, ProxyConfigDto::default())]);
 
         assert!(config.proxy.is_none());
+    }
+
+    #[test]
+    fn update_config_proxies_clears_when_empty_and_stores_entries() {
+        let mut config = ConfigDto {
+            proxies: Some(vec![shared::model::NamedProxyConfigDto {
+                name: "lan".to_string(),
+                direct: true,
+                ..Default::default()
+            }]),
+            ..ConfigDto::default()
+        };
+
+        update_config(&mut config, vec![ConfigForm::Proxies(true, Vec::new())]);
+        assert!(config.proxies.is_none());
+
+        let entry = shared::model::NamedProxyConfigDto {
+            name: "vpn".to_string(),
+            url: Some("socks5h://127.0.0.1:1080".to_string()),
+            inputs: vec!["input_a".to_string()],
+            ..Default::default()
+        };
+        update_config(&mut config, vec![ConfigForm::Proxies(true, vec![entry.clone()])]);
+        assert_eq!(config.proxies, Some(vec![entry]));
     }
 
     #[test]

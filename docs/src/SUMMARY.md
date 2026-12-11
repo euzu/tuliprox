@@ -23,6 +23,7 @@
       - [Failures and User-Visible Behavior](./configuration/connection-handling-failures-and-user-visible-behavior.md)
     - [Metadata Updater & FFprobe](./configuration/metadata-update.md)
     - [Local Media Library](./configuration/local-library.md)
+    - [Background Job Queue](./configuration/jobs.md)
   - [source.yml (Inputs, Panel API & Targets)](./configuration/source.md)
     - [Failover Groups & Stream Failover](./configuration/failover-groups.md)
       - [Failover Groups: Settings Reference](./configuration/failover-groups-settings.md)

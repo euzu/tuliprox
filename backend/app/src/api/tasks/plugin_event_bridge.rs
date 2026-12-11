@@ -54,7 +54,13 @@ pub fn spawn_plugin_event_bridge(app_state: &Arc<AppState>, cancel_token: &Cance
                     }
                     message = receiver.recv() => match message {
                         Ok(message) => {
-                            let payload = message.payload().to_string();
+                            let payload = match &message {
+                                // The bus carries who asked and what the job produced; plugins get neither.
+                                crate::api::model::EventMessage::JobChanged(event) => {
+                                    serde_json::to_string(&event.redacted_for_plugins()).unwrap_or_default()
+                                }
+                                _ => message.payload().to_string(),
+                            };
                             plugins.offer_event(message.kind(), payload, now_unix_secs());
                         }
                         // Capacity is 256. Falling behind must not stop the

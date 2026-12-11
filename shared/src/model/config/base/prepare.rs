@@ -73,8 +73,24 @@ impl ConfigDto {
         if let Some(proxy) = &mut self.proxy {
             proxy.prepare()?;
         }
+        if let Some(proxies) = &mut self.proxies {
+            let mut seen = std::collections::HashSet::new();
+            for proxy in proxies {
+                proxy.prepare()?;
+                if !seen.insert(proxy.name.clone()) {
+                    return Err(TuliproxError::ConfigProxy(format!("Duplicate proxy name '{}'", proxy.name)));
+                }
+            }
+        }
         if let Some(ipcheck) = self.ipcheck.as_mut() {
             ipcheck.prepare()?;
+        }
+
+        if let Some(jobs) = self.jobs.as_ref() {
+            jobs.validate().map_err(TuliproxError::ConfigBase)?;
+        }
+        if self.jobs.as_ref().is_some_and(crate::model::JobsConfigDto::is_default) {
+            self.jobs = None;
         }
 
         if let Some(mcp) = self.mcp.as_mut() {

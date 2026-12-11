@@ -1,9 +1,10 @@
 use shared::{
     error::TuliproxError,
     model::{
-        ApiProxyConfigDto, ConfigApiDto, FailoverGroupsConfig, HdHomeRunConfigDto, IpCheckConfigDto, LibraryConfigDto,
-        LogConfigDto, MainConfigDto, McpConfigDto, MessagingConfigDto, MetadataUpdateConfigDto, ProxyConfigDto,
-        ReverseProxyConfigDto, SchedulesConfigDto, SourcesConfigDto, VideoConfigDto, WebUiConfigDto,
+        ApiProxyConfigDto, ConfigApiDto, FailoverGroupsConfig, HdHomeRunConfigDto, IpCheckConfigDto, JobsConfigDto,
+        LibraryConfigDto, LogConfigDto, MainConfigDto, McpConfigDto, MessagingConfigDto, MetadataUpdateConfigDto,
+        NamedProxyConfigDto, ProxyConfigDto, ReverseProxyConfigDto, SchedulesConfigDto, SourcesConfigDto,
+        VideoConfigDto, WebUiConfigDto,
     },
 };
 use std::{fmt, str::FromStr};
@@ -24,6 +25,7 @@ const METADATA_UPDATE_PAGE: &str = "metadata_update";
 const PANEL_PAGE: &str = "panel";
 const LIBRARY_PAGE: &str = "library";
 const FAILOVER_GROUPS_PAGE: &str = "failover_groups";
+const JOBS_PAGE: &str = "jobs";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Ord, PartialOrd)]
 pub enum ConfigPage {
@@ -43,11 +45,12 @@ pub enum ConfigPage {
     Panel,
     Library,
     FailoverGroups,
+    Jobs,
 }
 
 impl ConfigPage {
     /// All pages in tab order.
-    pub const ALL: [ConfigPage; 16] = [
+    pub const ALL: [ConfigPage; 17] = [
         ConfigPage::Main,
         ConfigPage::Api,
         ConfigPage::Log,
@@ -64,6 +67,7 @@ impl ConfigPage {
         ConfigPage::MetadataUpdate,
         ConfigPage::Library,
         ConfigPage::FailoverGroups,
+        ConfigPage::Jobs,
     ];
 
     pub const fn title_key(self) -> &'static str {
@@ -84,6 +88,7 @@ impl ConfigPage {
             ConfigPage::Panel => "LABEL.PANEL_CONFIG",
             ConfigPage::Library => "LABEL.LIBRARY_CONFIG",
             ConfigPage::FailoverGroups => "LABEL.FAILOVER_GROUPS_CONFIG",
+            ConfigPage::Jobs => "LABEL.JOBS_CONFIG",
         }
     }
 
@@ -105,6 +110,7 @@ impl ConfigPage {
             ConfigPage::Panel => "Settings",
             ConfigPage::Library => "VideoLibrary",
             ConfigPage::FailoverGroups => "Failover",
+            ConfigPage::Jobs => "Hourglass",
         }
     }
 }
@@ -130,6 +136,7 @@ impl FromStr for ConfigPage {
             PANEL_PAGE => Ok(ConfigPage::Panel),
             LIBRARY_PAGE => Ok(ConfigPage::Library),
             FAILOVER_GROUPS_PAGE => Ok(ConfigPage::FailoverGroups),
+            JOBS_PAGE => Ok(ConfigPage::Jobs),
             _ => Err(TuliproxError::Config(format!("Unknown config page: {s}"))),
         }
     }
@@ -154,6 +161,7 @@ impl fmt::Display for ConfigPage {
             ConfigPage::Panel => PANEL_PAGE,
             ConfigPage::Library => LIBRARY_PAGE,
             ConfigPage::FailoverGroups => FAILOVER_GROUPS_PAGE,
+            ConfigPage::Jobs => JOBS_PAGE,
         };
         write!(f, "{s}")
     }
@@ -178,11 +186,13 @@ pub enum ConfigForm {
     ReverseProxy(bool, ReverseProxyConfigDto),
     HdHomerun(bool, HdHomeRunConfigDto),
     Proxy(bool, ProxyConfigDto),
+    Proxies(bool, Vec<NamedProxyConfigDto>),
     IpCheck(bool, IpCheckConfigDto),
     Mcp(bool, McpConfigDto),
     Panel(bool, SourcesConfigDto, Option<String>),
     Library(bool, LibraryConfigDto),
     FailoverGroups(bool, FailoverGroupsConfig),
+    Jobs(bool, JobsConfigDto),
 }
 
 impl ConfigForm {
@@ -199,12 +209,13 @@ impl ConfigForm {
             ConfigForm::WebUi(..) => ConfigPage::WebUi,
             ConfigForm::ReverseProxy(..) => ConfigPage::ReverseProxy,
             ConfigForm::HdHomerun(..) => ConfigPage::HdHomerun,
-            ConfigForm::Proxy(..) => ConfigPage::Proxy,
+            ConfigForm::Proxy(..) | ConfigForm::Proxies(..) => ConfigPage::Proxy,
             ConfigForm::IpCheck(..) => ConfigPage::IpCheck,
             ConfigForm::Mcp(..) => ConfigPage::Mcp,
             ConfigForm::Panel(..) => ConfigPage::Panel,
             ConfigForm::Library(..) => ConfigPage::Library,
             ConfigForm::FailoverGroups(..) => ConfigPage::FailoverGroups,
+            ConfigForm::Jobs(..) => ConfigPage::Jobs,
         }
     }
 
@@ -223,11 +234,13 @@ impl ConfigForm {
                 | ConfigForm::ReverseProxy(true, _)
                 | ConfigForm::HdHomerun(true, _)
                 | ConfigForm::Proxy(true, _)
+                | ConfigForm::Proxies(true, _)
                 | ConfigForm::IpCheck(true, _)
                 | ConfigForm::Mcp(true, _)
                 | ConfigForm::Panel(true, ..)
                 | ConfigForm::Library(true, _)
                 | ConfigForm::FailoverGroups(true, _)
+                | ConfigForm::Jobs(true, _)
         )
     }
 }
@@ -246,11 +259,13 @@ pub struct ConfigFormSlots {
     pub reverse_proxy: Option<ConfigForm>,
     pub hd_homerun: Option<ConfigForm>,
     pub proxy: Option<ConfigForm>,
+    pub proxies: Option<ConfigForm>,
     pub ipcheck: Option<ConfigForm>,
     pub mcp: Option<ConfigForm>,
     pub panel: Option<ConfigForm>,
     pub library: Option<ConfigForm>,
     pub failover_groups: Option<ConfigForm>,
+    pub jobs: Option<ConfigForm>,
 }
 
 impl ConfigFormSlots {
@@ -270,15 +285,17 @@ impl ConfigFormSlots {
             ConfigForm::ReverseProxy(_, _) => Self::set_form_slot(&mut self.reverse_proxy, form),
             ConfigForm::HdHomerun(_, _) => Self::set_form_slot(&mut self.hd_homerun, form),
             ConfigForm::Proxy(_, _) => Self::set_form_slot(&mut self.proxy, form),
+            ConfigForm::Proxies(_, _) => Self::set_form_slot(&mut self.proxies, form),
             ConfigForm::IpCheck(_, _) => Self::set_form_slot(&mut self.ipcheck, form),
             ConfigForm::Mcp(_, _) => Self::set_form_slot(&mut self.mcp, form),
             ConfigForm::Panel(..) => Self::set_form_slot(&mut self.panel, form),
             ConfigForm::Library(_, _) => Self::set_form_slot(&mut self.library, form),
             ConfigForm::FailoverGroups(_, _) => Self::set_form_slot(&mut self.failover_groups, form),
+            ConfigForm::Jobs(_, _) => Self::set_form_slot(&mut self.jobs, form),
         }
     }
 
-    pub fn all_slots(&self) -> [&Option<ConfigForm>; 17] {
+    pub fn all_slots(&self) -> [&Option<ConfigForm>; 19] {
         [
             &self.main,
             &self.api,
@@ -292,11 +309,13 @@ impl ConfigFormSlots {
             &self.reverse_proxy,
             &self.hd_homerun,
             &self.proxy,
+            &self.proxies,
             &self.ipcheck,
             &self.mcp,
             &self.panel,
             &self.library,
             &self.failover_groups,
+            &self.jobs,
         ]
     }
 

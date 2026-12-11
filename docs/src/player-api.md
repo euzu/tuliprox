@@ -30,7 +30,7 @@ A playlist user (a credential from `api_proxy.yml`) can build a client that:
 - creates, edits, cancels, and deletes its own DVR recordings;
 - creates and deletes recurring weekly recording rules;
 - stores and resumes watch progress per user;
-- stores end-to-end encrypted VesperTV sync blobs across devices;
+- stores end-to-end encrypted sync blobs across devices;
 - subscribes to a personal JSON event stream for stream, failover, and recording changes;
 - plays, downloads, and (when available) thumbnails recording media;
 - receives the recording snapshot over the WebSocket;
@@ -48,8 +48,8 @@ The path comes from `web_ui.path` in `config.yml`; the default (`/`, an empty va
 | `tuliprox`    | `POST /tuliprox/auth/token` | `GET /tuliprox/api/v1/me/streams`   | `POST /tuliprox/mcp` |
 
 The WebSocket is `GET {BASE_URL}/ws`; playback routes (`player_api.php`, `get.php`, `live/`, `m3u-stream/`, ...) are
-mounted at the server root and do **not** use `web_ui_path`. Xtream and M3U players read `BASE_URL` from
-`player_api_path` (see [Base URL discovery](#base-url-discovery)).
+mounted at the server root and do **not** use `web_ui_path`. Xtream and M3U players read `BASE_URL` from the
+`X-Tuliprox-Player-Api-Path` header (see [Base URL discovery](#base-url-discovery)).
 
 ### Prerequisites and access control
 
@@ -181,7 +181,7 @@ plans:
       max_free_shared_joins: 1
       watch_progress: true
       event_stream: true
-      vesper_sync: true
+      sync: true
 
 user:
   - target: main
@@ -202,7 +202,7 @@ referenced plan, and an unset plan value uses the built-in default (`false` for 
 ### Endpoint map
 
 | Method   | Path                                         | Area               |
-|:---------|:---------------------------------------------|:-------------------|
+| :------- | :------------------------------------------- | :----------------- |
 | `POST`   | `/auth/token`                                | Authentication     |
 | `POST`   | `/auth/refresh`                              | Authentication     |
 | `GET`    | `/api/v1/me/capabilities`                    | Feature discovery  |
@@ -222,12 +222,12 @@ referenced plan, and an unset plan value uses the built-in default (`false` for 
 | `GET`    | `/api/v1/me/progress/{kind}/{item_id}`       | Watch progress     |
 | `PUT`    | `/api/v1/me/progress/{kind}/{item_id}`       | Watch progress     |
 | `DELETE` | `/api/v1/me/progress/{kind}/{item_id}`       | Watch progress     |
-| `GET`    | `/api/v1/me/vesper-sync/{id}`                | Vesper sync        |
-| `PUT`    | `/api/v1/me/vesper-sync/{id}`                | Vesper sync        |
-| `DELETE` | `/api/v1/me/vesper-sync/{id}`                | Vesper sync        |
-| `DELETE` | `/api/v1/me/vesper-sync/{id}/device`         | Vesper sync        |
-| `GET`    | `/api/v1/me/vesper-sync/{id}/devices`        | Vesper sync        |
-| `DELETE` | `/api/v1/me/vesper-sync/{id}/devices/{slot}` | Vesper sync        |
+| `GET`    | `/api/v1/me/sync/{id}`                       | Sync               |
+| `PUT`    | `/api/v1/me/sync/{id}`                       | Sync               |
+| `DELETE` | `/api/v1/me/sync/{id}`                       | Sync               |
+| `DELETE` | `/api/v1/me/sync/{id}/device`                | Sync               |
+| `GET`    | `/api/v1/me/sync/{id}/devices`               | Sync               |
+| `DELETE` | `/api/v1/me/sync/{id}/devices/{slot}`        | Sync               |
 | `GET`    | `/api/v1/user/playlist/categories`           | Bouquet            |
 | `GET`    | `/api/v1/user/playlist/bouquet`              | Bouquet            |
 | `POST`   | `/api/v1/user/playlist/bouquet`              | Bouquet            |
@@ -344,7 +344,10 @@ and M3U endpoints:
 
 #### Xtream account info
 
-`player_api.php` (`action=get_account_info` or no `action`) advertises the path as `server_info.player_api_path`:
+`player_api.php` (`action=get_account_info` or no `action`) advertises the path in the
+`X-Tuliprox-Player-Api-Path` response header (exposed through CORS). This header is the primary source.
+The same value also appears as `server_info.player_api_path` in the JSON body; that field is deprecated,
+is kept for a transition period, and will be removed in a later release:
 
 ```json
 {
@@ -411,8 +414,8 @@ curl -s "$BASE_URL/api/v1/me/capabilities" -H "Authorization: Bearer $TOKEN" | j
   "max_free_shared_joins": 1,
   "watch_progress": true,
   "event_stream": true,
-  "vesper_sync": true,
-  "vesper_sync_path": "/api/v1/me/vesper-sync",
+  "sync": true,
+  "sync_path": "/api/v1/me/sync",
   "stream_split": true,
   "effective_permissions": ["recording.read", "recording.create", "recording.manage", "recording.delete"],
   "max_connections": 2,
@@ -428,7 +431,7 @@ curl -s "$BASE_URL/api/v1/me/capabilities" -H "Authorization: Bearer $TOKEN" | j
 ```
 
 | Field                       | Type                             | Meaning                                                                                       |
-|:----------------------------|:---------------------------------|:----------------------------------------------------------------------------------------------|
+| :-------------------------- | :------------------------------- | :-------------------------------------------------------------------------------------------- |
 | `source_switch`             | bool                             | Failover member listing and manual switching are allowed                                      |
 | `joinable_streams`          | bool                             | The joinable shared stream endpoint is allowed, including compatible streams of other targets |
 | `recording`                 | `none`/`read`/`private`/`shared` | Effective DVR level                                                                           |
@@ -439,8 +442,8 @@ curl -s "$BASE_URL/api/v1/me/capabilities" -H "Authorization: Bearer $TOKEN" | j
 | `max_free_shared_joins`     | integer                          | Maximum concurrent free shared joins                                                          |
 | `watch_progress`            | bool                             | Playback progress storage under `/api/v1/me/progress` is allowed                              |
 | `event_stream`              | bool                             | The personal event WebSocket `/api/v1/me/events` is allowed                                   |
-| `vesper_sync`               | bool                             | End-to-end encrypted VesperTV sync storage under `/api/v1/me/vesper-sync` is allowed          |
-| `vesper_sync_path`          | string, omitted when disabled    | Base path for Vesper sync (`{web_ui_path}/api/v1/me/vesper-sync`), present only when enabled  |
+| `sync`                      | bool                             | End-to-end encrypted sync storage under `/api/v1/me/sync` is allowed                          |
+| `sync_path`                 | string, omitted when disabled    | Base path for sync (`{web_ui_path}/api/v1/me/sync`), present only when enabled                |
 | `stream_split`              | bool                             | `POST /api/v1/me/streams/{uid}/split` is allowed (mirrors `source_switch`)                    |
 | `effective_permissions`     | string array                     | Permission names implied by `recording` (see the DVR table)                                   |
 | `max_connections`           | integer                          | Connection limit; `0` means unlimited                                                         |
@@ -469,7 +472,7 @@ const canUseRules = dvrVisible && caps.max_recording_rules !== undefined;
 
 showResume = caps.watch_progress;
 showLiveEvents = caps.event_stream;
-showVesperSync = caps.vesper_sync; // use caps.vesper_sync_path as the base path
+showSync = caps.sync; // use caps.sync_path as the base path
 showSplit = caps.stream_split;
 // Only offer a plugin integration (for example sports) when the host lists it.
 const sportsRpc = caps.plugin_rpc.find((entry) => entry.plugin === "matchday");
@@ -905,10 +908,16 @@ curl -s "$BASE_URL/api/v1/user/playlist/bouquet" -H "Authorization: Bearer $TOKE
 {
   "xtream": {
     "live": ["Sports"],
-    "vod": [],
+    "vod": null,
     "series": null
   },
-  "m3u": null
+  "m3u": null,
+  "xtream_mode": "whitelist",
+  "m3u_mode": "whitelist",
+  "xtream_order": {
+    "live": { "mode": "custom", "names": ["Sports", "News"] },
+    "vod": { "mode": "asc" }
+  }
 }
 ```
 
@@ -916,13 +925,23 @@ curl -s "$BASE_URL/api/v1/user/playlist/bouquet" -H "Authorization: Bearer $TOKE
 curl -s -X POST "$BASE_URL/api/v1/user/playlist/bouquet" \
     -H "Authorization: Bearer $TOKEN" \
     -H "Content-Type: application/json" \
-    -d '{"xtream":{"live":["Sports"],"vod":[],"series":null},"m3u":null}'
+    -d '{"xtream":{"live":["Sports"]},"m3u":null,"xtream_mode":"whitelist"}'
 ```
 
 The request body accepts optional `xtream` and `m3u` objects, each with optional `live`, `vod`, and `series`
-string arrays. An omitted or `null` cluster means unrestricted; an empty array for one cluster excludes that cluster
-while another cluster has a selection. The route answers `200` on success, `403` when the user or target is not
-resolvable or the user is denied, and `500` when the bouquet cannot be written. A GET that cannot resolve the user
+string arrays, and `xtream_mode` / `m3u_mode` (`whitelist`, the default, or `blacklist`). In whitelist mode an
+omitted, `null`, or empty cluster list leaves that cluster unrestricted, also when another cluster has a selection.
+In blacklist mode the listed groups are hidden and every other group, also one the target publishes later, is shown.
+For `m3u` only `live` is used: it holds the groups of all item types.
+
+`xtream_order` sets the order of the Xtream category lists per cluster: `{"mode":"asc"}` (A-Z),
+`{"mode":"desc"}` (Z-A), or `{"mode":"custom","names":[...]}` (listed categories first, other categories after them
+in provider order). A missing cluster keeps the provider order. On POST an omitted `xtream_order` keeps the stored
+order and `{}` removes it. Only clients that order by `get_live_categories`, `get_vod_categories`, and
+`get_series_categories` follow it; M3U playlists and stream lists keep the provider order.
+
+The route answers `200` on success, `403` when the user or target is not resolvable or the user is denied, and `500`
+when the bouquet cannot be written. A GET answers `500` when a stored bouquet or order file cannot be read. A GET that cannot resolve the user
 answers `200 {}`; do not treat that as an empty but valid bouquet.
 
 Bouquets only personalize category listings. They are **not** an access-control boundary: a direct stream URL outside
@@ -1846,37 +1865,37 @@ is called as `POST /api/v1/me/plugins/matchday/rpc/get-player-events`:
 `updated`) are described in [Matchday: Player API](plugins/matchday.md). `truncated: true` means the plugin capped the list; narrow the
 date range or raise `limit`.
 
-### 4.15 Vesper sync
+### 4.15 Sync
 
-With `player_features.vesper_sync: true`, tuliprox stores end-to-end encrypted VesperTV sync blobs so a user can link
+With `player_features.sync: true`, tuliprox stores end-to-end encrypted sync blobs so a user can link
 any number of devices through one sync code. Blobs and device labels are sealed client-side: the server stores opaque
 bytes and cannot read their contents. There is no device limit (`max: 0`).
 
-All six routes require `Authorization: Bearer <token>` and `player_features.vesper_sync: true`. When the feature is
+All six routes require `Authorization: Bearer <token>` and `player_features.sync: true`. When the feature is
 disabled for the caller, every route answers `403 Forbidden` with the plain-text body `feature_disabled`. Clients
-discover support and the prefixed mount path (`{web_ui_path}/api/v1/me/vesper-sync`) from `vesper_sync` and
-`vesper_sync_path` in `GET /api/v1/me/capabilities`.
+discover support and the prefixed mount path (`{web_ui_path}/api/v1/me/sync`) from `sync` and
+`sync_path` in `GET /api/v1/me/capabilities`.
 
 #### Routes
 
-Base path: `{BASE_URL}/api/v1/me/vesper-sync` (advertised as `vesper_sync_path` in capabilities).
+Base path: `{BASE_URL}/api/v1/me/sync` (advertised as `sync_path` in capabilities).
 
-| Method   | Route                  | Request headers                                                                                        | Responses and response headers                                                                                                                                                                                                       |
-|:---------|:-----------------------|:-------------------------------------------------------------------------------------------------------|:-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `GET`    | `/{id}`                | `X-Sync-Device`?, `X-Sync-Label`?, `If-None-Match`?, `X-VesperTV-App`?                                 | `200` blob (`Content-Type: application/octet-stream`, `ETag`, `Cache-Control: no-store`); `304` (`ETag`, `Cache-Control: no-store`); `400`; `401`; `403` (`feature_disabled` or `X-Sync-Error: device-removed`); `404`; `429`; `500` |
-| `PUT`    | `/{id}`                | `X-Vault-Token`, `If-Match`, `X-Sync-Device`?, `X-Sync-Label`?, `X-Sync-Revoke: 1`?, `X-VesperTV-App`? | `204` (`ETag`, `Cache-Control: no-store`); `400`; `401`; `403` (`feature_disabled`, wrong token without `X-Sync-Error`, or `X-Sync-Error: device-removed`); `410`; `412` (`ETag`); `413`; `429`; `500`; `507`                        |
-| `DELETE` | `/{id}`                | `X-Vault-Token`, `X-VesperTV-App`?                                                                     | `204`; `400`; `401`; `403` (`feature_disabled` or wrong token); `404`; `429`; `500`                                                                                                                                                  |
-| `DELETE` | `/{id}/device`         | `X-Vault-Token`, `X-Sync-Device`, `X-VesperTV-App`?                                                    | `204`; `400`; `401`; `403` (`feature_disabled` or wrong token); `404`; `429`; `500`                                                                                                                                                  |
-| `GET`    | `/{id}/devices`        | `X-Vault-Token`, `X-Sync-Device`?, `X-VesperTV-App`?                                                   | `200` JSON (`Cache-Control: no-store`); `400`; `401`; `403` (`feature_disabled` or wrong token); `404`; `410`; `429`; `500`                                                                                                          |
-| `DELETE` | `/{id}/devices/{slot}` | `X-Vault-Token`, `X-VesperTV-App`?                                                                     | `204`; `400`; `401`; `403` (`feature_disabled` or wrong token); `404` (unknown sync or invalid `{slot}`); `410`; `429`; `500`                                                                                                        |
+| Method   | Route                  | Request headers                                                                                      | Responses and response headers                                                                                                                                                                                                       |
+| :------- | :--------------------- | :--------------------------------------------------------------------------------------------------- | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `GET`    | `/{id}`                | `X-Sync-Device`?, `X-Sync-Label`?, `If-None-Match`?, `X-Player-App`?                                 | `200` blob (`Content-Type: application/octet-stream`, `ETag`, `Cache-Control: no-store`); `304` (`ETag`, `Cache-Control: no-store`); `400`; `401`; `403` (`feature_disabled` or `X-Sync-Error: device-removed`); `404`; `429`; `500` |
+| `PUT`    | `/{id}`                | `X-Vault-Token`, `If-Match`, `X-Sync-Device`?, `X-Sync-Label`?, `X-Sync-Revoke: 1`?, `X-Player-App`? | `204` (`ETag`, `Cache-Control: no-store`); `400`; `401`; `403` (`feature_disabled`, wrong token without `X-Sync-Error`, or `X-Sync-Error: device-removed`); `410`; `412` (`ETag`); `413`; `429`; `500`; `507`                        |
+| `DELETE` | `/{id}`                | `X-Vault-Token`, `X-Player-App`?                                                                     | `204`; `400`; `401`; `403` (`feature_disabled` or wrong token); `404`; `429`; `500`                                                                                                                                                  |
+| `DELETE` | `/{id}/device`         | `X-Vault-Token`, `X-Sync-Device`, `X-Player-App`?                                                    | `204`; `400`; `401`; `403` (`feature_disabled` or wrong token); `404`; `429`; `500`                                                                                                                                                  |
+| `GET`    | `/{id}/devices`        | `X-Vault-Token`, `X-Sync-Device`?, `X-Player-App`?                                                   | `200` JSON (`Cache-Control: no-store`); `400`; `401`; `403` (`feature_disabled` or wrong token); `404`; `410`; `429`; `500`                                                                                                          |
+| `DELETE` | `/{id}/devices/{slot}` | `X-Vault-Token`, `X-Player-App`?                                                                     | `204`; `400`; `401`; `403` (`feature_disabled` or wrong token); `404` (unknown sync or invalid `{slot}`); `410`; `429`; `500`                                                                                                        |
 
-The optional `X-VesperTV-App: <version>` header is accepted on every route, logged at debug level, and never enforced.
+The optional `X-Player-App: <app>/<version>` header is accepted on every route, logged at debug level, and never enforced.
 Error code `device-limit` (`403` with `X-Sync-Error: device-limit` and `X-Sync-Max-Devices: 0`) is only possible when
 a non-zero limit is configured and is unreachable while `max` is `0`.
 
 #### Value formats and limits
 
-All header and path identifiers (except `{slot}` and `X-VesperTV-App`) must use URL-safe base64 characters
+All header and path identifiers (except `{slot}` and `X-Player-App`) must use URL-safe base64 characters
 `[A-Za-z0-9_-]`:
 
 | Value                       | Format / length                 | Server handling                                                                                                                                                    |
@@ -1953,13 +1972,13 @@ version (for example `"1"` or `"7"`). `If-Match` accepts a single strong, weak, 
   becomes eligible after **30 days** plus up to **1 hour** (hourly seen-time throttle) and is pruned on load, and
   removed-device block entries expire after **30 days**. Eligible syncs are removed on access or by the next daily
   sweep, which also cleans orphan blob and temp files.
-- **Rate limit:** **1200 requests per hour** per authenticated Player API user across all six Vesper sync routes.
+- **Rate limit:** **1200 requests per hour** per authenticated Player API user across all six sync routes.
   Exceeding the hourly window answers `429 Too Many Requests`.
 - **Storage:** `<storage_dir>/sync/<sha256(sync id)>/` (`meta.json` and `blob-<version>.bin`), one directory per lowercase
   SHA-256 hex digest of the sync ID, written durably and atomically under a per-sync lock (total stored blob bytes are
   capped at 2 GiB; exceeding the cap or disk full maps to `507 Insufficient Storage`). Sync directories are keyed by
-  sync ID rather than username, so multiple tuliprox accounts with `vesper_sync: true` that know the same sync ID and
-  vault token share the sync. Disabling `vesper_sync` for one user returns `403 feature_disabled` on their requests
+  sync ID rather than username, so multiple tuliprox accounts with `sync: true` that know the same sync ID and
+  vault token share the sync. Disabling `sync` for one user returns `403 feature_disabled` on their requests
   while keeping the stored sync data intact.
 
 ## 5. Playback contracts
@@ -2302,23 +2321,23 @@ Bearer `401`/`403` semantics of this API.
 ## 6. Error reference
 
 | Status | Body                                                   | Meaning                                                                      | Client action                            |
-|:-------|:-------------------------------------------------------|:-----------------------------------------------------------------------------|:-----------------------------------------|
+| :----- | :----------------------------------------------------- | :--------------------------------------------------------------------------- | :--------------------------------------- |
 | `400`  | `member not in group`                                  | Switch target is not a member                                                | Refresh the member list                  |
 | `400`  | `invalid_from_timestamp` / `invalid_to_timestamp`      | EPG time is not a timestamp or RFC 3339                                      | Fix the parameter                        |
 | `400`  | `to_must_be_after_from` / `window_exceeds_48_hours`    | Invalid EPG window                                                           | Fix the window                           |
 | `400`  | `{"error":"recording_..."}`                            | Recording command rejected (see the create and rule tables)                  | Show the code; fix the request           |
 | `400`  | `invalid_item_id`                                      | Watch progress item id is `0`                                                | Use a real Xtream id                     |
-| `400`  | empty                                                  | Malformed Vesper sync id, token, device id, `If-Match`, or blob `< 29` B     | Fix the path, header, or body            |
+| `400`  | empty                                                  | Malformed sync id, token, device id, `If-Match`, or blob `< 29` B            | Fix the path, header, or body            |
 | `401`  | text                                                   | Missing, invalid, expired, or revoked token                                  | Sign in again                            |
 | `401`  | text + `X-Token-Refresh: required`                     | Stale permission schema or missing subject                                   | Refresh, then retry                      |
 | `403`  | `feature_disabled`                                     | The plan does not allow this feature                                         | Hide the feature                         |
-| `403`  | empty (or `+ X-Sync-Error: device-removed`)            | Wrong Vesper `X-Vault-Token`, or device removed for 30 days                  | Check vault token or re-link the device  |
+| `403`  | empty (or `+ X-Sync-Error: device-removed`)            | Wrong `X-Vault-Token`, or device removed for 30 days                         | Check vault token or re-link the device  |
 | `403`  | `principal does not have the required role`            | `api_enabled: false`, `ui_enabled: false`, wrong role, or missing permission | Show a message; do not retry             |
 | `403`  | `recording_forbidden` / `recording_missing_permission` | No DVR permission for this action                                            | Hide the action                          |
 | `403`  | `recording_shared_not_administrator`                   | Shared visibility without `recording.share`                                  | Offer `private` instead                  |
 | `403`  | `recording_rule_not_owner`                             | The rule belongs to another user                                             | Hide the action                          |
 | `403`  | `recording_rule_private_not_allowed`                   | Enabled private rule while `private_recordings` is off                       | Offer `shared` instead                   |
-| `404`  | empty or `stream not found` / `channel_not_found`      | Unknown, foreign, filtered, not a group, or unknown/expired Vesper sync      | Refresh lists                            |
+| `404`  | empty or `stream not found` / `channel_not_found`      | Unknown, foreign, filtered, not a group, or unknown/expired sync             | Refresh lists                            |
 | `404`  | `{"error":"recording_not_found"}`                      | Unknown recording id                                                         | Re-read the snapshot                     |
 | `404`  | `{"error":"recording_rule_unknown"}`                   | Unknown recording rule id                                                    | Re-read the rule list                    |
 | `403`  | `principal does not have the required role`            | Player API disabled globally (`player_api_enabled: false`)                   | Server administrator disabled Player API |
@@ -2328,14 +2347,14 @@ Bearer `401`/`403` semantics of this API.
 | `409`  | `{"error":"recording_in_deleting_state"}`              | Recording is being deleted                                                   | Wait; then refresh                       |
 | `409`  | `split_unsupported_protocol`                           | Split is only implemented for MPEG-TS                                        | Keep the shared playback                 |
 | `409`  | `stream_not_shared`                                    | Stream is not shared or has no second viewer                                 | Do not split                             |
-| `410`  | empty                                                  | Vesper sync was revoked                                                      | Fetch final blob or delete the sync      |
-| `412`  | empty + `ETag`                                         | Vesper sync `If-Match` version mismatch (current `"ETag"` returned)          | Fetch latest version and merge           |
-| `413`  | empty                                                  | Watch progress body exceeds 4 KiB or Vesper sync blob exceeds 4 MiB          | Send a smaller body                      |
+| `410`  | empty                                                  | sync was revoked                                                             | Fetch final blob or delete the sync      |
+| `412`  | empty + `ETag`                                         | sync `If-Match` version mismatch (current `"ETag"` returned)                 | Fetch latest version and merge           |
+| `413`  | empty                                                  | Watch progress body exceeds 4 KiB or sync blob exceeds 4 MiB                 | Send a smaller body                      |
 | `416`  | empty + `Content-Range`                                | Unsatisfiable range                                                          | Request a valid range                    |
 | `422`  | `{"error":"recording_invalid_interval"}` and similar   | Live fields missing or on the wrong cluster                                  | Fix the body                             |
 | `429`  | `switch_cooldown` + `Retry-After`                      | Manual switch or split cooldown                                              | Wait the given seconds                   |
 | `429`  | empty + `Retry-After`                                  | Sign-in throttled                                                            | Wait the given seconds                   |
-| `429`  | empty                                                  | Fifth concurrent `/me/events` WebSocket or > 1200 Vesper sync requests/hour  | Close unused socket or back off          |
+| `429`  | empty                                                  | Fifth concurrent `/me/events` WebSocket or > 1200 sync requests/hour         | Close unused socket or back off          |
 | `500`  | `failed_reading_channels` / `failed_reading_epg`       | Server read failure                                                          | Retry with backoff                       |
 | `500`  | `{"error":"recording_persistence_failed"}`             | Server-side persistence failure                                              | Retry with backoff                       |
 | `500`  | `{"error":"recording_rule_partial_operation"}`         | Rule cancelled future recordings but the rule store failed                   | Re-read the rule list before retrying    |
@@ -2344,7 +2363,7 @@ Bearer `401`/`403` semantics of this API.
 | `502`  | `{"error":"too_many_channel_refs"}`                    | A plugin answer nested too deep or carried more than 2000 channel references | Ask for a smaller answer                 |
 | `502`  | `{"error":"..."}`                                      | A plugin function failed, timed out or answered past its cap                 | Hide the integration, retry later        |
 | `503`  | empty + `X-Tuliprox-Rejection: admission_rejected`     | Admission refused                                                            | Back off and retry later                 |
-| `507`  | `{"error":"recording_disk_full"}` or empty             | Recording or Vesper sync blob does not fit on disk                           | Free space, then retry                   |
+| `507`  | `{"error":"recording_disk_full"}` or empty             | Recording or sync blob does not fit on disk                                  | Free space, then retry                   |
 
 ## 7. End-to-end recipe
 

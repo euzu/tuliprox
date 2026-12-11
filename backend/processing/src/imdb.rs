@@ -33,6 +33,10 @@ pub enum ImdbUpdateError {
     Disabled,
     #[error("IMDb ratings update already in progress")]
     AlreadyRunning,
+    #[error("IMDb ratings update was cancelled")]
+    Cancelled,
+    #[error("IMDb ratings update expired while waiting")]
+    Expired,
     #[error("Failed to download IMDb ratings: {0}")]
     DownloadFailed(String),
     #[error("Failed to process IMDb ratings: {0}")]
@@ -85,6 +89,7 @@ pub async fn update_imdb_ratings(
             password: None,
             method: InputFetchMethod::GET,
             headers: HashMap::default(),
+            route: tuliprox_core::model::InputRoute::default(),
         };
 
         let response = send_input_with_retry_and_provider_policy_with_options_result(

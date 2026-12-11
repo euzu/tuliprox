@@ -1842,6 +1842,7 @@ pub fn ReverseProxyConfigView() -> Html {
             children: page(children),
             active_class: None,
             inactive_class: None,
+            badge: None,
         };
         let (general, stream, hls, telemetry) = if editing {
             (

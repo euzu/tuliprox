@@ -584,9 +584,13 @@ async fn update_series_info_immediate<E: EventSink + Clone + 'static, M: Metadat
     let resolve_missing_facts = reasons.contains(ResolveReason::Tmdb) || reasons.contains(ResolveReason::Date);
     let resolve_tmdb_rating = reasons.contains(ResolveReason::TmdbRating);
 
+    let route = ctx.route_for(input)?;
+    let provider_client = tuliprox_core::model::client_for_route(route.as_deref(), &ctx.client);
     update_series_metadata(
         &ctx.plugins,
         &ctx.config,
+        &provider_client,
+        route.as_deref(),
         &ctx.client,
         input,
         id,
@@ -720,6 +724,8 @@ pub async fn update_series_metadata<P: PluginHost>(
     plugins: &P,
     app_config: &Arc<AppConfig>,
     client: &reqwest::Client,
+    route: Option<&tuliprox_core::model::ProxyRoute>,
+    tmdb_client: &reqwest::Client,
     input: &ConfigInput,
     id: ProviderIdType,
     active_provider: &Arc<ActiveProviderManager>,
@@ -825,7 +831,7 @@ pub async fn update_series_metadata<P: PluginHost>(
             let info_url = xtream::get_xtream_player_api_info_url(input, XtreamCluster::Series, series_id)
                 .ok_or_else(|| shared::error::TuliproxError::Config("Failed to build info URL".to_string()))?;
 
-            let input_source = InputSource::from(input).with_url(info_url);
+            let input_source = InputSource::for_request_url(input, info_url, None)?.with_route(route);
             let content = xtream::get_xtream_stream_info_content(app_config, client, &input_source, true)
                 .await
                 .map_err(|e| shared::error::TuliproxError::Config(format!("{e}")))?;
@@ -911,8 +917,12 @@ pub async fn update_series_metadata<P: PluginHost>(
             let tmdb_storage = metadata_update_config
                 .filter(|cfg| cfg.tmdb.enabled)
                 .map(|cfg| MetadataStorage::new(std::path::PathBuf::from(&cfg.cache_path)));
-            let meta_resolver =
-                MetadataResolver::from_config(library_config, metadata_update_config, client.clone(), tmdb_storage);
+            let meta_resolver = MetadataResolver::from_config(
+                library_config,
+                metadata_update_config,
+                tmdb_client.clone(),
+                tmdb_storage,
+            );
 
             let mut meta = None;
             let mut tried_title = false;
@@ -1074,9 +1084,8 @@ pub async fn update_series_metadata<P: PluginHost>(
                                     .probe_remote_seekable_url_with_cancel(client, &probe_params, cancel_token)
                                     .await
                             } else {
-                                FfmpegExecutor::new()
-                                    .probe_url_with_cancel(&probe_params, config.proxy.as_ref(), cancel_token)
-                                    .await
+                                let proxy = config.resolve_proxy(tuliprox_core::model::selection_of(route))?;
+                                FfmpegExecutor::new().probe_url_with_cancel(&probe_params, proxy, cancel_token).await
                             };
                             match probe_result {
                                 ProbeUrlOutcome::Success(_quality, raw_video, raw_audio, _stats) => {

@@ -1,6 +1,8 @@
 #[cfg(unix)]
 use super::ConcurrentLiveFixture;
-use super::{app_config_with_listener, ensure_recording_worker_running, scheduled_task, serve_range_fixture};
+use super::{
+    app_config_with_listener, ensure_recording_worker_running, scheduled_task, serve_range_fixture, test_http_clients,
+};
 use crate::recording::{
     recording_capacity::{stub::StubCapacity, RecordingCapacityPort},
     recording_queue::RecordingQueue,
@@ -74,6 +76,7 @@ async fn vod_and_series_transfers_reach_the_local_listener_past_a_configured_pro
         let capacity: Arc<dyn RecordingCapacityPort> = StubCapacity::with_room() as Arc<dyn RecordingCapacityPort>;
         ensure_recording_worker_running(
             &app_config,
+            &test_http_clients(),
             &RecordingConfig::from(&shared::model::RecordingConfigDto { enabled: true, ..Default::default() }),
             &queue,
             &NoopSink,

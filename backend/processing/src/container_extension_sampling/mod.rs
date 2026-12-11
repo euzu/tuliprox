@@ -219,6 +219,7 @@ fn states_extension(raw: Option<&str>) -> bool { raw.is_some_and(|raw| normalize
 pub async fn sample_container_extensions(
     app_config: &Arc<AppConfig>,
     http_client: &reqwest::Client,
+    proxy_fingerprint: &str,
     input: &ConfigInput,
     maintenance: &dyn MaintenanceGate,
     cancel: &CancellationToken,
@@ -279,7 +280,7 @@ pub async fn sample_container_extensions(
     };
     let (candidates, pruned) = candidates;
 
-    let portal = StalkerSamplingPortal { app_config, http_client, input };
+    let portal = StalkerSamplingPortal { app_config, http_client, proxy_fingerprint, input };
     let should_stop = || cancel.is_cancelled() || maintenance.is_in_maintenance(&input.name);
     let mut report = run_sampling(&portal, &candidates, limits, &mut ledger, cancel, pause_gate, &should_stop).await;
     report.pruned = u32::try_from(pruned).unwrap_or(u32::MAX);
@@ -341,14 +342,22 @@ pub async fn load_persisted_container_extension_ledgers(app_config: &AppConfig) 
 struct StalkerSamplingPortal<'a> {
     app_config: &'a Arc<AppConfig>,
     http_client: &'a reqwest::Client,
+    proxy_fingerprint: &'a str,
     input: &'a ConfigInput,
 }
 
 impl ContainerExtensionPortal for StalkerSamplingPortal<'_> {
     async fn resolve(&self, stream_id: u32) -> SamplingAnswer {
         let account_name = self.input.name.as_ref();
-        match resolve_stalker_link_for_sampling(self.app_config, self.http_client, self.input, account_name, stream_id)
-            .await
+        match resolve_stalker_link_for_sampling(
+            self.app_config,
+            self.http_client,
+            self.proxy_fingerprint,
+            self.input,
+            account_name,
+            stream_id,
+        )
+        .await
         {
             Ok(Some(url)) => extract_extension_from_url(&url).and_then(normalize_container_extension).map_or_else(
                 || {

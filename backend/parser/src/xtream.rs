@@ -35,13 +35,20 @@ fn next_group_map_key<T>(group_map: &IndexMap<u32, T>) -> u32 {
     candidate
 }
 
+/// A blocking reader over `reader` for the JSON parser. `serde_json` reads one
+/// byte at a time; without the buffer every byte would be its own `block_on`
+/// round trip through the runtime.
+fn sync_reader(reader: DynReader) -> std::io::BufReader<tokio_util::io::SyncIoBridge<DynReader>> {
+    std::io::BufReader::with_capacity(64 * 1024, tokio_util::io::SyncIoBridge::new(reader))
+}
+
 async fn map_to_xtream_category(
     categories: DynReader,
     input_name: &Arc<str>,
 ) -> Result<Vec<XtreamCategory>, TuliproxError> {
     let input_name_clone = Arc::clone(input_name);
     spawn_blocking(move || {
-        let reader = tokio_util::io::SyncIoBridge::new(categories);
+        let reader = sync_reader(categories);
         match serde_json::from_reader::<_, Vec<XtreamCategory>>(reader) {
             Ok(xtream_categories) => Ok(xtream_categories),
             Err(err) => Err(TuliproxError::RepositoryXtream(format!(
@@ -62,7 +69,7 @@ async fn map_to_xtream_streams(
 ) -> Result<Vec<StreamProperties>, TuliproxError> {
     let input_name_clone = Arc::clone(input_name);
     spawn_blocking(move || {
-        let reader = tokio_util::io::SyncIoBridge::new(streams);
+        let reader = sync_reader(streams);
 
         let parsed: Result<Vec<StreamProperties>, serde_json::Error> = match xtream_cluster {
             XtreamCluster::Live => serde_json::from_reader::<_, Vec<LiveStreamProperties>>(reader)
@@ -260,7 +267,7 @@ pub async fn parse_xtream(
                         let item_type = PlaylistItemType::from(xtream_cluster);
                         let mut item = PlaylistItem {
                             header: PlaylistItemHeader {
-                                id: stream.get_stream_id().intern(),
+                                id: shared::utils::unique_arc_str(stream.get_stream_id().to_string()),
                                 uuid: generate_provider_playlist_uuid(
                                     &input_name,
                                     &stream.get_stream_id().to_string(),
@@ -304,13 +311,13 @@ pub async fn parse_xtream(
 
                     Ok(Some(
                         group_map
-                            .values()
+                            .into_values()
                             .filter(|category| !category.channels.is_empty())
                             .map(|category| PlaylistGroup {
                                 id: category.category_id,
                                 xtream_cluster,
-                                title: Arc::clone(&category.category_name),
-                                channels: category.channels.clone(),
+                                title: category.category_name,
+                                channels: category.channels,
                             })
                             .collect(),
                     ))
@@ -366,7 +373,7 @@ where
     let unknown_cat_pos = u32::try_from(cat_order.len()).unwrap_or(u32::MAX);
 
     spawn_blocking(move || {
-        let reader = tokio_util::io::SyncIoBridge::new(streams);
+        let reader = sync_reader(streams);
         let mut deserializer = serde_json::Deserializer::from_reader(reader);
 
         let mut cat_counters: HashMap<u32, u32> = HashMap::new();
@@ -493,7 +500,7 @@ where
     let item_type = PlaylistItemType::from(cluster);
     let mut item = PlaylistItem {
         header: PlaylistItemHeader {
-            id: stream.get_stream_id().intern(),
+            id: shared::utils::unique_arc_str(stream.get_stream_id().to_string()),
             uuid: generate_provider_playlist_uuid(input_name, &stream.get_stream_id().to_string(), item_type),
             name: stream.get_name(),
             logo: stream.get_stream_icon(),

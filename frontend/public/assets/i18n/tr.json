@@ -581,6 +581,20 @@
       "URL_IPV4": "Dedicated URL to fetch the current public IPv4 address (e.g. https://ipinfo.io/ip).",
       "URL_IPV6": "Dedicated URL to fetch the current public IPv6 address."
     },
+    "JOB_LANE_CONFIG": {
+      "QUEUE_SIZE": "Bu kuyrukta aynı anda kaç işin bekleyebileceği (1–1024, varsayılan 16). Bundan sonraki istek, bir yer boşalana kadar \"kuyruk dolu\" olarak reddedilir.",
+      "HISTORY_SIZE": "Geçmiş listesi ve durum uç noktası için kaç tamamlanmış işin saklanacağı (0–1000, varsayılan 30).",
+      "MAX_PARALLEL": "Bu kuyruktaki kaç işin aynı anda çalışabileceği (1–16, varsayılan 1; eklenti görevleri için 4). Aynı hedefi veya girdiyi paylaşan oynatma listesi güncellemeleri yine sırayla çalışır; 1'den büyük değerler birbirinden bağımsız hedeflerin güncellemelerini paralel çalıştırır, bu daha fazla bellek, CPU ve sağlayıcı bağlantısı gerektirir. Kütüphane taraması, GeoIP ve IMDb kuyrukları değer ne olursa olsun her zaman tek seferde bir iş çalıştırır. Eklenti görevlerinde farklı görevler yan yana çalışır, ancak aynı görev hiçbir zaman aynı anda iki kez çalışmaz.",
+      "PENDING_TTL_SECS": "Bu kadar saniye sonra hâlâ başlamamış bekleyen bir işi düşürür. 0, iş çalışana kadar onu tutar.",
+      "PER_SOURCE_LIMIT": "Tek bir kaynağın (bir eklenti, bir kullanıcı, bir zamanlama) aynı anda kaç bekleyen işi olabileceği; böylece yoğun tek bir kaynak kuyruğu dolduramaz. 0 sınırsız demektir; değer kuyruk boyutunu aşamaz.",
+      "PER_PLUGIN_LIMIT": "Bir eklentinin kendisi iş kuyruğa eklediğinde aynı anda kaç bekleyen işi olabileceği. 0, eklentiye özel sınır yok demektir; daha düşükse kaynak başına sınır yine geçerlidir. Kuyruk boyutunu aşmamalıdır.",
+      "PERSIST_PENDING": "Bekleyen işleri diske kaydeder, böylece yeniden başlatmadan sonra tekrar kuyruğa alınırlar. Kaynakları bu arada değişmiş bir çalma listesi güncellemesi başlarken hedef adına göre yeniden çözülür; bir giriş eylemi, içerik değiştirme veya kapsam sabitlemiş olan ise başarısız olur.",
+      "PERSIST_HISTORY": "Tamamlanan işleri diske kaydeder; böylece yeniden başlatmadan sonra bile geçmiş, gece çalışmasının neden başarısız olduğunu gösterir. Yeniden başlatmadan sonra yüklenen bir iş, Yeniden dene ile tekrar kuyruğa alınamaz.",
+      "MAX_RUN_SECS": "Bu kadar süredir çalışan işi zaman aşımına uğramış olarak işaretler ve durdurur; sonra başarısız olarak kaydedilir ve yeniden denenmez. Ortasında durdurulamayan bir iş (kitaplık taraması, veritabanı indirmeleri) yalnızca işaretlenir ve bildirilir. 0, işin gerektiği kadar çalışmasına izin verir.",
+      "RETRY_ATTEMPTS": "Başarısız bir işin kaç kez daha çalıştırılacağı (0–10). Yalnızca başarısızlık yeniden denenir; iptal edilen, kısmi veya zaman aşımına uğrayan iş denenmez. 0 asla yeniden denemez.",
+      "RETRY_BACKOFF_SECS": "Başarısız bir işin ilk yeniden denemeden önce ne kadar bekleyeceği. Sonraki her deneme iki kat bekler, en çok bir saat. Yalnızca yeniden deneme sayısı 0'dan büyükse kullanılır.",
+      "WAIT_ALERT_SECS": "Bir iş başlamadan bu kadar süre beklediğinde iş uyarısı bildirimi oluşturur. 0 asla uyarmaz."
+    },
     "LIBRARY_CONFIG": {
       "ENABLED": "Globally enables or disables the local media library feature.",
       "FORMATS": "List of metadata formats to write (e.g. 'nfo' for Kodi-compatible sidecars).",
@@ -728,6 +742,16 @@
       "RETRY_LOAD_RETRY_DELAY": "Wait time before retrying to load saved retry-state data after a read failure.\n\nThis helps when storage is temporarily busy or unavailable.\n\nExamples: `30s`, `1m`, `5m`.",
       "USER_PRIORITY": "Connection priority assigned to probe tasks. lowest priority = 127 (default), highest priority = -128. Do not set less than 1 because default user priority is 0."
     },
+    "NAMED_PROXY": {
+      "ALIASES": "Bu proxy üzerinden yönlendirilen takma adlar. Giriş ve sağlayıcı atamalarını geçersiz kılar; her takma ad en fazla bir proxy'ye ait olabilir.",
+      "DIRECT": "Herhangi bir proxy olmadan doğrudan bağlan (genel proxy ve proxy ortam değişkenlerini geçersiz kılar).",
+      "INPUTS": "Bu proxy üzerinden yönlendirilen girişler. Sağlayıcı atamalarını geçersiz kılar; her giriş en fazla bir proxy'ye ait olabilir.",
+      "NAME": "Bu giden proxy için benzersiz ad (\"default\" ayrılmıştır).",
+      "PASSWORD": "İsteğe bağlı proxy kimlik doğrulama parolası (kullanıcı adı gerektirir).",
+      "PROVIDERS": "Bu proxy üzerinden yönlendirilen sağlayıcı profilleri. Her sağlayıcı en fazla bir proxy'ye ait olabilir.",
+      "URL": "Giden proxy URL'si (örneğin socks5h://127.0.0.1:1080 veya http://proxy:3128).",
+      "USERNAME": "İsteğe bağlı proxy kimlik doğrulama kullanıcı adı (parola gerektirir)."
+    },
     "PROXY_CONFIG": {
       "PASSWORD": "Password or credential used for this account or service.",
       "URL": "Target URL for this setting.",
@@ -766,7 +790,7 @@
       "PLAYER_WATCH_PROGRESS": "Oynatıcının film ve bölümlerin oynatma konumunu kaydetmesine ve oradan devam etmesine izin verir.\n\nDevral = değeri plandan al; plan yoksa yerleşik varsayılan geçerlidir.",
       "PLAYER_EVENT_STREAM": "Oynatıcıya yayın, failover ve kayıt değişikliklerini bildiren kişisel olay akışına (WebSocket) izin verir.\n\nDevral = değeri plandan al; plan yoksa yerleşik varsayılan geçerlidir.",
       "PLAYER_PLUGIN_RPC": "Oynatıcının oynatıcılar için sunulan eklenti işlevlerini çağırmasına izin verir (örneğin kanallarıyla birlikte spor etkinlikleri).\n\nDevral = değeri plandan al; plan yoksa yerleşik varsayılan geçerlidir.",
-      "PLAYER_VESPER_SYNC": "Oynatıcının uçtan uca şifrelenmiş VesperTV eşitleme verilerini cihazlar arasında depolamasına ve eşitlemesine izin verir.\n\nDevral = değeri plandan al; plan yoksa yerleşik varsayılan geçerlidir.",
+      "PLAYER_SYNC": "Oynatıcının uçtan uca şifrelenmiş eşitleme verilerini cihazlar arasında depolamasına ve eşitlemesine izin verir.\n\nDevral = değeri plandan al; plan yoksa yerleşik varsayılan geçerlidir.",
       "PLAYER_PRIVATE_RECORDINGS": "Oynatıcının özel kayıtlar ve özel yinelenen kurallar oluşturmasına izin verir (varsayılan: etkin). `false` ve kayıt seviyesi `shared` olduğunda yalnızca paylaşılan kayıtlar oluşturulabilir; mevcut özel kayıtlar okunabilir, iptal edilebilir ve silinebilir kalır.\n\nDevral = değeri plandan al; plan yoksa yerleşik varsayılan geçerlidir."
     },
     "USER_PLAN": {
@@ -789,7 +813,7 @@
       "WATCH_PROGRESS": "Oynatıcının film ve bölümlerin oynatma konumunu kaydetmesine ve oradan devam etmesine izin verir.\n\nBu plandaki kendi değeri olmayan kullanıcılar bu ayarı devralır.",
       "EVENT_STREAM": "Oynatıcıya yayın, failover ve kayıt değişikliklerini bildiren kişisel olay akışına (WebSocket) izin verir.\n\nBu plandaki kendi değeri olmayan kullanıcılar bu ayarı devralır.",
       "PLUGIN_RPC": "Oynatıcının bu plandaki oynatıcılara sunulan eklenti işlevlerini çağırmasına izin verir.\n\nBu plandaki kendi değeri olmayan kullanıcılar bu ayarı devralır.",
-      "VESPER_SYNC": "Oynatıcının uçtan uca şifrelenmiş VesperTV eşitleme verilerini cihazlar arasında depolamasına ve eşitlemesine izin verir.\n\nBu plandaki kendi değeri olmayan kullanıcılar bu ayarı devralır.",
+      "SYNC": "Oynatıcının uçtan uca şifrelenmiş eşitleme verilerini cihazlar arasında depolamasına ve eşitlemesine izin verir.\n\nBu plandaki kendi değeri olmayan kullanıcılar bu ayarı devralır.",
       "PRIVATE_RECORDINGS": "Oynatıcının özel kayıtlar ve özel yinelenen kurallar oluşturmasına izin verir (varsayılan: etkin). `false` ve kayıt seviyesi `shared` olduğunda yalnızca paylaşılan kayıtlar oluşturulabilir; mevcut özel kayıtlar okunabilir, iptal edilebilir ve silinebilir kalır.\n\nBu plandaki kendi değeri olmayan kullanıcılar bu ayarı devralır."
     },
     "RATE_LIMIT_CONFIG": {
@@ -1244,6 +1268,15 @@
     "MCP_RESTART_REQUIRED": "MCP uç noktası başlangıçta bağlanır. Bu ayarlardaki değişiklikleri uygulamak için Tuliprox'u yeniden başlatın."
   },
   "LABEL": {
+    "EXPAND_COLLAPSE": "Genişlet veya daralt",
+    "CATEGORY_FILTER": "Beyaz liste / kara liste",
+    "CATEGORY_ORDER": "Kategori sırası (Xtream)",
+    "CATEGORY_ORDER_HINT": "Xtream kategori listeleri için geçerlidir. Bu listelere göre sıralayan oynatıcılar sizin sıranızı gösterir; M3U listeleri sağlayıcı sırasını korur.",
+    "CATEGORY_ORDER_PROVIDER": "Sağlayıcı sırası",
+    "CATEGORY_ORDER_ASC": "A-Z",
+    "CATEGORY_ORDER_DESC": "Z-A",
+    "CATEGORY_ORDER_CUSTOM": "Özel",
+    "CATEGORY_ORDER_DRAG": "Sıralamak için sürükleyin",
     "MANAGED_CHANNELS": "Yönetilen kanallar",
     "PLUGIN_REFERENCE_INPUT_MANAGED": "Girdi tarafından yönetilen kanallar",
     "PLUGIN_REFERENCE_TARGET_MANAGED": "Hedef tarafından yönetilen kanallar",
@@ -1913,6 +1946,11 @@
     "SELECTION_POLICY": "Selection Policy",
     "PROVIDER_URLS": "Provider URLs",
     "PROXY": "Proxy",
+    "ADD_PROXY": "Proxy Ekle",
+    "DIRECT": "Doğrudan",
+    "GLOBAL_PROXY": "Genel Proxy",
+    "NAMED_PROXIES": "Adlandırılmış Proxy'ler",
+    "PROVIDERS": "Sağlayıcılar",
     "PROXY_CONFIG": "Proxy",
     "PUSHOVER": "Pushover",
     "QOS_AGGREGATION": "QoS Aggregation",
@@ -1949,7 +1987,7 @@
     "WATCH_PROGRESS": "İzleme ilerlemesi",
     "EVENT_STREAM": "Olay akışı",
     "PLUGIN_RPC": "Eklenti işlevleri",
-    "VESPER_SYNC": "Vesper eşitleme",
+    "SYNC": "Eşitleme",
     "PRIVATE_RECORDINGS": "Özel kayıtlar",
     "PLAYER_RECORDING_QUOTA": "Kayıt kotası",
     "INHERIT": "Plandan devral",
@@ -2458,6 +2496,8 @@
     "FAILOVER_GROUPS_MATCH_BY": "Göre eşleştir",
     "FAILOVER_GROUPS_ALLOW_PROVIDER_GRACE": "Sağlayıcı grace bağlantısına izin ver",
     "FAILOVER_GROUPS_CONFIG": "Failover grupları",
+    "JOBS_CONFIG": "İşler",
+    "JOBS": "İşler",
     "FAILOVER_GROUPS_GLOBAL": "Genel",
     "FAILOVER_GROUPS_MATCH_AS_ASCII": "Aksanları yoksay (ASCII)",
     "FAILOVER_GROUPS_STRIP_REGEX": "Addan kaldır (regex)",
@@ -2835,7 +2875,8 @@
     "PLUGIN_IMPORT_STEP_VALIDATE": "Doğrula",
     "PLUGIN_IMPORT_STEP_COMPILE": "Derle",
     "PLUGIN_IMPORT_STEP_INSTALL": "Kur",
-    "PLUGIN_IMPORT_STEP_RELOAD": "Yeniden yükle"
+    "PLUGIN_IMPORT_STEP_RELOAD": "Yeniden yükle",
+    "MSG_KIND_JOB_ALERT": "İş Uyarısı"
   },
   "MESSAGES": {
     "CLIPBOARD_NOT_SUPPORTED": "Clipboard not supported.\nYour browser or current context does not allow clipboard access.\nPlease use HTTPS or localhost.",
@@ -2856,7 +2897,12 @@
     },
     "LOGIN": {
       "MESSAGE": "Enter Your Credentials",
-      "FAILED": "Failed to login"
+      "FAILED": "Failed to login",
+      "ACCOUNT_EXPIRED": "Hesabınızın süresi doldu",
+      "ACCOUNT_DISABLED": "Hesabınız devre dışı",
+      "ACCOUNT_BANNED": "Hesabınız yasaklandı",
+      "ACCOUNT_INACTIVE": "Hesabınız henüz etkin değil",
+      "ACCOUNT_UNAVAILABLE": "Hesabınız şu anda kullanılamıyor, yöneticiye başvurun"
     },
     "MAINTENANCE": {
       "LOAD_FAILED": "Could not load maintenance state",
@@ -2877,7 +2923,9 @@
       "API_PROXY_SERVER_TITLE": "No server endpoints",
       "API_PROXY_SERVER_HINT": "Add a server entry to define the host and ports your clients use to reach the playlists.",
       "API_PROXY_PLANS_TITLE": "No plans",
-      "API_PROXY_PLANS_HINT": "Add a plan to define reusable capability tiers (clusters, connection limits, content filters) for your users."
+      "API_PROXY_PLANS_HINT": "Add a plan to define reusable capability tiers (clusters, connection limits, content filters) for your users.",
+      "NAMED_PROXIES_TITLE": "Adlandırılmış proxy yok",
+      "NAMED_PROXIES_HINT": "Sağlayıcı, giriş veya takma ad başına giden bağlantılar atamak için adlandırılmış bir proxy veya doğrudan rota ekleyin."
     },
     "PLAYLIST": {
       "WEBPLAYER_URL_COPY_TO_CLIPBOARD": "The copied WebPlayer url is valid for 30 seconds."
@@ -3030,6 +3078,7 @@
       "INPUT_BUSY": "Another update is already running or queued. {action} for {input} was not started.",
       "INPUT_DISABLED": "This input is disabled in configuration and cannot be updated.",
       "INPUT_FAILED": "{action} for {input} could not be started.",
+      "INPUT_REJECTED": "{input} için {action} başlatılmadı.",
       "LIBRARY_DESCRIPTION": "Rescan the local library and rebuild the selected targets with all required input data.",
       "LIBRARY_CATALOG": "Library catalog",
       "LIBRARY_MOVIES": "Movies",
@@ -3138,7 +3187,13 @@
       "PLAYER_FEATURES_NUMBER_GREATER_THAN_ZERO": "Değer 0'dan büyük olmalıdır.",
       "NETWORK_ACCESS_COUNTRIES": "Enter one 2-letter ISO country code per entry, for example DE.",
       "NETWORK_ACCESS_NETWORKS": "Enter one CIDR per entry, for example 192.168.0.0/16 or 2001:db8::/32.",
-      "REQUIRED": "This field is required."
+      "REQUIRED": "This field is required.",
+      "PROXY_NAME_REQUIRED": "Proxy adı gereklidir.",
+      "PROXY_NAME_RESERVED": "\"default\" proxy adı ayrılmıştır.",
+      "PROXY_NAME_DUPLICATE": "\"{name}\" proxy'si zaten var.",
+      "PROXY_URL_REQUIRED": "Doğrudan etkin değilse proxy URL'si gereklidir.",
+      "PROXY_CREDENTIALS_INCOMPLETE": "Kullanıcı adı ve parola birlikte sağlanmalıdır.",
+      "PROXY_OBJECT_ALREADY_ASSIGNED": "\"{object}\" zaten \"{proxy}\" proxy'sine atanmış."
     },
     "GEOIP": {
       "FAIL": "Failed to download Geo-IP db!",
@@ -3146,11 +3201,14 @@
     },
     "IMDB": {
       "ALREADY_RUNNING": "IMDb puanı güncellemesi zaten çalışıyor.",
+      "CANCELLED": "IMDb puanı güncellemesi çalışmadan önce iptal edildi.",
+      "EXPIRED": "IMDb puanı güncellemesi kuyrukta beklerken zaman aşımına uğradı.",
       "FAIL": "IMDb puanları güncellenemedi!",
       "SUCCESS": "IMDb puanları başarıyla güncellendi ({rows} satır)"
     },
     "USER_BOUQUET": {
-      "FAIL": "Failed to download user bouquets!"
+      "FAIL": "Failed to download user bouquets!",
+      "WHITELIST_HIDES_CLUSTER": "Beyaz liste bir kategorinin tüm gruplarını gizleyemez. Tüm grupların gizlendiği her kategoride en az bir grubun işaretini kaldırın, ardından beyaz listeye geçin."
     },
     "FAILOVER_GROUPS_APPLY_BUSY": "Bu hedef için zaten bir çalma listesi güncellemesi sırada bekliyor.",
     "FAILOVER_GROUPS_APPLY_HINT": "Uygula bir çalma listesi güncellemesi başlatır; girdi önbelleği dikkate alınır.",
@@ -3389,6 +3447,7 @@
     "TABLE_PLAYLIST_INPUTS": "Playlist inputs",
     "TABLE_PLAYLIST_TARGETS": "Playlist targets",
     "TABLE_CONFIG_API_SERVERS": "API servers",
+    "TABLE_CONFIG_PROXIES": "Proxy'ler",
     "TABLE_CONFIG_USER_PLANS": "User plans",
     "TABLE_RBAC_USERS": "Web UI users",
     "TABLE_RBAC_GROUPS": "Groups",
@@ -3420,5 +3479,153 @@
     "too_many_groups": "Sıra listesinde çok fazla grup var",
     "empty_group_name": "Grup adı boş olamaz",
     "duplicate_group_name": "Yinelenen grup adı"
+  },
+  "JOBS": {
+    "LANE": {
+      "PLAYLIST_UPDATE": "Oynatma listesi güncellemeleri",
+      "LIBRARY_SCAN": "Kütüphane taramaları",
+      "GEOIP_UPDATE": "GeoIP güncellemeleri",
+      "IMDB_RATINGS_UPDATE": "IMDb puan güncellemeleri",
+      "PLUGIN_TASK": "Eklenti görevleri"
+    },
+    "CONFIG": {
+      "QUEUE_SIZE": "Kuyruk boyutu",
+      "HISTORY_SIZE": "Geçmiş boyutu",
+      "MAX_PARALLEL": "En fazla paralel iş",
+      "PENDING_TTL_SECS": "Bekleme süresi sınırı (saniye)",
+      "PER_SOURCE_LIMIT": "Kaynak başına sınır",
+      "PER_PLUGIN_LIMIT": "Eklenti başına sınır",
+      "PERSIST_PENDING": "Bekleyen işleri yeniden başlatmalarda koru",
+      "NEVER": "Asla",
+      "NO_LIMIT": "Sınırsız",
+      "MAX_PARALLEL_INFO": "Aynı hedefi veya girdiyi paylaşan işler her zaman sırayla çalışır. 1'den büyük bir değer, bağımsız hedeflerin oynatma listesi güncellemelerinin paralel çalışmasını sağlar.",
+      "SERIAL_LANE_INFO": "Bu kuyruk her zaman tek seferde bir iş çalıştırır: tüm işleri aynı veritabanı üzerinde çalışır, bu yüzden \"En fazla paralel iş\" burada etkisizdir.",
+      "PLUGIN_TASK_LANE_INFO": "Farklı eklenti görevleri \"En fazla paralel iş\" sınırına kadar yan yana çalışır; aynı görev hiçbir zaman aynı anda iki kez çalışmaz.",
+      "PARALLEL_MODE_OFF_INFO": "Paralel mod (ana ayarlardaki process_parallel) kapalı; bu yüzden çalma listesi güncellemeleri tek tek çalışır ve bu değerin etkisi yoktur. Birbirinden bağımsız hedeflerin güncellemelerini aynı anda çalıştırmak için paralel modu açın.",
+      "ZERO_VALUES_INFO": "0, bekleme süresi sınırını ve kaynak başına sınırı kapatır.",
+      "PERSIST_HISTORY": "İş geçmişini yeniden başlatmalarda koru",
+      "MAX_RUN_SECS": "Çalışma süresi sınırı (saniye)",
+      "RETRY_ATTEMPTS": "Yeniden deneme sayısı",
+      "RETRY_BACKOFF_SECS": "Yeniden deneme beklemesi (saniye)",
+      "WAIT_ALERT_SECS": "Bekleme uyarısı (saniye)",
+      "OFF": "Kapalı"
+    },
+    "QUEUE": {
+      "RUNNING": "Çalışıyor",
+      "QUEUED": "Bekliyor",
+      "HISTORY": "Geçmiş ({count})",
+      "EMPTY_RUNNING": "Çalışan bir şey yok.",
+      "EMPTY_QUEUED": "Bekleyen iş yok.",
+      "EMPTY_HISTORY": "Henüz tamamlanmış iş yok.",
+      "CANCEL": "İptal et",
+      "MOVE_TO_FRONT": "Başa taşı",
+      "STOPPING": "Durduruluyor…",
+      "NOT_CANCELLABLE": "Sonuna kadar çalışır",
+      "SOURCE": "Kaynak",
+      "STARTED": "Başladı",
+      "ELAPSED": "Geçen süre",
+      "WAITED": "Bekleme süresi",
+      "EXPIRES_IN": "Süresi doluyor",
+      "MERGED": "+{count} birleştirildi",
+      "QUEUED_AT": "Kuyruğa alındı",
+      "FINISHED": "Bitti",
+      "WAIT": "Bekleme",
+      "RUN": "Çalışma",
+      "LOAD_FAILED": "İş kuyruğu yüklenemedi.",
+      "CANCEL_RUNNING_CONFIRM": "Çalışan \"{summary}\" işi durdurulsun mu?",
+      "CANCEL_REQUESTED": "Durdurma istendi. İş birazdan sona erecek.",
+      "CANCELLED": "İş iptal edildi.",
+      "PROMOTED": "İş kuyruğun başına taşındı.",
+      "JOB_GONE": "İş artık mevcut değil.",
+      "JOB_MOVED_ON": "İşin durumu zaten değişti; kuyruk yenilendi.",
+      "ACTION_FAILED": "İşlem başarısız oldu: {error}",
+      "RETRY": "Yeniden dene",
+      "RETRY_QUEUED": "İş yeniden kuyruğa alındı.",
+      "RETRY_MERGED": "Yeniden deneme, zaten bekleyen bir işe katıldı.",
+      "RETRY_UNAVAILABLE": "Bu iş artık yeniden kuyruğa alınamaz; çalıştığından beri sunucu yeniden başlatıldı.",
+      "CLEAR_HISTORY": "Geçmişi temizle",
+      "CLEAR_HISTORY_CONFIRM": "Bu kuyruğun tamamlanan {count} işi unutulsun mu?",
+      "HISTORY_CLEARED": "Geçmiş temizlendi.",
+      "ATTEMPT": "{attempt}. deneme",
+      "RETRYING_IN": "{time} sonra yeniden denenecek",
+      "LAST_ERROR": "Son hata",
+      "TIMED_OUT": "Zaman aşımı",
+      "OVER_LIMIT": "Süre sınırını aştı",
+      "IDLE": "Boşta",
+      "NO_FAILED": "Başarısız iş yok.",
+      "STATUS_BUSY": "{running} çalışıyor · {waiting} bekliyor",
+      "DETAILS": "İstatistikler"
+    },
+    "STATE": {
+      "QUEUED": "Kuyrukta",
+      "RUNNING": "Çalışıyor",
+      "SUCCEEDED": "Başarılı",
+      "PARTIAL": "Kısmi",
+      "FAILED": "Başarısız",
+      "CANCELLED": "İptal edildi",
+      "EXPIRED": "Süresi doldu"
+    },
+    "RESULT": {
+      "LIBRARY_SCAN": "{scanned} dosya tarandı: {added} eklendi, {updated} güncellendi, {removed} kaldırıldı",
+      "LIBRARY_SCAN_ERRORS": "{errors} hata",
+      "IMDB_ROWS": "{rows} puan yüklendi",
+      "SKIPPED_REASON": "Atlandı: {reason}",
+      "ERROR_KIND": {
+        "DISABLED": "Özellik kapalı.",
+        "DOWNLOAD_FAILED": "İndirme başarısız oldu.",
+        "ALREADY_RUNNING": "Başka bir güncelleme zaten çalışıyordu.",
+        "SCAN_FAILED": "Tarama başarısız oldu.",
+        "SKIPPED": "İş atlandı.",
+        "UNKNOWN": "Eklenti veya görev yok ya da eklentiler kapalı.",
+        "FAILED": "İş başarısız oldu."
+      }
+    },
+    "PRIORITY": {
+      "LOW": "Düşük",
+      "NORMAL": "Normal",
+      "HIGH": "Yüksek"
+    },
+    "SOURCE": {
+      "API": "Web arayüzü / API",
+      "MCP": "MCP",
+      "MEDIA_SERVER": "Medya sunucusu",
+      "FAILOVER": "Yedekleme (failover)",
+      "PLUGIN": "Eklenti",
+      "SCHEDULE": "Zamanlama",
+      "BOOT": "Başlangıç",
+      "METADATA_TRIGGER": "Meta veri güncellemesi",
+      "SYSTEM": "Sistem"
+    },
+    "REJECTED": {
+      "QUEUE_FULL": "Kuyruk dolu ({queued}/{queue_size}).",
+      "SOURCE_LIMIT": "Bu kaynağın zaten en fazla sayıda bekleyen işi var ({queued}/{queue_size} kuyrukta).",
+      "CLOSED": "İş kuyruğu kapanıyor.",
+      "RETRY_IN": "~{secs} sn sonra yeniden deneyin."
+    },
+    "METRICS": {
+      "QUEUED": "Bekliyor",
+      "RUNNING": "Çalışıyor",
+      "WITH_PEAK": "{now} (en yüksek {peak})",
+      "SUCCESS_RATE": "Başarı oranı",
+      "WAIT": "Bekleme",
+      "RUN": "Çalışma",
+      "AVG_P95": "ort. {avg} · p95 {p95}",
+      "ACCEPTED": "Kabul edildi",
+      "MERGED": "Birleştirildi",
+      "REJECTED": "Reddedildi",
+      "REJECTED_DETAIL": "{total} (kuyruk dolu {full} · kaynak sınırı {source})",
+      "EXPIRED": "Süresi doldu",
+      "CANCELLED": "İptal edildi",
+      "LAST_SUCCESS": "Son başarı"
+    },
+    "VIEW": {
+      "NO_LANES": "Bu hesap hiçbir iş kuyruğunu göremez.",
+      "SUMMARY_RUNNING": "Çalışan",
+      "SUMMARY_WAITING": "Bekleyen",
+      "SUMMARY_FAILED": "Başarısız (24 sa)",
+      "FILTER_ALL": "Tüm kuyruklar",
+      "FAILED_ONLY": "Yalnızca başarısızlar",
+      "NO_MATCH": "Hiçbir kuyruk bu filtreye uymuyor."
+    }
   }
 }

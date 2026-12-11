@@ -28,8 +28,8 @@ struct RecordingSink {
 }
 
 impl MetadataUpdateSink for RecordingSink {
-    async fn acquire_update_pause_guard(&self) -> tokio::sync::OwnedRwLockWriteGuard<()> {
-        Arc::new(tokio::sync::RwLock::new(())).write_owned().await
+    async fn acquire_update_pause_guard(&self) -> crate::metadata_sink::UpdatePauseGuard {
+        Arc::new(Arc::new(tokio::sync::RwLock::new(())).write_owned().await)
     }
 
     async fn prepare_enqueue_state(&self, _input_name: Arc<str>) {}
@@ -98,6 +98,7 @@ fn context(
 ) -> PlaylistProcessingContext<NoopSink, RecordingSink> {
     PlaylistProcessingContext {
         client: reqwest::Client::new(),
+        http_clients: None,
         run_id: PlaylistUpdateRunId::from("sampling-trigger".to_string()),
         execution_order: PlaylistUpdateRunOrder::from(1),
         config: app_config,
@@ -117,7 +118,6 @@ fn context(
                 .collect::<HashMap<_, _>>(),
         )),
         input_completions: Arc::default(),
-        input_locks: Arc::default(),
         epg_downloads: Arc::default(),
         provider_manager: None::<Arc<ActiveProviderManager>>,
         metadata_manager: Some(Arc::new(sink)),

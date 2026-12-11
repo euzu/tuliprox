@@ -10,6 +10,7 @@
 @forward "components/split_button";
 @forward "components/table";
 @forward "components/task_status";
+@forward "components/jobs";
 @forward "components/panel";
 @forward "components/card";
 @forward "components/collapse_panel";
@@ -91,6 +92,7 @@
 @forward "components/config/api_config";
 @forward "components/config/messaging_config";
 @forward "components/config/panel_api_config";
+@forward "components/config/proxy_config";
 @forward "components/config/schedules_config";
 @forward "components/tabset";
 @forward "components/select";

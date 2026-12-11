@@ -21,7 +21,6 @@ use shared::{
         PluginRunReport, StreamProperties, VideoStreamDetailProperties, VideoStreamProperties, XtreamCluster,
         XtreamPlaylistItem, XtreamVideoInfo,
     },
-    utils::Internable,
 };
 use std::{
     collections::HashSet,
@@ -571,9 +570,13 @@ async fn update_vod_info_immediate<E: EventSink + Clone + 'static, M: MetadataUp
         fetch_info || reasons.contains(ResolveReason::Tmdb) || reasons.contains(ResolveReason::Date);
     let resolve_tmdb_rating = reasons.contains(ResolveReason::TmdbRating);
 
+    let route = ctx.route_for(input)?;
+    let provider_client = tuliprox_core::model::client_for_route(route.as_deref(), &ctx.client);
     update_vod_metadata(
         &ctx.plugins,
         &ctx.config,
+        &provider_client,
+        route.as_deref(),
         &ctx.client,
         input,
         id,
@@ -609,6 +612,8 @@ pub async fn update_vod_metadata<P: PluginHost>(
     plugins: &P,
     app_config: &Arc<AppConfig>,
     client: &reqwest::Client,
+    route: Option<&tuliprox_core::model::ProxyRoute>,
+    tmdb_client: &reqwest::Client,
     input: &ConfigInput,
     id: ProviderIdType,
     active_handle: Option<&ProviderHandle>,
@@ -715,7 +720,7 @@ pub async fn update_vod_metadata<P: PluginHost>(
             let info_url = xtream::get_xtream_player_api_info_url(input, XtreamCluster::Video, stream_id)
                 .ok_or_else(|| shared::error::TuliproxError::Config("Failed to build info URL".to_string()))?;
 
-            let input_source = InputSource::from(input).with_url(info_url);
+            let input_source = InputSource::for_request_url(input, info_url, None)?.with_route(route);
 
             match xtream::get_xtream_stream_info_content(app_config, client, &input_source, true).await {
                 Ok(content) => {
@@ -801,8 +806,12 @@ pub async fn update_vod_metadata<P: PluginHost>(
             let tmdb_storage = metadata_update_config
                 .filter(|cfg| cfg.tmdb.enabled)
                 .map(|cfg| MetadataStorage::new(std::path::PathBuf::from(&cfg.cache_path)));
-            let meta_resolver =
-                MetadataResolver::from_config(library_config, metadata_update_config, client.clone(), tmdb_storage);
+            let meta_resolver = MetadataResolver::from_config(
+                library_config,
+                metadata_update_config,
+                tmdb_client.clone(),
+                tmdb_storage,
+            );
 
             let mut meta: Option<MediaMetadata> = None;
             let original_name_candidate = properties.details.as_ref().and_then(|d| d.o_name.as_deref());
@@ -937,9 +946,8 @@ pub async fn update_vod_metadata<P: PluginHost>(
                             .probe_remote_seekable_url_with_cancel(client, &probe_params, cancel_token)
                             .await
                     } else {
-                        FfmpegExecutor::new()
-                            .probe_url_with_cancel(&probe_params, config.proxy.as_ref(), cancel_token)
-                            .await
+                        let proxy = config.resolve_proxy(tuliprox_core::model::selection_of(route))?;
+                        FfmpegExecutor::new().probe_url_with_cancel(&probe_params, proxy, cancel_token).await
                     };
                     match probe_result {
                         ProbeUrlOutcome::Success(_quality, raw_video, raw_audio, stats) => {
@@ -1094,12 +1102,12 @@ pub(crate) fn metadata_hook_item(
         input_name: Arc::clone(&input.name),
         xtream_cluster: cluster,
         item_type: PlaylistItemType::from(cluster),
-        title: title.intern(),
-        name: title.intern(),
+        title: shared::utils::unique_arc_str(title),
+        name: shared::utils::unique_arc_str(title),
         ..PlaylistItemHeader::default()
     };
     if let ProviderIdType::Id(provider_id) = id {
-        header.input_stream_id = provider_id.to_string().intern();
+        header.input_stream_id = shared::utils::unique_arc_str(provider_id.to_string());
     }
     if let Some(existing) = existing {
         header.name = Arc::clone(&existing.name);
@@ -1191,6 +1199,7 @@ fn apply_amended_metadata<T: EnrichableMetadata>(properties: &mut T, amended: Op
 mod enrich_metadata_tests {
     use super::*;
     use serde::Deserialize;
+    use shared::utils::Internable;
 
     /// A host whose `enrich-metadata` answers `reply` and counts its calls.
     #[derive(Clone)]

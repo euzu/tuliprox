@@ -2,6 +2,7 @@ use crate::{
     defaults::{default_as_true, is_false, is_true},
     model::{ClusterFlags, PluginRef},
 };
+use std::collections::BTreeSet;
 
 #[derive(Default, Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -35,6 +36,72 @@ impl ConfigTargetShareLiveStreams {
     pub fn is_empty(&self) -> bool { !self.hls && !self.mpeg_ts }
 }
 
+/// Which channels in the target's Xtream guide may show the viewer's movie edition.
+/// An empty selection is off. Only the scalar `all` means the whole guide; `[all]` selects an ID.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CatalogMovieMetadataScope {
+    All,
+    Channels(BTreeSet<String>),
+}
+
+impl Default for CatalogMovieMetadataScope {
+    fn default() -> Self { Self::Channels(Default::default()) }
+}
+
+impl<T: Into<String>, const N: usize> From<[T; N]> for CatalogMovieMetadataScope {
+    fn from(ids: [T; N]) -> Self { Self::Channels(ids.into_iter().map(Into::into).collect()) }
+}
+
+impl CatalogMovieMetadataScope {
+    pub const fn selected_channels(&self) -> Option<&BTreeSet<String>> {
+        match self {
+            Self::All => None,
+            Self::Channels(ids) => Some(ids),
+        }
+    }
+
+    pub fn is_disabled(&self) -> bool { matches!(self, Self::Channels(ids) if ids.is_empty()) }
+
+    pub fn covers(&self, published_id: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::Channels(ids) => ids.contains(published_id),
+        }
+    }
+}
+
+impl serde::Serialize for CatalogMovieMetadataScope {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::All => serializer.serialize_str("all"),
+            Self::Channels(ids) => ids.serialize(serializer),
+        }
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for CatalogMovieMetadataScope {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::{self, value::SeqAccessDeserializer};
+        struct ScopeVisitor;
+        impl<'de> de::Visitor<'de> for ScopeVisitor {
+            type Value = CatalogMovieMetadataScope;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("`all` or a list of published guide IDs")
+            }
+            fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                match value {
+                    "all" => Ok(Self::Value::All),
+                    _ => Err(E::invalid_value(de::Unexpected::Str(value), &self)),
+                }
+            }
+            fn visit_seq<A: de::SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+                serde::Deserialize::deserialize(SeqAccessDeserializer::new(seq)).map(Self::Value::Channels)
+            }
+        }
+        deserializer.deserialize_any(ScopeVisitor)
+    }
+}
+
 /// Controls EPG data emitted for a target.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -53,6 +120,8 @@ pub struct EpgOutputOptions {
     /// Xtream guide channel ID -> archive window in days. Only these channels use the VOD catalogue for replay.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub vod_catchup: std::collections::BTreeMap<String, std::num::NonZeroU16>,
+    #[serde(default, skip_serializing_if = "CatalogMovieMetadataScope::is_disabled")]
+    pub catalog_movie_metadata: CatalogMovieMetadataScope,
 }
 
 impl Default for EpgOutputOptions {
@@ -63,31 +132,37 @@ impl Default for EpgOutputOptions {
             lowercase_xmltv_display_names: false,
             adopt_guide_id_case: true,
             vod_catchup: Default::default(),
+            catalog_movie_metadata: Default::default(),
         }
     }
 }
 
 impl EpgOutputOptions {
-    fn validate_vod_catchup(&self) -> Result<(), crate::error::TuliproxError> {
+    /// A Live ID may use an ASCII-case alias only when the playlist keeps its own spelling.
+    pub const fn allows_playlist_id_aliases(&self) -> bool { !self.adopt_guide_id_case && !self.lowercase_ids }
+
+    fn validate_movie_guide_ids(&self) -> Result<(), crate::error::TuliproxError> {
         use crate::error::TuliproxError;
 
         let mut aliases = std::collections::BTreeMap::new();
-        for id in self.vod_catchup.keys() {
+        let catchup = self.vod_catchup.keys().map(|id| ("vod_catchup", id));
+        let metadata = self.catalog_movie_metadata.selected_channels().into_iter().flatten();
+        for (option, id) in catchup.chain(metadata.map(|id| ("catalog_movie_metadata", id))) {
             if id.is_empty() || id.trim() != id {
                 return Err(TuliproxError::Config(format!(
-                    "epg_output.vod_catchup: expected a guide ID without surrounding whitespace, got {id:?}"
+                    "epg_output.{option}: expected a guide ID without surrounding whitespace, got {id:?}"
                 )));
             }
             if self.lowercase_ids && id.bytes().any(|b| b.is_ascii_uppercase()) {
                 return Err(TuliproxError::Config(format!(
-                    "epg_output.vod_catchup: use {:?} instead of {id:?} with lowercase_ids enabled",
+                    "epg_output.{option}: use {:?} instead of {id:?} with lowercase_ids enabled",
                     id.to_ascii_lowercase()
                 )));
             }
-            if !self.adopt_guide_id_case && !self.lowercase_ids {
-                if let Some(other) = aliases.insert(id.to_ascii_lowercase(), id) {
+            if self.allows_playlist_id_aliases() {
+                if let Some(other) = aliases.insert(id.to_ascii_lowercase(), id).filter(|other| *other != id) {
                     return Err(TuliproxError::Config(format!(
-                        "epg_output.vod_catchup: {other:?} and {id:?} match the same playlist ID with adopt_guide_id_case disabled"
+                        "epg_output.{option}: {other:?} and {id:?} match the same playlist ID with adopt_guide_id_case disabled"
                     )));
                 }
             }
@@ -101,6 +176,7 @@ impl EpgOutputOptions {
             && !self.lowercase_xmltv_display_names
             && self.adopt_guide_id_case
             && self.vod_catchup.is_empty()
+            && self.catalog_movie_metadata.is_disabled()
     }
 }
 
@@ -219,7 +295,7 @@ impl ConfigTargetOptions {
             && self.failover_groups.is_none()
     }
 
-    pub fn prepare(&mut self) -> Result<(), crate::error::TuliproxError> { self.epg_output.validate_vod_catchup() }
+    pub fn prepare(&mut self) -> Result<(), crate::error::TuliproxError> { self.epg_output.validate_movie_guide_ids() }
 
     pub const fn lowercase_epg_ids(&self) -> bool { self.epg_output.lowercase_ids }
 
@@ -261,6 +337,48 @@ mod tests {
         options.epg_output.lowercase_ids = true;
         options.epg_output.vod_catchup.insert("Été".into(), days);
         options.prepare().expect("lowercase_ids only folds ASCII");
+    }
+
+    #[test]
+    fn catalog_movie_metadata_is_opt_in_and_shares_canonical_keys_not_archive_windows() {
+        let empty = EpgOutputOptions::default();
+        assert!(empty.is_empty());
+        assert!(serde_json::to_value(empty).unwrap().get("catalog_movie_metadata").is_none());
+        let mut options = ConfigTargetOptions {
+            epg_output: serde_json::from_value(serde_json::json!({"catalog_movie_metadata": ["Festival.Mix"]}))
+                .unwrap(),
+            ..Default::default()
+        };
+        assert!(!options.epg_output.is_empty());
+        assert!(options.epg_output.vod_catchup.is_empty());
+        options.epg_output.adopt_guide_id_case = false;
+        let days = 7u16.try_into().unwrap();
+        options.epg_output.vod_catchup.insert("Festival.Mix".into(), days);
+        options.prepare().expect("both options may use the same published ID");
+        options.epg_output.catalog_movie_metadata = ["Festival.Mix", "festival.mix"].into();
+        assert!(options.prepare().unwrap_err().to_string().contains("catalog_movie_metadata"));
+    }
+
+    #[test]
+    fn catalog_movie_metadata_all_is_a_scope_not_a_reserved_channel_id() {
+        use serde_json::json;
+        for (yaml, expected, wire) in [
+            ("all", CatalogMovieMetadataScope::All, json!({"catalog_movie_metadata": "all"})),
+            ("[all]", ["all"].into(), json!({"catalog_movie_metadata": ["all"]})),
+            ("[]", CatalogMovieMetadataScope::default(), json!({})),
+        ] {
+            let options: EpgOutputOptions = serde_saphyr::from_str(&format!("catalog_movie_metadata: {yaml}")).unwrap();
+            assert_eq!(options.catalog_movie_metadata, expected);
+            assert_eq!(options.is_empty(), yaml == "[]");
+            assert!(options.vod_catchup.is_empty());
+            let serialized = serde_saphyr::to_string(&options).unwrap();
+            assert_eq!(serde_saphyr::from_str::<EpgOutputOptions>(&serialized).unwrap(), options);
+            assert_eq!(serde_json::to_value(&options).unwrap(), wire);
+            assert_eq!(serde_json::from_value::<EpgOutputOptions>(wire).unwrap(), options);
+        }
+        for invalid in ["true", "any", "null", "{all: null}"] {
+            assert!(serde_saphyr::from_str::<EpgOutputOptions>(&format!("catalog_movie_metadata: {invalid}")).is_err());
+        }
     }
 
     #[test]

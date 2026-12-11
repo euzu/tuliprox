@@ -152,8 +152,7 @@ impl StreamProperties {
             .intern();
         let empty_str = "".intern();
         let zero_str = "0".intern();
-        let rating =
-            options.replaced_rating(video.effective_rating).unwrap_or_else(|| video.rating.unwrap_or_default());
+        let rating = video.listing_ratings(options.replace_rating).out_of_ten().unwrap_or_default();
 
         let info = if let Some(details) = video.details.as_ref() {
             XtreamVideoInfoData {
@@ -201,11 +200,7 @@ impl StreamProperties {
                 backdrop_path: details.backdrop_path.as_deref().map_or_else(Vec::new, |b| {
                     b.iter()
                         .enumerate()
-                        .map(|(idx, p)| {
-                            options
-                                .get_bd_path_resource_url(XtreamCluster::Video, item_type, virtual_id, p, "nfo_", idx)
-                                .intern()
-                        })
+                        .map(|(idx, p)| options.movie_backdrop_url(item_type, virtual_id, p, idx).intern())
                         .collect()
                 }),
                 duration_secs: details.duration_secs.as_ref().map_or_else(|| Arc::clone(&empty_str), Arc::clone),

@@ -148,6 +148,11 @@ enforce the `exp_date`, or kick users who breach their `max_connections`, you **
 globally
 in your `config.yml`. Without it, these fields are purely cosmetic!
 
+With `user_access_control: true` the same checks also apply to the Web UI and the Player API: a user whose `status`
+is not `Active` or `Trial`, or whose `exp_date` has passed, cannot sign in. After a correct password the sign-in page
+shows the reason (expired, disabled, banned, not active yet). Tokens issued before the change are rejected. A user
+whose `plan` cannot be resolved or whose `filter` is invalid is refused regardless of `user_access_control`.
+
 ### Credential Parameters (Deep-Dive)
 
 | Parameter               | Type     | Required | Default    | Technical Impact & Background                                                                                                                                                                                                                                                                                                                                                                                                         |
@@ -693,7 +698,7 @@ api_proxy:
         free_shared_joins: true        # Join running shared streams when user connection limit is full
         max_free_shared_joins: 1       # Max free shared connections (optional, > 0)
         watch_progress: true           # Track and persist playback progress
-        vesper_sync: true              # End-to-end encrypted VesperTV sync blob storage
+        sync: true                     # End-to-end encrypted sync blob storage
         event_stream: true             # Real-time user event stream WebSocket
         plugin_rpc: true               # Call plugin functions offered to players
   user:
@@ -708,7 +713,7 @@ api_proxy:
 #### Player Feature Parameters
 
 | Parameter                   | Type     | Default | Technical Impact & Background                                                                                                                                                                                     |
-|:----------------------------|:---------|:--------|:------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| :-------------------------- | :------- | :------ | :---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `api_enabled`               | Bool     | `unset` | Enables or disables access to the Player API (`/api/v1/me/*`). When unset, inherits from the plan or follows the user's `ui_enabled`.                                                                             |
 | `source_switch`             | Bool     | `false` | Enables `/api/v1/me/channels/{vid}/failover-members`, `/me/streams/{uid}/failover-members`, and manual switching via `POST /me/streams/{uid}/failover-switch` (TS & HLS).                                         |
 | `joinable_streams`          | Bool     | `false` | Enables `GET /api/v1/me/streams/joinable`, listing running shared streams on the user's target that can be joined without consuming an extra provider connection.                                                 |
@@ -720,7 +725,7 @@ api_proxy:
 | `free_shared_joins`         | Bool     | `false` | When `true`, joining an already-running shared stream does not count against `max_connections`, up to `max_free_shared_joins`.                                                                                    |
 | `max_free_shared_joins`     | Int      | `1`     | Concurrent free shared stream connection limit when `free_shared_joins` is enabled. Must be `> 0`.                                                                                                                |
 | `watch_progress`            | Bool     | `false` | When `true`, enables `GET`/`PUT`/`DELETE /api/v1/me/progress` to store and read playback positions per item. Progress is kept per user in the configuration directory.                                            |
-| `vesper_sync`               | Bool     | `false` | When `true`, enables `/api/v1/me/vesper-sync/*` for end-to-end encrypted VesperTV sync blobs, stored per sync id under `<storage_dir>/sync/<sha256(sync id)>/`.                                                   |
+| `sync`                      | Bool     | `false` | When `true`, enables `/api/v1/me/sync/*` for end-to-end encrypted sync blobs, stored per sync id under `<storage_dir>/sync/<sha256(sync id)>/`.                                                                   |
 | `event_stream`              | Bool     | `false` | When `true`, enables the personal JSON event WebSocket at `GET /api/v1/me/events` (stream, failover, and recording events; at most four sockets per user).                                                        |
 | `plugin_rpc`                | Bool     | `false` | When `true`, enables `POST /api/v1/me/plugins/{id}/rpc/{method}` for `audience: player` plugin methods (listed under `plugin_rpc` in `/api/v1/me/capabilities`); needs the Live cluster.                          |
 

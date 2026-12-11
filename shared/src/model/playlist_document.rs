@@ -337,18 +337,15 @@ impl XtreamPlaylistItem {
     fn video_to_document(&self, options: &XtreamMappingOptions, video: &VideoStreamProperties) -> XtreamDocument {
         let stream_icon = self.get_stream_icon(options);
         let empty_str = "".intern();
-        let replaced_rating = options.replaced_rating(video.effective_rating);
+        let ratings = video.listing_ratings(options.replace_rating);
         XtreamDocument::Video(XtreamVideoDoc {
             num: self.channel_no,
             name: self.title.clone(),
             stream_type: video.stream_type.clone().unwrap_or_else(default_as_movie),
             stream_id: self.virtual_id.get(),
             stream_icon,
-            rating: replaced_rating.map_or_else(
-                || video.rating.map_or_else(|| Arc::clone(&empty_str), |v| InfoDocUtils::limited(v).intern()),
-                |r| InfoDocUtils::limited(r).intern(),
-            ),
-            rating_5based: replaced_rating.map_or_else(|| video.rating_5based.unwrap_or_default(), |r| r / 2.0),
+            rating: ratings.out_of_ten().map_or_else(|| Arc::clone(&empty_str), |r| InfoDocUtils::limited(r).intern()),
+            rating_5based: ratings.out_of_five().unwrap_or_default(),
             tmdb: video.tmdb.map_or_else(|| Arc::clone(&empty_str), |v| v.intern()),
             trailer: video.trailer.clone().unwrap_or_else(|| Arc::clone(&empty_str)),
             added: video.added.clone(),
@@ -456,13 +453,7 @@ impl XtreamPlaylistItem {
     }
 
     fn get_stream_icon(&self, options: &XtreamMappingOptions) -> Arc<str> {
-        if !self.logo.is_empty() {
-            self.get_stream_resource(options, &self.logo, "logo")
-        } else if !self.logo_small.is_empty() {
-            self.get_stream_resource(options, &self.logo_small, "logo_small")
-        } else {
-            "".intern()
-        }
+        self.listing_icon().map_or_else(|| "".intern(), |icon| icon.url_for(options).intern())
     }
 
     fn get_stream_resource(

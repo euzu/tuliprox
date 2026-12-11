@@ -2,7 +2,7 @@ use crate::app::components::{
     popup_menu::{PopupMenuPlacement, PopupMenuWidth},
     AppIcon, DropDownIconButton, DropDownOption, DropDownSelection,
 };
-use std::rc::Rc;
+use std::{collections::HashSet, rc::Rc};
 use yew::prelude::*;
 
 fn map_selection(o: &DropDownOption) -> Html {
@@ -43,6 +43,8 @@ pub struct SelectProps {
     pub readonly: bool,
     #[prop_or_default]
     pub close_on_resize: bool,
+    #[prop_or_default]
+    pub disabled_ids: Option<Rc<HashSet<String>>>,
 }
 
 #[component]
@@ -115,6 +117,7 @@ pub fn Select(props: &SelectProps) -> Html {
                      aria_invalid={props.error.as_ref().map(|_| true)}
                      aria_describedby={aria_describedby}
                      close_on_resize={props.close_on_resize}
+                     disabled_ids={props.disabled_ids.clone()}
                      on_select={props.on_select.clone()} />
                 }
             </div>

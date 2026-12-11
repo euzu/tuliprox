@@ -1,6 +1,7 @@
 use super::{input_type_label_key, processing::PlaylistProcessingStage};
 use crate::{
     app::components::{
+        job_rejected_message,
         popup_menu::{PopupMenuPlacement, PopupMenuWidth},
         Card, DropDownOption, DropDownSelection, PlaylistProcessing, Select, TextButton, ToggleSwitch,
     },
@@ -19,7 +20,7 @@ use crate::{
 #[cfg(not(target_arch = "wasm32"))]
 use chrono::{Local, TimeZone};
 use shared::model::{
-    InputRefreshPolicy, OperationRunAccepted, PersistedPlaylistUpdateClusterState,
+    InputRefreshPolicy, JobRejectedDto, OperationRunAccepted, PersistedPlaylistUpdateClusterState,
     PersistedPlaylistUpdateTechnicalState, PlaylistUpdateProgressDetail, PlaylistUpdateRunId, XtreamCluster,
 };
 use std::rc::Rc;
@@ -55,6 +56,8 @@ impl TargetSelectionState {
 enum PlaylistUpdateActionOutcome {
     Accepted(Option<PlaylistUpdateRunId>),
     Conflict,
+    /// The update queue refused the request; says why and when to retry.
+    Rejected(JobRejectedDto),
     Failed,
 }
 
@@ -281,6 +284,7 @@ fn classify_update_outcome(result: Result<OperationRunAccepted, Error>) -> Playl
     match result {
         Ok(accepted) => PlaylistUpdateActionOutcome::Accepted(accepted.run_id),
         Err(Error::Conflict(_)) => PlaylistUpdateActionOutcome::Conflict,
+        Err(Error::JobRejected(rejected)) => PlaylistUpdateActionOutcome::Rejected(rejected),
         Err(_) => PlaylistUpdateActionOutcome::Failed,
     }
 }
@@ -1251,12 +1255,16 @@ pub fn InputUpdateCard(props: &InputUpdateCardProps) -> Html {
                 let message_key = match outcome {
                     PlaylistUpdateActionOutcome::Accepted(_) => "MESSAGES.PLAYLIST_UPDATE.INPUT_ACCEPTED",
                     PlaylistUpdateActionOutcome::Conflict => "MESSAGES.PLAYLIST_UPDATE.INPUT_BUSY",
+                    PlaylistUpdateActionOutcome::Rejected(_) => "MESSAGES.PLAYLIST_UPDATE.INPUT_REJECTED",
                     PlaylistUpdateActionOutcome::Failed => "MESSAGES.PLAYLIST_UPDATE.INPUT_FAILED",
                 };
                 let message = action_message(translate.t(message_key), &model.input_name, &action);
                 match outcome {
                     PlaylistUpdateActionOutcome::Accepted(_) => services.toastr.success(message),
                     PlaylistUpdateActionOutcome::Conflict => services.toastr.warning(message),
+                    PlaylistUpdateActionOutcome::Rejected(rejected) => services
+                        .toastr
+                        .warning(format!("{message} {}", job_rejected_message(|key| translate.t(key), &rejected))),
                     PlaylistUpdateActionOutcome::Failed => services.toastr.error(message),
                 }
             });

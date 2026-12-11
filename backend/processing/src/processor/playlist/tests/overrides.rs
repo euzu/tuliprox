@@ -61,6 +61,7 @@ fn test_processing_context(
 ) -> PlaylistProcessingContext<shared::model::NoopSink> {
     PlaylistProcessingContext {
         client: reqwest::Client::new(),
+        http_clients: None,
         run_id: "override-test-run".into(),
         execution_order: PlaylistUpdateRunOrder::from(1),
         config: app_config,
@@ -75,7 +76,6 @@ fn test_processing_context(
         disabled_headers: None,
         processed_inputs: Arc::default(),
         input_completions: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
-        input_locks: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
         epg_downloads: Arc::default(),
         provider_manager: None,
         metadata_manager: None,

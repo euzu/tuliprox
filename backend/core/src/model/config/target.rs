@@ -1,21 +1,22 @@
 use crate::{
     model::{
         config::{favourites::ConfigFavourites, trakt::TraktConfig},
+        guide_identity::{playlist_guide_key, GuideKeySelection},
         macros,
         mapping::CompiledMapping,
         ConfigRename, ConfigSort, CurationConfig,
     },
-    utils::{with_folded_epg_id, EpgIdOutputCase},
+    utils::{canonicalize_output_epg_id, with_folded_epg_id, EpgIdOutputCase},
 };
 use arc_swap::ArcSwapOption;
 use shared::{
     apply_flags, create_bitset,
     foundation::{Filter, ValueProvider},
     model::{
-        ConfigTargetDto, ConfigTargetOptions, DeduplicateConfig, FailoverGroupsTargetConfig, HdHomeRunTargetOutputDto,
-        M3uTargetOutputDto, MappingStage, PlaylistItemType, PluginHook, PluginRef, PluginTargetOutputDto,
-        ProcessingOrder, StrmExportStyle, StrmTargetOutputDto, TargetOutputDto, TargetType, TraktConfigDto,
-        WatchContext, WatchContextSet, XtreamTargetOutputDto,
+        CatalogMovieMetadataScope, ConfigTargetDto, ConfigTargetOptions, DeduplicateConfig, EpgOutputOptions,
+        FailoverGroupsTargetConfig, HdHomeRunTargetOutputDto, M3uTargetOutputDto, MappingStage, PlaylistItemType,
+        PluginHook, PluginRef, PluginTargetOutputDto, ProcessingOrder, StrmExportStyle, StrmTargetOutputDto,
+        TargetOutputDto, TargetType, TraktConfigDto, WatchContext, WatchContextSet, XtreamTargetOutputDto,
     },
 };
 use std::{
@@ -471,48 +472,136 @@ pub struct VodCatchupChannel {
     pub days: u16,
 }
 
+/// Who owns archive markers on a channel whose airings link to catalogue editions.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MovieGuideArchive {
+    Provider,
+    VodCatalogue,
+}
+
+/// Publication scope shared by catalogue metadata and VOD catch-up. Membership alone never enables replay.
+pub struct MovieGuideChannels<'a> {
+    options: &'a EpgOutputOptions,
+    output_case: EpgIdOutputCase,
+}
+
+fn published_guide_keys<'a>(
+    keys: impl Iterator<Item = &'a String>,
+    case: EpgIdOutputCase,
+) -> impl Iterator<Item = &'a str> {
+    keys.map(String::as_str)
+        .filter(move |key| case == EpgIdOutputCase::Preserve || !key.bytes().any(|b| b.is_ascii_uppercase()))
+}
+
+fn with_guide_key<R>(case: EpgIdOutputCase, id: &str, find: impl FnOnce(&str) -> R) -> R {
+    match case {
+        EpgIdOutputCase::Preserve => find(id),
+        EpgIdOutputCase::LowercaseAscii => with_folded_epg_id(id, find),
+    }
+}
+
+/// `None` retains every source ID; an empty set retains none.
+fn folded_source_filter(keys: Option<HashSet<String>>) -> impl Fn(&str) -> bool {
+    move |id| keys.as_ref().is_none_or(|keys| with_folded_epg_id(id, |folded| keys.contains(folded)))
+}
+
+impl<'a> MovieGuideChannels<'a> {
+    pub const fn metadata_scope(&self) -> &'a CatalogMovieMetadataScope { &self.options.catalog_movie_metadata }
+
+    fn explicit_keys(&self) -> impl Iterator<Item = &'a str> {
+        let metadata = self.metadata_scope().selected_channels().into_iter().flatten();
+        published_guide_keys(self.options.vod_catchup.keys().chain(metadata), self.output_case)
+    }
+
+    /// Source IDs can have a different spelling before the final channel merge.
+    pub fn source_row_filter(&self) -> impl Fn(&str) -> bool + use<> {
+        let keys = match self.metadata_scope() {
+            CatalogMovieMetadataScope::All => None,
+            CatalogMovieMetadataScope::Channels(_) => Some(self.explicit_keys().map(str::to_ascii_lowercase).collect()),
+        };
+        folded_source_filter(keys)
+    }
+
+    pub fn visible_metadata_keys(&self, ids: Vec<Arc<str>>) -> GuideKeySelection {
+        if matches!(self.metadata_scope(), CatalogMovieMetadataScope::All) && self.options.allows_playlist_id_aliases()
+        {
+            GuideKeySelection::PlaylistAliases(ids)
+        } else {
+            GuideKeySelection::Exact(ids)
+        }
+    }
+
+    /// A selected channel names a configured key; whole-guide mode needs the visible Live ID
+    /// itself so that the reader can match it against the publication it is about to serve.
+    pub fn metadata_key_for_playlist_id(&self, id: &Arc<str>) -> Option<Arc<str>> {
+        let Some(selected) = self.metadata_scope().selected_channels() else {
+            return (!id.is_empty()).then(|| canonicalize_output_epg_id(id, self.output_case));
+        };
+        if selected.is_empty() {
+            return None;
+        }
+        let exact = with_guide_key(self.output_case, id, |key| {
+            self.options.vod_catchup.get_key_value(key).map(|(id, _)| id).or_else(|| selected.get(key))
+        })
+        .map(String::as_str);
+        let key = playlist_guide_key(exact, self.explicit_keys(), self.options.allows_playlist_id_aliases(), id)?;
+        selected.contains(key).then(|| if key == id.as_ref() { Arc::clone(id) } else { Arc::from(key) })
+    }
+
+    pub fn archive_for_guide_id(&self, id: &str) -> Option<MovieGuideArchive> {
+        with_guide_key(self.output_case, id, |key| {
+            if self.options.vod_catchup.contains_key(key) {
+                Some(MovieGuideArchive::VodCatalogue)
+            } else {
+                self.metadata_scope().covers(key).then_some(MovieGuideArchive::Provider)
+            }
+        })
+    }
+}
+
 /// The target's configured replay channels, before checking publication or user visibility.
 #[derive(Clone, Debug)]
 pub struct VodCatchupChannels<'a> {
     windows: Cow<'a, BTreeMap<String, NonZeroU16>>,
     output_case: EpgIdOutputCase,
-    adopt_guide_id_case: bool,
+    allow_playlist_id_aliases: bool,
 }
 
 impl VodCatchupChannels<'_> {
     /// Storage keys to query. With lowercase output, a mixed-case config key cannot be published.
     pub fn published_keys(&self) -> impl Iterator<Item = &str> {
-        self.windows
-            .keys()
-            .map(String::as_str)
-            .filter(|key| self.output_case == EpgIdOutputCase::Preserve || !key.bytes().any(|b| b.is_ascii_uppercase()))
+        published_guide_keys(self.windows.keys(), self.output_case)
     }
 
     /// Keep candidates under any source spelling until the final merge chooses the guide ID.
     pub fn source_row_filter(&self) -> impl Fn(&str) -> bool + use<> {
-        let keys: HashSet<_> = self.published_keys().map(str::to_ascii_lowercase).collect();
-        move |id| with_folded_epg_id(id, |folded| keys.contains(folded))
+        folded_source_filter(Some(self.published_keys().map(str::to_ascii_lowercase).collect()))
     }
 
     /// Apply only the writer's output casing. A guide ID never uses the playlist's alias lookup.
     pub fn for_guide_id(&self, id: &str) -> Option<(&str, u16)> {
-        let find = |key: &str| self.windows.get_key_value(key).map(|(key, days)| (key.as_str(), days.get()));
-        match self.output_case {
-            EpgIdOutputCase::Preserve => find(id),
-            EpgIdOutputCase::LowercaseAscii => with_folded_epg_id(id, find),
-        }
+        self.window_for_guide_id(id).map(|(key, days)| (key, days.get()))
     }
 
-    /// Exact output keys win. Only playlists keeping their own case can use a folded alias.
-    pub fn for_playlist_id(&self, id: &str) -> Option<(&str, u16)> {
-        self.for_guide_id(id).or_else(|| {
-            if self.adopt_guide_id_case || self.output_case != EpgIdOutputCase::Preserve {
-                return None;
-            }
-            let mut aliases = self.windows.iter().filter(|(key, _)| key.eq_ignore_ascii_case(id));
-            let (key, days) = aliases.next()?;
-            aliases.next().is_none().then_some((key.as_str(), days.get()))
+    fn window_for_guide_id(&self, id: &str) -> Option<(&str, NonZeroU16)> {
+        with_guide_key(self.output_case, id, |key| {
+            self.windows.get_key_value(key).map(|(key, days)| (key.as_str(), *days))
         })
+    }
+
+    /// The configured window stays positive even when the Live listing advertises zero archive days.
+    /// Exact output keys win. Only playlists keeping their own case can use a folded alias.
+    pub fn window_for_playlist_id(&self, id: &str) -> Option<(&str, NonZeroU16)> {
+        if let Some(exact) = self.window_for_guide_id(id) {
+            return Some(exact);
+        }
+        let key = playlist_guide_key(None, self.published_keys(), self.allow_playlist_id_aliases, id)?;
+        self.window_for_guide_id(key)
+    }
+
+    /// The same configured key and window as [`Self::window_for_playlist_id`], in days.
+    pub fn for_playlist_id(&self, id: &str) -> Option<(&str, u16)> {
+        self.window_for_playlist_id(id).map(|(key, days)| (key, days.get()))
     }
 
     /// For streamed listings that outlive their borrowed target configuration.
@@ -589,6 +678,17 @@ impl ConfigTarget {
         EpgIdOutputCase::from_lowercase(self.options.as_ref().is_some_and(ConfigTargetOptions::lowercase_epg_ids))
     }
 
+    pub fn movie_guide_channels(&self) -> Option<MovieGuideChannels<'_>> {
+        let options = &self.options.as_ref()?.epg_output;
+        if !self.has_output(TargetType::Xtream) {
+            return None;
+        }
+        let channels = MovieGuideChannels { options, output_case: self.epg_id_case() };
+        let enabled = matches!(options.catalog_movie_metadata, CatalogMovieMetadataScope::All)
+            || channels.explicit_keys().next().is_some();
+        enabled.then_some(channels)
+    }
+
     pub fn vod_catchup_channels(&self) -> Option<VodCatchupChannels<'_>> {
         let options = &self.options.as_ref()?.epg_output;
         if options.vod_catchup.is_empty() || !self.has_output(TargetType::Xtream) {
@@ -597,7 +697,7 @@ impl ConfigTarget {
         let channels = VodCatchupChannels {
             windows: Cow::Borrowed(&options.vod_catchup),
             output_case: self.epg_id_case(),
-            adopt_guide_id_case: options.adopt_guide_id_case,
+            allow_playlist_id_aliases: options.allows_playlist_id_aliases(),
         };
         // Programmatically constructed targets may not have passed configuration preparation.
         channels.published_keys().next()?;

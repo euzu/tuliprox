@@ -1,8 +1,10 @@
 use super::{
-    apply_request_fetch_options, create_client, enforce_request_transport_limits, provider_start_index,
-    RequestFetchOptions,
+    apply_request_fetch_options, create_client_with_redirect_for_selection_in, enforce_request_transport_limits,
+    provider_start_index, RequestFetchOptions,
 };
-use crate::model::{resolve_provider_scheme_url_with_provider_index, AppConfig, ConfigProvider};
+use crate::model::{
+    resolve_provider_scheme_url_with_provider_index, AppConfig, ConfigProvider, ProxyRoute, ProxySelection,
+};
 use log::debug;
 use reqwest::header::{HeaderValue, HOST};
 use shared::{error::string_to_io_error, utils::sanitize_sensitive_info};
@@ -178,32 +180,58 @@ fn apply_attempt_to_request(request: &mut reqwest::Request, target: &AttemptTarg
 
 fn build_https_attempt_client(
     app_config: &Arc<AppConfig>,
+    proxy_selection: &ProxySelection,
+    pinned_config: Option<&Arc<crate::model::Config>>,
+    redirect_policy: reqwest::redirect::Policy,
     sni_host: &str,
     connect_ip: IpAddr,
     connect_port: u16,
-) -> Result<reqwest::Client, reqwest::Error> {
-    let config = app_config.config.load();
-    let mut builder = create_client(app_config).http1_only();
+) -> Result<Result<reqwest::Client, reqwest::Error>, std::io::Error> {
+    // Pinned work keeps the generation it was routed with. Unpinned work takes one snapshot
+    // and builds the proxy selection and the connect timeout from it.
+    let loaded_config;
+    let config: &crate::model::Config = if let Some(pinned) = pinned_config {
+        pinned.as_ref()
+    } else {
+        loaded_config = app_config.config.load();
+        &loaded_config
+    };
+    let mut builder = create_client_with_redirect_for_selection_in(config, proxy_selection, redirect_policy)
+        .map_err(|err| string_to_io_error(err.to_string()))?
+        .http1_only();
     if config.connect_timeout_secs > 0 {
         builder = builder.connect_timeout(Duration::from_secs(u64::from(config.connect_timeout_secs)));
     }
-    drop(config);
     builder = builder.resolve_to_addrs(sni_host, &[SocketAddr::new(connect_ip, connect_port)]);
-    builder.build()
+    Ok(builder.build())
 }
 
 pub(super) async fn execute_attempt_request(
     app_config: &Arc<AppConfig>,
+    proxy_selection: &ProxySelection,
+    proxy_route: Option<&ProxyRoute>,
+    redirect_policy: reqwest::redirect::Policy,
     base_client: reqwest::Client,
     request: reqwest::Request,
     target: &AttemptTarget,
-) -> Result<reqwest::Response, reqwest::Error> {
+) -> Result<Result<reqwest::Response, reqwest::Error>, std::io::Error> {
     if target.effective_url.scheme().eq_ignore_ascii_case("https") {
         if let (Some(sni_host), Some(connect_ip)) = (target.sni_host.as_ref(), target.connect_ip) {
             let connect_port = target.effective_url.port_or_known_default().unwrap_or(443);
-            let https_client = build_https_attempt_client(app_config, sni_host.as_str(), connect_ip, connect_port)?;
-            return https_client.execute(request).await;
+            let https_client = match build_https_attempt_client(
+                app_config,
+                proxy_selection,
+                proxy_route.and_then(|route| route.config.as_ref()),
+                redirect_policy,
+                sni_host.as_str(),
+                connect_ip,
+                connect_port,
+            )? {
+                Ok(client) => client,
+                Err(err) => return Ok(Err(err)),
+            };
+            return Ok(https_client.execute(request).await);
         }
     }
-    base_client.execute(request).await
+    Ok(base_client.execute(request).await)
 }

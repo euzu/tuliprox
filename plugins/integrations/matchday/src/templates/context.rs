@@ -82,19 +82,6 @@ impl TemplateContext {
     pub fn team_id(&self) -> &str { &self.team_config.team_id }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn defaults_are_empty_not_missing() {
-        let ctx = TemplateContext::empty();
-        assert!(ctx.game_context.is_none());
-        assert_eq!(ctx.team_id(), "");
-        assert!(ctx.extra_vars.is_empty());
-    }
-}
-
 /// How rendered dates, times and matchup order are produced.
 ///
 /// Time is a parameter, never read from a clock: the caller passes the run's
@@ -125,5 +112,18 @@ impl Default for RenderSettings {
             matchup_order: crate::templates::naming::MatchupOrder::Auto,
             art_base_url: String::new(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_are_empty_not_missing() {
+        let ctx = TemplateContext::empty();
+        assert!(ctx.game_context.is_none());
+        assert_eq!(ctx.team_id(), "");
+        assert!(ctx.extra_vars.is_empty());
     }
 }

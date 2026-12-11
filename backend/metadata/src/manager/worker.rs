@@ -76,10 +76,19 @@ impl MetadataUpdateManager {
         old_token.cancel();
     }
 
-    /// Acquire exclusive gate for a foreground playlist update.
-    /// While this guard is held, background workers wait before starting heavy metadata/probe steps.
-    pub async fn acquire_update_pause_guard(&self) -> tokio::sync::OwnedRwLockWriteGuard<()> {
-        self.update_pause_gate.clone().write_owned().await
+    /// Acquire the exclusive gate for a foreground playlist update.
+    /// While any handle is held, background workers wait before starting heavy metadata/probe steps.
+    ///
+    /// Updates running at the same time share one write guard: the first takes
+    /// it, the rest get a handle to it, and it is released with the last handle.
+    pub async fn acquire_update_pause_guard(&self) -> tuliprox_processing::metadata_sink::UpdatePauseGuard {
+        let mut holder = self.update_pause_holder.lock().await;
+        if let Some(guard) = holder.upgrade() {
+            return guard;
+        }
+        let guard = std::sync::Arc::new(self.update_pause_gate.clone().write_owned().await);
+        *holder = std::sync::Arc::downgrade(&guard);
+        guard
     }
 
     pub(super) fn remove_worker_context_if_id(

@@ -7,6 +7,7 @@ pub(in crate::api) mod failover_api;
 pub(in crate::api) mod hdhomerun_api;
 pub(in crate::api) mod hls_api;
 mod hls_terminal_response;
+mod jobs_api;
 mod library_api;
 pub(in crate::api) mod log_ws_api;
 pub(in crate::api) mod m3u_api;
@@ -18,7 +19,7 @@ pub(in crate::api) mod me_events_api;
 pub(in crate::api) mod me_player_api;
 pub(in crate::api) mod me_plugins_rpc_api;
 pub(in crate::api) mod me_progress_api;
-pub(in crate::api) mod me_vesper_sync_api;
+pub(in crate::api) mod me_sync_api;
 pub(in crate::api) mod media_server_api;
 #[cfg(feature = "plugins")]
 pub(in crate::api) mod player_channel_refs;

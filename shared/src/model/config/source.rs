@@ -165,6 +165,13 @@ impl SourcesConfigDto {
         }
 
         check_unique_account_names(&self.inputs)?;
+        for (input, previous, persist) in shared_persist_paths(&self.inputs) {
+            warn!(
+                "The inputs '{previous}' and '{input}' share the persist path '{persist}'. Their stored playlists and \
+                 EPG files overwrite each other; give each input its own persist path."
+            );
+        }
+
         self.validate_staged_providers()?;
 
         for source in &mut self.sources {
@@ -283,6 +290,38 @@ fn check_unique_account_names(inputs: &[ConfigInputDto]) -> Result<(), TuliproxE
     Ok(())
 }
 
+/// Inputs that name the same fixed persist path, as (input, earlier input, path). A path with
+/// a `{}` timestamp gets a new name on every write, so it is not reported.
+fn shared_persist_paths(inputs: &[ConfigInputDto]) -> Vec<(&str, &str, &str)> {
+    // `./a.m3u`, `a.m3u` and `x/../a.m3u` name one file.
+    let normalized = |persist: &str| {
+        let mut path = std::path::PathBuf::new();
+        for part in std::path::Path::new(persist).components() {
+            match part {
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir if path.file_name().is_some() => {
+                    path.pop();
+                }
+                other => path.push(other),
+            }
+        }
+        path
+    };
+    let mut owners = HashMap::new();
+    let mut shared = Vec::new();
+    for input in inputs {
+        let Some(persist) =
+            input.persist.as_deref().map(str::trim).filter(|persist| !persist.is_empty() && !persist.contains("{}"))
+        else {
+            continue;
+        };
+        if let Some(previous) = owners.insert(normalized(persist), input.name.as_ref()) {
+            shared.push((input.name.as_ref(), previous, persist));
+        }
+    }
+    shared
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -302,6 +341,31 @@ mod tests {
             staged: Some(ConfigInputStagedDto { for_input: Some(provider.intern()), ..Default::default() }),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn inputs_sharing_an_explicit_persist_path_are_reported() {
+        let input = |name: &str, persist: Option<&str>| ConfigInputDto {
+            name: name.intern(),
+            persist: persist.map(str::to_string),
+            ..Default::default()
+        };
+        let inputs = [
+            input("a", Some("shared.m3u")),
+            input("b", Some("own.m3u")),
+            input("c", Some(" shared.m3u ")),
+            input("d", None),
+            input("e", Some("")),
+            input("f", Some("")),
+            input("g", Some("playlist_{}.m3u")),
+            input("h", Some("playlist_{}.m3u")),
+            input("i", Some("./own.m3u")),
+            input("j", Some("x/../own.m3u")),
+        ];
+        assert_eq!(
+            shared_persist_paths(&inputs),
+            [("c", "a", "shared.m3u"), ("i", "b", "./own.m3u"), ("j", "i", "x/../own.m3u")]
+        );
     }
 
     #[test]

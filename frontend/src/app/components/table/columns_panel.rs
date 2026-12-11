@@ -1,9 +1,7 @@
 use super::{column_order, visible_columns, TableColumn, TablePanelSpec};
 use crate::{
     app::components::{
-        pointer_reorder::{
-            auto_scroll_step, exceeds_drag_threshold, pointer_drop_position, schedule_drag_frame, PointerRowDrag,
-        },
+        pointer_reorder::{use_pointer_reorder_with, PointerReorderOptions},
         AppIcon, CustomDialog, FieldLabel, TextButton, ToggleSwitch,
     },
     error::Error,
@@ -13,17 +11,12 @@ use crate::{
 };
 use gloo_events::{EventListener, EventListenerOptions};
 use shared::model::TableLayoutPreferencesDto;
-use std::{cell::RefCell, rc::Rc};
+use std::rc::Rc;
 use wasm_bindgen::{closure::Closure, JsCast};
-use web_sys::{Element, HtmlElement, PointerEvent, ResizeObserver};
+use web_sys::{Element, HtmlElement, ResizeObserver};
 use yew::prelude::*;
 
-struct DragState {
-    id: String,
-    original: TableLayoutPreferencesDto,
-    reset_before: bool,
-    row_drag: PointerRowDrag,
-}
+const COLUMN_ID_ATTR: &str = "data-column-id";
 
 fn full_draft(layout: &TableLayoutPreferencesDto, columns: &[TableColumn]) -> TableLayoutPreferencesDto {
     let mut order = Vec::new();
@@ -40,42 +33,8 @@ fn full_draft(layout: &TableLayoutPreferencesDto, columns: &[TableColumn]) -> Ta
     TableLayoutPreferencesDto { column_order: order, column_visibility: layout.column_visibility.clone() }
 }
 
-fn move_column(layout: &TableLayoutPreferencesDto, id: &str, target: &str) -> TableLayoutPreferencesDto {
-    let mut result = layout.clone();
-    let Some(from) = result.column_order.iter().position(|value| value == id) else {
-        return result;
-    };
-    let Some(to) = result.column_order.iter().position(|value| value == target) else {
-        return result;
-    };
-    let value = result.column_order.remove(from);
-    result.column_order.insert(to, value);
-    result
-}
-
-fn pointer_layout(
-    layout: &TableLayoutPreferencesDto,
-    id: &str,
-    list: &Element,
-    y: f64,
-) -> Option<TableLayoutPreferencesDto> {
-    let position = pointer_drop_position(list, "data-column-id", &layout.column_order, id, y)?;
-    reordered_layout(layout, id, position)
-}
-
-fn reordered_layout(
-    layout: &TableLayoutPreferencesDto,
-    id: &str,
-    position: usize,
-) -> Option<TableLayoutPreferencesDto> {
-    let from = layout.column_order.iter().position(|candidate| candidate == id)?;
-    if from == position || position >= layout.column_order.len() {
-        return None;
-    }
-    let mut result = layout.clone();
-    let value = result.column_order.remove(from);
-    result.column_order.insert(position, value);
-    Some(result)
+fn with_column_order(layout: &TableLayoutPreferencesDto, column_order: Vec<String>) -> TableLayoutPreferencesDto {
+    TableLayoutPreferencesDto { column_order, column_visibility: layout.column_visibility.clone() }
 }
 
 const PANEL_GUTTER: f64 = 8.0;
@@ -229,15 +188,22 @@ pub fn TableColumnsPanel(props: &TableColumnsPanelProps) -> Html {
     let pending = use_state(|| false);
     let error = use_state(|| None::<Error>);
     let reset = use_state(|| false);
+    let reset_ref = use_mut_ref(|| false);
+    let draft_before_drag = use_mut_ref(|| None::<TableLayoutPreferencesDto>);
+    let reset_before_drag = use_mut_ref(|| false);
     let conflict = use_state(|| None::<crate::services::TableLayoutSection>);
     let announcement = use_state(String::new);
-    let drag = use_mut_ref(|| None::<DragState>);
-    let dragging = use_state_eq(|| None::<String>);
-    let pointer_drag = use_state_eq(|| false);
-    let list = use_node_ref();
     let panel_ref = use_node_ref();
     use_panel_anchor(panel_ref.clone(), props.spec.anchor.clone(), props.on_close.clone());
     let generation = services.auth.session_generation();
+    let set_reset = {
+        let reset = reset.clone();
+        let reset_ref = reset_ref.clone();
+        Callback::from(move |flag: bool| {
+            *reset_ref.borrow_mut() = flag;
+            reset.set(flag);
+        })
+    };
     let apply = {
         let draft = draft.clone();
         let draft_ref = draft_ref.clone();
@@ -245,6 +211,70 @@ pub fn TableColumnsPanel(props: &TableColumnsPanelProps) -> Html {
             *draft_ref.borrow_mut() = value.clone();
             draft.set(value);
         })
+    };
+    let reorder = {
+        let on_drag_start = {
+            let draft_before_drag = draft_before_drag.clone();
+            let draft_ref = draft_ref.clone();
+            let reset_before_drag = reset_before_drag.clone();
+            let reset_ref = reset_ref.clone();
+            Callback::from(move |()| {
+                *draft_before_drag.borrow_mut() = Some(draft_ref.borrow().clone());
+                *reset_before_drag.borrow_mut() = *reset_ref.borrow();
+            })
+        };
+        let on_cancel = {
+            let draft_before_drag = draft_before_drag.clone();
+            let apply = apply.clone();
+            let reset_before_drag = reset_before_drag.clone();
+            let set_reset = set_reset.clone();
+            Callback::from(move |()| {
+                if let Some(snapshot) = draft_before_drag.borrow_mut().take() {
+                    apply.emit(snapshot);
+                }
+                set_reset.emit(*reset_before_drag.borrow());
+            })
+        };
+        let on_keyboard_move = {
+            let columns = props.spec.columns.clone();
+            let draft_ref = draft_ref.clone();
+            let announcement = announcement.clone();
+            let translate = translate.clone();
+            Callback::from(move |(moved_id, _): (String, Vec<String>)| {
+                let order = column_order(&columns, &draft_ref.borrow());
+                if let Some(pos) = order.iter().position(|&idx| columns[idx].id.as_str() == moved_id) {
+                    let label = columns[order[pos]].label.resolve(|key| translate.t(key));
+                    announcement.set(
+                        translate
+                            .t("TABLE_COLUMNS.POSITION")
+                            .replace("{column}", &label)
+                            .replace("{position}", &(pos + 1).to_string())
+                            .replace("{total}", &order.len().to_string()),
+                    );
+                }
+            })
+        };
+        let on_reorder = {
+            let draft_ref = draft_ref.clone();
+            let apply = apply.clone();
+            let set_reset = set_reset.clone();
+            Callback::from(move |next_order: Vec<String>| {
+                let next = with_column_order(&draft_ref.borrow(), next_order);
+                apply.emit(next);
+                set_reset.emit(false);
+            })
+        };
+        use_pointer_reorder_with(
+            Rc::new(draft.column_order.clone()),
+            COLUMN_ID_ATTR,
+            PointerReorderOptions {
+                on_drag_start: Some(on_drag_start),
+                on_cancel: Some(on_cancel),
+                on_keyboard_move: Some(on_keyboard_move),
+                ..Default::default()
+            },
+            on_reorder,
+        )
     };
     {
         let services = services.clone();
@@ -282,70 +312,17 @@ pub fn TableColumnsPanel(props: &TableColumnsPanelProps) -> Html {
             || ()
         });
     }
-    {
-        let list = list.clone();
-        let drag = drag.clone();
-        let draft_ref = draft_ref.clone();
-        let apply = apply.clone();
-        let reset = reset.clone();
-        use_effect_with(*pointer_drag, move |active| {
-            let frame = active.then(|| {
-                let frame = Rc::new(RefCell::new(None));
-                let tick = Rc::new(move || {
-                    let step = {
-                        let mut slot = drag.borrow_mut();
-                        if let Some(state) =
-                            slot.as_mut().filter(|state| state.row_drag.active && state.row_drag.pointer.is_some())
-                        {
-                            let scroll = state.row_drag.scroll;
-                            let should_update = state.row_drag.dirty || scroll != 0;
-                            state.row_drag.dirty = false;
-                            should_update.then(|| (state.id.clone(), state.row_drag.current_y, scroll))
-                        } else {
-                            None
-                        }
-                    };
-                    if let Some((id, current_y, scroll)) = step {
-                        if let Some(list) = list.cast::<HtmlElement>() {
-                            if scroll != 0 {
-                                list.set_scroll_top(list.scroll_top() + scroll);
-                            }
-                            let next = pointer_layout(&draft_ref.borrow(), &id, &list, current_y);
-                            if let Some(next) = next {
-                                apply.emit(next);
-                                reset.set(false);
-                            }
-                            if let Some(state) = drag.borrow_mut().as_mut().filter(|state| state.row_drag.active) {
-                                state.row_drag.follow_pointer(&list);
-                            }
-                        }
-                    }
-                });
-                schedule_drag_frame(&frame, tick);
-                frame
-            });
-            move || drop(frame)
-        });
-    }
-    {
-        let drag = drag.clone();
-        let list = list.clone();
-        use_effect(move || {
-            if let Some(state) = drag.borrow_mut().as_mut().filter(|state| state.row_drag.pointer.is_some()) {
-                if let Some(list) = list.cast::<HtmlElement>() {
-                    state.row_drag.follow_pointer(&list);
-                }
-            }
-            || ()
-        });
-    }
     let on_reset = {
+        let reorder = reorder.clone();
+        let draft_before_drag = draft_before_drag.clone();
         let apply = apply.clone();
-        let reset = reset.clone();
+        let set_reset = set_reset.clone();
         let columns = props.spec.columns.clone();
         Callback::from(move |_| {
+            reorder.clear();
+            *draft_before_drag.borrow_mut() = None;
             apply.emit(full_draft(&TableLayoutPreferencesDto::default(), &columns));
-            reset.set(true);
+            set_reset.emit(true);
         })
     };
     let on_save = {
@@ -430,44 +407,12 @@ pub fn TableColumnsPanel(props: &TableColumnsPanelProps) -> Html {
             }
         })
     };
-    let cancel_drag = {
-        let pointer_drag = pointer_drag.clone();
-        let drag = drag.clone();
-        let dragging = dragging.clone();
-        let apply = apply.clone();
-        let reset = reset.clone();
-        Callback::from(move |()| {
-            let taken = drag.borrow_mut().take();
-            if let Some(state) = taken {
-                state.row_drag.clear_visual();
-                pointer_drag.set(false);
-                apply.emit(state.original);
-                reset.set(state.reset_before);
-                dragging.set(None);
-            }
-        })
-    };
     let dismiss = {
-        let drag = drag.clone();
-        let cancel_drag = cancel_drag.clone();
+        let reorder = reorder.clone();
         let close = close.clone();
         Callback::from(move |()| {
-            let active = drag.borrow().is_some();
-            if active {
-                cancel_drag.emit(());
-            } else {
+            if !reorder.cancel() {
                 close.emit(());
-            }
-        })
-    };
-    let cancel = {
-        let cancel_drag = cancel_drag.clone();
-        let drag = drag.clone();
-        Callback::from(move |event: PointerEvent| {
-            let owns_drag =
-                drag.borrow().as_ref().is_some_and(|state| state.row_drag.pointer == Some(event.pointer_id()));
-            if owns_drag {
-                cancel_drag.emit(());
             }
         })
     };
@@ -478,78 +423,6 @@ pub fn TableColumnsPanel(props: &TableColumnsPanelProps) -> Html {
     };
     let order = column_order(&props.spec.columns, &draft);
     let visible = visible_columns(&props.spec.columns, &draft);
-    let pointermove = {
-        let pointer_drag = pointer_drag.clone();
-        let drag = drag.clone();
-        let list = list.clone();
-        let dragging = dragging.clone();
-        Callback::from(move |event: PointerEvent| {
-            let Some(list) = list.cast::<Element>() else {
-                return;
-            };
-            let started_id = {
-                let mut state = drag.borrow_mut();
-                let Some(state) = state.as_mut().filter(|state| state.row_drag.pointer == Some(event.pointer_id()))
-                else {
-                    return;
-                };
-                let y = f64::from(event.client_y());
-                if !state.row_drag.active && !exceeds_drag_threshold(state.row_drag.start_y, y) {
-                    return;
-                }
-                state.row_drag.current_y = y;
-                state.row_drag.dirty = true;
-                let bounds = list.get_bounding_client_rect();
-                state.row_drag.scroll = auto_scroll_step(y, bounds.top(), bounds.bottom());
-                if state.row_drag.active {
-                    None
-                } else {
-                    state.row_drag.active = true;
-                    Some(state.id.clone())
-                }
-            };
-            if let Some(id) = started_id {
-                pointer_drag.set(true);
-                dragging.set(Some(id));
-            }
-        })
-    };
-    let pointerup = {
-        let pointer_drag = pointer_drag.clone();
-        let draft_ref = draft_ref.clone();
-        let apply = apply.clone();
-        let reset = reset.clone();
-        let drag = drag.clone();
-        let dragging = dragging.clone();
-        let list = list.clone();
-        Callback::from(move |event: PointerEvent| {
-            let taken = {
-                let mut slot = drag.borrow_mut();
-                if slot.as_ref().is_some_and(|state| state.row_drag.pointer == Some(event.pointer_id())) {
-                    slot.take()
-                } else {
-                    None
-                }
-            };
-            if let Some(state) = taken {
-                if state.row_drag.active {
-                    if let Some(list) = list.cast::<Element>() {
-                        let next = pointer_layout(&draft_ref.borrow(), &state.id, &list, f64::from(event.client_y()));
-                        if let Some(next) = next {
-                            apply.emit(next);
-                            reset.set(false);
-                        }
-                    }
-                }
-                state.row_drag.clear_visual();
-                pointer_drag.set(false);
-                dragging.set(None);
-            }
-            if let Some(handle) = list.cast::<Element>() {
-                let _ = handle.release_pointer_capture(event.pointer_id());
-            }
-        })
-    };
     let entries = order.iter().map(|&index| {
         let column = &props.spec.columns[index];
         let id = column.id.to_string();
@@ -557,61 +430,23 @@ pub fn TableColumnsPanel(props: &TableColumnsPanelProps) -> Html {
         let checked = visible.contains(&index);
         let last_content = checked && column.content && visible.iter().filter(|i| props.spec.columns[**i].content).count() <= 1;
         let toggle = {
-            let id = id.clone(); let draft_ref = draft_ref.clone(); let apply = apply.clone(); let reset = reset.clone();
+            let id = id.clone();
+            let draft_ref = draft_ref.clone();
+            let apply = apply.clone();
+            let set_reset = set_reset.clone();
             Callback::from(move |checked: bool| {
-                let mut value = draft_ref.borrow().clone(); value.column_visibility.insert(id.clone(), checked);
-                apply.emit(value); reset.set(false);
+                let mut value = draft_ref.borrow().clone();
+                value.column_visibility.insert(id.clone(), checked);
+                apply.emit(value);
+                set_reset.emit(false);
             })
         };
-        let keydown = {
-            let id = id.clone(); let columns = props.spec.columns.clone(); let draft_ref = draft_ref.clone(); let drag = drag.clone();
-            let dragging = dragging.clone(); let apply = apply.clone(); let reset = reset.clone(); let cancel_drag = cancel_drag.clone();
-            let pointer_drag = pointer_drag.clone();
-            let announcement = announcement.clone(); let translate = translate.clone(); let label = label.clone();
-            Callback::from(move |event: KeyboardEvent| {
-                let key = event.key();
-                if key == "Escape" && drag.borrow().is_some() { event.prevent_default(); event.stop_propagation(); cancel_drag.emit(()); return; }
-                if key == " " || key == "Enter" {
-                    event.prevent_default(); event.stop_propagation();
-                    let taken = drag.borrow_mut().take();
-                    if let Some(state) = taken { state.row_drag.clear_visual(); pointer_drag.set(false); dragging.set(None); }
-                    else { *drag.borrow_mut() = Some(DragState { id: id.clone(), original: draft_ref.borrow().clone(), reset_before: *reset, row_drag: PointerRowDrag { active: true, ..Default::default() } }); dragging.set(Some(id.clone())); }
-                    return;
-                }
-                if matches!(key.as_str(), "ArrowUp" | "ArrowDown") && drag.borrow().as_ref().is_some_and(|state| state.id == id && state.row_drag.pointer.is_none()) {
-                    event.prevent_default(); event.stop_propagation();
-                    let current = draft_ref.borrow().clone(); let order = column_order(&columns, &current);
-                    if let Some(position) = order.iter().position(|index| columns[*index].id.as_str() == id) {
-                        let next = if key == "ArrowUp" { position.checked_sub(1) } else { Some(position + 1).filter(|next| *next < order.len()) };
-                        if let Some(next) = next {
-                            apply.emit(move_column(&current, &id, columns[order[next]].id.as_str())); reset.set(false);
-                            announcement.set(translate.t("TABLE_COLUMNS.POSITION").replace("{column}", &label).replace("{position}", &(next + 1).to_string()).replace("{total}", &order.len().to_string()));
-                        }
-                    }
-                }
-            })
-        };
-        let pointerdown = {
-            let id = id.clone(); let drag = drag.clone(); let draft_ref = draft_ref.clone(); let reset = reset.clone(); let list = list.clone(); let dragging = dragging.clone();
-            Callback::from(move |event: PointerEvent| {
-                if event.button() != 0 || !event.is_primary() || drag.borrow().is_some() { return; }
-                event.prevent_default();
-                if let Some(list) = list.cast::<Element>() {
-                    let _ = list.set_pointer_capture(event.pointer_id());
-                }
-                if let Some(handle) = event.target().and_then(|target| target.dyn_into::<Element>().ok())
-                    .and_then(|target| target.closest(".tp__table-columns__handle").ok().flatten()) {
-                    if let Some(element) = handle.dyn_ref::<HtmlElement>() { let _ = element.focus(); }
-                }
-                let row = event.target().and_then(|target| target.dyn_into::<Element>().ok())
-                    .and_then(|target| target.closest("[data-column-id]").ok().flatten())
-                    .and_then(|row| row.dyn_into::<HtmlElement>().ok());
-                *drag.borrow_mut() = Some(DragState { id: id.clone(), original: draft_ref.borrow().clone(), reset_before: *reset, row_drag: PointerRowDrag::start(event.pointer_id(), f64::from(event.client_y()), row) });
-                dragging.set(Some(id.clone()));
-            })
-        };
-        html! { <li key={column.id.as_str()} data-column-id={column.id.clone()} class={classes!("tp__table-columns__entry", ((*dragging).as_deref() == Some(&id)).then_some("tp__table-columns__entry--moving"))}>
-            <button type="button" class="tp__table-columns__handle tp__icon-button" disabled={!column.can_reorder || *pending}
+        let handle_disabled = !column.can_reorder || *pending;
+        let keydown = if handle_disabled { Callback::noop() } else { reorder.handle_keydown(&id) };
+        let pointerdown = if handle_disabled { Callback::noop() } else { reorder.handle_pointerdown(&id) };
+        let is_moving = reorder.dragging.as_deref() == Some(id.as_str());
+        html! { <li key={column.id.as_str()} data-column-id={column.id.clone()} class={classes!("tp__table-columns__entry", is_moving.then_some("tp__table-columns__entry--moving"))}>
+            <button type="button" class="tp__table-columns__handle tp__icon-button" disabled={handle_disabled}
                 aria-label={translate.t("TABLE_COLUMNS.REORDER").replace("{column}", &label)} title={translate.t("TABLE_COLUMNS.KEYBOARD_HELP")}
                 onkeydown={keydown} onpointerdown={pointerdown}>
                 <AppIcon name="DragHandle"/>
@@ -673,13 +508,14 @@ pub fn TableColumnsPanel(props: &TableColumnsPanelProps) -> Html {
         let close = close.clone();
         Callback::from(move |_| close.emit(()))
     };
+    let is_dragging = reorder.dragging.is_some();
     let content = html! { <CustomDialog node_ref={Some(panel_ref)} class={Some("tp__table-columns".to_owned())} open={true} modal={true} close_on_backdrop_click={true}
         on_close={Some(dismiss)} aria_label={Some(translate.t("TABLE_COLUMNS.TITLE"))}>
         <header><FieldLabel label={translate.t("TABLE_COLUMNS.TITLE")} field_id="TABLE_COLUMNS" hint_key={Some(hint_key.to_owned())}/></header>
         if props.spec.supported {
             if let Some(text) = error_text { <p role="alert">{text}</p> }
-            <ul ref={list} class={classes!("tp__table-columns__list", dragging.is_some().then_some("tp__table-columns__list--dragging"))} onpointermove={pointermove} onpointerup={pointerup}
-                onpointercancel={cancel.clone()} onlostpointercapture={cancel}>{entries}</ul>
+            <ul ref={reorder.list_ref} class={classes!("tp__table-columns__list", is_dragging.then_some("tp__table-columns__list--dragging"))} onpointermove={reorder.on_pointer_move} onpointerup={reorder.on_pointer_up}
+                onpointercancel={reorder.on_pointer_cancel.clone()} onlostpointercapture={reorder.on_pointer_cancel}>{entries}</ul>
             <div aria-live="polite" class="tp__table-columns__live">{(*announcement).clone()}</div>
             <footer>
                 if etag.is_none() && !*pending { <TextButton name="retry" icon="Refresh" title={translate.t("TABLE_COLUMNS.RETRY")} onclick={retry}/> }
@@ -688,8 +524,8 @@ pub fn TableColumnsPanel(props: &TableColumnsPanelProps) -> Html {
                     icon="Refresh" onclick={on_reset} disabled={*pending || etag.is_none()} title={translate.t("TABLE_COLUMNS.RESET")}/>
                 <TextButton name="cancel" class={classes!("secondary", "tp__table-columns__cancel", (*pending).then_some("disabled")).to_string()}
                     icon="Cancel" onclick={cancel_button} disabled={*pending} title={translate.t("TABLE_COLUMNS.CANCEL")}/>
-                <TextButton name="save" class={classes!("primary", "tp__table-columns__save", (*pending || etag.is_none() || conflict.is_some() || dragging.is_some()).then_some("disabled")).to_string()}
-                    icon="Save" onclick={on_save} disabled={*pending || etag.is_none() || conflict.is_some() || dragging.is_some()} title={translate.t("TABLE_COLUMNS.SAVE")}/>
+                <TextButton name="save" class={classes!("primary", "tp__table-columns__save", (*pending || etag.is_none() || conflict.is_some() || is_dragging).then_some("disabled")).to_string()}
+                    icon="Save" onclick={on_save} disabled={*pending || etag.is_none() || conflict.is_some() || is_dragging} title={translate.t("TABLE_COLUMNS.SAVE")}/>
             </footer>
         } else { <p>{translate.t("TABLE_COLUMNS.LIMIT")}</p> }
     </CustomDialog> };

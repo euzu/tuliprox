@@ -3223,6 +3223,28 @@ mod player_api_account_info {
         user_player_api_enabled: Option<bool>,
         global_player_api_enabled: Option<bool>,
     ) -> serde_json::Value {
+        player_api_account_info_with_action(
+            web_ui_enabled,
+            web_auth_enabled,
+            web_ui_path,
+            user_ui_enabled,
+            user_player_api_enabled,
+            global_player_api_enabled,
+            crate::model::XC_ACTION_GET_ACCOUNT_INFO,
+        )
+        .await
+        .1
+    }
+
+    async fn player_api_account_info_with_action(
+        web_ui_enabled: bool,
+        web_auth_enabled: bool,
+        web_ui_path: Option<&str>,
+        user_ui_enabled: bool,
+        user_player_api_enabled: Option<bool>,
+        global_player_api_enabled: Option<bool>,
+        action: &str,
+    ) -> (Option<String>, serde_json::Value) {
         let dir = tempdir().expect("temp dir");
         let web_ui_dto = WebUiConfigDto {
             enabled: web_ui_enabled,
@@ -3292,15 +3314,20 @@ mod player_api_account_info {
         let request = UserApiRequest {
             username: "alice".to_string(),
             password: "pass".to_string(),
-            action: crate::model::XC_ACTION_GET_ACCOUNT_INFO.to_string(),
+            action: action.to_string(),
             ..UserApiRequest::default()
         };
         let fingerprint =
             Fingerprint::new("fp".to_string(), "127.0.0.1".to_string(), "127.0.0.1:5001".parse().expect("addr"));
         let response = xtream_player_api(&fingerprint, request, &app_state).await.into_response();
         assert_eq!(response.status(), StatusCode::OK);
+        let header = response
+            .headers()
+            .get(shared::model::HEADER_TULIPROX_PLAYER_API_PATH)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string);
         let text = response_body_text(response).await.expect("body text");
-        serde_json::from_str(&text).expect("json body")
+        (header, serde_json::from_str(&text).expect("json body"))
     }
 
     #[tokio::test]
@@ -3443,6 +3470,173 @@ mod player_api_account_info {
         let body: serde_json::Value = serde_json::from_str(&text).expect("json body");
         assert_eq!(body["server_info"]["player_api_path"], "/ui");
     }
+
+    #[tokio::test]
+    async fn account_info_header_with_ui_path() {
+        let (header, body) = player_api_account_info_with_action(
+            true,
+            true,
+            Some("ui"),
+            true,
+            Some(true),
+            Some(true),
+            crate::model::XC_ACTION_GET_ACCOUNT_INFO,
+        )
+        .await;
+        assert_eq!(header.as_deref(), Some("/ui"));
+        assert_eq!(body["server_info"]["player_api_path"], "/ui");
+    }
+
+    #[tokio::test]
+    async fn account_info_header_empty_path() {
+        let (header, body) = player_api_account_info_with_action(
+            true,
+            true,
+            Some(""),
+            true,
+            Some(true),
+            Some(true),
+            crate::model::XC_ACTION_GET_ACCOUNT_INFO,
+        )
+        .await;
+        assert_eq!(header.as_deref(), Some("/"));
+        assert_eq!(body["server_info"]["player_api_path"], "/");
+    }
+
+    #[tokio::test]
+    async fn account_info_header_absent_when_disabled() {
+        let (header_user_disabled, body_user_disabled) = player_api_account_info_with_action(
+            true,
+            true,
+            Some("ui"),
+            false,
+            Some(false),
+            Some(true),
+            crate::model::XC_ACTION_GET_ACCOUNT_INFO,
+        )
+        .await;
+        assert_eq!(header_user_disabled, None);
+        assert!(body_user_disabled["server_info"].get("player_api_path").is_none());
+
+        let (header_web_ui_disabled, _) = player_api_account_info_with_action(
+            false,
+            true,
+            Some("ui"),
+            true,
+            Some(true),
+            Some(true),
+            crate::model::XC_ACTION_GET_ACCOUNT_INFO,
+        )
+        .await;
+        assert_eq!(header_web_ui_disabled, None);
+
+        let (header_web_auth_disabled, _) = player_api_account_info_with_action(
+            true,
+            false,
+            Some("ui"),
+            true,
+            Some(true),
+            Some(true),
+            crate::model::XC_ACTION_GET_ACCOUNT_INFO,
+        )
+        .await;
+        assert_eq!(header_web_auth_disabled, None);
+    }
+
+    #[tokio::test]
+    async fn account_info_header_absent_on_list_action() {
+        let (header, _) = player_api_account_info_with_action(
+            true,
+            true,
+            Some("ui"),
+            true,
+            Some(true),
+            Some(true),
+            crate::model::XC_ACTION_GET_LIVE_CATEGORIES,
+        )
+        .await;
+        assert_eq!(header, None);
+    }
+
+    #[tokio::test]
+    async fn account_info_header_empty_action_via_router() {
+        let dir = tempdir().expect("temp dir");
+        let web_ui_dto = WebUiConfigDto {
+            enabled: true,
+            user_ui_enabled: true,
+            player_api_enabled: Some(true),
+            path: Some("ui".to_string()),
+            auth: Some(WebAuthConfigDto {
+                enabled: true,
+                issuer: "test".to_string(),
+                secret: "test-secret".to_string(),
+                ..WebAuthConfigDto::default()
+            }),
+            ..WebUiConfigDto::default()
+        };
+        let config = Config {
+            storage_dir: dir.path().to_string_lossy().into_owned(),
+            user_config_dir: Some(dir.path().join("user_config").to_string_lossy().into_owned()),
+            web_ui: Some((&web_ui_dto).into()),
+            user_access_control: true,
+            ..Config::default()
+        };
+        let app_state = create_test_app_state(config);
+        let api_proxy_dto = ApiProxyConfigDto {
+            server: vec![ApiProxyServerInfoDto {
+                name: "default".to_string(),
+                protocol: "http".to_string(),
+                host: "127.0.0.1".to_string(),
+                port: Some("8901".to_string()),
+                timezone: "UTC".to_string(),
+                message: "test".to_string(),
+                path: None,
+            }],
+            user: vec![TargetUserDto {
+                target: "main".to_string(),
+                credentials: vec![ProxyUserCredentialsDto {
+                    username: "alice".to_string(),
+                    password: "pass".to_string(),
+                    ui_enabled: true,
+                    max_connections: 1,
+                    player_features: Some(PlayerFeaturesDto { api_enabled: Some(true), ..Default::default() }),
+                    ..Default::default()
+                }],
+            }],
+            ..Default::default()
+        };
+        let mut api_proxy = crate::model::ApiProxyConfig::from(&api_proxy_dto);
+        for target_user in &mut api_proxy.user {
+            for credential in &mut target_user.credentials {
+                Arc::make_mut(credential).resolve_plan(&std::collections::HashMap::new());
+            }
+        }
+        app_state.app_config.set_api_proxy(api_proxy).expect("set api proxy");
+        let target = Arc::new(ConfigTarget { name: "main".to_string(), ..short_epg_target() });
+        let sources = SourcesConfig {
+            sources: vec![crate::model::ConfigSource { inputs: Vec::new(), targets: vec![Arc::clone(&target)] }],
+            ..SourcesConfig::default()
+        };
+        app_state.app_config.sources.store(Arc::new(sources));
+
+        let router = xtream_api_register().with_state(Arc::clone(&app_state));
+        let mut req = Request::builder()
+            .uri("/player_api.php?username=alice&password=pass")
+            .body(Body::empty())
+            .expect("request builder");
+        req.extensions_mut().insert(axum::extract::ConnectInfo(std::net::SocketAddr::from(([127, 0, 0, 1], 12345))));
+        let response = router.oneshot(req).await.expect("endpoint response");
+        assert_eq!(response.status(), StatusCode::OK);
+        let header = response
+            .headers()
+            .get(shared::model::HEADER_TULIPROX_PLAYER_API_PATH)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string);
+        assert_eq!(header.as_deref(), Some("/ui"));
+        let text = response_body_text(response).await.expect("body text");
+        let body: serde_json::Value = serde_json::from_str(&text).expect("json body");
+        assert_eq!(body["server_info"]["player_api_path"], "/ui");
+    }
 }
 
 async fn fetch_live_categories(
@@ -3510,7 +3704,7 @@ async fn xtream_categories_bouquet_survives_category_absence_and_rejects_foreign
 
     let bouquet = PlaylistBouquetDto {
         xtream: Some(PlaylistClusterBouquetDto { live: Some(vec!["A".to_string()]), ..Default::default() }),
-        m3u: None,
+        ..Default::default()
     };
     save_user_bouquet(&state.app_config, &target.name, "alice", &bouquet).await.expect("save bouquet");
 
@@ -3539,4 +3733,131 @@ async fn xtream_categories_bouquet_survives_category_absence_and_rejects_foreign
     assert_eq!(categories[0]["category_id"].as_str(), Some(new_a_id.to_string().as_str()));
 
     assert_eq!(fetch_live_categories(&state, &target, Some(b_id), &user).await, Vec::<serde_json::Value>::new());
+}
+
+#[tokio::test]
+async fn xtream_categories_blacklist_bouquet_hides_listed_groups_and_shows_new_groups() {
+    use crate::repository::{persist_playlist, save_user_bouquet, TargetPlaylistPersistOptions};
+    use shared::model::{
+        PlaylistBouquetDto, PlaylistClusterBouquetDto, PlaylistGroup, PlaylistItem, PlaylistItemHeader,
+        TargetBouquetMode,
+    };
+
+    let directory = tempdir().expect("tempdir");
+    let state = create_test_app_state(Config {
+        storage_dir: directory.path().join("storage").to_string_lossy().into_owned(),
+        user_config_dir: Some(directory.path().join("users").to_string_lossy().into_owned()),
+        ..Default::default()
+    });
+    let target = ConfigTarget { use_memory_cache: false, ..short_epg_target() };
+    let group = |name: &str, id: u32| {
+        let name = name.intern();
+        let mut header = PlaylistItemHeader {
+            id: id.to_string().intern(),
+            name: format!("Channel {name}").intern(),
+            title: format!("Channel {name}").intern(),
+            group: name.clone(),
+            item_type: PlaylistItemType::Live,
+            xtream_cluster: XtreamCluster::Live,
+            url: format!("http://fixture.invalid/live/{id}").intern(),
+            ..Default::default()
+        };
+        header.gen_uuid();
+        PlaylistGroup { id, title: name, channels: vec![PlaylistItem { header }], xtream_cluster: XtreamCluster::Live }
+    };
+
+    let opts = TargetPlaylistPersistOptions::default();
+    persist_playlist(&state.app_config, &mut [group("A", 1), group("B", 2)], None, &target, None, opts.clone())
+        .await
+        .expect("initial publish");
+    let bouquet = PlaylistBouquetDto {
+        xtream: Some(PlaylistClusterBouquetDto { live: Some(vec!["A".to_string()]), ..Default::default() }),
+        xtream_mode: TargetBouquetMode::Blacklist,
+        ..Default::default()
+    };
+    save_user_bouquet(&state.app_config, &target.name, "alice", &bouquet).await.expect("save bouquet");
+    persist_playlist(&state.app_config, &mut [group("A", 1), group("B", 2), group("C", 3)], None, &target, None, opts)
+        .await
+        .expect("publish with a new group");
+
+    let mut user = ProxyUserCredentials::default();
+    user.username = "alice".to_string();
+    user.output_clusters = ClusterFlags::all();
+
+    let categories = fetch_live_categories(&state, &target, None, &user).await;
+    let mut category_names: Vec<&str> =
+        categories.iter().map(|c| c["category_name"].as_str().expect("category_name")).collect();
+    category_names.sort_unstable();
+    assert_eq!(category_names, vec!["B", "C"]);
+}
+
+#[tokio::test]
+async fn xtream_categories_follow_the_user_category_order() {
+    use crate::repository::{persist_playlist, save_user_bouquet, TargetPlaylistPersistOptions};
+    use shared::model::{
+        PlaylistBouquetDto, PlaylistClusterCategoryOrderDto, PlaylistGroup, PlaylistItem, PlaylistItemHeader,
+        UserCategoryOrder,
+    };
+
+    let directory = tempdir().expect("tempdir");
+    let state = create_test_app_state(Config {
+        storage_dir: directory.path().join("storage").to_string_lossy().into_owned(),
+        user_config_dir: Some(directory.path().join("users").to_string_lossy().into_owned()),
+        ..Default::default()
+    });
+    let target = ConfigTarget { use_memory_cache: false, ..short_epg_target() };
+    let group = |name: &str, id: u32| {
+        let name = name.intern();
+        let mut header = PlaylistItemHeader {
+            id: id.to_string().intern(),
+            name: format!("Channel {name}").intern(),
+            title: format!("Channel {name}").intern(),
+            group: name.clone(),
+            item_type: PlaylistItemType::Live,
+            xtream_cluster: XtreamCluster::Live,
+            url: format!("http://fixture.invalid/live/{id}").intern(),
+            ..Default::default()
+        };
+        header.gen_uuid();
+        PlaylistGroup { id, title: name, channels: vec![PlaylistItem { header }], xtream_cluster: XtreamCluster::Live }
+    };
+    persist_playlist(
+        &state.app_config,
+        &mut [group("b", 1), group("C", 2), group("A", 3)],
+        None,
+        &target,
+        None,
+        TargetPlaylistPersistOptions::default(),
+    )
+    .await
+    .expect("publish");
+
+    let mut user = ProxyUserCredentials::default();
+    user.username = "alice".to_string();
+    user.output_clusters = ClusterFlags::all();
+    let names = |categories: Vec<serde_json::Value>| -> Vec<String> {
+        categories.iter().map(|c| c["category_name"].as_str().expect("category_name").to_string()).collect()
+    };
+    let save_order = |order: Option<UserCategoryOrder>| PlaylistBouquetDto {
+        xtream_order: Some(PlaylistClusterCategoryOrderDto { live: order, ..Default::default() }),
+        ..Default::default()
+    };
+
+    assert_eq!(names(fetch_live_categories(&state, &target, None, &user).await), ["b", "C", "A"]);
+
+    let custom = UserCategoryOrder::Custom(vec!["A".to_string(), "b".to_string()]);
+    save_user_bouquet(&state.app_config, &target.name, "alice", &save_order(Some(custom))).await.expect("save");
+    assert_eq!(names(fetch_live_categories(&state, &target, None, &user).await), ["A", "b", "C"]);
+
+    // A save without an order keeps the stored order.
+    save_user_bouquet(&state.app_config, &target.name, "alice", &PlaylistBouquetDto::default()).await.expect("save");
+    assert_eq!(names(fetch_live_categories(&state, &target, None, &user).await), ["A", "b", "C"]);
+
+    save_user_bouquet(&state.app_config, &target.name, "alice", &save_order(Some(UserCategoryOrder::Desc)))
+        .await
+        .expect("save");
+    assert_eq!(names(fetch_live_categories(&state, &target, None, &user).await), ["C", "b", "A"]);
+
+    save_user_bouquet(&state.app_config, &target.name, "alice", &save_order(None)).await.expect("save");
+    assert_eq!(names(fetch_live_categories(&state, &target, None, &user).await), ["b", "C", "A"]);
 }

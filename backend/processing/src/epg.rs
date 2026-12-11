@@ -1,4 +1,8 @@
-use crate::{metadata_sink::MetadataUpdateSink, parser::xmltv::TVGuide, processor::PlaylistProcessingContext};
+use crate::{
+    metadata_sink::MetadataUpdateSink,
+    parser::xmltv::TVGuide,
+    processor::{EpgArtifact, PlaylistProcessingContext, RecentEpgDownloads},
+};
 use log::{debug, warn};
 use shared::{
     concat_string,
@@ -85,6 +89,17 @@ fn epg_source_cache_extension(source_type: EpgSourceType) -> &'static str {
     }
 }
 
+/// Route for an EPG source. An automatic source url is built from one account's base and
+/// credentials, so the route of that account answers it; other urls route by the provider and
+/// input their url selects.
+fn epg_source_route(
+    snapshot: &tuliprox_core::model::ProxySnapshot,
+    input: &ConfigInput,
+    url: &str,
+) -> Result<tuliprox_core::model::ProxyRoute, TuliproxError> {
+    snapshot.route_for_account_url(input, input.account_name_of_url(url), url)
+}
+
 async fn download_epg_file<E: EventSink + Clone + 'static, M: MetadataUpdateSink, P: PluginHost>(
     epg_source: &EpgSource,
     ctx: &PlaylistProcessingContext<E, M, P>,
@@ -111,16 +126,27 @@ async fn download_epg_file<E: EventSink + Clone + 'static, M: MetadataUpdateSink
         }
     }
 
-    let download_key = epg_download_key(epg_source, ctx, input, headers);
+    // The route of the account that serves this EPG URL, and the client it belongs to. It is part of
+    // the download key: two inputs can fetch the same url through different proxies. An automatic
+    // EPG url carries the credentials of one account, so that account's route answers it.
+    let route = ctx
+        .http_clients
+        .as_ref()
+        .map(|clients| epg_source_route(&clients.proxy_manager.snapshot(), input, &epg_source.url))
+        .transpose()?
+        .map(std::sync::Arc::new);
+    let download_key = epg_download_key(epg_source, ctx, input, headers, route.as_deref());
     let _download_lock = ctx.get_input_lock(&download_key).await;
 
-    let cached_path = {
-        let downloads = ctx.epg_downloads.lock().await;
-        downloads.get(&download_key).cloned()
+    // This run's own download first, then a recent one of a parallel run.
+    let own_artifact = ctx.epg_downloads.lock().await.get(&download_key).cloned();
+    let cached_artifact = match own_artifact {
+        Some(artifact) => Some(artifact),
+        None => RecentEpgDownloads::shared().lock().await.get(&download_key),
     };
 
-    if let Some(downloaded_path) = cached_path {
-        match link_or_copy_epg_file(&ctx.config.file_locks, &downloaded_path, &persist_file_path).await {
+    if let Some(artifact) = cached_artifact {
+        match link_or_copy_epg_file(&ctx.config.file_locks, artifact.path(), &persist_file_path).await {
             Ok(true) => return Ok(persist_file_path),
             Ok(false) => {}
             Err(err) => {
@@ -130,27 +156,83 @@ async fn download_epg_file<E: EventSink + Clone + 'static, M: MetadataUpdateSink
     }
 
     debug!("Downloading epg for input '{}'", input.name);
+    let client = tuliprox_core::model::client_for_route(route.as_deref(), &ctx.client);
     let max_bytes = epg_download_limit(epg_source);
-    let path = request::get_input_epg_content_as_file(
+    let request = request::InputEpgFileRequest {
+        headers,
+        storage_dir,
+        url: &epg_source.url,
+        persist_path: &persist_file_path,
+        max_bytes,
+    };
+    let Some(artifact_path) = epg_artifact_path(storage_dir, &download_key).await else {
+        // Without a place to pin it the download is still used, just not shared.
+        return request::get_input_epg_content_as_file(&ctx.config, &client, input, route.as_deref(), request).await;
+    };
+    // Pinned while the download still holds its write lock: another input with the same persist
+    // file cannot swap in its own content between the download and the artifact.
+    let (path, pinned) = request::get_input_epg_content_as_pinned_file(
         &ctx.config,
-        &ctx.client,
+        &client,
         input,
-        request::InputEpgFileRequest {
-            headers,
-            storage_dir,
-            url: &epg_source.url,
-            persist_path: &persist_file_path,
-            max_bytes,
-        },
+        route.as_deref(),
+        request,
+        &artifact_path,
     )
     .await?;
-
-    {
-        let mut downloads = ctx.epg_downloads.lock().await;
-        downloads.retain(|k, v| k == &download_key || v != &path);
-        downloads.insert(download_key, path.clone());
+    if pinned {
+        let artifact = Arc::new(EpgArtifact::new(artifact_path));
+        ctx.epg_downloads.lock().await.insert(Arc::clone(&download_key), Arc::clone(&artifact));
+        let evicted =
+            RecentEpgDownloads::shared().lock().await.insert(download_key, artifact, std::time::Instant::now());
+        drop(evicted);
+    } else {
+        warn!("Could not cache an immutable EPG artifact for input '{}'", input.name);
     }
     Ok(path)
+}
+
+/// A fresh artifact path for `download_key`, after removing what a crashed process left there.
+async fn epg_artifact_path(storage_dir: &str, download_key: &str) -> Option<PathBuf> {
+    static NEXT_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+    let key_dir_name = download_key.strip_prefix("epg:").unwrap_or(download_key);
+    let dir = Path::new(storage_dir).join(".epg-cache").join(key_dir_name);
+    if let Err(err) = tokio::fs::create_dir_all(&dir).await {
+        warn!("Could not create epg artifact directory {}: {err}", dir.display());
+        return None;
+    }
+    let own_prefix = format!("pid-{}-", std::process::id());
+    prune_foreign_epg_artifacts(&dir, &own_prefix).await;
+    let generation = NEXT_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    Some(dir.join(format!("{own_prefix}{generation}.epg")))
+}
+
+/// Another process sharing the storage dir may still read its artifacts; only day-old ones are leftovers.
+const FOREIGN_EPG_ARTIFACT_AGE: std::time::Duration = std::time::Duration::from_hours(24);
+
+/// Removes artifacts a crashed process left in `dir`; this process drops its own when their handles go.
+async fn prune_foreign_epg_artifacts(dir: &Path, own_prefix: &str) {
+    let Ok(mut entries) = tokio::fs::read_dir(dir).await else { return };
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let path = entry.path();
+        let is_artifact = path.extension().is_some_and(|ext| ext == "epg");
+        if !is_artifact || entry.file_name().to_str().is_none_or(|name| name.starts_with(own_prefix)) {
+            continue;
+        }
+        let old = entry
+            .metadata()
+            .await
+            .ok()
+            .and_then(|meta| meta.modified().ok())
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| age >= FOREIGN_EPG_ARTIFACT_AGE);
+        if old {
+            if let Err(err) = tokio::fs::remove_file(&path).await {
+                debug!("Could not remove leftover EPG artifact {}: {err}", path.display());
+            }
+        }
+    }
 }
 
 fn push_len_prefixed(buf: &mut Vec<u8>, bytes: &[u8]) {
@@ -167,6 +249,7 @@ fn epg_download_key<E: EventSink + Clone + 'static, M: MetadataUpdateSink, P: Pl
     ctx: &PlaylistProcessingContext<E, M, P>,
     input: &ConfigInput,
     headers: Option<&reqwest::header::HeaderMap>,
+    route: Option<&tuliprox_core::model::ProxyRoute>,
 ) -> Arc<str> {
     let custom_headers = headers
         .map(|h| h.iter().map(|(k, v)| (k.as_str().to_string(), v.as_bytes().to_vec())).collect::<HashMap<_, _>>());
@@ -195,6 +278,16 @@ fn epg_download_key<E: EventSink + Clone + 'static, M: MetadataUpdateSink, P: Pl
         InputFetchMethod::POST => 1,
     });
     push_len_prefixed(&mut key_bytes, epg_source.url.as_bytes());
+    // A `provider://` url fetches from the provider's current urls: a reload that changes them is another download.
+    let provider_urls =
+        input.get_resolve_provider(&epg_source.url).map(|provider| provider.urls.clone()).unwrap_or_default();
+    key_bytes.extend_from_slice(&u64::try_from(provider_urls.len()).unwrap_or(u64::MAX).to_be_bytes());
+    for url in &provider_urls {
+        push_len_prefixed(&mut key_bytes, url.as_bytes());
+    }
+    // The proxy definition decides the response as much as the url: a region-bound guide is not
+    // another input's guide fetched through another proxy.
+    push_len_prefixed(&mut key_bytes, route.map_or("none", |route| route.fingerprint.as_ref()).as_bytes());
     key_bytes.extend_from_slice(&u64::try_from(header_entries.len()).unwrap_or(u64::MAX).to_be_bytes());
     for (name, value) in header_entries {
         push_len_prefixed(&mut key_bytes, name.as_bytes());
@@ -827,6 +920,140 @@ mod tests {
         }
     }
 
+    fn epg_clients_for(
+        config: &tuliprox_core::model::Config,
+        sources: &tuliprox_core::model::SourcesConfig,
+    ) -> Arc<tuliprox_core::model::HttpClients> {
+        use tuliprox_core::model::{
+            proxy_fingerprints, HttpClients, ProxyAssignments, ProxyClientSet, ProxyManager, ProxySelection,
+            ProxySnapshot,
+        };
+        let assignments = ProxyAssignments::from_config(config, sources, true).expect("assignments");
+        let mut clients = HashMap::new();
+        for selection in [
+            ProxySelection::Default,
+            ProxySelection::Direct,
+            ProxySelection::Named("vpn-a".into()),
+            ProxySelection::Named("vpn-b".into()),
+        ] {
+            clients.insert(selection, Arc::new(ProxyClientSet::direct().expect("client set")));
+        }
+        let snapshot = ProxySnapshot::new(assignments, clients).with_fingerprints(proxy_fingerprints(config));
+        let direct = reqwest::Client::builder().no_proxy().build().expect("direct client");
+        Arc::new(HttpClients::new(
+            direct.clone(),
+            direct.clone(),
+            direct.clone(),
+            direct.clone(),
+            direct,
+            Arc::new(ProxyManager::new(snapshot)),
+        ))
+    }
+
+    fn named_proxy(name: &str, input_name: &str) -> tuliprox_core::model::NamedProxyConfig {
+        tuliprox_core::model::NamedProxyConfig {
+            name: name.into(),
+            direct: false,
+            proxy: Some(tuliprox_core::model::ProxyConfig {
+                url: format!("http://127.0.0.1:9{name}"),
+                username: None,
+                password: None,
+            }),
+            providers: Vec::new(),
+            inputs: vec![input_name.into()],
+            aliases: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn an_auto_epg_url_uses_the_route_of_its_alias() {
+        use tuliprox_core::model::{Config, ConfigInputAlias, NamedProxyConfig, ProxySelection, SourcesConfig};
+
+        let alias = ConfigInputAlias {
+            id: 2,
+            name: "alias_a".intern(),
+            url: "http://provider.net".to_string(),
+            username: Some("sub_2".to_string()),
+            password: Some("pw2".to_string()),
+            priority: 0,
+            max_connections: 1,
+            exp_date: None,
+            enabled: true,
+            stalker: None,
+        };
+        let input = ConfigInput {
+            id: 1,
+            name: "input_a".intern(),
+            url: "http://provider.net".to_string(),
+            username: Some("sub_1".to_string()),
+            password: Some("pw1".to_string()),
+            aliases: Some(vec![alias]),
+            ..ConfigInput::default()
+        };
+        let sources = SourcesConfig { inputs: vec![Arc::new(input.clone())], ..SourcesConfig::default() };
+        let input_proxy = named_proxy("vpn-a", "input_a");
+        let alias_proxy = NamedProxyConfig {
+            name: "vpn-b".into(),
+            direct: false,
+            proxy: Some(tuliprox_core::model::ProxyConfig {
+                url: "http://127.0.0.1:99".to_string(),
+                username: None,
+                password: None,
+            }),
+            providers: Vec::new(),
+            inputs: Vec::new(),
+            aliases: vec!["alias_a".into()],
+        };
+        let config = Config { proxies: vec![input_proxy, alias_proxy], ..Config::default() };
+        let clients = epg_clients_for(&config, &sources);
+        let snapshot = clients.proxy_manager.snapshot();
+
+        let alias_url = "http://provider.net/xmltv.php?username=sub_2&password=pw2";
+        assert_eq!(
+            epg_source_route(&snapshot, &input, alias_url).expect("alias route").selection,
+            ProxySelection::Named("vpn-b".into()),
+            "an auto EPG url of an alias must leave through the alias proxy"
+        );
+
+        let root_url = "http://provider.net/xmltv.php?username=sub_1&password=pw1";
+        assert_eq!(
+            epg_source_route(&snapshot, &input, root_url).expect("root route").selection,
+            ProxySelection::Named("vpn-a".into()),
+            "a root EPG url keeps the root route"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_same_epg_url_through_two_proxies_has_two_download_keys() {
+        let dir = tempdir().expect("temp dir");
+        let input_a = xmltv_input("input-a", "https://example.com/guide.xml");
+        let input_b = xmltv_input("input-b", "https://example.com/guide.xml");
+        let sources = tuliprox_core::model::SourcesConfig {
+            inputs: vec![Arc::new(input_a.clone()), Arc::new(input_b.clone())],
+            ..tuliprox_core::model::SourcesConfig::default()
+        };
+        let config = tuliprox_core::model::Config {
+            proxies: vec![named_proxy("vpn-a", "input-a"), named_proxy("vpn-b", "input-b")],
+            ..tuliprox_core::model::Config::default()
+        };
+        let ctx = test_epg_context(dir.path()).with_http_clients(epg_clients_for(&config, &sources));
+
+        let source_a = input_a.epg.as_ref().expect("epg").sources.first().expect("source");
+        let source_b = input_b.epg.as_ref().expect("epg").sources.first().expect("source");
+        let snapshot = ctx.http_clients.as_ref().expect("clients").proxy_manager.snapshot();
+        let route_a = snapshot.route_for_url(&input_a, &source_a.url).expect("route a");
+        let route_b = snapshot.route_for_url(&input_b, &source_b.url).expect("route b");
+        assert_ne!(route_a.fingerprint, route_b.fingerprint);
+
+        let key_a = epg_download_key(source_a, &ctx, &input_a, None, Some(&route_a));
+        let key_b = epg_download_key(source_b, &ctx, &input_b, None, Some(&route_b));
+        assert_ne!(key_a, key_b, "a guide fetched through another proxy is another download");
+
+        // The same route still shares one download.
+        let again_a = epg_download_key(source_a, &ctx, &input_a, None, Some(&route_a));
+        assert_eq!(key_a, again_a);
+    }
+
     #[tokio::test]
     async fn same_epg_url_across_two_inputs_downloads_once_per_run() {
         let dir = tempdir().expect("temp dir");
@@ -1249,9 +1476,24 @@ mod tests {
         let plain_input = xmltv_input("plain-input", "http://cdn.example.com/guide.xml");
 
         let provider_key =
-            epg_download_key(&provider_input.epg.as_ref().unwrap().sources[0], &ctx, &provider_input, None);
-        let plain_key = epg_download_key(&plain_input.epg.as_ref().unwrap().sources[0], &ctx, &plain_input, None);
+            epg_download_key(&provider_input.epg.as_ref().unwrap().sources[0], &ctx, &provider_input, None, None);
+        let plain_key = epg_download_key(&plain_input.epg.as_ref().unwrap().sources[0], &ctx, &plain_input, None, None);
         assert_ne!(provider_key, plain_key);
+
+        let moved = tuliprox_core::model::ConfigProvider::from(&shared::model::ConfigProviderDto {
+            name: "cdn".into(),
+            urls: vec!["http://other.example.com".into()],
+            provider_url_selection_policy: shared::model::ProviderUrlSelectionPolicy::default(),
+            dns: None,
+        });
+        let mut reloaded_input = xmltv_input("provider-input", "provider://cdn/guide.xml");
+        reloaded_input.provider_configs = Some(vec![Arc::new(moved)]);
+        let reloaded_key =
+            epg_download_key(&reloaded_input.epg.as_ref().unwrap().sources[0], &ctx, &reloaded_input, None, None);
+        assert_ne!(provider_key, reloaded_key, "a reload that moves the provider is another download");
+        let same_key =
+            epg_download_key(&provider_input.epg.as_ref().unwrap().sources[0], &ctx, &provider_input, None, None);
+        assert_eq!(provider_key, same_key, "an unchanged provider still shares");
     }
 
     #[tokio::test]
@@ -1311,8 +1553,134 @@ mod tests {
         assert!(guide_c.is_some());
 
         let bytes_c = tokio::fs::read(&path_c).await.expect("read path_c");
-        assert_eq!(server.request_count(), 3, "Input C must trigger its own download");
+        assert_eq!(server.request_count(), 2, "Input C reuses immutable alpha artifact");
         assert_eq!(bytes_c, body_a.as_bytes(), "Input C must receive content A");
         assert_ne!(bytes_c, body_b.as_bytes(), "Input C must never receive content B");
+    }
+
+    #[test]
+    fn a_download_is_shared_only_while_it_is_recent_and_old_entries_are_dropped() {
+        use crate::processor::EPG_DOWNLOAD_SHARE_WINDOW;
+        use std::{
+            sync::Arc,
+            time::{Duration, Instant},
+        };
+        let dir = tempdir().expect("temp dir");
+        let stale_path = dir.path().join("stale.epg");
+        let fresh_path = dir.path().join("fresh.epg");
+        std::fs::write(&stale_path, b"stale").expect("write stale");
+        std::fs::write(&fresh_path, b"fresh").expect("write fresh");
+
+        let old = Instant::now().checked_sub(EPG_DOWNLOAD_SHARE_WINDOW + Duration::from_secs(1)).expect("past");
+        let mut recent = RecentEpgDownloads::default();
+        let _ = recent.insert(Arc::from("stale"), Arc::new(EpgArtifact::new(stale_path.clone())), old);
+        assert!(recent.get("stale").is_none(), "a later run fetches its own copy, never a stale one");
+
+        let evicted = recent.insert(Arc::from("fresh"), Arc::new(EpgArtifact::new(fresh_path.clone())), Instant::now());
+        assert_eq!(evicted.len(), 1, "an insert drops the entries outside the window");
+        drop(evicted);
+        assert!(!stale_path.exists(), "dropping expired artifact deletes its file");
+        assert_eq!(
+            recent.get("fresh").map(|artifact| artifact.path().to_path_buf()),
+            Some(fresh_path),
+            "a parallel run reuses the download"
+        );
+        assert_eq!(recent.entry_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn cache_hit_overwriting_shared_file_keeps_immutable_artifacts_for_active_runs_and_readers() {
+        let dir = tempdir().expect("temp dir");
+        let storage_dir = dir.path().to_string_lossy().into_owned();
+        let body_a = xmltv_body("alpha-guide");
+        let body_b = xmltv_body("beta-guide");
+        let server = RecordingEpgServer::start_with_responses(
+            vec![MockEpgResponse::ok(body_a.clone()), MockEpgResponse::ok(body_b.clone())],
+            body_a.clone(),
+        )
+        .await;
+        let url = format!("{}/guide.xml", server.base_url);
+
+        let mut p_alpha = xmltv_input("input-p", &url);
+        p_alpha.persist = Some("p.m3u".to_string());
+        p_alpha.headers.insert("X-Token".to_string(), "alpha".to_string());
+
+        let mut q_beta = xmltv_input("input-q", &url);
+        q_beta.persist = Some("q.m3u".to_string());
+        q_beta.headers.insert("X-Token".to_string(), "beta".to_string());
+
+        let mut p_beta = xmltv_input("input-p", &url);
+        p_beta.persist = Some("p.m3u".to_string());
+        p_beta.headers.insert("X-Token".to_string(), "beta".to_string());
+
+        let mut r_alpha = xmltv_input("input-r", &url);
+        r_alpha.persist = Some("r.m3u".to_string());
+        r_alpha.headers.insert("X-Token".to_string(), "alpha".to_string());
+
+        // Run A: alpha -> P (downloads body_a into path_p and keeps artifact_alpha in run_a).
+        let run_a = test_epg_context(dir.path());
+        let (guide_1, err_1) = get_xmltv(&run_a, &p_alpha, None, &storage_dir).await;
+        assert!(err_1.is_empty() && guide_1.is_some());
+        assert_eq!(server.request_count(), 1);
+
+        // Pin an already-looked-up artifact handle as a concurrent reader would before releasing the map lock.
+        let alpha_key = epg_download_key(&p_alpha.epg.as_ref().unwrap().sources[0], &run_a, &p_alpha, None, None);
+        let pinned_reader_artifact = run_a.epg_downloads.lock().await.get(&alpha_key).cloned().expect("alpha artifact");
+
+        // Run B1: beta -> Q (downloads body_b into path_q).
+        let (guide_2, err_2) = get_xmltv(&test_epg_context(dir.path()), &q_beta, None, &storage_dir).await;
+        assert!(err_2.is_empty() && guide_2.is_some());
+        assert_eq!(server.request_count(), 2);
+
+        // Run B2: beta -> P (cache hit on Q replaces path_p with body_b).
+        let (guide_3, err_3) = get_xmltv(&test_epg_context(dir.path()), &p_beta, None, &storage_dir).await;
+        assert!(err_3.is_empty() && guide_3.is_some());
+        assert_eq!(server.request_count(), 2);
+
+        // Even after path_p holds beta, Run A reusing alpha for input R gets body_a, never body_b.
+        let (guide_4, err_4) = get_xmltv(&run_a, &r_alpha, None, &storage_dir).await;
+        assert!(err_4.is_empty() && guide_4.is_some());
+        assert_eq!(server.request_count(), 2);
+
+        let path_r = get_input_raw_epg_file_path(&r_alpha.epg.as_ref().unwrap().sources[0], &r_alpha, &storage_dir)
+            .await
+            .expect("path_r");
+        assert_eq!(tokio::fs::read(&path_r).await.expect("read path_r"), body_a.as_bytes());
+
+        // Even if the shared cache entry is replaced/evicted while a reader holds `pinned_reader_artifact`,
+        // the artifact stays readable until that reader drops it.
+        let evicted = RecentEpgDownloads::shared().lock().await.insert(
+            Arc::clone(&alpha_key),
+            Arc::new(EpgArtifact::new(dir.path().join("replacement.epg"))),
+            std::time::Instant::now(),
+        );
+        drop(evicted);
+        let reader_dest = dir.path().join("pinned-dest.xml");
+        assert!(link_or_copy_epg_file(&run_a.config.file_locks, pinned_reader_artifact.path(), &reader_dest)
+            .await
+            .expect("copy pinned"));
+        assert_eq!(tokio::fs::read(&reader_dest).await.expect("read pinned"), body_a.as_bytes());
+    }
+
+    #[tokio::test]
+    async fn leftover_epg_artifacts_of_another_process_are_pruned_and_own_ones_kept() {
+        let dir = tempdir().expect("temp dir");
+        let own_prefix = format!("pid-{}-", std::process::id());
+        let own = dir.path().join(format!("{own_prefix}1.epg"));
+        let foreign = dir.path().join("pid-0-7.epg");
+        let live_foreign = dir.path().join("pid-0-8.epg");
+        let unrelated = dir.path().join("notes.txt");
+        for path in [&own, &foreign, &live_foreign, &unrelated] {
+            std::fs::write(path, b"x").expect("write");
+        }
+        let day_ago = std::time::SystemTime::now() - FOREIGN_EPG_ARTIFACT_AGE - std::time::Duration::from_secs(60);
+        for path in [&own, &foreign, &unrelated] {
+            std::fs::File::options().write(true).open(path).expect("open").set_modified(day_ago).expect("mtime");
+        }
+        prune_foreign_epg_artifacts(dir.path(), &own_prefix).await;
+        assert!(own.exists(), "this process still holds its artifact");
+        assert!(!foreign.exists(), "a crashed process left this one behind");
+        assert!(live_foreign.exists(), "a recent artifact may belong to another live process");
+        assert!(unrelated.exists(), "only artifacts are removed");
     }
 }

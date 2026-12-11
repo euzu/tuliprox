@@ -1,0 +1,2 @@
+# Test-only dummy key in a Matchday test (not a real secret).
+2e6b734f6eb9dd1d65ab7dce8314a6b0a8786cdb:plugins/integrations/matchday/src/task.rs:generic-api-key:3541

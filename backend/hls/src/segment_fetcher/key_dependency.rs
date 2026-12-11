@@ -306,19 +306,23 @@ async fn commit_segment_key_dependency(
     Ok(())
 }
 
-async fn stage_segment_key_dependency(
+pub(super) async fn key_dependency_fetch_request(
     context: &SegmentFetchContext,
     policy: &SegmentFetchPolicy,
-    token: &TransientObjectFetchToken,
     resource: &TransientResourceRef,
     resource_file: &TransientResourceFile,
-    expected_generation: u64,
     retry_work: Option<Arc<crate::HlsOriginRetryWork>>,
-) -> Result<(StagedCacheObject, SegmentOriginWorkFinish), SegmentFetchError> {
-    let request = HlsTransientOriginFetchRequest {
+) -> HlsTransientOriginFetchRequest {
+    // One guard for both values: a second read while the first guard lives would queue
+    // behind any writer that waits for the first guard, and neither could proceed.
+    let (origin_provider_session_headers, log_identity) = {
+        let session = context.session.read().await;
+        (session.origin_provider_session_headers.clone(), super::super::HlsLogIdentity::from_session(&session))
+    };
+    HlsTransientOriginFetchRequest {
         resolved_origin_uri: resource.resolved_origin_uri.clone(),
         origin_headers: context.headers.clone(),
-        origin_provider_session_headers: context.session.read().await.origin_provider_session_headers.clone(),
+        origin_provider_session_headers,
         range_header: None,
         resource_file: resource_file.clone(),
         resource_kind: TransientResourceKind::Key,
@@ -330,11 +334,20 @@ async fn stage_segment_key_dependency(
             use_manual_redirects: context.use_manual_redirects,
         },
         policy: policy.clone(),
-        log_identity: {
-            let session = context.session.read().await;
-            super::super::HlsLogIdentity::from_session(&session)
-        },
-    };
+        log_identity,
+    }
+}
+
+async fn stage_segment_key_dependency(
+    context: &SegmentFetchContext,
+    policy: &SegmentFetchPolicy,
+    token: &TransientObjectFetchToken,
+    resource: &TransientResourceRef,
+    resource_file: &TransientResourceFile,
+    expected_generation: u64,
+    retry_work: Option<Arc<crate::HlsOriginRetryWork>>,
+) -> Result<(StagedCacheObject, SegmentOriginWorkFinish), SegmentFetchError> {
+    let request = key_dependency_fetch_request(context, policy, resource, resource_file, retry_work).await;
     let resource_for_prepare = resource.clone();
     let prepare_context = context.clone();
     let response = fetch_hls_transient_origin_response_with_attempt_prepare(request, move |attempt| {

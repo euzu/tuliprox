@@ -515,9 +515,13 @@ fn parse_tvguide_handles_giant_programme_description() {
             r#"<?xml version="1.0"?><tv><programme channel="c1"><title>t</title><desc>{big_text}</desc></programme></tv>"#
         );
         let mut emitted_tags: Vec<tuliprox_core::model::XmlTag> = Vec::new();
-        parse_tvguide(xml.as_bytes(), &mut |tag| {
-            emitted_tags.push(tag);
-        })
+        parse_tvguide(
+            xml.as_bytes(),
+            &mut |tag| {
+                emitted_tags.push(tag);
+            },
+            None,
+        )
         .await;
 
         // The whole point of the preallocation is that the full payload

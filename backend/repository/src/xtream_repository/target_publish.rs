@@ -13,7 +13,10 @@ use super::{encode_windows_path, sync_published_file_parent};
 #[cfg(not(unix))]
 use crate::storage::existing_file_identity;
 use crate::{
-    bplustree::{get_file_path_for_db_index, BPlusTree, BPlusTreeStagingArtifacts, BPlusTreeUpdate, IndexSnapshot},
+    bplustree::{
+        get_file_path_for_db_index, BPlusTree, BPlusTreeMetadata, BPlusTreeStagingArtifacts, BPlusTreeUpdate,
+        IndexSnapshot,
+    },
     error_macros::cant_write_result,
     playlist_backend::PlaylistKey,
     playlist_repository::OrdinaryPublication,
@@ -84,15 +87,26 @@ where
         let path_clone = xtream_path.clone();
         tokio::task::spawn_blocking(move || -> Result<(), std::io::Error> {
             let _guard = file_lock;
-            let mut tree = BPlusTree::<K, XtreamPlaylistItem>::new();
-            for item in playlist {
-                let key = key_of(&item);
-                tree.insert(key, item);
-            }
+            let mut playlist = playlist;
+            playlist.sort_by_key(key_of);
+            playlist.dedup_by(|next, kept| {
+                if key_of(next) == key_of(kept) {
+                    std::mem::swap(kept, next);
+                    true
+                } else {
+                    false
+                }
+            });
+            let entries = playlist.into_iter().map(|item| (key_of(&item), item));
             if with_index {
-                tree.store_with_index(&path_clone, |pli| pli.source_ordinal)?;
+                BPlusTree::<K, XtreamPlaylistItem>::store_sorted_with_index(
+                    &path_clone,
+                    BPlusTreeMetadata::Empty,
+                    entries,
+                    |pli| pli.source_ordinal,
+                )?;
             } else {
-                tree.store(&path_clone)?;
+                BPlusTree::<K, XtreamPlaylistItem>::store_sorted(&path_clone, BPlusTreeMetadata::Empty, entries)?;
             }
             Ok(())
         })

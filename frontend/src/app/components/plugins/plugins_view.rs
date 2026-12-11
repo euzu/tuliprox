@@ -1118,6 +1118,7 @@ pub fn PluginsView() -> Html {
             children: body,
             active_class: None,
             inactive_class: None,
+            badge: None,
         },
         TabItem {
             id: TAB_MARKETPLACE.to_owned(),
@@ -1130,6 +1131,7 @@ pub fn PluginsView() -> Html {
             },
             active_class: None,
             inactive_class: None,
+            badge: None,
         },
     ]);
 

@@ -42,7 +42,7 @@ use crate::{
     model::{AppConfig, Config, Healthcheck, HealthcheckConfig, ProcessTargets, SourcesConfig},
     processing::processor::{exec_processing, ProcessingRun},
     repository::{db_viewer, run_startup_migrations},
-    utils::{config_file_reader, exit_process, flush_syslog, init_logger, request::create_client, resolve_env_var},
+    utils::{config_file_reader, exit_process, flush_syslog, init_logger, resolve_env_var},
 };
 use arc_swap::{access::Access, ArcSwap};
 use chrono::{DateTime, Utc};
@@ -568,17 +568,20 @@ fn missing_required_setup_files(paths: &ConfigPaths) -> Vec<String> {
 }
 
 async fn start_in_cli_mode(cfg: Arc<AppConfig>, targets: Arc<ProcessTargets>) {
-    let client = create_client(&cfg).build().unwrap_or_else(|err| {
-        error!("Failed to build client {err}");
-        reqwest::Client::new()
-    });
+    let http_clients = match api::model::build_http_clients(&cfg) {
+        Ok(clients) => Arc::new(clients),
+        Err(err) => {
+            exit!("Failed to initialize HTTP clients: {err}");
+        }
+    };
+    let client = http_clients.default.load().as_ref().clone();
     // In CLI mode, we don't start background managers for events or providers. Maintenance
     // still applies: an input taken out of service is not fetched by a one-shot run either.
     // Read-only: a one-shot run may share the storage directory with a running server.
     let storage_dir = cfg.resolve_storage_dir();
     let maintenance_path = storage_dir.join(tuliprox_core::model::MAINTENANCE_FILE);
     let maintenance = Arc::new(tuliprox_core::model::MaintenanceRegistry::load_read_only(maintenance_path).await);
-    let plugins = crate::api::model::load_validated_plugins(&cfg, None, None).await;
+    let plugins = crate::api::model::load_validated_plugins(&cfg, None, None, None).await;
     crate::api::model::migrate_settings_for_run(&plugins, &cfg).await;
     // The status store holds no cache and writes under a cross-process lock, so recording the
     // applied override revisions here never overwrites what a running server recorded.
@@ -587,6 +590,7 @@ async fn start_in_cli_mode(cfg: Arc<AppConfig>, targets: Arc<ProcessTargets>) {
     // table as-is and never downloads one.
     exec_processing(
         ProcessingRun::new(client, cfg, targets, shared::model::NoopSink)
+            .with_http_clients(http_clients)
             .with_maintenance(maintenance)
             .with_plugins(plugins)
             .with_override_status(override_status),

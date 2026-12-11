@@ -1,12 +1,13 @@
 use super::{
-    atomic_download_temp_files, download_text_content_with_headers_and_options, get_input_epg_content_as_file,
-    identity_fetch_options, make_epg_test_client, make_provider_with_dns, make_test_app_config,
-    next_provider_url_index, preview_request_diagnostics_for_logging, preview_request_target_for_logging,
-    request_header_value, resolve_attempt_target, response_with_body, same_origin,
+    atomic_download_temp_files, download_text_content_with_headers_and_options, execute_attempt_request,
+    get_input_epg_content_as_file, identity_fetch_options, make_epg_test_client, make_provider_with_dns,
+    make_test_app_config, next_provider_url_index, preview_request_diagnostics_for_logging,
+    preview_request_target_for_logging, request_header_value, resolve_attempt_target, response_with_body, same_origin,
     send_input_with_retry_and_provider_policy_with_manual_redirects_and_options_result, send_with_retry_and_provider,
-    should_try_next_ip_on_connect_error, start_plain_http_server_with_body, start_plain_http_server_with_response,
-    start_recording_http_server, test_input_source, test_retry_config, text_response_error_log_label,
-    InputEpgFileRequest, PublicIpResolver, RequestFetchOptions, ResourceDestination, TextContentBodyOptions,
+    send_with_retry_and_provider_policy_with_options_for_route, should_try_next_ip_on_connect_error,
+    start_plain_http_server_with_body, start_plain_http_server_with_response, start_recording_http_server,
+    test_input_source, test_retry_config, text_response_error_log_label, AttemptTarget, InputEpgFileRequest,
+    PublicIpResolver, RequestFetchOptions, ResourceDestination, ResourceDestinationResolver, TextContentBodyOptions,
     TextContentFetchOptions,
 };
 use crate::{
@@ -42,7 +43,10 @@ fn ipv6_addresses_embedding_private_ipv4_are_not_public() {
 
 #[test]
 fn proxy_hosts_are_exempt_from_the_connect_time_local_address_guard() {
-    use crate::{model::Config, utils::request::proxy_hosts};
+    use crate::{
+        model::{Config, ProxySelection},
+        utils::request::proxy_hosts_for_selection,
+    };
 
     // `localhost` is what a proxy on this host is usually configured as, and reqwest asks the
     // resolver for the proxy host as well: guarding it would break every fetch through such a proxy.
@@ -55,7 +59,44 @@ fn proxy_hosts_are_exempt_from_the_connect_time_local_address_guard() {
         ..Config::default()
     });
 
-    assert_eq!(proxy_hosts(&app_config), vec![Arc::from("localhost")]);
+    assert_eq!(proxy_hosts_for_selection(&app_config, &ProxySelection::Default), vec![Arc::from("localhost")]);
+}
+
+#[tokio::test]
+async fn named_proxy_hosts_are_exempt_only_on_their_own_route() {
+    use crate::model::{NamedProxyConfig, ProxyConfig, ProxySelection};
+    use reqwest::dns::Resolve;
+
+    let app_config = make_test_app_config(Config {
+        proxies: vec![NamedProxyConfig {
+            name: Arc::from("vpn"),
+            direct: false,
+            proxy: Some(ProxyConfig { url: "http://localhost:8118".to_string(), username: None, password: None }),
+            providers: Vec::new(),
+            inputs: Vec::new(),
+            aliases: Vec::new(),
+        }],
+        ..Config::default()
+    });
+    let localhost = || -> reqwest::dns::Name { "localhost".parse().expect("valid dns name") };
+
+    // A client without that proxy must not resolve its host without the local-address guard.
+    for public_only in [false, true] {
+        for selection in [ProxySelection::Default, ProxySelection::Direct] {
+            let resolver = ResourceDestinationResolver::for_selection(&app_config, &selection, public_only);
+            assert!(
+                resolver.resolve(localhost()).await.is_err(),
+                "{selection:?} public_only={public_only} must not exempt another route's proxy host"
+            );
+        }
+        let resolver = ResourceDestinationResolver::for_selection(
+            &app_config,
+            &ProxySelection::Named(Arc::from("vpn")),
+            public_only,
+        );
+        assert!(resolver.resolve(localhost()).await.is_ok(), "the active proxy host stays exempt");
+    }
+    assert!(ResourceDestinationResolver::allowing_proxy_hosts(&app_config).resolve(localhost()).await.is_err());
 }
 
 #[test]
@@ -168,6 +209,7 @@ async fn local_epg_file_respects_max_download_bytes() {
         &app_config,
         &client,
         &input,
+        None,
         InputEpgFileRequest {
             headers: None,
             storage_dir: dir.path().to_string_lossy().as_ref(),
@@ -200,6 +242,7 @@ async fn file_url_epg_source_respects_streamed_size_limit() {
         &app_config,
         &client,
         &input,
+        None,
         InputEpgFileRequest {
             headers: None,
             storage_dir: dir.path().to_string_lossy().as_ref(),
@@ -231,6 +274,7 @@ async fn local_epg_replace_error_cleans_temp_file() {
         &app_config,
         &client,
         &input,
+        None,
         InputEpgFileRequest {
             headers: None,
             storage_dir: dir.path().to_string_lossy().as_ref(),
@@ -261,6 +305,7 @@ async fn local_epg_read_error_preserves_existing_cache_and_cleans_temp_file() {
         &app_config,
         &client,
         &input,
+        None,
         InputEpgFileRequest {
             headers: None,
             storage_dir: dir.path().to_string_lossy().as_ref(),
@@ -288,6 +333,7 @@ async fn unsupported_epg_url_scheme_is_rejected_without_network_access() {
         &app_config,
         &client,
         &input,
+        None,
         InputEpgFileRequest {
             headers: None,
             storage_dir: dir.path().to_string_lossy().as_ref(),
@@ -321,6 +367,7 @@ async fn absolute_windows_epg_path_is_dispatched_as_local_file() {
         &app_config,
         &client,
         &input,
+        None,
         InputEpgFileRequest {
             headers: None,
             storage_dir: dir.path().to_string_lossy().as_ref(),
@@ -357,6 +404,7 @@ async fn remote_epg_size_limit_preserves_existing_cache_and_cleans_temp_file() {
         &app_config,
         &client,
         &input,
+        None,
         InputEpgFileRequest {
             headers: None,
             storage_dir: dir.path().to_string_lossy().as_ref(),
@@ -397,6 +445,7 @@ async fn remote_epg_stream_error_preserves_existing_cache_and_cleans_temp_file()
         &app_config,
         &client,
         &input,
+        None,
         InputEpgFileRequest {
             headers: None,
             storage_dir: dir.path().to_string_lossy().as_ref(),
@@ -439,6 +488,7 @@ async fn parallel_epg_downloads_to_same_target_are_serialized_and_replace_atomic
         &app_config,
         &client,
         &input,
+        None,
         InputEpgFileRequest {
             headers: None,
             storage_dir: storage_dir.as_ref(),
@@ -451,6 +501,7 @@ async fn parallel_epg_downloads_to_same_target_are_serialized_and_replace_atomic
         &app_config,
         &client,
         &input,
+        None,
         InputEpgFileRequest {
             headers: None,
             storage_dir: storage_dir.as_ref(),
@@ -614,6 +665,40 @@ async fn public_resolver_rejects_loopback_at_connection_time() {
     assert!(result.is_err());
     assert_eq!(accepted.load(Ordering::SeqCst), 0);
     server.abort();
+}
+
+#[tokio::test]
+async fn public_proxy_resolver_exempts_proxy_hosts_and_rejects_private_and_loopback() {
+    use reqwest::dns::Resolve;
+
+    let resolver =
+        ResourceDestinationResolver { allowed_hosts: vec![Arc::from("localhost")].into(), public_only: true };
+
+    // Non-proxy loopback and private IP literals are refused.
+    let loopback_name: reqwest::dns::Name = "127.0.0.1".parse().expect("valid dns name");
+    assert!(resolver.resolve(loopback_name).await.is_err());
+    let private_name: reqwest::dns::Name = "10.0.0.1".parse().expect("valid dns name");
+    assert!(resolver.resolve(private_name).await.is_err());
+
+    // Public IP literal is allowed.
+    let public_name: reqwest::dns::Name = "93.184.216.34".parse().expect("valid dns name");
+    assert!(resolver.resolve(public_name).await.is_ok());
+
+    // Configured proxy host on loopback (localhost) is allowed when exempt via app_config.
+    let localhost_cfg = Config {
+        proxy: Some(crate::model::ProxyConfig {
+            url: "http://localhost:8118".to_string(),
+            username: None,
+            password: None,
+        }),
+        ..Default::default()
+    };
+    let localhost_resolver =
+        ResourceDestinationResolver::public_allowing_proxy_hosts(&make_test_app_config(localhost_cfg));
+    let localhost_name: reqwest::dns::Name = "localhost".parse().expect("valid dns name");
+    assert!(localhost_resolver.resolve(localhost_name).await.is_ok());
+    let non_proxy_loopback: reqwest::dns::Name = "127.0.0.2".parse().expect("valid dns name");
+    assert!(localhost_resolver.resolve(non_proxy_loopback).await.is_err());
 }
 
 #[test]
@@ -932,4 +1017,187 @@ async fn test_on_connect_error_try_next_ip_before_provider_rotation() {
     assert_eq!(accepted.load(Ordering::SeqCst), 1, "server should be reached exactly once");
 
     server_handle.abort();
+}
+
+#[tokio::test]
+async fn an_https_dns_attempt_keeps_the_pinned_proxys_configuration() {
+    use crate::model::{Config, ProxyClientSet, ProxyConfig, ProxyRoute, ProxySelection};
+
+    async fn spawn_connect_proxy() -> std::io::Result<(SocketAddr, Arc<AtomicUsize>, tokio::task::JoinHandle<()>)> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let connects = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&connects);
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else { continue };
+                let counter = Arc::clone(&counter);
+                tokio::spawn(async move {
+                    let mut raw = Vec::new();
+                    while !raw.windows(4).any(|window| window == b"\r\n\r\n") {
+                        let mut chunk = [0_u8; 512];
+                        match socket.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => raw.extend_from_slice(&chunk[..n]),
+                        }
+                    }
+                    if String::from_utf8_lossy(&raw).starts_with("CONNECT ") {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                    }
+                    let _ = socket
+                        .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+        Ok((addr, connects, handle))
+    }
+
+    let (pinned_addr, pinned_connects, pinned_task) = spawn_connect_proxy().await.expect("pinned proxy");
+    let (live_addr, live_connects, live_task) = spawn_connect_proxy().await.expect("live proxy");
+    let pinned_config = Config {
+        proxy: Some(ProxyConfig { url: format!("http://{pinned_addr}"), username: None, password: None }),
+        ..Config::default()
+    };
+    let live_app_config = make_test_app_config(Config {
+        proxy: Some(ProxyConfig { url: format!("http://{live_addr}"), username: None, password: None }),
+        ..Config::default()
+    });
+    let route = ProxyRoute {
+        selection: ProxySelection::Default,
+        clients: Arc::new(ProxyClientSet::direct().expect("clients")),
+        fingerprint: Arc::from("pinned"),
+        config: Some(Arc::new(pinned_config)),
+    };
+    let url = Url::parse("https://example.com/live/stream.ts").expect("url");
+    let provider = make_provider_with_dns(true, OnConnectErrorPolicy::TryNextIp, vec!["127.0.0.1"]);
+    let client = make_epg_test_client();
+    let _ = send_with_retry_and_provider_policy_with_options_for_route(
+        &live_app_config,
+        &url,
+        Some(&provider),
+        &route,
+        false,
+        false,
+        RequestFetchOptions::default(),
+        |resolved| client.get(resolved.clone()),
+    )
+    .await;
+
+    assert_eq!(pinned_connects.load(Ordering::SeqCst), 1, "the DNS attempt must connect through the pinned proxy");
+    assert_eq!(live_connects.load(Ordering::SeqCst), 0, "a reloaded proxy must not serve the planned attempt");
+    pinned_task.abort();
+    live_task.abort();
+}
+
+async fn start_tls_redirect_server() -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    let cert = rcgen::generate_simple_self_signed(vec!["origin.test".to_string()]).expect("self-signed cert");
+    let config = tokio_rustls::rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![cert.cert.der().clone()],
+            tokio_rustls::rustls::pki_types::PrivateKeyDer::Pkcs8(cert.signing_key.serialize_der().clone().into()),
+        )
+        .expect("tls server config");
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind tls server");
+    let addr = listener.local_addr().expect("tls server addr");
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((socket, _)) = listener.accept().await else {
+                continue;
+            };
+            let acceptor = acceptor.clone();
+            tokio::spawn(async move {
+                let Ok(mut tls_stream) = acceptor.accept(socket).await else {
+                    return;
+                };
+                let mut buf = vec![0_u8; 4096];
+                let Ok(read) = tls_stream.read(&mut buf).await else {
+                    return;
+                };
+                let request = String::from_utf8_lossy(&buf[..read]).into_owned();
+                let response = if request.starts_with("GET /start") {
+                    "HTTP/1.1 302 Found\r\nLocation: /final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                } else {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                };
+                let _ = tls_stream.write_all(response.as_bytes()).await;
+                let _ = tls_stream.shutdown().await;
+            });
+        }
+    });
+    (addr, handle)
+}
+
+#[tokio::test]
+async fn https_dns_override_attempt_keeps_no_redirect_intent() {
+    use crate::model::ProxySelection;
+
+    let (addr, server) = start_tls_redirect_server().await;
+    let app_config = make_test_app_config(Config { accept_insecure_ssl_certificates: true, ..Config::default() });
+    let url = Url::parse(&format!("https://origin.test:{}/start", addr.port())).expect("test url");
+    let target = AttemptTarget {
+        request_url: url.clone(),
+        effective_url: url.clone(),
+        host_header: None,
+        sni_host: Some("origin.test".to_string()),
+        connect_ip: Some(IpAddr::from([127, 0, 0, 1])),
+        dns_host: Some("origin.test".to_string()),
+    };
+    let base_client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .danger_accept_invalid_certs(true)
+        .build()
+        .expect("base client");
+    let request = base_client.get(url.clone()).build().expect("request");
+    let response = execute_attempt_request(
+        &app_config,
+        &ProxySelection::Direct,
+        None,
+        reqwest::redirect::Policy::none(),
+        base_client,
+        request,
+        &target,
+    )
+    .await
+    .expect("attempt io error")
+    .expect("attempt request error");
+    assert_eq!(response.status(), reqwest::StatusCode::FOUND);
+    server.abort();
+}
+
+#[test]
+fn proxy_hosts_for_selection_in_uses_the_pinned_config_not_the_live_one() {
+    use crate::{
+        model::{Config, NamedProxyConfig, ProxySelection},
+        utils::request::{proxy_hosts_for_selection, proxy_hosts_for_selection_in},
+    };
+
+    fn config_with_vpn(host: &str) -> Config {
+        Config {
+            proxies: vec![NamedProxyConfig {
+                name: Arc::from("vpn"),
+                direct: false,
+                proxy: Some(crate::model::ProxyConfig {
+                    url: format!("http://{host}:8118"),
+                    username: None,
+                    password: None,
+                }),
+                providers: Vec::new(),
+                inputs: Vec::new(),
+                aliases: Vec::new(),
+            }],
+            ..Config::default()
+        }
+    }
+
+    let app_config = make_test_app_config(config_with_vpn("live-proxy.example"));
+    let pinned = config_with_vpn("pinned-proxy.example");
+    let selection = ProxySelection::Named(Arc::from("vpn"));
+
+    assert_eq!(proxy_hosts_for_selection(&app_config, &selection), vec![Arc::from("live-proxy.example")]);
+    assert_eq!(proxy_hosts_for_selection_in(&pinned, &selection), vec![Arc::from("pinned-proxy.example")]);
 }

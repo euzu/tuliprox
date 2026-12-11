@@ -77,6 +77,7 @@ fn processing_context() -> PlaylistProcessingContext<shared::model::NoopSink> {
     };
     PlaylistProcessingContext {
         client: reqwest::Client::new(),
+        http_clients: None,
         run_id: "m3u-alias-test-run".into(),
         execution_order: PlaylistUpdateRunOrder::from(1),
         config: Arc::new(config),
@@ -91,7 +92,6 @@ fn processing_context() -> PlaylistProcessingContext<shared::model::NoopSink> {
         disabled_headers: None,
         processed_inputs: Arc::default(),
         input_completions: Arc::new(Mutex::new(HashMap::new())),
-        input_locks: Arc::new(Mutex::new(HashMap::new())),
         epg_downloads: Arc::default(),
         provider_manager: None,
         metadata_manager: None,

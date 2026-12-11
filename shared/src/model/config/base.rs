@@ -11,8 +11,8 @@ use crate::{
     },
     model::{
         ConfigApiDto, FailoverGroupsConfig, HdHomeRunConfigDto, IpCheckConfigDto, LibraryConfigDto, LogConfigDto,
-        McpConfigDto, MessagingConfigDto, MetadataUpdateConfigDto, PluginsConfigDto, ProxyConfigDto,
-        ReverseProxyConfigDto, ScheduleConfigDto, VideoConfigDto, WebUiConfigDto,
+        McpConfigDto, MessagingConfigDto, MetadataUpdateConfigDto, NamedProxyConfigDto, PluginsConfigDto,
+        ProxyConfigDto, ReverseProxyConfigDto, ScheduleConfigDto, VideoConfigDto, WebUiConfigDto,
     },
     utils::is_blank_optional_string,
 };
@@ -106,6 +106,8 @@ pub struct ConfigDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy: Option<ProxyConfigDto>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxies: Option<Vec<NamedProxyConfigDto>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ipcheck: Option<IpCheckConfigDto>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub library: Option<LibraryConfigDto>,
@@ -115,6 +117,9 @@ pub struct ConfigDto {
     pub mcp: Option<McpConfigDto>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plugins: Option<PluginsConfigDto>,
+    /// Background job queues; absent means every lane takes its defaults.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jobs: Option<crate::model::JobsConfigDto>,
 }
 
 impl Default for ConfigDto {
@@ -152,11 +157,13 @@ impl Default for ConfigDto {
             reverse_proxy: None,
             hdhomerun: None,
             proxy: None,
+            proxies: None,
             ipcheck: None,
             library: None,
             failover_groups: None,
             mcp: None,
             plugins: None,
+            jobs: None,
         }
     }
 }
@@ -232,6 +239,8 @@ impl<'de> serde::Deserialize<'de> for ConfigDto {
             #[serde(default)]
             proxy: Option<ProxyConfigDto>,
             #[serde(default)]
+            proxies: Option<Vec<NamedProxyConfigDto>>,
+            #[serde(default)]
             ipcheck: Option<IpCheckConfigDto>,
             #[serde(default)]
             library: Option<LibraryConfigDto>,
@@ -241,6 +250,8 @@ impl<'de> serde::Deserialize<'de> for ConfigDto {
             mcp: Option<McpConfigDto>,
             #[serde(default)]
             plugins: Option<PluginsConfigDto>,
+            #[serde(default)]
+            jobs: Option<crate::model::JobsConfigDto>,
         }
 
         let raw = Raw::deserialize(deserializer)?;
@@ -278,11 +289,13 @@ impl<'de> serde::Deserialize<'de> for ConfigDto {
             reverse_proxy: raw.reverse_proxy,
             hdhomerun: raw.hdhomerun,
             proxy: raw.proxy,
+            proxies: raw.proxies,
             ipcheck: raw.ipcheck,
             library: raw.library,
             failover_groups: raw.failover_groups,
             mcp: raw.mcp,
             plugins: raw.plugins,
+            jobs: raw.jobs,
         })
     }
 }

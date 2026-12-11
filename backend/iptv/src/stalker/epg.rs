@@ -539,7 +539,9 @@ where
     R: Read,
     F: FnMut(StalkerProgramRecord),
 {
-    let mut reader = LeadingJsonReader::new(reader);
+    // serde_json reads one byte at a time; the buffer keeps each of those from
+    // reaching the (possibly runtime-bridged) inner reader.
+    let mut reader = LeadingJsonReader::new(std::io::BufReader::with_capacity(64 * 1024, reader));
     let mut emitted = 0_u64;
     let mut deserializer = serde_json::Deserializer::from_reader(&mut reader);
     ProgramSeed { on_program, emitted: &mut emitted }.deserialize(&mut deserializer).map_err(IoError::other)?;

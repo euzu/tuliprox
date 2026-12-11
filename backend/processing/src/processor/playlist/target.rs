@@ -7,7 +7,7 @@ use super::{
 };
 use crate::parser::xmltv::PreserveProgrammeRows;
 use shared::{model::ItemOverride, utils::sanitize_sensitive_info};
-use tuliprox_core::model::VodCatchupChannels;
+use tuliprox_core::model::MovieGuideChannels;
 
 pub(crate) fn join_arc_strs(values: &[Arc<str>], separator: &str) -> String {
     let mut result = String::new();
@@ -643,7 +643,7 @@ pub(crate) async fn prepare_playlist_for_target<
     .await
     .map_err(|abort| vec![TuliproxError::Plugin(abort.to_string())])?;
     let mut step = StepMeasure::new(&target.name, broadcast_step);
-    let keep_source_rows = target.vod_catchup_channels().as_ref().map(VodCatchupChannels::source_row_filter);
+    let keep_source_rows = target.movie_guide_channels().as_ref().map(MovieGuideChannels::source_row_filter);
     let preserve_rows: PreserveProgrammeRows<'_> = keep_source_rows.as_ref().map(|keep| keep as _);
     for provider_fpl in playlists.iter_mut() {
         let insertion = managed.remove(&provider_fpl.input.name).unwrap_or_default();
@@ -1482,9 +1482,9 @@ async fn finalize_target_views<E: EventSink + Clone + 'static, M: MetadataUpdate
     let (analytics_dto, unmapped_csv) =
         compute_target_analytics(&config.storage_dir, &prepared.analytics_input, watch_playlist, &new_epg);
 
-    let catchup_channels = target.vod_catchup_channels();
-    let keep_output_rows = |id: &str| catchup_channels.as_ref().is_some_and(|c| c.for_guide_id(id).is_some());
-    let output_rows: PreserveProgrammeRows<'_> = catchup_channels.as_ref().map(|_| &keep_output_rows as _);
+    let movie_channels = target.movie_guide_channels();
+    let keep_output_rows = |id: &str| movie_channels.as_ref().is_some_and(|c| c.archive_for_guide_id(id).is_some());
+    let output_rows: PreserveProgrammeRows<'_> = movie_channels.as_ref().map(|_| &keep_output_rows as _);
     let merged_epg = if config.disk_based_processing {
         // Per-source drain to disk, then multi-way merge. Errors are pushed
         // to `errors` rather than `?` because the function returns
@@ -1495,7 +1495,7 @@ async fn finalize_target_views<E: EventSink + Clone + 'static, M: MetadataUpdate
         // persist step entirely: continuing with `merged_epg = None` would
         // overwrite the existing on-disk EPG with nothing and discard the
         // previously persisted artifact on a transient error.
-        let keep_source_rows = catchup_channels.as_ref().map(VodCatchupChannels::source_row_filter);
+        let keep_source_rows = movie_channels.as_ref().map(MovieGuideChannels::source_row_filter);
         let source_rows = keep_source_rows.as_ref().map(|keep| keep as _);
         match spill_epg_to_disk(new_epg, source_rows, output_rows) {
             Ok(epg) => epg,

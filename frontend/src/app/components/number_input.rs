@@ -248,6 +248,7 @@ mod tests {
             Err(UnsignedInputError::SyntaxOrOverflow)
         );
         assert_eq!(parse_unsigned_input("-1", false, None, None), Err(UnsignedInputError::SyntaxOrOverflow));
+        assert_eq!(parse_unsigned_input("1.5", true, None, None), Err(UnsignedInputError::SyntaxOrOverflow));
     }
 
     #[test]
@@ -338,6 +339,7 @@ mod browser_tests {
             field_id: None,
             label: None,
             hint_key: None,
+            readonly: false,
             value: None,
             float_value: None,
             on_change: Callback::noop(),
@@ -361,6 +363,7 @@ mod browser_tests {
             field_id: None,
             label: None,
             hint_key: None,
+            readonly: false,
             value: Some(value),
             float_value: None,
             on_change,

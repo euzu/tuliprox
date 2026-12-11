@@ -7,6 +7,7 @@ pub mod backoff;
 pub mod espn;
 pub mod jolpica;
 pub mod openligadb;
+pub mod thesportsdb;
 
 use crate::{
     leagues,
@@ -36,6 +37,19 @@ pub(crate) enum HttpError {
 /// `GET url`, parsed as JSON, with bounded retry on transient failures and
 /// per-provider backoff via `gate`.
 pub(crate) fn http_get_json(gate: Gate, url: &str, route: &str, user_agent: Option<&str>) -> Result<Value, HttpError> {
+    http_get_json_redacted(gate, url, url, None, route, user_agent)
+}
+
+/// [`http_get_json`] logging `log_url` in place of `url` and redacting `secret`
+/// from any decode or transport error message.
+pub(crate) fn http_get_json_redacted(
+    gate: Gate,
+    url: &str,
+    log_url: &str,
+    secret: Option<&str>,
+    route: &str,
+    user_agent: Option<&str>,
+) -> Result<Value, HttpError> {
     if let Some(until) = gate.active(clock::now_unix()) {
         return Err(HttpError::Backoff { until });
     }
@@ -50,25 +64,29 @@ pub(crate) fn http_get_json(gate: Gate, url: &str, route: &str, user_agent: Opti
         match request.send() {
             Ok(response) if response.is_success() => {
                 gate.reset();
-                return response.json::<Value>().map_err(|err| HttpError::Decode(err.to_string()));
+                return response
+                    .json::<Value>()
+                    .map_err(|err| HttpError::Decode(redact_message(err.to_string(), url, log_url, secret)));
             }
             Ok(response) => {
                 let status = response.status();
                 // A 429 asks for a pause; a 5xx asks for a retry.
                 if status == 429 {
                     let until = gate.start(clock::now_unix(), response.header("retry-after"));
-                    info!("{label} {url} answered {status}, no request before {until}");
+                    info!("{label} {log_url} answered {status}, no request before {until}");
                     return Err(HttpError::Backoff { until });
                 }
                 if status == 403 {
                     return match gate.record_forbidden(route, clock::now_unix(), response.header("retry-after")) {
                         Some(until) => {
                             let limit = gate.forbidden_limit();
-                            info!("{label} {url} answered {status} {limit} times in a row, no request before {until}");
+                            info!(
+                                "{label} {log_url} answered {status} {limit} times in a row, no request before {until}"
+                            );
                             Err(HttpError::Backoff { until })
                         }
                         None => {
-                            debug!("{label} {url} answered {status}, the answer is not retried");
+                            debug!("{label} {log_url} answered {status}, the answer is not retried");
                             Err(HttpError::Status(status))
                         }
                     };
@@ -77,15 +95,24 @@ pub(crate) fn http_get_json(gate: Gate, url: &str, route: &str, user_agent: Opti
                     return Err(HttpError::Status(status));
                 }
                 last = HttpError::Status(status);
-                debug!("{label} {url} answered {status}, retrying");
+                debug!("{label} {log_url} answered {status}, retrying");
             }
             Err(err) => {
-                debug!("{label} {url} failed: {err}");
-                last = HttpError::Transport(err.to_string());
+                let message = redact_message(err.to_string(), url, log_url, secret);
+                debug!("{label} {log_url} failed: {message}");
+                last = HttpError::Transport(message);
             }
         }
     }
     Err(last)
+}
+
+fn redact_message(message: String, url: &str, log_url: &str, secret: Option<&str>) -> String {
+    let mut out = if url != log_url && !url.is_empty() { message.replace(url, log_url) } else { message };
+    if let Some(secret) = secret.filter(|value| !value.is_empty()) {
+        out = out.replace(&format!("/{secret}/"), "/***/");
+    }
+    out
 }
 
 /// Validates a provider id as a URL path segment: `[A-Za-z0-9_-]`, at most
@@ -164,6 +191,8 @@ pub enum ProviderKind {
     OpenLigaDb,
     /// Jolpica-F1 Ergast-compatible API.
     Jolpica,
+    /// TheSportsDB JSON API.
+    TheSportsDb,
 }
 
 impl ProviderKind {
@@ -190,6 +219,9 @@ impl ProviderKind {
             }
             if provider.eq_ignore_ascii_case(jolpica::PROVIDER) {
                 return Some(Self::Jolpica);
+            }
+            if provider.eq_ignore_ascii_case(thesportsdb::PROVIDER) {
+                return Some(Self::TheSportsDb);
             }
             warn!("league `{code}` names unknown provider `{provider}`, skipping it");
             return None;
@@ -220,7 +252,9 @@ mod tests {
                 {"league_code": "ger.3", "provider": "openligadb", "provider_league_id": "bl3"},
                 {"league_code": "ger.w.1", "provider": "OpenLigaDB", "provider_league_id": "ffb1"},
                 {"league_code": "f1-jolpica", "provider": "Jolpica", "provider_league_id": "f1"},
-                {"league_code": "bad.1", "provider": "thesportsdb", "provider_league_id": "4328"}
+                {"league_code": "super-league", "provider": "thesportsdb", "provider_league_id": "4415"},
+                {"league_code": "rfl-championship", "provider": "TheSportsDB", "provider_league_id": "4589"},
+                {"league_code": "bad.1", "provider": "hockeytech", "provider_league_id": "1"}
             ]"#,
         )
         .expect("rows parse");
@@ -228,10 +262,24 @@ mod tests {
         assert_eq!(ProviderKind::of_in(&rows, "ger.3"), Some(ProviderKind::OpenLigaDb));
         assert_eq!(ProviderKind::of_in(&rows, "GER.W.1"), Some(ProviderKind::OpenLigaDb));
         assert_eq!(ProviderKind::of_in(&rows, "f1-jolpica"), Some(ProviderKind::Jolpica));
+        assert_eq!(ProviderKind::of_in(&rows, "super-league"), Some(ProviderKind::TheSportsDb));
+        assert_eq!(ProviderKind::of_in(&rows, "RFL-CHAMPIONSHIP"), Some(ProviderKind::TheSportsDb));
         assert_eq!(ProviderKind::of_in(&rows, "bad.1"), None);
         assert!(
-            mock::logs().iter().any(|entry| entry.message.contains("unknown provider `thesportsdb`")),
+            mock::logs().iter().any(|entry| entry.message.contains("unknown provider `hockeytech`")),
             "an unrecognized provider string is logged"
+        );
+    }
+
+    #[test]
+    fn redact_message_keeps_plain_numbers_and_redacts_url_segment() {
+        let url = "https://example.test/api/v1/json/123/eventsday.php?d=2026-07-04&l=4415";
+        let log_url = "https://example.test/api/v1/json/***/eventsday.php?d=2026-07-04&l=4415";
+        let raw = "GET https://example.test/api/v1/json/123/eventsday.php?d=2026-07-04&l=4415 failed at https://mirror.test/123/events: expected value at line 1 column 123";
+        let redacted = redact_message(raw.to_string(), url, log_url, Some("123"));
+        assert_eq!(
+            redacted,
+            "GET https://example.test/api/v1/json/***/eventsday.php?d=2026-07-04&l=4415 failed at https://mirror.test/***/events: expected value at line 1 column 123"
         );
     }
 }

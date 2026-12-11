@@ -6,13 +6,17 @@ use crate::{
         XtreamInfoDocument,
     },
     utils::{
-        arc_str_option_serde, arc_str_serde, concat_path, generate_runtime_playlist_uuid, seal_web_ui_resource_url,
-        Internable, SampledContainerExtensionSnapshot,
+        arc_str_option_serde, arc_str_serde, arc_str_unique_serde, concat_path, generate_runtime_playlist_uuid,
+        seal_web_ui_resource_url, Internable, SampledContainerExtensionSnapshot,
     },
 };
 use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 create_bitset!(
     u8,
@@ -80,10 +84,7 @@ impl XtreamMappingOptions {
     /// stored fields are never rewritten, so the provider rating stays the fallback of a later update.
     #[must_use]
     pub fn replaced_rating(&self, effective_rating: Option<f32>) -> Option<f64> {
-        if !self.replace_rating {
-            return None;
-        }
-        effective_rating.filter(|rating| rating.is_finite() && *rating > 0.0).map(f64::from)
+        super::ratings::replaced_rating(self.replace_rating, effective_rating)
     }
 
     pub(super) fn is_trusted_web_ui_resource_path(resource_url: &str) -> bool {
@@ -163,8 +164,18 @@ impl XtreamMappingOptions {
         index: usize,
     ) -> String {
         self.rewrite_resource_url_inner(xtream_cluster, item_type, virtual_id, resource_url, |base| {
-            format!("{base}/{resource_field}{}_{index}", xtream_const::XC_PROP_BACKDROP_PATH)
+            format!("{base}/{}", backdrop_field(resource_field, index))
         })
+    }
+
+    pub(crate) fn movie_backdrop_url(
+        &self,
+        item_type: PlaylistItemType,
+        virtual_id: VirtualId,
+        locator: &str,
+        index: usize,
+    ) -> String {
+        self.get_bd_path_resource_url(XtreamCluster::Video, item_type, virtual_id, locator, "nfo_", index)
     }
 
     pub(super) fn rewrite_resource_url_inner(
@@ -216,25 +227,67 @@ impl XtreamMappingOptions {
     }
 }
 
+fn backdrop_field(prefix: &str, index: usize) -> String {
+    format!("{prefix}{}_{index}", xtream_const::XC_PROP_BACKDROP_PATH)
+}
+
+enum ArtworkField {
+    ListingIcon(&'static str),
+    MovieBackdrop(usize),
+}
+
+/// A published image and its slot on the item's resource route. Filtering other images must not change this slot.
+pub struct XtreamArtwork {
+    locator: Arc<str>,
+    field: ArtworkField,
+    cluster: XtreamCluster,
+    item_type: PlaylistItemType,
+    virtual_id: VirtualId,
+}
+
+impl XtreamArtwork {
+    pub fn locator(&self) -> &str { &self.locator }
+
+    /// The published item and resource field, including the original index of a movie backdrop.
+    pub fn resource_slot(&self) -> (VirtualId, Cow<'static, str>) {
+        let field = match self.field {
+            ArtworkField::ListingIcon(name) => Cow::Borrowed(name),
+            ArtworkField::MovieBackdrop(index) => Cow::Owned(backdrop_field("nfo_", index)),
+        };
+        (self.virtual_id, field)
+    }
+
+    pub fn url_for(&self, options: &XtreamMappingOptions) -> String {
+        match self.field {
+            ArtworkField::ListingIcon(field) => {
+                options.get_resource_url(self.cluster, self.item_type, self.virtual_id, &self.locator, field)
+            }
+            ArtworkField::MovieBackdrop(index) => {
+                options.movie_backdrop_url(self.item_type, self.virtual_id, &self.locator, index)
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct XtreamPlaylistItem {
     pub virtual_id: VirtualId,
     pub provider_id: u32,
-    #[serde(with = "arc_str_serde")]
+    #[serde(with = "arc_str_unique_serde")]
     pub name: Arc<str>,
-    #[serde(with = "arc_str_serde")]
+    #[serde(with = "arc_str_unique_serde")]
     pub logo: Arc<str>,
     #[serde(with = "arc_str_serde")]
     pub logo_small: Arc<str>,
     #[serde(with = "arc_str_serde")]
     pub group: Arc<str>,
-    #[serde(with = "arc_str_serde")]
+    #[serde(with = "arc_str_unique_serde")]
     pub title: Arc<str>,
     #[serde(with = "arc_str_serde")]
     pub parent_code: Arc<str>,
     #[serde(with = "arc_str_serde")]
     pub rec: Arc<str>,
-    #[serde(with = "arc_str_serde")]
+    #[serde(with = "arc_str_unique_serde")]
     pub url: Arc<str>,
     #[serde(default, with = "arc_str_option_serde")]
     pub epg_channel_id: Option<Arc<str>>,
@@ -249,12 +302,12 @@ pub struct XtreamPlaylistItem {
     #[serde(default)]
     pub source_ordinal: u32,
     /// Stable provider/origin ID captured before any target transformation.
-    #[serde(default, with = "arc_str_serde")]
+    #[serde(default, with = "arc_str_unique_serde")]
     pub input_stream_id: Arc<str>,
     #[serde(default, rename = "source_user_agent", alias = "upstream_user_agent", with = "arc_str_option_serde")]
     pub upstream_user_agent: Option<Arc<str>>,
     /// URL captured before any target transformation; empty when it equals `url`.
-    #[serde(default, with = "arc_str_serde")]
+    #[serde(default, with = "arc_str_unique_serde")]
     pub input_url: Arc<str>,
 }
 
@@ -269,7 +322,7 @@ impl XtreamPlaylistItem {
     #[must_use]
     pub fn override_source_id(&self) -> Arc<str> {
         if self.input_stream_id.is_empty() {
-            Arc::from(self.provider_id.to_string())
+            crate::utils::unique_arc_str(self.provider_id.to_string())
         } else {
             Arc::clone(&self.input_stream_id)
         }
@@ -278,7 +331,7 @@ impl XtreamPlaylistItem {
     pub fn to_common(&self) -> CommonPlaylistItem {
         CommonPlaylistItem {
             virtual_id: self.virtual_id,
-            provider_id: self.provider_id.intern(),
+            provider_id: crate::utils::unique_arc_str(self.provider_id.to_string()),
             name: self.name.clone(),
             chno: self.channel_no,
             logo: self.logo.clone(),
@@ -296,6 +349,40 @@ impl XtreamPlaylistItem {
             xtream_cluster: Some(self.xtream_cluster),
             additional_properties: self.additional_properties.clone(),
             category_id: Some(self.category_id),
+        }
+    }
+
+    pub fn listing_icon(&self) -> Option<XtreamArtwork> {
+        let (locator, field) = if !self.logo.is_empty() {
+            (&self.logo, "logo")
+        } else if !self.logo_small.is_empty() {
+            (&self.logo_small, "logo_small")
+        } else {
+            return None;
+        };
+        Some(self.artwork(locator, ArtworkField::ListingIcon(field)))
+    }
+
+    /// Only actual movie backdrops, not the poster fallback in the Xtream info document.
+    pub fn movie_backdrops(&self) -> Vec<XtreamArtwork> {
+        let Some(properties) = &self.additional_properties else { return Vec::new() };
+        let mut seen = HashSet::new();
+        properties
+            .movie_backdrop_paths()
+            .iter()
+            .enumerate()
+            .filter(|&(_, path)| !path.trim().is_empty() && seen.insert(path.as_ref()))
+            .map(|(index, path)| self.artwork(path, ArtworkField::MovieBackdrop(index)))
+            .collect()
+    }
+
+    fn artwork(&self, locator: &Arc<str>, field: ArtworkField) -> XtreamArtwork {
+        XtreamArtwork {
+            locator: Arc::clone(locator),
+            field,
+            cluster: self.xtream_cluster,
+            item_type: self.item_type,
+            virtual_id: self.virtual_id,
         }
     }
 
@@ -387,7 +474,7 @@ impl XtreamPlaylistItem {
         }?;
         super::super::persisted_resource_url(&url).map(|decoded| match decoded {
             std::borrow::Cow::Borrowed(_) => Arc::clone(&url),
-            std::borrow::Cow::Owned(value) => Arc::from(value),
+            std::borrow::Cow::Owned(value) => crate::utils::unique_arc_str(value),
         })
     }
 
@@ -406,7 +493,7 @@ impl PlaylistEntry for XtreamPlaylistItem {
     fn get_virtual_id(&self) -> VirtualId { self.virtual_id }
     fn get_input_stream_id(&self) -> Option<Arc<str>> {
         if self.input_stream_id.is_empty() {
-            (self.provider_id > 0).then(|| self.provider_id.to_string().intern())
+            (self.provider_id > 0).then(|| crate::utils::unique_arc_str(self.provider_id.to_string()))
         } else {
             Some(Arc::clone(&self.input_stream_id))
         }

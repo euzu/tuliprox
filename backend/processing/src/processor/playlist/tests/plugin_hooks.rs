@@ -730,6 +730,7 @@ async fn series_episode_pipeline_merges_filter_eval_report_into_caller_report() 
     let ctx: PlaylistProcessingContext<shared::model::NoopSink, crate::metadata_sink::NoopMetadataSink, _> =
         PlaylistProcessingContext {
             client: reqwest::Client::new(),
+            http_clients: None,
             run_id: "test-series-report".into(),
             execution_order: PlaylistUpdateRunOrder::from(1),
             config: Arc::new(app_config),
@@ -744,7 +745,6 @@ async fn series_episode_pipeline_merges_filter_eval_report_into_caller_report() 
             disabled_headers: None,
             processed_inputs: Arc::default(),
             input_completions: Arc::default(),
-            input_locks: Arc::default(),
             epg_downloads: Arc::default(),
             provider_manager: None,
             metadata_manager: None,
@@ -980,6 +980,7 @@ fn managed_epg_test_ctx<P: PluginHost>(
 
     super::super::PlaylistProcessingContext {
         client: reqwest::Client::new(),
+        http_clients: None,
         run_id: "test-managed-epg".into(),
         execution_order: PlaylistUpdateRunOrder::from(1),
         config: Arc::new(app_config),
@@ -994,7 +995,6 @@ fn managed_epg_test_ctx<P: PluginHost>(
         disabled_headers: None,
         processed_inputs: Arc::default(),
         input_completions: Arc::default(),
-        input_locks: Arc::default(),
         epg_downloads: Arc::default(),
         provider_manager: None,
         metadata_manager: None,

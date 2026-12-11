@@ -2,8 +2,8 @@ use super::{
     acquire_result_after_wait, acquire_result_for_control, app_config_with_listener, bare_app_config,
     commit_acquired_download, continue_after_pause, download_file, finalize_http_transfer, finish_active_and_promote,
     http_transfer_path, read_request, recording_deadline_instant, requeue_active_download_for_capacity_wait,
-    scheduled_task, serve_range_fixture, slot_queue, start_recording_scheduler, wait_for_provider_slot,
-    DownloadExecutionResult, ProviderAcquireResult, RecordingNotificationPlan,
+    scheduled_task, serve_range_fixture, slot_queue, start_recording_scheduler, test_http_clients,
+    wait_for_provider_slot, DownloadExecutionResult, ProviderAcquireResult, RecordingNotificationPlan,
 };
 #[cfg(unix)]
 use super::{counting_ffmpeg, ensure_recording_worker_running};
@@ -20,6 +20,45 @@ use std::{
 use tempfile::TempDir;
 use tokio::sync::{Notify, RwLock};
 use tuliprox_core::model::RecordingConfig;
+
+#[test]
+fn a_transfer_keeps_the_proxy_definition_of_its_route_snapshot() {
+    use super::super::worker::{recording_proxy_route, transfer_config};
+    use std::collections::HashMap;
+    use tuliprox_core::model::{
+        ConfigInput, ProxyAssignments, ProxyClientSet, ProxyConfig, ProxySelection, ProxySnapshot, SourcesConfig,
+    };
+
+    let app_config = bare_app_config();
+    let input = ConfigInput {
+        name: Arc::from("input_a"),
+        url: "http://origin.example.test".to_string(),
+        ..ConfigInput::default()
+    };
+    app_config.sources.store(Arc::new(SourcesConfig { inputs: vec![Arc::new(input)], ..SourcesConfig::default() }));
+
+    let mut clients = HashMap::new();
+    for selection in [ProxySelection::Default, ProxySelection::Direct] {
+        clients.insert(selection, Arc::new(ProxyClientSet::direct().expect("client set")));
+    }
+    let mut generation = (*app_config.config.load_full()).clone();
+    generation.proxy = Some(ProxyConfig { url: "http://proxy-a.example".to_string(), username: None, password: None });
+    let snapshot = ProxySnapshot::new(ProxyAssignments::default(), clients).with_config(Arc::new(generation.clone()));
+
+    // A reload redefines the global proxy while the transfer runs.
+    let mut replaced = generation;
+    replaced.proxy = Some(ProxyConfig { url: "http://proxy-b.example".to_string(), username: None, password: None });
+    app_config.config.store(Arc::new(replaced));
+
+    let route = recording_proxy_route(&app_config, &snapshot, "input_a", None).expect("route");
+    assert_eq!(route.selection, ProxySelection::Default);
+    let config = transfer_config(&app_config, &snapshot);
+    assert_eq!(
+        config.proxy.as_ref().map(|proxy| proxy.url.as_str()),
+        Some("http://proxy-a.example"),
+        "the transfer keeps the proxy definition of its snapshot"
+    );
+}
 
 #[tokio::test]
 async fn vod_and_series_resume_at_the_saved_byte_offset() {
@@ -354,8 +393,16 @@ async fn scheduler_starts_a_due_live_capture_while_another_capture_is_running() 
         let stub = StubCapacity::with_room();
         let capacity: Arc<dyn RecordingCapacityPort> = stub.clone();
         let config = RecordingConfig::from(&shared::model::RecordingConfigDto { enabled: true, ..Default::default() });
-        ensure_recording_worker_running(&app_config_with_listener(), &config, &queue, &NoopSink, &capacity, &script)
-            .await?;
+        ensure_recording_worker_running(
+            &app_config_with_listener(),
+            &test_http_clients(),
+            &config,
+            &queue,
+            &NoopSink,
+            &capacity,
+            &script,
+        )
+        .await?;
         tokio::time::timeout(Duration::from_secs(5), async {
             while !dir.path().join("immediate.ts.partial.ready").exists() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -365,6 +412,7 @@ async fn scheduler_starts_a_due_live_capture_while_another_capture_is_running() 
         let cancel = tokio_util::sync::CancellationToken::new();
         start_recording_scheduler(
             Arc::new(app_config_with_listener()),
+            &test_http_clients(),
             config.clone(),
             &queue,
             NoopSink,
@@ -428,6 +476,7 @@ async fn scheduler_starts_a_queued_transfer_after_worker_exit() {
     let cancel = tokio_util::sync::CancellationToken::new();
     start_recording_scheduler(
         Arc::new(bare_app_config()),
+        &test_http_clients(),
         RecordingConfig::from(&shared::model::RecordingConfigDto { enabled: true, ..Default::default() }),
         &queue,
         NoopSink,
@@ -495,6 +544,7 @@ async fn serial_transfers_start_the_next_worker_without_waiting_for_a_tick() -> 
     let capacity: Arc<dyn RecordingCapacityPort> = StubCapacity::with_room();
     start_recording_scheduler(
         app,
+        &test_http_clients(),
         RecordingConfig::from(&shared::model::RecordingConfigDto { enabled: true, ..Default::default() }),
         &queue,
         NoopSink,

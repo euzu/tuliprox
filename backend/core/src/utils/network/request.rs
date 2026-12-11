@@ -34,6 +34,7 @@ pub struct PublicIpResolver;
 #[derive(Debug, Clone, Default)]
 pub struct ResourceDestinationResolver {
     allowed_hosts: Arc<[Arc<str>]>,
+    public_only: bool,
 }
 
 /// Reachability class of a resource destination.
@@ -166,7 +167,7 @@ mod retry;
 use self::attempt::resolve_attempt_target;
 pub(crate) use self::destination::classify_host;
 #[cfg(test)]
-use self::destination::{proxy_hosts, verdict_for_addresses};
+use self::destination::{proxy_hosts_for_selection, proxy_hosts_for_selection_in, verdict_for_addresses};
 #[cfg(test)]
 use self::download::create_atomic_download_file;
 #[cfg(test)]
@@ -197,14 +198,20 @@ pub use self::{
         BulkheadPermit, BulkheadRegisterError, BulkheadRejection, BulkheadSnapshot, KeyedBulkhead,
         DEFAULT_MAX_BULKHEAD_KEYS,
     },
-    client::{create_client, create_client_with_redirect, create_tmdb_client, get_client_request},
+    client::{
+        create_client, create_client_for_selection, create_client_for_selection_in, create_client_in,
+        create_client_with_redirect, create_client_with_redirect_for_selection,
+        create_client_with_redirect_for_selection_in, create_client_with_redirect_in, create_tmdb_client,
+        get_client_request,
+    },
     destination::{classify_ip, is_public_ip, resolve_public_socket_addrs, resolve_resource_socket_addrs},
     download::{
         classify_resource_destination, download_text_content, download_text_content_as_stream,
         download_text_content_with_headers, download_text_content_with_headers_and_options,
-        download_text_content_with_options, get_input_epg_content_as_file, get_input_json_content,
-        get_input_json_content_as_stream, get_input_text_content_as_stream, get_local_file_content,
-        get_local_file_content_as_stream, get_remote_content_as_file, get_remote_content_as_file_with_options,
+        download_text_content_with_options, get_input_epg_content_as_file, get_input_epg_content_as_pinned_file,
+        get_input_json_content, get_input_json_content_as_stream, get_input_text_content_as_stream,
+        get_local_file_content, get_local_file_content_as_stream, get_remote_content_as_file,
+        get_remote_content_as_file_with_options,
     },
     executor::{
         ExecutorRegisterError, ExecutorSnapshot, OutboundError, OutboundExecutor, OutboundPolicy,
@@ -234,6 +241,9 @@ pub use self::{
         calculate_retry_backoff, calculate_retry_backoff_with_jitter,
         send_input_with_retry_and_provider_policy_with_manual_redirects_and_options_result,
         send_input_with_retry_and_provider_policy_with_options_result, send_with_retry_and_provider,
-        send_with_retry_and_provider_policy, send_with_retry_and_provider_policy_with_options, should_trigger_failover,
+        send_with_retry_and_provider_for_route, send_with_retry_and_provider_for_selection,
+        send_with_retry_and_provider_policy, send_with_retry_and_provider_policy_with_options,
+        send_with_retry_and_provider_policy_with_options_for_route,
+        send_with_retry_and_provider_policy_with_options_for_selection, should_trigger_failover,
     },
 };
