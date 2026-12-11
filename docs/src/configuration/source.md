@@ -1176,7 +1176,8 @@ account.
 
 When a stream open on an account of a multi-account input is refused with HTTP 401, 403 or 429, the account goes
 into cooldown for 15 seconds. Each further refusal on that account doubles the cooldown, up to 300 seconds; a
-successful stream open on the account ends the cooldown. The cooldown is a preference, not a refusal: while it
+successful stream open on the account ends the cooldown. A refusal that comes 300 seconds or more after the last
+cooldown ended starts again at 15 seconds. The cooldown is a preference, not a refusal: while it
 lasts, new streams go to another account that has capacity. Streams that already run on the account keep running.
 
 When no other account has capacity, an account in cooldown can still get the stream. HLS segment and playlist
@@ -1235,8 +1236,9 @@ Fields that contain `;`, `"` or start with `#` can be written in double quotes (
 but only in a file that contains the line `#!quoted-fields` (right after the `#name;...` header). A file without
 that line is read as plain text, so quote characters in older files stay part of the value. Tuliprox adds the line
 whenever it rewrites a whole batch file. A whole-file rewrite writes the expanded values back into the file, so an
-env placeholder such as `${env:NAME}` is replaced by its resolved value. Only the in-place account patch keeps the
-placeholders unchanged. Stalker alias presets
+env placeholder such as `${env:NAME}` is replaced by its resolved value. The in-place account patch keeps the
+placeholders of the fields it does not change; a field it writes (`exp_date` after an expiry refresh, `enabled`
+when the account is disabled) gets the plain value. Stalker alias presets
 (`auth_mode`, `mag_preset`, `endpoint_preference`) left empty are inherited from the input; a value, even the default
 one, overrides it.
 
