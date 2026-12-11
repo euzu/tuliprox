@@ -1,7 +1,9 @@
 use super::{
     guide_during_refresh, playlist_groups, publish_guide_ids, published_channel, republish, Epg, Fixture, PlaylistGroup,
 };
-use std::sync::Arc;
+use crate::repository::{ReplayListingStage, REPLAY_LISTING_PAUSE};
+use std::{sync::Arc, time::Duration};
+use tokio::sync::Barrier;
 
 // The new Live row uses a different guide ID and archive window. Both schedules stay in the EPG,
 // and an ID carried only by Video supplies a third, unenriched broadcaster listing.
@@ -50,6 +52,66 @@ async fn catalog_movie_metadata_list_refresh_replaces_the_document_visibility() 
             programmes.sort_unstable();
             assert_eq!(headers, ["festival", "schedule"], "memory={memory}, replace_epg={replace_epg}");
             assert_eq!(programmes, [("festival", "Catalogue film"), ("schedule", "Broadcaster film")]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn vod_catchup_listing_checks_guide_only_replacements_and_stops_after_one_retry() {
+    for replacements in [1, 2] {
+        let (fix, _, _) = changing_listing(false).await;
+        let mut next = published_channel(&fix, "old").await;
+        // With one change the second read must see an airing with no matching film. With two
+        // changes both reads find a film, but neither result may advertise its archive.
+        if replacements == 1 {
+            next.programmes[0].episode_nums.clear();
+        }
+        let reads = fix.app.playlists.observe_video_batches();
+        let barrier = Arc::new(Barrier::new(2));
+        let request = REPLAY_LISTING_PAUSE
+            .scope((ReplayListingStage::ResolvedReplay, replacements, Arc::clone(&barrier)), fix.streams("live"));
+        let publish = async {
+            for _ in 0..replacements {
+                barrier.wait().await;
+                publish_guide_ids(&fix, &next, &["old"]).await;
+                barrier.wait().await;
+            }
+        };
+        let rows = tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(request, publish).0 })
+            .await
+            .expect("guide-only refresh and listing must both make progress");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["tv_archive"], 0);
+        assert_eq!(rows[0]["tv_archive_duration"], 0);
+        assert_eq!(reads.try_iter().count(), replacements);
+    }
+}
+
+#[tokio::test]
+async fn vod_catchup_listing_refresh_reselects_live_windows_and_rows() {
+    for memory in [false, true] {
+        for stage in [ReplayListingStage::SelectedLive, ReplayListingStage::ResolvedReplay] {
+            let (fix, mut groups, epg) = changing_listing(memory).await;
+            let replace_epg = stage == ReplayListingStage::SelectedLive;
+            if !replace_epg {
+                // The second race also exists when the guide file does not change: a playlist-only
+                // refresh can publish different Live rows before the disk listing is reopened.
+                let old = published_channel(&fix, "old").await;
+                publish_guide_ids(&fix, &old, &["old", "festival"]).await;
+            }
+            let barrier = Arc::new(Barrier::new(2));
+            let request = REPLAY_LISTING_PAUSE.scope((stage, 1, Arc::clone(&barrier)), fix.streams("live"));
+            let publish = async {
+                barrier.wait().await;
+                republish(&fix, &mut groups, replace_epg.then_some(&epg)).await;
+                barrier.wait().await;
+            };
+            let rows = tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(request, publish).0 })
+                .await
+                .expect("refresh and listing must both make progress");
+            let [row] = rows.as_slice() else { panic!("expected one live row") };
+            assert_eq!(row["epg_channel_id"], "festival", "{stage:?}, memory={memory}");
+            assert_eq!(row["tv_archive_duration"], 7, "{stage:?}, memory={memory}");
         }
     }
 }

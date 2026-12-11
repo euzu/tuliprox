@@ -14,7 +14,7 @@ use shared::{
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     num::NonZeroU16,
-    path::Path,
+    path::{Path, PathBuf},
     sync::Arc,
 };
 use tuliprox_core::{
@@ -192,28 +192,32 @@ impl XtreamGuideMovies {
         channels: &VodCatchupChannels<'_>,
         replay_windows: BTreeMap<Arc<str>, NonZeroU16>,
         now: i64,
-    ) -> ReplayAvailability {
+    ) -> ReplayListingRead {
+        let configured = || ReplayListingRead { availability: ReplayAvailability::configured(channels), epg: None };
         if replay_windows.is_empty() || !can_read_movies(app, target, user) {
-            return ReplayAvailability::configured(channels);
+            return configured();
         }
-        let Some(storage) = xtream_get_storage_path(&app.config.load(), &target.name) else {
-            return ReplayAvailability::configured(channels);
-        };
+        let Some(storage) = xtream_get_storage_path(&app.config.load(), &target.name) else { return configured() };
         let path = xtream_get_epg_file_path_for_target(&storage);
         let result = with_epg_storage_reader(&app.file_locks, &path, move |reader| {
             let mut links = GuideCandidates::default();
             for (key, days) in replay_windows {
                 links.read_channel(reader, &key, ChannelMovies::ReplayOnly { days }, now);
             }
-            Ok(links)
+            Ok((reader.snapshot_identity(), links))
         })
         .await;
-        let mut guide = Self { replay: VodCatchupGuide::configured(channels), ..Self::default() };
         match result {
-            Ok(links) => guide.resolve_editions(app, playlists, target, user, links, now).await,
-            Err(err) => log::debug!("{err}"),
+            Ok((publication, links)) => {
+                let mut guide = Self { replay: VodCatchupGuide::configured(channels), ..Self::default() };
+                guide.resolve_editions(app, playlists, target, user, links, now).await;
+                ReplayListingRead { availability: guide.replay.into_availability(), epg: Some((path, publication)) }
+            }
+            Err(err) => {
+                log::debug!("{err}");
+                configured()
+            }
         }
-        guide.replay.into_availability()
     }
 
     pub fn includes_channel(&self, id: &str) -> bool {
@@ -259,6 +263,24 @@ impl XtreamGuideMovies {
         if !replay.is_empty() {
             self.replay.set_visible_airings(replay, visible, now);
         }
+    }
+}
+
+pub(crate) struct ReplayListingRead {
+    availability: ReplayAvailability,
+    epg: Option<(PathBuf, PublicationId)>,
+}
+
+impl ReplayListingRead {
+    /// A guide-only refresh does not have to replace the Live or Video playlists.
+    pub(crate) async fn checked(self, app: &AppConfig) -> Option<ReplayAvailability> {
+        if let Some((path, expected)) = self.epg {
+            let current = with_epg_storage_reader(&app.file_locks, &path, |r| Ok(r.snapshot_identity())).await;
+            if !current.is_ok_and(|id| id == expected) {
+                return None;
+            }
+        }
+        Some(self.availability)
     }
 }
 

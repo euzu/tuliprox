@@ -613,7 +613,9 @@ catalogue TMDB ID is `1356670`. No TMDB API call or title search is involved. A 
 does not inherit one from a film scheduled at the same time. If several editions match, replay uses the first in
 playlist order whose input still supplies VOD and that passes the user's bouquet and content filter. Unmatched
 programmes stay in the guide. `get_live_streams` advertises an archive when at least one airing is playable for the
-user. `get_simple_data_table` sets `has_archive: 1` only for ended, in-window airings when the user can access both the
+user. If a refresh changes the listing while Tuliprox checks replay, it retries once. If the view changes again,
+that response still lists the Live channels but advertises no archive on channels configured for VOD replay.
+`get_simple_data_table` sets `has_archive: 1` only for ended, in-window airings when the user can access both the
 live channel and its matched movie. If none are playable, the table starts at the current programme. The Xtream
 XMLTV feed marks playable airings with `catchup-id` set to their start timestamp. Both `/timeshift/...` and `timeshift.php`
 play the complete movie from its beginning. A channel configured for VOD replay does not fall back to the provider
