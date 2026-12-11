@@ -3,7 +3,8 @@
 ## Unreleased
 
 - A target refresh no longer drops newly visible channels from a filtered Xtream XMLTV guide or applies
-  catalogue replay flags from an older listing to the new Live rows.
+  catalogue replay flags from an older listing to the new Live rows. The filtered M3U XMLTV guide now also
+  uses the content filter of the publication it serves.
 
 - **Player sync API renamed to generic sync.** The end-to-end encrypted sync routes moved from
   `/api/v1/me/vesper-sync` to `/api/v1/me/sync`, the user/plan feature flag is now `player_features.sync`,

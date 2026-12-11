@@ -328,8 +328,7 @@ async fn lock_xmltv_guide(
         )
         .await?
     } else {
-        let guide = XtreamGuideMovies::broadcast_xmltv(&app.app_config, target, user, visibility_output).await;
-        (guide, app.app_config.file_locks.read_lock(path).await)
+        XtreamGuideMovies::for_broadcast_xmltv(&app.app_config, target, user, visibility_output, path).await?
     };
     Ok((Arc::new(movies), guard))
 }

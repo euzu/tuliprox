@@ -1,9 +1,25 @@
 use super::{
-    guide_during_refresh, playlist_groups, publish_guide_ids, published_channel, republish, Epg, Fixture, PlaylistGroup,
+    guide_during_refresh, playlist_groups, publish_guide_ids, published_channel, republish, Epg, Fixture,
+    PlaylistGroup, XMLTV,
 };
-use crate::repository::{ReplayListingStage, REPLAY_LISTING_PAUSE};
-use std::{sync::Arc, time::Duration};
+use crate::{
+    model::{M3uTargetOutput, TargetOutput},
+    repository::{
+        ReplayListingStage, BEFORE_XMLTV_DOCUMENT_LOCK, REPLAY_LISTING_PAUSE, XMLTV_ATTEMPT_COUNT,
+        XMLTV_DOCUMENT_LOCK_PAUSE_ATTEMPTS,
+    },
+};
+use shared::model::CatalogMovieMetadataScope;
+use std::{
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
 use tokio::sync::Barrier;
+
+const M3U_GUIDE: &str = "/xmltv.php?username=alice&password=pass&output=m3u";
 
 // The new Live row uses a different guide ID and archive window. Both schedules stay in the EPG,
 // and an ID carried only by Video supplies a third, unenriched broadcaster listing.
@@ -33,6 +49,94 @@ async fn changing_listing(memory: bool) -> (Fixture, Vec<PlaylistGroup>, Epg) {
     });
     groups[0].channels[0].header.epg_channel_id = Some("festival".into());
     (fix, groups, Epg { children: children.into(), ..Default::default() })
+}
+
+#[tokio::test]
+async fn a_filtered_viewer_keeps_the_document_when_a_guide_changes_on_every_xmltv_attempt() {
+    let t = chrono::Utc::now().timestamp() - 7200;
+    let mut fix = Fixture::with_config(&[(t, t + 3600, "movie/1356670")], |target, _, _, _| {
+        let options = &mut target.options.as_mut().unwrap().epg_output;
+        options.vod_catchup.clear();
+        options.catalog_movie_metadata = CatalogMovieMetadataScope::default();
+    })
+    .await;
+    fix.set_router(None, None, Some(r#"Group = "Sports""#));
+    let template = published_channel(&fix, "f1.calendar").await;
+
+    let barrier = Arc::new(Barrier::new(2));
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let request_attempts = Arc::clone(&attempts);
+    let request = BEFORE_XMLTV_DOCUMENT_LOCK.scope(Arc::clone(&barrier), async {
+        XMLTV_ATTEMPT_COUNT
+            .scope(request_attempts, XMLTV_DOCUMENT_LOCK_PAUSE_ATTEMPTS.scope(3, fix.guide_at(XMLTV)))
+            .await
+    });
+    let publish = async {
+        for version in 1..=3 {
+            barrier.wait().await;
+            let mut channel = template.clone();
+            channel.programmes[0].title = Some(format!("Version {version}").into());
+            publish_guide_ids(&fix, &channel, &["f1.calendar"]).await;
+            barrier.wait().await;
+        }
+    };
+    let view = tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(request, publish).0 })
+        .await
+        .expect("XMLTV and the guide publisher must both make progress");
+    assert_eq!(view.channel.len(), 1);
+    assert_eq!(view.channel[0].id, "f1.calendar");
+    assert_eq!(view.programme.len(), 1);
+    assert_eq!(view.programme[0].channel, "f1.calendar");
+    assert_eq!(view.programme[0].title, "Version 3");
+    assert_eq!(attempts.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn a_filtered_m3u_viewer_serves_the_guide_of_the_publication_its_filter_saw() {
+    let t = chrono::Utc::now().timestamp() - 7200;
+    let mut groups = Vec::new();
+    let mut fix = Fixture::with_config(&[(t, t + 1800, "movie/1356670")], |target, items, _, _| {
+        target.output.insert(0, TargetOutput::M3u(M3uTargetOutput::default()));
+        items[0].epg_channel_id = Some("old".into());
+        items[0].group = "Selected".into();
+        groups = playlist_groups(items);
+    })
+    .await;
+    fix.set_router(None, None, Some(r#"Group = "Selected""#));
+    let template = published_channel(&fix, "f1.calendar").await;
+    let children = ["old", "festival"].map(|id| {
+        let mut channel = template.clone();
+        channel.id = id.into();
+        channel.programmes[0].title = Some(format!("{id} airing").into());
+        Arc::new(channel)
+    });
+    let epg = Epg { children: children.into(), ..Default::default() };
+    // Publish both channels up front. The later refresh keeps this EPG.
+    republish(&fix, &mut groups, Some(&epg)).await;
+
+    // The refresh moves the selected row to the other guide ID right before the guide is locked.
+    let barrier = Arc::new(Barrier::new(2));
+    let request = BEFORE_XMLTV_DOCUMENT_LOCK.scope(Arc::clone(&barrier), fix.guide_at(M3U_GUIDE));
+    let publish = async {
+        barrier.wait().await;
+        for group in &mut groups {
+            for channel in &mut group.channels {
+                if channel.header.epg_channel_id.as_deref() == Some("old") {
+                    channel.header.epg_channel_id = Some("festival".into());
+                }
+            }
+        }
+        republish(&fix, &mut groups, None).await;
+        barrier.wait().await;
+    };
+    let view = tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(request, publish).0 })
+        .await
+        .expect("XMLTV and the guide publisher must both make progress");
+    assert_eq!(view.channel.iter().map(|channel| channel.id.as_str()).collect::<Vec<_>>(), ["festival"]);
+    assert_eq!(
+        view.programme.iter().map(|row| (row.channel.as_str(), row.title.as_str())).collect::<Vec<_>>(),
+        [("festival", "festival airing")]
+    );
 }
 
 #[tokio::test]

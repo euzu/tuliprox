@@ -222,6 +222,19 @@ async fn vod_catchup_live_listing_scoping_and_flags() {
 }
 
 #[tokio::test]
+async fn vod_catchup_live_listing_keeps_rows_without_a_storage_path() {
+    let fixture = ListingFixture::publish().await;
+    let mut config = (*fixture.app.config.load_full()).clone();
+    config.storage_dir = String::new();
+    fixture.app.config.store(Arc::new(config));
+    let user = test_user(|_| {});
+    assert_eq!(
+        fixture.list(true, None, &user).await,
+        [(2, 0, 0, true), (1, 1, 3, true), (3, 0, 0, true), (4, 0, 0, false)]
+    );
+}
+
+#[tokio::test]
 async fn vod_catchup_xmltv_without_visible_keys_does_not_read_epg_or_video_for_replay() {
     let fixture = ListingFixture::publish().await;
     let cinema = EpgChannel::new("Cinema.Guide".intern());

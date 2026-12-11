@@ -28,6 +28,19 @@ use tuliprox_core::{
 #[cfg(feature = "test-support")]
 tokio::task_local! {
     pub static BEFORE_XMLTV_DOCUMENT_LOCK: Arc<tokio::sync::Barrier>;
+    pub static XMLTV_DOCUMENT_LOCK_PAUSE_ATTEMPTS: usize;
+    pub static XMLTV_ATTEMPT_COUNT: Arc<std::sync::atomic::AtomicUsize>;
+}
+
+#[cfg(feature = "test-support")]
+async fn pause_before_document_lock(attempt: usize) {
+    let _ = XMLTV_ATTEMPT_COUNT.try_with(|count| count.fetch_add(1, std::sync::atomic::Ordering::SeqCst));
+    if attempt <= XMLTV_DOCUMENT_LOCK_PAUSE_ATTEMPTS.try_with(|attempts| *attempts).unwrap_or(1) {
+        if let Ok(barrier) = BEFORE_XMLTV_DOCUMENT_LOCK.try_with(Arc::clone) {
+            barrier.wait().await;
+            barrier.wait().await;
+        }
+    }
 }
 
 // A replacement database may start at the same generation as its predecessor.
@@ -89,14 +102,12 @@ impl XtreamGuideMovies {
         now: i64,
     ) -> Result<(Self, FileReadGuard), TuliproxError> {
         let locks = &app.file_locks;
-        if user.t_filter.is_none() {
-            let Some(channels) = target.movie_guide_channels() else {
-                return Ok((Self::default(), locks.read_lock(path).await));
-            };
-            if channels.metadata_scope().is_disabled() && !can_read_movies(app, target, user) {
-                let movies = Self::configured(channels.metadata_scope(), target.vod_catchup_channels().as_ref());
-                return Ok((movies, locks.read_lock(path).await));
-            }
+        let Some(channels) = target.movie_guide_channels() else {
+            return Self::for_broadcast_xmltv(app, target, user, TargetType::Xtream, path).await;
+        };
+        if user.t_filter.is_none() && channels.metadata_scope().is_disabled() && !can_read_movies(app, target, user) {
+            let movies = Self::configured(channels.metadata_scope(), target.vod_catchup_channels().as_ref());
+            return Ok((movies, locks.read_lock(path).await));
         }
 
         // Start before Live: in adopted-case mode its IDs are already in the spelling of the
@@ -106,12 +117,7 @@ impl XtreamGuideMovies {
             let publication = with_epg_storage_reader(locks, path, |r| Ok(r.snapshot_identity())).await?;
             let movies = Self::prepare_xmltv(app, playlists, target, user, path, now, publication).await?;
             #[cfg(feature = "test-support")]
-            if attempt == 1 {
-                if let Ok(barrier) = BEFORE_XMLTV_DOCUMENT_LOCK.try_with(Arc::clone) {
-                    barrier.wait().await;
-                    barrier.wait().await;
-                }
-            }
+            pause_before_document_lock(attempt).await;
             let (current, guard) = with_locked_epg_storage_reader(locks, path, |r| Ok(r.snapshot_identity())).await?;
             if let Some(movies) = movies.filter(|_| current == publication && target_view.is_current()) {
                 return Ok((movies, guard));
@@ -120,6 +126,50 @@ impl XtreamGuideMovies {
             log::debug!("Guide for {} changed during XMLTV preparation (attempt {attempt})", target.name);
         }
         Err(TuliproxError::RepositoryEpg(format!("Guide for {} kept changing while preparing XMLTV", target.name)))
+    }
+
+    /// Broadcast view without catalogue movie metadata, pinned to one target publication when a
+    /// content filter selects the channels. Never holds a guide lock while scanning the rows.
+    pub async fn for_broadcast_xmltv(
+        app: &Arc<AppConfig>,
+        target: &ConfigTarget,
+        user: &ProxyUserCredentials,
+        output: TargetType,
+        path: &Path,
+    ) -> Result<(Self, FileReadGuard), TuliproxError> {
+        let locks = &app.file_locks;
+        let view = || Self::broadcast_xmltv(app, target, user, output);
+        if user.t_filter.is_none() {
+            return Ok((view().await, locks.read_lock(path).await));
+        }
+        let mut attempt = 1;
+        loop {
+            let target_view = match observe_guide_publication(app, target).await {
+                Ok(target_view) => target_view,
+                Err(err) => {
+                    log::debug!("Cannot observe the guide publication for {}: {err}", target.name);
+                    return Ok((view().await, locks.read_lock(path).await));
+                }
+            };
+            let publication = with_epg_storage_reader(locks, path, |r| Ok(r.snapshot_identity())).await?;
+            let movies = view().await;
+            #[cfg(feature = "test-support")]
+            pause_before_document_lock(attempt).await;
+            let (current, guard) = with_locked_epg_storage_reader(locks, path, |r| Ok(r.snapshot_identity())).await?;
+            if current == publication && target_view.is_current() {
+                return Ok((movies, guard));
+            }
+            if attempt == MAX_XMLTV_ATTEMPTS {
+                log::debug!(
+                    "Guide for {} changed during XMLTV preparation (attempt {attempt}); serving the broadcast view",
+                    target.name
+                );
+                return Ok((movies, guard));
+            }
+            log::debug!("Guide for {} changed during XMLTV preparation (attempt {attempt})", target.name);
+            drop(guard);
+            attempt += 1;
+        }
     }
 
     /// `None` means the publication changed after reading Live. A prepared view is only safe to

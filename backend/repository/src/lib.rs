@@ -101,7 +101,7 @@ pub use user_repository::*;
 pub use vod_catchup::*;
 pub use xtream_guide_movies::XtreamGuideMovies;
 #[cfg(feature = "test-support")]
-pub use xtream_guide_movies::BEFORE_XMLTV_DOCUMENT_LOCK;
+pub use xtream_guide_movies::{BEFORE_XMLTV_DOCUMENT_LOCK, XMLTV_ATTEMPT_COUNT, XMLTV_DOCUMENT_LOCK_PAUSE_ATTEMPTS};
 pub use xtream_playlist_iterator::*;
 pub use xtream_repository::*;
 

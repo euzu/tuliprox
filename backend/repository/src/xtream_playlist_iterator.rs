@@ -181,7 +181,17 @@ impl XtreamPlaylistIterator {
         let now = chrono::Utc::now().timestamp();
         let mut attempt = 1;
         loop {
-            let publication = crate::playlist_repository::observe_guide_publication(app, target).await?;
+            // The observation waits until a running target publication is complete: the publisher
+            // holds the guide publication lock from its first file write to the memory cache swap.
+            // A Live listing with VOD replay may therefore wait for the whole publish, so rows and
+            // replay flags come from one publication.
+            let publication = match crate::playlist_repository::observe_guide_publication(app, target).await {
+                Ok(publication) => publication,
+                Err(err) => {
+                    log::debug!("Cannot observe the guide publication for {}: {err}", target.name);
+                    return Ok((open().await?, ReplayAvailability::configured(channels)));
+                }
+            };
             let (ready, scope) = open().await?.into_guide_scope(None, Some(channels)).await;
             #[cfg(feature = "test-support")]
             ReplayListingStage::SelectedLive.pause(attempt).await;

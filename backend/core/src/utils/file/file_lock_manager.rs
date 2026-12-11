@@ -265,7 +265,7 @@ pub fn exec_file_lock_prune(app_config: &Arc<AppConfig>) {
 #[cfg(test)]
 mod tests {
     use super::{revision_is_missing, FileLockManager};
-    use std::io;
+    use std::{io, time::Duration};
 
     #[cfg(unix)]
     #[tokio::test]
@@ -313,6 +313,34 @@ mod tests {
         drop(writer);
         assert!(!observed.is_current());
         assert!(locks.observe_writes(&path).await.is_current());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_queued_writer_invalidates_a_write_observation() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("publication");
+        let locks = FileLockManager::new();
+        let observed = locks.observe_writes(&path).await;
+        let reader = locks.read_lock(&path).await;
+        let writer_locks = locks.clone();
+        let writer_path = path.clone();
+        let writer = tokio::spawn(async move { writer_locks.write_lock(&writer_path).await });
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while observed.is_current() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the queued writer must invalidate the observation");
+        assert!(!observed.is_current());
+        drop(reader);
+        let write_guard = tokio::time::timeout(Duration::from_secs(1), writer)
+            .await
+            .expect("the writer must acquire the lock")
+            .expect("the writer task must not panic");
+        assert!(!observed.is_current());
+        drop(write_guard);
         Ok(())
     }
 
