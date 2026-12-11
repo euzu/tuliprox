@@ -68,8 +68,8 @@ struct ProviderRow {
 struct ProviderGroupRow {
     name: Arc<str>,
     current: usize,
-    max: u32,
-    unlimited: bool,
+    /// Pool limit: `None` when a member limit is unknown, `Some(0)` when unlimited.
+    max: Option<u32>,
     signal: Signal,
     /// The active accounts of a pool; empty when the pool row already shows the only member.
     members: Vec<ProviderRow>,
@@ -94,23 +94,27 @@ fn group_provider_rows(
     keys.into_iter()
         .map(|key| {
             let members: Vec<&ProviderRow> = provider_rows.iter().filter(|row| group_of(&row.name) == key).collect();
-            let mut capacity: Vec<u16> =
+            let lookup_limits: Vec<u16> =
                 capacity_lookup.iter().filter(|(name, _)| group_of(name) == key).map(|(_, max)| *max).collect();
-            let uses_lookup = !capacity.is_empty();
+            let uses_lookup = !lookup_limits.is_empty();
             let capacity_names: Vec<Arc<str>> = if uses_lookup {
                 capacity_lookup.keys().filter(|name| group_of(name) == key).cloned().collect()
             } else {
                 Vec::new()
             };
-            if capacity.is_empty() {
-                // Not in the capacity lookup (e.g. its input was reloaded): judge the pool by its active members.
-                // An unknown member limit counts as unlimited for the pool sum; the member row itself
-                // still shows no limit.
-                capacity = members.iter().map(|row| row.max.unwrap_or(0)).collect();
-            }
-            let capacity_len = capacity.len();
-            let unlimited = capacity.contains(&0);
-            let max: u32 = capacity.iter().map(|max| u32::from(*max)).sum();
+            // No lookup entry (e.g. its input was reloaded): judge the pool by its active members.
+            // An unknown member limit stays unknown for the pool sum and never counts as unlimited.
+            let unknown_limit = !uses_lookup && members.iter().any(|row| row.max.is_none());
+            let (max, unlimited): (Option<u32>, bool) = if unknown_limit {
+                (None, false)
+            } else if uses_lookup {
+                (Some(lookup_limits.iter().map(|limit| u32::from(*limit)).sum()), lookup_limits.contains(&0))
+            } else {
+                let limits: Vec<u16> = members.iter().map(|row| row.max.unwrap_or(0)).collect();
+                (Some(limits.iter().map(|limit| u32::from(*limit)).sum()), limits.contains(&0))
+            };
+            let max_value = max.unwrap_or(0);
+            let capacity_len = if uses_lookup { capacity_names.len() } else { members.len() };
             // Connections still draining on an account that no longer offers capacity (a root disabled while
             // streaming) are not part of the pool's utilization; they stay visible as member rows.
             let current: usize = members
@@ -132,18 +136,21 @@ fn group_provider_rows(
             } else {
                 members.iter().map(|row| row.current.min(usize::from(row.max.unwrap_or(0)))).sum()
             };
-            let signal = if unlimited {
+            let signal = if unknown_limit {
+                Signal::Warn
+            } else if unlimited {
                 Signal::Ok
-            } else if max > 0 && capped >= max as usize {
+            } else if max_value > 0 && capped >= max_value as usize {
                 Signal::Bad
-            } else if max > 0 && current.saturating_mul(10) >= (max as usize).saturating_mul(8) {
+            } else if max_value > 0 && current.saturating_mul(10) >= (max_value as usize).saturating_mul(8) {
                 Signal::Warn
             } else {
                 Signal::Ok
             };
             let single_capacity = if uses_lookup && capacity_names.len() == 1 { capacity_names.first() } else { None };
-            let show_members =
-                capacity_len > 1 || members.iter().any(|row| single_capacity.is_some_and(|name| &row.name != name));
+            let show_members = unknown_limit
+                || capacity_len > 1
+                || members.iter().any(|row| single_capacity.is_some_and(|name| &row.name != name));
             let members = if show_members {
                 members
                     .into_iter()
@@ -157,7 +164,7 @@ fn group_provider_rows(
             } else {
                 Vec::new()
             };
-            ProviderGroupRow { name: key, current, max, unlimited, signal, members }
+            ProviderGroupRow { name: key, current, max, signal, members }
         })
         .collect()
 }
@@ -540,7 +547,7 @@ pub fn HealthBanner() -> Html {
                     { provider_line(
                         &group.name,
                         group.current,
-                        if group.unlimited { Some(0) } else { Some(group.max) },
+                        group.max,
                         group.signal,
                         false,
                     ) }
@@ -687,7 +694,7 @@ mod tests {
         let groups = group_provider_rows(&rows, &capacity, &group_lookup);
         assert_eq!(groups.len(), 1);
         assert_eq!(groups[0].current, 1);
-        assert_eq!(groups[0].max, 6, "the pool sums every enabled member, idle ones included");
+        assert_eq!(groups[0].max, Some(6), "the pool sums every enabled member, idle ones included");
         assert!(matches!(groups[0].signal, Signal::Ok), "1 of 6 in use is not a pool warning");
         assert_eq!(groups[0].members.len(), 1, "members are listed for a multi-account pool");
     }
@@ -705,7 +712,7 @@ mod tests {
 
         let groups = group_provider_rows(&rows, &capacity, &group_lookup);
         assert_eq!(groups[0].current, 0, "draining root streams are not pool utilization");
-        assert_eq!(groups[0].max, 1);
+        assert_eq!(groups[0].max, Some(1));
         assert!(matches!(groups[0].signal, Signal::Ok), "the idle alias is available");
     }
 
@@ -740,7 +747,7 @@ mod tests {
         let groups = group_provider_rows(&rows, &capacity, &group_lookup);
         assert_eq!(groups.len(), 1);
         assert_eq!(groups[0].current, 0, "draining streams stay out of pool utilization");
-        assert_eq!(groups[0].max, 1);
+        assert_eq!(groups[0].max, Some(1));
         assert!(matches!(groups[0].signal, Signal::Ok), "the idle alias is available");
         assert_eq!(groups[0].members.len(), 2, "member rows stay visible for the draining root");
         assert_eq!(groups[0].members[0].name.as_ref(), "pool");
@@ -764,7 +771,7 @@ mod tests {
         let groups = group_provider_rows(&rows, &capacity, &group_lookup);
         assert_eq!(groups.len(), 1);
         assert_eq!(groups[0].current, 2);
-        assert_eq!(groups[0].max, 2);
+        assert_eq!(groups[0].max, Some(2));
         assert!(matches!(groups[0].signal, Signal::Warn), "the root still has a free slot, so the pool is not bad");
         assert_eq!(groups[0].members.len(), 2);
     }
@@ -784,7 +791,7 @@ mod tests {
 
         let groups = group_provider_rows(&rows, &capacity, &group_lookup);
         assert_eq!(groups[0].current, 2);
-        assert_eq!(groups[0].max, 2);
+        assert_eq!(groups[0].max, Some(2));
         assert!(matches!(groups[0].signal, Signal::Bad), "no member has a free slot");
     }
 
@@ -828,6 +835,26 @@ mod tests {
         assert!(!compute_saturated(&capacity, Some(&connections), &groups));
         connections.insert(Arc::from("fallback"), 5usize);
         assert!(compute_saturated(&capacity, Some(&connections), &groups));
+    }
+
+    #[test]
+    fn pool_without_usable_capacity_shows_unknown_limit_and_keeps_member_row() {
+        use super::{format_provider_value, group_provider_rows, ProviderRow, Signal};
+        use std::sync::Arc;
+        let name = |text: &str| -> Arc<str> { Arc::from(text) };
+        // No member offers capacity (for example the account is disabled) and two streams still drain.
+        let capacity = std::collections::HashMap::new();
+        let group_lookup = std::collections::HashMap::from([(name("pool"), name("pool"))]);
+        let rows = vec![ProviderRow { name: name("pool"), current: 2, max: None, signal: Signal::Ok }];
+
+        let groups = group_provider_rows(&rows, &capacity, &group_lookup);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].current, 2);
+        assert_eq!(groups[0].max, None, "an unknown limit stays unknown and is not unlimited");
+        assert_eq!(format_provider_value(groups[0].current, groups[0].max), "2 / -");
+        assert!(matches!(groups[0].signal, Signal::Warn), "an unknown limit is not Ok");
+        assert_eq!(groups[0].members.len(), 1, "the member row stays visible");
+        assert_eq!(groups[0].members[0].max, None, "the member keeps its unknown limit");
     }
 
     #[test]

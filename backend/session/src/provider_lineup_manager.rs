@@ -79,6 +79,29 @@ fn compare_connection_share(a: (usize, usize), b: (usize, usize)) -> std::cmp::O
     (a.0 as u128 * b.1 as u128).cmp(&(b.0 as u128 * a.1 as u128))
 }
 
+/// Orders a priority group's accounts by the pool strategy. Round-robin keeps the declaration
+/// order; the other strategies snapshot their ordering key once, before any account is tried.
+fn ordered_providers(
+    providers: &[ProviderConfigWrapper],
+    strategy: ProviderPoolStrategy,
+) -> Vec<&ProviderConfigWrapper> {
+    match strategy {
+        ProviderPoolStrategy::RoundRobin => providers.iter().collect(),
+        ProviderPoolStrategy::LeastConnections => {
+            // Snapshot every share once; the live counters change while the pool sorts.
+            let mut shares: Vec<((usize, usize), &ProviderConfigWrapper)> =
+                providers.iter().map(|p| (connection_share(p), p)).collect();
+            shares.sort_by(|a, b| compare_connection_share(a.0, b.0));
+            shares.into_iter().map(|(_, p)| p).collect()
+        }
+        ProviderPoolStrategy::EarliestExpiryFirst => {
+            let mut order: Vec<&ProviderConfigWrapper> = providers.iter().collect();
+            order.sort_by_key(|p| p.exp_date().unwrap_or(i64::MAX));
+            order
+        }
+    }
+}
+
 /// Adds an account's live connections under the account's own name. Accounts with no
 /// connections are skipped so the map only lists active accounts.
 fn add_account_connections(result: &mut HashMap<Arc<str>, usize>, provider: &ProviderConfigWrapper) {
@@ -378,7 +401,7 @@ impl MultiProviderLineup {
             }
             ProviderPriorityGroup::MultiProviderGroup(index, pg) => {
                 let provider_count = pg.len();
-                if grace {
+                if grace && strategy == ProviderPoolStrategy::RoundRobin {
                     for p in pg {
                         if excluded_providers.contains(&p.name) {
                             continue;
@@ -392,25 +415,11 @@ impl MultiProviderLineup {
                 }
 
                 if strategy != ProviderPoolStrategy::RoundRobin {
-                    let mut order: Vec<&ProviderConfigWrapper> = pg.iter().collect();
-                    match strategy {
-                        ProviderPoolStrategy::LeastConnections => {
-                            // Snapshot every share once; the live counters change while the pool sorts.
-                            let mut shares: Vec<((usize, usize), &ProviderConfigWrapper)> =
-                                pg.iter().map(|p| (connection_share(p), p)).collect();
-                            shares.sort_by(|a, b| compare_connection_share(a.0, b.0));
-                            order = shares.into_iter().map(|(_, p)| p).collect();
-                        }
-                        ProviderPoolStrategy::EarliestExpiryFirst => {
-                            order.sort_by_key(|p| p.exp_date().unwrap_or(i64::MAX));
-                        }
-                        ProviderPoolStrategy::RoundRobin => {}
-                    }
-                    for p in order {
+                    for p in ordered_providers(pg, strategy) {
                         if excluded_providers.contains(&p.name) {
                             continue;
                         }
-                        let result = p.try_allocate(false, grace_period_timeout_secs, honor_cooldown);
+                        let result = p.try_allocate(grace, grace_period_timeout_secs, honor_cooldown);
                         if !matches!(result, ProviderAllocation::Exhausted) {
                             return result;
                         }
@@ -509,12 +518,22 @@ impl MultiProviderLineup {
         grace: bool,
         grace_period_timeout_secs: u64,
         honor_cooldown: bool,
+        strategy: ProviderPoolStrategy,
     ) -> Option<Arc<ProviderConfig>> {
         match priority_group {
             ProviderPriorityGroup::SingleProviderGroup(p) => {
                 return p.get_next(grace, grace_period_timeout_secs, honor_cooldown);
             }
             ProviderPriorityGroup::MultiProviderGroup(index, pg) => {
+                if strategy != ProviderPoolStrategy::RoundRobin {
+                    for p in ordered_providers(pg, strategy) {
+                        let result = p.get_next(grace, grace_period_timeout_secs, honor_cooldown);
+                        if result.is_some() {
+                            return result;
+                        }
+                    }
+                    return None;
+                }
                 let provider_count = pg.len();
                 let start = index.fetch_add(1, Ordering::AcqRel) % provider_count;
                 let mut idx = start;
@@ -611,7 +630,13 @@ impl MultiProviderLineup {
     // It is intended to use with redirects to cycle through providers.
     fn get_next(&self, grace_period_timeout_secs: u64) -> Option<Arc<ProviderConfig>> {
         self.scan_with_cooldown_fallback(true, |priority_group, grace, honor_cooldown| {
-            Self::get_next_provider_from_group(priority_group, grace, grace_period_timeout_secs, honor_cooldown)
+            Self::get_next_provider_from_group(
+                priority_group,
+                grace,
+                grace_period_timeout_secs,
+                honor_cooldown,
+                self.pool_strategy,
+            )
         })
     }
 
@@ -1931,6 +1956,56 @@ mod tests {
         match lineup.acquire(false, 5) {
             ProviderAllocation::Available(provider) => assert_eq!(provider.id, 2),
             _ => panic!("expected the expiring alias to be allocated"),
+        }
+    }
+
+    #[test]
+    fn earliest_expiry_strategy_orders_grace_allocation_by_expiry() {
+        let mut input = create_config_input(1, &"provider_grace".intern(), 0, 1);
+        let mut alias = create_config_input_alias(2, "http://alias.example.com", 0, 1);
+        alias.exp_date = Some(4_102_444_800);
+        input.aliases = Some(vec![alias]);
+        input.options = Some(tuliprox_core::model::ConfigInputOptions {
+            pool_strategy: shared::model::ProviderPoolStrategy::EarliestExpiryFirst,
+            ..tuliprox_core::model::ConfigInputOptions::defaults().clone()
+        });
+        let change_callback: ProviderConnectionChangeCallback = Arc::new(dummy_callback);
+        let provider_connections: DashMap<Arc<str>, Arc<std::sync::RwLock<ProviderConfigConnection>>> = DashMap::new();
+        let lineup = MultiProviderLineup::new(&input, &provider_connections, &change_callback);
+
+        match lineup.acquire(false, 5) {
+            ProviderAllocation::Available(provider) => assert_eq!(provider.id, 2),
+            _ => panic!("expected the expiring alias to be allocated first"),
+        }
+        match lineup.acquire(false, 5) {
+            ProviderAllocation::Available(provider) => assert_eq!(provider.id, 1),
+            _ => panic!("expected the root to be allocated second"),
+        }
+
+        // Both accounts are full: the grace slot follows the expiry order, not the declaration order.
+        match lineup.acquire(true, 5) {
+            ProviderAllocation::GracePeriod(provider) => assert_eq!(provider.id, 2),
+            _ => panic!("expected the expiring alias to get the grace slot"),
+        }
+    }
+
+    #[test]
+    fn earliest_expiry_strategy_orders_redirect_by_expiry() {
+        let mut input = create_config_input(1, &"provider_redirect".intern(), 0, 5);
+        let mut alias = create_config_input_alias(2, "http://alias.example.com", 0, 5);
+        alias.exp_date = Some(4_102_444_800);
+        input.aliases = Some(vec![alias]);
+        input.options = Some(tuliprox_core::model::ConfigInputOptions {
+            pool_strategy: shared::model::ProviderPoolStrategy::EarliestExpiryFirst,
+            ..tuliprox_core::model::ConfigInputOptions::defaults().clone()
+        });
+        let change_callback: ProviderConnectionChangeCallback = Arc::new(dummy_callback);
+        let provider_connections: DashMap<Arc<str>, Arc<std::sync::RwLock<ProviderConfigConnection>>> = DashMap::new();
+        let lineup = MultiProviderLineup::new(&input, &provider_connections, &change_callback);
+
+        match lineup.get_next(5) {
+            Some(provider) => assert_eq!(provider.id, 2),
+            None => panic!("expected the expiring alias to be picked for the redirect"),
         }
     }
 

@@ -534,8 +534,12 @@ pub(super) fn report_transient_account_failure(ctx: &ProviderStreamCtx, options:
 }
 
 /// Ends any cooldown on the account a stream just opened with. An account without cooldown state
-/// skips the report entirely, so a plain successful open costs one read of its own state.
+/// skips the report entirely, so a plain successful open costs one read of its own state. An HLS
+/// resource fetch is not a new stream open, so it never ends a cooldown.
 pub(super) fn report_account_stream_success(ctx: &ProviderStreamCtx, options: &ProviderStreamFactoryOptions) {
+    if options.flags.contains(ProviderStreamFactoryFlags::HlsResource) {
+        return;
+    }
     if let Some(account) = &options.account {
         if !account.has_transient_failures() {
             return;

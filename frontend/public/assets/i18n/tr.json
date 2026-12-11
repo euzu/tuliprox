@@ -1269,6 +1269,8 @@
   },
   "LABEL": {
     "EXPAND_COLLAPSE": "Genişlet veya daralt",
+    "COLLAPSE_ALIASES": "{name} takma adlarını daralt",
+    "EXPAND_ALIASES": "{name} takma adlarını genişlet",
     "CATEGORY_FILTER": "Beyaz liste / kara liste",
     "CATEGORY_ORDER": "Kategori sırası (Xtream)",
     "CATEGORY_ORDER_HINT": "Xtream kategori listeleri için geçerlidir. Bu listelere göre sıralayan oynatıcılar sizin sıranızı gösterir; M3U listeleri sağlayıcı sırasını korur.",

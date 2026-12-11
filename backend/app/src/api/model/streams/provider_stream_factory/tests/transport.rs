@@ -157,6 +157,15 @@ async fn report_for_an_account_of_another_input_changes_that_accounts_cooldown(
         "the failure report must cool down the pool alias although the channel names another input"
     );
 
+    // An HLS resource fetch is not a new stream open: its success must not end the cooldown.
+    options.flags.set(ProviderStreamFactoryFlags::HlsResource);
+    super::super::request::report_account_stream_success(&ctx, &options);
+    assert!(
+        matches!(provider.probe_capacity(false, 0, true), tuliprox_core::model::ProviderConfigAllocation::Exhausted),
+        "an HLS resource success must leave the cooldown in place"
+    );
+    options.flags.unset(ProviderStreamFactoryFlags::HlsResource);
+
     super::super::request::report_account_stream_success(&ctx, &options);
     assert!(
         matches!(provider.probe_capacity(false, 0, true), tuliprox_core::model::ProviderConfigAllocation::Available),

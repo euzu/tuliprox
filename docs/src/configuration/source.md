@@ -345,7 +345,7 @@ specific provider.
 | `probe_filter`                             | String | -             | Filter expression to selectively probe only entries matching the condition. Uses the same Filter syntax.                                                                                                                                                                                                                     |
 | `default_container_extension`              | String | `mp4`         | Extension published when neither the provider nor the stream URL states one (default `mp4`). Applied at delivery, never stored; a configured value replaces the default but never overrides a provider value. Needed for Stalker VOD.                                                                                        |
 | `container_extension_sampling`             | Object | off           | Opt-in Stalker-only sampling of the portal's playback answer to learn VOD container extensions. See below.                                                                                                                                                                                                                   |
-| `pool_strategy`                            | String | `round_robin` | How a multi-account input picks the account for a new stream inside one priority group: `round_robin`, `least_connections` (lowest share of its connection limit in use; an unlimited account counts as idle), `earliest_expiry_first` (soonest `exp_date` first, accounts without one last). Priorities still decide first. |
+| `pool_strategy`                            | String | `round_robin` | Account choice inside one priority group: `round_robin`, `least_connections` (lowest share of its limit in use; unlimited counts as idle), `earliest_expiry_first` (soonest `exp_date` first, accounts without one last). Priorities decide first in each pass; a cooling account yields to a free lower-priority account.   |
 
 For M3U inputs, `flussonic_hls_catchup: bounded_archive` generates a `catchup-source` for live entries with
 `catchup="fs"`, no existing source, and a `/CHANNEL/mono.m3u8` URL. The generated URL uses
@@ -1174,13 +1174,14 @@ account.
 
 #### Account cooldown
 
-When a stream open on an account of a multi-account input is refused with HTTP 401, 403 or 429, the account takes
-no new streams for 15 seconds. Each further refusal on that account doubles the cooldown, up to 300 seconds; a
-successful stream open on the account ends the cooldown. Streams that already run on the account keep it.
+When a stream open on an account of a multi-account input is refused with HTTP 401, 403 or 429, the account goes
+into cooldown for 15 seconds. Each further refusal on that account doubles the cooldown, up to 300 seconds; a
+successful stream open on the account ends the cooldown. The cooldown is a preference, not a refusal: while it
+lasts, new streams go to another account that has capacity. Streams that already run on the account keep running.
 
-HLS segment and playlist fetches and server errors (for example 502) never start a cooldown. An input with only
-one usable account is never cooled down. When every account of an input is cooling down, a new stream still gets
-an account rather than a refusal.
+When no other account has capacity, an account in cooldown can still get the stream. HLS segment and playlist
+fetches and server errors (for example 502) never start a cooldown. An input with only one usable account is
+never cooled down.
 
 #### Automatic Xtream Expiration Refresh
 
@@ -1233,8 +1234,9 @@ files is **1**.
 Fields that contain `;`, `"` or start with `#` can be written in double quotes (RFC 4180, `""` for a literal quote),
 but only in a file that contains the line `#!quoted-fields` (right after the `#name;...` header). A file without
 that line is read as plain text, so quote characters in older files stay part of the value. Tuliprox adds the line
-whenever it rewrites a whole batch file,
-which converts an older file to the quoted format without changing any value. Stalker alias presets
+whenever it rewrites a whole batch file. A whole-file rewrite writes the expanded values back into the file, so an
+env placeholder such as `${env:NAME}` is replaced by its resolved value. Only the in-place account patch keeps the
+placeholders unchanged. Stalker alias presets
 (`auth_mode`, `mag_preset`, `endpoint_preference`) left empty are inherited from the input; a value, even the default
 one, overrides it.
 

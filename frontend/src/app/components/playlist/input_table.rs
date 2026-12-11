@@ -93,6 +93,9 @@ pub fn InputTable(props: &InputTableProps) -> Html {
                         } else {
                             let input_id = dto.id;
                             let is_collapsed = collapsed_set.contains(&input_id);
+                            let aliases_label_key =
+                                if is_collapsed { "LABEL.EXPAND_ALIASES" } else { "LABEL.COLLAPSE_ALIASES" };
+                            let aliases_label = translator.t(aliases_label_key).replace("{name}", dto.name.as_ref());
                             let toggle = toggle_collapse.clone();
                             let slots: Vec<_> = dto.account_slots().collect();
                             let enabled_slots = slots.iter().filter(|slot| slot.enabled).count();
@@ -101,6 +104,8 @@ pub fn InputTable(props: &InputTableProps) -> Html {
                                     <IconButton
                                         name="toggle_pool"
                                         icon={if is_collapsed { "ChevronRight" } else { "ChevronDown" }}
+                                        hint={aliases_label.clone()}
+                                        aria_label={Some(aliases_label)}
                                         aria_expanded={Some(!is_collapsed)}
                                         onclick={Callback::from(move |(_name, event): (String, MouseEvent)| {
                                             event.stop_propagation();
