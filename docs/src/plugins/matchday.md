@@ -366,14 +366,18 @@ defaults to empty, except `game_duration_mode` (defaults to `sport`) and
 built-in starters are `Default Team (Starter)`, `Soccer Team (Starter)`, `College Team (Starter)`,
 `Default Event (Starter)`, `College Event (Starter)`, `Soccer Club Event (Starter)`,
 `Combat Event (Starter)`, `International Event (Starter)`, `Tennis Event (Starter)` and
-`Racing Event (Starter)`. Copy a starter's fields from the plugin's packaged
-`data/templates/defaults.json` and change the formats you care about:
+`Racing Event (Starter)`. They are compiled into the plugin; copy a starter's fields from
+[`plugins/integrations/matchday/data/templates/defaults.json`](https://github.com/euzu/tuliprox/blob/develop/plugins/integrations/matchday/data/templates/defaults.json)
+in the tuliprox repository and change the formats you care about:
 
 ```yaml
 templates:
+  # Relative art paths are prefixed with this base; absolute URLs stay unchanged.
+  art_base_url: "https://art.example.com"
   items:
     - name: "My Event"
       template_type: event
+      event_channel_name: "{league}: {team1} {at_vs} {team2}"
       title_format: "{gracenote_category}"
       subtitle_template: "{team1} {at_vs} {team2}"
       program_art_url: "{league_id}/{away_team|pascal}/{home_team|pascal}/cover.png?style=6&logo=true&fallback=true"
