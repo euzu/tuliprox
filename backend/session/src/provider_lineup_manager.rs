@@ -3,7 +3,10 @@ use arc_swap::ArcSwap;
 use dashmap::DashMap;
 use log::{debug, log_enabled};
 use shared::{
-    model::{EventMessage, ProviderPoolEntry, ProviderPoolExhausted, ProviderPoolStrategy, ProviderPriorityFallback},
+    model::{
+        EventMessage, ProviderAccountIdentity, ProviderPoolEntry, ProviderPoolExhausted, ProviderPoolStrategy,
+        ProviderPriorityFallback,
+    },
     utils::{display_vec, sanitize_sensitive_info},
 };
 use std::{
@@ -221,15 +224,29 @@ impl SingleProviderLineup {
     }
 
     fn get_next(&self, grace_period_timeout_secs: u64) -> Option<Arc<ProviderConfig>> {
-        self.provider.get_next(false, grace_period_timeout_secs)
+        [true, false]
+            .into_iter()
+            .find_map(|honor_cooldown| self.provider.get_next(false, grace_period_timeout_secs, honor_cooldown))
     }
 
     fn acquire(&self, with_grace: bool, grace_period_timeout_secs: u64) -> ProviderAllocation {
-        self.provider.try_allocate(with_grace, grace_period_timeout_secs)
+        [true, false]
+            .into_iter()
+            .find_map(|honor_cooldown| {
+                let allocation = self.provider.try_allocate(with_grace, grace_period_timeout_secs, honor_cooldown);
+                (!matches!(allocation, ProviderAllocation::Exhausted)).then_some(allocation)
+            })
+            .unwrap_or(ProviderAllocation::Exhausted)
     }
 
     fn probe(&self, with_grace: bool, grace_period_timeout_secs: u64) -> ProviderAllocation {
-        self.provider.probe_capacity(with_grace, grace_period_timeout_secs)
+        [true, false]
+            .into_iter()
+            .find_map(|honor_cooldown| {
+                let allocation = self.provider.probe_capacity(with_grace, grace_period_timeout_secs, honor_cooldown);
+                (!matches!(allocation, ProviderAllocation::Exhausted)).then_some(allocation)
+            })
+            .unwrap_or(ProviderAllocation::Exhausted)
     }
 
     #[cfg(test)]
@@ -336,6 +353,7 @@ impl MultiProviderLineup {
         grace: bool,
         grace_period_timeout_secs: u64,
         strategy: ProviderPoolStrategy,
+        honor_cooldown: bool,
         excluded_providers: &std::collections::HashSet<Arc<str>>,
     ) -> ProviderAllocation {
         match priority_group {
@@ -343,7 +361,7 @@ impl MultiProviderLineup {
                 if excluded_providers.contains(&p.name) {
                     return ProviderAllocation::Exhausted;
                 }
-                let result = p.try_allocate(grace, grace_period_timeout_secs);
+                let result = p.try_allocate(grace, grace_period_timeout_secs, honor_cooldown);
                 if !matches!(result, ProviderAllocation::Exhausted) {
                     return result;
                 }
@@ -355,7 +373,7 @@ impl MultiProviderLineup {
                         if excluded_providers.contains(&p.name) {
                             continue;
                         }
-                        let result = p.try_allocate(true, grace_period_timeout_secs);
+                        let result = p.try_allocate(true, grace_period_timeout_secs, honor_cooldown);
                         if !matches!(result, ProviderAllocation::Exhausted) {
                             return result;
                         }
@@ -367,7 +385,11 @@ impl MultiProviderLineup {
                     let mut order: Vec<&ProviderConfigWrapper> = pg.iter().collect();
                     match strategy {
                         ProviderPoolStrategy::LeastConnections => {
-                            order.sort_by(|a, b| compare_connection_share(connection_share(a), connection_share(b)));
+                            // Snapshot every share once; the live counters change while the pool sorts.
+                            let mut shares: Vec<((usize, usize), &ProviderConfigWrapper)> =
+                                pg.iter().map(|p| (connection_share(p), p)).collect();
+                            shares.sort_by(|a, b| compare_connection_share(a.0, b.0));
+                            order = shares.into_iter().map(|(_, p)| p).collect();
                         }
                         ProviderPoolStrategy::EarliestExpiryFirst => {
                             order.sort_by_key(|p| p.exp_date().unwrap_or(i64::MAX));
@@ -378,7 +400,7 @@ impl MultiProviderLineup {
                         if excluded_providers.contains(&p.name) {
                             continue;
                         }
-                        let result = p.try_allocate(false, grace_period_timeout_secs);
+                        let result = p.try_allocate(false, grace_period_timeout_secs, honor_cooldown);
                         if !matches!(result, ProviderAllocation::Exhausted) {
                             return result;
                         }
@@ -392,7 +414,7 @@ impl MultiProviderLineup {
                 loop {
                     let p = &pg[idx];
                     if !excluded_providers.contains(&p.name) {
-                        let result = p.try_allocate(grace, grace_period_timeout_secs);
+                        let result = p.try_allocate(grace, grace_period_timeout_secs, honor_cooldown);
                         if !matches!(result, ProviderAllocation::Exhausted) {
                             index.store((idx + 1) % provider_count, Ordering::Release);
                             return result;
@@ -417,6 +439,7 @@ impl MultiProviderLineup {
         priority_group: &ProviderPriorityGroup,
         grace: bool,
         grace_period_timeout_secs: u64,
+        honor_cooldown: bool,
         excluded_providers: &std::collections::HashSet<Arc<str>>,
     ) -> ProviderAllocation {
         match priority_group {
@@ -424,7 +447,7 @@ impl MultiProviderLineup {
                 if excluded_providers.contains(&p.name) {
                     return ProviderAllocation::Exhausted;
                 }
-                let result = p.probe_capacity(grace, grace_period_timeout_secs);
+                let result = p.probe_capacity(grace, grace_period_timeout_secs, honor_cooldown);
                 if !matches!(result, ProviderAllocation::Exhausted) {
                     return result;
                 }
@@ -439,7 +462,7 @@ impl MultiProviderLineup {
                         if excluded_providers.contains(&p.name) {
                             continue;
                         }
-                        let result = p.probe_capacity(true, grace_period_timeout_secs);
+                        let result = p.probe_capacity(true, grace_period_timeout_secs, honor_cooldown);
                         if !matches!(result, ProviderAllocation::Exhausted) {
                             return result;
                         }
@@ -453,7 +476,7 @@ impl MultiProviderLineup {
                 loop {
                     let p = &pg[idx];
                     if !excluded_providers.contains(&p.name) {
-                        let result = p.probe_capacity(grace, grace_period_timeout_secs);
+                        let result = p.probe_capacity(grace, grace_period_timeout_secs, honor_cooldown);
                         if !matches!(result, ProviderAllocation::Exhausted) {
                             return result;
                         }
@@ -475,10 +498,11 @@ impl MultiProviderLineup {
         priority_group: &ProviderPriorityGroup,
         grace: bool,
         grace_period_timeout_secs: u64,
+        honor_cooldown: bool,
     ) -> Option<Arc<ProviderConfig>> {
         match priority_group {
             ProviderPriorityGroup::SingleProviderGroup(p) => {
-                return p.get_next(grace, grace_period_timeout_secs);
+                return p.get_next(grace, grace_period_timeout_secs, honor_cooldown);
             }
             ProviderPriorityGroup::MultiProviderGroup(index, pg) => {
                 let provider_count = pg.len();
@@ -487,7 +511,7 @@ impl MultiProviderLineup {
 
                 loop {
                     let p = &pg[idx];
-                    let result = p.get_next(grace, grace_period_timeout_secs);
+                    let result = p.get_next(grace, grace_period_timeout_secs, honor_cooldown);
                     if result.is_some() {
                         index.store((idx + 1) % provider_count, Ordering::Release);
                         return result;
@@ -540,18 +564,32 @@ impl MultiProviderLineup {
         None
     }
 
+    /// Scans the pool with cooldowns respected first; only when that finds nothing, scans it again
+    /// with cooldowns ignored. A cooldown steers new streams away from a refused account but must
+    /// never let the pool refuse a stream that capacity allows.
+    fn scan_with_cooldown_fallback<T>(
+        &self,
+        with_grace: bool,
+        mut select: impl FnMut(&ProviderPriorityGroup, bool, bool) -> Option<T>,
+    ) -> Option<T> {
+        [true, false].into_iter().find_map(|honor_cooldown| {
+            self.scan_priority_groups(with_grace, |group, grace| select(group, grace, honor_cooldown))
+        })
+    }
+
     fn acquire_excluding(
         &self,
         with_grace: bool,
         grace_period_timeout_secs: u64,
         excluded_providers: &std::collections::HashSet<Arc<str>>,
     ) -> ProviderAllocation {
-        self.scan_priority_groups(with_grace, |priority_group, grace| {
+        self.scan_with_cooldown_fallback(with_grace, |priority_group, grace, honor_cooldown| {
             let allocation = Self::acquire_next_provider_from_group(
                 priority_group,
                 grace,
                 grace_period_timeout_secs,
                 self.pool_strategy,
+                honor_cooldown,
                 excluded_providers,
             );
             (!matches!(allocation, ProviderAllocation::Exhausted)).then_some(allocation)
@@ -565,11 +603,12 @@ impl MultiProviderLineup {
         grace_period_timeout_secs: u64,
         excluded_providers: &std::collections::HashSet<Arc<str>>,
     ) -> ProviderAllocation {
-        self.scan_priority_groups(with_grace, |priority_group, grace| {
+        self.scan_with_cooldown_fallback(with_grace, |priority_group, grace, honor_cooldown| {
             let allocation = Self::probe_next_provider_from_group(
                 priority_group,
                 grace,
                 grace_period_timeout_secs,
+                honor_cooldown,
                 excluded_providers,
             );
             (!matches!(allocation, ProviderAllocation::Exhausted)).then_some(allocation)
@@ -579,8 +618,8 @@ impl MultiProviderLineup {
 
     // It is intended to use with redirects to cycle through providers.
     fn get_next(&self, grace_period_timeout_secs: u64) -> Option<Arc<ProviderConfig>> {
-        self.scan_priority_groups(true, |priority_group, grace| {
-            Self::get_next_provider_from_group(priority_group, grace, grace_period_timeout_secs)
+        self.scan_with_cooldown_fallback(true, |priority_group, grace, honor_cooldown| {
+            Self::get_next_provider_from_group(priority_group, grace, grace_period_timeout_secs, honor_cooldown)
         })
     }
 
@@ -619,17 +658,25 @@ impl MultiProviderLineup {
             .sum()
     }
 
-    /// Calls `action` for every account of this pool that has the given name.
-    fn for_each_account_named(&self, provider_name: &str, action: &impl Fn(&ProviderConfigWrapper)) {
+    /// Calls `action` for the account of this pool with the given name and identity.
+    fn for_each_account_named(
+        &self,
+        provider_name: &str,
+        identity: ProviderAccountIdentity,
+        action: &impl Fn(&ProviderConfigWrapper),
+    ) {
         for group in &self.providers {
             match group {
                 ProviderPriorityGroup::SingleProviderGroup(provider) => {
-                    if provider.name.as_ref() == provider_name {
+                    if provider.name.as_ref() == provider_name && provider.account_identity() == identity {
                         action(provider);
                     }
                 }
                 ProviderPriorityGroup::MultiProviderGroup(_, providers) => {
-                    for provider in providers.iter().filter(|p| p.name.as_ref() == provider_name) {
+                    for provider in providers
+                        .iter()
+                        .filter(|p| p.name.as_ref() == provider_name && p.account_identity() == identity)
+                    {
                         action(provider);
                     }
                 }
@@ -826,6 +873,8 @@ impl ProviderLineupManager {
             state.health_status = None;
             state.pending_health = None;
             state.probe_requested = false;
+            // A changed account starts without the previous account's cooldown.
+            state.clear_transient_failures();
         }
     }
 
@@ -1079,7 +1128,8 @@ impl ProviderLineupManager {
         let allocation = match Self::get_provider_config_by_name(provider_name, &snapshot.providers) {
             None => ProviderAllocation::Exhausted,
             Some((_lineup, config)) => {
-                config.try_allocate(with_grace, self.grace_period_timeout_secs.load(Ordering::Acquire))
+                // The caller picked this account; a cooldown only steers pool selection.
+                config.try_allocate(with_grace, self.grace_period_timeout_secs.load(Ordering::Acquire), false)
             }
         };
         Self::log_allocation(&allocation);
@@ -1144,7 +1194,7 @@ impl ProviderLineupManager {
         match Self::get_provider_config_by_name(provider_name, &snapshot.providers) {
             None => ProviderAllocation::Exhausted,
             Some((_lineup, config)) => {
-                config.probe_capacity(with_grace, self.grace_period_timeout_secs.load(Ordering::Acquire))
+                config.probe_capacity(with_grace, self.grace_period_timeout_secs.load(Ordering::Acquire), false)
             }
         }
     }
@@ -1278,39 +1328,47 @@ impl ProviderLineupManager {
             .map_or_else(Vec::new, |(lineup, _)| lineup.provider_names())
     }
 
-    /// A stream open on the named account was refused for a transient reason (HTTP 401/403/429/502 at open).
+    /// A stream open on the named account was refused for a transient reason (HTTP 401/403/429 at open).
     /// The account takes no new streams for a growing cooldown, so requests fail over to the rest of the pool.
     /// An input with a single usable account (a disabled or expired root beside one alias counts as one) has
     /// nobody to fail over to, so it is never put into cooldown:
     /// that would turn one refused request into a refusal of every request for the whole input.
-    pub fn report_provider_transient_failure(&self, provider_name: &str) {
+    pub fn report_provider_transient_failure(&self, provider_name: &str, identity: ProviderAccountIdentity) {
         let snapshot = self.snapshot.load_full();
         for lineup in &snapshot.providers {
             if let ProviderLineup::Multi(provider_lineup) = lineup {
                 if provider_lineup.usable_account_count() > 1 {
-                    provider_lineup
-                        .for_each_account_named(provider_name, &|account| account.report_transient_failure());
+                    provider_lineup.for_each_account_named(provider_name, identity, &|account| {
+                        account.report_transient_failure();
+                    });
                 }
             }
         }
     }
 
     /// A stream opened successfully on the named account; any cooldown on it ends.
-    pub fn report_provider_stream_success(&self, provider_name: &str) {
-        self.for_each_account_named(provider_name, |account| account.clear_transient_failures());
+    pub fn report_provider_stream_success(&self, provider_name: &str, identity: ProviderAccountIdentity) {
+        self.for_each_account_named(provider_name, identity, |account| account.clear_transient_failures());
     }
 
-    fn for_each_account_named(&self, provider_name: &str, action: impl Fn(&ProviderConfigWrapper)) {
+    fn for_each_account_named(
+        &self,
+        provider_name: &str,
+        identity: ProviderAccountIdentity,
+        action: impl Fn(&ProviderConfigWrapper),
+    ) {
         let snapshot = self.snapshot.load_full();
         for lineup in &snapshot.providers {
             match lineup {
                 ProviderLineup::Single(provider_lineup) => {
-                    if provider_lineup.provider.name.as_ref() == provider_name {
+                    if provider_lineup.provider.name.as_ref() == provider_name
+                        && provider_lineup.provider.account_identity() == identity
+                    {
                         action(&provider_lineup.provider);
                     }
                 }
                 ProviderLineup::Multi(provider_lineup) => {
-                    provider_lineup.for_each_account_named(provider_name, &action);
+                    provider_lineup.for_each_account_named(provider_name, identity, &action);
                 }
             }
         }
@@ -1508,6 +1566,15 @@ mod tests {
 
     fn dummy_callback(_: &Arc<str>, _: usize) {}
 
+    fn account_is_in_cooldown(lineup: &ProviderLineupManager, name: &Arc<str>) -> bool {
+        lineup.provider_connections.get(name).is_some_and(|connection| {
+            connection
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_in_cooldown(tokio::time::Instant::now())
+        })
+    }
+
     #[test]
     fn blocked_root_keeps_alias_capacity_available() {
         let mut input = create_config_input(1, &"root".intern(), 0, 0);
@@ -1679,12 +1746,16 @@ mod tests {
         let lineup = MultiProviderLineup::new(&input, &provider_connections, &change_callback);
 
         // The root is first in round-robin order; once it is cooling down, the alias takes the stream.
-        lineup.for_each_account_named("provider_root", &|account| account.report_transient_failure());
+        lineup.for_each_account_named("provider_root", input.account_identity(), &|account| {
+            account.report_transient_failure();
+        });
         match lineup.acquire(false, 5) {
             ProviderAllocation::Available(provider) => assert_eq!(provider.id, 2),
             _ => panic!("expected the alias while the root is cooling down"),
         }
-        lineup.for_each_account_named("provider_root", &|account| account.clear_transient_failures());
+        lineup.for_each_account_named("provider_root", input.account_identity(), &|account| {
+            account.clear_transient_failures();
+        });
     }
 
     #[test]
@@ -1702,10 +1773,16 @@ mod tests {
     fn alias_beside_a_disabled_root_is_never_put_into_cooldown() {
         let mut input = create_config_input(1, &"root".intern(), 0, 5);
         input.account_disabled = true;
-        input.aliases = Some(vec![create_config_input_alias(2, "http://alias", 0, 5)]);
+        let alias = create_config_input_alias(2, "http://alias", 0, 5);
+        let alias_identity = alias.account_identity();
+        input.aliases = Some(vec![alias]);
         let events = Arc::new(EventManager::new());
         let lineup = ProviderLineupManager::new(vec![Arc::new(input)], GracePeriodOptions::default(), &events);
-        lineup.report_provider_transient_failure("alias_2");
+        lineup.report_provider_transient_failure("alias_2", alias_identity);
+        assert!(
+            !account_is_in_cooldown(&lineup, &"alias_2".intern()),
+            "the only usable account must not be cooled down"
+        );
         let allocation = lineup.acquire_connection_with_grace_override(&"root".intern(), false);
         assert_eq!(allocation.get_provider_id(), Some(2), "the only usable account must keep serving");
     }
@@ -1713,11 +1790,78 @@ mod tests {
     #[test]
     fn single_account_input_is_never_put_into_cooldown() {
         let input = create_config_input(1, &"solo".intern(), 0, 5);
+        let identity = input.account_identity();
         let events = Arc::new(EventManager::new());
         let lineup = ProviderLineupManager::new(vec![Arc::new(input)], GracePeriodOptions::default(), &events);
-        lineup.report_provider_transient_failure("solo");
+        lineup.report_provider_transient_failure("solo", identity);
+        assert!(!account_is_in_cooldown(&lineup, &"solo".intern()), "no other account to fail over to, so no cooldown");
         let allocation = lineup.acquire_connection_with_grace_override(&"solo".intern(), false);
-        assert_eq!(allocation.get_provider_id(), Some(1), "no other account to fail over to, so no cooldown");
+        assert_eq!(allocation.get_provider_id(), Some(1));
+    }
+
+    #[test]
+    fn a_cooldown_on_every_account_still_serves_the_next_stream() {
+        let mut input = create_config_input(1, &"provider_root".intern(), 0, 5);
+        let alias = create_config_input_alias(2, "http://alias.example.com", 0, 5);
+        let alias_identity = alias.account_identity();
+        input.aliases = Some(vec![alias]);
+        let change_callback: ProviderConnectionChangeCallback = Arc::new(dummy_callback);
+        let provider_connections: DashMap<Arc<str>, Arc<std::sync::RwLock<ProviderConfigConnection>>> = DashMap::new();
+        let lineup = MultiProviderLineup::new(&input, &provider_connections, &change_callback);
+        lineup.for_each_account_named("provider_root", input.account_identity(), &|account| {
+            account.report_transient_failure();
+        });
+        lineup.for_each_account_named("alias_2", alias_identity, &|account| account.report_transient_failure());
+
+        // The retry ignores the cooldowns, which must never turn a free account into a refusal.
+        match lineup.acquire(false, 5) {
+            ProviderAllocation::Available(provider) => {
+                assert_eq!(provider.id, 1);
+                assert_eq!(provider.get_current_connections(), 1);
+            }
+            _ => panic!("the pool must still serve a stream while every account is cooling down"),
+        }
+    }
+
+    #[test]
+    fn a_cooling_alias_serves_after_the_root_was_disabled() {
+        let mut input = create_config_input(1, &"root".intern(), 0, 5);
+        let alias = create_config_input_alias(2, "http://alias", 0, 5);
+        let alias_identity = alias.account_identity();
+        input.aliases = Some(vec![alias]);
+        let events = Arc::new(EventManager::new());
+        let lineup = ProviderLineupManager::new(vec![Arc::new(input.clone())], GracePeriodOptions::default(), &events);
+        lineup.report_provider_transient_failure("alias_2", alias_identity);
+        assert!(account_is_in_cooldown(&lineup, &"alias_2".intern()));
+
+        input.account_disabled = true;
+        lineup.update_config(vec![Arc::new(input)], &GracePeriodOptions::default());
+
+        let allocation = lineup.acquire_connection_with_grace_override(&"root".intern(), false);
+        assert_eq!(allocation.get_provider_id(), Some(2), "the alias must serve while the root is disabled");
+    }
+
+    #[test]
+    fn a_report_with_a_stale_identity_does_not_change_the_cooldown() {
+        let mut input = create_config_input(1, &"root".intern(), 0, 5);
+        input.aliases = Some(vec![create_config_input_alias(2, "http://alias", 0, 5)]);
+        let identity = input.account_identity();
+        let stale = ProviderAccountIdentity::new("http://example.com", Some("stale-user"), None);
+        let events = Arc::new(EventManager::new());
+        let lineup = ProviderLineupManager::new(vec![Arc::new(input)], GracePeriodOptions::default(), &events);
+        let root = "root".intern();
+
+        lineup.report_provider_transient_failure("root", stale);
+        assert!(!account_is_in_cooldown(&lineup, &root), "a stale failure must not cool the account down");
+
+        lineup.report_provider_transient_failure("root", identity);
+        assert!(account_is_in_cooldown(&lineup, &root));
+
+        lineup.report_provider_stream_success("root", stale);
+        assert!(account_is_in_cooldown(&lineup, &root), "a stale success must not clear the cooldown");
+
+        lineup.report_provider_stream_success("root", identity);
+        assert!(!account_is_in_cooldown(&lineup, &root));
     }
 
     #[test]

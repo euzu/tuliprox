@@ -492,34 +492,44 @@ async fn provider_stream_request(
 /// checks the account only when its per-account, per-panel and cooldown throttles allow it,
 /// because frequent account queries can get the account banned.
 fn request_provider_account_probe(ctx: &ProviderStreamCtx, options: &ProviderStreamFactoryOptions) {
-    if let Some(name) = stream_account_name(ctx, options) {
-        ctx.active_provider.request_account_probe(&name);
+    let Some(channel) = options.stream_channel.as_ref() else {
+        return;
+    };
+    let sources = ctx.app_config.sources.load_full();
+    let Some(input) = sources.get_input_by_name(&channel.input_name) else {
+        return;
+    };
+    if !input.input_type.is_xtream() {
+        return;
+    }
+    if let Some(account) = failed_stream_account(input, options) {
+        ctx.active_provider.request_account_probe(&account.name);
     }
 }
 
-/// Name of the Xtream account this stream request was sent with, if it can be resolved.
-fn stream_account_name(ctx: &ProviderStreamCtx, options: &ProviderStreamFactoryOptions) -> Option<Arc<str>> {
+/// The account this stream request was sent with, if it can be resolved.
+fn stream_account(
+    ctx: &ProviderStreamCtx,
+    options: &ProviderStreamFactoryOptions,
+) -> Option<crate::model::ConfigInput> {
     let channel = options.stream_channel.as_ref()?;
     let sources = ctx.app_config.sources.load_full();
     let input = sources.get_input_by_name(&channel.input_name)?;
-    if !input.input_type.is_xtream() {
-        return None;
-    }
-    failed_stream_account(input, options).map(|account| account.name)
+    failed_stream_account(input, options)
 }
 
 /// A stream open on this account was refused for a transient reason. The account takes no new streams
 /// for a short, growing cooldown, so new requests fail over to the rest of its pool.
 fn report_transient_account_failure(ctx: &ProviderStreamCtx, options: &ProviderStreamFactoryOptions) {
-    if let Some(name) = stream_account_name(ctx, options) {
-        ctx.active_provider.report_provider_transient_failure(&name);
+    if let Some(account) = stream_account(ctx, options) {
+        ctx.active_provider.report_provider_transient_failure(&account.name, account.account_identity());
     }
 }
 
 /// Ends any cooldown on the account a stream just opened with.
 fn report_account_stream_success(ctx: &ProviderStreamCtx, options: &ProviderStreamFactoryOptions) {
-    if let Some(name) = stream_account_name(ctx, options) {
-        ctx.active_provider.report_provider_stream_success(&name);
+    if let Some(account) = stream_account(ctx, options) {
+        ctx.active_provider.report_provider_stream_success(&account.name, account.account_identity());
     }
 }
 
@@ -587,15 +597,9 @@ pub(super) async fn get_provider_stream(
                 if matches!(failure.status(), StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
                     request_provider_account_probe(ctx, stream_options);
                 }
-                if failure.upstream_status().is_some_and(|status| {
-                    matches!(
-                        status,
-                        StatusCode::UNAUTHORIZED
-                            | StatusCode::FORBIDDEN
-                            | StatusCode::TOO_MANY_REQUESTS
-                            | StatusCode::BAD_GATEWAY
-                    )
-                }) {
+                if !stream_options.flags.contains(ProviderStreamFactoryFlags::HlsResource)
+                    && failure.starts_account_cooldown()
+                {
                     report_transient_account_failure(ctx, stream_options);
                 }
                 if stream_options.flags.contains(ProviderStreamFactoryFlags::HlsResource)

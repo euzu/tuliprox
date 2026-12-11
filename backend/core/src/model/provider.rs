@@ -202,7 +202,7 @@ pub struct ProviderConfigConnection {
     pub pending_health: Option<ProviderAccountObservation>,
     /// Set after an authorization failure; the expiry worker checks the account within its own throttle.
     pub probe_requested: bool,
-    /// Consecutive stream-open failures that were not a status change (HTTP 401/403/429/502 at open).
+    /// Consecutive stream-open failures that were not a status change (HTTP 401/403/429 at open).
     pub transient_failures: u32,
     /// While set and in the future, the account takes no new streams. Cleared by a successful stream open.
     pub cooldown_until: Option<Instant>,
@@ -335,6 +335,8 @@ macro_rules! modify_connections {
 impl ProviderConfig {
     pub fn account_identity(&self) -> ProviderAccountIdentity { self.account_identity }
 
+    /// Whether this account cannot take or keep a stream: disabled, expired or health-blocked. A cooldown
+    /// is not part of this; it only steers new allocations, so a running session keeps its account.
     pub fn is_account_blocked(&self) -> bool { self.is_account_blocked_with_connection(&self.read_connection()) }
 
     /// Puts this account into a growing cooldown after a stream open was refused for a transient reason.
@@ -345,14 +347,24 @@ impl ProviderConfig {
 
     /// Ends any cooldown after a stream opened successfully on this account.
     pub fn clear_transient_failures(&self) {
-        let mut guard = self.write_connection();
-        guard.clear_transient_failures();
+        let already_clear = {
+            let connection = self.read_connection();
+            connection.transient_failures == 0 && connection.cooldown_until.is_none()
+        };
+        if !already_clear {
+            self.write_connection().clear_transient_failures();
+        }
+    }
+
+    /// Whether a new stream may not pick this account: blocked, or cooling down when the caller honors it.
+    fn rejects_new_stream(&self, connection: &ProviderConfigConnection, honor_cooldown: bool) -> bool {
+        self.is_account_blocked_with_connection(connection)
+            || (honor_cooldown && connection.is_in_cooldown(Instant::now()))
     }
 
     fn is_account_blocked_with_connection(&self, connection: &ProviderConfigConnection) -> bool {
         self.account_disabled
             || is_input_expired(self.exp_date)
-            || connection.is_in_cooldown(Instant::now())
             || connection
                 .health_status
                 .as_ref()
@@ -511,9 +523,14 @@ impl ProviderConfig {
     //     !self.is_exhausted()
     // }
 
-    fn try_allocate(&self, grace: bool, grace_period_timeout_secs: u64) -> ProviderConfigAllocation {
+    fn try_allocate(
+        &self,
+        grace: bool,
+        grace_period_timeout_secs: u64,
+        honor_cooldown: bool,
+    ) -> ProviderConfigAllocation {
         let mut guard = self.write_connection();
-        if self.is_account_blocked_with_connection(&guard) {
+        if self.rejects_new_stream(&guard, honor_cooldown) {
             return ProviderConfigAllocation::Exhausted;
         }
 
@@ -549,13 +566,14 @@ impl ProviderConfig {
 
     // is intended to use with redirects, to cycle through provider
     // do not increment and connection counter!
-    fn get_next(&self, grace: bool, grace_period_timeout_secs: u64) -> bool {
+    fn get_next(&self, grace: bool, grace_period_timeout_secs: u64, honor_cooldown: bool) -> bool {
         if self.max_connections == 0 {
             // The unlimited redirect path never touches the counter, so a read lock suffices.
-            return !self.is_account_blocked();
+            let guard = self.read_connection();
+            return !self.rejects_new_stream(&guard, honor_cooldown);
         }
         let mut guard = self.write_connection();
-        if self.is_account_blocked_with_connection(&guard) {
+        if self.rejects_new_stream(&guard, honor_cooldown) {
             return false;
         }
         let connections = guard.current_connections;
@@ -578,9 +596,14 @@ impl ProviderConfig {
         true
     }
 
-    pub fn probe_capacity(&self, grace: bool, grace_period_timeout_secs: u64) -> ProviderConfigAllocation {
+    pub fn probe_capacity(
+        &self,
+        grace: bool,
+        grace_period_timeout_secs: u64,
+        honor_cooldown: bool,
+    ) -> ProviderConfigAllocation {
         let guard = self.read_connection();
-        if self.is_account_blocked_with_connection(&guard) {
+        if self.rejects_new_stream(&guard, honor_cooldown) {
             return ProviderConfigAllocation::Exhausted;
         }
 
@@ -635,24 +658,39 @@ impl ProviderConfigWrapper {
 
     pub fn config(&self) -> Arc<ProviderConfig> { Arc::clone(&self.inner) }
 
-    pub fn try_allocate(&self, grace: bool, grace_period_timeout_secs: u64) -> ProviderAllocation {
-        match self.inner.try_allocate(grace, grace_period_timeout_secs) {
+    pub fn try_allocate(
+        &self,
+        grace: bool,
+        grace_period_timeout_secs: u64,
+        honor_cooldown: bool,
+    ) -> ProviderAllocation {
+        match self.inner.try_allocate(grace, grace_period_timeout_secs, honor_cooldown) {
             ProviderConfigAllocation::Available => ProviderAllocation::new_available(Arc::clone(&self.inner)),
             ProviderConfigAllocation::GracePeriod => ProviderAllocation::new_grace_period(Arc::clone(&self.inner)),
             ProviderConfigAllocation::Exhausted => ProviderAllocation::Exhausted,
         }
     }
 
-    pub fn probe_capacity(&self, grace: bool, grace_period_timeout_secs: u64) -> ProviderAllocation {
-        match self.inner.probe_capacity(grace, grace_period_timeout_secs) {
+    pub fn probe_capacity(
+        &self,
+        grace: bool,
+        grace_period_timeout_secs: u64,
+        honor_cooldown: bool,
+    ) -> ProviderAllocation {
+        match self.inner.probe_capacity(grace, grace_period_timeout_secs, honor_cooldown) {
             ProviderConfigAllocation::Available => ProviderAllocation::new_available(Arc::clone(&self.inner)),
             ProviderConfigAllocation::GracePeriod => ProviderAllocation::new_grace_period(Arc::clone(&self.inner)),
             ProviderConfigAllocation::Exhausted => ProviderAllocation::Exhausted,
         }
     }
 
-    pub fn get_next(&self, grace: bool, grace_period_timeout_secs: u64) -> Option<Arc<ProviderConfig>> {
-        if self.inner.get_next(grace, grace_period_timeout_secs) {
+    pub fn get_next(
+        &self,
+        grace: bool,
+        grace_period_timeout_secs: u64,
+        honor_cooldown: bool,
+    ) -> Option<Arc<ProviderConfig>> {
+        if self.inner.get_next(grace, grace_period_timeout_secs, honor_cooldown) {
             return Some(Arc::clone(&self.inner));
         }
         None
@@ -740,8 +778,8 @@ mod tests {
         assert!(provider.is_unlimited());
 
         // Drive connection count up so `release` executes its normal path.
-        assert!(matches!(provider.try_allocate(false, 0), ProviderConfigAllocation::Available));
-        assert!(matches!(provider.try_allocate(false, 0), ProviderConfigAllocation::Available));
+        assert!(matches!(provider.try_allocate(false, 0, true), ProviderConfigAllocation::Available));
+        assert!(matches!(provider.try_allocate(false, 0, true), ProviderConfigAllocation::Available));
         assert_eq!(provider.get_current_connections(), 2);
 
         {
@@ -759,20 +797,20 @@ mod tests {
     #[tokio::test]
     async fn concurrent_allocations_grant_only_one_grace_connection() {
         let provider = Arc::new(build_test_config(1));
-        assert!(matches!(provider.try_allocate(false, 10), ProviderConfigAllocation::Available));
+        assert!(matches!(provider.try_allocate(false, 10, true), ProviderConfigAllocation::Available));
 
         let barrier = Arc::new(std::sync::Barrier::new(3));
         let first_provider = Arc::clone(&provider);
         let first_barrier = Arc::clone(&barrier);
         let first = std::thread::spawn(move || {
             first_barrier.wait();
-            first_provider.try_allocate(true, 10)
+            first_provider.try_allocate(true, 10, true)
         });
         let second_provider = Arc::clone(&provider);
         let second_barrier = Arc::clone(&barrier);
         let second = std::thread::spawn(move || {
             second_barrier.wait();
-            second_provider.try_allocate(true, 10)
+            second_provider.try_allocate(true, 10, true)
         });
         barrier.wait();
         let allocations = [first.join().ok(), second.join().ok()];
@@ -802,15 +840,15 @@ mod tests {
             guard.grace_started_at = Some(Instant::now());
         }
 
-        assert!(matches!(provider.try_allocate(true, 10), ProviderConfigAllocation::Exhausted));
-        assert!(!provider.get_next(true, 10));
+        assert!(matches!(provider.try_allocate(true, 10, true), ProviderConfigAllocation::Exhausted));
+        assert!(!provider.get_next(true, 10, true));
         assert!(provider.read_connection().grace_started_at.is_some());
 
         tokio::time::advance(Duration::from_secs(11)).await;
 
-        assert!(provider.get_next(true, 10));
+        assert!(provider.get_next(true, 10, true));
         assert!(provider.read_connection().grace_started_at.is_none());
-        assert!(matches!(provider.try_allocate(true, 10), ProviderConfigAllocation::GracePeriod));
+        assert!(matches!(provider.try_allocate(true, 10, true), ProviderConfigAllocation::GracePeriod));
     }
     #[test]
     fn transient_failures_back_off_up_to_the_cap_and_clear() {
@@ -838,6 +876,33 @@ mod tests {
     }
 
     #[test]
+    fn cooldown_does_not_block_a_running_session_check() {
+        let provider = build_test_config(1);
+        provider.report_transient_failure();
+
+        assert!(provider.read_connection().is_in_cooldown(Instant::now()));
+        assert!(!provider.is_account_blocked(), "a running session keeps its account while it cools down");
+    }
+
+    #[test]
+    fn cooldown_only_skips_new_allocations_when_asked() {
+        let provider = build_test_config(1);
+        provider.report_transient_failure();
+
+        assert!(matches!(provider.probe_capacity(false, 0, true), ProviderConfigAllocation::Exhausted));
+        assert!(!provider.get_next(false, 0, true));
+        assert!(matches!(provider.try_allocate(false, 0, true), ProviderConfigAllocation::Exhausted));
+        assert_eq!(provider.get_current_connections(), 0);
+
+        assert!(matches!(provider.probe_capacity(false, 0, false), ProviderConfigAllocation::Available));
+        assert!(provider.get_next(false, 0, false));
+        assert!(matches!(provider.try_allocate(false, 0, false), ProviderConfigAllocation::Available));
+
+        provider.clear_transient_failures();
+        assert!(!provider.read_connection().is_in_cooldown(Instant::now()));
+    }
+
+    #[test]
     fn unlimited_account_is_unavailable_when_banned() {
         let provider = build_test_config(0);
         let identity = provider.account_identity;
@@ -847,8 +912,8 @@ mod tests {
             status: Some(shared::model::ProxyUserStatus::Banned),
             exp_date: None,
         });
-        assert!(matches!(provider.try_allocate(true, 10), ProviderConfigAllocation::Exhausted));
-        assert!(!provider.get_next(true, 10));
+        assert!(matches!(provider.try_allocate(true, 10, true), ProviderConfigAllocation::Exhausted));
+        assert!(!provider.get_next(true, 10, true));
         assert_eq!(provider.get_current_connections(), 0);
     }
 }
