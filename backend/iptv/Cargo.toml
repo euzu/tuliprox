@@ -31,6 +31,7 @@ tokio-util = { workspace = true, features = ["io", "io-util"] }
 url.workspace = true
 
 [dev-dependencies]
+arc-swap.workspace = true
 tuliprox-repository = { workspace = true, features = ["test-support"] }
 http.workspace = true
 tempfile.workspace = true
