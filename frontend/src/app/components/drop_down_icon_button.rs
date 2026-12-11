@@ -69,6 +69,8 @@ pub struct DropDownIconButtonProps {
     pub aria_describedby: Option<String>,
     #[prop_or_default]
     pub close_on_resize: bool,
+    #[prop_or_default]
+    pub disabled_ids: Option<Rc<HashSet<String>>>,
 }
 
 #[component]
@@ -146,7 +148,11 @@ pub fn DropDownIconButton(props: &DropDownIconButtonProps) -> Html {
         let onselect = props.on_select.clone();
         let set_is_open = popup_is_open.clone();
         let button_ref = button_ref.clone();
+        let disabled_ids = props.disabled_ids.clone();
         Callback::from(move |id: String| {
+            if disabled_ids.as_ref().is_some_and(|ids| ids.contains(&id)) {
+                return;
+            }
             let selected_options = if multi_select {
                 if selections.current().contains(&id) {
                     selections.remove(&id);
@@ -184,9 +190,13 @@ pub fn DropDownIconButton(props: &DropDownIconButtonProps) -> Html {
     let handle_submit = {
         let options = props.options.clone();
         let handle_option_click = handle_option_click.clone();
+        let disabled_ids = props.disabled_ids.clone();
         Callback::from(move |request: SearchRequest| {
             let matches_label = request.name_matcher();
-            if let Some(option) = options.iter().find(|option| matches_label(&html_text(&option.label))) {
+            if let Some(option) = options.iter().find(|option| {
+                !disabled_ids.as_ref().is_some_and(|ids| ids.contains(&option.id))
+                    && matches_label(&html_text(&option.label))
+            }) {
                 handle_option_click.emit(option.id.clone());
             }
         })
@@ -215,6 +225,7 @@ pub fn DropDownIconButton(props: &DropDownIconButtonProps) -> Html {
             width_anchor_ref={props.width_anchor_ref.clone()} on_close={handle_popup_close} header={header}>
             {
                 for visible.into_iter().map(|o| {
+                    let is_disabled = props.disabled_ids.as_ref().is_some_and(|ids| ids.contains(&o.id));
                     let checkbox_id = o.id.clone();
                     let checkbox_handler = handle_option_click.clone();
                     let option_click = prevent_default_and_stop::<(), _>({
@@ -222,7 +233,17 @@ pub fn DropDownIconButton(props: &DropDownIconButtonProps) -> Html {
                         move |_event| checkbox_handler.emit(id.clone())
                     });
                     html! {
-                        <button type="button" role="option" aria-selected={selections.current().contains(&o.id).to_string()} class={classes!("tp__dropdown-icon-button__option", "tp__menu-item", if selections.current().contains(&o.id) {"checked"} else {"unchecked"})} onclick={option_click}>
+                        <button type="button" role="option"
+                            disabled={is_disabled}
+                            aria-disabled={is_disabled.then_some("true")}
+                            aria-selected={selections.current().contains(&o.id).to_string()}
+                            class={classes!(
+                                "tp__dropdown-icon-button__option",
+                                "tp__menu-item",
+                                if selections.current().contains(&o.id) {"checked"} else {"unchecked"},
+                                is_disabled.then_some("disabled")
+                            )}
+                            onclick={(!is_disabled).then_some(option_click)}>
                             {
                                 html_if!(
                                     props.multi_select,

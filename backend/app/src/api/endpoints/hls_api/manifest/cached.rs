@@ -283,13 +283,15 @@ async fn prepare_live_window_response(
     };
     if queued {
         if let Some(fingerprint) = fingerprint {
-            let context =
-                super::super::build_hls_segment_fetch_context(app_state, session, None, fingerprint, None).await;
-            let worker = Arc::clone(app_state.hls.proxy.segment_worker_pool());
-            let hls_proxy = Arc::clone(&app_state.hls.proxy);
-            tokio::spawn(async move {
-                worker.wake_scheduler(context, hls_proxy.now_ms()).await;
-            });
+            if let Ok(context) =
+                super::super::try_build_hls_segment_fetch_context(app_state, session, None, fingerprint, None).await
+            {
+                let worker = Arc::clone(app_state.hls.proxy.segment_worker_pool());
+                let hls_proxy = Arc::clone(&app_state.hls.proxy);
+                tokio::spawn(async move {
+                    worker.wake_scheduler(context, hls_proxy.now_ms()).await;
+                });
+            }
         }
     }
     prepared

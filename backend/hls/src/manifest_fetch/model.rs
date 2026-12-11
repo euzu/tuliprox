@@ -15,7 +15,10 @@ use std::{
         Arc,
     },
 };
-use tuliprox_core::model::{AppConfig, ConfigProvider, HlsManifestRecoveryBurstConfig, InputSource, ProviderConfig};
+use tuliprox_core::model::{
+    AppConfig, ConfigProvider, HlsManifestRecoveryBurstConfig, InputRoute as InputSourceRoute, InputSource,
+    ProviderConfig, ProxyRoute, ProxySelection,
+};
 use url::Url;
 
 pub(super) const DEFAULT_HLS_TARGET_DURATION_SECS: u32 = 15;
@@ -120,6 +123,11 @@ pub struct LiveHlsOriginEntry {
     url_failover_provider: Option<Arc<ConfigProvider>>,
     runtime_provider_config: Option<Arc<ProviderConfig>>,
     profile_recovery_failover: bool,
+    proxy_selection: ProxySelection,
+    /// Route pinned by the snapshot the entry was captured from. Its configuration rebuilds a
+    /// client for a request that needs its own (an HTTPS attempt with DNS overrides), so a later
+    /// reload never routes an in-flight request.
+    proxy_route: Option<Arc<ProxyRoute>>,
 }
 
 impl LiveHlsOriginEntry {
@@ -142,8 +150,37 @@ impl LiveHlsOriginEntry {
             url_failover_provider,
             runtime_provider_config,
             profile_recovery_failover: false,
+            proxy_selection: ProxySelection::Default,
+            proxy_route: None,
         })
     }
+
+    /// Binds an outgoing proxy selection to this origin entry snapshot.
+    ///
+    /// A selection replaces a route pinned earlier: the entry carries the selection, never the
+    /// client set of a proxy definition it no longer names.
+    #[must_use]
+    pub fn with_proxy_selection(mut self, selection: ProxySelection) -> Self {
+        self.proxy_selection = selection;
+        self.proxy_route = None;
+        self
+    }
+
+    /// Binds a complete route to this origin entry snapshot. The selection follows the route.
+    #[must_use]
+    pub fn with_proxy_route(mut self, route: Arc<ProxyRoute>) -> Self {
+        self.proxy_selection = route.selection.clone();
+        self.proxy_route = Some(route);
+        self
+    }
+
+    /// Outgoing proxy selection captured for this origin entry.
+    #[must_use]
+    pub const fn proxy_selection(&self) -> &ProxySelection { &self.proxy_selection }
+
+    /// Complete route captured for this origin entry, when the caller had one.
+    #[must_use]
+    pub fn proxy_route(&self) -> Option<&Arc<ProxyRoute>> { self.proxy_route.as_ref() }
 
     /// Opt-in mirror recovery; ordinary concrete pinned recovery remains unchanged.
     pub fn with_profile_recovery_failover(mut self, enabled: bool) -> Self {
@@ -174,6 +211,10 @@ impl LiveHlsOriginEntry {
             password: user_info.map(|info| info.password),
             method: InputFetchMethod::GET,
             headers: HashMap::new(),
+            route: match self.proxy_route.as_ref() {
+                Some(route) => InputSourceRoute::Pinned(Arc::clone(route)),
+                None => InputSourceRoute::Selection(self.proxy_selection.clone()),
+            },
         }
     }
 }
@@ -190,6 +231,8 @@ impl fmt::Debug for LiveHlsOriginEntry {
                 &self.runtime_provider_config.as_ref().map(|provider| provider.name.as_ref()),
             )
             .field("profile_recovery_failover", &self.profile_recovery_failover)
+            .field("proxy_selection", &self.proxy_selection)
+            .field("proxy_route", &self.proxy_route.as_ref().map(|route| route.fingerprint.as_ref()))
             .finish()
     }
 }

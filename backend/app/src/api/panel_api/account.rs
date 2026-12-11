@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{
     api::model::AppState,
-    model::{ConfigInput, InputSource, PanelApiConfig},
+    model::{ConfigInput, InputSource, PanelApiConfig, ProxyRoute, ProxySnapshot},
     utils::debug_if_enabled,
 };
 use chrono_tz::Tz;
@@ -28,6 +28,7 @@ pub(super) struct UserApiAccountInfo {
 
 pub(super) fn build_user_api_account_info_input_source(
     input: &ConfigInput,
+    snapshot: Option<&ProxySnapshot>,
     username: &str,
     password: &str,
 ) -> Result<InputSource, TuliproxError> {
@@ -38,17 +39,18 @@ pub(super) fn build_user_api_account_info_input_source(
         ))
     })?;
 
-    Ok(InputSource::from(input).with_url(url.to_string()))
+    InputSource::for_request_url_in(input, url.to_string(), snapshot)
 }
 
 pub(super) async fn panel_client_new(
     app_state: &AppState,
     cfg: &PanelApiConfig,
+    route: &ProxyRoute,
 ) -> Result<(String, String, Option<String>), TuliproxError> {
     validate_client_new_params(&cfg.query_parameter.client_new)?;
     let params = resolve_query_params(&cfg.query_parameter.client_new, cfg.api_key.as_deref(), None)?;
     let url = build_panel_url(cfg.url.as_ref(), &params)?;
-    let json = panel_get_json(app_state, url).await?;
+    let json = panel_get_json(app_state, route, url).await?;
     let Some(obj) = first_json_object(&json) else {
         return Err(TuliproxError::ConfigPanelApi(
             "panel_api: client_new response is not a JSON object/array".to_string(),
@@ -75,6 +77,7 @@ pub(super) async fn panel_client_new(
 pub(super) async fn panel_client_renew(
     app_state: &AppState,
     cfg: &PanelApiConfig,
+    route: &ProxyRoute,
     username: &str,
     password: &str,
 ) -> Result<(), TuliproxError> {
@@ -82,7 +85,7 @@ pub(super) async fn panel_client_renew(
     let params =
         resolve_query_params(&cfg.query_parameter.client_renew, cfg.api_key.as_deref(), Some((username, password)))?;
     let url = build_panel_url(cfg.url.as_ref(), &params)?;
-    let json = panel_get_json(app_state, url).await?;
+    let json = panel_get_json(app_state, route, url).await?;
     let Some(obj) = first_json_object(&json) else {
         return Err(TuliproxError::ConfigPanelApi(
             "panel_api: client_renew response is not a JSON object/array".to_string(),
@@ -98,6 +101,7 @@ pub(super) async fn panel_client_renew(
 pub(super) async fn panel_client_info_raw(
     app_state: &AppState,
     cfg: &PanelApiConfig,
+    route: &ProxyRoute,
     username: &str,
     password: &str,
 ) -> Result<Option<String>, TuliproxError> {
@@ -105,7 +109,7 @@ pub(super) async fn panel_client_info_raw(
     let params =
         resolve_query_params(&cfg.query_parameter.client_info, cfg.api_key.as_deref(), Some((username, password)))?;
     let url = build_panel_url(cfg.url.as_ref(), &params)?;
-    let json = panel_get_json(app_state, url).await?;
+    let json = panel_get_json(app_state, route, url).await?;
     let Some(obj) = first_json_object(&json) else {
         return Err(TuliproxError::ConfigPanelApi(
             "panel_api: client_info response is not a JSON object/array".to_string(),
@@ -126,11 +130,12 @@ pub(super) async fn panel_client_info_raw(
 pub(super) async fn panel_client_info(
     app_state: &AppState,
     cfg: &PanelApiConfig,
+    route: &ProxyRoute,
     username: &str,
     password: &str,
     time_ctx: Option<&PanelApiTimeContext>,
 ) -> Result<Option<i64>, TuliproxError> {
-    let expire = panel_client_info_raw(app_state, cfg, username, password).await?;
+    let expire = panel_client_info_raw(app_state, cfg, route, username, password).await?;
     Ok(expire.as_deref().and_then(|value| normalize_panel_expire(value, time_ctx)))
 }
 
@@ -142,7 +147,12 @@ pub(super) async fn fetch_root_user_api_info(
         return Ok(None);
     };
 
-    let input_source = build_user_api_account_info_input_source(input, username.as_ref(), password.as_ref())?;
+    let input_source = build_user_api_account_info_input_source(
+        input,
+        Some(&app_state.http_clients.proxy_manager.snapshot()),
+        username.as_ref(),
+        password.as_ref(),
+    )?;
 
     let json = match user_api_get_json(app_state, &input_source).await {
         Ok(json) => json,
@@ -170,6 +180,7 @@ pub(super) async fn fetch_root_user_api_info(
 pub(super) async fn panel_account_info(
     app_state: &AppState,
     cfg: &PanelApiConfig,
+    route: &ProxyRoute,
     creds: Option<(&str, &str)>,
 ) -> Result<Option<String>, TuliproxError> {
     if cfg.query_parameter.account_info.is_empty() {
@@ -178,7 +189,7 @@ pub(super) async fn panel_account_info(
     validate_account_info_params(&cfg.query_parameter.account_info)?;
     let params = resolve_query_params(&cfg.query_parameter.account_info, cfg.api_key.as_deref(), creds)?;
     let url = build_panel_url(cfg.url.as_ref(), &params)?;
-    let json = panel_get_json(app_state, url).await?;
+    let json = panel_get_json(app_state, route, url).await?;
     let Some(obj) = first_json_object(&json) else {
         return Err(TuliproxError::ConfigPanelApi(
             "panel_api: account_info response is not a JSON object/array".to_string(),
@@ -197,6 +208,7 @@ pub(super) async fn panel_account_info(
 pub(super) async fn panel_client_adult_content(
     app_state: &AppState,
     cfg: &PanelApiConfig,
+    route: &ProxyRoute,
     creds: Option<(&str, &str)>,
 ) -> Result<(), TuliproxError> {
     if cfg.query_parameter.client_adult_content.is_empty() {
@@ -205,7 +217,7 @@ pub(super) async fn panel_client_adult_content(
     validate_client_adult_content_params(&cfg.query_parameter.client_adult_content)?;
     let params = resolve_query_params(&cfg.query_parameter.client_adult_content, cfg.api_key.as_deref(), creds)?;
     let url = build_panel_url(cfg.url.as_ref(), &params)?;
-    let json = panel_get_json(app_state, url).await?;
+    let json = panel_get_json(app_state, route, url).await?;
     let Some(obj) = first_json_object(&json) else {
         return Err(TuliproxError::ConfigPanelApi(
             "panel_api: client_adult_content response is not a JSON object/array".to_string(),

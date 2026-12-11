@@ -816,7 +816,7 @@ pub(crate) async fn stream_response_with_provider_handle(
                         .await;
                     error!("Failed to stream: {err}");
                     return StreamPlaybackOutcome::failure(
-                        StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+                        crate::api::api_utils::stream_open_failure_status(&err).into_response(),
                         FailureClass::Stream,
                     );
                 }

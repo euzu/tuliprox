@@ -749,6 +749,16 @@
       "RETRY_LOAD_RETRY_DELAY": "Wait time before retrying to load saved retry-state data after a read failure.\n\nThis helps when storage is temporarily busy or unavailable.\n\nExamples: `30s`, `1m`, `5m`.",
       "USER_PRIORITY": "Connection priority assigned to probe tasks. lowest priority = 127 (default), highest priority = -128. Do not set less than 1 because default user priority is 0."
     },
+    "NAMED_PROXY": {
+      "ALIASES": "Aliases routed through this proxy. Overrides input and provider assignments; each alias can belong to at most one proxy.",
+      "DIRECT": "Connect directly without any proxy (overrides the global proxy and environment proxy variables).",
+      "INPUTS": "Inputs routed through this proxy. Overrides provider assignments; each input can belong to at most one proxy.",
+      "NAME": "Unique name for this outgoing proxy (\"default\" is reserved).",
+      "PASSWORD": "Optional proxy authentication password (requires a username).",
+      "PROVIDERS": "Provider profiles routed through this proxy. Each provider can belong to at most one proxy.",
+      "URL": "Outgoing proxy URL (for example socks5h://127.0.0.1:1080 or http://proxy:3128).",
+      "USERNAME": "Optional proxy authentication username (requires a password)."
+    },
     "PROXY_CONFIG": {
       "PASSWORD": "Password or credential used for this account or service.",
       "URL": "Target URL for this setting.",
@@ -787,7 +797,7 @@
       "PLAYER_WATCH_PROGRESS": "Allows the player to store and resume the playback position of movies and episodes.\n\nInherit = take the value from the plan; without a plan, the built-in default applies.",
       "PLAYER_EVENT_STREAM": "Allows the personal event stream (WebSocket) that reports stream, failover and recording changes to the player.\n\nInherit = take the value from the plan; without a plan, the built-in default applies.",
       "PLAYER_PLUGIN_RPC": "Allows the player to call the plugin functions offered to players (for example sports events with their channels).\n\nInherit = take the value from the plan; without a plan, the built-in default applies.",
-      "PLAYER_VESPER_SYNC": "Allows the player to store and synchronize end-to-end encrypted VesperTV sync data across devices.\n\nInherit = take the value from the plan; without a plan, the built-in default applies.",
+      "PLAYER_SYNC": "Allows the player to store and synchronize end-to-end encrypted sync data across devices.\n\nInherit = take the value from the plan; without a plan, the built-in default applies.",
       "PLAYER_PRIVATE_RECORDINGS": "Allows the player to create private recordings and private recurring rules (default: enabled). With `false` and recording level `shared`, only shared recordings can be created; existing private recordings stay readable, cancellable and deletable.\n\nInherit = take the value from the plan; without a plan, the built-in default applies."
     },
     "USER_PLAN": {
@@ -810,7 +820,7 @@
       "WATCH_PROGRESS": "Allows the player to store and resume the playback position of movies and episodes.\n\nUsers of this plan without an own value inherit this setting.",
       "EVENT_STREAM": "Allows the personal event stream (WebSocket) that reports stream, failover and recording changes to the player.\n\nUsers of this plan without an own value inherit this setting.",
       "PLUGIN_RPC": "Allows the player to call plugin functions that are offered to players of this plan.\n\nUsers of this plan without an own value inherit this setting.",
-      "VESPER_SYNC": "Allows the player to store and synchronize end-to-end encrypted VesperTV sync data across devices.\n\nUsers of this plan without an own value inherit this setting.",
+      "SYNC": "Allows the player to store and synchronize end-to-end encrypted sync data across devices.\n\nUsers of this plan without an own value inherit this setting.",
       "PRIVATE_RECORDINGS": "Allows the player to create private recordings and private recurring rules (default: enabled). With `false` and recording level `shared`, only shared recordings can be created; existing private recordings stay readable, cancellable and deletable.\n\nUsers of this plan without an own value inherit this setting."
     },
     "RATE_LIMIT_CONFIG": {
@@ -1942,6 +1952,11 @@
     "SELECTION_POLICY": "Selection Policy",
     "PROVIDER_URLS": "Provider URLs",
     "PROXY": "Proxy",
+    "ADD_PROXY": "Add Proxy",
+    "DIRECT": "Direct",
+    "GLOBAL_PROXY": "Global Proxy",
+    "NAMED_PROXIES": "Named Proxies",
+    "PROVIDERS": "Providers",
     "PROXY_CONFIG": "Proxy",
     "PUSHOVER": "Pushover",
     "QOS_AGGREGATION": "QoS Aggregation",
@@ -1978,7 +1993,7 @@
     "WATCH_PROGRESS": "Watch progress",
     "EVENT_STREAM": "Event stream",
     "PLUGIN_RPC": "Plugin functions",
-    "VESPER_SYNC": "Vesper sync",
+    "SYNC": "Sync",
     "PRIVATE_RECORDINGS": "Private recordings",
     "PLAYER_RECORDING_QUOTA": "Recording quota",
     "INHERIT": "Inherit from plan",
@@ -2907,7 +2922,9 @@
       "API_PROXY_SERVER_TITLE": "No server endpoints",
       "API_PROXY_SERVER_HINT": "Add a server entry to define the host and ports your clients use to reach the playlists.",
       "API_PROXY_PLANS_TITLE": "No plans",
-      "API_PROXY_PLANS_HINT": "Add a plan to define reusable capability tiers (clusters, connection limits, content filters) for your users."
+      "API_PROXY_PLANS_HINT": "Add a plan to define reusable capability tiers (clusters, connection limits, content filters) for your users.",
+      "NAMED_PROXIES_TITLE": "No named proxies",
+      "NAMED_PROXIES_HINT": "Add a named proxy or direct route to assign outgoing connections per provider, input, or alias."
     },
     "PLAYLIST": {
       "WEBPLAYER_URL_COPY_TO_CLIPBOARD": "The copied WebPlayer url is valid for 30 seconds."
@@ -3169,7 +3186,13 @@
       "PLAYER_FEATURES_NUMBER_GREATER_THAN_ZERO": "Value must be greater than 0.",
       "NETWORK_ACCESS_COUNTRIES": "Enter one 2-letter ISO country code per entry, for example DE.",
       "NETWORK_ACCESS_NETWORKS": "Enter one CIDR per entry, for example 192.168.0.0/16 or 2001:db8::/32.",
-      "REQUIRED": "This field is required."
+      "REQUIRED": "This field is required.",
+      "PROXY_NAME_REQUIRED": "Proxy name is required.",
+      "PROXY_NAME_RESERVED": "Proxy name \"default\" is reserved.",
+      "PROXY_NAME_DUPLICATE": "Proxy \"{name}\" already exists.",
+      "PROXY_URL_REQUIRED": "Proxy URL is required unless Direct is enabled.",
+      "PROXY_CREDENTIALS_INCOMPLETE": "Both username and password must be provided together.",
+      "PROXY_OBJECT_ALREADY_ASSIGNED": "\"{object}\" is already assigned to proxy \"{proxy}\"."
     },
     "GEOIP": {
       "FAIL": "Failed to download Geo-IP db!",
@@ -3423,6 +3446,7 @@
     "TABLE_PLAYLIST_INPUTS": "Playlist inputs",
     "TABLE_PLAYLIST_TARGETS": "Playlist targets",
     "TABLE_CONFIG_API_SERVERS": "API servers",
+    "TABLE_CONFIG_PROXIES": "Proxies",
     "TABLE_CONFIG_USER_PLANS": "User plans",
     "TABLE_RBAC_USERS": "Web UI users",
     "TABLE_RBAC_GROUPS": "Groups",

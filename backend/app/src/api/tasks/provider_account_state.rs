@@ -494,7 +494,7 @@ alias;user2;pass2;http://provider;1;\n";
     async fn login_response_keeps_identity_from_before_the_request() -> Result<(), Box<dyn std::error::Error>> {
         let (_dir, app, _path) = fixture(false).await?;
         let input = app.app_config.sources.load().inputs[0].clone();
-        let source = crate::model::InputSource::from(input.as_ref());
+        let source = crate::model::InputSource::for_input(input.as_ref(), None)?;
         let (name, identity) =
             crate::iptv::xtream::login_account_identity(&app.app_config, &source, "user").ok_or("no account")?;
         // The provider URL changes while the login request is in flight.

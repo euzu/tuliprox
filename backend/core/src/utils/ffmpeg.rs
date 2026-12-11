@@ -1,4 +1,4 @@
-use crate::model::ProxyConfig;
+use crate::model::{ProxyConfig, ResolvedProxy};
 use log::{debug, warn};
 use reqwest::{
     header::{CONTENT_RANGE, RANGE, USER_AGENT},
@@ -25,6 +25,7 @@ use url::Url;
 
 const FFMPEG_TIMEOUT: Duration = Duration::from_mins(1);
 const FFPROBE_SEEKABLE_MAX_WINDOW_BYTES: u64 = 32 * 1024 * 1024;
+const FFPROBE_MAX_REDIRECTS: usize = 10;
 const FFPROBE_TEMP_STALE_MAX_AGE: Duration = Duration::from_hours(24);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -118,7 +119,7 @@ impl FfmpegExecutor {
         tokio::fs::read(&output_path).await.map_err(|e| format!("Failed to read thumbnail: {e}"))
     }
 
-    pub async fn probe_url(&self, params: &ProbeParams<'_>, proxy_cfg: Option<&ProxyConfig>) -> ProbeUrlOutcome {
+    pub async fn probe_url(&self, params: &ProbeParams<'_>, proxy: ResolvedProxy<'_>) -> ProbeUrlOutcome {
         let ProbeParams { url, user_agent, analyze_duration, probe_size, timeout_secs } = *params;
         // Determine timeout: Ensure it's at least as long as the analyze duration + buffer,
         // but respect the user setting if it's longer.
@@ -143,7 +144,10 @@ impl FfmpegExecutor {
             .arg("-probesize")
             .arg(probe_size.to_string());
 
-        apply_proxy_to_ffprobe(&mut command, proxy_cfg);
+        if apply_proxy_to_ffprobe(&mut command, proxy).is_err() {
+            warn!("Invalid ffprobe proxy configuration for {}", sanitize_sensitive_info(url));
+            return ProbeUrlOutcome::Failed(ProbeFailureKind::Other);
+        }
 
         if let Some(ua) = user_agent {
             command.arg("-user_agent").arg(ua);
@@ -214,7 +218,7 @@ impl FfmpegExecutor {
     pub async fn probe_url_with_cancel(
         &self,
         params: &ProbeParams<'_>,
-        proxy_cfg: Option<&ProxyConfig>,
+        proxy: ResolvedProxy<'_>,
         cancel_token: Option<&tokio_util::sync::CancellationToken>,
     ) -> ProbeUrlOutcome {
         if let Some(token) = cancel_token {
@@ -224,10 +228,10 @@ impl FfmpegExecutor {
                     warn!("Probe preempted for {}", shared::utils::sanitize_sensitive_info(params.url));
                     ProbeUrlOutcome::Failed(ProbeFailureKind::Cancelled)
                 }
-                result = self.probe_url(params, proxy_cfg) => result,
+                result = self.probe_url(params, proxy) => result,
             }
         } else {
-            self.probe_url(params, proxy_cfg).await
+            self.probe_url(params, proxy).await
         }
     }
 
@@ -632,6 +636,43 @@ async fn stage_seekable_probe_file(
     Ok(stage)
 }
 
+/// Sends the probe request and follows redirects with `client`, so every hop keeps the route of
+/// the client. A client that does not follow redirects itself (manual redirect mode) still reaches
+/// the final resource.
+async fn send_probe_request(
+    client: &Client,
+    url: &str,
+    user_agent: Option<&str>,
+    range: Option<(u64, u64)>,
+) -> Result<reqwest::Response, reqwest::Error> {
+    let mut current = url.to_string();
+    let mut redirects = 0;
+    loop {
+        let mut request = client.get(&current);
+        if let Some(ua) = user_agent {
+            request = request.header(USER_AGENT, ua);
+        }
+        if let Some((start, end)) = range {
+            request = request.header(RANGE, format!("bytes={start}-{end}"));
+        }
+        let response = request.send().await?;
+        if !response.status().is_redirection() || redirects >= FFPROBE_MAX_REDIRECTS {
+            return Ok(response);
+        }
+        let next = response
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|location| response.url().join(location).ok())
+            .filter(|next| matches!(next.scheme(), "http" | "https"));
+        let Some(next) = next else {
+            return Ok(response);
+        };
+        current = next.into();
+        redirects += 1;
+    }
+}
+
 struct RemoteSpanRequest<'a> {
     client: &'a Client,
     url: &'a str,
@@ -646,15 +687,7 @@ struct RemoteSpanRequest<'a> {
 async fn fetch_remote_span_to_file(req: &RemoteSpanRequest<'_>) -> Result<SpanWriteResult, ProbeFailureKind> {
     let RemoteSpanRequest { client, url, user_agent, range, path, offset, max_bytes, allow_full_body_write_on_200 } =
         *req;
-    let mut request = client.get(url);
-    if let Some(ua) = user_agent {
-        request = request.header(USER_AGENT, ua);
-    }
-    if let Some((start, end)) = range {
-        request = request.header(RANGE, format!("bytes={start}-{end}"));
-    }
-
-    let mut response = match request.send().await {
+    let mut response = match send_probe_request(client, url, user_agent, range).await {
         Ok(response) => response,
         Err(err) => {
             warn!("ffprobe fetch failed for {}: {}", sanitize_sensitive_info(url), err);
@@ -756,15 +789,8 @@ async fn stream_probe_bytes_to_stdin<W>(
 where
     W: tokio::io::AsyncWrite + Unpin,
 {
-    let mut request = client.get(url);
-    if let Some(ua) = user_agent {
-        request = request.header(USER_AGENT, ua);
-    }
-    if probe_size_header > 0 {
-        request = request.header(RANGE, format!("bytes=0-{}", probe_size_header.saturating_sub(1)));
-    }
-
-    let mut response = match request.send().await {
+    let range = (probe_size_header > 0).then(|| (0, probe_size_header.saturating_sub(1)));
+    let mut response = match send_probe_request(client, url, user_agent, range).await {
         Ok(response) => response,
         Err(err) => {
             warn!("ffprobe fetch failed for {}: {}", sanitize_sensitive_info(url), err);
@@ -921,31 +947,40 @@ async fn run_ffprobe_with_stdin(mut child: tokio::process::Child, probe_bytes: &
     }
 }
 
-fn build_ffprobe_proxy_url(proxy_cfg: &ProxyConfig) -> Option<String> {
-    let mut proxy_url = Url::parse(proxy_cfg.url.as_str()).ok()?;
+fn build_ffprobe_proxy_url(proxy_cfg: &ProxyConfig) -> Result<String, ()> {
+    let mut proxy_url = Url::parse(proxy_cfg.url.as_str()).map_err(|_| ())?;
     if let Some(username) = proxy_cfg.username.as_deref() {
-        let _ = proxy_url.set_username(username);
+        proxy_url.set_username(username)?;
         if let Some(password) = proxy_cfg.password.as_deref() {
-            let _ = proxy_url.set_password(Some(password));
+            proxy_url.set_password(Some(password))?;
         }
     }
-    Some(proxy_url.to_string())
+    Ok(proxy_url.to_string())
 }
 
-fn apply_proxy_to_ffprobe(command: &mut Command, proxy_cfg: Option<&ProxyConfig>) {
-    let Some(proxy_cfg) = proxy_cfg else {
-        return;
-    };
+const PROXY_ENV_VARS: [&str; 6] = ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"];
 
-    let Some(proxy_url) = build_ffprobe_proxy_url(proxy_cfg) else {
-        warn!("Ignoring invalid ffprobe proxy URL: {}", sanitize_sensitive_info(proxy_cfg.url.as_str()));
-        return;
-    };
+// An unusable proxy config fails closed instead of falling back to ambient proxy env vars.
+fn apply_proxy_to_ffprobe(command: &mut Command, proxy: ResolvedProxy<'_>) -> Result<(), ()> {
+    match proxy {
+        ResolvedProxy::Default => Ok(()),
+        ResolvedProxy::Direct => {
+            // Direct must not fail open to ambient proxy env vars.
+            for key in PROXY_ENV_VARS {
+                command.env_remove(key);
+            }
+            Ok(())
+        }
+        ResolvedProxy::Proxy(proxy_cfg) => {
+            let proxy_url = build_ffprobe_proxy_url(proxy_cfg)?;
 
-    // ffprobe is an external process and does not consume the app's reqwest proxy config.
-    // Export proxy env vars explicitly so all probe requests honor the configured upstream proxy.
-    for key in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"] {
-        command.env(key, proxy_url.as_str());
+            // ffprobe is an external process and does not consume the app's reqwest proxy config.
+            // Export proxy env vars explicitly so all probe requests honor the configured upstream proxy.
+            for key in PROXY_ENV_VARS {
+                command.env(key, proxy_url.as_str());
+            }
+            Ok(())
+        }
     }
 }
 
@@ -1099,10 +1134,11 @@ mod tests {
     use super::{
         build_ffprobe_proxy_url, build_thumbnail_args, build_thumbnail_scale_filter, ensure_probe_file_length,
         extract_probe_stream_stats, fetch_probe_bytes, format_ffmpeg_timeout_error, parse_content_range_total_length,
-        run_ffprobe_with_stdin, seekable_probe_window_bytes, stage_seekable_probe_file, write_probe_bytes_to_stdin,
-        ProbeFailureKind, ProbeStreamStats, ProbeUrlOutcome, FFMPEG_TIMEOUT,
+        run_ffprobe_with_stdin, seekable_probe_window_bytes, stage_seekable_probe_file, stream_probe_bytes_to_stdin,
+        write_probe_bytes_to_stdin, FfmpegExecutor, ProbeFailureKind, ProbeParams, ProbeStreamStats, ProbeUrlOutcome,
+        FFMPEG_TIMEOUT,
     };
-    use crate::model::ProxyConfig;
+    use crate::model::{ProxyConfig, ResolvedProxy};
     use serde_json::json;
     use shared::defaults::{default_thumbnail_height, default_thumbnail_width};
     use std::{
@@ -1160,6 +1196,40 @@ mod tests {
         });
 
         Ok((format!("http://127.0.0.1:{}/probe.ts", addr.port()), request_capture, accepted, handle))
+    }
+
+    /// Answers `/start` with a redirect to `/final` and `/final` with `body`.
+    async fn start_redirecting_http_server(
+        body: &'static [u8],
+    ) -> std::io::Result<(String, tokio::task::JoinHandle<()>)> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    continue;
+                };
+                tokio::spawn(async move {
+                    let mut buf = vec![0_u8; 4096];
+                    let Ok(read) = socket.read(&mut buf).await else {
+                        return;
+                    };
+                    let request = String::from_utf8_lossy(&buf[..read]).into_owned();
+                    let response = if request.starts_with("GET /start") {
+                        "HTTP/1.1 302 Found\r\nLocation: /final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_string()
+                    } else {
+                        format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len())
+                    };
+                    let _ = socket.write_all(response.as_bytes()).await;
+                    if !request.starts_with("GET /start") {
+                        let _ = socket.write_all(body).await;
+                    }
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+        Ok((format!("http://127.0.0.1:{}/start", addr.port()), handle))
     }
 
     async fn start_range_test_http_server(
@@ -1279,6 +1349,38 @@ mod tests {
             ProxyConfig { url: "socks5://bob:pass@proxy.local:1080".to_string(), username: None, password: None };
         let resolved = build_ffprobe_proxy_url(&proxy_cfg).expect("proxy url should parse");
         assert!(resolved.contains("bob:pass@proxy.local:1080"));
+    }
+
+    #[test]
+    fn build_ffprobe_proxy_url_rejects_unusable_credentials() {
+        let proxy_cfg = ProxyConfig {
+            url: "socks5:opaque".to_string(),
+            username: Some("alice".to_string()),
+            password: Some("secret".to_string()),
+        };
+        assert_eq!(build_ffprobe_proxy_url(&proxy_cfg), Err(()));
+    }
+
+    #[tokio::test]
+    async fn probe_url_with_invalid_proxy_does_not_spawn_ffprobe() {
+        let (url, _capture, accepted, server) =
+            start_test_http_server("HTTP/1.1 200 OK", b"garbage-data").await.expect("test server");
+        let proxy_cfg = ProxyConfig { url: "socks5://alice:secret@:1080".to_string(), username: None, password: None };
+        let outcome = FfmpegExecutor::new()
+            .probe_url(
+                &ProbeParams {
+                    url: &url,
+                    user_agent: None,
+                    analyze_duration: 1_000_000,
+                    probe_size: 1024,
+                    timeout_secs: 5,
+                },
+                ResolvedProxy::Proxy(&proxy_cfg),
+            )
+            .await;
+        assert!(matches!(outcome, ProbeUrlOutcome::Failed(ProbeFailureKind::Other)));
+        assert_eq!(accepted.load(Ordering::SeqCst), 0, "unusable proxy config must not spawn ffprobe");
+        server.abort();
     }
 
     #[test]
@@ -1471,6 +1573,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn probe_fetchers_follow_redirects_with_a_client_that_does_not() {
+        let (url, handle) = match start_redirecting_http_server(b"abcdefghij").await {
+            Ok(server) => server,
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => return,
+            Err(err) => panic!("failed to start test http server: {err}"),
+        };
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("http client should build");
+
+        let mut piped = Vec::new();
+        stream_probe_bytes_to_stdin(&mut piped, &client, &url, None, 0, 1024)
+            .await
+            .expect("stream probe should follow");
+        assert_eq!(piped, b"abcdefghij");
+
+        let tempdir = tempfile::tempdir().expect("tempdir should succeed");
+        let temp_path = tempdir.path().join("probe.bin");
+        let stage = stage_seekable_probe_file(&client, &url, None, 5, &temp_path).await.expect("staging should follow");
+        assert_eq!(stage.head_bytes, 5);
+        assert_eq!(tokio::fs::read(&temp_path).await.expect("probe file")[..5], *b"abcde");
+
+        handle.abort();
+    }
+
+    #[tokio::test]
     async fn stage_seekable_probe_file_writes_head_and_tail_segments() {
         let body = Arc::new(b"abcdefghijklmnopqrstuvwxyz".to_vec());
         let (url, accepted, handle) =
@@ -1556,5 +1686,32 @@ mod tests {
         let result = write_probe_bytes_to_stdin(&mut writer, b"abcdef", "https://example.com/live.ts").await;
 
         assert!(matches!(result, Err(ProbeFailureKind::Other)));
+    }
+
+    #[test]
+    fn direct_proxy_removes_env_proxy_vars_from_ffprobe() {
+        let config = crate::model::Config {
+            proxy: Some(ProxyConfig {
+                url: "http://global-proxy.local:8080".to_string(),
+                username: None,
+                password: None,
+            }),
+            ..crate::model::Config::default()
+        };
+        let resolved = config.resolve_proxy(&crate::model::ProxySelection::Direct).expect("direct proxy");
+        let mut command = Command::new("ffprobe");
+        super::apply_proxy_to_ffprobe(&mut command, resolved).expect("direct proxy applies");
+
+        let envs: Vec<(String, Option<String>)> = command
+            .as_std()
+            .get_envs()
+            .map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(|val| val.to_string_lossy().into_owned())))
+            .collect();
+        for key in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"] {
+            assert!(
+                envs.iter().any(|(k, v)| k == key && v.is_none()),
+                "Direct must explicitly env_remove {key}, got envs={envs:?}"
+            );
+        }
     }
 }

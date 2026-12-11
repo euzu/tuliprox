@@ -8,7 +8,7 @@ use crate::{
             log_ws_api::log_ws_api_register,
             m3u_api::m3u_api_register,
             mcp_api::mcp_api_register_if_enabled,
-            me_vesper_sync_api::exec_vesper_sync_sweep,
+            me_sync_api::exec_sync_sweep,
             plugins_ui_api::plugins_ui_frames_register,
             provider_resolve_api::provider_resolve_api_register,
             v1_api::v1_api_register,
@@ -20,10 +20,8 @@ use crate::{
         hdhomerun_proprietary::spawn_proprietary_tasks,
         http_layers::create_cors_layer,
         model::{
-            create_cache, create_http_client, create_http_client_no_redirect, create_public_http_client_no_redirect,
-            create_resource_http_client_no_redirect, create_resource_public_http_client_no_redirect, exec_provider_dns,
-            exec_qos_aggregation_with_listener, load_playlists_into_memory_cache,
-            recording_rule_scheduler::spawn_recording_rule_scheduler,
+            build_http_clients, create_cache, exec_provider_dns, exec_qos_aggregation_with_listener,
+            load_playlists_into_memory_cache, recording_rule_scheduler::spawn_recording_rule_scheduler,
             recording_supervisor::start_recording_supervisors, ActiveProviderManager, ActiveUserManager,
             AppQosAggregationListener, AppState, AuthState, CancelTokens, ConnectionManager, EventManager,
             EventMessage, HdHomerunAppState, HlsState, MetadataUpdateManager, PlaylistStorageState,
@@ -292,13 +290,7 @@ pub(crate) async fn load_maintenance(app_config: &AppConfig) -> Arc<MaintenanceR
 }
 
 fn init_http_clients(app_config: &AppConfig) -> Result<Arc<HttpClients>, TuliproxError> {
-    Ok(Arc::new(HttpClients::new(
-        create_http_client(app_config)?,
-        create_http_client_no_redirect(app_config)?,
-        create_public_http_client_no_redirect(app_config)?,
-        create_resource_http_client_no_redirect(app_config)?,
-        create_resource_public_http_client_no_redirect(app_config)?,
-    )))
+    Ok(Arc::new(build_http_clients(app_config)?))
 }
 
 /// Populate initial `QoS` snapshots from repository into the health index.
@@ -896,7 +888,7 @@ pub async fn start_server(app_config: Arc<AppConfig>, targets: Arc<ProcessTarget
 
     let server_cancel_token = CancellationToken::new();
     exec_xtream_expiry_sync(&app_state, &server_cancel_token);
-    exec_vesper_sync_sweep(&app_state.app_config, &server_cancel_token);
+    exec_sync_sweep(&app_state.app_config, &server_cancel_token);
     let server_cancel_token_signal = server_cancel_token.clone();
     let app_state_signal = Arc::clone(&app_state);
     tokio::spawn(async move {
@@ -1407,7 +1399,7 @@ mod tests {
                     ),
                 ),
                 app_config: app_cfg,
-                http_clients: Arc::default(),
+                http_clients: Arc::new(crate::model::HttpClients::unconfigured().expect("unconfigured http clients")),
                 cache: Arc::new(ArcSwapOption::default()),
                 shared_stream_manager,
                 hls: crate::api::model::HlsState::new(Arc::new(HlsProxyManager::new())),

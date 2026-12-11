@@ -175,7 +175,13 @@ fn resolve_input(app_state: &AppState, input_name: &str) -> Result<Arc<ConfigInp
 }
 
 fn catalog_client(app_state: &AppState, input: &ConfigInput) -> Result<AnyMediaServerCatalogClient, ApiError> {
-    let http = MediaServerHttpClient::new(app_state.http_clients.default.load().as_ref().clone());
+    let route = app_state.route_for_account(input, None).map_err(|err| ApiError::Fields {
+        status: StatusCode::BAD_REQUEST,
+        error: "media_server_config".to_string(),
+        detail: Some(err.to_string()),
+        provider: None,
+    })?;
+    let http = MediaServerHttpClient::new(route.clients.default.clone());
     input.media_server_catalog_client(http).map_err(|err| ApiError::config(&err))
 }
 

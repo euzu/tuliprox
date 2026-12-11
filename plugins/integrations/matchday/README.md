@@ -293,7 +293,7 @@ channel references of the caller's playlist (see `docs/src/plugins/matchday.md`,
 
 ## UI
 
-The menu page and the source-editor tile live in `ui/` and follow the host
+The menu page lives in `ui/` and follows the host
 locale. `ui/locales` holds `ar`, `de`, `en`, `es`, `fr`, `ru` and `tr`; every
 key of `en.json` exists in all of them. The settings form uses the same files:
 each `title` and `description` in `config-schema.json` is a locale key.

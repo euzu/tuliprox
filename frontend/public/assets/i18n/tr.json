@@ -742,6 +742,16 @@
       "RETRY_LOAD_RETRY_DELAY": "Wait time before retrying to load saved retry-state data after a read failure.\n\nThis helps when storage is temporarily busy or unavailable.\n\nExamples: `30s`, `1m`, `5m`.",
       "USER_PRIORITY": "Connection priority assigned to probe tasks. lowest priority = 127 (default), highest priority = -128. Do not set less than 1 because default user priority is 0."
     },
+    "NAMED_PROXY": {
+      "ALIASES": "Bu proxy üzerinden yönlendirilen takma adlar. Giriş ve sağlayıcı atamalarını geçersiz kılar; her takma ad en fazla bir proxy'ye ait olabilir.",
+      "DIRECT": "Herhangi bir proxy olmadan doğrudan bağlan (genel proxy ve proxy ortam değişkenlerini geçersiz kılar).",
+      "INPUTS": "Bu proxy üzerinden yönlendirilen girişler. Sağlayıcı atamalarını geçersiz kılar; her giriş en fazla bir proxy'ye ait olabilir.",
+      "NAME": "Bu giden proxy için benzersiz ad (\"default\" ayrılmıştır).",
+      "PASSWORD": "İsteğe bağlı proxy kimlik doğrulama parolası (kullanıcı adı gerektirir).",
+      "PROVIDERS": "Bu proxy üzerinden yönlendirilen sağlayıcı profilleri. Her sağlayıcı en fazla bir proxy'ye ait olabilir.",
+      "URL": "Giden proxy URL'si (örneğin socks5h://127.0.0.1:1080 veya http://proxy:3128).",
+      "USERNAME": "İsteğe bağlı proxy kimlik doğrulama kullanıcı adı (parola gerektirir)."
+    },
     "PROXY_CONFIG": {
       "PASSWORD": "Password or credential used for this account or service.",
       "URL": "Target URL for this setting.",
@@ -780,7 +790,7 @@
       "PLAYER_WATCH_PROGRESS": "Oynatıcının film ve bölümlerin oynatma konumunu kaydetmesine ve oradan devam etmesine izin verir.\n\nDevral = değeri plandan al; plan yoksa yerleşik varsayılan geçerlidir.",
       "PLAYER_EVENT_STREAM": "Oynatıcıya yayın, failover ve kayıt değişikliklerini bildiren kişisel olay akışına (WebSocket) izin verir.\n\nDevral = değeri plandan al; plan yoksa yerleşik varsayılan geçerlidir.",
       "PLAYER_PLUGIN_RPC": "Oynatıcının oynatıcılar için sunulan eklenti işlevlerini çağırmasına izin verir (örneğin kanallarıyla birlikte spor etkinlikleri).\n\nDevral = değeri plandan al; plan yoksa yerleşik varsayılan geçerlidir.",
-      "PLAYER_VESPER_SYNC": "Oynatıcının uçtan uca şifrelenmiş VesperTV eşitleme verilerini cihazlar arasında depolamasına ve eşitlemesine izin verir.\n\nDevral = değeri plandan al; plan yoksa yerleşik varsayılan geçerlidir.",
+      "PLAYER_SYNC": "Oynatıcının uçtan uca şifrelenmiş eşitleme verilerini cihazlar arasında depolamasına ve eşitlemesine izin verir.\n\nDevral = değeri plandan al; plan yoksa yerleşik varsayılan geçerlidir.",
       "PLAYER_PRIVATE_RECORDINGS": "Oynatıcının özel kayıtlar ve özel yinelenen kurallar oluşturmasına izin verir (varsayılan: etkin). `false` ve kayıt seviyesi `shared` olduğunda yalnızca paylaşılan kayıtlar oluşturulabilir; mevcut özel kayıtlar okunabilir, iptal edilebilir ve silinebilir kalır.\n\nDevral = değeri plandan al; plan yoksa yerleşik varsayılan geçerlidir."
     },
     "USER_PLAN": {
@@ -803,7 +813,7 @@
       "WATCH_PROGRESS": "Oynatıcının film ve bölümlerin oynatma konumunu kaydetmesine ve oradan devam etmesine izin verir.\n\nBu plandaki kendi değeri olmayan kullanıcılar bu ayarı devralır.",
       "EVENT_STREAM": "Oynatıcıya yayın, failover ve kayıt değişikliklerini bildiren kişisel olay akışına (WebSocket) izin verir.\n\nBu plandaki kendi değeri olmayan kullanıcılar bu ayarı devralır.",
       "PLUGIN_RPC": "Oynatıcının bu plandaki oynatıcılara sunulan eklenti işlevlerini çağırmasına izin verir.\n\nBu plandaki kendi değeri olmayan kullanıcılar bu ayarı devralır.",
-      "VESPER_SYNC": "Oynatıcının uçtan uca şifrelenmiş VesperTV eşitleme verilerini cihazlar arasında depolamasına ve eşitlemesine izin verir.\n\nBu plandaki kendi değeri olmayan kullanıcılar bu ayarı devralır.",
+      "SYNC": "Oynatıcının uçtan uca şifrelenmiş eşitleme verilerini cihazlar arasında depolamasına ve eşitlemesine izin verir.\n\nBu plandaki kendi değeri olmayan kullanıcılar bu ayarı devralır.",
       "PRIVATE_RECORDINGS": "Oynatıcının özel kayıtlar ve özel yinelenen kurallar oluşturmasına izin verir (varsayılan: etkin). `false` ve kayıt seviyesi `shared` olduğunda yalnızca paylaşılan kayıtlar oluşturulabilir; mevcut özel kayıtlar okunabilir, iptal edilebilir ve silinebilir kalır.\n\nBu plandaki kendi değeri olmayan kullanıcılar bu ayarı devralır."
     },
     "RATE_LIMIT_CONFIG": {
@@ -1935,6 +1945,11 @@
     "SELECTION_POLICY": "Selection Policy",
     "PROVIDER_URLS": "Provider URLs",
     "PROXY": "Proxy",
+    "ADD_PROXY": "Proxy Ekle",
+    "DIRECT": "Doğrudan",
+    "GLOBAL_PROXY": "Genel Proxy",
+    "NAMED_PROXIES": "Adlandırılmış Proxy'ler",
+    "PROVIDERS": "Sağlayıcılar",
     "PROXY_CONFIG": "Proxy",
     "PUSHOVER": "Pushover",
     "QOS_AGGREGATION": "QoS Aggregation",
@@ -1971,7 +1986,7 @@
     "WATCH_PROGRESS": "İzleme ilerlemesi",
     "EVENT_STREAM": "Olay akışı",
     "PLUGIN_RPC": "Eklenti işlevleri",
-    "VESPER_SYNC": "Vesper eşitleme",
+    "SYNC": "Eşitleme",
     "PRIVATE_RECORDINGS": "Özel kayıtlar",
     "PLAYER_RECORDING_QUOTA": "Kayıt kotası",
     "INHERIT": "Plandan devral",
@@ -2907,7 +2922,9 @@
       "API_PROXY_SERVER_TITLE": "No server endpoints",
       "API_PROXY_SERVER_HINT": "Add a server entry to define the host and ports your clients use to reach the playlists.",
       "API_PROXY_PLANS_TITLE": "No plans",
-      "API_PROXY_PLANS_HINT": "Add a plan to define reusable capability tiers (clusters, connection limits, content filters) for your users."
+      "API_PROXY_PLANS_HINT": "Add a plan to define reusable capability tiers (clusters, connection limits, content filters) for your users.",
+      "NAMED_PROXIES_TITLE": "Adlandırılmış proxy yok",
+      "NAMED_PROXIES_HINT": "Sağlayıcı, giriş veya takma ad başına giden bağlantılar atamak için adlandırılmış bir proxy veya doğrudan rota ekleyin."
     },
     "PLAYLIST": {
       "WEBPLAYER_URL_COPY_TO_CLIPBOARD": "The copied WebPlayer url is valid for 30 seconds."
@@ -3169,7 +3186,13 @@
       "PLAYER_FEATURES_NUMBER_GREATER_THAN_ZERO": "Değer 0'dan büyük olmalıdır.",
       "NETWORK_ACCESS_COUNTRIES": "Enter one 2-letter ISO country code per entry, for example DE.",
       "NETWORK_ACCESS_NETWORKS": "Enter one CIDR per entry, for example 192.168.0.0/16 or 2001:db8::/32.",
-      "REQUIRED": "This field is required."
+      "REQUIRED": "This field is required.",
+      "PROXY_NAME_REQUIRED": "Proxy adı gereklidir.",
+      "PROXY_NAME_RESERVED": "\"default\" proxy adı ayrılmıştır.",
+      "PROXY_NAME_DUPLICATE": "\"{name}\" proxy'si zaten var.",
+      "PROXY_URL_REQUIRED": "Doğrudan etkin değilse proxy URL'si gereklidir.",
+      "PROXY_CREDENTIALS_INCOMPLETE": "Kullanıcı adı ve parola birlikte sağlanmalıdır.",
+      "PROXY_OBJECT_ALREADY_ASSIGNED": "\"{object}\" zaten \"{proxy}\" proxy'sine atanmış."
     },
     "GEOIP": {
       "FAIL": "Failed to download Geo-IP db!",
@@ -3423,6 +3446,7 @@
     "TABLE_PLAYLIST_INPUTS": "Playlist inputs",
     "TABLE_PLAYLIST_TARGETS": "Playlist targets",
     "TABLE_CONFIG_API_SERVERS": "API servers",
+    "TABLE_CONFIG_PROXIES": "Proxy'ler",
     "TABLE_CONFIG_USER_PLANS": "User plans",
     "TABLE_RBAC_USERS": "Web UI users",
     "TABLE_RBAC_GROUPS": "Groups",

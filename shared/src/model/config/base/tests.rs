@@ -395,3 +395,58 @@ fn prepare_rejects_too_small_mcp_response_limit() {
         ConfigDto { mcp: Some(McpConfigDto { max_response_bytes: 1, ..Default::default() }), ..Default::default() };
     assert!(cfg.prepare(false).is_err());
 }
+
+#[test]
+fn prepare_rejects_invalid_named_proxies() {
+    let dto = |name: &str, url: Option<&str>, direct: bool| crate::model::NamedProxyConfigDto {
+        name: name.to_string(),
+        url: url.map(ToString::to_string),
+        direct,
+        ..Default::default()
+    };
+
+    let mut reserved =
+        ConfigDto { proxies: Some(vec![dto("Default", Some("http://127.0.0.1:8001"), false)]), ..Default::default() };
+    let err = reserved.prepare(false).expect_err("reserved proxy name must fail");
+    assert!(err.to_string().contains("reserved"), "{err}");
+
+    let mut empty =
+        ConfigDto { proxies: Some(vec![dto("   ", Some("http://127.0.0.1:8001"), false)]), ..Default::default() };
+    assert!(empty.prepare(false).is_err());
+
+    let mut missing_url = ConfigDto { proxies: Some(vec![dto("proxy_a", None, false)]), ..Default::default() };
+    let err = missing_url.prepare(false).expect_err("a proxied entry needs a url");
+    assert!(err.to_string().contains("requires a url"), "{err}");
+
+    let mut url_on_direct =
+        ConfigDto { proxies: Some(vec![dto("direct_a", Some("http://127.0.0.1:8001"), true)]), ..Default::default() };
+    let err = url_on_direct.prepare(false).expect_err("a direct entry must not set a url");
+    assert!(err.to_string().contains("must not set a url"), "{err}");
+
+    let mut direct = ConfigDto { proxies: Some(vec![dto("direct_a", None, true)]), ..Default::default() };
+    direct.prepare(false).expect("a direct entry without a url is valid");
+
+    let mut duplicate = ConfigDto {
+        proxies: Some(vec![
+            dto("dup", Some("http://127.0.0.1:8001"), false),
+            dto("dup", Some("http://127.0.0.1:8002"), false),
+        ]),
+        ..Default::default()
+    };
+    let err = duplicate.prepare(false).expect_err("duplicate proxy names must fail");
+    assert!(err.to_string().contains("Duplicate proxy name 'dup'"), "{err}");
+}
+
+#[test]
+fn named_proxies_skip_serializing_when_absent() {
+    let cfg = ConfigDto::default();
+    let val = serde_json::to_value(&cfg).expect("serialize ConfigDto");
+    assert!(val.get("proxies").is_none());
+
+    let direct = crate::model::NamedProxyConfigDto { name: "direct_a".to_string(), direct: true, ..Default::default() };
+    let val = serde_json::to_value(&direct).expect("serialize NamedProxyConfigDto");
+    assert!(val.get("url").is_none());
+    assert!(val.get("inputs").is_none());
+    assert!(val.get("aliases").is_none());
+    assert!(val.get("providers").is_none());
+}

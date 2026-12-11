@@ -514,6 +514,7 @@ fn mask_sources_plugin_config(
     }
 }
 
+#[allow(clippy::too_many_lines)]
 async fn save_config_main(
     axum::extract::State(app_state): axum::extract::State<Arc<AppState>>,
     headers: HeaderMap,
@@ -573,6 +574,14 @@ async fn save_config_main(
     }
     if !cfg.is_valid() {
         return (axum::http::StatusCode::BAD_REQUEST, axum::Json(json!({"error": "Invalid content"}))).into_response();
+    }
+    {
+        let next_config = crate::model::Config::from(&cfg);
+        let sources = app_state.app_config.sources.load();
+        if let Err(err) = crate::model::ProxyAssignments::from_config(&next_config, &sources, true) {
+            return (axum::http::StatusCode::BAD_REQUEST, axum::Json(json!({"error": err.to_string()})))
+                .into_response();
+        }
     }
     let reload = recording_reload_for(&app_state, &cfg).await;
     if let RecordingReloadOutcome::Refused(refusal) = &reload {
@@ -1064,10 +1073,18 @@ async fn config_batch_content(
     if let Some(config_input) = app_state.app_config.get_input_by_id(input_id) {
         // The url is changed at this point, we need the raw url for the batch file
         if let Some(batch_url) = config_input.t_batch_url.as_ref() {
-            let input_source = InputSource::from(&*config_input).with_url(batch_url.to_owned());
+            let snapshot = app_state.http_clients.proxy_manager.snapshot();
+            let Ok(input_source) =
+                InputSource::for_request_url_in(&config_input, batch_url.to_owned(), Some(&snapshot))
+            else {
+                return internal_server_error!();
+            };
+            let Some(route) = input_source.proxy_route() else {
+                return internal_server_error!();
+            };
             return match download_text_content(
                 &app_state.app_config,
-                &app_state.http_clients.default.load(),
+                &route.clients.default,
                 &input_source,
                 None,
                 None,
@@ -1118,15 +1135,39 @@ async fn get_xtream_login_info(
             return (StatusCode::BAD_REQUEST, axum::Json(json!({"error": err.to_string()}))).into_response();
         }
     };
-    let http_client = app_state.http_clients.default.load();
-    match xtream_login(&app_state.app_config, &http_client, &app_state.event_manager, &input_source, &request.username)
-        .await
+    let snapshot = app_state.http_clients.proxy_manager.snapshot();
+    let Ok(route) = xtream_login_route(&snapshot, input_source.provider.as_ref()) else {
+        return internal_server_error!();
+    };
+    // Bind the route to the source: a retried attempt that rebuilds the client for a DNS
+    // override keeps the proxy the login was routed through.
+    let input_source = input_source.with_route(Some(&route));
+    match xtream_login(
+        &app_state.app_config,
+        &route.clients.default,
+        &app_state.event_manager,
+        &input_source,
+        &request.username,
+    )
+    .await
     {
         Ok(login_info) => axum::Json(login_info.unwrap_or_default()).into_response(),
         Err(err) => {
             error!("Failed to get xtream login info: {err}");
             (StatusCode::BAD_GATEWAY, axum::Json(json!({"error": "Failed to get Xtream login info"}))).into_response()
         }
+    }
+}
+
+/// Route of a login request. A login has no configured input, so a `provider://` url can only be
+/// routed by a provider assignment; every other url takes the global route.
+fn xtream_login_route(
+    snapshot: &crate::model::ProxySnapshot,
+    provider: Option<&Arc<crate::model::ConfigProvider>>,
+) -> Result<crate::model::ProxyRoute, TuliproxError> {
+    match provider {
+        Some(provider) => snapshot.route_for_provider(provider.name.as_ref()),
+        None => snapshot.route(crate::model::ProxySelection::Default),
     }
 }
 
@@ -1165,6 +1206,7 @@ fn build_xtream_login_input_source(
         password: Some(request.password.clone()),
         method: InputFetchMethod::GET,
         headers: HashMap::new(),
+        route: crate::model::InputRoute::default(),
     })
 }
 
@@ -1447,7 +1489,7 @@ mod tests {
 
     use super::{
         build_xtream_login_input_source, filter_api_proxy_by_permissions, filter_app_config_by_permissions,
-        require_matching_revision,
+        require_matching_revision, xtream_login_route,
     };
     use crate::model::ConfigProvider;
     use axum::{
@@ -1877,6 +1919,69 @@ mod tests {
 
         assert_eq!(input_source.url, "provider://b1g/player_api.php?username=demo&password=secret");
         assert_eq!(input_source.provider.as_ref().map(|provider| provider.name.as_ref()), Some("b1g"));
+    }
+
+    fn snapshot_with_provider_proxy() -> (crate::model::ProxySnapshot, Arc<ConfigProvider>) {
+        use crate::model::{
+            proxy_fingerprints, Config, NamedProxyConfig, ProxyAssignments, ProxyClientSet, ProxyConfig,
+            ProxySelection, ProxySnapshot, SourcesConfig,
+        };
+        use std::collections::HashMap;
+
+        let provider = Arc::new(ConfigProvider::from(&ConfigProviderDto {
+            name: "b1g".into(),
+            urls: vec!["http://48392071.xyz".into()],
+            provider_url_selection_policy: shared::model::ProviderUrlSelectionPolicy::default(),
+            dns: None,
+        }));
+        let sources = SourcesConfig { provider: vec![Arc::clone(&provider)], ..SourcesConfig::default() };
+        let config = Config {
+            proxies: vec![NamedProxyConfig {
+                name: Arc::from("vpn"),
+                direct: false,
+                proxy: Some(ProxyConfig { url: "http://127.0.0.1:3128".to_string(), username: None, password: None }),
+                providers: vec![Arc::from("b1g")],
+                inputs: Vec::new(),
+                aliases: Vec::new(),
+            }],
+            ..Config::default()
+        };
+        let assignments = ProxyAssignments::from_config(&config, &sources, true).expect("assignments");
+        let mut clients = HashMap::new();
+        for selection in [ProxySelection::Default, ProxySelection::Direct, ProxySelection::Named(Arc::from("vpn"))] {
+            clients.insert(selection, Arc::new(ProxyClientSet::direct().expect("client set")));
+        }
+        let snapshot = ProxySnapshot::new(assignments, clients).with_fingerprints(proxy_fingerprints(&config));
+        (snapshot, provider)
+    }
+
+    #[test]
+    fn xtream_login_route_sends_a_plain_url_through_the_global_route() {
+        use crate::model::ProxySelection;
+
+        let (snapshot, _provider) = snapshot_with_provider_proxy();
+        let route = xtream_login_route(&snapshot, None).expect("a login keeps a route");
+        assert_eq!(route.selection, ProxySelection::Default);
+    }
+
+    #[test]
+    fn xtream_login_source_keeps_the_provider_proxy_route() {
+        use crate::model::ProxySelection;
+
+        let (snapshot, provider) = snapshot_with_provider_proxy();
+        let request = XtreamLoginRequest {
+            url: "provider://b1g".to_string(),
+            username: "demo".to_string(),
+            password: "secret".to_string(),
+            providers: None,
+        };
+        let input_source =
+            build_xtream_login_input_source(&request, std::slice::from_ref(&provider)).expect("provider url resolves");
+        let route = xtream_login_route(&snapshot, input_source.provider.as_ref()).expect("route");
+        assert_eq!(route.selection, ProxySelection::Named(Arc::from("vpn")));
+
+        // A retry that rebuilds the client for a DNS override reads this selection.
+        assert_eq!(input_source.with_route(Some(&route)).proxy_selection(), &ProxySelection::Named(Arc::from("vpn")));
     }
 
     #[test]

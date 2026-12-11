@@ -607,11 +607,12 @@ Requirements:
   requests return `403 Forbidden`.
 - The user's `network_access` rules apply to sign-in, refresh, and every request with the token. From a network the
   rules do not allow, the answer is `403 Forbidden`.
-- A player that only knows the playlist host reads the base path from `server_info.player_api_path` in the Xtream
-  `player_api.php` account info (`/ui` for `web_ui.path: ui`, `/` without a path). Append it to the URL used for
-  `player_api.php` without `/player_api.php`, so a reverse proxy prefix is kept. M3U playlist downloads (`get.php`,
-  `apiget`, `m3u`) advertise the same path in the `X-Tuliprox-Player-Api-Path` response header and `#EXTM3U` attribute
-  `x-tuliprox-player-api="<path>"`.
+- A player that only knows the playlist host reads the base path from the `X-Tuliprox-Player-Api-Path` response
+  header on the Xtream `player_api.php` account info (`/ui` for `web_ui.path: ui`, `/` without a path); the
+  `server_info.player_api_path` JSON field carries the same value and is deprecated (kept for a transition period).
+  Append the path to the URL used for `player_api.php` without `/player_api.php`, so a reverse proxy prefix is kept.
+  M3U playlist downloads (`get.php`, `apiget`, `m3u`) advertise the same path in the `X-Tuliprox-Player-Api-Path`
+  response header and `#EXTM3U` attribute `x-tuliprox-player-api="<path>"`.
 - The token bears the subject `api:<username>`. Permissions and `player_features` are evaluated dynamically from the live
   configuration on every request; changing a plan or user setting takes effect immediately without needing a new token.
 
@@ -639,8 +640,8 @@ Example response:
   "free_shared_joins": true,
   "max_free_shared_joins": 1,
   "watch_progress": true,
-  "vesper_sync": true,
-  "vesper_sync_path": "/api/v1/me/vesper-sync",
+  "sync": true,
+  "sync_path": "/api/v1/me/sync",
   "event_stream": true,
   "stream_split": true,
   "effective_permissions": ["recording.read", "recording.create", "recording.manage", "recording.delete"],
@@ -999,7 +1000,7 @@ The Bouquet API allows players to inspect and personalize category listings for 
 > Direct stream URLs for channels outside the bouquet still resolve if permitted by the user's plan. Access control is strictly
 > enforced by the user's and plan's content `filter`.
 
-### 8. Recurring rules, watch progress, events, split, and Vesper sync
+### 8. Recurring rules, watch progress, events, split, and sync
 
 Five player-facing features extend the integration surface. Each is gated by its own `player_features` flag and is
 documented in full, with client flows and the complete error table, in the
@@ -1053,9 +1054,9 @@ two-second cooldown (`429 switch_cooldown`). Close the old connection before ope
 curl -s -X POST "$BASE_URL/api/v1/me/streams/104/split" -H "Authorization: Bearer $TOKEN" | jq .
 ```
 
-**Vesper sync** (`player_features.vesper_sync: true`): store and synchronize end-to-end encrypted VesperTV sync blobs
+**Sync** (`player_features.sync: true`): store and synchronize end-to-end encrypted sync blobs
 (`29` B to `4 MiB`). Create a sync with `If-Match: "0"` and `X-Vault-Token`, then read conditionally with
-`If-None-Match`. See [Vesper sync](./player-api.md#414-vesper-sync).
+`If-None-Match`. See [Sync](./player-api.md#415-sync).
 
 ```bash
 SYNC_ID="sync_0123456789abcdef012345"
@@ -1063,7 +1064,7 @@ VAULT_TOKEN="vault_token_0123456789abcdef0123456789"
 DEVICE_ID="device_alpha_0123456789"
 
 # Create sync blob (returns 204 No Content with ETag: "1")
-curl -s -i -X PUT "$BASE_URL/api/v1/me/vesper-sync/$SYNC_ID" \
+curl -s -i -X PUT "$BASE_URL/api/v1/me/sync/$SYNC_ID" \
     -H "Authorization: Bearer $TOKEN" \
     -H "X-Vault-Token: $VAULT_TOKEN" \
     -H 'If-Match: "0"' \
@@ -1071,7 +1072,7 @@ curl -s -i -X PUT "$BASE_URL/api/v1/me/vesper-sync/$SYNC_ID" \
     --data-binary @sync-blob.bin
 
 # Conditional read (returns 304 Not Modified when ETag is still "1", or 200 with blob)
-curl -s -i "$BASE_URL/api/v1/me/vesper-sync/$SYNC_ID" \
+curl -s -i "$BASE_URL/api/v1/me/sync/$SYNC_ID" \
     -H "Authorization: Bearer $TOKEN" \
     -H "X-Sync-Device: $DEVICE_ID" \
     -H 'If-None-Match: "1"'

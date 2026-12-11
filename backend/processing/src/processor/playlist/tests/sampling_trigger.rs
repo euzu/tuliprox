@@ -98,6 +98,7 @@ fn context(
 ) -> PlaylistProcessingContext<NoopSink, RecordingSink> {
     PlaylistProcessingContext {
         client: reqwest::Client::new(),
+        http_clients: None,
         run_id: PlaylistUpdateRunId::from("sampling-trigger".to_string()),
         execution_order: PlaylistUpdateRunOrder::from(1),
         config: app_config,

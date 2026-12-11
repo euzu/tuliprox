@@ -89,6 +89,7 @@ pub async fn update_imdb_ratings(
             password: None,
             method: InputFetchMethod::GET,
             headers: HashMap::default(),
+            route: tuliprox_core::model::InputRoute::default(),
         };
 
         let response = send_input_with_retry_and_provider_policy_with_options_result(

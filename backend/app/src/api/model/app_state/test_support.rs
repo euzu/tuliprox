@@ -304,7 +304,7 @@ fn build_test_app_state(
     let maintenance = super::create_test_maintenance(&app_config.config.load().storage_dir);
     Arc::new(AppState {
         app_config,
-        http_clients: Arc::default(),
+        http_clients: Arc::new(crate::model::HttpClients::unconfigured().expect("unconfigured http clients")),
         cache: Arc::new(ArcSwapOption::default()),
         shared_stream_manager,
         hls: HlsState::new(Arc::new(HlsProxyManager::new())),

@@ -3,7 +3,7 @@ use super::ConcurrentLiveFixture;
 use super::{
     app_config_with_listener, bare_app_config, counting_ffmpeg, download_file, ensure_recording_worker_running,
     finish_active_and_promote, requeue_active_download_for_capacity_wait, scheduled_task, serve_range_fixture,
-    slot_queue, spawn_count, vod_entry, wait_for_provider_slot, DownloadExecutionResult, QuotaGate,
+    slot_queue, spawn_count, test_http_clients, vod_entry, wait_for_provider_slot, DownloadExecutionResult, QuotaGate,
     RecordingNotificationPlan, DOWNLOAD_PREEMPTED_REASON, LIVE_CAPACITY_WINDOW_CLOSED, MAINTENANCE_REASON,
     QUOTA_EXCEEDED_DURING_TRANSFER,
 };
@@ -316,6 +316,7 @@ async fn a_live_capture_that_never_gets_capacity_fails_at_its_window_without_rec
     let app_config = bare_app_config();
     ensure_recording_worker_running(
         &app_config,
+        &test_http_clients(),
         &RecordingConfig::from(&shared::model::RecordingConfigDto {
             enabled: true,
             ..shared::model::RecordingConfigDto::default()
@@ -382,6 +383,7 @@ async fn a_live_capture_asks_for_capacity_once_runs_the_encoder_once_and_complet
     let capacity: Arc<dyn RecordingCapacityPort> = Arc::clone(&stub) as Arc<dyn RecordingCapacityPort>;
     ensure_recording_worker_running(
         &app_config_with_listener(),
+        &test_http_clients(),
         &RecordingConfig::from(&shared::model::RecordingConfigDto {
             enabled: true,
             ..shared::model::RecordingConfigDto::default()
@@ -432,6 +434,7 @@ async fn start_worker_with(stub: &Arc<StubCapacity>, queue: &Arc<RecordingQueue>
     let capacity: Arc<dyn RecordingCapacityPort> = Arc::clone(stub) as Arc<dyn RecordingCapacityPort>;
     ensure_recording_worker_running(
         &bare_app_config(),
+        &test_http_clients(),
         &RecordingConfig::from(&shared::model::RecordingConfigDto {
             enabled: true,
             ..shared::model::RecordingConfigDto::default()

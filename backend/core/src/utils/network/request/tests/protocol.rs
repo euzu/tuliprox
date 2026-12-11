@@ -104,7 +104,8 @@ async fn resource_destination_resolver_refuses_local_only_names() {
 
     // Only the proxy hosts are exempt, so a proxy on the loopback interface stays usable while a
     // destination that resolves to the loopback interface is still refused.
-    let resolver = ResourceDestinationResolver { allowed_hosts: vec![Arc::from("localhost")].into() };
+    let resolver =
+        ResourceDestinationResolver { allowed_hosts: vec![Arc::from("localhost")].into(), ..Default::default() };
     let name = reqwest::dns::Name::from_str("localhost").expect("valid proxy name");
     assert!(resolver.resolve(name).await.is_ok(), "the configured proxy host must resolve");
     let name = reqwest::dns::Name::from_str("127.0.0.1").expect("valid destination name");
@@ -614,6 +615,7 @@ async fn manual_redirect_provider_failover_restarts_from_provider_entry() {
         password: None,
         method: InputFetchMethod::GET,
         headers: HashMap::default(),
+        route: crate::model::InputRoute::default(),
     };
     let entry_url = Url::parse(input.url.as_str()).expect("provider URL should parse");
 

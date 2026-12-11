@@ -1,0 +1,86 @@
+@use "../../../size" as size;
+
+.tp__proxy-config-view {
+  &__section-header {
+    display: flex;
+    flex-flow: row wrap;
+    justify-content: space-between;
+    align-items: center;
+    gap: var(--gap-default);
+  }
+
+  &__section-title {
+    font-size: var(--font-size-xl);
+    color: var(--modest-text-color);
+  }
+
+  &__fields {
+    display: flex;
+    flex-flow: column;
+    gap: var(--gap-default);
+  }
+
+  &__chips {
+    display: flex;
+    flex-flow: row wrap;
+    gap: var(--gap-small);
+    align-items: center;
+  }
+}
+
+.tp__proxy-dialog {
+  display: flex;
+  flex-flow: column;
+  min-width: min(46rem, 92vw);
+  max-width: min(58rem, 96vw);
+  max-height: min(85vh, 52rem);
+  padding: var(--padding-default);
+  box-sizing: border-box;
+
+  h2 {
+    margin: 0 0 var(--padding-small) 0;
+  }
+
+  &__body {
+    display: flex;
+    flex-flow: column;
+    flex: 1 1 auto;
+    min-height: 0;
+    gap: var(--gap-default);
+    overflow: auto;
+    pointer-events: auto;
+    touch-action: pan-x pan-y;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  &__grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: var(--gap-default);
+
+    .tp__form-field {
+      min-width: 0;
+    }
+
+    @media (max-width: size.$mobile-breakpoint) {
+      grid-template-columns: minmax(0, 1fr);
+    }
+  }
+
+  &__full {
+    grid-column: 1 / -1;
+    min-width: 0;
+  }
+
+  &__option-assigned {
+    display: inline-flex;
+    flex-flow: row wrap;
+    align-items: center;
+    gap: var(--gap-small);
+  }
+
+  &__option-owner {
+    font-size: var(--font-size-sm);
+    color: var(--modest-text-color);
+  }
+}

@@ -52,9 +52,9 @@ use tokio::{
 use tuliprox_core::{
     model::{
         is_valid, retain_filtered_playlist, AppConfig, ClusterForceUpdate, ClusterUpdateRejection, CompiledMapping,
-        ConfigFavourites, ConfigInputFlags, ConfigInputOptions, ConfigRename, ConfigTarget, CurationConfig, Epg,
-        FilterOutcome, ImdbConfig, MappingProgram, ProcessTargets, ProviderIdType, ResolveReason,
-        ReverseProxyDisabledHeaderConfig, TransformStage, UpdateGuard, UpdateTask,
+        ConfigFavourites, ConfigInput, ConfigInputFlags, ConfigInputOptions, ConfigRename, ConfigTarget,
+        CurationConfig, Epg, FilterOutcome, HttpClients, ImdbConfig, MappingProgram, ProcessTargets, ProviderIdType,
+        ResolveReason, ReverseProxyDisabledHeaderConfig, TransformStage, UpdateGuard, UpdateTask,
     },
     scripting::MappingScriptContext,
     utils::{debug_if_enabled, log_memory_snapshot, release_free_heap, trace_if_enabled, StepMeasure},
@@ -173,6 +173,7 @@ pub struct ProcessingRun<
     P: PluginHost = NoPlugins,
 > {
     client: reqwest::Client,
+    http_clients: Option<Arc<HttpClients>>,
     run_id: PlaylistUpdateRunId,
     app_config: Arc<AppConfig>,
     targets: Arc<ProcessTargets>,
@@ -251,6 +252,7 @@ impl<E: EventSink + Clone + 'static> ProcessingRun<E, NoBootstrap, NoopMetadataS
     ) -> Self {
         Self {
             client,
+            http_clients: None,
             run_id,
             app_config,
             targets,
@@ -287,6 +289,7 @@ impl<E: EventSink + Clone + 'static, B: UpdateBootstrap, M: MetadataUpdateSink, 
     pub fn with_bootstrap<B2: UpdateBootstrap>(self, bootstrap: B2) -> ProcessingRun<E, B2, M, P> {
         ProcessingRun {
             client: self.client,
+            http_clients: self.http_clients,
             run_id: self.run_id,
             app_config: self.app_config,
             targets: self.targets,
@@ -353,6 +356,7 @@ impl<E: EventSink + Clone + 'static, B: UpdateBootstrap, M: MetadataUpdateSink, 
     pub fn with_metadata_manager<M2: MetadataUpdateSink>(self, manager: Arc<M2>) -> ProcessingRun<E, B, M2, P> {
         ProcessingRun {
             client: self.client,
+            http_clients: self.http_clients,
             run_id: self.run_id,
             app_config: self.app_config,
             targets: self.targets,
@@ -384,6 +388,7 @@ impl<E: EventSink + Clone + 'static, B: UpdateBootstrap, M: MetadataUpdateSink, 
     pub fn with_plugins<P2: PluginHost>(self, plugins: P2) -> ProcessingRun<E, B, M, P2> {
         ProcessingRun {
             client: self.client,
+            http_clients: self.http_clients,
             run_id: self.run_id,
             app_config: self.app_config,
             targets: self.targets,
@@ -455,6 +460,13 @@ impl<E: EventSink + Clone + 'static, B: UpdateBootstrap, M: MetadataUpdateSink, 
         self
     }
 
+    /// Supplies per-proxy HTTP client sets for input-scoped playlist and metadata traffic.
+    #[must_use]
+    pub fn with_http_clients(mut self, http_clients: impl Into<Option<Arc<HttpClients>>>) -> Self {
+        self.http_clients = http_clients.into();
+        self
+    }
+
     #[must_use]
     pub fn with_replace_target_contents(mut self, replace: bool) -> Self {
         self.replace_target_contents = replace;
@@ -497,6 +509,7 @@ pub async fn exec_processing<
 ) -> PlaylistRunOutcome {
     let ProcessingRun {
         client,
+        http_clients,
         run_id,
         app_config,
         targets,
@@ -623,6 +636,7 @@ pub async fn exec_processing<
     // Initialize Context
     let ctx = PlaylistProcessingContext {
         client,
+        http_clients,
         run_id: run_id.clone(),
         execution_order,
         config: app_config.clone(),

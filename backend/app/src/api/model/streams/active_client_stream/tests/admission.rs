@@ -77,7 +77,7 @@ pub(in crate::api::model::streams::active_client_stream::tests) fn create_test_a
             ),
         ),
         app_config: Arc::new(app_cfg),
-        http_clients: Arc::default(),
+        http_clients: Arc::new(crate::model::HttpClients::unconfigured().expect("unconfigured http clients")),
         cache: Arc::new(ArcSwapOption::default()),
         shared_stream_manager,
         hls: crate::api::model::HlsState::new(Arc::new(crate::api::model::HlsProxyManager::new())),

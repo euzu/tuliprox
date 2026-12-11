@@ -48,6 +48,14 @@ pub(in crate::api::endpoints::hls_api) struct HlsTransientOriginFetchResult {
 pub(in crate::api::endpoints::hls_api) async fn fetch_transient_origin_response_with_provider_io(
     request: HlsTransientEndpointOriginFetchRequest<'_>,
 ) -> HlsTransientOriginFetchResult {
+    let Ok(origin_clients) =
+        super::super::origin_account_runtime::resolve_hls_origin_http_clients(request.app_state, request.session).await
+    else {
+        return HlsTransientOriginFetchResult {
+            result: Err(HlsOriginResourceFetchError::ProviderUnavailable(HlsBoundAccountAcquireErrorKind::Unavailable)),
+            runtime_prepare_error: None,
+        };
+    };
     let clients = HlsOriginResourceClients {
         retry_work: tuliprox_hls::api::HlsOriginRetryWork::for_transient(
             request.session,
@@ -57,9 +65,9 @@ pub(in crate::api::endpoints::hls_api) async fn fetch_transient_origin_response_
         )
         .await,
         session: Some(request.session.clone()),
-        client: request.app_state.http_clients.default.load().as_ref().clone(),
-        no_redirect_client: request.app_state.http_clients.no_redirect.load().as_ref().clone(),
-        use_manual_redirects: request.app_state.should_use_manual_redirects(),
+        client: origin_clients.client,
+        no_redirect_client: origin_clients.no_redirect_client,
+        use_manual_redirects: origin_clients.use_manual_redirects,
     };
     let (log_identity, generation, provider_headers) = {
         let session = request.session.read().await;
@@ -335,6 +343,11 @@ pub(in crate::api::endpoints::hls_api) async fn fetch_and_cache_transient_origin
         context.fetch_token.clone(),
         HLS_TEMPORARY_RESOURCE_RETRY_AFTER_MS,
     );
+    let Ok(origin_clients) =
+        super::super::origin_account_runtime::resolve_hls_origin_http_clients(context.app_state, context.session).await
+    else {
+        return StatusCode::BAD_GATEWAY.into_response();
+    };
     let clients = HlsOriginResourceClients {
         retry_work: tuliprox_hls::api::HlsOriginRetryWork::for_transient(
             context.session,
@@ -344,9 +357,9 @@ pub(in crate::api::endpoints::hls_api) async fn fetch_and_cache_transient_origin
         )
         .await,
         session: Some(context.session.clone()),
-        client: context.app_state.http_clients.default.load().as_ref().clone(),
-        no_redirect_client: context.app_state.http_clients.no_redirect.load().as_ref().clone(),
-        use_manual_redirects: context.app_state.should_use_manual_redirects(),
+        client: origin_clients.client,
+        no_redirect_client: origin_clients.no_redirect_client,
+        use_manual_redirects: origin_clients.use_manual_redirects,
     };
     let (log_identity, generation, provider_headers) = {
         let session = context.session.read().await;

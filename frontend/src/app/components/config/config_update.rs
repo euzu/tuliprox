@@ -154,6 +154,7 @@ pub fn update_config(config: &mut ConfigDto, forms: Vec<ConfigForm>) {
             }
             ConfigForm::HdHomerun(_, hdhr_cfg) => update_hdhomerun_field(config, hdhr_cfg),
             ConfigForm::Proxy(_, mut proxy_cfg) => set_config_field!(config, proxy_cfg, proxy),
+            ConfigForm::Proxies(_, proxies) => config.proxies = (!proxies.is_empty()).then_some(proxies),
             ConfigForm::IpCheck(_, mut ipcheck_cfg) => set_config_field!(config, ipcheck_cfg, ipcheck),
             ConfigForm::Mcp(_, mcp_cfg) => update_mcp_field(config, mcp_cfg),
             ConfigForm::Library(_, library_cfg) => update_library_field(config, library_cfg),
@@ -489,6 +490,30 @@ mod tests {
         update_config(&mut config, vec![ConfigForm::Proxy(true, ProxyConfigDto::default())]);
 
         assert!(config.proxy.is_none());
+    }
+
+    #[test]
+    fn update_config_proxies_clears_when_empty_and_stores_entries() {
+        let mut config = ConfigDto {
+            proxies: Some(vec![shared::model::NamedProxyConfigDto {
+                name: "lan".to_string(),
+                direct: true,
+                ..Default::default()
+            }]),
+            ..ConfigDto::default()
+        };
+
+        update_config(&mut config, vec![ConfigForm::Proxies(true, Vec::new())]);
+        assert!(config.proxies.is_none());
+
+        let entry = shared::model::NamedProxyConfigDto {
+            name: "vpn".to_string(),
+            url: Some("socks5h://127.0.0.1:1080".to_string()),
+            inputs: vec!["input_a".to_string()],
+            ..Default::default()
+        };
+        update_config(&mut config, vec![ConfigForm::Proxies(true, vec![entry.clone()])]);
+        assert_eq!(config.proxies, Some(vec![entry]));
     }
 
     #[test]

@@ -1,8 +1,5 @@
 {
   "menu.title": "Matchday",
-  "tile.title": "Matchday",
-  "tile.description": "Сопоставляет спортивные стримы с событиями лиг и ведёт пронумерованные каналы событий в плейлисте.",
-  "tile.open": "Открыть страницу Matchday",
   "tabs.label": "Разделы Matchday",
   "tab.report": "Отчёт о матчах",
   "tab.channels": "Каналы",

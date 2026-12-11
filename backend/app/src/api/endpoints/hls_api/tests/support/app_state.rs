@@ -280,7 +280,7 @@ pub(in crate::api::endpoints::hls_api::tests) async fn configure_test_hls_strip(
 pub(in crate::api::endpoints::hls_api::tests) fn test_app_state_with_hls_proxy(
     hls_proxy: Arc<HlsProxyManager>,
 ) -> Arc<AppState> {
-    test_app_state_with_hls_proxy_and_inputs(hls_proxy, Vec::new())
+    test_app_state_with_hls_proxy_and_inputs(hls_proxy, vec![Arc::new(test_hls_input())])
 }
 
 pub(in crate::api::endpoints::hls_api::tests) fn test_app_state_with_hls_proxy_and_inputs(
@@ -328,16 +328,27 @@ pub(in crate::api::endpoints::hls_api::tests) fn test_app_state_with_config_and_
             ),
         ),
         app_config,
-        http_clients: Arc::new(tuliprox_core::model::HttpClients::new(
-            reqwest::Client::new(),
-            reqwest::Client::builder()
+        http_clients: Arc::new({
+            let default = reqwest::Client::new();
+            let no_redirect = reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .build()
-                .expect("no-redirect client builds"),
-            reqwest::Client::new(),
-            reqwest::Client::new(),
-            reqwest::Client::new(),
-        )),
+                .expect("no-redirect client builds");
+            let manager = tuliprox_core::model::ProxyManager::direct_only(tuliprox_core::model::ProxyClientSet {
+                default: default.clone(),
+                no_redirect: no_redirect.clone(),
+                public_no_redirect: no_redirect.clone(),
+                resource_public_no_redirect: no_redirect.clone(),
+            });
+            tuliprox_core::model::HttpClients::new(
+                default.clone(),
+                no_redirect,
+                default.clone(),
+                default.clone(),
+                default,
+                Arc::new(manager),
+            )
+        }),
         cache: Arc::new(ArcSwapOption::default()),
         shared_stream_manager,
         hls: crate::api::model::HlsState::new(hls_proxy),

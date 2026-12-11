@@ -1,8 +1,5 @@
 {
   "menu.title": "Matchday",
-  "tile.title": "Matchday",
-  "tile.description": "يطابق بثوث الرياضة مع أحداث الدوريات ويحافظ على قنوات الأحداث المرقّمة داخل قائمة التشغيل.",
-  "tile.open": "افتح صفحة Matchday",
   "tabs.label": "أقسام Matchday",
   "tab.report": "تقرير المباريات",
   "tab.channels": "القنوات",

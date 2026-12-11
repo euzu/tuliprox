@@ -486,6 +486,7 @@ mod tests {
         let ctx: PlaylistProcessingContext<shared::model::NoopSink, crate::metadata_sink::NoopMetadataSink, _> =
             PlaylistProcessingContext {
                 client: reqwest::Client::new(),
+                http_clients: None,
                 run_id: "test-epg-run".into(),
                 execution_order: crate::processor::playlist::PlaylistUpdateRunOrder::from(1),
                 config: Arc::new(app_config),
@@ -585,6 +586,7 @@ mod tests {
         let ctx: PlaylistProcessingContext<shared::model::NoopSink, crate::metadata_sink::NoopMetadataSink, _> =
             PlaylistProcessingContext {
                 client: reqwest::Client::new(),
+                http_clients: None,
                 run_id: "test-epg-run".into(),
                 execution_order: crate::processor::playlist::PlaylistUpdateRunOrder::from(1),
                 config: Arc::new(app_config),

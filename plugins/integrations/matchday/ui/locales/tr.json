@@ -1,8 +1,5 @@
 {
   "menu.title": "Matchday",
-  "tile.title": "Matchday",
-  "tile.description": "Spor yayınlarını lig etkinlikleriyle eşleştirir ve çalma listesinde numaralı etkinlik kanalları tutar.",
-  "tile.open": "Matchday sayfasını aç",
   "tabs.label": "Matchday bölümleri",
   "tab.report": "Maç raporu",
   "tab.channels": "Kanallar",

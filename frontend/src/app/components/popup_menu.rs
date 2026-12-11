@@ -217,6 +217,10 @@ fn track_popup_position<C: FnOnce()>(
     }
 }
 
+/// Disabled buttons cannot take focus, so keyboard navigation skips them.
+const MENU_ITEM_SELECTOR: &str = "button:not([disabled])";
+const HEADER_FOCUS_SELECTOR: &str = ".tp__popup-menu__header input, button:not([disabled])";
+
 fn next_menu_item_index(key: &str, current: Option<u32>, count: u32) -> Option<u32> {
     if count == 0 {
         return None;
@@ -334,7 +338,7 @@ pub fn PopupMenu(props: &PopupMenuProps) -> Html {
 
                             // Repositioning must not steal focus from the current menu item.
                             if first_position.replace(false) {
-                                if let Ok(Some(first)) = popup.query_selector(".tp__popup-menu__header input, button") {
+                                if let Ok(Some(first)) = popup.query_selector(HEADER_FOCUS_SELECTOR) {
                                     if let Ok(button) = first.dyn_into::<HtmlElement>() {
                                         let _ = button.focus();
                                     }
@@ -439,7 +443,7 @@ pub fn PopupMenu(props: &PopupMenuProps) -> Html {
             let Some(popup) = popup_ref.cast::<HtmlElement>() else {
                 return;
             };
-            let Ok(items) = popup.query_selector_all("button") else {
+            let Ok(items) = popup.query_selector_all(MENU_ITEM_SELECTOR) else {
                 return;
             };
             let count = items.length();
@@ -1014,6 +1018,16 @@ mod browser_tests {
                 }
             </>
         }
+    }
+
+    #[wasm_bindgen_test]
+    fn menu_item_selector_skips_disabled_buttons() {
+        let document = window().unwrap().document().unwrap();
+        let menu = document.create_element("div").unwrap();
+        menu.set_inner_html("<button>a</button><button disabled>b</button><button>c</button>");
+        let items = menu.query_selector_all(MENU_ITEM_SELECTOR).unwrap();
+        assert_eq!(items.length(), 2);
+        assert_eq!(items.item(1).unwrap().text_content().as_deref(), Some("c"));
     }
 
     #[wasm_bindgen_test(async)]

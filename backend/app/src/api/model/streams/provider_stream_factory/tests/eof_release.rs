@@ -45,7 +45,7 @@ fn stream_ctx(app_config: &Arc<AppConfig>) -> ProviderStreamCtx {
         active_provider,
         app_config: Arc::clone(app_config),
         connection_manager,
-        http_clients: Arc::default(),
+        http_clients: Arc::new(crate::model::HttpClients::unconfigured().expect("unconfigured http clients")),
     }
 }
 

@@ -109,6 +109,40 @@ impl AppState {
         Ok(sources)
     }
 
+    /// One snapshot of the proxy assignments and the clients they select.
+    pub fn proxy_snapshot(&self) -> std::sync::Arc<crate::model::ProxySnapshot> {
+        self.http_clients.proxy_manager.snapshot()
+    }
+
+    /// Route for one account of `input`; `account_name` is the root or an alias. An input or
+    /// account that is not part of the snapshot is refused instead of routed by default.
+    pub fn route_for_account(
+        &self,
+        input: &crate::model::ConfigInput,
+        account_name: Option<&str>,
+    ) -> Result<crate::model::ProxyRoute, shared::error::TuliproxError> {
+        self.proxy_snapshot().route_for_account(input, account_name)
+    }
+
+    /// Route for the account that serves `input` with a request URL that may select a provider.
+    pub fn route_for_account_url(
+        &self,
+        input: &crate::model::ConfigInput,
+        account_name: Option<&str>,
+        request_url: &str,
+    ) -> Result<crate::model::ProxyRoute, shared::error::TuliproxError> {
+        self.proxy_snapshot().route_for_account_url(input, account_name, request_url)
+    }
+
+    /// Route for the account that serves `input` with a request URL that may select a provider.
+    pub fn route_for_url(
+        &self,
+        input: &crate::model::ConfigInput,
+        request_url: &str,
+    ) -> Result<crate::model::ProxyRoute, shared::error::TuliproxError> {
+        self.proxy_snapshot().route_for_url(input, request_url)
+    }
+
     /// The configured input, unless it is in maintenance: for code that would contact its provider.
     pub fn contactable_input(&self, input_name: &Arc<str>) -> Option<Arc<crate::model::ConfigInput>> {
         self.app_config.get_input_by_name(input_name).filter(|input| !self.maintenance.is_in_maintenance(&input.name))

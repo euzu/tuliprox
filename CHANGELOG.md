@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- **Player sync API renamed to generic sync.** The end-to-end encrypted sync routes moved from
+  `/api/v1/me/vesper-sync` to `/api/v1/me/sync`, the user/plan feature flag is now `player_features.sync`,
+  the capabilities fields are `sync` and `sync_path`, and the app header is now `X-Player-App: <app>/<version>`.
+  The old names (the `/me/vesper-sync` routes, `player_features.vesper_sync` in existing configs, the
+  `X-VesperTV-App` header, and the `vesper_sync`/`vesper_sync_path` capability fields) keep working as
+  deprecated aliases until clients have switched. Rename the flag when you next edit the config; stored
+  sync data is unchanged.
+
+- **Large external EPG guides no longer stall playlist updates.** The XMLTV parser now skips
+  programmes of channels the playlist does not use, and programme/channel children nothing reads,
+  while streaming instead of building them first. Updates with multi-hundred-megabyte guides such
+  as the epg.guru 7-day feeds finish much sooner, and each XMLTV source now logs when its parse
+  starts and how long it took, with the accepted channel/programme counts, at debug level.
+
 ## ⚠️ Breaking Changes
 
 - **Playlist updates, library scans, GeoIP and IMDb downloads and plugin tasks now run on a job queue.** See
@@ -256,6 +270,22 @@
   id added.
 
 ## 🌟 New Features
+
+- **Named outgoing proxies (`proxies:`) with per-provider, per-input, and per-alias routing.** `config.yml` now
+  accepts a `proxies:` list alongside the global `proxy:` default. Each entry defines a named outgoing proxy (`name`,
+  `url`, optional `username`/`password`) or a direct connection (`direct: true`, bypassing both global `proxy:` and
+  process proxy environment variables), and lists the `providers`, `inputs`, and `aliases` it serves (at most one proxy
+  per object). Precedence follows `alias > input > provider > global proxy:`, applied to the account actually serving
+  each request (including after allocation or failover to another alias), and managed in the Web UI under Config ->
+  Proxy with multi-select pickers from the loaded sources. Redirects follow the assigned proxy while resource
+  redirects to private/LAN hosts connect directly. Behavior change: Stalker streams now use the configured proxy
+  (including global `proxy:`) instead of always connecting directly. See
+  [Named Outgoing Proxies](docs/src/configuration/config.md#named-outgoing-proxies-proxies).
+- An invalid global `proxy:` now fails closed for every request and ffprobe probe instead of falling back to a
+  direct connection or process proxy variables, and proxy error messages no longer include proxy credentials.
+- Saving or loading a config with an invalid `proxy:` or `proxies:` url is now rejected with a clear error.
+- Resource images and Xtream expiry checks now follow the credentials in the URL to the owning account route, and a
+  probe URL without a matching account fails for Xtream inputs instead of using the root route.
 
 - **Per-user Xtream category order.** The user bouquet editor in the Web UI has two tabs, whitelist/blacklist and
   category order. The category order tab has a section per Xtream cluster: provider order (default), A-Z, Z-A, or
@@ -619,6 +649,12 @@
   `apiget`, `m3u`) advertise the same value in the `X-Tuliprox-Player-Api-Path` response header and the `#EXTM3U` attribute
   `x-tuliprox-player-api="<path>"`, so a player that knows only the playlist host finds `/auth/token` and `/api/v1/me`.
   The value appears only when the Web UI and web authentication are enabled and the user's Player API is enabled.
+
+- **Xtream account info also advertises the Player API base as a response header.** `player_api.php` account-info
+  responses (no `action`, `action=get_account_info`, and the playlist error fallback) now carry the
+  `X-Tuliprox-Player-Api-Path` response header with the same value and conditions as the M3U download, exposed through
+  CORS. The header is the primary source; the `server_info.player_api_path` JSON field is deprecated, stays for a
+  transition period, and will be removed in a later release.
 
 - **Private recording rules for playlist users.** API users with `player_features.recording` at `private` or `shared`
   can use `GET`, `POST`, `PATCH`, and `DELETE /api/v1/recording/rules` with their player token, in the same place as
@@ -2161,6 +2197,8 @@
 
 ## 🐛 Fixes
 
+- **Matchday no longer shows a tile in the source editor.** The plugin page stays in the menu; the source editor
+  canvas no longer carries the Matchday frame.
 - **Matchday help names the web UI setting for the channel binding.** The README, the plugin page and the empty
   channel view now say where to add matchday: **Sources**, input or target, **Managed channels**.
 - **XMLTV channel order.** The Xtream and M3U guides from `/xmltv.php` declare all visible channels before the

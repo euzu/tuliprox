@@ -209,6 +209,8 @@ where
     pub stream_ext: Option<&'a str>,
     pub req_context: ApiStreamContext,
     pub action_path: &'a str,
+    /// Reservation of a recording; its redirect must keep the reserved account.
+    pub provider_allocation_id: Option<u64>,
 }
 
 /// Upper bound of redirect hops a resource route follows. Every hop is classified, so the number of
@@ -321,7 +323,8 @@ pub use self::{
     local_files::serve_file,
     provider_urls::get_stream_alternative_url,
     resources::{
-        is_same_origin, resource_input_for_url, resource_proxy_response, resource_redirect_or_proxy, resource_response,
+        is_same_origin, resource_input_for_url, resource_proxy_response, resource_proxy_response_with_selection,
+        resource_redirect_or_proxy, resource_response,
     },
     response::{
         bin_response, empty_json_list_response, empty_json_response_as_array, empty_json_response_as_object,
@@ -358,7 +361,7 @@ pub(crate) use self::{
         recording_vod_applies, recording_vod_documents, recording_vod_info, serve_recording_vod,
         visible_recording_by_vod_id, AppendRecordingVod,
     },
-    resources::force_hls_resource_response,
+    resources::{force_hls_resource_response, resource_input_match},
     response::admission_failure_response,
     serialization::coalesce_byte_stream,
     session_identity::{
@@ -371,8 +374,8 @@ pub(crate) use self::{
     streaming::{
         evaluate_free_join, free_join_available, get_hls_playback_ttl_secs, is_dedicated_requested, kick_stream,
         plugin_upstream_headers, record_connect_failed_attempt, resolve_request_url_for_logging,
-        resolve_stream_user_agent_index, should_allow_exhausted_shared_reconnect, stream_response,
-        terminate_session_token,
+        resolve_stream_user_agent_index, should_allow_exhausted_shared_reconnect, stream_open_failure_status,
+        stream_response, terminate_session_token,
     },
 };
 #[cfg(test)]
