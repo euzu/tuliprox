@@ -256,15 +256,12 @@ impl StalkerDeviceProfileDto {
 
 /// Which of an alias's presets were set on purpose. An alias inherits its parent's preset unless it
 /// sets one; a value equal to the default (`auto`, `generic_safe`) is otherwise indistinguishable from
-/// "not set", so an explicit default is recorded here to keep overriding a non-default parent.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
-#[serde(deny_unknown_fields)]
+/// "not set" in the value alone. Presence of the preset in the serialized form records the flag, so
+/// this struct itself never appears in serialized output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct StalkerExplicitPresetsDto {
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub auth_mode: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub mag_preset: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub endpoint_preference: bool,
 }
 
@@ -274,29 +271,77 @@ impl StalkerExplicitPresetsDto {
 
 /// Top-level Stalker input configuration block.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
-#[serde(deny_unknown_fields)]
+#[serde(from = "StalkerInputConfigSerde", into = "StalkerInputConfigSerde")]
 pub struct StalkerInputConfigDto {
     /// Device identity block. Optional — library derives defaults from MAC.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device: Option<StalkerDeviceProfileDto>,
     /// Authentication mode override.
-    #[serde(default, skip_serializing_if = "StalkerAuthMode::is_default")]
     pub auth_mode: StalkerAuthMode,
     /// MAG preset override.
-    #[serde(default, skip_serializing_if = "StalkerMagPreset::is_default")]
     pub mag_preset: StalkerMagPreset,
     /// Endpoint preference override.
-    #[serde(default, skip_serializing_if = "StalkerEndpointPreference::is_default")]
     pub endpoint_preference: StalkerEndpointPreference,
-    /// Presets an alias set explicitly, even to their default value. Only meaningful on an alias block.
-    #[serde(default, skip_serializing_if = "StalkerExplicitPresetsDto::is_empty")]
+    /// Presets set on purpose, even to their default value. Only meaningful on an alias block.
+    /// Presence of a preset in the serialized form carries this flag - there is no serialized key for it.
     pub explicit_presets: StalkerExplicitPresetsDto,
     /// Optional body-size caps. `None` => use library defaults.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size_caps: Option<StalkerActionSizeCapDto>,
     /// Optional pagination guard for large portal catalogs. `None` => use library default.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub catalog_max_pages: Option<u32>,
+}
+
+/// Serialized form of [`StalkerInputConfigDto`]. A preset is present when it was set on purpose or
+/// differs from the default, and absent otherwise.
+#[derive(Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct StalkerInputConfigSerde {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    device: Option<StalkerDeviceProfileDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    auth_mode: Option<StalkerAuthMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mag_preset: Option<StalkerMagPreset>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    endpoint_preference: Option<StalkerEndpointPreference>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    size_caps: Option<StalkerActionSizeCapDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    catalog_max_pages: Option<u32>,
+}
+
+impl From<StalkerInputConfigSerde> for StalkerInputConfigDto {
+    fn from(repr: StalkerInputConfigSerde) -> Self {
+        Self {
+            device: repr.device,
+            auth_mode: repr.auth_mode.unwrap_or_default(),
+            mag_preset: repr.mag_preset.unwrap_or_default(),
+            endpoint_preference: repr.endpoint_preference.unwrap_or_default(),
+            explicit_presets: StalkerExplicitPresetsDto {
+                auth_mode: repr.auth_mode.is_some(),
+                mag_preset: repr.mag_preset.is_some(),
+                endpoint_preference: repr.endpoint_preference.is_some(),
+            },
+            size_caps: repr.size_caps,
+            catalog_max_pages: repr.catalog_max_pages,
+        }
+    }
+}
+
+impl From<StalkerInputConfigDto> for StalkerInputConfigSerde {
+    fn from(dto: StalkerInputConfigDto) -> Self {
+        Self {
+            device: dto.device,
+            auth_mode: (dto.explicit_presets.auth_mode || !StalkerAuthMode::is_default(&dto.auth_mode))
+                .then_some(dto.auth_mode),
+            mag_preset: (dto.explicit_presets.mag_preset || !StalkerMagPreset::is_default(&dto.mag_preset))
+                .then_some(dto.mag_preset),
+            endpoint_preference: (dto.explicit_presets.endpoint_preference
+                || !StalkerEndpointPreference::is_default(&dto.endpoint_preference))
+            .then_some(dto.endpoint_preference),
+            size_caps: dto.size_caps,
+            catalog_max_pages: dto.catalog_max_pages,
+        }
+    }
 }
 
 impl StalkerInputConfigDto {
@@ -494,6 +539,39 @@ mod tests {
         };
         cfg.clean();
         assert!(cfg.is_empty());
+    }
+
+    #[test]
+    fn explicit_default_preset_survives_round_trip_without_visible_flag() {
+        let dto = StalkerInputConfigDto {
+            mag_preset: StalkerMagPreset::GenericSafe,
+            explicit_presets: StalkerExplicitPresetsDto { mag_preset: true, ..Default::default() },
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&dto).expect("serialize json");
+        assert!(!json.contains("explicit_presets"), "json must not leak the flag: {json}");
+        assert!(json.contains("generic_safe"), "json must carry the explicit preset: {json}");
+        let restored: StalkerInputConfigDto = serde_json::from_str(&json).expect("deserialize json");
+        assert_eq!(restored.mag_preset, StalkerMagPreset::GenericSafe);
+        assert!(restored.explicit_presets.mag_preset);
+        assert!(!restored.explicit_presets.auth_mode);
+
+        let yaml = serde_saphyr::to_string(&dto).expect("serialize yaml");
+        assert!(!yaml.contains("explicit_presets"), "yaml must not leak the flag: {yaml}");
+        let restored_yaml: StalkerInputConfigDto = serde_saphyr::from_str(&yaml).expect("deserialize yaml");
+        assert_eq!(restored_yaml.mag_preset, StalkerMagPreset::GenericSafe);
+        assert!(restored_yaml.explicit_presets.mag_preset);
+    }
+
+    #[test]
+    fn preset_presence_on_deserialize_marks_explicit() {
+        let dto: StalkerInputConfigDto =
+            serde_saphyr::from_str("mag_preset: generic_safe\n").expect("deserialize yaml");
+        assert_eq!(dto.mag_preset, StalkerMagPreset::GenericSafe);
+        assert!(dto.explicit_presets.mag_preset);
+        let dto: StalkerInputConfigDto = serde_saphyr::from_str("{}\n").expect("deserialize empty yaml");
+        assert!(!dto.explicit_presets.mag_preset);
+        assert!(dto.is_empty());
     }
 
     #[test]

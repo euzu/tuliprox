@@ -670,6 +670,9 @@ pub struct ConfigInput {
     /// Name of the alias a batch promotion folded into the root account. The account keeps that
     /// identity, so a proxy assignment for the alias still applies to it.
     pub batch_promoted_alias: Option<Arc<str>>,
+    /// Stalker config of a batch input before promotion folded the first alias into the root.
+    /// Later aliases inherit presets from this config, not from the promoted alias's merged config.
+    pub batch_stalker_parent: Option<StalkerInputConfig>,
     pub panel_api: Option<PanelApiConfig>,
     pub cache_duration_seconds: u64,
     pub provider_configs: Option<Vec<Arc<ConfigProvider>>>,
@@ -1211,6 +1214,7 @@ impl ConfigInput {
                         if let Some(index) = aliases.iter().position(|alias| alias.enabled) {
                             let mut first = aliases.remove(index);
                             self.batch_promoted_alias = Some(Arc::clone(&first.name));
+                            self.batch_stalker_parent = self.stalker.clone();
                             let stalker = merge_stalker_config(self.stalker.take(), first.stalker.take());
                             self.id = first.id;
                             self.username = first.username.take();
@@ -1240,6 +1244,10 @@ impl ConfigInput {
     }
 
     pub fn as_input(&self, alias: &ConfigInputAlias) -> ConfigInput {
+        // After batch promotion the root carries the promoted alias's merged config. Later aliases
+        // still inherit from the batch input's own config, kept apart in `batch_stalker_parent`.
+        let stalker_parent =
+            if self.batch_promoted_alias.is_some() { self.batch_stalker_parent.clone() } else { self.stalker.clone() };
         ConfigInput {
             id: alias.id,
             name: alias.name.clone(),
@@ -1266,10 +1274,11 @@ impl ConfigInput {
             t_batch_url: None,
             inline_batch: false,
             batch_promoted_alias: None,
+            batch_stalker_parent: None,
             panel_api: self.panel_api.clone(),
             cache_duration_seconds: self.cache_duration_seconds,
             provider_configs: self.provider_configs.clone(),
-            stalker: merge_stalker_config(self.stalker.clone(), alias.stalker.clone()).map(|cfg| {
+            stalker: merge_stalker_config(stalker_parent, alias.stalker.clone()).map(|cfg| {
                 // The alias' own credentials take precedence; fall back to
                 // whatever the inherited config already carries.
                 let username = alias.username.clone().or_else(|| cfg.username.clone());
@@ -1429,6 +1438,7 @@ impl From<&ConfigInputDto> for ConfigInput {
             t_batch_url: None,
             inline_batch: false,
             batch_promoted_alias: None,
+            batch_stalker_parent: None,
             panel_api: dto.panel_api.as_ref().map(PanelApiConfig::from),
             cache_duration_seconds: dto.cache_duration_seconds,
             provider_configs: None,
@@ -2636,6 +2646,72 @@ mod tests {
         };
         let stalker = parent.as_input(&alias).stalker.expect("stalker config");
         assert_eq!(stalker.mag_preset, StalkerMagPreset::default(), "explicit default wins over the parent");
+    }
+
+    #[test]
+    fn stalker_yaml_alias_explicit_default_mag_preset_overrides_parent() {
+        let dto: ConfigInputAliasDto = shared::utils::yaml_from_str(
+            "name: alias\nurl: http://portal.example\nusername: user\npassword: password\nstalker:\n  mag_preset: generic_safe\n",
+        )
+        .expect("alias yaml");
+        let alias = ConfigInputAlias::from(&dto);
+        let parent = ConfigInput {
+            input_type: InputType::StalkerBatch,
+            stalker: Some(StalkerInputConfig { mag_preset: StalkerMagPreset::Mag254Strict, ..Default::default() }),
+            ..Default::default()
+        };
+        let stalker = parent.as_input(&alias).stalker.expect("stalker config");
+        assert_eq!(stalker.mag_preset, StalkerMagPreset::GenericSafe, "explicit default wins over the parent");
+    }
+
+    #[test]
+    fn stalker_batch_second_alias_inherits_batch_preset_not_promoted_alias() {
+        let alias = |id: u16, name: &str, stalker: Option<StalkerInputConfig>| ConfigInputAlias {
+            id,
+            name: name.into(),
+            url: "http://portal.example".to_string(),
+            username: Some("user".to_string()),
+            password: Some("password".to_string()),
+            priority: 0,
+            max_connections: 1,
+            exp_date: None,
+            enabled: true,
+            stalker,
+        };
+        let mut input = ConfigInput {
+            input_type: InputType::StalkerBatch,
+            url: "batch:///tmp/stalker.csv".to_string(),
+            enabled: true,
+            stalker: Some(StalkerInputConfig { auth_mode: StalkerAuthMode::MacOnly, ..Default::default() }),
+            aliases: Some(vec![
+                alias(
+                    1,
+                    "first",
+                    Some(StalkerInputConfig { auth_mode: StalkerAuthMode::CredentialsOnly, ..Default::default() }),
+                ),
+                alias(
+                    2,
+                    "second",
+                    Some(StalkerInputConfig {
+                        device: Some(StalkerDeviceProfile {
+                            mac_address: Some("00:1A:79:00:00:02".to_string()),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                ),
+            ]),
+            ..Default::default()
+        };
+
+        let _ = input.prepare_batch();
+
+        let promoted = input.stalker.as_ref().expect("promoted stalker config");
+        assert_eq!(promoted.auth_mode, StalkerAuthMode::CredentialsOnly, "promoted alias keeps its own preset");
+        let second = input.aliases.as_ref().expect("remaining aliases")[0].clone();
+        let stalker = input.as_input(&second).stalker.expect("second alias stalker config");
+        assert_eq!(stalker.auth_mode, StalkerAuthMode::MacOnly, "second alias inherits the batch preset");
+        assert_eq!(stalker.device.and_then(|device| device.mac_address), Some("00:1A:79:00:00:02".to_string()));
     }
 
     #[test]

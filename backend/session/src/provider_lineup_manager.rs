@@ -1536,6 +1536,7 @@ mod tests {
             t_batch_url: None,
             inline_batch: false,
             batch_promoted_alias: None,
+            batch_stalker_parent: None,
             panel_api: None,
             provider_configs: None,
             playback_provider: None,

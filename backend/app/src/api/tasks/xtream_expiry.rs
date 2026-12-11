@@ -300,7 +300,8 @@ fn collect_accounts(app_state: &AppState) -> Vec<Account> {
                 .filter(|slot| slot.is_root || slot.account_enabled)
                 .filter_map(move |slot| {
                     let (username, password) = slot.username.zip(slot.password)?;
-                    let route = snapshot.route_for_account(input, (!slot.is_root).then_some(slot.name.as_ref())).ok()?;
+                    let route =
+                        snapshot.route_for_account(input, (!slot.is_root).then_some(slot.name.as_ref())).ok()?;
                     let url = input.resolve_url(slot.url).ok()?.into_owned();
                     Some(Account {
                         input_name: Arc::clone(&input.name),
