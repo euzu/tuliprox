@@ -74,15 +74,14 @@ impl VodChannelArchive {
     pub fn has(&self, programme: &EpgProgramme) -> bool { self.airings.contains(programme) }
 }
 
+/// The Live listing needs only the configured policy and which channels have a playable airing.
 #[derive(Default)]
-pub struct VodCatchupGuide {
+pub(crate) struct ReplayAvailability {
     channels: Option<VodCatchupChannels<'static>>,
     playable_keys: HashSet<Arc<str>>,
-    visible_editions: HashMap<MovieLink, VirtualId>,
-    now: i64,
 }
 
-impl VodCatchupGuide {
+impl ReplayAvailability {
     pub(crate) fn configured(channels: &VodCatchupChannels<'_>) -> Self {
         Self { channels: Some(channels.clone().into_owned()), ..Self::default() }
     }
@@ -92,12 +91,21 @@ impl VodCatchupGuide {
         // A configured channel without a playable airing must still override provider archive flags.
         Some(if self.playable_keys.contains(key) { days } else { 0 })
     }
+}
 
-    pub(crate) fn days_for_guide_key(&self, id: &str) -> Option<u16> {
-        let (key, days) = self.channels.as_ref()?.for_guide_id(id)?;
-        // This ID was read from the database, so only an exact published key qualifies.
-        (key == id).then_some(days)
+#[derive(Default)]
+pub struct VodCatchupGuide {
+    availability: ReplayAvailability,
+    visible_editions: HashMap<MovieLink, VirtualId>,
+    now: i64,
+}
+
+impl VodCatchupGuide {
+    pub(crate) fn configured(channels: &VodCatchupChannels<'_>) -> Self {
+        Self { availability: ReplayAvailability::configured(channels), ..Self::default() }
     }
+
+    pub(crate) fn into_availability(self) -> ReplayAvailability { self.availability }
 
     pub(crate) fn set_visible_airings(
         &mut self,
@@ -105,7 +113,7 @@ impl VodCatchupGuide {
         visible: HashMap<MovieLink, VirtualId>,
         now: i64,
     ) {
-        self.playable_keys = by_channel
+        self.availability.playable_keys = by_channel
             .into_iter()
             .filter_map(|(key, candidates)| candidates.has_playable(|link| visible.get(link).copied()).then_some(key))
             .collect();
@@ -115,8 +123,12 @@ impl VodCatchupGuide {
 
     pub fn archive(&self, channel: &EpgChannel) -> Option<VodChannelArchive> {
         let id = channel.id.as_ref();
-        let days = self.days_for_guide_key(id)?;
-        let airings = if self.playable_keys.contains(id) {
+        let (key, days) = self.availability.channels.as_ref()?.for_guide_id(id)?;
+        // This ID was read from the database, so only an exact published key qualifies.
+        if key != id {
+            return None;
+        }
+        let airings = if self.availability.playable_keys.contains(id) {
             ReplaySchedule::new(&channel.programmes)
                 .candidates(days, self.now)
                 .advertised(|link| self.visible_editions.get(link).copied())

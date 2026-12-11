@@ -228,22 +228,31 @@ async fn vod_catchup_xmltv_without_visible_keys_does_not_read_epg_or_video_for_r
     let news = EpgChannel::new("news.guide".intern());
     let user = test_user(|u| u.username = "news-bouquet".into());
 
+    let publication = crate::epg_repository::with_epg_storage_reader(&fixture.app.file_locks, &fixture.epg_path, |r| {
+        Ok(r.snapshot_identity())
+    })
+    .await
+    .unwrap();
     let _epg = fixture.app.file_locks.write_lock(&fixture.epg_path).await;
     let _video = fixture.app.file_locks.write_lock(&fixture.video_path).await;
     for use_memory_cache in [false, true] {
         let target = ConfigTarget { use_memory_cache, ..fixture.target.clone() };
         let guide = timeout(
             Duration::from_secs(2),
-            XtreamGuideMovies::for_xmltv(
+            XtreamGuideMovies::prepare_xmltv(
                 &fixture.app,
                 &fixture.playlists,
                 &target,
                 &user,
+                &fixture.epg_path,
                 chrono::Utc::now().timestamp(),
+                publication,
             ),
         )
         .await
-        .expect("an unconfigured bouquet must not wait for EPG or Video while resolving replay");
+        .expect("an unconfigured bouquet must not wait for EPG or Video while resolving replay")
+        .unwrap()
+        .unwrap();
         assert!(guide.archive(&news).is_none());
         assert!(guide.archive(&cinema).expect("Cinema keeps its VOD policy").effective_days().is_none());
     }

@@ -1,59 +1,162 @@
 //! Request-scoped resolution of published guide links against the viewer's Live and Video listings.
 use crate::{
-    epg_repository::epg_query_channel_results_by_storage_key, xtream_get_epg_file_path_for_target,
-    xtream_get_storage_path, PlaylistStorageState, VodCatchupGuide, VodChannelArchive, XtreamPlaylistIterator,
-    XtreamUserItemLookup,
+    epg_repository::{
+        movie_guide_storage_keys, query_epg_channel, with_epg_storage_reader, with_locked_epg_storage_reader, EpgReader,
+    },
+    xtream_get_epg_file_path_for_target, xtream_get_storage_path, PlaylistStorageState, ReplayAvailability,
+    VodCatchupGuide, VodChannelArchive, XtreamPlaylistIterator, XtreamUserItemLookup,
 };
-use shared::model::{ClusterFlags, EpgChannel, EpgProgramme, XtreamCluster};
+use shared::{
+    error::TuliproxError,
+    model::{CatalogMovieMetadataScope, ClusterFlags, EpgChannel, EpgProgramme, XtreamCluster},
+};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
+    num::NonZeroU16,
+    path::Path,
     sync::Arc,
 };
-use tuliprox_core::model::{
-    vod_replay::ReplaySchedule, AppConfig, ConfigTarget, GuideMovieEdition, MovieLink, ProxyUserCredentials,
-    VodCatchupChannels,
+use tuliprox_core::{
+    model::{
+        vod_replay::{ReplayCandidates, ReplaySchedule},
+        AppConfig, ConfigTarget, GuideMovieEdition, MovieLink, ProxyUserCredentials, VodCatchupChannels,
+    },
+    utils::FileReadGuard,
 };
+
+#[cfg(feature = "test-support")]
+tokio::task_local! {
+    pub static BEFORE_XMLTV_DOCUMENT_LOCK: Arc<tokio::sync::Barrier>;
+}
+
+// A replacement database may start at the same generation as its predecessor.
+type PublicationId = ([u8; 16], u64);
+// Do not keep a request alive indefinitely when the publisher keeps replacing the guide.
+const MAX_XMLTV_ATTEMPTS: usize = 3;
+
+#[derive(Default)]
+struct GuideCandidates {
+    editorial: HashSet<MovieLink>,
+    replay: Vec<(Arc<str>, ReplayCandidates)>,
+}
+
+/// An editorial alias never grants replay; the window must come from the Live replay selection.
+#[derive(Clone, Copy)]
+enum ChannelMovies {
+    CatalogMetadata { replay_days: Option<NonZeroU16> },
+    ReplayOnly { days: NonZeroU16 },
+}
 
 #[derive(Default)]
 pub struct XtreamGuideMovies {
     replay: VodCatchupGuide,
-    /// A configured channel must be proven visible even when the viewer cannot see any films.
-    metadata_channels: HashMap<Arc<str>, bool>,
+    metadata_scope: CatalogMovieMetadataScope,
+    visible: HashMap<Arc<str>, ChannelMovies>,
     editions: HashMap<MovieLink, GuideMovieEdition>,
 }
 
 impl XtreamGuideMovies {
+    fn configured(scope: &CatalogMovieMetadataScope, replay: Option<&VodCatchupChannels<'_>>) -> Self {
+        Self {
+            metadata_scope: scope.clone(),
+            replay: replay.map(VodCatchupGuide::configured).unwrap_or_default(),
+            ..Self::default()
+        }
+    }
+
+    /// Return the viewer's movies and the read guard for both XMLTV passes. Never hold a guide
+    /// lock while reading Live or Video: a queued publisher may need all three files.
     pub async fn for_xmltv(
         app: &Arc<AppConfig>,
         playlists: &PlaylistStorageState,
         target: &ConfigTarget,
         user: &ProxyUserCredentials,
+        path: &Path,
         now: i64,
-    ) -> Self {
-        let Some(channels) = target.movie_guide_channels() else { return Self::default() };
-        let mut guide = Self {
-            replay: target.vod_catchup_channels().as_ref().map(VodCatchupGuide::configured).unwrap_or_default(),
-            metadata_channels: channels.metadata_keys().map(|id| (Arc::from(id), false)).collect(),
-            editions: HashMap::new(),
+    ) -> Result<(Self, FileReadGuard), TuliproxError> {
+        let locks = &app.file_locks;
+        let Some(channels) = target.movie_guide_channels() else {
+            return Ok((Self::default(), locks.read_lock(path).await));
         };
-        if guide.metadata_channels.is_empty() && !user.allows_cluster(XtreamCluster::Video) {
-            return guide;
+        if channels.metadata_scope().is_disabled() && !can_read_movies(app, target, user) {
+            let movies = Self::configured(channels.metadata_scope(), target.vod_catchup_channels().as_ref());
+            return Ok((movies, locks.read_lock(path).await));
         }
-        let live = match XtreamPlaylistIterator::new(XtreamCluster::Live, app, playlists, target, None, user).await {
+
+        // Start before Live: in adopted-case mode its IDs are already in the spelling of the
+        // publication that produced them, not aliases we may fold against a later publication.
+        let mut publication = with_epg_storage_reader(locks, path, |r| Ok(r.snapshot_identity())).await?;
+        for attempt in 1..=MAX_XMLTV_ATTEMPTS {
+            let movies = Self::prepare_xmltv(app, playlists, target, user, path, now, publication).await?;
+            #[cfg(feature = "test-support")]
+            if attempt == 1 {
+                if let Ok(barrier) = BEFORE_XMLTV_DOCUMENT_LOCK.try_with(Arc::clone) {
+                    barrier.wait().await;
+                    barrier.wait().await;
+                }
+            }
+            let (current, guard) = with_locked_epg_storage_reader(locks, path, |r| Ok(r.snapshot_identity())).await?;
+            if let Some(movies) = movies.filter(|_| current == publication) {
+                return Ok((movies, guard));
+            }
+            // Nothing derived from this attempt survives, including Live visibility and replay.
+            log::debug!("EPG for {} changed during XMLTV preparation (attempt {attempt})", target.name);
+            publication = current;
+        }
+        Err(TuliproxError::RepositoryEpg(format!("EPG for {} kept changing while preparing XMLTV", target.name)))
+    }
+
+    /// `None` means the publication changed after reading Live. A prepared view is only safe to
+    /// stream once `for_xmltv` pins that same publication after the Video lookup.
+    pub(crate) async fn prepare_xmltv(
+        app: &Arc<AppConfig>,
+        playlists: &PlaylistStorageState,
+        target: &ConfigTarget,
+        user: &ProxyUserCredentials,
+        path: &Path,
+        now: i64,
+        publication: PublicationId,
+    ) -> Result<Option<Self>, TuliproxError> {
+        let Some(channels) = target.movie_guide_channels() else { return Ok(Some(Self::default())) };
+        let replay = target.vod_catchup_channels();
+        let mut movies = Self::configured(channels.metadata_scope(), replay.as_ref());
+        let live = match XtreamPlaylistIterator::published_live_for_guide(app, playlists, target, user).await {
             Ok(live) => live,
             Err(err) => {
                 log::debug!("No visible Live guide for {}: {err}", target.name);
-                return guide;
+                return Ok(Some(movies));
             }
         };
-        let (_, keys) = live.into_guide_scope(|id| channels.key_for_playlist_id(id)).await;
-        for key in &keys {
-            if let Some(visible) = guide.metadata_channels.get_mut(key) {
-                *visible = true;
-            }
+        let (_, scope) = live.into_guide_scope(Some(&channels), replay.as_ref()).await;
+        if scope.metadata_ids.is_empty() && scope.replay_windows.is_empty() {
+            return Ok(Some(movies));
         }
-        guide.resolve(app, playlists, target, user, keys, now).await;
-        guide
+        let selection = channels.visible_metadata_keys(scope.metadata_ids.into_iter().collect());
+        let video = can_read_movies(app, target, user);
+        let prepared = with_epg_storage_reader(&app.file_locks, path, move |reader| {
+            if reader.snapshot_identity() != publication {
+                return Ok(None);
+            }
+            let mut replay_windows = scope.replay_windows;
+            for key in movie_guide_storage_keys(reader, selection)? {
+                let replay_days = replay_windows.remove(&key);
+                movies.visible.insert(key, ChannelMovies::CatalogMetadata { replay_days });
+            }
+            for (key, days) in replay_windows {
+                movies.visible.insert(key, ChannelMovies::ReplayOnly { days });
+            }
+            let mut links = GuideCandidates::default();
+            if video {
+                for (key, &role) in &movies.visible {
+                    links.read_channel(reader, key, role, now);
+                }
+            }
+            Ok(Some((movies, links)))
+        })
+        .await?;
+        let Some((mut movies, links)) = prepared else { return Ok(None) };
+        movies.resolve_editions(app, playlists, target, user, links, now).await;
+        Ok(Some(movies))
     }
 
     pub(crate) async fn for_replay_listing(
@@ -62,73 +165,55 @@ impl XtreamGuideMovies {
         target: &ConfigTarget,
         user: &ProxyUserCredentials,
         channels: &VodCatchupChannels<'_>,
-        keys: Vec<Arc<str>>,
+        replay_windows: BTreeMap<Arc<str>, NonZeroU16>,
         now: i64,
-    ) -> VodCatchupGuide {
+    ) -> ReplayAvailability {
+        if replay_windows.is_empty() || !can_read_movies(app, target, user) {
+            return ReplayAvailability::configured(channels);
+        }
+        let Some(storage) = xtream_get_storage_path(&app.config.load(), &target.name) else {
+            return ReplayAvailability::configured(channels);
+        };
+        let path = xtream_get_epg_file_path_for_target(&storage);
+        let result = with_epg_storage_reader(&app.file_locks, &path, move |reader| {
+            let mut links = GuideCandidates::default();
+            for (key, days) in replay_windows {
+                links.read_channel(reader, &key, ChannelMovies::ReplayOnly { days }, now);
+            }
+            Ok(links)
+        })
+        .await;
         let mut guide = Self { replay: VodCatchupGuide::configured(channels), ..Self::default() };
-        guide.resolve(app, playlists, target, user, keys, now).await;
-        guide.replay
+        match result {
+            Ok(links) => guide.resolve_editions(app, playlists, target, user, links, now).await,
+            Err(err) => log::debug!("{err}"),
+        }
+        guide.replay.into_availability()
     }
 
-    pub fn includes_channel(&self, id: &str) -> bool { self.metadata_channels.get(id).copied().unwrap_or(true) }
+    pub fn includes_channel(&self, id: &str) -> bool {
+        !self.metadata_scope.covers(id) || self.visible.contains_key(id)
+    }
 
     pub fn has_editions(&self) -> bool { !self.editions.is_empty() }
 
     pub fn edition(&self, channel_id: &str, programme: &EpgProgramme) -> Option<&GuideMovieEdition> {
-        if self.metadata_channels.get(channel_id) != Some(&true) {
-            return None;
-        }
+        let ChannelMovies::CatalogMetadata { .. } = self.visible.get(channel_id)? else { return None };
         self.editions.get(&MovieLink::from_programme(programme)?)
     }
 
     pub fn archive(&self, channel: &EpgChannel) -> Option<VodChannelArchive> { self.replay.archive(channel) }
 
-    /// The Live reader has been released. Read guide links and then Video, without nested read guards.
-    async fn resolve(
+    async fn resolve_editions(
         &mut self,
         app: &Arc<AppConfig>,
         playlists: &PlaylistStorageState,
         target: &ConfigTarget,
         user: &ProxyUserCredentials,
-        keys: Vec<Arc<str>>,
+        links: GuideCandidates,
         now: i64,
     ) {
-        if keys.is_empty()
-            || !user.allows_cluster(XtreamCluster::Video)
-            || !user.allows_cluster(XtreamCluster::Live)
-            || app.skipped_playlist_clusters(&target.name).contains(ClusterFlags::Live)
-        {
-            return;
-        }
-        let Some(storage) = xtream_get_storage_path(&app.config.load(), &target.name) else { return };
-        let path = xtream_get_epg_file_path_for_target(&storage);
-        let guides = match epg_query_channel_results_by_storage_key(&app.file_locks, &path, keys).await {
-            Ok(guides) => guides,
-            Err(err) => {
-                log::debug!("{err}");
-                return;
-            }
-        };
-        let mut replay = Vec::new();
-        let mut editorial = HashSet::new();
-        for (key, result) in guides {
-            let channel = match result {
-                Ok(Some(channel)) => channel,
-                Ok(None) => continue,
-                Err(err) => {
-                    log::warn!("Skipping unreadable EPG channel {key}: {err}");
-                    continue;
-                }
-            };
-            if self.metadata_channels.get(&key) == Some(&true) {
-                editorial.extend(channel.programmes.iter().filter_map(MovieLink::from_programme));
-            }
-            let Some(days) = self.replay.days_for_guide_key(&key) else { continue };
-            let candidates = ReplaySchedule::new(&channel.programmes).candidates(days, now);
-            if !candidates.is_empty() {
-                replay.push((key, candidates));
-            }
-        }
+        let GuideCandidates { editorial, replay } = links;
         if editorial.is_empty() && replay.is_empty() {
             return;
         }
@@ -149,4 +234,37 @@ impl XtreamGuideMovies {
             self.replay.set_visible_airings(replay, visible, now);
         }
     }
+}
+
+impl GuideCandidates {
+    /// Keep the links for Video lookup, not the schedules of every visible channel.
+    fn read_channel(&mut self, reader: &mut EpgReader, key: &Arc<str>, role: ChannelMovies, now: i64) {
+        let channel = match query_epg_channel(reader, key) {
+            Ok(Some(channel)) => channel,
+            Ok(None) => return,
+            Err(err) => {
+                log::warn!("Skipping unreadable EPG channel {key}: {err}");
+                return;
+            }
+        };
+        let replay_days = match role {
+            ChannelMovies::CatalogMetadata { replay_days } => {
+                self.editorial.extend(channel.programmes.iter().filter_map(MovieLink::from_programme));
+                replay_days
+            }
+            ChannelMovies::ReplayOnly { days } => Some(days),
+        };
+        if let Some(days) = replay_days {
+            let candidates = ReplaySchedule::new(&channel.programmes).candidates(days.get(), now);
+            if !candidates.is_empty() {
+                self.replay.push((Arc::clone(key), candidates));
+            }
+        }
+    }
+}
+
+fn can_read_movies(app: &AppConfig, target: &ConfigTarget, user: &ProxyUserCredentials) -> bool {
+    user.allows_cluster(XtreamCluster::Video)
+        && user.allows_cluster(XtreamCluster::Live)
+        && !app.skipped_playlist_clusters(&target.name).contains(ClusterFlags::Live)
 }

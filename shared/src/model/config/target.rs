@@ -293,8 +293,8 @@ mod plugin_ref;
 pub use filter::ConfigTargetFilterDto;
 pub use managed_channels::{validate_managed_channel_refs, ManagedChannelBinding, ManagedChannelStage};
 pub use options::{
-    ConfigTargetOptions, ConfigTargetShareLiveStreams, DeduplicateConfig, DeduplicateKeep, DeduplicateMatchBy,
-    EpgOutputOptions,
+    CatalogMovieMetadataScope, ConfigTargetOptions, ConfigTargetShareLiveStreams, DeduplicateConfig, DeduplicateKeep,
+    DeduplicateMatchBy, EpgOutputOptions,
 };
 pub use output::{
     HdHomeRunTargetOutputDto, M3uTargetOutputDto, PluginTargetOutputDto, StrmTargetOutputDto, TargetOutputDto,

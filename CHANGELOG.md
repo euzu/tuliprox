@@ -322,6 +322,9 @@
   active with `metadata_update.tmdb.enabled` and input `resolve_tmdb`, items that already have a TMDB id and release
   date are queued to backfill a missing TMDB rating.
 
+- Set `options.epg_output.catalog_movie_metadata: all` to show the viewer's movie editions throughout the target's
+  Xtream guide, including channels added on later refreshes (#1044). Existing channel lists and replay settings are unchanged.
+
 - **Catalogue movie details in Xtream XMLTV (#1028).** Channels listed under
   [`options.epg_output.catalog_movie_metadata`](docs/src/configuration/source.md#show-catalogue-movie-details-in-the-xtream-guide)
   show titles, synopsis, directors, cast, genres and the poster from the viewer's matching VOD edition. The programme's

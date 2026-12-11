@@ -509,13 +509,17 @@ order (for example `xmltv_ns`, `onscreen` or `themoviedb.org`). Other programme 
 
 #### Show catalogue movie details in the Xtream guide
 
-To show film details from a viewer's VOD edition, list the published guide IDs on an Xtream target and refresh it:
+To show film details from a viewer's VOD edition across a target's Xtream guide, set `catalog_movie_metadata` to
+`all` and refresh the target. Channels added on later refreshes are included without editing the setting.
 
 ```yaml
 options:
   epg_output:
-    catalog_movie_metadata: [cine-plus-festival.test]
+    catalog_movie_metadata: all
 ```
+
+To enable it only for selected channels, keep using a list of published guide IDs, for example
+`catalog_movie_metadata: [cine-plus-festival.test]`. A list containing `[all]` selects a channel whose ID is `all`.
 
 In `/xmltv.php?output=xtream`, an airing with its own `themoviedb.org` reference to `movie/562299` might show
 *La virgen de agosto* to a viewer who has that edition, and the guide's *Eva en août* to one who does not. When
@@ -565,8 +569,8 @@ score. The field can hold labels from different rating systems (Plex supplies it
 guide leaves off the `system` attribute. If the label is missing or blank, the guide omits `<rating>`; it does not
 infer a classification from `age` or `is_adult`.
 
-The channel list is empty by default. It does not enable `vod_catchup`: a future airing can show its film title without a
-replay marker, and an existing provider `catchup-id` remains unchanged on a metadata-only channel. The option uses
+Omitting the setting or specifying `[]` leaves it off. Neither `all` nor a list enables `vod_catchup`: a future airing
+can show its film title without a replay marker. A metadata-only channel keeps its provider `catchup-id`. The option uses
 published data without fetching movie details. On a mixed target, M3U playlists link explicitly to `output=m3u`
 so their players still see the broadcaster's guide. The default for requests without a selector stays the same.
 

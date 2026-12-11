@@ -83,6 +83,102 @@ async fn the_generation_moves_only_after_the_memory_cache_holds_the_new_playlist
     assert_eq!(live[0].1.name.as_ref(), "new-live");
 }
 
+/// The loader used at startup and on config changes must not install an obsolete snapshot
+/// after a publisher has already installed a newer one.
+#[tokio::test]
+async fn cache_warmup_excludes_a_target_writer_until_its_snapshot_is_installed() {
+    let directory = tempdir().unwrap();
+    let app = app_config_in(directory.path());
+    let state = Arc::new(PlaylistStorageState::new());
+    let target = Arc::new(xtream_target("warmup", true));
+    seed_memory_cached_xtream_target(&app, &state, &target).await;
+    let path = crate::get_target_id_mapping_file(&get_target_storage_path(&app.config.load(), &target.name).unwrap());
+
+    let held = state.data.read().await;
+    tokio::join!(crate::playlist_cache_loader::load_target_into_memory_cache(&app, &state, &target), async {
+        wait_until_blocked_on_the_swap(&state).await;
+        assert!(app.file_locks.try_write_lock(&path).await.is_err(), "the loader has not installed its snapshot yet");
+        drop(held);
+    });
+    assert!(app.file_locks.try_write_lock(&path).await.is_ok());
+}
+
+#[tokio::test]
+async fn catalog_movie_metadata_waits_for_the_published_live_view() {
+    use crate::{epg_repository::with_epg_storage_reader, xtream_get_epg_file_path_for_target, XtreamGuideMovies};
+    use shared::model::{CatalogMovieMetadataScope, EpgChannel, EpgProgramme};
+    use tuliprox_core::model::{Epg, ProxyUserCredentials};
+
+    let directory = tempdir().unwrap();
+    let app = app_config_in(directory.path());
+    let state = Arc::new(PlaylistStorageState::new());
+    let mut target = xtream_target("xmltv-cache-swap", true);
+    let options = &mut target.options.get_or_insert_with(Default::default).epg_output;
+    options.catalog_movie_metadata = CatalogMovieMetadataScope::All;
+    options.adopt_guide_id_case = true;
+    options.lowercase_ids = false;
+    let path = xtream_get_epg_file_path_for_target(&xtream_get_storage_path(&app.config.load(), &target.name).unwrap());
+    let listing = |id: &str| {
+        let mut group = target_group(XtreamCluster::Live, 101, "Cinema");
+        group.channels[0].header.epg_channel_id = Some(id.intern());
+        [group]
+    };
+    crate::persist_playlist(
+        &app,
+        &mut listing("Cine"),
+        None,
+        &target,
+        Some(&state),
+        TargetPlaylistPersistOptions::default(),
+    )
+    .await
+    .unwrap();
+
+    // Both spellings have a schedule. Only the new one belongs to the viewer's new Live listing.
+    let children = ["Cine", "CINE"]
+        .into_iter()
+        .map(|id| {
+            let mut channel = EpgChannel::new(id.intern());
+            channel.programmes.push(EpgProgramme::new(100, 200, id.intern()));
+            Arc::new(channel)
+        })
+        .collect();
+    let guide = Epg { children, ..Default::default() };
+    let mut live = listing("CINE");
+    let swap = Arc::new(tokio::sync::Barrier::new(2));
+    let writer = persist_playlist_with_mode(
+        &app,
+        &mut live,
+        Some(&guide),
+        &target,
+        Some(&state),
+        TargetPlaylistPersistOptions::default(),
+        TargetPersistenceMode::PauseBeforeCacheReload(Arc::clone(&swap)),
+    );
+    let reader = async {
+        swap.wait().await;
+        let (publication, mut keys) = with_epg_storage_reader(&app.file_locks, &path, |r| {
+            Ok((r.snapshot_identity(), r.keys().collect::<Result<Vec<_>, _>>().unwrap()))
+        })
+        .await
+        .unwrap();
+        assert_eq!(keys, ["CINE".intern(), "Cine".intern()], "both schedules are on disk before the read");
+        let mut viewer = ProxyUserCredentials::default();
+        viewer.output_clusters = ClusterFlags::Live;
+        let read = XtreamGuideMovies::prepare_xmltv(&app, &state, &target, &viewer, &path, 100, publication);
+        // Start the Live read while the EPG is already new and the cache still holds Cine.
+        // There is no bouquet file or disk Live scan in this memory-only fixture.
+        let (view, _) = tokio::join!(biased; read, swap.wait());
+        let view = view.unwrap().expect("the EPG did not change during the read");
+        keys.retain(|id| view.includes_channel(id));
+        assert_eq!(keys, ["CINE".intern()], "only the newly listed channel's schedule may be served");
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(writer, reader) })
+        .await
+        .expect("XMLTV and the cache publisher must both make progress");
+    result.unwrap();
+}
+
 /// A playlist file that was written before a later step failed is a new playlist for a reader: the
 /// derived item index is dropped, while the generation stays with the failover groups the run
 /// discarded.

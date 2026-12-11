@@ -32,8 +32,9 @@ use shared::{
     concat_string,
     error::TuliproxError,
     model::{
-        ConfigTargetOptions, EpgChannel, EpgProgramme, EpgProgrammeDto, ShortEpgDto, ShortEpgResultDto, StreamEpgEntry,
-        StreamEpgItemRequest, StreamEpgRequest, StreamEpgResponse, TargetType, XtreamArtwork, XtreamMappingFlags,
+        CatalogMovieMetadataScope, ConfigTargetOptions, EpgChannel, EpgProgramme, EpgProgrammeDto, ShortEpgDto,
+        ShortEpgResultDto, StreamEpgEntry, StreamEpgItemRequest, StreamEpgRequest, StreamEpgResponse, TargetType,
+        XtreamArtwork, XtreamMappingFlags,
     },
     utils::{concat_path, concat_path_leading_slash, seal_web_ui_resource_url, Internable},
 };
@@ -308,6 +309,30 @@ impl EpgIconOutput<'_> {
     }
 }
 
+/// The document reader inherits the guard of the view it is about to serialize.
+async fn lock_xmltv_guide(
+    app: &AppState,
+    output: TargetType,
+    path: &Path,
+    user: &ProxyUserCredentials,
+    target: &ConfigTarget,
+) -> Result<(Arc<XtreamGuideMovies>, utils::FileReadGuard), TuliproxError> {
+    let (movies, guard) = if output == TargetType::Xtream {
+        XtreamGuideMovies::for_xmltv(
+            &app.app_config,
+            &app.playlists,
+            target,
+            user,
+            path,
+            chrono::Utc::now().timestamp(),
+        )
+        .await?
+    } else {
+        (XtreamGuideMovies::default(), app.app_config.file_locks.read_lock(path).await)
+    };
+    Ok((Arc::new(movies), guard))
+}
+
 async fn serve_epg(
     app_state: &Arc<AppState>,
     output: TargetType,
@@ -330,32 +355,36 @@ async fn serve_epg(
     });
     let generator_info = server_url.unwrap_or_default();
 
-    let visible_epg_ids = crate::api::endpoints::user_visibility::collect_visible_epg_channel_ids(
-        &app_state.app_config,
-        target,
-        user,
-        visibility_output,
-    )
-    .await;
-
-    let movies = Arc::new(if output == TargetType::Xtream {
-        XtreamGuideMovies::for_xmltv(
+    let whole_xtream_guide = output == TargetType::Xtream
+        && target
+            .movie_guide_channels()
+            .is_some_and(|channels| matches!(channels.metadata_scope(), CatalogMovieMetadataScope::All));
+    let visible_epg_ids = if whole_xtream_guide {
+        // `includes_channel` checks every key against the publication's filtered Live listing.
+        // Intersecting it with an earlier scan would hide newly visible channels after a retry.
+        None
+    } else {
+        crate::api::endpoints::user_visibility::collect_visible_epg_channel_ids(
             &app_state.app_config,
-            &app_state.playlists,
             target,
             user,
-            chrono::Utc::now().timestamp(),
+            visibility_output,
         )
         .await
-    } else {
-        XtreamGuideMovies::default()
-    });
+    };
+
+    let (movies, bg_lock) = match lock_xmltv_guide(app_state, output, epg_path, user, target).await {
+        Ok(guide) => guide,
+        Err(err) => {
+            error!("Failed to resolve EPG channel visibility for {}: {err}", target.name);
+            return get_empty_epg_response();
+        }
+    };
     let catalogue = target.get_xtream_output().filter(|_| movies.has_editions()).and_then(|xtream| {
         xtream_mapping_option_from_target_options(target, xtream, &app_state.app_config, user, options.encrypt_secret)
             .ok()
             .map(|mapping| catalogue_artwork::CatalogueIcons { target: target.name.clone(), mapping })
     });
-    let bg_lock = app_state.app_config.file_locks.read_lock(epg_path).await;
     let epg_path = epg_path.to_path_buf();
     let (header_tx, headers) = mpsc::channel::<document::ChannelHeader>(8);
     // One queued channel can contain days of programmes. Keep read-ahead bounded during the schedule pass.

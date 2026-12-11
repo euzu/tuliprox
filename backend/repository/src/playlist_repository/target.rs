@@ -16,6 +16,18 @@ use tuliprox_core::{
     utils,
 };
 
+/// Ordinary and replacement publishers hold the mapping write lock from before their first
+/// target write through the cache swap. Readers that need a completed publication enter here
+/// before taking any playlist, cache or EPG guard. No mapping records need to be read.
+pub(crate) async fn read_target_publication(
+    app: &AppConfig,
+    target: &ConfigTarget,
+) -> Result<utils::FileReadGuard, TuliproxError> {
+    let path = get_target_storage_path(&app.config.load(), &target.name)
+        .ok_or_else(|| TuliproxError::RepositoryPlaylist(format!("No storage path for target {}", target.name)))?;
+    Ok(app.file_locks.read_lock(&get_target_id_mapping_file(&path)).await)
+}
+
 pub async fn get_target_id_mapping(
     cfg: &AppConfig,
     target_path: &Path,
@@ -162,6 +174,11 @@ pub(super) async fn load_target_memory_cache_snapshot(
     #[cfg(not(test))]
     let _ = mode;
 
+    #[cfg(test)]
+    if let TargetPersistenceMode::PauseBeforeCacheReload(barrier) = &mode {
+        barrier.wait().await;
+        barrier.wait().await;
+    }
     #[cfg(test)]
     if matches!(mode, TargetPersistenceMode::FailCacheReloadAt(TargetCacheReloadStage::IdMapping)) {
         return Err(target_cache_reload_error(target, "ID mapping", "injected reload failure"));
