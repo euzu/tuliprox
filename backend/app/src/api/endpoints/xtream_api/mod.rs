@@ -458,18 +458,18 @@ async fn xtream_player_api_stream_with_query(
                 stream_ext = None;
             }
             Ok(None) => {
-                // A single channel has no group selection behind it, so its positive
-                // catch-up limit is checked here before the provider request is built.
-                // Group targets keep their per-member selection below.
-                if resolved_target.group().is_none() && timeshift_outside_catchup_limit(&pli, stream_req.action_path) {
-                    return timeshift_unavailable_response(app_state, &user, is_hls_manifest_request).await;
-                }
                 if let (Some(shift), Some((duration, start))) =
                     (user.epg_request_timeshift.as_deref(), stream_req.action_path.split_once('/'))
                 {
                     provider_action_path =
                         format!("{duration}/{}", apply_timeshift(start, &parse_timeshift(Some(shift))));
                     stream_req.action_path = &provider_action_path;
+                }
+                // A single channel has no group selection behind it, so its positive
+                // catch-up limit is checked here on the shifted start the provider
+                // request uses. Group targets keep their per-member selection below.
+                if resolved_target.group().is_none() && timeshift_outside_catchup_limit(&pli, stream_req.action_path) {
+                    return timeshift_unavailable_response(app_state, &user, is_hls_manifest_request).await;
                 }
             }
             Err(status) => return status.into_response(),

@@ -272,6 +272,37 @@ async fn vod_catchup_round_trips_shifted_table_and_xmltv_keys() {
 }
 
 #[tokio::test]
+async fn single_channel_timeshift_limit_uses_the_shifted_start() {
+    let now = chrono::Utc::now().timestamp();
+    let mut fix = Fixture::with_config(&[(now - 7200, now - 3600, "movie/71")], |target, items, _, _| {
+        // Without a configured VOD replay the request stays on the provider path.
+        target.options.get_or_insert_with(Default::default).epg_output.vod_catchup.clear();
+        let live = &mut items[0];
+        live.additional_properties = Some(StreamProperties::Live(Box::new(shared::model::LiveStreamProperties {
+            tv_archive: Some(1),
+            tv_archive_duration: Some(7),
+            ..Default::default()
+        })));
+        if let Some(StreamProperties::Live(props)) = live.additional_properties.as_mut() {
+            assert!(props.set_catchup_days(1));
+        }
+    })
+    .await;
+    fix.set_router(None, Some("-2:00"), None);
+    // The raw start is inside the one-day limit; the shifted start the provider
+    // request uses is two hours older and outside it.
+    let raw_inside = (now - 23 * 3600).to_string();
+    let (status, _) = fix.get(&replay_routes(&fix.vid, &raw_inside)[0]).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    fix.set_router(None, Some("+2:00"), None);
+    // The raw start is outside the limit; the shifted start is inside it, so the
+    // request must not be refused as unavailable.
+    let raw_outside = (now - 25 * 3600).to_string();
+    let (status, _) = fix.get(&replay_routes(&fix.vid, &raw_outside)[0]).await;
+    assert_ne!(status, StatusCode::NOT_FOUND, "shifted start inside the limit must reach the provider");
+}
+
+#[tokio::test]
 async fn vod_catchup_airing_slots_and_replay_keys() {
     use base64::{engine::general_purpose::STANDARD, Engine};
     let minute_fmt = |ts| chrono::DateTime::from_timestamp(ts, 0).unwrap().format("%Y-%m-%d:%H-%M").to_string();

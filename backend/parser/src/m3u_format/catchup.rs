@@ -264,6 +264,31 @@ pub fn extract_m3u_catchup_start_ts(raw_query: Option<&str>) -> Option<i64> {
     None
 }
 
+/// Resolve the catch-up start the template renders for this request.
+///
+/// Collectors are resolved with the same rules as
+/// [`resolve_m3u_catchup_url`] (named params first, then indexed `v0`/`v1`
+/// slots), so the returned timestamp is the start in the provider URL even
+/// when the first collector carries an offset or duration instead.
+pub fn resolve_m3u_catchup_start_ts(
+    source_url: &str,
+    catchup: &CatchupProperties,
+    raw_query: Option<&str>,
+) -> Option<i64> {
+    let template = derived_template_for_mode(source_url, catchup)?;
+    let segments = parse_template(template.as_ref());
+    let placeholders = collect_placeholders(&segments);
+    let collectors = resolve_collectors(raw_query, &placeholders);
+    placeholders.iter().enumerate().find_map(|(idx, placeholder)| {
+        let name = placeholder_name(placeholder);
+        if !["utc", "timestamp", "utcstart"].iter().any(|start| name.eq_ignore_ascii_case(start)) {
+            return None;
+        }
+        let (_, value) = collectors.iter().find(|(collector_idx, _)| *collector_idx == idx)?;
+        parse_catchup_timestamp(value)
+    })
+}
+
 fn validate_catchup_start(start: i64) -> Result<(), TuliproxError> {
     if start > Utc::now().timestamp().saturating_add(MAX_CATCHUP_FUTURE_SKEW_SECS) {
         return Err(TuliproxError::RepositoryM3u("Catchup start timestamp is in the future".to_string()));
