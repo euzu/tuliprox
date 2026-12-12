@@ -56,12 +56,15 @@ impl MetadataResolver {
         debug!("Resolving metadata for: {group}");
 
         // Select the representative file and any metadata already attached to it.
+        // Music tracks never resolve here: processing builds them from
+        // embedded tags and folder names without any network lookup.
         let (is_movie, Some(file), metadata) = (match group {
             MediaGroup::Movie { file, metadata } => (true, Some(file), metadata.as_ref()),
             MediaGroup::Series { show_key: _, episodes } => {
                 let episode = episodes.first()?;
                 (false, Some(&episode.file), episode.metadata.as_ref())
             }
+            MediaGroup::Track { .. } => return None,
         }) else {
             return None;
         };
@@ -281,6 +284,7 @@ mod tests {
             size_bytes: 1024,
             modified_timestamp: 0,
             content_type: shared::model::LibraryContentType::Auto,
+            relative_folders: Vec::new(),
         }
     }
 
@@ -302,6 +306,7 @@ mod tests {
         let file = create_test_file("The.Matrix.1999.1080p.mkv");
         let metadata = match MediaClassifier::classify(&file, &mut std::collections::HashMap::new()) {
             MediaClassification::Movie { metadata, .. } | MediaClassification::Series { metadata, .. } => metadata,
+            MediaClassification::Music { .. } => panic!("Did not expect Music classification"),
             MediaClassification::Recording { .. } => panic!("Did not expect Recording classification"),
         };
         let group = MediaGroup::Movie { file, metadata: Box::new(metadata) };
@@ -364,6 +369,7 @@ mod tests {
         let file = create_test_file("343jfkjh4789dkjfh934z3.Movie.mkv");
         let metadata = match MediaClassifier::classify(&file, &mut std::collections::HashMap::new()) {
             MediaClassification::Movie { metadata, .. } | MediaClassification::Series { metadata, .. } => metadata,
+            MediaClassification::Music { .. } => panic!("Did not expect Music classification"),
             MediaClassification::Recording { .. } => panic!("Did not expect Recording classification"),
         };
         let group = MediaGroup::Movie { file, metadata: Box::new(metadata) };

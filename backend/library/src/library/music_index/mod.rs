@@ -1,0 +1,763 @@
+//! Read-only in-memory music index over the library catalog.
+//!
+//! The builder turns catalog entries into tracks, albums, artists,
+//! folders and genres once; lookups and lists then read the finished
+//! index without touching the file system.
+
+mod build;
+
+#[cfg(test)]
+mod tests;
+
+use arc_swap::ArcSwap;
+use shared::{model::LibraryContentType, utils::deunicode_string};
+use std::{
+    collections::HashMap,
+    sync::{
+        atomic::{AtomicI64, AtomicU64, Ordering},
+        Arc,
+    },
+};
+
+/// One configured scan directory the builder treats as a folder root.
+/// Only enabled directories reach the builder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MusicScanDir {
+    pub path: String,
+    pub content_type: LibraryContentType,
+}
+
+/// Cover art source for a track, album or artist.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MusicCover {
+    /// A cover image file path from the album folder.
+    Path(Arc<str>),
+    /// A thumbnail hash in the metadata storage.
+    Thumbnail(Arc<str>),
+}
+
+/// Replay gain values of one track. Gains are decibels, peaks linear.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct MusicReplayGain {
+    pub track_gain: Option<f32>,
+    pub track_peak: Option<f32>,
+    pub album_gain: Option<f32>,
+    pub album_peak: Option<f32>,
+}
+
+/// One music track. List fields hold indices into the index vectors.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MusicTrack {
+    pub id: Arc<str>,
+    pub title: Arc<str>,
+    pub title_sort: Option<Arc<str>>,
+    pub artist_ids: Vec<usize>,
+    pub album_artist_ids: Vec<usize>,
+    pub album_id: usize,
+    pub disc: Option<u32>,
+    pub track_number: Option<u32>,
+    pub year: Option<u32>,
+    pub genre_ids: Vec<usize>,
+    pub duration_secs: Option<u32>,
+    pub path: Arc<str>,
+    pub cover: Option<MusicCover>,
+    pub created: i64,
+    pub compilation: bool,
+    pub music_folder_id: Option<u32>,
+    pub disc_subtitle: Option<Arc<str>>,
+    pub mb_track_id: Option<Arc<str>>,
+    pub mb_recording_id: Option<Arc<str>>,
+    pub size_bytes: u64,
+    pub suffix: Arc<str>,
+    pub content_type: Arc<str>,
+    pub bit_rate_kbps: Option<u32>,
+    pub replay_gain: Option<MusicReplayGain>,
+    pub bpm: Option<u32>,
+    pub isrc: Vec<Arc<str>>,
+    pub comment: Option<Arc<str>>,
+    pub lyrics: Option<Arc<str>>,
+    pub lyrics_path: Option<Arc<str>>,
+}
+
+/// One disc subtitle of an album, with the disc number it belongs to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MusicDiscSubtitle {
+    pub disc: u32,
+    pub title: Arc<str>,
+}
+
+/// One album, grouped by `MusicBrainz` album id or by lowercase
+/// album artist plus album name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MusicAlbum {
+    pub id: Arc<str>,
+    pub name: Arc<str>,
+    pub sort_name: Arc<str>,
+    pub album_artist_id: usize,
+    pub artist_ids: Vec<usize>,
+    pub album_artist_ids: Vec<usize>,
+    pub year: Option<u32>,
+    pub genre_ids: Vec<usize>,
+    pub song_count: usize,
+    pub duration_secs: u64,
+    pub created: i64,
+    pub compilation: bool,
+    pub cover: Option<MusicCover>,
+    pub disc_subtitles: Vec<MusicDiscSubtitle>,
+    pub music_folder_id: Option<u32>,
+    pub music_folder_ids: Vec<u32>,
+    pub mb_album_id: Option<Arc<str>>,
+    pub mb_release_group_id: Option<Arc<str>>,
+    pub track_ids: Vec<usize>,
+}
+
+/// One artist. Album artists carry their albums; track-only artists
+/// exist so track credits resolve without appearing in ID3 browsing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MusicArtist {
+    pub id: Arc<str>,
+    pub name: Arc<str>,
+    pub sort_name: Arc<str>,
+    pub index_letter: char,
+    pub is_album_artist: bool,
+    pub album_ids: Vec<usize>,
+    pub album_count: usize,
+    pub cover: Option<MusicCover>,
+    pub mb_artist_id: Option<Arc<str>>,
+}
+
+/// One directory in the folder tree below a music folder root.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MusicDir {
+    pub id: Arc<str>,
+    pub name: Arc<str>,
+    pub path: Arc<str>,
+    pub parent_id: Option<usize>,
+    pub music_folder_id: u32,
+    pub child_dir_ids: Vec<usize>,
+    pub track_ids: Vec<usize>,
+}
+
+/// One genre with its song and album counts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MusicGenre {
+    pub name: Arc<str>,
+    pub song_count: usize,
+    pub album_count: usize,
+}
+
+impl MusicAlbum {
+    /// Albums belong to every folder of their tracks, so an album
+    /// spanning scan roots matches each of those folders.
+    #[must_use]
+    pub fn in_music_folder(&self, folder_id: u32) -> bool {
+        self.music_folder_ids.contains(&folder_id) || self.music_folder_id == Some(folder_id)
+    }
+}
+
+/// One music folder root. Ids run 1..n in scan directory order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MusicFolder {
+    pub id: u32,
+    pub name: Arc<str>,
+    pub path: Arc<str>,
+}
+
+/// Album list kinds that need no per-user state. Starred, frequent,
+/// recent and highest lists stay with the per-user store that the
+/// HTTP layer combines with this index later.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AlbumListType {
+    Random,
+    Newest,
+    AlphabeticalByName,
+    AlphabeticalByArtist,
+    ByYear,
+    ByGenre,
+}
+
+/// Parameters for one album list page.
+#[derive(Debug, Clone, Copy)]
+pub struct AlbumListQuery<'a> {
+    pub list_type: AlbumListType,
+    pub offset: usize,
+    pub size: usize,
+    pub music_folder_id: Option<u32>,
+    pub from_year: Option<u32>,
+    pub to_year: Option<u32>,
+    pub genre: Option<&'a str>,
+    pub seed: u64,
+}
+
+/// One page of search hits plus the total before paging.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchPage {
+    pub items: Vec<usize>,
+    pub total: usize,
+}
+
+/// Search parameters. Counts cap at 500 each. The folder filter
+/// narrows every kind before paging, so a page never shrinks.
+#[derive(Debug, Clone, Copy)]
+pub struct SearchQuery<'a> {
+    pub query: &'a str,
+    pub artist_offset: usize,
+    pub artist_count: usize,
+    pub album_offset: usize,
+    pub album_count: usize,
+    pub song_offset: usize,
+    pub song_count: usize,
+    pub music_folder_id: Option<u32>,
+}
+
+/// Search hits as index positions, one page per kind.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchResults {
+    pub artists: SearchPage,
+    pub albums: SearchPage,
+    pub songs: SearchPage,
+}
+
+/// One index letter group of top-level artists.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LetterGroup {
+    pub letter: char,
+    pub artist_ids: Vec<usize>,
+}
+
+/// One index letter group of top-level directories.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FolderLetterGroup {
+    pub letter: char,
+    pub dir_ids: Vec<usize>,
+}
+
+/// The direct children of one music folder root.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FolderTopLevel {
+    pub groups: Vec<FolderLetterGroup>,
+    pub track_ids: Vec<usize>,
+}
+
+/// The finished music index. Vectors stay in build order (the order
+/// in which sorted file paths introduce each entry), and every list
+/// on the entries holds indices into these vectors.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct MusicIndex {
+    tracks: Vec<MusicTrack>,
+    albums: Vec<MusicAlbum>,
+    artists: Vec<MusicArtist>,
+    dirs: Vec<MusicDir>,
+    genres: Vec<MusicGenre>,
+    folders: Vec<MusicFolder>,
+    folder_root_dirs: Vec<usize>,
+    track_by_id: HashMap<Arc<str>, usize>,
+    album_by_id: HashMap<Arc<str>, usize>,
+    artist_by_id: HashMap<Arc<str>, usize>,
+    dir_by_id: HashMap<Arc<str>, usize>,
+    genre_by_name: HashMap<Arc<str>, usize>,
+    track_search: Vec<Arc<str>>,
+    album_search: Vec<Arc<str>>,
+    artist_search: Vec<Arc<str>>,
+}
+
+impl MusicIndex {
+    /// Builds an index from catalog entries, scan directories and
+    /// the space-separated ignored articles list. Pure: no I/O.
+    pub fn build(
+        entries: &[crate::library::MetadataCacheEntry],
+        scan_dirs: &[MusicScanDir],
+        ignored_articles: &str,
+    ) -> Self {
+        build::build_index(entries, scan_dirs, ignored_articles)
+    }
+
+    #[must_use]
+    pub fn empty() -> Self { Self::default() }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool { self.tracks.is_empty() }
+
+    #[must_use]
+    pub fn tracks(&self) -> &[MusicTrack] { &self.tracks }
+
+    #[must_use]
+    pub fn albums(&self) -> &[MusicAlbum] { &self.albums }
+
+    #[must_use]
+    pub fn artists(&self) -> &[MusicArtist] { &self.artists }
+
+    #[must_use]
+    pub fn dirs(&self) -> &[MusicDir] { &self.dirs }
+
+    #[must_use]
+    pub fn genres(&self) -> &[MusicGenre] { &self.genres }
+
+    #[must_use]
+    pub fn folders(&self) -> &[MusicFolder] { &self.folders }
+
+    #[must_use]
+    pub fn track_count(&self) -> usize { self.tracks.len() }
+
+    #[must_use]
+    pub fn track(&self, id: &str) -> Option<&MusicTrack> { self.track_by_id.get(id).map(|index| &self.tracks[*index]) }
+
+    #[must_use]
+    pub fn album(&self, id: &str) -> Option<&MusicAlbum> { self.album_by_id.get(id).map(|index| &self.albums[*index]) }
+
+    #[must_use]
+    pub fn artist(&self, id: &str) -> Option<&MusicArtist> {
+        self.artist_by_id.get(id).map(|index| &self.artists[*index])
+    }
+
+    #[must_use]
+    pub fn dir(&self, id: &str) -> Option<&MusicDir> { self.dir_by_id.get(id).map(|index| &self.dirs[*index]) }
+
+    #[must_use]
+    pub fn genre_by_name(&self, name: &str) -> Option<&MusicGenre> {
+        let key = name.trim().to_lowercase();
+        self.genre_by_name.get(key.as_str()).map(|index| &self.genres[*index])
+    }
+
+    /// Album indices of one artist, sorted by year then name.
+    #[must_use]
+    pub fn albums_of_artist(&self, artist_id: &str) -> &[usize] {
+        self.artist(artist_id).map_or(&[], |artist| artist.album_ids.as_slice())
+    }
+
+    /// Track indices of one album, sorted by disc, track then title.
+    #[must_use]
+    pub fn tracks_of_album(&self, album_id: &str) -> &[usize] {
+        self.album(album_id).map_or(&[], |album| album.track_ids.as_slice())
+    }
+
+    /// The root directory index of one music folder.
+    #[must_use]
+    pub fn root_dir(&self, music_folder_id: u32) -> Option<&MusicDir> {
+        let position = usize::try_from(music_folder_id).ok()?.checked_sub(1)?;
+        self.folder_root_dirs.get(position).map(|index| &self.dirs[*index])
+    }
+}
+
+impl MusicIndex {
+    /// Top-level album artists grouped by index letter, A-Z then the
+    /// `#` group. With a folder id only artists with an album in that
+    /// folder appear.
+    #[must_use]
+    pub fn top_level_artists(&self, music_folder_id: Option<u32>) -> Vec<LetterGroup> {
+        let mut groups: std::collections::BTreeMap<char, Vec<usize>> = std::collections::BTreeMap::new();
+        for (index, artist) in self.artists.iter().enumerate() {
+            if !artist.is_album_artist {
+                continue;
+            }
+            if let Some(folder_id) = music_folder_id {
+                let in_folder = artist.album_ids.iter().any(|album| self.albums[*album].in_music_folder(folder_id));
+                if !in_folder {
+                    continue;
+                }
+            }
+            groups.entry(artist.index_letter).or_default().push(index);
+        }
+        let mut result: Vec<LetterGroup> = groups
+            .into_iter()
+            .map(|(letter, mut artist_ids)| {
+                artist_ids.sort_by_cached_key(|index| self.artists[*index].sort_name.to_lowercase());
+                LetterGroup { letter, artist_ids }
+            })
+            .collect();
+        if let Some(position) = result.iter().position(|group| group.letter == '#') {
+            let hash_group = result.remove(position);
+            result.push(hash_group);
+        }
+        result
+    }
+
+    /// Direct subdirectories of one music folder root grouped by
+    /// first letter, plus the tracks sitting in the root itself.
+    #[must_use]
+    pub fn top_level_index(&self, music_folder_id: u32) -> FolderTopLevel {
+        let Some(root) = self.root_dir(music_folder_id) else {
+            return FolderTopLevel { groups: Vec::new(), track_ids: Vec::new() };
+        };
+        let mut groups: std::collections::BTreeMap<char, Vec<usize>> = std::collections::BTreeMap::new();
+        for dir_id in &root.child_dir_ids {
+            groups.entry(first_letter(&self.dirs[*dir_id].name)).or_default().push(*dir_id);
+        }
+        let mut result: Vec<FolderLetterGroup> =
+            groups.into_iter().map(|(letter, dir_ids)| FolderLetterGroup { letter, dir_ids }).collect();
+        if let Some(position) = result.iter().position(|group| group.letter == '#') {
+            let hash_group = result.remove(position);
+            result.push(hash_group);
+        }
+        FolderTopLevel { groups: result, track_ids: root.track_ids.clone() }
+    }
+
+    fn genre_index(&self, name: &str) -> Option<usize> {
+        let key = name.trim().to_lowercase();
+        self.genre_by_name.get(key.as_str()).copied()
+    }
+
+    fn folder_matches(album_folder: Option<u32>, filter: Option<u32>) -> bool {
+        filter.is_none_or(|folder_id| album_folder == Some(folder_id))
+    }
+
+    fn folder_matches_album(album: &MusicAlbum, filter: Option<u32>) -> bool {
+        filter.is_none_or(|folder_id| album.in_music_folder(folder_id))
+    }
+
+    /// One page of an album list. Random order depends only on the
+    /// seed, so equal seeds return equal pages.
+    #[must_use]
+    pub fn album_list(&self, query: AlbumListQuery<'_>) -> Vec<usize> {
+        let mut items: Vec<usize> = (0..self.albums.len())
+            .filter(|index| Self::folder_matches_album(&self.albums[*index], query.music_folder_id))
+            .collect();
+        match query.list_type {
+            AlbumListType::Random => shuffle_seeded(&mut items, query.seed),
+            AlbumListType::Newest => {
+                items.sort_by_cached_key(|index| {
+                    let album = &self.albums[*index];
+                    (std::cmp::Reverse(album.created), album.name.to_lowercase(), album.id.clone())
+                });
+            }
+            AlbumListType::AlphabeticalByName => {
+                items.sort_by_cached_key(|index| {
+                    let album = &self.albums[*index];
+                    (album.sort_name.to_lowercase(), album.name.to_lowercase(), album.id.clone())
+                });
+            }
+            AlbumListType::AlphabeticalByArtist => {
+                items.sort_by_cached_key(|index| {
+                    let album = &self.albums[*index];
+                    (
+                        self.artists[album.album_artist_id].sort_name.to_lowercase(),
+                        album.sort_name.to_lowercase(),
+                        album.id.clone(),
+                    )
+                });
+            }
+            AlbumListType::ByYear => {
+                let from = query.from_year;
+                let to = query.to_year;
+                let descending = from.is_some_and(|f| to.is_some_and(|t| f > t));
+                items.retain(|index| year_matches(self.albums[*index].year, from, to));
+                if descending {
+                    items.sort_by_cached_key(|index| {
+                        let album = &self.albums[*index];
+                        (std::cmp::Reverse(album.year.unwrap_or(0)), album.name.to_lowercase(), album.id.clone())
+                    });
+                } else {
+                    items.sort_by_cached_key(|index| {
+                        let album = &self.albums[*index];
+                        (album.year.unwrap_or(0), album.name.to_lowercase(), album.id.clone())
+                    });
+                }
+            }
+            AlbumListType::ByGenre => {
+                if let Some(genre_id) = query.genre.and_then(|name| self.genre_index(name)) {
+                    items.retain(|index| self.albums[*index].genre_ids.contains(&genre_id));
+                } else {
+                    items.clear();
+                }
+                items.sort_by_cached_key(|index| {
+                    let album = &self.albums[*index];
+                    (
+                        album.name.to_lowercase(),
+                        self.artists[album.album_artist_id].name.to_lowercase(),
+                        album.id.clone(),
+                    )
+                });
+            }
+        }
+        page(&items, query.offset, query.size)
+    }
+
+    /// Random tracks. Size caps at 500.
+    #[must_use]
+    pub fn random_songs(
+        &self,
+        size: usize,
+        genre: Option<&str>,
+        from_year: Option<u32>,
+        to_year: Option<u32>,
+        music_folder_id: Option<u32>,
+        seed: u64,
+    ) -> Vec<usize> {
+        let genre_id = genre.and_then(|name| self.genre_index(name));
+        if genre.is_some() && genre_id.is_none() {
+            return Vec::new();
+        }
+
+        let mut items: Vec<usize> = (0..self.tracks.len())
+            .filter(|index| {
+                let track = &self.tracks[*index];
+                Self::folder_matches(track.music_folder_id, music_folder_id)
+                    && year_matches(track.year, from_year, to_year)
+                    && genre_id.is_none_or(|genre| track.genre_ids.contains(&genre))
+            })
+            .collect();
+        shuffle_seeded(&mut items, seed);
+        items.truncate(size.min(COUNT_CAP));
+        items
+    }
+
+    /// Tracks of one genre sorted by title, one page. Count caps at 500.
+    #[must_use]
+    pub fn songs_by_genre(&self, genre: &str, count: usize, offset: usize, music_folder_id: Option<u32>) -> Vec<usize> {
+        let Some(genre_id) = self.genre_index(genre) else {
+            return Vec::new();
+        };
+        let mut items: Vec<usize> = (0..self.tracks.len())
+            .filter(|index| {
+                let track = &self.tracks[*index];
+                Self::folder_matches(track.music_folder_id, music_folder_id) && track.genre_ids.contains(&genre_id)
+            })
+            .collect();
+        items.sort_by_cached_key(|index| {
+            let track = &self.tracks[*index];
+            (track.title.to_lowercase(), track.path.clone())
+        });
+        page(&items, offset, count.min(COUNT_CAP))
+    }
+
+    /// Matches artists, albums and songs against one query. Matching
+    /// ignores case and accents; an empty word list matches everything.
+    #[must_use]
+    pub fn search3(&self, query: &SearchQuery<'_>) -> SearchResults {
+        let words = query_words(query.query);
+        let folder = query.music_folder_id;
+        let mut artist_ids: Vec<usize> = self
+            .artist_search
+            .iter()
+            .enumerate()
+            .filter(|(_, haystack)| search_matches(haystack, &words))
+            .filter(|(index, _)| {
+                folder.is_none_or(|folder_id| {
+                    self.artists[*index].album_ids.iter().any(|album| self.albums[*album].in_music_folder(folder_id))
+                })
+            })
+            .map(|(index, _)| index)
+            .collect();
+        artist_ids.sort_by_cached_key(|index| {
+            let artist = &self.artists[*index];
+            (artist.sort_name.to_lowercase(), artist.id.clone())
+        });
+        let mut album_ids: Vec<usize> = self
+            .album_search
+            .iter()
+            .enumerate()
+            .filter(|(_, haystack)| search_matches(haystack, &words))
+            .filter(|(index, _)| Self::folder_matches_album(&self.albums[*index], folder))
+            .map(|(index, _)| index)
+            .collect();
+        album_ids.sort_by_cached_key(|index| {
+            let album = &self.albums[*index];
+            (album.name.to_lowercase(), album.id.clone())
+        });
+        let mut song_ids: Vec<usize> = self
+            .track_search
+            .iter()
+            .enumerate()
+            .filter(|(_, haystack)| search_matches(haystack, &words))
+            .filter(|(index, _)| Self::folder_matches(self.tracks[*index].music_folder_id, folder))
+            .map(|(index, _)| index)
+            .collect();
+        song_ids.sort_by_cached_key(|index| {
+            let track = &self.tracks[*index];
+            (track.title.to_lowercase(), track.path.clone())
+        });
+        SearchResults {
+            artists: SearchPage {
+                total: artist_ids.len(),
+                items: page(&artist_ids, query.artist_offset, query.artist_count.min(COUNT_CAP)),
+            },
+            albums: SearchPage {
+                total: album_ids.len(),
+                items: page(&album_ids, query.album_offset, query.album_count.min(COUNT_CAP)),
+            },
+            songs: SearchPage {
+                total: song_ids.len(),
+                items: page(&song_ids, query.song_offset, query.song_count.min(COUNT_CAP)),
+            },
+        }
+    }
+}
+
+/// Page size ceiling for song and search counts.
+const COUNT_CAP: usize = 500;
+
+/// The index letter for a sort name. One leading ignored article
+/// plus a space is stripped first; digits and other non-letters
+/// land in the `#` group.
+#[must_use]
+pub fn index_letter(sort_name: &str, ignored_articles: &str) -> char {
+    let articles: Vec<String> = ignored_articles.split_whitespace().map(str::to_lowercase).collect();
+    letter_of(sort_name, &articles)
+}
+
+fn letter_of(sort_name: &str, articles_lower: &[String]) -> char {
+    first_letter(strip_article(sort_name, articles_lower))
+}
+
+fn strip_article<'a>(sort_name: &'a str, articles_lower: &[String]) -> &'a str {
+    let trimmed = sort_name.trim_start();
+    if let Some((first, rest)) = trimmed.split_once(' ') {
+        if !rest.trim().is_empty() && articles_lower.iter().any(|article| article == &first.to_lowercase()) {
+            return rest.trim_start();
+        }
+    }
+    trimmed
+}
+
+fn first_letter(name: &str) -> char {
+    name.chars().next().and_then(|c| if c.is_alphabetic() { c.to_uppercase().next() } else { None }).unwrap_or('#')
+}
+
+fn year_matches(year: Option<u32>, from_year: Option<u32>, to_year: Option<u32>) -> bool {
+    if from_year.is_none() && to_year.is_none() {
+        return true;
+    }
+    let (low, high) = year_range(from_year, to_year);
+    year.is_some_and(|value| value >= low && value <= high)
+}
+
+fn year_range(from_year: Option<u32>, to_year: Option<u32>) -> (u32, u32) {
+    let low = from_year.unwrap_or(0).min(to_year.unwrap_or(u32::MAX));
+    let high = from_year.unwrap_or(0).max(to_year.unwrap_or(u32::MAX));
+    (low, high)
+}
+
+fn page(items: &[usize], offset: usize, size: usize) -> Vec<usize> {
+    items.iter().skip(offset).take(size).copied().collect()
+}
+
+/// Fisher-Yates shuffle driven by splitmix64, so a seed always
+/// yields the same order.
+fn shuffle_seeded(items: &mut [usize], seed: u64) {
+    let mut state = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    for i in (1..items.len()).rev() {
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        let bound = u64::try_from(i + 1).unwrap_or(u64::MAX);
+        let j = usize::try_from(z % bound).unwrap_or(0);
+        items.swap(i, j);
+    }
+}
+
+/// Normalized search words of one text: accents removed, lowercase.
+fn normalize_words(text: &str) -> Vec<String> {
+    deunicode_string(text).to_lowercase().split_whitespace().map(ToString::to_string).collect()
+}
+
+fn query_words(query: &str) -> Vec<String> {
+    normalize_words(query)
+        .iter()
+        .map(|word| word.trim_matches('"').trim_end_matches('*').to_string())
+        .filter(|word| !word.is_empty())
+        .collect()
+}
+
+fn search_matches(haystack: &str, words: &[String]) -> bool {
+    !words.iter().any(|word| !haystack.split_whitespace().any(|candidate| candidate.contains(word.as_str())))
+}
+
+/// The published music index plus rebuild bookkeeping.
+///
+/// Invariant: a rebuild takes the next generation after it loads
+/// the catalog and publishes only while its generation is still
+/// current. The publish lock makes the generation check and the
+/// store one step, so a slower older rebuild that finishes late
+/// drops its result instead of overwriting a newer index. A failed
+/// load takes no generation, so it cannot discard an older build.
+pub struct MusicIndexHolder {
+    index: ArcSwap<MusicIndex>,
+    generation: AtomicU64,
+    built_at_ms: AtomicI64,
+    publish_lock: std::sync::Mutex<()>,
+    active_scans: AtomicU64,
+    listener_active_scans: AtomicU64,
+}
+
+impl Default for MusicIndexHolder {
+    fn default() -> Self { Self::new() }
+}
+
+impl MusicIndexHolder {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            index: ArcSwap::from_pointee(MusicIndex::empty()),
+            generation: AtomicU64::new(0),
+            built_at_ms: AtomicI64::new(0),
+            publish_lock: std::sync::Mutex::new(()),
+            active_scans: AtomicU64::new(0),
+            listener_active_scans: AtomicU64::new(0),
+        }
+    }
+
+    /// The current index snapshot.
+    #[must_use]
+    pub fn load(&self) -> Arc<MusicIndex> { self.index.load_full() }
+
+    /// Starts a rebuild and returns its generation.
+    pub fn begin_rebuild(&self) -> u64 { self.generation.fetch_add(1, Ordering::SeqCst).wrapping_add(1) }
+
+    /// Publishes a built index unless a newer rebuild has started.
+    /// Returns true when the index went live.
+    pub fn publish(&self, generation: u64, index: MusicIndex) -> bool {
+        let Ok(_guard) = self.publish_lock.lock() else {
+            return false;
+        };
+        if generation != self.generation.load(Ordering::SeqCst) {
+            return false;
+        }
+        self.index.store(Arc::new(index));
+        self.built_at_ms.store(now_ms(), Ordering::SeqCst);
+        true
+    }
+
+    /// Publish time of the current index in milliseconds since the
+    /// epoch, or 0 when no index was published yet.
+    #[must_use]
+    pub fn built_at_ms(&self) -> i64 { self.built_at_ms.load(Ordering::SeqCst) }
+
+    /// Counts one started scan. Overlapping scans each count once.
+    pub fn scan_started(&self) { self.active_scans.fetch_add(1, Ordering::SeqCst); }
+
+    /// Counts one finished scan. The count never drops below zero.
+    pub fn scan_finished(&self) {
+        let _ = self.active_scans.try_update(Ordering::SeqCst, Ordering::SeqCst, |count| Some(count.saturating_sub(1)));
+    }
+
+    /// Counts one started scan from the event listener.
+    pub fn listener_scan_started(&self) { self.listener_active_scans.fetch_add(1, Ordering::SeqCst); }
+
+    /// Counts one finished listener scan. The count never drops below zero.
+    pub fn listener_scan_finished(&self) {
+        let _ = self
+            .listener_active_scans
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |count| Some(count.saturating_sub(1)));
+    }
+
+    /// Drops every listener scan count. A lagged event stream may have
+    /// lost the finish events, so the listener share restarts from zero
+    /// while system job scans keep their own count.
+    pub fn reset_listener_scans(&self) { self.listener_active_scans.store(0, Ordering::SeqCst); }
+
+    #[must_use]
+    pub fn is_scanning(&self) -> bool {
+        self.active_scans.load(Ordering::SeqCst) > 0 || self.listener_active_scans.load(Ordering::SeqCst) > 0
+    }
+
+    #[must_use]
+    pub fn track_count(&self) -> usize { self.load().track_count() }
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| i64::try_from(duration.as_millis()).unwrap_or(i64::MAX))
+}

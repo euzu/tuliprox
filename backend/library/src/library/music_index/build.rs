@@ -1,0 +1,730 @@
+use super::{
+    letter_of, normalize_words, MusicAlbum, MusicArtist, MusicCover, MusicDir, MusicDiscSubtitle, MusicFolder,
+    MusicGenre, MusicIndex, MusicReplayGain, MusicScanDir, MusicTrack,
+};
+use crate::library::{MediaMetadata, MetadataCacheEntry, MusicMetadata, UNKNOWN_ALBUM, UNKNOWN_ARTIST};
+use shared::model::LibraryContentType;
+use std::{
+    collections::{BTreeSet, HashMap, HashSet},
+    sync::Arc,
+};
+
+/// Shared strings are interned once per build so repeated artist,
+/// album and genre names share one allocation.
+#[derive(Default)]
+struct Interner {
+    values: HashMap<String, Arc<str>>,
+}
+
+impl Interner {
+    fn intern(&mut self, value: &str) -> Arc<str> {
+        if let Some(existing) = self.values.get(value) {
+            return Arc::clone(existing);
+        }
+        let owned: Arc<str> = Arc::from(value);
+        self.values.insert(value.to_string(), Arc::clone(&owned));
+        owned
+    }
+}
+
+fn hash16(input: &str) -> String { blake3::hash(input.as_bytes()).to_hex().chars().take(16).collect() }
+
+fn track_id(path: &str) -> Arc<str> { Arc::from(format!("tr-{}", hash16(path))) }
+
+fn album_key(mb_album_id: Option<&str>, album_artist: &str, album: &str) -> String {
+    match mb_album_id {
+        Some(id) => id.to_string(),
+        None => format!("{}\0{}", album_artist.to_lowercase(), album.to_lowercase()),
+    }
+}
+
+fn album_id(key: &str) -> Arc<str> { Arc::from(format!("al-{}", hash16(key))) }
+
+fn artist_hash_input(name: &str, mb_artist_id: Option<&str>) -> String {
+    mb_artist_id.map_or_else(|| name.to_lowercase(), ToString::to_string)
+}
+
+fn non_empty(value: &str) -> Option<&str> {
+    let trimmed = value.trim();
+    (!trimmed.is_empty()).then_some(trimmed)
+}
+
+fn mb_id(value: Option<&str>) -> Option<String> { value.and_then(non_empty).map(ToString::to_string) }
+
+fn dedupe_names(names: Vec<String>) -> Vec<String> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut result = Vec::new();
+    for name in names {
+        if seen.insert(name.to_lowercase()) {
+            result.push(name);
+        }
+    }
+    result
+}
+
+fn trimmed_names(values: &[String]) -> Vec<String> {
+    values.iter().filter_map(|value| non_empty(value).map(ToString::to_string)).collect()
+}
+
+fn effective_artists(m: &MusicMetadata) -> Vec<String> {
+    let listed = dedupe_names(trimmed_names(&m.artists));
+    if !listed.is_empty() {
+        return listed;
+    }
+    non_empty(&m.artist).map_or_else(Vec::new, |artist| vec![artist.to_string()])
+}
+
+fn effective_album_artists(m: &MusicMetadata, artists: &[String]) -> Vec<String> {
+    let listed = dedupe_names(trimmed_names(&m.album_artists));
+    if !listed.is_empty() {
+        return listed;
+    }
+    if let Some(album_artist) = non_empty(m.album_artist.as_deref().unwrap_or_default()) {
+        return vec![album_artist.to_string()];
+    }
+    artists.to_vec()
+}
+
+fn effective_genres(m: &MusicMetadata) -> Vec<String> {
+    if !m.genres.is_empty() {
+        return dedupe_names(trimmed_names(&m.genres));
+    }
+    m.genre.as_deref().and_then(non_empty).map_or_else(Vec::new, |genre| vec![genre.to_string()])
+}
+
+fn title_fallback(path: &str) -> String {
+    let file_name = path.rsplit('/').next().unwrap_or(path);
+    match file_name.rsplit_once('.') {
+        Some((stem, _)) if !stem.is_empty() => stem.to_string(),
+        _ => file_name.to_string(),
+    }
+}
+
+fn track_cover(m: &MusicMetadata, thumbnail_hash: Option<&str>) -> Option<MusicCover> {
+    if let Some(cover_path) = m.cover_path.as_deref().and_then(non_empty) {
+        return Some(MusicCover::Path(Arc::from(cover_path)));
+    }
+    thumbnail_hash.and_then(non_empty).map(|hash| MusicCover::Thumbnail(Arc::from(hash)))
+}
+
+/// One folder root candidate in scan directory order.
+struct Root {
+    path: String,
+}
+
+fn normalize_root(path: &str) -> String {
+    let trimmed = path.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        "/".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn root_matches(root: &str, path: &str) -> bool {
+    if root == "/" {
+        return path.starts_with('/');
+    }
+    path == root || path.strip_prefix(root).is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// The longest matching root wins; ties keep scan order.
+fn assign_root(roots: &[Root], path: &str) -> Option<usize> {
+    let mut best: Option<usize> = None;
+    for (position, root) in roots.iter().enumerate() {
+        if root_matches(&root.path, path) && best.is_none_or(|current| root.path.len() > roots[current].path.len()) {
+            best = Some(position);
+        }
+    }
+    best
+}
+
+fn folder_name(root: &str) -> &str {
+    match root.rsplit_once('/') {
+        Some((_, name)) if !name.is_empty() => name,
+        _ => root,
+    }
+}
+
+struct ArtistBuild {
+    id: Arc<str>,
+    name: Arc<str>,
+    mb_artist_id: Option<Arc<str>>,
+    sort_track: Option<Arc<str>>,
+    sort_album: Option<Arc<str>>,
+    is_album_artist: bool,
+    album_builds: HashSet<usize>,
+}
+
+struct AlbumBuild {
+    id: Arc<str>,
+    name: Arc<str>,
+    album_sort: Option<Arc<str>>,
+    mb_album_id: Option<Arc<str>>,
+    mb_release_group_id: Option<Arc<str>>,
+    album_artist: usize,
+    folder_ids: BTreeSet<u32>,
+    track_ids: Vec<usize>,
+}
+
+#[derive(Default)]
+struct Builders {
+    interner: Interner,
+    artists: Vec<ArtistBuild>,
+    artist_by_key: HashMap<String, usize>,
+    albums: Vec<AlbumBuild>,
+    album_by_key: HashMap<String, usize>,
+    genre_names: Vec<Arc<str>>,
+    genre_by_key: HashMap<String, usize>,
+}
+
+impl Builders {
+    fn new() -> Self { Self::default() }
+
+    fn artist_idx(
+        &mut self,
+        name: &str,
+        mb_artist_id: Option<&str>,
+        is_album_artist: bool,
+        sort: Option<&str>,
+        sort_is_album: bool,
+    ) -> usize {
+        let key = match mb_artist_id {
+            Some(id) => format!("mb:{id}"),
+            None => format!("n:{}", name.to_lowercase()),
+        };
+        if let Some(existing) = self.artist_by_key.get(&key).copied() {
+            let build = &mut self.artists[existing];
+            build.is_album_artist |= is_album_artist;
+            if build.mb_artist_id.is_none() {
+                build.mb_artist_id = mb_artist_id.map(Arc::from);
+            }
+            let slot = if sort_is_album { &mut build.sort_album } else { &mut build.sort_track };
+            if slot.is_none() {
+                *slot = sort.and_then(non_empty).map(Arc::from);
+            }
+            return existing;
+        }
+        let index = self.artists.len();
+        let interned_name = self.interner.intern(name);
+        self.artist_by_key.insert(key, index);
+        self.artists.push(ArtistBuild {
+            id: Arc::from(format!("ar-{}", hash16(&artist_hash_input(name, mb_artist_id)))),
+            name: interned_name,
+            mb_artist_id: mb_artist_id.map(Arc::from),
+            sort_track: if sort_is_album { None } else { sort.and_then(non_empty).map(Arc::from) },
+            sort_album: if sort_is_album { sort.and_then(non_empty).map(Arc::from) } else { None },
+            is_album_artist,
+            album_builds: HashSet::new(),
+        });
+        index
+    }
+
+    fn genre_idx(&mut self, name: &str) -> usize {
+        let key = name.to_lowercase();
+        if let Some(existing) = self.genre_by_key.get(&key).copied() {
+            return existing;
+        }
+        let index = self.genre_names.len();
+        let interned = self.interner.intern(name);
+        self.genre_by_key.insert(key, index);
+        self.genre_names.push(interned);
+        index
+    }
+}
+
+pub(super) fn build_index(
+    entries: &[MetadataCacheEntry],
+    scan_dirs: &[MusicScanDir],
+    ignored_articles: &str,
+) -> MusicIndex {
+    let articles_lower: Vec<String> = ignored_articles.split_whitespace().map(str::to_lowercase).collect();
+    let sorted = sorted_music_entries(entries);
+    let roots: Vec<Root> = scan_dirs
+        .iter()
+        .filter(|dir| matches!(dir.content_type, LibraryContentType::Music | LibraryContentType::Auto))
+        .map(|dir| Root { path: normalize_root(&dir.path) })
+        .collect();
+    let root_of: Vec<Option<usize>> = sorted.iter().map(|(_, entry)| assign_root(&roots, &entry.file_path)).collect();
+    let (folders, folder_id_of_root) = build_folders(&roots, &root_of);
+
+    let mut builders = Builders::new();
+    let mut tracks: Vec<MusicTrack> = Vec::with_capacity(sorted.len());
+    for (position, (metadata, entry)) in sorted.iter().enumerate() {
+        let folder_id = root_of[position].and_then(|root| folder_id_of_root.get(&root).copied());
+        push_track(&mut builders, &mut tracks, entry, metadata, folder_id);
+    }
+
+    let genre_names = sort_genres(&builders.genre_names, &mut tracks);
+    let albums = finalize_albums(&builders, &tracks, &genre_names);
+    let artists = finalize_artists(&builders, &albums, &articles_lower);
+    let (dirs, folder_root_dirs) = build_dirs(&tracks, &folders);
+    let search_strings = build_search(&tracks, &albums, &artists);
+    let genre_by_name: HashMap<Arc<str>, usize> =
+        genre_names.iter().enumerate().map(|(index, name)| (Arc::from(name.to_lowercase().as_str()), index)).collect();
+    let genres = build_genres(&genre_names, &tracks, &albums);
+
+    MusicIndex {
+        track_by_id: tracks.iter().enumerate().map(|(index, track)| (Arc::clone(&track.id), index)).collect(),
+        album_by_id: albums.iter().enumerate().map(|(index, album)| (Arc::clone(&album.id), index)).collect(),
+        artist_by_id: artists.iter().enumerate().map(|(index, artist)| (Arc::clone(&artist.id), index)).collect(),
+        dir_by_id: dirs.iter().enumerate().map(|(index, dir)| (Arc::clone(&dir.id), index)).collect(),
+        tracks,
+        albums,
+        artists,
+        dirs,
+        genres,
+        folders,
+        folder_root_dirs,
+        genre_by_name,
+        track_search: search_strings.tracks,
+        album_search: search_strings.albums,
+        artist_search: search_strings.artists,
+    }
+}
+
+fn sorted_music_entries(entries: &[MetadataCacheEntry]) -> Vec<(&MusicMetadata, &MetadataCacheEntry)> {
+    let mut music: Vec<(&MusicMetadata, &MetadataCacheEntry)> = entries
+        .iter()
+        .filter_map(|entry| match &entry.metadata {
+            MediaMetadata::Music(metadata) => Some((metadata, entry)),
+            _ => None,
+        })
+        .collect();
+    music
+        .sort_by(|(_, left), (_, right)| left.file_path.cmp(&right.file_path).then_with(|| left.uuid.cmp(&right.uuid)));
+    music.dedup_by(|(_, next), (_, prev)| next.file_path == prev.file_path);
+    music
+}
+
+fn build_folders(roots: &[Root], root_of: &[Option<usize>]) -> (Vec<MusicFolder>, HashMap<usize, u32>) {
+    let mut used: HashSet<usize> = HashSet::new();
+    for root in root_of.iter().flatten() {
+        used.insert(*root);
+    }
+    let mut folders = Vec::new();
+    let mut folder_id_of_root: HashMap<usize, u32> = HashMap::new();
+    for (position, root) in roots.iter().enumerate() {
+        if !used.contains(&position) {
+            continue;
+        }
+        let folder_id = u32::try_from(folders.len() + 1).unwrap_or(u32::MAX);
+        folder_id_of_root.insert(position, folder_id);
+        folders.push(MusicFolder {
+            id: folder_id,
+            name: Arc::from(folder_name(&root.path)),
+            path: Arc::from(root.path.as_str()),
+        });
+    }
+    (folders, folder_id_of_root)
+}
+
+fn dedupe_indices(indices: Vec<usize>) -> Vec<usize> {
+    let mut seen: HashSet<usize> = HashSet::new();
+    let mut result = Vec::new();
+    for index in indices {
+        if seen.insert(index) {
+            result.push(index);
+        }
+    }
+    result
+}
+
+fn resolve_track_artists(
+    builders: &mut Builders,
+    m: &MusicMetadata,
+    artist_names: &[String],
+    album_artist_names: &[String],
+) -> (Vec<usize>, Vec<usize>) {
+    let mb_track_artist = mb_id(m.mb_artist_id.as_deref());
+    let mb_album_artist = mb_id(m.mb_album_artist_id.as_deref()).or_else(|| {
+        if non_empty(m.album_artist.as_deref().unwrap_or_default()).is_none() {
+            mb_track_artist.clone()
+        } else {
+            None
+        }
+    });
+    let artist_ids = dedupe_indices(
+        artist_names
+            .iter()
+            .enumerate()
+            .map(|(position, name)| {
+                builders.artist_idx(
+                    name,
+                    if position == 0 { mb_track_artist.as_deref() } else { None },
+                    false,
+                    if position == 0 { m.artist_sort.as_deref() } else { None },
+                    false,
+                )
+            })
+            .collect(),
+    );
+    let album_artist_ids = dedupe_indices(
+        album_artist_names
+            .iter()
+            .enumerate()
+            .map(|(position, name)| {
+                builders.artist_idx(
+                    name,
+                    if position == 0 { mb_album_artist.as_deref() } else { None },
+                    true,
+                    if position == 0 { m.album_artist_sort.as_deref() } else { None },
+                    true,
+                )
+            })
+            .collect(),
+    );
+    (artist_ids, album_artist_ids)
+}
+
+fn resolve_album(
+    builders: &mut Builders,
+    m: &MusicMetadata,
+    folder_id: Option<u32>,
+    album_artist_ids: &[usize],
+    primary_album_name: &str,
+) -> usize {
+    let primary_album_artist = album_artist_ids.first().copied().unwrap_or(0);
+    let album_name = non_empty(&m.album).unwrap_or(UNKNOWN_ALBUM);
+    let mb_album = mb_id(m.mb_album_id.as_deref());
+    let key = album_key(mb_album.as_deref(), primary_album_name, album_name);
+    let album_idx = if let Some(existing) = builders.album_by_key.get(&key).copied() {
+        existing
+    } else {
+        let index = builders.albums.len();
+        builders.album_by_key.insert(key.clone(), index);
+        builders.albums.push(AlbumBuild {
+            id: album_id(&key),
+            name: builders.interner.intern(album_name),
+            album_sort: m.album_sort.as_deref().and_then(non_empty).map(Arc::from),
+            mb_album_id: mb_album.as_deref().map(Arc::from),
+            mb_release_group_id: mb_id(m.mb_release_group_id.as_deref()).map(Arc::from),
+            album_artist: primary_album_artist,
+            folder_ids: folder_id.into_iter().collect(),
+            track_ids: Vec::new(),
+        });
+        index
+    };
+    if builders.albums[album_idx].album_sort.is_none() {
+        builders.albums[album_idx].album_sort = m.album_sort.as_deref().and_then(non_empty).map(Arc::from);
+    }
+    if builders.albums[album_idx].mb_release_group_id.is_none() {
+        builders.albums[album_idx].mb_release_group_id = mb_id(m.mb_release_group_id.as_deref()).map(Arc::from);
+    }
+    if let Some(folder_id) = folder_id {
+        builders.albums[album_idx].folder_ids.insert(folder_id);
+    }
+    builders.artists[primary_album_artist].album_builds.insert(album_idx);
+    album_idx
+}
+
+fn push_track(
+    builders: &mut Builders,
+    tracks: &mut Vec<MusicTrack>,
+    entry: &MetadataCacheEntry,
+    m: &MusicMetadata,
+    folder_id: Option<u32>,
+) {
+    let mut artist_names = effective_artists(m);
+    if artist_names.is_empty() {
+        artist_names.push(UNKNOWN_ARTIST.to_string());
+    }
+    let mut album_artist_names = effective_album_artists(m, &artist_names);
+    if album_artist_names.is_empty() {
+        album_artist_names.push(UNKNOWN_ARTIST.to_string());
+    }
+    let (artist_ids, album_artist_ids) = resolve_track_artists(builders, m, &artist_names, &album_artist_names);
+    let primary_album_name = album_artist_names.first().map_or(UNKNOWN_ARTIST, String::as_str);
+    let album_idx = resolve_album(builders, m, folder_id, &album_artist_ids, primary_album_name);
+
+    let genre_ids = effective_genres(m).iter().map(|name| builders.genre_idx(name)).collect::<Vec<_>>();
+    let title_fallback_owned;
+    let title: &str = if let Some(value) = non_empty(&m.title) {
+        value
+    } else {
+        title_fallback_owned = title_fallback(&entry.file_path);
+        &title_fallback_owned
+    };
+    let track = MusicTrack {
+        id: track_id(&entry.file_path),
+        title: Arc::from(title),
+        title_sort: m.title_sort.as_deref().and_then(non_empty).map(Arc::from),
+        artist_ids,
+        album_artist_ids,
+        album_id: album_idx,
+        disc: m.disc,
+        track_number: m.track,
+        year: m.year,
+        genre_ids,
+        duration_secs: m.duration_secs,
+        path: Arc::from(entry.file_path.as_str()),
+        cover: track_cover(m, entry.thumbnail_hash.as_deref()),
+        created: m.created,
+        compilation: m.compilation,
+        music_folder_id: folder_id,
+        disc_subtitle: m.disc_subtitle.as_deref().and_then(non_empty).map(Arc::from),
+        mb_track_id: mb_id(m.mb_track_id.as_deref()).map(Arc::from),
+        mb_recording_id: mb_id(m.mb_recording_id.as_deref()).map(Arc::from),
+        size_bytes: m.size_bytes,
+        suffix: Arc::from(m.suffix.as_str()),
+        content_type: Arc::from(m.content_type.as_str()),
+        bit_rate_kbps: m.bit_rate_kbps,
+        replay_gain: m.replay_gain.as_ref().map(|gain| MusicReplayGain {
+            track_gain: gain.track_gain,
+            track_peak: gain.track_peak,
+            album_gain: gain.album_gain,
+            album_peak: gain.album_peak,
+        }),
+        bpm: m.bpm,
+        isrc: m.isrc.iter().filter_map(|value| non_empty(value).map(Arc::from)).collect(),
+        comment: m.comment.as_deref().and_then(non_empty).map(Arc::from),
+        lyrics: m.lyrics.as_deref().and_then(non_empty).map(Arc::from),
+        lyrics_path: m.lyrics_path.as_deref().and_then(non_empty).map(Arc::from),
+    };
+    builders.albums[album_idx].track_ids.push(tracks.len());
+    tracks.push(track);
+}
+
+/// Sorts genres by name and rewrites track genre indices to match.
+fn sort_genres(names: &[Arc<str>], tracks: &mut [MusicTrack]) -> Vec<Arc<str>> {
+    let mut order: Vec<usize> = (0..names.len()).collect();
+    order.sort_by_cached_key(|index| (names[*index].to_lowercase(), Arc::clone(&names[*index])));
+    let mut remap = vec![0_usize; names.len()];
+    for (new_index, old_index) in order.iter().enumerate() {
+        remap[*old_index] = new_index;
+    }
+    for track in tracks.iter_mut() {
+        for genre_id in &mut track.genre_ids {
+            *genre_id = remap[*genre_id];
+        }
+    }
+    order.iter().map(|index| Arc::clone(&names[*index])).collect()
+}
+
+fn build_genres(names: &[Arc<str>], tracks: &[MusicTrack], albums: &[MusicAlbum]) -> Vec<MusicGenre> {
+    let mut genres: Vec<MusicGenre> =
+        names.iter().map(|name| MusicGenre { name: Arc::clone(name), song_count: 0, album_count: 0 }).collect();
+    for track in tracks {
+        for genre_id in &track.genre_ids {
+            genres[*genre_id].song_count += 1;
+        }
+    }
+    for album in albums {
+        for genre_id in &album.genre_ids {
+            genres[*genre_id].album_count += 1;
+        }
+    }
+    genres
+}
+
+fn track_order_key(track: &MusicTrack) -> (u32, u32, String, Arc<str>) {
+    (
+        track.disc.unwrap_or(0),
+        track.track_number.unwrap_or(0),
+        track.title_sort.as_ref().unwrap_or(&track.title).to_lowercase(),
+        Arc::clone(&track.path),
+    )
+}
+
+fn finalize_albums(builders: &Builders, tracks: &[MusicTrack], genre_names: &[Arc<str>]) -> Vec<MusicAlbum> {
+    builders
+        .albums
+        .iter()
+        .map(|build| {
+            let mut track_ids = build.track_ids.clone();
+            track_ids.sort_by_cached_key(|index| track_order_key(&tracks[*index]));
+            let mut genre_counts: HashMap<usize, usize> = HashMap::new();
+            let mut artist_set: BTreeSet<usize> = BTreeSet::new();
+            let mut album_artist_set: BTreeSet<usize> = BTreeSet::new();
+            let mut year: Option<u32> = None;
+            let mut duration_secs: u64 = 0;
+            let mut created: Option<i64> = None;
+            let mut compilation = false;
+            let mut cover: Option<MusicCover> = None;
+            let mut disc_subtitles: Vec<MusicDiscSubtitle> = Vec::new();
+            for track_id in &track_ids {
+                let track = &tracks[*track_id];
+                for genre_id in &track.genre_ids {
+                    *genre_counts.entry(*genre_id).or_insert(0) += 1;
+                }
+                artist_set.extend(track.artist_ids.iter().copied());
+                album_artist_set.extend(track.album_artist_ids.iter().copied());
+                if let Some(track_year) = track.year {
+                    year = Some(year.map_or(track_year, |current| current.max(track_year)));
+                }
+                duration_secs += u64::from(track.duration_secs.unwrap_or(0));
+                created = Some(created.map_or(track.created, |current| current.min(track.created)));
+                compilation |= track.compilation;
+                if cover.is_none() {
+                    cover.clone_from(&track.cover);
+                }
+                if let Some(subtitle) = &track.disc_subtitle {
+                    let disc = track.disc.unwrap_or(1);
+                    if !disc_subtitles
+                        .iter()
+                        .any(|existing| existing.disc == disc && existing.title.as_ref() == subtitle.as_ref())
+                    {
+                        disc_subtitles.push(MusicDiscSubtitle { disc, title: Arc::clone(subtitle) });
+                    }
+                }
+            }
+            let mut genre_ids: Vec<usize> = genre_counts.keys().copied().collect();
+            genre_ids.sort_by_cached_key(|genre_id| {
+                (
+                    std::cmp::Reverse(genre_counts[genre_id]),
+                    genre_names[*genre_id].to_lowercase(),
+                    Arc::clone(&genre_names[*genre_id]),
+                )
+            });
+            MusicAlbum {
+                id: Arc::clone(&build.id),
+                name: Arc::clone(&build.name),
+                sort_name: build.album_sort.clone().unwrap_or_else(|| Arc::clone(&build.name)),
+                album_artist_id: build.album_artist,
+                artist_ids: artist_set.into_iter().collect(),
+                album_artist_ids: album_artist_set.into_iter().collect(),
+                year,
+                genre_ids,
+                song_count: track_ids.len(),
+                duration_secs,
+                created: created.unwrap_or(0),
+                compilation,
+                cover,
+                disc_subtitles,
+                music_folder_id: build.folder_ids.iter().next().copied(),
+                music_folder_ids: build.folder_ids.iter().copied().collect(),
+                mb_album_id: build.mb_album_id.clone(),
+                mb_release_group_id: build.mb_release_group_id.clone(),
+                track_ids,
+            }
+        })
+        .collect()
+}
+
+fn finalize_artists(builders: &Builders, albums: &[MusicAlbum], articles_lower: &[String]) -> Vec<MusicArtist> {
+    builders
+        .artists
+        .iter()
+        .map(|build| {
+            let sort_name: Arc<str> = if build.is_album_artist {
+                build.sort_album.clone().or_else(|| build.sort_track.clone())
+            } else {
+                build.sort_track.clone().or_else(|| build.sort_album.clone())
+            }
+            .unwrap_or_else(|| Arc::clone(&build.name));
+            let mut album_ids: Vec<usize> = build.album_builds.iter().copied().collect();
+            album_ids.sort_by_cached_key(|index| {
+                let album = &albums[*index];
+                (album.year.is_none(), album.year.unwrap_or(0), album.name.to_lowercase(), Arc::clone(&album.id))
+            });
+            let cover = album_ids.iter().find_map(|index| albums[*index].cover.clone());
+            MusicArtist {
+                id: Arc::clone(&build.id),
+                name: Arc::clone(&build.name),
+                index_letter: letter_of(&sort_name, articles_lower),
+                is_album_artist: build.is_album_artist,
+                album_count: album_ids.len(),
+                album_ids,
+                cover,
+                mb_artist_id: build.mb_artist_id.clone(),
+                sort_name,
+            }
+        })
+        .collect()
+}
+
+fn dir_chain(root: &str, file_path: &str) -> Vec<String> {
+    let parent = file_path.rsplit_once('/').map_or("", |(head, _)| head);
+    if parent.is_empty() || parent == root {
+        return vec![root.to_string()];
+    }
+    let relative = parent.strip_prefix(root).unwrap_or(parent).trim_start_matches('/');
+    let mut chain = vec![root.to_string()];
+    let mut current = root.to_string();
+    for segment in relative.split('/').filter(|segment| !segment.is_empty()) {
+        current = if current == "/" { format!("/{segment}") } else { format!("{current}/{segment}") };
+        chain.push(current.clone());
+    }
+    chain
+}
+
+fn ensure_dir(
+    dirs: &mut Vec<MusicDir>,
+    by_path: &mut HashMap<String, usize>,
+    path: &str,
+    parent: Option<usize>,
+    music_folder_id: u32,
+) -> usize {
+    if let Some(existing) = by_path.get(path).copied() {
+        return existing;
+    }
+    let index = dirs.len();
+    by_path.insert(path.to_string(), index);
+    dirs.push(MusicDir {
+        id: Arc::from(format!("dr-{}", hash16(path))),
+        name: Arc::from(folder_name(path)),
+        path: Arc::from(path),
+        parent_id: parent,
+        music_folder_id,
+        child_dir_ids: Vec::new(),
+        track_ids: Vec::new(),
+    });
+    if let Some(parent_index) = parent {
+        dirs[parent_index].child_dir_ids.push(index);
+    }
+    index
+}
+
+fn build_dirs(tracks: &[MusicTrack], folders: &[MusicFolder]) -> (Vec<MusicDir>, Vec<usize>) {
+    let mut dirs: Vec<MusicDir> = Vec::new();
+    let mut by_path: HashMap<String, usize> = HashMap::new();
+    let mut folder_root_dirs: Vec<usize> = Vec::with_capacity(folders.len());
+    for folder in folders {
+        let root_index = ensure_dir(&mut dirs, &mut by_path, &folder.path, None, folder.id);
+        folder_root_dirs.push(root_index);
+        for (track_index, track) in tracks.iter().enumerate() {
+            if track.music_folder_id != Some(folder.id) {
+                continue;
+            }
+            let chain = dir_chain(&folder.path, &track.path);
+            let mut parent_index = root_index;
+            for path in chain.iter().skip(1) {
+                parent_index = ensure_dir(&mut dirs, &mut by_path, path, Some(parent_index), folder.id);
+            }
+            dirs[parent_index].track_ids.push(track_index);
+        }
+    }
+    for dir_index in 0..dirs.len() {
+        let mut child_ids = dirs[dir_index].child_dir_ids.clone();
+        child_ids.sort_by_cached_key(|index| (dirs[*index].name.to_lowercase(), Arc::clone(&dirs[*index].path)));
+        dirs[dir_index].child_dir_ids = child_ids;
+        let mut track_ids = dirs[dir_index].track_ids.clone();
+        track_ids.sort_by_cached_key(|index| (tracks[*index].title.to_lowercase(), Arc::clone(&tracks[*index].path)));
+        dirs[dir_index].track_ids = track_ids;
+    }
+    (dirs, folder_root_dirs)
+}
+
+fn search_text(parts: &[&str]) -> Arc<str> { Arc::from(normalize_words(&parts.join(" ")).join(" ").as_str()) }
+
+struct SearchStrings {
+    tracks: Vec<Arc<str>>,
+    albums: Vec<Arc<str>>,
+    artists: Vec<Arc<str>>,
+}
+
+fn build_search(tracks: &[MusicTrack], albums: &[MusicAlbum], artists: &[MusicArtist]) -> SearchStrings {
+    let track_search = tracks
+        .iter()
+        .map(|track| {
+            let mut parts: Vec<&str> = vec![&track.title];
+            parts.extend(track.artist_ids.iter().map(|index| artists[*index].name.as_ref()));
+            parts.push(&albums[track.album_id].name);
+            search_text(&parts)
+        })
+        .collect();
+    let album_search =
+        albums.iter().map(|album| search_text(&[&album.name, &artists[album.album_artist_id].name])).collect();
+    let artist_search = artists.iter().map(|artist| search_text(&[&artist.name, &artist.sort_name])).collect();
+    SearchStrings { tracks: track_search, albums: album_search, artists: artist_search }
+}

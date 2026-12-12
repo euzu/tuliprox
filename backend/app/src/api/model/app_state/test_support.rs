@@ -302,6 +302,7 @@ fn build_test_app_state(
     let metadata_manager = Arc::new(MetadataUpdateManager::new(tokens.metadata.clone()));
 
     let maintenance = super::create_test_maintenance(&app_config.config.load().storage_dir);
+    let subsonic_users = crate::api::model::SubsonicUserState::for_app_config(&app_config, None);
     Arc::new(AppState {
         app_config,
         http_clients: Arc::new(crate::model::HttpClients::unconfigured().expect("unconfigured http clients")),
@@ -326,6 +327,9 @@ fn build_test_app_state(
         playlists: Arc::new(PlaylistStorageState::new()),
         geoip,
         metadata_manager,
+        music_index: Arc::new(tuliprox_library::library::MusicIndexHolder::new()),
+        subsonic_transcodes: Arc::new(crate::api::model::TranscodeGate::new()),
+        subsonic_users,
         auth: AuthState::for_tests(),
         playlist_updates,
         jobs: tuliprox_jobs::JobRegistry::new(),

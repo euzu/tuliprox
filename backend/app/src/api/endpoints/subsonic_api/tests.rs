@@ -1,0 +1,2207 @@
+use super::{response::render_xml, subsonic_api_register};
+use crate::{
+    api::model::create_test_app_state,
+    model::{ApiProxyConfig, Config, ConfigSource, ConfigTarget, SourcesConfig, SubsonicConfig},
+};
+use axum::{
+    body::Body,
+    http::{HeaderMap, Method, Request, StatusCode},
+    Router,
+};
+use md5::Digest;
+use serde_json::{json, Value};
+use shared::model::{
+    ApiProxyConfigDto, NetworkAccessDto, PlayerFeaturesDto, ProxyUserCredentialsDto, ProxyUserStatus, TargetUserDto,
+};
+use std::sync::Arc;
+use tower::ServiceExt;
+
+const SALT: &str = "salt1";
+
+fn token(secret: &str, salt: &str) -> String {
+    let mut hasher = md5::Md5::new();
+    hasher.update(secret.as_bytes());
+    hasher.update(salt.as_bytes());
+    let digest = hasher.finalize();
+    hex::encode(digest)
+}
+
+fn auth_query(username: &str, secret: &str) -> String {
+    format!("u={username}&t={}&s={SALT}&v=1.16.1&c=tester", token(secret, SALT))
+}
+
+fn user(username: &str, password: &str, music_password: Option<&str>, music: bool) -> ProxyUserCredentialsDto {
+    ProxyUserCredentialsDto {
+        username: username.to_string(),
+        password: password.to_string(),
+        subsonic_password: music_password.map(str::to_string),
+        player_features: Some(PlayerFeaturesDto { music: Some(music), ..Default::default() }),
+        ..Default::default()
+    }
+}
+
+fn test_state(enabled: bool, legacy: bool) -> Arc<crate::api::model::AppState> {
+    test_state_with_storage(enabled, legacy, None)
+}
+
+fn test_state_with_storage(
+    enabled: bool,
+    legacy: bool,
+    storage_dir: Option<&std::path::Path>,
+) -> Arc<crate::api::model::AppState> {
+    let config = Config {
+        subsonic: Some(SubsonicConfig {
+            enabled,
+            legacy_plaintext_auth: legacy,
+            ignored_articles: "The".to_string(),
+            transcoding: true,
+            max_transcodes: 4,
+            scrobbling: crate::model::ScrobblingConfig::default(),
+        }),
+        user_access_control: true,
+        storage_dir: storage_dir.map_or_else(String::new, |path| path.to_string_lossy().into_owned()),
+        ..Default::default()
+    };
+    let state = create_test_app_state(config);
+    let target = Arc::new(ConfigTarget {
+        managed_channels: Vec::new(),
+        curation: None,
+        id: 1,
+        enabled: true,
+        name: "main".into(),
+        options: None,
+        sort: None,
+        filter: tuliprox_core::model::StagedFilter::default(),
+        output: Vec::new(),
+        rename: None,
+        mapping_ids: None,
+        mapping: Arc::default(),
+        favourites: None,
+        processing_order: shared::model::ProcessingOrder::default(),
+        execution_plan: tuliprox_core::model::TargetExecutionPlan::default(),
+        watch: None,
+        use_memory_cache: false,
+    });
+    let sources = SourcesConfig {
+        inputs: Vec::new(),
+        sources: vec![ConfigSource { inputs: Vec::new(), targets: vec![target] }],
+        ..Default::default()
+    };
+    state.app_config.sources.store(Arc::new(sources));
+
+    let mut dave = user("dave", "davepass", None, true);
+    dave.exp_date = Some(1);
+    let mut erin = user("erin", "erinpass", None, true);
+    erin.status = Some(ProxyUserStatus::Disabled);
+    let mut frank = user("frank", "frankpass", Some("frankmusic"), true);
+    frank.network_access =
+        Some(NetworkAccessDto { allowed_networks: Some(vec!["10.0.0.0/8".to_string()]), allowed_countries: None });
+    let mut grace = user("grace", "gracepass", Some("gracemusic"), true);
+    grace.network_access =
+        Some(NetworkAccessDto { allowed_networks: Some(vec!["127.0.0.0/8".to_string()]), allowed_countries: None });
+    let dto = ApiProxyConfigDto {
+        user: vec![TargetUserDto {
+            target: "main".to_string(),
+            credentials: vec![
+                user("alice", "alicepass", Some("musicpass"), true),
+                user("bob", "bobpass", None, true),
+                user("carol", "carolpass", None, false),
+                dave,
+                erin,
+                frank,
+                grace,
+            ],
+        }],
+        ..Default::default()
+    };
+    let mut api_proxy = ApiProxyConfig::from(&dto);
+    for target_user in &mut api_proxy.user {
+        for credentials in &mut target_user.credentials {
+            Arc::make_mut(credentials).resolve_plan(&std::collections::HashMap::new());
+        }
+    }
+    state.app_config.set_api_proxy(api_proxy).expect("api proxy stays valid");
+    state
+}
+
+fn router(state: &Arc<crate::api::model::AppState>) -> Router {
+    subsonic_api_register()
+        .with_state(Arc::clone(state))
+        .layer(axum::extract::connect_info::MockConnectInfo(std::net::SocketAddr::from(([127, 0, 0, 1], 12345))))
+}
+
+async fn call(
+    state: &Arc<crate::api::model::AppState>,
+    method: Method,
+    uri: &str,
+    form: Option<&str>,
+) -> (StatusCode, String) {
+    let mut builder = Request::builder().method(method).uri(uri);
+    if form.is_some() {
+        builder = builder.header("content-type", "application/x-www-form-urlencoded");
+    }
+    let request =
+        builder.body(form.map(|body| Body::from(body.to_string())).unwrap_or_default()).expect("request builds");
+    let response = router(state).oneshot(request).await.expect("router answers");
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), 1_000_000).await.expect("body reads");
+    (status, String::from_utf8(bytes.to_vec()).expect("body is utf8"))
+}
+
+fn error_code(body: &str) -> i64 {
+    let value: Value = serde_json::from_str(body).expect("json body");
+    value["subsonic-response"]["error"]["code"].as_i64().expect("error code present")
+}
+
+fn status_field(body: &str) -> String {
+    let value: Value = serde_json::from_str(body).expect("json body");
+    value["subsonic-response"]["status"].as_str().expect("status present").to_string()
+}
+
+#[tokio::test]
+async fn ping_envelope_is_exact_in_xml_and_json() {
+    let state = test_state(true, false);
+    let auth = auth_query("alice", "musicpass");
+    let version = env!("CARGO_PKG_VERSION");
+
+    let (status, body) = call(&state, Method::GET, &format!("/rest/ping?{auth}"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body,
+        format!(
+            "<subsonic-response xmlns=\"http://subsonic.org/restapi\" status=\"ok\" version=\"1.16.1\" \
+             type=\"tuliprox\" serverVersion=\"{version}\" openSubsonic=\"true\"></subsonic-response>"
+        )
+    );
+
+    let (status, body) = call(&state, Method::GET, &format!("/rest/ping?f=json&{auth}"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body,
+        format!(
+            "{{\"subsonic-response\":{{\"status\":\"ok\",\"version\":\"1.16.1\",\"type\":\"tuliprox\",\
+             \"serverVersion\":\"{version}\",\"openSubsonic\":true}}}}"
+        )
+    );
+}
+
+#[tokio::test]
+async fn error_envelope_is_exact() {
+    let state = test_state(true, false);
+    let version = env!("CARGO_PKG_VERSION");
+    let (status, body) = call(&state, Method::GET, "/rest/ping?f=json", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body,
+        format!(
+            "{{\"subsonic-response\":{{\"status\":\"failed\",\"version\":\"1.16.1\",\"type\":\"tuliprox\",\
+             \"serverVersion\":\"{version}\",\"openSubsonic\":true,\
+             \"error\":{{\"code\":10,\"message\":\"Required parameter is missing: u\"}}}}}}"
+        )
+    );
+}
+
+#[test]
+fn nested_fixture_xml_conversion() {
+    let fixture = json!({
+        "status": "ok",
+        "version": "1.16.1",
+        "type": "tuliprox",
+        "serverVersion": "3.3.239",
+        "openSubsonic": true,
+        "genres": {"genre": [
+            {"value": "Rock & Roll <live>", "songCount": 1, "albumCount": 1},
+            {"value": "Jazz", "songCount": 2, "albumCount": 3}
+        ]},
+        "artistInfo": {"biography": "A & B <band>", "musicBrainzId": "mb-1"},
+        "openSubsonicExtensions": [{"name": "formPost", "versions": [1]}]
+    });
+    let xml = render_xml(fixture.as_object().expect("object")).expect("xml renders");
+    assert_eq!(
+        xml,
+        "<subsonic-response xmlns=\"http://subsonic.org/restapi\" status=\"ok\" version=\"1.16.1\" \
+         type=\"tuliprox\" serverVersion=\"3.3.239\" openSubsonic=\"true\">\
+         <genres><genre songCount=\"1\" albumCount=\"1\">Rock &amp; Roll &lt;live&gt;</genre>\
+         <genre songCount=\"2\" albumCount=\"3\">Jazz</genre></genres>\
+         <artistInfo><biography>A &amp; B &lt;band&gt;</biography><musicBrainzId>mb-1</musicBrainzId></artistInfo>\
+         <openSubsonicExtensions name=\"formPost\"><versions>1</versions></openSubsonicExtensions>\
+         </subsonic-response>"
+    );
+}
+
+#[tokio::test]
+async fn jsonp_wraps_and_bad_callback_is_error_10() {
+    let state = test_state(true, false);
+    let auth = auth_query("bob", "bobpass");
+    let (status, body) = call(&state, Method::GET, &format!("/rest/ping?f=jsonp&callback=app.cb&{auth}"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.starts_with("app.cb({\"subsonic-response\":"), "{body}");
+    assert!(body.ends_with("})"), "{body}");
+
+    let (_, body) = call(&state, Method::GET, &format!("/rest/ping?f=jsonp&callback=bad-name&{auth}"), None).await;
+    assert_eq!(status_field(&body), "failed");
+    assert_eq!(error_code(&body), 10);
+}
+
+#[tokio::test]
+async fn view_suffix_and_post_form_work() {
+    let state = test_state(true, false);
+    let auth = auth_query("bob", "bobpass");
+    let (status, body) = call(&state, Method::GET, &format!("/rest/ping.view?f=json&{auth}"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(status_field(&body), "ok");
+
+    let (status, body) = call(&state, Method::POST, "/rest/ping", Some(&format!("f=json&{auth}"))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(status_field(&body), "ok");
+}
+
+#[tokio::test]
+async fn token_auth_matrix() {
+    let state = test_state(true, false);
+    // Valid token with the music password.
+    let (_, body) =
+        call(&state, Method::GET, &format!("/rest/ping?f=json&{}", auth_query("alice", "musicpass")), None).await;
+    assert_eq!(status_field(&body), "ok");
+    // Wrong token.
+    let (_, body) =
+        call(&state, Method::GET, &format!("/rest/ping?f=json&{}", auth_query("alice", "wrong")), None).await;
+    assert_eq!(error_code(&body), 40);
+    // IPTV password token while a music password is set.
+    let (_, body) =
+        call(&state, Method::GET, &format!("/rest/ping?f=json&{}", auth_query("alice", "alicepass")), None).await;
+    assert_eq!(error_code(&body), 40);
+    // IPTV password token when no music password is set.
+    let (_, body) =
+        call(&state, Method::GET, &format!("/rest/ping?f=json&{}", auth_query("bob", "bobpass")), None).await;
+    assert_eq!(status_field(&body), "ok");
+    // Missing u.
+    let missing = format!("t={}&s={SALT}&f=json", token("bobpass", SALT));
+    let (_, body) = call(&state, Method::GET, &format!("/rest/ping?{missing}"), None).await;
+    assert_eq!(error_code(&body), 10);
+}
+
+#[tokio::test]
+async fn music_password_never_grants_iptv_access() {
+    let state = test_state(true, false);
+    assert!(state.app_config.get_target_for_user("alice", "musicpass").is_none());
+    assert!(state.app_config.get_target_for_user("alice", "alicepass").is_some());
+}
+
+#[tokio::test]
+async fn plaintext_auth_needs_the_opt_in() {
+    let off = test_state(true, false);
+    let (_, body) = call(&off, Method::GET, "/rest/ping?f=json&u=bob&p=bobpass", None).await;
+    assert_eq!(error_code(&body), 42);
+
+    let on = test_state(true, true);
+    let (_, body) = call(&on, Method::GET, "/rest/ping?f=json&u=bob&p=bobpass", None).await;
+    assert_eq!(status_field(&body), "ok");
+    let enc = hex::encode(b"bobpass");
+    let (_, body) = call(&on, Method::GET, &format!("/rest/ping?f=json&u=bob&p=enc:{enc}"), None).await;
+    assert_eq!(status_field(&body), "ok");
+    // With a music password set, plaintext must match the music secret.
+    let (_, body) = call(&on, Method::GET, "/rest/ping?f=json&u=alice&p=musicpass", None).await;
+    assert_eq!(status_field(&body), "ok");
+    let (_, body) = call(&on, Method::GET, "/rest/ping?f=json&u=alice&p=alicepass", None).await;
+    assert_eq!(error_code(&body), 40);
+}
+
+#[tokio::test]
+async fn api_key_matrix() {
+    let state = test_state(true, false);
+    let (_, body) = call(&state, Method::GET, "/rest/ping?f=json&apiKey=musicpass", None).await;
+    assert_eq!(status_field(&body), "ok");
+    // apiKey together with u conflicts.
+    let (_, body) = call(&state, Method::GET, "/rest/ping?f=json&apiKey=musicpass&u=alice", None).await;
+    assert_eq!(error_code(&body), 43);
+    // Unknown key.
+    let (_, body) = call(&state, Method::GET, "/rest/ping?f=json&apiKey=nope", None).await;
+    assert_eq!(error_code(&body), 44);
+    // The IPTV password is never an API key.
+    let (_, body) = call(&state, Method::GET, "/rest/ping?f=json&apiKey=alicepass", None).await;
+    assert_eq!(error_code(&body), 44);
+    let (_, body) = call(&state, Method::GET, "/rest/ping?f=json&apiKey=bobpass", None).await;
+    assert_eq!(error_code(&body), 44);
+}
+
+#[tokio::test]
+async fn authorization_matrix() {
+    let state = test_state(true, false);
+    // Music feature off.
+    let (_, body) =
+        call(&state, Method::GET, &format!("/rest/ping?f=json&{}", auth_query("carol", "carolpass")), None).await;
+    assert_eq!(error_code(&body), 50);
+    // Expired account.
+    let (_, body) =
+        call(&state, Method::GET, &format!("/rest/ping?f=json&{}", auth_query("dave", "davepass")), None).await;
+    assert_eq!(error_code(&body), 50);
+    // Disabled account.
+    let (_, body) =
+        call(&state, Method::GET, &format!("/rest/ping?f=json&{}", auth_query("erin", "erinpass")), None).await;
+    assert_eq!(error_code(&body), 50);
+}
+
+#[tokio::test]
+async fn throttled_requests_skip_the_credential_check() {
+    let state = test_state(true, false);
+    for _ in 0..4 {
+        let (_, body) =
+            call(&state, Method::GET, &format!("/rest/ping?f=json&{}", auth_query("bob", "wrong")), None).await;
+        assert_eq!(error_code(&body), 40);
+    }
+    // The correct secret now answers 40 without being checked.
+    let (_, body) =
+        call(&state, Method::GET, &format!("/rest/ping?f=json&{}", auth_query("bob", "bobpass")), None).await;
+    assert_eq!(error_code(&body), 40);
+}
+
+#[tokio::test]
+async fn subsonic_throttle_failures_do_not_block_web_login_and_reverse() {
+    let state = test_state(true, false);
+    for _ in 0..4 {
+        let (_, body) =
+            call(&state, Method::GET, &format!("/rest/ping?f=json&{}", auth_query("bob", "wrong")), None).await;
+        assert_eq!(error_code(&body), 40);
+    }
+    assert_eq!(state.auth.login_throttle.retry_after("bob", "127.0.0.1"), None);
+    assert!(state.auth.login_throttle.retry_after("subsonic:bob", "subsonic:127.0.0.1").is_some());
+
+    let state = test_state(true, false);
+    for _ in 0..4 {
+        state.auth.login_throttle.record_failure("bob", "127.0.0.1");
+    }
+    assert!(state.auth.login_throttle.retry_after("bob", "127.0.0.1").is_some());
+    let (_, body) =
+        call(&state, Method::GET, &format!("/rest/ping?f=json&{}", auth_query("bob", "bobpass")), None).await;
+    assert_eq!(status_field(&body), "ok");
+}
+
+#[tokio::test]
+async fn oversized_form_body_is_rejected_at_one_mebibyte() {
+    assert_eq!(super::MAX_FORM_BODY, 1024 * 1024);
+    let state = test_state(true, false);
+    let auth = auth_query("alice", "musicpass");
+    let pad = "a".repeat(1024 * 1024);
+    let (_, body) = call(&state, Method::POST, &format!("/rest/ping?f=json&{auth}"), Some(&format!("pad={pad}"))).await;
+    assert_eq!(error_code(&body), 0);
+}
+
+#[tokio::test]
+async fn system_endpoints() {
+    let state = test_state(true, false);
+    let auth = auth_query("alice", "musicpass");
+
+    let (status, body) = call(&state, Method::GET, &format!("/rest/getLicense?{auth}"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("valid=\"true\""), "{body}");
+    assert!(body.contains("licenseExpires=\"9999-12-31T23:59:59Z\""), "{body}");
+
+    // Public endpoint, no credentials at all.
+    let (status, body) = call(&state, Method::GET, "/rest/getOpenSubsonicExtensions?f=json", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let value: Value = serde_json::from_str(&body).expect("json body");
+    let extensions = value["subsonic-response"]["openSubsonicExtensions"].as_array().expect("extension list");
+    assert_eq!(extensions.len(), 5);
+    assert_eq!(extensions[0]["name"], "formPost");
+    assert_eq!(extensions[0]["versions"], json!([1]));
+    assert_eq!(extensions[1]["name"], "apiKeyAuthentication");
+    assert_eq!(extensions[2]["name"], "songLyrics");
+    assert_eq!(extensions[2]["versions"], json!([1]));
+    assert_eq!(extensions[3]["name"], "transcodeOffset");
+    assert_eq!(extensions[3]["versions"], json!([1]));
+    assert_eq!(extensions[4]["name"], "indexBasedQueue");
+    assert_eq!(extensions[4]["versions"], json!([1]));
+
+    // tokenInfo by apiKey returns the account; by token auth it does not.
+    let (_, body) = call(&state, Method::GET, "/rest/tokenInfo?f=json&apiKey=musicpass", None).await;
+    assert_eq!(status_field(&body), "ok");
+    let value: Value = serde_json::from_str(&body).expect("json body");
+    assert_eq!(value["subsonic-response"]["tokenInfo"]["username"], "alice");
+    let (_, body) = call(&state, Method::GET, &format!("/rest/tokenInfo?f=json&{auth}"), None).await;
+    assert_eq!(error_code(&body), 44);
+}
+
+#[tokio::test]
+async fn routing_gone_not_implemented_and_unknown() {
+    let state = test_state(true, false);
+    let auth = auth_query("bob", "bobpass");
+    let (status, _) = call(&state, Method::GET, &format!("/rest/search?f=json&{auth}"), None).await;
+    assert_eq!(status, StatusCode::GONE);
+    let (status, _) = call(&state, Method::GET, &format!("/rest/getUsers?f=json&{auth}"), None).await;
+    assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
+    let (status, body) = call(&state, Method::GET, &format!("/rest/noSuchEndpoint?f=json&{auth}"), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(body.is_empty(), "{body}");
+}
+
+#[tokio::test]
+async fn disabled_subsonic_answers_404_everywhere() {
+    let state = test_state(false, false);
+    let auth = auth_query("bob", "bobpass");
+    let (status, body) = call(&state, Method::GET, &format!("/rest/ping?f=json&{auth}"), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(body.is_empty(), "{body}");
+    let (status, body) = call(&state, Method::GET, "/rest/getOpenSubsonicExtensions?f=json", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(body.is_empty(), "{body}");
+}
+
+#[tokio::test]
+async fn network_access_restricts_token_and_api_key() {
+    let state = test_state(true, false);
+    // Frank may only come from 10.0.0.0/8; the test client is 127.0.0.1.
+    let (_, body) =
+        call(&state, Method::GET, &format!("/rest/ping?f=json&{}", auth_query("frank", "frankmusic")), None).await;
+    assert_eq!(error_code(&body), 50);
+    let (_, body) = call(&state, Method::GET, "/rest/ping?f=json&apiKey=frankmusic", None).await;
+    assert_eq!(error_code(&body), 50);
+    // Grace allows 127.0.0.0/8 and signs in normally.
+    let (_, body) =
+        call(&state, Method::GET, &format!("/rest/ping?f=json&{}", auth_query("grace", "gracemusic")), None).await;
+    assert_eq!(status_field(&body), "ok");
+}
+
+use tuliprox_library::library::{
+    MediaMetadata, MetadataCacheEntry, MusicIndex, MusicMetadata, MusicScanDir, ReplayGain,
+};
+
+fn fixture_entry(path: &str, metadata: MusicMetadata) -> MetadataCacheEntry {
+    MetadataCacheEntry::new(path.to_string(), 1, 1, MediaMetadata::Music(metadata))
+}
+
+fn fixture_track(_path: &str, title: &str, artist: &str, album_artist: &str, album: &str) -> MusicMetadata {
+    MusicMetadata {
+        title: title.to_string(),
+        artist: artist.to_string(),
+        album_artist: Some(album_artist.to_string()),
+        album: album.to_string(),
+        suffix: "mp3".to_string(),
+        content_type: "audio/mpeg".to_string(),
+        ..MusicMetadata::default()
+    }
+}
+
+fn build_fixture_index() -> MusicIndex {
+    let mut alpha =
+        fixture_track("/lib/Various Artists/Hits/01 - Alpha.mp3", "Alpha Song", "Artist A", "Various Artists", "Hits");
+    alpha.compilation = true;
+    alpha.year = Some(2001);
+    alpha.genre = Some("Rock".to_string());
+    alpha.track = Some(1);
+    alpha.duration_secs = Some(180);
+    alpha.size_bytes = 1000;
+    alpha.bit_rate_kbps = Some(128);
+    alpha.created = 1_700_000_300;
+    alpha.cover_path = Some("/lib/Various Artists/Hits/cover.jpg".to_string());
+    alpha.title_sort = Some("Alpha, Song".to_string());
+    alpha.mb_recording_id = Some("mb-rec-1".to_string());
+    alpha.mb_track_id = Some("mb-track-1".to_string());
+    alpha.replay_gain = Some(ReplayGain {
+        track_gain: Some(-7.25),
+        track_peak: Some(0.75),
+        album_gain: Some(-6.5),
+        album_peak: Some(1.0),
+    });
+    alpha.bpm = Some(128);
+    alpha.isrc = vec!["USRC1234567".to_string()];
+    alpha.comment = Some("fixture comment".to_string());
+
+    let mut beta =
+        fixture_track("/lib/Various Artists/Hits/02 - Beta.mp3", "Beta Song", "Artist B", "Various Artists", "Hits");
+    beta.compilation = true;
+    beta.year = Some(2001);
+    beta.genre = Some("Rock".to_string());
+    beta.track = Some(2);
+    beta.duration_secs = Some(200);
+    beta.size_bytes = 2000;
+    beta.bit_rate_kbps = Some(128);
+    beta.created = 1_700_000_300;
+
+    let mut cafe = fixture_track("/lib/Béatrice/Nuit/01 - Café.mp3", "Café Song", "Béatrice", "Béatrice", "Nuit");
+    cafe.year = Some(1999);
+    cafe.genre = Some("Jazz".to_string());
+    cafe.track = Some(1);
+    cafe.duration_secs = Some(210);
+    cafe.size_bytes = 3000;
+    cafe.bit_rate_kbps = Some(192);
+    cafe.created = 1_700_000_100;
+    cafe.mb_artist_id = Some("mb-beatrice".to_string());
+    cafe.mb_album_artist_id = Some("mb-beatrice".to_string());
+    cafe.mb_album_id = Some("mb-nuit".to_string());
+
+    let mut abbey_one = fixture_track(
+        "/lib/The Echoes/Abbey Road/01 - Abbey One.mp3",
+        "Abbey One",
+        "The Echoes",
+        "The Echoes",
+        "Abbey Road",
+    );
+    abbey_one.year = Some(1969);
+    abbey_one.genre = Some("Rock".to_string());
+    abbey_one.track = Some(1);
+    abbey_one.disc = Some(1);
+    abbey_one.disc_subtitle = Some("Side One".to_string());
+    abbey_one.duration_secs = Some(100);
+    abbey_one.size_bytes = 4000;
+    abbey_one.bit_rate_kbps = Some(128);
+    abbey_one.created = 1_700_000_200;
+    abbey_one.cover_path = Some("/lib/The Echoes/Abbey Road/cover.jpg".to_string());
+
+    let mut abbey_two = fixture_track(
+        "/lib/The Echoes/Abbey Road/02 - Abbey Two.mp3",
+        "Abbey Two",
+        "The Echoes",
+        "The Echoes",
+        "Abbey Road",
+    );
+    abbey_two.year = Some(1969);
+    abbey_two.genre = Some("Rock".to_string());
+    abbey_two.track = Some(2);
+    abbey_two.disc = Some(1);
+    abbey_two.disc_subtitle = Some("Side One".to_string());
+    abbey_two.duration_secs = Some(110);
+    abbey_two.size_bytes = 4100;
+    abbey_two.bit_rate_kbps = Some(128);
+    abbey_two.created = 1_700_000_200;
+
+    let mut zoo = fixture_track("/lib/The Echoes/Zoo/01 - Zoo.mp3", "Zoo Song", "The Echoes", "The Echoes", "Zoo");
+    zoo.year = Some(1975);
+    zoo.genre = Some("Pop".to_string());
+    zoo.track = Some(1);
+    zoo.duration_secs = Some(120);
+    zoo.size_bytes = 5000;
+    zoo.bit_rate_kbps = Some(128);
+    zoo.created = 1_700_000_400;
+
+    let mut loose = fixture_track("/lib/Loose.mp3", "Loose Song", "Root Artist", "Root Artist", "Root Album");
+    loose.duration_secs = Some(90);
+    loose.size_bytes = 6000;
+    loose.created = 1_700_000_500;
+
+    let entries = vec![
+        fixture_entry("/lib/Various Artists/Hits/01 - Alpha.mp3", alpha),
+        fixture_entry("/lib/Various Artists/Hits/02 - Beta.mp3", beta),
+        fixture_entry("/lib/Béatrice/Nuit/01 - Café.mp3", cafe),
+        fixture_entry("/lib/The Echoes/Abbey Road/01 - Abbey One.mp3", abbey_one),
+        fixture_entry("/lib/The Echoes/Abbey Road/02 - Abbey Two.mp3", abbey_two),
+        fixture_entry("/lib/The Echoes/Zoo/01 - Zoo.mp3", zoo),
+        fixture_entry("/lib/Loose.mp3", loose),
+    ];
+    let dirs = vec![MusicScanDir { path: "/lib".to_string(), content_type: shared::model::LibraryContentType::Music }];
+    MusicIndex::build(&entries, &dirs, "The")
+}
+
+struct Fixture {
+    index: Arc<MusicIndex>,
+}
+
+impl Fixture {
+    fn track_id(&self, title: &str) -> String {
+        self.index.tracks().iter().find(|track| track.title.as_ref() == title).expect("fixture track").id.to_string()
+    }
+
+    fn album_id(&self, name: &str) -> String {
+        self.index.albums().iter().find(|album| album.name.as_ref() == name).expect("fixture album").id.to_string()
+    }
+
+    fn artist_id(&self, name: &str) -> String {
+        self.index.artists().iter().find(|artist| artist.name.as_ref() == name).expect("fixture artist").id.to_string()
+    }
+
+    fn dir_id(&self, path: &str) -> String {
+        self.index.dirs().iter().find(|dir| dir.path.as_ref() == path).expect("fixture dir").id.to_string()
+    }
+}
+
+fn state_with_fixture() -> (Arc<crate::api::model::AppState>, Fixture) { state_with_fixture_in(None) }
+
+fn state_with_fixture_in(storage_dir: Option<&std::path::Path>) -> (Arc<crate::api::model::AppState>, Fixture) {
+    let state = test_state_with_storage(true, false, storage_dir);
+    let index = build_fixture_index();
+    let generation = state.music_index.begin_rebuild();
+    assert!(state.music_index.publish(generation, index.clone()));
+    (state, Fixture { index: Arc::new(index) })
+}
+
+fn payload_of(body: &str) -> Value {
+    let value: Value = serde_json::from_str(body).expect("json body");
+    value["subsonic-response"].clone()
+}
+
+fn expected_alpha(fixture: &Fixture) -> Value {
+    let hits = fixture.album_id("Hits");
+    json!({
+        "id": fixture.track_id("Alpha Song"),
+        "parent": hits,
+        "isDir": false,
+        "title": "Alpha Song",
+        "album": "Hits",
+        "artist": "Artist A",
+        "track": 1,
+        "year": 2001,
+        "genre": "Rock",
+        "coverArt": hits,
+        "size": 1000,
+        "contentType": "audio/mpeg",
+        "suffix": "mp3",
+        "duration": 180,
+        "bitRate": 128,
+        "path": "Various Artists/Hits/01 - Alpha.mp3",
+        "type": "music",
+        "isVideo": false,
+        "created": "2023-11-14T22:18:20Z",
+        "albumId": hits,
+        "artistId": fixture.artist_id("Artist A"),
+        "mediaType": "song",
+        "sortName": "Alpha, Song",
+        "musicBrainzId": "mb-rec-1",
+        "isrc": ["USRC1234567"],
+        "genres": [{"name": "Rock"}],
+        "artists": [{"id": fixture.artist_id("Artist A"), "name": "Artist A"}],
+        "displayArtist": "Artist A",
+        "albumArtists": [{"id": fixture.artist_id("Various Artists"), "name": "Various Artists"}],
+        "displayAlbumArtist": "Various Artists",
+        "replayGain": {"trackGain": -7.25, "albumGain": -6.5, "trackPeak": 0.75, "albumPeak": 1.0},
+        "bpm": 128,
+        "comment": "fixture comment"
+    })
+}
+
+fn expected_hits_album(fixture: &Fixture) -> Value {
+    let hits = fixture.album_id("Hits");
+    let various = fixture.artist_id("Various Artists");
+    json!({
+        "id": hits,
+        "name": "Hits",
+        "artist": "Various Artists",
+        "artistId": various,
+        "coverArt": hits,
+        "songCount": 2,
+        "duration": 380,
+        "created": "2023-11-14T22:18:20Z",
+        "year": 2001,
+        "genre": "Rock",
+        "genres": [{"name": "Rock"}],
+        "artists": [{"id": various, "name": "Various Artists"}],
+        "displayArtist": "Various Artists",
+        "sortName": "Hits",
+        "isCompilation": true,
+        "song": [
+            expected_alpha(fixture),
+            {
+                "id": fixture.track_id("Beta Song"),
+                "parent": hits,
+                "isDir": false,
+                "title": "Beta Song",
+                "album": "Hits",
+                "artist": "Artist B",
+                "track": 2,
+                "year": 2001,
+                "genre": "Rock",
+                "coverArt": hits,
+                "size": 2000,
+                "contentType": "audio/mpeg",
+                "suffix": "mp3",
+                "duration": 200,
+                "bitRate": 128,
+                "path": "Various Artists/Hits/02 - Beta.mp3",
+                "type": "music",
+                "isVideo": false,
+                "created": "2023-11-14T22:18:20Z",
+                "albumId": hits,
+                "artistId": fixture.artist_id("Artist B"),
+                "mediaType": "song",
+                "genres": [{"name": "Rock"}],
+                "artists": [{"id": fixture.artist_id("Artist B"), "name": "Artist B"}],
+                "displayArtist": "Artist B",
+                "albumArtists": [{"id": various, "name": "Various Artists"}],
+                "displayAlbumArtist": "Various Artists"
+            }
+        ]
+    })
+}
+
+#[tokio::test]
+async fn folders_genres_artists_and_indexes_are_exact() {
+    let (state, fixture) = state_with_fixture();
+    let auth = auth_query("alice", "musicpass");
+    let modified = state.music_index.built_at_ms();
+    assert!(modified > 0);
+
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getMusicFolders?f=json&{auth}"), None).await;
+    assert_eq!(payload_of(&body)["musicFolders"], json!({"musicFolder": [{"id": 1, "name": "lib"}]}));
+
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getGenres?f=json&{auth}"), None).await;
+    assert_eq!(
+        payload_of(&body)["genres"],
+        json!({"genre": [
+            {"value": "Jazz", "songCount": 1, "albumCount": 1},
+            {"value": "Pop", "songCount": 1, "albumCount": 1},
+            {"value": "Rock", "songCount": 4, "albumCount": 2}
+        ]})
+    );
+
+    let beatrice = fixture.artist_id("Béatrice");
+    let echoes = fixture.artist_id("The Echoes");
+    let root = fixture.artist_id("Root Artist");
+    let various = fixture.artist_id("Various Artists");
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getArtists?f=json&{auth}"), None).await;
+    assert_eq!(
+        payload_of(&body)["artists"],
+        json!({
+            "lastModified": modified,
+            "ignoredArticles": "The",
+            "index": [
+                {"name": "B", "artist": [{"id": beatrice, "name": "Béatrice", "albumCount": 1, "musicBrainzId": "mb-beatrice", "sortName": "Béatrice"}]},
+                {"name": "E", "artist": [{"id": echoes, "name": "The Echoes", "coverArt": echoes, "albumCount": 2, "sortName": "The Echoes"}]},
+                {"name": "R", "artist": [{"id": root, "name": "Root Artist", "albumCount": 1, "sortName": "Root Artist"}]},
+                {"name": "V", "artist": [{"id": various, "name": "Various Artists", "coverArt": various, "albumCount": 1, "sortName": "Various Artists"}]}
+            ]
+        })
+    );
+
+    // Not modified since a future time: empty index list, same stamps.
+    let (_, body) =
+        call(&state, Method::GET, &format!("/rest/getIndexes?f=json&ifModifiedSince=9999999999999&{auth}"), None).await;
+    assert_eq!(payload_of(&body)["indexes"], json!({"lastModified": modified, "ignoredArticles": "The"}));
+    // Modified since the epoch: folder-style artists per letter, plus
+    // the loose track in the folder root as a top-level child.
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getIndexes?f=json&{auth}"), None).await;
+    assert_eq!(
+        payload_of(&body)["indexes"],
+        json!({
+            "lastModified": modified,
+            "ignoredArticles": "The",
+            "index": [
+                {"name": "B", "artist": [{"id": beatrice, "name": "Béatrice"}]},
+                {"name": "E", "artist": [{"id": echoes, "name": "The Echoes", "coverArt": echoes}]},
+                {"name": "R", "artist": [{"id": root, "name": "Root Artist"}]},
+                {"name": "V", "artist": [{"id": various, "name": "Various Artists", "coverArt": various}]}
+            ],
+            "child": [{
+                "id": fixture.track_id("Loose Song"),
+                "parent": fixture.album_id("Root Album"),
+                "isDir": false,
+                "title": "Loose Song",
+                "album": "Root Album",
+                "artist": "Root Artist",
+                "size": 6000,
+                "contentType": "audio/mpeg",
+                "suffix": "mp3",
+                "duration": 90,
+                "path": "Loose.mp3",
+                "type": "music",
+                "isVideo": false,
+                "created": "2023-11-14T22:21:40Z",
+                "albumId": fixture.album_id("Root Album"),
+                "artistId": root,
+                "mediaType": "song",
+                "artists": [{"id": root, "name": "Root Artist"}],
+                "displayArtist": "Root Artist",
+                "albumArtists": [{"id": root, "name": "Root Artist"}],
+                "displayAlbumArtist": "Root Artist"
+            }]
+        })
+    );
+}
+
+#[tokio::test]
+async fn song_and_album_payloads_are_exact() {
+    let (state, fixture) = state_with_fixture();
+    let auth = auth_query("alice", "musicpass");
+
+    let alpha_id = fixture.track_id("Alpha Song");
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getSong?f=json&id={alpha_id}&{auth}"), None).await;
+    assert_eq!(payload_of(&body)["song"], expected_alpha(&fixture));
+
+    let hits_id = fixture.album_id("Hits");
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getAlbum?f=json&id={hits_id}&{auth}"), None).await;
+    assert_eq!(payload_of(&body)["album"], expected_hits_album(&fixture));
+
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getSong?f=json&id=tr-nope&{auth}"), None).await;
+    assert_eq!(error_code(&body), 70);
+    let value: Value = serde_json::from_str(&body).expect("json body");
+    assert_eq!(value["subsonic-response"]["error"]["message"], "The requested data was not found");
+}
+
+#[tokio::test]
+async fn music_directory_for_dir_album_and_folder_root() {
+    let (state, fixture) = state_with_fixture();
+    let auth = auth_query("alice", "musicpass");
+    let hits_dir = fixture.dir_id("/lib/Various Artists/Hits");
+    let various_dir = fixture.dir_id("/lib/Various Artists");
+
+    // One directory level down: the Hits folder with both songs.
+    let (_, body) =
+        call(&state, Method::GET, &format!("/rest/getMusicDirectory?f=json&id={hits_dir}&{auth}"), None).await;
+    let album = expected_hits_album(&fixture);
+    let songs = album["song"].clone();
+    assert_eq!(
+        payload_of(&body)["directory"],
+        json!({"id": hits_dir, "parent": various_dir, "name": "Hits", "child": songs})
+    );
+
+    // Album id resolves like Navidrome: songs under the album, parent is the artist.
+    let hits_id = fixture.album_id("Hits");
+    let (_, body) =
+        call(&state, Method::GET, &format!("/rest/getMusicDirectory?f=json&id={hits_id}&{auth}"), None).await;
+    let album = expected_hits_album(&fixture);
+    assert_eq!(
+        payload_of(&body)["directory"],
+        json!({
+            "id": hits_id,
+            "parent": fixture.artist_id("Various Artists"),
+            "name": "Hits",
+            "child": album["song"].clone()
+        })
+    );
+
+    // Folder root by numeric folder id: top dirs plus the root track.
+    let root_dir = fixture.dir_id("/lib");
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getMusicDirectory?f=json&id=1&{auth}"), None).await;
+    let directory = payload_of(&body)["directory"].clone();
+    assert_eq!(directory["id"], root_dir);
+    assert_eq!(directory["name"], "lib");
+    assert!(directory.get("parent").is_none(), "{directory}");
+    let children = directory["child"].as_array().expect("children");
+    assert_eq!(children.len(), 4);
+    assert_eq!(
+        children[0],
+        json!({
+            "id": fixture.dir_id("/lib/Béatrice"),
+            "parent": root_dir,
+            "isDir": true,
+            "title": "Béatrice",
+            "isVideo": false,
+            "path": "Béatrice"
+        })
+    );
+    assert_eq!(children[3]["title"], "Loose Song");
+    assert_eq!(children[3]["isDir"], false);
+    assert_eq!(children[3]["path"], "Loose.mp3");
+}
+
+fn album_ids_of(body: &str, key: &str) -> Vec<String> {
+    payload_of(body)[key]["album"]
+        .as_array()
+        .expect("album list")
+        .iter()
+        .map(|album| album["id"].as_str().expect("album id").to_string())
+        .collect()
+}
+
+#[tokio::test]
+async fn album_lists_page_and_filter_exactly() {
+    let (state, fixture) = state_with_fixture();
+    let auth = auth_query("alice", "musicpass");
+    let hits = fixture.album_id("Hits");
+    let nuit = fixture.album_id("Nuit");
+    let abbey = fixture.album_id("Abbey Road");
+    let zoo = fixture.album_id("Zoo");
+    let root_album = fixture.album_id("Root Album");
+
+    // Newest: album created descends Root, Zoo, Hits, Abbey Road, Nuit.
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getAlbumList2?f=json&type=newest&{auth}"), None).await;
+    assert_eq!(
+        album_ids_of(&body, "albumList2"),
+        vec![root_album.clone(), zoo.clone(), hits.clone(), abbey.clone(), nuit.clone()]
+    );
+
+    // Alphabetical by name pages of two over five albums.
+    for (offset, expected) in
+        [(0, vec![abbey.clone(), hits.clone()]), (2, vec![nuit.clone(), root_album.clone()]), (4, vec![zoo.clone()])]
+    {
+        let (_, body) = call(
+            &state,
+            Method::GET,
+            &format!("/rest/getAlbumList2?f=json&type=alphabeticalByName&size=2&offset={offset}&{auth}"),
+            None,
+        )
+        .await;
+        assert_eq!(album_ids_of(&body, "albumList2"), expected, "offset {offset}");
+    }
+
+    // By year ascending inside the range; Root Album has no year.
+    let (_, body) = call(
+        &state,
+        Method::GET,
+        &format!("/rest/getAlbumList2?f=json&type=byYear&fromYear=1970&toYear=2000&{auth}"),
+        None,
+    )
+    .await;
+    assert_eq!(album_ids_of(&body, "albumList2"), vec![zoo.clone(), nuit.clone()]);
+
+    // By genre sorts by album name.
+    let (_, body) =
+        call(&state, Method::GET, &format!("/rest/getAlbumList2?f=json&type=byGenre&genre=Rock&{auth}"), None).await;
+    assert_eq!(album_ids_of(&body, "albumList2"), vec![abbey.clone(), hits.clone()]);
+
+    // getAlbumList carries directory entries with the artist as parent.
+    let (_, body) =
+        call(&state, Method::GET, &format!("/rest/getAlbumList?f=json&type=newest&size=1&{auth}"), None).await;
+    let entries = payload_of(&body)["albumList"]["album"].as_array().expect("album entries").clone();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["id"], root_album);
+    assert_eq!(entries[0]["isDir"], true);
+    assert_eq!(entries[0]["parent"], fixture.artist_id("Root Artist"));
+    assert_eq!(entries[0]["mediaType"], "album");
+
+    // Per-user list kinds stay empty; missing type is 10, unknown is 0.
+    for kind in ["frequent", "recent", "starred", "highest"] {
+        let (_, body) =
+            call(&state, Method::GET, &format!("/rest/getAlbumList2?f=json&type={kind}&{auth}"), None).await;
+        assert_eq!(status_field(&body), "ok", "{kind}");
+        assert_eq!(payload_of(&body)["albumList2"], json!({}), "{kind}");
+    }
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getAlbumList2?f=json&{auth}"), None).await;
+    assert_eq!(error_code(&body), 10);
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getAlbumList2?f=json&type=bogus&{auth}"), None).await;
+    assert_eq!(error_code(&body), 0);
+    let (_, body) =
+        call(&state, Method::GET, &format!("/rest/getAlbumList2?f=json&type=byYear&fromYear=1970&{auth}"), None).await;
+    assert_eq!(error_code(&body), 10);
+}
+
+fn search_ids(body: &str, key: &str, field: &str) -> Vec<String> {
+    payload_of(body)[key][field]
+        .as_array()
+        .map(|items| items.iter().map(|item| item["id"].as_str().expect("hit id").to_string()).collect())
+        .unwrap_or_default()
+}
+
+#[tokio::test]
+async fn search_accent_empty_query_and_genre_songs() {
+    let (state, fixture) = state_with_fixture();
+    let auth = auth_query("alice", "musicpass");
+
+    // Accent-insensitive: "cafe" finds the Café song, "beatrice" the artist.
+    let (_, body) = call(&state, Method::GET, &format!("/rest/search3?f=json&query=cafe&{auth}"), None).await;
+    assert_eq!(search_ids(&body, "searchResult3", "song"), vec![fixture.track_id("Café Song")]);
+    let (_, body) = call(&state, Method::GET, &format!("/rest/search3?f=json&query=beatrice&{auth}"), None).await;
+    assert_eq!(search_ids(&body, "searchResult3", "artist"), vec![fixture.artist_id("Béatrice")]);
+
+    // search2 artist entries carry no albumCount.
+    let (_, body) = call(&state, Method::GET, &format!("/rest/search2?f=json&query=beatrice&{auth}"), None).await;
+    let artists = payload_of(&body)["searchResult2"]["artist"].as_array().expect("artists").clone();
+    assert_eq!(artists, vec![json!({"id": fixture.artist_id("Béatrice"), "name": "Béatrice"})]);
+
+    // Empty query and "" sync everything, paged by title order.
+    let sorted_titles = ["Abbey One", "Abbey Two", "Alpha Song", "Beta Song", "Café Song", "Loose Song", "Zoo Song"];
+    let all_ids: Vec<String> = sorted_titles.iter().map(|title| fixture.track_id(title)).collect();
+    for (query, label) in [("", "empty"), ("%22%22", "quoted")] {
+        let mut paged: Vec<String> = Vec::new();
+        for offset in [0, 3, 6] {
+            let uri = format!("/rest/search3?f=json&query={query}&songCount=3&songOffset={offset}&{auth}");
+            let (_, body) = call(&state, Method::GET, &uri, None).await;
+            paged.extend(search_ids(&body, "searchResult3", "song"));
+        }
+        assert_eq!(paged, all_ids, "{label} query");
+    }
+
+    // Songs by genre page by title order.
+    let (_, body) =
+        call(&state, Method::GET, &format!("/rest/getSongsByGenre?f=json&genre=Rock&count=2&offset=2&{auth}"), None)
+            .await;
+    let songs = payload_of(&body)["songsByGenre"]["song"].as_array().expect("songs").clone();
+    let ids: Vec<String> = songs.iter().map(|song| song["id"].as_str().expect("song id").to_string()).collect();
+    assert_eq!(ids, vec![fixture.track_id("Alpha Song"), fixture.track_id("Beta Song")]);
+
+    // Random songs with a big size return the whole library as a set.
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getRandomSongs?f=json&size=500&{auth}"), None).await;
+    let mut ids = search_ids(&body, "randomSongs", "song");
+    ids.sort();
+    let mut expected: Vec<String> = sorted_titles.iter().map(|title| fixture.track_id(title)).collect();
+    expected.sort();
+    assert_eq!(ids, expected);
+}
+
+#[tokio::test]
+async fn user_scan_info_and_empty_endpoints() {
+    let (state, fixture) = state_with_fixture();
+    let auth = auth_query("alice", "musicpass");
+
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getUser?f=json&username=alice&{auth}"), None).await;
+    assert_eq!(
+        payload_of(&body)["user"],
+        json!({
+            "username": "alice",
+            "scrobblingEnabled": true,
+            "adminRole": false,
+            "settingsRole": false,
+            "downloadRole": true,
+            "uploadRole": false,
+            "playlistRole": true,
+            "coverArtRole": true,
+            "commentRole": false,
+            "podcastRole": false,
+            "streamRole": true,
+            "jukeboxRole": false,
+            "shareRole": false,
+            "videoConversionRole": false,
+            "folder": [1]
+        })
+    );
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getUser?f=json&username=bob&{auth}"), None).await;
+    assert_eq!(error_code(&body), 50);
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getUser?f=json&{auth}"), None).await;
+    assert_eq!(error_code(&body), 10);
+
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getScanStatus?f=json&{auth}"), None).await;
+    assert_eq!(payload_of(&body)["scanStatus"], json!({"scanning": false, "count": 7}));
+    let (_, body) = call(&state, Method::GET, &format!("/rest/startScan?f=json&{auth}"), None).await;
+    assert_eq!(error_code(&body), 50);
+
+    let artist = fixture.artist_id("The Echoes");
+    let album = fixture.album_id("Nuit");
+    let song = fixture.track_id("Café Song");
+    for (endpoint, key, id) in [
+        ("getArtistInfo", "artistInfo", artist.as_str()),
+        ("getArtistInfo2", "artistInfo2", artist.as_str()),
+        ("getAlbumInfo", "albumInfo", album.as_str()),
+        ("getAlbumInfo2", "albumInfo", song.as_str()),
+    ] {
+        let (_, body) = call(&state, Method::GET, &format!("/rest/{endpoint}?f=json&id={id}&{auth}"), None).await;
+        assert_eq!(payload_of(&body)[key], json!({}), "{endpoint}");
+    }
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getArtistInfo?f=json&id=ar-nope&{auth}"), None).await;
+    assert_eq!(error_code(&body), 70);
+
+    for (endpoint, key) in [("getSimilarSongs", "similarSongs"), ("getSimilarSongs2", "similarSongs2")] {
+        let (_, body) = call(&state, Method::GET, &format!("/rest/{endpoint}?f=json&id={song}&{auth}"), None).await;
+        assert_eq!(payload_of(&body)[key], json!({}), "{endpoint}");
+    }
+    let (_, body) =
+        call(&state, Method::GET, &format!("/rest/getTopSongs?f=json&artist=B%C3%A9atrice&{auth}"), None).await;
+    assert_eq!(payload_of(&body)["topSongs"], json!({}));
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getNowPlaying?f=json&{auth}"), None).await;
+    assert_eq!(payload_of(&body)["nowPlaying"], json!({}));
+
+    // getArtist lists the artist albums in year order.
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getArtist?f=json&id={artist}&{auth}"), None).await;
+    let albums = payload_of(&body)["artist"]["album"].as_array().expect("artist albums").clone();
+    let album_ids: Vec<String> =
+        albums.iter().map(|album| album["id"].as_str().expect("album id").to_string()).collect();
+    assert_eq!(album_ids, vec![fixture.album_id("Abbey Road"), fixture.album_id("Zoo")]);
+    assert_eq!(payload_of(&body)["artist"]["albumCount"], 2);
+}
+
+#[tokio::test]
+async fn album_xml_maps_attributes_and_elements() {
+    let (state, fixture) = state_with_fixture();
+    let auth = auth_query("alice", "musicpass");
+    let nuit = fixture.album_id("Nuit");
+    let beatrice = fixture.artist_id("Béatrice");
+    let cafe = fixture.track_id("Café Song");
+    let version = env!("CARGO_PKG_VERSION");
+
+    let (status, body) = call(&state, Method::GET, &format!("/rest/getAlbum?id={nuit}&{auth}"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body,
+        format!(
+            "<subsonic-response xmlns=\"http://subsonic.org/restapi\" status=\"ok\" version=\"1.16.1\" \
+             type=\"tuliprox\" serverVersion=\"{version}\" openSubsonic=\"true\">\
+             <album id=\"{nuit}\" name=\"Nuit\" artist=\"Béatrice\" artistId=\"{beatrice}\" songCount=\"1\" \
+             duration=\"210\" created=\"2023-11-14T22:15:00Z\" year=\"1999\" genre=\"Jazz\" \
+             musicBrainzId=\"mb-nuit\" displayArtist=\"Béatrice\" sortName=\"Nuit\" isCompilation=\"false\">\
+             <genres name=\"Jazz\"></genres><artists id=\"{beatrice}\" name=\"Béatrice\"></artists>\
+             <song id=\"{cafe}\" parent=\"{nuit}\" isDir=\"false\" title=\"Café Song\" album=\"Nuit\" \
+             artist=\"Béatrice\" track=\"1\" year=\"1999\" genre=\"Jazz\" size=\"3000\" \
+             contentType=\"audio/mpeg\" suffix=\"mp3\" duration=\"210\" bitRate=\"192\" \
+             path=\"Béatrice/Nuit/01 - Café.mp3\" type=\"music\" isVideo=\"false\" \
+             created=\"2023-11-14T22:15:00Z\" albumId=\"{nuit}\" artistId=\"{beatrice}\" mediaType=\"song\" \
+             displayArtist=\"Béatrice\" displayAlbumArtist=\"Béatrice\">\
+             <genres name=\"Jazz\"></genres><artists id=\"{beatrice}\" name=\"Béatrice\"></artists>\
+             <albumArtists id=\"{beatrice}\" name=\"Béatrice\"></albumArtists></song></album></subsonic-response>"
+        )
+    );
+}
+
+async fn call_parts(
+    state: &Arc<crate::api::model::AppState>,
+    method: Method,
+    uri: &str,
+    headers: &[(&str, &str)],
+) -> (StatusCode, HeaderMap, Vec<u8>) {
+    let mut builder = Request::builder().method(method).uri(uri);
+    for (name, value) in headers {
+        builder = builder.header(*name, *value);
+    }
+    let request = builder.body(Body::empty()).expect("request builds");
+    let response = router(state).oneshot(request).await.expect("router answers");
+    let status = response.status();
+    let headers = response.headers().clone();
+    let bytes = axum::body::to_bytes(response.into_body(), 10_000_000).await.expect("body reads").to_vec();
+    (status, headers, bytes)
+}
+
+fn header_text(headers: &HeaderMap, name: &str) -> Option<String> {
+    headers.get(name).and_then(|value| value.to_str().ok()).map(str::to_string)
+}
+
+fn write_bytes(path: &std::path::Path, bytes: &[u8]) {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).expect("fixture dirs");
+    }
+    std::fs::write(path, bytes).expect("fixture file");
+}
+
+fn ffmpeg_available() -> bool {
+    std::process::Command::new("ffmpeg")
+        .arg("-version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+fn make_cover_png(path: &std::path::Path) -> bool {
+    std::process::Command::new("ffmpeg")
+        .args(["-y", "-f", "lavfi", "-i", "color=c=red:s=64x32", "-frames:v", "1"])
+        .arg(path)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+        && path.exists()
+}
+
+struct MediaFixture {
+    fixture: Fixture,
+    storage: std::path::PathBuf,
+    album_dir: std::path::PathBuf,
+    cover_bytes: Vec<u8>,
+    ffmpeg: bool,
+}
+
+const SIDE_LRC: &str =
+    "[ar:Side Artist]\n[ti:Side Title]\n[offset:+100]\n[00:01.00]first line\n[00:02.00][00:03.00]second line\n";
+const SONG_BYTES: &[u8] = b"0123456789ABCDEFGHIJ";
+
+fn media_state(temp_root: &std::path::Path) -> (Arc<crate::api::model::AppState>, MediaFixture) {
+    let lib = temp_root.join("lib");
+    let storage = temp_root.join("storage");
+    let foreign = temp_root.join("foreign");
+    let album_dir = lib.join("Artist").join("Album");
+    let cover_path = album_dir.join("cover.png");
+    std::fs::create_dir_all(&album_dir).expect("album dir");
+    let ffmpeg = ffmpeg_available() && make_cover_png(&cover_path);
+    let cover_bytes = if ffmpeg {
+        std::fs::read(&cover_path).expect("cover reads")
+    } else {
+        let fake = b"\x89PNG\r\n\x1a\nfake-cover-bytes".to_vec();
+        write_bytes(&cover_path, &fake);
+        fake
+    };
+    let lrc_path = album_dir.join("01 - Song.lrc");
+    let side_lrc_path = album_dir.join("03 - Side.lrc");
+    write_bytes(&lrc_path, SIDE_LRC.as_bytes());
+    write_bytes(&side_lrc_path, SIDE_LRC.as_bytes());
+    write_bytes(&album_dir.join("01 - Song.mp3"), SONG_BYTES);
+    write_bytes(&album_dir.join("02 - Second.mp3"), b"second-track-bytes");
+    write_bytes(&album_dir.join("03 - Side.mp3"), b"side-track-bytes");
+    write_bytes(&album_dir.join("Café ♫.mp3"), b"unicode-bytes");
+    write_bytes(&lib.join("Béatrice").join("Nuit").join("01 - Café.mp3"), b"cafe-bytes");
+    write_bytes(&lib.join("Plain").join("NoCover").join("01 - Quiet.mp3"), b"quiet-bytes");
+    write_bytes(&foreign.join("secret.mp3"), b"SECRET-BYTES");
+    let foreign_cover = foreign.join("secret-cover.png");
+    write_bytes(&foreign_cover, b"\x89PNG\r\n\x1a\nSECRET-COVER");
+    let foreign_lrc = foreign.join("secret.lrc");
+    write_bytes(&foreign_lrc, b"[00:01.00]secret line\n");
+
+    let path_text = |path: &std::path::Path| path.to_string_lossy().into_owned();
+    let mut song = fixture_track("", "Song One", "Artist", "Artist", "Album");
+    song.track = Some(1);
+    song.content_type = "audio/x-fixture-tone".to_string();
+    song.cover_path = Some(path_text(&cover_path));
+    song.lyrics = Some("embedded line one\nembedded line two".to_string());
+    song.lyrics_path = Some(path_text(&lrc_path));
+    let mut second = fixture_track("", "Second Song", "Artist", "Artist", "Album");
+    second.track = Some(2);
+    let mut side = fixture_track("", "Side Song", "Side Artist", "Side Artist", "Album");
+    side.track = Some(3);
+    side.lyrics_path = Some(path_text(&side_lrc_path));
+    let mut unicode = fixture_track("", "Unicode Song", "Artist", "Artist", "Album");
+    unicode.track = Some(4);
+    let mut cafe = fixture_track("", "Café Song", "Béatrice", "Béatrice", "Nuit");
+    cafe.track = Some(1);
+    cafe.lyrics = Some("café line".to_string());
+    let quiet = fixture_track("", "Quiet Song", "Plain", "Plain", "NoCover");
+    let mut foreign_track = fixture_track("", "Foreign Song", "Foreign", "Foreign", "Elsewhere");
+    foreign_track.cover_path = Some(path_text(&foreign_cover));
+    foreign_track.lyrics_path = Some(path_text(&foreign_lrc));
+    let entries = vec![
+        fixture_entry(&path_text(&album_dir.join("01 - Song.mp3")), song),
+        fixture_entry(&path_text(&album_dir.join("02 - Second.mp3")), second),
+        fixture_entry(&path_text(&album_dir.join("03 - Side.mp3")), side),
+        fixture_entry(&path_text(&album_dir.join("Café ♫.mp3")), unicode),
+        fixture_entry(&path_text(&lib.join("Béatrice/Nuit/01 - Café.mp3")), cafe),
+        fixture_entry(&path_text(&lib.join("Plain/NoCover/01 - Quiet.mp3")), quiet),
+        fixture_entry(&path_text(&foreign.join("secret.mp3")), foreign_track),
+    ];
+    let dirs = vec![MusicScanDir { path: path_text(&lib), content_type: shared::model::LibraryContentType::Music }];
+    let index = MusicIndex::build(&entries, &dirs, "The");
+
+    let state = test_state(true, false);
+    {
+        let mut config = (*state.app_config.config.load_full()).clone();
+        config.library = Some(crate::model::LibraryConfig {
+            enabled: true,
+            scan_directories: vec![crate::model::LibraryScanDirectory {
+                enabled: true,
+                path: path_text(&lib),
+                content_type: shared::model::LibraryContentType::Music,
+                ..Default::default()
+            }],
+            supported_extensions: Vec::new(),
+            metadata: crate::model::LibraryMetadataConfig {
+                read_existing: crate::model::LibraryMetadataReadConfig { kodi: false, jellyfin: false, plex: false },
+                fallback_to_filename: false,
+                formats: Vec::new(),
+            },
+            playlist: crate::model::LibraryPlaylistConfig {
+                movie_category: Arc::from(""),
+                series_category: Arc::from(""),
+            },
+            thumbnails: crate::model::ThumbnailConfig { enabled: false, width: 320, height: 180 },
+        });
+        config.storage_dir = path_text(&storage);
+        state.app_config.config.store(Arc::new(config));
+    }
+    let generation = state.music_index.begin_rebuild();
+    assert!(state.music_index.publish(generation, index.clone()));
+    let media = MediaFixture { fixture: Fixture { index: Arc::new(index) }, storage, album_dir, cover_bytes, ffmpeg };
+    (state, media)
+}
+
+#[tokio::test]
+async fn stream_ranges_head_and_errors() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let (state, media) = media_state(temp.path());
+    let auth = auth_query("alice", "musicpass");
+    let id = media.fixture.track_id("Song One");
+    let base = format!("/rest/stream?id={id}&{auth}");
+
+    let (status, headers, body) = call_parts(&state, Method::GET, &base, &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(header_text(&headers, "content-type").as_deref(), Some("audio/x-fixture-tone"));
+    assert_eq!(header_text(&headers, "accept-ranges").as_deref(), Some("bytes"));
+    assert_eq!(header_text(&headers, "content-length").as_deref(), Some("20"));
+    assert_eq!(body, SONG_BYTES);
+
+    let (status, headers, body) = call_parts(&state, Method::GET, &base, &[("range", "bytes=0-9")]).await;
+    assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(header_text(&headers, "content-range").as_deref(), Some("bytes 0-9/20"));
+    assert_eq!(header_text(&headers, "content-length").as_deref(), Some("10"));
+    assert_eq!(body, b"0123456789");
+
+    let (status, headers, body) = call_parts(&state, Method::GET, &base, &[("range", "bytes=15-")]).await;
+    assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(header_text(&headers, "content-range").as_deref(), Some("bytes 15-19/20"));
+    assert_eq!(body, b"FGHIJ");
+
+    let (status, _, _) = call_parts(&state, Method::GET, &base, &[("range", "bytes=20-")]).await;
+    assert_eq!(status, StatusCode::RANGE_NOT_SATISFIABLE);
+
+    let (status, headers, body) = call_parts(&state, Method::HEAD, &base, &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(header_text(&headers, "content-length").as_deref(), Some("20"));
+    assert!(body.is_empty(), "HEAD body must be empty");
+
+    let uri = format!("/rest/stream?id={id}&format=raw&maxBitRate=128&estimateContentLength=true&{auth}");
+    let (status, _, body) = call_parts(&state, Method::GET, &uri, &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, SONG_BYTES);
+
+    let (_, _, body) = call_parts(&state, Method::GET, &format!("/rest/stream?id=tr-nope&f=json&{auth}"), &[]).await;
+    assert_eq!(error_code(std::str::from_utf8(&body).expect("utf8")), 70);
+    let (_, _, body) = call_parts(&state, Method::GET, &format!("/rest/stream?f=json&{auth}"), &[]).await;
+    assert_eq!(error_code(std::str::from_utf8(&body).expect("utf8")), 10);
+}
+
+#[tokio::test]
+async fn download_sets_unicode_disposition() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let (state, media) = media_state(temp.path());
+    let auth = auth_query("alice", "musicpass");
+    let id = media.fixture.track_id("Unicode Song");
+    let (status, headers, body) = call_parts(&state, Method::GET, &format!("/rest/download?id={id}&{auth}"), &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        header_text(&headers, "content-disposition").as_deref(),
+        Some("attachment; filename=\"Caf_ _.mp3\"; filename*=UTF-8''Caf%C3%A9%20%E2%99%AB.mp3")
+    );
+    assert_eq!(body, b"unicode-bytes");
+}
+
+#[tokio::test]
+async fn stream_rejects_path_outside_scan_roots() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let (state, media) = media_state(temp.path());
+    let auth = auth_query("alice", "musicpass");
+    let id = media.fixture.track_id("Foreign Song");
+    let (status, _, body) = call_parts(&state, Method::GET, &format!("/rest/stream?id={id}&f=json&{auth}"), &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    let text = std::str::from_utf8(&body).expect("utf8");
+    assert_eq!(error_code(text), 70);
+    assert!(!text.contains("SECRET"), "foreign file bytes must not be served");
+}
+
+#[tokio::test]
+async fn cover_and_lyrics_outside_roots_are_not_read() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let (state, media) = media_state(temp.path());
+    let auth = auth_query("alice", "musicpass");
+    let foreign = media.fixture.track_id("Foreign Song");
+
+    let (status, _, body) =
+        call_parts(&state, Method::GET, &format!("/rest/getCoverArt?id={foreign}&f=json&{auth}"), &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    let text = std::str::from_utf8(&body).expect("utf8");
+    assert_eq!(error_code(text), 70);
+    assert!(!text.contains("SECRET"), "foreign cover bytes must not be served");
+
+    let (_, body) =
+        call(&state, Method::GET, &format!("/rest/getLyricsBySongId?f=json&id={foreign}&{auth}"), None).await;
+    assert_eq!(payload_of(&body)["lyricsList"], json!({"structuredLyrics": []}));
+    let (_, body) =
+        call(&state, Method::GET, &format!("/rest/getLyrics?f=json&artist=foreign&title=foreign%20song&{auth}"), None)
+            .await;
+    assert_eq!(payload_of(&body)["lyrics"], json!({}));
+}
+
+fn make_sine_flac(path: &std::path::Path) -> bool {
+    std::process::Command::new("ffmpeg")
+        .args(["-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=1", "-c:a", "flac"])
+        .arg(path)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+        && path.exists()
+}
+
+/// One-track library with a real one-second sine FLAC, so ffmpeg can
+/// transcode it. The track metadata claims a long duration and a
+/// high bit rate; only the estimate header reads those numbers.
+fn transcode_state(temp_root: &std::path::Path) -> Option<(Arc<crate::api::model::AppState>, String)> {
+    if !ffmpeg_available() {
+        return None;
+    }
+    let lib = temp_root.join("lib");
+    let storage = temp_root.join("storage");
+    let flac_path = lib.join("Artist").join("Album").join("01 - Sine.flac");
+    if !make_sine_flac(&flac_path) {
+        return None;
+    }
+    let path_text = |path: &std::path::Path| path.to_string_lossy().into_owned();
+    let mut sine = fixture_track("", "Sine Song", "Artist", "Artist", "Album");
+    sine.suffix = "flac".to_string();
+    sine.content_type = "audio/flac".to_string();
+    sine.track = Some(1);
+    sine.duration_secs = Some(200);
+    sine.bit_rate_kbps = Some(900);
+    let entries = vec![fixture_entry(&path_text(&flac_path), sine)];
+    let dirs = vec![MusicScanDir { path: path_text(&lib), content_type: shared::model::LibraryContentType::Music }];
+    let index = MusicIndex::build(&entries, &dirs, "The");
+    let fixture = Fixture { index: Arc::new(index.clone()) };
+    let id = fixture.track_id("Sine Song");
+
+    let state = test_state(true, false);
+    {
+        let mut config = (*state.app_config.config.load_full()).clone();
+        config.library = Some(crate::model::LibraryConfig {
+            enabled: true,
+            scan_directories: vec![crate::model::LibraryScanDirectory {
+                enabled: true,
+                path: path_text(&lib),
+                content_type: shared::model::LibraryContentType::Music,
+                ..Default::default()
+            }],
+            supported_extensions: Vec::new(),
+            metadata: crate::model::LibraryMetadataConfig {
+                read_existing: crate::model::LibraryMetadataReadConfig { kodi: false, jellyfin: false, plex: false },
+                fallback_to_filename: false,
+                formats: Vec::new(),
+            },
+            playlist: crate::model::LibraryPlaylistConfig {
+                movie_category: Arc::from(""),
+                series_category: Arc::from(""),
+            },
+            thumbnails: crate::model::ThumbnailConfig { enabled: false, width: 320, height: 180 },
+        });
+        config.storage_dir = path_text(&storage);
+        state.app_config.config.store(Arc::new(config));
+    }
+    let generation = state.music_index.begin_rebuild();
+    assert!(state.music_index.publish(generation, index));
+    Some((state, id))
+}
+
+fn is_mp3_body(body: &[u8]) -> bool {
+    body.starts_with(b"ID3") || (body.len() >= 2 && body[0] == 0xFF && body[1] & 0xE0 == 0xE0)
+}
+
+#[tokio::test]
+async fn transcode_mp3_stream_estimate_range_and_download() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let Some((state, id)) = transcode_state(temp.path()) else {
+        eprintln!("ffmpeg unavailable; transcode test skipped");
+        return;
+    };
+    let auth = auth_query("alice", "musicpass");
+    let uri = format!("/rest/stream?id={id}&format=mp3&maxBitRate=128&{auth}");
+
+    let (status, headers, body) = call_parts(&state, Method::GET, &uri, &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(header_text(&headers, "content-type").as_deref(), Some("audio/mpeg"));
+    assert_eq!(header_text(&headers, "accept-ranges").as_deref(), Some("none"));
+    assert!(header_text(&headers, "content-length").is_none(), "chunked without the estimate flag");
+    assert!(!body.is_empty(), "transcoded body must not be empty");
+    assert!(is_mp3_body(&body), "body starts with an MP3 header: {:02x?}", &body[..body.len().min(4)]);
+
+    let (status, _, range_body) = call_parts(&state, Method::GET, &uri, &[("range", "bytes=0-9")]).await;
+    assert_eq!(status, StatusCode::OK, "Range is ignored on a transcode");
+    assert!(range_body.len() > 10, "full body streams despite the Range header");
+    assert!(is_mp3_body(&range_body));
+
+    let est_uri = format!("/rest/stream?id={id}&format=mp3&maxBitRate=128&estimateContentLength=true&{auth}");
+    let (status, headers, _) = call_parts(&state, Method::GET, &est_uri, &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(header_text(&headers, "content-length").as_deref(), Some("3200000"));
+
+    let flac_bytes = std::fs::read(temp.path().join("lib/Artist/Album/01 - Sine.flac")).expect("fixture flac reads");
+    let (status, headers, dl_body) =
+        call_parts(&state, Method::GET, &format!("/rest/download?id={id}&format=mp3&maxBitRate=128&{auth}"), &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(header_text(&headers, "content-type").as_deref(), Some("audio/flac"));
+    assert_eq!(dl_body, flac_bytes, "download never transcodes");
+}
+
+#[tokio::test(start_paused = true)]
+async fn transcode_semaphore_busy_then_release_on_drop() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let Some((state, id)) = transcode_state(temp.path()) else {
+        eprintln!("ffmpeg unavailable; transcode semaphore test skipped");
+        return;
+    };
+    {
+        let mut config = (*state.app_config.config.load_full()).clone();
+        if let Some(subsonic) = config.subsonic.as_mut() {
+            subsonic.max_transcodes = 1;
+        }
+        state.app_config.config.store(Arc::new(config));
+    }
+    let auth = auth_query("alice", "musicpass");
+    let uri = format!("/rest/stream?id={id}&format=mp3&maxBitRate=128&{auth}");
+
+    let request = Request::builder().method(Method::GET).uri(&uri).body(Body::empty()).expect("request builds");
+    let first = router(&state).oneshot(request).await.expect("router answers");
+    assert_eq!(first.status(), StatusCode::OK);
+
+    let second_state = Arc::clone(&state);
+    let second_uri = uri.clone();
+    let second = tokio::spawn(async move { call_parts(&second_state, Method::GET, &second_uri, &[]).await });
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    tokio::time::advance(std::time::Duration::from_secs(5)).await;
+    let (status, headers, body) = second.await.expect("second request finishes");
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(header_text(&headers, "retry-after").as_deref(), Some("5"));
+    assert!(body.is_empty(), "busy answer carries no audio");
+
+    drop(first);
+    let (status, headers, body) = call_parts(&state, Method::GET, &uri, &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(header_text(&headers, "content-type").as_deref(), Some("audio/mpeg"));
+    assert!(!body.is_empty(), "permit freed by the drop admits a new transcode");
+    assert!(is_mp3_body(&body));
+}
+
+#[tokio::test]
+async fn cover_art_unscaled_for_every_id_kind_and_etag() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let (state, media) = media_state(temp.path());
+    let auth = auth_query("alice", "musicpass");
+    let album = media.fixture.album_id("Album");
+    let artist = media.fixture.artist_id("Artist");
+    let track = media.fixture.track_id("Song One");
+    let dir = media.fixture.dir_id(&media.album_dir.to_string_lossy());
+    let mut etag = String::new();
+    for id in [&album, &artist, &track, &dir] {
+        let (status, headers, body) =
+            call_parts(&state, Method::GET, &format!("/rest/getCoverArt?id={id}&{auth}"), &[]).await;
+        assert_eq!(status, StatusCode::OK, "id {id}");
+        assert_eq!(body, media.cover_bytes, "id {id}");
+        assert_eq!(header_text(&headers, "content-type").as_deref(), Some("image/png"), "id {id}");
+        assert_eq!(header_text(&headers, "cache-control").as_deref(), Some("public, max-age=86400"), "id {id}");
+        let current = header_text(&headers, "etag").expect("etag present");
+        if etag.is_empty() {
+            etag = current;
+        }
+    }
+    let (status, headers, body) =
+        call_parts(&state, Method::GET, &format!("/rest/getCoverArt?id={album}&{auth}"), &[("if-none-match", &etag)])
+            .await;
+    assert_eq!(status, StatusCode::NOT_MODIFIED);
+    assert_eq!(header_text(&headers, "etag").as_deref(), Some(etag.as_str()));
+    assert!(body.is_empty(), "304 answers carry no body");
+
+    let no_cover = media.fixture.album_id("NoCover");
+    let (_, _, body) =
+        call_parts(&state, Method::GET, &format!("/rest/getCoverArt?id={no_cover}&f=json&{auth}"), &[]).await;
+    assert_eq!(error_code(std::str::from_utf8(&body).expect("utf8")), 70);
+    let (_, _, body) =
+        call_parts(&state, Method::GET, &format!("/rest/getCoverArt?id=al-nope&f=json&{auth}"), &[]).await;
+    assert_eq!(error_code(std::str::from_utf8(&body).expect("utf8")), 70);
+    let (_, _, body) = call_parts(&state, Method::GET, &format!("/rest/getCoverArt?f=json&{auth}"), &[]).await;
+    assert_eq!(error_code(std::str::from_utf8(&body).expect("utf8")), 10);
+}
+
+fn cover_cache_dir(storage: &std::path::Path) -> std::path::PathBuf {
+    storage.join("metadata").join("library").join("covers")
+}
+
+fn cover_cache_names(storage: &std::path::Path) -> Vec<String> {
+    let dir = cover_cache_dir(storage);
+    let mut names: Vec<String> = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries
+            .filter_map(std::result::Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| std::path::Path::new(name).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("jpg")))
+            .collect(),
+        Err(_) => Vec::new(),
+    };
+    names.sort();
+    names
+}
+
+#[tokio::test]
+async fn cover_art_scaled_writes_cache_and_clamps_size() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let (state, media) = media_state(temp.path());
+    if !media.ffmpeg {
+        eprintln!("ffmpeg unavailable; scaled cover art test skipped");
+        return;
+    }
+    let auth = auth_query("alice", "musicpass");
+    let album = media.fixture.album_id("Album");
+    let (status, headers, body) =
+        call_parts(&state, Method::GET, &format!("/rest/getCoverArt?id={album}&size=32&{auth}"), &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(header_text(&headers, "content-type").as_deref(), Some("image/jpeg"));
+    assert!(body.starts_with(&[0xff, 0xd8, 0xff]), "scaled cover is a JPEG");
+    let etag = header_text(&headers, "etag").expect("etag present");
+    let names = cover_cache_names(&media.storage);
+    assert_eq!(names.len(), 1, "one cache file after the render: {names:?}");
+    assert!(names[0].ends_with("-32.jpg"), "cache name carries the size: {}", names[0]);
+    let cached = std::fs::read(cover_cache_dir(&media.storage).join(&names[0])).expect("cache reads");
+    assert_eq!(cached, body);
+
+    let (status, _, again) =
+        call_parts(&state, Method::GET, &format!("/rest/getCoverArt?id={album}&size=32&{auth}"), &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(again, body);
+    assert_eq!(cover_cache_names(&media.storage).len(), 1);
+
+    let (status, _, _) =
+        call_parts(&state, Method::GET, &format!("/rest/getCoverArt?id={album}&size=99999&{auth}"), &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, _) =
+        call_parts(&state, Method::GET, &format!("/rest/getCoverArt?id={album}&size=1&{auth}"), &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    let names = cover_cache_names(&media.storage);
+    assert!(names.iter().any(|name| name.ends_with("-2048.jpg")), "clamped high: {names:?}");
+    assert!(names.iter().any(|name| name.ends_with("-16.jpg")), "clamped low: {names:?}");
+
+    let (status, _, body) = call_parts(
+        &state,
+        Method::GET,
+        &format!("/rest/getCoverArt?id={album}&size=32&{auth}"),
+        &[("if-none-match", &etag)],
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_MODIFIED);
+    assert!(body.is_empty(), "304 answers carry no body");
+}
+
+#[tokio::test]
+async fn lyrics_plain_and_structured_are_exact() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let (state, media) = media_state(temp.path());
+    let auth = auth_query("alice", "musicpass");
+    let song = media.fixture.track_id("Song One");
+    let side = media.fixture.track_id("Side Song");
+    let second = media.fixture.track_id("Second Song");
+
+    let (_, body) =
+        call(&state, Method::GET, &format!("/rest/getLyrics?f=json&artist=artist&title=song%20one&{auth}"), None).await;
+    assert_eq!(
+        payload_of(&body)["lyrics"],
+        json!({"artist": "Artist", "title": "Song One", "value": "embedded line one\nembedded line two"})
+    );
+    let (_, body) =
+        call(&state, Method::GET, &format!("/rest/getLyrics?f=json&artist=beatrice&title=cafe%20song&{auth}"), None)
+            .await;
+    assert_eq!(payload_of(&body)["lyrics"], json!({"artist": "Béatrice", "title": "Café Song", "value": "café line"}));
+    let (_, body) = call(
+        &state,
+        Method::GET,
+        &format!("/rest/getLyrics?f=json&artist=side%20artist&title=side%20song&{auth}"),
+        None,
+    )
+    .await;
+    assert_eq!(
+        payload_of(&body)["lyrics"],
+        json!({"artist": "Side Artist", "title": "Side Song", "value": "first line\nsecond line"})
+    );
+    let (_, body) =
+        call(&state, Method::GET, &format!("/rest/getLyrics?f=json&artist=nobody&title=nothing&{auth}"), None).await;
+    assert_eq!(payload_of(&body)["lyrics"], json!({}));
+
+    let synced = json!({
+        "displayArtist": "Side Artist",
+        "displayTitle": "Side Title",
+        "lang": "xxx",
+        "offset": 100,
+        "synced": true,
+        "line": [
+            {"start": 1000, "value": "first line"},
+            {"start": 2000, "value": "second line"},
+            {"start": 3000, "value": "second line"}
+        ]
+    });
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getLyricsBySongId?f=json&id={song}&{auth}"), None).await;
+    assert_eq!(
+        payload_of(&body)["lyricsList"],
+        json!({"structuredLyrics": [
+            synced.clone(),
+            {
+                "displayArtist": "Artist",
+                "displayTitle": "Song One",
+                "lang": "xxx",
+                "offset": 0,
+                "synced": false,
+                "line": [{"value": "embedded line one"}, {"value": "embedded line two"}]
+            }
+        ]})
+    );
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getLyricsBySongId?f=json&id={side}&{auth}"), None).await;
+    assert_eq!(payload_of(&body)["lyricsList"], json!({"structuredLyrics": [synced]}));
+    let (_, body) =
+        call(&state, Method::GET, &format!("/rest/getLyricsBySongId?f=json&id={second}&{auth}"), None).await;
+    assert_eq!(payload_of(&body)["lyricsList"], json!({"structuredLyrics": []}));
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getLyricsBySongId?f=json&id=tr-nope&{auth}"), None).await;
+    assert_eq!(error_code(&body), 70);
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getLyricsBySongId?f=json&{auth}"), None).await;
+    assert_eq!(error_code(&body), 10);
+}
+
+fn state_with_index(index: MusicIndex) -> (Arc<crate::api::model::AppState>, Fixture) {
+    let state = test_state(true, false);
+    let generation = state.music_index.begin_rebuild();
+    assert!(state.music_index.publish(generation, index.clone()));
+    (state, Fixture { index: Arc::new(index) })
+}
+
+#[tokio::test]
+async fn search_folder_filter_pages_without_shrinking() {
+    let entries = vec![
+        fixture_entry("/one/a/01.mp3", fixture_track("", "Alpha One", "Band One", "Band One", "First")),
+        fixture_entry("/two/a/01.mp3", fixture_track("", "Alpha Two", "Band Two", "Band Two", "Second")),
+        fixture_entry("/one/a/02.mp3", fixture_track("", "Alpha Three", "Band Three", "Band Three", "Third")),
+        fixture_entry("/two/a/02.mp3", fixture_track("", "Alpha Four", "Band Four", "Band Four", "Fourth")),
+        fixture_entry("/one/a/03.mp3", fixture_track("", "Alpha Five", "Band Five", "Band Five", "Fifth")),
+    ];
+    let dirs = vec![
+        MusicScanDir { path: "/one".to_string(), content_type: shared::model::LibraryContentType::Music },
+        MusicScanDir { path: "/two".to_string(), content_type: shared::model::LibraryContentType::Music },
+    ];
+    let (state, fixture) = state_with_index(MusicIndex::build(&entries, &dirs, "The"));
+    let auth = auth_query("alice", "musicpass");
+
+    let page = |offset: usize| {
+        format!("/rest/search3?f=json&query=alpha&songCount=2&songOffset={offset}&musicFolderId=1&{auth}")
+    };
+    let (_, body) = call(&state, Method::GET, &page(0), None).await;
+    assert_eq!(
+        search_ids(&body, "searchResult3", "song"),
+        vec![fixture.track_id("Alpha Five"), fixture.track_id("Alpha One")]
+    );
+    let (_, body) = call(&state, Method::GET, &page(2), None).await;
+    assert_eq!(search_ids(&body, "searchResult3", "song"), vec![fixture.track_id("Alpha Three")]);
+
+    let (_, body) =
+        call(&state, Method::GET, &format!("/rest/search3?f=json&query=alpha&musicFolderId=99&{auth}"), None).await;
+    assert_eq!(error_code(&body), 70);
+}
+
+#[tokio::test]
+async fn disc_titles_carry_their_disc_numbers() {
+    let mut one = fixture_track("", "One", "Artist", "Artist", "Discs");
+    one.track = Some(1);
+    one.disc = Some(1);
+    one.disc_subtitle = Some("Part One".to_string());
+    let mut two = fixture_track("", "Two", "Artist", "Artist", "Discs");
+    two.track = Some(2);
+    two.disc = Some(3);
+    two.disc_subtitle = Some("Part Two".to_string());
+    let entries = vec![fixture_entry("/lib/a/01.mp3", one), fixture_entry("/lib/a/02.mp3", two)];
+    let dirs = vec![MusicScanDir { path: "/lib".to_string(), content_type: shared::model::LibraryContentType::Music }];
+    let (state, fixture) = state_with_index(MusicIndex::build(&entries, &dirs, "The"));
+    let auth = auth_query("alice", "musicpass");
+    let album = fixture.album_id("Discs");
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getAlbum?f=json&id={album}&{auth}"), None).await;
+    assert_eq!(
+        payload_of(&body)["album"]["discTitles"],
+        json!([{"disc": 1, "title": "Part One"}, {"disc": 3, "title": "Part Two"}])
+    );
+}
+
+fn ids_at(value: &Value) -> Vec<String> {
+    value.as_array().map_or_else(Vec::new, |items| {
+        items.iter().filter_map(|item| item["id"].as_str().map(str::to_string)).collect()
+    })
+}
+
+#[tokio::test]
+async fn playlist_lifecycle_owner_and_public_rules() {
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    let (state, fixture) = state_with_fixture_in(Some(dir.path()));
+    let auth = auth_query("alice", "musicpass");
+    let bob = auth_query("bob", "bobpass");
+    let alpha = fixture.track_id("Alpha Song");
+    let beta = fixture.track_id("Beta Song");
+    let cafe = fixture.track_id("Café Song");
+    let zoo = fixture.track_id("Zoo Song");
+
+    let (_, body) = call(
+        &state,
+        Method::GET,
+        &format!("/rest/createPlaylist?f=json&name=Mix&songId={alpha}&songId={beta}&{auth}"),
+        None,
+    )
+    .await;
+    let created = payload_of(&body)["playlist"].clone();
+    let playlist_id = created["id"].as_str().expect("playlist id").to_string();
+    assert!(playlist_id.starts_with("pl-"), "{created}");
+    assert_eq!(created["name"], "Mix");
+    assert_eq!(created["owner"], "alice");
+    assert_eq!(created["public"], false);
+    assert_eq!(created["songCount"], 2);
+    assert_eq!(ids_at(&created["entry"]), vec![alpha.clone(), beta.clone()]);
+
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getPlaylist?f=json&id={playlist_id}&{auth}"), None).await;
+    assert_eq!(ids_at(&payload_of(&body)["playlist"]["entry"]), vec![alpha.clone(), beta.clone()]);
+
+    // Replace the entries through createPlaylist with the playlist id.
+    let (_, body) = call(
+        &state,
+        Method::GET,
+        &format!("/rest/createPlaylist?f=json&playlistId={playlist_id}&songId={zoo}&{auth}"),
+        None,
+    )
+    .await;
+    assert_eq!(ids_at(&payload_of(&body)["playlist"]["entry"]), vec![zoo.clone()]);
+
+    // Restore two entries, then update: remove index 0 and append one.
+    let (_, body) = call(
+        &state,
+        Method::GET,
+        &format!("/rest/createPlaylist?f=json&playlistId={playlist_id}&songId={alpha}&songId={beta}&{auth}"),
+        None,
+    )
+    .await;
+    assert_eq!(status_field(&body), "ok");
+    let (_, body) = call(
+        &state,
+        Method::GET,
+        &format!(
+            "/rest/updatePlaylist?f=json&playlistId={playlist_id}&name=Renamed&comment=hi&public=true&songIndexToRemove=0&songIdToAdd={cafe}&{auth}"
+        ),
+        None,
+    )
+    .await;
+    assert_eq!(status_field(&body), "ok");
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getPlaylist?f=json&id={playlist_id}&{auth}"), None).await;
+    let playlist = payload_of(&body)["playlist"].clone();
+    assert_eq!(playlist["name"], "Renamed");
+    assert_eq!(playlist["comment"], "hi");
+    assert_eq!(playlist["public"], true);
+    assert_eq!(ids_at(&playlist["entry"]), vec![beta.clone(), cafe.clone()]);
+
+    // Bob sees and reads the public playlist but cannot change it.
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getPlaylists?f=json&{bob}"), None).await;
+    assert_eq!(ids_at(&payload_of(&body)["playlists"]["playlist"]), vec![playlist_id.clone()]);
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getPlaylist?f=json&id={playlist_id}&{bob}"), None).await;
+    assert_eq!(status_field(&body), "ok");
+    let (_, body) = call(
+        &state,
+        Method::GET,
+        &format!("/rest/updatePlaylist?f=json&playlistId={playlist_id}&name=Nope&{bob}"),
+        None,
+    )
+    .await;
+    assert_eq!(error_code(&body), 50);
+    let (_, body) =
+        call(&state, Method::GET, &format!("/rest/deletePlaylist?f=json&id={playlist_id}&{bob}"), None).await;
+    assert_eq!(error_code(&body), 50);
+
+    // Alice asks for another user list; that needs the admin role.
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getPlaylists?f=json&username=bob&{auth}"), None).await;
+    assert_eq!(error_code(&body), 50);
+
+    // Private again: bob loses read access.
+    let (_, body) = call(
+        &state,
+        Method::GET,
+        &format!("/rest/updatePlaylist?f=json&playlistId={playlist_id}&public=false&{auth}"),
+        None,
+    )
+    .await;
+    assert_eq!(status_field(&body), "ok");
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getPlaylist?f=json&id={playlist_id}&{bob}"), None).await;
+    assert_eq!(error_code(&body), 70);
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getPlaylists?f=json&{bob}"), None).await;
+    assert_eq!(payload_of(&body)["playlists"], json!({}));
+
+    // Missing name on create is 10; the owner deletes at the end.
+    let (_, body) = call(&state, Method::GET, &format!("/rest/createPlaylist?f=json&{auth}"), None).await;
+    assert_eq!(error_code(&body), 10);
+    let (_, body) =
+        call(&state, Method::GET, &format!("/rest/deletePlaylist?f=json&id={playlist_id}&{auth}"), None).await;
+    assert_eq!(status_field(&body), "ok");
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getPlaylist?f=json&id={playlist_id}&{auth}"), None).await;
+    assert_eq!(error_code(&body), 70);
+}
+
+#[tokio::test]
+async fn playlist_entries_with_missing_tracks_are_skipped_on_read() {
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    let (state, fixture) = state_with_fixture_in(Some(dir.path()));
+    let auth = auth_query("alice", "musicpass");
+    let alpha = fixture.track_id("Alpha Song");
+    let (_, body) =
+        call(&state, Method::GET, &format!("/rest/createPlaylist?f=json&name=Mix&songId={alpha}&{auth}"), None).await;
+    let playlist_id = payload_of(&body)["playlist"]["id"].as_str().expect("playlist id").to_string();
+    state
+        .subsonic_users
+        .update("alice", |data| {
+            data.playlists[0].entries.insert(0, "bogus-track".to_string());
+            Ok(())
+        })
+        .await
+        .expect("direct entry insert");
+    assert_eq!(
+        super::user::visible_entry_ids(&fixture.index, &["bogus-track".to_string(), alpha.clone()]),
+        vec![alpha.clone()]
+    );
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getPlaylist?f=json&id={playlist_id}&{auth}"), None).await;
+    let playlist = payload_of(&body)["playlist"].clone();
+    assert_eq!(playlist["songCount"], 1);
+    assert_eq!(ids_at(&playlist["entry"]), vec![alpha]);
+    // The stored entries keep the missing id.
+    let data = state.subsonic_users.snapshot("alice").await.expect("snapshot");
+    assert_eq!(data.playlists[0].entries.len(), 2);
+}
+
+#[tokio::test]
+async fn star_rating_and_starred_lists() {
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    let (state, fixture) = state_with_fixture_in(Some(dir.path()));
+    let auth = auth_query("alice", "musicpass");
+    let alpha = fixture.track_id("Alpha Song");
+    let hits = fixture.album_id("Hits");
+    let artist_a = fixture.artist_id("Artist A");
+
+    let (_, body) = call(&state, Method::GET, &format!("/rest/star?f=json&{auth}"), None).await;
+    assert_eq!(error_code(&body), 10);
+    let (_, body) = call(
+        &state,
+        Method::GET,
+        &format!("/rest/star?f=json&id={alpha}&albumId={hits}&artistId={artist_a}&{auth}"),
+        None,
+    )
+    .await;
+    assert_eq!(status_field(&body), "ok");
+
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getStarred2?f=json&{auth}"), None).await;
+    let starred = payload_of(&body)["starred2"].clone();
+    assert_eq!(ids_at(&starred["song"]), vec![alpha.clone()]);
+    assert_eq!(ids_at(&starred["album"]), vec![hits.clone()]);
+    assert_eq!(ids_at(&starred["artist"]), vec![artist_a.clone()]);
+    assert!(starred["song"][0]["starred"].as_str().is_some_and(|value| value.ends_with('Z')));
+
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getStarred?f=json&{auth}"), None).await;
+    let folder = payload_of(&body)["starred"].clone();
+    assert_eq!(ids_at(&folder["album"]), vec![hits.clone()]);
+    assert_eq!(folder["album"][0]["isDir"], true);
+    assert_eq!(ids_at(&folder["artist"]), vec![artist_a.clone()]);
+
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getSong?f=json&id={alpha}&{auth}"), None).await;
+    assert!(payload_of(&body)["song"]["starred"].as_str().is_some());
+
+    let (_, body) =
+        call(&state, Method::GET, &format!("/rest/setRating?f=json&id={alpha}&rating=3&{auth}"), None).await;
+    assert_eq!(status_field(&body), "ok");
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getSong?f=json&id={alpha}&{auth}"), None).await;
+    assert_eq!(payload_of(&body)["song"]["userRating"], 3);
+    let (_, body) =
+        call(&state, Method::GET, &format!("/rest/setRating?f=json&id={alpha}&rating=7&{auth}"), None).await;
+    assert_eq!(error_code(&body), 10);
+    let (_, body) =
+        call(&state, Method::GET, &format!("/rest/setRating?f=json&id={alpha}&rating=abc&{auth}"), None).await;
+    assert_eq!(error_code(&body), 10);
+    let (_, body) = call(&state, Method::GET, &format!("/rest/setRating?f=json&id={alpha}&{auth}"), None).await;
+    assert_eq!(error_code(&body), 10);
+    let (_, body) =
+        call(&state, Method::GET, &format!("/rest/setRating?f=json&id={alpha}&rating=0&{auth}"), None).await;
+    assert_eq!(status_field(&body), "ok");
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getSong?f=json&id={alpha}&{auth}"), None).await;
+    assert!(payload_of(&body)["song"].get("userRating").is_none());
+
+    let (_, body) = call(&state, Method::GET, &format!("/rest/setRating?f=json&id={hits}&rating=5&{auth}"), None).await;
+    assert_eq!(status_field(&body), "ok");
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getAlbumList2?f=json&type=highest&{auth}"), None).await;
+    assert_eq!(album_ids_of(&body, "albumList2"), vec![hits.clone()]);
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getAlbumList2?f=json&type=starred&{auth}"), None).await;
+    assert_eq!(album_ids_of(&body, "albumList2"), vec![hits.clone()]);
+
+    let (_, body) = call(&state, Method::GET, &format!("/rest/unstar?f=json&id={alpha}&{auth}"), None).await;
+    assert_eq!(status_field(&body), "ok");
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getStarred2?f=json&{auth}"), None).await;
+    assert!(payload_of(&body)["starred2"].get("song").is_none());
+}
+
+struct RecordedScrobbles {
+    events: Arc<std::sync::Mutex<Vec<crate::api::model::ScrobbleEvent>>>,
+}
+
+impl crate::api::model::ScrobbleHook for RecordedScrobbles {
+    fn on_scrobble(&self, event: &crate::api::model::ScrobbleEvent) {
+        self.events.lock().expect("hook lock").push(event.clone());
+    }
+}
+
+#[tokio::test]
+async fn scrobble_now_playing_counts_and_hook() {
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    let (state, fixture) = state_with_fixture_in(Some(dir.path()));
+    let auth = auth_query("alice", "musicpass");
+    let alpha = fixture.track_id("Alpha Song");
+    let beta = fixture.track_id("Beta Song");
+    let hits = fixture.album_id("Hits");
+    let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+    state.subsonic_users.set_scrobble_hook(Some(Arc::new(RecordedScrobbles { events: Arc::clone(&events) })));
+
+    let (_, body) = call(
+        &state,
+        Method::GET,
+        &format!("/rest/scrobble?f=json&id={alpha}&submission=false&c=PhoneApp&{auth}"),
+        None,
+    )
+    .await;
+    assert_eq!(status_field(&body), "ok");
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getNowPlaying?f=json&{auth}"), None).await;
+    let entry = payload_of(&body)["nowPlaying"]["entry"][0].clone();
+    assert_eq!(entry["id"], alpha);
+    assert_eq!(entry["username"], "alice");
+    assert_eq!(entry["minutesAgo"], 0);
+    assert_eq!(entry["playerId"], 0);
+    assert_eq!(entry["playerName"], "PhoneApp");
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getSong?f=json&id={alpha}&{auth}"), None).await;
+    assert!(payload_of(&body)["song"].get("playCount").is_none(), "now playing must not count");
+
+    let (_, body) = call(&state, Method::GET, &format!("/rest/scrobble?f=json&id={alpha}&{auth}"), None).await;
+    assert_eq!(status_field(&body), "ok");
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getSong?f=json&id={alpha}&{auth}"), None).await;
+    let song = payload_of(&body)["song"].clone();
+    assert_eq!(song["playCount"], 1);
+    assert!(song["played"].as_str().is_some());
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getAlbumList2?f=json&type=frequent&{auth}"), None).await;
+    assert_eq!(album_ids_of(&body, "albumList2"), vec![hits.clone()]);
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getAlbumList2?f=json&type=recent&{auth}"), None).await;
+    assert_eq!(album_ids_of(&body, "albumList2"), vec![hits.clone()]);
+
+    let (_, body) =
+        call(&state, Method::GET, &format!("/rest/scrobble?f=json&id={alpha}&time=1000&{auth}"), None).await;
+    assert_eq!(status_field(&body), "ok");
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getSong?f=json&id={alpha}&{auth}"), None).await;
+    assert_eq!(payload_of(&body)["song"]["playCount"], 2);
+
+    let (_, body) =
+        call(&state, Method::GET, &format!("/rest/scrobble?f=json&id={alpha}&id={beta}&time=1&{auth}"), None).await;
+    assert_eq!(error_code(&body), 0);
+    let (_, body) = call(&state, Method::GET, &format!("/rest/scrobble?f=json&{auth}"), None).await;
+    assert_eq!(error_code(&body), 10);
+
+    let recorded = events.lock().expect("hook lock").clone();
+    assert_eq!(recorded.len(), 3);
+    assert!(!recorded[0].submission);
+    assert_eq!(recorded[0].track_id, alpha);
+    assert_eq!(recorded[0].username, "alice");
+    assert!(recorded[0].played_at_ms > 0);
+    assert!(recorded[1].submission);
+    assert_eq!(recorded[2].played_at_ms, 1000);
+}
+
+#[test]
+fn now_playing_expiry_boundaries() {
+    use crate::api::model::NowPlayingEntry;
+    let entry = NowPlayingEntry {
+        username: "alice".to_string(),
+        track_id: "song".to_string(),
+        client: "phone".to_string(),
+        player_id: 0,
+        started_ms: 1_000_000,
+    };
+    // 180 seconds of track plus 60 seconds grace.
+    assert!(super::user::now_playing_live(&entry, Some(180), 1_000_000 + 239_999));
+    assert!(!super::user::now_playing_live(&entry, Some(180), 1_000_000 + 240_000));
+    // Without a duration only the grace minute counts.
+    assert!(super::user::now_playing_live(&entry, None, 1_000_000 + 59_999));
+    assert!(!super::user::now_playing_live(&entry, None, 1_000_000 + 60_000));
+}
+
+#[tokio::test]
+async fn play_queue_and_by_index_variants() {
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    let (state, fixture) = state_with_fixture_in(Some(dir.path()));
+    let auth = auth_query("alice", "musicpass");
+    let alpha = fixture.track_id("Alpha Song");
+    let beta = fixture.track_id("Beta Song");
+    let cafe = fixture.track_id("Café Song");
+
+    let (_, body) = call(
+        &state,
+        Method::GET,
+        &format!("/rest/savePlayQueue?f=json&id={alpha}&id={beta}&current={beta}&position=1500&{auth}"),
+        None,
+    )
+    .await;
+    assert_eq!(status_field(&body), "ok");
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getPlayQueue?f=json&{auth}"), None).await;
+    let queue = payload_of(&body)["playQueue"].clone();
+    assert_eq!(queue["current"], beta);
+    assert_eq!(queue["position"], 1500);
+    assert_eq!(queue["username"], "alice");
+    assert_eq!(queue["changedBy"], "tester");
+    assert!(queue["changed"].as_str().is_some());
+    assert_eq!(ids_at(&queue["entry"]), vec![alpha.clone(), beta.clone()]);
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getPlayQueueByIndex?f=json&{auth}"), None).await;
+    let by_index = payload_of(&body)["playQueueByIndex"].clone();
+    assert_eq!(by_index["currentIndex"], 1);
+    assert_eq!(by_index["position"], 1500);
+
+    let (_, body) = call(
+        &state,
+        Method::GET,
+        &format!("/rest/savePlayQueueByIndex?f=json&id={alpha}&id={beta}&id={cafe}&currentIndex=0&position=5&{auth}"),
+        None,
+    )
+    .await;
+    assert_eq!(status_field(&body), "ok");
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getPlayQueue?f=json&{auth}"), None).await;
+    assert_eq!(payload_of(&body)["playQueue"]["current"], alpha);
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getPlayQueueByIndex?f=json&{auth}"), None).await;
+    assert_eq!(payload_of(&body)["playQueueByIndex"]["currentIndex"], 0);
+    assert_eq!(payload_of(&body)["playQueueByIndex"]["position"], 5);
+
+    let (_, body) = call(&state, Method::GET, &format!("/rest/savePlayQueue?f=json&id={alpha}&c=x&{auth}"), None).await;
+    assert_eq!(status_field(&body), "ok");
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getPlayQueue?f=json&{auth}"), None).await;
+    let queue = payload_of(&body)["playQueue"].clone();
+    assert!(queue.get("current").is_none());
+    assert_eq!(ids_at(&queue["entry"]), vec![alpha.clone()]);
+    let (_, body) =
+        call(&state, Method::GET, &format!("/rest/savePlayQueueByIndex?f=json&id={alpha}&currentIndex=9&{auth}"), None)
+            .await;
+    assert_eq!(error_code(&body), 0);
+
+    let (_, body) = call(&state, Method::GET, &format!("/rest/savePlayQueue?f=json&{auth}"), None).await;
+    assert_eq!(status_field(&body), "ok");
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getPlayQueue?f=json&{auth}"), None).await;
+    let queue = payload_of(&body)["playQueue"].clone();
+    assert!(queue.get("entry").is_none() && queue.get("current").is_none());
+}
+
+#[tokio::test]
+async fn bookmarks_create_overwrite_and_delete() {
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    let (state, fixture) = state_with_fixture_in(Some(dir.path()));
+    let auth = auth_query("alice", "musicpass");
+    let alpha = fixture.track_id("Alpha Song");
+
+    let (_, body) = call(
+        &state,
+        Method::GET,
+        &format!("/rest/createBookmark?f=json&id={alpha}&position=42000&comment=later&{auth}"),
+        None,
+    )
+    .await;
+    assert_eq!(status_field(&body), "ok");
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getBookmarks?f=json&{auth}"), None).await;
+    let bookmark = payload_of(&body)["bookmarks"]["bookmark"][0].clone();
+    assert_eq!(bookmark["entry"]["id"], alpha);
+    assert_eq!(bookmark["entry"]["bookmarkPosition"], 42000);
+    assert_eq!(bookmark["position"], 42000);
+    assert_eq!(bookmark["username"], "alice");
+    assert_eq!(bookmark["comment"], "later");
+    assert!(bookmark["created"].as_str().is_some() && bookmark["changed"].as_str().is_some());
+
+    let (_, body) =
+        call(&state, Method::GET, &format!("/rest/createBookmark?f=json&id={alpha}&position=1&{auth}"), None).await;
+    assert_eq!(status_field(&body), "ok");
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getBookmarks?f=json&{auth}"), None).await;
+    let bookmarks = payload_of(&body)["bookmarks"]["bookmark"].as_array().expect("one bookmark").clone();
+    assert_eq!(bookmarks.len(), 1);
+    assert_eq!(bookmarks[0]["position"], 1);
+
+    let (_, body) =
+        call(&state, Method::GET, &format!("/rest/createBookmark?f=json&id=bogus&position=1&{auth}"), None).await;
+    assert_eq!(error_code(&body), 70);
+    let (_, body) = call(&state, Method::GET, &format!("/rest/deleteBookmark?f=json&id={alpha}&{auth}"), None).await;
+    assert_eq!(status_field(&body), "ok");
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getBookmarks?f=json&{auth}"), None).await;
+    assert_eq!(payload_of(&body)["bookmarks"], json!({}));
+}
+
+#[tokio::test]
+async fn concurrent_star_requests_do_not_lose_updates() {
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    let (state, fixture) = state_with_fixture_in(Some(dir.path()));
+    let auth = auth_query("alice", "musicpass");
+    let track_params: Vec<String> =
+        ["Alpha Song", "Beta Song", "Café Song", "Abbey One", "Abbey Two", "Zoo Song", "Loose Song"]
+            .iter()
+            .map(|title| format!("id={}", fixture.track_id(title)))
+            .collect();
+    let mut tasks = Vec::new();
+    for param in track_params {
+        let state = Arc::clone(&state);
+        let auth = auth.clone();
+        tasks.push(tokio::spawn(async move {
+            call(&state, Method::GET, &format!("/rest/star?f=json&{param}&{auth}"), None).await
+        }));
+    }
+    let hits = fixture.album_id("Hits");
+    let artist_a = fixture.artist_id("Artist A");
+    for extra in [format!("albumId={hits}"), format!("artistId={artist_a}")] {
+        let state = Arc::clone(&state);
+        let auth = auth.clone();
+        tasks.push(tokio::spawn(async move {
+            call(&state, Method::GET, &format!("/rest/star?f=json&{extra}&{auth}"), None).await
+        }));
+    }
+    for task in tasks {
+        let (_, body) = task.await.expect("star task");
+        assert_eq!(status_field(&body), "ok");
+    }
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getStarred2?f=json&{auth}"), None).await;
+    let starred = payload_of(&body)["starred2"].clone();
+    assert_eq!(starred["song"].as_array().expect("starred songs").len(), 7);
+    assert_eq!(ids_at(&starred["album"]), vec![hits]);
+    assert_eq!(ids_at(&starred["artist"]), vec![artist_a]);
+}

@@ -799,7 +799,9 @@
       "PLAYER_EVENT_STREAM": "Autorise le flux d'événements personnel (WebSocket) qui signale au lecteur les changements de flux, de basculement et d'enregistrement.\n\nHériter = prendre la valeur du forfait ; sans forfait, la valeur par défaut intégrée s'applique.",
       "PLAYER_PLUGIN_RPC": "Permet au lecteur d'appeler les fonctions de plugin proposées aux lecteurs (par exemple les événements sportifs avec leurs chaînes).\n\nHériter = prendre la valeur du forfait ; sans forfait, la valeur par défaut intégrée s'applique.",
       "PLAYER_SYNC": "Permet au lecteur de stocker et synchroniser les données de synchronisation chiffrées de bout en bout entre les appareils.\n\nHériter = prendre la valeur du forfait ; sans forfait, la valeur par défaut intégrée s'applique.",
-      "PLAYER_PRIVATE_RECORDINGS": "Permet au lecteur de créer des enregistrements privés et des règles récurrentes privées (par défaut : activé). Avec `false` et le niveau d'enregistrement `shared`, seuls des enregistrements partagés peuvent être créés ; les enregistrements privés existants restent lisibles, annulables et supprimables.\n\nHériter = prendre la valeur du forfait ; sans forfait, la valeur par défaut intégrée s'applique."
+      "PLAYER_PRIVATE_RECORDINGS": "Permet au lecteur de créer des enregistrements privés et des règles récurrentes privées (par défaut : activé). Avec `false` et le niveau d'enregistrement `shared`, seuls des enregistrements partagés peuvent être créés ; les enregistrements privés existants restent lisibles, annulables et supprimables.\n\nHériter = prendre la valeur du forfait ; sans forfait, la valeur par défaut intégrée s'applique.",
+      "SUBSONIC_PASSWORD": "Mot de passe séparé optionnel pour l'API musicale uniquement. Quand il est défini, l'API musicale n'accepte que ce mot de passe pour cet utilisateur ; le mot de passe normal y échouera. Il ne donne jamais accès à l'IPTV. Quand il est vide, le mot de passe normal fonctionne pour la musique.",
+      "PLAYER_MUSIC": "Permet à cet utilisateur de se connecter à l'API musicale. Non défini hérite de la valeur du plan."
     },
     "USER_PLAN": {
       "NAME": "Nom unique du forfait. Les utilisateurs y font référence via leur champ Forfait pour hériter de ces paramètres.",
@@ -822,7 +824,8 @@
       "EVENT_STREAM": "Autorise le flux d'événements personnel (WebSocket) qui signale au lecteur les changements de flux, de basculement et d'enregistrement.\n\nLes utilisateurs de ce forfait sans valeur propre héritent de ce paramètre.",
       "PLUGIN_RPC": "Permet au lecteur d'appeler les fonctions de plugin proposées aux lecteurs de ce forfait.\n\nLes utilisateurs de ce forfait sans valeur propre héritent de ce paramètre.",
       "SYNC": "Permet au lecteur de stocker et synchroniser les données de synchronisation chiffrées de bout en bout entre les appareils.\n\nLes utilisateurs de ce forfait sans valeur propre héritent de ce paramètre.",
-      "PRIVATE_RECORDINGS": "Permet au lecteur de créer des enregistrements privés et des règles récurrentes privées (par défaut : activé). Avec `false` et le niveau d'enregistrement `shared`, seuls des enregistrements partagés peuvent être créés ; les enregistrements privés existants restent lisibles, annulables et supprimables.\n\nLes utilisateurs de ce forfait sans valeur propre héritent de ce paramètre."
+      "PRIVATE_RECORDINGS": "Permet au lecteur de créer des enregistrements privés et des règles récurrentes privées (par défaut : activé). Avec `false` et le niveau d'enregistrement `shared`, seuls des enregistrements partagés peuvent être créés ; les enregistrements privés existants restent lisibles, annulables et supprimables.\n\nLes utilisateurs de ce forfait sans valeur propre héritent de ce paramètre.",
+      "MUSIC": "Permet aux membres du plan de se connecter à l'API musicale."
     },
     "RATE_LIMIT_CONFIG": {
       "BURST_SIZE": "Définit le nombre initial de connexions disponibles avant que la limitation ne s'applique (par ex. 10).",
@@ -1228,6 +1231,28 @@
     "TRAKT_CONFIG": {
       "ENABLED": "Active l'intégration Trakt pour cette sortie Xtream. Permet d'enrichir les catégories et de filtrer les catalogues à l'aide de listes et classements Trakt. Par défaut `true`.",
       "INCLUDE_XTREAM_BASE_CATEGORIES": "Lorsque activé, inclut les catégories VOD et séries standard du fournisseur dans la sortie Xtream aux côtés des catégories Trakt. Par défaut `true`."
+    },
+    "SUBSONIC_CONFIG": {
+      "ENABLED": "Sert l'API musicale compatible Subsonic aux clients musicaux. Les utilisateurs ont aussi besoin de la fonctionnalité lecteur Musique.",
+      "LEGACY_PLAINTEXT_AUTH": "Permet aux clients musicaux de se connecter avec le mot de passe en clair dans l'URL. Les mots de passe dans les URL finissent dans les journaux et l'historique du navigateur ; laissez ceci désactivé sauf si un ancien client en a besoin.",
+      "IGNORED_ARTICLES": "Articles séparés par des espaces retirés du début des noms de tri lors du calcul de la lettre d'index, par exemple `The`. Laissez vide pour désactiver le retrait.",
+      "TRANSCODING": "Transcode les flux avec ffmpeg quand un client demande un autre format ou un débit inférieur. Désactivé signifie que chaque flux sert le fichier stocké tel quel.",
+      "MAX_TRANSCODES": "Nombre de transcodages ffmpeg pouvant tourner simultanément. Au moins 1."
+    },
+    "LISTEN_BRAINZ_CONFIG": {
+      "ENABLED": "Renvoie les lectures à ListenBrainz avec le jeton propre de chaque utilisateur.",
+      "API_URL": "URL de base de l'API ListenBrainz."
+    },
+    "LAST_FM_CONFIG": {
+      "ENABLED": "Renvoie les lectures à Last.fm avec le compte connecté de chaque utilisateur. Nécessite la clé API et le secret ci-dessous.",
+      "API_KEY": "Clé API de l'application Last.fm de cette installation.",
+      "API_SECRET": "Secret API de l'application Last.fm de cette installation. Gardez-le secret ; le fichier de configuration peut référencer une variable d'environnement à la place."
+    },
+    "SCROBBLING": {
+      "LISTENBRAINZ_STATUS": "Si cet utilisateur a enregistré un jeton ListenBrainz. Le jeton lui-même n'est jamais affiché.",
+      "LISTENBRAINZ_TOKEN": "Le jeton ListenBrainz de l'utilisateur depuis listenbrainz.org. Enregistrer le stocke, Effacer le supprime.",
+      "LASTFM_STATUS": "Si cet utilisateur a connecté un compte Last.fm.",
+      "LASTFM_USERNAME": "Le nom du compte Last.fm issu de la connexion."
     }
   },
   "HINT": {
@@ -1266,7 +1291,12 @@
     "SCHEDULE_EXAMPLE": "Exemple de planification",
     "WEB_ROOT": "Web-Root : contient les fichiers de l'interface Web. Ils sont normalement placés dans le même répertoire sous ./web",
     "FAILOVER_GROUPS_CONFIG": "Les groupes de basculement regroupent la même chaîne en direct provenant de plusieurs entrées en une seule chaîne. Ces paramètres s'appliquent à chaque cible qui active les groupes de basculement ; une cible peut en remplacer certains sur sa propre page Groupes de basculement.",
-    "FAILOVER_GROUPS_TARGET": "Active les groupes de basculement pour cette cible. Les paramètres laissés sur \"Global\" utilisent Paramètres > Groupes de basculement."
+    "FAILOVER_GROUPS_TARGET": "Active les groupes de basculement pour cette cible. Les paramètres laissés sur \"Global\" utilisent Paramètres > Groupes de basculement.",
+    "SUBSONIC_LEGACY_PLAINTEXT_RISK": "L'authentification legacy en clair envoie le mot de passe dans l'URL. Les URL finissent dans les journaux et l'historique du navigateur. Ne l'activez que pour les anciens clients qui ne peuvent pas utiliser l'authentification par jeton.",
+    "SUBSONIC_PASSWORD_HINT": "Quand il est défini, l'API musicale n'accepte que ce mot de passe pour cet utilisateur. Il ne donne jamais accès à l'IPTV. Quand il est vide, le mot de passe normal fonctionne pour la musique.",
+    "SCROBBLING_CONNECT_HINT": "Connecter ouvre Last.fm dans un nouvel onglet. Après confirmation là-bas, revenez ici et appuyez sur Actualiser.",
+    "LISTENBRAINZ_DISABLED": "Le renvoi vers ListenBrainz est désactivé dans les paramètres Subsonic.",
+    "LASTFM_DISABLED": "Le renvoi vers Last.fm est désactivé dans les paramètres Subsonic."
   },
   "LABEL": {
     "EXPAND_COLLAPSE": "Déplier ou replier",
@@ -1740,6 +1770,7 @@
     "MODEL_NUMBER": "Numéro de modèle",
     "MOVIE": "Film",
     "MOVIE_CATEGORY": "Catégorie de films",
+    "MUSIC": "Musique",
     "MSG_KIND_AUTH_PERMISSION_DENIED": "Autorisation refusée",
     "MSG_KIND_AUTH_SIGN_IN_FAILED": "Échec de l'authentification",
     "MSG_KIND_AUTH_SIGN_IN_SUCCEEDED": "Authentification réussie",
@@ -2879,7 +2910,28 @@
     "PLUGIN_IMPORT_STEP_COMPILE": "Compilation",
     "PLUGIN_IMPORT_STEP_INSTALL": "Installation",
     "PLUGIN_IMPORT_STEP_RELOAD": "Rechargement",
-    "MSG_KIND_JOB_ALERT": "Alerte de tâche"
+    "MSG_KIND_JOB_ALERT": "Alerte de tâche",
+    "SUBSONIC_CONFIG": "API musicale Subsonic",
+    "SUBSONIC_PASSWORD": "Mot de passe de l'API musicale",
+    "LEGACY_PLAINTEXT_AUTH": "Authentification legacy en clair",
+    "IGNORED_ARTICLES": "Articles ignorés",
+    "TRANSCODING": "Transcodage",
+    "MAX_TRANSCODES": "Transcodages max.",
+    "LISTENBRAINZ": "ListenBrainz",
+    "LISTENBRAINZ_API_URL": "URL de l'API ListenBrainz",
+    "LISTENBRAINZ_TOKEN": "Jeton ListenBrainz",
+    "LASTFM": "Last.fm",
+    "LASTFM_API_KEY": "Clé API Last.fm",
+    "LASTFM_API_SECRET": "Secret API Last.fm",
+    "LASTFM_USERNAME": "Nom d'utilisateur Last.fm",
+    "MUSIC_SCROBBLING": "Scrobbling musical",
+    "CONNECT_LASTFM": "Connecter Last.fm",
+    "DISCONNECT_LASTFM": "Déconnecter Last.fm",
+    "GENERATE": "Générer",
+    "CONFIGURED": "Configuré",
+    "NOT_CONFIGURED": "Non configuré",
+    "CONNECTED": "Connecté",
+    "NOT_CONNECTED": "Non connecté"
   },
   "MESSAGES": {
     "CLIPBOARD_NOT_SUPPORTED": "Presse-papiers non pris en charge.\nVotre navigateur ou le contexte actuel n'autorise pas l'accès au presse-papiers.\nVeuillez utiliser HTTPS ou localhost.",
@@ -3324,7 +3376,16 @@
     "PLUGIN_IMPORT_RELOADING": "Rechargement des plugins...",
     "PLUGIN_IMPORT_READY_FOR_REVIEW": "Paquet vérifié, prêt pour examen",
     "PLUGIN_IMPORT_FINISHED": "Terminé",
-    "PLUGIN_APPROVING": "Approbation du plugin..."
+    "PLUGIN_APPROVING": "Approbation du plugin...",
+    "SCROBBLING_LOAD_FAILED": "Impossible de charger l'état du scrobbling.",
+    "SCROBBLING_SAVE_FAILED": "Impossible d'enregistrer le jeton ListenBrainz.",
+    "SCROBBLING_SAVED": "Jeton ListenBrainz enregistré.",
+    "SCROBBLING_CLEARED": "Jeton ListenBrainz effacé.",
+    "SCROBBLING_TOKEN_REQUIRED": "Saisissez d'abord un jeton ListenBrainz.",
+    "SCROBBLING_CONNECT_FAILED": "Impossible de démarrer la connexion à Last.fm.",
+    "SCROBBLING_DISCONNECT_FAILED": "Impossible de déconnecter Last.fm.",
+    "SCROBBLING_DISCONNECTED": "Last.fm déconnecté.",
+    "SUBSONIC_PASSWORD_GENERATE_FAILED": "Impossible de générer le mot de passe musical. Le générateur aléatoire sécurisé du navigateur est indisponible ; saisissez un mot de passe manuellement."
   },
   "SETUP": {
     "DESC": {

@@ -125,7 +125,7 @@ That remains a future feature.
 | **`scan_directories`**     | List   |                  | Folders to monitor for media files.                                           |
 | ↳ `enabled`                | Bool   | `true`           | Allows temporarily disabling specific folders from being scanned.             |
 | ↳ `path`                   | String |                  | The absolute or relative path to your media directory.                        |
-| ↳ `content_type`           | Enum   | `auto`           | Classification mode. Options: `auto` (guess via PTT), `movie`, `series`.      |
+| ↳ `content_type`           | Enum   | `auto`           | Classification mode. Options: `auto`, `movie`, `series`, `music`.             |
 | ↳ `recursive`              | Bool   | `true`           | If true, Tuliprox crawls all subdirectories within the specified path.        |
 | ↳ `follow_symlinks`        | Bool   | `true`           | Follows symlinked files and directories. See "Symlinks and cloud mounts".     |
 | `supported_extensions`     | List   | `[...]`          | File extensions to scan (e.g., `mp4`, `mkv`, `mp3`). Case and dot are ignored.|
@@ -184,7 +184,11 @@ your disk when requested by the IPTV player!
 The MediaClassifier logic respects the `content_type` defined for configured directories.
 
 * **auto** (default): Uses auto-detection to determine if a file is a movie or a series based on filename patterns (e.g.
-  `S01E01`).
+  `S01E01`). Audio files are cataloged as music tracks.
+* **music**: Catalogs only audio files (the default audio extensions are `mp3`, `flac`, `m4a`, `aac`, `ogg`, `oga`,
+  `opus`, `wav`, `wma`, `aiff`, `ape`, `wv`) as music tracks with artist, album and title from tags or folder and file
+  names. Music tracks are served over the Subsonic/OpenSubsonic API, not over the M3U/Xtream outputs; see
+  [Music API](./music-api.md).
 * **movie**: Forces all files to be classified as movies, overriding any auto-detection results.
 * **series**: Forces classification as a series. If episode/season patterns are detected in the filename (e.g.
   `S02E05`), those values are used.  

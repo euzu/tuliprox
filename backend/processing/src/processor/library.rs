@@ -116,6 +116,9 @@ pub async fn download_library_playlist(
                     &mut group_series.channels,
                 );
             }
+            // Music tracks stay out of playlists. The music API reads
+            // the catalog directly.
+            MediaMetadata::Music(_) => {}
         }
     }
 
@@ -149,6 +152,7 @@ fn to_playlist_item(
                 channels.extend(episodes);
             }
         }
+        MediaMetadata::Music(_) => {}
     }
 }
 
@@ -309,7 +313,7 @@ pub fn metadata_cache_entry_to_xtream_movie_info(
 ) -> Option<StreamProperties> {
     let movie = match &entry.metadata {
         MediaMetadata::Movie(m) => m,
-        MediaMetadata::Series(_) => return None,
+        MediaMetadata::Series(_) | MediaMetadata::Music(_) => return None,
     };
 
     let binding = thumbnail_url(entry, api_base_path);
@@ -392,7 +396,7 @@ pub fn metadata_cache_entry_to_xtream_series_info(
     api_base_path: &str,
 ) -> Option<StreamProperties> {
     let series = match &entry.metadata {
-        MediaMetadata::Movie(_) => return None,
+        MediaMetadata::Movie(_) | MediaMetadata::Music(_) => return None,
         MediaMetadata::Series(m) => m,
     };
 
@@ -526,10 +530,12 @@ pub fn metadata_cache_entry_to_xtream_series_info(
 
 #[cfg(test)]
 mod tests {
-    use super::{metadata_cache_entry_to_xtream_series_info, thumbnail_url};
+    use super::{metadata_cache_entry_to_xtream_series_info, thumbnail_url, to_playlist_item};
     use shared::model::StreamProperties;
+    use std::sync::Arc;
     use tuliprox_library::library::{
-        EpisodeMetadata, MediaMetadata, MetadataCacheEntry, MovieMetadata, SeriesMetadata, TechnicalMetadata,
+        EpisodeMetadata, MediaMetadata, MetadataCacheEntry, MovieMetadata, MusicMetadata, SeriesMetadata,
+        TechnicalMetadata,
     };
 
     #[test]
@@ -544,6 +550,29 @@ mod tests {
         entry.thumbnail_hash = Some("thumb-hash".to_string());
 
         assert_eq!(thumbnail_url(&entry, "/api/v1").as_deref(), Some("/api/v1/library/thumbnail/test-uuid-123"),);
+    }
+
+    #[test]
+    fn music_entries_do_not_become_playlist_items() {
+        let entry = MetadataCacheEntry::new(
+            "/music/Artist/Album/01 - Song.mp3".to_string(),
+            123,
+            456,
+            MediaMetadata::Music(MusicMetadata {
+                title: "Song".to_string(),
+                artist: "Artist".to_string(),
+                album: "Album".to_string(),
+                size_bytes: 123,
+                suffix: "mp3".to_string(),
+                content_type: "audio/mpeg".to_string(),
+                ..MusicMetadata::default()
+            }),
+        );
+        let mut channels = Vec::new();
+        to_playlist_item(&entry, &Arc::from("library"), "Local Movies", "/api/v1", &mut channels);
+        assert_eq!(channels.len(), 0);
+        assert!(super::metadata_cache_entry_to_xtream_movie_info(&entry, "/api/v1").is_none());
+        assert!(metadata_cache_entry_to_xtream_series_info(&entry, "/api/v1").is_none());
     }
 
     #[test]

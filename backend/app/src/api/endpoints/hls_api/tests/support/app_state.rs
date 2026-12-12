@@ -318,6 +318,7 @@ pub(in crate::api::endpoints::hls_api::tests) fn test_app_state_with_config_and_
     let cancel_tokens = CancelTokens::default();
     let metadata_manager = Arc::new(MetadataUpdateManager::new(cancel_tokens.metadata.clone()));
 
+    let subsonic_users = crate::api::model::SubsonicUserState::for_app_config(&app_config, None);
     Arc::new(AppState {
         recording: crate::api::model::RecordingState::new(
             Arc::new(crate::api::model::RecordingQueue::new()),
@@ -362,6 +363,9 @@ pub(in crate::api::endpoints::hls_api::tests) fn test_app_state_with_config_and_
         playlists: Arc::new(PlaylistStorageState::new()),
         geoip,
         metadata_manager,
+        music_index: Arc::new(tuliprox_library::library::MusicIndexHolder::new()),
+        subsonic_transcodes: Arc::new(crate::api::model::TranscodeGate::new()),
+        subsonic_users,
         auth: crate::api::model::AuthState::for_tests(),
         jobs: tuliprox_jobs::JobRegistry::new(),
         system_jobs: crate::api::model::SystemJobs::unavailable(),

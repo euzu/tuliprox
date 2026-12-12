@@ -8,6 +8,22 @@ use crate::{
 use serde_json::json;
 
 #[test]
+fn prepare_upgrades_uppercase_legacy_default_extensions() {
+    let mut cfg = ConfigDto {
+        library: Some(crate::model::LibraryConfigDto {
+            supported_extensions: ["MP4", "MKV", "AVI", "MOV", "TS", "M4V", "WEBM"].map(str::to_string).to_vec(),
+            ..crate::model::LibraryConfigDto::default()
+        }),
+        ..ConfigDto::default()
+    };
+    cfg.prepare(false).expect("prepare should succeed");
+    assert_eq!(
+        cfg.library.expect("library present").supported_extensions,
+        crate::defaults::default_supported_library_extensions()
+    );
+}
+
+#[test]
 fn default_uses_connect_timeout_default_value() {
     let cfg = ConfigDto::default();
     assert_eq!(cfg.connect_timeout_secs, default_connect_timeout_secs());
@@ -449,4 +465,41 @@ fn named_proxies_skip_serializing_when_absent() {
     assert!(val.get("inputs").is_none());
     assert!(val.get("aliases").is_none());
     assert!(val.get("providers").is_none());
+}
+
+#[test]
+fn subsonic_block_is_absent_by_default_and_round_trips_when_set() {
+    let cfg = ConfigDto::default();
+    assert_eq!(cfg.subsonic, None);
+    let val = serde_json::to_value(&cfg).expect("serialize ConfigDto");
+    assert!(val.get("subsonic").is_none());
+
+    let enabled = ConfigDto {
+        subsonic: Some(crate::model::SubsonicConfigDto {
+            enabled: true,
+            legacy_plaintext_auth: true,
+            ..crate::model::SubsonicConfigDto::default()
+        }),
+        ..ConfigDto::default()
+    };
+    let json = serde_json::to_string(&enabled).expect("serialize enabled config");
+    let parsed: ConfigDto = serde_json::from_str(&json).expect("deserialize enabled config");
+    assert_eq!(
+        parsed.subsonic,
+        Some(crate::model::SubsonicConfigDto {
+            enabled: true,
+            legacy_plaintext_auth: true,
+            ..crate::model::SubsonicConfigDto::default()
+        })
+    );
+}
+
+#[test]
+fn subsonic_block_parses_from_yaml_shape() {
+    let yaml = "api:\n  host: 127.0.0.1\n  port: 8080\n  web_root: ./web\nsubsonic:\n  enabled: true\n";
+    let parsed: ConfigDto = serde_saphyr::from_str(yaml).expect("parse yaml config");
+    assert_eq!(
+        parsed.subsonic,
+        Some(crate::model::SubsonicConfigDto { enabled: true, ..crate::model::SubsonicConfigDto::default() })
+    );
 }

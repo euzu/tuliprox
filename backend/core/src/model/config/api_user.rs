@@ -128,6 +128,8 @@ pub struct PlayerFeatures {
     pub api_enabled: Option<bool>,
     /// Whether the user may create private recordings and private rules.
     pub private_recordings: bool,
+    /// Whether the user may use the music API.
+    pub music: bool,
 }
 
 impl Default for PlayerFeatures {
@@ -147,6 +149,7 @@ impl Default for PlayerFeatures {
             sync: false,
             api_enabled: None,
             private_recordings: true,
+            music: false,
         }
     }
 }
@@ -237,6 +240,9 @@ pub struct ProxyUserCredentials {
     pub player_features: PlayerFeatures,
     /// Raw configured player features before plan resolution.
     pub raw_player_features: Option<PlayerFeaturesDto>,
+    /// Optional music-only password. When set, the music API accepts
+    /// only it; it never grants IPTV access.
+    pub subsonic_password: Option<String>,
 }
 
 macros::from_impl!(ProxyUserCredentials);
@@ -277,6 +283,7 @@ impl From<&ProxyUserCredentialsDto> for ProxyUserCredentials {
             t_has_invalid_filter: false,
             player_features: PlayerFeatures::default(),
             raw_player_features: dto.player_features.clone(),
+            subsonic_password: dto.subsonic_password.clone(),
         }
     }
 }
@@ -306,6 +313,7 @@ impl From<&ProxyUserCredentials> for ProxyUserCredentialsDto {
             plan: instance.plan.clone(),
             filter: instance.filter.clone(),
             player_features: instance.raw_player_features.clone(),
+            subsonic_password: instance.subsonic_password.clone(),
         }
     }
 }
@@ -346,6 +354,7 @@ fn resolve_player_features(
     let sync = pick!(sync).unwrap_or(default.sync);
     let api_enabled = pick!(api_enabled);
     let private_recordings = pick!(private_recordings).unwrap_or(default.private_recordings);
+    let music = pick!(music).unwrap_or(default.music);
 
     PlayerFeatures {
         source_switch,
@@ -362,6 +371,7 @@ fn resolve_player_features(
         sync,
         api_enabled,
         private_recordings,
+        music,
     }
 }
 
@@ -682,6 +692,7 @@ mod tests {
                 sync: Some(false),
                 api_enabled: None,
                 private_recordings: Some(true),
+                music: None,
             }),
             ..Default::default()
         };
@@ -707,6 +718,7 @@ mod tests {
                 sync: Some(true),
                 api_enabled: None,
                 private_recordings: Some(true),
+                music: None,
             }),
             ..Default::default()
         };
@@ -729,6 +741,7 @@ mod tests {
                 sync: true,
                 api_enabled: None,
                 private_recordings: true,
+                music: false,
             }
         );
     }
@@ -752,6 +765,7 @@ mod tests {
                 sync: Some(true),
                 api_enabled: None,
                 private_recordings: Some(true),
+                music: None,
             }),
             ..Default::default()
         };
@@ -784,6 +798,7 @@ mod tests {
                 sync: true,
                 api_enabled: None,
                 private_recordings: true,
+                music: false,
             }
         );
     }
@@ -820,6 +835,7 @@ mod tests {
                 sync: false,
                 api_enabled: None,
                 private_recordings: true,
+                music: false,
             }
         );
         assert_eq!(user.player_features, PlayerFeatures::default());
@@ -1098,5 +1114,59 @@ mod tests {
         });
         user.resolve_plan(&plans);
         assert!(!user.player_features.private_recordings, "user false overrides an unset plan");
+    }
+
+    #[test]
+    fn player_features_music_defaults_off_and_inherits_plan() {
+        assert!(!PlayerFeatures::default().music);
+
+        let plan_dto = UserPlanDto {
+            name: "plan_music".to_string(),
+            player_features: Some(PlayerFeaturesDto { music: Some(true), ..Default::default() }),
+            ..Default::default()
+        };
+        let mut plans = HashMap::new();
+        plans.insert("plan_music".to_string(), Arc::new(UserPlan::from(&plan_dto)));
+
+        let mut inheriting = ProxyUserCredentials::from(&ProxyUserCredentialsDto {
+            username: "u_music_inherit".to_string(),
+            password: "p".to_string(),
+            plan: Some("plan_music".to_string()),
+            ..Default::default()
+        });
+        inheriting.resolve_plan(&plans);
+        assert!(inheriting.player_features.music);
+
+        let mut overriding = ProxyUserCredentials::from(&ProxyUserCredentialsDto {
+            username: "u_music_override".to_string(),
+            password: "p".to_string(),
+            plan: Some("plan_music".to_string()),
+            player_features: Some(PlayerFeaturesDto { music: Some(false), ..Default::default() }),
+            ..Default::default()
+        });
+        overriding.resolve_plan(&plans);
+        assert!(!overriding.player_features.music);
+
+        let mut plain = ProxyUserCredentials::from(&ProxyUserCredentialsDto {
+            username: "u_music_plain".to_string(),
+            password: "p".to_string(),
+            ..Default::default()
+        });
+        plain.resolve_plan(&HashMap::new());
+        assert!(!plain.player_features.music);
+    }
+
+    #[test]
+    fn subsonic_password_round_trips_through_domain() {
+        let dto = ProxyUserCredentialsDto {
+            username: "u_key".to_string(),
+            password: "p".to_string(),
+            subsonic_password: Some("pass-123".to_string()),
+            ..Default::default()
+        };
+        let domain = ProxyUserCredentials::from(&dto);
+        assert_eq!(domain.subsonic_password.as_deref(), Some("pass-123"));
+        let back = ProxyUserCredentialsDto::from(&domain);
+        assert_eq!(back.subsonic_password.as_deref(), Some("pass-123"));
     }
 }

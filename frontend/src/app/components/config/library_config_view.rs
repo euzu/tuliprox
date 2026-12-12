@@ -71,6 +71,7 @@ const LABEL_ADD_EXTENSION: &str = "LABEL.ADD_EXTENSION";
 const LABEL_AUTO: &str = "LABEL.AUTO";
 const LABEL_MOVIE: &str = "LABEL.MOVIE";
 const LABEL_SERIES: &str = "LABEL.SERIES";
+const LABEL_MUSIC: &str = "LABEL.MUSIC";
 const LABEL_FORMATS: &str = "LABEL.FORMATS";
 const LABEL_ADD_FORMAT: &str = "LABEL.ADD_FORMAT";
 const LABEL_THUMBNAILS: &str = "LABEL.THUMBNAILS";
@@ -79,6 +80,7 @@ const LABEL_HEIGHT: &str = "LABEL.HEIGHT";
 const TYPE_AUTO: &str = "Auto";
 const TYPE_MOVIE: &str = "Movie";
 const TYPE_SERIES: &str = "Series";
+const TYPE_MUSIC: &str = "Music";
 
 fn directory_columns(editable: bool) -> Vec<crate::app::components::TableColumn> {
     let mut columns = DirectoryColumn::columns();
@@ -255,6 +257,11 @@ pub fn LibraryConfigView() -> Html {
                     label: html! { translate.t(LABEL_SERIES) },
                     selected: content_type == LibraryContentType::Series,
                 },
+                DropDownOption {
+                    id: TYPE_MUSIC.to_string(),
+                    label: html! { translate.t(LABEL_MUSIC) },
+                    selected: content_type == LibraryContentType::Music,
+                },
             ]
         })
     };
@@ -284,6 +291,7 @@ pub fn LibraryConfigView() -> Html {
                 let content_type = match val.as_str() {
                     TYPE_MOVIE => LibraryContentType::Movie,
                     TYPE_SERIES => LibraryContentType::Series,
+                    TYPE_MUSIC => LibraryContentType::Music,
                     _ => LibraryContentType::Auto,
                 };
                 let mut scan_directories = form.form.scan_directories.clone();
@@ -363,6 +371,7 @@ pub fn LibraryConfigView() -> Html {
                                         LibraryContentType::Movie => LABEL_MOVIE,
                                         LibraryContentType::Series => LABEL_SERIES,
                                         LibraryContentType::Recording => "LABEL.RECORDING",
+                                        LibraryContentType::Music => LABEL_MUSIC,
                                     })},
                                     DirectoryColumn::Enabled => html! {translator.t(if directory.enabled { "LABEL.ENABLED" } else { "LABEL.DISABLED" })},
                                     DirectoryColumn::Recursive => html! {translator.t(if directory.recursive { "LABEL.ENABLED" } else { "LABEL.DISABLED" })},

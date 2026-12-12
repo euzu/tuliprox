@@ -11,6 +11,7 @@ use crate::{
             me_sync_api::exec_sync_sweep,
             plugins_ui_api::plugins_ui_frames_register,
             provider_resolve_api::provider_resolve_api_register,
+            subsonic_api::subsonic_api_register,
             v1_api::v1_api_register,
             web_index::{index_register_with_path, index_register_without_path},
             websocket_api::ws_api_register,
@@ -397,6 +398,7 @@ async fn start_job_lanes(
     JobLanes { playlist_update_submit, system, system_binding, registry }
 }
 
+#[allow(clippy::too_many_lines)]
 async fn create_shared_data(
     app_config: &Arc<AppConfig>,
     forced_targets: &Arc<ProcessTargets>,
@@ -443,6 +445,7 @@ async fn create_shared_data(
     let http_clients = init_http_clients(app_config)?;
 
     let tokens = CancelTokens::default();
+    let subsonic_shutdown = tokens.subsonic.clone();
     let metadata_manager = Arc::new(MetadataUpdateManager::new(tokens.metadata.clone()));
     let cancel_tokens = ArcSwap::from_pointee(tokens);
 
@@ -457,7 +460,6 @@ async fn create_shared_data(
         // reinstate every revoked session.
         TuliproxError::Server(format!("Cannot load token revocations: {err}"))
     })?;
-
     let maintenance = load_maintenance(app_config).await;
     crate::processing::container_extension_sampling::load_persisted_container_extension_ledgers(app_config).await;
     let member_health = Arc::new(tuliprox_session::MemberHealthIndex::new(
@@ -502,6 +504,12 @@ async fn create_shared_data(
         playlists,
         geoip,
         metadata_manager,
+        music_index: Arc::new(tuliprox_library::library::MusicIndexHolder::new()),
+        subsonic_transcodes: Arc::new(crate::api::model::TranscodeGate::new()),
+        subsonic_users: crate::api::model::SubsonicUserState::for_app_config(
+            app_config,
+            Some(subsonic_shutdown.clone()),
+        ),
         auth: AuthState::new(token_revocations),
         playlist_updates: PlaylistUpdateControl::new(forced_targets, lanes.playlist_update_submit),
         jobs: lanes.registry,
@@ -513,10 +521,26 @@ async fn create_shared_data(
         plugins,
     };
 
+    // Forward scrobbles to the configured external services. The
+    // hook stays registered across config reloads; the worker reads
+    // the live scrobbling config and the user credentials per job.
+    app_state.subsonic_users.set_scrobble_hook(Some(crate::api::model::spawn_scrobble_forwarder(
+        Arc::clone(&app_state.music_index),
+        Arc::clone(app_config),
+        Arc::clone(&app_state.http_clients),
+        Arc::clone(&app_state.subsonic_users),
+        subsonic_shutdown.clone(),
+    )));
+
     Ok((app_state, lanes.system_binding))
 }
 
 async fn cancel_all_service_tokens(app_state: &Arc<AppState>) {
+    // Persist debounced Subsonic user state before the exit can race
+    // the spawned flush tasks; a hung flush must not delay shutdown.
+    if tokio::time::timeout(std::time::Duration::from_secs(5), app_state.subsonic_users.flush_all()).await.is_err() {
+        warn!("Subsonic user state flush timed out after 5s on shutdown");
+    }
     // Stop starting queued jobs and flush pending queue/history writes; running jobs are left to finish.
     app_state.jobs.shutdown().await;
     let cancel_tokens = app_state.cancel_tokens.load();
@@ -528,6 +552,7 @@ async fn cancel_all_service_tokens(app_state: &Arc<AppState>) {
     cancel_tokens.recordings.cancel();
     cancel_tokens.hls_cache.cancel();
     cancel_tokens.failover_groups.cancel();
+    cancel_tokens.subsonic.cancel();
     app_state.active_users.shutdown();
     // Use the manager's shutdown() rather than cancelling the token directly so
     // the is_shutdown flag is set and workers do not attempt to restart after cancellation.
@@ -741,6 +766,9 @@ pub async fn start_server(app_config: Arc<AppConfig>, targets: Arc<ProcessTarget
     exec_file_lock_prune(&app_state.app_config);
     exec_interner_prune(&app_state);
     exec_config_watch(&app_state, &cancel_token_file_watch);
+    app_state.spawn_music_index_rebuild();
+    // The subsonic token lives across config reloads and ends at shutdown.
+    app_state.spawn_music_index_rescan_listener(&app_state.cancel_tokens.load().subsonic);
     exec_provider_dns(&app_state.app_config, &cancel_token_provider_dns);
     exec_qos_aggregation_with_listener(
         &app_state.app_config,
@@ -801,6 +829,7 @@ pub async fn start_server(app_config: Arc<AppConfig>, targets: Arc<ProcessTarget
 
     let mut api_router = axum::Router::new()
         .merge(xtream_api_register())
+        .merge(subsonic_api_register())
         .merge(m3u_api_register())
         .merge(provider_resolve_api_register())
         .merge(xmltv_api_register())
@@ -1387,8 +1416,10 @@ mod tests {
                 recordings: CancellationToken::new(),
                 hls_cache: CancellationToken::new(),
                 failover_groups: tokio_util::sync::CancellationToken::new(),
+                subsonic: CancellationToken::new(),
             };
             let metadata_manager = Arc::new(MetadataUpdateManager::new(tokens.metadata.clone()));
+            let subsonic_users = crate::api::model::SubsonicUserState::for_app_config(&app_cfg, None);
             Arc::new(AppState {
                 recording: crate::api::model::RecordingState::new(
                     Arc::new(RecordingQueue::new()),
@@ -1413,6 +1444,9 @@ mod tests {
                 playlists: Arc::new(PlaylistStorageState::new()),
                 geoip,
                 metadata_manager,
+                music_index: Arc::new(tuliprox_library::library::MusicIndexHolder::new()),
+                subsonic_transcodes: Arc::new(crate::api::model::TranscodeGate::new()),
+                subsonic_users,
                 auth: crate::api::model::AuthState::for_tests(),
                 jobs: tuliprox_jobs::JobRegistry::new(),
                 system_jobs: crate::api::model::SystemJobs::unavailable(),

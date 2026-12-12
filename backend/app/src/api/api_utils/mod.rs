@@ -349,7 +349,8 @@ pub(crate) use self::{
         GroupSelectionRequest, PlaybackSource,
     },
     local_files::{
-        activate_local_file_stream, admit_local_file_connection, apply_stream_throttle, local_stream_response,
+        activate_local_file_stream, admit_local_file_connection, apply_stream_throttle, is_library_path_allowed,
+        local_stream_response, AllowedLibraryRoot,
     },
     maintenance::{blocks_new_playback, is_running_playback, maintenance_rejection_response},
     provider_acquire::{

@@ -107,6 +107,10 @@ pub struct PlayerFeaturesDto {
     /// `true`. `false` with `recording: shared` allows shared recordings only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub private_recordings: Option<bool>,
+    /// Whether the user may use the music API. Unset on the user inherits the plan value;
+    /// off only when neither sets it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub music: Option<bool>,
 }
 
 impl PlayerFeaturesDto {
@@ -692,6 +696,7 @@ mod tests {
             sync: Some(true),
             api_enabled: Some(true),
             private_recordings: Some(false),
+            music: Some(true),
         };
         let json = serde_json::to_string(&dto).expect("serialize should succeed");
         assert!(json.contains("\"recording\":\"private\""));
@@ -699,6 +704,7 @@ mod tests {
         assert!(json.contains("\"sync\":true"));
         assert!(!json.contains("vesper_sync"));
         assert!(json.contains("\"private_recordings\":false"));
+        assert!(json.contains("\"music\":true"));
         let deserialized: PlayerFeaturesDto = serde_json::from_str(&json).expect("deserialize should succeed");
         assert_eq!(dto, deserialized);
 

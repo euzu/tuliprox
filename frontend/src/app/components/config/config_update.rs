@@ -4,7 +4,7 @@ use shared::{
     error::TuliproxError,
     model::{
         ConfigDto, HdHomeRunConfigDto, JobsConfigDto, LibraryConfigDto, LibraryMetadataConfigDto,
-        LibraryPlaylistConfigDto, McpConfigDto, ThumbnailConfigDto, WebUiConfigDto,
+        LibraryPlaylistConfigDto, McpConfigDto, SubsonicConfigDto, ThumbnailConfigDto, WebUiConfigDto,
     },
 };
 
@@ -38,6 +38,11 @@ fn update_hdhomerun_field(config: &mut ConfigDto, mut hdhr_cfg: HdHomeRunConfigD
 
 pub(crate) fn update_mcp_field(config: &mut ConfigDto, mcp_cfg: McpConfigDto) {
     config.mcp = if mcp_cfg == McpConfigDto::default() { None } else { Some(mcp_cfg) };
+}
+
+/// Stores the music API settings; a form left on every default is stored as absent.
+pub(crate) fn update_subsonic_field(config: &mut ConfigDto, subsonic_cfg: SubsonicConfigDto) {
+    config.subsonic = if subsonic_cfg.is_empty() { None } else { Some(subsonic_cfg) };
 }
 
 /// Stores the job queue settings; a form left on every default is stored as absent.
@@ -158,6 +163,7 @@ pub fn update_config(config: &mut ConfigDto, forms: Vec<ConfigForm>) {
             ConfigForm::IpCheck(_, mut ipcheck_cfg) => set_config_field!(config, ipcheck_cfg, ipcheck),
             ConfigForm::Mcp(_, mcp_cfg) => update_mcp_field(config, mcp_cfg),
             ConfigForm::Library(_, library_cfg) => update_library_field(config, library_cfg),
+            ConfigForm::Subsonic(_, subsonic_cfg) => update_subsonic_field(config, subsonic_cfg),
             ConfigForm::FailoverGroups(_, failover_groups_cfg) => {
                 config.failover_groups = (!failover_groups_cfg.is_default()).then_some(failover_groups_cfg);
             }
@@ -182,7 +188,7 @@ mod tests {
         HdHomeRunDeviceConfigDto, JobLaneConfigDto, JobsConfigDto, LibraryConfigDto, LibraryScanDirectoryDto,
         McpConfigDto, MessagingConfigDto, MetadataUpdateConfigDto, ProxyConfigDto, RecordingConfigDto,
         RecordingDiskConfigDto, RecordingNotificationConfigDto, RecordingQuotaConfigDto, RecordingRetentionConfigDto,
-        StreamInfoConfigDto, VideoConfigDto, WebAuthConfigDto, WebUiConfigDto,
+        StreamInfoConfigDto, SubsonicConfigDto, VideoConfigDto, WebAuthConfigDto, WebUiConfigDto,
     };
 
     #[test]
@@ -339,6 +345,28 @@ mod tests {
         assert!(result.is_err(), "a limit below the minimum must be rejected");
         let Err(error) = result else { return };
         assert!(error.to_string().contains("max_response_bytes"));
+    }
+
+    #[test]
+    fn update_config_subsonic_default_form_clears_block() {
+        let mut config = ConfigDto {
+            subsonic: Some(SubsonicConfigDto { enabled: true, ..SubsonicConfigDto::default() }),
+            ..ConfigDto::default()
+        };
+
+        update_config(&mut config, vec![ConfigForm::Subsonic(true, SubsonicConfigDto::default())]);
+
+        assert!(config.subsonic.is_none(), "a form left on the defaults must be stored as absent");
+    }
+
+    #[test]
+    fn update_config_subsonic_changed_form_is_stored() {
+        let subsonic = SubsonicConfigDto { enabled: true, max_transcodes: 2, ..SubsonicConfigDto::default() };
+        let mut config = ConfigDto::default();
+
+        update_config(&mut config, vec![ConfigForm::Subsonic(true, subsonic.clone())]);
+
+        assert_eq!(config.subsonic, Some(subsonic));
     }
 
     #[test]

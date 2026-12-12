@@ -18,12 +18,13 @@ use std::{
 };
 use tokio::{
     fs::{self, OpenOptions},
-    io::{AsyncSeekExt, AsyncWriteExt},
+    io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt},
     process::Command,
 };
 use url::Url;
 
 const FFMPEG_TIMEOUT: Duration = Duration::from_mins(1);
+const IMAGE_SCALE_TIMEOUT: Duration = Duration::from_secs(15);
 const FFPROBE_SEEKABLE_MAX_WINDOW_BYTES: u64 = 32 * 1024 * 1024;
 const FFPROBE_MAX_REDIRECTS: usize = 10;
 const FFPROBE_TEMP_STALE_MAX_AGE: Duration = Duration::from_hours(24);
@@ -55,6 +56,17 @@ pub struct ProbeParams<'a> {
     pub probe_size: u64,
     pub timeout_secs: u64,
 }
+
+/// One running ffmpeg transcode. The caller owns the child, so dropping
+/// it (or the struct) kills the process. `stderr_tail` holds the last
+/// bytes of stderr for the exit log line.
+pub struct TranscodeChild {
+    pub child: tokio::process::Child,
+    pub stdout: tokio::process::ChildStdout,
+    pub stderr_tail: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+}
+
+const TRANSCODE_STDERR_CAP: usize = 8 * 1024;
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct FfmpegExecutor;
@@ -120,6 +132,140 @@ impl FfmpegExecutor {
     }
 
     pub async fn probe_url(&self, params: &ProbeParams<'_>, proxy: ResolvedProxy<'_>) -> ProbeUrlOutcome {
+        match self.exec_ffprobe_output(params, proxy).await {
+            Some(output) => parse_ffprobe_output(params.url, &output),
+            None => ProbeUrlOutcome::Failed(ProbeFailureKind::Other),
+        }
+    }
+
+    /// Runs ffprobe like [`Self::probe_url`] and returns the parsed JSON
+    /// document (`streams` and `format`) when the probe succeeds.
+    pub async fn probe_format(&self, params: &ProbeParams<'_>, proxy: ResolvedProxy<'_>) -> Option<Value> {
+        let output = self.exec_ffprobe_output(params, proxy).await?;
+        if !output.status.success() {
+            return None;
+        }
+        if let Ok(json) = serde_json::from_slice::<Value>(&output.stdout) {
+            Some(json)
+        } else {
+            warn!("Failed to parse ffprobe json output for {}", sanitize_sensitive_info(params.url));
+            None
+        }
+    }
+
+    /// Extracts embedded cover art from a local media file as JPEG bytes.
+    /// Returns an error when the file carries no attached picture or ffmpeg
+    /// cannot encode it.
+    pub async fn extract_cover_art(&self, input_path: &str) -> Result<Vec<u8>, String> {
+        let temp_dir = tempfile::tempdir().map_err(|e| format!("Failed to create temp dir: {e}"))?;
+        let output_path = temp_dir.path().join("cover.jpg");
+        let args = build_cover_art_args(input_path, &output_path);
+
+        let output = self.run_ffmpeg_with_timeout(&args).await.map_err(|e| format!("Failed to run ffmpeg: {e}"))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(format!("ffmpeg failed: {stderr}"));
+        }
+
+        let data = tokio::fs::read(&output_path).await.map_err(|e| format!("Failed to read cover art: {e}"))?;
+        if data.is_empty() {
+            return Err("ffmpeg produced no cover art".to_string());
+        }
+        Ok(data)
+    }
+
+    /// Scales one image file to a JPEG that fits inside a size by size
+    /// box, keeping the aspect ratio. The process runs async under a
+    /// short timeout, so one slow render never blocks other requests.
+    pub async fn scale_image_to_jpeg(&self, input_path: &str, output_path: &Path, size: u32) -> Result<(), String> {
+        let args = build_image_scale_args(input_path, output_path, size);
+        let output =
+            self.run_ffmpeg_for(&args, IMAGE_SCALE_TIMEOUT).await.map_err(|e| format!("Failed to run ffmpeg: {e}"))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(format!("ffmpeg failed: {stderr}"));
+        }
+        Ok(())
+    }
+
+    /// Arguments for one audio transcode to stdout. A positive offset
+    /// seeks before the input opens, so the decoder skips quickly and
+    /// the output starts at the requested position.
+    pub fn transcode_args(
+        input_path: &str,
+        codec: &str,
+        container: &str,
+        bit_rate_kbps: u32,
+        time_offset_secs: f64,
+    ) -> Vec<String> {
+        let mut args = vec!["-hide_banner".to_string(), "-loglevel".to_string(), "error".to_string()];
+        if time_offset_secs > 0.0 {
+            args.push("-ss".to_string());
+            args.push(time_offset_secs.to_string());
+        }
+        args.extend([
+            "-i".to_string(),
+            input_path.to_string(),
+            "-map".to_string(),
+            "0:a:0".to_string(),
+            "-vn".to_string(),
+            "-sn".to_string(),
+            "-dn".to_string(),
+            "-c:a".to_string(),
+            codec.to_string(),
+            "-b:a".to_string(),
+            format!("{bit_rate_kbps}k"),
+            "-f".to_string(),
+            container.to_string(),
+            "pipe:1".to_string(),
+        ]);
+        args
+    }
+
+    /// Starts one audio transcode and drains stderr into a bounded
+    /// tail buffer on a background task. The child dies when the
+    /// returned handle drops, and the drain task ends with the pipe.
+    pub fn spawn_transcode(
+        &self,
+        input_path: &str,
+        codec: &str,
+        container: &str,
+        bit_rate_kbps: u32,
+        time_offset_secs: f64,
+    ) -> Result<TranscodeChild, String> {
+        let args = Self::transcode_args(input_path, codec, container, bit_rate_kbps, time_offset_secs);
+        let mut child = Command::new("ffmpeg")
+            .args(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|err| format!("Failed to spawn ffmpeg: {err}"))?;
+        let Some(stdout) = child.stdout.take() else {
+            return Err("ffmpeg stdout unavailable".to_string());
+        };
+        let Some(mut stderr) = child.stderr.take() else {
+            return Err("ffmpeg stderr unavailable".to_string());
+        };
+        let stderr_tail: std::sync::Arc<std::sync::Mutex<Vec<u8>>> = std::sync::Arc::default();
+        let drain_tail = std::sync::Arc::clone(&stderr_tail);
+        tokio::spawn(async move {
+            let mut buffer = vec![0u8; 4096];
+            loop {
+                match stderr.read(&mut buffer).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(count) => {
+                        let mut tail = drain_tail.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        append_tail(&mut tail, &buffer[..count]);
+                    }
+                }
+            }
+        });
+        Ok(TranscodeChild { child, stdout, stderr_tail })
+    }
+
+    async fn exec_ffprobe_output(&self, params: &ProbeParams<'_>, proxy: ResolvedProxy<'_>) -> Option<Output> {
         let ProbeParams { url, user_agent, analyze_duration, probe_size, timeout_secs } = *params;
         // Determine timeout: Ensure it's at least as long as the analyze duration + buffer,
         // but respect the user setting if it's longer.
@@ -146,7 +292,7 @@ impl FfmpegExecutor {
 
         if apply_proxy_to_ffprobe(&mut command, proxy).is_err() {
             warn!("Invalid ffprobe proxy configuration for {}", sanitize_sensitive_info(url));
-            return ProbeUrlOutcome::Failed(ProbeFailureKind::Other);
+            return None;
         }
 
         if let Some(ua) = user_agent {
@@ -158,16 +304,16 @@ impl FfmpegExecutor {
         let output_result = tokio::time::timeout(timeout_val, command.output()).await;
 
         match output_result {
-            Ok(Ok(output)) => return parse_ffprobe_output(url, &output),
+            Ok(Ok(output)) => Some(output),
             Ok(Err(e)) => {
                 warn!("ffprobe execution failed for {}: {}", sanitize_sensitive_info(url), e);
+                None
             }
             Err(_) => {
                 warn!("ffprobe timed out after {:?} for {}", timeout_val, sanitize_sensitive_info(url));
+                None
             }
         }
-
-        ProbeUrlOutcome::Failed(ProbeFailureKind::Other)
     }
 
     pub async fn probe_remote_url(&self, client: &Client, params: &ProbeParams<'_>) -> ProbeUrlOutcome {
@@ -286,6 +432,10 @@ impl FfmpegExecutor {
     }
 
     async fn run_ffmpeg_with_timeout(&self, args: &[String]) -> Result<std::process::Output, String> {
+        self.run_ffmpeg_for(args, FFMPEG_TIMEOUT).await
+    }
+
+    async fn run_ffmpeg_for(&self, args: &[String], timeout: Duration) -> Result<std::process::Output, String> {
         let child = Command::new("ffmpeg")
             .args(args)
             .stdout(std::process::Stdio::piped())
@@ -294,7 +444,7 @@ impl FfmpegExecutor {
             .spawn()
             .map_err(|e| format!("Failed to spawn ffmpeg: {e}"))?;
 
-        tokio::time::timeout(FFMPEG_TIMEOUT, child.wait_with_output())
+        tokio::time::timeout(timeout, child.wait_with_output())
             .await
             .map_err(|_| format_ffmpeg_timeout_error(args))?
             .map_err(|e| e.to_string())
@@ -995,42 +1145,47 @@ fn parse_ffprobe_output(url: &str, output: &Output) -> ProbeUrlOutcome {
     }
 
     if let Ok(json) = serde_json::from_slice::<Value>(&output.stdout) {
-        if let Some(stream_list) = json.get("streams").and_then(Value::as_array) {
-            let mut video_stream: Option<&Value> = None;
-            let mut audio_stream: Option<&Value> = None;
-
-            for stream in stream_list {
-                let codec_type = stream.get("codec_type").and_then(Value::as_str);
-                if video_stream.is_none()
-                    && (codec_type == Some("video")
-                        || (codec_type.is_none() && (stream.get("width").is_some() || stream.get("height").is_some())))
-                    && !is_attached_pic(stream)
-                {
-                    video_stream = Some(stream);
-                } else if audio_stream.is_none()
-                    && (codec_type == Some("audio")
-                        || (codec_type.is_none()
-                            && (stream.get("channels").is_some() || stream.get("channel_layout").is_some())))
-                {
-                    audio_stream = Some(stream);
-                }
-                if video_stream.is_some() && audio_stream.is_some() {
-                    break;
-                }
-            }
-
-            if video_stream.is_some() || audio_stream.is_some() {
-                let video_str = video_stream.map(Value::to_string);
-                let audio_str = audio_stream.map(Value::to_string);
-                let mq = MediaQuality::from_ffprobe_info(audio_str.as_deref(), video_str.as_deref());
-                if let Some(quality) = mq {
-                    let stats = extract_probe_stream_stats(&json, video_stream, audio_stream);
-                    return ProbeUrlOutcome::Success(quality, video_stream.cloned(), audio_stream.cloned(), stats);
-                }
-            }
-        }
+        parse_ffprobe_json_value(&json)
     } else {
         warn!("Failed to parse ffprobe json output for {}", sanitize_sensitive_info(url));
+        ProbeUrlOutcome::Failed(ProbeFailureKind::Other)
+    }
+}
+
+fn parse_ffprobe_json_value(json: &Value) -> ProbeUrlOutcome {
+    if let Some(stream_list) = json.get("streams").and_then(Value::as_array) {
+        let mut video_stream: Option<&Value> = None;
+        let mut audio_stream: Option<&Value> = None;
+
+        for stream in stream_list {
+            let codec_type = stream.get("codec_type").and_then(Value::as_str);
+            if video_stream.is_none()
+                && (codec_type == Some("video")
+                    || (codec_type.is_none() && (stream.get("width").is_some() || stream.get("height").is_some())))
+                && !is_attached_pic(stream)
+            {
+                video_stream = Some(stream);
+            } else if audio_stream.is_none()
+                && (codec_type == Some("audio")
+                    || (codec_type.is_none()
+                        && (stream.get("channels").is_some() || stream.get("channel_layout").is_some())))
+            {
+                audio_stream = Some(stream);
+            }
+            if video_stream.is_some() && audio_stream.is_some() {
+                break;
+            }
+        }
+
+        if video_stream.is_some() || audio_stream.is_some() {
+            let video_str = video_stream.map(Value::to_string);
+            let audio_str = audio_stream.map(Value::to_string);
+            let mq = MediaQuality::from_ffprobe_info(audio_str.as_deref(), video_str.as_deref());
+            if let Some(quality) = mq {
+                let stats = extract_probe_stream_stats(json, video_stream, audio_stream);
+                return ProbeUrlOutcome::Success(quality, video_stream.cloned(), audio_stream.cloned(), stats);
+            }
+        }
     }
 
     ProbeUrlOutcome::Failed(ProbeFailureKind::Other)
@@ -1106,10 +1261,55 @@ fn parse_u32_field(value: Option<&Value>) -> Option<u32> {
     u32::try_from(raw).ok().filter(|parsed| *parsed > 0)
 }
 
+/// Keeps only the last [`TRANSCODE_STDERR_CAP`] bytes of the tail.
+fn append_tail(tail: &mut Vec<u8>, chunk: &[u8]) {
+    if chunk.len() >= TRANSCODE_STDERR_CAP {
+        tail.clear();
+        tail.extend_from_slice(&chunk[chunk.len() - TRANSCODE_STDERR_CAP..]);
+        return;
+    }
+    tail.extend_from_slice(chunk);
+    if tail.len() > TRANSCODE_STDERR_CAP {
+        let excess = tail.len() - TRANSCODE_STDERR_CAP;
+        tail.drain(..excess);
+    }
+}
+
 fn build_thumbnail_scale_filter(width: u32, height: u32) -> String {
     let w = if width < 1 { default_thumbnail_width() } else { width };
     let h = if height < 1 { default_thumbnail_height() } else { height };
     format!("scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h}")
+}
+
+fn build_image_scale_args(input_path: &str, output_path: &Path, size: u32) -> Vec<String> {
+    vec![
+        "-y".to_string(),
+        "-i".to_string(),
+        input_path.to_string(),
+        "-frames:v".to_string(),
+        "1".to_string(),
+        "-vf".to_string(),
+        format!("scale={size}:{size}:force_original_aspect_ratio=decrease"),
+        "-q:v".to_string(),
+        "3".to_string(),
+        output_path.to_string_lossy().into_owned(),
+    ]
+}
+
+fn build_cover_art_args(input_path: &str, output_path: &Path) -> Vec<String> {
+    vec![
+        "-y".to_string(),
+        "-i".to_string(),
+        input_path.to_string(),
+        "-an".to_string(),
+        "-c:v".to_string(),
+        "mjpeg".to_string(),
+        "-q:v".to_string(),
+        "2".to_string(),
+        "-frames:v".to_string(),
+        "1".to_string(),
+        output_path.to_string_lossy().into_owned(),
+    ]
 }
 
 fn build_thumbnail_args(input_path: &str, output_path: &Path, scale_filter: &str, seek_seconds: u32) -> Vec<String> {
@@ -1132,9 +1332,10 @@ fn build_thumbnail_args(input_path: &str, output_path: &Path, scale_filter: &str
 #[cfg(test)]
 mod tests {
     use super::{
-        build_ffprobe_proxy_url, build_thumbnail_args, build_thumbnail_scale_filter, ensure_probe_file_length,
-        extract_probe_stream_stats, fetch_probe_bytes, format_ffmpeg_timeout_error, parse_content_range_total_length,
-        run_ffprobe_with_stdin, seekable_probe_window_bytes, stage_seekable_probe_file, stream_probe_bytes_to_stdin,
+        append_tail, build_cover_art_args, build_ffprobe_proxy_url, build_image_scale_args, build_thumbnail_args,
+        build_thumbnail_scale_filter, ensure_probe_file_length, extract_probe_stream_stats, fetch_probe_bytes,
+        format_ffmpeg_timeout_error, parse_content_range_total_length, run_ffprobe_with_stdin,
+        seekable_probe_window_bytes, stage_seekable_probe_file, stream_probe_bytes_to_stdin,
         write_probe_bytes_to_stdin, FfmpegExecutor, ProbeFailureKind, ProbeParams, ProbeStreamStats, ProbeUrlOutcome,
         FFMPEG_TIMEOUT,
     };
@@ -1422,6 +1623,123 @@ mod tests {
     }
 
     #[test]
+    fn build_image_scale_args_fits_the_box_as_jpeg() {
+        let args = build_image_scale_args("/tmp/cover.png", Path::new("/tmp/out.jpg"), 200);
+        assert_eq!(
+            args,
+            vec![
+                "-y",
+                "-i",
+                "/tmp/cover.png",
+                "-frames:v",
+                "1",
+                "-vf",
+                "scale=200:200:force_original_aspect_ratio=decrease",
+                "-q:v",
+                "3",
+                "/tmp/out.jpg",
+            ]
+            .into_iter()
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn build_cover_art_args_encodes_attached_picture_as_jpeg_without_audio() {
+        let args = build_cover_art_args("/tmp/song.mp3", Path::new("/tmp/cover.jpg"));
+        assert_eq!(
+            args,
+            vec!["-y", "-i", "/tmp/song.mp3", "-an", "-c:v", "mjpeg", "-q:v", "2", "-frames:v", "1", "/tmp/cover.jpg"]
+                .into_iter()
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn transcode_args_without_offset_streams_audio_only() {
+        let args = FfmpegExecutor::transcode_args("/music/song.flac", "libmp3lame", "mp3", 320, 0.0);
+        assert_eq!(
+            args,
+            vec![
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-i",
+                "/music/song.flac",
+                "-map",
+                "0:a:0",
+                "-vn",
+                "-sn",
+                "-dn",
+                "-c:a",
+                "libmp3lame",
+                "-b:a",
+                "320k",
+                "-f",
+                "mp3",
+                "pipe:1",
+            ]
+            .into_iter()
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn transcode_args_with_offset_seeks_before_input() {
+        let args = FfmpegExecutor::transcode_args("/music/song.flac", "libopus", "ogg", 128, 12.5);
+        assert_eq!(
+            args,
+            vec![
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-ss",
+                "12.5",
+                "-i",
+                "/music/song.flac",
+                "-map",
+                "0:a:0",
+                "-vn",
+                "-sn",
+                "-dn",
+                "-c:a",
+                "libopus",
+                "-b:a",
+                "128k",
+                "-f",
+                "ogg",
+                "pipe:1",
+            ]
+            .into_iter()
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn transcode_args_whole_offset_has_no_fraction() {
+        let args = FfmpegExecutor::transcode_args("/music/song.flac", "aac", "adts", 256, 30.0);
+        assert_eq!(args[3], "-ss");
+        assert_eq!(args[4], "30");
+    }
+
+    #[test]
+    fn append_tail_keeps_only_the_last_cap_bytes() {
+        let mut tail = Vec::new();
+        append_tail(&mut tail, b"hello");
+        assert_eq!(tail, b"hello");
+        append_tail(&mut tail, &vec![b'x'; super::TRANSCODE_STDERR_CAP]);
+        assert_eq!(tail.len(), super::TRANSCODE_STDERR_CAP);
+        assert!(tail.iter().all(|byte| *byte == b'x'));
+        append_tail(&mut tail, b"end");
+        assert_eq!(tail.len(), super::TRANSCODE_STDERR_CAP);
+        assert_eq!(&tail[tail.len() - 3..], b"end");
+    }
+
+    #[test]
     fn format_ffmpeg_timeout_error_includes_binary_timeout_and_args() {
         let msg = format_ffmpeg_timeout_error(&[
             "-ss".to_string(),
@@ -1442,6 +1760,27 @@ mod tests {
         assert!(!super::is_not_found_probe_error("host not found"));
         assert!(!super::is_not_found_probe_error("file not found"));
         assert!(!super::is_not_found_probe_error("protocol handler not found"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parse_ffprobe_output_classifies_not_found_stderr() {
+        use std::{os::unix::process::ExitStatusExt, process::ExitStatus};
+        let not_found = std::process::Output {
+            status: ExitStatus::from_raw(256),
+            stdout: Vec::new(),
+            stderr: b"HTTP error 404 Not Found".to_vec(),
+        };
+        let outcome = super::parse_ffprobe_output("http://provider.example/missing.mp3", &not_found);
+        assert!(matches!(outcome, ProbeUrlOutcome::Failed(ProbeFailureKind::NotFound)));
+
+        let other = std::process::Output {
+            status: ExitStatus::from_raw(256),
+            stdout: Vec::new(),
+            stderr: b"Connection refused".to_vec(),
+        };
+        let outcome = super::parse_ffprobe_output("http://provider.example/broken.mp3", &other);
+        assert!(matches!(outcome, ProbeUrlOutcome::Failed(ProbeFailureKind::Other)));
     }
 
     #[test]

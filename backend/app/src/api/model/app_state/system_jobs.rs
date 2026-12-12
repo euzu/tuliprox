@@ -148,16 +148,14 @@ impl JobExecutor for LibraryScanExecutor {
             message_prefix: job.message_prefix,
             storage_dir,
         };
-        match crate::api::tasks::run_library_scan(
-            &app_state.event_manager,
-            lib_config,
-            metadata_update,
-            client,
-            options,
-        )
-        .await
-        {
+        app_state.music_index.scan_started();
+        let scan_result =
+            crate::api::tasks::run_library_scan(&app_state.event_manager, lib_config, metadata_update, client, options)
+                .await;
+        app_state.music_index.scan_finished();
+        match scan_result {
             Ok(result) => {
+                app_state.spawn_music_index_rebuild();
                 let outcome = JobOutcome::succeeded();
                 match serde_json::to_value(result) {
                     Ok(value) => outcome.with_result(value),

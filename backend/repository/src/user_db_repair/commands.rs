@@ -499,11 +499,12 @@ mod tests {
         assert!(dir.path().join(RECOVERY_DIRECTORY).is_dir(), "recovery history must exist");
 
         let fields = record_fields(&db_path, "alice")?;
-        assert_eq!(fields.len(), 22, "published records keep every optional slot");
+        assert_eq!(fields.len(), 23, "published records keep every optional slot");
         assert_eq!(fields[19], serde_json::json!("basic"));
         assert_eq!(fields[20], serde_json::Value::Null);
         assert_eq!(fields[21], serde_json::Value::Null);
-        assert_eq!(record_fields(&db_path, "bob")?.len(), 22);
+        assert_eq!(fields[22], serde_json::Value::Null);
+        assert_eq!(record_fields(&db_path, "bob")?.len(), 23);
 
         let verified = check_user_database(&db_path, None)?;
         assert!(verified.recovery_verified, "fresh history must verify");
@@ -520,7 +521,7 @@ mod tests {
         let report = set_user_database(&db_path, None)?;
         assert_eq!(report.records, 1);
         assert_eq!(report.source, UserDbRepairSource::ExplicitLiveRecords);
-        assert_eq!(record_fields(&db_path, "bob")?.len(), 22);
+        assert_eq!(record_fields(&db_path, "bob")?.len(), 23);
         Ok(())
     }
 
@@ -639,7 +640,7 @@ mod tests {
             .find(|path| path.is_file())
             .ok_or_else(|| io::Error::other("the pre-replay archive must keep the pending log"))?;
         assert_eq!(fs::read(archived_log)?, pending_log);
-        assert_eq!(record_fields(&db_path, "bob")?.len(), 22);
+        assert_eq!(record_fields(&db_path, "bob")?.len(), 23);
         assert!(check_user_database(&db_path, None)?.recovery_verified);
         Ok(())
     }
@@ -672,7 +673,7 @@ mod tests {
         let report = set_user_database(&db_path, None)?;
         assert_eq!(report.records, 1);
         assert_eq!(tuliprox_btree::typed_migration::storage_version(&db_path)?, Some(3));
-        assert_eq!(record_fields(&db_path, "alice")?.len(), 22);
+        assert_eq!(record_fields(&db_path, "alice")?.len(), 23);
         assert!(check_user_database(&db_path, None)?.recovery_verified);
         Ok(())
     }

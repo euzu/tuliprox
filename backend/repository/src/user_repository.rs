@@ -50,6 +50,11 @@ pub(crate) struct StoredProxyUserCredentials {
     pub filter: Option<String>,
     #[serde(default, with = "named_player_features")]
     pub player_features: Option<shared::model::PlayerFeaturesDto>,
+    // Appended last: MessagePack encodes fields positionally, so the
+    // trailing slot stays readable for rows written before this field.
+    // No skip attribute: a skipped field would shift the array length.
+    #[serde(default)]
+    pub subsonic_password: Option<String>,
 }
 
 /// Stores `player_features` as a keyed map instead of a positional `MessagePack` array.
@@ -100,6 +105,7 @@ impl StoredProxyUserCredentials {
             plan: proxy.plan.clone(),
             filter: proxy.filter.clone(),
             player_features: proxy.raw_player_features.clone(),
+            subsonic_password: proxy.subsonic_password.clone(),
         }
     }
 
@@ -142,6 +148,7 @@ impl StoredProxyUserCredentials {
             t_has_invalid_filter: false,
             player_features: tuliprox_core::model::PlayerFeatures::default(),
             raw_player_features: stored.player_features.clone(),
+            subsonic_password: stored.subsonic_password.clone(),
         }
     }
 }
@@ -701,7 +708,99 @@ mod tests {
             t_has_invalid_filter: false,
             player_features: tuliprox_core::model::PlayerFeatures::default(),
             raw_player_features: None,
+            subsonic_password: None,
         }
+    }
+
+    #[test]
+    fn stored_credentials_round_trip_subsonic_password_positionally() {
+        let mut credential = make_test_credential("keyuser", ProxyUserStatus::Active);
+        credential.subsonic_password = Some("pass-123".to_string());
+        let stored = StoredProxyUserCredentials::from(&credential, "target_a");
+        assert_eq!(stored.subsonic_password.as_deref(), Some("pass-123"));
+
+        let encoded = rmp_serde::to_vec(&stored).expect("encode stored credentials");
+        let decoded: StoredProxyUserCredentials = rmp_serde::from_slice(&encoded).expect("decode stored credentials");
+        assert_eq!(decoded.username, "keyuser");
+        assert_eq!(decoded.subsonic_password.as_deref(), Some("pass-123"));
+
+        let restored = StoredProxyUserCredentials::to(&decoded);
+        assert_eq!(restored.subsonic_password.as_deref(), Some("pass-123"));
+    }
+
+    #[test]
+    fn stored_credentials_decode_row_without_subsonic_password() {
+        #[derive(serde::Serialize)]
+        struct LegacyStoredProxyUserCredentials {
+            target: String,
+            username: String,
+            password: String,
+            token: Option<String>,
+            proxy: ProxyType,
+            server: Option<String>,
+            epg_timeshift: Option<String>,
+            epg_request_timeshift: Option<String>,
+            created_at: Option<i64>,
+            exp_date: Option<i64>,
+            max_connections: Option<u32>,
+            status: Option<ProxyUserStatus>,
+            output_clusters: ClusterFlags,
+            ui_enabled: bool,
+            comment: Option<String>,
+            priority: Option<i8>,
+            soft_connections: Option<u16>,
+            soft_priority: Option<i8>,
+            #[serde(default)]
+            network_access: Option<shared::model::NetworkAccessDto>,
+            #[serde(default)]
+            plan: Option<String>,
+            #[serde(default)]
+            filter: Option<String>,
+            #[serde(default, with = "crate::user_repository::named_player_features")]
+            player_features: Option<shared::model::PlayerFeaturesDto>,
+        }
+
+        let legacy = LegacyStoredProxyUserCredentials {
+            target: "target_a".to_string(),
+            username: "alice".to_string(),
+            password: "secret".to_string(),
+            token: Some("tok-1".to_string()),
+            proxy: ProxyType::Reverse(None),
+            server: Some("default".to_string()),
+            epg_timeshift: None,
+            epg_request_timeshift: None,
+            created_at: None,
+            exp_date: Some(1_672_705_545),
+            max_connections: Some(3),
+            status: Some(ProxyUserStatus::Active),
+            output_clusters: ClusterFlags::all(),
+            ui_enabled: true,
+            comment: Some("note".to_string()),
+            priority: Some(-2),
+            soft_connections: Some(2),
+            soft_priority: Some(-3),
+            network_access: None,
+            plan: Some("premium".to_string()),
+            filter: Some("filter-raw".to_string()),
+            player_features: Some(shared::model::PlayerFeaturesDto { api_enabled: Some(true), ..Default::default() }),
+        };
+
+        let encoded = rmp_serde::to_vec(&legacy).expect("encode legacy row");
+        let decoded: StoredProxyUserCredentials =
+            rmp_serde::from_slice(&encoded).expect("decode legacy row without subsonic_password");
+        assert_eq!(decoded.subsonic_password, None);
+        assert_eq!(decoded.target, "target_a");
+        assert_eq!(decoded.username, "alice");
+        assert_eq!(decoded.password, "secret");
+        assert_eq!(decoded.token.as_deref(), Some("tok-1"));
+        assert_eq!(decoded.plan.as_deref(), Some("premium"));
+        assert_eq!(decoded.filter.as_deref(), Some("filter-raw"));
+        assert_eq!(decoded.status, Some(ProxyUserStatus::Active));
+        assert_eq!(decoded.player_features.as_ref().and_then(|features| features.api_enabled), Some(true));
+
+        let restored = StoredProxyUserCredentials::to(&decoded);
+        assert_eq!(restored.username, "alice");
+        assert_eq!(restored.subsonic_password, None);
     }
 
     #[tokio::test]

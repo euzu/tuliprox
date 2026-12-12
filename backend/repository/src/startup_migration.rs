@@ -863,7 +863,8 @@ fn marker_file_name() -> String { format!("{MARKER_FILE_GUARD_PREFIX}{STORAGE_VE
 //   V5              – 18 fields, added output_clusters
 //   V6              – 19 fields, added network_access
 //   V7              – 21 fields, added plan and filter
-//   V8 (current)    – 22 fields, added player_features
+//   V8 (current)    – 23 fields, added player_features and the trailing
+//                     subsonic_password slot (22-field rows still decode)
 //
 // On first startup after an upgrade the file is still in an older format.
 // `migrate_user_db_schema` detects this, converts every record in-place, and
@@ -995,7 +996,7 @@ pub(crate) fn migrate_user_db_schema(db_path: &Path, merge_guard_path: &Path) ->
     users.set_metadata(source.get_metadata().clone());
     let mut schema_changed = false;
     for (key, value) in &source {
-        schema_changed |= value.as_array().is_none_or(|fields| fields.len() != 22);
+        schema_changed |= value.as_array().is_none_or(|fields| fields.len() != 23);
         let user = decode_user_record(value.clone()).map_err(|error| {
             io::Error::new(
                 error.kind(),
@@ -1898,6 +1899,7 @@ mod tests {
                 plan: Some("basic".to_string()),
                 filter: Some(r#"Group ~ "^DE.*""#.to_string()),
                 player_features: None,
+                subsonic_password: None,
             },
         );
         let _ = v8_tree.store(&db_path)?;
@@ -1999,6 +2001,7 @@ mod tests {
             plan: Some("premium".to_string()),
             filter: Some(r#"Group ~ "^DE.*""#.to_string()),
             player_features: None,
+            subsonic_password: None,
         };
         repository.commit(vec![("alice".to_string(), cred)])?;
         drop(repository);
@@ -2040,7 +2043,7 @@ mod tests {
         for entry in query.iter() {
             let (_, val) = entry?;
             let arr = val.as_array().ok_or_else(|| io::Error::other("stored record is not an array"))?;
-            assert_eq!(arr.len(), 22, "all records must have 22 fields");
+            assert_eq!(arr.len(), 23, "all records must have 23 fields");
             count += 1;
         }
         assert_eq!(count, 1);

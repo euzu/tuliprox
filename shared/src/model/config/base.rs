@@ -12,7 +12,7 @@ use crate::{
     model::{
         ConfigApiDto, FailoverGroupsConfig, HdHomeRunConfigDto, IpCheckConfigDto, LibraryConfigDto, LogConfigDto,
         McpConfigDto, MessagingConfigDto, MetadataUpdateConfigDto, NamedProxyConfigDto, PluginsConfigDto,
-        ProxyConfigDto, ReverseProxyConfigDto, ScheduleConfigDto, VideoConfigDto, WebUiConfigDto,
+        ProxyConfigDto, ReverseProxyConfigDto, ScheduleConfigDto, SubsonicConfigDto, VideoConfigDto, WebUiConfigDto,
     },
     utils::is_blank_optional_string,
 };
@@ -120,6 +120,9 @@ pub struct ConfigDto {
     /// Background job queues; absent means every lane takes its defaults.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jobs: Option<crate::model::JobsConfigDto>,
+    /// Subsonic-compatible music API; absent means disabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subsonic: Option<SubsonicConfigDto>,
 }
 
 impl Default for ConfigDto {
@@ -164,6 +167,7 @@ impl Default for ConfigDto {
             mcp: None,
             plugins: None,
             jobs: None,
+            subsonic: None,
         }
     }
 }
@@ -252,6 +256,8 @@ impl<'de> serde::Deserialize<'de> for ConfigDto {
             plugins: Option<PluginsConfigDto>,
             #[serde(default)]
             jobs: Option<crate::model::JobsConfigDto>,
+            #[serde(default)]
+            subsonic: Option<SubsonicConfigDto>,
         }
 
         let raw = Raw::deserialize(deserializer)?;
@@ -296,6 +302,7 @@ impl<'de> serde::Deserialize<'de> for ConfigDto {
             mcp: raw.mcp,
             plugins: raw.plugins,
             jobs: raw.jobs,
+            subsonic: raw.subsonic,
         })
     }
 }

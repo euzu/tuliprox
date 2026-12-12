@@ -11,6 +11,10 @@ use crate::{
             rbac_api::{rbac_api_register, rbac_api_register_unprotected},
             recording_api::{recording_api_register, recording_availability_register, recording_enabled_layer},
             recording_media_api::recording_media_api_register,
+            subsonic_scrobbling_api::{
+                subsonic_lastfm_callback_register, subsonic_scrobbling_api_register,
+                subsonic_scrobbling_api_register_with_permissions,
+            },
             target_bouquet_api::{
                 target_bouquet_api_register_unprotected, target_bouquet_api_register_with_permissions,
             },
@@ -191,6 +195,9 @@ pub fn v1_api_register(
     web_ui_path: &str,
 ) -> axum::Router<Arc<AppState>> {
     let public_router = v1_api_playlist_register_public(axum::Router::new());
+    // The Last.fm callback answers a browser coming back from
+    // last.fm, so it never sits behind the admin auth layers.
+    let public_router = public_router.merge(subsonic_lastfm_callback_register(axum::Router::new()));
 
     let system_read = axum::routing::Router::new()
         .route("/status", axum::routing::get(status))
@@ -230,6 +237,7 @@ pub fn v1_api_register(
             .merge(target_bouquet_api_register_with_permissions(app_state))
             .merge(failover_api_register_with_permissions(app_state))
             .merge(super::jobs_api::jobs_api_register_with_permissions(app_state))
+            .merge(subsonic_scrobbling_api_register_with_permissions(axum::routing::Router::new(), app_state))
             .merge(super::maintenance_api::maintenance_api_register_with_permissions(app_state))
             .merge(super::plugins_api::plugins_api_register_with_permissions(app_state))
             .merge(super::plugins_rpc_api::plugins_rpc_api_register_with_permissions(app_state))
@@ -257,6 +265,7 @@ pub fn v1_api_register(
             .merge(target_bouquet_api_register_unprotected())
             .merge(failover_api_register_unprotected())
             .merge(super::jobs_api::jobs_api_register_unprotected())
+            .merge(subsonic_scrobbling_api_register(axum::routing::Router::new()))
             .merge(super::maintenance_api::maintenance_api_register_unprotected())
             .merge(super::plugins_api::plugins_api_register_unprotected())
             .merge(super::plugins_rpc_api::plugins_rpc_api_register_unprotected())

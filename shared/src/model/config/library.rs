@@ -2,7 +2,7 @@ use crate::{
     defaults::{
         default_as_true, default_movie_category, default_series_category, default_storage_formats,
         default_supported_library_extensions, default_thumbnail_height, default_thumbnail_width,
-        is_default_supported_library_extensions, is_true,
+        is_default_supported_library_extensions, is_legacy_default_supported_library_extensions, is_true,
     },
     error::TuliproxError,
 };
@@ -81,6 +81,9 @@ pub enum LibraryContentType {
     /// attach the actual projection. The variant is added here so
     /// the configuration schema can carry the new category today.
     Recording,
+    /// Audio tracks. The scanner catalogs only audio files in
+    /// music directories; `auto` directories classify by extension.
+    Music,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
@@ -192,8 +195,11 @@ impl LibraryConfigDto {
     pub fn prepare(&mut self) -> Result<(), TuliproxError> {
         self.playlist.prepare();
 
-        // Restore default extensions if none configured
-        if self.supported_extensions.is_empty() {
+        // Restore default extensions if none configured. A stored legacy
+        // default list upgrades to the current default so audio files scan.
+        if self.supported_extensions.is_empty()
+            || is_legacy_default_supported_library_extensions(&self.supported_extensions)
+        {
             self.supported_extensions = default_supported_library_extensions();
         }
 
@@ -216,9 +222,10 @@ impl LibraryConfigDto {
 #[cfg(test)]
 mod tests {
     use super::{
-        default_movie_category, default_series_category, LibraryContentType, LibraryPlaylistConfigDto,
-        LibraryScanDirectoryDto,
+        default_movie_category, default_series_category, LibraryConfigDto, LibraryContentType,
+        LibraryPlaylistConfigDto, LibraryScanDirectoryDto,
     };
+    use crate::defaults::{default_supported_library_extensions, LEGACY_DEFAULT_SUPPORTED_LIBRARY_EXTENSIONS};
 
     #[test]
     fn playlist_default_uses_default_categories() {
@@ -275,5 +282,38 @@ mod tests {
 
         let deserialized: LibraryScanDirectoryDto = serde_saphyr::from_str(&yaml).expect("deserialize");
         assert!(!deserialized.follow_symlinks);
+    }
+
+    #[test]
+    fn music_content_type_uses_lowercase_music_name() {
+        let parsed: LibraryContentType = serde_json::from_value(serde_json::json!("music")).expect("parse music");
+        assert_eq!(parsed, LibraryContentType::Music);
+        assert_eq!(
+            serde_json::to_value(LibraryContentType::Music).expect("serialize music"),
+            serde_json::json!("music")
+        );
+    }
+
+    #[test]
+    fn prepare_upgrades_legacy_default_extensions_to_current_default() {
+        let mut dto = LibraryConfigDto {
+            supported_extensions: LEGACY_DEFAULT_SUPPORTED_LIBRARY_EXTENSIONS
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+            ..LibraryConfigDto::default()
+        };
+        dto.prepare().expect("prepare");
+        assert_eq!(dto.supported_extensions, default_supported_library_extensions());
+    }
+
+    #[test]
+    fn prepare_keeps_custom_extensions() {
+        let mut dto = LibraryConfigDto {
+            supported_extensions: vec!["mkv".to_string(), "mp3".to_string()],
+            ..LibraryConfigDto::default()
+        };
+        dto.prepare().expect("prepare");
+        assert_eq!(dto.supported_extensions, vec!["mkv".to_string(), "mp3".to_string()]);
     }
 }

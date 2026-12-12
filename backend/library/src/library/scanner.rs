@@ -3,11 +3,11 @@ use crate::{
     ptt::PttMetadata,
 };
 use log::{debug, error, info, trace, warn};
-use shared::model::LibraryContentType;
+use shared::{defaults::is_audio_extension, model::LibraryContentType};
 use std::{
     collections::{HashMap, HashSet},
     fmt::{Display, Formatter},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 use tokio::{fs, io};
 use tuliprox_core::model::{LibraryConfig, LibraryScanDirectory};
@@ -33,14 +33,31 @@ impl Display for SeriesKey {
 }
 
 pub enum MediaGroup {
-    Movie { file: ScannedMediaFile, metadata: Box<PttMetadata> },
-    Series { show_key: SeriesKey, episodes: Vec<SeriesEpisodeFile> },
+    Movie {
+        file: ScannedMediaFile,
+        metadata: Box<PttMetadata>,
+    },
+    Series {
+        show_key: SeriesKey,
+        episodes: Vec<SeriesEpisodeFile>,
+    },
+    /// One music track. Names come from the classifier folder and file
+    /// name derivation; processing refines them with embedded tags.
+    Track {
+        file: ScannedMediaFile,
+        artist: String,
+        album: String,
+        title: String,
+        track: Option<u32>,
+        disc: Option<u32>,
+        year: Option<u32>,
+    },
 }
 
 impl Display for MediaGroup {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
-            MediaGroup::Movie { file, .. } => write!(f, "{}", file.file_path),
+            MediaGroup::Movie { file, .. } | MediaGroup::Track { file, .. } => write!(f, "{}", file.file_path),
             MediaGroup::Series { show_key, .. } => write!(f, "{}", show_key.title),
         }
     }
@@ -61,6 +78,7 @@ impl MediaGrouper {
     pub fn group(files: Vec<ScannedMediaFile>) -> Vec<MediaGroup> {
         let mut series_map: HashMap<SeriesKey, Vec<SeriesEpisodeFile>> = HashMap::new();
         let mut movies = Vec::new();
+        let mut tracks = Vec::new();
 
         let mut episode_counters = HashMap::new();
         for file in files {
@@ -68,6 +86,9 @@ impl MediaGrouper {
             match classification {
                 MediaClassification::Movie { metadata } => {
                     movies.push(MediaGroup::Movie { file, metadata: Box::new(metadata) });
+                }
+                MediaClassification::Music { artist, album, title, track, disc, year } => {
+                    tracks.push(MediaGroup::Track { file, artist, album, title, track, disc, year });
                 }
                 MediaClassification::Series { key, metadata, season, episode, .. } => {
                     let auto_assigned_episode = metadata.episodes.is_empty() || metadata.seasons.is_empty();
@@ -101,12 +122,13 @@ impl MediaGrouper {
             });
             MediaGroup::Series { show_key: key, episodes }
         }));
+        result.extend(tracks);
 
         // remove empty groups
         result
             .into_iter()
             .filter(|group| match group {
-                MediaGroup::Movie { .. } => true,
+                MediaGroup::Movie { .. } | MediaGroup::Track { .. } => true,
                 MediaGroup::Series { episodes, .. } => !episodes.is_empty(),
             })
             .collect()
@@ -148,11 +170,15 @@ pub struct ScannedMediaFile {
     pub size_bytes: u64,
     pub modified_timestamp: i64,
     pub content_type: LibraryContentType,
+    /// Folder names below the scan root, parent folder last. Empty for
+    /// files directly in the scan root. The classifier derives music
+    /// artist and album names from these folders.
+    pub relative_folders: Vec<String>,
 }
 
 impl ScannedMediaFile {
     /// Creates a new `ScannedMediaFile` from a path and metadata
-    pub async fn from_path(path: &Path, content_type: LibraryContentType) -> io::Result<Self> {
+    pub async fn from_path(path: &Path, content_type: LibraryContentType, scan_root: &Path) -> io::Result<Self> {
         let metadata = fs::metadata(path).await?;
         let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_string();
         let extension = path.extension().and_then(|e| e.to_str()).unwrap_or_default().to_lowercase();
@@ -172,8 +198,32 @@ impl ScannedMediaFile {
             size_bytes: metadata.len(),
             modified_timestamp,
             content_type,
+            relative_folders: relative_folders(path, scan_root),
         })
     }
+}
+
+/// Folder name components of `dir`, ignoring roots and separators.
+fn folder_components(dir: &Path) -> Vec<String> {
+    dir.components()
+        .filter_map(|component| match component {
+            Component::Normal(name) => Some(name.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Folder names of `path` below `scan_root`. An empty result means the
+/// file sits directly in the scan root (or outside it, which the walker
+/// never produces).
+fn relative_folders(path: &Path, scan_root: &Path) -> Vec<String> {
+    let Some(parent) = path.parent() else {
+        return Vec::new();
+    };
+    let Ok(relative) = parent.strip_prefix(scan_root) else {
+        return Vec::new();
+    };
+    folder_components(relative)
 }
 
 /// Library file scanner for local VOD directories
@@ -219,7 +269,7 @@ impl LibraryScanner {
             info!("Scanning directory: {}", scan_dir.path);
             match self.scan_directory(scan_dir, completeness).await {
                 Ok(mut files) => {
-                    info!("Found {} video files in {}", files.len(), scan_dir.path);
+                    info!("Found {} media files in {}", files.len(), scan_dir.path);
                     all_files.append(&mut files);
                 }
                 Err(err) => {
@@ -231,11 +281,11 @@ impl LibraryScanner {
             }
         }
 
-        info!("Total video files found: {}", all_files.len());
+        info!("Total media files found: {}", all_files.len());
         Ok(all_files)
     }
 
-    // Recursively scans a single directory for video files
+    // Recursively scans a single directory for media files
     async fn scan_directory(
         &self,
         scan_directory: &LibraryScanDirectory,
@@ -271,7 +321,7 @@ impl LibraryScanner {
         Ok(files)
     }
 
-    /// Scans `path` and, when `recursive`, its subdirectories; collects supported video files into `files`.
+    /// Scans `path` and, when `recursive`, its subdirectories; collects supported media files into `files`.
     fn scan_directory_recursive<'a>(
         &'a self,
         path: &'a Path,
@@ -346,18 +396,27 @@ impl LibraryScanner {
                         }
                     }
                 } else if metadata.is_file() {
-                    // Check if file has a supported video extension
+                    // Catalog only supported extensions that fit the
+                    // directory content type: audio in music and auto
+                    // directories, other media outside music.
                     if let Some(ext) = entry_path.extension().and_then(|e| e.to_str()) {
                         let ext_lower = ext.to_lowercase();
-                        if self.config.supported_extensions.contains(&ext_lower) {
-                            if let Some(video_file) = tolerate(
-                                ScannedMediaFile::from_path(&entry_path, scan_directory.content_type).await,
+                        if self.config.supported_extensions.contains(&ext_lower)
+                            && accepts_extension(scan_directory.content_type, &ext_lower)
+                        {
+                            if let Some(media_file) = tolerate(
+                                ScannedMediaFile::from_path(
+                                    &entry_path,
+                                    scan_directory.content_type,
+                                    Path::new(&scan_directory.path),
+                                )
+                                .await,
                                 "read metadata for",
                                 &entry_path,
                                 completeness,
                             )? {
-                                trace!("Found video file: {}", video_file.file_path);
-                                files.push(video_file);
+                                trace!("Found media file: {}", media_file.file_path);
+                                files.push(media_file);
                             }
                         }
                     }
@@ -381,6 +440,18 @@ impl LibraryScanner {
             }
             Err(_) => false,
         }
+    }
+}
+
+/// Whether a directory content type catalogs files with this extension.
+/// Music directories take audio only, movie, series, and recording
+/// directories take non-audio only, and auto takes both.
+fn accepts_extension(content_type: LibraryContentType, extension: &str) -> bool {
+    let audio = is_audio_extension(extension);
+    match content_type {
+        LibraryContentType::Music => audio,
+        LibraryContentType::Auto => true,
+        LibraryContentType::Movie | LibraryContentType::Series | LibraryContentType::Recording => !audio,
     }
 }
 
@@ -443,6 +514,7 @@ mod tests {
             size_bytes: 1024,
             modified_timestamp,
             content_type,
+            relative_folders: folder_components(Path::new(parent_path)),
         }
     }
 
@@ -484,7 +556,7 @@ mod tests {
         assert_eq!(episode_numbers["MyShow.2020.1080p.mkv"], 5);
     }
 
-    /// Audio files are scanned like video files once their extension is configured.
+    /// A music directory catalogs configured audio files and skips video.
     #[tokio::test]
     async fn test_scan_finds_configured_audio_extension() {
         let temp = tempfile::tempdir().expect("tempdir");
@@ -492,11 +564,11 @@ mod tests {
         tokio::fs::write(temp.path().join("Movie.mkv"), b"content").await.expect("write mkv");
 
         let mut config = create_test_config();
-        config.supported_extensions = vec!["mp3".to_string()];
+        config.supported_extensions = vec!["mp3".to_string(), "mkv".to_string()];
         config.scan_directories = vec![LibraryScanDirectory {
             enabled: true,
             path: temp.path().to_string_lossy().into_owned(),
-            content_type: LibraryContentType::Movie,
+            content_type: LibraryContentType::Music,
             recursive: false,
             follow_symlinks: false,
         }];
@@ -505,6 +577,70 @@ mod tests {
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].file_name, "Some Song.mp3");
         assert_eq!(files[0].extension, "mp3");
+        assert!(files[0].relative_folders.is_empty(), "file sits directly in the scan root");
+    }
+
+    /// Movie, series, and recording directories ignore audio files.
+    #[tokio::test]
+    async fn test_scan_video_directories_ignore_audio_files() {
+        for content_type in [LibraryContentType::Movie, LibraryContentType::Series, LibraryContentType::Recording] {
+            let temp = tempfile::tempdir().expect("tempdir");
+            tokio::fs::write(temp.path().join("Some Song.mp3"), b"content").await.expect("write mp3");
+            tokio::fs::write(temp.path().join("Movie.mkv"), b"content").await.expect("write mkv");
+
+            let mut config = create_test_config();
+            config.supported_extensions = vec!["mp3".to_string(), "mkv".to_string()];
+            config.scan_directories = vec![LibraryScanDirectory {
+                enabled: true,
+                path: temp.path().to_string_lossy().into_owned(),
+                content_type,
+                recursive: false,
+                follow_symlinks: false,
+            }];
+
+            let files = LibraryScanner::new(config).scan_all().await.expect("scan_all");
+            assert_eq!(files.len(), 1, "content type {content_type:?} must keep only the video file");
+            assert_eq!(files[0].file_name, "Movie.mkv");
+        }
+    }
+
+    /// An auto directory catalogs both audio and video files.
+    #[tokio::test]
+    async fn test_scan_auto_directory_finds_audio_and_video() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        tokio::fs::write(temp.path().join("Some Song.mp3"), b"content").await.expect("write mp3");
+        tokio::fs::write(temp.path().join("Movie.mkv"), b"content").await.expect("write mkv");
+
+        let mut config = create_test_config();
+        config.supported_extensions = vec!["mp3".to_string(), "mkv".to_string()];
+        config.scan_directories = vec![LibraryScanDirectory {
+            enabled: true,
+            path: temp.path().to_string_lossy().into_owned(),
+            content_type: LibraryContentType::Auto,
+            recursive: false,
+            follow_symlinks: false,
+        }];
+
+        let files = LibraryScanner::new(config).scan_all().await.expect("scan_all");
+        assert_eq!(files.len(), 2);
+    }
+
+    /// Grouping turns a music file into a track group with derived names.
+    #[test]
+    fn test_group_creates_track_for_audio_file() {
+        let mut file = create_group_test_file("03 - Song.mp3", "/music/Artist/Album", 100, LibraryContentType::Music);
+        file.extension = "mp3".to_string();
+        let groups = MediaGrouper::group(vec![file]);
+        assert_eq!(groups.len(), 1);
+        let MediaGroup::Track { artist, album, title, track, disc, year, .. } = &groups[0] else {
+            panic!("expected track group");
+        };
+        assert_eq!(artist, "Artist");
+        assert_eq!(album, "Album");
+        assert_eq!(title, "Song");
+        assert_eq!(*track, Some(3));
+        assert_eq!(*disc, None);
+        assert_eq!(*year, None);
     }
 
     #[cfg(unix)]

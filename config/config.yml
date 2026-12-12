@@ -169,21 +169,13 @@ library:
     - "webm"
 
   # Metadata configuration
+  # TMDB lookups for library items are configured under metadata_update.tmdb.
   metadata:
-    # Location to store metadata cache (JSON files)
-    path: "${env:TULIPROX_HOME}/library_metadata"
-
-    # TMDB (The Movie Database) API integration
-    tmdb:
-      enabled: true
-      # api_key: ""  # Get your API key from https://www.themoviedb.org/settings/api
-      rate_limit_ms: 250  # Milliseconds between API calls (default: 250ms)
-
     # Fallback to filename parsing if no metadata found
     fallback_to_filename: true
 
     # Metadata output formats
-    formats:
+    formats: []
       # - "nfo"  # Optionally write Kodi-compatible NFO files
 
   # Playlist integration
@@ -220,3 +212,21 @@ library:
 #      settings:             # validated against the plugin's config-schema.json
 #        leagues: [premier-league, bundesliga]
 #        api_token: ${env:SPORTS_API_TOKEN}   # keep secrets in the environment, never inline
+
+# Subsonic/OpenSubsonic music API under /rest over a library scan directory
+# with content_type: music (or auto). Disabled by default; users also need
+# player_features.music: true in api-proxy.yml. See docs/src/configuration/music-api.md.
+#subsonic:
+#  enabled: false
+#  legacy_plaintext_auth: false   # accept p= plain-text passwords; off by default, passwords in URLs leak into logs
+#  ignored_articles: "The El La Los Las Le Les Die Der Das"
+#  transcoding: true              # ffmpeg-transcode when a client asks for another format or bit rate
+#  max_transcodes: 4              # concurrent ffmpeg transcodes, at least 1
+#  scrobbling:
+#    listenbrainz:
+#      enabled: false
+#      api_url: "https://api.listenbrainz.org"
+#    lastfm:
+#      enabled: false
+#      api_key: "${env:LASTFM_API_KEY}"       # keep secrets in the environment, never inline
+#      api_secret: "${env:LASTFM_API_SECRET}"

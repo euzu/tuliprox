@@ -41,6 +41,7 @@ ipcheck:
 hdhomerun:
 mcp:
 library:
+subsonic:
 reverse_proxy:
 metadata_update:
 failover_groups:
@@ -105,6 +106,7 @@ instead of your mount point.
 | `ipcheck`         | IP detection to verify in the Web UI which public IP Tuliprox is currently using. | [See section](#8-ip-check-ipcheck)                   |
 | `hdhomerun`       | Virtual DVB-C/T network tuner emulation.                                          | [See section](#9-hdhomerun-emulation-hdhomerun)      |
 | `library`         | Local Media Library integration.                                                  | [See Local Library](./local-library.md)              |
+| `subsonic`        | Subsonic/OpenSubsonic music API over the local library.                           | [See Music API](./music-api.md)                      |
 | `reverse_proxy`   | Streaming buffers, rate limits, caching.                                          | [See Reverse Proxy](./reverse-proxy.md)              |
 | `metadata_update` | TMDB matching, FFprobe processing, Job Queues.                                    | [See Metadata Update](./metadata-update.md)          |
 | `failover_groups` | Matching, source selection and failover of failover groups.                       | [See Failover Groups](./failover-groups-settings.md) |
@@ -1703,6 +1705,45 @@ mcp:
 * **Web UI:** the block can be edited on the **MCP** page of the Web UI config.
 
 See the [MCP Server Operator Reference](../operator/mcp.md) for the tool catalog, client setup and troubleshooting.
+
+---
+
+## 11. Music API (`subsonic`)
+
+Tuliprox serves a Subsonic/OpenSubsonic-compatible music API under `/rest` over the music tracks in the local
+library. The block is off by default; while `enabled` is absent or `false`, every `/rest` request answers HTTP 404.
+Users also need the player feature `music` (see [api-proxy](./api-proxy.md)). Full setup, authentication and endpoint
+reference: [Music API](./music-api.md).
+
+```yaml
+subsonic:
+  enabled: true
+  legacy_plaintext_auth: false
+  ignored_articles: "The El La Los Las Le Les Die Der Das"
+  transcoding: true
+  max_transcodes: 4
+  scrobbling:
+    listenbrainz:
+      enabled: true
+      api_url: "https://api.listenbrainz.org"
+    lastfm:
+      enabled: true
+      api_key: "${env:LASTFM_API_KEY}"
+      api_secret: "${env:LASTFM_API_SECRET}"
+```
+
+| Parameter                         | Type   | Default                                | Technical Impact                                                                                                                          |
+|:----------------------------------|:-------|:---------------------------------------|:------------------------------------------------------------------------------------------------------------------------------------------|
+| `enabled`                         | Bool   | `false`                                | Serve the music API under `/rest`.                                                                                                        |
+| `legacy_plaintext_auth`           | Bool   | `false`                                | Accept plain-text password auth (`p=`, plain or `enc:` hex). Off by default because passwords in URLs end up in logs and browser history. |
+| `ignored_articles`                | String | `The El La Los Las Le Les Die Der Das` | Space-separated articles stripped from the front of sort names for the index letter. An empty value disables stripping.                   |
+| `transcoding`                     | Bool   | `true`                                 | Transcode streams with ffmpeg when a client asks for another format or a lower bit rate. `false` always serves the stored file.           |
+| `max_transcodes`                  | Int    | `4`                                    | Maximum concurrent ffmpeg transcodes. Must be at least 1. A saturated gate answers HTTP 503 with `Retry-After: 5` after a 5-second wait.  |
+| `scrobbling.listenbrainz.enabled` | Bool   | `false`                                | Forward scrobble submissions to ListenBrainz. Per-user tokens live in the Web UI user form, not here.                                     |
+| `scrobbling.listenbrainz.api_url` | String | `https://api.listenbrainz.org`         | Base URL of the ListenBrainz API.                                                                                                         |
+| `scrobbling.lastfm.enabled`       | Bool   | `false`                                | Forward scrobble submissions to Last.fm.                                                                                                  |
+| `scrobbling.lastfm.api_key`       | String | unset                                  | Last.fm API key of this deployment. Reference it from the environment (`${env:...}`) instead of writing it into the file.                 |
+| `scrobbling.lastfm.api_secret`    | String | unset                                  | Last.fm API secret of this deployment. Reference it from the environment (`${env:...}`) instead of writing it into the file.              |
 
 ---
 

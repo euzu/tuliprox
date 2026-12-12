@@ -252,6 +252,9 @@ impl MetadataStorage {
         self.storage_dir.join(THUMBNAILS_PATH).join(format!("{hash}.jpg"))
     }
 
+    /// Directory of the scaled cover art cache below the library data.
+    pub fn covers_dir(&self) -> PathBuf { self.storage_dir.join(LIBRARY_PATH).join("covers") }
+
     pub async fn store_thumbnail(&self, hash: &str, data: &[u8]) -> std::io::Result<()> {
         let _guard = self.mutation_guard.lock().await;
         let path = self.get_thumbnail_path(hash);
@@ -447,6 +450,25 @@ impl MetadataStorage {
                 nfo.push_str("</tvshow>\n");
                 nfo
             }
+            MediaMetadata::Music(music) => {
+                let mut nfo = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<music>\n");
+                let _ = writeln!(nfo, "  <title>{}</title>", Self::xml_escape(&music.title));
+                let _ = writeln!(nfo, "  <artist>{}</artist>", Self::xml_escape(&music.artist));
+                let _ = writeln!(nfo, "  <album>{}</album>", Self::xml_escape(&music.album));
+
+                if let Some(year) = music.year {
+                    let _ = writeln!(nfo, "  <year>{year}</year>");
+                }
+                if let Some(track) = music.track {
+                    let _ = writeln!(nfo, "  <track>{track}</track>");
+                }
+                if let Some(genre) = &music.genre {
+                    let _ = writeln!(nfo, "  <genre>{}</genre>", Self::xml_escape(genre));
+                }
+
+                nfo.push_str("</music>\n");
+                nfo
+            }
         }
     }
 
@@ -485,7 +507,7 @@ fn referenced_thumbnail_ids_for_entry(entry: &MetadataCacheEntry) -> Vec<String>
 fn entry_references_thumbnail(entry: &MetadataCacheEntry, hash: &str) -> bool {
     entry.thumbnail_hash.as_deref() == Some(hash)
         || match &entry.metadata {
-            MediaMetadata::Movie(_) => false,
+            MediaMetadata::Movie(_) | MediaMetadata::Music(_) => false,
             MediaMetadata::Series(series) => series
                 .episodes
                 .as_ref()

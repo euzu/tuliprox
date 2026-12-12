@@ -545,6 +545,7 @@ pub(in crate::api::api_utils::tests) fn create_test_app_state_for_config(app_cfg
 
     let playlists = Arc::new(PlaylistStorageState::new());
 
+    let subsonic_users = crate::api::model::SubsonicUserState::for_app_config(&app_cfg, None);
     Arc::new(AppState {
         recording: crate::api::model::RecordingState::new(
             Arc::new(crate::api::model::RecordingQueue::new()),
@@ -572,6 +573,9 @@ pub(in crate::api::api_utils::tests) fn create_test_app_state_for_config(app_cfg
         playlists,
         geoip,
         metadata_manager,
+        music_index: Arc::new(tuliprox_library::library::MusicIndexHolder::new()),
+        subsonic_transcodes: Arc::new(crate::api::model::TranscodeGate::new()),
+        subsonic_users,
         auth: crate::api::model::AuthState::for_tests(),
         jobs: tuliprox_jobs::JobRegistry::new(),
         system_jobs: crate::api::model::SystemJobs::unavailable(),
@@ -725,5 +729,6 @@ pub(in crate::api::api_utils::tests) fn user_with_network_access(
         t_has_invalid_filter: false,
         player_features: tuliprox_core::model::PlayerFeatures::default(),
         raw_player_features: None,
+        subsonic_password: None,
     }
 }

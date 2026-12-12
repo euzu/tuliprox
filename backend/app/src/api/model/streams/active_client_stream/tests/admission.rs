@@ -66,6 +66,8 @@ pub(in crate::api::model::streams::active_client_stream::tests) fn create_test_a
 
     let tokens = CancelTokens::default();
     let metadata_manager = Arc::new(MetadataUpdateManager::new(tokens.metadata.clone()));
+    let app_cfg = Arc::new(app_cfg);
+    let subsonic_users = crate::api::model::SubsonicUserState::for_app_config(&app_cfg, None);
 
     Arc::new(AppState {
         recording: crate::api::model::RecordingState::new(
@@ -76,7 +78,7 @@ pub(in crate::api::model::streams::active_client_stream::tests) fn create_test_a
                 crate::api::model::create_test_maintenance(""),
             ),
         ),
-        app_config: Arc::new(app_cfg),
+        app_config: Arc::clone(&app_cfg),
         http_clients: Arc::new(crate::model::HttpClients::unconfigured().expect("unconfigured http clients")),
         cache: Arc::new(ArcSwapOption::default()),
         shared_stream_manager,
@@ -91,6 +93,9 @@ pub(in crate::api::model::streams::active_client_stream::tests) fn create_test_a
         playlists: Arc::new(PlaylistStorageState::new()),
         geoip,
         metadata_manager,
+        music_index: Arc::new(tuliprox_library::library::MusicIndexHolder::new()),
+        subsonic_transcodes: Arc::new(crate::api::model::TranscodeGate::new()),
+        subsonic_users,
         auth: crate::api::model::AuthState::for_tests(),
         jobs: tuliprox_jobs::JobRegistry::new(),
         system_jobs: crate::api::model::SystemJobs::unavailable(),

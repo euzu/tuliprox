@@ -3,7 +3,7 @@ use crate::{
         macros, ConfigApi, HdHomeRunConfig, HdHomeRunFlags, IpCheckConfig, LibraryConfig, LogConfig, McpConfig,
         MessagingConfig, MetadataUpdateConfig, NamedProxyConfig, PluginsConfig, ProxyAssignments, ProxyConfig,
         ProxySelection, RecordingConfig, ReverseProxyConfig, ReverseProxyDisabledHeaderConfig, ScheduleConfig,
-        SourcesConfig, VideoConfig, WebUiConfig,
+        SourcesConfig, SubsonicConfig, VideoConfig, WebUiConfig,
     },
     utils,
     utils::get_default_path_for_home,
@@ -124,6 +124,7 @@ pub struct Config {
     /// Background job queues. The wire type is used as is: every field is a plain
     /// limit, and the queue itself converts it into its settings.
     pub jobs: shared::model::JobsConfigDto,
+    pub subsonic: Option<SubsonicConfig>,
 }
 
 /// Resolve a configured recording directory the way `Config::prepare` does:
@@ -196,6 +197,9 @@ impl Config {
     }
 
     pub fn prepare(&mut self, config_path: &str, home_path: &str) -> Result<(), TuliproxError> {
+        if let Some(subsonic) = self.subsonic.as_ref() {
+            subsonic.prepare()?;
+        }
         self.prepare_directories(home_path);
         if let Some(ref mut webui) = &mut self.web_ui {
             webui.prepare(config_path)?;
@@ -462,6 +466,7 @@ impl From<&ConfigDto> for Config {
             mcp: dto.mcp.as_ref().map(Into::into),
             plugins: dto.plugins.as_ref().map(Into::into),
             jobs: dto.jobs.clone().unwrap_or_default(),
+            subsonic: dto.subsonic.as_ref().map(Into::into),
         }
     }
 }

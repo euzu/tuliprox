@@ -101,6 +101,7 @@ pub(in crate::active_user_manager::tests) fn test_user_credentials(
         t_has_invalid_filter: false,
         player_features: tuliprox_core::model::PlayerFeatures::default(),
         raw_player_features: None,
+        subsonic_password: None,
     }
 }
 

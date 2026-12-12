@@ -792,7 +792,9 @@
       "PLAYER_EVENT_STREAM": "Oynatıcıya yayın, failover ve kayıt değişikliklerini bildiren kişisel olay akışına (WebSocket) izin verir.\n\nDevral = değeri plandan al; plan yoksa yerleşik varsayılan geçerlidir.",
       "PLAYER_PLUGIN_RPC": "Oynatıcının oynatıcılar için sunulan eklenti işlevlerini çağırmasına izin verir (örneğin kanallarıyla birlikte spor etkinlikleri).\n\nDevral = değeri plandan al; plan yoksa yerleşik varsayılan geçerlidir.",
       "PLAYER_SYNC": "Oynatıcının uçtan uca şifrelenmiş eşitleme verilerini cihazlar arasında depolamasına ve eşitlemesine izin verir.\n\nDevral = değeri plandan al; plan yoksa yerleşik varsayılan geçerlidir.",
-      "PLAYER_PRIVATE_RECORDINGS": "Oynatıcının özel kayıtlar ve özel yinelenen kurallar oluşturmasına izin verir (varsayılan: etkin). `false` ve kayıt seviyesi `shared` olduğunda yalnızca paylaşılan kayıtlar oluşturulabilir; mevcut özel kayıtlar okunabilir, iptal edilebilir ve silinebilir kalır.\n\nDevral = değeri plandan al; plan yoksa yerleşik varsayılan geçerlidir."
+      "PLAYER_PRIVATE_RECORDINGS": "Oynatıcının özel kayıtlar ve özel yinelenen kurallar oluşturmasına izin verir (varsayılan: etkin). `false` ve kayıt seviyesi `shared` olduğunda yalnızca paylaşılan kayıtlar oluşturulabilir; mevcut özel kayıtlar okunabilir, iptal edilebilir ve silinebilir kalır.\n\nDevral = değeri plandan al; plan yoksa yerleşik varsayılan geçerlidir.",
+      "SUBSONIC_PASSWORD": "Yalnızca müzik API'si için isteğe bağlı ayrı parola. Ayarlandığında müzik API'si bu kullanıcı için yalnızca bu parolayı kabul eder; normal parola orada başarısız olur. Asla IPTV erişimi vermez. Boşken normal parola müzik için çalışır.",
+      "PLAYER_MUSIC": "Bu kullanıcının müzik API'sinde oturum açmasına izin verir. Ayarlanmamışsa plan değerini devralır."
     },
     "USER_PLAN": {
       "NAME": "Unique plan name. Users reference it via their Plan field to inherit these settings.",
@@ -815,7 +817,8 @@
       "EVENT_STREAM": "Oynatıcıya yayın, failover ve kayıt değişikliklerini bildiren kişisel olay akışına (WebSocket) izin verir.\n\nBu plandaki kendi değeri olmayan kullanıcılar bu ayarı devralır.",
       "PLUGIN_RPC": "Oynatıcının bu plandaki oynatıcılara sunulan eklenti işlevlerini çağırmasına izin verir.\n\nBu plandaki kendi değeri olmayan kullanıcılar bu ayarı devralır.",
       "SYNC": "Oynatıcının uçtan uca şifrelenmiş eşitleme verilerini cihazlar arasında depolamasına ve eşitlemesine izin verir.\n\nBu plandaki kendi değeri olmayan kullanıcılar bu ayarı devralır.",
-      "PRIVATE_RECORDINGS": "Oynatıcının özel kayıtlar ve özel yinelenen kurallar oluşturmasına izin verir (varsayılan: etkin). `false` ve kayıt seviyesi `shared` olduğunda yalnızca paylaşılan kayıtlar oluşturulabilir; mevcut özel kayıtlar okunabilir, iptal edilebilir ve silinebilir kalır.\n\nBu plandaki kendi değeri olmayan kullanıcılar bu ayarı devralır."
+      "PRIVATE_RECORDINGS": "Oynatıcının özel kayıtlar ve özel yinelenen kurallar oluşturmasına izin verir (varsayılan: etkin). `false` ve kayıt seviyesi `shared` olduğunda yalnızca paylaşılan kayıtlar oluşturulabilir; mevcut özel kayıtlar okunabilir, iptal edilebilir ve silinebilir kalır.\n\nBu plandaki kendi değeri olmayan kullanıcılar bu ayarı devralır.",
+      "MUSIC": "Plan üyelerinin müzik API'sinde oturum açmasına izin verir."
     },
     "RATE_LIMIT_CONFIG": {
       "BURST_SIZE": "Defines the initial number of available connections before throttling applies (e.g. 10).",
@@ -1228,6 +1231,28 @@
     "TRAKT_CONFIG": {
       "ENABLED": "Bu Xtream çıktısı için Trakt entegrasyonunu etkinleştirir. Trakt listelerini ve sıralamalarını kullanarak kategorileri zenginleştirmeye ve katalogları filtrelemeye olanak tanır. Varsayılan: `true`.",
       "INCLUDE_XTREAM_BASE_CATEGORIES": "Etkinleştirildiğinde, sağlayıcının standart VOD ve dizi kategorilerini Trakt kategorilerinin yanında Xtream çıktısına dahil eder. Varsayılan: `true`."
+    },
+    "SUBSONIC_CONFIG": {
+      "ENABLED": "Subsonic uyumlu müzik API'sini müzik istemcilerine sunar. Kullanıcıların ayrıca Müzik oynatıcı özelliğine de ihtiyacı vardır.",
+      "LEGACY_PLAINTEXT_AUTH": "Müzik istemcilerin URL'deki düz metin parolayla oturum açmasına izin verir. URL'lerdeki parolalar günlüklere ve tarayıcı geçmişine düşer; eski bir istemci gerektirmedikçe kapalı tutun.",
+      "IGNORED_ARTICLES": "Dizin harfi hesaplanırken sıralama adının başından çıkarılan, boşlukla ayrılmış tanımlar, örneğin `The`. Çıkarmayı devre dışı bırakmak için boş bırakın.",
+      "TRANSCODING": "Bir istemci başka bir biçim veya daha düşük bit hızı istediğinde akışları ffmpeg ile kod dönüştürür. Kapalıyken her akış depolanan dosyayı olduğu gibi sunar.",
+      "MAX_TRANSCODES": "Aynı anda kaç ffmpeg kod dönüştürmesinin çalışabileceği. En az 1 olmalıdır."
+    },
+    "LISTEN_BRAINZ_CONFIG": {
+      "ENABLED": "Çalışları her kullanıcının kendi jetonuyla ListenBrainz'e iletir.",
+      "API_URL": "ListenBrainz API'sinin temel URL'si."
+    },
+    "LAST_FM_CONFIG": {
+      "ENABLED": "Çalışları her kullanıcının bağlı hesabıyla Last.fm'e iletir. Aşağıdaki API anahtarını ve gizli anahtarı gerektirir.",
+      "API_KEY": "Bu kurulumun Last.fm uygulamasının API anahtarı.",
+      "API_SECRET": "Bu kurulumun Last.fm uygulamasının API gizli anahtarı. Gizli tutun; yapılandırma dosyası bunun yerine bir ortam değişkenine başvurabilir."
+    },
+    "SCROBBLING": {
+      "LISTENBRAINZ_STATUS": "Bu kullanıcının bir ListenBrainz jetonu kaydedip kaydetmediği. Jetonun kendisi asla gösterilmez.",
+      "LISTENBRAINZ_TOKEN": "Kullanıcının listenbrainz.org'dan ListenBrainz jetonu. Kaydet kaydeder, Temizle kaldırır.",
+      "LASTFM_STATUS": "Bu kullanıcının bir Last.fm hesabı bağlayıp bağlamadığı.",
+      "LASTFM_USERNAME": "Bağlantıdan gelen Last.fm hesap adı."
     }
   },
   "HINT": {
@@ -1266,7 +1291,12 @@
     "FAILOVER_GROUPS_CONFIG": "Failover grupları, aynı canlı kanalı birkaç girdiden tek bir kanalda birleştirir. Bu ayarlar, failover gruplarını etkinleştiren her hedef için geçerlidir; bir hedef bunlardan bazılarını kendi Failover grupları sayfasında geçersiz kılabilir.",
     "FAILOVER_GROUPS_TARGET": "Bu hedef için failover gruplarını etkinleştirir. \"Genel\" olarak bırakılan ayarlar Ayarlar > Failover grupları sayfasını kullanır.",
     "MCP_READ_ONLY_FORCED": "Web UI kimlik doğrulaması devre dışı olduğundan, MCP uç noktası bu ayardan bağımsız olarak salt okunur moda zorlanır.",
-    "MCP_RESTART_REQUIRED": "MCP uç noktası başlangıçta bağlanır. Bu ayarlardaki değişiklikleri uygulamak için Tuliprox'u yeniden başlatın."
+    "MCP_RESTART_REQUIRED": "MCP uç noktası başlangıçta bağlanır. Bu ayarlardaki değişiklikleri uygulamak için Tuliprox'u yeniden başlatın.",
+    "SUBSONIC_LEGACY_PLAINTEXT_RISK": "Eski düz metin kimlik doğrulama parolayı URL'de gönderir. URL'ler günlüklere ve tarayıcı geçmişine düşer. Yalnızca jeton kimlik doğrulamasını kullanamayan eski istemciler için etkinleştirin.",
+    "SUBSONIC_PASSWORD_HINT": "Ayarlandığında müzik API'si bu kullanıcı için yalnızca bu parolayı kabul eder. Asla IPTV erişimi vermez. Boşken normal parola müzik için çalışır.",
+    "SCROBBLING_CONNECT_HINT": "Bağlan, Last.fm'i yeni bir sekmede açar. Orada onayladıktan sonra buraya dönüp Yenile'ye basın.",
+    "LISTENBRAINZ_DISABLED": "ListenBrainz iletimi Subsonic ayarlarında devre dışı.",
+    "LASTFM_DISABLED": "Last.fm iletimi Subsonic ayarlarında devre dışı."
   },
   "LABEL": {
     "EXPAND_COLLAPSE": "Genişlet veya daralt",
@@ -1735,6 +1765,7 @@
     "MODEL_NUMBER": "Model Number",
     "MOVIE": "Movie",
     "MOVIE_CATEGORY": "Movie Category",
+    "MUSIC": "Müzik",
     "MSG_KIND_AUTH_PERMISSION_DENIED": "Permission Denied",
     "MSG_KIND_AUTH_SIGN_IN_FAILED": "Authentication Failed",
     "MSG_KIND_AUTH_SIGN_IN_SUCCEEDED": "Authentication Succeeded",
@@ -2879,7 +2910,28 @@
     "PLUGIN_IMPORT_STEP_COMPILE": "Derle",
     "PLUGIN_IMPORT_STEP_INSTALL": "Kur",
     "PLUGIN_IMPORT_STEP_RELOAD": "Yeniden yükle",
-    "MSG_KIND_JOB_ALERT": "İş Uyarısı"
+    "MSG_KIND_JOB_ALERT": "İş Uyarısı",
+    "SUBSONIC_CONFIG": "Subsonic müzik API'si",
+    "SUBSONIC_PASSWORD": "Müzik API parolası",
+    "LEGACY_PLAINTEXT_AUTH": "Eski düz metin kimlik doğrulama",
+    "IGNORED_ARTICLES": "Yoksayılan tanımlar",
+    "TRANSCODING": "Kod dönüştürme",
+    "MAX_TRANSCODES": "Maks. kod dönüştürme",
+    "LISTENBRAINZ": "ListenBrainz",
+    "LISTENBRAINZ_API_URL": "ListenBrainz API URL'si",
+    "LISTENBRAINZ_TOKEN": "ListenBrainz jetonu",
+    "LASTFM": "Last.fm",
+    "LASTFM_API_KEY": "Last.fm API anahtarı",
+    "LASTFM_API_SECRET": "Last.fm API gizli anahtarı",
+    "LASTFM_USERNAME": "Last.fm kullanıcı adı",
+    "MUSIC_SCROBBLING": "Müzik scrobbling",
+    "CONNECT_LASTFM": "Last.fm'i bağla",
+    "DISCONNECT_LASTFM": "Last.fm bağlantısını kes",
+    "GENERATE": "Oluştur",
+    "CONFIGURED": "Yapılandırıldı",
+    "NOT_CONFIGURED": "Yapılandırılmadı",
+    "CONNECTED": "Bağlı",
+    "NOT_CONNECTED": "Bağlı değil"
   },
   "MESSAGES": {
     "CLIPBOARD_NOT_SUPPORTED": "Clipboard not supported.\nYour browser or current context does not allow clipboard access.\nPlease use HTTPS or localhost.",
@@ -3324,7 +3376,16 @@
     "PLUGIN_IMPORT_RELOADING": "Eklentiler yeniden yükleniyor...",
     "PLUGIN_IMPORT_READY_FOR_REVIEW": "Paket kontrol edildi, incelemeye hazır",
     "PLUGIN_IMPORT_FINISHED": "Tamamlandı",
-    "PLUGIN_APPROVING": "Eklenti onaylanıyor..."
+    "PLUGIN_APPROVING": "Eklenti onaylanıyor...",
+    "SCROBBLING_LOAD_FAILED": "Scrobbling durumu yüklenemedi.",
+    "SCROBBLING_SAVE_FAILED": "ListenBrainz jetonu kaydedilemedi.",
+    "SCROBBLING_SAVED": "ListenBrainz jetonu kaydedildi.",
+    "SCROBBLING_CLEARED": "ListenBrainz jetonu temizlendi.",
+    "SCROBBLING_TOKEN_REQUIRED": "Önce bir ListenBrainz jetonu girin.",
+    "SCROBBLING_CONNECT_FAILED": "Last.fm bağlantısı başlatılamadı.",
+    "SCROBBLING_DISCONNECT_FAILED": "Last.fm bağlantısı kesilemedi.",
+    "SCROBBLING_DISCONNECTED": "Last.fm bağlantısı kesildi.",
+    "SUBSONIC_PASSWORD_GENERATE_FAILED": "Müzik parolası oluşturulamadı. Tarayıcının güvenli rastgele üreteci kullanılamıyor; parolayı el ile yazın."
   },
   "SETUP": {
     "DESC": {

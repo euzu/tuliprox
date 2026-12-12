@@ -7,7 +7,7 @@ use shared::{
 };
 use std::{path::PathBuf, sync::Arc};
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LibraryScanDirectory {
     pub enabled: bool,
     pub path: String,
@@ -16,34 +16,34 @@ pub struct LibraryScanDirectory {
     pub follow_symlinks: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LibraryMetadataConfig {
     pub read_existing: LibraryMetadataReadConfig,
     pub fallback_to_filename: bool,
     pub formats: Vec<LibraryMetadataFormat>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LibraryMetadataReadConfig {
     pub kodi: bool,
     pub jellyfin: bool,
     pub plex: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LibraryPlaylistConfig {
     pub movie_category: Arc<str>,
     pub series_category: Arc<str>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThumbnailConfig {
     pub enabled: bool,
     pub width: u32,
     pub height: u32,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LibraryConfig {
     pub enabled: bool,
     pub scan_directories: Vec<LibraryScanDirectory>,
@@ -97,10 +97,10 @@ macros::from_impl!(LibraryConfig);
 /// The scanner matches the lowercased `Path::extension` of each file, so only surrounding
 /// whitespace, one leading dot and case are dropped. Other characters (`mpeg-2`) and long
 /// extensions are kept. Returns `None` for an entry that names no extension.
-fn normalize_library_extension(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    let extension = trimmed.strip_prefix('.').unwrap_or(trimmed);
-    (!extension.is_empty()).then(|| extension.to_lowercase())
+/// Normalizes configured extensions and upgrades a stored legacy default
+/// list to the current default so audio files scan in music directories.
+fn normalize_supported_extensions(raw: &[String]) -> Vec<String> {
+    shared::defaults::upgrade_legacy_supported_extensions(raw)
 }
 
 impl From<&LibraryConfigDto> for LibraryConfig {
@@ -118,11 +118,7 @@ impl From<&LibraryConfigDto> for LibraryConfig {
                     follow_symlinks: d.follow_symlinks,
                 })
                 .collect(),
-            supported_extensions: dto
-                .supported_extensions
-                .iter()
-                .filter_map(|ext| normalize_library_extension(ext))
-                .collect(),
+            supported_extensions: normalize_supported_extensions(&dto.supported_extensions),
             metadata: LibraryMetadataConfig {
                 read_existing: LibraryMetadataReadConfig {
                     kodi: dto.metadata.read_existing.kodi,
@@ -186,6 +182,35 @@ mod tests {
         };
         let config = super::LibraryConfig::from(&dto);
         assert_eq!(config.supported_extensions, vec!["mp3", "flac", "mkv", "mpeg-2", "longextension"]);
+    }
+
+    #[test]
+    fn legacy_default_extensions_upgrade_to_current_default() {
+        let dto = LibraryConfigDto {
+            supported_extensions: shared::defaults::LEGACY_DEFAULT_SUPPORTED_LIBRARY_EXTENSIONS
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+            ..Default::default()
+        };
+        let config = super::LibraryConfig::from(&dto);
+        assert_eq!(config.supported_extensions, shared::defaults::default_supported_library_extensions());
+    }
+
+    #[test]
+    fn uppercase_legacy_default_extensions_upgrade_to_current_default() {
+        let dto = LibraryConfigDto {
+            supported_extensions: ["MP4", "MKV", "AVI", "MOV", "TS", "M4V", "WEBM"].map(str::to_string).to_vec(),
+            ..Default::default()
+        };
+        let config = super::LibraryConfig::from(&dto);
+        assert_eq!(config.supported_extensions, shared::defaults::default_supported_library_extensions());
+        let decorated = LibraryConfigDto {
+            supported_extensions: [".MP4", " mkv ", "AVI", "MOV", "TS", "M4V", "WEBM"].map(str::to_string).to_vec(),
+            ..Default::default()
+        };
+        let config = super::LibraryConfig::from(&decorated);
+        assert_eq!(config.supported_extensions, shared::defaults::default_supported_library_extensions());
     }
 
     #[test]

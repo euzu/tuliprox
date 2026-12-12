@@ -73,6 +73,9 @@ pub async fn update_app_state_config_with_sources(
     let updates = app_state.set_config_with_sources(config, sources_override).await?;
     apply_job_settings(app_state);
     restart_services(app_state, &updates);
+    if updates.flags.contains(UpdateChangesFlags::MusicIndex) {
+        app_state.spawn_music_index_rebuild();
+    }
     Ok(())
 }
 
@@ -170,6 +173,7 @@ fn cancel_services(app_state: &Arc<AppState>, changes: &UpdateChanges) {
         recordings,
         hls_cache: cancel_tokens.hls_cache.clone(),
         failover_groups: cancel_tokens.failover_groups.clone(),
+        subsonic: cancel_tokens.subsonic.clone(),
     };
 
     app_state.cancel_tokens.store(Arc::new(tokens));

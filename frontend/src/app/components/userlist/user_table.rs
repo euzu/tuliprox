@@ -1,9 +1,10 @@
 use crate::{
     app::{
         components::{
-            convert_bool_to_chip_style, menu_item::MenuItem, popup_menu::PopupMenu, AppIcon, CellValue, Chip,
-            FilterView, HideContent, MaxConnections, PagedTable, ProxyTypeView, RevealContent, TableDefinition,
-            UserStatus, UserlistContext, UserlistPage, PAGE_SIZES, TP_PAGE_SIZE_KEY,
+            convert_bool_to_chip_style, menu_item::MenuItem, popup_menu::PopupMenu,
+            userlist::scrobbling_dialog::ScrobblingDialog, AppIcon, CellValue, Chip, FilterView, HideContent,
+            MaxConnections, PagedTable, ProxyTypeView, RevealContent, TableDefinition, UserStatus, UserlistContext,
+            UserlistPage, PAGE_SIZES, TP_PAGE_SIZE_KEY,
         },
         context::{target_users_to_api_proxy_users, TargetUser},
         ConfigContext, TargetUserList,
@@ -13,7 +14,7 @@ use crate::{
     i18n::use_translation,
     model::DialogResult,
     services::DialogService,
-    utils::{get_local_storage_item, set_local_storage_item},
+    utils::{get_local_storage_item, in_body, set_local_storage_item},
 };
 use shared::{
     defaults::default_page_size,
@@ -90,6 +91,7 @@ enum TableAction {
     Refresh,
     Delete,
     CopyCredentials,
+    Scrobbling,
 }
 
 #[derive(Properties, PartialEq, Clone)]
@@ -107,9 +109,15 @@ pub fn UserTable(props: &UserTableProps) -> Html {
     let dialog = use_context::<DialogService>().expect("Dialog service not found");
     let userlist_context = use_context::<UserlistContext>().expect("Userlist context not found");
     let can_write_users = service_ctx.auth.has_permission(Permission::UserWrite);
+    let subsonic_enabled = config_ctx
+        .config
+        .as_ref()
+        .and_then(|config| config.config.subsonic.as_ref())
+        .is_some_and(|subsonic| subsonic.enabled);
     let popup_anchor_ref = use_state(|| None::<web_sys::Element>);
     let popup_is_open = use_state(|| false);
     let selected_dto = use_state(|| None::<Rc<TargetUser>>);
+    let scrobbling_username = use_state(|| None::<String>);
     let user_list = use_state(|| props.users.clone());
     let page = use_state(|| 1u32);
     let page_size = use_state(|| {
@@ -339,6 +347,7 @@ pub fn UserTable(props: &UserTableProps) -> Html {
         let selected_dto = selected_dto.clone();
         let ul_context = userlist_context.clone();
         let copy_to_clipboard = copy_to_clipboard.clone();
+        let set_scrobbling_username = scrobbling_username.clone();
         Callback::from(move |(name, e): (String, MouseEvent)| {
             e.prevent_default();
             e.stop_propagation();
@@ -408,6 +417,13 @@ pub fn UserTable(props: &UserTableProps) -> Html {
                             }
                         });
                     }
+                    TableAction::Scrobbling => {
+                        if can_write_users {
+                            if let Some(dto) = &*selected_dto {
+                                set_scrobbling_username.set(Some(dto.credentials.username.clone()));
+                            }
+                        }
+                    }
                     TableAction::CopyCredentials => {
                         if let Some(dto) = &*selected_dto {
                             let text = format!(
@@ -423,6 +439,11 @@ pub fn UserTable(props: &UserTableProps) -> Html {
             }
             popup_is_open_state.set(false);
         })
+    };
+
+    let handle_close_scrobbling = {
+        let set_scrobbling_username = scrobbling_username.clone();
+        Callback::from(move |()| set_scrobbling_username.set(None))
     };
 
     html! {
@@ -444,6 +465,9 @@ pub fn UserTable(props: &UserTableProps) -> Html {
                         <MenuItem icon="Edit" name={TableAction::Edit.to_string()} label={translate.t("LABEL.EDIT")} onclick={&handle_menu_click}></MenuItem>
                     })}
                     <MenuItem icon="Clipboard" name={TableAction::CopyCredentials.to_string()} label={translate.t("LABEL.COPY_CREDENTIALS")} onclick={&handle_menu_click}></MenuItem>
+                    { html_if!(subsonic_enabled && can_write_users, {
+                        <MenuItem icon="Link" name={TableAction::Scrobbling.to_string()} label={translate.t("LABEL.MUSIC_SCROBBLING")} onclick={&handle_menu_click}></MenuItem>
+                    })}
                     { html_if!(can_write_users, {
                         <>
                             <hr/>
@@ -451,6 +475,13 @@ pub fn UserTable(props: &UserTableProps) -> Html {
                         </>
                     })}
                 </PopupMenu>
+                {
+                    if let Some(username) = (*scrobbling_username).clone() {
+                        in_body(html! { <ScrobblingDialog username={username} on_close={handle_close_scrobbling.clone()} /> })
+                    } else {
+                        html! {}
+                    }
+                }
             </>
              }
           }

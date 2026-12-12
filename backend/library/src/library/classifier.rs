@@ -1,15 +1,25 @@
 use crate::{
-    library::{scanner::ScannedMediaFile, SeriesKey},
+    library::{music::derive_music_names_from_components, scanner::ScannedMediaFile, SeriesKey},
     ptt::{ptt_parse_title, PttMetadata},
 };
-use shared::model::LibraryContentType;
+use shared::{defaults::is_audio_extension, model::LibraryContentType};
 use std::collections::HashMap;
 
-// Classification result for a video file
+// Classification result for a library file
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MediaClassification {
     Movie {
         metadata: PttMetadata,
+    },
+    /// A music track. Names come from folders and the file name;
+    /// embedded tags refine them during processing.
+    Music {
+        artist: String,
+        album: String,
+        title: String,
+        track: Option<u32>,
+        disc: Option<u32>,
+        year: Option<u32>,
     },
     /// DVR recording. Recordings are routed to a dedicated DVR
     /// section rather than the movie/series catalog. The
@@ -31,6 +41,8 @@ impl MediaClassification {
     pub fn is_movie(&self) -> bool { matches!(self, MediaClassification::Movie { .. }) }
 
     pub fn is_series(&self) -> bool { matches!(self, MediaClassification::Series { .. }) }
+
+    pub fn is_music(&self) -> bool { matches!(self, MediaClassification::Music { .. }) }
 }
 
 /// Classifier for determining if a video file is a movie or series
@@ -45,6 +57,21 @@ impl MediaClassifier {
         file: &ScannedMediaFile,
         episode_counters: &mut HashMap<(String, u32), u32>,
     ) -> MediaClassification {
+        // Audio files are music tracks. The scanner only catalogs them
+        // in music and auto directories, so this branch needs no
+        // content-type check of its own.
+        if is_audio_extension(&file.extension) {
+            let derived = derive_music_names_from_components(&file.relative_folders, &file.file_name);
+            return MediaClassification::Music {
+                artist: derived.artist,
+                album: derived.album,
+                title: derived.title,
+                track: derived.track,
+                disc: derived.disc,
+                year: derived.year,
+            };
+        }
+
         let file_name = &file.file_name;
         let ptt_metadata = ptt_parse_title(file_name);
 
@@ -69,6 +96,12 @@ impl MediaClassifier {
             }
             LibraryContentType::Movie => {
                 // Force movie classification regardless of filename
+                MediaClassification::Movie { metadata: ptt_metadata }
+            }
+            LibraryContentType::Music => {
+                // The scanner skips video files in music directories.
+                // A video file that still arrives here keeps the movie
+                // classification as a defensive fallback.
                 MediaClassification::Movie { metadata: ptt_metadata }
             }
             LibraryContentType::Series => {
@@ -157,6 +190,16 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
+    fn folder_components(parent_path: &str) -> Vec<String> {
+        std::path::Path::new(parent_path)
+            .components()
+            .filter_map(|component| match component {
+                std::path::Component::Normal(name) => Some(name.to_string_lossy().into_owned()),
+                _ => None,
+            })
+            .collect()
+    }
+
     fn create_test_file(file_name: &str, parent_path: &str, content_type: LibraryContentType) -> ScannedMediaFile {
         ScannedMediaFile {
             path: PathBuf::from(parent_path).join(file_name),
@@ -166,7 +209,17 @@ mod tests {
             size_bytes: 1024,
             modified_timestamp: 0,
             content_type,
+            relative_folders: folder_components(parent_path),
         }
+    }
+
+    fn create_test_audio_file(
+        file_name: &str,
+        parent_path: &str,
+        content_type: LibraryContentType,
+    ) -> ScannedMediaFile {
+        let extension = file_name.rsplit('.').next().unwrap_or_default().to_string();
+        ScannedMediaFile { extension, ..create_test_file(file_name, parent_path, content_type) }
     }
 
     #[test]
@@ -178,7 +231,9 @@ mod tests {
             MediaClassification::Movie { .. } => {
                 panic!("Expected Series classification");
             }
-            MediaClassification::Recording { .. } => panic!("Expected Series classification"),
+            MediaClassification::Music { .. } | MediaClassification::Recording { .. } => {
+                panic!("Expected Series classification")
+            }
             MediaClassification::Series { key, episode, season, metadata, .. } => {
                 assert_eq!(key.title, "Breaking Bad");
                 assert_eq!(episode, 1);
@@ -199,7 +254,9 @@ mod tests {
                 assert_eq!(metadata.year, Some(1999));
                 assert_eq!(metadata.extension, Some("mkv".to_string()));
             }
-            MediaClassification::Recording { .. } => panic!("Expected Movie classification"),
+            MediaClassification::Music { .. } | MediaClassification::Recording { .. } => {
+                panic!("Expected Movie classification")
+            }
             MediaClassification::Series { .. } => {
                 panic!("Expected Movie classification");
             }
@@ -217,7 +274,9 @@ mod tests {
                 assert_eq!(metadata.year, None);
                 assert_eq!(metadata.extension, Some("mkv".to_string()));
             }
-            MediaClassification::Recording { .. } => panic!("Expected Movie classification"),
+            MediaClassification::Music { .. } | MediaClassification::Recording { .. } => {
+                panic!("Expected Movie classification")
+            }
             MediaClassification::Series { .. } => {
                 panic!("Expected Movie classification");
             }
@@ -243,7 +302,9 @@ mod tests {
                 assert_eq!(season, 2);
                 assert_eq!(episode, 5);
             }
-            MediaClassification::Movie { .. } | MediaClassification::Recording { .. } => {
+            MediaClassification::Movie { .. }
+            | MediaClassification::Music { .. }
+            | MediaClassification::Recording { .. } => {
                 panic!("Expected Series classification");
             }
         }
@@ -295,15 +356,21 @@ mod tests {
         // ShowA and ShowB each start at episode 1 independently
         match ca1 {
             MediaClassification::Series { episode, .. } => assert_eq!(episode, 1),
-            MediaClassification::Movie { .. } | MediaClassification::Recording { .. } => panic!("Expected Series"),
+            MediaClassification::Movie { .. }
+            | MediaClassification::Music { .. }
+            | MediaClassification::Recording { .. } => panic!("Expected Series"),
         }
         match cb1 {
             MediaClassification::Series { episode, .. } => assert_eq!(episode, 1),
-            MediaClassification::Movie { .. } | MediaClassification::Recording { .. } => panic!("Expected Series"),
+            MediaClassification::Movie { .. }
+            | MediaClassification::Music { .. }
+            | MediaClassification::Recording { .. } => panic!("Expected Series"),
         }
         match ca2 {
             MediaClassification::Series { episode, .. } => assert_eq!(episode, 2),
-            MediaClassification::Movie { .. } | MediaClassification::Recording { .. } => panic!("Expected Series"),
+            MediaClassification::Movie { .. }
+            | MediaClassification::Music { .. }
+            | MediaClassification::Recording { .. } => panic!("Expected Series"),
         }
     }
 
@@ -359,5 +426,84 @@ mod tests {
             }
             _ => panic!("Expected Series for both"),
         }
+    }
+
+    #[test]
+    fn test_music_track_in_artist_album_folders() {
+        let mut counters = HashMap::new();
+        let file = create_test_audio_file("03 - Song Name.mp3", "/music/Artist/Album", LibraryContentType::Music);
+        let classification = MediaClassifier::classify(&file, &mut counters);
+        match classification {
+            MediaClassification::Music { artist, album, title, track, disc, year } => {
+                assert_eq!(artist, "Artist");
+                assert_eq!(album, "Album");
+                assert_eq!(title, "Song Name");
+                assert_eq!(track, Some(3));
+                assert_eq!(disc, None);
+                assert_eq!(year, None);
+            }
+            other => panic!("Expected Music classification, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_music_track_auto_classifies_by_extension() {
+        let mut counters = HashMap::new();
+        let file = create_test_audio_file("Skip.flac", "/music", LibraryContentType::Auto);
+        let classification = MediaClassifier::classify(&file, &mut counters);
+        assert!(classification.is_music());
+        assert!(!classification.is_movie());
+        assert!(!classification.is_series());
+    }
+
+    #[test]
+    fn test_music_track_in_disc_folder_with_album_year() {
+        let mut counters = HashMap::new();
+        let file = create_test_audio_file("01 - Song.mp3", "/music/Artist/Album (2001)/CD2", LibraryContentType::Music);
+        match MediaClassifier::classify(&file, &mut counters) {
+            MediaClassification::Music { artist, album, title, track, disc, year } => {
+                assert_eq!(artist, "Artist");
+                assert_eq!(album, "Album");
+                assert_eq!(title, "Song");
+                assert_eq!(track, Some(1));
+                assert_eq!(disc, Some(2));
+                assert_eq!(year, Some(2001));
+            }
+            other => panic!("Expected Music classification, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_music_track_directly_in_scan_root() {
+        let mut counters = HashMap::new();
+        let mut file = create_test_audio_file("Song.flac", "/music", LibraryContentType::Music);
+        file.relative_folders = Vec::new();
+        match MediaClassifier::classify(&file, &mut counters) {
+            MediaClassification::Music { artist, album, title, .. } => {
+                assert_eq!(artist, "Unknown Artist");
+                assert_eq!(album, "Unknown Album");
+                assert_eq!(title, "Song");
+            }
+            other => panic!("Expected Music classification, got {other:?}"),
+        }
+
+        let mut file = create_test_audio_file("The Artist - Song.flac", "/music", LibraryContentType::Music);
+        file.relative_folders = Vec::new();
+        match MediaClassifier::classify(&file, &mut counters) {
+            MediaClassification::Music { artist, album, title, .. } => {
+                assert_eq!(artist, "The Artist");
+                assert_eq!(album, "Unknown Album");
+                assert_eq!(title, "Song");
+            }
+            other => panic!("Expected Music classification, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_video_file_in_music_content_type_falls_back_to_movie() {
+        let mut counters = HashMap::new();
+        let file = create_test_file("Some Movie.mkv", "/music", LibraryContentType::Music);
+        let classification = MediaClassifier::classify(&file, &mut counters);
+        assert!(classification.is_movie());
     }
 }

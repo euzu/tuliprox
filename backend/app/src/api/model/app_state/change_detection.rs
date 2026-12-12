@@ -36,7 +36,8 @@ create_bitset!(
     Metadata,
     QosAggregation,
     Downloads,
-    Imdb
+    Imdb,
+    MusicIndex
 );
 
 pub(in crate::api) struct UpdateChanges {
@@ -116,6 +117,17 @@ impl AppState {
         changes.set_flag_if(changed_storage_dir, UpdateChangesFlags::Metadata);
         changes.set_flag_if(changed_qos_aggregation || changed_storage_dir, UpdateChangesFlags::QosAggregation);
         changes.set_flag_if(changed_recording, UpdateChangesFlags::Downloads);
+        let changed_music_storage =
+            crate::library::resolve_metadata_storage_path(old_config.metadata_update.as_ref(), &old_config.storage_dir)
+                != crate::library::resolve_metadata_storage_path(config.metadata_update.as_ref(), &config.storage_dir);
+        changes.set_flag_if(
+            changed_library_enabled
+                || old_config.library != config.library
+                || old_config.subsonic != config.subsonic
+                || changed_storage_dir
+                || changed_music_storage,
+            UpdateChangesFlags::MusicIndex,
+        );
         changes
     }
 

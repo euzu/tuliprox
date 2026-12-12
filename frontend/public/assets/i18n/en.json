@@ -799,7 +799,9 @@
       "PLAYER_EVENT_STREAM": "Allows the personal event stream (WebSocket) that reports stream, failover and recording changes to the player.\n\nInherit = take the value from the plan; without a plan, the built-in default applies.",
       "PLAYER_PLUGIN_RPC": "Allows the player to call the plugin functions offered to players (for example sports events with their channels).\n\nInherit = take the value from the plan; without a plan, the built-in default applies.",
       "PLAYER_SYNC": "Allows the player to store and synchronize end-to-end encrypted sync data across devices.\n\nInherit = take the value from the plan; without a plan, the built-in default applies.",
-      "PLAYER_PRIVATE_RECORDINGS": "Allows the player to create private recordings and private recurring rules (default: enabled). With `false` and recording level `shared`, only shared recordings can be created; existing private recordings stay readable, cancellable and deletable.\n\nInherit = take the value from the plan; without a plan, the built-in default applies."
+      "PLAYER_PRIVATE_RECORDINGS": "Allows the player to create private recordings and private recurring rules (default: enabled). With `false` and recording level `shared`, only shared recordings can be created; existing private recordings stay readable, cancellable and deletable.\n\nInherit = take the value from the plan; without a plan, the built-in default applies.",
+      "SUBSONIC_PASSWORD": "Optional separate password for the music API only. When set, the music API accepts only this password for this user; the normal password then fails there. It never grants IPTV access. When empty, the normal password works for music.",
+      "PLAYER_MUSIC": "Lets this user sign in to the music API. Unset inherits the plan value."
     },
     "USER_PLAN": {
       "NAME": "Unique plan name. Users reference it via their Plan field to inherit these settings.",
@@ -822,7 +824,8 @@
       "EVENT_STREAM": "Allows the personal event stream (WebSocket) that reports stream, failover and recording changes to the player.\n\nUsers of this plan without an own value inherit this setting.",
       "PLUGIN_RPC": "Allows the player to call plugin functions that are offered to players of this plan.\n\nUsers of this plan without an own value inherit this setting.",
       "SYNC": "Allows the player to store and synchronize end-to-end encrypted sync data across devices.\n\nUsers of this plan without an own value inherit this setting.",
-      "PRIVATE_RECORDINGS": "Allows the player to create private recordings and private recurring rules (default: enabled). With `false` and recording level `shared`, only shared recordings can be created; existing private recordings stay readable, cancellable and deletable.\n\nUsers of this plan without an own value inherit this setting."
+      "PRIVATE_RECORDINGS": "Allows the player to create private recordings and private recurring rules (default: enabled). With `false` and recording level `shared`, only shared recordings can be created; existing private recordings stay readable, cancellable and deletable.\n\nUsers of this plan without an own value inherit this setting.",
+      "MUSIC": "Lets plan members sign in to the music API."
     },
     "RATE_LIMIT_CONFIG": {
       "BURST_SIZE": "Defines the initial number of available connections before throttling applies (e.g. 10).",
@@ -1228,6 +1231,28 @@
     "TRAKT_CONFIG": {
       "ENABLED": "Enables Trakt integration for this Xtream output. Allows enriching categories and filtering catalogs using Trakt lists and charts. Defaults to `true`.",
       "INCLUDE_XTREAM_BASE_CATEGORIES": "When enabled, includes the provider's standard VOD and series categories in the Xtream output alongside Trakt categories. Defaults to `true`."
+    },
+    "SUBSONIC_CONFIG": {
+      "ENABLED": "Serves the Subsonic-compatible music API to music clients. Users also need the Music player feature.",
+      "LEGACY_PLAINTEXT_AUTH": "Lets music clients sign in with the plain password in the URL. Passwords in URLs end up in logs and browser history, so keep this off unless an old client needs it.",
+      "IGNORED_ARTICLES": "Space-separated articles stripped from the front of sort names when the index letter is computed, for example `The`. Leave empty to disable stripping.",
+      "TRANSCODING": "Transcodes streams with ffmpeg when a client asks for another format or a lower bit rate. Off means every stream serves the stored file as is.",
+      "MAX_TRANSCODES": "How many ffmpeg transcodes may run at the same time. Must be at least 1."
+    },
+    "LISTEN_BRAINZ_CONFIG": {
+      "ENABLED": "Forwards plays to ListenBrainz with each user's own token.",
+      "API_URL": "Base URL of the ListenBrainz API."
+    },
+    "LAST_FM_CONFIG": {
+      "ENABLED": "Forwards plays to Last.fm with each user's own connected account. Requires the API key and secret below.",
+      "API_KEY": "API key of this deployment's Last.fm application.",
+      "API_SECRET": "API secret of this deployment's Last.fm application. Keep it secret; the config file can reference an environment variable instead."
+    },
+    "SCROBBLING": {
+      "LISTENBRAINZ_STATUS": "Whether this user stored a ListenBrainz token. The token itself is never shown.",
+      "LISTENBRAINZ_TOKEN": "The user's ListenBrainz token from listenbrainz.org. Save stores it, Clear removes it.",
+      "LASTFM_STATUS": "Whether this user connected a Last.fm account.",
+      "LASTFM_USERNAME": "The Last.fm account name from the connection."
     }
   },
   "HINT": {
@@ -1266,7 +1291,12 @@
     "SCHEDULE_EXAMPLE": "Schedule example",
     "WEB_ROOT": "Web-Root: Contains the web-ui files. They are normally placed in the same directory under ./web",
     "FAILOVER_GROUPS_CONFIG": "Failover groups join the same live channel from several inputs into one channel. These settings apply to every target that turns failover groups on; a target can override some of them on its own Failover groups page.",
-    "FAILOVER_GROUPS_TARGET": "Turns failover groups on for this target. Settings left on \"Global\" use Settings > Failover groups."
+    "FAILOVER_GROUPS_TARGET": "Turns failover groups on for this target. Settings left on \"Global\" use Settings > Failover groups.",
+    "SUBSONIC_LEGACY_PLAINTEXT_RISK": "Legacy plaintext auth sends the password in the URL. URLs end up in logs and browser history. Only enable it for old clients that cannot use token auth.",
+    "SUBSONIC_PASSWORD_HINT": "When set, the music API accepts only this password for this user. It never grants IPTV access. When empty, the normal password works for music.",
+    "SCROBBLING_CONNECT_HINT": "Connect opens Last.fm in a new tab. After approving there, come back and press Refresh.",
+    "LISTENBRAINZ_DISABLED": "ListenBrainz forwarding is disabled in the Subsonic settings.",
+    "LASTFM_DISABLED": "Last.fm forwarding is disabled in the Subsonic settings."
   },
   "LABEL": {
     "EXPAND_COLLAPSE": "Expand or collapse",
@@ -1740,6 +1770,7 @@
     "MODEL_NUMBER": "Model Number",
     "MOVIE": "Movie",
     "MOVIE_CATEGORY": "Movie Category",
+    "MUSIC": "Music",
     "MSG_KIND_AUTH_PERMISSION_DENIED": "Permission Denied",
     "MSG_KIND_AUTH_SIGN_IN_FAILED": "Authentication Failed",
     "MSG_KIND_AUTH_SIGN_IN_SUCCEEDED": "Authentication Succeeded",
@@ -2879,7 +2910,28 @@
     "PLUGIN_IMPORT_STEP_COMPILE": "Compile",
     "PLUGIN_IMPORT_STEP_INSTALL": "Install",
     "PLUGIN_IMPORT_STEP_RELOAD": "Reload",
-    "MSG_KIND_JOB_ALERT": "Job Alert"
+    "MSG_KIND_JOB_ALERT": "Job Alert",
+    "SUBSONIC_CONFIG": "Subsonic music API",
+    "SUBSONIC_PASSWORD": "Music API password",
+    "LEGACY_PLAINTEXT_AUTH": "Legacy plaintext auth",
+    "IGNORED_ARTICLES": "Ignored articles",
+    "TRANSCODING": "Transcoding",
+    "MAX_TRANSCODES": "Max. transcodes",
+    "LISTENBRAINZ": "ListenBrainz",
+    "LISTENBRAINZ_API_URL": "ListenBrainz API URL",
+    "LISTENBRAINZ_TOKEN": "ListenBrainz token",
+    "LASTFM": "Last.fm",
+    "LASTFM_API_KEY": "Last.fm API key",
+    "LASTFM_API_SECRET": "Last.fm API secret",
+    "LASTFM_USERNAME": "Last.fm username",
+    "MUSIC_SCROBBLING": "Music scrobbling",
+    "CONNECT_LASTFM": "Connect Last.fm",
+    "DISCONNECT_LASTFM": "Disconnect Last.fm",
+    "GENERATE": "Generate",
+    "CONFIGURED": "Configured",
+    "NOT_CONFIGURED": "Not configured",
+    "CONNECTED": "Connected",
+    "NOT_CONNECTED": "Not connected"
   },
   "MESSAGES": {
     "CLIPBOARD_NOT_SUPPORTED": "Clipboard not supported.\nYour browser or current context does not allow clipboard access.\nPlease use HTTPS or localhost.",
@@ -3324,7 +3376,16 @@
     "PLUGIN_IMPORT_RELOADING": "Reloading plugins...",
     "PLUGIN_IMPORT_READY_FOR_REVIEW": "Package checked, ready for review",
     "PLUGIN_IMPORT_FINISHED": "Finished",
-    "PLUGIN_APPROVING": "Approving plugin..."
+    "PLUGIN_APPROVING": "Approving plugin...",
+    "SCROBBLING_LOAD_FAILED": "Could not load the scrobbling status.",
+    "SCROBBLING_SAVE_FAILED": "Could not save the ListenBrainz token.",
+    "SCROBBLING_SAVED": "ListenBrainz token saved.",
+    "SCROBBLING_CLEARED": "ListenBrainz token cleared.",
+    "SCROBBLING_TOKEN_REQUIRED": "Enter a ListenBrainz token first.",
+    "SCROBBLING_CONNECT_FAILED": "Could not start the Last.fm connection.",
+    "SCROBBLING_DISCONNECT_FAILED": "Could not disconnect Last.fm.",
+    "SCROBBLING_DISCONNECTED": "Last.fm disconnected.",
+    "SUBSONIC_PASSWORD_GENERATE_FAILED": "Could not generate the music password. The browser secure random generator is unavailable; type a password manually."
   },
   "SETUP": {
     "DESC": {

@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- **Your local music library now has a Subsonic/OpenSubsonic API.** Scan a directory with `content_type: music`
+  (or `auto`), enable the new `subsonic:` block in `config.yml`, and give a user the `music` player feature, and
+  music clients such as Symfonium, Feishin, Tempo and Amperfy can browse and stream the library from the Tuliprox
+  base URL under `/rest`: ID3 and folder browsing, search, lists, cover art, lyrics (embedded text and `.lrc`
+  sidecars), Range streaming, and ffmpeg transcoding for clients that ask for another format or bit rate.
+  Playlists, stars, ratings, play counts, play queues and bookmarks are kept per user, and scrobbles can be
+  forwarded to ListenBrainz or Last.fm. Sign-in uses the usual Subsonic token auth; an optional per-user music
+  password (`subsonic_password`) can be set so the music API accepts only it and it never grants IPTV access, and
+  plain-text `p=` auth stays off unless `legacy_plaintext_auth` is enabled. Music stays out of the M3U and Xtream
+  outputs for now. See [Music API](docs/src/configuration/music-api.md).
+  Downgrade note: stored user records gain a field for the music password, and older versions cannot read them
+  after this update.
+
 - **Manual account exclusions are kept.** An excluded account now stores why it is excluded:
   `account_disabled_reason: manual` on the root account, on an alias, or in the optional batch CSV
   column of the same name. Panel renewals and credential updates clear only automatic exclusions

@@ -1,0 +1,368 @@
+//! Lyrics endpoints and the `.lrc` parser.
+//!
+//! `getLyrics` answers plain text from embedded lyrics or the `.lrc`
+//! sidecar. `getLyricsBySongId` answers structured lines: synced
+//! lines with millisecond starts from the sidecar, unsynced lines
+//! from the embedded text. Sidecar reads cap at 1 MiB.
+
+use super::{
+    media::checked_track_path,
+    response::{SubsonicError, SubsonicResult},
+    SubsonicRequest,
+};
+use crate::api::model::AppState;
+use serde::Serialize;
+use serde_json::Value;
+use shared::utils::deunicode_string;
+use std::{path::Path, sync::Arc};
+use tokio::io::AsyncReadExt;
+use tuliprox_library::library::music_index::{MusicIndex, MusicTrack};
+
+const LYRICS_READ_CAP: u64 = 1024 * 1024;
+const UNKNOWN_LANG: &str = "xxx";
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct LrcLine {
+    pub start_ms: i64,
+    pub value: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ParsedLrc {
+    pub offset_ms: i64,
+    pub artist: Option<String>,
+    pub title: Option<String>,
+    pub lines: Vec<LrcLine>,
+}
+
+/// Parses `.lrc` text. Timestamp tags give one line each, metadata
+/// tags keep artist, title and offset, other tags and malformed
+/// lines are dropped. Lines come back sorted by start time.
+pub fn parse_lrc(text: &str) -> ParsedLrc {
+    let mut parsed = ParsedLrc::default();
+    for raw_line in text.lines() {
+        parse_lrc_line(raw_line, &mut parsed);
+    }
+    parsed.lines.sort_by_key(|line| line.start_ms);
+    parsed
+}
+
+fn parse_lrc_line(raw_line: &str, parsed: &mut ParsedLrc) {
+    let mut rest = raw_line.trim_start();
+    let mut starts: Vec<i64> = Vec::new();
+    while let Some(after_open) = rest.strip_prefix('[') {
+        let Some(close) = after_open.find(']') else { break };
+        let tag = &after_open[..close];
+        if let Some(start) = parse_timestamp(tag) {
+            starts.push(start);
+        } else {
+            apply_metadata_tag(tag, parsed);
+        }
+        rest = after_open[close + 1..].trim_start();
+    }
+    if starts.is_empty() {
+        return;
+    }
+    let value = rest.trim().to_string();
+    for start_ms in starts {
+        parsed.lines.push(LrcLine { start_ms, value: value.clone() });
+    }
+}
+
+fn apply_metadata_tag(tag: &str, parsed: &mut ParsedLrc) {
+    let Some((key, value)) = tag.split_once(':') else { return };
+    let value = value.trim();
+    match key.trim().to_ascii_lowercase().as_str() {
+        "ar" if !value.is_empty() => parsed.artist = Some(value.to_string()),
+        "ti" if !value.is_empty() => parsed.title = Some(value.to_string()),
+        "offset" => {
+            if let Ok(offset) = value.parse::<i64>() {
+                parsed.offset_ms = offset;
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Parses one `[mm:ss.xx]` tag body into milliseconds.
+fn parse_timestamp(tag: &str) -> Option<i64> {
+    let (minutes, seconds) = tag.trim().split_once(':')?;
+    let minutes: i64 = minutes.trim().parse().ok()?;
+    let (secs, frac) = match seconds.trim().split_once('.') {
+        Some((secs, frac)) => (secs, frac),
+        None => (seconds.trim(), ""),
+    };
+    let secs: i64 = secs.trim().parse().ok()?;
+    if minutes < 0 || secs < 0 {
+        return None;
+    }
+    let millis = parse_fraction_millis(frac.trim())?;
+    minutes
+        .checked_mul(60)
+        .and_then(|total| total.checked_add(secs))
+        .and_then(|total| total.checked_mul(1000))
+        .and_then(|total| total.checked_add(millis))
+}
+
+fn parse_fraction_millis(frac: &str) -> Option<i64> {
+    if frac.is_empty() {
+        return Some(0);
+    }
+    if !frac.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let scaled = match frac.len() {
+        1 => format!("{frac}00"),
+        2 => format!("{frac}0"),
+        _ => frac[..3].to_string(),
+    };
+    scaled.parse().ok()
+}
+
+/// Case- and accent-insensitive comparison key of one text.
+fn normalize(text: &str) -> String {
+    deunicode_string(text).to_lowercase().split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn primary_artist(index: &MusicIndex, track: &MusicTrack) -> Option<String> {
+    track.artist_ids.first().and_then(|id| index.artists().get(*id)).map(|artist| artist.name.to_string())
+}
+
+fn artist_matches(index: &MusicIndex, track: &MusicTrack, wanted_normalized: &str) -> bool {
+    track
+        .artist_ids
+        .iter()
+        .filter_map(|id| index.artists().get(*id))
+        .any(|artist| normalize(&artist.name) == wanted_normalized)
+}
+
+/// Reads at most the cap from one file as lossy UTF-8.
+async fn read_capped(path: &Path) -> Option<String> {
+    let file = tokio::fs::File::open(path).await.ok()?;
+    let mut bytes = Vec::new();
+    file.take(LYRICS_READ_CAP).read_to_end(&mut bytes).await.ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Sidecar lyrics of one track. The path comes from the index, so
+/// it passes the same scan root check as a stream file before any
+/// read; a sidecar outside the roots reads as no lyrics.
+async fn sidecar_lrc(state: &Arc<AppState>, track: &MusicTrack) -> Option<ParsedLrc> {
+    let path = track.lyrics_path.as_ref()?;
+    let checked_path = checked_track_path(state, path.as_ref()).await?;
+    let text = read_capped(&checked_path).await?;
+    let parsed = parse_lrc(&text);
+    (!parsed.lines.is_empty()).then_some(parsed)
+}
+
+/// Plain lyrics text of one track: embedded text first, else the
+/// sidecar lines without timestamps, repeats collapsed.
+async fn plain_lyrics(state: &Arc<AppState>, track: &MusicTrack) -> Option<String> {
+    if let Some(embedded) = track.lyrics.as_ref() {
+        let text = embedded.trim_end_matches(['\r', '\n']);
+        if !text.trim().is_empty() {
+            return Some(text.to_string());
+        }
+    }
+    let parsed = sidecar_lrc(state, track).await?;
+    let mut values: Vec<&str> = Vec::new();
+    for line in &parsed.lines {
+        if values.last() != Some(&line.value.as_str()) {
+            values.push(&line.value);
+        }
+    }
+    (!values.is_empty()).then(|| values.join("\n"))
+}
+
+#[derive(Serialize)]
+struct LyricsPayload {
+    lyrics: LyricsBody,
+}
+
+#[derive(Serialize, Default)]
+struct LyricsBody {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    artist: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    value: Option<String>,
+}
+
+pub async fn get_lyrics(req: SubsonicRequest) -> SubsonicResult<Value> {
+    let artist = req.params.get("artist").unwrap_or_default();
+    let title = req.params.get("title").unwrap_or_default();
+    let mut body = LyricsBody::default();
+    if !artist.trim().is_empty() || !title.trim().is_empty() {
+        if let Some(track) = find_track(&req.index, artist, title) {
+            if let Some(value) = plain_lyrics(&req.state, track).await {
+                body = LyricsBody {
+                    artist: primary_artist(&req.index, track),
+                    title: Some(track.title.to_string()),
+                    value: Some(value),
+                };
+            }
+        }
+    }
+    serde_json::to_value(LyricsPayload { lyrics: body }).map_err(SubsonicError::from)
+}
+
+fn find_track<'a>(index: &'a MusicIndex, artist: &str, title: &str) -> Option<&'a MusicTrack> {
+    let wanted_title = (!title.trim().is_empty()).then(|| normalize(title));
+    let wanted_artist = (!artist.trim().is_empty()).then(|| normalize(artist));
+    index.tracks().iter().find(|track| {
+        let title_ok = wanted_title.as_ref().is_none_or(|wanted| normalize(&track.title) == *wanted);
+        let artist_ok = wanted_artist.as_ref().is_none_or(|wanted| artist_matches(index, track, wanted));
+        title_ok && artist_ok
+    })
+}
+
+#[derive(Serialize)]
+struct LyricsListPayload {
+    #[serde(rename = "lyricsList")]
+    lyrics_list: LyricsListBody,
+}
+
+#[derive(Serialize)]
+struct LyricsListBody {
+    #[serde(rename = "structuredLyrics")]
+    structured_lyrics: Vec<StructuredLyrics>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StructuredLyrics {
+    display_artist: String,
+    display_title: String,
+    lang: String,
+    offset: i64,
+    synced: bool,
+    line: Vec<LyricsLine>,
+}
+
+#[derive(Serialize)]
+struct LyricsLine {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    start: Option<i64>,
+    value: String,
+}
+
+pub async fn get_lyrics_by_song_id(req: SubsonicRequest) -> SubsonicResult<Value> {
+    let id = req.params.get("id").ok_or_else(|| SubsonicError::missing_parameter("id"))?;
+    let track = req.index.track(id).ok_or_else(SubsonicError::not_found)?.clone();
+    let mut entries: Vec<StructuredLyrics> = Vec::new();
+    if let Some(parsed) = sidecar_lrc(&req.state, &track).await {
+        entries.push(StructuredLyrics {
+            display_artist: parsed.artist.clone().or_else(|| primary_artist(&req.index, &track)).unwrap_or_default(),
+            display_title: parsed.title.clone().unwrap_or_else(|| track.title.to_string()),
+            lang: UNKNOWN_LANG.to_string(),
+            offset: parsed.offset_ms,
+            synced: true,
+            line: parsed
+                .lines
+                .iter()
+                .map(|line| LyricsLine { start: Some(line.start_ms), value: line.value.clone() })
+                .collect(),
+        });
+    }
+    if let Some(embedded) = track.lyrics.as_ref().filter(|text| !text.trim().is_empty()) {
+        entries.push(StructuredLyrics {
+            display_artist: primary_artist(&req.index, &track).unwrap_or_default(),
+            display_title: track.title.to_string(),
+            lang: UNKNOWN_LANG.to_string(),
+            offset: 0,
+            synced: false,
+            line: embedded.lines().map(|line| LyricsLine { start: None, value: line.to_string() }).collect(),
+        });
+    }
+    let payload = LyricsListPayload { lyrics_list: LyricsListBody { structured_lyrics: entries } };
+    serde_json::to_value(payload).map_err(SubsonicError::from)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_lrc, LrcLine};
+
+    fn starts(parsed: &super::ParsedLrc) -> Vec<(i64, &str)> {
+        parsed.lines.iter().map(|line| (line.start_ms, line.value.as_str())).collect()
+    }
+
+    #[test]
+    fn timestamps_offset_and_meta_tags_parse() {
+        let parsed = parse_lrc(
+            "[ar:The Artist]\n[ti:The Title]\n[offset:-250]\n[00:01.00]first\n[00:02.50]second\n[01:03]third\n",
+        );
+        assert_eq!(parsed.artist.as_deref(), Some("The Artist"));
+        assert_eq!(parsed.title.as_deref(), Some("The Title"));
+        assert_eq!(parsed.offset_ms, -250);
+        assert_eq!(starts(&parsed), vec![(1000, "first"), (2500, "second"), (63000, "third")]);
+    }
+
+    #[test]
+    fn positive_offset_and_fraction_widths() {
+        let parsed = parse_lrc("[offset:+120]\n[00:00.5]a\n[00:00.05]b\n[00:00.005]c\n[00:00.1234]d\n");
+        assert_eq!(parsed.offset_ms, 120);
+        assert_eq!(starts(&parsed), vec![(5, "c"), (50, "b"), (123, "d"), (500, "a")]);
+    }
+
+    #[test]
+    fn multiple_timestamps_share_one_text_and_sort_by_start() {
+        let parsed = parse_lrc("[00:10.00][00:05.00]chorus\n[00:07.00]verse\n");
+        assert_eq!(starts(&parsed), vec![(5000, "chorus"), (7000, "verse"), (10000, "chorus")]);
+    }
+
+    #[test]
+    fn other_tags_and_malformed_lines_are_ignored() {
+        let parsed = parse_lrc(
+            "[by:Someone]\n[al:Album]\nplain text line\n[00:xx.00]bad time\n[not closed\n[00:04.00]kept\n[]empty tag\n[zz]no time\n",
+        );
+        assert_eq!(parsed.artist, None);
+        assert_eq!(parsed.title, None);
+        assert_eq!(parsed.offset_ms, 0);
+        assert_eq!(starts(&parsed), vec![(4000, "kept")]);
+    }
+
+    #[test]
+    fn huge_timestamp_minutes_are_dropped_without_overflow() {
+        let parsed = parse_lrc("[9223372036854775807:00]huge\n[00:01.00]kept\n");
+        assert_eq!(starts(&parsed), vec![(1000, "kept")]);
+    }
+
+    #[test]
+    fn find_track_matches_the_wanted_artist_once_before_the_loop() {
+        use tuliprox_library::library::{
+            music_index::{MusicIndex, MusicScanDir},
+            MediaMetadata, MetadataCacheEntry, MusicMetadata,
+        };
+        let entry = |path: &str, artist: &str| {
+            MetadataCacheEntry::new(
+                path.to_string(),
+                1,
+                1,
+                MediaMetadata::Music(MusicMetadata {
+                    title: "Same Song".to_string(),
+                    artist: artist.to_string(),
+                    album: "Album".to_string(),
+                    album_artist: Some(artist.to_string()),
+                    ..MusicMetadata::default()
+                }),
+            )
+        };
+        let entries = vec![entry("/lib/a/01.mp3", "First Artist"), entry("/lib/b/01.mp3", "Second Artist")];
+        let index = MusicIndex::build(
+            &entries,
+            &[MusicScanDir { path: "/lib".to_string(), content_type: shared::model::LibraryContentType::Music }],
+            "The",
+        );
+        let found = super::find_track(&index, "Second Artist", "Same Song").expect("track found");
+        assert_eq!(found.path.as_ref(), "/lib/b/01.mp3");
+        assert!(super::find_track(&index, "Missing Artist", "Same Song").is_none());
+    }
+
+    #[test]
+    fn empty_text_parses_to_nothing() {
+        let parsed = parse_lrc("");
+        assert_eq!(parsed.lines, Vec::<LrcLine>::new());
+        assert_eq!(parsed.offset_ms, 0);
+    }
+}

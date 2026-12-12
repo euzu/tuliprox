@@ -1,18 +1,36 @@
 use crate::library::{
-    metadata::{EpisodeMetadata, MediaMetadata, MetadataCacheEntry, SeriesMetadata, TechnicalMetadata},
+    metadata::{
+        EpisodeMetadata, MediaMetadata, MetadataCacheEntry, MetadataSource, MusicMetadata, SeriesMetadata,
+        TechnicalMetadata,
+    },
     metadata_resolver::MetadataResolver,
     metadata_storage::MetadataStorage,
-    scanner::LibraryScanner,
+    music::{
+        album_directory, find_cover_image_name, find_lyrics_file_name, parse_music_probe, DerivedMusicNames,
+        ParsedMusicProbe,
+    },
+    scanner::{LibraryScanner, ScannedMediaFile},
     thumbnail::{self, ThumbnailExtractor},
     MediaGroup, MediaGrouper,
 };
 use log::{debug, error, info, warn};
 use path_clean::PathClean;
 use shared::model::{LibraryMetadataFormat, LibraryScanResult, LibraryStatus};
-use std::{collections::HashMap, fmt, future::Future, io, path::PathBuf, pin::Pin, sync::Arc};
+use std::{
+    collections::HashMap,
+    fmt,
+    future::Future,
+    io,
+    path::{Path, PathBuf},
+    pin::Pin,
+    sync::Arc,
+};
 use tuliprox_core::{
     model::{LibraryConfig, MetadataUpdateConfig},
-    utils::ffmpeg::{FfmpegExecutor, ProbeUrlOutcome},
+    utils::{
+        ffmpeg::{FfmpegExecutor, ProbeUrlOutcome},
+        network::request::content_type_from_ext,
+    },
 };
 
 type FfprobeAvailabilityFuture = Pin<Box<dyn Future<Output = bool> + Send>>;
@@ -48,6 +66,17 @@ enum ProcessAction {
     Added,
     Updated,
     Unchanged,
+}
+
+/// Per-scan music state. Embedded covers extract once per album folder.
+/// Folder cover lookups read each directory once per scan.
+struct MusicScanState {
+    can_probe: bool,
+    cover_hashes: HashMap<PathBuf, Option<String>>,
+    cover_attempts: HashMap<PathBuf, u32>,
+    folder_covers: HashMap<PathBuf, Option<PathBuf>>,
+    folder_listings: HashMap<PathBuf, Vec<String>>,
+    ffmpeg_available: Option<bool>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -177,10 +206,10 @@ impl LibraryProcessor {
         };
         let existing_map: HashMap<_, _> = existing_entries.iter().map(|e| (e.file_path.clone(), e.clone())).collect();
 
-        // Scan for video files
+        // Scan for media files
         let scanned_files = self.scanner.scan_all_with_completeness(completeness).await?;
         let scanned_files_count = scanned_files.len();
-        info!("Scanned {scanned_files_count} video files");
+        info!("Scanned {scanned_files_count} media files");
         let media_groups = MediaGrouper::group(scanned_files);
         info!("Scanned {} file groups", media_groups.len());
 
@@ -207,9 +236,27 @@ impl LibraryProcessor {
             warn!("Thumbnail extraction disabled because ffmpeg is unavailable");
         }
 
+        // Music tags come from ffprobe even when the metadata-update
+        // probe gate is off, as long as the binary is present. The
+        // availability check runs once and only for scans with tracks.
+        let has_tracks = media_groups.iter().any(|group| matches!(group, MediaGroup::Track { .. }));
+        let music_can_probe =
+            ffprobe_enabled || (has_tracks && FfmpegExecutor::new().check_ffprobe_availability().await);
+        let mut music_state = MusicScanState {
+            can_probe: music_can_probe,
+            cover_hashes: HashMap::new(),
+            cover_attempts: HashMap::new(),
+            folder_covers: HashMap::new(),
+            folder_listings: HashMap::new(),
+            ffmpeg_available: None,
+        };
+
         // Process each scanned file
         for group in &media_groups {
-            match self.process_group(group, &existing_map, force_rescan, ffprobe_enabled, ffmpeg_available).await {
+            match self
+                .process_group(group, &existing_map, force_rescan, ffprobe_enabled, ffmpeg_available, &mut music_state)
+                .await
+            {
                 Ok(action) => match action {
                     ProcessAction::Added => result.files_added += 1,
                     ProcessAction::Updated => result.files_updated += 1,
@@ -226,7 +273,7 @@ impl LibraryProcessor {
         let scanned_paths: std::collections::HashSet<_> = media_groups
             .iter()
             .flat_map(|group| match group {
-                MediaGroup::Movie { file, .. } => vec![file.file_path.as_str()],
+                MediaGroup::Movie { file, .. } | MediaGroup::Track { file, .. } => vec![file.file_path.as_str()],
                 MediaGroup::Series { episodes, .. } => episodes.iter().map(|ep| ep.file.file_path.as_str()).collect(),
             })
             .collect();
@@ -260,6 +307,7 @@ impl LibraryProcessor {
         force_rescan: bool,
         can_probe: bool,
         can_extract_thumbnails: bool,
+        music_state: &mut MusicScanState,
     ) -> Result<ProcessAction, LibraryProcessError> {
         match group {
             MediaGroup::Movie { .. } => {
@@ -268,7 +316,265 @@ impl LibraryProcessor {
             MediaGroup::Series { show_key: _, episodes: _ } => {
                 self.process_series_group(group, existing_map, force_rescan, can_probe, can_extract_thumbnails).await
             }
+            MediaGroup::Track { .. } => self.process_track(group, existing_map, force_rescan, music_state).await,
         }
+    }
+
+    /// Processes one music track: embedded tags win over folder and file
+    /// name derivation. No network service takes part.
+    async fn process_track(
+        &self,
+        group: &MediaGroup,
+        existing_map: &HashMap<String, MetadataCacheEntry>,
+        force_rescan: bool,
+        music_state: &mut MusicScanState,
+    ) -> Result<ProcessAction, LibraryProcessError> {
+        let MediaGroup::Track { file, .. } = group else {
+            return Err(LibraryProcessError::Resolve(format!("Expected track to resolve but got {group}")));
+        };
+
+        let (entry, status) = if let Some(existing_entry) = existing_map.get(&file.file_path) {
+            if !force_rescan && !existing_entry.is_file_modified(file, 0, 0) {
+                return self.refresh_track_sidecars(file, existing_entry, music_state).await;
+            }
+            let existing_created = match &existing_entry.metadata {
+                MediaMetadata::Music(music) => Some(music.created),
+                _ => None,
+            };
+            let (metadata, thumbnail_hash) = self.build_music_metadata(group, music_state, existing_created).await;
+            let entry = MetadataCacheEntry {
+                uuid: existing_entry.uuid.clone(),
+                file_path: file.file_path.clone(),
+                file_size: file.size_bytes,
+                file_modified: file.modified_timestamp,
+                metadata,
+                thumbnail_hash,
+                thumbnail_mtime: None,
+            };
+            (entry, ProcessAction::Updated)
+        } else {
+            let (metadata, thumbnail_hash) = self.build_music_metadata(group, music_state, None).await;
+            let mut entry =
+                MetadataCacheEntry::new(file.file_path.clone(), file.size_bytes, file.modified_timestamp, metadata);
+            entry.thumbnail_hash = thumbnail_hash;
+            (entry, ProcessAction::Added)
+        };
+
+        self.storage.store(&entry).await?;
+        self.write_metadata_files(&entry).await?;
+        Ok(status)
+    }
+
+    /// Re-resolves folder cover and lyrics sidecar for an unchanged
+    /// track from the per-scan cached listings. No probe runs here.
+    /// A changed sidecar stores the updated entry.
+    async fn refresh_track_sidecars(
+        &self,
+        file: &ScannedMediaFile,
+        existing_entry: &MetadataCacheEntry,
+        music_state: &mut MusicScanState,
+    ) -> Result<ProcessAction, LibraryProcessError> {
+        let MediaMetadata::Music(stored) = &existing_entry.metadata else {
+            return Ok(ProcessAction::Unchanged);
+        };
+        let folder_cover = find_folder_cover(&file.path, &mut music_state.folder_covers).await;
+        let lyrics_path = find_track_lyrics_path(file, music_state).await;
+        let (cover_path, thumbnail_hash) = if let Some(found) = &folder_cover {
+            (Some(found.to_string_lossy().into_owned()), None)
+        } else {
+            let album_dir = album_directory(&file.path);
+            let folder_stored = stored.cover_path.as_deref().is_some_and(|stored_path| {
+                let parent = Path::new(stored_path).parent();
+                parent == file.path.parent() || parent == Some(album_dir.as_path())
+            });
+            if folder_stored {
+                (None, None)
+            } else {
+                (stored.cover_path.clone(), existing_entry.thumbnail_hash.clone())
+            }
+        };
+        if cover_path == stored.cover_path && lyrics_path == stored.lyrics_path {
+            return Ok(ProcessAction::Unchanged);
+        }
+        let mut updated = stored.clone();
+        updated.cover_path = cover_path;
+        updated.lyrics_path = lyrics_path;
+        updated.last_updated = chrono::Utc::now().timestamp();
+        let entry = MetadataCacheEntry {
+            uuid: existing_entry.uuid.clone(),
+            file_path: existing_entry.file_path.clone(),
+            file_size: existing_entry.file_size,
+            file_modified: existing_entry.file_modified,
+            metadata: MediaMetadata::Music(updated),
+            thumbnail_hash,
+            thumbnail_mtime: existing_entry.thumbnail_mtime,
+        };
+        self.storage.store(&entry).await?;
+        self.write_metadata_files(&entry).await?;
+        Ok(ProcessAction::Updated)
+    }
+
+    async fn build_music_metadata(
+        &self,
+        group: &MediaGroup,
+        music_state: &mut MusicScanState,
+        created: Option<i64>,
+    ) -> (MediaMetadata, Option<String>) {
+        let MediaGroup::Track { file, artist, album, title, track, disc, year } = group else {
+            return (MediaMetadata::Music(MusicMetadata::default()), None);
+        };
+
+        let probe = if music_state.can_probe { self.probe_music_file(&file.file_path).await } else { None };
+        let tags = probe.as_ref().map(|parsed| &parsed.tags);
+        let tag_title = tags.and_then(|tags| tags.title.clone());
+        let tag_artist = tags.and_then(|tags| tags.artist.clone());
+        let tag_album_artist = tags.and_then(|tags| tags.album_artist.clone());
+        let tag_album = tags.and_then(|tags| tags.album.clone());
+        let tag_artists = tags.map_or_else(Vec::new, |tags| tags.artists.clone());
+        let tag_album_artists = tags.map_or_else(Vec::new, |tags| tags.album_artists.clone());
+        let has_tags = tags.is_some_and(crate::library::music::MusicTags::has_any_tag);
+
+        let derived = DerivedMusicNames {
+            artist: artist.clone(),
+            album: album.clone(),
+            title: title.clone(),
+            track: *track,
+            disc: *disc,
+            year: *year,
+        };
+
+        // The album artist falls back to the display artist, so a track
+        // without an album artist tag still groups under its artist.
+        let display_artist = tag_artist
+            .clone()
+            .or_else(|| tag_artists.first().cloned())
+            .or_else(|| tag_album_artist.clone())
+            .unwrap_or_else(|| derived.artist.clone());
+        let album_artist =
+            tag_album_artist.clone().or_else(|| tag_artist.clone()).unwrap_or_else(|| display_artist.clone());
+        let artists = if tag_artists.is_empty() { vec![display_artist.clone()] } else { tag_artists };
+        let album_artists = if tag_album_artists.is_empty() { vec![album_artist.clone()] } else { tag_album_artists };
+
+        let cover = self.resolve_music_cover(file, probe.as_ref(), music_state).await;
+        let lyrics_path = find_track_lyrics_path(file, music_state).await;
+        let now = chrono::Utc::now().timestamp();
+
+        let metadata = MusicMetadata {
+            title: tag_title.unwrap_or(derived.title),
+            artist: display_artist,
+            album_artist: Some(album_artist),
+            album: tag_album.unwrap_or(derived.album),
+            track: tags.and_then(|tags| tags.track).or(derived.track),
+            disc: tags.and_then(|tags| tags.disc).or(derived.disc),
+            year: tags.and_then(|tags| tags.year).or(derived.year),
+            genre: tags.and_then(|tags| tags.genre.clone()),
+            duration_secs: probe.as_ref().and_then(|parsed| parsed.duration_secs),
+            bit_rate_kbps: probe.as_ref().and_then(|parsed| parsed.bit_rate_kbps),
+            sample_rate: probe.as_ref().and_then(|parsed| parsed.sample_rate),
+            bit_depth: probe.as_ref().and_then(|parsed| parsed.bit_depth),
+            channels: probe.as_ref().and_then(|parsed| parsed.channels),
+            size_bytes: file.size_bytes,
+            suffix: file.extension.clone(),
+            content_type: content_type_from_ext(&file.extension).to_string(),
+            cover_path: cover.0,
+            source: if has_tags { MetadataSource::EmbeddedTags } else { MetadataSource::FilenameParsed },
+            last_updated: now,
+            artists,
+            album_artists,
+            genres: tags.map_or_else(Vec::new, |tags| tags.genres.clone()),
+            compilation: tags.is_some_and(|tags| tags.compilation),
+            title_sort: tags.and_then(|tags| tags.title_sort.clone()),
+            artist_sort: tags.and_then(|tags| tags.artist_sort.clone()),
+            album_sort: tags.and_then(|tags| tags.album_sort.clone()),
+            album_artist_sort: tags.and_then(|tags| tags.album_artist_sort.clone()),
+            mb_track_id: tags.and_then(|tags| tags.mb_track_id.clone()),
+            mb_recording_id: tags.and_then(|tags| tags.mb_recording_id.clone()),
+            mb_album_id: tags.and_then(|tags| tags.mb_album_id.clone()),
+            mb_artist_id: tags.and_then(|tags| tags.mb_artist_id.clone()),
+            mb_album_artist_id: tags.and_then(|tags| tags.mb_album_artist_id.clone()),
+            mb_release_group_id: tags.and_then(|tags| tags.mb_release_group_id.clone()),
+            replay_gain: tags.and_then(|tags| tags.replay_gain.clone()),
+            disc_subtitle: tags.and_then(|tags| tags.disc_subtitle.clone()),
+            bpm: tags.and_then(|tags| tags.bpm),
+            isrc: tags.map_or_else(Vec::new, |tags| tags.isrc.clone()),
+            comment: tags.and_then(|tags| tags.comment.clone()),
+            lyrics: tags.and_then(|tags| tags.lyrics.clone()),
+            lyrics_path,
+            created: created.filter(|value| *value > 0).unwrap_or(now),
+        };
+        (MediaMetadata::Music(metadata), cover.1)
+    }
+
+    async fn probe_music_file(&self, file_path: &str) -> Option<ParsedMusicProbe> {
+        let ffprobe = self
+            .metadata_update_config
+            .as_ref()
+            .map_or_else(|| MetadataUpdateConfig::default().ffprobe, |config| config.ffprobe.clone());
+        let json = FfmpegExecutor::new()
+            .probe_format(
+                &tuliprox_core::utils::ffmpeg::ProbeParams {
+                    url: file_path,
+                    user_agent: None,
+                    analyze_duration: ffprobe.analyze_duration_micros,
+                    probe_size: ffprobe.probe_size_bytes.get(),
+                    timeout_secs: ffprobe.timeout.unwrap_or(60),
+                },
+                tuliprox_core::model::ResolvedProxy::Default,
+            )
+            .await?;
+        Some(parse_music_probe(&json))
+    }
+
+    async fn resolve_music_cover(
+        &self,
+        file: &ScannedMediaFile,
+        probe: Option<&ParsedMusicProbe>,
+        music_state: &mut MusicScanState,
+    ) -> (Option<String>, Option<String>) {
+        if let Some(folder_cover) = find_folder_cover(&file.path, &mut music_state.folder_covers).await {
+            return (Some(folder_cover.to_string_lossy().into_owned()), None);
+        }
+        if !probe.is_some_and(|parsed| parsed.has_cover_art) {
+            return (None, None);
+        }
+
+        let album_dir = album_directory(&file.path);
+        if let Some(hash) = music_state.cover_hashes.get(&album_dir).cloned().flatten() {
+            let cover_path = self.storage.get_thumbnail_path(&hash).to_string_lossy().into_owned();
+            return (Some(cover_path), Some(hash));
+        }
+        if music_state.cover_attempts.get(&album_dir).copied().unwrap_or(0) >= 3 {
+            return (None, None);
+        }
+        // Only successes cache. A failure leaves the next track of
+        // this folder free to retry, capped at three attempts.
+        if let Some(hash) = self.extract_album_cover(&file.file_path, &album_dir, music_state).await {
+            let cover_path = self.storage.get_thumbnail_path(&hash).to_string_lossy().into_owned();
+            music_state.cover_hashes.insert(album_dir, Some(hash.clone()));
+            (Some(cover_path), Some(hash))
+        } else {
+            let attempts = music_state.cover_attempts.entry(album_dir).or_insert(0);
+            *attempts = attempts.saturating_add(1);
+            (None, None)
+        }
+    }
+
+    async fn extract_album_cover(
+        &self,
+        file_path: &str,
+        album_dir: &Path,
+        music_state: &mut MusicScanState,
+    ) -> Option<String> {
+        if music_state.ffmpeg_available.is_none() {
+            music_state.ffmpeg_available = Some(FfmpegExecutor::new().check_ffmpeg_availability().await);
+        }
+        if music_state.ffmpeg_available != Some(true) {
+            return None;
+        }
+        let data = FfmpegExecutor::new().extract_cover_art(file_path).await.ok()?;
+        let hash = thumbnail::file_hash(&album_dir.to_string_lossy());
+        self.storage.store_thumbnail(&hash, &data).await.ok()?;
+        Some(hash)
     }
 
     // TODO: Implement enrich_metadata_with_ffprobe to add technical info (resolution, codecs) from local files
@@ -701,6 +1007,8 @@ impl LibraryProcessor {
                     status.series += 1;
                     status.episodes += series.episodes.as_ref().map_or(0, Vec::len);
                 }
+                // Music tracks count toward total_items only.
+                MediaMetadata::Music(_) => {}
             }
         }
         Ok(status)
@@ -790,6 +1098,69 @@ impl LibraryProcessor {
     }
 }
 
+/// Finds the sidecar `.lrc` lyrics file for a track, by matching the
+/// file stem in the track folder. Folder listings cache per directory,
+/// so each directory reads once per scan.
+async fn find_track_lyrics_path(file: &ScannedMediaFile, music_state: &mut MusicScanState) -> Option<String> {
+    let dir = file.path.parent()?;
+    if !music_state.folder_listings.contains_key(dir) {
+        let names = read_dir_names(dir).await;
+        music_state.folder_listings.insert(dir.to_path_buf(), names);
+    }
+    let names = music_state.folder_listings.get(dir)?;
+    let file_name = file.path.file_name()?.to_str()?;
+    let found = find_lyrics_file_name(names, file_name)?;
+    Some(dir.join(found).to_string_lossy().into_owned())
+}
+
+async fn read_dir_names(dir: &Path) -> Vec<String> {
+    let Ok(mut read_dir) = tokio::fs::read_dir(dir).await else {
+        return Vec::new();
+    };
+    let mut names = Vec::new();
+    while let Ok(Some(entry)) = read_dir.next_entry().await {
+        if let Some(name) = entry.file_name().to_str() {
+            names.push(name.to_string());
+        }
+    }
+    names
+}
+
+/// Finds a folder cover image for a track: the track folder first, then
+/// the album folder above a disc folder. Lookup results cache per
+/// directory, so each directory reads once per scan.
+async fn find_folder_cover(file_path: &Path, cache: &mut HashMap<PathBuf, Option<PathBuf>>) -> Option<PathBuf> {
+    let track_dir = file_path.parent()?;
+    if let Some(found) = find_cover_in_dir_cached(track_dir, cache).await {
+        return Some(found);
+    }
+    let album_dir = album_directory(file_path);
+    if album_dir == track_dir {
+        return None;
+    }
+    find_cover_in_dir_cached(&album_dir, cache).await
+}
+
+async fn find_cover_in_dir_cached(dir: &Path, cache: &mut HashMap<PathBuf, Option<PathBuf>>) -> Option<PathBuf> {
+    if let Some(cached) = cache.get(dir) {
+        return cached.clone();
+    }
+    let found = find_cover_in_dir(dir).await;
+    cache.insert(dir.to_path_buf(), found.clone());
+    found
+}
+
+async fn find_cover_in_dir(dir: &Path) -> Option<PathBuf> {
+    let mut read_dir = tokio::fs::read_dir(dir).await.ok()?;
+    let mut names = Vec::new();
+    while let Ok(Some(entry)) = read_dir.next_entry().await {
+        if let Some(name) = entry.file_name().to_str() {
+            names.push(name.to_string());
+        }
+    }
+    find_cover_image_name(&names).map(|name| dir.join(name))
+}
+
 fn unique_season_count(episodes: &[EpisodeMetadata]) -> u32 {
     let mut seasons: Vec<u32> = episodes.iter().map(|episode| episode.season).collect();
     seasons.sort_unstable();
@@ -800,7 +1171,7 @@ fn unique_season_count(episodes: &[EpisodeMetadata]) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use shared::model::{FfprobeConfigDto, LibraryConfigDto};
+    use shared::model::{FfprobeConfigDto, LibraryConfigDto, LibraryContentType, LibraryScanDirectoryDto};
     use tuliprox_core::model::MetadataUpdateConfig;
 
     #[tokio::test]
@@ -823,6 +1194,7 @@ mod tests {
                 ..SeriesMetadata::default()
             }),
             MediaMetadata::Series(SeriesMetadata::default()),
+            MediaMetadata::Music(MusicMetadata::default()),
         ] {
             // No media files exist; the status is derived exclusively from stored metadata.
             processor
@@ -833,7 +1205,7 @@ mod tests {
         }
         let reloaded = LibraryProcessor::new(config, None, reqwest::Client::new(), temp.path().to_str().unwrap());
         let status = reloaded.catalog_status().await.unwrap();
-        assert_eq!((status.movies, status.series, status.episodes, status.total_items), (1, 2, 3, 3));
+        assert_eq!((status.movies, status.series, status.episodes, status.total_items), (1, 2, 3, 4));
         assert_eq!(status, processor.catalog_status().await.unwrap());
     }
 
@@ -921,5 +1293,220 @@ mod tests {
         processor.metadata_update_config = Some(metadata_update);
 
         assert!(!processor.is_local_ffprobe_enabled().await);
+    }
+
+    fn music_scan_processor(storage_dir: &Path, music_root: &Path) -> LibraryProcessor {
+        let config = LibraryConfig::from(&LibraryConfigDto {
+            enabled: true,
+            scan_directories: vec![LibraryScanDirectoryDto {
+                path: music_root.to_string_lossy().into_owned(),
+                content_type: LibraryContentType::Music,
+                ..LibraryScanDirectoryDto::default()
+            }],
+            ..LibraryConfigDto::default()
+        });
+        LibraryProcessor::new(config, None, reqwest::Client::new(), storage_dir.to_str().unwrap())
+    }
+
+    async fn scanned_music(storage_dir: &Path, music_root: &Path) -> Vec<crate::library::MusicMetadata> {
+        let processor = music_scan_processor(storage_dir, music_root);
+        processor.scan(false).await.expect("music scan");
+        processor
+            .get_all_entries()
+            .await
+            .into_iter()
+            .filter_map(|entry| match entry.metadata {
+                MediaMetadata::Music(music) => Some(music),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn find_folder_cover_caches_directory_lookups() {
+        let temp = tempfile::tempdir().unwrap();
+        tokio::fs::write(temp.path().join("cover.jpg"), b"cover").await.unwrap();
+        let mut cache = HashMap::new();
+        let first = find_folder_cover(&temp.path().join("01 - One.mp3"), &mut cache).await;
+        let second = find_folder_cover(&temp.path().join("02 - Two.mp3"), &mut cache).await;
+        assert_eq!(first, second);
+        let cover_name =
+            first.as_ref().and_then(|path| path.file_name()).map(|name| name.to_string_lossy().into_owned());
+        assert_eq!(cover_name.as_deref(), Some("cover.jpg"));
+        assert_eq!(cache.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn scan_music_folder_layout_derives_names_and_finds_folder_cover() {
+        let storage = tempfile::tempdir().unwrap();
+        let music_root = tempfile::tempdir().unwrap();
+        let album_dir = music_root.path().join("Artist").join("Album (2001)");
+        tokio::fs::create_dir_all(&album_dir).await.unwrap();
+        tokio::fs::write(album_dir.join("03 - Song Name.mp3"), b"fake audio").await.unwrap();
+        tokio::fs::write(album_dir.join("cover.jpg"), b"cover bytes").await.unwrap();
+
+        let music = scanned_music(storage.path(), music_root.path()).await;
+        assert_eq!(music.len(), 1);
+        let track = &music[0];
+        assert_eq!(track.artist, "Artist");
+        assert_eq!(track.album, "Album");
+        assert_eq!(track.title, "Song Name");
+        assert_eq!(track.track, Some(3));
+        assert_eq!(track.disc, None);
+        assert_eq!(track.year, Some(2001));
+        assert_eq!(track.suffix, "mp3");
+        assert_eq!(track.content_type, "audio/mpeg");
+        assert_eq!(track.album_artist.as_deref(), Some("Artist"));
+        assert_eq!(track.artists, vec!["Artist".to_string()]);
+        assert_eq!(track.album_artists, vec!["Artist".to_string()]);
+        assert_eq!(track.size_bytes, 10);
+        assert_eq!(
+            track.cover_path.as_deref().map(|path| path.ends_with("cover.jpg")),
+            Some(true),
+            "cover_path: {:?}",
+            track.cover_path
+        );
+    }
+
+    #[tokio::test]
+    async fn scan_music_file_in_scan_root_uses_unknown_artist_and_album() {
+        let storage = tempfile::tempdir().unwrap();
+        let music_root = tempfile::tempdir().unwrap();
+        tokio::fs::write(music_root.path().join("Plain Song.mp3"), b"fake audio").await.unwrap();
+
+        let music = scanned_music(storage.path(), music_root.path()).await;
+        assert_eq!(music.len(), 1);
+        assert_eq!(music[0].artist, "Unknown Artist");
+        assert_eq!(music[0].album, "Unknown Album");
+        assert_eq!(music[0].title, "Plain Song");
+        assert_eq!(music[0].track, None);
+        assert_eq!(music[0].cover_path, None);
+    }
+
+    #[tokio::test]
+    async fn scan_music_disc_folder_uses_parent_album() {
+        let storage = tempfile::tempdir().unwrap();
+        let music_root = tempfile::tempdir().unwrap();
+        let disc_dir = music_root.path().join("Artist").join("Album").join("CD2");
+        tokio::fs::create_dir_all(&disc_dir).await.unwrap();
+        tokio::fs::write(disc_dir.join("01 - Song.flac"), b"fake audio").await.unwrap();
+        tokio::fs::write(music_root.path().join("Artist").join("Album").join("front.png"), b"cover").await.unwrap();
+
+        let music = scanned_music(storage.path(), music_root.path()).await;
+        assert_eq!(music.len(), 1);
+        assert_eq!(music[0].artist, "Artist");
+        assert_eq!(music[0].album, "Album");
+        assert_eq!(music[0].disc, Some(2));
+        assert_eq!(music[0].title, "Song");
+        assert_eq!(music[0].suffix, "flac");
+        assert_eq!(music[0].content_type, "audio/flac");
+        assert_eq!(music[0].cover_path.as_deref().map(|path| path.ends_with("front.png")), Some(true));
+    }
+
+    #[tokio::test]
+    async fn scan_music_finds_lyrics_sidecar_case_insensitively() {
+        let storage = tempfile::tempdir().unwrap();
+        let music_root = tempfile::tempdir().unwrap();
+        let album_dir = music_root.path().join("Artist").join("Album");
+        tokio::fs::create_dir_all(&album_dir).await.unwrap();
+        tokio::fs::write(album_dir.join("01 - Song.mp3"), b"fake audio").await.unwrap();
+        tokio::fs::write(album_dir.join("01 - Song.LRC"), b"[00:01.00] words").await.unwrap();
+        tokio::fs::write(album_dir.join("02 - Other.lrc"), b"[00:01.00] other").await.unwrap();
+
+        let music = scanned_music(storage.path(), music_root.path()).await;
+        assert_eq!(music.len(), 1);
+        assert_eq!(
+            music[0].lyrics_path.as_deref().map(|path| path.ends_with("01 - Song.LRC")),
+            Some(true),
+            "lyrics_path: {:?}",
+            music[0].lyrics_path
+        );
+        assert_eq!(music[0].lyrics, None);
+    }
+
+    #[tokio::test]
+    async fn scan_music_keeps_created_on_update() {
+        let storage = tempfile::tempdir().unwrap();
+        let music_root = tempfile::tempdir().unwrap();
+        let album_dir = music_root.path().join("Artist").join("Album");
+        tokio::fs::create_dir_all(&album_dir).await.unwrap();
+        let track_path = album_dir.join("01 - Song.mp3");
+        tokio::fs::write(&track_path, b"fake audio").await.unwrap();
+
+        let first = scanned_music(storage.path(), music_root.path()).await;
+        assert_eq!(first.len(), 1);
+        let created = first[0].created;
+        assert!(created > 0);
+
+        tokio::fs::write(&track_path, b"changed fake audio bytes").await.unwrap();
+        let second = scanned_music(storage.path(), music_root.path()).await;
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].created, created);
+    }
+
+    #[tokio::test]
+    async fn failed_cover_extraction_retries_up_to_three_attempts_per_folder() {
+        let temp = tempfile::tempdir().unwrap();
+        let processor = music_scan_processor(temp.path(), temp.path());
+        let album_dir = temp.path().join("Artist").join("Album");
+        tokio::fs::create_dir_all(&album_dir).await.unwrap();
+        let file = ScannedMediaFile {
+            path: album_dir.join("01 - Song.mp3"),
+            file_path: album_dir.join("01 - Song.mp3").to_string_lossy().into_owned(),
+            file_name: "01 - Song.mp3".to_string(),
+            extension: "mp3".to_string(),
+            size_bytes: 10,
+            modified_timestamp: 1,
+            content_type: shared::model::LibraryContentType::Music,
+            relative_folders: Vec::new(),
+        };
+        let probe = ParsedMusicProbe { has_cover_art: true, ..ParsedMusicProbe::default() };
+        let mut state = MusicScanState {
+            can_probe: false,
+            cover_hashes: HashMap::new(),
+            cover_attempts: HashMap::new(),
+            folder_covers: HashMap::new(),
+            folder_listings: HashMap::new(),
+            ffmpeg_available: Some(false),
+        };
+        for _ in 0..5 {
+            let cover = processor.resolve_music_cover(&file, Some(&probe), &mut state).await;
+            assert_eq!(cover, (None, None));
+            assert!(!state.cover_hashes.contains_key(&album_dir));
+        }
+        assert_eq!(state.cover_attempts.get(&album_dir), Some(&3));
+    }
+
+    #[tokio::test]
+    async fn scan_music_unchanged_track_picks_up_added_and_removed_sidecars() {
+        let storage = tempfile::tempdir().unwrap();
+        let music_root = tempfile::tempdir().unwrap();
+        let album_dir = music_root.path().join("Artist").join("Album");
+        tokio::fs::create_dir_all(&album_dir).await.unwrap();
+        tokio::fs::write(album_dir.join("01 - Song.mp3"), b"fake audio").await.unwrap();
+        let processor = music_scan_processor(storage.path(), music_root.path());
+
+        let first = processor.scan(false).await.unwrap();
+        assert_eq!((first.files_added, first.files_updated), (1, 0));
+
+        tokio::fs::write(album_dir.join("cover.jpg"), b"cover bytes").await.unwrap();
+        tokio::fs::write(album_dir.join("01 - Song.lrc"), b"[00:01.00] words").await.unwrap();
+        let second = processor.scan(false).await.unwrap();
+        assert_eq!((second.files_added, second.files_updated), (0, 1));
+        let music = scanned_music(storage.path(), music_root.path()).await;
+        assert_eq!(music.len(), 1);
+        assert_eq!(music[0].cover_path.as_deref().map(|path| path.ends_with("cover.jpg")), Some(true));
+        assert_eq!(music[0].lyrics_path.as_deref().map(|path| path.ends_with("01 - Song.lrc")), Some(true));
+
+        let stable = processor.scan(false).await.unwrap();
+        assert_eq!((stable.files_added, stable.files_updated), (0, 0));
+
+        tokio::fs::remove_file(album_dir.join("cover.jpg")).await.unwrap();
+        tokio::fs::remove_file(album_dir.join("01 - Song.lrc")).await.unwrap();
+        let third = processor.scan(false).await.unwrap();
+        assert_eq!((third.files_added, third.files_updated), (0, 1));
+        let music = scanned_music(storage.path(), music_root.path()).await;
+        assert_eq!(music[0].cover_path, None);
+        assert_eq!(music[0].lyrics_path, None);
     }
 }
