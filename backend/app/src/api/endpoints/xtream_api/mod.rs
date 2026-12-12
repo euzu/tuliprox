@@ -458,6 +458,12 @@ async fn xtream_player_api_stream_with_query(
                 stream_ext = None;
             }
             Ok(None) => {
+                // A single channel has no group selection behind it, so its positive
+                // catch-up limit is checked here before the provider request is built.
+                // Group targets keep their per-member selection below.
+                if resolved_target.group().is_none() && timeshift_outside_catchup_limit(&pli, stream_req.action_path) {
+                    return timeshift_unavailable_response(app_state, &user, is_hls_manifest_request).await;
+                }
                 if let (Some(shift), Some((duration, start))) =
                     (user.epg_request_timeshift.as_deref(), stream_req.action_path.split_once('/'))
                 {
@@ -1191,8 +1197,9 @@ fn member_supports_archive(app_state: &Arc<AppState>, member: &GroupMember) -> b
     }
 }
 
-/// Archive window, in days, of a channel whose archive has no known duration.
-/// The same default as the failover group member records.
+/// Archive window, in days, that the catch-up table advertises for a channel
+/// whose archive has no known duration. Advertisement only: playback of such
+/// a channel is not capped at this window.
 const DEFAULT_CATCHUP_ARCHIVE_DAYS: u32 = 1;
 
 /// Archive duration in days that the catch-up table advertises for a channel.
@@ -1209,7 +1216,16 @@ fn catchup_archive_days(
             .members
             .iter()
             .filter(|member| member_supports_archive(app_state, member))
-            .filter_map(|member| member.archive.as_ref().map(|archive| archive.duration_days))
+            .filter_map(|member| member.archive.as_ref())
+            .map(
+                |archive| {
+                    if archive.duration_days == 0 {
+                        DEFAULT_CATCHUP_ARCHIVE_DAYS
+                    } else {
+                        archive.duration_days
+                    }
+                },
+            )
             .max()
     } else if single_item_supports_archive(app_state, pli) {
         Some(archive_info(pli.additional_properties.as_ref(), "").1.unwrap_or(DEFAULT_CATCHUP_ARCHIVE_DAYS))
@@ -1241,6 +1257,24 @@ fn timeshift_target_switched_off(classified: &ResolvedStreamTarget, pli: &Xtream
         }),
         None => true,
     }
+}
+
+/// Whether a single-channel timeshift start is older than the item's positive
+/// catch-up limit. Without a limit the provider stays authoritative, as before.
+fn timeshift_outside_catchup_limit(item: &XtreamPlaylistItem, action_path: &str) -> bool {
+    let Some(StreamProperties::Live(live)) = &item.additional_properties else {
+        return false;
+    };
+    let Some(limit) = live.catchup_limit.filter(|limit| *limit > 0) else {
+        return false;
+    };
+    let Some(start_ts) =
+        action_path.split_once('/').and_then(|(_, start)| crate::iptv::m3u::parse_xtream_bridge_start(start).ok())
+    else {
+        return false;
+    };
+    let earliest = chrono::Utc::now().timestamp().saturating_sub(i64::from(limit).saturating_mul(86_400));
+    start_ts < earliest
 }
 
 async fn timeshift_unavailable_response(

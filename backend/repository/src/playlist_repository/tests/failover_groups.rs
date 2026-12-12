@@ -306,6 +306,11 @@ async fn member_with_catchup_but_no_duration_is_archive_capable() {
             .unwrap();
     let member = &record.members[0];
     assert!(member.archive.is_some(), "member with catchup must be archive-capable even without duration");
+    assert_eq!(
+        member.archive.map(|archive| archive.duration_days),
+        Some(0),
+        "an unstated duration stays distinguishable from an explicit window"
+    );
 }
 
 #[tokio::test]

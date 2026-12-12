@@ -920,8 +920,9 @@ pub async fn csv_patch_batch_update_account_states(
             if update.disable {
                 // Resolve env placeholders for the decision only; the raw field stays untouched
                 // unless the disable itself has to write it.
-                let resolved_enabled =
-                    enabled_index.and_then(|index| values.get(index)).map(|value| resolve_env_var(value.trim()));
+                let resolved_enabled = enabled_index
+                    .and_then(|index| values.get(index))
+                    .map(|value| resolve_env_var(value.trim()).trim().to_owned());
                 let was_enabled = resolved_enabled.as_deref().is_some_and(str_to_bool);
                 if let Some(index) = enabled_index.filter(|_| resolved_enabled.as_deref() != Some("0")) {
                     values[index] = "0".to_string();
@@ -1447,6 +1448,40 @@ acct-env;user;pass;http://p.example:8080;${env:TULIPROX_TEST_CSV_ENABLED_9Z};202
             patched.contains("${env:TULIPROX_TEST_CSV_ENABLED_9Z}") || patched.contains(";0;"),
             "patched: {patched}"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn batch_auto_disable_keeps_manual_reason_for_padded_env_disabled_row(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        std::env::set_var("TULIPROX_TEST_CSV_ENABLED_PADDED_9Z", " 0 ");
+        let dir = tempfile::tempdir()?;
+        let csv_path = dir.path().join("aliases.csv");
+        let backup_dir = dir.path().join("backups");
+        let raw = "#name;username;password;url;enabled;exp_date;account_disabled_reason\n\
+acct-env;user;pass;http://p.example:8080;${env:TULIPROX_TEST_CSV_ENABLED_PADDED_9Z};2020-01-01 00:00:00;manual\n";
+        tokio::fs::write(&csv_path, raw).await?;
+        let update = BatchAccountStateUpdate {
+            identity: ProviderAccountIdentity::new("provider/acct-env", None, None),
+            account_name: "acct-env".into(),
+            username: None,
+            password: None,
+            url: None,
+            exp_date: Some(2_000_000_000),
+            disable: true,
+        };
+        let result = csv_patch_batch_update_account_states(
+            InputType::XtreamBatch,
+            &csv_path,
+            std::slice::from_ref(&update),
+            backup_dir.to_string_lossy().as_ref(),
+        )
+        .await?;
+        assert!(result.changed);
+        let (_, aliases) = csv_read_inputs_from_path(InputType::XtreamBatch, &csv_path).await?;
+        assert_eq!(aliases.len(), 1);
+        assert!(!aliases[0].enabled);
+        assert_eq!(aliases[0].account_disabled_reason, Some(shared::model::AccountDisableReason::Manual));
         Ok(())
     }
 

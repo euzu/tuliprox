@@ -310,12 +310,25 @@ impl XtreamPlaylistIterator {
                 scope.metadata_ids.insert(key);
             }
             if let Some((key, days)) = replay.and_then(|r| r.window_for_playlist_id(id)) {
-                let days = match &item.additional_properties {
-                    Some(StreamProperties::Live(live)) => live.effective_replay_days(days.get()),
-                    _ => days.get(),
-                };
-                if let Some(days) = std::num::NonZeroU16::new(days) {
-                    scope.replay_windows.insert(Arc::from(key), days);
+                // A switched-off channel exposes no replay, but its broadcast and
+                // editorial guide metadata above stays. Streams sharing one guide
+                // ID keep the longest window; each stream still checks its own
+                // limit when it is played.
+                let switched_off = matches!(
+                    &item.additional_properties,
+                    Some(StreamProperties::Live(live)) if live.is_catchup_switched_off()
+                );
+                if !switched_off {
+                    let days = match &item.additional_properties {
+                        Some(StreamProperties::Live(live)) => live.effective_replay_days(days.get()),
+                        _ => days.get(),
+                    };
+                    if let Some(days) = std::num::NonZeroU16::new(days) {
+                        let entry = scope.replay_windows.entry(Arc::from(key)).or_insert(days);
+                        if days > *entry {
+                            *entry = days;
+                        }
+                    }
                 }
             }
         };
@@ -860,6 +873,63 @@ mod tests {
                 assert_eq!(scope.metadata_ids, ["Cinema".intern()].into());
                 assert_eq!(scope.replay_windows, [("Cinema".intern(), days)].into());
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn guide_scope_suppresses_replay_for_switched_off_channel_but_keeps_metadata() {
+        use shared::model::{LiveStreamProperties, StreamProperties};
+
+        let mut target = target_with_output("movies", TargetOutput::Xtream(XtreamTargetOutput::default()));
+        let options = &mut target.options.get_or_insert_with(Default::default).epg_output;
+        options.catalog_movie_metadata = ["Cinema"].into();
+        let days = 7u16.try_into().unwrap();
+        options.vod_catchup.insert("Cinema".into(), days);
+        let metadata = target.movie_guide_channels().unwrap();
+        let replay = target.vod_catchup_channels().unwrap();
+
+        let mut item = xtream_playlist_item(1);
+        item.epg_channel_id = Some("Cinema".intern());
+        item.additional_properties = Some(StreamProperties::Live(Box::new(LiveStreamProperties {
+            catchup_disabled: true,
+            ..LiveStreamProperties::default()
+        })));
+        let live = XtreamPlaylistIterator { inner: XtreamPlaylistIteratorInner::Memory(vec![item].into_iter()) };
+        let (_, scope) = live.into_guide_scope(Some(&metadata), Some(&replay)).await;
+        assert_eq!(scope.metadata_ids, ["Cinema".intern()].into());
+        assert_eq!(scope.replay_windows, std::collections::BTreeMap::new());
+    }
+
+    #[tokio::test]
+    async fn guide_scope_keeps_the_longest_replay_window_for_a_shared_epg_id() {
+        use shared::model::{LiveStreamProperties, StreamProperties};
+
+        let mut target = target_with_output("movies", TargetOutput::Xtream(XtreamTargetOutput::default()));
+        let options = &mut target.options.get_or_insert_with(Default::default).epg_output;
+        options.catalog_movie_metadata = ["Cinema"].into();
+        let days = 7u16.try_into().unwrap();
+        options.vod_catchup.insert("Cinema".into(), days);
+        let metadata = target.movie_guide_channels().unwrap();
+        let replay = target.vod_catchup_channels().unwrap();
+
+        let make = |vid, limit| {
+            let mut item = xtream_playlist_item(vid);
+            item.epg_channel_id = Some("Cinema".intern());
+            item.additional_properties = Some(StreamProperties::Live(Box::new(LiveStreamProperties {
+                catchup_limit: limit,
+                ..LiveStreamProperties::default()
+            })));
+            item
+        };
+        for limited_first in [false, true] {
+            let items = if limited_first {
+                vec![make(1, Some(1)), make(2, None)]
+            } else {
+                vec![make(1, None), make(2, Some(1))]
+            };
+            let live = XtreamPlaylistIterator { inner: XtreamPlaylistIteratorInner::Memory(items.into_iter()) };
+            let (_, scope) = live.into_guide_scope(Some(&metadata), Some(&replay)).await;
+            assert_eq!(scope.replay_windows, [("Cinema".intern(), days)].into(), "limited_first={limited_first}");
         }
     }
 

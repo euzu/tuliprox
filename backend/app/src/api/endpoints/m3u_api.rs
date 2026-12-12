@@ -803,6 +803,27 @@ fn m3u_item_catchup_switched_off(item: &shared::model::M3uPlaylistItem) -> bool 
     matches!(&item.additional_properties, Some(StreamProperties::Live(live)) if live.is_catchup_switched_off())
 }
 
+/// Whether a catch-up start is older than the item's positive catch-up limit.
+/// Without a limit the provider window stays authoritative, as before.
+fn m3u_catchup_outside_limit(item: &shared::model::M3uPlaylistItem, start_ts: i64) -> bool {
+    let Some(StreamProperties::Live(live)) = &item.additional_properties else {
+        return false;
+    };
+    let Some(limit) = live.catchup_limit.filter(|limit| *limit > 0) else {
+        return false;
+    };
+    let earliest = chrono::Utc::now().timestamp().saturating_sub(i64::from(limit).saturating_mul(86_400));
+    start_ts < earliest
+}
+
+/// Whether a catch-up request is unavailable for this item: switched off, or
+/// starting before its positive catch-up limit.
+fn m3u_catchup_unavailable(item: &shared::model::M3uPlaylistItem, raw_query: Option<&str>) -> bool {
+    m3u_item_catchup_switched_off(item)
+        || crate::iptv::m3u::extract_m3u_catchup_start_ts(raw_query)
+            .is_some_and(|start_ts| m3u_catchup_outside_limit(item, start_ts))
+}
+
 /// Accept Flussonic archive routes when catchup-type is Flussonic, or when a row only has timeshift.
 fn playlist_item_allows_flussonic_archive(item: &shared::model::M3uPlaylistItem) -> bool {
     if m3u_item_catchup_switched_off(item) {
@@ -932,6 +953,13 @@ fn resolve_loaded_m3u_catchup(
     input: &crate::model::ConfigInput,
     raw_query: Option<&str>,
 ) -> Result<(shared::model::M3uPlaylistItem, String), TuliproxError> {
+    if let Some(start_ts) = crate::iptv::m3u::extract_m3u_catchup_start_ts(raw_query) {
+        if m3u_catchup_outside_limit(pli, start_ts) {
+            return Err(TuliproxError::RepositoryM3u(
+                "M3U catchup start is outside the channel catchup limit".to_string(),
+            ));
+        }
+    }
     let Some(mut catchup) =
         resolve_m3u_catchup_properties(pli.item_type, &pli.time_shift, pli.additional_properties.as_ref())
     else {
@@ -1115,7 +1143,7 @@ async fn m3u_api_stream(
             Ok((item, discriminator)) => (item, Some(discriminator), input),
             Err(err) => {
                 debug!("Failed to resolve M3U catchup request: {}", sanitize_sensitive_info(&err.to_string()));
-                return if m3u_item_catchup_switched_off(&catchup_pli) {
+                return if m3u_catchup_unavailable(&catchup_pli, raw_query) {
                     axum::http::StatusCode::NOT_FOUND.into_response()
                 } else {
                     axum::http::StatusCode::BAD_REQUEST.into_response()
@@ -1204,6 +1232,7 @@ async fn m3u_api_stream_nested(
         format!("Can't find input {} for target {}, stream_id {}", pli.input_name, target.name, pli.virtual_id)
     );
     let catchup_switched_off = m3u_item_catchup_switched_off(&pli);
+    let catchup_outside_limit = archive_start_ts.is_some_and(|start_ts| m3u_catchup_outside_limit(&pli, start_ts));
     let is_archive_request = archive.is_some();
     let resolved = if let Some(archive) = archive {
         if catchup_switched_off {
@@ -1243,7 +1272,7 @@ async fn m3u_api_stream_nested(
         Ok(result) => result,
         Err(err) => {
             debug!("Failed to resolve nested M3U stream: {}", sanitize_sensitive_info(&err.to_string()));
-            return if (is_archive_request || is_catchup) && catchup_switched_off {
+            return if (is_archive_request || is_catchup) && (catchup_switched_off || catchup_outside_limit) {
                 axum::http::StatusCode::NOT_FOUND.into_response()
             } else {
                 axum::http::StatusCode::BAD_REQUEST.into_response()
@@ -1349,7 +1378,7 @@ async fn m3u_api_catchup(
                         sanitize_sensitive_info(&err.to_string())
                     );
                     if is_last {
-                        return if m3u_item_catchup_switched_off(&cand_pli) {
+                        return if m3u_catchup_unavailable(&cand_pli, raw_query.as_deref()) {
                             axum::http::StatusCode::NOT_FOUND.into_response()
                         } else {
                             axum::http::StatusCode::BAD_REQUEST.into_response()
@@ -2171,6 +2200,40 @@ mod tests {
         assert_eq!(super::generated_archive_provider_template(&input, live_url, catchup).as_deref(), Some(expected));
         input.playback_provider = Some("other".into());
         assert_eq!(super::generated_archive_provider_template(&input, live_url, catchup), None);
+        Ok(())
+    }
+
+    #[test]
+    fn m3u_catchup_resolution_refuses_start_outside_the_positive_limit() -> Result<(), TuliproxError> {
+        let (input, _, _) = setup_flussonic_archive_fixture();
+        let now = chrono::Utc::now().timestamp();
+        let limited = || -> Result<shared::model::M3uPlaylistItem, TuliproxError> {
+            let mut item = bounded_flussonic_item(
+                "provider://cdn/Channel_A/mono.m3u8?sig=%2B%2F%3D",
+                Some("https://b.example.com/media/Channel_A/archive-{utc}-{duration}.m3u8?sig=%2B%2F%3D"),
+                Some(1800),
+            )?;
+            if let Some(StreamProperties::Live(live)) = item.additional_properties.as_mut() {
+                assert!(live.set_catchup_days(1));
+            }
+            Ok(item)
+        };
+        let outside = limited()?;
+        assert!(
+            resolve_loaded_m3u_catchup(&outside, &input, Some(&format!("v0={}&v1=7200", now - 2 * 86_400))).is_err(),
+            "two days old is outside the one-day limit"
+        );
+        let inside = limited()?;
+        assert!(resolve_loaded_m3u_catchup(&inside, &input, Some(&format!("v0={}&v1=7200", now - 3600))).is_ok());
+        let unlimited = bounded_flussonic_item(
+            "provider://cdn/Channel_A/mono.m3u8?sig=%2B%2F%3D",
+            Some("https://b.example.com/media/Channel_A/archive-{utc}-{duration}.m3u8?sig=%2B%2F%3D"),
+            Some(1800),
+        )?;
+        assert!(
+            resolve_loaded_m3u_catchup(&unlimited, &input, Some(&format!("v0={}&v1=7200", now - 2 * 86_400))).is_ok(),
+            "without a limit the provider stays authoritative"
+        );
         Ok(())
     }
 

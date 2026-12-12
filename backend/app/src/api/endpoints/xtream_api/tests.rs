@@ -3,8 +3,9 @@ mod vod_catchup;
 use super::{
     empty_stream_info_response, get_xtream_player_api_stream_url, is_hls_playback_request, override_live_hls_extension,
     recording_input_matches, resolve_m3u_xtream_timeshift, resolve_xtream_playback_extension,
-    should_check_category_streams, xtream_get_catchup_response, xtream_get_short_epg, xtream_player_api_stream,
-    xtream_player_api_stream_with_token, ApiStreamContext, ApiStreamRequest, XtreamApiTimeShiftRequest,
+    should_check_category_streams, timeshift_outside_catchup_limit, xtream_get_catchup_response, xtream_get_short_epg,
+    xtream_player_api_stream, xtream_player_api_stream_with_token, ApiStreamContext, ApiStreamRequest,
+    XtreamApiTimeShiftRequest,
 };
 use crate::{
     api::model::{create_test_app_state, AppState, PlaylistStorage, PlaylistXtreamStorage, UserApiRequest},
@@ -188,6 +189,33 @@ fn short_epg_target() -> ConfigTarget {
         watch: None,
         use_memory_cache: true,
     }
+}
+
+#[test]
+fn single_channel_timeshift_outside_the_positive_catchup_limit_is_refused() {
+    use shared::model::LiveStreamProperties;
+
+    let now = chrono::Utc::now().timestamp();
+    let mut limited = short_epg_live_item();
+    limited.additional_properties = Some(StreamProperties::Live(Box::new(LiveStreamProperties {
+        tv_archive: Some(1),
+        tv_archive_duration: Some(7),
+        ..LiveStreamProperties::default()
+    })));
+    if let Some(StreamProperties::Live(live)) = limited.additional_properties.as_mut() {
+        assert!(live.set_catchup_days(1));
+    }
+    assert!(timeshift_outside_catchup_limit(&limited, &format!("60/{}", now - 2 * 86_400)));
+    assert!(!timeshift_outside_catchup_limit(&limited, &format!("60/{}", now - 3600)));
+
+    let mut unlimited = short_epg_live_item();
+    unlimited.additional_properties = Some(StreamProperties::Live(Box::new(LiveStreamProperties {
+        tv_archive: Some(1),
+        tv_archive_duration: Some(7),
+        ..LiveStreamProperties::default()
+    })));
+    assert!(!timeshift_outside_catchup_limit(&unlimited, &format!("60/{}", now - 2 * 86_400)));
+    assert!(!timeshift_outside_catchup_limit(&limited, "60/not-a-start"));
 }
 
 fn short_epg_live_item() -> XtreamPlaylistItem {

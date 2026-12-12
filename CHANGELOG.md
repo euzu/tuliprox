@@ -19,7 +19,8 @@
   and replay selection, and native Flussonic archive requests inside the limit keep working while older ones are
   refused. A timeshift request outside every failover group member's window answers `404` instead of falling back
   to a switched-off representative, and a switched-off `.m3u8` request keeps its `404` when a fallback manifest
-  is served.
+  is served. Failover group members whose provider states catch-up without a duration are no longer capped at
+  one day for timeshift selection; the provider decides.
 
 - A target refresh no longer drops newly visible channels from a filtered Xtream XMLTV guide or applies
   catalogue replay flags from an older listing to the new Live rows. The filtered M3U XMLTV guide now also

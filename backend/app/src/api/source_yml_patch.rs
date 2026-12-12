@@ -1712,17 +1712,34 @@ fn build_field_removal_edit(text: &str, value_range: &Range<usize>, key: &str) -
         let mut start = key_start;
         let mut end = value_range.end;
         let rest = &text[end..];
-        let rest_trimmed = rest.trim_start();
-        let skipped = rest.len() - rest_trimmed.len();
-        if let Some(after_comma) = rest_trimmed.strip_prefix(',') {
+        // Locate a following separator across whitespace and comments. A comment
+        // between the value and the comma stays in the replacement, with its line
+        // break, so the next entry is not commented out.
+        let mut skipped = 0;
+        loop {
+            let tail = &rest[skipped..];
+            let trimmed = tail.trim_start();
+            skipped += tail.len() - trimmed.len();
+            if trimmed.starts_with('#') {
+                skipped += trimmed.find('\n').map_or(trimmed.len(), |line_end| line_end + 1);
+                continue;
+            }
+            break;
+        }
+        let mut replacement = String::new();
+        if rest[skipped..].starts_with(',') {
+            let after_comma = &rest[skipped + 1..];
             end += skipped + 1 + (after_comma.len() - after_comma.trim_start().len());
+            if rest[..skipped].contains('#') {
+                replacement.push_str(&rest[..skipped]);
+            }
         } else {
             let before = text[..start].trim_end();
             if let Some(comma) = before.strip_suffix(',') {
                 start = comma.len();
             }
         }
-        return Ok(TextEdit { range: start..end, replacement: String::new() });
+        return Ok(TextEdit { range: start..end, replacement });
     }
     let line_start = text[..value_range.start].rfind('\n').map_or(0, |pos| pos + 1);
     // A first key on a sequence item line shares the line with the `-` marker; keep the marker,
@@ -2667,6 +2684,61 @@ mod tests {
         let mut edits = Vec::new();
         plan_scalar_field_edits(fixture, &doc, &Arc::from("provider"), &before, &expected, &mut edits).expect("plan");
         let patched_text = edits_to_text(fixture, edits);
+        let reparsed: SourcesConfigDto = serde_saphyr::from_str(&patched_text).expect("reparse patched input");
+        assert_eq!(reparsed.inputs[0], expected, "patched: {patched_text}");
+    }
+
+    #[test]
+    fn clearing_a_reason_removes_the_flow_field_with_comment_before_separator() {
+        let fixture = "inputs:\n  - { account_disabled_reason: auto # keep\n, name: provider, url: http://main.example, account_disabled: true }\nsources: []\n";
+        let doc: crate::config_loader::source_patch::SourcePatchDocument =
+            serde_saphyr::from_str(fixture).expect("parse");
+
+        let before = ConfigInputDto {
+            name: "provider".into(),
+            url: "http://main.example".to_string(),
+            account_disabled: true,
+            account_disabled_reason: Some(AccountDisableReason::Auto),
+            ..Default::default()
+        };
+        let mut expected = before.clone();
+        expected.account_disabled = false;
+        expected.account_disabled_reason = None;
+
+        let mut edits = Vec::new();
+        plan_scalar_field_edits(fixture, &doc, &Arc::from("provider"), &before, &expected, &mut edits).expect("plan");
+        let patched_text = edits_to_text(fixture, edits);
+        assert!(patched_text.contains("# keep"), "comment preserved: {patched_text}");
+        assert!(!patched_text.contains("account_disabled_reason"), "reason entry removed: {patched_text}");
+        let reparsed: SourcesConfigDto = serde_saphyr::from_str(&patched_text).expect("reparse patched input");
+        assert_eq!(reparsed.inputs[0], expected, "patched: {patched_text}");
+    }
+
+    #[test]
+    fn clearing_a_reason_with_insertions_at_the_preceding_separator_applies() {
+        let fixture = "inputs:\n  - { name: provider, url: http://main.example, account_disabled: true, username: user, password: pass, account_disabled_reason: auto }\nsources: []\n";
+        let doc: crate::config_loader::source_patch::SourcePatchDocument =
+            serde_saphyr::from_str(fixture).expect("parse");
+
+        let before = ConfigInputDto {
+            name: "provider".into(),
+            url: "http://main.example".to_string(),
+            username: Some("user".to_string()),
+            password: Some("pass".to_string()),
+            account_disabled: true,
+            account_disabled_reason: Some(AccountDisableReason::Auto),
+            ..Default::default()
+        };
+        let mut expected = before.clone();
+        expected.account_disabled = false;
+        expected.account_disabled_reason = None;
+        expected.exp_date = Some(2_000_000_000);
+        expected.max_connections = 3;
+
+        let mut edits = Vec::new();
+        plan_scalar_field_edits(fixture, &doc, &Arc::from("provider"), &before, &expected, &mut edits).expect("plan");
+        let patched_text = edits_to_text(fixture, edits);
+        assert!(!patched_text.contains("account_disabled_reason"), "reason entry removed: {patched_text}");
         let reparsed: SourcesConfigDto = serde_saphyr::from_str(&patched_text).expect("reparse patched input");
         assert_eq!(reparsed.inputs[0], expected, "patched: {patched_text}");
     }
