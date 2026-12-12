@@ -63,7 +63,7 @@ RUN mkdir -p frontend/src backend/app/src/tools tools/tuliprox-testkit/src && \
 # -----------------------------------------------------------------
 # Stage 1: Build the Rust binary for production
 # -----------------------------------------------------------------
-FROM ghcr.io/cross-rs/x86_64-unknown-linux-musl:main@sha256:c9ff1b86f8b0bdaeffadd4d7027880f9c5909b8f563114a9325d2c1a7adb2854 AS rust-build
+FROM ghcr.io/cross-rs/x86_64-unknown-linux-musl:main@sha256:0b2334bb9aaca683b1abbc54942f7270448dfefb9f2c60af7948a2e3d476d6cc AS rust-build
 
 COPY --from=rust-toolchain /usr/local/cargo /usr/local/cargo
 COPY --from=rust-toolchain /usr/local/rustup /usr/local/rustup
