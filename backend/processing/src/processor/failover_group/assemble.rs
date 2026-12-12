@@ -274,6 +274,8 @@ fn apply_archive_metadata(
     let mut max_archive_duration: Option<i32> = None;
     let mut first_archive_catchup: Option<CatchupProperties> = None;
     let mut first_archive_timeshift: Option<Arc<str>> = None;
+    let mut first_archive_limit: Option<u32> = None;
+    let mut archive_limit_seen = false;
 
     for pos in &candidate.positions {
         if let Some(item) = snapshot.get(pos) {
@@ -288,6 +290,10 @@ fn apply_archive_metadata(
                 if let Some(StreamProperties::Live(live)) = &item.header.additional_properties {
                     if first_archive_catchup.is_none() && live.catchup.is_some() {
                         first_archive_catchup.clone_from(&live.catchup);
+                    }
+                    if !archive_limit_seen {
+                        archive_limit_seen = true;
+                        first_archive_limit = live.catchup_limit;
                     }
                 }
                 if first_archive_timeshift.is_none() && !item.header.time_shift.trim().is_empty() {
@@ -316,6 +322,7 @@ fn apply_archive_metadata(
                 live.tv_archive_duration = max_archive_duration;
                 live.catchup = first_archive_catchup;
                 live.catchup_disabled = false;
+                live.catchup_limit = first_archive_limit;
             }
             _ => {
                 group_header.additional_properties = Some(StreamProperties::Live(Box::new(LiveStreamProperties {
@@ -331,6 +338,7 @@ fn apply_archive_metadata(
                     tv_archive: Some(1),
                     tv_archive_duration: max_archive_duration,
                     catchup: first_archive_catchup,
+                    catchup_limit: first_archive_limit,
                     is_adult: 0,
                     ..Default::default()
                 })));

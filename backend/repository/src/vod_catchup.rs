@@ -97,6 +97,9 @@ impl ReplayAvailability {
 pub struct VodCatchupGuide {
     availability: ReplayAvailability,
     visible_editions: HashMap<MovieLink, VirtualId>,
+    // Effective replay windows by published guide key, already capped by any
+    // per-channel catch-up limit. A missing key keeps the configured window.
+    windows: HashMap<Arc<str>, u16>,
     now: i64,
 }
 
@@ -106,6 +109,10 @@ impl VodCatchupGuide {
     }
 
     pub(crate) fn into_availability(self) -> ReplayAvailability { self.availability }
+
+    pub(crate) fn set_windows(&mut self, windows: impl IntoIterator<Item = (Arc<str>, u16)>) {
+        self.windows.extend(windows);
+    }
 
     pub(crate) fn set_visible_airings(
         &mut self,
@@ -123,7 +130,8 @@ impl VodCatchupGuide {
 
     pub fn archive(&self, channel: &EpgChannel) -> Option<VodChannelArchive> {
         let id = channel.id.as_ref();
-        let (key, days) = self.availability.channels.as_ref()?.for_guide_id(id)?;
+        let (key, configured_days) = self.availability.channels.as_ref()?.for_guide_id(id)?;
+        let days = self.windows.get(id).copied().unwrap_or(configured_days);
         // This ID was read from the database, so only an exact published key qualifies.
         if key != id {
             return None;

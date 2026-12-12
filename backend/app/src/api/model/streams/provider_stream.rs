@@ -84,8 +84,9 @@ pub(crate) fn fallback_status_response(status: StatusCode, reason: CustomVideoSt
 pub(crate) fn fallback_manifest_response(
     manifest: impl Into<axum::body::Body>,
     reason: CustomVideoStreamType,
+    status: StatusCode,
 ) -> axum::response::Response {
-    fallback_response(StatusCode::OK, reason, Some("application/vnd.apple.mpegurl"), manifest.into())
+    fallback_response(status, reason, Some("application/vnd.apple.mpegurl"), manifest.into())
 }
 
 fn fallback_response(

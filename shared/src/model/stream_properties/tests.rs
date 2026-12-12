@@ -429,6 +429,25 @@ fn catchup_switch_off_marker_is_set_only_by_zero_limit() {
 }
 
 #[test]
+fn catchup_limit_caps_only_the_explicitly_limited_channel() {
+    let mut limited =
+        LiveStreamProperties { tv_archive: Some(1), tv_archive_duration: Some(7), ..LiveStreamProperties::default() };
+    assert_eq!(limited.catchup_limit, None);
+    assert_eq!(limited.effective_replay_days(7), 7);
+    assert!(limited.set_catchup_days(1));
+    assert_eq!(limited.catchup_limit, Some(1));
+    assert_eq!(limited.effective_replay_days(7), 1);
+    assert_eq!(limited.effective_replay_days(1), 1);
+    assert!(limited.set_catchup_days(0));
+    assert_eq!(limited.catchup_limit, None);
+
+    // A provider window without an operator limit leaves replay unchanged.
+    let provider_only =
+        LiveStreamProperties { tv_archive: Some(1), tv_archive_duration: Some(3), ..LiveStreamProperties::default() };
+    assert_eq!(provider_only.effective_replay_days(7), 7);
+}
+
+#[test]
 fn merge_learned_live_metadata_keeps_own_catchup_switch_off_marker() {
     let mut current = LiveStreamProperties { catchup_disabled: true, ..LiveStreamProperties::default() };
     let previous = LiveStreamProperties {

@@ -235,10 +235,12 @@ impl crate::model::FieldGet for crate::model::PlaylistItemHeader {
             HeaderField::Year => self.get_release_year().map(FieldRef::Num),
             HeaderField::Rating => self.rating_arc().map(FieldRef::Owned),
             HeaderField::Votes => self.votes_arc().map(FieldRef::Owned),
-            HeaderField::Catchup => self.additional_properties.as_ref().and_then(|props| match props {
-                StreamProperties::Live(live) => Some(FieldRef::Num(live.catchup_window().unwrap_or(0))),
-                _ => None,
-            }),
+            HeaderField::Catchup => match &self.additional_properties {
+                Some(StreamProperties::Live(live)) => Some(FieldRef::Num(live.catchup_window().unwrap_or(0))),
+                Some(_) => None,
+                None if self.item_type.is_live() => Some(FieldRef::Num(0)),
+                None => None,
+            },
             // Not carried by the header.
             HeaderField::ProviderId => None,
         }

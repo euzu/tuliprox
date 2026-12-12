@@ -15,7 +15,11 @@
   count limits the archive window to at most that many days (never beyond the provider window), and timeshift
   requests for a switched-off channel answer `404`. Manual playlist overrides accept `catchup` for live items with
   the same meaning. The switch-off takes precedence: a later `@time_shift` or override `time_shift` does not bring
-  catch-up back on that channel.
+  catch-up back on that channel. A positive limit also caps configured EPG/VOD replay in the listing, the guide,
+  and replay selection, and native Flussonic archive requests inside the limit keep working while older ones are
+  refused. A timeshift request outside every failover group member's window answers `404` instead of falling back
+  to a switched-off representative, and a switched-off `.m3u8` request keeps its `404` when a fallback manifest
+  is served.
 
 - A target refresh no longer drops newly visible channels from a filtered Xtream XMLTV guide or applies
   catalogue replay flags from an older listing to the new Live rows. The filtered M3U XMLTV guide now also

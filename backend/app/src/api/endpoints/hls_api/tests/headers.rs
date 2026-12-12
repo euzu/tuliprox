@@ -424,6 +424,25 @@ async fn hls_fallback_manifest_response_contains_fallback_and_cache_control_head
 }
 
 #[tokio::test]
+async fn hls_fallback_manifest_keeps_not_found_status_for_channel_unavailable() {
+    let app_state = test_app_state();
+    enable_channel_unavailable_custom_response(&app_state);
+    let user = hls_custom_video_test_user();
+
+    let response = crate::api::model::hls_switched_off_manifest_response(&app_state, &user).await;
+
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        response.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+        Some("application/vnd.apple.mpegurl")
+    );
+    assert_eq!(
+        response.headers().get(shared::model::HEADER_TULIPROX_FALLBACK).and_then(|v| v.to_str().ok()),
+        Some("channel_unavailable")
+    );
+}
+
+#[tokio::test]
 async fn hls_manifest_access_denial_fallback_headers_when_lease_missing() {
     let app_state = test_app_state();
     let proxy_session_id = ProxySessionId("non-existent-session".to_string());

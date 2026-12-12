@@ -56,6 +56,10 @@ pub struct LiveStreamProperties {
     pub bitrate: u32,
     #[serde(default)]
     pub catchup_disabled: bool,
+    /// The operator-set positive catch-up limit in days, when one was applied. The provider
+    /// window alone does not set this, so EPG replay stays uncapped without an explicit limit.
+    #[serde(default, deserialize_with = "deserialize_number_from_string")]
+    pub catchup_limit: Option<u32>,
 }
 
 impl LiveStreamProperties {
@@ -85,6 +89,16 @@ impl LiveStreamProperties {
             .filter(|days| *days > 0)
     }
 
+    /// The replay window for a configured EPG/VOD replay: the smaller of the
+    /// operator-set catch-up limit and the configured replay days. Without a
+    /// per-channel limit the configured window stands unchanged.
+    pub fn effective_replay_days(&self, configured_days: u16) -> u16 {
+        match self.catchup_limit {
+            Some(limit) => configured_days.min(u16::try_from(limit).unwrap_or(u16::MAX)),
+            None => configured_days,
+        }
+    }
+
     /// Switches catch-up off (0) or limits its window to at most `days` days.
     ///
     /// A positive limit never extends the provider window and never creates
@@ -95,6 +109,7 @@ impl LiveStreamProperties {
             self.tv_archive_duration = Some(0);
             self.catchup = None;
             self.catchup_disabled = true;
+            self.catchup_limit = None;
             return true;
         }
         if !self.has_catchup() {
@@ -102,6 +117,7 @@ impl LiveStreamProperties {
         }
         let window = self.catchup_window().map_or(days, |current| current.min(days));
         self.catchup_disabled = false;
+        self.catchup_limit = Some(days);
         self.tv_archive = Some(1);
         self.tv_archive_duration = Some(i32::try_from(window).unwrap_or(i32::MAX));
         if let Some(catchup) = self.catchup.as_mut() {

@@ -840,11 +840,43 @@ fn native_archive_matches_mode(mode: &str, archive: &FlussonicArchiveKind) -> bo
     matches!(mode, "flussonic" | "flussonic-ts") && archive.extension() == expected_extension
 }
 
+/// Whether an archive request start is inside the item's effective archive window.
+/// Without a stated window the provider stays authoritative.
+fn native_archive_within_window(item: &shared::model::M3uPlaylistItem, archive: &FlussonicArchiveKind) -> bool {
+    let window = match &item.additional_properties {
+        Some(StreamProperties::Live(live)) => live.catchup_window(),
+        _ => None,
+    };
+    let Some(window_days) = window else {
+        return true;
+    };
+    let now = chrono::Utc::now().timestamp();
+    let start_ts = match archive {
+        FlussonicArchiveKind::Archive { start, .. } | FlussonicArchiveKind::TimeshiftAbs { start, .. } => {
+            match start.trim().parse::<i64>() {
+                Ok(start) => start,
+                Err(_) => return true,
+            }
+        }
+        FlussonicArchiveKind::TimeshiftRel { ago, .. } => match ago.trim().parse::<i64>() {
+            Ok(ago) => now.saturating_sub(ago),
+            Err(_) => return true,
+        },
+    };
+    let earliest = now.saturating_sub(i64::from(window_days).saturating_mul(86_400));
+    start_ts >= earliest
+}
+
 fn apply_native_flussonic_archive(
     item: &shared::model::M3uPlaylistItem,
     input: &crate::model::ConfigInput,
     archive: &FlussonicArchiveKind,
 ) -> Result<(shared::model::M3uPlaylistItem, String), TuliproxError> {
+    if !native_archive_within_window(item, archive) {
+        return Err(TuliproxError::RepositoryM3u(
+            "Native archive request outside the channel archive window".to_string(),
+        ));
+    }
     let source_url = resolve_effective_source_url(&item.url, input)?;
     let archive_url = build_provider_flussonic_archive_url(source_url.as_ref(), archive)
         .ok_or_else(|| TuliproxError::RepositoryM3u("Failed to build native Flussonic archive URL".to_string()))?;
@@ -1291,10 +1323,9 @@ async fn m3u_api_catchup(
             .unwrap_or_else(|| chrono::Utc::now().timestamp());
         let order = archive_member_order(&app_state, &target, group, start_ts);
         if order.is_empty() {
-            vec![pli]
-        } else {
-            order.into_iter().map(|idx| member_to_m3u_item(group, idx)).collect()
+            return axum::http::StatusCode::NOT_FOUND.into_response();
         }
+        order.into_iter().map(|idx| member_to_m3u_item(group, idx)).collect()
     } else {
         vec![pli]
     };
@@ -1847,6 +1878,49 @@ mod tests {
         )?;
         assert_eq!(ts_archive.url.as_ref(), "http://provider/ch/timeshift_abs-1784898000.ts?token=abc");
         Ok(())
+    }
+
+    #[test]
+    fn native_archive_outside_effective_window_is_refused() {
+        let now = chrono::Utc::now().timestamp();
+        let mut item = native_flussonic_item("flussonic", "http://provider/ch/index.m3u8?token=abc");
+        let Some(StreamProperties::Live(live)) = item.additional_properties.as_mut() else {
+            panic!("expected live properties");
+        };
+        live.tv_archive = Some(1);
+        live.tv_archive_duration = Some(7);
+        assert!(live.set_catchup_days(1));
+        assert_eq!(live.catchup_window(), Some(1));
+
+        let outside = FlussonicArchiveKind::Archive {
+            start: (now - 2 * 86_400).to_string(),
+            duration: "3600".to_string(),
+            extension: ".m3u8",
+        };
+        assert!(apply_native_flussonic_archive(&item, &ConfigInput::default(), &outside).is_err());
+
+        let inside = FlussonicArchiveKind::Archive {
+            start: (now - 3600).to_string(),
+            duration: "3600".to_string(),
+            extension: ".m3u8",
+        };
+        let (resolved, _) =
+            apply_native_flussonic_archive(&item, &ConfigInput::default(), &inside).expect("inside window");
+        assert_eq!(resolved.item_type, PlaylistItemType::Catchup);
+
+        let rel_outside = FlussonicArchiveKind::TimeshiftRel { ago: "172800".to_string(), extension: ".m3u8" };
+        assert!(apply_native_flussonic_archive(&item, &ConfigInput::default(), &rel_outside).is_err());
+        let rel_inside = FlussonicArchiveKind::TimeshiftRel { ago: "3600".to_string(), extension: ".m3u8" };
+        assert!(apply_native_flussonic_archive(&item, &ConfigInput::default(), &rel_inside).is_ok());
+
+        // Without a stated window the provider stays authoritative.
+        let mut unlimited = native_flussonic_item("flussonic", "http://provider/ch/index.m3u8?token=abc");
+        if let Some(StreamProperties::Live(live)) = unlimited.additional_properties.as_mut() {
+            live.tv_archive = None;
+            live.tv_archive_duration = None;
+            live.catchup = Some(CatchupProperties { catchup_type: Some("flussonic".intern()), ..Default::default() });
+        }
+        assert!(apply_native_flussonic_archive(&unlimited, &ConfigInput::default(), &outside).is_ok());
     }
 
     #[test]

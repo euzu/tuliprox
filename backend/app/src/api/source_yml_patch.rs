@@ -1675,22 +1675,47 @@ fn plan_field(
     Ok(())
 }
 
+/// Finds the complete key token (plain or quoted) that belongs to the value at `value_start`.
+/// The token must start at a key boundary and be followed only by a colon layout, so a key
+/// name inside another token or value never matches.
+fn find_key_token(text: &str, value_start: usize, key: &str) -> Option<(usize, usize)> {
+    let mut best: Option<(usize, usize)> = None;
+    let tokens = [key.to_string(), format!("\"{key}\""), format!("'{key}'")];
+    for token in &tokens {
+        let mut search_from = 0;
+        while search_from < value_start {
+            let Some(rel) = text[search_from..value_start].find(token.as_str()) else {
+                break;
+            };
+            let start = search_from + rel;
+            let end = start + token.len();
+            let boundary_ok = start == 0
+                || matches!(text[..start].chars().last(), Some(c) if c.is_whitespace() || c == '{' || c == ',' || c == '-');
+            let between = &text[end..value_start];
+            let layout_ok = between.trim().strip_prefix(':').is_some_and(|rest| rest.trim().is_empty());
+            if boundary_ok && layout_ok && best.is_none_or(|(best_start, _)| start > best_start) {
+                best = Some((start, end));
+            }
+            search_from = start + 1;
+        }
+    }
+    best
+}
+
 /// Builds an edit that removes one `key: value` entry: the whole line in a block mapping, or the
 /// entry plus one separator in a flow mapping.
 fn build_field_removal_edit(text: &str, value_range: &Range<usize>, key: &str) -> Result<TextEdit, TuliproxError> {
     if is_flow_style_mapping_at(text, value_range) {
-        let Some(key_start) = text[..value_range.start].rfind(key) else {
+        let Some((key_start, _)) = find_key_token(text, value_range.start, key) else {
             return Err(TuliproxError::Config(format!("source.yml patch: field '{key}' not found before its value")));
         };
-        let between = &text[key_start + key.len()..value_range.start];
-        if !between.trim().strip_prefix(':').is_some_and(|rest| rest.trim().is_empty()) {
-            return Err(TuliproxError::Config(format!("source.yml patch: field '{key}' has an unexpected layout")));
-        }
         let mut start = key_start;
         let mut end = value_range.end;
         let rest = &text[end..];
-        if let Some(after_comma) = rest.strip_prefix(',') {
-            end += 1 + (after_comma.len() - after_comma.trim_start().len());
+        let rest_trimmed = rest.trim_start();
+        let skipped = rest.len() - rest_trimmed.len();
+        if let Some(after_comma) = rest_trimmed.strip_prefix(',') {
+            end += skipped + 1 + (after_comma.len() - after_comma.trim_start().len());
         } else {
             let before = text[..start].trim_end();
             if let Some(comma) = before.strip_suffix(',') {
@@ -1700,7 +1725,24 @@ fn build_field_removal_edit(text: &str, value_range: &Range<usize>, key: &str) -
         return Ok(TextEdit { range: start..end, replacement: String::new() });
     }
     let line_start = text[..value_range.start].rfind('\n').map_or(0, |pos| pos + 1);
-    Ok(TextEdit { range: line_start..line_end_offset(text, value_range.end), replacement: String::new() })
+    // A first key on a sequence item line shares the line with the `-` marker; keep the marker,
+    // its indentation, and the line break so the item stays a sequence item for the following keys.
+    let (start, replacement) = match find_key_token(text, value_range.start, key) {
+        Some((key_start, _)) if key_start >= line_start && text[line_start..key_start].trim() == "-" => {
+            let removed_end = line_end_offset(text, value_range.end);
+            let removed = &text[key_start..removed_end];
+            let newline = if removed.ends_with("\r\n") {
+                "\r\n"
+            } else if removed.ends_with('\n') {
+                "\n"
+            } else {
+                ""
+            };
+            (key_start, newline.to_string())
+        }
+        _ => (line_start, String::new()),
+    };
+    Ok(TextEdit { range: start..line_end_offset(text, value_range.end), replacement })
 }
 
 /// Plans the `account_disabled_reason` edit for one changed reason: replace or insert the new
@@ -2603,6 +2645,80 @@ mod tests {
         assert!(!patched_text.contains("account_disabled_reason"), "reason entry removed: {patched_text}");
         let reparsed: SourcesConfigDto = serde_saphyr::from_str(&patched_text).expect("reparse patched input");
         assert_eq!(reparsed.inputs[0], expected);
+    }
+
+    #[test]
+    fn clearing_a_reason_removes_the_flow_field_with_space_before_comma() {
+        let fixture = "inputs:\n  - { account_disabled_reason: auto , name: provider, url: http://main.example, account_disabled: true }\nsources: []\n";
+        let doc: crate::config_loader::source_patch::SourcePatchDocument =
+            serde_saphyr::from_str(fixture).expect("parse");
+
+        let before = ConfigInputDto {
+            name: "provider".into(),
+            url: "http://main.example".to_string(),
+            account_disabled: true,
+            account_disabled_reason: Some(AccountDisableReason::Auto),
+            ..Default::default()
+        };
+        let mut expected = before.clone();
+        expected.account_disabled = false;
+        expected.account_disabled_reason = None;
+
+        let mut edits = Vec::new();
+        plan_scalar_field_edits(fixture, &doc, &Arc::from("provider"), &before, &expected, &mut edits).expect("plan");
+        let patched_text = edits_to_text(fixture, edits);
+        let reparsed: SourcesConfigDto = serde_saphyr::from_str(&patched_text).expect("reparse patched input");
+        assert_eq!(reparsed.inputs[0], expected, "patched: {patched_text}");
+    }
+
+    #[test]
+    fn clearing_a_reason_removes_the_quoted_flow_field() {
+        let fixture = "inputs:\n  - { name: provider, url: http://main.example, \"account_disabled_reason\": auto, account_disabled: true }\nsources: []\n";
+        let doc: crate::config_loader::source_patch::SourcePatchDocument =
+            serde_saphyr::from_str(fixture).expect("parse");
+
+        let before = ConfigInputDto {
+            name: "provider".into(),
+            url: "http://main.example".to_string(),
+            account_disabled: true,
+            account_disabled_reason: Some(AccountDisableReason::Auto),
+            ..Default::default()
+        };
+        let mut expected = before.clone();
+        expected.account_disabled = false;
+        expected.account_disabled_reason = None;
+
+        let mut edits = Vec::new();
+        plan_scalar_field_edits(fixture, &doc, &Arc::from("provider"), &before, &expected, &mut edits).expect("plan");
+        let patched_text = edits_to_text(fixture, edits);
+        assert!(!patched_text.contains("account_disabled_reason"), "reason entry removed: {patched_text}");
+        let reparsed: SourcesConfigDto = serde_saphyr::from_str(&patched_text).expect("reparse patched input");
+        assert_eq!(reparsed.inputs[0], expected, "patched: {patched_text}");
+    }
+
+    #[test]
+    fn clearing_a_first_reason_key_keeps_the_sequence_marker() {
+        let fixture = "inputs:\n  - account_disabled_reason: auto\n    name: provider\n    url: http://main.example\n    account_disabled: true\nsources: []\n";
+        let doc: crate::config_loader::source_patch::SourcePatchDocument =
+            serde_saphyr::from_str(fixture).expect("parse");
+
+        let before = ConfigInputDto {
+            name: "provider".into(),
+            url: "http://main.example".to_string(),
+            account_disabled: true,
+            account_disabled_reason: Some(AccountDisableReason::Auto),
+            ..Default::default()
+        };
+        let mut expected = before.clone();
+        expected.account_disabled = false;
+        expected.account_disabled_reason = None;
+
+        let mut edits = Vec::new();
+        plan_scalar_field_edits(fixture, &doc, &Arc::from("provider"), &before, &expected, &mut edits).expect("plan");
+        let patched_text = edits_to_text(fixture, edits);
+        assert!(!patched_text.contains("account_disabled_reason"), "reason entry removed: {patched_text}");
+        let reparsed: SourcesConfigDto = serde_saphyr::from_str(&patched_text).expect("reparse patched input");
+        assert_eq!(reparsed.inputs[0], expected, "patched: {patched_text}");
     }
 
     // -----------------------------------------------------------------------

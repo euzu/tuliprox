@@ -321,7 +321,7 @@
       "WEB_ROOT": "Filesystem path that serves the frontend assets for the API endpoint. Default: ./web"
     },
     "CONFIG_INPUT": {
-      "ACCOUNT_DISABLED": "Excludes only the root account; aliases stay usable. Unlike Enabled, which disables the whole input. Tuliprox clears an automatic exclusion it set itself (banned, disabled, or expired) on renewal or credential update. An exclusion you set here stays until you clear it.",
+      "ACCOUNT_DISABLED": "Excludes only the root account; aliases stay usable. Unlike Enabled, which disables the whole input. Tuliprox clears an automatic exclusion it set itself (banned, disabled, or expired) on a panel renewal or panel credential update. Saving new root credentials in this form does not clear it. An exclusion you set here stays until you clear it. To turn an automatic exclusion into a manual one, lift the exclusion, save, then exclude the account again and save.",
       "CACHE_DURATION": "Playlist cache duration (e.g. 12h, 1d, 30m). Cached playlists are reused to reduce downloads.",
       "ENABLED": "If disabled, the processing for this input is skipped.",
       "EXP_DATE": "Manual expiration date for this input (YYYY-MM-DD HH:MM:SS format or Unix timestamp).",
@@ -359,7 +359,7 @@
       "GET_EPG_MB": "Maximum accepted EPG response size in MiB."
     },
     "CONFIG_INPUT_ALIAS": {
-      "ENABLED": "Enables or disables this specific alias. Disabling it here is a manual exclusion: Tuliprox keeps this alias disabled across renewals and credential updates until you enable it again. An automatic exclusion (banned, disabled, or expired) is cleared by Tuliprox itself.",
+      "ENABLED": "Enables or disables this specific alias. Disabling it here is a manual exclusion: Tuliprox keeps this alias disabled across renewals and panel credential updates until you enable it again. An automatic exclusion (banned, disabled, or expired) is cleared by Tuliprox itself on a panel renewal or panel credential update; saving new credentials for this alias in this form does not clear it. To turn an automatic exclusion into a manual one, enable the alias, save, then disable it again and save.",
       "EXP_DATE": "Expiration date for this alias connection.",
       "MAX_CONNECTIONS": "Maximum number of simultaneous connections allowed for this specific alias.",
       "NAME": "Human readable name for this entry.",

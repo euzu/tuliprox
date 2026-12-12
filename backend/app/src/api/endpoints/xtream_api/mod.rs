@@ -498,10 +498,9 @@ async fn xtream_player_api_stream_with_query(
                     .unwrap_or_else(|| chrono::Utc::now().timestamp());
                 let order = archive_member_order(app_state, &target, group, start_ts);
                 if order.is_empty() {
-                    vec![pli]
-                } else {
-                    order.into_iter().map(|idx| member_to_xtream_item(group, idx)).collect()
+                    return timeshift_unavailable_response(app_state, &user, is_hls_manifest_request).await;
                 }
+                order.into_iter().map(|idx| member_to_xtream_item(group, idx)).collect()
             } else {
                 vec![pli]
             }
@@ -1250,13 +1249,7 @@ async fn timeshift_unavailable_response(
     is_hls_manifest_request: bool,
 ) -> axum::response::Response {
     if is_hls_manifest_request {
-        return hls_custom_video_manifest_response(
-            app_state,
-            user,
-            CustomVideoStreamType::ChannelUnavailable,
-            axum::http::StatusCode::NOT_FOUND,
-        )
-        .await;
+        return crate::api::model::hls_switched_off_manifest_response(app_state, user).await;
     }
     axum::http::StatusCode::NOT_FOUND.into_response()
 }
@@ -2195,7 +2188,10 @@ async fn try_serve_local_epg(
                     ),
                 };
                 let archive = match vod_channel {
-                    Some(channel) if !switched_off => {
+                    Some(mut channel) if !switched_off => {
+                        if let Some(StreamProperties::Live(live)) = &pli.additional_properties {
+                            channel.days = live.effective_replay_days(channel.days);
+                        }
                         LocalGuideArchive::Vod { channel, requested_vid, short: classified.is_none() }
                     }
                     _ => match classified {

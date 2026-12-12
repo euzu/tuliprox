@@ -321,7 +321,7 @@
       "WEB_ROOT": "Filesystem path that serves the frontend assets for the API endpoint. Default: ./web"
     },
     "CONFIG_INPUT": {
-      "ACCOUNT_DISABLED": "Schließt nur das Root-Konto aus; Aliase bleiben nutzbar. Anders als Aktiviert, das die gesamte Eingabe deaktiviert. Tuliprox entfernt eine automatische Ausschließung, die es selbst gesetzt hat (gesperrt, deaktiviert oder abgelaufen), bei Verlängerung oder Aktualisierung der Zugangsdaten. Eine hier gesetzte Ausschließung bleibt bestehen, bis du sie entfernst.",
+      "ACCOUNT_DISABLED": "Schließt nur das Root-Konto aus; Aliase bleiben nutzbar. Anders als Aktiviert, das die gesamte Eingabe deaktiviert. Tuliprox entfernt eine automatische Ausschließung, die es selbst gesetzt hat (gesperrt, deaktiviert oder abgelaufen), bei einer Panel-Verlängerung oder Panel-Aktualisierung der Zugangsdaten. Das Speichern neuer Root-Zugangsdaten in diesem Formular entfernt sie nicht. Eine hier gesetzte Ausschließung bleibt bestehen, bis du sie entfernst. Um eine automatische Ausschließung in eine manuelle zu verwandeln, hebe die Ausschließung auf, speichere, schließe das Konto dann wieder aus und speichere erneut.",
       "CACHE_DURATION": "Playlist cache duration (e.g. 12h, 1d, 30m). Cached playlists are reused to reduce downloads.",
       "ENABLED": "If disabled, the processing for this input is skipped.",
       "EXP_DATE": "Manual expiration date for this input (YYYY-MM-DD HH:MM:SS format or Unix timestamp).",
@@ -359,7 +359,7 @@
       "GET_EPG_MB": "Maximum accepted EPG response size in MiB."
     },
     "CONFIG_INPUT_ALIAS": {
-      "ENABLED": "Aktiviert oder deaktiviert diesen Alias. Das Deaktivieren hier ist eine manuelle Ausschließung: Tuliprox hält diesen Alias bei Verlängerungen und Aktualisierungen der Zugangsdaten deaktiviert, bis du ihn wieder aktivierst. Eine automatische Ausschließung (gesperrt, deaktiviert oder abgelaufen) entfernt Tuliprox selbst.",
+      "ENABLED": "Aktiviert oder deaktiviert diesen Alias. Das Deaktivieren hier ist eine manuelle Ausschließung: Tuliprox hält diesen Alias bei Verlängerungen und Panel-Aktualisierungen der Zugangsdaten deaktiviert, bis du ihn wieder aktivierst. Eine automatische Ausschließung (gesperrt, deaktiviert oder abgelaufen) entfernt Tuliprox selbst bei einer Panel-Verlängerung oder Panel-Aktualisierung der Zugangsdaten; das Speichern neuer Zugangsdaten für diesen Alias in diesem Formular entfernt sie nicht. Um eine automatische Ausschließung in eine manuelle zu verwandeln, aktiviere den Alias, speichere, deaktiviere ihn dann wieder und speichere erneut.",
       "EXP_DATE": "Expiration date for this alias connection.",
       "MAX_CONNECTIONS": "Maximum number of simultaneous connections allowed for this specific alias.",
       "NAME": "Human readable name for this entry.",

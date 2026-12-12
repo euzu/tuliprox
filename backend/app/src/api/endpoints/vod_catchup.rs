@@ -107,7 +107,11 @@ pub(super) async fn resolve_timeshift_movie(
     let path = get_epg_path_for_target_by_type(&app.app_config.config.load(), target, TargetType::Xtream)
         .ok_or(StatusCode::NOT_FOUND)?;
     let guide = query_epg_channel_or_log(app, &path, &channel.guide_id).await.ok_or(StatusCode::NOT_FOUND)?;
-    replay_vod_movie(&lookup, &guide.programmes, start, channel.days, chrono::Utc::now().timestamp())
+    let days = match &live.additional_properties {
+        Some(shared::model::StreamProperties::Live(live_props)) => live_props.effective_replay_days(channel.days),
+        _ => channel.days,
+    };
+    replay_vod_movie(&lookup, &guide.programmes, start, days, chrono::Utc::now().timestamp())
         .await
         .map(Some)
         .map_err(|_| StatusCode::NOT_FOUND)

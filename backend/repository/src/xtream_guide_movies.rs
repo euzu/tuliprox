@@ -213,6 +213,7 @@ impl XtreamGuideMovies {
                 return Ok(None);
             }
             let mut replay_windows = scope.replay_windows;
+            movies.replay.set_windows(replay_windows.iter().map(|(key, days)| (Arc::clone(key), days.get())));
             for key in movie_guide_storage_keys(reader, selection)? {
                 let replay_days = replay_windows.remove(&key);
                 movies.visible.insert(key, ChannelMovies::CatalogMetadata { replay_days });

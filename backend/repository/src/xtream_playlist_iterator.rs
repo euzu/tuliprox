@@ -310,7 +310,13 @@ impl XtreamPlaylistIterator {
                 scope.metadata_ids.insert(key);
             }
             if let Some((key, days)) = replay.and_then(|r| r.window_for_playlist_id(id)) {
-                scope.replay_windows.insert(Arc::from(key), days);
+                let days = match &item.additional_properties {
+                    Some(StreamProperties::Live(live)) => live.effective_replay_days(days.get()),
+                    _ => days.get(),
+                };
+                if let Some(days) = std::num::NonZeroU16::new(days) {
+                    scope.replay_windows.insert(Arc::from(key), days);
+                }
             }
         };
         if let XtreamPlaylistIteratorInner::Memory(items) = &self.inner {
@@ -555,6 +561,10 @@ async fn xtream_item_json_with_archive(
     // even when an EPG replay window is configured for it.
     let switched_off =
         matches!(&item.additional_properties, Some(StreamProperties::Live(live)) if live.is_catchup_switched_off());
+    let archive_days = archive_days.map(|days| match &item.additional_properties {
+        Some(StreamProperties::Live(live)) => live.effective_replay_days(days),
+        _ => days,
+    });
     if let Some(days) = archive_days.filter(|_| !switched_off) {
         doc.set_live_archive_days(days);
     }
