@@ -1,7 +1,7 @@
 use serde::Deserialize;
 use shared::{
     error::TuliproxError,
-    model::{ConfigInputAliasDto, SourcesConfigDto},
+    model::{AccountDisableReason, ConfigInputAliasDto, SourcesConfigDto},
     utils::is_nullish,
 };
 use std::{collections::HashMap, ops::Range};
@@ -26,6 +26,8 @@ pub struct PatchInput {
     #[serde(default)]
     pub account_disabled: Option<serde_saphyr::Spanned<bool>>,
     #[serde(default)]
+    pub account_disabled_reason: Option<serde_saphyr::Spanned<AccountDisableReason>>,
+    #[serde(default)]
     pub url: Option<serde_saphyr::Spanned<String>>,
     #[serde(default)]
     pub username: Option<serde_saphyr::Spanned<String>>,
@@ -46,6 +48,8 @@ pub struct PatchAlias {
     pub name: serde_saphyr::Spanned<String>,
     #[serde(default)]
     pub enabled: Option<serde_saphyr::Spanned<bool>>,
+    #[serde(default)]
+    pub account_disabled_reason: Option<serde_saphyr::Spanned<AccountDisableReason>>,
     #[serde(default)]
     pub url: Option<serde_saphyr::Spanned<String>>,
     #[serde(default)]

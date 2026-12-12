@@ -382,6 +382,127 @@ fn merge_learned_live_metadata_preserves_existing_values_and_higher_bitrate() {
 }
 
 #[test]
+fn archive_info_keeps_provider_zero_archive_and_drops_switched_off_channel() {
+    let provider_zero = StreamProperties::Live(Box::new(LiveStreamProperties {
+        tv_archive: Some(0),
+        tv_archive_duration: Some(0),
+        ..LiveStreamProperties::default()
+    }));
+    assert_eq!(archive_info(Some(&provider_zero), "3"), (true, Some(3)));
+    assert_eq!(archive_info(Some(&provider_zero), ""), (false, None));
+
+    let switched_off = StreamProperties::Live(Box::new(LiveStreamProperties {
+        tv_archive: Some(0),
+        tv_archive_duration: Some(0),
+        catchup_disabled: true,
+        ..LiveStreamProperties::default()
+    }));
+    assert_eq!(archive_info(Some(&switched_off), "3"), (false, None));
+    assert_eq!(archive_info(Some(&switched_off), ""), (false, None));
+}
+
+#[test]
+fn catchup_switch_off_marker_is_set_only_by_zero_limit() {
+    let mut provider_zero =
+        LiveStreamProperties { tv_archive: Some(0), tv_archive_duration: Some(0), ..LiveStreamProperties::default() };
+    assert!(!provider_zero.is_catchup_switched_off());
+    assert!(!provider_zero.set_catchup_days(3));
+    assert!(!provider_zero.catchup_disabled);
+    assert!(provider_zero.set_catchup_days(0));
+    assert!(provider_zero.catchup_disabled);
+    assert_eq!(provider_zero.catchup_window(), None);
+    assert!(!provider_zero.set_catchup_days(3));
+    assert!(provider_zero.catchup_disabled);
+
+    let mut enabled = LiveStreamProperties {
+        tv_archive: Some(1),
+        tv_archive_duration: Some(7),
+        catchup: Some(CatchupProperties { days: Some("7".intern()), ..CatchupProperties::default() }),
+        ..LiveStreamProperties::default()
+    };
+    assert!(enabled.set_catchup_days(1));
+    assert_eq!(enabled.tv_archive_duration, Some(1));
+    assert!(!enabled.catchup_disabled);
+    assert!(enabled.set_catchup_days(0));
+    assert!(enabled.catchup_disabled);
+    assert_eq!(enabled.catchup, None);
+}
+
+#[test]
+fn merge_learned_live_metadata_keeps_own_catchup_switch_off_marker() {
+    let mut current = LiveStreamProperties { catchup_disabled: true, ..LiveStreamProperties::default() };
+    let previous = LiveStreamProperties {
+        audio: Some("previous-audio".into()),
+        bitrate: 2_500_000,
+        ..LiveStreamProperties::default()
+    };
+    assert!(current.merge_learned_metadata_from(&previous));
+    assert!(current.catchup_disabled);
+
+    let mut current = LiveStreamProperties::default();
+    let previous =
+        LiveStreamProperties { catchup_disabled: true, bitrate: 2_500_000, ..LiveStreamProperties::default() };
+    assert!(current.merge_learned_metadata_from(&previous));
+    assert!(!current.catchup_disabled);
+}
+
+#[test]
+fn live_properties_without_marker_field_still_decode_from_messagepack() -> Result<(), Box<dyn std::error::Error>> {
+    #[derive(serde::Serialize)]
+    struct LegacyLiveStreamProperties {
+        name: String,
+        category_id: u32,
+        stream_id: u32,
+        stream_icon: String,
+        direct_source: String,
+        custom_sid: Option<String>,
+        added: Option<String>,
+        stream_type: Option<String>,
+        epg_channel_id: Option<String>,
+        tv_archive: Option<i32>,
+        tv_archive_duration: Option<i32>,
+        is_adult: i32,
+        video: Option<String>,
+        audio: Option<String>,
+        last_probed_timestamp: Option<i64>,
+        last_success_timestamp: Option<i64>,
+        catchup: Option<CatchupProperties>,
+        bitrate: u32,
+    }
+
+    let legacy = LegacyLiveStreamProperties {
+        name: "Channel 7".to_string(),
+        category_id: 0,
+        stream_id: 7,
+        stream_icon: String::new(),
+        direct_source: String::new(),
+        custom_sid: None,
+        added: None,
+        stream_type: None,
+        epg_channel_id: Some("channel.7".to_string()),
+        tv_archive: Some(0),
+        tv_archive_duration: Some(0),
+        is_adult: 0,
+        video: None,
+        audio: None,
+        last_probed_timestamp: None,
+        last_success_timestamp: None,
+        catchup: None,
+        bitrate: 0,
+    };
+    let decoded: LiveStreamProperties = rmp_serde::from_slice(&rmp_serde::to_vec(&legacy)?)?;
+    assert_eq!(decoded.stream_id, 7);
+    assert_eq!(decoded.tv_archive, Some(0));
+    assert!(!decoded.catchup_disabled);
+    assert!(!decoded.is_catchup_switched_off());
+
+    let switched_off = LiveStreamProperties { catchup_disabled: true, ..LiveStreamProperties::default() };
+    let restored: LiveStreamProperties = rmp_serde::from_slice(&rmp_serde::to_vec(&switched_off)?)?;
+    assert!(restored.catchup_disabled);
+    Ok(())
+}
+
+#[test]
 fn resource_field_names_exclude_stream_urls() {
     for resource in [
         "logo",

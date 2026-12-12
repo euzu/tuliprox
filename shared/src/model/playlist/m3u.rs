@@ -176,43 +176,51 @@ impl M3uPlaylistItem {
             StreamProperties::Live(live) => live.catchup.as_ref().and_then(CatchupProperties::append_player_type),
             _ => None,
         });
+        let catchup_switched_off = matches!(
+            self.additional_properties.as_ref(),
+            Some(StreamProperties::Live(live)) if live.is_catchup_switched_off()
+        );
         // Emit timeshift only when the source had it (non-empty). Never invent catchup attrs.
         to_m3u_non_empty_fields!(self, line,
             (parent_code, "parent-code"),
-            (audio_track, "audio-track"),
-            (time_shift, "timeshift"),
-            (rec, "tvg-rec"););
+            (audio_track, "audio-track"););
+        if !catchup_switched_off && !self.time_shift.is_empty() {
+            let _ = write!(line, " timeshift=\"{}\"", self.time_shift);
+        }
+        to_m3u_non_empty_fields!(self, line, (rec, "tvg-rec"););
         if let Some(StreamProperties::Live(live)) = self.additional_properties.as_ref() {
-            if let Some(catchup) = live.catchup.as_ref() {
-                let has_rewritten_catchup = self.t_catchup_mode.as_ref().is_some_and(|mode| !mode.is_empty())
-                    || self.t_catchup_source.as_ref().is_some_and(|source| !source.is_empty());
-                if has_rewritten_catchup {
-                    append_m3u_catchup_attributes(
-                        &mut line,
-                        catchup,
-                        self.t_catchup_mode.as_ref(),
-                        self.t_catchup_source.as_ref(),
-                    );
-                } else if let Some(mode) = flussonic_mode {
-                    // Unify catchup=/catchup-type=flussonic* to catchup-type only.
-                    // No catchup=, no shift-style catchup-source, no invented days.
-                    append_unified_catchup_type_attributes(&mut line, catchup, mode, None, false);
-                } else if let Some(append_type) = append_type {
-                    // Unify catchup=/catchup-type=append to catchup-type="append" only.
-                    append_unified_catchup_type_attributes(
-                        &mut line,
-                        catchup,
-                        append_type,
-                        self.t_catchup_source.as_ref(),
-                        true,
-                    );
-                } else {
-                    append_m3u_catchup_attributes(
-                        &mut line,
-                        catchup,
-                        self.t_catchup_mode.as_ref(),
-                        self.t_catchup_source.as_ref(),
-                    );
+            if !live.is_catchup_switched_off() {
+                if let Some(catchup) = live.catchup.as_ref() {
+                    let has_rewritten_catchup = self.t_catchup_mode.as_ref().is_some_and(|mode| !mode.is_empty())
+                        || self.t_catchup_source.as_ref().is_some_and(|source| !source.is_empty());
+                    if has_rewritten_catchup {
+                        append_m3u_catchup_attributes(
+                            &mut line,
+                            catchup,
+                            self.t_catchup_mode.as_ref(),
+                            self.t_catchup_source.as_ref(),
+                        );
+                    } else if let Some(mode) = flussonic_mode {
+                        // Unify catchup=/catchup-type=flussonic* to catchup-type only.
+                        // No catchup=, no shift-style catchup-source, no invented days.
+                        append_unified_catchup_type_attributes(&mut line, catchup, mode, None, false);
+                    } else if let Some(append_type) = append_type {
+                        // Unify catchup=/catchup-type=append to catchup-type="append" only.
+                        append_unified_catchup_type_attributes(
+                            &mut line,
+                            catchup,
+                            append_type,
+                            self.t_catchup_source.as_ref(),
+                            true,
+                        );
+                    } else {
+                        append_m3u_catchup_attributes(
+                            &mut line,
+                            catchup,
+                            self.t_catchup_mode.as_ref(),
+                            self.t_catchup_source.as_ref(),
+                        );
+                    }
                 }
             }
         }
@@ -328,7 +336,8 @@ impl crate::model::FieldGet for M3uPlaylistItem {
             | HeaderField::FailoverGroup
             | HeaderField::Year
             | HeaderField::Rating
-            | HeaderField::Votes => None,
+            | HeaderField::Votes
+            | HeaderField::Catchup => None,
         }
     }
 }

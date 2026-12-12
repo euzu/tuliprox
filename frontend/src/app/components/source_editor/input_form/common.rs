@@ -82,11 +82,11 @@ pub(super) fn CommonInputForm(props: &CommonInputFormProps) -> Html {
     if !props.allow_write {
         return html! {
             <Card class="tp__config-view__card">
-                { props.lead.clone() }
                 <div class="tp__config-view__cols-2">
-                    { config_field!(state.form, translate.t(LABEL_NAME), name) }
                     { config_field_bool!(state.form, translate.t(LABEL_ENABLED), enabled) }
+                    { config_field!(state.form, translate.t(LABEL_NAME), name) }
                 </div>
+                { props.lead.clone() }
                 { html_if!(props.sequential_group, {
                     <div class="tp__config-view__cols-2">
                     { config_field_optional!(state.form, translate.t(LABEL_SEQUENTIAL_GROUP), sequential_group) }
@@ -112,6 +112,11 @@ pub(super) fn CommonInputForm(props: &CommonInputFormProps) -> Html {
                                     { config_field_optional!(state.form, translate.t(LABEL_CACHE_DURATION), cache_duration) }
                                 })}
                             </div>
+                            { html_if!(state.form.account_disabled, {
+                                <div class="tp__config-view__cols-2">
+                                    { config_field_bool!(state.form, translate.t(LABEL_ACCOUNT_DISABLED), account_disabled) }
+                                </div>
+                            })}
                         </>
                     })}
                     { html_if!(!connection && props.cache_duration, {
@@ -130,11 +135,11 @@ pub(super) fn CommonInputForm(props: &CommonInputFormProps) -> Html {
 
     html! {
         <Card class="tp__config-view__card">
-            { props.lead.clone() }
             <div class="tp__config-view__cols-2">
-                { edit_field_text!(state, translate.t(LABEL_NAME), name, ConfigInputFormAction::Name) }
                 { edit_field_bool!(state, translate.t(LABEL_ENABLED), enabled, ConfigInputFormAction::Enabled) }
+                { edit_field_text!(state, translate.t(LABEL_NAME), name, ConfigInputFormAction::Name) }
             </div>
+            { props.lead.clone() }
             { html_if!(props.sequential_group, {
                 <div class="tp__config-view__cols-2">
                  { edit_field_number_option_u32!(state, translate.t(LABEL_SEQUENTIAL_GROUP), sequential_group, ConfigInputFormAction::SequentialGroup) }

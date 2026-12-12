@@ -587,6 +587,7 @@ fn input_with_aliases(root_url: &str, aliases: &[(&str, &str)]) -> Arc<ConfigInp
                 exp_date: None,
                 enabled: true,
                 stalker: None,
+                account_disabled_reason: None,
             })
             .collect(),
     );

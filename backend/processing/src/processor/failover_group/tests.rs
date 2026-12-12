@@ -213,6 +213,27 @@ fn archive_is_max_of_members() {
 }
 
 #[test]
+fn group_archive_from_member_clears_representative_switch_off() {
+    let mut a = live("solis", "1", "ZDF HD");
+    a.header.additional_properties = Some(StreamProperties::Live(Box::new(LiveStreamProperties {
+        tv_archive: Some(0),
+        tv_archive_duration: Some(0),
+        catchup_disabled: true,
+        ..LiveStreamProperties::default()
+    })));
+    let mut b = live("korath", "7", "ZDF FHD");
+    set_archive(&mut b, 7);
+    let mut playlist = vec![group("News", vec![a, b])];
+    group_playlist(&cfg(), None, "T", &mut playlist);
+    assert_eq!(archive_of(&playlist[0].channels[0]), Some(7));
+    let Some(StreamProperties::Live(live_props)) = playlist[0].channels[0].header.additional_properties.as_ref() else {
+        panic!("expected live properties");
+    };
+    assert!(!live_props.catchup_disabled);
+    assert_eq!(live_props.tv_archive, Some(1));
+}
+
+#[test]
 fn assemble_group_gets_tv_archive_and_catchup_of_first_archive_member_even_when_representative_has_none() {
     let a = live("solis", "1", "ZDF HD"); // representative has no archive or catchup
     let mut b = live("korath", "7", "ZDF FHD");

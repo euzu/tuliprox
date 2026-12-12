@@ -315,6 +315,7 @@ fn apply_archive_metadata(
                 live.tv_archive = Some(1);
                 live.tv_archive_duration = max_archive_duration;
                 live.catchup = first_archive_catchup;
+                live.catchup_disabled = false;
             }
             _ => {
                 group_header.additional_properties = Some(StreamProperties::Live(Box::new(LiveStreamProperties {

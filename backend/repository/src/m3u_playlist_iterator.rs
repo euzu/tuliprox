@@ -148,7 +148,9 @@ fn apply_rewrite(
         if is_redirect { flags.contains(M3uPlaylistIteratorFlags::MaskRedirectUrl) } else { true };
 
     let effective_source_url = resolve_effective_source_url(&m3u_pli, input_by_name);
-    let catchup_rewrite = if should_rewrite_urls {
+    let catchup_switched_off =
+        matches!(&m3u_pli.additional_properties, Some(StreamProperties::Live(live)) if live.is_catchup_switched_off());
+    let catchup_rewrite = if should_rewrite_urls && !catchup_switched_off {
         if let Some(StreamProperties::Live(live)) = m3u_pli.additional_properties.as_ref() {
             if let Some(catchup) = live.catchup.as_ref() {
                 build_m3u_catchup_rewrite(
@@ -193,7 +195,8 @@ fn apply_rewrite(
                 });
                 (!m3u_pli.time_shift.trim().is_empty() && has_no_explicit_catchup)
                     .then_some(flussonic_proxy_live_file("flussonic"))
-            });
+            })
+            .filter(|_| !catchup_switched_off);
         let stream_url = flussonic_live_file.map_or_else(
             || {
                 build_rewritten_url(
@@ -923,6 +926,71 @@ mod tests {
 
         assert_eq!(rewritten.t_stream_url.as_ref(), "https://example.com/m3u-stream/user/pass/813294.m3u8");
         assert!(rewritten.t_catchup_source.is_some());
+    }
+
+    #[test]
+    fn switched_off_item_gets_no_catchup_rewrite_or_flussonic_live_file() {
+        let ctx = UrlRewriteContext { base_url: "https://example.com", username: "user", password: "pass" };
+        // Stored catchup data or a stale timeshift must not revive a switched-off channel.
+        for (mode, catchup) in [
+            (
+                "append",
+                CatchupProperties {
+                    mode: Some("append".intern()),
+                    days: Some("7".intern()),
+                    source: Some("?utcstart=${timestamp}&offset=-${offset}".intern()),
+                    ..CatchupProperties::default()
+                },
+            ),
+            (
+                "flussonic",
+                CatchupProperties { catchup_type: Some("flussonic".intern()), ..CatchupProperties::default() },
+            ),
+        ] {
+            let mut item = m3u_item("http://provider/ch/index.m3u8");
+            item.time_shift = "7".intern();
+            item.additional_properties = Some(StreamProperties::Live(Box::new(LiveStreamProperties {
+                catchup: Some(catchup),
+                catchup_disabled: true,
+                ..LiveStreamProperties::default()
+            })));
+            let rewritten = apply_rewrite(
+                item,
+                &ctx,
+                1,
+                &[7u8; 16],
+                &HashMap::new(),
+                None,
+                M3uPlaylistIteratorFlagsSet::new(),
+                ProxyType::Reverse(None),
+            );
+            assert_eq!(rewritten.t_catchup_source, None, "{mode} catchup source must stay empty");
+            assert_eq!(rewritten.t_catchup_mode, None, "{mode} catchup mode must stay empty");
+            assert_eq!(
+                rewritten.t_stream_url.as_ref(),
+                "https://example.com/m3u-stream/user/pass/813294.m3u8",
+                "{mode} must keep the flat live path"
+            );
+        }
+
+        // Marker with only a stale timeshift: no flussonic live file either.
+        let mut item = m3u_item("http://provider/ch/index.m3u8");
+        item.time_shift = "7".intern();
+        item.additional_properties = Some(StreamProperties::Live(Box::new(LiveStreamProperties {
+            catchup_disabled: true,
+            ..LiveStreamProperties::default()
+        })));
+        let rewritten = apply_rewrite(
+            item,
+            &ctx,
+            1,
+            &[7u8; 16],
+            &HashMap::new(),
+            None,
+            M3uPlaylistIteratorFlagsSet::new(),
+            ProxyType::Reverse(None),
+        );
+        assert_eq!(rewritten.t_stream_url.as_ref(), "https://example.com/m3u-stream/user/pass/813294.m3u8");
     }
 
     #[test]

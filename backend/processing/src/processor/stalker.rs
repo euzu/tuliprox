@@ -816,6 +816,7 @@ mod tests {
                 exp_date: None,
                 stalker: Some(stalker_cfg_with_mac("00:1A:79:00:00:0B")),
                 enabled: true,
+                account_disabled_reason: None,
             }]),
             ..ConfigInput::default()
         }

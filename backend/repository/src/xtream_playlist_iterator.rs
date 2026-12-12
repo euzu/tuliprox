@@ -551,7 +551,11 @@ async fn xtream_item_json_with_archive(
 ) -> Result<String, TuliproxError> {
     prepare_xtream_resource_hosts(item, options).await;
     let mut doc = item.to_document(options);
-    if let Some(days) = archive_days {
+    // A channel whose catch-up was switched off keeps its zero archive flags,
+    // even when an EPG replay window is configured for it.
+    let switched_off =
+        matches!(&item.additional_properties, Some(StreamProperties::Live(live)) if live.is_catchup_switched_off());
+    if let Some(days) = archive_days.filter(|_| !switched_off) {
         doc.set_live_archive_days(days);
     }
     serde_json::to_string(&doc).map_err(|error| TuliproxError::RepositoryXtream(error.to_string()))

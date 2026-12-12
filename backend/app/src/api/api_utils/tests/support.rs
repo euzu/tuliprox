@@ -464,6 +464,7 @@ pub(in crate::api::api_utils::tests) fn create_test_dual_provider_app_config_wit
             exp_date: None,
             enabled: true,
             stalker: None,
+            account_disabled_reason: None,
         }]),
         ..ConfigInput::default()
     });

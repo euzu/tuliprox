@@ -24,8 +24,8 @@ use log::warn;
 use shared::{
     error::TuliproxError,
     model::{
-        ConfigInputAliasDto, ConfigInputDto, ConfigSortDto, ConfigSortRuleDto, ItemField, Prepare, SortOrder,
-        SortTarget, SourcesConfigDto, TargetGroupCluster,
+        AccountDisableReason, ConfigInputAliasDto, ConfigInputDto, ConfigSortDto, ConfigSortRuleDto, ItemField,
+        Prepare, SortOrder, SortTarget, SourcesConfigDto, TargetGroupCluster,
     },
     utils::Internable,
 };
@@ -279,6 +279,7 @@ fn append_sources_yml_alias(
         exp_date,
         enabled: true,
         stalker: None,
+        account_disabled_reason: None,
     };
     alias.prepare(next_index, &input_type)?;
     aliases.push(alias);
@@ -416,8 +417,14 @@ fn apply_account_source_patch(
                 .ok_or_else(|| TuliproxError::ConfigInput(format!("Missing input {input_name}")))?;
             let input = &mut doc.inputs[idx];
             if input.name == *account_name {
+                let was_enabled = !input.account_disabled;
                 changed |= !input.account_disabled;
                 input.account_disabled = true;
+                if was_enabled {
+                    // An automatic disable of an enabled account carries no
+                    // reason; only an already disabled account keeps its reason.
+                    input.account_disabled_reason = None;
+                }
                 return Ok(changed);
             }
             let alias = input
@@ -425,7 +432,11 @@ fn apply_account_source_patch(
                 .as_mut()
                 .and_then(|aliases| aliases.iter_mut().find(|alias| alias.name == *account_name))
                 .ok_or_else(|| TuliproxError::ConfigInput(format!("Missing alias {account_name}")))?;
+            let was_enabled = alias.enabled;
             changed |= std::mem::replace(&mut alias.enabled, false);
+            if was_enabled {
+                alias.account_disabled_reason = None;
+            }
         }
         SourcesYmlPatch::SetFetchedExpiry { input_name, account_name, exp_date, disable } => {
             let idx = *inputs_by_name.get(input_name.as_ref()).ok_or_else(|| {
@@ -442,15 +453,20 @@ fn apply_account_source_patch(
                 TuliproxError::ConfigPanelApi(format!("source.yml patch target input '{input_name}' was not found"))
             })?;
             if account_name == input_name {
-                if doc.inputs[idx].exp_date != Some(*exp_date)
-                    || doc.inputs[idx].account_disabled
-                    || !doc.inputs[idx].enabled
-                    || doc.inputs[idx].max_connections != 1
+                let input = &mut doc.inputs[idx];
+                let manually_disabled = input.is_manually_disabled();
+                if input.exp_date != Some(*exp_date)
+                    || (input.account_disabled && !manually_disabled)
+                    || !input.enabled
+                    || input.max_connections != 1
                 {
-                    doc.inputs[idx].exp_date = Some(*exp_date);
-                    doc.inputs[idx].enabled = true;
-                    doc.inputs[idx].account_disabled = false;
-                    doc.inputs[idx].max_connections = 1;
+                    input.exp_date = Some(*exp_date);
+                    input.enabled = true;
+                    if !manually_disabled {
+                        input.account_disabled = false;
+                        input.account_disabled_reason = None;
+                    }
+                    input.max_connections = 1;
                     changed = true;
                 }
                 return Ok(changed);
@@ -464,11 +480,16 @@ fn apply_account_source_patch(
                 TuliproxError::ConfigPanelApi(format!("source.yml patch: input '{input_name}' has no aliases"))
             })?;
             let alias = &mut aliases[alias_idx];
-            // A panel renewal is an explicit decision for this account and lifts a stored exclusion.
-            if alias.exp_date != Some(*exp_date) || alias.max_connections != 1 || !alias.enabled {
+            // A panel renewal updates the account; it lifts an automatic exclusion but never a manual one.
+            let manually_disabled = alias.is_manually_disabled();
+            if alias.exp_date != Some(*exp_date) || alias.max_connections != 1 || (!alias.enabled && !manually_disabled)
+            {
                 alias.exp_date = Some(*exp_date);
                 alias.max_connections = 1;
-                alias.enabled = true;
+                if !manually_disabled {
+                    alias.enabled = true;
+                    alias.account_disabled_reason = None;
+                }
                 changed = true;
             }
         }
@@ -503,6 +524,7 @@ fn apply_account_source_patch(
                 TuliproxError::ConfigPanelApi(format!("source.yml patch target input '{input_name}' was not found"))
             })?;
             let input = &mut doc.inputs[idx];
+            let manually_disabled = input.is_manually_disabled();
             let exp_date_changed = exp_date.is_some() && input.exp_date != *exp_date;
             if input.username.as_deref() != Some(username.as_str())
                 || input.password.as_deref() != Some(password.as_str())
@@ -511,7 +533,10 @@ fn apply_account_source_patch(
                 input.username = Some(username.clone());
                 input.password = Some(password.clone());
                 input.enabled = true;
-                input.account_disabled = false;
+                if !manually_disabled {
+                    input.account_disabled = false;
+                    input.account_disabled_reason = None;
+                }
                 input.max_connections = 1;
                 if let Some(exp_date) = *exp_date {
                     input.exp_date = Some(exp_date);
@@ -552,6 +577,7 @@ fn apply_account_source_patch(
                 }
                 return Ok(true);
             }
+            let manually_disabled = input.is_manually_disabled();
             let exp_date_changed = exp_date.is_some() && input.exp_date != *exp_date;
             if input.username.as_deref() != Some(username.as_str())
                 || input.password.as_deref() != Some(password.as_str())
@@ -560,7 +586,10 @@ fn apply_account_source_patch(
                 input.username = Some(username.clone());
                 input.password = Some(password.clone());
                 input.enabled = true;
-                input.account_disabled = false;
+                if !manually_disabled {
+                    input.account_disabled = false;
+                    input.account_disabled_reason = None;
+                }
                 input.max_connections = 1;
                 if let Some(exp_date) = *exp_date {
                     input.exp_date = Some(exp_date);
@@ -582,15 +611,19 @@ fn apply_account_source_patch(
                 TuliproxError::ConfigPanelApi(format!("source.yml patch: input '{input_name}' has no aliases"))
             })?;
             let alias = &mut aliases[alias_idx];
+            let manually_disabled = alias.is_manually_disabled();
             let exp_date_changed = exp_date.is_some() && alias.exp_date != *exp_date;
             if alias.username.as_deref() != Some(username.as_str())
                 || alias.password.as_deref() != Some(password.as_str())
                 || exp_date_changed
-                || !alias.enabled
+                || (!alias.enabled && !manually_disabled)
             {
                 alias.username = Some(username.clone());
                 alias.password = Some(password.clone());
-                alias.enabled = true;
+                if !manually_disabled {
+                    alias.enabled = true;
+                    alias.account_disabled_reason = None;
+                }
                 alias.max_connections = 1;
                 if let Some(exp_date) = *exp_date {
                     alias.exp_date = Some(exp_date);
@@ -1642,12 +1675,64 @@ fn plan_field(
     Ok(())
 }
 
+/// Builds an edit that removes one `key: value` entry: the whole line in a block mapping, or the
+/// entry plus one separator in a flow mapping.
+fn build_field_removal_edit(text: &str, value_range: &Range<usize>, key: &str) -> Result<TextEdit, TuliproxError> {
+    if is_flow_style_mapping_at(text, value_range) {
+        let Some(key_start) = text[..value_range.start].rfind(key) else {
+            return Err(TuliproxError::Config(format!("source.yml patch: field '{key}' not found before its value")));
+        };
+        let between = &text[key_start + key.len()..value_range.start];
+        if !between.trim().strip_prefix(':').is_some_and(|rest| rest.trim().is_empty()) {
+            return Err(TuliproxError::Config(format!("source.yml patch: field '{key}' has an unexpected layout")));
+        }
+        let mut start = key_start;
+        let mut end = value_range.end;
+        let rest = &text[end..];
+        if let Some(after_comma) = rest.strip_prefix(',') {
+            end += 1 + (after_comma.len() - after_comma.trim_start().len());
+        } else {
+            let before = text[..start].trim_end();
+            if let Some(comma) = before.strip_suffix(',') {
+                start = comma.len();
+            }
+        }
+        return Ok(TextEdit { range: start..end, replacement: String::new() });
+    }
+    let line_start = text[..value_range.start].rfind('\n').map_or(0, |pos| pos + 1);
+    Ok(TextEdit { range: line_start..line_end_offset(text, value_range.end), replacement: String::new() })
+}
+
+/// Plans the `account_disabled_reason` edit for one changed reason: replace or insert the new
+/// value, or remove the entry when the account is enabled again and carries no reason.
+fn plan_disable_reason_edit(
+    text: &str,
+    existing: Option<Range<usize>>,
+    anchors: &[Option<Range<usize>>],
+    before: Option<AccountDisableReason>,
+    expected: Option<AccountDisableReason>,
+    edits: &mut Vec<TextEdit>,
+) -> Result<(), TuliproxError> {
+    if before == expected {
+        return Ok(());
+    }
+    if let Some(reason) = expected {
+        plan_field(text, existing, anchors, "account_disabled_reason", reason.as_str(), edits)
+    } else {
+        if let Some(range) = existing {
+            edits.push(build_field_removal_edit(text, &range, "account_disabled_reason")?);
+        }
+        Ok(())
+    }
+}
+
 /// Plans the scalar edits shared by root inputs and aliases.
 ///
 /// `name_span` anchors every field that has no better sibling to attach to.
 struct AccountFieldSpans {
     name: Range<usize>,
     enabled: Option<Range<usize>>,
+    account_disabled_reason: Option<Range<usize>>,
     url: Option<Range<usize>>,
     username: Option<Range<usize>>,
     password: Option<Range<usize>>,
@@ -1660,6 +1745,7 @@ impl AccountFieldSpans {
         Ok(Self {
             name: span_byte_range(&value.name)?,
             enabled: opt_span(value.enabled.as_ref())?,
+            account_disabled_reason: opt_span(value.account_disabled_reason.as_ref())?,
             url: opt_span(value.url.as_ref())?,
             username: opt_span(value.username.as_ref())?,
             password: opt_span(value.password.as_ref())?,
@@ -1672,6 +1758,7 @@ impl AccountFieldSpans {
         Ok(Self {
             name: span_byte_range(&value.name)?,
             enabled: opt_span(value.enabled.as_ref())?,
+            account_disabled_reason: opt_span(value.account_disabled_reason.as_ref())?,
             url: opt_span(value.url.as_ref())?,
             username: opt_span(value.username.as_ref())?,
             password: opt_span(value.password.as_ref())?,
@@ -1779,6 +1866,14 @@ fn plan_scalar_field_edits(
             edits,
         )?;
     }
+    plan_disable_reason_edit(
+        text,
+        spans.account_disabled_reason.clone(),
+        &[opt_span(value.account_disabled.as_ref())?, Some(spans.name.clone())],
+        before.account_disabled_reason,
+        expected.account_disabled_reason,
+        edits,
+    )?;
     plan_panel_api_credits_edit(text, value, before, expected, edits)
 }
 
@@ -1846,7 +1941,15 @@ fn plan_alias_scalar_edits(
         exp_date: (before.exp_date != expected.exp_date).then_some(expected.exp_date).flatten(),
         max_connections: (before.max_connections != expected.max_connections).then_some(expected.max_connections),
     };
-    plan_account_scalar_edits(text, &spans, &changes, edits)
+    plan_account_scalar_edits(text, &spans, &changes, edits)?;
+    plan_disable_reason_edit(
+        text,
+        spans.account_disabled_reason.clone(),
+        &[spans.enabled.clone(), Some(spans.name_anchor())],
+        before.account_disabled_reason,
+        expected.account_disabled_reason,
+        edits,
+    )
 }
 
 fn plan_alias_structural_edits(
@@ -1970,6 +2073,7 @@ pub(crate) fn runtime_patch_document(sources: &crate::model::SourcesConfig) -> S
                 priority: input.priority,
                 enabled: input.enabled,
                 account_disabled: input.account_disabled,
+                account_disabled_reason: input.account_disabled_reason,
                 max_connections: input.max_connections,
                 exp_date: input.exp_date,
                 panel_api: input.panel_api.as_ref().map(shared::model::PanelApiConfigDto::from),
@@ -1987,6 +2091,7 @@ pub(crate) fn runtime_patch_document(sources: &crate::model::SourcesConfig) -> S
                             priority: alias.priority,
                             exp_date: alias.exp_date,
                             stalker: None,
+                            account_disabled_reason: alias.account_disabled_reason,
                         })
                         .collect()
                 }),
@@ -2022,6 +2127,10 @@ pub(crate) fn merge_runtime_document(
         input.exp_date = updated.exp_date;
         input.enabled = updated.enabled;
         input.account_disabled = updated.account_disabled;
+        input.account_disabled_reason = updated.account_disabled_reason;
+        if !input.account_disabled {
+            input.account_disabled_reason = None;
+        }
         input.max_connections = updated.max_connections;
         input.priority = updated.priority;
         input.panel_api = updated.panel_api.as_ref().map(crate::model::PanelApiConfig::from);
@@ -2031,6 +2140,9 @@ pub(crate) fn merge_runtime_document(
             let mut converted = Vec::with_capacity(aliases.len());
             for alias in aliases {
                 let mut runtime = crate::model::ConfigInputAlias::from(&alias);
+                if runtime.enabled {
+                    runtime.account_disabled_reason = None;
+                }
                 if let Some(old) = previous.iter().find(|old| old.name == alias.name) {
                     runtime.id = old.id;
                     runtime.stalker.clone_from(&old.stalker);
@@ -2468,6 +2580,31 @@ mod tests {
         assert!(patched_text.contains("name: provider, enabled: false"));
     }
 
+    #[test]
+    fn clearing_a_reason_removes_the_flow_field() {
+        let fixture = "inputs:\n  - { name: provider, url: http://main.example, account_disabled: true, account_disabled_reason: auto }\nsources: []\n";
+        let doc: crate::config_loader::source_patch::SourcePatchDocument =
+            serde_saphyr::from_str(fixture).expect("parse");
+
+        let before = ConfigInputDto {
+            name: "provider".into(),
+            url: "http://main.example".to_string(),
+            account_disabled: true,
+            account_disabled_reason: Some(AccountDisableReason::Auto),
+            ..Default::default()
+        };
+        let mut expected = before.clone();
+        expected.account_disabled = false;
+        expected.account_disabled_reason = None;
+
+        let mut edits = Vec::new();
+        plan_scalar_field_edits(fixture, &doc, &Arc::from("provider"), &before, &expected, &mut edits).expect("plan");
+        let patched_text = edits_to_text(fixture, edits);
+        assert!(!patched_text.contains("account_disabled_reason"), "reason entry removed: {patched_text}");
+        let reparsed: SourcesConfigDto = serde_saphyr::from_str(&patched_text).expect("reparse patched input");
+        assert_eq!(reparsed.inputs[0], expected);
+    }
+
     // -----------------------------------------------------------------------
     // End-to-end: the central transaction against a real on-disk source.yml.
     // -----------------------------------------------------------------------
@@ -2891,6 +3028,278 @@ sources: []
             assert!(patched_text.contains("password: alias-pass, exp_date: 200"));
 
             let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[tokio::test]
+        async fn manual_exclusion_survives_renewal_and_credential_updates() {
+            use shared::model::AccountDisableReason;
+            let dir = unique_path("manual-exclusion");
+            std::fs::create_dir_all(&dir).expect("mkdir");
+            let source_path = dir.join("source.yml");
+            let backup_dir = dir.join("backup");
+            std::fs::create_dir_all(&backup_dir).expect("mkdir backup");
+            let fixture = concat!(
+                "inputs:\n",
+                "  - name: provider\n",
+                "    type: xtream\n",
+                "    url: http://main.example\n",
+                "    username: user\n",
+                "    password: pass\n",
+                "    account_disabled: true\n",
+                "    account_disabled_reason: manual\n",
+                "    exp_date: 100\n",
+                "    aliases:\n",
+                "      - name: alias-a\n",
+                "        url: http://a.example\n",
+                "        username: a-user\n",
+                "        password: a-pass\n",
+                "        enabled: false\n",
+                "        account_disabled_reason: manual\n",
+                "        exp_date: 100\n",
+                "sources: []\n",
+            );
+            tokio::fs::write(&source_path, fixture).await.expect("write fixture");
+            let app_cfg = build_app_config(&backup_dir);
+
+            let disable_and_expiry = [
+                SourcesYmlPatch::SetAccountDisabled {
+                    input_name: Arc::from("provider"),
+                    account_name: Arc::from("provider"),
+                },
+                SourcesYmlPatch::SetFetchedExpiry {
+                    input_name: Arc::from("provider"),
+                    account_name: Arc::from("alias-a"),
+                    exp_date: 150,
+                    disable: true,
+                },
+            ];
+            execute_fixture_patches(&app_cfg, &source_path, &disable_and_expiry).await.expect("auto disable");
+
+            let renewals = [
+                SourcesYmlPatch::UpdatePanelAccountExpiry {
+                    input_name: Arc::from("provider"),
+                    account_name: Arc::from("provider"),
+                    exp_date: 200,
+                },
+                SourcesYmlPatch::UpdatePanelAccountExpiry {
+                    input_name: Arc::from("provider"),
+                    account_name: Arc::from("alias-a"),
+                    exp_date: 200,
+                },
+            ];
+            execute_fixture_patches(&app_cfg, &source_path, &renewals).await.expect("panel renewal");
+
+            let root_credentials = [SourcesYmlPatch::UpdateRootCredentials {
+                input_name: Arc::from("provider"),
+                username: "renewed-user".to_string(),
+                password: "renewed-pass".to_string(),
+                exp_date: Some(300),
+            }];
+            execute_fixture_patches(&app_cfg, &source_path, &root_credentials).await.expect("root credentials");
+
+            let provisioned = [SourcesYmlPatch::PersistProvisionedAccount {
+                input_name: Arc::from("provider"),
+                username: "provisioned-user".to_string(),
+                password: "provisioned-pass".to_string(),
+                exp_date: Some(400),
+            }];
+            execute_fixture_patches(&app_cfg, &source_path, &provisioned).await.expect("provisioned account");
+
+            let alias_credentials = [SourcesYmlPatch::UpdateAliasCredentials {
+                input_name: Arc::from("provider"),
+                alias_name: Arc::from("alias-a"),
+                username: "renewed-alias".to_string(),
+                password: "renewed-alias-pass".to_string(),
+                exp_date: Some(300),
+            }];
+            execute_fixture_patches(&app_cfg, &source_path, &alias_credentials).await.expect("alias credentials");
+
+            let patched_text = tokio::fs::read_to_string(&source_path).await.expect("read");
+            let parsed: SourcesConfigDto = serde_saphyr::from_str(&patched_text).expect("reparse");
+            let root = &parsed.inputs[0];
+            assert!(root.account_disabled);
+            assert_eq!(root.account_disabled_reason, Some(AccountDisableReason::Manual));
+            assert!(root.enabled);
+            assert_eq!(root.username.as_deref(), Some("provisioned-user"));
+            assert_eq!(root.exp_date, Some(400));
+            let alias = &root.aliases.as_ref().expect("aliases")[0];
+            assert!(!alias.enabled);
+            assert_eq!(alias.account_disabled_reason, Some(AccountDisableReason::Manual));
+            assert_eq!(alias.username.as_deref(), Some("renewed-alias"));
+            assert_eq!(alias.exp_date, Some(300));
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[tokio::test]
+        async fn auto_exclusion_with_explicit_reason_is_cleared_by_renewal() {
+            let dir = unique_path("auto-exclusion");
+            std::fs::create_dir_all(&dir).expect("mkdir");
+            let source_path = dir.join("source.yml");
+            let backup_dir = dir.join("backup");
+            std::fs::create_dir_all(&backup_dir).expect("mkdir backup");
+            let fixture = concat!(
+                "inputs:\n",
+                "  - name: provider\n",
+                "    type: xtream\n",
+                "    url: http://main.example\n",
+                "    username: user\n",
+                "    password: pass\n",
+                "    account_disabled: true\n",
+                "    account_disabled_reason: auto\n",
+                "    exp_date: 100\n",
+                "    aliases:\n",
+                "      - name: alias-a\n",
+                "        url: http://a.example\n",
+                "        username: a-user\n",
+                "        password: a-pass\n",
+                "        enabled: false\n",
+                "        account_disabled_reason: auto\n",
+                "        exp_date: 100\n",
+                "sources: []\n",
+            );
+            tokio::fs::write(&source_path, fixture).await.expect("write fixture");
+            let app_cfg = build_app_config(&backup_dir);
+            let renewals = [
+                SourcesYmlPatch::UpdatePanelAccountExpiry {
+                    input_name: Arc::from("provider"),
+                    account_name: Arc::from("provider"),
+                    exp_date: 200,
+                },
+                SourcesYmlPatch::UpdatePanelAccountExpiry {
+                    input_name: Arc::from("provider"),
+                    account_name: Arc::from("alias-a"),
+                    exp_date: 200,
+                },
+            ];
+            execute_fixture_patches(&app_cfg, &source_path, &renewals).await.expect("panel renewal");
+
+            let patched_text = tokio::fs::read_to_string(&source_path).await.expect("read");
+            let parsed: SourcesConfigDto = serde_saphyr::from_str(&patched_text).expect("reparse");
+            let root = &parsed.inputs[0];
+            assert!(!root.account_disabled);
+            assert_eq!(root.account_disabled_reason, None);
+            assert_eq!(root.exp_date, Some(200));
+            let alias = &root.aliases.as_ref().expect("aliases")[0];
+            assert!(alias.enabled);
+            assert_eq!(alias.account_disabled_reason, None);
+            assert_eq!(alias.exp_date, Some(200));
+            assert!(!patched_text.contains("account_disabled_reason"), "stale reason line removed: {patched_text}");
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn auto_disable_of_enabled_account_with_stale_manual_reason_clears_it() {
+            let fixture = concat!(
+                "inputs:\n",
+                "  - name: provider\n",
+                "    type: xtream\n",
+                "    url: http://main.example\n",
+                "    username: user\n",
+                "    password: pass\n",
+                "    account_disabled: false\n",
+                "    account_disabled_reason: manual\n",
+                "    exp_date: 100\n",
+                "    aliases:\n",
+                "      - name: alias-a\n",
+                "        url: http://a.example\n",
+                "        username: a-user\n",
+                "        password: a-pass\n",
+                "        enabled: true\n",
+                "        account_disabled_reason: manual\n",
+                "        exp_date: 100\n",
+                "sources: []\n",
+            );
+            let mut doc: SourcesConfigDto = serde_saphyr::from_str(fixture).expect("parse fixture");
+            let root_disable = SourcesYmlPatch::SetAccountDisabled {
+                input_name: Arc::from("provider"),
+                account_name: Arc::from("provider"),
+            };
+            let alias_disable = SourcesYmlPatch::SetAccountDisabled {
+                input_name: Arc::from("provider"),
+                account_name: Arc::from("alias-a"),
+            };
+            apply_sources_yml_patches(&mut doc, std::slice::from_ref(&root_disable)).expect("root auto disable");
+            apply_sources_yml_patches(&mut doc, std::slice::from_ref(&alias_disable)).expect("alias auto disable");
+            let root = &doc.inputs[0];
+            assert!(root.account_disabled);
+            assert_eq!(root.account_disabled_reason, None);
+            let alias = &root.aliases.as_ref().expect("aliases")[0];
+            assert!(!alias.enabled);
+            assert_eq!(alias.account_disabled_reason, None);
+
+            let root_renewal = SourcesYmlPatch::UpdatePanelAccountExpiry {
+                input_name: Arc::from("provider"),
+                account_name: Arc::from("provider"),
+                exp_date: 200,
+            };
+            let alias_renewal = SourcesYmlPatch::UpdatePanelAccountExpiry {
+                input_name: Arc::from("provider"),
+                account_name: Arc::from("alias-a"),
+                exp_date: 200,
+            };
+            apply_sources_yml_patches(&mut doc, std::slice::from_ref(&root_renewal)).expect("root renewal");
+            apply_sources_yml_patches(&mut doc, std::slice::from_ref(&alias_renewal)).expect("alias renewal");
+            let root = &doc.inputs[0];
+            assert!(!root.account_disabled);
+            assert_eq!(root.account_disabled_reason, None);
+            let alias = &root.aliases.as_ref().expect("aliases")[0];
+            assert!(alias.enabled);
+            assert_eq!(alias.account_disabled_reason, None);
+        }
+
+        #[test]
+        fn merge_runtime_document_drops_reason_of_enabled_accounts() {
+            let alias = crate::model::ConfigInputAlias {
+                id: 2,
+                name: Arc::from("alias-a"),
+                url: "http://a.example".to_string(),
+                username: Some("alias-user".to_string()),
+                password: Some("alias-pass".to_string()),
+                priority: 0,
+                max_connections: 1,
+                exp_date: None,
+                enabled: true,
+                account_disabled_reason: Some(AccountDisableReason::Manual),
+                stalker: None,
+            };
+            let enabled_root = crate::model::ConfigInput {
+                id: 1,
+                name: Arc::from("provider"),
+                url: "http://main.example".to_string(),
+                username: Some("user".to_string()),
+                password: Some("pass".to_string()),
+                enabled: true,
+                account_disabled: false,
+                account_disabled_reason: Some(AccountDisableReason::Manual),
+                aliases: Some(vec![alias]),
+                ..crate::model::ConfigInput::default()
+            };
+            let disabled_root = crate::model::ConfigInput {
+                id: 3,
+                name: Arc::from("provider-b"),
+                url: "http://b.example".to_string(),
+                username: Some("user-b".to_string()),
+                password: Some("pass-b".to_string()),
+                enabled: true,
+                account_disabled: true,
+                account_disabled_reason: Some(AccountDisableReason::Manual),
+                ..crate::model::ConfigInput::default()
+            };
+            let current = crate::model::SourcesConfig {
+                inputs: vec![Arc::new(enabled_root), Arc::new(disabled_root)],
+                ..crate::model::SourcesConfig::default()
+            };
+            let doc = runtime_patch_document(&current);
+            let next = merge_runtime_document(&current, doc).expect("merge runtime document");
+            assert!(!next.inputs[0].account_disabled);
+            assert_eq!(next.inputs[0].account_disabled_reason, None);
+            let merged_alias = &next.inputs[0].aliases.as_ref().expect("aliases")[0];
+            assert!(merged_alias.enabled);
+            assert_eq!(merged_alias.account_disabled_reason, None);
+            assert!(next.inputs[1].account_disabled);
+            assert_eq!(next.inputs[1].account_disabled_reason, Some(AccountDisableReason::Manual));
         }
 
         #[tokio::test]

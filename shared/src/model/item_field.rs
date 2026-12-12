@@ -89,6 +89,7 @@ pub enum HeaderField {
     Year,
     Rating,
     Votes,
+    Catchup,
 }
 
 impl HeaderField {
@@ -124,6 +125,7 @@ impl HeaderField {
             ("year", HeaderField::Year),
             ("rating", HeaderField::Rating),
             ("votes", HeaderField::Votes),
+            ("catchup", HeaderField::Catchup),
         ];
         TABLE.iter().find(|(key, _)| name.eq_ignore_ascii_case(key)).map(|(_, field)| *field)
     }
@@ -153,6 +155,7 @@ impl HeaderField {
             Self::Year => "year",
             Self::Rating => "rating",
             Self::Votes => "votes",
+            Self::Catchup => "catchup",
         }
     }
 }

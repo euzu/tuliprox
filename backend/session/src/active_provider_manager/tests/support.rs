@@ -79,6 +79,7 @@ pub(in crate::active_provider_manager::tests) fn create_test_app_config_with_dua
             exp_date: None,
             enabled: true,
             stalker: None,
+            account_disabled_reason: None,
         }]),
         1,
     )
@@ -110,6 +111,7 @@ pub(in crate::active_provider_manager::tests) fn create_test_app_config_with_poo
             exp_date: None,
             enabled: true,
             stalker: None,
+            account_disabled_reason: None,
         }]),
         primary_max,
     )

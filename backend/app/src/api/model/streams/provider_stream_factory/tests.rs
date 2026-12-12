@@ -348,6 +348,7 @@ fn a_failed_stream_of_an_alias_with_encoded_credentials_is_blamed_on_the_alias()
             exp_date: None,
             enabled: true,
             stalker: None,
+            account_disabled_reason: None,
         }]),
         ..Default::default()
     };

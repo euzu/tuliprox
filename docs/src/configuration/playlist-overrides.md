@@ -138,7 +138,7 @@ The allowed fields depend on the item kind. `live` covers live channels, `vod` c
 series entries.
 
 - **All kinds**: `name`, `title`, `group`, `logo`.
-- **Live only**: `logo_small`, `epg_channel_id`, `chno`, `parent_code`, `audio_track`, `time_shift`, `rec`.
+- **Live only**: `logo_small`, `epg_channel_id`, `chno`, `parent_code`, `audio_track`, `time_shift`, `rec`, `catchup`.
 - **VOD and series only**: `tmdb`, `plot`, `genre`, `cast`, `director`, `release_date`, `rating`.
 
 Validation rules, checked on every save and reported as field errors (`422`):
@@ -147,6 +147,7 @@ Validation rules, checked on every save and reported as field errors (`422`):
 - `logo`, `logo_small` — an `http` or `https` URL with a host.
 - `epg_channel_id` — non-empty and not blank.
 - `chno` — 1 to 999999.
+- `catchup`: a whole number of days, 0 or more.
 - `parent_code`, `audio_track`, `time_shift`, `rec` — free text.
 - `tmdb` — an integer of 1 or greater.
 - `release_date` — `YYYY-MM-DD`.
@@ -166,6 +167,11 @@ How the applied values land in the output:
   the item to automatic numbering.
 - `parent_code`, `audio_track`, `time_shift` and `rec` are used by the player, catch-up and recording paths
   exactly as provider values are.
+- `catchup`: `0` and `null` switch catch-up off (no Xtream archive flags, no M3U catch-up attributes and no
+  `timeshift` attribute); a positive value limits the archive window to at most that many days, caps a numeric
+  `time_shift` at the same count, and never extends the provider window. Switching off also applies to live items
+  without provider catch-up properties. The switch-off takes precedence over `time_shift`: a `time_shift` value in
+  the same override or from a mapping does not bring catch-up back on a switched-off item.
 
 ---
 

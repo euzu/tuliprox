@@ -321,6 +321,7 @@
       "WEB_ROOT": "Filesystem path that serves the frontend assets for the API endpoint. Default: ./web"
     },
     "CONFIG_INPUT": {
+      "ACCOUNT_DISABLED": "Yalnızca kök hesabı dışlar; takma adlar kullanılabilir durumda kalır. Tüm girdiyi devre dışı bırakan Etkin seçeneğinden farklıdır. Tuliprox, kendisinin yaptığı otomatik bir dışlamayı (yasaklandı, devre dışı bırakıldı veya süresi doldu) yenilemede ya da kimlik bilgileri güncellendiğinde temizler. Burada yaptığınız dışlama, siz kaldırmadıkça kalır.",
       "CACHE_DURATION": "Playlist cache duration (e.g. 12h, 1d, 30m). Cached playlists are reused to reduce downloads.",
       "ENABLED": "If disabled, the processing for this input is skipped.",
       "EXP_DATE": "Manual expiration date for this input (YYYY-MM-DD HH:MM:SS format or Unix timestamp).",
@@ -358,7 +359,7 @@
       "GET_EPG_MB": "Maximum accepted EPG response size in MiB."
     },
     "CONFIG_INPUT_ALIAS": {
-      "ENABLED": "Enables or disables this specific alias.",
+      "ENABLED": "Bu belirli takma adı etkinleştirir veya devre dışı bırakır. Burada devre dışı bırakmak manuel bir dışlamadır: Tuliprox, siz yeniden etkinleştirene kadar yenilemelerde ve kimlik bilgileri güncellemelerinde bu takma adı devre dışı bırakır. Otomatik bir dışlama (yasaklandı, devre dışı bırakıldı veya süresi doldu) Tuliprox tarafından temizlenir.",
       "EXP_DATE": "Expiration date for this alias connection.",
       "MAX_CONNECTIONS": "Maximum number of simultaneous connections allowed for this specific alias.",
       "NAME": "Human readable name for this entry.",

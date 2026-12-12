@@ -7,7 +7,7 @@ use crate::{
 };
 use shared::{
     error::TuliproxError,
-    model::{ConfigInputAliasDto, InputType},
+    model::{AccountDisableReason, ConfigInputAliasDto, InputType},
 };
 use std::{future::Future, path::Path, sync::Arc};
 
@@ -44,16 +44,37 @@ fn sync_runtime_csv_accounts(
                 input.priority = updated.priority;
                 let renewed =
                     renewed_account.is_some_and(|name| name == input.name.as_ref() || name == updated.name.as_ref());
-                input.account_disabled = !updated.enabled || (runtime.account_disabled && !renewed);
+                if runtime.is_manually_disabled() {
+                    input.account_disabled = true;
+                    input.account_disabled_reason = Some(AccountDisableReason::Manual);
+                } else {
+                    input.account_disabled = !updated.enabled || (runtime.account_disabled && !renewed);
+                    input.account_disabled_reason = if !input.account_disabled {
+                        None
+                    } else if runtime.account_disabled && !renewed {
+                        runtime.account_disabled_reason
+                    } else {
+                        updated.account_disabled_reason
+                    };
+                }
             } else if root.is_some() {
                 input.account_disabled = true;
+                input.account_disabled_reason =
+                    if runtime.account_disabled { runtime.account_disabled_reason } else { None };
             }
             input.aliases = Some(after.iter().filter(|alias| Some(&alias.name) != root_name).cloned().collect());
             for alias in input.aliases.iter_mut().flatten() {
-                if renewed_account != Some(alias.name.as_ref())
-                    && runtime.aliases.iter().flatten().any(|old| old.name == alias.name && !old.enabled)
-                {
-                    alias.enabled = false;
+                if let Some(old) = runtime.aliases.iter().flatten().find(|old| old.name == alias.name) {
+                    if old.is_manually_disabled() {
+                        alias.enabled = false;
+                        alias.account_disabled_reason = Some(AccountDisableReason::Manual);
+                    } else if renewed_account != Some(alias.name.as_ref()) && !old.enabled {
+                        alias.enabled = false;
+                        alias.account_disabled_reason = old.account_disabled_reason;
+                    }
+                }
+                if alias.enabled {
+                    alias.account_disabled_reason = None;
                 }
             }
         }
@@ -256,5 +277,73 @@ mod tests {
         assert_eq!(aliases[0].password.as_deref(), Some("p\"w;q"));
         assert_eq!(aliases[0].url, "http://p.example:8080");
         std::env::remove_var("TULIPROX_TEST_CSV4_PASS_6A8E");
+    }
+
+    #[tokio::test]
+    async fn csv_sync_auto_disable_of_enabled_root_drops_stale_manual_reason() {
+        use crate::{
+            api::api_utils::tests::group_playback_support::GroupPlaybackEnv,
+            model::{ConfigInput, SourcesConfig},
+        };
+
+        let env = GroupPlaybackEnv::builder(&["solis"]).build().await;
+        let csv_path = std::path::PathBuf::from("/tmp/tuliprox-internal-csv-test/aliases.csv");
+        let batch_url = format!("batch://{}", csv_path.display());
+        let runtime = ConfigInput {
+            id: 1,
+            name: Arc::from("provider"),
+            input_type: InputType::XtreamBatch,
+            url: "http://p.example:8080".to_string(),
+            username: Some("user".to_string()),
+            password: Some("pass".to_string()),
+            enabled: true,
+            account_disabled: false,
+            account_disabled_reason: Some(AccountDisableReason::Manual),
+            t_batch_url: Some(batch_url),
+            ..ConfigInput::default()
+        };
+        env.app_state
+            .app_config
+            .sources
+            .store(Arc::new(SourcesConfig { inputs: vec![Arc::new(runtime.clone())], ..SourcesConfig::default() }));
+        let alias = |enabled: bool, reason: Option<AccountDisableReason>| ConfigInputAliasDto {
+            id: 7,
+            name: Arc::from("acct"),
+            url: "http://p.example:8080".to_string(),
+            username: Some("user".to_string()),
+            password: Some("pass".to_string()),
+            enabled,
+            account_disabled_reason: reason,
+            ..ConfigInputAliasDto::default()
+        };
+        sync_runtime_csv_accounts(
+            &env.app_state,
+            &csv_path,
+            std::slice::from_ref(&alias(true, None)),
+            std::slice::from_ref(&alias(false, None)),
+            None,
+        )
+        .expect("csv sync");
+        let next = env.app_state.app_config.sources.load_full();
+        assert!(next.inputs[0].account_disabled);
+        assert_eq!(next.inputs[0].account_disabled_reason, None);
+
+        // A manual exclusion written to the CSV row itself survives the sync.
+        let runtime = ConfigInput { account_disabled_reason: Some(AccountDisableReason::Auto), ..runtime };
+        env.app_state
+            .app_config
+            .sources
+            .store(Arc::new(SourcesConfig { inputs: vec![Arc::new(runtime)], ..SourcesConfig::default() }));
+        sync_runtime_csv_accounts(
+            &env.app_state,
+            &csv_path,
+            std::slice::from_ref(&alias(true, None)),
+            std::slice::from_ref(&alias(false, Some(AccountDisableReason::Manual))),
+            None,
+        )
+        .expect("csv sync");
+        let next = env.app_state.app_config.sources.load_full();
+        assert!(next.inputs[0].account_disabled);
+        assert_eq!(next.inputs[0].account_disabled_reason, Some(AccountDisableReason::Manual));
     }
 }

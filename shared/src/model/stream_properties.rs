@@ -8,14 +8,17 @@ use std::sync::Arc;
 /// `tv_archive > 0` or any catchup configuration, or the header has a non-blank timeshift.
 /// The duration comes from a positive `tv_archive_duration`, else positive `catchup.days`,
 /// else a positive numeric timeshift; missing or non-positive values yield `None`.
+/// A channel switched off by mapping or override never advertises an archive.
 #[must_use]
 pub fn archive_info(props: Option<&StreamProperties>, time_shift: &str) -> (bool, Option<u32>) {
     let live = match props {
         Some(StreamProperties::Live(live)) => Some(live.as_ref()),
         _ => None,
     };
-    let has_archive = live.is_some_and(|live| live.tv_archive.unwrap_or(0) > 0 || live.catchup.is_some())
-        || !time_shift.trim().is_empty();
+    if live.is_some_and(LiveStreamProperties::is_catchup_switched_off) {
+        return (false, None);
+    }
+    let has_archive = live.is_some_and(LiveStreamProperties::has_catchup) || !time_shift.trim().is_empty();
     if !has_archive {
         return (false, None);
     }

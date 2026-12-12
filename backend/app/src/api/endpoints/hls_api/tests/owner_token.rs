@@ -578,6 +578,7 @@ async fn wrapper_seals_the_entry_url_not_the_account_resolved_url() {
             exp_date: None,
             enabled: true,
             stalker: None,
+            account_disabled_reason: None,
         }]);
     })
     .await;
@@ -697,6 +698,7 @@ fn with_alias_account(input: &mut ConfigInput) {
         exp_date: None,
         enabled: true,
         stalker: None,
+        account_disabled_reason: None,
     }]);
 }
 
@@ -888,6 +890,38 @@ async fn leaked_relative_path_resolves_the_same_for_kind_and_legacy_tokens() {
         fetched.push(path.replace(&format!("dvr-{index}"), "dvr"));
     }
     assert_eq!(fetched[0], fetched[1], "four-field and legacy tokens resolve the same origin path");
+}
+
+#[tokio::test]
+async fn leaked_archive_paths_are_refused_for_switched_off_channel() {
+    use shared::model::{LiveStreamProperties, StreamProperties};
+
+    let fixture = owner_token_fixture(playlist_origin_handler(MEDIA_PLAYLIST)).await;
+    let mut item = test_m3u_hls_item(&fixture.input, VIRTUAL_ID, STREAM_REF, &fixture.entry_url);
+    item.additional_properties = Some(StreamProperties::Live(Box::new(LiveStreamProperties {
+        tv_archive: Some(0),
+        tv_archive_duration: Some(0),
+        catchup_disabled: true,
+        ..LiveStreamProperties::default()
+    })));
+    cache_test_m3u_hls_item(&fixture.app_state, &fixture.target, item).await;
+    let device = client("10.0.0.1", 50_242);
+    let (token, _session_token, _segment) = start_playback(&fixture, &device).await;
+    let sealed = token.trim_end_matches(".m3u8");
+
+    for relative in ["dvr-2026/07/24/14/13/38-06800.ts", "2026/07/24/14/13/38-06800.ts"] {
+        let uri = format!(
+            "/hls/hls-user/hls-pass/{}/{}/{VIRTUAL_ID}/{sealed}/{relative}",
+            fixture.target.id, fixture.input.id
+        );
+        let response = get_response(Arc::clone(&fixture.app_state), &uri, None).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{uri}");
+    }
+    assert!(
+        !fixture.origin.requests().iter().any(|request| request_path(request).contains("06800.ts")),
+        "switched-off archive must not be fetched upstream: {:?}",
+        fixture.origin.requests()
+    );
 }
 
 fn attribute_uri(line: &str) -> Option<&str> { line.split_once("URI=\"")?.1.split_once('"').map(|(uri, _)| uri) }

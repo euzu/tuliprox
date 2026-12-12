@@ -37,10 +37,10 @@ use shared::{
     concat_string,
     error::TuliproxError,
     model::{
-        ConfigInputAliasDto, ConfigInputDto, ConfigInputOptionsDto, ConfigInputStagedDto, ConfigInputUpdateQualityDto,
-        ConfigProviderDto, EpgSmartMatchConfigDto, EpgSourceDto, FlussonicHlsCatchup, InputFetchMethod, InputType,
-        MediaServerInputConfigDto, MediaServerLibrarySelector, OnConnectErrorPolicy, PluginSummaryDto,
-        ProviderUrlSelectionPolicy, StagedInputType, StalkerDeviceProfileDto, StalkerInputConfigDto,
+        AccountDisableReason, ConfigInputAliasDto, ConfigInputDto, ConfigInputOptionsDto, ConfigInputStagedDto,
+        ConfigInputUpdateQualityDto, ConfigProviderDto, EpgSmartMatchConfigDto, EpgSourceDto, FlussonicHlsCatchup,
+        InputFetchMethod, InputType, MediaServerInputConfigDto, MediaServerLibrarySelector, OnConnectErrorPolicy,
+        PluginSummaryDto, ProviderUrlSelectionPolicy, StagedInputType, StalkerDeviceProfileDto, StalkerInputConfigDto,
     },
     utils::{Internable, BATCH_SCHEME_PREFIX},
 };
@@ -444,6 +444,15 @@ generate_form_reducer!(
         CacheDuration => cache_duration: Option<String>,
     }
 );
+
+fn apply_root_account_disabled_reason(original: Option<&ConfigInputDto>, edited: &mut ConfigInputDto) {
+    let was_disabled = original.is_some_and(|input| input.account_disabled);
+    edited.account_disabled_reason = AccountDisableReason::after_operator_edit(
+        was_disabled,
+        edited.account_disabled,
+        edited.account_disabled_reason,
+    );
+}
 
 #[derive(Properties, PartialEq, Clone)]
 pub struct ConfigInputViewProps {
@@ -1322,9 +1331,11 @@ pub fn ConfigInputView(props: &ConfigInputViewProps) -> Html {
         let providers_dirty_state = providers_dirty_state.clone();
         let stalker_config_state = stalker_config_state.clone();
         let stalker_device_state = stalker_device_state.clone();
+        let original_input = props.input.clone();
 
         Callback::from(move |_| {
             let mut input = input_form_state.data().clone();
+            apply_root_account_disabled_reason(original_input.as_deref(), &mut input);
 
             let options = input_options_state.data();
             input.options = if options.is_empty() { None } else { Some(options.clone()) };
@@ -1568,6 +1579,38 @@ mod tests {
         assert!(materialize_stalker_config(StalkerInputConfigDto::default(), StalkerDeviceProfileDto::default())
             .device
             .is_none());
+    }
+
+    #[test]
+    fn applied_input_reason_follows_the_account_disabled_toggle() {
+        let enabled = ConfigInputDto::default();
+        let mut excluded = enabled.clone();
+        excluded.account_disabled = true;
+        apply_root_account_disabled_reason(Some(&enabled), &mut excluded);
+        assert_eq!(excluded.account_disabled_reason, Some(AccountDisableReason::Manual));
+
+        let manual = ConfigInputDto {
+            account_disabled: true,
+            account_disabled_reason: Some(AccountDisableReason::Manual),
+            ..Default::default()
+        };
+        let mut re_enabled = manual.clone();
+        re_enabled.account_disabled = false;
+        apply_root_account_disabled_reason(Some(&manual), &mut re_enabled);
+        assert_eq!(re_enabled.account_disabled_reason, None);
+
+        let mut untouched_manual = manual.clone();
+        apply_root_account_disabled_reason(Some(&manual), &mut untouched_manual);
+        assert_eq!(untouched_manual.account_disabled_reason, Some(AccountDisableReason::Manual));
+
+        let automatic = ConfigInputDto { account_disabled: true, ..Default::default() };
+        let mut untouched_auto = automatic.clone();
+        apply_root_account_disabled_reason(Some(&automatic), &mut untouched_auto);
+        assert_eq!(untouched_auto.account_disabled_reason, None);
+
+        let mut new_excluded = ConfigInputDto { account_disabled: true, ..Default::default() };
+        apply_root_account_disabled_reason(None, &mut new_excluded);
+        assert_eq!(new_excluded.account_disabled_reason, Some(AccountDisableReason::Manual));
     }
 
     #[test]

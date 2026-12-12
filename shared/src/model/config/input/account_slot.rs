@@ -7,6 +7,7 @@ use std::sync::Arc;
 /// - `account_enabled` is the account's own flag only: the root's `!account_disabled`, or an alias' `enabled`.
 /// - `input_enabled` is the owning input's `enabled` flag.
 /// - `enabled` is their conjunction: the account is usable when both hold.
+/// - `manually_disabled` marks an exclusion the operator set, as opposed to an automatic one.
 #[derive(Debug, Clone, Copy)]
 pub struct InputAccountSlotDto<'a> {
     pub id: u16,
@@ -21,6 +22,7 @@ pub struct InputAccountSlotDto<'a> {
     pub input_enabled: bool,
     pub enabled: bool,
     pub is_root: bool,
+    pub manually_disabled: bool,
 }
 
 impl InputAccountSlotDto<'_> {
@@ -49,6 +51,7 @@ impl ConfigInputDto {
             input_enabled,
             enabled: input_enabled && root_account_enabled,
             is_root: true,
+            manually_disabled: self.is_manually_disabled(),
         };
         let aliases = self.aliases.iter().flatten().map(move |alias: &ConfigInputAliasDto| InputAccountSlotDto {
             id: alias.id,
@@ -63,6 +66,7 @@ impl ConfigInputDto {
             input_enabled,
             enabled: input_enabled && alias.enabled,
             is_root: false,
+            manually_disabled: alias.is_manually_disabled(),
         });
         std::iter::once(root).chain(aliases)
     }
@@ -140,5 +144,36 @@ mod tests {
         assert!(!slots[0].account_enabled, "root reports its own account_disabled");
         assert!(slots[1].account_enabled, "alias reports its own enabled flag");
         assert!(slots.iter().all(|slot| !slot.input_enabled && !slot.enabled));
+    }
+
+    #[test]
+    fn account_slots_report_manually_disabled() {
+        use crate::model::AccountDisableReason;
+        let input = ConfigInputDto {
+            name: Arc::from("input"),
+            enabled: true,
+            account_disabled: true,
+            account_disabled_reason: Some(AccountDisableReason::Manual),
+            aliases: Some(vec![
+                ConfigInputAliasDto {
+                    name: Arc::from("a1"),
+                    url: "http://a".into(),
+                    enabled: false,
+                    account_disabled_reason: Some(AccountDisableReason::Manual),
+                    ..Default::default()
+                },
+                ConfigInputAliasDto {
+                    name: Arc::from("a2"),
+                    url: "http://b".into(),
+                    enabled: false,
+                    ..Default::default()
+                },
+            ]),
+            ..Default::default()
+        };
+        let slots: Vec<_> = input.account_slots().collect();
+        assert!(slots[0].manually_disabled);
+        assert!(slots[1].manually_disabled);
+        assert!(!slots[2].manually_disabled);
     }
 }

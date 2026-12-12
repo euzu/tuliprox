@@ -1613,6 +1613,48 @@ async fn xtream_token_stream_rejects_m3u_timeshift_with_bad_request() {
     assert_eq!(response.status(), axum::http::StatusCode::BAD_REQUEST);
 }
 
+#[tokio::test]
+async fn xtream_timeshift_for_switched_off_channel_returns_not_found() -> Result<(), String> {
+    let dir = tempdir().map_err(|err| err.to_string())?;
+    let input = m3u_timeshift_input();
+    let mut item = m3u_timeshift_item();
+    if let Some(StreamProperties::Live(live)) = item.additional_properties.as_mut() {
+        live.tv_archive = Some(0);
+        live.tv_archive_duration = Some(0);
+        live.catchup = None;
+        live.catchup_disabled = true;
+    }
+    let config = Config {
+        storage_dir: dir.path().to_string_lossy().into_owned(),
+        user_access_control: true,
+        ..Config::default()
+    };
+    let app_state = create_test_app_state(config);
+    let target = Arc::new(short_epg_target());
+    cache_xtream_test_item(&app_state, &target, item, Some(input)).await;
+
+    let mut user = ProxyUserCredentials::default();
+    user.username = "viewer".to_string();
+    user.output_clusters = ClusterFlags::all();
+    let user = Arc::new(user);
+    let addr = "127.0.0.1:0".parse().map_err(|err: std::net::AddrParseError| err.to_string())?;
+    let fingerprint = Fingerprint::new("fp".to_string(), "127.0.0.1".to_string(), addr);
+
+    let response = xtream_player_api_stream(
+        &fingerprint,
+        &HeaderMap::new(),
+        &app_state,
+        &UserApiRequest::default(),
+        ApiStreamRequest::from(ApiStreamContext::Timeshift, "viewer", "", "100.ts", "60/2024-01-01:00-00"),
+        Some((user, target)),
+    )
+    .await
+    .into_response();
+
+    assert_eq!(response.status(), axum::http::StatusCode::NOT_FOUND);
+    Ok(())
+}
+
 /// Serves a recognisable clip for `maintenance`.
 fn enable_maintenance_clip(app_state: &Arc<AppState>) {
     let mut cfg = (**app_state.app_config.config.load()).clone();

@@ -25,6 +25,7 @@ fn header_field_parse_round_trips_every_variant() {
         HeaderField::Year,
         HeaderField::Rating,
         HeaderField::Votes,
+        HeaderField::Catchup,
     ] {
         assert_eq!(HeaderField::parse(field.as_str()), Some(field), "{field} did not round-trip");
         // Lookup stayed case-insensitive.
@@ -284,6 +285,160 @@ fn m3u_to_m3u_unifies_append_to_catchup_type_only() {
     assert!(output.contains(r#"catchup-type="append""#));
     assert!(output.contains(r#"catchup-days="7""#));
     assert!(!output.contains(r#"catchup-type="xc""#));
+}
+
+#[test]
+fn m3u_output_drops_catchup_attributes_after_switch_off() {
+    let mut item = M3uPlaylistItem::from(&PlaylistItem { header: PlaylistItemHeader::default() });
+    item.title = "Test Title".intern();
+    item.url = "http://example.com/stream".intern();
+    item.additional_properties = Some(StreamProperties::Live(Box::new(LiveStreamProperties {
+        tv_archive: Some(1),
+        tv_archive_duration: Some(7),
+        catchup: Some(CatchupProperties {
+            mode: Some("append".intern()),
+            days: Some("7".intern()),
+            source: Some("?offset=-${offset}".intern()),
+            ..CatchupProperties::default()
+        }),
+        ..LiveStreamProperties::default()
+    })));
+    let before = item.to_m3u(None, false);
+    assert!(before.contains(r#"catchup-days="7""#), "{before}");
+
+    {
+        let Some(StreamProperties::Live(live)) = item.additional_properties.as_mut() else {
+            panic!("expected live properties");
+        };
+        assert!(live.set_catchup_days(3));
+    }
+    let limited = item.to_m3u(None, false);
+    assert!(limited.contains(r#"catchup-days="3""#), "{limited}");
+    assert!(!limited.contains(r#"catchup-days="7""#), "{limited}");
+
+    {
+        let Some(StreamProperties::Live(live)) = item.additional_properties.as_mut() else {
+            panic!("expected live properties");
+        };
+        assert!(live.set_catchup_days(0));
+        assert!(live.catchup_disabled);
+        assert!(live.is_catchup_switched_off());
+    }
+    let after = item.to_m3u(None, false);
+    assert!(!after.contains("catchup"), "{after}");
+    assert!(!after.contains("timeshift="), "{after}");
+
+    // A stale stored timeshift or catchup value must not revive the switch-off.
+    item.time_shift = "7".intern();
+    {
+        let Some(StreamProperties::Live(live)) = item.additional_properties.as_mut() else {
+            panic!("expected live properties");
+        };
+        live.catchup = Some(CatchupProperties {
+            mode: Some("append".intern()),
+            days: Some("7".intern()),
+            source: Some("?offset=-${offset}".intern()),
+            ..CatchupProperties::default()
+        });
+    }
+    let revived = item.to_m3u(None, false);
+    assert!(!revived.contains("timeshift="), "{revived}");
+    assert!(!revived.contains("catchup"), "{revived}");
+}
+
+#[test]
+fn timeshift_setter_does_not_revive_switched_off_catchup() {
+    let mut header = PlaylistItemHeader {
+        item_type: PlaylistItemType::Live,
+        time_shift: "7".intern(),
+        additional_properties: Some(StreamProperties::Live(Box::new(LiveStreamProperties {
+            tv_archive: Some(1),
+            tv_archive_duration: Some(7),
+            catchup: Some(CatchupProperties {
+                mode: Some("append".intern()),
+                days: Some("7".intern()),
+                ..CatchupProperties::default()
+            }),
+            ..LiveStreamProperties::default()
+        }))),
+        ..Default::default()
+    };
+    assert!(header.set(HeaderField::Catchup, "0"));
+    assert_eq!(header.time_shift.as_ref(), "");
+    assert!(header.set(HeaderField::TimeShift, "7"));
+    assert_eq!(header.time_shift.as_ref(), "");
+
+    // The same order without stored properties: the switch-off creates the marker.
+    let mut header =
+        PlaylistItemHeader { item_type: PlaylistItemType::Live, time_shift: "7".intern(), ..Default::default() };
+    assert!(header.set(HeaderField::Catchup, "0"));
+    assert_eq!(header.time_shift.as_ref(), "");
+    assert!(header.set(HeaderField::TimeShift, "7"));
+    assert_eq!(header.time_shift.as_ref(), "");
+}
+
+#[test]
+fn catchup_switch_off_without_properties_creates_live_properties_and_clears_timeshift() {
+    let mut header = PlaylistItemHeader {
+        item_type: PlaylistItemType::Live,
+        time_shift: "7".intern(),
+        title: "Test Title".intern(),
+        url: "http://example.com/stream".intern(),
+        ..Default::default()
+    };
+    assert!(header.set(HeaderField::Catchup, "0"));
+    assert_eq!(header.time_shift.as_ref(), "");
+    let Some(StreamProperties::Live(live)) = header.additional_properties.as_ref() else {
+        panic!("expected live properties");
+    };
+    assert!(live.is_catchup_switched_off());
+    assert_eq!(live.tv_archive, Some(0));
+    assert_eq!(live.tv_archive_duration, Some(0));
+
+    let output = M3uPlaylistItem::from(&PlaylistItem { header }).to_m3u(None, false);
+    assert!(!output.contains("timeshift="), "{output}");
+    assert!(!output.contains("catchup"), "{output}");
+}
+
+#[test]
+fn catchup_positive_limit_without_properties_is_refused() {
+    let mut header =
+        PlaylistItemHeader { item_type: PlaylistItemType::Live, time_shift: "7".intern(), ..Default::default() };
+    assert!(!header.set(HeaderField::Catchup, "3"));
+    assert!(header.additional_properties.is_none());
+    assert_eq!(header.time_shift.as_ref(), "7");
+}
+
+#[test]
+fn catchup_limit_caps_numeric_timeshift_in_header_and_m3u_output() {
+    let mut header = PlaylistItemHeader {
+        item_type: PlaylistItemType::Live,
+        time_shift: "7".intern(),
+        title: "Test Title".intern(),
+        url: "http://example.com/stream".intern(),
+        additional_properties: Some(StreamProperties::Live(Box::new(LiveStreamProperties {
+            tv_archive: Some(1),
+            tv_archive_duration: Some(7),
+            catchup: Some(CatchupProperties {
+                mode: Some("append".intern()),
+                days: Some("7".intern()),
+                ..CatchupProperties::default()
+            }),
+            ..LiveStreamProperties::default()
+        }))),
+        ..Default::default()
+    };
+    assert!(header.set(HeaderField::Catchup, "3"));
+    assert_eq!(header.time_shift.as_ref(), "3");
+    let output = M3uPlaylistItem::from(&PlaylistItem { header: header.clone() }).to_m3u(None, false);
+    assert!(output.contains(r#"timeshift="3""#), "{output}");
+    assert!(output.contains(r#"catchup-days="3""#), "{output}");
+
+    assert!(header.set(HeaderField::Catchup, "0"));
+    assert_eq!(header.time_shift.as_ref(), "");
+    let output = M3uPlaylistItem::from(&PlaylistItem { header }).to_m3u(None, false);
+    assert!(!output.contains("timeshift="), "{output}");
+    assert!(!output.contains("catchup"), "{output}");
 }
 
 #[test]

@@ -93,6 +93,7 @@ pub struct ItemOverride {
     pub hint: Option<String>,
     pub audio_track: FieldDelta<String>,
     pub cast: FieldDelta<String>,
+    pub catchup: FieldDelta<u32>,
     pub chno: FieldDelta<u32>,
     pub director: FieldDelta<String>,
     pub epg_channel_id: FieldDelta<String>,
@@ -139,6 +140,7 @@ impl Serialize for ItemOverride {
 
         insert_delta!("audio_track", self.audio_track);
         insert_delta!("cast", self.cast);
+        insert_delta!("catchup", self.catchup);
         insert_delta!("chno", self.chno);
         insert_delta!("director", self.director);
         insert_delta!("epg_channel_id", self.epg_channel_id);
@@ -179,6 +181,7 @@ impl ItemOverride {
     pub fn is_empty(&self) -> bool {
         self.audio_track.is_keep()
             && self.cast.is_keep()
+            && self.catchup.is_keep()
             && self.chno.is_keep()
             && self.director.is_keep()
             && self.epg_channel_id.is_keep()
@@ -201,6 +204,7 @@ impl ItemOverride {
     pub fn apply_patch(&mut self, patch: &ItemOverridePatch) {
         apply_field_op(&mut self.audio_track, &patch.audio_track);
         apply_field_op(&mut self.cast, &patch.cast);
+        apply_field_op(&mut self.catchup, &patch.catchup);
         apply_field_op(&mut self.chno, &patch.chno);
         apply_field_op(&mut self.director, &patch.director);
         apply_field_op(&mut self.epg_channel_id, &patch.epg_channel_id);
@@ -223,6 +227,9 @@ impl ItemOverride {
         }
         if patch.cast.is_some() {
             self.unknown.remove("cast");
+        }
+        if patch.catchup.is_some() {
+            self.unknown.remove("catchup");
         }
         if patch.chno.is_some() {
             self.unknown.remove("chno");
@@ -322,6 +329,9 @@ impl ItemOverride {
                 }
             }
             OverrideItemKind::Vod | OverrideItemKind::Series => {
+                if !self.catchup.is_keep() {
+                    errors.push(FieldError::new("catchup", "error.field_not_allowed"));
+                }
                 if !self.logo_small.is_keep() {
                     errors.push(FieldError::new("logo_small", "error.field_not_allowed"));
                 }
@@ -499,6 +509,9 @@ pub struct ItemOverridePatch {
 
     #[serde(default, deserialize_with = "deserialize_patch_op", skip_serializing_if = "Option::is_none")]
     pub cast: Option<OverrideFieldOp<String>>,
+
+    #[serde(default, deserialize_with = "deserialize_patch_op", skip_serializing_if = "Option::is_none")]
+    pub catchup: Option<OverrideFieldOp<u32>>,
 
     #[serde(default, deserialize_with = "deserialize_patch_op", skip_serializing_if = "Option::is_none")]
     pub chno: Option<OverrideFieldOp<u32>>,
@@ -710,6 +723,7 @@ fn parse_item_override(val: &serde_json::Value, entry: &str, errors: &mut Vec<Fi
             }
             "audio_track" => parse_string_field(&mut item.audio_track, entry, k, v, errors, &mut item.unknown),
             "cast" => parse_string_field(&mut item.cast, entry, k, v, errors, &mut item.unknown),
+            "catchup" => parse_u32_field(&mut item.catchup, entry, k, v, errors, &mut item.unknown),
             "chno" => parse_u32_field(&mut item.chno, entry, k, v, errors, &mut item.unknown),
             "director" => parse_string_field(&mut item.director, entry, k, v, errors, &mut item.unknown),
             "epg_channel_id" => parse_string_field(&mut item.epg_channel_id, entry, k, v, errors, &mut item.unknown),

@@ -3,8 +3,8 @@ use log::{error, warn};
 use shared::{
     error::{string_to_io_error, to_io_error, TuliproxError},
     model::{
-        ConfigInputAliasDto, InputType, ProviderAccountIdentity, StalkerAuthMode, StalkerDeviceProfileDto,
-        StalkerEndpointPreference, StalkerInputConfigDto, StalkerMagPreset,
+        AccountDisableReason, ConfigInputAliasDto, InputType, ProviderAccountIdentity, StalkerAuthMode,
+        StalkerDeviceProfileDto, StalkerEndpointPreference, StalkerInputConfigDto, StalkerMagPreset,
     },
     utils::{
         get_credentials_from_url, get_credentials_from_url_str, has_quoted_fields_marker, parse_timestamp,
@@ -64,6 +64,7 @@ const FIELD_USERNAME: &str = "username";
 const FIELD_PASSWORD: &str = "password";
 const FIELD_EXP_DATE: &str = "exp_date";
 const FIELD_ENABLED: &str = "enabled";
+const FIELD_ACCOUNT_DISABLED_REASON: &str = "account_disabled_reason";
 const FIELD_STALKER_MAC_ADDRESS: &str = "mac_address";
 const FIELD_STALKER_AUTH_MODE: &str = "auth_mode";
 const FIELD_STALKER_MAG_PRESET: &str = "mag_preset";
@@ -225,6 +226,18 @@ fn csv_assign_config_input_column(
             FIELD_ENABLED => {
                 config_input.enabled = str_to_bool(value);
             }
+            FIELD_ACCOUNT_DISABLED_REASON => {
+                config_input.account_disabled_reason = Some(if value.eq_ignore_ascii_case("manual") {
+                    AccountDisableReason::Manual
+                } else if value.eq_ignore_ascii_case("auto") {
+                    AccountDisableReason::Auto
+                } else {
+                    return Err(Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("invalid account_disabled_reason '{value}'"),
+                    ));
+                });
+            }
             FIELD_STALKER_MAC_ADDRESS if input_type == InputType::StalkerBatch => {
                 let stalker = config_input.stalker.get_or_insert_with(StalkerInputConfigDto::default);
                 let device = stalker.device.get_or_insert_with(StalkerDeviceProfileDto::default);
@@ -298,6 +311,7 @@ pub fn csv_read_inputs_from_reader(
                         FIELD_PASSWORD => FIELD_PASSWORD,
                         FIELD_EXP_DATE => FIELD_EXP_DATE,
                         FIELD_ENABLED => FIELD_ENABLED,
+                        FIELD_ACCOUNT_DISABLED_REASON => FIELD_ACCOUNT_DISABLED_REASON,
                         FIELD_STALKER_MAC_ADDRESS => FIELD_STALKER_MAC_ADDRESS,
                         FIELD_STALKER_AUTH_MODE => FIELD_STALKER_AUTH_MODE,
                         FIELD_STALKER_MAG_PRESET => FIELD_STALKER_MAG_PRESET,
@@ -323,6 +337,7 @@ pub fn csv_read_inputs_from_reader(
             exp_date: None,
             enabled: true,
             stalker: None,
+            account_disabled_reason: None,
         };
 
         let columns = split_csv_line(&line, CSV_SEPARATOR, quoted);
@@ -337,6 +352,10 @@ pub fn csv_read_inputs_from_reader(
         }
         if invalid {
             continue;
+        }
+        // An enabled account carries no disable reason; a stale one must not survive.
+        if config_input.enabled {
+            config_input.account_disabled_reason = None;
         }
         csv_assign_mandatory_fields(&mut config_input, input_type);
         if config_input.url.is_empty() {
@@ -389,6 +408,9 @@ async fn csv_write_input_to_path(file_path: &Path, aliases: &[ConfigInputAliasDt
 
 fn csv_render_aliases(aliases: &[ConfigInputAliasDto]) -> String {
     let write_stalker_fields = aliases.iter().any(|alias| alias.stalker.is_some());
+    let write_reason_field = aliases
+        .iter()
+        .any(|alias| !alias.enabled && alias.account_disabled_reason == Some(AccountDisableReason::Manual));
     let mut content = String::new();
     content.push(HEADER_PREFIX);
     content.push_str(FIELD_NAME);
@@ -411,6 +433,10 @@ fn csv_render_aliases(aliases: &[ConfigInputAliasDto]) -> String {
     }
     content.push_str(FIELD_ENABLED);
     content.push(CSV_SEPARATOR);
+    if write_reason_field {
+        content.push_str(FIELD_ACCOUNT_DISABLED_REASON);
+        content.push(CSV_SEPARATOR);
+    }
     content.push_str(FIELD_MAX_CON);
     content.push(CSV_SEPARATOR);
     content.push_str(FIELD_PRIO);
@@ -459,6 +485,12 @@ fn csv_render_aliases(aliases: &[ConfigInputAliasDto]) -> String {
         }
         content.push_str(if alias.enabled { "1" } else { "0" });
         content.push(CSV_SEPARATOR);
+        if write_reason_field {
+            if !alias.enabled {
+                content.push_str(alias.account_disabled_reason.map_or("", |reason| reason.as_str()));
+            }
+            content.push(CSV_SEPARATOR);
+        }
         content.push_str(&alias.max_connections.to_string());
         content.push(CSV_SEPARATOR);
         content.push_str(&alias.priority.to_string());
@@ -731,6 +763,7 @@ pub async fn csv_patch_batch_append(
         exp_date,
         enabled: true,
         stalker: None,
+        account_disabled_reason: None,
     };
     aliases.push(alias);
 
@@ -760,10 +793,14 @@ pub async fn csv_patch_batch_update_exp_date(
                 && ((alias.username.as_deref() == Some(username) && alias.password.as_deref() == Some(password))
                     || url_credentials_match()))
         {
-            // A panel renewal is an explicit decision for this account and lifts a stored exclusion.
-            alias.enabled = true;
+            // A panel renewal updates the account; it lifts an automatic exclusion but never a manual one.
+            let manually_disabled = alias.is_manually_disabled();
             alias.exp_date = Some(exp_date);
             alias.max_connections = 1;
+            if !manually_disabled {
+                alias.enabled = true;
+                alias.account_disabled_reason = None;
+            }
             matched = true;
         }
     }
@@ -881,8 +918,15 @@ pub async fn csv_patch_batch_update_account_states(
                 }
             }
             if update.disable {
+                let was_enabled =
+                    enabled_index.is_some_and(|index| values.get(index).is_some_and(|value| str_to_bool(value.trim())));
                 if let Some(index) = enabled_index.filter(|index| values[*index] != "0") {
                     values[index] = "0".to_string();
+                    changed = true;
+                }
+                // An automatic disable of an enabled row carries no reason; only
+                // an already disabled row keeps its reason.
+                if was_enabled && clear_csv_disable_reason(&mut values, &columns) {
                     changed = true;
                 }
             }
@@ -898,6 +942,17 @@ pub async fn csv_patch_batch_update_account_states(
         csv_write_with_backup(csv_path, patched, backup_dir).await?;
     }
     Ok(CsvAccountPatchResult { changed, matched })
+}
+
+/// Clears the disable reason of a row that an automatic update just disabled.
+fn clear_csv_disable_reason(values: &mut [String], columns: &[String]) -> bool {
+    if let Some(index) = columns.iter().position(|column| column == FIELD_ACCOUNT_DISABLED_REASON) {
+        if !values[index].trim().is_empty() {
+            values[index].clear();
+            return true;
+        }
+    }
+    false
 }
 
 fn push_csv_row(content: &mut String, values: &[String], quoted: bool) {
@@ -959,7 +1014,10 @@ pub async fn csv_patch_batch_update_credentials(
 
         alias.username = Some(new_username.to_string());
         alias.password = Some(new_password.to_string());
-        alias.enabled = true;
+        if !alias.is_manually_disabled() {
+            alias.enabled = true;
+            alias.account_disabled_reason = None;
+        }
         alias.max_connections = 1;
         if let Some(exp_date) = exp_date {
             alias.exp_date = Some(exp_date);
@@ -1177,6 +1235,7 @@ mod tests {
             exp_date: None,
             enabled: true,
             stalker: None,
+            account_disabled_reason: None,
         };
         let content = super::csv_render_aliases(std::slice::from_ref(&alias));
         let read = csv_read_inputs_from_reader(InputType::XtreamBatch, Cursor::new(content))?;
@@ -1184,6 +1243,208 @@ mod tests {
         assert_eq!(read[0].username, alias.username);
         assert_eq!(read[0].password, alias.password);
         assert_eq!(read[0].url, alias.url);
+        Ok(())
+    }
+
+    #[test]
+    fn disable_reason_column_parses_and_renders_only_when_manual() -> Result<(), Box<dyn std::error::Error>> {
+        use shared::model::AccountDisableReason;
+        let content = "#name;username;password;url;enabled;account_disabled_reason\n\
+manual;u;p;http://h.example:8080;0;manual\n\
+auto;u2;p2;http://h.example:8080;0;\n";
+        let aliases = csv_read_inputs_from_reader(InputType::XtreamBatch, Cursor::new(content))?;
+        assert_eq!(aliases.len(), 2);
+        assert_eq!(aliases[0].account_disabled_reason, Some(AccountDisableReason::Manual));
+        assert_eq!(aliases[1].account_disabled_reason, None);
+
+        let rendered = super::csv_render_aliases(&aliases);
+        assert!(rendered.lines().next().is_some_and(|header| header.contains("account_disabled_reason")), "{rendered}");
+        let reread = csv_read_inputs_from_reader(InputType::XtreamBatch, Cursor::new(rendered))?;
+        assert_eq!(reread[0].account_disabled_reason, Some(AccountDisableReason::Manual));
+
+        let rendered_auto = super::csv_render_aliases(&aliases[1..]);
+        assert!(!rendered_auto.contains("account_disabled_reason"), "{rendered_auto}");
+
+        let legacy = "#name;username;password;url;enabled\nold;u;p;http://h.example:8080;0\n";
+        let legacy_aliases = csv_read_inputs_from_reader(InputType::XtreamBatch, Cursor::new(legacy))?;
+        assert_eq!(legacy_aliases[0].account_disabled_reason, None);
+        assert!(!legacy_aliases[0].enabled);
+        Ok(())
+    }
+
+    #[test]
+    fn stale_manual_reason_of_enabled_row_is_dropped_on_read_and_render() -> Result<(), Box<dyn std::error::Error>> {
+        use shared::model::AccountDisableReason;
+        let content = "#name;username;password;url;enabled;account_disabled_reason\n\
+stale;u;p;http://h.example:8080;1;manual\n\
+manual;u2;p2;http://h.example:8080;0;manual\n";
+        let aliases = csv_read_inputs_from_reader(InputType::XtreamBatch, Cursor::new(content))?;
+        assert_eq!(aliases.len(), 2);
+        assert!(aliases[0].enabled);
+        assert_eq!(aliases[0].account_disabled_reason, None);
+        assert_eq!(aliases[1].account_disabled_reason, Some(AccountDisableReason::Manual));
+
+        let mut stale_only = aliases[0].clone();
+        stale_only.account_disabled_reason = Some(AccountDisableReason::Manual);
+        let rendered_stale = super::csv_render_aliases(std::slice::from_ref(&stale_only));
+        assert!(!rendered_stale.contains("account_disabled_reason"), "{rendered_stale}");
+
+        let mut with_manual = aliases;
+        with_manual[0].account_disabled_reason = Some(AccountDisableReason::Manual);
+        let rendered = super::csv_render_aliases(&with_manual);
+        let reread = csv_read_inputs_from_reader(InputType::XtreamBatch, Cursor::new(rendered))?;
+        assert_eq!(reread[0].account_disabled_reason, None);
+        assert_eq!(reread[1].account_disabled_reason, Some(AccountDisableReason::Manual));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn batch_disable_of_stale_enabled_row_then_renewal_reenables() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let csv_path = dir.path().join("aliases.csv");
+        let backup_dir = dir.path().join("backups");
+        let raw = "#name;username;password;url;enabled;exp_date;account_disabled_reason\n\
+acct;user;pass;http://p.example:8080;1;2020-01-01 00:00:00;manual\n";
+        tokio::fs::write(&csv_path, raw).await?;
+        let update = BatchAccountStateUpdate {
+            identity: ProviderAccountIdentity::new("provider/acct", None, None),
+            account_name: "acct".into(),
+            username: None,
+            password: None,
+            url: None,
+            exp_date: Some(2_000_000_000),
+            disable: true,
+        };
+        let result = csv_patch_batch_update_account_states(
+            InputType::XtreamBatch,
+            &csv_path,
+            std::slice::from_ref(&update),
+            backup_dir.to_string_lossy().as_ref(),
+        )
+        .await?;
+        assert!(result.changed);
+        let (_, aliases) = csv_read_inputs_from_path(InputType::XtreamBatch, &csv_path).await?;
+        assert_eq!(aliases.len(), 1);
+        assert!(!aliases[0].enabled);
+        assert_eq!(aliases[0].account_disabled_reason, None);
+        super::csv_patch_batch_update_exp_date(
+            InputType::XtreamBatch,
+            &csv_path,
+            &Arc::from("acct"),
+            "user",
+            "pass",
+            2_000_000_100,
+            backup_dir.to_string_lossy().as_ref(),
+        )
+        .await?;
+        let (_, aliases) = csv_read_inputs_from_path(InputType::XtreamBatch, &csv_path).await?;
+        assert!(aliases[0].enabled);
+        assert_eq!(aliases[0].account_disabled_reason, None);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn batch_auto_disable_preserves_manual_reason_for_false_and_zero_enabled_rows(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let csv_path = dir.path().join("aliases.csv");
+        let backup_dir = dir.path().join("backups");
+        let raw = "#name;username;password;url;enabled;exp_date;account_disabled_reason\n\
+acct-false;user;pass;http://p.example:8080;false;2020-01-01 00:00:00;manual\n\
+acct-zero;user2;pass2;http://p.example:8080;0;2020-01-01 00:00:00;manual\n";
+        tokio::fs::write(&csv_path, raw).await?;
+        let updates = [
+            BatchAccountStateUpdate {
+                identity: ProviderAccountIdentity::new("provider/acct-false", None, None),
+                account_name: "acct-false".into(),
+                username: None,
+                password: None,
+                url: None,
+                exp_date: Some(2_000_000_000),
+                disable: true,
+            },
+            BatchAccountStateUpdate {
+                identity: ProviderAccountIdentity::new("provider/acct-zero", None, None),
+                account_name: "acct-zero".into(),
+                username: None,
+                password: None,
+                url: None,
+                exp_date: Some(2_000_000_000),
+                disable: true,
+            },
+        ];
+        let result = csv_patch_batch_update_account_states(
+            InputType::XtreamBatch,
+            &csv_path,
+            &updates,
+            backup_dir.to_string_lossy().as_ref(),
+        )
+        .await?;
+        assert!(result.changed);
+        let (_, aliases) = csv_read_inputs_from_path(InputType::XtreamBatch, &csv_path).await?;
+        assert_eq!(aliases.len(), 2);
+        assert!(!aliases[0].enabled);
+        assert_eq!(aliases[0].account_disabled_reason, Some(shared::model::AccountDisableReason::Manual));
+        assert!(!aliases[1].enabled);
+        assert_eq!(aliases[1].account_disabled_reason, Some(shared::model::AccountDisableReason::Manual));
+        for (name, user, pass) in [("acct-false", "user", "pass"), ("acct-zero", "user2", "pass2")] {
+            super::csv_patch_batch_update_exp_date(
+                InputType::XtreamBatch,
+                &csv_path,
+                &Arc::from(name),
+                user,
+                pass,
+                2_000_000_100,
+                backup_dir.to_string_lossy().as_ref(),
+            )
+            .await?;
+        }
+        let (_, aliases) = csv_read_inputs_from_path(InputType::XtreamBatch, &csv_path).await?;
+        assert!(!aliases[0].enabled);
+        assert_eq!(aliases[0].account_disabled_reason, Some(shared::model::AccountDisableReason::Manual));
+        assert!(!aliases[1].enabled);
+        assert_eq!(aliases[1].account_disabled_reason, Some(shared::model::AccountDisableReason::Manual));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn csv_exp_date_renewal_keeps_manually_disabled_alias() -> Result<(), Box<dyn std::error::Error>> {
+        use shared::model::AccountDisableReason;
+        let dir = tempfile::tempdir()?;
+        let csv_path = dir.path().join("aliases.csv");
+        let backup_dir = dir.path().join("backups");
+        let raw = "#name;username;password;url;enabled;exp_date;account_disabled_reason\n\
+acct;user;pass;http://p.example:8080;0;2020-01-01 00:00:00;manual\n\
+auto-acct;user2;pass2;http://p.example:8080;0;2020-01-01 00:00:00;\n";
+        tokio::fs::write(&csv_path, raw).await?;
+        super::csv_patch_batch_update_exp_date(
+            InputType::XtreamBatch,
+            &csv_path,
+            &Arc::from("acct"),
+            "user",
+            "pass",
+            2_000_000_000,
+            backup_dir.to_string_lossy().as_ref(),
+        )
+        .await?;
+        super::csv_patch_batch_update_exp_date(
+            InputType::XtreamBatch,
+            &csv_path,
+            &Arc::from("auto-acct"),
+            "user2",
+            "pass2",
+            2_000_000_000,
+            backup_dir.to_string_lossy().as_ref(),
+        )
+        .await?;
+        let (_, aliases) = csv_read_inputs_from_path(InputType::XtreamBatch, &csv_path).await?;
+        assert_eq!(aliases.len(), 2);
+        assert!(!aliases[0].enabled);
+        assert_eq!(aliases[0].account_disabled_reason, Some(AccountDisableReason::Manual));
+        assert_eq!(aliases[0].exp_date, Some(2_000_000_000));
+        assert!(aliases[1].enabled);
+        assert_eq!(aliases[1].account_disabled_reason, None);
+        assert_eq!(aliases[1].exp_date, Some(2_000_000_000));
         Ok(())
     }
 

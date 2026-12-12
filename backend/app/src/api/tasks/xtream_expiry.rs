@@ -296,8 +296,9 @@ fn collect_accounts(app_state: &AppState) -> Vec<Account> {
             let snapshot = Arc::clone(&snapshot);
             input
                 .account_slots()
-                // A disabled root is still probed: a renewed line is what re-enables it. Aliases need their own flag.
-                .filter(|slot| slot.is_root || slot.account_enabled)
+                // An automatically disabled root is still probed: a renewed line is what re-enables it.
+                // A manually disabled root is never queried. Aliases need their own flag.
+                .filter(|slot| !slot.manually_disabled && (slot.is_root || slot.account_enabled))
                 .filter_map(move |slot| {
                     let (username, password) = slot.username.zip(slot.password)?;
                     let route =
@@ -573,6 +574,28 @@ mod tests {
         assert!(!accounts.is_empty(), "pruning still sees accounts of an input in maintenance");
         super::retain_queryable(&app, &mut accounts);
         assert!(accounts.is_empty(), "an input in maintenance is not contacted");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn expiry_worker_skips_manually_disabled_root_but_probes_auto_disabled_root(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use shared::model::AccountDisableReason;
+        let (_dir, app, _path) = super::super::provider_account_state::tests::fixture(false).await?;
+
+        let mut sources = (*app.app_config.sources.load_full()).clone();
+        let root = Arc::make_mut(&mut sources.inputs[0]);
+        root.account_disabled = true;
+        root.account_disabled_reason = None;
+        app.app_config.sources.store(Arc::new(sources));
+        let accounts = super::collect_accounts(&app);
+        assert!(accounts.iter().any(|account| account.name.as_ref() == "root"), "auto-disabled root is probed");
+
+        let mut sources = (*app.app_config.sources.load_full()).clone();
+        Arc::make_mut(&mut sources.inputs[0]).account_disabled_reason = Some(AccountDisableReason::Manual);
+        app.app_config.sources.store(Arc::new(sources));
+        let accounts = super::collect_accounts(&app);
+        assert!(accounts.iter().all(|account| account.name.as_ref() != "root"), "manual root is not probed");
         Ok(())
     }
 

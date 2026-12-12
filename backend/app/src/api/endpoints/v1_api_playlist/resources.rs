@@ -401,6 +401,7 @@ mod web_ui_resource_tests {
             exp_date: None,
             enabled,
             stalker: None,
+            account_disabled_reason: None,
         }
     }
 
@@ -455,6 +456,7 @@ mod web_ui_resource_tests {
             exp_date: None,
             enabled: true,
             stalker: None,
+            account_disabled_reason: None,
         }
     }
 

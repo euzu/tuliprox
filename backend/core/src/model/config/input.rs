@@ -9,9 +9,9 @@ use shared::{
     error::TuliproxError,
     foundation::Filter,
     model::{
-        ClusterFlags, ConfigInputAliasDto, ConfigInputDto, ConfigInputOptionsDto, ConfigInputStagedDto,
-        ContainerExtensionSamplingDto, EpgConfigDto, EpgSourceTypeDto, FlussonicHlsCatchup, InputFetchMethod,
-        InputPersistence, InputType, MediaServerCatalogConfigDto, MediaServerInputConfigDto,
+        AccountDisableReason, ClusterFlags, ConfigInputAliasDto, ConfigInputDto, ConfigInputOptionsDto,
+        ConfigInputStagedDto, ContainerExtensionSamplingDto, EpgConfigDto, EpgSourceTypeDto, FlussonicHlsCatchup,
+        InputFetchMethod, InputPersistence, InputType, MediaServerCatalogConfigDto, MediaServerInputConfigDto,
         MediaServerLibrarySelector, PluginHook, PluginHost, ProviderAccountIdentity, ProviderPoolStrategy,
         StagedInputType, StalkerAuthMode, StalkerDeviceProfileDto, StalkerEndpointPreference, StalkerInputConfigDto,
         StalkerMagPreset,
@@ -224,6 +224,7 @@ impl ConfigInput {
                         max_connections: alias.max_connections,
                         exp_date: alias.exp_date,
                         enabled: alias.enabled,
+                        account_disabled_reason: alias.account_disabled_reason,
                         stalker: None,
                     })
                     .collect()
@@ -611,6 +612,7 @@ pub struct ConfigInputAlias {
     pub max_connections: u16,
     pub exp_date: Option<i64>,
     pub enabled: bool,
+    pub account_disabled_reason: Option<AccountDisableReason>,
     pub stalker: Option<StalkerInputConfig>,
 }
 
@@ -618,6 +620,11 @@ macros::from_impl!(ConfigInputAlias);
 impl ConfigInputAlias {
     pub fn account_identity(&self) -> ProviderAccountIdentity {
         ProviderAccountIdentity::new(&self.url, self.username.as_deref(), self.password.as_deref())
+    }
+
+    #[must_use]
+    pub const fn is_manually_disabled(&self) -> bool {
+        !self.enabled && matches!(self.account_disabled_reason, Some(AccountDisableReason::Manual))
     }
 }
 
@@ -633,6 +640,7 @@ impl From<&ConfigInputAliasDto> for ConfigInputAlias {
             max_connections: dto.max_connections,
             exp_date: dto.exp_date,
             enabled: dto.enabled,
+            account_disabled_reason: dto.account_disabled_reason,
             stalker: dto
                 .stalker
                 .as_ref()
@@ -654,6 +662,7 @@ pub struct ConfigInput {
     pub persist: Option<String>,
     pub enabled: bool,
     pub account_disabled: bool,
+    pub account_disabled_reason: Option<AccountDisableReason>,
     pub sequential_group: Option<u32>,
     pub options: Option<ConfigInputOptions>,
     pub media_server: Option<MediaServerInputConfig>,
@@ -1079,6 +1088,16 @@ impl ConfigInput {
         if self.options.is_none() {
             self.options = Some(ConfigInputOptions::defaults().clone());
         }
+        if !self.account_disabled {
+            self.account_disabled_reason = None;
+        }
+        if let Some(aliases) = self.aliases.as_mut() {
+            for alias in aliases {
+                if alias.enabled {
+                    alias.account_disabled_reason = None;
+                }
+            }
+        }
 
         // For batch definitions, validate root URL/credentials before alias promotion in prepare_batch().
         // An inline batch (no main URL, aliases only) has no root account to validate.
@@ -1261,6 +1280,7 @@ impl ConfigInput {
             playback_provider: self.playback_provider.clone(),
             enabled: self.enabled,
             account_disabled: !alias.enabled,
+            account_disabled_reason: alias.account_disabled_reason,
             sequential_group: self.sequential_group,
             options: self.options.clone(),
             media_server: self.media_server.clone(),
@@ -1296,6 +1316,11 @@ impl ConfigInput {
         ProviderAccountIdentity::new(&self.url, self.username.as_deref(), self.password.as_deref())
     }
 
+    #[must_use]
+    pub const fn is_manually_disabled(&self) -> bool {
+        self.account_disabled && matches!(self.account_disabled_reason, Some(AccountDisableReason::Manual))
+    }
+
     /// Every account of this input (root first, then aliases), with its effective enabled state.
     pub fn account_slots(&self) -> impl Iterator<Item = shared::model::InputAccountSlotDto<'_>> {
         let input_enabled = self.enabled;
@@ -1313,6 +1338,7 @@ impl ConfigInput {
             input_enabled,
             enabled: input_enabled && root_account_enabled,
             is_root: true,
+            manually_disabled: self.is_manually_disabled(),
         };
         let aliases = self.aliases.iter().flatten().map(move |alias| shared::model::InputAccountSlotDto {
             id: alias.id,
@@ -1327,6 +1353,7 @@ impl ConfigInput {
             input_enabled,
             enabled: input_enabled && alias.enabled,
             is_root: false,
+            manually_disabled: alias.is_manually_disabled(),
         });
         std::iter::once(root).chain(aliases)
     }
@@ -1425,6 +1452,7 @@ impl From<&ConfigInputDto> for ConfigInput {
             persist: dto.persist.clone(),
             enabled: dto.enabled,
             account_disabled: dto.account_disabled,
+            account_disabled_reason: dto.account_disabled_reason,
             sequential_group: dto.sequential_group,
             options: Some(options),
             media_server: dto.media_server.as_ref().map(MediaServerInputConfig::from),
@@ -2222,6 +2250,7 @@ mod tests {
                 exp_date: None,
                 enabled: true,
                 stalker: None,
+                account_disabled_reason: None,
             }]),
             ..Default::default()
         };
@@ -2243,6 +2272,7 @@ mod tests {
             exp_date: Some(4_102_444_800),
             enabled: true,
             stalker: None,
+            account_disabled_reason: None,
         };
         let input = ConfigInput {
             id: 1,
@@ -2280,6 +2310,7 @@ mod tests {
             exp_date: None,
             enabled,
             stalker: None,
+            account_disabled_reason: None,
         };
         let mut input = ConfigInput {
             name: "root".into(),
@@ -2311,6 +2342,7 @@ mod tests {
             exp_date: None,
             enabled: true,
             stalker: None,
+            account_disabled_reason: None,
         };
         let input = ConfigInput {
             name: "root".into(),
@@ -2338,6 +2370,7 @@ mod tests {
             exp_date,
             enabled,
             stalker: None,
+            account_disabled_reason: None,
         };
         let mut input = ConfigInput {
             name: "root".into(),
@@ -2374,6 +2407,7 @@ mod tests {
             exp_date: None,
             enabled: true,
             stalker: None,
+            account_disabled_reason: None,
         }
     }
 
@@ -2434,6 +2468,7 @@ mod tests {
                 exp_date: None,
                 enabled: true,
                 stalker: None,
+                account_disabled_reason: None,
             }]),
             ..Default::default()
         };
@@ -2463,6 +2498,7 @@ mod tests {
                     exp_date,
                     enabled,
                     stalker: None,
+                    account_disabled_reason: None,
                 }]),
                 ..ConfigInput::default()
             };
@@ -2563,6 +2599,7 @@ mod tests {
                 exp_date: None,
                 enabled: true,
                 stalker: None,
+                account_disabled_reason: None,
             }]),
             ..Default::default()
         };
@@ -2595,6 +2632,7 @@ mod tests {
                 exp_date: None,
                 enabled: true,
                 stalker: None,
+                account_disabled_reason: None,
             }]),
             ..Default::default()
         };
@@ -2638,6 +2676,7 @@ mod tests {
             max_connections: 1,
             exp_date: None,
             enabled: true,
+            account_disabled_reason: None,
             stalker: Some(StalkerInputConfig {
                 mag_preset: StalkerMagPreset::default(),
                 explicit_presets: shared::model::StalkerExplicitPresetsDto { mag_preset: true, ..Default::default() },
@@ -2677,6 +2716,7 @@ mod tests {
             exp_date: None,
             enabled: true,
             stalker,
+            account_disabled_reason: None,
         };
         let mut input = ConfigInput {
             input_type: InputType::StalkerBatch,
@@ -2735,6 +2775,7 @@ mod tests {
             max_connections: 1,
             exp_date: None,
             enabled: true,
+            account_disabled_reason: None,
             stalker: Some(StalkerInputConfig {
                 device: Some(StalkerDeviceProfile {
                     mac_address: Some("00:1A:79:00:00:01".to_string()),
@@ -2772,6 +2813,7 @@ mod tests {
             max_connections: 1,
             exp_date: None,
             enabled: true,
+            account_disabled_reason: None,
             stalker: Some(StalkerInputConfig { auth_mode: StalkerAuthMode::CredentialsOnly, ..Default::default() }),
         };
 
@@ -2804,6 +2846,7 @@ mod tests {
                 max_connections: 1,
                 exp_date: None,
                 enabled: true,
+                account_disabled_reason: None,
                 stalker: Some(StalkerInputConfig {
                     auth_mode: StalkerAuthMode::CredentialsOnly,
                     device: Some(StalkerDeviceProfile {
@@ -2858,6 +2901,7 @@ mod tests {
             exp_date: None,
             enabled: true,
             stalker: None,
+            account_disabled_reason: None,
         };
 
         let merged = parent.as_input(&alias).stalker.expect("inherited stalker config");

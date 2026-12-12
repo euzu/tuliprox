@@ -11,8 +11,9 @@ use crate::{
 };
 use shared::{
     model::{
-        ConfigInputAliasDto, ConfigProviderDto, InputType, StalkerAuthMode, StalkerDeviceProfileDto,
-        StalkerEndpointPreference, StalkerInputConfigDto, StalkerMagPreset, XtreamLoginRequest,
+        AccountDisableReason, ConfigInputAliasDto, ConfigProviderDto, InputType, StalkerAuthMode,
+        StalkerDeviceProfileDto, StalkerEndpointPreference, StalkerInputConfigDto, StalkerMagPreset,
+        XtreamLoginRequest,
     },
     utils::Internable,
 };
@@ -44,6 +45,12 @@ generate_form_reducer!(
         Stalker => stalker: Option<StalkerInputConfigDto>,
     }
 );
+
+fn apply_alias_account_disabled_reason(original: Option<&ConfigInputAliasDto>, edited: &mut ConfigInputAliasDto) {
+    let was_disabled = original.is_some_and(|alias| !alias.enabled);
+    edited.account_disabled_reason =
+        AccountDisableReason::after_operator_edit(was_disabled, !edited.enabled, edited.account_disabled_reason);
+}
 
 fn stalker_alias_choice<T, F>(
     form_state: &UseReducerHandle<AliasFormState>,
@@ -109,6 +116,7 @@ pub fn AliasItemForm(props: &AliasItemFormProps) -> Html {
             exp_date: None,
             enabled: true,
             stalker: None,
+            account_disabled_reason: None,
         }),
         modified: false,
     });
@@ -129,8 +137,10 @@ pub fn AliasItemForm(props: &AliasItemFormProps) -> Html {
     let handle_submit = {
         let form_state = form_state.clone();
         let on_submit = props.on_submit.clone();
+        let initial = props.initial.clone();
         Callback::from(move |_| {
             let mut data = form_state.form.clone();
+            apply_alias_account_disabled_reason(initial.as_ref(), &mut data);
             if is_stalker && data.stalker.is_none() {
                 data.stalker = Some(StalkerInputConfigDto::default());
             }
@@ -357,5 +367,42 @@ pub fn AliasItemForm(props: &AliasItemFormProps) -> Html {
                 }
             </div>
         </Card>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn submitted_alias_reason_follows_the_enabled_toggle() {
+        let enabled = ConfigInputAliasDto { enabled: true, ..Default::default() };
+        let mut excluded = enabled.clone();
+        excluded.enabled = false;
+        apply_alias_account_disabled_reason(Some(&enabled), &mut excluded);
+        assert_eq!(excluded.account_disabled_reason, Some(AccountDisableReason::Manual));
+
+        let manual = ConfigInputAliasDto {
+            enabled: false,
+            account_disabled_reason: Some(AccountDisableReason::Manual),
+            ..Default::default()
+        };
+        let mut re_enabled = manual.clone();
+        re_enabled.enabled = true;
+        apply_alias_account_disabled_reason(Some(&manual), &mut re_enabled);
+        assert_eq!(re_enabled.account_disabled_reason, None);
+
+        let mut untouched_manual = manual.clone();
+        apply_alias_account_disabled_reason(Some(&manual), &mut untouched_manual);
+        assert_eq!(untouched_manual.account_disabled_reason, Some(AccountDisableReason::Manual));
+
+        let automatic = ConfigInputAliasDto { enabled: false, ..Default::default() };
+        let mut untouched_auto = automatic.clone();
+        apply_alias_account_disabled_reason(Some(&automatic), &mut untouched_auto);
+        assert_eq!(untouched_auto.account_disabled_reason, None);
+
+        let mut new_excluded = ConfigInputAliasDto { enabled: false, ..Default::default() };
+        apply_alias_account_disabled_reason(None, &mut new_excluded);
+        assert_eq!(new_excluded.account_disabled_reason, Some(AccountDisableReason::Manual));
     }
 }

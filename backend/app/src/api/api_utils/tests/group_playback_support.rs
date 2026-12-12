@@ -554,6 +554,7 @@ impl GroupPlaybackEnv {
             plain_channel: true,
             member_archives: Vec::new(),
             member_catchup_modes: Vec::new(),
+            member_catchup_disabled: Vec::new(),
             epg: None,
             epg_channel_id: None,
             hdhomerun: false,
@@ -869,6 +870,7 @@ pub(crate) struct GroupPlaybackEnvBuilder {
     plain_channel: bool,
     member_archives: Vec<Option<i32>>,
     member_catchup_modes: Vec<Option<String>>,
+    member_catchup_disabled: Vec<bool>,
     epg: Option<Epg>,
     epg_channel_id: Option<String>,
     hdhomerun: bool,
@@ -1019,6 +1021,11 @@ impl GroupPlaybackEnvBuilder {
         self
     }
 
+    pub fn with_member_catchup_disabled(mut self, disabled: &[bool]) -> Self {
+        self.member_catchup_disabled = disabled.to_vec();
+        self
+    }
+
     pub fn with_epg(mut self, epg: Epg, channel_id: &str) -> Self {
         self.epg = Some(epg);
         self.epg_channel_id = Some(channel_id.to_string());
@@ -1108,6 +1115,7 @@ impl GroupPlaybackEnvBuilder {
                         exp_date: None,
                         enabled: true,
                         stalker: None,
+                        account_disabled_reason: None,
                     })
                     .collect::<Vec<_>>()
                     .into(),
@@ -1380,6 +1388,7 @@ impl GroupPlaybackEnvBuilder {
                     tv_archive: Some(1),
                     tv_archive_duration: Some(dur),
                     catchup: member_catchup,
+                    catchup_disabled: self.member_catchup_disabled.get(idx).copied().unwrap_or(false),
                     is_adult: 0,
                     ..Default::default()
                 }))

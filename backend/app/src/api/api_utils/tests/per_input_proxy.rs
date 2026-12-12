@@ -167,6 +167,7 @@ fn alias_with(addr: SocketAddr, id: u16, name: &str) -> ConfigInputAlias {
         exp_date: None,
         enabled: true,
         stalker: None,
+        account_disabled_reason: None,
     }
 }
 
@@ -891,6 +892,7 @@ async fn player_resource_proxy_resolves_provider_scheme_and_alias_origins() {
         exp_date: None,
         enabled: true,
         stalker: None,
+        account_disabled_reason: None,
     };
 
     let input = ConfigInput {

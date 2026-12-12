@@ -22,6 +22,7 @@ pub(in crate::api::panel_api::tests) fn source_alias(name: &str, exp_date: Optio
         exp_date,
         enabled: true,
         stalker: None,
+        account_disabled_reason: None,
     }
 }
 
@@ -334,6 +335,7 @@ async fn wait_for_panel_api_account_ready_routes_via_alias_proxy() {
         exp_date: None,
         enabled: true,
         stalker: None,
+        account_disabled_reason: None,
     };
     let input = ConfigInput {
         id: 1,
@@ -527,6 +529,7 @@ fn account_info_uses_the_route_of_the_first_credentialed_account() {
         exp_date: None,
         enabled: true,
         stalker: None,
+        account_disabled_reason: None,
     };
     let input = Arc::new(ConfigInput {
         name: Arc::from("input_a"),
@@ -654,6 +657,7 @@ async fn a_route_skip_does_not_spend_the_alias_pool_budget() {
             exp_date: Some(exp_date),
             enabled: true,
             stalker: None,
+            account_disabled_reason: None,
         }
     }
 

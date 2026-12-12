@@ -170,6 +170,41 @@ fn genre_is_writable_on_an_item_that_carries_it() {
 }
 
 #[test]
+fn catchup_is_numeric_and_switches_off_live_catchup() {
+    use shared::model::{LiveStreamProperties, StreamProperties};
+
+    fn live_channel() -> PlaylistItem {
+        let mut channel = item("Live");
+        channel.header.additional_properties = Some(StreamProperties::Live(Box::new(LiveStreamProperties {
+            tv_archive: Some(1),
+            tv_archive_duration: Some(7),
+            ..LiveStreamProperties::default()
+        })));
+        channel
+    }
+
+    let limited = run("item.catchup = 3; item.group = item.catchup;", live_channel());
+    let mapped = limited.item.expect("item survives the script");
+    assert!(limited.diagnostics.is_empty(), "{:?}", limited.diagnostics);
+    assert_eq!(limited.changed_fields, vec!["catchup".to_string(), "group".to_string()]);
+    assert_eq!(mapped.header.group.as_ref(), "3");
+    let Some(StreamProperties::Live(live)) = &mapped.header.additional_properties else {
+        panic!("expected live properties");
+    };
+    assert_eq!(live.tv_archive_duration, Some(3));
+
+    let off = run("item.catchup = 0;", live_channel());
+    let mapped = off.item.expect("item survives the script");
+    assert!(off.diagnostics.is_empty(), "{:?}", off.diagnostics);
+    let Some(StreamProperties::Live(live)) = &mapped.header.additional_properties else {
+        panic!("expected live properties");
+    };
+    assert_eq!(live.tv_archive, Some(0));
+    assert_eq!(live.tv_archive_duration, Some(0));
+    assert_eq!(live.catchup, None);
+}
+
+#[test]
 fn a_field_the_item_cannot_carry_is_reported_without_aborting_the_script() {
     // A live channel has no genre slot. The DSL logs and continues; the script must not lose the
     // statements that follow.

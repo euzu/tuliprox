@@ -585,6 +585,69 @@ mod tests {
     }
 
     #[test]
+    fn live_document_archive_is_zero_after_catchup_switch_off() {
+        use crate::model::{CatchupProperties, FieldSet, HeaderField, LiveStreamProperties, PlaylistItemHeader};
+
+        fn make_item(properties: StreamProperties) -> XtreamPlaylistItem {
+            XtreamPlaylistItem {
+                virtual_id: VirtualId::new(4711),
+                provider_id: 813_563,
+                name: "Test".intern(),
+                logo: "".intern(),
+                logo_small: "".intern(),
+                group: "".intern(),
+                title: "Test".intern(),
+                parent_code: "".intern(),
+                rec: "".intern(),
+                url: "http://provider.example/live/813563.ts".intern(),
+                epg_channel_id: None,
+                xtream_cluster: XtreamCluster::Live,
+                additional_properties: Some(properties),
+                item_type: PlaylistItemType::Live,
+                category_id: 0,
+                input_name: "provider".intern(),
+                channel_no: 1,
+                source_ordinal: 0,
+                input_stream_id: "813563".intern(),
+                upstream_user_agent: None,
+                input_url: "".intern(),
+            }
+        }
+
+        fn archive_of(item: &XtreamPlaylistItem) -> (i32, i32) {
+            let XtreamDocument::Live(doc) = item.to_document(&sample_options()) else {
+                panic!("expected a live document");
+            };
+            (doc.tv_archive, doc.tv_archive_duration)
+        }
+
+        let mut header = PlaylistItemHeader {
+            item_type: PlaylistItemType::Live,
+            additional_properties: Some(StreamProperties::Live(Box::new(LiveStreamProperties {
+                tv_archive: Some(1),
+                tv_archive_duration: Some(7),
+                catchup: Some(CatchupProperties {
+                    mode: Some("append".intern()),
+                    days: Some("7".intern()),
+                    ..CatchupProperties::default()
+                }),
+                ..LiveStreamProperties::default()
+            }))),
+            ..Default::default()
+        };
+        let before_props = header.additional_properties.clone().expect("live properties before switch-off");
+        assert_eq!(archive_of(&make_item(before_props)), (1, 7));
+
+        assert!(header.set(HeaderField::Catchup, "0"));
+        let after_props = header.additional_properties.clone().expect("live properties after switch-off");
+        assert_eq!(archive_of(&make_item(after_props.clone())), (0, 0));
+        let StreamProperties::Live(after_live) = &after_props else {
+            panic!("expected live properties after switch-off");
+        };
+        assert!(after_live.catchup_disabled);
+    }
+
+    #[test]
     fn blank_container_extension_falls_back_to_the_url_extension() {
         let item = video_item("http://provider.example/movie/u/p/813563.mkv", Some(video_properties("", false)));
         assert_eq!(video_doc_extension(&item).as_ref(), "mkv");

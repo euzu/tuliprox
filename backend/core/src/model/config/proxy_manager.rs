@@ -579,6 +579,7 @@ mod tests {
                 exp_date: None,
                 enabled: true,
                 stalker: None,
+                account_disabled_reason: None,
             }]
         });
         ConfigInput {
@@ -779,6 +780,7 @@ mod tests {
             exp_date: None,
             enabled: true,
             stalker: None,
+            account_disabled_reason: None,
         };
         let mut dto = shared::model::ConfigInputDto {
             id: 1,

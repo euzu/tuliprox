@@ -69,6 +69,21 @@ pub(in crate::api::endpoints::hls_api) async fn publish_stalker_live_item(
 }
 
 #[tokio::test]
+async fn leaked_archive_check_sees_switched_off_group_member() {
+    let env = GroupPlaybackEnv::builder(&["solis", "korath"])
+        .without_plain_channel()
+        .with_member_archives(&[None, Some(7)])
+        .with_member_catchup_modes(&[None, Some("flussonic")])
+        .with_member_catchup_disabled(&[false, true])
+        .build()
+        .await;
+    let enabled_vid = env.group_record.members[0].member_vid.get();
+    let switched_vid = env.group_record.members[1].member_vid.get();
+    assert!(super::super::leaked_archive_switched_off(&env.app_state, &env.target, switched_vid).await);
+    assert!(!super::super::leaked_archive_switched_off(&env.app_state, &env.target, enabled_vid).await);
+}
+
+#[tokio::test]
 async fn stalker_group_member_refresh_resolves_its_own_link_instead_of_replaying_the_stored_one() {
     let env = GroupPlaybackEnv::builder(&["solis"]).hls().stalker("solis").build().await;
     let user = env.app_state.app_config.get_user_credentials("viewer").expect("test user");

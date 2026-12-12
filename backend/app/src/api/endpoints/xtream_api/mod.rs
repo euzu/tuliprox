@@ -430,6 +430,11 @@ async fn xtream_player_api_stream_with_query(
         },
     };
 
+    // A switched-off channel stays off: no EPG replay movie may resurrect its catch-up.
+    if stream_req.context == ApiStreamContext::Timeshift && timeshift_target_switched_off(&resolved_target, &pli) {
+        return timeshift_unavailable_response(app_state, &user, is_hls_manifest_request).await;
+    }
+
     let provider_action_path;
     if stream_req.context == ApiStreamContext::Timeshift {
         match super::vod_catchup::resolve_timeshift_movie(
@@ -1221,6 +1226,39 @@ async fn pli_supports_archive(app_state: &Arc<AppState>, target: &ConfigTarget, 
     } else {
         single_item_supports_archive(app_state, pli)
     }
+}
+
+/// Whether the resolved item carries an explicit catch-up switch-off.
+fn timeshift_target_switched_off(classified: &ResolvedStreamTarget, pli: &XtreamPlaylistItem) -> bool {
+    let switched_off =
+        matches!(&pli.additional_properties, Some(StreamProperties::Live(live)) if live.is_catchup_switched_off());
+    if !switched_off {
+        return false;
+    }
+    match classified.group() {
+        Some(group) => group.members.iter().all(|member| {
+            member.archive.is_none()
+                && !matches!(&member.additional_properties, Some(StreamProperties::Live(live)) if live.has_catchup())
+        }),
+        None => true,
+    }
+}
+
+async fn timeshift_unavailable_response(
+    app_state: &Arc<AppState>,
+    user: &ProxyUserCredentials,
+    is_hls_manifest_request: bool,
+) -> axum::response::Response {
+    if is_hls_manifest_request {
+        return hls_custom_video_manifest_response(
+            app_state,
+            user,
+            CustomVideoStreamType::ChannelUnavailable,
+            axum::http::StatusCode::NOT_FOUND,
+        )
+        .await;
+    }
+    axum::http::StatusCode::NOT_FOUND.into_response()
 }
 
 fn is_hls_playback_request(stream_ext: Option<&str>, pli: &XtreamPlaylistItem) -> bool {
@@ -2149,9 +2187,18 @@ async fn try_serve_local_epg(
         let config = app_state.app_config.config.load();
         if let Some(epg_path) = get_epg_path_for_target_by_type(&config, target, TargetType::Xtream) {
             if file_exists_async(&epg_path).await {
+                let switched_off = match classified {
+                    Some(resolved) => timeshift_target_switched_off(resolved, pli),
+                    None => matches!(
+                        &pli.additional_properties,
+                        Some(StreamProperties::Live(live)) if live.is_catchup_switched_off()
+                    ),
+                };
                 let archive = match vod_channel {
-                    Some(channel) => LocalGuideArchive::Vod { channel, requested_vid, short: classified.is_none() },
-                    None => match classified {
+                    Some(channel) if !switched_off => {
+                        LocalGuideArchive::Vod { channel, requested_vid, short: classified.is_none() }
+                    }
+                    _ => match classified {
                         Some(resolved) => {
                             LocalGuideArchive::ProviderTable(catchup_archive_days(app_state, resolved, pli))
                         }
@@ -2228,6 +2275,10 @@ async fn xtream_get_catchup_response(
     };
 
     if !content_allowed {
+        return axum::Json(json!(ShortEpgResultDto::default())).into_response();
+    }
+
+    if timeshift_target_switched_off(&classified, &pli) {
         return axum::Json(json!(ShortEpgResultDto::default())).into_response();
     }
 

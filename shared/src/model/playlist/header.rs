@@ -1,6 +1,6 @@
 use super::{FieldRef, PlaylistItemType, XtreamCluster};
 use crate::{
-    model::{HeaderField, StreamProperties, UUIDType, VirtualId},
+    model::{HeaderField, LiveStreamProperties, StreamProperties, UUIDType, VirtualId},
     utils::{
         arc_str_option_serde, arc_str_serde, arc_str_unique_serde, generate_runtime_playlist_uuid, get_provider_id,
         Internable,
@@ -235,6 +235,10 @@ impl crate::model::FieldGet for crate::model::PlaylistItemHeader {
             HeaderField::Year => self.get_release_year().map(FieldRef::Num),
             HeaderField::Rating => self.rating_arc().map(FieldRef::Owned),
             HeaderField::Votes => self.votes_arc().map(FieldRef::Owned),
+            HeaderField::Catchup => self.additional_properties.as_ref().and_then(|props| match props {
+                StreamProperties::Live(live) => Some(FieldRef::Num(live.catchup_window().unwrap_or(0))),
+                _ => None,
+            }),
             // Not carried by the header.
             HeaderField::ProviderId => None,
         }
@@ -251,7 +255,12 @@ impl crate::model::FieldSet for crate::model::PlaylistItemHeader {
             HeaderField::LogoSmall => self.logo_small = value.intern(),
             HeaderField::ParentCode => self.parent_code = value.intern(),
             HeaderField::AudioTrack => self.audio_track = value.intern(),
-            HeaderField::TimeShift => self.time_shift = value.intern(),
+            HeaderField::TimeShift => {
+                self.time_shift = value.intern();
+                if let Some(StreamProperties::Live(live)) = self.additional_properties.as_mut() {
+                    live.sync_time_shift(&mut self.time_shift);
+                }
+            }
             HeaderField::Rec => self.rec = value.intern(),
             HeaderField::Url => self.url = crate::utils::unique_arc_str(value),
             HeaderField::Group => self.group = value.intern(),
@@ -267,6 +276,34 @@ impl crate::model::FieldSet for crate::model::PlaylistItemHeader {
                 Err(_) => return false,
             },
             HeaderField::Genre => return crate::set_genre!(self, value),
+            HeaderField::Catchup => {
+                match self.additional_properties.as_mut() {
+                    Some(StreamProperties::Live(live)) => {
+                        if !live.set_catchup_value(value) {
+                            return false;
+                        }
+                        live.sync_time_shift(&mut self.time_shift);
+                        return true;
+                    }
+                    Some(_) => return false,
+                    None => {
+                        // A switch-off also applies to live items that carry no
+                        // stream properties yet (for example an M3U row with only
+                        // a timeshift attribute). A positive limit stays refused.
+                        let Ok(days) = value.trim().parse::<u32>() else {
+                            return false;
+                        };
+                        if days != 0 || !self.item_type.is_live() {
+                            return false;
+                        }
+                        let mut live = LiveStreamProperties::default();
+                        live.set_catchup_days(0);
+                        live.sync_time_shift(&mut self.time_shift);
+                        self.additional_properties = Some(StreamProperties::Live(Box::new(live)));
+                        return true;
+                    }
+                }
+            }
             // Read-only, or not carried by the header.
             HeaderField::Input
             | HeaderField::Type
