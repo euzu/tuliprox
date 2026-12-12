@@ -98,6 +98,28 @@ user:
           music: true
 ```
 
+### Setup in the Web UI
+
+Every setting above is also available in the Web UI. Config pages open read-only; switch them to edit mode with the
+lock button at the top right and save when you are done.
+
+1. **Scan directory:** Settings > Config > tab "Library". Add a scan directory and set its content type to "Music"
+   (or keep "Auto"), then run a library scan as described in step 1.
+2. **API settings:** Settings > Config > tab "Subsonic music API". This tab holds the `subsonic:` block: "Enabled",
+   "Legacy plaintext auth", "Ignored articles", "Transcoding", "Max. transcodes", and the ListenBrainz and Last.fm
+   sections for scrobbling.
+3. **User access:** Settings > User, open a user with "Edit" in the row menu.
+   * "Music API password" sets the optional `subsonic_password`. "Generate" creates a random password in the
+     browser, "Clear" removes it. Save the user to apply it.
+   * Under "Player features", set "Music" to "Enabled", or leave it on "Inherit from plan".
+   * Settings > Plans has the same "Music" switch for all members of a plan.
+4. **Scrobbling per user:** Settings > User, row menu > "Music scrobbling". Here you store the user's ListenBrainz
+   token and connect or disconnect Last.fm (see Scrobbling). The entry is shown only while the music API is enabled
+   and only to admins with write access to users.
+
+After that, enter the Tuliprox base URL, the username and the music password (or the normal password) in the music
+client, as described under Client setup tips.
+
 ## Authentication
 
 Clients sign in with the Subsonic parameters `u` (username) plus one of three mechanisms. `getOpenSubsonicExtensions`
