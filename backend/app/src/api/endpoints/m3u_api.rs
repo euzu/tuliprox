@@ -773,6 +773,10 @@ fn resolve_m3u_catchup_properties<'a>(
     additional_properties: Option<&'a StreamProperties>,
 ) -> Option<Cow<'a, CatchupProperties>> {
     if let Some(StreamProperties::Live(live)) = additional_properties {
+        // A switched-off channel must not regain catch-up from the timeshift header.
+        if live.is_catchup_switched_off() {
+            return None;
+        }
         if let Some(catchup) = live.catchup.as_ref() {
             return Some(Cow::Borrowed(catchup));
         }
@@ -794,8 +798,65 @@ fn playlist_item_native_flussonic_mode(item: &shared::model::M3uPlaylistItem) ->
     }
 }
 
+/// Whether the item carries the catch-up switch-off marker.
+fn m3u_item_catchup_switched_off(item: &shared::model::M3uPlaylistItem) -> bool {
+    matches!(&item.additional_properties, Some(StreamProperties::Live(live)) if live.is_catchup_switched_off())
+}
+
+/// Whether a catch-up start is older than the item's positive catch-up limit.
+/// Without a limit the provider window stays authoritative, as before.
+fn m3u_catchup_outside_limit(item: &shared::model::M3uPlaylistItem, start_ts: i64) -> bool {
+    let Some(StreamProperties::Live(live)) = &item.additional_properties else {
+        return false;
+    };
+    let Some(limit) = live.catchup_limit.filter(|limit| *limit > 0) else {
+        return false;
+    };
+    let earliest = chrono::Utc::now().timestamp().saturating_sub(i64::from(limit).saturating_mul(86_400));
+    start_ts < earliest
+}
+
+/// The catch-up start the item's archive template renders for this request.
+/// Templates without a start placeholder keep the plain query extraction.
+fn m3u_template_catchup_start_ts(
+    item: &shared::model::M3uPlaylistItem,
+    input: &crate::model::ConfigInput,
+    raw_query: Option<&str>,
+) -> Option<i64> {
+    let mut catchup =
+        resolve_m3u_catchup_properties(item.item_type, &item.time_shift, item.additional_properties.as_ref())?;
+    let source_url = resolve_effective_source_url(&item.url, input).ok()?;
+    apply_generated_archive_provider_template(input, source_url.as_ref(), &mut catchup);
+    crate::iptv::m3u::resolve_m3u_catchup_start_ts(source_url.as_ref(), catchup.as_ref(), raw_query)
+}
+
+fn m3u_requested_catchup_start_ts(
+    item: &shared::model::M3uPlaylistItem,
+    input: Option<&crate::model::ConfigInput>,
+    raw_query: Option<&str>,
+) -> Option<i64> {
+    input
+        .and_then(|input| m3u_template_catchup_start_ts(item, input, raw_query))
+        .or_else(|| crate::iptv::m3u::extract_m3u_catchup_start_ts(raw_query))
+}
+
+/// Whether a catch-up request is unavailable for this item: switched off, or
+/// starting before its positive catch-up limit.
+fn m3u_catchup_unavailable(
+    item: &shared::model::M3uPlaylistItem,
+    input: &crate::model::ConfigInput,
+    raw_query: Option<&str>,
+) -> bool {
+    m3u_item_catchup_switched_off(item)
+        || m3u_requested_catchup_start_ts(item, Some(input), raw_query)
+            .is_some_and(|start_ts| m3u_catchup_outside_limit(item, start_ts))
+}
+
 /// Accept Flussonic archive routes when catchup-type is Flussonic, or when a row only has timeshift.
 fn playlist_item_allows_flussonic_archive(item: &shared::model::M3uPlaylistItem) -> bool {
+    if m3u_item_catchup_switched_off(item) {
+        return false;
+    }
     if playlist_item_native_flussonic_mode(item).is_some() {
         return true;
     }
@@ -807,6 +868,9 @@ fn playlist_item_allows_flussonic_archive(item: &shared::model::M3uPlaylistItem)
 }
 
 fn playlist_item_flussonic_mode_or_default(item: &shared::model::M3uPlaylistItem) -> Option<&'static str> {
+    if m3u_item_catchup_switched_off(item) {
+        return None;
+    }
     playlist_item_native_flussonic_mode(item)
         .or_else(|| playlist_item_allows_flussonic_archive(item).then_some("flussonic"))
 }
@@ -825,11 +889,43 @@ fn native_archive_matches_mode(mode: &str, archive: &FlussonicArchiveKind) -> bo
     matches!(mode, "flussonic" | "flussonic-ts") && archive.extension() == expected_extension
 }
 
+/// Whether an archive request start is inside the item's effective archive window.
+/// Without a stated window the provider stays authoritative.
+fn native_archive_within_window(item: &shared::model::M3uPlaylistItem, archive: &FlussonicArchiveKind) -> bool {
+    let window = match &item.additional_properties {
+        Some(StreamProperties::Live(live)) => live.catchup_window(),
+        _ => None,
+    };
+    let Some(window_days) = window else {
+        return true;
+    };
+    let now = chrono::Utc::now().timestamp();
+    let start_ts = match archive {
+        FlussonicArchiveKind::Archive { start, .. } | FlussonicArchiveKind::TimeshiftAbs { start, .. } => {
+            match start.trim().parse::<i64>() {
+                Ok(start) => start,
+                Err(_) => return true,
+            }
+        }
+        FlussonicArchiveKind::TimeshiftRel { ago, .. } => match ago.trim().parse::<i64>() {
+            Ok(ago) => now.saturating_sub(ago),
+            Err(_) => return true,
+        },
+    };
+    let earliest = now.saturating_sub(i64::from(window_days).saturating_mul(86_400));
+    start_ts >= earliest
+}
+
 fn apply_native_flussonic_archive(
     item: &shared::model::M3uPlaylistItem,
     input: &crate::model::ConfigInput,
     archive: &FlussonicArchiveKind,
 ) -> Result<(shared::model::M3uPlaylistItem, String), TuliproxError> {
+    if !native_archive_within_window(item, archive) {
+        return Err(TuliproxError::RepositoryM3u(
+            "Native archive request outside the channel archive window".to_string(),
+        ));
+    }
     let source_url = resolve_effective_source_url(&item.url, input)?;
     let archive_url = build_provider_flussonic_archive_url(source_url.as_ref(), archive)
         .ok_or_else(|| TuliproxError::RepositoryM3u("Failed to build native Flussonic archive URL".to_string()))?;
@@ -885,6 +981,13 @@ fn resolve_loaded_m3u_catchup(
     input: &crate::model::ConfigInput,
     raw_query: Option<&str>,
 ) -> Result<(shared::model::M3uPlaylistItem, String), TuliproxError> {
+    if let Some(start_ts) = m3u_requested_catchup_start_ts(pli, Some(input), raw_query) {
+        if m3u_catchup_outside_limit(pli, start_ts) {
+            return Err(TuliproxError::RepositoryM3u(
+                "M3U catchup start is outside the channel catchup limit".to_string(),
+            ));
+        }
+    }
     let Some(mut catchup) =
         resolve_m3u_catchup_properties(pli.item_type, &pli.time_shift, pli.additional_properties.as_ref())
     else {
@@ -991,6 +1094,9 @@ async fn m3u_api_stream(
                 return axum::http::StatusCode::NOT_FOUND.into_response();
             }
         };
+        if m3u_item_catchup_switched_off(&pli) {
+            return axum::http::StatusCode::NOT_FOUND.into_response();
+        }
         let Some(mode) = playlist_item_flussonic_mode_or_default(&pli) else {
             return axum::http::StatusCode::BAD_REQUEST.into_response();
         };
@@ -1002,6 +1108,9 @@ async fn m3u_api_stream(
             true,
             format!("Can't find input {} for target {target_name}, stream_id {}", pli.input_name, pli.virtual_id)
         );
+        if !native_archive_within_window(&pli, &archive) {
+            return axum::http::StatusCode::NOT_FOUND.into_response();
+        }
         let (resolved_pli, discriminator) = match apply_native_flussonic_archive(&pli, &input, &archive) {
             Ok(result) => result,
             Err(err) => {
@@ -1050,8 +1159,12 @@ async fn m3u_api_stream(
         };
 
     let (resolved_pli, archive_discriminator, input) = if has_m3u_catchup_marker(raw_query) {
-        let start_ts =
-            crate::iptv::m3u::extract_m3u_catchup_start_ts(raw_query).unwrap_or_else(|| chrono::Utc::now().timestamp());
+        let start_ts = m3u_requested_catchup_start_ts(
+            &pli,
+            app_state.app_config.get_input_by_name(&pli.input_name).as_deref(),
+            raw_query,
+        )
+        .unwrap_or_else(|| chrono::Utc::now().timestamp());
         let catchup_pli = archive_member_item(app_state, &target, &resolved_target, pli, start_ts);
         let input = try_option_bad_request!(
             app_state.app_config.get_input_by_name(&catchup_pli.input_name),
@@ -1065,7 +1178,11 @@ async fn m3u_api_stream(
             Ok((item, discriminator)) => (item, Some(discriminator), input),
             Err(err) => {
                 debug!("Failed to resolve M3U catchup request: {}", sanitize_sensitive_info(&err.to_string()));
-                return axum::http::StatusCode::BAD_REQUEST.into_response();
+                return if m3u_catchup_unavailable(&catchup_pli, &input, raw_query) {
+                    axum::http::StatusCode::NOT_FOUND.into_response()
+                } else {
+                    axum::http::StatusCode::BAD_REQUEST.into_response()
+                };
             }
         }
     } else {
@@ -1136,7 +1253,12 @@ async fn m3u_api_stream_nested(
             Some(chrono::Utc::now().timestamp().saturating_sub(ago.parse::<i64>().unwrap_or(0)))
         }
         None if is_catchup => Some(
-            crate::iptv::m3u::extract_m3u_catchup_start_ts(raw_query).unwrap_or_else(|| chrono::Utc::now().timestamp()),
+            m3u_requested_catchup_start_ts(
+                &pli,
+                app_state.app_config.get_input_by_name(&pli.input_name).as_deref(),
+                raw_query,
+            )
+            .unwrap_or_else(|| chrono::Utc::now().timestamp()),
         ),
         None => None,
     };
@@ -1149,7 +1271,13 @@ async fn m3u_api_stream_nested(
         true,
         format!("Can't find input {} for target {}, stream_id {}", pli.input_name, target.name, pli.virtual_id)
     );
+    let catchup_switched_off = m3u_item_catchup_switched_off(&pli);
+    let catchup_outside_limit = archive_start_ts.is_some_and(|start_ts| m3u_catchup_outside_limit(&pli, start_ts));
+    let is_archive_request = archive.is_some();
     let resolved = if let Some(archive) = archive {
+        if catchup_switched_off {
+            return axum::http::StatusCode::NOT_FOUND.into_response();
+        }
         let Some(mode) = playlist_item_flussonic_mode_or_default(&pli) else {
             return axum::http::StatusCode::BAD_REQUEST.into_response();
         };
@@ -1158,16 +1286,24 @@ async fn m3u_api_stream_nested(
         }
         apply_native_flussonic_archive(&pli, &input, &archive).map(|(item, discriminator)| (item, Some(discriminator)))
     } else if is_flussonic_live_file(file) {
-        let Some(mode) = playlist_item_flussonic_mode_or_default(&pli) else {
-            return axum::http::StatusCode::BAD_REQUEST.into_response();
-        };
-        if !native_live_file_matches_mode(mode, file) {
-            return axum::http::StatusCode::BAD_REQUEST.into_response();
+        if is_catchup && catchup_switched_off {
+            return axum::http::StatusCode::NOT_FOUND.into_response();
         }
-        if is_catchup {
-            resolve_loaded_m3u_catchup(&pli, &input, raw_query).map(|(item, discriminator)| (item, Some(discriminator)))
-        } else {
+        if catchup_switched_off {
             Ok((pli, None))
+        } else {
+            let Some(mode) = playlist_item_flussonic_mode_or_default(&pli) else {
+                return axum::http::StatusCode::BAD_REQUEST.into_response();
+            };
+            if !native_live_file_matches_mode(mode, file) {
+                return axum::http::StatusCode::BAD_REQUEST.into_response();
+            }
+            if is_catchup {
+                resolve_loaded_m3u_catchup(&pli, &input, raw_query)
+                    .map(|(item, discriminator)| (item, Some(discriminator)))
+            } else {
+                Ok((pli, None))
+            }
         }
     } else {
         Err(TuliproxError::RepositoryM3u(format!("Unsupported nested M3U stream file: {file}")))
@@ -1176,7 +1312,11 @@ async fn m3u_api_stream_nested(
         Ok(result) => result,
         Err(err) => {
             debug!("Failed to resolve nested M3U stream: {}", sanitize_sensitive_info(&err.to_string()));
-            return axum::http::StatusCode::BAD_REQUEST.into_response();
+            return if (is_archive_request || is_catchup) && (catchup_switched_off || catchup_outside_limit) {
+                axum::http::StatusCode::NOT_FOUND.into_response()
+            } else {
+                axum::http::StatusCode::BAD_REQUEST.into_response()
+            };
         }
     };
     let source = if archive_discriminator.is_some() { None } else { live_group_playback_source(&resolved_target) };
@@ -1248,14 +1388,17 @@ async fn m3u_api_catchup(
     .await;
 
     let candidates: Vec<shared::model::M3uPlaylistItem> = if let Some(group) = classified.group() {
-        let start_ts = crate::iptv::m3u::extract_m3u_catchup_start_ts(raw_query.as_deref())
-            .unwrap_or_else(|| chrono::Utc::now().timestamp());
+        let start_ts = m3u_requested_catchup_start_ts(
+            &pli,
+            app_state.app_config.get_input_by_name(&pli.input_name).as_deref(),
+            raw_query.as_deref(),
+        )
+        .unwrap_or_else(|| chrono::Utc::now().timestamp());
         let order = archive_member_order(&app_state, &target, group, start_ts);
         if order.is_empty() {
-            vec![pli]
-        } else {
-            order.into_iter().map(|idx| member_to_m3u_item(group, idx)).collect()
+            return axum::http::StatusCode::NOT_FOUND.into_response();
         }
+        order.into_iter().map(|idx| member_to_m3u_item(group, idx)).collect()
     } else {
         vec![pli]
     };
@@ -1279,7 +1422,11 @@ async fn m3u_api_catchup(
                         sanitize_sensitive_info(&err.to_string())
                     );
                     if is_last {
-                        return axum::http::StatusCode::BAD_REQUEST.into_response();
+                        return if m3u_catchup_unavailable(&cand_pli, &input, raw_query.as_deref()) {
+                            axum::http::StatusCode::NOT_FOUND.into_response()
+                        } else {
+                            axum::http::StatusCode::BAD_REQUEST.into_response()
+                        };
                     }
                     continue;
                 }
@@ -1540,9 +1687,10 @@ pub fn m3u_api_register() -> axum::Router<Arc<AppState>> {
 #[cfg(test)]
 mod tests {
     use super::{
-        apply_native_flussonic_archive, effective_playback_extension, native_archive_matches_mode,
-        native_live_file_matches_mode, playlist_item_allows_flussonic_archive, playlist_item_native_flussonic_mode,
-        resolve_loaded_m3u_catchup, resolve_m3u_catchup_properties, resolved_m3u_item_is_allowed,
+        apply_native_flussonic_archive, effective_playback_extension, m3u_item_catchup_switched_off,
+        native_archive_matches_mode, native_live_file_matches_mode, playlist_item_allows_flussonic_archive,
+        playlist_item_flussonic_mode_or_default, playlist_item_native_flussonic_mode, resolve_loaded_m3u_catchup,
+        resolve_m3u_catchup_properties, resolved_m3u_item_is_allowed,
     };
     use crate::{
         api::model::UserApiRequest,
@@ -1661,6 +1809,90 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn switched_off_live_item_does_not_derive_catchup_from_timeshift() {
+        let properties = StreamProperties::Live(Box::new(LiveStreamProperties {
+            tv_archive: Some(0),
+            tv_archive_duration: Some(0),
+            catchup_disabled: true,
+            ..LiveStreamProperties::default()
+        }));
+        let time_shift = Arc::<str>::from("3");
+        assert!(resolve_m3u_catchup_properties(PlaylistItemType::Live, &time_shift, Some(&properties)).is_none());
+
+        let mut item = native_flussonic_item("flussonic", "http://provider/ch/index.m3u8?token=abc");
+        item.additional_properties = Some(properties);
+        assert!(m3u_item_catchup_switched_off(&item));
+        assert!(!playlist_item_allows_flussonic_archive(&item));
+    }
+
+    #[test]
+    fn switched_off_marker_wins_over_native_flussonic_catchup() {
+        let mut item = native_flussonic_item("flussonic", "http://provider/ch/index.m3u8?token=abc");
+        let Some(StreamProperties::Live(live)) = item.additional_properties.as_mut() else {
+            panic!("expected live properties");
+        };
+        live.catchup_disabled = true;
+        assert!(m3u_item_catchup_switched_off(&item));
+        assert_eq!(playlist_item_native_flussonic_mode(&item), Some("flussonic"));
+        assert_eq!(playlist_item_flussonic_mode_or_default(&item), None);
+        assert!(!playlist_item_allows_flussonic_archive(&item));
+    }
+
+    #[tokio::test]
+    async fn nested_archive_for_switched_off_member_returns_not_found() {
+        use crate::api::api_utils::tests::group_playback_support::GroupPlaybackEnv;
+        use axum::http::StatusCode;
+
+        let env = GroupPlaybackEnv::builder(&["solis", "korath"])
+            .without_plain_channel()
+            .with_member_archives(&[None, Some(7)])
+            .with_member_catchup_modes(&[None, Some("flussonic")])
+            .with_member_catchup_disabled(&[false, true])
+            .build()
+            .await;
+        let member_vid = env.group_record.members[1].member_vid.get();
+        let start_ts = chrono::Utc::now().timestamp() - 3600;
+        let res = env.get(&format!("/m3u-stream/viewer/secret/{member_vid}/archive-{start_ts}-3600.m3u8")).await;
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn nested_flussonic_live_file_of_switched_off_member_serves_live() {
+        use crate::api::api_utils::tests::group_playback_support::GroupPlaybackEnv;
+        use axum::http::StatusCode;
+
+        let env = GroupPlaybackEnv::builder(&["solis", "korath"])
+            .hls()
+            .without_plain_channel()
+            .with_member_archives(&[None, Some(7)])
+            .with_member_catchup_modes(&[None, Some("flussonic")])
+            .with_member_catchup_disabled(&[false, true])
+            .build()
+            .await;
+        let member_vid = env.group_record.members[1].member_vid.get();
+        let res = env.get(&format!("/m3u-stream/viewer/secret/{member_vid}/index.m3u8")).await;
+        assert_eq!(res.status(), StatusCode::OK);
+    }
+
+    #[test]
+    fn provider_zero_archive_without_marker_still_derives_timeshift_catchup() {
+        let properties = StreamProperties::Live(Box::new(LiveStreamProperties {
+            tv_archive: Some(0),
+            tv_archive_duration: Some(0),
+            ..LiveStreamProperties::default()
+        }));
+        let time_shift = Arc::<str>::from("3");
+        let catchup = resolve_m3u_catchup_properties(PlaylistItemType::Live, &time_shift, Some(&properties))
+            .expect("provider zero archive must still derive catchup from timeshift");
+        assert_eq!(catchup.days.as_deref(), Some("3"));
+
+        let mut item = native_flussonic_item("flussonic", "http://provider/ch/index.m3u8?token=abc");
+        item.additional_properties = Some(properties);
+        assert!(!m3u_item_catchup_switched_off(&item));
+        assert!(playlist_item_allows_flussonic_archive(&item));
+    }
+
     fn native_flussonic_item(mode: &str, url: &str) -> M3uPlaylistItem {
         M3uPlaylistItem {
             virtual_id: VirtualId::new(59),
@@ -1719,6 +1951,49 @@ mod tests {
         )?;
         assert_eq!(ts_archive.url.as_ref(), "http://provider/ch/timeshift_abs-1784898000.ts?token=abc");
         Ok(())
+    }
+
+    #[test]
+    fn native_archive_outside_effective_window_is_refused() {
+        let now = chrono::Utc::now().timestamp();
+        let mut item = native_flussonic_item("flussonic", "http://provider/ch/index.m3u8?token=abc");
+        let Some(StreamProperties::Live(live)) = item.additional_properties.as_mut() else {
+            panic!("expected live properties");
+        };
+        live.tv_archive = Some(1);
+        live.tv_archive_duration = Some(7);
+        assert!(live.set_catchup_days(1));
+        assert_eq!(live.catchup_window(), Some(1));
+
+        let outside = FlussonicArchiveKind::Archive {
+            start: (now - 2 * 86_400).to_string(),
+            duration: "3600".to_string(),
+            extension: ".m3u8",
+        };
+        assert!(apply_native_flussonic_archive(&item, &ConfigInput::default(), &outside).is_err());
+
+        let inside = FlussonicArchiveKind::Archive {
+            start: (now - 3600).to_string(),
+            duration: "3600".to_string(),
+            extension: ".m3u8",
+        };
+        let (resolved, _) =
+            apply_native_flussonic_archive(&item, &ConfigInput::default(), &inside).expect("inside window");
+        assert_eq!(resolved.item_type, PlaylistItemType::Catchup);
+
+        let rel_outside = FlussonicArchiveKind::TimeshiftRel { ago: "172800".to_string(), extension: ".m3u8" };
+        assert!(apply_native_flussonic_archive(&item, &ConfigInput::default(), &rel_outside).is_err());
+        let rel_inside = FlussonicArchiveKind::TimeshiftRel { ago: "3600".to_string(), extension: ".m3u8" };
+        assert!(apply_native_flussonic_archive(&item, &ConfigInput::default(), &rel_inside).is_ok());
+
+        // Without a stated window the provider stays authoritative.
+        let mut unlimited = native_flussonic_item("flussonic", "http://provider/ch/index.m3u8?token=abc");
+        if let Some(StreamProperties::Live(live)) = unlimited.additional_properties.as_mut() {
+            live.tv_archive = None;
+            live.tv_archive_duration = None;
+            live.catchup = Some(CatchupProperties { catchup_type: Some("flussonic".intern()), ..Default::default() });
+        }
+        assert!(apply_native_flussonic_archive(&unlimited, &ConfigInput::default(), &outside).is_ok());
     }
 
     #[test]
@@ -1970,6 +2245,115 @@ mod tests {
         input.playback_provider = Some("other".into());
         assert_eq!(super::generated_archive_provider_template(&input, live_url, catchup), None);
         Ok(())
+    }
+
+    #[test]
+    fn m3u_catchup_resolution_refuses_start_outside_the_positive_limit() -> Result<(), TuliproxError> {
+        let (input, _, _) = setup_flussonic_archive_fixture();
+        let now = chrono::Utc::now().timestamp();
+        let limited = || -> Result<shared::model::M3uPlaylistItem, TuliproxError> {
+            let mut item = bounded_flussonic_item(
+                "provider://cdn/Channel_A/mono.m3u8?sig=%2B%2F%3D",
+                Some("https://b.example.com/media/Channel_A/archive-{utc}-{duration}.m3u8?sig=%2B%2F%3D"),
+                Some(1800),
+            )?;
+            if let Some(StreamProperties::Live(live)) = item.additional_properties.as_mut() {
+                assert!(live.set_catchup_days(1));
+            }
+            Ok(item)
+        };
+        let outside = limited()?;
+        assert!(
+            resolve_loaded_m3u_catchup(&outside, &input, Some(&format!("v0={}&v1=7200", now - 2 * 86_400))).is_err(),
+            "two days old is outside the one-day limit"
+        );
+        let inside = limited()?;
+        assert!(resolve_loaded_m3u_catchup(&inside, &input, Some(&format!("v0={}&v1=7200", now - 3600))).is_ok());
+        let unlimited = bounded_flussonic_item(
+            "provider://cdn/Channel_A/mono.m3u8?sig=%2B%2F%3D",
+            Some("https://b.example.com/media/Channel_A/archive-{utc}-{duration}.m3u8?sig=%2B%2F%3D"),
+            Some(1800),
+        )?;
+        assert!(
+            resolve_loaded_m3u_catchup(&unlimited, &input, Some(&format!("v0={}&v1=7200", now - 2 * 86_400))).is_ok(),
+            "without a limit the provider stays authoritative"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn m3u_catchup_limit_uses_the_start_the_template_renders() -> Result<(), TuliproxError> {
+        let input = ConfigInput::default();
+        let now = chrono::Utc::now().timestamp();
+        let limited_item = |catchup: CatchupProperties| -> Result<M3uPlaylistItem, TuliproxError> {
+            let mut item = native_flussonic_item("fs", "http://provider.example/live/channel.m3u8");
+            if let Some(StreamProperties::Live(live)) = item.additional_properties.as_mut() {
+                live.tv_archive = Some(1);
+                live.tv_archive_duration = Some(7);
+                live.catchup = Some(catchup);
+                assert!(live.set_catchup_days(1));
+            }
+            Ok(item)
+        };
+        // The offset-first append template renders offset from v0 and utcstart from v1,
+        // so v1 is the start the provider request uses.
+        let offset_first = limited_item(CatchupProperties {
+            mode: Some("append".intern()),
+            days: Some("7".intern()),
+            ..CatchupProperties::default()
+        })?;
+        assert!(
+            resolve_loaded_m3u_catchup(&offset_first, &input, Some(&format!("v0=3600&v1={}", now - 3600))).is_ok(),
+            "offset-first request inside the limit must pass"
+        );
+        assert!(
+            resolve_loaded_m3u_catchup(&offset_first, &input, Some(&format!("v0=3600&v1={}", now - 2 * 86_400)))
+                .is_err(),
+            "offset-first request outside the limit must be refused"
+        );
+        // The UTC-first template takes its start from the named utc collector, not from v0.
+        let utc_first = limited_item(CatchupProperties {
+            mode: Some("default".intern()),
+            days: Some("7".intern()),
+            source: Some("http://provider.example/catchup?utc={utc}&duration={duration}".intern()),
+            ..CatchupProperties::default()
+        })?;
+        assert!(
+            resolve_loaded_m3u_catchup(
+                &utc_first,
+                &input,
+                Some(&format!("v0={}&utc={}&v1=3600", now - 3600, now - 2 * 86_400))
+            )
+            .is_err(),
+            "the rendered utc start is outside the limit"
+        );
+        assert!(
+            resolve_loaded_m3u_catchup(
+                &utc_first,
+                &input,
+                Some(&format!("v0={}&utc={}&v1=3600", now - 2 * 86_400, now - 3600))
+            )
+            .is_ok(),
+            "the rendered utc start is inside the limit"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn flat_native_archive_outside_the_window_returns_not_found() {
+        use crate::api::api_utils::tests::group_playback_support::GroupPlaybackEnv;
+        use axum::http::StatusCode;
+
+        let env = GroupPlaybackEnv::builder(&["solis", "korath"])
+            .without_plain_channel()
+            .with_member_archives(&[Some(1), Some(1)])
+            .with_member_catchup_modes(&[Some("flussonic"), Some("flussonic")])
+            .with_published_group_catchup()
+            .build()
+            .await;
+        let start_ts = chrono::Utc::now().timestamp() - 2 * 86_400;
+        let res = env.get(&format!("/m3u-stream/viewer/secret/{}-{start_ts}-3600.m3u8", env.group_vid)).await;
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]

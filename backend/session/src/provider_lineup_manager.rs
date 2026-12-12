@@ -912,6 +912,7 @@ impl ProviderLineupManager {
 
     fn inputs_differ(a: &ConfigInput, b: &ConfigInput) -> bool {
         if a.account_disabled != b.account_disabled
+            || a.account_disabled_reason != b.account_disabled_reason
             || a.enabled != b.enabled
             || a.max_connections != b.max_connections
             || a.priority != b.priority
@@ -941,6 +942,7 @@ impl ProviderLineupManager {
 
                     if a_alias.max_connections != b_alias.max_connections
                         || a_alias.enabled != b_alias.enabled
+                        || a_alias.account_disabled_reason != b_alias.account_disabled_reason
                         || a_alias.priority != b_alias.priority
                         || a_alias.username != b_alias.username
                         || a_alias.password != b_alias.password
@@ -1563,6 +1565,7 @@ mod tests {
             plugin_options: Vec::new(),
             managed_channels: Vec::new(),
             origin: tuliprox_core::model::InputOrigin::Configured,
+            account_disabled_reason: None,
         }
     }
 
@@ -1579,6 +1582,7 @@ mod tests {
             exp_date: None,
             enabled: true,
             stalker: None,
+            account_disabled_reason: None,
         }
     }
 

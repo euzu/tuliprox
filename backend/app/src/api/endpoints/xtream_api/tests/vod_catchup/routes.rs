@@ -272,6 +272,37 @@ async fn vod_catchup_round_trips_shifted_table_and_xmltv_keys() {
 }
 
 #[tokio::test]
+async fn single_channel_timeshift_limit_uses_the_shifted_start() {
+    let now = chrono::Utc::now().timestamp();
+    let mut fix = Fixture::with_config(&[(now - 7200, now - 3600, "movie/71")], |target, items, _, _| {
+        // Without a configured VOD replay the request stays on the provider path.
+        target.options.get_or_insert_with(Default::default).epg_output.vod_catchup.clear();
+        let live = &mut items[0];
+        live.additional_properties = Some(StreamProperties::Live(Box::new(shared::model::LiveStreamProperties {
+            tv_archive: Some(1),
+            tv_archive_duration: Some(7),
+            ..Default::default()
+        })));
+        if let Some(StreamProperties::Live(props)) = live.additional_properties.as_mut() {
+            assert!(props.set_catchup_days(1));
+        }
+    })
+    .await;
+    fix.set_router(None, Some("-2:00"), None);
+    // The raw start is inside the one-day limit; the shifted start the provider
+    // request uses is two hours older and outside it.
+    let raw_inside = (now - 23 * 3600).to_string();
+    let (status, _) = fix.get(&replay_routes(&fix.vid, &raw_inside)[0]).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    fix.set_router(None, Some("+2:00"), None);
+    // The raw start is outside the limit; the shifted start is inside it, so the
+    // request must not be refused as unavailable.
+    let raw_outside = (now - 25 * 3600).to_string();
+    let (status, _) = fix.get(&replay_routes(&fix.vid, &raw_outside)[0]).await;
+    assert_ne!(status, StatusCode::NOT_FOUND, "shifted start inside the limit must reach the provider");
+}
+
+#[tokio::test]
 async fn vod_catchup_airing_slots_and_replay_keys() {
     use base64::{engine::general_purpose::STANDARD, Engine};
     let minute_fmt = |ts| chrono::DateTime::from_timestamp(ts, 0).unwrap().format("%Y-%m-%d:%H-%M").to_string();
@@ -701,4 +732,77 @@ async fn vod_catchup_does_not_change_provider_request_clock() {
         assert!(res.status().is_redirection(), "{} for {uri}", res.status());
         assert_eq!(res.headers()[header::LOCATION], "http://provider.example/channel/video-1704070800-1800.m3u8");
     }
+}
+
+#[tokio::test]
+async fn switched_off_live_channel_stays_off_with_epg_replay_configured() {
+    use shared::model::LiveStreamProperties;
+
+    let t = chrono::Utc::now().timestamp() - 7200;
+    let fix = Fixture::with_config(&[(t, t + 1800, "movie/1356670")], |target, items, _, _| {
+        target.output.push(crate::model::TargetOutput::M3u(tuliprox_core::model::M3uTargetOutput::default()));
+        items[0].additional_properties = Some(StreamProperties::Live(Box::new(LiveStreamProperties {
+            tv_archive: Some(0),
+            tv_archive_duration: Some(0),
+            catchup_disabled: true,
+            ..LiveStreamProperties::default()
+        })));
+    })
+    .await;
+
+    let channels = fix.streams("live").await;
+    assert_eq!(channels[0]["tv_archive"], 0);
+    assert_eq!(channels[0]["tv_archive_duration"], 0);
+    fix.assert_replay(&fix.vid, &t.to_string(), None).await;
+
+    let vid: u32 = fix.vid.parse().unwrap();
+    let secret = fix.app.get_encrypt_secret();
+    let token = crate::iptv::m3u::encode_m3u_catchup_token(
+        &secret,
+        &crate::iptv::m3u::M3uCatchupToken { username: "alice".into(), target_id: fix.target.id, virtual_id: vid },
+    )
+    .expect("catchup token");
+    let res = fix.response(&format!("/m3u-catchup/{token}?v0={t}&v1=1800")).await;
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn switched_off_channel_returns_empty_catchup_table() {
+    use shared::model::LiveStreamProperties;
+
+    let t = chrono::Utc::now().timestamp() - 7200;
+    let fix = Fixture::with_config(&[(t, t + 1800, "movie/1356670")], |_, items, _, _| {
+        items[0].additional_properties = Some(StreamProperties::Live(Box::new(LiveStreamProperties {
+            tv_archive: Some(0),
+            tv_archive_duration: Some(0),
+            catchup_disabled: true,
+            ..LiveStreamProperties::default()
+        })));
+    })
+    .await;
+
+    let channels = fix.streams("live").await;
+    assert_eq!(channels[0]["tv_archive"], 0);
+    let table = fix.table(&fix.vid).await;
+    assert_eq!(table.epg_listings.len(), 0);
+}
+
+#[tokio::test]
+async fn provider_zero_archive_without_marker_keeps_epg_replay() {
+    use shared::model::LiveStreamProperties;
+
+    let t = chrono::Utc::now().timestamp() - 7200;
+    let fix = Fixture::with_config(&[(t, t + 1800, "movie/1356670")], |_, items, _, _| {
+        items[0].additional_properties = Some(StreamProperties::Live(Box::new(LiveStreamProperties {
+            tv_archive: Some(0),
+            tv_archive_duration: Some(0),
+            ..LiveStreamProperties::default()
+        })));
+    })
+    .await;
+
+    let channels = fix.streams("live").await;
+    assert_eq!(channels[0]["tv_archive"], 1);
+    assert_eq!(channels[0]["tv_archive_duration"], 7);
+    fix.assert_replay(&fix.vid, &t.to_string(), Some("feature")).await;
 }

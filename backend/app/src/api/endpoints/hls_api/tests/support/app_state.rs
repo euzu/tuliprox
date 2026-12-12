@@ -463,6 +463,7 @@ pub(in crate::api::endpoints::hls_api::tests) fn overlap_provider_input() -> Con
             exp_date: None,
             enabled: true,
             stalker: None,
+            account_disabled_reason: None,
         }]),
         ..ConfigInput::default()
     }

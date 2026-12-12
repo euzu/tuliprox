@@ -276,13 +276,11 @@ fn build_failover_group_records(
                 .members
                 .iter()
                 .map(|member| {
-                    const DEFAULT_ARCHIVE_DURATION_DAYS: u32 = 1;
                     let (has_archive, duration_days) =
                         archive_info(member.header.additional_properties.as_ref(), member.header.time_shift.as_ref());
-                    // Default to 1 day (minimum standard replay window) when duration is unspecified.
-                    let archive = has_archive.then(|| MemberArchive {
-                        duration_days: duration_days.unwrap_or(DEFAULT_ARCHIVE_DURATION_DAYS),
-                    });
+                    // 0 keeps an unstated duration apart from an explicit window:
+                    // archive selection must not invent a limit the provider never stated.
+                    let archive = has_archive.then(|| MemberArchive { duration_days: duration_days.unwrap_or(0) });
                     GroupMember {
                         member_vid: member.header.virtual_id,
                         input_name: Arc::clone(&member.header.input_name),

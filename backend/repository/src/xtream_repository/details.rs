@@ -238,7 +238,7 @@ pub fn merge_preserved_stream_properties(
         (StreamProperties::Live(l_new), StreamProperties::Live(l_old)) => {
             let mut changed = l_new.merge_learned_metadata_from(l_old);
 
-            if l_new.catchup.is_none() && l_old.catchup.is_some() {
+            if l_new.catchup.is_none() && !l_new.catchup_disabled && l_old.catchup.is_some() {
                 l_new.catchup.clone_from(&l_old.catchup);
                 changed = true;
             }

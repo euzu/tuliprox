@@ -214,6 +214,29 @@ async fn start_budget_bounds_all_attempts() {
 }
 
 #[tokio::test]
+async fn xtream_timeshift_outside_every_member_window_is_unavailable_without_origin_hit() {
+    let env = GroupPlaybackEnv::builder(&["solis", "korath"])
+        .without_plain_channel()
+        .with_member_archives(&[Some(7), Some(7)])
+        .with_member_catchup_disabled(&[true, false])
+        .build()
+        .await;
+
+    let eight_days_ago = (chrono::Utc::now() - chrono::Duration::days(8)).format("%Y-%m-%d:%H-%M").to_string();
+    let res = env.get_xtream_timeshift(env.group_vid, "60", &eight_days_ago).await;
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    assert_eq!(env.origin_hits("solis"), 0);
+    assert_eq!(env.origin_hits("korath"), 0);
+
+    // The enabled sibling still serves requests inside its window.
+    let one_day_ago = (chrono::Utc::now() - chrono::Duration::days(1)).format("%Y-%m-%d:%H-%M").to_string();
+    let res = env.get_xtream_timeshift(env.group_vid, "60", &one_day_ago).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(env.origin_hits("solis"), 0);
+    assert_eq!(env.origin_hits("korath"), 1);
+}
+
+#[tokio::test]
 async fn xtream_timeshift_routes_to_archive_member_and_builds_timeshift_url() {
     let env = GroupPlaybackEnv::builder(&["solis", "korath"])
         .without_plain_channel()

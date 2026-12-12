@@ -32,6 +32,37 @@ fn delta_absent_null_value_roundtrip() {
 }
 
 #[test]
+fn catchup_override_parses_validates_and_serializes() {
+    let yaml = "schema_version: 1\nlive:\n  '12345':\n    catchup: 0\n";
+    let (file, errors) = parse_input_override_file(yaml).expect("parse input override from yaml");
+    assert_eq!(errors, &[] as &[FieldError]);
+    let item = file.live.get("12345").expect("entry 12345");
+    assert_eq!(item.catchup, FieldDelta::Set(0));
+    assert!(!item.is_empty());
+    assert_eq!(item.validate(OverrideItemKind::Live), Vec::<FieldError>::new());
+    assert_eq!(item.validate(OverrideItemKind::Vod), vec![FieldError::new("catchup", "error.field_not_allowed")]);
+    assert_eq!(item.validate(OverrideItemKind::Series), vec![FieldError::new("catchup", "error.field_not_allowed")]);
+
+    let serialized = serde_saphyr::to_string(item).expect("serialize catchup override to yaml");
+    assert_eq!(serialized, "catchup: 0\n");
+
+    let mut cleared = ItemOverride { catchup: FieldDelta::Clear, ..Default::default() };
+    assert_eq!(serde_saphyr::to_string(&cleared).expect("serialize cleared catchup to yaml"), "catchup: null\n");
+    cleared.unknown.insert("catchup".to_string(), serde_json::json!("stale"));
+    let patch = ItemOverridePatch { catchup: Some(OverrideFieldOp::Set(3)), ..Default::default() };
+    cleared.apply_patch(&patch);
+    assert_eq!(cleared.catchup, FieldDelta::Set(3));
+    assert!(cleared.unknown.is_empty());
+
+    let negative = "schema_version: 1\nlive:\n  '12345':\n    catchup: -1\n";
+    let (file, errors) = parse_input_override_file(negative).expect("parse negative catchup override from yaml");
+    let item = file.live.get("12345").expect("entry 12345");
+    assert_eq!(item.catchup, FieldDelta::Keep);
+    assert_eq!(errors, vec![FieldError::new("catchup", "error.invalid_type").with_entry("live.12345")]);
+    assert_eq!(item.unknown.get("catchup"), Some(&serde_json::json!(-1)));
+}
+
+#[test]
 fn hint_only_entry_is_empty() {
     let item = ItemOverride { hint: Some("DE | Vollprogramm / Das Erste".to_string()), ..Default::default() };
     assert!(item.is_empty());

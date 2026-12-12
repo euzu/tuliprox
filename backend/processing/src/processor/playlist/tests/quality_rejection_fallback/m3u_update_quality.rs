@@ -127,6 +127,7 @@ async fn m3u_batch_alias_only_quality_rejection_reaches_batch_status() {
         exp_date: None,
         enabled: true,
         stalker: None,
+        account_disabled_reason: None,
     }]);
     tokio::fs::write(&alias_url, document("alias-previous", [4, 0, 0])).await.unwrap();
     assert_eq!(run(&ctx, &input, [4, 0, 0]).await.update_state(), PlaylistUpdateState::Success);

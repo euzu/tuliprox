@@ -313,6 +313,7 @@
       "WEB_ROOT": "Ruta del sistema de archivos que sirve los recursos del frontend para el endpoint de la API. Por defecto: ./web"
     },
     "CONFIG_INPUT": {
+      "ACCOUNT_DISABLED": "Excluye solo la cuenta raíz; los alias siguen siendo utilizables. A diferencia de Habilitado, que deshabilita toda la entrada. Tuliprox borra una exclusión automática que él mismo estableció (baneada, deshabilitada o vencida) en una renovación del panel o en una actualización de credenciales del panel. Guardar credenciales raíz nuevas en este formulario no la borra. Una exclusión que definas aquí permanece hasta que la quites. Para convertir una exclusión automática en una manual, quita la exclusión, guarda, excluye la cuenta de nuevo y vuelve a guardar.",
       "CACHE_DURATION": "Duración de la caché de la lista de reproducción (p. ej. 12h, 1d, 30m). Las listas cacheadas se reutilizan para reducir descargas.",
       "ENABLED": "Si está deshabilitado, se omite el procesamiento de esta entrada.",
       "EXP_DATE": "Fecha de expiración manual para esta entrada (formato AAAA-MM-DD HH:MM:SS o timestamp Unix).",
@@ -350,7 +351,7 @@
       "GET_EPG_MB": "Tamaño máximo aceptado de respuesta de EPG en MiB."
     },
     "CONFIG_INPUT_ALIAS": {
-      "ENABLED": "Habilita o deshabilita este alias específico.",
+      "ENABLED": "Habilita o deshabilita este alias específico. Deshabilitarlo aquí es una exclusión manual: Tuliprox mantiene este alias deshabilitado en las renovaciones y en las actualizaciones de credenciales del panel hasta que lo vuelvas a habilitar. Una exclusión automática (baneada, deshabilitada o vencida) la borra el propio Tuliprox en una renovación del panel o en una actualización de credenciales del panel; guardar credenciales nuevas para este alias en este formulario no la borra. Para convertir una exclusión automática en una manual, habilita el alias, guarda, deshabilítalo de nuevo y vuelve a guardar.",
       "EXP_DATE": "Fecha de expiración para esta conexión de alias.",
       "MAX_CONNECTIONS": "Número máximo de conexiones simultáneas permitidas para este alias específico.",
       "NAME": "Nombre legible para este elemento.",

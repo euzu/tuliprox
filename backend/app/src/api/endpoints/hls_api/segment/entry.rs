@@ -3335,6 +3335,7 @@ mod legacy_rebase_tests {
             exp_date: None,
             enabled: true,
             stalker: None,
+            account_disabled_reason: None,
         };
         let mut sources = (*env.app_state.app_config.sources.load_full()).clone();
         for inp in &mut sources.inputs {

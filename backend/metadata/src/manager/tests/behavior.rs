@@ -905,6 +905,7 @@ fn probe_url_route_follows_the_account_the_url_carries() {
             exp_date: None,
             enabled: true,
             stalker: None,
+            account_disabled_reason: None,
         }]),
         ..ConfigInput::default()
     };
@@ -953,6 +954,7 @@ fn probe_url_route_follows_the_account_the_url_carries() {
             exp_date: None,
             enabled: true,
             stalker: None,
+            account_disabled_reason: None,
         }]),
         ..ConfigInput::default()
     };
@@ -1151,6 +1153,7 @@ fn an_enabled_alias_allocation_is_part_of_the_captured_input() {
             exp_date: None,
             enabled: true,
             stalker: None,
+            account_disabled_reason: None,
         }]),
         ..ConfigInput::default()
     };

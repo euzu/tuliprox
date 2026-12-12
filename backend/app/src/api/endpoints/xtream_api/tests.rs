@@ -3,8 +3,9 @@ mod vod_catchup;
 use super::{
     empty_stream_info_response, get_xtream_player_api_stream_url, is_hls_playback_request, override_live_hls_extension,
     recording_input_matches, resolve_m3u_xtream_timeshift, resolve_xtream_playback_extension,
-    should_check_category_streams, xtream_get_catchup_response, xtream_get_short_epg, xtream_player_api_stream,
-    xtream_player_api_stream_with_token, ApiStreamContext, ApiStreamRequest, XtreamApiTimeShiftRequest,
+    should_check_category_streams, timeshift_outside_catchup_limit, xtream_get_catchup_response, xtream_get_short_epg,
+    xtream_player_api_stream, xtream_player_api_stream_with_token, ApiStreamContext, ApiStreamRequest,
+    XtreamApiTimeShiftRequest,
 };
 use crate::{
     api::model::{create_test_app_state, AppState, PlaylistStorage, PlaylistXtreamStorage, UserApiRequest},
@@ -188,6 +189,33 @@ fn short_epg_target() -> ConfigTarget {
         watch: None,
         use_memory_cache: true,
     }
+}
+
+#[test]
+fn single_channel_timeshift_outside_the_positive_catchup_limit_is_refused() {
+    use shared::model::LiveStreamProperties;
+
+    let now = chrono::Utc::now().timestamp();
+    let mut limited = short_epg_live_item();
+    limited.additional_properties = Some(StreamProperties::Live(Box::new(LiveStreamProperties {
+        tv_archive: Some(1),
+        tv_archive_duration: Some(7),
+        ..LiveStreamProperties::default()
+    })));
+    if let Some(StreamProperties::Live(live)) = limited.additional_properties.as_mut() {
+        assert!(live.set_catchup_days(1));
+    }
+    assert!(timeshift_outside_catchup_limit(&limited, &format!("60/{}", now - 2 * 86_400)));
+    assert!(!timeshift_outside_catchup_limit(&limited, &format!("60/{}", now - 3600)));
+
+    let mut unlimited = short_epg_live_item();
+    unlimited.additional_properties = Some(StreamProperties::Live(Box::new(LiveStreamProperties {
+        tv_archive: Some(1),
+        tv_archive_duration: Some(7),
+        ..LiveStreamProperties::default()
+    })));
+    assert!(!timeshift_outside_catchup_limit(&unlimited, &format!("60/{}", now - 2 * 86_400)));
+    assert!(!timeshift_outside_catchup_limit(&limited, "60/not-a-start"));
 }
 
 fn short_epg_live_item() -> XtreamPlaylistItem {
@@ -1611,6 +1639,48 @@ async fn xtream_token_stream_rejects_m3u_timeshift_with_bad_request() {
     .into_response();
 
     assert_eq!(response.status(), axum::http::StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn xtream_timeshift_for_switched_off_channel_returns_not_found() -> Result<(), String> {
+    let dir = tempdir().map_err(|err| err.to_string())?;
+    let input = m3u_timeshift_input();
+    let mut item = m3u_timeshift_item();
+    if let Some(StreamProperties::Live(live)) = item.additional_properties.as_mut() {
+        live.tv_archive = Some(0);
+        live.tv_archive_duration = Some(0);
+        live.catchup = None;
+        live.catchup_disabled = true;
+    }
+    let config = Config {
+        storage_dir: dir.path().to_string_lossy().into_owned(),
+        user_access_control: true,
+        ..Config::default()
+    };
+    let app_state = create_test_app_state(config);
+    let target = Arc::new(short_epg_target());
+    cache_xtream_test_item(&app_state, &target, item, Some(input)).await;
+
+    let mut user = ProxyUserCredentials::default();
+    user.username = "viewer".to_string();
+    user.output_clusters = ClusterFlags::all();
+    let user = Arc::new(user);
+    let addr = "127.0.0.1:0".parse().map_err(|err: std::net::AddrParseError| err.to_string())?;
+    let fingerprint = Fingerprint::new("fp".to_string(), "127.0.0.1".to_string(), addr);
+
+    let response = xtream_player_api_stream(
+        &fingerprint,
+        &HeaderMap::new(),
+        &app_state,
+        &UserApiRequest::default(),
+        ApiStreamRequest::from(ApiStreamContext::Timeshift, "viewer", "", "100.ts", "60/2024-01-01:00-00"),
+        Some((user, target)),
+    )
+    .await
+    .into_response();
+
+    assert_eq!(response.status(), axum::http::StatusCode::NOT_FOUND);
+    Ok(())
 }
 
 /// Serves a recognisable clip for `maintenance`.

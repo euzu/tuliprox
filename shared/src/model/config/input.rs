@@ -69,6 +69,37 @@ macro_rules! check_provider_scheme_url {
     };
 }
 
+/// Why an account is excluded: set by Tuliprox itself (`Auto`) or kept out of the pool by the operator (`Manual`).
+/// A missing reason on an excluded account means `Auto`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AccountDisableReason {
+    #[default]
+    Auto,
+    Manual,
+}
+
+impl AccountDisableReason {
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Manual => "manual",
+        }
+    }
+
+    /// Reason after an operator edit: a newly excluded account is manual, an enabled
+    /// account has none, and an untouched exclusion keeps its loaded reason.
+    #[must_use]
+    pub const fn after_operator_edit(was_disabled: bool, is_disabled: bool, current: Option<Self>) -> Option<Self> {
+        match (was_disabled, is_disabled) {
+            (_, false) => None,
+            (true, true) => current,
+            (false, true) => Some(Self::Manual),
+        }
+    }
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct ConfigInputDto {
@@ -95,6 +126,8 @@ pub struct ConfigInputDto {
     /// Excludes the root account while keeping enabled aliases available.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub account_disabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_disabled_reason: Option<AccountDisableReason>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sequential_group: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -164,6 +197,7 @@ impl Default for ConfigInputDto {
             persist: None,
             enabled: default_as_true(),
             account_disabled: false,
+            account_disabled_reason: None,
             sequential_group: None,
             options: None,
             media_server: None,
@@ -188,6 +222,12 @@ impl Default for ConfigInputDto {
 }
 
 impl ConfigInputDto {
+    /// Whether the operator excluded the root account, as opposed to an automatic exclusion.
+    #[must_use]
+    pub const fn is_manually_disabled(&self) -> bool {
+        self.account_disabled && matches!(self.account_disabled_reason, Some(AccountDisableReason::Manual))
+    }
+
     pub fn new_with_type(input_type: InputType) -> Self {
         let stalker = input_type.is_stalker().then(StalkerInputConfigDto::default);
         Self {

@@ -21,6 +21,7 @@ fn make_alias(name: &str, url: &str, username: Option<&str>, password: Option<&s
         exp_date: None,
         enabled: true,
         stalker: None,
+        account_disabled_reason: None,
     }
 }
 
@@ -731,4 +732,123 @@ fn video_release_date_override_updates_effective_year_without_masking() {
     };
     assert_eq!(v_keep.year, Some(2019));
     assert_eq!(v_keep.effective_year(), Some(2019));
+}
+
+#[test]
+fn catchup_override_limits_and_switches_off_live_catchup() {
+    use shared::model::{CatchupProperties, LiveStreamProperties};
+
+    fn live_header(
+        tv_archive: Option<i32>,
+        tv_archive_duration: Option<i32>,
+        days: Option<&str>,
+    ) -> PlaylistItemHeader {
+        PlaylistItemHeader {
+            item_type: PlaylistItemType::Live,
+            additional_properties: Some(StreamProperties::Live(Box::new(LiveStreamProperties {
+                tv_archive,
+                tv_archive_duration,
+                catchup: days.map(|days| CatchupProperties {
+                    mode: Some("append".into()),
+                    days: Some(days.into()),
+                    ..CatchupProperties::default()
+                }),
+                ..LiveStreamProperties::default()
+            }))),
+            ..Default::default()
+        }
+    }
+
+    fn live_props(header: &PlaylistItemHeader) -> &LiveStreamProperties {
+        match header.additional_properties.as_ref() {
+            Some(StreamProperties::Live(live)) => live,
+            other => panic!("expected live properties, got {other:?}"),
+        }
+    }
+
+    let mut limited = live_header(Some(1), Some(7), Some("7"));
+    apply_override(&mut limited, &ItemOverride { catchup: FieldDelta::Set(3), ..Default::default() });
+    assert_eq!(live_props(&limited).tv_archive, Some(1));
+    assert_eq!(live_props(&limited).tv_archive_duration, Some(3));
+    assert_eq!(live_props(&limited).catchup.as_ref().and_then(|catchup| catchup.days.as_deref()), Some("3"));
+    assert!(!live_props(&limited).catchup_disabled);
+
+    let mut above = live_header(Some(1), Some(7), Some("7"));
+    apply_override(&mut above, &ItemOverride { catchup: FieldDelta::Set(10), ..Default::default() });
+    assert_eq!(live_props(&above).tv_archive_duration, Some(7));
+
+    let mut off = live_header(Some(1), Some(7), Some("7"));
+    apply_override(&mut off, &ItemOverride { catchup: FieldDelta::Set(0), ..Default::default() });
+    assert_eq!(live_props(&off).tv_archive, Some(0));
+    assert_eq!(live_props(&off).tv_archive_duration, Some(0));
+    assert_eq!(live_props(&off).catchup, None);
+    assert!(live_props(&off).catchup_disabled);
+    assert!(live_props(&off).is_catchup_switched_off());
+
+    let mut cleared = live_header(Some(1), Some(7), Some("7"));
+    apply_override(&mut cleared, &ItemOverride { catchup: FieldDelta::Clear, ..Default::default() });
+    assert_eq!(live_props(&cleared).tv_archive, Some(0));
+    assert_eq!(live_props(&cleared).tv_archive_duration, Some(0));
+    assert_eq!(live_props(&cleared).catchup, None);
+    assert!(live_props(&cleared).catchup_disabled);
+
+    let mut untouched = live_header(Some(1), Some(7), Some("7"));
+    apply_override(&mut untouched, &ItemOverride::default());
+    assert_eq!(live_props(&untouched).tv_archive_duration, Some(7));
+    assert_eq!(live_props(&untouched).catchup.as_ref().and_then(|catchup| catchup.days.as_deref()), Some("7"));
+
+    let mut no_catchup = live_header(None, None, None);
+    apply_override(&mut no_catchup, &ItemOverride { catchup: FieldDelta::Set(3), ..Default::default() });
+    assert_eq!(live_props(&no_catchup).tv_archive, None);
+    assert_eq!(live_props(&no_catchup).tv_archive_duration, None);
+    assert_eq!(live_props(&no_catchup).catchup, None);
+    assert!(!live_props(&no_catchup).catchup_disabled);
+}
+
+#[test]
+fn override_catchup_off_without_live_properties_creates_switch_off_and_clears_timeshift() {
+    let mut header =
+        PlaylistItemHeader { item_type: PlaylistItemType::Live, time_shift: "7".intern(), ..Default::default() };
+    apply_override(&mut header, &ItemOverride { catchup: FieldDelta::Clear, ..Default::default() });
+    assert_eq!(header.time_shift.as_ref(), "");
+    let Some(StreamProperties::Live(live)) = header.additional_properties.as_ref() else {
+        panic!("expected live properties");
+    };
+    assert!(live.is_catchup_switched_off());
+    assert_eq!(live.tv_archive, Some(0));
+    assert_eq!(live.tv_archive_duration, Some(0));
+}
+
+#[test]
+fn override_catchup_limit_without_live_properties_is_refused() {
+    let mut header =
+        PlaylistItemHeader { item_type: PlaylistItemType::Live, time_shift: "7".intern(), ..Default::default() };
+    apply_override(&mut header, &ItemOverride { catchup: FieldDelta::Set(3), ..Default::default() });
+    assert!(header.additional_properties.is_none());
+    assert_eq!(header.time_shift.as_ref(), "7");
+}
+
+#[test]
+fn override_catchup_limit_caps_numeric_timeshift() {
+    let mut header = PlaylistItemHeader {
+        item_type: PlaylistItemType::Live,
+        time_shift: "7".intern(),
+        additional_properties: Some(StreamProperties::Live(Box::new(LiveStreamProperties {
+            tv_archive: Some(1),
+            tv_archive_duration: Some(7),
+            catchup: Some(shared::model::CatchupProperties {
+                mode: Some("append".into()),
+                days: Some("7".into()),
+                ..shared::model::CatchupProperties::default()
+            }),
+            ..LiveStreamProperties::default()
+        }))),
+        ..Default::default()
+    };
+    apply_override(&mut header, &ItemOverride { catchup: FieldDelta::Set(3), ..Default::default() });
+    assert_eq!(header.time_shift.as_ref(), "3");
+    let Some(StreamProperties::Live(live)) = header.additional_properties.as_ref() else {
+        panic!("expected live properties");
+    };
+    assert_eq!(live.tv_archive_duration, Some(3));
 }

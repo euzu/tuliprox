@@ -627,6 +627,145 @@ fn read_only_metadata_fields_year_rating_votes_eval_and_reject_set() {
 }
 
 #[test]
+fn catchup_field_reads_window_and_limits_or_switches_off() {
+    use crate::model::{CatchupProperties, FieldGet, FieldSet, HeaderField, LiveStreamProperties};
+
+    fn live_item(tv_archive: Option<i32>, tv_archive_duration: Option<i32>, days: Option<&str>) -> PlaylistItemHeader {
+        PlaylistItemHeader {
+            title: "News".intern(),
+            item_type: PlaylistItemType::Live,
+            additional_properties: Some(StreamProperties::Live(Box::new(LiveStreamProperties {
+                tv_archive,
+                tv_archive_duration,
+                catchup: days.map(|days| CatchupProperties {
+                    mode: Some("append".intern()),
+                    days: Some(days.intern()),
+                    ..CatchupProperties::default()
+                }),
+                ..LiveStreamProperties::default()
+            }))),
+            ..Default::default()
+        }
+    }
+
+    fn live_props(header: &PlaylistItemHeader) -> &LiveStreamProperties {
+        match header.additional_properties.as_ref() {
+            Some(StreamProperties::Live(live)) => live,
+            other => panic!("expected live properties, got {other:?}"),
+        }
+    }
+
+    fn catchup_days(header: &PlaylistItemHeader) -> Option<&str> {
+        live_props(header).catchup.as_ref().and_then(|catchup| catchup.days.as_deref())
+    }
+
+    assert_eq!(HeaderField::parse("catchup"), Some(HeaderField::Catchup));
+    assert_eq!(HeaderField::parse("CATCHUP"), Some(HeaderField::Catchup));
+    assert_eq!(HeaderField::Catchup.as_str(), "catchup");
+
+    // Read: archive duration for Xtream items, catch-up days for M3U items, else 0.
+    let xtream = live_item(Some(1), Some(7), Some("7"));
+    assert_eq!(xtream.get(HeaderField::Catchup).map(|v| v.to_arc()).as_deref(), Some("7"));
+    let m3u = live_item(None, None, Some("3"));
+    assert_eq!(m3u.get(HeaderField::Catchup).map(|v| v.to_arc()).as_deref(), Some("3"));
+    let plain = live_item(Some(1), None, None);
+    assert_eq!(plain.get(HeaderField::Catchup).map(|v| v.to_arc()).as_deref(), Some("0"));
+    let no_catchup = live_item(None, None, None);
+    assert_eq!(no_catchup.get(HeaderField::Catchup).map(|v| v.to_arc()).as_deref(), Some("0"));
+
+    assert!(!live_props(&xtream).is_catchup_switched_off());
+
+    // Write "0" switches catch-up off completely.
+    let mut off = live_item(Some(1), Some(7), Some("7"));
+    assert!(off.set(HeaderField::Catchup, "0"));
+    assert!(live_props(&off).is_catchup_switched_off());
+    assert!(live_props(&off).catchup_disabled);
+    assert_eq!(live_props(&off).tv_archive, Some(0));
+    assert_eq!(live_props(&off).tv_archive_duration, Some(0));
+    assert_eq!(live_props(&off).catchup, None);
+    assert_eq!(off.get(HeaderField::Catchup).map(|v| v.to_arc()).as_deref(), Some("0"));
+
+    // A positive value only limits the window.
+    let mut below = live_item(Some(1), Some(7), Some("7"));
+    assert!(below.set(HeaderField::Catchup, "3"));
+    assert_eq!(live_props(&below).tv_archive, Some(1));
+    assert_eq!(live_props(&below).tv_archive_duration, Some(3));
+    assert_eq!(catchup_days(&below), Some("3"));
+    assert!(!live_props(&below).catchup_disabled);
+
+    let mut above = live_item(Some(1), Some(7), Some("7"));
+    assert!(above.set(HeaderField::Catchup, "10"));
+    assert_eq!(live_props(&above).tv_archive_duration, Some(7));
+    assert_eq!(catchup_days(&above), Some("7"));
+
+    let mut m3u_limited = live_item(None, None, Some("3"));
+    assert!(m3u_limited.set(HeaderField::Catchup, "5"));
+    assert_eq!(live_props(&m3u_limited).tv_archive, Some(1));
+    assert_eq!(live_props(&m3u_limited).tv_archive_duration, Some(3));
+    assert_eq!(catchup_days(&m3u_limited), Some("3"));
+
+    // Unknown current window: the requested limit becomes the window.
+    let mut unknown = live_item(Some(1), None, None);
+    assert!(unknown.set(HeaderField::Catchup, "2"));
+    assert_eq!(live_props(&unknown).tv_archive, Some(1));
+    assert_eq!(live_props(&unknown).tv_archive_duration, Some(2));
+    assert_eq!(live_props(&unknown).catchup, None);
+
+    // No catch-up on the provider side: a positive limit changes nothing.
+    let mut none = live_item(None, None, None);
+    assert!(!none.set(HeaderField::Catchup, "3"));
+    assert_eq!(live_props(&none).tv_archive, None);
+    assert_eq!(live_props(&none).tv_archive_duration, None);
+    assert_eq!(live_props(&none).catchup, None);
+    assert!(none.set(HeaderField::Catchup, "0"));
+    assert_eq!(live_props(&none).tv_archive, Some(0));
+
+    // Invalid values are refused without changes.
+    let mut invalid = live_item(Some(1), Some(7), Some("7"));
+    for value in ["abc", "-1", "1.5", ""] {
+        assert!(!invalid.set(HeaderField::Catchup, value), "{value:?} must be refused");
+    }
+    assert_eq!(live_props(&invalid).tv_archive_duration, Some(7));
+    assert_eq!(catchup_days(&invalid), Some("7"));
+
+    // Non-live items neither read nor write catch-up.
+    let mut video = PlaylistItemHeader {
+        title: "Movie".intern(),
+        item_type: PlaylistItemType::Video,
+        additional_properties: Some(StreamProperties::Video(Box::default())),
+        ..Default::default()
+    };
+    assert_eq!(video.get(HeaderField::Catchup).map(|v| v.to_arc()), None);
+    assert!(!video.set(HeaderField::Catchup, "0"));
+    assert!(!video.set(HeaderField::Catchup, "3"));
+
+    // The DSL grammar accepts reading and writing @catchup.
+    let switch_off = MapperScript::parse(r#"@catchup = "0""#, None).expect("mapper should parse @catchup assignment");
+    let mut channel = PlaylistItem { header: live_item(Some(1), Some(7), Some("7")) };
+    let mut accessor =
+        ValueAccessor { pli: &mut channel, virtual_items: vec![], match_as_ascii: false, changed_fields: vec![] };
+    let outcome = switch_off.eval(&mut accessor, None);
+    assert_eq!(outcome.diagnostics.len(), 0, "unexpected diagnostics: {:?}", outcome.diagnostics);
+    assert_eq!(accessor.changed_fields, vec!["catchup".to_string()]);
+    assert_eq!(live_props(&accessor.pli.header).tv_archive, Some(0));
+    assert_eq!(live_props(&accessor.pli.header).catchup, None);
+
+    let read_script = MapperScript::parse(r#"@Title = concat(@Title, " [", coalesce(@catchup, "n/a"), "]")"#, None)
+        .expect("mapper should parse @catchup read");
+    let mut live_channel = PlaylistItem { header: live_item(Some(1), Some(7), Some("7")) };
+    let mut live_accessor =
+        ValueAccessor { pli: &mut live_channel, virtual_items: vec![], match_as_ascii: false, changed_fields: vec![] };
+    read_script.eval(&mut live_accessor, None);
+    assert_eq!(live_accessor.pli.header.title.as_ref(), "News [7]");
+
+    let mut video_channel = PlaylistItem { header: video };
+    let mut video_accessor =
+        ValueAccessor { pli: &mut video_channel, virtual_items: vec![], match_as_ascii: false, changed_fields: vec![] };
+    read_script.eval(&mut video_accessor, None);
+    assert_eq!(video_accessor.pli.header.title.as_ref(), "Movie [n/a]");
+}
+
+#[test]
 fn append_release_year_to_title_only_when_present_and_missing_at_end() {
     let dsl = r#"
         has_year = @Title ~ "(\(\d{4}\)|\b\d{4})$"

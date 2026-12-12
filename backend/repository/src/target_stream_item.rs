@@ -86,7 +86,18 @@ pub fn member_to_xtream_item(group: &FailoverGroupRecord, index: usize) -> Xtrea
 #[must_use]
 pub fn member_to_m3u_item(group: &FailoverGroupRecord, index: usize) -> M3uPlaylistItem {
     let member = &group.members[index];
-    let time_shift = member.archive.as_ref().map_or_else(|| "".intern(), |a| a.duration_days.to_string().intern());
+    // The stored 0 (unstated window) keeps the previous synthesized header
+    // marker here; archive selection reads the stored value, not this header.
+    let time_shift = member.archive.as_ref().map_or_else(
+        || "".intern(),
+        |a| {
+            if a.duration_days == 0 {
+                "1".intern()
+            } else {
+                a.duration_days.to_string().intern()
+            }
+        },
+    );
     M3uPlaylistItem {
         virtual_id: member.member_vid,
         provider_id: member.provider_id.to_string().intern(),

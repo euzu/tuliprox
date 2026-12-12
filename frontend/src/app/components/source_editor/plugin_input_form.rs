@@ -176,6 +176,10 @@ pub fn PluginInputView(props: &PluginInputViewProps) -> Html {
     let main_panel = html! {
         <Card class="tp__config-view__card">
         <fieldset class="tp__plugin-ext__fields" disabled={!props.allow_write}>
+            <div class="tp__config-view__cols-2">
+                { edit_field_bool!(state, translate.t(LABEL_ENABLED), enabled, PluginInputFormAction::Enabled) }
+                { edit_field_text!(state, translate.t(LABEL_NAME), name, PluginInputFormAction::Name) }
+            </div>
             if picks_plugin {
                 <PluginPicker name="plugin" label={translate.t(LABEL_PLUGIN)} field_id="INPUT_FORM.PLUGIN_ID"
                     hint_key={Some(HINT_PLUGIN.to_string())}
@@ -186,10 +190,6 @@ pub fn PluginInputView(props: &PluginInputViewProps) -> Html {
                     empty_hint_key={Some(HINT_PLUGIN_NONE.to_string())}
                     on_select={on_plugin_select} />
             }
-            <div class="tp__config-view__cols-2">
-                { edit_field_text!(state, translate.t(LABEL_NAME), name, PluginInputFormAction::Name) }
-                { edit_field_bool!(state, translate.t(LABEL_ENABLED), enabled, PluginInputFormAction::Enabled) }
-            </div>
             <div class="tp__config-view__cols-2">
                 { edit_field_number_option_u32!(state, translate.t(LABEL_SEQUENTIAL_GROUP), sequential_group, PluginInputFormAction::SequentialGroup) }
                 { edit_field_number_u16!(state, translate.t(LABEL_MAX_CONNECTIONS), max_connections, PluginInputFormAction::MaxConnections) }

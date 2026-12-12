@@ -435,3 +435,167 @@ fn container_extension_sampling_block_is_omitted_while_disabled() {
     let decoded: ConfigInputOptionsDto = serde_json::from_str(&json).expect("deserialize");
     assert!(decoded.container_extension_sampling.enabled);
 }
+
+#[test]
+fn account_disabled_reason_defaults_to_auto_and_manual_roundtrips() {
+    let auto: ConfigInputDto = serde_saphyr::from_str(
+        "name: auto-root\ntype: xtream\nurl: http://provider.example\nusername: user\npassword: pass\naccount_disabled: true\n",
+    )
+    .expect("auto root should deserialize");
+    assert_eq!(auto.account_disabled_reason, None);
+    assert!(!auto.is_manually_disabled());
+
+    let manual: ConfigInputDto = serde_saphyr::from_str(
+        "name: manual-root\ntype: xtream\nurl: http://provider.example\nusername: user\npassword: pass\naccount_disabled: true\naccount_disabled_reason: manual\naliases:\n  - name: manual-alias\n    url: http://alias.example\n    username: a-user\n    password: a-pass\n    enabled: false\n    account_disabled_reason: manual\n",
+    )
+    .expect("manual root should deserialize");
+    assert_eq!(manual.account_disabled_reason, Some(AccountDisableReason::Manual));
+    assert!(manual.is_manually_disabled());
+    let alias = manual.aliases.as_ref().expect("aliases")[0].clone();
+    assert_eq!(alias.account_disabled_reason, Some(AccountDisableReason::Manual));
+    assert!(alias.is_manually_disabled());
+
+    let encoded = serde_saphyr::to_string(&manual).expect("manual root should serialize");
+    assert!(encoded.contains("account_disabled_reason: manual"), "serialized form keeps the reason: {encoded}");
+    let reparsed: ConfigInputDto = serde_saphyr::from_str(&encoded).expect("serialized form should reparse");
+    assert_eq!(reparsed, manual);
+}
+
+#[test]
+fn prepare_drops_disable_reason_of_enabled_accounts() {
+    let mut dto = ConfigInputDto {
+        name: "enabled-root".intern(),
+        input_type: InputType::Xtream,
+        url: "http://provider.example".to_string(),
+        username: Some("user".to_string()),
+        password: Some("pass".to_string()),
+        account_disabled_reason: Some(AccountDisableReason::Manual),
+        aliases: Some(vec![ConfigInputAliasDto {
+            name: "enabled-alias".intern(),
+            url: "http://alias.example".to_string(),
+            username: Some("a-user".to_string()),
+            password: Some("a-pass".to_string()),
+            enabled: true,
+            account_disabled_reason: Some(AccountDisableReason::Manual),
+            ..ConfigInputAliasDto::default()
+        }]),
+        ..ConfigInputDto::default()
+    };
+    prepare_dto(&mut dto).expect("enabled accounts should prepare");
+    assert_eq!(dto.account_disabled_reason, None);
+    assert_eq!(dto.aliases.as_ref().expect("aliases")[0].account_disabled_reason, None);
+
+    let mut dto = ConfigInputDto {
+        name: "disabled-root".intern(),
+        input_type: InputType::Xtream,
+        url: "http://provider.example".to_string(),
+        username: Some("user".to_string()),
+        password: Some("pass".to_string()),
+        account_disabled: true,
+        account_disabled_reason: Some(AccountDisableReason::Manual),
+        aliases: Some(vec![ConfigInputAliasDto {
+            name: "disabled-alias".intern(),
+            url: "http://alias.example".to_string(),
+            username: Some("a-user".to_string()),
+            password: Some("a-pass".to_string()),
+            enabled: false,
+            account_disabled_reason: Some(AccountDisableReason::Manual),
+            ..ConfigInputAliasDto::default()
+        }]),
+        ..ConfigInputDto::default()
+    };
+    prepare_dto(&mut dto).expect("disabled accounts should prepare");
+    assert_eq!(dto.account_disabled_reason, Some(AccountDisableReason::Manual));
+    assert_eq!(dto.aliases.as_ref().expect("aliases")[0].account_disabled_reason, Some(AccountDisableReason::Manual));
+}
+
+#[test]
+fn automatic_disable_drops_stale_manual_reason_of_enabled_account() {
+    let mut dto = ConfigInputDto {
+        name: "stale-root".intern(),
+        input_type: InputType::Xtream,
+        url: "http://provider.example".to_string(),
+        username: Some("user".to_string()),
+        password: Some("pass".to_string()),
+        account_disabled_reason: Some(AccountDisableReason::Manual),
+        aliases: Some(vec![ConfigInputAliasDto {
+            name: "stale-alias".intern(),
+            url: "http://alias.example".to_string(),
+            username: Some("a-user".to_string()),
+            password: Some("a-pass".to_string()),
+            enabled: true,
+            account_disabled_reason: Some(AccountDisableReason::Manual),
+            ..ConfigInputAliasDto::default()
+        }]),
+        ..ConfigInputDto::default()
+    };
+    assert!(dto.update_account_expiration_date("stale-root", 100, true).expect("root update"));
+    assert!(dto.account_disabled);
+    assert_eq!(dto.account_disabled_reason, None);
+    assert_eq!(dto.exp_date, Some(100));
+    assert!(dto.update_account_expiration_date("stale-alias", 100, true).expect("alias update"));
+    let alias = &dto.aliases.as_ref().expect("aliases")[0];
+    assert!(!alias.enabled);
+    assert_eq!(alias.account_disabled_reason, None);
+    assert_eq!(alias.exp_date, Some(100));
+
+    let mut manual = ConfigInputDto {
+        name: "manual-root".intern(),
+        input_type: InputType::Xtream,
+        url: "http://provider.example".to_string(),
+        username: Some("user".to_string()),
+        password: Some("pass".to_string()),
+        account_disabled: true,
+        account_disabled_reason: Some(AccountDisableReason::Manual),
+        aliases: Some(vec![ConfigInputAliasDto {
+            name: "manual-alias".intern(),
+            url: "http://alias.example".to_string(),
+            username: Some("a-user".to_string()),
+            password: Some("a-pass".to_string()),
+            enabled: false,
+            account_disabled_reason: Some(AccountDisableReason::Manual),
+            ..ConfigInputAliasDto::default()
+        }]),
+        ..ConfigInputDto::default()
+    };
+    assert!(manual.update_account_expiration_date("manual-root", 100, true).expect("manual root update"));
+    assert_eq!(manual.account_disabled_reason, Some(AccountDisableReason::Manual));
+    assert!(manual.update_account_expiration_date("manual-alias", 100, true).expect("manual alias update"));
+    assert_eq!(
+        manual.aliases.as_ref().expect("aliases")[0].account_disabled_reason,
+        Some(AccountDisableReason::Manual)
+    );
+}
+
+#[test]
+fn after_operator_edit_marks_newly_excluded_account_manual() {
+    assert_eq!(AccountDisableReason::after_operator_edit(false, true, None), Some(AccountDisableReason::Manual));
+    assert_eq!(
+        AccountDisableReason::after_operator_edit(false, true, Some(AccountDisableReason::Auto)),
+        Some(AccountDisableReason::Manual)
+    );
+}
+
+#[test]
+fn after_operator_edit_clears_reason_when_account_enabled_again() {
+    assert_eq!(AccountDisableReason::after_operator_edit(true, false, Some(AccountDisableReason::Manual)), None);
+    assert_eq!(AccountDisableReason::after_operator_edit(true, false, None), None);
+}
+
+#[test]
+fn after_operator_edit_keeps_reason_when_disabled_state_unchanged() {
+    // Untouched automatic exclusion stays automatic (no reason).
+    assert_eq!(AccountDisableReason::after_operator_edit(true, true, None), None);
+    // Untouched manual exclusion stays manual.
+    assert_eq!(
+        AccountDisableReason::after_operator_edit(true, true, Some(AccountDisableReason::Manual)),
+        Some(AccountDisableReason::Manual)
+    );
+    // Toggle on then off ends enabled with no reason, same as the original.
+    assert_eq!(AccountDisableReason::after_operator_edit(false, false, None), None);
+    // Toggle off then on ends excluded with the original reason, same as untouched.
+    assert_eq!(
+        AccountDisableReason::after_operator_edit(true, true, Some(AccountDisableReason::Manual)),
+        Some(AccountDisableReason::Manual)
+    );
+}

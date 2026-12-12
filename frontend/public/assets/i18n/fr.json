@@ -321,6 +321,7 @@
       "WEB_ROOT": "Chemin du système de fichiers qui sert les ressources frontend pour le point de terminaison API. Par défaut : ./web"
     },
     "CONFIG_INPUT": {
+      "ACCOUNT_DISABLED": "Exclut uniquement le compte racine ; les alias restent utilisables. Contrairement à Activé, qui désactive toute la source. Tuliprox efface une exclusion automatique qu'il a définie lui-même (banni, désactivé ou expiré) lors d'un renouvellement du panneau ou d'une mise à jour des identifiants du panneau. Enregistrer de nouveaux identifiants racine dans ce formulaire ne l'efface pas. Une exclusion définie ici reste active jusqu'à ce que vous la retiriez. Pour transformer une exclusion automatique en exclusion manuelle, levez l'exclusion, enregistrez, excluez à nouveau le compte et enregistrez.",
       "CACHE_DURATION": "Durée du cache de playlist (par ex. 12h, 1d, 30m). Les playlists en cache sont réutilisées pour réduire les téléchargements.",
       "ENABLED": "Si désactivé, le traitement de cette entrée est ignoré.",
       "EXP_DATE": "Date d'expiration manuelle pour cette entrée (format YYYY-MM-DD HH:MM:SS ou horodatage Unix).",
@@ -358,7 +359,7 @@
       "GET_EPG_MB": "Taille maximale acceptée de la réponse EPG en MiB."
     },
     "CONFIG_INPUT_ALIAS": {
-      "ENABLED": "Active ou désactive cet alias spécifique.",
+      "ENABLED": "Active ou désactive cet alias spécifique. La désactivation ici est une exclusion manuelle : Tuliprox laisse cet alias désactivé lors des renouvellements et des mises à jour des identifiants du panneau jusqu'à ce que vous le réactiviez. Une exclusion automatique (banni, désactivé ou expiré) est effacée par Tuliprox lui-même lors d'un renouvellement du panneau ou d'une mise à jour des identifiants du panneau ; enregistrer de nouveaux identifiants pour cet alias dans ce formulaire ne l'efface pas. Pour transformer une exclusion automatique en exclusion manuelle, activez l'alias, enregistrez, désactivez-le à nouveau et enregistrez.",
       "EXP_DATE": "Date d'expiration pour cette connexion d'alias.",
       "MAX_CONNECTIONS": "Nombre maximal de connexions simultanées autorisées pour cet alias spécifique.",
       "NAME": "Nom lisible pour cette entrée.",

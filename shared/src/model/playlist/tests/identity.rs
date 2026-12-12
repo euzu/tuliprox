@@ -202,6 +202,32 @@ fn failover_group_field_round_trips_through_dsl_setters() {
 }
 
 #[test]
+fn catchup_field_reads_zero_for_live_item_without_properties() {
+    use crate::model::{FieldGet, FieldRef, HeaderField, PlaylistItemHeader, StreamProperties};
+
+    let catchup_days = |header: &PlaylistItemHeader| match header.get(HeaderField::Catchup) {
+        Some(FieldRef::Num(days)) => Some(days),
+        _ => None,
+    };
+
+    let live_header = PlaylistItemHeader { item_type: PlaylistItemType::Live, ..Default::default() };
+    assert_eq!(catchup_days(&live_header), Some(0));
+
+    let video_header = PlaylistItemHeader { item_type: PlaylistItemType::Video, ..Default::default() };
+    assert!(video_header.get(HeaderField::Catchup).is_none());
+
+    let mut live =
+        crate::model::LiveStreamProperties { tv_archive: Some(1), tv_archive_duration: Some(3), ..Default::default() };
+    assert!(live.set_catchup_days(3));
+    let with_props = PlaylistItemHeader {
+        item_type: PlaylistItemType::Live,
+        additional_properties: Some(StreamProperties::Live(Box::new(live))),
+        ..Default::default()
+    };
+    assert_eq!(catchup_days(&with_props), Some(3));
+}
+
+#[test]
 fn header_without_failover_group_field_still_deserializes() {
     let mut value = serde_json::to_value(crate::model::PlaylistItemHeader::default()).expect("serializes");
     value.as_object_mut().expect("object").remove("failover_group");

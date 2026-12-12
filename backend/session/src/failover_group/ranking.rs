@@ -58,9 +58,15 @@ fn filter_candidates(members: &[GroupMember], healths: &[MemberHealth], mode: &S
             }
             SelectionMode::Archive { start_ts, now_ts } => {
                 if let Some(archive) = member.archive {
-                    let earliest_ts = now_ts.saturating_sub(i64::from(archive.duration_days) * 86_400);
-                    if *start_ts >= earliest_ts {
+                    // A duration of 0 states no window, so the provider stays
+                    // authoritative instead of a one-day cap.
+                    if archive.duration_days == 0 {
                         candidates.push(i);
+                    } else {
+                        let earliest_ts = now_ts.saturating_sub(i64::from(archive.duration_days) * 86_400);
+                        if *start_ts >= earliest_ts {
+                            candidates.push(i);
+                        }
                     }
                 }
             }
@@ -411,6 +417,19 @@ mod tests {
             &runtime_with_audio(Some("deu"), RuntimeAudioLanguage::Require),
         );
         assert_eq!(ranked.iter().map(|c| c.index).collect::<Vec<_>>(), vec![1, 2]);
+    }
+
+    #[test]
+    fn archive_mode_keeps_member_with_unstated_duration() {
+        let (mut members, health) = fixture(&[("solis", 1, Some(90), ""), ("korath", 7, Some(50), "")]);
+        members[0].archive = Some(MemberArchive { duration_days: 0 });
+        members[1].archive = Some(MemberArchive { duration_days: 1 });
+        let now_ts = 1_700_000_000;
+        let mode = SelectionMode::Archive { start_ts: now_ts - 3 * 86_400, now_ts };
+        assert_eq!(
+            rank(&members, FailoverGroupPolicy::Auto, &health, &mode).iter().map(|c| c.index).collect::<Vec<_>>(),
+            vec![0]
+        );
     }
 
     #[test]

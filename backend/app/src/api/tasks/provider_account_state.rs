@@ -349,6 +349,7 @@ alias;user2;pass2;http://provider;1;\n";
                     exp_date: None,
                     enabled: true,
                     stalker: None,
+                    account_disabled_reason: None,
                 }]);
             }
             next
@@ -477,6 +478,56 @@ alias;user2;pass2;http://provider;1;\n";
             // The file reflects the renewal too, so a restart keeps the alias available.
             assert!(stored_accounts_enabled(&path, batch).await?, "batch={batch}");
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn csv_renewal_keeps_manually_disabled_alias() -> Result<(), Box<dyn std::error::Error>> {
+        use shared::model::AccountDisableReason;
+        let (_dir, app, path) = fixture(true).await?;
+        let content = "#name;username;password;url;enabled;exp_date;account_disabled_reason\n\
+csv-root;user;pass;http://provider;1;;\n\
+alias;user2;pass2;http://provider;0;;manual\n";
+        tokio::fs::write(&path, content).await?;
+        app.app_config.file_locks.mark_internal_write_content(&path, content.as_bytes()).await;
+        app.app_config.sources.rcu(|sources| {
+            let mut next = (**sources).clone();
+            if let Some(input) = next.inputs.first_mut() {
+                Arc::make_mut(input).aliases = Some(vec![crate::model::ConfigInputAlias {
+                    id: 2,
+                    name: Arc::from("alias"),
+                    url: "http://provider".to_string(),
+                    username: Some("user2".to_string()),
+                    password: Some("pass2".to_string()),
+                    priority: 0,
+                    max_connections: 0,
+                    exp_date: None,
+                    enabled: false,
+                    account_disabled_reason: Some(AccountDisableReason::Manual),
+                    stalker: None,
+                }]);
+            }
+            next
+        });
+        app.active_provider.update_config(&app.app_config);
+
+        renew(&app, &path, true, "alias", ("user2", "pass2")).await?;
+
+        let (_, aliases) =
+            crate::repository::csv_read_inputs(InputType::XtreamBatch, path.to_string_lossy().as_ref()).await?;
+        let alias = aliases.iter().find(|alias| alias.name.as_ref() == "alias").ok_or("stored alias")?;
+        assert!(!alias.enabled);
+        assert_eq!(alias.account_disabled_reason, Some(AccountDisableReason::Manual));
+        assert_eq!(alias.exp_date, Some(2_000_000_000));
+        let runtime = app.app_config.sources.load();
+        let runtime_alias = runtime.inputs[0]
+            .aliases
+            .iter()
+            .flatten()
+            .find(|alias| alias.name.as_ref() == "alias")
+            .ok_or("runtime alias")?;
+        assert!(!runtime_alias.enabled);
+        assert_eq!(runtime_alias.account_disabled_reason, Some(AccountDisableReason::Manual));
         Ok(())
     }
 

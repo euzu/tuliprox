@@ -1,7 +1,7 @@
 use serde::Deserialize;
 use shared::{
     error::TuliproxError,
-    model::{ConfigInputAliasDto, SourcesConfigDto},
+    model::{AccountDisableReason, ConfigInputAliasDto, SourcesConfigDto},
     utils::is_nullish,
 };
 use std::{collections::HashMap, ops::Range};
@@ -26,6 +26,8 @@ pub struct PatchInput {
     #[serde(default)]
     pub account_disabled: Option<serde_saphyr::Spanned<bool>>,
     #[serde(default)]
+    pub account_disabled_reason: Option<serde_saphyr::Spanned<AccountDisableReason>>,
+    #[serde(default)]
     pub url: Option<serde_saphyr::Spanned<String>>,
     #[serde(default)]
     pub username: Option<serde_saphyr::Spanned<String>>,
@@ -46,6 +48,8 @@ pub struct PatchAlias {
     pub name: serde_saphyr::Spanned<String>,
     #[serde(default)]
     pub enabled: Option<serde_saphyr::Spanned<bool>>,
+    #[serde(default)]
+    pub account_disabled_reason: Option<serde_saphyr::Spanned<AccountDisableReason>>,
     #[serde(default)]
     pub url: Option<serde_saphyr::Spanned<String>>,
     #[serde(default)]
@@ -350,7 +354,36 @@ pub fn build_field_insertion_edit(
 }
 
 pub fn apply_scalar_edits(original_text: &str, edits: Vec<TextEdit>) -> Result<String, TuliproxError> {
-    let mut sorted_edits: Vec<TextEdit> = edits;
+    // A zero-width insertion at the start of another edit (for example a field
+    // inserted after `password` where a removed entry and its preceding comma
+    // start) is folded into that edit: applied separately at the same offset it
+    // would shift the other edit's range. Insertions keep their queued order.
+    let mut merged: Vec<TextEdit> = Vec::with_capacity(edits.len());
+    for edit in edits {
+        if edit.range.is_empty() {
+            if let Some(target) =
+                merged.iter_mut().find(|other| !other.range.is_empty() && other.range.start == edit.range.start)
+            {
+                target.replacement.push_str(&edit.replacement);
+                continue;
+            }
+            merged.push(edit);
+            continue;
+        }
+        let mut replacement = String::new();
+        let mut kept: Vec<TextEdit> = Vec::with_capacity(merged.len());
+        for other in merged {
+            if other.range.is_empty() && other.range.start == edit.range.start {
+                replacement.push_str(&other.replacement);
+            } else {
+                kept.push(other);
+            }
+        }
+        replacement.push_str(&edit.replacement);
+        kept.push(TextEdit { range: edit.range, replacement });
+        merged = kept;
+    }
+    let mut sorted_edits: Vec<TextEdit> = merged;
     sorted_edits.sort_by_key(|edit| std::cmp::Reverse(edit.range.start));
 
     for window in sorted_edits.windows(2) {
@@ -863,6 +896,19 @@ pub fn build_alias_sequence_edit(
 mod tests {
     use super::*;
     use std::fmt::Write as _;
+
+    #[test]
+    fn insertions_at_a_removal_start_fold_into_the_removal() {
+        let text = "{password: pass, account_disabled_reason: auto}";
+        let comma = text.find(", account_disabled_reason").expect("comma");
+        let edits = vec![
+            TextEdit { range: comma..comma, replacement: ", exp_date: 2000000000".to_string() },
+            TextEdit { range: comma..comma, replacement: ", max_connections: 3".to_string() },
+            TextEdit { range: comma..text.len() - 1, replacement: String::new() },
+        ];
+        let patched = apply_scalar_edits(text, edits).expect("apply");
+        assert_eq!(patched, "{password: pass, exp_date: 2000000000, max_connections: 3}");
+    }
 
     fn alias_layout_fixture(indent: usize, style: &str, newline: &str) -> String {
         let mut text =

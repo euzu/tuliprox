@@ -1162,6 +1162,7 @@ fn discard_patch(existing: Option<&ItemOverride>) -> ItemOverridePatch {
     ItemOverridePatch {
         audio_track: Some(OverrideFieldOp::Reset),
         cast: Some(OverrideFieldOp::Reset),
+        catchup: Some(OverrideFieldOp::Reset),
         chno: Some(OverrideFieldOp::Reset),
         director: Some(OverrideFieldOp::Reset),
         epg_channel_id: Some(OverrideFieldOp::Reset),

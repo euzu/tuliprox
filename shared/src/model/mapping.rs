@@ -32,6 +32,7 @@ pub const MAPPER_FIELDS: &[HeaderField] = &[
     HeaderField::Url,
     HeaderField::EpgChannelId,
     HeaderField::FailoverGroup,
+    HeaderField::Catchup,
 ];
 
 /// Whether `name` resolves to one of `allowed`.

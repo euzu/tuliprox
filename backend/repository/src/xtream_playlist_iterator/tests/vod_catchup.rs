@@ -272,6 +272,46 @@ async fn vod_catchup_xmltv_without_visible_keys_does_not_read_epg_or_video_for_r
 }
 
 #[tokio::test]
+async fn live_listing_archive_days_respect_the_per_channel_catchup_limit() {
+    use shared::model::{PlaylistItemTypeSet, XtreamMappingFlags, XtreamMappingOptions};
+
+    let options = XtreamMappingOptions {
+        flags: XtreamMappingFlags::RewriteResourceUrl.into(),
+        force_redirect: None,
+        reverse_item_types: PlaylistItemTypeSet::empty(),
+        resource_proxy_item_types: PlaylistItemTypeSet::empty(),
+        username: "user".to_string(),
+        password: "pass".to_string(),
+        base_url: "http://proxy.example".to_string(),
+        web_ui_request: false,
+        encrypt_secret: [0u8; 16],
+        resource_host_policies: Arc::default(),
+        sampled_container_extensions: Arc::default(),
+        default_container_extensions: Arc::default(),
+        replace_rating: false,
+    };
+
+    let mut limited = xtream_playlist_item(2);
+    let mut live = LiveStreamProperties { tv_archive: Some(1), tv_archive_duration: Some(7), ..Default::default() };
+    assert!(live.set_catchup_days(1));
+    limited.additional_properties = Some(StreamProperties::Live(Box::new(live)));
+    let json = super::super::xtream_item_json_with_archive(&limited, &options, Some(7)).await.unwrap();
+    let row: LiveRow = serde_json::from_str(&json).unwrap();
+    assert_eq!((row.tv_archive, row.tv_archive_duration), (1, 1));
+
+    // Without a per-channel limit the configured replay window stands.
+    let mut unlimited = xtream_playlist_item(3);
+    unlimited.additional_properties = Some(StreamProperties::Live(Box::new(LiveStreamProperties {
+        tv_archive: Some(1),
+        tv_archive_duration: Some(3),
+        ..Default::default()
+    })));
+    let json = super::super::xtream_item_json_with_archive(&unlimited, &options, Some(7)).await.unwrap();
+    let row: LiveRow = serde_json::from_str(&json).unwrap();
+    assert_eq!((row.tv_archive, row.tv_archive_duration), (1, 7));
+}
+
+#[tokio::test]
 async fn vod_catchup_disk_live_listing_streams_from_disk_reader() {
     let fixture = ListingFixture::publish().await;
     let user = test_user(|_| {});

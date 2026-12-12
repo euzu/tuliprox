@@ -1,5 +1,8 @@
 #![allow(clippy::wildcard_imports)]
 use super::*;
+use crate::repository::{m3u_get_item_for_stream_id, xtream_get_item_for_stream_id};
+use shared::model::{StreamProperties, TargetType, VirtualId};
+use tuliprox_repository::target_stream_item::{classify_virtual_id, ResolvedStreamTarget};
 
 ///
 /// `BitTV` archive media URLs look like `2026/07/24/14/13/38-06800.ts` and lose Flussonic
@@ -244,6 +247,35 @@ pub(super) async fn admit_recovered_archive_stream(
     Ok((session, stream_channel, grace_mode))
 }
 
+/// Whether the leaked archive target is switched off. The session carries no
+/// item properties, so the item is read back in the same source order as
+/// `get_stream_channel`.
+pub(super) async fn leaked_archive_switched_off(
+    app_state: &Arc<AppState>,
+    target: &Arc<ConfigTarget>,
+    virtual_id: u32,
+) -> bool {
+    let switched_off = |properties: &Option<StreamProperties>| matches!(properties, Some(StreamProperties::Live(live)) if live.is_catchup_switched_off());
+    if target.has_output(TargetType::Xtream) {
+        if let Ok(pli) =
+            xtream_get_item_for_stream_id(virtual_id, &app_state.app_config, &app_state.playlists, target, None).await
+        {
+            return switched_off(&pli.additional_properties);
+        }
+    }
+    if let Ok(pli) = m3u_get_item_for_stream_id(virtual_id, &app_state.app_config, &app_state.playlists, target).await {
+        return switched_off(&pli.additional_properties);
+    }
+    if let ResolvedStreamTarget::Member { group, index } =
+        classify_virtual_id(&app_state.app_config, &app_state.playlists, target, VirtualId::new(virtual_id)).await
+    {
+        if let Some(member) = group.members.get(index) {
+            return switched_off(&member.additional_properties);
+        }
+    }
+    false
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn hls_api_stream_leaked_relative(
     fingerprint: Fingerprint,
@@ -287,6 +319,9 @@ pub(super) async fn hls_api_stream_leaked_relative(
         stream_channel.cluster = XtreamCluster::Video;
         if stream_channel.epg_reference_ts.is_none() {
             stream_channel.epg_reference_ts = archive_reference;
+        }
+        if leaked_archive_switched_off(&app_state, &target, stream_id).await {
+            return StatusCode::NOT_FOUND.into_response();
         }
     }
     let (session, stream_channel, grace_mode) = match admit_recovered_archive_stream(

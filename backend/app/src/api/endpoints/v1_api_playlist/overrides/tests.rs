@@ -133,6 +133,7 @@ fn alias_input(id: u16, name: &str, alias: &str) -> Arc<ConfigInput> {
         exp_date: None,
         enabled: true,
         stalker: None,
+        account_disabled_reason: None,
     }];
     Arc::new(ConfigInput { aliases: Some(aliases), ..(*input(id, name, InputType::M3u)).clone() })
 }

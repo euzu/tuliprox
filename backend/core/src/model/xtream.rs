@@ -318,6 +318,7 @@ mod tests {
             exp_date: None,
             enabled: true,
             stalker: None,
+            account_disabled_reason: None,
         };
         let input = Arc::new(ConfigInput {
             id: 1,

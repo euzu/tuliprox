@@ -399,7 +399,24 @@ pub(crate) async fn hls_custom_video_manifest_response_with_virtual_id(
     fallback_status: StatusCode,
     _virtual_id: Option<u32>,
 ) -> axum::response::Response {
-    hls_custom_video_manifest_response_with_access(app_state, user, video_type, fallback_status, None).await
+    hls_custom_video_manifest_response_with_access(app_state, user, video_type, fallback_status, None, false).await
+}
+
+/// A switched-off channel requested as HLS: the fallback manifest keeps the 404
+/// status instead of becoming a playable 200, configured or not.
+pub(crate) async fn hls_switched_off_manifest_response(
+    app_state: &Arc<AppState>,
+    user: &ProxyUserCredentials,
+) -> axum::response::Response {
+    hls_custom_video_manifest_response_with_access(
+        app_state,
+        user,
+        CustomVideoStreamType::ChannelUnavailable,
+        StatusCode::NOT_FOUND,
+        None,
+        true,
+    )
+    .await
 }
 
 pub(crate) async fn hls_custom_video_manifest_response_for_access_lease(
@@ -416,7 +433,8 @@ pub(crate) async fn hls_custom_video_manifest_response_for_access_lease(
         lease.issued_at_ms,
         lease.valid_until_ms,
     );
-    hls_custom_video_manifest_response_with_access(app_state, user, video_type, fallback_status, Some(access)).await
+    hls_custom_video_manifest_response_with_access(app_state, user, video_type, fallback_status, Some(access), false)
+        .await
 }
 
 async fn hls_custom_video_manifest_response_with_access(
@@ -425,6 +443,7 @@ async fn hls_custom_video_manifest_response_with_access(
     video_type: CustomVideoStreamType,
     fallback_status: StatusCode,
     access: Option<HlsStandaloneCustomAccess>,
+    keep_fallback_status: bool,
 ) -> axum::response::Response {
     if !hls_custom_video_type_configured(app_state, video_type) {
         return super::fallback_status_response(fallback_status, video_type);
@@ -449,7 +468,8 @@ async fn hls_custom_video_manifest_response_with_access(
         };
         plan.manifest_body.to_string()
     };
-    super::fallback_manifest_response(manifest, video_type)
+    let status = if keep_fallback_status { fallback_status } else { StatusCode::OK };
+    super::fallback_manifest_response(manifest, video_type, status)
 }
 
 #[derive(Debug, Clone, Copy, Default)]

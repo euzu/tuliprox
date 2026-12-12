@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+- **Manual account exclusions are kept.** An excluded account now stores why it is excluded:
+  `account_disabled_reason: manual` on the root account, on an alias, or in the optional batch CSV
+  column of the same name. Panel renewals and credential updates clear only automatic exclusions
+  (a missing reason means automatic, as before), and the expiry worker never queries a manually
+  excluded root account. In the web UI, excluding an account in the input or alias form stores it as
+  manual, the `account_disabled` checkbox explains the difference to `enabled`, and `enabled` is now the
+  first field of every input and alias form.
+
+- **Catch-up can be switched off or limited per channel.** The mapping DSL gains the writable `@catchup` field for
+  live channels: `@catchup = "0"` removes the Xtream archive flags and the M3U catch-up attributes, a positive day
+  count limits the archive window to at most that many days (never beyond the provider window), and timeshift
+  requests for a switched-off channel answer `404`. Manual playlist overrides accept `catchup` for live items with
+  the same meaning. The switch-off takes precedence: a later `@time_shift` or override `time_shift` does not bring
+  catch-up back on that channel. A positive limit also caps configured EPG/VOD replay in the listing, the guide,
+  and replay selection, and native Flussonic archive requests inside the limit keep working while older ones are
+  refused. A timeshift request outside every failover group member's window answers `404` instead of falling back
+  to a switched-off representative, and a switched-off `.m3u8` request keeps its `404` when a fallback manifest
+  is served. Failover group members whose provider states catch-up without a duration are no longer capped at
+  one day for timeshift selection; the provider decides.
+
 - A target refresh no longer drops newly visible channels from a filtered Xtream XMLTV guide or applies
   catalogue replay flags from an older listing to the new Live rows. The filtered M3U XMLTV guide now also
   uses the content filter of the publication it serves.

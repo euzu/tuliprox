@@ -187,13 +187,18 @@ pub(super) fn hls_terminal_playback_response(
             let Ok(body) = terminal_tail_manifest_body(plan, proxy_session_id, access_lease_id) else {
                 return Some(StatusCode::NOT_FOUND.into_response());
             };
-            Some(crate::api::model::fallback_manifest_response(body.to_owned(), plan.reason.video_type()))
+            Some(crate::api::model::fallback_manifest_response(
+                body.to_owned(),
+                plan.reason.video_type(),
+                StatusCode::OK,
+            ))
         }
         HlsLeasePlaybackMode::TerminalCustomResponse(plan) => {
             Some(if plan.matches_route(proxy_session_id, access_lease_id) {
                 crate::api::model::fallback_manifest_response(
                     plan.manifest_body().to_owned(),
                     plan.reason().video_type(),
+                    StatusCode::OK,
                 )
             } else {
                 StatusCode::NOT_FOUND.into_response()

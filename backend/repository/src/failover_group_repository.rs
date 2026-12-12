@@ -36,6 +36,7 @@ pub struct PendingFailoverGroup {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct MemberArchive {
+    /// Explicit archive window in days. 0 means the provider stated no window.
     pub duration_days: u32,
 }
 

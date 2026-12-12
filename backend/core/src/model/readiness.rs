@@ -90,6 +90,7 @@ mod tests {
             exp_date: None,
             enabled: false,
             stalker: None,
+            account_disabled_reason: None,
         }]);
         // The disabled alias and the disabled input must not add spare capacity.
         let disabled_input =

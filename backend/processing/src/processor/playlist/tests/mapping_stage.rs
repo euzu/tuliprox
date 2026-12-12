@@ -149,6 +149,7 @@ async fn m3u_alias_playlist_is_downloaded_and_indexed_separately() {
             exp_date: None,
             enabled: true,
             stalker: None,
+            account_disabled_reason: None,
         }]),
         ..ConfigInput::default()
     });
@@ -241,6 +242,7 @@ async fn failed_m3u_alias_is_fetched_once_per_run_and_again_in_the_next_run() {
             exp_date: None,
             enabled: true,
             stalker: None,
+            account_disabled_reason: None,
         }]),
         ..ConfigInput::default()
     });

@@ -176,7 +176,7 @@ the `@` prefix.
 **Readable & Writable `@Fields`:**
 `@name`, `@title`, `@caption`, `@group`, `@id`, `@chno`, `@logo`, `@logo_small`, `@parent_code`, `@audio_track`,
 `@time_shift`,  
-`@rec`, `@url`, `@epg_channel_id`, `@epg_id`, `@genre`, `@failover_group`.
+`@rec`, `@url`, `@epg_channel_id`, `@epg_id`, `@genre`, `@failover_group`, `@catchup`.
 
 **Read-only `@Fields`:** `@input`, `@type`, `@year`, `@rating`, `@votes`. They can be used as values, regex sources, and
 map keys, but assignments such as `@Input = "provider"`, `@Type = "vod"`, `@year = "2024"`, `@rating = "8"`, or
@@ -188,6 +188,31 @@ map keys, but assignments such as `@Input = "provider"`, `@Type = "vod"`, `@year
 * `@rating`: effective rating from `0` to `10` with one fraction digit (same formatting as the `Rating` filter field;
   empty when unrated).
 * `@votes`: IMDb vote count (same formatting as the `Votes` filter field; empty when unknown).
+* `@catchup`: catch-up window in days for live channels (`0` when the provider offers no catch-up or its window is
+  unknown; empty for other item types). Assign `0` to switch catch-up off, or a positive day count to limit the
+  window to at most that many days. A positive value never extends the provider window and changes nothing on a
+  channel without catch-up; non-integer or negative values are refused. Switching catch-up off removes the Xtream
+  archive flags and the M3U catch-up attributes, and timeshift requests for the channel answer `404`. Switching
+  off also clears the `timeshift` value, so M3U output carries no `timeshift` attribute for the channel, and a
+  positive limit caps a numeric `timeshift` at the same day count. The switch-off also applies to live channels
+  that carry no provider catch-up properties yet, such as M3U rows with only a `timeshift` attribute.
+  **The switch-off takes precedence:** once `@catchup = "0"` was assigned, a later `@time_shift` assignment, in
+  the same script or in a later mapper, does not bring catch-up back; the `timeshift` value stays empty. To keep
+  catch-up on a channel, do not switch it off for that channel. Channels whose provider simply reports no catch-up
+  (`tv_archive` `0`) are not switched off, so `@time_shift` works on them as before.
+
+Switch catch-up off for every live channel of a target with a mapping like this:
+
+```yaml
+mappings:
+  mapping:
+    - id: no_catchup
+      mapper:
+        - name: hide catch-up
+          filter: 'Type = live'
+          script: |
+            @catchup = "0"
+```
 
 > **Metadata timing:** With `resolve_background: true` (the default), provider or TMDB release dates are resolved in the
 > background and arrive on the next playlist update. When resolution runs inline (`resolve_background: false`), mapping
@@ -494,7 +519,8 @@ let number = item.chno;           // read as an integer
 ```
 
 The writable fields are the same as the DSL: `name`, `title`, `caption`, `group`, `id`, `chno`, `logo`, `logo_small`,
-`parent_code`, `audio_track`, `time_shift`, `rec`, `url`, `epg_channel_id`/`epg_id`, `genre` and `failover_group`. `input`, `type`,
+`parent_code`, `audio_track`, `time_shift`, `rec`, `url`, `epg_channel_id`/`epg_id`, `genre`, `failover_group` and
+`catchup`. `input`, `type`,
 `year`, `rating` and `votes` are read-only (`year` is an integer when present; `rating` and `votes` are strings).
 Both the property and the index form go through the same field lookup, so `item.NAME`, `item.name` and
 `item["NAME"]` address the same field. Reading a field the item does not carry yields `()`, so a missing EPG id is

@@ -296,6 +296,9 @@ impl ConfigInputDto {
         if self.name.is_empty() {
             return Err(TuliproxError::ConfigInput("name for input is mandatory".to_string()));
         }
+        if !self.account_disabled {
+            self.account_disabled_reason = None;
+        }
 
         if self.sequential_group == Some(0) {
             return Err(TuliproxError::ConfigInput(format!(
@@ -526,24 +529,34 @@ impl ConfigInputDto {
         disable: bool,
     ) -> Result<bool, TuliproxError> {
         if self.name.as_ref() == account_name {
-            let changed = self.exp_date != Some(exp_date) || disable && !self.account_disabled;
+            let was_enabled = !self.account_disabled;
+            let reason_cleared = was_enabled && self.account_disabled_reason.is_some();
+            let changed = self.exp_date != Some(exp_date) || disable && !self.account_disabled || reason_cleared;
             self.exp_date = Some(exp_date);
             self.account_disabled |= disable;
+            if was_enabled {
+                // An automatic disable of an enabled account carries no reason;
+                // only an already disabled account keeps its reason.
+                self.account_disabled_reason = None;
+            }
             return Ok(changed);
         }
-        let (expiration, enabled) = if let Some(alias) = self
+        let Some(alias) = self
             .aliases
             .as_mut()
             .and_then(|aliases| aliases.iter_mut().find(|alias| alias.name.as_ref() == account_name))
-        {
-            (&mut alias.exp_date, &mut alias.enabled)
-        } else {
+        else {
             return Err(TuliproxError::ConfigInput(format!("No input or alias found for account '{account_name}'")));
         };
-        let changed = *expiration != Some(exp_date) || disable && *enabled;
-        *expiration = Some(exp_date);
+        let was_enabled = alias.enabled;
+        let reason_cleared = was_enabled && alias.account_disabled_reason.is_some();
+        let changed = alias.exp_date != Some(exp_date) || disable && alias.enabled || reason_cleared;
+        alias.exp_date = Some(exp_date);
         if disable {
-            *enabled = false;
+            alias.enabled = false;
+        }
+        if was_enabled {
+            alias.account_disabled_reason = None;
         }
         Ok(changed)
     }

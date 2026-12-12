@@ -430,6 +430,11 @@ async fn xtream_player_api_stream_with_query(
         },
     };
 
+    // A switched-off channel stays off: no EPG replay movie may resurrect its catch-up.
+    if stream_req.context == ApiStreamContext::Timeshift && timeshift_target_switched_off(&resolved_target, &pli) {
+        return timeshift_unavailable_response(app_state, &user, is_hls_manifest_request).await;
+    }
+
     let provider_action_path;
     if stream_req.context == ApiStreamContext::Timeshift {
         match super::vod_catchup::resolve_timeshift_movie(
@@ -459,6 +464,12 @@ async fn xtream_player_api_stream_with_query(
                     provider_action_path =
                         format!("{duration}/{}", apply_timeshift(start, &parse_timeshift(Some(shift))));
                     stream_req.action_path = &provider_action_path;
+                }
+                // A single channel has no group selection behind it, so its positive
+                // catch-up limit is checked here on the shifted start the provider
+                // request uses. Group targets keep their per-member selection below.
+                if resolved_target.group().is_none() && timeshift_outside_catchup_limit(&pli, stream_req.action_path) {
+                    return timeshift_unavailable_response(app_state, &user, is_hls_manifest_request).await;
                 }
             }
             Err(status) => return status.into_response(),
@@ -493,10 +504,9 @@ async fn xtream_player_api_stream_with_query(
                     .unwrap_or_else(|| chrono::Utc::now().timestamp());
                 let order = archive_member_order(app_state, &target, group, start_ts);
                 if order.is_empty() {
-                    vec![pli]
-                } else {
-                    order.into_iter().map(|idx| member_to_xtream_item(group, idx)).collect()
+                    return timeshift_unavailable_response(app_state, &user, is_hls_manifest_request).await;
                 }
+                order.into_iter().map(|idx| member_to_xtream_item(group, idx)).collect()
             } else {
                 vec![pli]
             }
@@ -1187,8 +1197,9 @@ fn member_supports_archive(app_state: &Arc<AppState>, member: &GroupMember) -> b
     }
 }
 
-/// Archive window, in days, of a channel whose archive has no known duration.
-/// The same default as the failover group member records.
+/// Archive window, in days, that the catch-up table advertises for a channel
+/// whose archive has no known duration. Advertisement only: playback of such
+/// a channel is not capped at this window.
 const DEFAULT_CATCHUP_ARCHIVE_DAYS: u32 = 1;
 
 /// Archive duration in days that the catch-up table advertises for a channel.
@@ -1205,7 +1216,16 @@ fn catchup_archive_days(
             .members
             .iter()
             .filter(|member| member_supports_archive(app_state, member))
-            .filter_map(|member| member.archive.as_ref().map(|archive| archive.duration_days))
+            .filter_map(|member| member.archive.as_ref())
+            .map(
+                |archive| {
+                    if archive.duration_days == 0 {
+                        DEFAULT_CATCHUP_ARCHIVE_DAYS
+                    } else {
+                        archive.duration_days
+                    }
+                },
+            )
             .max()
     } else if single_item_supports_archive(app_state, pli) {
         Some(archive_info(pli.additional_properties.as_ref(), "").1.unwrap_or(DEFAULT_CATCHUP_ARCHIVE_DAYS))
@@ -1221,6 +1241,51 @@ async fn pli_supports_archive(app_state: &Arc<AppState>, target: &ConfigTarget, 
     } else {
         single_item_supports_archive(app_state, pli)
     }
+}
+
+/// Whether the resolved item carries an explicit catch-up switch-off.
+fn timeshift_target_switched_off(classified: &ResolvedStreamTarget, pli: &XtreamPlaylistItem) -> bool {
+    let switched_off =
+        matches!(&pli.additional_properties, Some(StreamProperties::Live(live)) if live.is_catchup_switched_off());
+    if !switched_off {
+        return false;
+    }
+    match classified.group() {
+        Some(group) => group.members.iter().all(|member| {
+            member.archive.is_none()
+                && !matches!(&member.additional_properties, Some(StreamProperties::Live(live)) if live.has_catchup())
+        }),
+        None => true,
+    }
+}
+
+/// Whether a single-channel timeshift start is older than the item's positive
+/// catch-up limit. Without a limit the provider stays authoritative, as before.
+fn timeshift_outside_catchup_limit(item: &XtreamPlaylistItem, action_path: &str) -> bool {
+    let Some(StreamProperties::Live(live)) = &item.additional_properties else {
+        return false;
+    };
+    let Some(limit) = live.catchup_limit.filter(|limit| *limit > 0) else {
+        return false;
+    };
+    let Some(start_ts) =
+        action_path.split_once('/').and_then(|(_, start)| crate::iptv::m3u::parse_xtream_bridge_start(start).ok())
+    else {
+        return false;
+    };
+    let earliest = chrono::Utc::now().timestamp().saturating_sub(i64::from(limit).saturating_mul(86_400));
+    start_ts < earliest
+}
+
+async fn timeshift_unavailable_response(
+    app_state: &Arc<AppState>,
+    user: &ProxyUserCredentials,
+    is_hls_manifest_request: bool,
+) -> axum::response::Response {
+    if is_hls_manifest_request {
+        return crate::api::model::hls_switched_off_manifest_response(app_state, user).await;
+    }
+    axum::http::StatusCode::NOT_FOUND.into_response()
 }
 
 fn is_hls_playback_request(stream_ext: Option<&str>, pli: &XtreamPlaylistItem) -> bool {
@@ -2149,9 +2214,21 @@ async fn try_serve_local_epg(
         let config = app_state.app_config.config.load();
         if let Some(epg_path) = get_epg_path_for_target_by_type(&config, target, TargetType::Xtream) {
             if file_exists_async(&epg_path).await {
+                let switched_off = match classified {
+                    Some(resolved) => timeshift_target_switched_off(resolved, pli),
+                    None => matches!(
+                        &pli.additional_properties,
+                        Some(StreamProperties::Live(live)) if live.is_catchup_switched_off()
+                    ),
+                };
                 let archive = match vod_channel {
-                    Some(channel) => LocalGuideArchive::Vod { channel, requested_vid, short: classified.is_none() },
-                    None => match classified {
+                    Some(mut channel) if !switched_off => {
+                        if let Some(StreamProperties::Live(live)) = &pli.additional_properties {
+                            channel.days = live.effective_replay_days(channel.days);
+                        }
+                        LocalGuideArchive::Vod { channel, requested_vid, short: classified.is_none() }
+                    }
+                    _ => match classified {
                         Some(resolved) => {
                             LocalGuideArchive::ProviderTable(catchup_archive_days(app_state, resolved, pli))
                         }
@@ -2228,6 +2305,10 @@ async fn xtream_get_catchup_response(
     };
 
     if !content_allowed {
+        return axum::Json(json!(ShortEpgResultDto::default())).into_response();
+    }
+
+    if timeshift_target_switched_off(&classified, &pli) {
         return axum::Json(json!(ShortEpgResultDto::default())).into_response();
     }
 

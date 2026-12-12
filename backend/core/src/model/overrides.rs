@@ -269,6 +269,15 @@ fn apply_header_fields(header: &mut PlaylistItemHeader, ov: &ItemOverride, skip_
 fn apply_live_properties(live: &mut LiveStreamProperties, ov: &ItemOverride) {
     apply_str_delta!(live.name, ov.name);
     apply_str_delta!(live.stream_icon, ov.logo);
+    match &ov.catchup {
+        FieldDelta::Keep => {}
+        FieldDelta::Clear => {
+            live.set_catchup_days(0);
+        }
+        FieldDelta::Set(days) => {
+            live.set_catchup_days(*days);
+        }
+    }
     match &ov.epg_channel_id {
         FieldDelta::Keep => {}
         FieldDelta::Clear => live.epg_channel_id = None,
@@ -416,6 +425,17 @@ fn apply_series_properties(series: &mut SeriesStreamProperties, ov: &ItemOverrid
 }
 
 fn apply_properties(header: &mut PlaylistItemHeader, ov: &ItemOverride) {
+    // A catch-up switch-off also applies to live items that carry no stream
+    // properties yet. A positive limit stays refused there.
+    if header.additional_properties.is_none()
+        && header.item_type.is_live()
+        && matches!(ov.catchup, FieldDelta::Clear | FieldDelta::Set(0))
+    {
+        let mut live = LiveStreamProperties::default();
+        apply_live_properties(&mut live, ov);
+        header.additional_properties = Some(StreamProperties::Live(Box::new(live)));
+        return;
+    }
     match &mut header.additional_properties {
         Some(StreamProperties::Live(live)) => apply_live_properties(live, ov),
         Some(StreamProperties::Video(video)) => apply_video_properties(video, ov),
@@ -452,6 +472,10 @@ pub fn apply_override_skip_chno(header: &mut PlaylistItemHeader, ov: &ItemOverri
 pub fn apply_override_ext(header: &mut PlaylistItemHeader, ov: &ItemOverride, skip_chno: bool) {
     apply_header_fields(header, ov, skip_chno);
     apply_properties(header, ov);
+    // The catch-up directive wins over the header timeshift value.
+    if let Some(StreamProperties::Live(live)) = header.additional_properties.as_ref() {
+        live.sync_time_shift(&mut header.time_shift);
+    }
 }
 
 #[cfg(test)]

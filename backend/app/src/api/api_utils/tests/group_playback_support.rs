@@ -554,6 +554,8 @@ impl GroupPlaybackEnv {
             plain_channel: true,
             member_archives: Vec::new(),
             member_catchup_modes: Vec::new(),
+            member_catchup_disabled: Vec::new(),
+            published_group_catchup: false,
             epg: None,
             epg_channel_id: None,
             hdhomerun: false,
@@ -869,6 +871,8 @@ pub(crate) struct GroupPlaybackEnvBuilder {
     plain_channel: bool,
     member_archives: Vec<Option<i32>>,
     member_catchup_modes: Vec<Option<String>>,
+    member_catchup_disabled: Vec<bool>,
+    published_group_catchup: bool,
     epg: Option<Epg>,
     epg_channel_id: Option<String>,
     hdhomerun: bool,
@@ -1019,6 +1023,17 @@ impl GroupPlaybackEnvBuilder {
         self
     }
 
+    pub fn with_member_catchup_disabled(mut self, disabled: &[bool]) -> Self {
+        self.member_catchup_disabled = disabled.to_vec();
+        self
+    }
+
+    /// Publish the group row with the first archived member's catch-up, as group assembly does.
+    pub fn with_published_group_catchup(mut self) -> Self {
+        self.published_group_catchup = true;
+        self
+    }
+
     pub fn with_epg(mut self, epg: Epg, channel_id: &str) -> Self {
         self.epg = Some(epg);
         self.epg_channel_id = Some(channel_id.to_string());
@@ -1108,6 +1123,7 @@ impl GroupPlaybackEnvBuilder {
                         exp_date: None,
                         enabled: true,
                         stalker: None,
+                        account_disabled_reason: None,
                     })
                     .collect::<Vec<_>>()
                     .into(),
@@ -1269,6 +1285,25 @@ impl GroupPlaybackEnvBuilder {
 
         let group_epg = self.epg_channel_id.as_deref().map(Internable::intern);
         let max_archive = self.member_archives.iter().flatten().copied().max();
+        let published_catchup = self.published_group_catchup.then(|| {
+            self.inputs.iter().enumerate().find_map(|(idx, input_name)| {
+                let dur = self.member_archives.get(idx).copied().flatten()?;
+                let mode = self.member_catchup_modes.get(idx).and_then(Clone::clone)?;
+                let origin = &origins[input_name];
+                Some(CatchupProperties {
+                    mode: Some(mode.intern()),
+                    days: Some(dur.to_string().intern()),
+                    source: Some(
+                        format!(
+                            "http://{}/catchup?utc={{utc}}&duration={{duration}}&username=viewer&password=secret",
+                            origin.addr
+                        )
+                        .intern(),
+                    ),
+                    ..Default::default()
+                })
+            })
+        });
         let group_additional_props = max_archive.map(|dur| {
             StreamProperties::Live(Box::new(LiveStreamProperties {
                 name: "ZDF HD".intern(),
@@ -1282,6 +1317,7 @@ impl GroupPlaybackEnvBuilder {
                 epg_channel_id: group_epg.clone(),
                 tv_archive: Some(1),
                 tv_archive_duration: Some(dur),
+                catchup: published_catchup.clone().flatten(),
                 is_adult: 0,
                 ..Default::default()
             }))
@@ -1380,6 +1416,7 @@ impl GroupPlaybackEnvBuilder {
                     tv_archive: Some(1),
                     tv_archive_duration: Some(dur),
                     catchup: member_catchup,
+                    catchup_disabled: self.member_catchup_disabled.get(idx).copied().unwrap_or(false),
                     is_adult: 0,
                     ..Default::default()
                 }))

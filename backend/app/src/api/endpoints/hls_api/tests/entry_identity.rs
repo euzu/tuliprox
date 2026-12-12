@@ -620,6 +620,7 @@ async fn hls_entry_origin_reservation_uses_persisted_alias_manifest_url() {
             exp_date: None,
             enabled: true,
             stalker: None,
+            account_disabled_reason: None,
         }]),
         ..ConfigInput::default()
     };
