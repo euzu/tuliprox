@@ -70,10 +70,13 @@ pub async fn get_license(_req: SubsonicRequest) -> SubsonicResult<Value> {
     serde_json::to_value(payload).map_err(SubsonicError::from)
 }
 
-pub async fn get_open_subsonic_extensions(_req: SubsonicRequest) -> SubsonicResult<Value> {
+pub async fn get_open_subsonic_extensions(req: SubsonicRequest) -> SubsonicResult<Value> {
+    let transcoding_enabled =
+        req.state.app_config.config.load().subsonic.as_ref().is_some_and(|config| config.transcoding);
     let payload = ExtensionsPayload {
         extensions: OPEN_SUBSONIC_EXTENSIONS
             .iter()
+            .filter(|(name, _)| *name != "transcodeOffset" || transcoding_enabled)
             .map(|(name, versions)| Extension { name: (*name).to_string(), versions: versions.to_vec() })
             .collect(),
     };

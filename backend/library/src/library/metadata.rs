@@ -309,6 +309,10 @@ pub struct MusicMetadata {
     pub lyrics_path: Option<String>,
     #[serde(default)]
     pub created: i64,
+    // True when the entry was stored with no probe attempt. Entries
+    // stored before this field existed read false and count as probed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub probe_incomplete: bool,
 }
 
 // Complete media metadata (movie, series, or music track). The music
@@ -564,6 +568,7 @@ mod tests {
                 lyrics: Some("line one".to_string()),
                 lyrics_path: Some("/music/Artist/Album/01 - Song.lrc".to_string()),
                 created: 123_456,
+                probe_incomplete: false,
             }),
         );
         let json = serde_json::to_string(&entry).expect("serialize music entry");

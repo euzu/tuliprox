@@ -87,6 +87,17 @@ pub fn create_session_fingerprint(
     virtual_id: u32,
     socket_bound: bool,
 ) -> String {
+    create_session_fingerprint_u64(fingerprint, username, u64::from(virtual_id), socket_bound)
+}
+
+/// Like [`create_session_fingerprint`] for callers whose identity
+/// hash is 64-bit, so two ids that collide at 32 bits stay apart.
+pub fn create_session_fingerprint_u64(
+    fingerprint: &Fingerprint,
+    username: &str,
+    virtual_id: u64,
+    socket_bound: bool,
+) -> String {
     if socket_bound {
         concat_string!(&fingerprint.addr.to_string(), "|", username, "|", &virtual_id.to_string())
     } else {

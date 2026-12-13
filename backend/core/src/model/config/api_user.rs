@@ -245,6 +245,12 @@ pub struct ProxyUserCredentials {
     pub subsonic_password: Option<String>,
 }
 
+/// Trims a music password; a blank value counts as unset everywhere,
+/// including values that arrive below the DTO prepare step.
+fn normalize_subsonic_password(value: Option<&String>) -> Option<String> {
+    value.map(|raw| raw.as_str().trim()).filter(|trimmed| !trimmed.is_empty()).map(str::to_string)
+}
+
 macros::from_impl!(ProxyUserCredentials);
 impl From<&ProxyUserCredentialsDto> for ProxyUserCredentials {
     fn from(dto: &ProxyUserCredentialsDto) -> Self {
@@ -283,7 +289,7 @@ impl From<&ProxyUserCredentialsDto> for ProxyUserCredentials {
             t_has_invalid_filter: false,
             player_features: PlayerFeatures::default(),
             raw_player_features: dto.player_features.clone(),
-            subsonic_password: dto.subsonic_password.clone(),
+            subsonic_password: normalize_subsonic_password(dto.subsonic_password.as_ref()),
         }
     }
 }
@@ -313,7 +319,7 @@ impl From<&ProxyUserCredentials> for ProxyUserCredentialsDto {
             plan: instance.plan.clone(),
             filter: instance.filter.clone(),
             player_features: instance.raw_player_features.clone(),
-            subsonic_password: instance.subsonic_password.clone(),
+            subsonic_password: normalize_subsonic_password(instance.subsonic_password.as_ref()),
         }
     }
 }
@@ -544,6 +550,9 @@ impl Drop for ProxyUserCredentials {
         self.password.zeroize();
         if let Some(mut token) = self.token.take() {
             token.zeroize();
+        }
+        if let Some(mut subsonic_password) = self.subsonic_password.take() {
+            subsonic_password.zeroize();
         }
     }
 }
@@ -1168,5 +1177,45 @@ mod tests {
         assert_eq!(domain.subsonic_password.as_deref(), Some("pass-123"));
         let back = ProxyUserCredentialsDto::from(&domain);
         assert_eq!(back.subsonic_password.as_deref(), Some("pass-123"));
+    }
+
+    #[test]
+    fn domain_conversion_trims_subsonic_password_and_maps_blank_to_none() {
+        for (raw, expected) in [("  pass-123  ", Some("pass-123")), ("   ", None), ("", None)] {
+            let dto = ProxyUserCredentialsDto {
+                username: "u_key".to_string(),
+                password: "p".to_string(),
+                subsonic_password: Some(raw.to_string()),
+                ..Default::default()
+            };
+            let domain = ProxyUserCredentials::from(&dto);
+            assert_eq!(domain.subsonic_password.as_deref(), expected, "dto value {raw:?}");
+        }
+        let mut domain = ProxyUserCredentials::from(&ProxyUserCredentialsDto {
+            username: "u_key".to_string(),
+            password: "p".to_string(),
+            ..Default::default()
+        });
+        domain.subsonic_password = Some("   ".to_string());
+        assert_eq!(ProxyUserCredentialsDto::from(&domain).subsonic_password, None);
+        domain.subsonic_password = Some("  pass-123  ".to_string());
+        assert_eq!(ProxyUserCredentialsDto::from(&domain).subsonic_password.as_deref(), Some("pass-123"));
+    }
+
+    #[test]
+    fn drop_clears_the_music_password_like_the_token() {
+        let mut credentials = std::mem::ManuallyDrop::new(ProxyUserCredentials::from(&ProxyUserCredentialsDto {
+            username: "u_key".to_string(),
+            password: "p".to_string(),
+            token: Some("tok-123".to_string()),
+            subsonic_password: Some("pass-123".to_string()),
+            ..Default::default()
+        }));
+        // SAFETY: the ManuallyDrop wrapper keeps the allocation alive and
+        // stops a second drop; the fields under test are left as None by
+        // the drop implementation.
+        unsafe { std::ptr::drop_in_place(&raw mut *credentials) };
+        assert_eq!(credentials.token, None);
+        assert_eq!(credentials.subsonic_password, None, "drop must clear the music password");
     }
 }

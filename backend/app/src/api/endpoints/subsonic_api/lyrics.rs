@@ -35,19 +35,34 @@ pub struct ParsedLrc {
     pub lines: Vec<LrcLine>,
 }
 
+/// Expanded-output budget of one parse: a crafted tag list must not
+/// allocate far more than the input holds.
+const EXPANDED_BYTE_BUDGET: usize = 2 * 1024 * 1024;
+const EXPANDED_LINE_CAP: usize = 10_000;
+
+struct ExpansionBudget {
+    bytes: usize,
+    lines: usize,
+}
+
 /// Parses `.lrc` text. Timestamp tags give one line each, metadata
 /// tags keep artist, title and offset, other tags and malformed
 /// lines are dropped. Lines come back sorted by start time.
+/// Expansion stops at the byte budget and the line cap.
 pub fn parse_lrc(text: &str) -> ParsedLrc {
     let mut parsed = ParsedLrc::default();
+    let text = text.strip_prefix('\u{FEFF}').unwrap_or(text);
+    let mut budget = ExpansionBudget { bytes: 0, lines: 0 };
     for raw_line in text.lines() {
-        parse_lrc_line(raw_line, &mut parsed);
+        if !parse_lrc_line(raw_line, &mut parsed, &mut budget) {
+            break;
+        }
     }
     parsed.lines.sort_by_key(|line| line.start_ms);
     parsed
 }
 
-fn parse_lrc_line(raw_line: &str, parsed: &mut ParsedLrc) {
+fn parse_lrc_line(raw_line: &str, parsed: &mut ParsedLrc, budget: &mut ExpansionBudget) -> bool {
     let mut rest = raw_line.trim_start();
     let mut starts: Vec<i64> = Vec::new();
     while let Some(after_open) = rest.strip_prefix('[') {
@@ -61,12 +76,20 @@ fn parse_lrc_line(raw_line: &str, parsed: &mut ParsedLrc) {
         rest = after_open[close + 1..].trim_start();
     }
     if starts.is_empty() {
-        return;
+        return true;
     }
     let value = rest.trim().to_string();
     for start_ms in starts {
+        if budget.lines >= EXPANDED_LINE_CAP
+            || budget.bytes.checked_add(value.len()).is_none_or(|total| total > EXPANDED_BYTE_BUDGET)
+        {
+            return false;
+        }
+        budget.bytes += value.len();
+        budget.lines += 1;
         parsed.lines.push(LrcLine { start_ms, value: value.clone() });
     }
+    true
 }
 
 fn apply_metadata_tag(tag: &str, parsed: &mut ParsedLrc) {
@@ -171,7 +194,8 @@ async fn plain_lyrics(state: &Arc<AppState>, track: &MusicTrack) -> Option<Strin
             values.push(&line.value);
         }
     }
-    (!values.is_empty()).then(|| values.join("\n"))
+    let joined = values.join("\n");
+    (!joined.trim().is_empty()).then_some(joined)
 }
 
 #[derive(Serialize)]
@@ -212,8 +236,7 @@ fn find_track<'a>(index: &'a MusicIndex, artist: &str, title: &str) -> Option<&'
     let wanted_artist = (!artist.trim().is_empty()).then(|| normalize(artist));
     index.tracks().iter().find(|track| {
         let title_ok = wanted_title.as_ref().is_none_or(|wanted| normalize(&track.title) == *wanted);
-        let artist_ok = wanted_artist.as_ref().is_none_or(|wanted| artist_matches(index, track, wanted));
-        title_ok && artist_ok
+        title_ok && wanted_artist.as_ref().is_none_or(|wanted| artist_matches(index, track, wanted))
     })
 }
 
@@ -357,6 +380,8 @@ mod tests {
         let found = super::find_track(&index, "Second Artist", "Same Song").expect("track found");
         assert_eq!(found.path.as_ref(), "/lib/b/01.mp3");
         assert!(super::find_track(&index, "Missing Artist", "Same Song").is_none());
+        assert!(super::find_track(&index, "Second Artist", "Other Song").is_none());
+        assert!(super::find_track(&index, "", "Same Song").is_some());
     }
 
     #[test]
@@ -364,5 +389,33 @@ mod tests {
         let parsed = parse_lrc("");
         assert_eq!(parsed.lines, Vec::<LrcLine>::new());
         assert_eq!(parsed.offset_ms, 0);
+    }
+
+    #[test]
+    fn bom_before_first_tag_is_stripped_once() {
+        let parsed = parse_lrc("\u{FEFF}[00:01.00]first\n[00:02.00]second\n");
+        assert_eq!(starts(&parsed), vec![(1000, "first"), (2000, "second")]);
+    }
+
+    #[test]
+    fn expansion_stops_at_the_line_cap() {
+        let mut text = "[00:01.00]".repeat(20_000);
+        text.push_str("chorus\n");
+        let parsed = parse_lrc(&text);
+        assert_eq!(parsed.lines.len(), 10_000);
+        assert!(parsed.lines.iter().all(|line| line.start_ms == 1000 && line.value == "chorus"));
+    }
+
+    #[test]
+    fn expansion_stops_at_the_byte_budget() {
+        let value = "x".repeat(1000);
+        let mut text = "[00:01.00]".repeat(3000);
+        text.push_str(&value);
+        text.push('\n');
+        let parsed = parse_lrc(&text);
+        assert_eq!(parsed.lines.len(), (2 * 1024 * 1024) / 1000);
+        let total: usize = parsed.lines.iter().map(|line| line.value.len()).sum();
+        assert_eq!(total, parsed.lines.len() * 1000);
+        assert!(total <= 2 * 1024 * 1024);
     }
 }

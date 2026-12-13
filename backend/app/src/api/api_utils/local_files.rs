@@ -362,8 +362,84 @@ pub(crate) fn apply_stream_throttle(
     }
 }
 
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn local_stream_response(
+    fingerprint: &Fingerprint,
+    app_state: &Arc<AppState>,
+    pli: StreamChannel,
+    req_headers: &HeaderMap,
+    input: &ConfigInput,
+    target: &ConfigTarget,
+    user: &ProxyUserCredentials,
+    connection_permission: UserConnectionPermission,
+    connection_kind: crate::api::model::ConnectionKind,
+    playback_session_token: Option<&str>,
+    request_class: Option<PlaybackRequestClass>,
+    check_path: bool,
+) -> impl IntoResponse + Send {
+    let transition_guard = if let Some(session_token) = playback_session_token {
+        Some(app_state.active_users.acquire_playback_transition(&user.username, session_token).await)
+    } else {
+        None
+    };
+    local_stream_response_inner(
+        fingerprint,
+        app_state,
+        pli,
+        req_headers,
+        input,
+        target,
+        user,
+        connection_permission,
+        connection_kind,
+        playback_session_token,
+        request_class,
+        check_path,
+        transition_guard,
+    )
+    .await
+}
+
+/// Serves a local file with the transition guard already held by the
+/// caller. The caller takes the guard before admission and holds it
+/// through activation here, so admission and activation of one
+/// session cannot interleave with another request of that session.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn local_stream_response_guarded(
+    fingerprint: &Fingerprint,
+    app_state: &Arc<AppState>,
+    pli: StreamChannel,
+    req_headers: &HeaderMap,
+    input: &ConfigInput,
+    target: &ConfigTarget,
+    user: &ProxyUserCredentials,
+    connection_permission: UserConnectionPermission,
+    connection_kind: crate::api::model::ConnectionKind,
+    playback_session_token: Option<&str>,
+    request_class: Option<PlaybackRequestClass>,
+    check_path: bool,
+    transition_guard: tokio::sync::OwnedMutexGuard<()>,
+) -> impl IntoResponse + Send {
+    local_stream_response_inner(
+        fingerprint,
+        app_state,
+        pli,
+        req_headers,
+        input,
+        target,
+        user,
+        connection_permission,
+        connection_kind,
+        playback_session_token,
+        request_class,
+        check_path,
+        Some(transition_guard),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+async fn local_stream_response_inner(
     fingerprint: &Fingerprint,
     app_state: &Arc<AppState>,
     pli: StreamChannel,
@@ -376,12 +452,9 @@ pub(crate) async fn local_stream_response(
     playback_session_token: Option<&str>,
     request_class: Option<PlaybackRequestClass>,
     check_path: bool,
+    transition_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
 ) -> impl IntoResponse + Send {
-    let _transition_guard = if let Some(session_token) = playback_session_token {
-        Some(app_state.active_users.acquire_playback_transition(&user.username, session_token).await)
-    } else {
-        None
-    };
+    let _transition_guard = transition_guard;
     if log_enabled!(log::Level::Trace) {
         trace!("Try to open stream {}", sanitize_sensitive_info(&pli.url));
     }
@@ -467,7 +540,7 @@ pub(crate) async fn local_stream_response(
 
     let file_size = opened_metadata.len();
 
-    let range = req_headers.get("range").and_then(|v| v.to_str().ok()).and_then(parse_range);
+    let range = req_headers.get("range").and_then(|v| v.to_str().ok()).and_then(|v| parse_range(v, file_size));
 
     let (start, end) = if let Some((req_start, req_end)) = range {
         if file_size == 0 || req_start >= file_size {

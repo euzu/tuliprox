@@ -3,6 +3,7 @@ use crate::{
         default_as_true, default_movie_category, default_series_category, default_storage_formats,
         default_supported_library_extensions, default_thumbnail_height, default_thumbnail_width,
         is_default_supported_library_extensions, is_legacy_default_supported_library_extensions, is_true,
+        normalize_supported_extensions,
     },
     error::TuliproxError,
 };
@@ -195,12 +196,13 @@ impl LibraryConfigDto {
     pub fn prepare(&mut self) -> Result<(), TuliproxError> {
         self.playlist.prepare();
 
-        // Restore default extensions if none configured. A stored legacy
-        // default list upgrades to the current default so audio files scan.
-        if self.supported_extensions.is_empty()
-            || is_legacy_default_supported_library_extensions(&self.supported_extensions)
-        {
+        // Normalize first. An empty result or a stored legacy default
+        // list upgrades to the current default so audio files scan.
+        let normalized = normalize_supported_extensions(&self.supported_extensions);
+        if normalized.is_empty() || is_legacy_default_supported_library_extensions(&normalized) {
             self.supported_extensions = default_supported_library_extensions();
+        } else {
+            self.supported_extensions = normalized;
         }
 
         // Validate enabled state
@@ -303,6 +305,13 @@ mod tests {
                 .collect(),
             ..LibraryConfigDto::default()
         };
+        dto.prepare().expect("prepare");
+        assert_eq!(dto.supported_extensions, default_supported_library_extensions());
+    }
+
+    #[test]
+    fn prepare_dot_only_extensions_become_defaults() {
+        let mut dto = LibraryConfigDto { supported_extensions: vec![".".to_string()], ..LibraryConfigDto::default() };
         dto.prepare().expect("prepare");
         assert_eq!(dto.supported_extensions, default_supported_library_extensions());
     }

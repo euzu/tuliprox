@@ -23,6 +23,30 @@ use tokio::{
 };
 use url::Url;
 
+/// Largest cover image kept in memory, for extracted art and for
+/// cover files the API serves. Anything over the cap reads as no
+/// cover instead of one unbounded allocation.
+pub const MAX_COVER_ART_BYTES: u64 = 20 * 1024 * 1024;
+
+/// Reads a whole file only when its metadata length fits the cap;
+/// the bounded read guards a file that grows after the check.
+async fn read_capped(path: &Path, cap: u64) -> Result<Vec<u8>, String> {
+    let metadata = tokio::fs::metadata(path).await.map_err(|e| format!("Failed to stat cover file: {e}"))?;
+    if metadata.len() > cap {
+        return Err(format!("cover file exceeds the {cap} byte cap"));
+    }
+    let file = tokio::fs::File::open(path).await.map_err(|e| format!("Failed to read cover art: {e}"))?;
+    let mut data = Vec::new();
+    file.take(cap.saturating_add(1))
+        .read_to_end(&mut data)
+        .await
+        .map_err(|e| format!("Failed to read cover art: {e}"))?;
+    if (data.len() as u64) > cap {
+        return Err(format!("cover file exceeds the {cap} byte cap"));
+    }
+    Ok(data)
+}
+
 const FFMPEG_TIMEOUT: Duration = Duration::from_mins(1);
 const IMAGE_SCALE_TIMEOUT: Duration = Duration::from_secs(15);
 const FFPROBE_SEEKABLE_MAX_WINDOW_BYTES: u64 = 32 * 1024 * 1024;
@@ -167,7 +191,7 @@ impl FfmpegExecutor {
             return Err(format!("ffmpeg failed: {stderr}"));
         }
 
-        let data = tokio::fs::read(&output_path).await.map_err(|e| format!("Failed to read cover art: {e}"))?;
+        let data = read_capped(&output_path, MAX_COVER_ART_BYTES).await?;
         if data.is_empty() {
             return Err("ffmpeg produced no cover art".to_string());
         }
@@ -446,7 +470,7 @@ impl FfmpegExecutor {
 
         tokio::time::timeout(timeout, child.wait_with_output())
             .await
-            .map_err(|_| format_ffmpeg_timeout_error(args))?
+            .map_err(|_| format_ffmpeg_timeout_error(args, timeout))?
             .map_err(|e| e.to_string())
     }
 
@@ -572,9 +596,9 @@ pub fn is_supported_probe_url(url: &str) -> bool {
     !is_hls_url(url) && !is_dash_url(url)
 }
 
-fn format_ffmpeg_timeout_error(args: &[String]) -> String {
+fn format_ffmpeg_timeout_error(args: &[String], timeout: Duration) -> String {
     let summary = args.join(" ");
-    format!("Timed out running ffmpeg after {}s: {summary}", FFMPEG_TIMEOUT.as_secs())
+    format!("Timed out running ffmpeg after {}s: {summary}", timeout.as_secs())
 }
 
 fn probe_bytes_limit(probe_size: u64) -> usize {
@@ -1741,14 +1765,13 @@ mod tests {
 
     #[test]
     fn format_ffmpeg_timeout_error_includes_binary_timeout_and_args() {
-        let msg = format_ffmpeg_timeout_error(&[
-            "-ss".to_string(),
-            "180".to_string(),
-            "-i".to_string(),
-            "/tmp/in.mkv".to_string(),
-        ]);
+        let msg = format_ffmpeg_timeout_error(
+            &["-ss".to_string(), "180".to_string(), "-i".to_string(), "/tmp/in.mkv".to_string()],
+            std::time::Duration::from_secs(7),
+        );
         assert!(msg.contains("ffmpeg"));
-        assert!(msg.contains(&FFMPEG_TIMEOUT.as_secs().to_string()));
+        assert!(msg.contains("after 7s"));
+        assert!(!msg.contains(&format!("after {}s", FFMPEG_TIMEOUT.as_secs())));
         assert!(msg.contains("-ss 180 -i /tmp/in.mkv"));
     }
 
@@ -2052,5 +2075,19 @@ mod tests {
                 "Direct must explicitly env_remove {key}, got envs={envs:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn capped_cover_read_rejects_oversize_output() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let big = dir.path().join("big.jpg");
+        let file = std::fs::File::create(&big).expect("big cover writes");
+        file.set_len(super::MAX_COVER_ART_BYTES + 1).expect("sparse cover sized");
+        drop(file);
+        assert!(super::read_capped(&big, super::MAX_COVER_ART_BYTES).await.is_err());
+        let small = dir.path().join("small.jpg");
+        std::fs::write(&small, b"cover-bytes").expect("small cover writes");
+        let bytes = super::read_capped(&small, super::MAX_COVER_ART_BYTES).await.expect("small cover reads");
+        assert_eq!(bytes, b"cover-bytes");
     }
 }

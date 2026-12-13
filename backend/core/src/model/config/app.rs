@@ -87,8 +87,51 @@ impl AppConfig {
     }
 
     pub fn set_api_proxy(&self, api_proxy: ApiProxyConfig) -> Result<(), TuliproxError> {
+        Self::check_unique_subsonic_passwords(&api_proxy)?;
         self.api_proxy.store(Some(Arc::new(api_proxy)));
         self.check_target_user()
+    }
+
+    /// Startup publish only: an existing duplicate music password is
+    /// logged and stored instead of failing the start. The apiKey lookup
+    /// rejects a value that matches more than one user, so apiKey auth
+    /// stays off for the duplicated value while token auth keeps working.
+    /// Saves use the strict `set_api_proxy` above.
+    pub fn set_api_proxy_at_startup(&self, api_proxy: ApiProxyConfig) -> Result<(), TuliproxError> {
+        for username in Self::duplicate_subsonic_password_usernames(&api_proxy) {
+            error!(
+                "subsonic_password values should be unique: duplicate value for user '{username}'; \
+                 apiKey auth is disabled for the duplicated value until it is fixed"
+            );
+        }
+        self.api_proxy.store(Some(Arc::new(api_proxy)));
+        self.check_target_user()
+    }
+
+    fn duplicate_subsonic_password_usernames(api_proxy: &ApiProxyConfig) -> Vec<String> {
+        let mut seen: HashSet<&str> = HashSet::new();
+        let mut duplicates = Vec::new();
+        for target_user in &api_proxy.user {
+            for user in &target_user.credentials {
+                let Some(password) = user.subsonic_password.as_deref().map(str::trim).filter(|value| !value.is_empty())
+                else {
+                    continue;
+                };
+                if !seen.insert(password) {
+                    duplicates.push(user.username.clone());
+                }
+            }
+        }
+        duplicates
+    }
+
+    fn check_unique_subsonic_passwords(api_proxy: &ApiProxyConfig) -> Result<(), TuliproxError> {
+        if let Some(username) = Self::duplicate_subsonic_password_usernames(api_proxy).into_iter().next() {
+            return Err(TuliproxError::Config(format!(
+                "subsonic_password values should be unique: duplicate value for user '{username}'"
+            )));
+        }
+        Ok(())
     }
 
     pub fn set_mappings(&self, mapping_path: &str, mappings_cfg: &CompiledMappings) {
@@ -872,5 +915,41 @@ mod tests {
         app_config.set_mapping_path(Some("mappings.yaml"));
         let pointer_after = Arc::as_ptr(&app_config.paths.load()).cast::<u8>();
         assert_eq!(pointer_before, pointer_after, "unchanged path must not reallocate");
+    }
+
+    #[test]
+    fn startup_publish_tolerates_a_duplicate_music_password_but_saves_do_not() {
+        let dto = shared::model::ApiProxyConfigDto {
+            user: vec![shared::model::TargetUserDto {
+                target: "main".to_string(),
+                credentials: vec![
+                    shared::model::ProxyUserCredentialsDto {
+                        username: "alice".to_string(),
+                        password: "alicepass".to_string(),
+                        subsonic_password: Some("musicpass".to_string()),
+                        ..Default::default()
+                    },
+                    shared::model::ProxyUserCredentialsDto {
+                        username: "mallory".to_string(),
+                        password: "mallorypass".to_string(),
+                        subsonic_password: Some("musicpass".to_string()),
+                        ..Default::default()
+                    },
+                ],
+            }],
+            ..Default::default()
+        };
+        let duplicate = ApiProxyConfig::from(&dto);
+        let app_config = test_app_config_with_target(target_with_mapping_id("map1"));
+        let err =
+            app_config.set_api_proxy(duplicate.clone()).expect_err("a save-side publish must reject the duplicate");
+        assert!(err.to_string().contains("subsonic_password"), "{err}");
+        assert!(app_config.api_proxy.load_full().is_none(), "a rejected publish must not go live");
+
+        app_config
+            .set_api_proxy_at_startup(duplicate)
+            .expect("startup must tolerate an existing duplicate instead of exiting");
+        let published = app_config.api_proxy.load_full().expect("startup publish stores the config");
+        assert_eq!(published.user[0].credentials.len(), 2);
     }
 }

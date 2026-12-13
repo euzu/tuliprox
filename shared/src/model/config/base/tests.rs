@@ -24,6 +24,35 @@ fn prepare_upgrades_uppercase_legacy_default_extensions() {
 }
 
 #[test]
+fn prepare_dot_only_extensions_become_defaults() {
+    let mut cfg = ConfigDto {
+        library: Some(crate::model::LibraryConfigDto {
+            supported_extensions: vec![".".to_string()],
+            ..crate::model::LibraryConfigDto::default()
+        }),
+        ..ConfigDto::default()
+    };
+    cfg.prepare(false).expect("prepare should succeed");
+    assert_eq!(
+        cfg.library.expect("library present").supported_extensions,
+        crate::defaults::default_supported_library_extensions()
+    );
+}
+
+#[test]
+fn prepare_keeps_valid_custom_extensions_normalized() {
+    let mut cfg = ConfigDto {
+        library: Some(crate::model::LibraryConfigDto {
+            supported_extensions: vec![" .MP3 ".to_string(), "MKV".to_string()],
+            ..crate::model::LibraryConfigDto::default()
+        }),
+        ..ConfigDto::default()
+    };
+    cfg.prepare(false).expect("prepare should succeed");
+    assert_eq!(cfg.library.expect("library present").supported_extensions, vec!["mp3".to_string(), "mkv".to_string()]);
+}
+
+#[test]
 fn default_uses_connect_timeout_default_value() {
     let cfg = ConfigDto::default();
     assert_eq!(cfg.connect_timeout_secs, default_connect_timeout_secs());

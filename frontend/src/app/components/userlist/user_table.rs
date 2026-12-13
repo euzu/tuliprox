@@ -99,6 +99,15 @@ pub struct UserTableProps {
     pub users: TargetUserList,
 }
 
+fn scrobbling_action_visible(
+    subsonic_enabled: bool,
+    can_read_users: bool,
+    can_write_users: bool,
+    local_mode: bool,
+) -> bool {
+    subsonic_enabled && can_read_users && can_write_users && !local_mode
+}
+
 #[component]
 pub fn UserTable(props: &UserTableProps) -> Html {
     let translate = use_translation();
@@ -108,12 +117,15 @@ pub fn UserTable(props: &UserTableProps) -> Html {
     let config_ctx = use_context::<ConfigContext>().expect("Config context not found");
     let dialog = use_context::<DialogService>().expect("Dialog service not found");
     let userlist_context = use_context::<UserlistContext>().expect("Userlist context not found");
+    let can_read_users = service_ctx.auth.has_permission(Permission::UserRead);
     let can_write_users = service_ctx.auth.has_permission(Permission::UserWrite);
     let subsonic_enabled = config_ctx
         .config
         .as_ref()
         .and_then(|config| config.config.subsonic.as_ref())
         .is_some_and(|subsonic| subsonic.enabled);
+    let show_scrobbling =
+        scrobbling_action_visible(subsonic_enabled, can_read_users, can_write_users, userlist_context.local_mode);
     let popup_anchor_ref = use_state(|| None::<web_sys::Element>);
     let popup_is_open = use_state(|| false);
     let selected_dto = use_state(|| None::<Rc<TargetUser>>);
@@ -418,7 +430,7 @@ pub fn UserTable(props: &UserTableProps) -> Html {
                         });
                     }
                     TableAction::Scrobbling => {
-                        if can_write_users {
+                        if show_scrobbling {
                             if let Some(dto) = &*selected_dto {
                                 set_scrobbling_username.set(Some(dto.credentials.username.clone()));
                             }
@@ -465,7 +477,7 @@ pub fn UserTable(props: &UserTableProps) -> Html {
                         <MenuItem icon="Edit" name={TableAction::Edit.to_string()} label={translate.t("LABEL.EDIT")} onclick={&handle_menu_click}></MenuItem>
                     })}
                     <MenuItem icon="Clipboard" name={TableAction::CopyCredentials.to_string()} label={translate.t("LABEL.COPY_CREDENTIALS")} onclick={&handle_menu_click}></MenuItem>
-                    { html_if!(subsonic_enabled && can_write_users, {
+                    { html_if!(show_scrobbling, {
                         <MenuItem icon="Link" name={TableAction::Scrobbling.to_string()} label={translate.t("LABEL.MUSIC_SCROBBLING")} onclick={&handle_menu_click}></MenuItem>
                     })}
                     { html_if!(can_write_users, {

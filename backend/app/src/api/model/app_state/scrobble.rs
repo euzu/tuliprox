@@ -1,11 +1,15 @@
 //! Forwarding of Subsonic scrobbles to `ListenBrainz` and `Last.fm`.
 //!
 //! The hook runs synchronously in the request path: it resolves the
-//! track from the current index snapshot and hands one job to a
-//! bounded channel without ever blocking. One worker task owns the
-//! network calls, so a slow service cannot stall a scrobble request
+//! track from the current index snapshot and hands one job to the
+//! bounded channel of each provider without ever blocking. One
+//! worker task per provider owns its network calls, so a slow
+//! service cannot stall the other provider or a scrobble request,
 //! and retries never sleep in front of fresh jobs: a failed
-//! submission waits in a delay heap until its backoff expires.
+//! submission waits in its provider delay heap until its backoff
+//! expires. Retry state is per provider: a provider that already
+//! succeeded or failed terminally for a job is never called again
+//! for that job.
 //!
 //! Invariant: credentials come from the user state store at send
 //! time and never reach a log line, an error message, or this
@@ -33,7 +37,8 @@ use tuliprox_library::library::{music_index::MusicIndexHolder, MusicIndex};
 /// share it; tests point both at a local server instead.
 pub const LASTFM_API_BASE_URL: &str = "https://ws.audioscrobbler.com/2.0/";
 
-/// Jobs the channel holds before the hook starts dropping scrobbles.
+/// Jobs one provider channel holds before the hook starts dropping
+/// scrobbles for that provider.
 pub const SCROBBLE_CHANNEL_CAPACITY: usize = 1000;
 
 /// Per-request timeout for every outgoing scrobble call.
@@ -52,11 +57,18 @@ const LASTFM_ERROR_INVALID_SESSION: i64 = 9;
 /// so the body code is the only signal.
 const LASTFM_ERROR_RATE_LIMIT: i64 = 29;
 
+/// `Last.fm` body error for the service being offline.
+const LASTFM_ERROR_OFFLINE: i64 = 11;
+
+/// `Last.fm` body error for a temporary server failure.
+const LASTFM_ERROR_TEMPORARY: i64 = 16;
+
 /// One resolved scrobble, ready to send. Resolution happens in the
 /// hook so the worker never touches the index.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ScrobbleJob {
     pub username: String,
+    pub epoch: u64,
     pub submission: bool,
     pub played_at_ms: i64,
     pub artist: String,
@@ -90,6 +102,7 @@ fn resolve_job(index: &MusicIndex, event: &ScrobbleEvent) -> Option<ScrobbleJob>
         .collect();
     Some(ScrobbleJob {
         username: event.username.clone(),
+        epoch: event.epoch,
         submission: event.submission,
         played_at_ms: event.played_at_ms,
         artist,
@@ -107,21 +120,41 @@ fn resolve_job(index: &MusicIndex, event: &ScrobbleEvent) -> Option<ScrobbleJob>
     })
 }
 
+/// The two provider queues a forwarder hands jobs to. Each queue
+/// holds up to the configured capacity and drains in its own worker,
+/// so one stalled provider cannot drop the other provider's jobs.
+pub struct ScrobbleChannels {
+    pub listenbrainz: mpsc::Receiver<ScrobbleJob>,
+    pub lastfm: mpsc::Receiver<ScrobbleJob>,
+}
+
 /// The scrobble hook. `on_scrobble` only resolves metadata and does a
-/// `try_send`; a full channel drops the job and counts the drop.
+/// `try_send` per provider channel; a full channel drops the job for
+/// that provider and counts the drop.
 pub struct ScrobbleForwarder {
-    tx: mpsc::Sender<ScrobbleJob>,
+    listenbrainz_tx: mpsc::Sender<ScrobbleJob>,
+    lastfm_tx: mpsc::Sender<ScrobbleJob>,
     index: Arc<MusicIndexHolder>,
     dropped: AtomicU64,
     last_drop_warn_ms: AtomicU64,
 }
 
 impl ScrobbleForwarder {
-    /// A forwarder on a channel of the given capacity, plus the
-    /// receiver the worker drains.
-    pub fn with_capacity(index: Arc<MusicIndexHolder>, capacity: usize) -> (Arc<Self>, mpsc::Receiver<ScrobbleJob>) {
-        let (tx, rx) = mpsc::channel(capacity);
-        (Arc::new(Self { tx, index, dropped: AtomicU64::new(0), last_drop_warn_ms: AtomicU64::new(0) }), rx)
+    /// A forwarder on one channel of the given capacity per provider,
+    /// plus the receivers the workers drain.
+    pub fn with_capacity(index: Arc<MusicIndexHolder>, capacity: usize) -> (Arc<Self>, ScrobbleChannels) {
+        let (listenbrainz_tx, listenbrainz) = mpsc::channel(capacity);
+        let (lastfm_tx, lastfm) = mpsc::channel(capacity);
+        (
+            Arc::new(Self {
+                listenbrainz_tx,
+                lastfm_tx,
+                index,
+                dropped: AtomicU64::new(0),
+                last_drop_warn_ms: AtomicU64::new(0),
+            }),
+            ScrobbleChannels { listenbrainz, lastfm },
+        )
     }
 
     /// Jobs dropped because the channel was full.
@@ -143,7 +176,10 @@ impl ScrobbleHook for ScrobbleForwarder {
     fn on_scrobble(&self, event: &ScrobbleEvent) {
         let index = self.index.load();
         let Some(job) = resolve_job(&index, event) else { return };
-        if self.tx.try_send(job).is_err() {
+        if self.listenbrainz_tx.try_send(job.clone()).is_err() {
+            self.note_drop();
+        }
+        if self.lastfm_tx.try_send(job).is_err() {
             self.note_drop();
         }
     }
@@ -350,7 +386,9 @@ fn classify_lastfm(status: u16, headers: &reqwest::header::HeaderMap, body: &str
         if let Some(error) = value.get("error").and_then(Value::as_i64) {
             return match error {
                 LASTFM_ERROR_INVALID_SESSION => SendOutcome::InvalidSession,
-                LASTFM_ERROR_RATE_LIMIT => SendOutcome::Retryable(retry_after(headers)),
+                LASTFM_ERROR_RATE_LIMIT | LASTFM_ERROR_OFFLINE | LASTFM_ERROR_TEMPORARY => {
+                    SendOutcome::Retryable(retry_after(headers))
+                }
                 _ => SendOutcome::Drop,
             };
         }
@@ -365,6 +403,21 @@ fn classify_lastfm(status: u16, headers: &reqwest::header::HeaderMap, body: &str
     }
 }
 
+/// Cap for one upstream response body. Overflow is a body read
+/// failure, like a truncated body.
+const MAX_RESPONSE_BODY: usize = 1024 * 1024;
+
+async fn read_body_capped(mut response: reqwest::Response) -> Result<String, ()> {
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_err| ())? {
+        body.extend_from_slice(&chunk);
+        if body.len() > MAX_RESPONSE_BODY {
+            return Err(());
+        }
+    }
+    String::from_utf8(body).map_err(|_err| ())
+}
+
 async fn send_listenbrainz(client: &reqwest::Client, api_url: &str, token: &str, job: &ScrobbleJob) -> SendOutcome {
     let response = client
         .post(listenbrainz_url(api_url))
@@ -377,7 +430,10 @@ async fn send_listenbrainz(client: &reqwest::Client, api_url: &str, token: &str,
         Ok(response) => {
             let status = response.status().as_u16();
             let headers = response.headers().clone();
-            let body = response.text().await.unwrap_or_default();
+            // A failed body read is a transport failure, not an empty
+            // success body: it follows the retry policy like a send
+            // error (the caller never retries now playing).
+            let Ok(body) = read_body_capped(response).await else { return SendOutcome::Retryable(None) };
             classify_listenbrainz(status, &headers, &body)
         }
         Err(_) => SendOutcome::Retryable(None),
@@ -408,7 +464,7 @@ pub async fn listenbrainz_token_valid(
     if !response.status().is_success() {
         return Err(ScrobbleHttpError);
     }
-    let body = response.text().await.map_err(|_err| ScrobbleHttpError)?;
+    let body = read_body_capped(response).await.map_err(|_err| ScrobbleHttpError)?;
     let value: Value = serde_json::from_str(&body).map_err(|_err| ScrobbleHttpError)?;
     value.get("valid").and_then(Value::as_bool).ok_or(ScrobbleHttpError)
 }
@@ -430,7 +486,7 @@ pub async fn lastfm_fetch_token(
     if !response.status().is_success() {
         return Err(ScrobbleHttpError);
     }
-    let body = response.text().await.map_err(|_err| ScrobbleHttpError)?;
+    let body = read_body_capped(response).await.map_err(|_err| ScrobbleHttpError)?;
     let value: Value = serde_json::from_str(&body).map_err(|_err| ScrobbleHttpError)?;
     value
         .get("token")
@@ -459,7 +515,7 @@ pub async fn lastfm_fetch_session(
     if !response.status().is_success() {
         return Err(ScrobbleHttpError);
     }
-    let body = response.text().await.map_err(|_err| ScrobbleHttpError)?;
+    let body = read_body_capped(response).await.map_err(|_err| ScrobbleHttpError)?;
     let value: Value = serde_json::from_str(&body).map_err(|_err| ScrobbleHttpError)?;
     let session = value.get("session").ok_or(ScrobbleHttpError)?;
     let session_key =
@@ -483,7 +539,7 @@ async fn send_lastfm(
         Ok(response) => {
             let status = response.status().as_u16();
             let headers = response.headers().clone();
-            let body = response.text().await.unwrap_or_default();
+            let Ok(body) = read_body_capped(response).await else { return SendOutcome::Retryable(None) };
             classify_lastfm(status, &headers, &body)
         }
         Err(_) => SendOutcome::Retryable(None),
@@ -533,17 +589,62 @@ async fn sleep_until(due: Option<tokio::time::Instant>) {
     }
 }
 
-/// Sends one job to every enabled service the user connected. The
-/// answer is the delay after which the caller sends it again, when a
-/// submission still has attempts left. Now playing never retries.
+/// One external provider a job can be forwarded to. Each provider has
+/// its own queue, worker, attempt counter and backoff.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScrobbleProvider {
+    ListenBrainz,
+    LastFm,
+}
+
+/// The retry delay of one provider attempt, when the submission still
+/// has attempts left. Now playing never retries.
+fn retry_delay(job: &ScrobbleJob, attempt: u32, asked: Option<Duration>, base: Duration) -> Option<Duration> {
+    if !job.submission || attempt + 1 >= MAX_ATTEMPTS {
+        return None;
+    }
+    Some(backoff_delay(attempt, asked, base))
+}
+
+/// Clears the stored `Last.fm` session, but only when it is still the
+/// session the failed request used. A reconnect in between installs a
+/// new session under its own update; that one must survive an older
+/// request failing with error 9.
+async fn clear_lastfm_session_if_matches(
+    users: &SubsonicUserState,
+    username: &str,
+    epoch: u64,
+    used_session_key: &str,
+) {
+    let result = users
+        .update_if_epoch(username, epoch, |data| {
+            if data.lastfm.as_ref().is_some_and(|session| session.session_key == used_session_key) {
+                data.lastfm = None;
+            }
+            Ok(())
+        })
+        .await;
+    if let Err(err) = result {
+        log::warn!("Could not clear the Last.fm session of {username}: {err}");
+    }
+}
+
+/// Sends one job to one provider. The answer is the delay after which
+/// this provider sends it again, when a submission still has attempts
+/// left for this provider. A provider that is disabled, not connected
+/// or done with the job answers None and is never called again for it.
 async fn process_attempt(
     job: &ScrobbleJob,
     attempt: u32,
+    provider: ScrobbleProvider,
     app_config: &AppConfig,
     http_clients: &HttpClients,
     users: &SubsonicUserState,
     config: &ScrobbleWorkerConfig,
 ) -> Option<Duration> {
+    if users.epoch(&job.username) != job.epoch {
+        return None;
+    }
     let scrobbling = {
         let loaded = app_config.config.load();
         loaded
@@ -551,71 +652,65 @@ async fn process_attempt(
             .as_ref()
             .map_or_else(crate::model::ScrobblingConfig::default, |subsonic| subsonic.scrobbling.clone())
     };
-    if !scrobbling.listenbrainz.enabled && !scrobbling.lastfm.enabled {
-        return None;
-    }
-    let data = match users.snapshot(&job.username).await {
-        Ok(data) => data,
-        Err(err) => {
-            log::warn!("Scrobble forwarding for {} skipped: {err}", job.username);
-            return None;
-        }
-    };
-    let client = http_clients.default.load_full();
-    let mut retryable = false;
-    let mut retry_after: Option<Duration> = None;
-    if scrobbling.listenbrainz.enabled {
-        if let Some(token) = data.listenbrainz_token.as_deref() {
+    match provider {
+        ScrobbleProvider::ListenBrainz => {
+            if !scrobbling.listenbrainz.enabled {
+                return None;
+            }
+            let stored = match users.read(&job.username, |data| data.listenbrainz_token.clone()).await {
+                Ok(stored) => stored,
+                Err(err) => {
+                    log::warn!("Scrobble forwarding for {} skipped: {err}", job.username);
+                    return None;
+                }
+            };
+            let token = stored.as_deref()?;
+            let client = http_clients.default.load_full();
             match send_listenbrainz(&client, &scrobbling.listenbrainz.api_url, token, job).await {
-                SendOutcome::Retryable(asked) => {
-                    retryable = true;
-                    retry_after = retry_after.max(asked);
+                SendOutcome::Retryable(asked) => retry_delay(job, attempt, asked, config.backoff_base),
+                SendOutcome::Done | SendOutcome::Drop | SendOutcome::InvalidSession => None,
+            }
+        }
+        ScrobbleProvider::LastFm => {
+            if !scrobbling.lastfm.enabled {
+                return None;
+            }
+            let stored = match users.read(&job.username, |data| data.lastfm.clone()).await {
+                Ok(stored) => stored,
+                Err(err) => {
+                    log::warn!("Scrobble forwarding for {} skipped: {err}", job.username);
+                    return None;
                 }
-                SendOutcome::Done | SendOutcome::Drop | SendOutcome::InvalidSession => {}
+            };
+            let (api_key, api_secret, session) =
+                (scrobbling.lastfm.api_key.as_deref()?, scrobbling.lastfm.api_secret.as_deref()?, stored.as_ref()?);
+            let long_enough = !job.submission || job.duration_secs.is_none_or(|secs| secs > LASTFM_MIN_DURATION_SECS);
+            if !long_enough {
+                return None;
+            }
+            let used_session_key = session.session_key.clone();
+            let client = http_clients.default.load_full();
+            let outcome =
+                send_lastfm(&client, &config.lastfm_base_url, api_key, api_secret, &used_session_key, job).await;
+            match outcome {
+                SendOutcome::Retryable(asked) => retry_delay(job, attempt, asked, config.backoff_base),
+                SendOutcome::InvalidSession => {
+                    log::warn!("Last.fm session of {} is invalid; disconnecting it", job.username);
+                    clear_lastfm_session_if_matches(users, &job.username, job.epoch, &used_session_key).await;
+                    None
+                }
+                SendOutcome::Done | SendOutcome::Drop => None,
             }
         }
     }
-    if scrobbling.lastfm.enabled {
-        let credentials =
-            (scrobbling.lastfm.api_key.as_deref(), scrobbling.lastfm.api_secret.as_deref(), data.lastfm.as_ref());
-        if let (Some(api_key), Some(api_secret), Some(session)) = credentials {
-            let long_enough = !job.submission || job.duration_secs.is_some_and(|secs| secs > LASTFM_MIN_DURATION_SECS);
-            if long_enough {
-                let outcome =
-                    send_lastfm(&client, &config.lastfm_base_url, api_key, api_secret, &session.session_key, job).await;
-                match outcome {
-                    SendOutcome::Retryable(asked) => {
-                        retryable = true;
-                        retry_after = retry_after.max(asked);
-                    }
-                    SendOutcome::InvalidSession => {
-                        log::warn!("Last.fm session of {} is invalid; disconnecting it", job.username);
-                        if let Err(err) = users
-                            .update(&job.username, |data| {
-                                data.lastfm = None;
-                                Ok(())
-                            })
-                            .await
-                        {
-                            log::warn!("Could not clear the Last.fm session of {}: {err}", job.username);
-                        }
-                    }
-                    SendOutcome::Done | SendOutcome::Drop => {}
-                }
-            }
-        }
-    }
-    if !job.submission || !retryable || attempt + 1 >= MAX_ATTEMPTS {
-        return None;
-    }
-    Some(backoff_delay(attempt, retry_after, config.backoff_base))
 }
 
-/// Drains the channel until `cancel` fires or the sender side closes.
-/// Retries wait in a delay heap, so a failing service never sleeps
-/// in front of fresh jobs.
-pub async fn run_scrobble_worker(
+/// Drains one provider channel until `cancel` fires or the sender
+/// side closes. Retries wait in a delay heap, so a failing service
+/// never sleeps in front of fresh jobs of this provider.
+async fn run_provider_worker(
     mut rx: mpsc::Receiver<ScrobbleJob>,
+    provider: ScrobbleProvider,
     app_config: Arc<AppConfig>,
     http_clients: Arc<HttpClients>,
     users: Arc<SubsonicUserState>,
@@ -631,7 +726,7 @@ pub async fn run_scrobble_worker(
             received = rx.recv() => {
                 if let Some(job) = received {
                     seq += 1;
-                    let retry = process_attempt(&job, 0, &app_config, &http_clients, &users, &config).await;
+                    let retry = process_attempt(&job, 0, provider, &app_config, &http_clients, &users, &config).await;
                     if let Some(delay) = retry {
                         heap.push(std::cmp::Reverse(DelayedJob {
                             due: tokio::time::Instant::now() + delay,
@@ -641,15 +736,43 @@ pub async fn run_scrobble_worker(
                         }));
                     }
                 } else {
-                    while let Some(std::cmp::Reverse(delayed)) = heap.pop() {
-                        let _ = process_attempt(&delayed.job, delayed.attempt, &app_config, &http_clients, &users, &config).await;
+                    let mut cancelled = false;
+                    while !cancelled {
+                        let Some(std::cmp::Reverse(peeked)) = heap.peek() else { break };
+                        let due = peeked.due;
+                        tokio::select! {
+                            () = cancel.cancelled() => { cancelled = true; }
+                            () = tokio::time::sleep_until(due) => {}
+                        }
+                        if cancelled {
+                            break;
+                        }
+                        let Some(std::cmp::Reverse(delayed)) = heap.pop() else { break };
+                        let retry = process_attempt(
+                            &delayed.job,
+                            delayed.attempt,
+                            provider,
+                            &app_config,
+                            &http_clients,
+                            &users,
+                            &config,
+                        )
+                        .await;
+                        if let Some(delay) = retry {
+                            heap.push(std::cmp::Reverse(DelayedJob {
+                                due: tokio::time::Instant::now() + delay,
+                                seq: delayed.seq,
+                                attempt: delayed.attempt + 1,
+                                job: delayed.job,
+                            }));
+                        }
                     }
                     break;
                 }
             }
             () = sleep_until(next_due) => {
                 if let Some(std::cmp::Reverse(delayed)) = heap.pop() {
-                    let retry = process_attempt(&delayed.job, delayed.attempt, &app_config, &http_clients, &users, &config).await;
+                    let retry = process_attempt(&delayed.job, delayed.attempt, provider, &app_config, &http_clients, &users, &config).await;
                     if let Some(delay) = retry {
                         heap.push(std::cmp::Reverse(DelayedJob {
                             due: tokio::time::Instant::now() + delay,
@@ -664,7 +787,32 @@ pub async fn run_scrobble_worker(
     }
 }
 
-/// Builds the forwarder, starts its worker, and returns the hook to
+/// Runs one worker per provider, each on its own channel, until
+/// `cancel` fires or both sender sides close.
+pub async fn run_scrobble_worker(
+    listenbrainz_rx: mpsc::Receiver<ScrobbleJob>,
+    lastfm_rx: mpsc::Receiver<ScrobbleJob>,
+    app_config: Arc<AppConfig>,
+    http_clients: Arc<HttpClients>,
+    users: Arc<SubsonicUserState>,
+    config: ScrobbleWorkerConfig,
+    cancel: CancellationToken,
+) {
+    let listenbrainz = run_provider_worker(
+        listenbrainz_rx,
+        ScrobbleProvider::ListenBrainz,
+        Arc::clone(&app_config),
+        Arc::clone(&http_clients),
+        Arc::clone(&users),
+        config.clone(),
+        cancel.clone(),
+    );
+    let lastfm =
+        run_provider_worker(lastfm_rx, ScrobbleProvider::LastFm, app_config, http_clients, users, config, cancel);
+    tokio::join!(listenbrainz, lastfm);
+}
+
+/// Builds the forwarder, starts its workers, and returns the hook to
 /// register on the user state store.
 pub fn spawn_scrobble_forwarder(
     index: Arc<MusicIndexHolder>,
@@ -673,8 +821,16 @@ pub fn spawn_scrobble_forwarder(
     users: Arc<SubsonicUserState>,
     cancel: CancellationToken,
 ) -> Arc<ScrobbleForwarder> {
-    let (forwarder, rx) = ScrobbleForwarder::with_capacity(index, SCROBBLE_CHANNEL_CAPACITY);
-    tokio::spawn(run_scrobble_worker(rx, app_config, http_clients, users, ScrobbleWorkerConfig::default(), cancel));
+    let (forwarder, channels) = ScrobbleForwarder::with_capacity(index, SCROBBLE_CHANNEL_CAPACITY);
+    tokio::spawn(run_scrobble_worker(
+        channels.listenbrainz,
+        channels.lastfm,
+        app_config,
+        http_clients,
+        users,
+        ScrobbleWorkerConfig::default(),
+        cancel,
+    ));
     forwarder
 }
 
@@ -708,11 +864,24 @@ pub(crate) mod mock_http {
         status: u16,
         headers: Vec<(String, String)>,
         body: String,
+        truncate_body: bool,
     }
 
     impl MockResponse {
         pub fn new(status: u16, body: impl Into<String>) -> Self {
-            Self { status, headers: Vec::new(), body: body.into() }
+            Self { status, headers: Vec::new(), body: body.into(), truncate_body: false }
+        }
+
+        /// Answers with the full content length but closes the connection
+        /// after half of the body, so reading the body fails.
+        pub fn truncated(mut self) -> Self {
+            self.truncate_body = true;
+            self
+        }
+
+        pub fn with_header(mut self, name: &str, value: &str) -> Self {
+            self.headers.push((name.to_string(), value.to_string()));
+            self
         }
     }
 
@@ -752,8 +921,34 @@ pub(crate) mod mock_http {
                         }
                         head.push_str("\r\n");
                         let _ = socket.write_all(head.as_bytes()).await;
-                        let _ = socket.write_all(response.body.as_bytes()).await;
+                        let body: &[u8] = if response.truncate_body {
+                            let half = response.body.len().div_ceil(2);
+                            &response.body.as_bytes()[..half]
+                        } else {
+                            response.body.as_bytes()
+                        };
+                        let _ = socket.write_all(body).await;
                         let _ = socket.shutdown().await;
+                    });
+                }
+            });
+            Self { base_url: format!("http://127.0.0.1:{port}"), requests, handle: handle.abort_handle() }
+        }
+
+        /// A server that records requests and never answers them.
+        pub async fn start_stalled() -> Self {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind mock server");
+            let port = listener.local_addr().expect("mock addr").port();
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let recorder = Arc::clone(&requests);
+            let handle = tokio::spawn(async move {
+                loop {
+                    let Ok((mut socket, _)) = listener.accept().await else { break };
+                    let recorder = Arc::clone(&recorder);
+                    tokio::spawn(async move {
+                        let Some(request) = read_request(&mut socket).await else { return };
+                        recorder.lock().expect("record lock").push(request);
+                        std::future::pending::<()>().await;
                     });
                 }
             });
@@ -825,7 +1020,7 @@ pub(crate) mod mock_http {
 #[cfg(test)]
 mod tests {
     use super::{
-        lastfm_params, lastfm_sign, listenbrainz_payload,
+        clear_lastfm_session_if_matches, lastfm_params, lastfm_sign, listenbrainz_payload,
         mock_http::{MockResponse, MockServer},
         run_scrobble_worker, ScrobbleForwarder, ScrobbleJob, ScrobbleWorkerConfig,
     };
@@ -844,6 +1039,7 @@ mod tests {
     fn full_job(submission: bool) -> ScrobbleJob {
         ScrobbleJob {
             username: "alice".to_string(),
+            epoch: 0,
             submission,
             played_at_ms: 1_700_000_000_000,
             artist: "Artist A".to_string(),
@@ -1044,10 +1240,11 @@ mod tests {
         track_id: String,
         lastfm_base: String,
     ) -> WorkerFixture {
-        let (forwarder, rx) = ScrobbleForwarder::with_capacity(holder, 1000);
+        let (forwarder, channels) = ScrobbleForwarder::with_capacity(holder, 1000);
         let cancel = CancellationToken::new();
         tokio::spawn(run_scrobble_worker(
-            rx,
+            channels.listenbrainz,
+            channels.lastfm,
             Arc::clone(&state.app_config),
             Arc::clone(&state.http_clients),
             Arc::clone(&state.subsonic_users),
@@ -1075,6 +1272,7 @@ mod tests {
             track_id: fixture.track_id.clone(),
             played_at_ms: 1_700_000_000_000,
             submission,
+            epoch: 0,
         });
     }
 
@@ -1100,17 +1298,18 @@ mod tests {
     #[test]
     fn hook_drops_jobs_when_the_channel_is_full() {
         let (holder, track_id) = fixture_holder(Some(200));
-        let (forwarder, _rx) = ScrobbleForwarder::with_capacity(holder, 2);
+        let (forwarder, _channels) = ScrobbleForwarder::with_capacity(holder, 2);
         let event = ScrobbleEvent {
             username: "alice".to_string(),
             track_id,
             played_at_ms: 1_700_000_000_000,
             submission: true,
+            epoch: 0,
         };
         forwarder.on_scrobble(&event);
         forwarder.on_scrobble(&event);
         forwarder.on_scrobble(&event);
-        assert_eq!(forwarder.dropped(), 1);
+        assert_eq!(forwarder.dropped(), 2, "one dropped job per rejected channel send");
     }
 
     #[tokio::test(start_paused = true)]
@@ -1147,11 +1346,12 @@ mod tests {
         let (holder, track_id) = fixture_holder(Some(200));
         let state = worker_state(dir.path(), Some(mock.url().to_string()), false);
         set_credentials(&state, Some("lb-token"), None).await;
-        let (forwarder, rx) = ScrobbleForwarder::with_capacity(holder, 1000);
+        let (forwarder, channels) = ScrobbleForwarder::with_capacity(holder, 1000);
         let tokens = state.cancel_tokens.load();
         let cancel = tokens.subsonic.clone();
         tokio::spawn(run_scrobble_worker(
-            rx,
+            channels.listenbrainz,
+            channels.lastfm,
             Arc::clone(&state.app_config),
             Arc::clone(&state.http_clients),
             Arc::clone(&state.subsonic_users),
@@ -1165,6 +1365,7 @@ mod tests {
             track_id,
             played_at_ms: 1_700_000_000_000,
             submission: true,
+            epoch: 0,
         });
         assert!(wait_for_requests(&mock, 1).await, "scrobble forwarded after scheduler cancellation");
         assert_eq!(mock.request_count(), 1);
@@ -1246,5 +1447,298 @@ mod tests {
         advance_steps(40).await;
         assert_eq!(mock.request_count(), 0, "short track never reaches Last.fm");
         fixture.cancel.cancel();
+    }
+
+    #[tokio::test]
+    async fn invalid_session_clears_only_the_session_that_failed() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let state = worker_state(dir.path(), None, true);
+        set_credentials(&state, None, Some(("new-key".to_string(), "lfuser".to_string()))).await;
+        // A failed request that used the old key must not clear the
+        // reconnected session.
+        clear_lastfm_session_if_matches(&state.subsonic_users, "alice", state.subsonic_users.epoch("alice"), "old-key")
+            .await;
+        let stored = state.subsonic_users.snapshot("alice").await.expect("snapshot");
+        assert_eq!(stored.lastfm.as_ref().map(|session| session.session_key.as_str()), Some("new-key"));
+        clear_lastfm_session_if_matches(&state.subsonic_users, "alice", state.subsonic_users.epoch("alice"), "new-key")
+            .await;
+        let stored = state.subsonic_users.snapshot("alice").await.expect("snapshot");
+        assert!(stored.lastfm.is_none(), "matching session clears");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn worker_retries_only_the_failing_provider() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let lb = MockServer::start(vec![MockResponse::new(200, "{\"code\":200}")]).await;
+        let lf = MockServer::start(vec![MockResponse::new(503, "{}"), MockResponse::new(200, "{}")]).await;
+        let (holder, track_id) = fixture_holder(Some(200));
+        let state = worker_state(dir.path(), Some(lb.url().to_string()), true);
+        set_credentials(&state, Some("lb-token"), Some(("lf-session".to_string(), "lfuser".to_string()))).await;
+        let fixture = spawn_worker(state, holder, track_id, lf.url().to_string());
+        fire(&fixture, true);
+        assert!(wait_for_requests(&lf, 2).await, "Last.fm retried after 503");
+        advance_steps(40).await;
+        assert_eq!(lb.request_count(), 1, "ListenBrainz succeeded once and is not resent");
+        assert_eq!(lf.request_count(), 2);
+        fixture.cancel.cancel();
+    }
+
+    // Real time on purpose: paused time would jump straight to the
+    // request timeout and unstall the blocked worker by itself.
+    #[tokio::test]
+    async fn stalled_lastfm_does_not_block_listenbrainz() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let lb = MockServer::start(vec![]).await;
+        let lf = MockServer::start_stalled().await;
+        let (holder, track_id) = fixture_holder(Some(200));
+        let state = worker_state(dir.path(), Some(lb.url().to_string()), true);
+        set_credentials(&state, Some("lb-token"), Some(("lf-session".to_string(), "lfuser".to_string()))).await;
+        let fixture = spawn_worker(state, holder, track_id, lf.url().to_string());
+        fire(&fixture, true);
+        fire(&fixture, true);
+        let mut arrived = false;
+        for _ in 0..400 {
+            if lb.request_count() >= 2 {
+                arrived = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(arrived, "both ListenBrainz jobs arrive while Last.fm stalls");
+        assert_eq!(lb.request_count(), 2);
+        fixture.cancel.cancel();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn worker_retries_a_submission_after_a_failed_body_read() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let mock = MockServer::start(vec![
+            MockResponse::new(200, "{\"code\":200,\"status\":\"ok\"}").truncated(),
+            MockResponse::new(200, "{\"code\":200,\"status\":\"ok\"}"),
+        ])
+        .await;
+        let (holder, track_id) = fixture_holder(Some(200));
+        let state = worker_state(dir.path(), Some(mock.url().to_string()), false);
+        set_credentials(&state, Some("lb-token"), None).await;
+        let fixture = spawn_worker(state, holder, track_id, String::new());
+        fire(&fixture, true);
+        assert!(wait_for_requests(&mock, 2).await, "submission retried after the body read failed");
+        assert_eq!(mock.request_count(), 2);
+        fixture.cancel.cancel();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn worker_does_not_retry_now_playing_after_a_failed_body_read() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let mock = MockServer::start(vec![MockResponse::new(200, "{\"code\":200}").truncated()]).await;
+        let (holder, track_id) = fixture_holder(Some(200));
+        let state = worker_state(dir.path(), Some(mock.url().to_string()), false);
+        set_credentials(&state, Some("lb-token"), None).await;
+        let fixture = spawn_worker(state, holder, track_id, String::new());
+        fire(&fixture, false);
+        assert!(wait_for_requests(&mock, 1).await, "now playing sent once");
+        advance_steps(40).await;
+        assert_eq!(mock.request_count(), 1, "now playing never retries");
+        fixture.cancel.cancel();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lastfm_duration_gate_at_thirty_thirtyone_and_unknown() {
+        for (duration, expect_sent) in [(Some(30_u32), false), (Some(31_u32), true), (None, true)] {
+            let dir = tempfile::TempDir::new().expect("temp dir");
+            let mock = MockServer::start(vec![]).await;
+            let (holder, track_id) = fixture_holder(duration);
+            let state = worker_state(dir.path(), None, true);
+            set_credentials(&state, None, Some(("lf-session".to_string(), "lfuser".to_string()))).await;
+            let fixture = spawn_worker(Arc::clone(&state), holder, track_id, mock.url().to_string());
+            fire(&fixture, true);
+            if expect_sent {
+                assert!(wait_for_requests(&mock, 1).await, "duration {duration:?} must reach Last.fm");
+                assert_eq!(mock.request_count(), 1);
+                if duration.is_none() {
+                    let body = mock.requests()[0].body.clone();
+                    assert!(body.contains("method=track.scrobble"), "{body}");
+                    assert!(!body.contains("duration="), "unknown duration sends without the parameter: {body}");
+                }
+            } else {
+                advance_steps(40).await;
+                assert_eq!(mock.request_count(), 0, "duration {duration:?} must not reach Last.fm");
+            }
+            fixture.cancel.cancel();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lastfm_transient_body_errors_retry() {
+        for code in [11_i64, 16_i64] {
+            let dir = tempfile::TempDir::new().expect("temp dir");
+            let mock = MockServer::start(vec![
+                MockResponse::new(200, format!("{{\"error\":{code}}}")),
+                MockResponse::new(200, "{}"),
+            ])
+            .await;
+            let (holder, track_id) = fixture_holder(Some(200));
+            let state = worker_state(dir.path(), None, true);
+            set_credentials(&state, None, Some(("lf-session".to_string(), "lfuser".to_string()))).await;
+            let fixture = spawn_worker(Arc::clone(&state), holder, track_id, mock.url().to_string());
+            fire(&fixture, true);
+            assert!(wait_for_requests(&mock, 2).await, "Last.fm error {code} must retry");
+            assert_eq!(mock.request_count(), 2);
+            fixture.cancel.cancel();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn worker_exhausts_five_attempts() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let mock = MockServer::start(vec![
+            MockResponse::new(503, "{}"),
+            MockResponse::new(503, "{}"),
+            MockResponse::new(503, "{}"),
+            MockResponse::new(503, "{}"),
+            MockResponse::new(503, "{}"),
+        ])
+        .await;
+        let (holder, track_id) = fixture_holder(Some(200));
+        let state = worker_state(dir.path(), Some(mock.url().to_string()), false);
+        set_credentials(&state, Some("lb-token"), None).await;
+        let fixture = spawn_worker(state, holder, track_id, String::new());
+        fire(&fixture, true);
+        assert!(wait_for_requests(&mock, 5).await, "five sends happen");
+        advance_steps(80).await;
+        assert_eq!(mock.request_count(), 5, "no sixth send after the budget ends");
+        fixture.cancel.cancel();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn worker_honors_retry_after() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let mock = MockServer::start(vec![
+            MockResponse::new(429, "{}").with_header("Retry-After", "2"),
+            MockResponse::new(200, "{\"code\":200}"),
+        ])
+        .await;
+        let (holder, track_id) = fixture_holder(Some(200));
+        let state = worker_state(dir.path(), Some(mock.url().to_string()), false);
+        set_credentials(&state, Some("lb-token"), None).await;
+        let fixture = spawn_worker(state, holder, track_id, String::new());
+        fire(&fixture, true);
+        for _ in 0..100 {
+            if mock.request_count() >= 1 {
+                break;
+            }
+            tokio::time::advance(Duration::from_millis(10)).await;
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(mock.request_count(), 1, "first send happened");
+        for _ in 0..10 {
+            tokio::time::advance(Duration::from_millis(100)).await;
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(mock.request_count(), 1, "Retry-After of 2 seconds still waits");
+        assert!(wait_for_requests(&mock, 2).await, "retry lands after Retry-After");
+        assert_eq!(mock.request_count(), 2);
+        fixture.cancel.cancel();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn oversized_response_body_follows_the_retry_path() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let huge = "x".repeat(1_048_577);
+        let mock =
+            MockServer::start(vec![MockResponse::new(200, huge), MockResponse::new(200, "{\"code\":200}")]).await;
+        let (holder, track_id) = fixture_holder(Some(200));
+        let state = worker_state(dir.path(), Some(mock.url().to_string()), false);
+        set_credentials(&state, Some("lb-token"), None).await;
+        let fixture = spawn_worker(state, holder, track_id, String::new());
+        fire(&fixture, true);
+        assert!(wait_for_requests(&mock, 2).await, "oversized body is a read failure and retries");
+        assert_eq!(mock.request_count(), 2);
+        fixture.cancel.cancel();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn drain_on_channel_close_honors_the_due_time() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let mock =
+            MockServer::start(vec![MockResponse::new(503, "{}"), MockResponse::new(200, "{\"code\":200}")]).await;
+        let (holder, track_id) = fixture_holder(Some(200));
+        let state = worker_state(dir.path(), Some(mock.url().to_string()), false);
+        set_credentials(&state, Some("lb-token"), None).await;
+        let (forwarder, channels) = ScrobbleForwarder::with_capacity(holder, 1000);
+        let cancel = CancellationToken::new();
+        tokio::spawn(run_scrobble_worker(
+            channels.listenbrainz,
+            channels.lastfm,
+            Arc::clone(&state.app_config),
+            Arc::clone(&state.http_clients),
+            Arc::clone(&state.subsonic_users),
+            ScrobbleWorkerConfig { lastfm_base_url: String::new(), backoff_base: Duration::from_millis(200) },
+            cancel.clone(),
+        ));
+        forwarder.on_scrobble(&ScrobbleEvent {
+            username: "alice".to_string(),
+            track_id,
+            played_at_ms: 1_700_000_000_000,
+            submission: true,
+            epoch: 0,
+        });
+        for _ in 0..100 {
+            if mock.request_count() >= 1 {
+                break;
+            }
+            tokio::time::advance(Duration::from_millis(10)).await;
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(mock.request_count(), 1, "first send happened");
+        drop(forwarder);
+        for _ in 0..4 {
+            tokio::time::advance(Duration::from_millis(25)).await;
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(mock.request_count(), 1, "drain must wait for the retry due time");
+        assert!(wait_for_requests(&mock, 2).await, "retry sends at its due time during drain");
+        assert_eq!(mock.request_count(), 2);
+        cancel.cancel();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn queued_job_from_a_retired_incarnation_is_not_sent() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let mock = MockServer::start(vec![]).await;
+        let (holder, track_id) = fixture_holder(Some(200));
+        let state = worker_state(dir.path(), Some(mock.url().to_string()), false);
+        set_credentials(&state, Some("old-token"), None).await;
+        let (forwarder, channels) = ScrobbleForwarder::with_capacity(holder, 1000);
+        let hook: Arc<dyn ScrobbleHook> = forwarder.clone();
+        state.subsonic_users.set_scrobble_hook(Some(hook));
+        let event = ScrobbleEvent {
+            username: "alice".to_string(),
+            track_id: track_id.clone(),
+            played_at_ms: 1_700_000_000_000,
+            submission: true,
+            epoch: 0,
+        };
+        state.subsonic_users.fire_scrobble(&event);
+        state.subsonic_users.retire_user("alice").await.expect("retire");
+        state.subsonic_users.clear_tombstone("alice");
+        set_credentials(&state, Some("new-token"), None).await;
+        let cancel = CancellationToken::new();
+        tokio::spawn(run_scrobble_worker(
+            channels.listenbrainz,
+            channels.lastfm,
+            Arc::clone(&state.app_config),
+            Arc::clone(&state.http_clients),
+            Arc::clone(&state.subsonic_users),
+            ScrobbleWorkerConfig { lastfm_base_url: String::new(), backoff_base: Duration::from_millis(200) },
+            cancel.clone(),
+        ));
+        advance_steps(40).await;
+        assert_eq!(mock.request_count(), 0, "predecessor job must not land on the successor account");
+        state.subsonic_users.fire_scrobble(&event);
+        assert!(wait_for_requests(&mock, 1).await, "fresh job sends");
+        let requests = mock.requests();
+        assert_eq!(requests[0].header("authorization"), Some("Token new-token"));
+        cancel.cancel();
     }
 }

@@ -1094,6 +1094,7 @@ mod tests {
         };
         let mut v8_record = StoredApiUserV8::from_v7(v7_record.clone());
         v8_record.player_features = Some(features_dto.clone());
+        v8_record.subsonic_password = Some("not-a-real-music-password".to_string());
 
         let arr_13 = user_to_value_array(&v1_record);
         let arr_14 = user_to_value_array(&v2_record);
@@ -1131,7 +1132,7 @@ mod tests {
                 assert_eq!(user.plan.as_deref(), Some("gold"));
                 assert_eq!(user.filter.as_deref(), Some("Group ~ \"DE.*\""));
                 assert_eq!(user.player_features, Some(features_dto.clone()));
-                assert_eq!(user.subsonic_password, None);
+                assert_eq!(user.subsonic_password.as_deref(), Some("not-a-real-music-password"));
             }
             other => panic!("expected Complete for 23 fields, got {other:?}"),
         }
@@ -1379,6 +1380,7 @@ mod matrix {
 
     fn v8() -> StoredApiUserV8 {
         StoredApiUserV8 {
+            subsonic_password: Some("not-a-real-music-password".to_string()),
             player_features: Some(shared::model::PlayerFeaturesDto {
                 source_switch: Some(true),
                 joinable_streams: Some(true),
@@ -1538,6 +1540,13 @@ mod matrix {
                 if user.filter != expected_filter {
                     failures.push(format!("{label}: filter became {:?}, expected {expected_filter:?}", user.filter));
                 }
+                let expected_music_password = (value_version >= 8).then(|| "not-a-real-music-password".to_string());
+                if user.subsonic_password != expected_music_password {
+                    failures.push(format!(
+                        "{label}: subsonic_password became {:?}, expected {expected_music_password:?}",
+                        user.subsonic_password
+                    ));
+                }
             }
         }
         assert!(failures.is_empty(), "{} of 21 matrix cases failed:\n{}", failures.len(), failures.join("\n"));
@@ -1687,6 +1696,26 @@ mod matrix {
             "adoption happens once; later opens must find a tracked database"
         );
         assert_eq!(repository.load()?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn api_user_recovery_matrix_music_password_survives_migration_and_journal_reopen() -> io::Result<()> {
+        let dir = tempdir()?;
+        let db_path = dir.path().join(storage_const::API_USER_DB_FILE);
+        let guard_path = startup_migration::user_db_merge_guard_path(dir.path());
+        write_value_version(&db_path, 3, 8)?;
+        let _ = startup_migration::migrate_user_db_schema(&db_path, &guard_path)?;
+
+        let (mut repository, _) = super::ApiUserRepository::open(&db_path, dir.path())?;
+        let users = repository.load()?;
+        assert_eq!(users.len(), 1);
+        assert_eq!(users[0].1.subsonic_password.as_deref(), Some("not-a-real-music-password"));
+
+        let (mut reopened, _) = super::ApiUserRepository::open(&db_path, dir.path())?;
+        let users = reopened.load()?;
+        assert_eq!(users.len(), 1);
+        assert_eq!(users[0].1.subsonic_password.as_deref(), Some("not-a-real-music-password"));
         Ok(())
     }
 

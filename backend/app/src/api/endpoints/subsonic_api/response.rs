@@ -139,19 +139,30 @@ impl ResponseFormat {
 }
 
 /// Builds the HTTP 200 envelope response for one handler result.
+/// A missing or invalid JSONP callback only replaces an `Ok`
+/// payload; an error keeps its own code as plain JSON.
 pub fn respond(params: &SubsonicParams, result: SubsonicResult<Value>) -> Response {
     let format = ResponseFormat::from_params(params);
-    let envelope = match result {
+    match format {
+        ResponseFormat::Json => json_response(&result_envelope(result), None),
+        ResponseFormat::Xml => xml_response(&result_envelope(result)),
+        ResponseFormat::Jsonp => match params.get("callback").filter(|callback| valid_callback(callback)) {
+            Some(callback) => json_response(&result_envelope(result), Some(callback)),
+            None => json_response(
+                &match result {
+                    Ok(_) => failure_envelope(&SubsonicError::missing_parameter("callback")),
+                    Err(err) => failure_envelope(&err),
+                },
+                None,
+            ),
+        },
+    }
+}
+
+fn result_envelope(result: SubsonicResult<Value>) -> Map<String, Value> {
+    match result {
         Ok(payload) => success_envelope(payload),
         Err(err) => failure_envelope(&err),
-    };
-    match format {
-        ResponseFormat::Json => json_response(&envelope, None),
-        ResponseFormat::Xml => xml_response(&envelope),
-        ResponseFormat::Jsonp => match params.get("callback").filter(|callback| valid_callback(callback)) {
-            Some(callback) => json_response(&envelope, Some(callback)),
-            None => json_response(&failure_envelope(&SubsonicError::missing_parameter("callback")), None),
-        },
     }
 }
 
@@ -179,21 +190,29 @@ fn base_envelope(status: &str) -> Map<String, Value> {
     envelope
 }
 
+/// Envelope answers carry credentials in the URL, so a shared
+/// cache must never store them.
+const ENVELOPE_CACHE_CONTROL: &str = "private, no-store";
+
 fn json_response(envelope: &Map<String, Value>, callback: Option<&str>) -> Response {
     let mut root = Map::new();
     root.insert("subsonic-response".to_string(), Value::Object(envelope.clone()));
     let json = serde_json::to_string(&Value::Object(root)).unwrap_or_default();
     match callback {
-        Some(callback) => {
-            ([(header::CONTENT_TYPE, "application/javascript")], format!("{callback}({json})")).into_response()
-        }
-        None => ([(header::CONTENT_TYPE, "application/json")], json).into_response(),
+        Some(callback) => (
+            [(header::CONTENT_TYPE, "application/javascript"), (header::CACHE_CONTROL, ENVELOPE_CACHE_CONTROL)],
+            format!("{callback}({json})"),
+        )
+            .into_response(),
+        None => ([(header::CONTENT_TYPE, "application/json"), (header::CACHE_CONTROL, ENVELOPE_CACHE_CONTROL)], json)
+            .into_response(),
     }
 }
 
 fn xml_response(envelope: &Map<String, Value>) -> Response {
     let xml = render_xml(envelope).unwrap_or_default();
-    ([(header::CONTENT_TYPE, "application/xml; charset=utf-8")], xml).into_response()
+    ([(header::CONTENT_TYPE, "application/xml; charset=utf-8"), (header::CACHE_CONTROL, ENVELOPE_CACHE_CONTROL)], xml)
+        .into_response()
 }
 
 /// Renders one envelope as XML with the subsonic-response root element.
@@ -267,16 +286,117 @@ fn is_scalar(value: &Value) -> bool { matches!(value, Value::String(_) | Value::
 
 fn scalar_string(value: &Value) -> String {
     match value {
-        Value::String(text) => text.clone(),
+        Value::String(text) => sanitize_xml_text(text),
         Value::Bool(flag) => flag.to_string(),
         Value::Number(number) => number.to_string(),
         _ => String::new(),
     }
 }
 
-fn valid_callback(callback: &str) -> bool {
-    let mut chars = callback.chars();
+/// Replaces characters XML 1.0 forbids with the replacement character,
+/// so one bad title cannot invalidate the whole envelope. JSON output
+/// never passes through here and keeps the original text.
+fn sanitize_xml_text(text: &str) -> String {
+    if text.chars().all(is_valid_xml_char) {
+        return text.to_string();
+    }
+    text.chars().map(|ch| if is_valid_xml_char(ch) { ch } else { '\u{FFFD}' }).collect()
+}
+
+fn is_valid_xml_char(ch: char) -> bool {
+    matches!(ch, '\t' | '\n' | '\r')
+        || ('\u{20}'..='\u{D7FF}').contains(&ch)
+        || ('\u{E000}'..='\u{FFFD}').contains(&ch)
+        || ('\u{10000}'..='\u{10FFFF}').contains(&ch)
+}
+
+/// Validates the requested response format before a handler runs, so
+/// a request that cannot be answered never follows a state change.
+/// Only the jsonp form can fail validation.
+pub fn validate_response_format(params: &SubsonicParams) -> Result<(), SubsonicError> {
+    if ResponseFormat::from_params(params) == ResponseFormat::Jsonp
+        && !params.get("callback").is_some_and(valid_callback)
+    {
+        return Err(SubsonicError::missing_parameter("callback"));
+    }
+    Ok(())
+}
+
+const JS_RESERVED_WORDS: &[&str] = &[
+    "abstract",
+    "boolean",
+    "break",
+    "byte",
+    "case",
+    "catch",
+    "char",
+    "class",
+    "const",
+    "continue",
+    "debugger",
+    "default",
+    "delete",
+    "do",
+    "double",
+    "else",
+    "enum",
+    "export",
+    "extends",
+    "false",
+    "final",
+    "finally",
+    "float",
+    "for",
+    "function",
+    "goto",
+    "if",
+    "implements",
+    "import",
+    "in",
+    "instanceof",
+    "int",
+    "interface",
+    "let",
+    "long",
+    "native",
+    "new",
+    "null",
+    "package",
+    "private",
+    "protected",
+    "public",
+    "return",
+    "short",
+    "static",
+    "super",
+    "switch",
+    "synchronized",
+    "this",
+    "throw",
+    "transient",
+    "true",
+    "try",
+    "typeof",
+    "var",
+    "void",
+    "volatile",
+    "while",
+    "with",
+    "yield",
+];
+
+fn valid_callback_segment(segment: &str) -> bool {
+    let mut chars = segment.chars();
     let Some(first) = chars.next() else { return false };
     (first.is_ascii_alphabetic() || first == '_' || first == '$')
-        && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '$' || ch == '.')
+        && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '$')
+}
+
+fn valid_callback(callback: &str) -> bool {
+    if callback.is_empty() {
+        return false;
+    }
+    let mut segments = callback.split('.');
+    let Some(first) = segments.next() else { return false };
+    !JS_RESERVED_WORDS.contains(&first) && valid_callback_segment(first) && segments.all(valid_callback_segment)
 }

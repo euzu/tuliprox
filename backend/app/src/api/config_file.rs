@@ -224,7 +224,9 @@ impl ConfigFile {
         if let Some(current) = app_state.app_config.api_proxy.load_full() {
             let mut config = (*current).clone();
             config.set_templates(templates.map(Arc::from));
-            app_state.app_config.set_api_proxy(config)?;
+            // Only the templates change here; a duplicate music password
+            // carried over from startup must not fail the reload.
+            app_state.app_config.set_api_proxy_at_startup(config)?;
         }
         Ok(())
     }
@@ -318,6 +320,22 @@ impl ConfigFile {
         match crate::config_loader::read_api_proxy_config(&app_state.app_config, true).await {
             Ok(Some(api_proxy)) => {
                 app_state.app_config.set_api_proxy(api_proxy)?;
+                let published_usernames: Vec<String> = app_state
+                    .app_config
+                    .api_proxy
+                    .load()
+                    .as_ref()
+                    .map(|loaded| {
+                        loaded
+                            .user
+                            .iter()
+                            .flat_map(|target| target.credentials.iter().map(|user| user.username.clone()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                for username in published_usernames {
+                    app_state.subsonic_users.clear_tombstone(&username);
+                }
                 let paths = app_state.app_config.paths.load();
                 info!("Loaded Api Proxy File: {:?}", paths.api_proxy_file_path);
             }

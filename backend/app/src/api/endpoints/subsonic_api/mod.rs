@@ -40,7 +40,9 @@ use tuliprox_library::library::MusicIndex;
 #[cfg(test)]
 mod tests;
 
-/// Everything a handler needs for one call.
+/// Everything a handler needs for one call. The ignored articles
+/// come from the config snapshot taken in dispatch, so a handler
+/// never mixes two config generations in one answer.
 pub struct SubsonicRequest {
     pub state: Arc<AppState>,
     pub params: SubsonicParams,
@@ -48,6 +50,8 @@ pub struct SubsonicRequest {
     pub index: Arc<MusicIndex>,
     pub headers: HeaderMap,
     pub fingerprint: Fingerprint,
+    pub method: Method,
+    pub ignored_articles: String,
 }
 
 /// What one handler produced: envelope payload fields, or a raw
@@ -70,6 +74,11 @@ struct EndpointDef {
     name: &'static str,
     auth: AuthKind,
     kind: EndpointKind,
+    /// Writing endpoints change user state, so HEAD answers 405 there.
+    write: bool,
+    /// Raw media endpoints answer binary bodies and skip the envelope
+    /// response format validation.
+    raw: bool,
 }
 
 /// Wraps one async handler as a typed endpoint function.
@@ -97,7 +106,15 @@ where
 }
 
 fn endpoint(name: &'static str, auth: AuthKind, handler: HandlerFn) -> EndpointDef {
-    EndpointDef { name, auth, kind: EndpointKind::Handler(handler) }
+    EndpointDef { name, auth, kind: EndpointKind::Handler(handler), write: false, raw: false }
+}
+
+fn writing_endpoint(name: &'static str, auth: AuthKind, handler: HandlerFn) -> EndpointDef {
+    EndpointDef { name, auth, kind: EndpointKind::Handler(handler), write: true, raw: false }
+}
+
+fn raw_endpoint(name: &'static str, auth: AuthKind, handler: HandlerFn) -> EndpointDef {
+    EndpointDef { name, auth, kind: EndpointKind::Handler(handler), write: false, raw: true }
 }
 
 /// Endpoints this server will never implement (removed from the spec).
@@ -162,37 +179,53 @@ fn endpoint_definitions() -> Vec<EndpointDef> {
         endpoint("getTopSongs", AuthKind::Authenticated, async_handler(browsing::get_top_songs)),
         endpoint("getUser", AuthKind::Authenticated, async_handler(browsing::get_user)),
         endpoint("getScanStatus", AuthKind::Authenticated, async_handler(browsing::get_scan_status)),
-        endpoint("startScan", AuthKind::Authenticated, async_handler(browsing::start_scan)),
+        writing_endpoint("startScan", AuthKind::Authenticated, async_handler(browsing::start_scan)),
         endpoint("getNowPlaying", AuthKind::Authenticated, async_handler(user::get_now_playing)),
         endpoint("getPlaylists", AuthKind::Authenticated, async_handler(user::get_playlists)),
         endpoint("getPlaylist", AuthKind::Authenticated, async_handler(user::get_playlist)),
-        endpoint("createPlaylist", AuthKind::Authenticated, async_handler(user::create_playlist)),
-        endpoint("updatePlaylist", AuthKind::Authenticated, async_handler(user::update_playlist)),
-        endpoint("deletePlaylist", AuthKind::Authenticated, async_handler(user::delete_playlist)),
-        endpoint("star", AuthKind::Authenticated, async_handler(user::star)),
-        endpoint("unstar", AuthKind::Authenticated, async_handler(user::unstar)),
+        writing_endpoint("createPlaylist", AuthKind::Authenticated, async_handler(user::create_playlist)),
+        writing_endpoint("updatePlaylist", AuthKind::Authenticated, async_handler(user::update_playlist)),
+        writing_endpoint("deletePlaylist", AuthKind::Authenticated, async_handler(user::delete_playlist)),
+        writing_endpoint("star", AuthKind::Authenticated, async_handler(user::star)),
+        writing_endpoint("unstar", AuthKind::Authenticated, async_handler(user::unstar)),
         endpoint("getStarred", AuthKind::Authenticated, async_handler(user::get_starred)),
         endpoint("getStarred2", AuthKind::Authenticated, async_handler(user::get_starred2)),
-        endpoint("setRating", AuthKind::Authenticated, async_handler(user::set_rating)),
-        endpoint("scrobble", AuthKind::Authenticated, async_handler(user::scrobble)),
+        writing_endpoint("setRating", AuthKind::Authenticated, async_handler(user::set_rating)),
+        writing_endpoint("scrobble", AuthKind::Authenticated, async_handler(user::scrobble)),
         endpoint("getPlayQueue", AuthKind::Authenticated, async_handler(user::get_play_queue)),
-        endpoint("savePlayQueue", AuthKind::Authenticated, async_handler(user::save_play_queue)),
+        writing_endpoint("savePlayQueue", AuthKind::Authenticated, async_handler(user::save_play_queue)),
         endpoint("getPlayQueueByIndex", AuthKind::Authenticated, async_handler(user::get_play_queue_by_index)),
-        endpoint("savePlayQueueByIndex", AuthKind::Authenticated, async_handler(user::save_play_queue_by_index)),
+        writing_endpoint(
+            "savePlayQueueByIndex",
+            AuthKind::Authenticated,
+            async_handler(user::save_play_queue_by_index),
+        ),
         endpoint("getBookmarks", AuthKind::Authenticated, async_handler(user::get_bookmarks)),
-        endpoint("createBookmark", AuthKind::Authenticated, async_handler(user::create_bookmark)),
-        endpoint("deleteBookmark", AuthKind::Authenticated, async_handler(user::delete_bookmark)),
-        endpoint("stream", AuthKind::Authenticated, raw_handler(media::stream)),
-        endpoint("download", AuthKind::Authenticated, raw_handler(media::download)),
-        endpoint("getCoverArt", AuthKind::Authenticated, raw_handler(media::get_cover_art)),
+        writing_endpoint("createBookmark", AuthKind::Authenticated, async_handler(user::create_bookmark)),
+        writing_endpoint("deleteBookmark", AuthKind::Authenticated, async_handler(user::delete_bookmark)),
+        raw_endpoint("stream", AuthKind::Authenticated, raw_handler(media::stream)),
+        raw_endpoint("download", AuthKind::Authenticated, raw_handler(media::download)),
+        raw_endpoint("getCoverArt", AuthKind::Authenticated, raw_handler(media::get_cover_art)),
         endpoint("getLyrics", AuthKind::Authenticated, async_handler(lyrics::get_lyrics)),
         endpoint("getLyricsBySongId", AuthKind::Authenticated, async_handler(lyrics::get_lyrics_by_song_id)),
     ];
     for name in GONE_ENDPOINTS {
-        defs.push(EndpointDef { name, auth: AuthKind::Authenticated, kind: EndpointKind::Gone });
+        defs.push(EndpointDef {
+            name,
+            auth: AuthKind::Authenticated,
+            kind: EndpointKind::Gone,
+            write: false,
+            raw: false,
+        });
     }
     for name in NOT_IMPLEMENTED_ENDPOINTS {
-        defs.push(EndpointDef { name, auth: AuthKind::Authenticated, kind: EndpointKind::NotImplemented });
+        defs.push(EndpointDef {
+            name,
+            auth: AuthKind::Authenticated,
+            kind: EndpointKind::NotImplemented,
+            write: false,
+            raw: false,
+        });
     }
     defs
 }
@@ -220,6 +253,25 @@ pub fn subsonic_api_register() -> Router<Arc<AppState>> {
 }
 
 async fn dispatch(def: Arc<EndpointDef>, state: Arc<AppState>, req: Request<Body>) -> Response {
+    let (parts, body) = req.into_parts();
+    let method = parts.method.clone();
+    let headers = parts.headers.clone();
+    // The snapshot loads after the body read, so a slow form upload
+    // cannot stretch the window between the enabled check and auth.
+    let Ok(params) = read_params(&parts, body).await else {
+        let enabled = {
+            let loaded = state.app_config.config.load();
+            loaded.subsonic.clone().is_some_and(|config| config.enabled)
+        };
+        if !enabled {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        let query_only = SubsonicParams::from_query_and_body(parts.uri.query(), None);
+        return response::respond(
+            &query_only,
+            Err(response::SubsonicError::from_code(response::SubsonicErrorCode::Generic)),
+        );
+    };
     let config = {
         let loaded = state.app_config.config.load();
         loaded.subsonic.clone()
@@ -227,16 +279,13 @@ async fn dispatch(def: Arc<EndpointDef>, state: Arc<AppState>, req: Request<Body
     let Some(config) = config.filter(|config| config.enabled) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let (parts, body) = req.into_parts();
-    let method = parts.method.clone();
-    let headers = parts.headers.clone();
-    let Ok(params) = read_params(&parts, body).await else {
-        let query_only = SubsonicParams::from_query_and_body(parts.uri.query(), None);
-        return response::respond(
-            &query_only,
-            Err(response::SubsonicError::from_code(response::SubsonicErrorCode::Generic)),
-        );
-    };
+    if method == Method::HEAD && def.write {
+        return Response::builder()
+            .status(StatusCode::METHOD_NOT_ALLOWED)
+            .header(header::ALLOW, "GET, POST")
+            .body(Body::empty())
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+    }
     let addr = parts
         .extensions
         .get::<ConnectInfo<SocketAddr>>()
@@ -250,9 +299,23 @@ async fn dispatch(def: Arc<EndpointDef>, state: Arc<AppState>, req: Request<Body
             Err(err) => return response::respond(&params, Err(err)),
         },
     };
+    if !def.raw {
+        if let Err(err) = response::validate_response_format(&params) {
+            return response::respond(&params, Err(err));
+        }
+    }
     match &def.kind {
         EndpointKind::Handler(handler) => {
-            let request = SubsonicRequest { state, params: params.clone(), user, index, headers, fingerprint };
+            let request = SubsonicRequest {
+                state,
+                params: params.clone(),
+                user,
+                index,
+                headers,
+                fingerprint,
+                method: method.clone(),
+                ignored_articles: config.ignored_articles.clone(),
+            };
             let result = handler(request).await;
             let response = match result {
                 Ok(HandlerOutcome::Envelope(payload)) => response::respond(&params, Ok(payload)),
@@ -270,11 +333,12 @@ async fn dispatch(def: Arc<EndpointDef>, state: Arc<AppState>, req: Request<Body
 }
 
 async fn read_params(parts: &axum::http::request::Parts, body: Body) -> Result<SubsonicParams, ()> {
-    let is_form = parts
-        .headers
-        .get(header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| value.contains("application/x-www-form-urlencoded"));
+    let is_form = parts.headers.get(header::CONTENT_TYPE).and_then(|value| value.to_str().ok()).is_some_and(|value| {
+        value
+            .split(';')
+            .next()
+            .is_some_and(|media| media.trim().eq_ignore_ascii_case("application/x-www-form-urlencoded"))
+    });
     let body_text = if is_form {
         let bytes = axum::body::to_bytes(body, MAX_FORM_BODY).await.map_err(|_| ())?;
         Some(String::from_utf8_lossy(&bytes).into_owned())

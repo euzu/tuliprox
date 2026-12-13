@@ -3,8 +3,9 @@ use shared::{
     defaults::is_default_supported_library_extensions,
     error::TuliproxError,
     model::{
-        ConfigDto, HdHomeRunConfigDto, JobsConfigDto, LibraryConfigDto, LibraryMetadataConfigDto,
-        LibraryPlaylistConfigDto, McpConfigDto, SubsonicConfigDto, ThumbnailConfigDto, WebUiConfigDto,
+        default_listenbrainz_api_url, ConfigDto, HdHomeRunConfigDto, JobsConfigDto, LibraryConfigDto,
+        LibraryMetadataConfigDto, LibraryPlaylistConfigDto, McpConfigDto, SubsonicConfigDto, ThumbnailConfigDto,
+        WebUiConfigDto,
     },
 };
 
@@ -41,7 +42,19 @@ pub(crate) fn update_mcp_field(config: &mut ConfigDto, mcp_cfg: McpConfigDto) {
 }
 
 /// Stores the music API settings; a form left on every default is stored as absent.
-pub(crate) fn update_subsonic_field(config: &mut ConfigDto, subsonic_cfg: SubsonicConfigDto) {
+/// A blank `ListenBrainz` API URL falls back to the default, and the
+/// `Last.fm` key and secret are stored trimmed (blank counts as unset).
+pub(crate) fn update_subsonic_field(config: &mut ConfigDto, mut subsonic_cfg: SubsonicConfigDto) {
+    let listenbrainz = &mut subsonic_cfg.scrobbling.listenbrainz;
+    let api_url = listenbrainz.api_url.trim().to_string();
+    listenbrainz.api_url = if api_url.is_empty() { default_listenbrainz_api_url().to_string() } else { api_url };
+    let lastfm = &mut subsonic_cfg.scrobbling.lastfm;
+    for secret in [&mut lastfm.api_key, &mut lastfm.api_secret] {
+        if let Some(value) = secret.as_deref() {
+            let trimmed = value.trim().to_string();
+            *secret = if trimmed.is_empty() { None } else { Some(trimmed) };
+        }
+    }
     config.subsonic = if subsonic_cfg.is_empty() { None } else { Some(subsonic_cfg) };
 }
 
@@ -950,5 +963,47 @@ mod tests {
         assert!(result.is_err(), "invalid recording config must be rejected");
         let Err(error) = result else { return };
         assert!(error.to_string().contains("default_pre_roll_secs (2) must not exceed max_pre_roll_secs (1)"));
+    }
+
+    #[test]
+    fn update_subsonic_field_trims_scrobbling_values_and_restores_a_blank_api_url() {
+        use shared::model::{
+            default_listenbrainz_api_url, LastFmConfigDto, ListenBrainzConfigDto, ScrobblingConfigDto,
+        };
+        let mut config = ConfigDto::default();
+        let subsonic = SubsonicConfigDto {
+            enabled: true,
+            scrobbling: ScrobblingConfigDto {
+                listenbrainz: ListenBrainzConfigDto { enabled: true, api_url: "   ".to_string() },
+                lastfm: LastFmConfigDto {
+                    enabled: true,
+                    api_key: Some("  key-123  ".to_string()),
+                    api_secret: Some("  secret-123  ".to_string()),
+                },
+            },
+            ..SubsonicConfigDto::default()
+        };
+        super::update_subsonic_field(&mut config, subsonic);
+        let stored = config.subsonic.expect("an enabled subsonic block should be stored");
+        assert_eq!(stored.scrobbling.listenbrainz.api_url, default_listenbrainz_api_url());
+        assert_eq!(stored.scrobbling.lastfm.api_key.as_deref(), Some("key-123"));
+        assert_eq!(stored.scrobbling.lastfm.api_secret.as_deref(), Some("secret-123"));
+
+        let mut config = ConfigDto::default();
+        let subsonic = SubsonicConfigDto {
+            enabled: true,
+            scrobbling: ScrobblingConfigDto {
+                listenbrainz: ListenBrainzConfigDto {
+                    enabled: true,
+                    api_url: "  https://example.test/lb  ".to_string(),
+                },
+                lastfm: LastFmConfigDto { enabled: false, api_key: Some("   ".to_string()), api_secret: None },
+            },
+            ..SubsonicConfigDto::default()
+        };
+        super::update_subsonic_field(&mut config, subsonic);
+        let stored = config.subsonic.expect("an enabled subsonic block should be stored");
+        assert_eq!(stored.scrobbling.listenbrainz.api_url, "https://example.test/lb");
+        assert_eq!(stored.scrobbling.lastfm.api_key, None);
     }
 }

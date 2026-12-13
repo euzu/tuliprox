@@ -466,9 +466,15 @@ impl ApiProxyConfigDto {
         }
     }
 
-    fn prepare_target_user(&mut self, errors: &mut Vec<String>, templates: Option<&[crate::model::PatternTemplate]>) {
+    fn prepare_target_user(
+        &mut self,
+        errors: &mut Vec<String>,
+        templates: Option<&[crate::model::PatternTemplate]>,
+        allow_duplicate_subsonic_passwords: bool,
+    ) {
         let mut usernames = HashSet::new();
         let mut tokens = HashSet::new();
+        let mut subsonic_passwords = HashSet::new();
         for target_user in &mut self.user {
             for user in &mut target_user.credentials {
                 if let Err(err) = user.prepare_with_templates(templates) {
@@ -493,6 +499,15 @@ impl ApiProxyConfigDto {
                     }
                 }
 
+                if !allow_duplicate_subsonic_passwords {
+                    if let Some(password) = user.subsonic_password.as_deref().filter(|value| !value.is_empty()) {
+                        if !subsonic_passwords.insert(password.to_string()) {
+                            // The secret itself never reaches the error text.
+                            errors.push(format!("Non unique subsonic_password found for user {}", user.username));
+                        }
+                    }
+                }
+
                 if let Some(server_info_name) = &user.server {
                     if !&self.server.iter().any(|server_info| server_info.name.eq(server_info_name)) {
                         errors.push(format!(
@@ -511,13 +526,30 @@ impl ApiProxyConfigDto {
         &mut self,
         templates: Option<&[crate::model::PatternTemplate]>,
     ) -> Result<(), TuliproxError> {
+        self.prepare_with_templates_inner(templates, false)
+    }
+
+    /// Startup load only: an existing duplicate music password must not
+    /// keep the server down. Saves use the strict prepare above.
+    pub fn prepare_with_templates_allowing_duplicate_subsonic_passwords(
+        &mut self,
+        templates: Option<&[crate::model::PatternTemplate]>,
+    ) -> Result<(), TuliproxError> {
+        self.prepare_with_templates_inner(templates, true)
+    }
+
+    fn prepare_with_templates_inner(
+        &mut self,
+        templates: Option<&[crate::model::PatternTemplate]>,
+        allow_duplicate_subsonic_passwords: bool,
+    ) -> Result<(), TuliproxError> {
         let mut errors = Vec::new();
         if self.server.is_empty() {
             errors.push("No server info defined".to_string());
         } else {
             self.prepare_server_config(&mut errors);
         }
-        self.prepare_target_user(&mut errors, templates);
+        self.prepare_target_user(&mut errors, templates, allow_duplicate_subsonic_passwords);
         // A success or redirect code here would make auth failures look like valid responses
         if !(400..=599).contains(&self.auth_error_status) {
             errors.push(format!(
@@ -818,5 +850,79 @@ mod tests {
         let mut plans_cfg = crate::model::PlansConfigDto { plans: vec![plan] };
         let err = plans_cfg.prepare().unwrap_err();
         assert!(err.to_string().contains("recording_quota"));
+    }
+
+    #[test]
+    fn prepare_rejects_duplicate_subsonic_password() {
+        let mut dto = ApiProxyConfigDto {
+            server: vec![crate::model::ApiProxyServerInfoDto {
+                name: "main".to_string(),
+                protocol: "http".to_string(),
+                host: "localhost".to_string(),
+                port: None,
+                timezone: "UTC".to_string(),
+                message: "hello".to_string(),
+                path: None,
+            }],
+            user: vec![crate::model::TargetUserDto {
+                target: "main".to_string(),
+                credentials: vec![
+                    crate::model::ProxyUserCredentialsDto {
+                        username: "alice".to_string(),
+                        password: "alicepass".to_string(),
+                        subsonic_password: Some("musicpass1".to_string()),
+                        ..Default::default()
+                    },
+                    crate::model::ProxyUserCredentialsDto {
+                        username: "bob".to_string(),
+                        password: "bobpass".to_string(),
+                        subsonic_password: Some("  musicpass1  ".to_string()),
+                        ..Default::default()
+                    },
+                ],
+            }],
+            ..Default::default()
+        };
+        let err = dto.prepare().expect_err("duplicate music password must be rejected");
+        let message = err.to_string();
+        assert!(message.contains("subsonic_password"), "{message}");
+        assert!(message.contains("bob"), "{message}");
+        assert!(!message.contains("musicpass1"), "the secret must not reach the error: {message}");
+    }
+
+    #[test]
+    fn prepare_accepts_blank_subsonic_passwords() {
+        let mut dto = ApiProxyConfigDto {
+            server: vec![crate::model::ApiProxyServerInfoDto {
+                name: "main".to_string(),
+                protocol: "http".to_string(),
+                host: "localhost".to_string(),
+                port: None,
+                timezone: "UTC".to_string(),
+                message: "hello".to_string(),
+                path: None,
+            }],
+            user: vec![crate::model::TargetUserDto {
+                target: "main".to_string(),
+                credentials: vec![
+                    crate::model::ProxyUserCredentialsDto {
+                        username: "alice".to_string(),
+                        password: "alicepass".to_string(),
+                        subsonic_password: Some("   ".to_string()),
+                        ..Default::default()
+                    },
+                    crate::model::ProxyUserCredentialsDto {
+                        username: "bob".to_string(),
+                        password: "bobpass".to_string(),
+                        subsonic_password: Some(String::new()),
+                        ..Default::default()
+                    },
+                ],
+            }],
+            ..Default::default()
+        };
+        assert!(dto.prepare().is_ok(), "blank music passwords count as unset");
+        assert_eq!(dto.user[0].credentials[0].subsonic_password, None);
+        assert_eq!(dto.user[0].credentials[1].subsonic_password, None);
     }
 }

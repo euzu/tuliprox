@@ -140,7 +140,6 @@ fn musicbrainz_album_id_spans_two_folders_as_one_album() {
     for entry in [&mut one, &mut two] {
         if let MediaMetadata::Music(metadata) = &mut entry.metadata {
             metadata.mb_album_id = Some("mb-album-1".to_string());
-            metadata.album = "Hits".to_string();
         }
     }
     let index = build(&[one.clone(), two], &[scan_dir("/one"), scan_dir("/two")]);
@@ -159,7 +158,6 @@ fn album_spanning_two_folders_matches_both_folder_filters() {
     for entry in [&mut one, &mut two] {
         if let MediaMetadata::Music(metadata) = &mut entry.metadata {
             metadata.mb_album_id = Some("mb-album-1".to_string());
-            metadata.album = "Hits".to_string();
         }
     }
     let index = build(&[one.clone(), two], &[scan_dir("/one"), scan_dir("/two")]);
@@ -397,6 +395,22 @@ fn holder_scan_counter_tracks_overlapping_scans_and_saturates() {
 }
 
 #[test]
+fn scan_guard_counts_finished_on_drop() {
+    let holder = MusicIndexHolder::new();
+    assert!(!holder.is_scanning());
+    {
+        let _guard = holder.scan_started_guard();
+        assert!(holder.is_scanning());
+        {
+            let _second = holder.scan_started_guard();
+            assert!(holder.is_scanning());
+        }
+        assert!(holder.is_scanning(), "outer scan still counted");
+    }
+    assert!(!holder.is_scanning(), "dropped guards count finished");
+}
+
+#[test]
 fn holder_listener_reset_clears_only_listener_scans() {
     let holder = MusicIndexHolder::new();
     assert!(!holder.is_scanning());
@@ -621,4 +635,350 @@ fn disc_subtitles_keep_their_disc_numbers() {
     let got: Vec<(u32, String)> =
         album.disc_subtitles.iter().map(|entry| (entry.disc, entry.title.to_string())).collect();
     assert_eq!(got, vec![(1, "First Part".to_string()), (3, "Final Part".to_string())]);
+}
+
+#[test]
+fn tracks_outside_enabled_roots_are_excluded() {
+    let entries = vec![
+        track("/lib/a/01.mp3", "Inside", "Artist", "Album"),
+        track("/outside/a/01.mp3", "Outside", "Artist", "Album"),
+        track("/lib-other/a/01.mp3", "PrefixOnly", "Artist", "Album"),
+    ];
+    let index = build(&entries, &[scan_dir("/lib")]);
+    assert_eq!(index.tracks().len(), 1);
+    assert_eq!(index.tracks()[0].title.as_ref(), "Inside");
+    assert_eq!(index.tracks()[0].music_folder_id, Some(1));
+    let no_roots = build(&entries, &[]);
+    assert_eq!(no_roots.tracks().len(), 0);
+    assert_eq!(no_roots.albums().len(), 0);
+    assert_eq!(no_roots.artists().len(), 0);
+    assert_eq!(no_roots.folders().len(), 0);
+}
+
+#[test]
+fn embedded_cover_prefers_thumbnail_and_folder_cover_keeps_path() {
+    let mut embedded = entry(
+        "/lib/a/01.mp3",
+        MusicMetadata {
+            title: "Embedded".to_string(),
+            artist: "Artist".to_string(),
+            album: "Album".to_string(),
+            album_artist: Some("Artist".to_string()),
+            cover_path: Some("/metadata/thumbnails/hash123.jpg".to_string()),
+            ..MusicMetadata::default()
+        },
+    );
+    embedded.thumbnail_hash = Some("hash123".to_string());
+    let folder = entry(
+        "/lib/a/02.mp3",
+        MusicMetadata {
+            title: "Folder".to_string(),
+            artist: "Artist".to_string(),
+            album: "Album".to_string(),
+            album_artist: Some("Artist".to_string()),
+            cover_path: Some("/lib/a/cover.jpg".to_string()),
+            ..MusicMetadata::default()
+        },
+    );
+    let index = build(&[embedded, folder], &[scan_dir("/lib")]);
+    assert_eq!(index.tracks().len(), 2);
+    assert_eq!(
+        index.tracks()[0].cover,
+        Some(super::MusicCover::Thumbnail(Arc::from("hash123"))),
+        "embedded art with a thumbnail hash"
+    );
+    assert_eq!(
+        index.tracks()[1].cover,
+        Some(super::MusicCover::Path(Arc::from("/lib/a/cover.jpg"))),
+        "folder image without a hash"
+    );
+}
+
+#[test]
+fn native_pathbuf_paths_build_tree_and_title_fallback() {
+    let root = std::env::temp_dir().join("tuliprox-music-index-test");
+    let album_dir = root.join("Artist").join("Album");
+    let track_path = album_dir.join("My Song.mp3").to_string_lossy().into_owned();
+    let mut item = track(&track_path, "", "Artist", "Album");
+    if let MediaMetadata::Music(metadata) = &mut item.metadata {
+        metadata.title = String::new();
+    }
+    let index = build(&[item], &[scan_dir(&root.to_string_lossy())]);
+    assert_eq!(index.tracks().len(), 1);
+    assert_eq!(index.tracks()[0].title.as_ref(), "My Song");
+    let root_dir = index.root_dir(1).expect("root dir");
+    assert_eq!(root_dir.path.as_ref(), root.to_string_lossy().as_ref());
+    assert_eq!(root_dir.track_ids.len(), 0);
+    assert_eq!(root_dir.child_dir_ids.len(), 1);
+    let artist_dir = &index.dirs()[root_dir.child_dir_ids[0]];
+    assert_eq!(artist_dir.path.as_ref(), root.join("Artist").to_string_lossy().as_ref());
+    let album_entry = &index.dirs()[artist_dir.child_dir_ids[0]];
+    assert_eq!(album_entry.path.as_ref(), album_dir.to_string_lossy().as_ref());
+    assert_eq!(album_entry.track_ids.len(), 1);
+}
+
+#[test]
+fn inferred_album_artist_reuses_track_artist_id() {
+    let mut item = track("/lib/a/01.mp3", "One", "Artist", "Album");
+    if let MediaMetadata::Music(metadata) = &mut item.metadata {
+        metadata.mb_artist_id = Some("mb-artist".to_string());
+        metadata.mb_album_artist_id = None;
+    }
+    let index = build(&[item], &[scan_dir("/lib")]);
+    assert_eq!(index.artists().len(), 1);
+    let artist = &index.artists()[0];
+    assert_eq!(artist.name.as_ref(), "Artist");
+    assert_eq!(artist.mb_artist_id.as_deref(), Some("mb-artist"));
+    assert!(artist.is_album_artist);
+    assert_eq!(index.tracks()[0].album_artist_ids, index.tracks()[0].artist_ids);
+    assert_eq!(index.albums()[0].album_artist_id, index.tracks()[0].artist_ids[0]);
+}
+
+#[test]
+fn explicit_distinct_album_artist_stays_separate() {
+    let mut item = track("/lib/a/01.mp3", "One", "Artist", "Album");
+    if let MediaMetadata::Music(metadata) = &mut item.metadata {
+        metadata.mb_artist_id = Some("mb-artist".to_string());
+        metadata.album_artist = Some("Other".to_string());
+        metadata.album_artists = vec!["Other".to_string()];
+        metadata.mb_album_artist_id = Some("mb-other".to_string());
+    }
+    let index = build(&[item], &[scan_dir("/lib")]);
+    assert_eq!(index.artists().len(), 2);
+    assert_eq!(artist_named(&index, "Other").mb_artist_id.as_deref(), Some("mb-other"));
+    assert_eq!(artist_named(&index, "Artist").mb_artist_id.as_deref(), Some("mb-artist"));
+    assert_ne!(index.tracks()[0].artist_ids[0], index.tracks()[0].album_artist_ids[0]);
+}
+
+#[test]
+fn album_links_every_credited_album_artist() {
+    let mut item = track("/lib/a/01.mp3", "One", "Artist", "Album");
+    if let MediaMetadata::Music(metadata) = &mut item.metadata {
+        metadata.album_artists = vec!["Artist A".to_string(), "Artist B".to_string()];
+        metadata.album_artist = Some("Artist A".to_string());
+        metadata.artists = vec!["Artist".to_string()];
+    }
+    let index = build(&[item], &[scan_dir("/lib")]);
+    assert_eq!(index.albums().len(), 1);
+    let album = &index.albums()[0];
+    assert_eq!(index.artists()[album.album_artist_id].name.as_ref(), "Artist A");
+    let linked: Vec<&str> = album.album_artist_ids.iter().map(|id| index.artists()[*id].name.as_ref()).collect();
+    assert_eq!(linked, vec!["Artist A", "Artist B"]);
+    assert_eq!(artist_named(&index, "Artist A").album_count, 1);
+    assert_eq!(artist_named(&index, "Artist B").album_count, 1);
+    assert_eq!(artist_named(&index, "Artist A").album_ids, vec![0]);
+    assert_eq!(artist_named(&index, "Artist B").album_ids, vec![0]);
+}
+
+#[test]
+fn holder_older_publish_succeeds_when_newer_never_published() {
+    let entries = vec![track("/lib/a/01.mp3", "One", "Artist", "Album")];
+    let dirs = vec![scan_dir("/lib")];
+    let holder = MusicIndexHolder::new();
+    let older = holder.begin_rebuild();
+    let newer = holder.begin_rebuild();
+    assert!(holder.publish(older, build(&entries, &dirs)));
+    assert_eq!(holder.track_count(), 1);
+    assert!(holder.publish(newer, MusicIndex::empty()));
+    assert_eq!(holder.track_count(), 0);
+    assert!(!holder.publish(older, build(&entries, &dirs)));
+    assert_eq!(holder.track_count(), 0);
+}
+
+#[test]
+fn holder_built_at_ms_increases_strictly() {
+    let entries = vec![track("/lib/a/01.mp3", "One", "Artist", "Album")];
+    let dirs = vec![scan_dir("/lib")];
+    let holder = MusicIndexHolder::new();
+    let first_gen = holder.begin_rebuild();
+    assert!(holder.publish(first_gen, build(&entries, &dirs)));
+    let first = holder.built_at_ms();
+    assert!(first > 0);
+    let second_gen = holder.begin_rebuild();
+    assert!(holder.publish(second_gen, build(&entries, &dirs)));
+    let second = holder.built_at_ms();
+    assert!(second > first, "built_at_ms must increase strictly: first {first} second {second}");
+    assert_eq!(holder.load().built_at_ms(), second);
+    assert_eq!(holder.load().built_at_ms(), holder.built_at_ms());
+}
+
+#[test]
+fn holder_scan_status_pairs_scanning_with_the_snapshot_count() {
+    let entries =
+        vec![track("/lib/a/01.mp3", "One", "Artist", "Album"), track("/lib/a/02.mp3", "Two", "Artist", "Album")];
+    let dirs = vec![scan_dir("/lib")];
+    let holder = MusicIndexHolder::new();
+    assert_eq!(holder.scan_status(), (false, 0));
+    let generation = holder.begin_rebuild();
+    assert!(holder.publish(generation, build(&entries, &dirs)));
+    assert_eq!(holder.scan_status(), (false, 2));
+    holder.scan_started();
+    assert_eq!(holder.scan_status(), (true, 2));
+    holder.scan_finished();
+    assert_eq!(holder.scan_status(), (false, 2));
+}
+
+#[test]
+fn empty_first_root_keeps_second_root_folder_id_stable() {
+    let entries = vec![track("/two/a/01.mp3", "One", "Artist", "Album")];
+    let index = build(&entries, &[scan_dir("/one"), scan_dir("/two")]);
+    assert_eq!(index.folders().len(), 1, "empty roots stay out of the folder list");
+    assert_eq!(index.folders()[0].id, 2, "folder id is the scan root position");
+    assert_eq!(index.tracks()[0].music_folder_id, Some(2));
+    assert!(index.root_dir(2).is_some());
+    assert!(index.root_dir(1).is_none());
+}
+
+#[test]
+fn overlapping_roots_assign_longest_match() {
+    let entries =
+        vec![track("/lib/sub/a/01.mp3", "Deep", "Artist", "Album"), track("/lib/top.mp3", "Top", "Artist", "Album")];
+    let index = build(&entries, &[scan_dir("/lib"), scan_dir("/lib/sub")]);
+    let deep = index.tracks().iter().find(|track| track.title.as_ref() == "Deep").expect("deep track");
+    let top = index.tracks().iter().find(|track| track.title.as_ref() == "Top").expect("top track");
+    assert_eq!(deep.music_folder_id, Some(2));
+    assert_eq!(top.music_folder_id, Some(1));
+}
+
+#[test]
+fn duplicate_file_path_entries_build_one_track() {
+    let mut first = track("/lib/a/01.mp3", "One", "Artist", "Album");
+    let mut second = track("/lib/a/01.mp3", "One Again", "Artist", "Album");
+    first.uuid = "uuid-a".to_string();
+    second.uuid = "uuid-b".to_string();
+    let index = build(&[first, second], &[scan_dir("/lib")]);
+    assert_eq!(index.tracks().len(), 1);
+}
+
+#[test]
+fn folder_filtered_search_includes_track_only_artists() {
+    let mut item = track("/one/comp/01.mp3", "Song", "Album Artist", "Hits");
+    if let MediaMetadata::Music(metadata) = &mut item.metadata {
+        metadata.artist = "Featuring Artist".to_string();
+        metadata.artists = vec!["Featuring Artist".to_string()];
+        metadata.album_artist = Some("Album Artist".to_string());
+        metadata.album_artists = vec!["Album Artist".to_string()];
+    }
+    let entries = vec![item, track("/two/a/01.mp3", "Other", "Other Artist", "Other Album")];
+    let index = build(&entries, &[scan_dir("/one"), scan_dir("/two")]);
+    let found = index.search3(&SearchQuery {
+        query: "featuring",
+        artist_offset: 0,
+        artist_count: 20,
+        album_offset: 0,
+        album_count: 20,
+        song_offset: 0,
+        song_count: 20,
+        music_folder_id: Some(1),
+    });
+    assert_eq!(found.artists.total, 1);
+    assert_eq!(index.artists()[found.artists.items[0]].name.as_ref(), "Featuring Artist");
+    assert_eq!(found.songs.total, 1);
+}
+
+#[test]
+fn album_search_matches_secondary_album_artist() {
+    let mut item = track("/lib/a/01.mp3", "One", "Artist", "Album");
+    if let MediaMetadata::Music(metadata) = &mut item.metadata {
+        metadata.album_artists = vec!["Artist A".to_string(), "Zebra Band".to_string()];
+        metadata.album_artist = Some("Artist A".to_string());
+    }
+    let index = build(&[item], &[scan_dir("/lib")]);
+    let found = index.search3(&SearchQuery {
+        query: "zebra",
+        artist_offset: 0,
+        artist_count: 20,
+        album_offset: 0,
+        album_count: 20,
+        song_offset: 0,
+        song_count: 20,
+        music_folder_id: None,
+    });
+    assert_eq!(found.albums.total, 1);
+    assert_eq!(index.albums()[found.albums.items[0]].name.as_ref(), "Album");
+}
+
+#[test]
+fn blank_genres_fall_back_to_single_genre() {
+    let mut item = track("/lib/a/01.mp3", "One", "Artist", "Album");
+    if let MediaMetadata::Music(metadata) = &mut item.metadata {
+        metadata.genres = vec![" ".to_string()];
+        metadata.genre = Some("Rock".to_string());
+    }
+    let index = build(&[item], &[scan_dir("/lib")]);
+    let rock = index.genre_by_name("rock").expect("rock genre from fallback");
+    assert_eq!(rock.song_count, 1);
+    assert_eq!(rock.album_count, 1);
+}
+
+#[test]
+fn disc_less_track_orders_with_disc_one_and_shares_subtitle_default() {
+    let mut disc_less_two = track("/lib/a/first-file.mp3", "Alpha", "Artist", "Album");
+    let mut disc_one = track("/lib/a/second-file.mp3", "Beta", "Artist", "Album");
+    let mut disc_less_one = track("/lib/a/third-file.mp3", "Gamma", "Artist", "Album");
+    if let MediaMetadata::Music(metadata) = &mut disc_less_two.metadata {
+        metadata.track = Some(2);
+        metadata.disc_subtitle = Some("Part".to_string());
+    }
+    if let MediaMetadata::Music(metadata) = &mut disc_one.metadata {
+        metadata.disc = Some(1);
+        metadata.track = Some(1);
+    }
+    if let MediaMetadata::Music(metadata) = &mut disc_less_one.metadata {
+        metadata.track = Some(1);
+    }
+    let index = build(&[disc_less_two, disc_one, disc_less_one], &[scan_dir("/lib")]);
+    let titles: Vec<&str> =
+        index.tracks_of_album(&index.albums()[0].id).iter().map(|id| index.tracks()[*id].title.as_ref()).collect();
+    assert_eq!(titles, vec!["Beta", "Gamma", "Alpha"]);
+    assert_eq!(index.albums()[0].disc_subtitles[0].disc, 1);
+}
+
+#[test]
+fn holder_counters_survive_concurrent_start_and_finish() {
+    let holder = Arc::new(MusicIndexHolder::new());
+    let mut handles = Vec::new();
+    for _ in 0..8 {
+        let holder = Arc::clone(&holder);
+        handles.push(std::thread::spawn(move || {
+            for _ in 0..500 {
+                holder.scan_started();
+                holder.scan_finished();
+                holder.listener_scan_started();
+                holder.listener_scan_finished();
+            }
+        }));
+    }
+    for handle in handles {
+        handle.join().expect("counter thread");
+    }
+    assert!(!holder.is_scanning(), "every started scan must count finished exactly once");
+}
+
+#[test]
+fn rebuild_flight_coalesces_triggers_into_one_follow_up() {
+    let holder = MusicIndexHolder::new();
+    let first = holder.try_begin_rebuild().expect("first flight claims the slot");
+    assert_eq!(holder.try_begin_rebuild(), None, "trigger during a run marks dirty only");
+    assert_eq!(holder.try_begin_rebuild(), None, "repeated triggers still coalesce");
+    let follow_up = holder.finish_rebuild().expect("dirty flight hands out one follow-up");
+    assert!(follow_up > first);
+    assert_eq!(holder.finish_rebuild(), None, "clean flight releases the slot");
+    assert!(holder.try_begin_rebuild().is_some(), "slot is free for the next trigger");
+}
+
+#[test]
+fn keyed_listener_scans_finish_exactly_once_per_run() {
+    let holder = MusicIndexHolder::new();
+    assert!(holder.listener_scan_started_key("run-a:1"));
+    assert!(!holder.listener_scan_started_key("run-a:1"), "repeated start counts once");
+    assert!(holder.listener_scan_started_key("run-b:2"));
+    assert!(holder.listener_scan_finished_key("run-a:1"));
+    assert!(!holder.listener_scan_finished_key("run-a:1"), "second terminal for one run is ignored");
+    assert!(holder.is_scanning(), "run-b still counts after a duplicate terminal for run-a");
+    assert!(holder.listener_scan_finished_key("run-b:2"));
+    assert!(!holder.is_scanning());
+    assert!(holder.listener_scan_started_key("run-c:3"));
+    holder.reset_listener_scans();
+    assert!(!holder.is_scanning(), "reset drops keyed listener scans");
 }

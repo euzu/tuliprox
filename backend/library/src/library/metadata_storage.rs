@@ -8,7 +8,8 @@ use std::{
     sync::Arc,
     time::{Duration, SystemTime},
 };
-use tokio::{fs, io::AsyncWriteExt, sync::Mutex};
+use tokio::{fs, sync::Mutex};
+use tuliprox_core::utils::atomic_json_store::write_file_atomic;
 
 const THUMBNAILS_PATH: &str = "thumbnails";
 const LIBRARY_PATH: &str = "library";
@@ -31,6 +32,17 @@ impl MetadataStorage {
             entries.push(entry);
         }
         Ok(entries)
+    }
+
+    /// Loads the catalog for derived consumers. Unreadable entries are
+    /// skipped and logged, so one torn file cannot block the consumer.
+    pub async fn load_all_best_effort(&self) -> Vec<MetadataCacheEntry> {
+        let mut iter = super::MetadataAsyncIter::new(&self.storage_dir.join(LIBRARY_PATH)).await;
+        let mut entries = Vec::new();
+        while let Some(entry) = iter.next().await {
+            entries.push(entry);
+        }
+        entries
     }
 
     // Creates a new metadata storage instance
@@ -57,14 +69,9 @@ impl MetadataStorage {
         let json =
             serde_json::to_string_pretty(entry).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
 
-        // Ensure parent directory exists - unconditionally to avoid race conditions or false negatives from try_exists
-        if let Some(parent) = file_path.parent() {
-            fs::create_dir_all(parent).await?;
-        }
-
-        let mut file = fs::File::create(&file_path).await?;
-        file.write_all(json.as_bytes()).await?;
-        file.flush().await?;
+        // The atomic helper writes a temp file and renames it over the
+        // target, so readers never see a torn entry.
+        write_file_atomic(&file_path, json.as_bytes()).await?;
 
         Ok(())
     }
@@ -258,12 +265,7 @@ impl MetadataStorage {
     pub async fn store_thumbnail(&self, hash: &str, data: &[u8]) -> std::io::Result<()> {
         let _guard = self.mutation_guard.lock().await;
         let path = self.get_thumbnail_path(hash);
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).await?;
-        }
-        let mut file = fs::File::create(&path).await?;
-        file.write_all(data).await?;
-        file.flush().await?;
+        write_file_atomic(&path, data).await?;
         debug!("Stored thumbnail: {}", path.display());
         Ok(())
     }
@@ -331,14 +333,7 @@ impl MetadataStorage {
     }
 
     async fn store_file(&self, content: &[u8], file_path: PathBuf) -> std::io::Result<PathBuf> {
-        // Ensure parent directory exists - unconditionally
-        if let Some(parent) = file_path.parent() {
-            fs::create_dir_all(parent).await?;
-        }
-
-        let mut file = fs::File::create(&file_path).await?;
-        file.write_all(content).await?;
-        file.flush().await?;
+        write_file_atomic(&file_path, content).await?;
         Ok(file_path)
     }
 
@@ -646,5 +641,48 @@ mod tests {
         storage.cleanup_orphaned_thumbnails().await;
 
         assert!(!storage.has_thumbnail("stale-orphan").await);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_store_replaces_file_atomically() {
+        use std::os::unix::fs::MetadataExt;
+        let temp_dir = tempfile::tempdir().unwrap();
+        let storage = MetadataStorage::new(temp_dir.path().to_path_buf());
+        storage.initialize().await.unwrap();
+        let mut entry = MetadataCacheEntry::new(
+            "/test/movie.mp4".to_string(),
+            1024,
+            1,
+            MediaMetadata::Movie(MovieMetadata::default()),
+        );
+        storage.store(&entry).await.unwrap();
+        let path = storage.get_library_metadata_file_path(&entry.uuid);
+        let first_inode = std::fs::metadata(&path).unwrap().ino();
+        entry.file_size = 2048;
+        storage.store(&entry).await.unwrap();
+        let second_inode = std::fs::metadata(&path).unwrap().ino();
+        assert_ne!(first_inode, second_inode, "store must replace the file by rename, not truncate in place");
+        let loaded = storage.load_by_uuid(&entry.uuid).await.expect("stored entry loads");
+        assert_eq!(loaded.file_size, 2048);
+    }
+
+    #[tokio::test]
+    async fn test_load_all_best_effort_skips_unreadable_entries() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let storage = MetadataStorage::new(temp_dir.path().to_path_buf());
+        storage.initialize().await.unwrap();
+        let entry = MetadataCacheEntry::new(
+            "/test/movie.mp4".to_string(),
+            1024,
+            1,
+            MediaMetadata::Movie(MovieMetadata::default()),
+        );
+        storage.store(&entry).await.unwrap();
+        tokio::fs::write(temp_dir.path().join(LIBRARY_PATH).join("broken.json"), "not json").await.unwrap();
+        let best = storage.load_all_best_effort().await;
+        assert_eq!(best.len(), 1);
+        assert_eq!(best[0].uuid, entry.uuid);
+        assert!(storage.load_all_complete().await.is_err(), "strict load still reports the broken entry");
     }
 }

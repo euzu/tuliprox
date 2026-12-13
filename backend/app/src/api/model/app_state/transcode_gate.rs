@@ -7,6 +7,10 @@
 use std::sync::{Arc, Mutex};
 use tokio::sync::Notify;
 
+/// How often a waiter re-reads the live cap, so a reload that raises
+/// the cap admits it inside the same overall wait.
+const CAP_RECHECK_SLICE: std::time::Duration = std::time::Duration::from_millis(250);
+
 /// Counts running transcodes and hands out permits up to a live cap.
 pub struct TranscodeGate {
     active: Mutex<usize>,
@@ -23,6 +27,17 @@ impl TranscodeGate {
     /// Waits up to `wait` for a free slot under `max`. Returns None when
     /// the wait runs out or `max` admits nothing.
     pub async fn acquire(self: &Arc<Self>, max: usize, wait: std::time::Duration) -> Option<TranscodePermit> {
+        self.acquire_dynamic(|| max, wait).await
+    }
+
+    /// Like [`Self::acquire`], but reads the cap again before every
+    /// admission, so a reload that lowers the cap also stops a waiter
+    /// that started under the old cap.
+    pub async fn acquire_dynamic(
+        self: &Arc<Self>,
+        max: impl Fn() -> usize,
+        wait: std::time::Duration,
+    ) -> Option<TranscodePermit> {
         let deadline = tokio::time::Instant::now().checked_add(wait);
         loop {
             let notified = self.notify.notified();
@@ -32,7 +47,7 @@ impl TranscodeGate {
             let _ = notified.as_mut().enable();
             {
                 let mut active = self.lock_active();
-                if *active < max {
+                if *active < max() {
                     *active += 1;
                     return Some(TranscodePermit { gate: Arc::clone(self) });
                 }
@@ -42,7 +57,12 @@ impl TranscodeGate {
             if remaining.is_zero() {
                 return None;
             }
-            if tokio::time::timeout(remaining, notified).await.is_err() {
+            // Wait in short slices so a raised cap admits this waiter
+            // without a release; the deadline bounds the whole wait.
+            let slice = remaining.min(CAP_RECHECK_SLICE);
+            if tokio::time::timeout(slice, notified).await.is_err()
+                && deadline.checked_duration_since(tokio::time::Instant::now()).is_none_or(|left| left.is_zero())
+            {
                 return None;
             }
         }
@@ -97,6 +117,57 @@ mod tests {
         drop(held);
         let admitted = waiter.await.expect("waiter finishes");
         assert!(admitted.is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn waiter_rechecks_live_cap_after_wake() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let gate = Arc::new(TranscodeGate::new());
+        let cap = Arc::new(AtomicUsize::new(2));
+        let cap_first = Arc::clone(&cap);
+        let first =
+            gate.acquire_dynamic(move || cap_first.load(Ordering::SeqCst), Duration::ZERO).await.expect("first permit");
+        let cap_second = Arc::clone(&cap);
+        let second = gate
+            .acquire_dynamic(move || cap_second.load(Ordering::SeqCst), Duration::ZERO)
+            .await
+            .expect("second permit");
+        let waiter_gate = Arc::clone(&gate);
+        let waiter_cap = Arc::clone(&cap);
+        let waiter = tokio::spawn(async move {
+            waiter_gate.acquire_dynamic(move || waiter_cap.load(Ordering::SeqCst), Duration::from_secs(5)).await
+        });
+        tokio::task::yield_now().await;
+        tokio::task::yield_now().await;
+        cap.store(1, Ordering::SeqCst);
+        drop(first);
+        let admitted = waiter.await.expect("waiter finishes");
+        assert!(admitted.is_none(), "a lowered cap must stop the waiter");
+        cap.store(2, Ordering::SeqCst);
+        drop(second);
+        let cap_again = Arc::clone(&cap);
+        assert!(gate.acquire_dynamic(move || cap_again.load(Ordering::SeqCst), Duration::ZERO).await.is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn raised_cap_admits_waiter_without_a_release() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let gate = Arc::new(TranscodeGate::new());
+        let cap = Arc::new(AtomicUsize::new(1));
+        let cap_first = Arc::clone(&cap);
+        let _held =
+            gate.acquire_dynamic(move || cap_first.load(Ordering::SeqCst), Duration::ZERO).await.expect("first permit");
+        let waiter_gate = Arc::clone(&gate);
+        let waiter_cap = Arc::clone(&cap);
+        let waiter = tokio::spawn(async move {
+            waiter_gate.acquire_dynamic(move || waiter_cap.load(Ordering::SeqCst), Duration::from_secs(5)).await
+        });
+        tokio::task::yield_now().await;
+        tokio::task::yield_now().await;
+        cap.store(4, Ordering::SeqCst);
+        tokio::time::advance(Duration::from_millis(300)).await;
+        let admitted = waiter.await.expect("waiter finishes");
+        assert!(admitted.is_some(), "a raised cap must admit the waiter inside the same wait");
     }
 
     #[tokio::test(start_paused = true)]

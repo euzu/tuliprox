@@ -116,6 +116,23 @@ async fn save_config_api_proxy_user(
                         .into_response();
                 }
             }
+            if user.username != credential.username {
+                let submitted =
+                    credential.subsonic_password.as_deref().map(str::trim).filter(|value| !value.is_empty());
+                let existing = user.subsonic_password.as_deref().map(str::trim).filter(|value| !value.is_empty());
+                if submitted.is_some() && submitted == existing {
+                    return (
+                        axum::http::StatusCode::BAD_REQUEST,
+                        axum::Json(json!({
+                            "error": format!(
+                                "Duplicate subsonic_password: already used by user '{}'",
+                                user.username
+                            )
+                        })),
+                    )
+                        .into_response();
+                }
+            }
             if user.username == credential.username {
                 // if not an update und username exists -> Error (duplicate username)
                 if !is_update {
@@ -199,7 +216,13 @@ async fn save_config_api_proxy_user(
     }
 
     // Update state after successful save
-    app_state.app_config.api_proxy.store(Some(Arc::clone(&new_api_proxy)));
+    if let Err(err) = app_state.app_config.set_api_proxy((*new_api_proxy).clone()) {
+        return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, axum::Json(json!({"error": err.to_string()})))
+            .into_response();
+    }
+    if !is_update {
+        app_state.subsonic_users.clear_tombstone(&new_user.username);
+    }
 
     // Only after the write succeeded and the new config is live: an event
     // published before the store could describe a state no reader can see.
@@ -271,6 +294,15 @@ async fn delete_config_api_proxy_user(
             }
         }
         if modified {
+            // Per-user Subsonic state (stars, playlists, scrobbling
+            // credentials) is retired before the account leaves the
+            // live config. A failure here leaves the account intact,
+            // so the delete stays retryable. A password change does
+            // not reach this path and keeps the state.
+            if let Err(err) = app_state.subsonic_users.retire_user(&username).await {
+                return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, axum::Json(json!({"error": err.to_string()})))
+                    .into_response();
+            }
             let new_api_proxy = Arc::new(api_proxy);
             if new_api_proxy.use_user_db {
                 if let Err(err) = store_api_user(&app_state.app_config, &new_api_proxy.user).await {
@@ -298,7 +330,13 @@ async fn delete_config_api_proxy_user(
                         .into_response();
                 }
             }
-            app_state.app_config.api_proxy.store(Some(Arc::clone(&new_api_proxy)));
+            // A delete only removes users, so it must stay possible while
+            // a duplicate pair exists elsewhere; the lenient publish
+            // keeps apiKey auth off for the duplicated value.
+            if let Err(err) = app_state.app_config.set_api_proxy_at_startup((*new_api_proxy).clone()) {
+                return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, axum::Json(json!({"error": err.to_string()})))
+                    .into_response();
+            }
             if let Err(err) =
                 tuliprox_repository::user_settings_repository::remove_settings_unlocked(&settings_path, &settings_owner)
                     .await
@@ -495,6 +533,84 @@ mod tests {
         Ok(())
     }
 
+    async fn seed_bob_subsonic_state_and_change_password(
+        app_state: &Arc<crate::api::model::AppState>,
+        storage_root: &std::path::Path,
+        writer: &str,
+    ) -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
+        // Seed Subsonic state with scrobbling credentials for bob.
+        app_state
+            .subsonic_users
+            .update("bob", |data| {
+                data.starred.insert("song-1".to_string(), 100);
+                data.listenbrainz_token = Some("lb-bob".to_string());
+                data.lastfm = Some(crate::api::model::LastFmSessionData {
+                    session_key: "lf-bob".to_string(),
+                    username: "lfbob".to_string(),
+                });
+                Ok(())
+            })
+            .await?;
+        app_state.subsonic_users.flush_user("bob").await?;
+        let stem = hex::encode(blake3::hash(b"bob").as_bytes());
+        let subsonic_path = storage_root.join("subsonic").join("users").join(format!("{stem}.json"));
+        assert!(subsonic_path.exists(), "subsonic state file written");
+
+        // A password change keeps the state.
+        let updated = shared::model::ProxyUserCredentialsDto {
+            username: "bob".to_string(),
+            password: "newpass".to_string(),
+            ui_enabled: true,
+            ..Default::default()
+        };
+        let router = v1_api_user_register_with_permissions(Router::new(), app_state).with_state(app_state.clone());
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/user/main")
+                    .header("Authorization", format!("Bearer {writer}"))
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(serde_json::to_string(&updated)?))?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let kept = app_state.subsonic_users.snapshot("bob").await?;
+        assert_eq!(kept.starred.get("song-1"), Some(&100), "password change keeps stars");
+        assert_eq!(kept.listenbrainz_token.as_deref(), Some("lb-bob"));
+
+        Ok(subsonic_path)
+    }
+
+    async fn create_bob_recording_rule(
+        root: &std::path::Path,
+    ) -> Result<tuliprox_repository::recording_rule_repository::RecordingRuleRepository, Box<dyn std::error::Error>>
+    {
+        let rule_repo = tuliprox_repository::recording_rule_repository::RecordingRuleRepository::new(root);
+        rule_repo
+            .create(shared::model::recording_rule::RecordingRule {
+                id: "rule-bob".into(),
+                owner_id: UserId::api("bob"),
+                visibility: shared::model::recording_rule::RuleVisibility::Private,
+                enabled: true,
+                source: shared::model::recording_rule::RuleSource::new("main", "42", "input"),
+                channel_id: None,
+                body: shared::model::recording_rule::RuleBody::WeeklyTimeslot {
+                    weekday: 1,
+                    local_start_time: "20:00".to_string(),
+                    duration_secs: 1800,
+                    timezone: "UTC".to_string(),
+                },
+                pre_roll_secs: 0,
+                post_roll_secs: 0,
+                created_at: 1,
+                updated_at: 1,
+            })
+            .await?;
+        Ok(rule_repo)
+    }
+
     #[tokio::test]
     async fn delete_user_removes_settings_and_watch_progress_files() -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;
@@ -512,6 +628,7 @@ mod tests {
         let config = Config {
             web_ui: Some((&web_ui).into()),
             backup_dir: Some(backup_dir.to_string_lossy().into_owned()),
+            storage_dir: dir.path().to_string_lossy().into_owned(),
             ..Default::default()
         };
         let web_auth = config.web_ui.as_ref().unwrap().auth.as_ref().unwrap();
@@ -559,31 +676,13 @@ mod tests {
         std::fs::write(&settings_path, b"preferences: {}\n")?;
         std::fs::write(&progress_path, b"[]")?;
 
-        let rule_repo = tuliprox_repository::recording_rule_repository::RecordingRuleRepository::new(dir.path());
-        rule_repo
-            .create(shared::model::recording_rule::RecordingRule {
-                id: "rule-bob".into(),
-                owner_id: UserId::api("bob"),
-                visibility: shared::model::recording_rule::RuleVisibility::Private,
-                enabled: true,
-                source: shared::model::recording_rule::RuleSource::new("main", "42", "input"),
-                channel_id: None,
-                body: shared::model::recording_rule::RuleBody::WeeklyTimeslot {
-                    weekday: 1,
-                    local_start_time: "20:00".to_string(),
-                    duration_secs: 1800,
-                    timezone: "UTC".to_string(),
-                },
-                pre_roll_secs: 0,
-                post_roll_secs: 0,
-                created_at: 1,
-                updated_at: 1,
-            })
-            .await?;
+        let rule_repo = create_bob_recording_rule(dir.path()).await?;
 
         assert!(settings_path.exists());
         assert!(progress_path.exists());
         assert_eq!(rule_repo.list().await?.len(), 1);
+
+        let subsonic_path = seed_bob_subsonic_state_and_change_password(&app_state, dir.path(), &writer).await?;
 
         let router = v1_api_user_register_with_permissions(Router::new(), &app_state).with_state(app_state.clone());
         let response = router
@@ -600,11 +699,207 @@ mod tests {
         assert!(!settings_path.exists(), "settings file should be removed on user deletion");
         assert!(!progress_path.exists(), "progress file should be removed on user deletion");
         assert!(rule_repo.list().await?.is_empty(), "recording rules should be removed on user deletion");
+        assert!(!subsonic_path.exists(), "subsonic state file should be removed on user deletion");
+        assert!(
+            !app_state.subsonic_users.usernames().iter().any(|name| name == "bob"),
+            "cached subsonic entry should be retired on user deletion"
+        );
+        assert!(app_state.subsonic_users.snapshot("bob").await.is_err(), "deleted user state stays tombstoned");
+        app_state.subsonic_users.clear_tombstone("bob");
+        let fresh = app_state.subsonic_users.snapshot("bob").await?;
+        assert!(fresh.starred.is_empty(), "recreated user inherits no stars");
+        assert_eq!(fresh.listenbrainz_token, None, "recreated user inherits no ListenBrainz token");
+        assert!(fresh.lastfm.is_none(), "recreated user inherits no Last.fm session");
 
         let api_proxy = app_state.app_config.api_proxy.load();
         let creds = api_proxy.as_ref().unwrap().user[0].credentials.clone();
         assert!(creds.is_empty(), "user should be removed from credentials");
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failed_retire_leaves_the_account_and_stays_retryable() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let backup_dir = dir.path().join("backup");
+        std::fs::create_dir_all(&backup_dir)?;
+        let web_ui = WebUiConfigDto {
+            auth: Some(WebAuthConfigDto {
+                enabled: true,
+                issuer: "retire-test".to_owned(),
+                secret: "retire-test-secret".to_owned(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let config = Config {
+            web_ui: Some((&web_ui).into()),
+            backup_dir: Some(backup_dir.to_string_lossy().into_owned()),
+            storage_dir: dir.path().to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let web_auth = config.web_ui.as_ref().unwrap().auth.as_ref().unwrap();
+        let writer =
+            create_jwt_web_user(web_auth, "admin", Permission::UserWrite.into(), 0, UserId::from("web:admin"))?;
+        let app_state = create_test_app_state(config);
+        let api_proxy_file = dir.path().join("api-proxy.yml");
+        std::fs::write(&api_proxy_file, b"")?;
+        {
+            let mut paths = (**app_state.app_config.paths.load()).clone();
+            paths.config_path = dir.path().to_string_lossy().into_owned();
+            paths.api_proxy_file_path = api_proxy_file.to_string_lossy().into_owned();
+            app_state.app_config.paths.store(Arc::new(paths));
+        }
+        let api_proxy_dto = shared::model::ApiProxyConfigDto {
+            user: vec![shared::model::TargetUserDto {
+                target: "main".to_string(),
+                credentials: vec![shared::model::ProxyUserCredentialsDto {
+                    username: "bob".to_string(),
+                    password: "pass".to_string(),
+                    ui_enabled: true,
+                    ..Default::default()
+                }],
+            }],
+            ..Default::default()
+        };
+        app_state.app_config.set_api_proxy(ApiProxyConfig::from(&api_proxy_dto))?;
+        {
+            let mut cfg = (**app_state.app_config.config.load()).clone();
+            cfg.storage_dir = dir.path().to_string_lossy().into_owned();
+            app_state.app_config.config.store(Arc::new(cfg));
+        }
+        let settings_owner =
+            tuliprox_repository::user_settings_repository::SettingsOwner::authenticated(&UserId::api("bob"), "bob")?;
+        let settings_path = tuliprox_repository::user_settings_repository::settings_path(dir.path(), &settings_owner)?;
+        if let Some(parent) = settings_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&settings_path, b"preferences: {}\n")?;
+
+        app_state
+            .subsonic_users
+            .update("bob", |data| {
+                data.listenbrainz_token = Some("lb-bob".to_string());
+                Ok(())
+            })
+            .await?;
+        app_state.subsonic_users.flush_user("bob").await?;
+        let stem = hex::encode(blake3::hash(b"bob").as_bytes());
+        let subsonic_path = dir.path().join("subsonic").join("users").join(format!("{stem}.json"));
+        assert!(subsonic_path.exists(), "subsonic state file written");
+        std::fs::remove_file(&subsonic_path)?;
+        std::fs::create_dir(&subsonic_path)?;
+
+        let router = v1_api_user_register_with_permissions(Router::new(), &app_state).with_state(app_state.clone());
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/user/main/bob")
+                    .header("Authorization", format!("Bearer {writer}"))
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR, "blocked retire answers 500");
+        let api_proxy = app_state.app_config.api_proxy.load();
+        let creds = api_proxy.as_ref().unwrap().user[0].credentials.clone();
+        assert_eq!(creds.len(), 1, "account stays in the live config after a failed retire");
+        assert!(settings_path.exists(), "settings stay intact after a failed retire");
+
+        std::fs::remove_dir(&subsonic_path)?;
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/user/main/bob")
+                    .header("Authorization", format!("Bearer {writer}"))
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK, "retried delete succeeds");
+        let api_proxy = app_state.app_config.api_proxy.load();
+        let creds = api_proxy.as_ref().unwrap().user[0].credentials.clone();
+        assert!(creds.is_empty(), "user removed on the retried delete");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn create_user_with_duplicate_music_password_is_rejected_before_persist(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let backup_dir = dir.path().join("backup");
+        std::fs::create_dir_all(&backup_dir)?;
+        let web_ui = WebUiConfigDto {
+            auth: Some(WebAuthConfigDto {
+                enabled: true,
+                issuer: "duplicate-music-test".to_owned(),
+                secret: "duplicate-music-test-secret".to_owned(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let config = Config {
+            web_ui: Some((&web_ui).into()),
+            backup_dir: Some(backup_dir.to_string_lossy().into_owned()),
+            storage_dir: dir.path().to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let web_auth = config.web_ui.as_ref().unwrap().auth.as_ref().unwrap();
+        let writer =
+            create_jwt_web_user(web_auth, "admin", Permission::UserWrite.into(), 0, UserId::from("web:admin"))?;
+        let app_state = create_test_app_state(config);
+        let api_proxy_file = dir.path().join("api-proxy.yml");
+        std::fs::write(&api_proxy_file, b"")?;
+        {
+            let mut paths = (**app_state.app_config.paths.load()).clone();
+            paths.config_path = dir.path().to_string_lossy().into_owned();
+            paths.api_proxy_file_path = api_proxy_file.to_string_lossy().into_owned();
+            app_state.app_config.paths.store(Arc::new(paths));
+        }
+        let api_proxy_dto = shared::model::ApiProxyConfigDto {
+            user: vec![shared::model::TargetUserDto {
+                target: "main".to_string(),
+                credentials: vec![shared::model::ProxyUserCredentialsDto {
+                    username: "alice".to_string(),
+                    password: "alicepass".to_string(),
+                    subsonic_password: Some("musicpass1".to_string()),
+                    ui_enabled: true,
+                    ..Default::default()
+                }],
+            }],
+            ..Default::default()
+        };
+        app_state.app_config.set_api_proxy(ApiProxyConfig::from(&api_proxy_dto))?;
+
+        let router = v1_api_user_register_with_permissions(Router::new(), &app_state).with_state(app_state.clone());
+        let duplicate = shared::model::ProxyUserCredentialsDto {
+            username: "bob".to_string(),
+            password: "bobpass".to_string(),
+            subsonic_password: Some("musicpass1".to_string()),
+            ui_enabled: true,
+            ..Default::default()
+        };
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/user/main")
+                    .header("Authorization", format!("Bearer {writer}"))
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(serde_json::to_string(&duplicate)?))?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "a duplicate music password must answer 400");
+        let body = to_bytes(response.into_body(), 4096).await?;
+        let text = String::from_utf8_lossy(&body);
+        assert!(text.contains("subsonic_password"), "{text}");
+        assert!(!text.contains("musicpass1"), "the secret must not reach the error: {text}");
+        let live = app_state.app_config.api_proxy.load_full().expect("live api proxy config");
+        let usernames: Vec<&str> =
+            live.user.iter().flat_map(|target| target.credentials.iter().map(|user| user.username.as_str())).collect();
+        assert_eq!(usernames, vec!["alice"], "the rejected user must not go live");
         Ok(())
     }
 }

@@ -103,6 +103,7 @@ async fn put_listenbrainz(
     if let Some(response) = require_user(&state, &username) {
         return response;
     }
+    let epoch = state.subsonic_users.epoch(&username);
     let token = body.token.as_deref().map(str::trim).filter(|raw| !raw.is_empty()).map(str::to_string);
     if let Some(token) = token.as_deref() {
         let scrobbling = scrobbling_config(&state);
@@ -113,14 +114,17 @@ async fn put_listenbrainz(
             Err(_err) => return error_response(StatusCode::BAD_GATEWAY, "ListenBrainz validation request failed"),
         }
     }
-    if let Err(err) = state
+    let saved = state
         .subsonic_users
-        .update(&username, |data| {
+        .update_if_epoch(&username, epoch, |data| {
             data.listenbrainz_token.clone_from(&token);
             Ok(())
         })
-        .await
-    {
+        .await;
+    if let Err(err) = saved {
+        if matches!(err, crate::api::model::UserStateError::Stale | crate::api::model::UserStateError::Retired) {
+            return error_response(StatusCode::CONFLICT, "The user state changed while saving; try again");
+        }
         log::warn!("Saving the ListenBrainz token of {username} failed: {err}");
         return error_response(StatusCode::INTERNAL_SERVER_ERROR, "Could not save the user state");
     }
@@ -130,14 +134,15 @@ async fn put_listenbrainz(
     }
 }
 
-/// The configured public base URL for `username`, when one exists.
-/// Client URLs come from the named server info of the api-proxy
-/// config, so the callback prefers that entry. A specific `api.host`
-/// also counts as configured; a wildcard bind or an empty host does
-/// not, because neither names an address a browser can reach.
-/// The flag tells whether the base already carries its path, so the
-/// web UI prefix is not added twice.
-fn configured_public_base(state: &AppState, username: &str) -> Option<(String, bool)> {
+/// The configured public origin for `username`, when one exists:
+/// scheme, host and port without any path. Client URLs come from the
+/// named server info of the api-proxy config, so the callback prefers
+/// that entry. A specific `api.host` also counts as configured; a
+/// wildcard bind or an empty host does not, because neither names an
+/// address a browser can reach. The path of a server entry is the
+/// reverse proxy subdirectory tuliprox is hosted under, so it stays;
+/// the caller appends the web UI prefix exactly once.
+fn configured_public_base(state: &AppState, username: &str) -> Option<String> {
     let app_config = &state.app_config;
     let server_info = app_config
         .get_user_credentials(username)
@@ -145,8 +150,7 @@ fn configured_public_base(state: &AppState, username: &str) -> Option<(String, b
         .or_else(|| app_config.get_server_info("default"));
     if let Some(info) = server_info {
         if !info.host.trim().is_empty() && !info.protocol.trim().is_empty() {
-            let includes_path = info.path.is_some();
-            return Some((info.get_base_url(), includes_path));
+            return Some(info.get_base_url());
         }
     }
     let loaded = state.app_config.config.load();
@@ -166,24 +170,22 @@ fn configured_public_base(state: &AppState, username: &str) -> Option<(String, b
     } else {
         format!("http://{host_display}:{}", loaded.api.port)
     };
-    Some((base, false))
+    Some(base)
 }
 
-/// The public callback URL `Last.fm` redirects the browser to. A
-/// configured public address wins over the request headers, because
-/// forwarded headers are only as trustworthy as the proxy that set
-/// them. The headers apply only when nothing is configured, and the
-/// listener address of this server is the last resort.
+/// The public callback URL `Last.fm` redirects the browser to. The
+/// route is mounted under the web UI path, so the URL is the public
+/// base (configured first, reverse proxy subdirectory included) plus
+/// that prefix exactly once. A configured public address wins over the request headers,
+/// because forwarded headers are only as trustworthy as the proxy
+/// that set them. The headers apply only when nothing is configured,
+/// and the listener address of this server is the last resort.
 fn callback_url(state: &AppState, username: &str, headers: &HeaderMap) -> String {
     let loaded = state.app_config.config.load();
     let web_ui_path = loaded.web_ui.as_ref().and_then(|ui| ui.path.as_deref()).unwrap_or_default();
-    if let Some((base, includes_path)) = configured_public_base(state, username) {
-        let base = base.trim_end_matches('/');
-        if includes_path {
-            return format!("{base}/api/v1/subsonic/lastfm/callback");
-        }
+    if let Some(base) = configured_public_base(state, username) {
         let path = concat_path_leading_slash(web_ui_path, "/api/v1/subsonic/lastfm/callback");
-        return format!("{base}{path}");
+        return format!("{}{path}", base.trim_end_matches('/'));
     }
     let path = concat_path_leading_slash(web_ui_path, "/api/v1/subsonic/lastfm/callback");
     let host = headers
@@ -235,12 +237,19 @@ async fn lastfm_connect_with_base(
     if !scrobbling.lastfm.enabled {
         return Err(ConnectError::NotConfigured);
     }
+    // Claim the next authorization attempt before talking to
+    // Last.fm, and bind the token to it below. A disconnect or a
+    // newer connect bumps the counter while this request is in
+    // flight; the callback then rejects the stale attempt instead of
+    // installing its session.
+    let (attempt, epoch) =
+        state.subsonic_users.begin_lastfm_auth(username).await.map_err(|_err| ConnectError::Upstream)?;
     let client = state.http_clients.default.load_full();
     let token = crate::api::model::lastfm_fetch_token(&client, base, api_key, api_secret)
         .await
         .map_err(|_err| ConnectError::Upstream)?;
     let expires_at_ms = now_ms().saturating_add(LASTFM_PENDING_TTL_MS);
-    state.subsonic_users.store_lastfm_pending(token.clone(), username.to_string(), expires_at_ms);
+    state.subsonic_users.store_lastfm_pending(token.clone(), username.to_string(), expires_at_ms, attempt, epoch);
     let callback = callback_url(state, username, headers);
     let mut url = reqwest::Url::parse("https://www.last.fm/api/auth/").map_err(|_err| ConnectError::Upstream)?;
     url.query_pairs_mut().append_pair("api_key", api_key).append_pair("token", &token).append_pair("cb", &callback);
@@ -284,6 +293,9 @@ async fn lastfm_callback_with_base(state: &AppState, token: &str, base: &str) ->
         return CallbackOutcome::BadRequest;
     }
     let scrobbling = scrobbling_config(state);
+    if !scrobbling.lastfm.enabled {
+        return CallbackOutcome::Failed;
+    }
     let (Some(api_key), Some(api_secret)) =
         (scrobbling.lastfm.api_key.as_deref(), scrobbling.lastfm.api_secret.as_deref())
     else {
@@ -296,15 +308,25 @@ async fn lastfm_callback_with_base(state: &AppState, token: &str, base: &str) ->
         return CallbackOutcome::Failed;
     };
     let stored_username = lastfm_username.clone();
-    match state
+    // The attempt check runs inside the update closure, in the same
+    // critical section as the commit: a disconnect or a newer connect
+    // that landed while the session exchange was in flight has already
+    // bumped the counter, and this callback must not overwrite it.
+    let committed = state
         .subsonic_users
-        .update(&pending.username, |data| {
+        .update_if_epoch(&pending.username, pending.epoch, |data| {
+            if data.lastfm_auth_attempt != pending.attempt {
+                return Err(crate::api::model::UserStateError::Stale);
+            }
             data.lastfm = Some(LastFmSessionData { session_key: session_key.clone(), username: stored_username });
             Ok(())
         })
-        .await
-    {
+        .await;
+    match committed {
         Ok(()) => CallbackOutcome::Connected(lastfm_username),
+        Err(crate::api::model::UserStateError::Stale | crate::api::model::UserStateError::Retired) => {
+            CallbackOutcome::BadRequest
+        }
         Err(err) => {
             log::warn!("Saving the Last.fm session of {} failed: {err}", pending.username);
             CallbackOutcome::Failed
@@ -342,9 +364,17 @@ fn html_response(status: StatusCode, heading: &str, message: &str) -> Response {
 }
 
 async fn lastfm_callback(
+    method: axum::http::Method,
     axum::extract::State(state): axum::extract::State<Arc<AppState>>,
     axum::extract::Query(query): axum::extract::Query<CallbackQuery>,
 ) -> Response {
+    if method == axum::http::Method::HEAD {
+        return html_response(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "Last.fm connection failed",
+            "The authorization callback requires a GET request.",
+        );
+    }
     let token = query.token.as_deref().map(str::trim).filter(|raw| !raw.is_empty());
     let Some(token) = token else {
         return html_response(
@@ -380,14 +410,23 @@ async fn delete_lastfm(
     if let Some(response) = require_user(&state, &username) {
         return response;
     }
-    if let Err(err) = state
+    // Disconnect also starts a new attempt number, so a callback of
+    // an authorization that began before it cannot install a session
+    // afterwards.
+    let epoch = state.subsonic_users.epoch(&username);
+    let attempt = state.subsonic_users.next_lastfm_attempt();
+    let cleared = state
         .subsonic_users
-        .update(&username, |data| {
+        .update_if_epoch(&username, epoch, |data| {
             data.lastfm = None;
+            data.lastfm_auth_attempt = attempt;
             Ok(())
         })
-        .await
-    {
+        .await;
+    if let Err(err) = cleared {
+        if matches!(err, crate::api::model::UserStateError::Stale | crate::api::model::UserStateError::Retired) {
+            return error_response(StatusCode::CONFLICT, "The user state changed while saving; try again");
+        }
         log::warn!("Clearing the Last.fm session of {username} failed: {err}");
         return error_response(StatusCode::INTERNAL_SERVER_ERROR, "Could not save the user state");
     }
@@ -721,7 +760,13 @@ mod tests {
         let (status, _) = call(open_router(&state), "GET", "/subsonic/lastfm/callback", None, None).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
 
-        state.subsonic_users.store_lastfm_pending("tok-old".to_string(), "alice".to_string(), 0);
+        state.subsonic_users.store_lastfm_pending(
+            "tok-old".to_string(),
+            "alice".to_string(),
+            0,
+            0,
+            state.subsonic_users.epoch("alice"),
+        );
         let (status, _) = call(open_router(&state), "GET", "/subsonic/lastfm/callback?token=tok-old", None, None).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         let stored = state.subsonic_users.snapshot("alice").await.expect("snapshot");
@@ -865,5 +910,168 @@ mod tests {
             "{auth_url}"
         );
         assert!(!auth_url.contains("evil.example"), "{auth_url}");
+    }
+
+    #[tokio::test]
+    async fn callback_url_keeps_the_proxy_subdirectory_and_adds_the_web_ui_path() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let mock = MockServer::start(vec![MockResponse::new(200, "{\"token\":\"tok-media\"}")]).await;
+        let state = test_state(dir.path(), "https://api.listenbrainz.org", false);
+        set_api_proxy_users(
+            &state,
+            vec![ApiProxyServerInfoDto {
+                name: "default".to_string(),
+                protocol: "https".to_string(),
+                host: "music.example".to_string(),
+                port: Some("8443".to_string()),
+                timezone: "UTC".to_string(),
+                message: String::new(),
+                path: Some("/media".to_string()),
+            }],
+        );
+        {
+            let mut cfg = (**state.app_config.config.load()).clone();
+            let web_ui = WebUiConfigDto { path: Some("/admin".to_string()), ..Default::default() };
+            cfg.web_ui = Some((&web_ui).into());
+            state.app_config.config.store(Arc::new(cfg));
+        }
+        let mut headers = HeaderMap::new();
+        headers.insert("host", "evil.example".parse().expect("host"));
+        let auth_url = lastfm_connect_with_base(&state, "alice", &headers, mock.url()).await.expect("connect");
+        assert!(
+            auth_url.contains(
+                "cb=https%3A%2F%2Fmusic.example%3A8443%2Fmedia%2Fadmin%2Fapi%2Fv1%2Fsubsonic%2Flastfm%2Fcallback"
+            ),
+            "{auth_url}"
+        );
+        assert_eq!(auth_url.matches("%2Fadmin%2F").count(), 1, "{auth_url}");
+    }
+
+    #[tokio::test]
+    async fn callback_after_disconnect_does_not_install_a_session() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let mock = MockServer::start(vec![
+            MockResponse::new(200, "{\"token\":\"tok-disc\"}"),
+            MockResponse::new(200, "{\"session\":{\"name\":\"lfuser\",\"key\":\"lf-key-disc\"}}"),
+        ])
+        .await;
+        let state = test_state(dir.path(), "https://api.listenbrainz.org", false);
+        let mut headers = HeaderMap::new();
+        headers.insert("host", "tuliprox.example".parse().expect("host"));
+        lastfm_connect_with_base(&state, "alice", &headers, mock.url()).await.expect("connect");
+
+        let (status, _) =
+            call(open_router(&state), "DELETE", "/subsonic/users/alice/scrobbling/lastfm", None, None).await;
+        assert_eq!(status, StatusCode::OK);
+
+        let outcome = lastfm_callback_with_base(&state, "tok-disc", mock.url()).await;
+        assert!(matches!(outcome, CallbackOutcome::BadRequest), "stale callback rejected");
+        let stored = state.subsonic_users.snapshot("alice").await.expect("snapshot");
+        assert!(stored.lastfm.is_none(), "disconnect-in-flight callback installed nothing");
+    }
+
+    #[tokio::test]
+    async fn older_connect_finishing_last_does_not_overwrite_the_newer_one() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let mock = MockServer::start(vec![
+            MockResponse::new(200, "{\"token\":\"tok-first\"}"),
+            MockResponse::new(200, "{\"token\":\"tok-second\"}"),
+            MockResponse::new(200, "{\"session\":{\"name\":\"second\",\"key\":\"lf-key-2\"}}"),
+            MockResponse::new(200, "{\"session\":{\"name\":\"first\",\"key\":\"lf-key-1\"}}"),
+        ])
+        .await;
+        let state = test_state(dir.path(), "https://api.listenbrainz.org", false);
+        let mut headers = HeaderMap::new();
+        headers.insert("host", "tuliprox.example".parse().expect("host"));
+        lastfm_connect_with_base(&state, "alice", &headers, mock.url()).await.expect("first connect");
+        lastfm_connect_with_base(&state, "alice", &headers, mock.url()).await.expect("second connect");
+
+        let outcome = lastfm_callback_with_base(&state, "tok-second", mock.url()).await;
+        assert!(matches!(outcome, CallbackOutcome::Connected(ref name) if name == "second"));
+        let outcome = lastfm_callback_with_base(&state, "tok-first", mock.url()).await;
+        assert!(matches!(outcome, CallbackOutcome::BadRequest), "older callback rejected");
+        let stored = state.subsonic_users.snapshot("alice").await.expect("snapshot");
+        assert_eq!(
+            stored.lastfm,
+            Some(LastFmSessionData { session_key: "lf-key-2".to_string(), username: "second".to_string() })
+        );
+    }
+
+    #[tokio::test]
+    async fn head_callback_answers_405_and_keeps_the_pending_token() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let state = test_state(dir.path(), "https://api.listenbrainz.org", false);
+        state.subsonic_users.store_lastfm_pending(
+            "tok-head".to_string(),
+            "alice".to_string(),
+            i64::MAX / 4,
+            0,
+            state.subsonic_users.epoch("alice"),
+        );
+        let (status, _) =
+            call(open_router(&state), "HEAD", "/subsonic/lastfm/callback?token=tok-head", None, None).await;
+        assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+        assert!(
+            state.subsonic_users.take_lastfm_pending("tok-head").is_some(),
+            "HEAD must not consume the pending token"
+        );
+    }
+
+    #[tokio::test]
+    async fn callback_fails_when_lastfm_was_disabled_after_connect() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let mock = MockServer::start(vec![
+            MockResponse::new(200, "{\"token\":\"tok-dis\"}"),
+            MockResponse::new(200, "{\"session\":{\"name\":\"lfuser\",\"key\":\"lf-key-dis\"}}"),
+        ])
+        .await;
+        let state = test_state(dir.path(), "https://api.listenbrainz.org", false);
+        let mut headers = HeaderMap::new();
+        headers.insert("host", "tuliprox.example".parse().expect("host"));
+        lastfm_connect_with_base(&state, "alice", &headers, mock.url()).await.expect("connect");
+        {
+            let mut cfg = (**state.app_config.config.load()).clone();
+            if let Some(subsonic) = cfg.subsonic.as_mut() {
+                subsonic.scrobbling.lastfm.enabled = false;
+            }
+            state.app_config.config.store(Arc::new(cfg));
+        }
+        let outcome = lastfm_callback_with_base(&state, "tok-dis", mock.url()).await;
+        assert!(matches!(outcome, CallbackOutcome::Failed), "disabled Last.fm callback must fail");
+        let stored = state.subsonic_users.snapshot("alice").await.expect("snapshot");
+        assert!(stored.lastfm.is_none(), "disabled callback stored no session");
+        assert_eq!(mock.request_count(), 1, "session exchange not attempted while disabled");
+    }
+
+    #[tokio::test]
+    async fn callback_bound_to_a_retired_epoch_is_rejected_even_when_the_attempt_matches() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let mock = MockServer::start(vec![
+            MockResponse::new(200, "{\"token\":\"tok-e0\"}"),
+            MockResponse::new(200, "{\"token\":\"tok-e1\"}"),
+            MockResponse::new(200, "{\"session\":{\"name\":\"lfuser\",\"key\":\"lf-key-stale\"}}"),
+        ])
+        .await;
+        let state = test_state(dir.path(), "https://api.listenbrainz.org", false);
+        let mut headers = HeaderMap::new();
+        headers.insert("host", "tuliprox.example".parse().expect("host"));
+        let (_, old_epoch) = state.subsonic_users.begin_lastfm_auth("alice").await.expect("first begin");
+        lastfm_connect_with_base(&state, "alice", &headers, mock.url()).await.expect("first connect");
+        state.subsonic_users.retire_user("alice").await.expect("retire");
+        state.subsonic_users.clear_tombstone("alice");
+        let (_, _) = state.subsonic_users.begin_lastfm_auth("alice").await.expect("second begin");
+        lastfm_connect_with_base(&state, "alice", &headers, mock.url()).await.expect("second connect");
+        let current_attempt = state.subsonic_users.snapshot("alice").await.expect("snapshot").lastfm_auth_attempt;
+        state.subsonic_users.store_lastfm_pending(
+            "tok-stale-epoch".to_string(),
+            "alice".to_string(),
+            i64::MAX / 4,
+            current_attempt,
+            old_epoch,
+        );
+        let outcome = lastfm_callback_with_base(&state, "tok-stale-epoch", mock.url()).await;
+        assert!(matches!(outcome, CallbackOutcome::BadRequest), "stale-epoch callback rejected");
+        let stored = state.subsonic_users.snapshot("alice").await.expect("snapshot");
+        assert!(stored.lastfm.is_none(), "stale-epoch callback installed nothing");
     }
 }

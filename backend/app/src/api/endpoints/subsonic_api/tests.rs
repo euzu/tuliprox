@@ -594,6 +594,8 @@ fn build_fixture_index() -> MusicIndex {
 
 struct Fixture {
     index: Arc<MusicIndex>,
+    // Keeps the default fixture storage dir alive for its lifetime.
+    _storage_dir: Option<tempfile::TempDir>,
 }
 
 impl Fixture {
@@ -617,11 +619,20 @@ impl Fixture {
 fn state_with_fixture() -> (Arc<crate::api::model::AppState>, Fixture) { state_with_fixture_in(None) }
 
 fn state_with_fixture_in(storage_dir: Option<&std::path::Path>) -> (Arc<crate::api::model::AppState>, Fixture) {
-    let state = test_state_with_storage(true, false, storage_dir);
+    let mut owned_dir: Option<tempfile::TempDir> = None;
+    let storage_path: Option<std::path::PathBuf> = if let Some(path) = storage_dir {
+        Some(path.to_path_buf())
+    } else {
+        let dir = tempfile::TempDir::new().expect("fixture temp dir");
+        let path = dir.path().to_path_buf();
+        owned_dir = Some(dir);
+        Some(path)
+    };
+    let state = test_state_with_storage(true, false, storage_path.as_deref());
     let index = build_fixture_index();
     let generation = state.music_index.begin_rebuild();
     assert!(state.music_index.publish(generation, index.clone()));
-    (state, Fixture { index: Arc::new(index) })
+    (state, Fixture { index: Arc::new(index), _storage_dir: owned_dir })
 }
 
 fn payload_of(body: &str) -> Value {
@@ -1240,7 +1251,12 @@ fn media_state(temp_root: &std::path::Path) -> (Arc<crate::api::model::AppState>
         fixture_entry(&path_text(&lib.join("Plain/NoCover/01 - Quiet.mp3")), quiet),
         fixture_entry(&path_text(&foreign.join("secret.mp3")), foreign_track),
     ];
-    let dirs = vec![MusicScanDir { path: path_text(&lib), content_type: shared::model::LibraryContentType::Music }];
+    // The foreign track sits under its own build root, so the index
+    // carries it; the serving config below only allows the lib root.
+    let dirs = vec![
+        MusicScanDir { path: path_text(&lib), content_type: shared::model::LibraryContentType::Music },
+        MusicScanDir { path: path_text(&foreign), content_type: shared::model::LibraryContentType::Music },
+    ];
     let index = MusicIndex::build(&entries, &dirs, "The");
 
     let state = test_state(true, false);
@@ -1271,7 +1287,13 @@ fn media_state(temp_root: &std::path::Path) -> (Arc<crate::api::model::AppState>
     }
     let generation = state.music_index.begin_rebuild();
     assert!(state.music_index.publish(generation, index.clone()));
-    let media = MediaFixture { fixture: Fixture { index: Arc::new(index) }, storage, album_dir, cover_bytes, ffmpeg };
+    let media = MediaFixture {
+        fixture: Fixture { index: Arc::new(index), _storage_dir: None },
+        storage,
+        album_dir,
+        cover_bytes,
+        ffmpeg,
+    };
     (state, media)
 }
 
@@ -1318,6 +1340,87 @@ async fn stream_ranges_head_and_errors() {
     assert_eq!(error_code(std::str::from_utf8(&body).expect("utf8")), 70);
     let (_, _, body) = call_parts(&state, Method::GET, &format!("/rest/stream?f=json&{auth}"), &[]).await;
     assert_eq!(error_code(std::str::from_utf8(&body).expect("utf8")), 10);
+}
+
+#[tokio::test]
+async fn media_successes_carry_private_cache_control() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let (state, media) = media_state(temp.path());
+    let auth = auth_query("alice", "musicpass");
+    let id = media.fixture.track_id("Song One");
+    let base = format!("/rest/stream?id={id}&{auth}");
+    let (status, headers, _) = call_parts(&state, Method::GET, &base, &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(header_text(&headers, "cache-control").as_deref(), Some("private, no-cache"), "raw GET");
+    let (status, headers, _) = call_parts(&state, Method::HEAD, &base, &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(header_text(&headers, "cache-control").as_deref(), Some("private, no-cache"), "raw HEAD");
+    let (status, headers, _) = call_parts(&state, Method::GET, &format!("/rest/download?id={id}&{auth}"), &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(header_text(&headers, "cache-control").as_deref(), Some("private, no-cache"), "download");
+    let (status, headers, body) = call_parts(&state, Method::GET, &base, &[("range", "bytes=-5")]).await;
+    assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(header_text(&headers, "cache-control").as_deref(), Some("private, no-cache"), "raw range");
+    assert_eq!(body, b"FGHIJ");
+    std::fs::write(media.album_dir.join("01 - Song.mp3"), b"").expect("empty song writes");
+    let (status, _, _) = call_parts(&state, Method::GET, &base, &[("range", "bytes=-5")]).await;
+    assert_eq!(status, StatusCode::RANGE_NOT_SATISFIABLE, "suffix range on an empty file");
+}
+
+#[tokio::test]
+async fn transcode_success_carries_private_cache_control() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir_all(temp.path().join("lib/Artist/Album")).expect("album dir");
+    let Some((state, id)) = transcode_state(temp.path()) else {
+        eprintln!("ffmpeg unavailable; transcode cache-control test skipped");
+        return;
+    };
+    let auth = auth_query("alice", "musicpass");
+    let uri = format!("/rest/stream?id={id}&format=mp3&maxBitRate=128&{auth}");
+    let (status, headers, body) = call_parts(&state, Method::GET, &uri, &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!body.is_empty(), "transcoded body must not be empty");
+    assert_eq!(header_text(&headers, "cache-control").as_deref(), Some("private, no-cache"), "transcode GET");
+    let (status, headers, _) = call_parts(&state, Method::HEAD, &uri, &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(header_text(&headers, "cache-control").as_deref(), Some("private, no-cache"), "transcode HEAD");
+}
+
+#[tokio::test]
+async fn cover_art_head_answers_from_metadata_without_rendering() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let (state, media) = media_state(temp.path());
+    let auth = auth_query("alice", "musicpass");
+    let album = media.fixture.album_id("Album");
+    let (status, headers, body) =
+        call_parts(&state, Method::HEAD, &format!("/rest/getCoverArt?id={album}&size=32&{auth}"), &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.is_empty(), "HEAD body must be empty");
+    assert_eq!(header_text(&headers, "content-type").as_deref(), Some("image/png"), "HEAD sniffed type");
+    assert_eq!(
+        header_text(&headers, "content-length").as_deref(),
+        Some(media.cover_bytes.len().to_string().as_str()),
+        "HEAD length from metadata"
+    );
+    assert!(header_text(&headers, "etag").is_some(), "HEAD carries an etag");
+    assert_eq!(header_text(&headers, "cache-control").as_deref(), Some("private, no-cache"));
+    assert_eq!(cover_cache_names(&media.storage).len(), 0, "HEAD must not render or write the cache");
+}
+
+#[tokio::test]
+async fn cover_art_over_source_cap_is_not_found() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let (state, media) = media_state(temp.path());
+    let cover_path = media.album_dir.join("cover.png");
+    let file = std::fs::File::create(&cover_path).expect("oversize cover writes");
+    file.set_len(20 * 1024 * 1024 + 1).expect("sparse oversize cover sized");
+    drop(file);
+    let auth = auth_query("alice", "musicpass");
+    let album = media.fixture.album_id("Album");
+    let (status, _, body) =
+        call_parts(&state, Method::GET, &format!("/rest/getCoverArt?id={album}&f=json&{auth}"), &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(error_code(std::str::from_utf8(&body).expect("utf8")), 70, "oversize source counts as no cover");
 }
 
 #[tokio::test]
@@ -1405,7 +1508,7 @@ fn transcode_state(temp_root: &std::path::Path) -> Option<(Arc<crate::api::model
     let entries = vec![fixture_entry(&path_text(&flac_path), sine)];
     let dirs = vec![MusicScanDir { path: path_text(&lib), content_type: shared::model::LibraryContentType::Music }];
     let index = MusicIndex::build(&entries, &dirs, "The");
-    let fixture = Fixture { index: Arc::new(index.clone()) };
+    let fixture = Fixture { index: Arc::new(index.clone()), _storage_dir: None };
     let id = fixture.track_id("Sine Song");
 
     let state = test_state(true, false);
@@ -1536,7 +1639,7 @@ async fn cover_art_unscaled_for_every_id_kind_and_etag() {
         assert_eq!(status, StatusCode::OK, "id {id}");
         assert_eq!(body, media.cover_bytes, "id {id}");
         assert_eq!(header_text(&headers, "content-type").as_deref(), Some("image/png"), "id {id}");
-        assert_eq!(header_text(&headers, "cache-control").as_deref(), Some("public, max-age=86400"), "id {id}");
+        assert_eq!(header_text(&headers, "cache-control").as_deref(), Some("private, no-cache"), "id {id}");
         let current = header_text(&headers, "etag").expect("etag present");
         if etag.is_empty() {
             etag = current;
@@ -1703,7 +1806,7 @@ fn state_with_index(index: MusicIndex) -> (Arc<crate::api::model::AppState>, Fix
     let state = test_state(true, false);
     let generation = state.music_index.begin_rebuild();
     assert!(state.music_index.publish(generation, index.clone()));
-    (state, Fixture { index: Arc::new(index) })
+    (state, Fixture { index: Arc::new(index), _storage_dir: None })
 }
 
 #[tokio::test]
@@ -1950,17 +2053,20 @@ async fn star_rating_and_starred_lists() {
     assert_eq!(payload_of(&body)["song"]["userRating"], 3);
     let (_, body) =
         call(&state, Method::GET, &format!("/rest/setRating?f=json&id={alpha}&rating=7&{auth}"), None).await;
-    assert_eq!(error_code(&body), 10);
+    assert_eq!(error_code(&body), 0);
     let (_, body) =
         call(&state, Method::GET, &format!("/rest/setRating?f=json&id={alpha}&rating=abc&{auth}"), None).await;
-    assert_eq!(error_code(&body), 10);
+    assert_eq!(error_code(&body), 0);
     let (_, body) = call(&state, Method::GET, &format!("/rest/setRating?f=json&id={alpha}&{auth}"), None).await;
     assert_eq!(error_code(&body), 10);
     let (_, body) =
         call(&state, Method::GET, &format!("/rest/setRating?f=json&id={alpha}&rating=0&{auth}"), None).await;
     assert_eq!(status_field(&body), "ok");
     let (_, body) = call(&state, Method::GET, &format!("/rest/getSong?f=json&id={alpha}&{auth}"), None).await;
-    assert!(payload_of(&body)["song"].get("userRating").is_none());
+    assert_eq!(payload_of(&body)["status"], "ok");
+    let song = payload_of(&body)["song"].clone();
+    assert!(song.is_object(), "{song}");
+    assert!(song.get("userRating").is_none(), "{song}");
 
     let (_, body) = call(&state, Method::GET, &format!("/rest/setRating?f=json&id={hits}&rating=5&{auth}"), None).await;
     assert_eq!(status_field(&body), "ok");
@@ -2047,6 +2153,76 @@ async fn scrobble_now_playing_counts_and_hook() {
     assert_eq!(recorded[2].played_at_ms, 1000);
 }
 
+#[tokio::test]
+async fn submission_does_not_set_now_playing() {
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    let (state, fixture) = state_with_fixture_in(Some(dir.path()));
+    let auth = auth_query("alice", "musicpass");
+    let alpha = fixture.track_id("Alpha Song");
+    let (_, body) =
+        call(&state, Method::GET, &format!("/rest/scrobble?f=json&id={alpha}&c=PhoneApp&{auth}"), None).await;
+    assert_eq!(status_field(&body), "ok");
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getNowPlaying?f=json&{auth}"), None).await;
+    assert_eq!(status_field(&body), "ok");
+    assert!(payload_of(&body)["nowPlaying"].get("entry").is_none(), "submission must not set now playing");
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getSong?f=json&id={alpha}&{auth}"), None).await;
+    assert_eq!(payload_of(&body)["song"]["playCount"], 1);
+}
+
+#[tokio::test]
+async fn rating_validation_codes_and_clear() {
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    let (state, fixture) = state_with_fixture_in(Some(dir.path()));
+    let auth = auth_query("alice", "musicpass");
+    let alpha = fixture.track_id("Alpha Song");
+    for (suffix, expected) in [("rating=6", 0), ("rating=abc", 0), ("rating=-1", 0), ("", 10)] {
+        let glue = if suffix.is_empty() { "" } else { "&" };
+        let (_, body) =
+            call(&state, Method::GET, &format!("/rest/setRating?f=json&id={alpha}{glue}{suffix}&{auth}"), None).await;
+        assert_eq!(error_code(&body), expected, "suffix {suffix}: {body}");
+    }
+    let (_, body) =
+        call(&state, Method::GET, &format!("/rest/setRating?f=json&id={alpha}&rating=5&{auth}"), None).await;
+    assert_eq!(status_field(&body), "ok");
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getSong?f=json&id={alpha}&{auth}"), None).await;
+    assert_eq!(payload_of(&body)["song"]["userRating"], 5);
+    let (_, body) =
+        call(&state, Method::GET, &format!("/rest/setRating?f=json&id={alpha}&rating=0&{auth}"), None).await;
+    assert_eq!(status_field(&body), "ok");
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getSong?f=json&id={alpha}&{auth}"), None).await;
+    assert!(payload_of(&body)["song"].get("userRating").is_none(), "rating 0 clears");
+}
+
+#[tokio::test]
+async fn play_queue_by_index_without_a_visible_current_omits_index_and_position() {
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    let (state, fixture) = state_with_fixture_in(Some(dir.path()));
+    let auth = auth_query("alice", "musicpass");
+    let alpha = fixture.track_id("Alpha Song");
+
+    let (_, body) = call(
+        &state,
+        Method::GET,
+        &format!("/rest/savePlayQueue?f=json&id={alpha}&id=bogus&current=bogus&position=1500&{auth}"),
+        None,
+    )
+    .await;
+    assert_eq!(status_field(&body), "ok");
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getPlayQueueByIndex?f=json&{auth}"), None).await;
+    let by_index = payload_of(&body)["playQueueByIndex"].clone();
+    assert!(by_index.get("currentIndex").is_none(), "vanished current has no index: {by_index}");
+    assert!(by_index.get("position").is_none(), "vanished current has no position: {by_index}");
+    assert_eq!(ids_at(&by_index["entry"]), vec![alpha.clone()]);
+
+    let (_, body) =
+        call(&state, Method::GET, &format!("/rest/savePlayQueue?f=json&id={alpha}&position=1500&{auth}"), None).await;
+    assert_eq!(status_field(&body), "ok");
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getPlayQueueByIndex?f=json&{auth}"), None).await;
+    let by_index = payload_of(&body)["playQueueByIndex"].clone();
+    assert!(by_index.get("currentIndex").is_none(), "no saved current has no index: {by_index}");
+    assert!(by_index.get("position").is_none(), "no saved current has no position: {by_index}");
+}
+
 #[test]
 fn now_playing_expiry_boundaries() {
     use crate::api::model::NowPlayingEntry;
@@ -2056,6 +2232,7 @@ fn now_playing_expiry_boundaries() {
         client: "phone".to_string(),
         player_id: 0,
         started_ms: 1_000_000,
+        expires_at_ms: 1_240_000,
     };
     // 180 seconds of track plus 60 seconds grace.
     assert!(super::user::now_playing_live(&entry, Some(180), 1_000_000 + 239_999));
@@ -2123,8 +2300,10 @@ async fn play_queue_and_by_index_variants() {
     let (_, body) = call(&state, Method::GET, &format!("/rest/savePlayQueue?f=json&{auth}"), None).await;
     assert_eq!(status_field(&body), "ok");
     let (_, body) = call(&state, Method::GET, &format!("/rest/getPlayQueue?f=json&{auth}"), None).await;
+    assert_eq!(payload_of(&body)["status"], "ok");
     let queue = payload_of(&body)["playQueue"].clone();
-    assert!(queue.get("entry").is_none() && queue.get("current").is_none());
+    assert!(queue.is_object(), "{queue}");
+    assert!(queue.get("entry").is_none() && queue.get("current").is_none(), "{queue}");
 }
 
 #[tokio::test]
@@ -2204,4 +2383,543 @@ async fn concurrent_star_requests_do_not_lose_updates() {
     assert_eq!(starred["song"].as_array().expect("starred songs").len(), 7);
     assert_eq!(ids_at(&starred["album"]), vec![hits]);
     assert_eq!(ids_at(&starred["artist"]), vec![artist_a]);
+}
+
+#[tokio::test]
+async fn head_on_writing_endpoint_is_405_and_changes_nothing() {
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    let (state, fixture) = state_with_fixture_in(Some(dir.path()));
+    let auth = auth_query("alice", "musicpass");
+    let alpha = fixture.track_id("Alpha Song");
+
+    let (status, headers, body) =
+        call_parts(&state, Method::HEAD, &format!("/rest/star?f=json&id={alpha}&{auth}"), &[]).await;
+    assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(header_text(&headers, "allow").as_deref(), Some("GET, POST"));
+    assert_eq!(body, [] as [u8; 0]);
+
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getStarred2?f=json&{auth}"), None).await;
+    assert_eq!(payload_of(&body)["status"], "ok");
+    assert!(payload_of(&body)["starred2"].get("song").is_none());
+
+    let (status, _, body) = call_parts(&state, Method::HEAD, &format!("/rest/ping?f=json&{auth}"), &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, [] as [u8; 0]);
+}
+
+#[tokio::test]
+async fn jsonp_without_callback_on_scrobble_counts_no_play() {
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    let (state, fixture) = state_with_fixture_in(Some(dir.path()));
+    let auth = auth_query("alice", "musicpass");
+    let alpha = fixture.track_id("Alpha Song");
+
+    let (_, body) = call(&state, Method::GET, &format!("/rest/scrobble?f=jsonp&id={alpha}&{auth}"), None).await;
+    assert_eq!(error_code(&body), 10);
+
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getNowPlaying?f=json&{auth}"), None).await;
+    assert_eq!(payload_of(&body)["status"], "ok");
+    assert!(payload_of(&body)["nowPlaying"].get("entry").is_none());
+}
+
+#[tokio::test]
+async fn jsonp_callback_shape_matrix() {
+    let state = test_state(true, false);
+    let auth = auth_query("bob", "bobpass");
+    for (callback, valid) in [
+        ("app.cb", true),
+        ("app..cb", false),
+        ("app.", false),
+        (".app", false),
+        ("1app", false),
+        ("app.1cb", false),
+        ("class.cb", false),
+        ("app.class", true),
+        ("_cb", true),
+        ("$cb", true),
+        ("app.cb1", true),
+    ] {
+        let (_, body) =
+            call(&state, Method::GET, &format!("/rest/ping?f=jsonp&callback={callback}&{auth}"), None).await;
+        if valid {
+            assert!(body.starts_with(&format!("{callback}(")), "{callback}: {body}");
+        } else {
+            assert_eq!(error_code(&body), 10, "{callback}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn head_stream_keeps_active_stream_and_headers() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let (state, media) = media_state(temp.path());
+    let auth = auth_query("alice", "musicpass");
+    let id = media.fixture.track_id("Song One");
+    let base = format!("/rest/stream?id={id}&{auth}");
+
+    let held = router(&state)
+        .oneshot(Request::builder().method(Method::GET).uri(&base).body(Body::empty()).expect("request builds"))
+        .await
+        .expect("router answers");
+    assert_eq!(held.status(), StatusCode::OK);
+    let (_, connections_before) = state.active_users.active_users_and_connections().await;
+    assert_eq!(connections_before, 1);
+
+    let (status, headers, body) = call_parts(&state, Method::HEAD, &base, &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(header_text(&headers, "content-type").as_deref(), Some("audio/x-fixture-tone"));
+    assert_eq!(header_text(&headers, "content-length").as_deref(), Some("20"));
+    assert_eq!(header_text(&headers, "accept-ranges").as_deref(), Some("bytes"));
+    assert_eq!(body, [] as [u8; 0]);
+
+    let (_, connections_after) = state.active_users.active_users_and_connections().await;
+    assert_eq!(connections_after, connections_before);
+    let bytes = axum::body::to_bytes(held.into_body(), 1_000_000).await.expect("held body reads");
+    assert_eq!(bytes.as_ref(), SONG_BYTES);
+
+    let (status, headers, body) = call_parts(&state, Method::HEAD, &base, &[("range", "bytes=0-9")]).await;
+    assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(header_text(&headers, "content-length").as_deref(), Some("10"));
+    assert_eq!(header_text(&headers, "content-range").as_deref(), Some("bytes 0-9/20"));
+    assert_eq!(body, [] as [u8; 0]);
+
+    let (status, headers, body) =
+        call_parts(&state, Method::HEAD, &format!("/rest/download?id={id}&{auth}"), &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(header_text(&headers, "content-length").as_deref(), Some("20"));
+    assert!(
+        header_text(&headers, "content-disposition").is_some_and(|value| value.starts_with("attachment;")),
+        "{headers:?}"
+    );
+    assert_eq!(body, [] as [u8; 0]);
+}
+
+#[tokio::test]
+async fn head_stream_does_not_evict_at_connection_limit() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let (state, media) = media_state(temp.path());
+    let mut alice = user("alice", "alicepass", Some("musicpass"), true);
+    alice.max_connections = 1;
+    let dto = ApiProxyConfigDto {
+        user: vec![TargetUserDto { target: "main".to_string(), credentials: vec![alice] }],
+        ..Default::default()
+    };
+    let mut api_proxy = ApiProxyConfig::from(&dto);
+    for target_user in &mut api_proxy.user {
+        for credentials in &mut target_user.credentials {
+            Arc::make_mut(credentials).resolve_plan(&std::collections::HashMap::new());
+        }
+    }
+    state.app_config.api_proxy.store(Some(Arc::new(api_proxy)));
+
+    let auth = auth_query("alice", "musicpass");
+    let first = media.fixture.track_id("Song One");
+    let second = media.fixture.track_id("Second Song");
+    let held = router(&state)
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/rest/stream?id={first}&{auth}"))
+                .body(Body::empty())
+                .expect("request builds"),
+        )
+        .await
+        .expect("router answers");
+    assert_eq!(held.status(), StatusCode::OK);
+    let (_, connections_before) = state.active_users.active_users_and_connections().await;
+    assert_eq!(connections_before, 1);
+
+    let (status, headers, body) =
+        call_parts(&state, Method::HEAD, &format!("/rest/stream?id={second}&{auth}"), &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(header_text(&headers, "content-length").as_deref(), Some("18"));
+    assert_eq!(body, [] as [u8; 0]);
+
+    let (_, connections_after) = state.active_users.active_users_and_connections().await;
+    assert_eq!(connections_after, connections_before);
+    let bytes = axum::body::to_bytes(held.into_body(), 1_000_000).await.expect("held body reads");
+    assert_eq!(bytes.as_ref(), SONG_BYTES);
+}
+
+fn duplicate_music_password_proxy() -> ApiProxyConfig {
+    let dto = ApiProxyConfigDto {
+        user: vec![TargetUserDto {
+            target: "main".to_string(),
+            credentials: vec![
+                user("alice", "alicepass", Some("musicpass"), true),
+                user("mallory", "mallorypass", Some("musicpass"), true),
+            ],
+        }],
+        ..Default::default()
+    };
+    let mut api_proxy = ApiProxyConfig::from(&dto);
+    for target_user in &mut api_proxy.user {
+        for credentials in &mut target_user.credentials {
+            Arc::make_mut(credentials).resolve_plan(&std::collections::HashMap::new());
+        }
+    }
+    api_proxy
+}
+
+#[tokio::test]
+async fn duplicate_api_key_is_rejected_not_first_match() {
+    let state = test_state(true, false);
+    state
+        .app_config
+        .set_api_proxy_at_startup(duplicate_music_password_proxy())
+        .expect("startup tolerates an existing duplicate");
+    assert!(state.app_config.api_proxy.load_full().is_some(), "the startup publish stores the config");
+    let (_, body) = call(&state, Method::GET, "/rest/ping?f=json&apiKey=musicpass", None).await;
+    assert_eq!(error_code(&body), 44);
+}
+
+#[tokio::test]
+async fn duplicate_subsonic_password_is_a_config_error() {
+    let state = test_state(true, false);
+    let result = state.app_config.set_api_proxy(duplicate_music_password_proxy());
+    let err = result.expect_err("duplicate music passwords must not publish");
+    assert!(err.to_string().contains("subsonic_password"), "{err}");
+}
+
+#[tokio::test]
+async fn token_path_without_token_is_error_10() {
+    let state = test_state(true, false);
+    let (_, body) = call(&state, Method::GET, &format!("/rest/ping?f=json&u=bob&s={SALT}"), None).await;
+    assert_eq!(error_code(&body), 10);
+    let (_, body) = call(&state, Method::GET, "/rest/ping?f=json&u=bob&t=abc", None).await;
+    assert_eq!(error_code(&body), 10);
+}
+
+#[tokio::test]
+async fn form_content_type_is_case_insensitive_with_parameters() {
+    let state = test_state(true, false);
+    let auth = auth_query("bob", "bobpass");
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri("/rest/ping")
+        .header("content-type", "Application/X-Www-Form-Urlencoded; charset=UTF-8")
+        .body(Body::from(format!("f=json&{auth}")))
+        .expect("request builds");
+    let response = router(&state).oneshot(request).await.expect("router answers");
+    let bytes = axum::body::to_bytes(response.into_body(), 1_000_000).await.expect("body reads");
+    let body = String::from_utf8(bytes.to_vec()).expect("body is utf8");
+    assert_eq!(status_field(&body), "ok");
+}
+
+#[test]
+fn xml_output_replaces_forbidden_characters() {
+    let fixture = json!({"status": "o\u{0}k", "note": "a\u{0}b\u{8}c\u{1f}d\u{fffe}e"});
+    let xml = render_xml(fixture.as_object().expect("object")).expect("xml renders");
+    assert!(!xml.contains('\u{0}'), "{xml:?}");
+    assert!(!xml.contains('\u{8}'), "{xml:?}");
+    assert!(!xml.contains('\u{1f}'), "{xml:?}");
+    assert!(!xml.contains('\u{fffe}'), "{xml:?}");
+    assert!(xml.contains('\u{fffd}'), "{xml:?}");
+}
+
+#[tokio::test]
+async fn transcode_offset_extension_follows_transcoding_config() {
+    let state = test_state(true, false);
+    let names = |body: &str| -> Vec<String> {
+        payload_of(body)["openSubsonicExtensions"]
+            .as_array()
+            .expect("extensions array")
+            .iter()
+            .map(|item| item["name"].as_str().expect("extension name").to_string())
+            .collect()
+    };
+    let (_, body) = call(&state, Method::GET, "/rest/getOpenSubsonicExtensions?f=json", None).await;
+    assert_eq!(payload_of(&body)["status"], "ok");
+    assert!(names(&body).iter().any(|name| name == "transcodeOffset"));
+
+    {
+        let mut config = (*state.app_config.config.load_full()).clone();
+        if let Some(subsonic) = config.subsonic.as_mut() {
+            subsonic.transcoding = false;
+        }
+        state.app_config.config.store(Arc::new(config));
+    }
+    let (_, body) = call(&state, Method::GET, "/rest/getOpenSubsonicExtensions?f=json", None).await;
+    let names = names(&body);
+    assert!(!names.iter().any(|name| name == "transcodeOffset"), "{names:?}");
+    assert!(names.iter().any(|name| name == "formPost"), "{names:?}");
+}
+
+#[tokio::test]
+async fn default_fixture_has_its_own_storage_dir() {
+    let (state, fixture) = state_with_fixture();
+    let first = state.app_config.config.load().storage_dir.clone();
+    assert_ne!(first, "");
+    assert!(std::path::Path::new(&first).is_dir(), "{first}");
+    let (other_state, other_fixture) = state_with_fixture();
+    let second = other_state.app_config.config.load().storage_dir.clone();
+    assert_ne!(second, "");
+    assert_ne!(first, second);
+    drop(fixture);
+    drop(other_fixture);
+}
+
+#[tokio::test]
+async fn envelope_responses_carry_private_no_store() {
+    let state = test_state(true, false);
+    let auth = auth_query("bob", "bobpass");
+    for uri in [
+        format!("/rest/ping?f=json&{auth}"),
+        format!("/rest/ping?{auth}"),
+        format!("/rest/ping?f=jsonp&callback=app.cb&{auth}"),
+        format!("/rest/ping?f=jsonp&callback=bad-name&{auth}"),
+        "/rest/ping?f=json".to_string(),
+    ] {
+        let (_, headers, _) = call_parts(&state, Method::GET, &uri, &[]).await;
+        assert_eq!(header_text(&headers, "cache-control").as_deref(), Some("private, no-store"), "{uri}");
+    }
+}
+
+#[tokio::test]
+async fn jsonp_bad_callback_keeps_the_original_error() {
+    let state = test_state(true, false);
+    let wrong = auth_query("bob", "wrong");
+    let (_, body) = call(&state, Method::GET, &format!("/rest/ping?f=jsonp&callback=bad-name&{wrong}"), None).await;
+    assert_eq!(error_code(&body), 40, "{body}");
+    let auth = auth_query("bob", "bobpass");
+    let (_, body) =
+        call(&state, Method::GET, &format!("/rest/stream?f=jsonp&callback=bad-name&id=tr-nope&{auth}"), None).await;
+    assert_eq!(error_code(&body), 70, "{body}");
+}
+
+#[tokio::test]
+async fn password_with_token_or_salt_is_error_43() {
+    let legacy_on = test_state(true, true);
+    let (_, body) = call(&legacy_on, Method::GET, "/rest/ping?f=json&u=bob&p=bobpass&t=garbage&s=x", None).await;
+    assert_eq!(error_code(&body), 43, "{body}");
+    let (_, body) = call(&legacy_on, Method::GET, "/rest/ping?f=json&u=bob&p=bobpass&s=x", None).await;
+    assert_eq!(error_code(&body), 43, "{body}");
+
+    let legacy_off = test_state(true, false);
+    let valid = token("bobpass", SALT);
+    let (_, body) =
+        call(&legacy_off, Method::GET, &format!("/rest/ping?f=json&u=bob&p=whatever&t={valid}&s={SALT}"), None).await;
+    assert_eq!(error_code(&body), 43, "{body}");
+}
+
+#[tokio::test]
+async fn music_folder_id_malformed_is_a_generic_error() {
+    let (state, _fixture) = state_with_fixture();
+    let auth = auth_query("alice", "musicpass");
+    for raw in ["abc", "-1"] {
+        let (_, body) =
+            call(&state, Method::GET, &format!("/rest/getStarred?f=json&musicFolderId={raw}&{auth}"), None).await;
+        assert_eq!(error_code(&body), 0, "musicFolderId={raw}: {body}");
+    }
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getStarred?f=json&musicFolderId=99&{auth}"), None).await;
+    assert_eq!(error_code(&body), 70, "{body}");
+}
+
+#[tokio::test]
+async fn star_unknown_or_directory_id_is_error_70_before_any_change() {
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    let (state, fixture) = state_with_fixture_in(Some(dir.path()));
+    let auth = auth_query("alice", "musicpass");
+    let alpha = fixture.track_id("Alpha Song");
+    let dir_id = fixture.dir_id("/lib/Various Artists");
+
+    let (_, body) = call(&state, Method::GET, &format!("/rest/star?f=json&id={alpha}&id=tr-nope&{auth}"), None).await;
+    assert_eq!(error_code(&body), 70, "{body}");
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getStarred2?f=json&{auth}"), None).await;
+    assert!(payload_of(&body)["starred2"].get("song").is_none(), "nothing starred: {body}");
+
+    let (_, body) = call(&state, Method::GET, &format!("/rest/star?f=json&id={dir_id}&{auth}"), None).await;
+    assert_eq!(error_code(&body), 70, "{body}");
+
+    // Unstar stays lenient for unknown ids.
+    let (_, body) = call(&state, Method::GET, &format!("/rest/unstar?f=json&id=tr-nope&{auth}"), None).await;
+    assert_eq!(status_field(&body), "ok", "{body}");
+
+    // A directory can still be rated; that read path stays intact.
+    let (_, body) =
+        call(&state, Method::GET, &format!("/rest/setRating?f=json&id={dir_id}&rating=4&{auth}"), None).await;
+    assert_eq!(status_field(&body), "ok", "{body}");
+}
+
+#[tokio::test]
+async fn scrobble_unknown_id_is_error_70_before_counting() {
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    let (state, fixture) = state_with_fixture_in(Some(dir.path()));
+    let auth = auth_query("alice", "musicpass");
+    let alpha = fixture.track_id("Alpha Song");
+    let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+    state.subsonic_users.set_scrobble_hook(Some(Arc::new(RecordedScrobbles { events: Arc::clone(&events) })));
+
+    let (_, body) =
+        call(&state, Method::GET, &format!("/rest/scrobble?f=json&id={alpha}&id=tr-nope&{auth}"), None).await;
+    assert_eq!(error_code(&body), 70, "{body}");
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getSong?f=json&id={alpha}&{auth}"), None).await;
+    assert!(payload_of(&body)["song"].get("playCount").is_none(), "not counted: {body}");
+    assert_eq!(events.lock().expect("hook lock").len(), 0);
+
+    let (_, body) = call(
+        &state,
+        Method::GET,
+        &format!("/rest/scrobble?f=json&id=tr-nope&submission=false&c=PhoneApp&{auth}"),
+        None,
+    )
+    .await;
+    assert_eq!(error_code(&body), 70, "{body}");
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getNowPlaying?f=json&{auth}"), None).await;
+    assert!(payload_of(&body)["nowPlaying"].get("entry").is_none(), "no now playing: {body}");
+    assert_eq!(events.lock().expect("hook lock").len(), 0);
+}
+
+#[tokio::test]
+async fn play_queue_by_index_duplicate_current_keeps_its_rank() {
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    let (state, fixture) = state_with_fixture_in(Some(dir.path()));
+    let auth = auth_query("alice", "musicpass");
+    let alpha = fixture.track_id("Alpha Song");
+    let beta = fixture.track_id("Beta Song");
+
+    let (_, body) = call(
+        &state,
+        Method::GET,
+        &format!("/rest/savePlayQueueByIndex?f=json&id={alpha}&id={beta}&id={alpha}&currentIndex=2&{auth}"),
+        None,
+    )
+    .await;
+    assert_eq!(status_field(&body), "ok", "{body}");
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getPlayQueueByIndex?f=json&{auth}"), None).await;
+    assert_eq!(payload_of(&body)["playQueueByIndex"]["currentIndex"], 2, "{body}");
+
+    let (_, body) = call(
+        &state,
+        Method::GET,
+        &format!("/rest/savePlayQueueByIndex?f=json&id={alpha}&id=tr-nope&id={alpha}&currentIndex=2&{auth}"),
+        None,
+    )
+    .await;
+    assert_eq!(status_field(&body), "ok", "{body}");
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getPlayQueueByIndex?f=json&{auth}"), None).await;
+    assert_eq!(payload_of(&body)["playQueueByIndex"]["currentIndex"], 1, "{body}");
+}
+
+#[tokio::test]
+async fn empty_playlist_name_keeps_the_old_name_and_empty_comment_clears() {
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    let (state, fixture) = state_with_fixture_in(Some(dir.path()));
+    let auth = auth_query("alice", "musicpass");
+    let alpha = fixture.track_id("Alpha Song");
+
+    let (_, body) =
+        call(&state, Method::GET, &format!("/rest/createPlaylist?f=json&name=Mix&songId={alpha}&{auth}"), None).await;
+    let playlist_id = payload_of(&body)["playlist"]["id"].as_str().expect("playlist id").to_string();
+
+    let (_, body) = call(
+        &state,
+        Method::GET,
+        &format!("/rest/updatePlaylist?f=json&playlistId={playlist_id}&name=&comment=hi&{auth}"),
+        None,
+    )
+    .await;
+    assert_eq!(status_field(&body), "ok", "{body}");
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getPlaylist?f=json&id={playlist_id}&{auth}"), None).await;
+    let playlist = payload_of(&body)["playlist"].clone();
+    assert_eq!(playlist["name"], "Mix", "{body}");
+    assert_eq!(playlist["comment"], "hi", "{body}");
+
+    let (_, body) = call(
+        &state,
+        Method::GET,
+        &format!("/rest/createPlaylist?f=json&playlistId={playlist_id}&name=&songId={alpha}&{auth}"),
+        None,
+    )
+    .await;
+    assert_eq!(payload_of(&body)["playlist"]["name"], "Mix", "{body}");
+
+    let (_, body) = call(
+        &state,
+        Method::GET,
+        &format!("/rest/updatePlaylist?f=json&playlistId={playlist_id}&comment=&{auth}"),
+        None,
+    )
+    .await;
+    assert_eq!(status_field(&body), "ok", "{body}");
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getPlaylist?f=json&id={playlist_id}&{auth}"), None).await;
+    assert!(payload_of(&body)["playlist"].get("comment").is_none(), "comment cleared: {body}");
+}
+
+fn broken_user_state(storage_dir: &std::path::Path) {
+    let stem = hex::encode(blake3::hash(b"alice").as_bytes());
+    let path = storage_dir.join("subsonic").join("users").join(format!("{stem}.json"));
+    std::fs::create_dir_all(&path).expect("state path blocks as a directory");
+}
+
+#[tokio::test]
+async fn user_state_error_hides_the_server_path_from_clients() {
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    let (state, fixture) = state_with_fixture_in(Some(dir.path()));
+    broken_user_state(dir.path());
+    let auth = auth_query("alice", "musicpass");
+    let alpha = fixture.track_id("Alpha Song");
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getSong?f=json&id={alpha}&{auth}"), None).await;
+    assert_eq!(error_code(&body), 0, "{body}");
+    let message = payload_of(&body)["error"]["message"].as_str().expect("error message").to_string();
+    assert_eq!(message, "Internal server error", "{body}");
+    assert!(!body.contains(&*dir.path().to_string_lossy()), "path leaked: {body}");
+}
+
+#[tokio::test]
+async fn get_indexes_unchanged_check_skips_the_user_state_load() {
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    let (state, _fixture) = state_with_fixture_in(Some(dir.path()));
+    broken_user_state(dir.path());
+    let auth = auth_query("alice", "musicpass");
+    let (_, body) =
+        call(&state, Method::GET, &format!("/rest/getIndexes?f=json&ifModifiedSince=9999999999999&{auth}"), None).await;
+    assert_eq!(status_field(&body), "ok", "{body}");
+}
+
+#[tokio::test]
+async fn get_playlist_unknown_id_stays_not_found_on_repeat() {
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    let (state, _fixture) = state_with_fixture_in(Some(dir.path()));
+    let auth = auth_query("alice", "musicpass");
+    for _ in 0..2 {
+        let (_, body) = call(&state, Method::GET, &format!("/rest/getPlaylist?f=json&id=pl-bogus&{auth}"), None).await;
+        assert_eq!(error_code(&body), 70, "{body}");
+    }
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getPlaylist?f=json&id=pl-bogus&{auth}"), None).await;
+    assert_eq!(error_code(&body), 70, "{body}");
+}
+
+#[tokio::test]
+async fn lyrics_all_empty_sidecar_answers_no_lyrics() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let (state, media) = media_state(temp.path());
+    write_bytes(&media.album_dir.join("03 - Side.lrc"), b"[00:01.00]\n[00:02.00]\n");
+    let auth = auth_query("alice", "musicpass");
+    let (_, body) = call(
+        &state,
+        Method::GET,
+        &format!("/rest/getLyrics?f=json&artist=side%20artist&title=side%20song&{auth}"),
+        None,
+    )
+    .await;
+    assert_eq!(payload_of(&body)["lyrics"], json!({}), "{body}");
+}
+
+#[tokio::test]
+async fn indexes_and_scan_status_carry_one_config_generation() {
+    let (state, fixture) = state_with_fixture();
+    let auth = auth_query("alice", "musicpass");
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getArtists?f=json&{auth}"), None).await;
+    assert_eq!(payload_of(&body)["artists"]["ignoredArticles"], "The", "{body}");
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getScanStatus?f=json&{auth}"), None).await;
+    assert_eq!(payload_of(&body)["scanStatus"], json!({"scanning": false, "count": fixture.index.track_count()}));
+    state.music_index.scan_started();
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getScanStatus?f=json&{auth}"), None).await;
+    assert_eq!(
+        payload_of(&body)["scanStatus"],
+        json!({"scanning": true, "count": fixture.index.track_count()}),
+        "{body}"
+    );
+    state.music_index.scan_finished();
 }

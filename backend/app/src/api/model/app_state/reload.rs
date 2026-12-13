@@ -293,6 +293,12 @@ impl AppState {
         if old_storage_dir != storage_dir {
             // A derived index describes the playlist files of the previous storage directory.
             self.playlists.clear_item_indexes();
+            // The Subsonic user state store stays bound to the directory
+            // it started with; its files move to the new one only after
+            // a restart.
+            log::warn!(
+                "Storage directory changed from {old_storage_dir} to {storage_dir}: Subsonic music state stays in the old directory until the next restart"
+            );
         }
         let geoip_reload_needed =
             changes.flags.contains(UpdateChangesFlags::Geoip) || (use_geoip && old_storage_dir != storage_dir);
@@ -396,5 +402,32 @@ impl AppState {
         if let Err(rejection) = self.system_jobs.submit_imdb_update(source) {
             log::warn!("The IMDb ratings download was not queued: {}", rejection.message());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        super::change_detection::{UpdateChanges, UpdateChangesFlags, UpdateChangesFlagsSet},
+        cancel_services,
+    };
+    use crate::{api::model::create_test_app_state, model::Config};
+
+    #[tokio::test]
+    async fn cancel_services_keeps_the_subsonic_token() {
+        let state = create_test_app_state(Config::default());
+        let subsonic_before = state.cancel_tokens.load().subsonic.clone();
+        let scheduler_before = state.cancel_tokens.load().scheduler.clone();
+        let mut flags = UpdateChangesFlagsSet::new();
+        flags.set(UpdateChangesFlags::Scheduler);
+        let changes = UpdateChanges { flags, targets: None };
+        cancel_services(&state, &changes);
+        assert!(scheduler_before.is_cancelled(), "scheduler token rotated");
+        assert!(!subsonic_before.is_cancelled(), "subsonic token not cancelled by a scheduler reload");
+        subsonic_before.cancel();
+        assert!(
+            state.cancel_tokens.load().subsonic.is_cancelled(),
+            "the loaded subsonic token is the same token as before the reload"
+        );
     }
 }

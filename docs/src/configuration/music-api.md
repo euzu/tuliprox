@@ -23,8 +23,13 @@ files: `auto` classifies by file extension. Each scan directory keeps its own `e
 `follow_symlinks` settings.
 
 The default `supported_extensions` list contains the video extensions and these audio extensions: `mp3`, `flac`,
-`m4a`, `aac`, `ogg`, `oga`, `opus`, `wav`, `wma`, `aiff`, `ape`, `wv`. If you configured a custom extension list,
-add the audio extensions your files use. Extension matching ignores case and a leading dot.
+`m4a`, `aac`, `ogg`, `oga`, `opus`, `wav`, `wma`, `aiff`, `ape`, `wv`. Extension matching ignores case and a
+leading dot.
+
+Music files are recognized by the built-in audio extension list: `mp3`, `flac`, `m4a`, `aac`, `ogg`, `oga`,
+`opus`, `wav`, `wma`, `aiff`, `ape`, `wv`. Only files with one of these extensions become music tracks. Adding
+other extensions to `supported_extensions` does not make them tracks: a music directory catalogs only the
+built-in audio extensions, and an `auto` directory classifies any other extension as video.
 
 Run a library scan after adding the directory (schedule, CLI `--scan-library`, or the library scan API). The music
 catalog is built from the scan result and is rebuilt after every scan.

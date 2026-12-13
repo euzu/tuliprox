@@ -8,3 +8,12 @@ fn users_require_identity_and_actions_in_their_own_definition() {
     let controls: Vec<_> = columns.iter().filter(|column| !column.content).map(|column| column.id.as_str()).collect();
     assert_eq!(controls, vec!["actions"]);
 }
+
+#[test]
+fn scrobbling_action_needs_read_and_write_and_no_local_mode() {
+    assert!(scrobbling_action_visible(true, true, true, false));
+    assert!(!scrobbling_action_visible(true, false, true, false));
+    assert!(!scrobbling_action_visible(true, true, false, false));
+    assert!(!scrobbling_action_visible(true, true, true, true));
+    assert!(!scrobbling_action_visible(false, true, true, false));
+}

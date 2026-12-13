@@ -22,7 +22,9 @@ impl Default for ListenBrainzConfig {
 macros::from_impl!(ListenBrainzConfig);
 
 impl From<&ListenBrainzConfigDto> for ListenBrainzConfig {
-    fn from(dto: &ListenBrainzConfigDto) -> Self { Self { enabled: dto.enabled, api_url: dto.api_url.clone() } }
+    fn from(dto: &ListenBrainzConfigDto) -> Self {
+        Self { enabled: dto.enabled, api_url: dto.api_url.trim().to_string() }
+    }
 }
 
 impl From<&ListenBrainzConfig> for ListenBrainzConfigDto {
@@ -42,7 +44,11 @@ macros::from_impl!(LastFmConfig);
 
 impl From<&LastFmConfigDto> for LastFmConfig {
     fn from(dto: &LastFmConfigDto) -> Self {
-        Self { enabled: dto.enabled, api_key: dto.api_key.clone(), api_secret: dto.api_secret.clone() }
+        Self {
+            enabled: dto.enabled,
+            api_key: dto.api_key.as_deref().map(str::trim).filter(|value| !value.is_empty()).map(str::to_string),
+            api_secret: dto.api_secret.as_deref().map(str::trim).filter(|value| !value.is_empty()).map(str::to_string),
+        }
     }
 }
 
@@ -110,9 +116,22 @@ impl SubsonicConfig {
     /// Fails when the transcode cap cannot admit any stream. A cap of
     /// zero would reject every transcoded request, so the config
     /// demands a usable value instead of a silent always-busy server.
+    /// A disabled block skips every check, so it can be configured
+    /// incomplete and enabled later.
     pub fn prepare(&self) -> Result<(), TuliproxError> {
+        if !self.enabled {
+            return Ok(());
+        }
         if self.max_transcodes == 0 {
             return Err(TuliproxError::ConfigBase("subsonic.max_transcodes must be at least 1".to_string()));
+        }
+        if self.scrobbling.listenbrainz.enabled {
+            let api_url = self.scrobbling.listenbrainz.api_url.trim();
+            if api_url.is_empty() || url::Url::parse(api_url).is_err() {
+                return Err(TuliproxError::ConfigBase(
+                    "subsonic.scrobbling.listenbrainz.api_url must be a valid URL when enabled".to_string(),
+                ));
+            }
         }
         if self.scrobbling.lastfm.enabled
             && (secret_missing(self.scrobbling.lastfm.api_key.as_deref())
@@ -217,7 +236,7 @@ mod tests {
 
     #[test]
     fn prepare_rejects_zero_max_transcodes() {
-        let config = SubsonicConfig { max_transcodes: 0, ..SubsonicConfig::default() };
+        let config = SubsonicConfig { enabled: true, max_transcodes: 0, ..SubsonicConfig::default() };
         let err = config.prepare().expect_err("zero cap must be rejected");
         assert_eq!(err.message(), "subsonic.max_transcodes must be at least 1");
     }
@@ -225,6 +244,7 @@ mod tests {
     #[test]
     fn prepare_rejects_lastfm_without_key_or_secret() {
         let enabled = |api_key: Option<String>, api_secret: Option<String>| SubsonicConfig {
+            enabled: true,
             scrobbling: super::ScrobblingConfig {
                 listenbrainz: super::ListenBrainzConfig::default(),
                 lastfm: super::LastFmConfig { enabled: true, api_key, api_secret },
@@ -247,8 +267,51 @@ mod tests {
     }
 
     #[test]
+    fn dto_conversion_trims_scrobbling_values_once() {
+        let mut dto = sample_dto();
+        dto.scrobbling.listenbrainz.api_url = "  http://127.0.0.1:9  ".to_string();
+        dto.scrobbling.lastfm.api_key = Some("  key  ".to_string());
+        dto.scrobbling.lastfm.api_secret = Some("  secret456 ".to_string());
+        let config = SubsonicConfig::from(&dto);
+        assert_eq!(config.scrobbling.listenbrainz.api_url, "http://127.0.0.1:9");
+        assert_eq!(config.scrobbling.lastfm.api_key.as_deref(), Some("key"));
+        assert_eq!(config.scrobbling.lastfm.api_secret.as_deref(), Some("secret456"));
+    }
+
+    #[test]
     fn prepare_accepts_positive_max_transcodes() {
         assert!(SubsonicConfig::default().prepare().is_ok());
         assert!(SubsonicConfig { max_transcodes: 1, ..SubsonicConfig::default() }.prepare().is_ok());
+    }
+
+    #[test]
+    fn prepare_ignores_disabled_blocks() {
+        let disabled = SubsonicConfig {
+            max_transcodes: 0,
+            scrobbling: super::ScrobblingConfig {
+                listenbrainz: super::ListenBrainzConfig { enabled: true, api_url: String::new() },
+                lastfm: super::LastFmConfig { enabled: true, api_key: None, api_secret: None },
+            },
+            ..SubsonicConfig::default()
+        };
+        assert!(disabled.prepare().is_ok(), "a disabled music API must not fail on its scrobbling blocks");
+    }
+
+    #[test]
+    fn prepare_rejects_listenbrainz_without_parseable_url() {
+        let with_url = |api_url: &str| SubsonicConfig {
+            enabled: true,
+            scrobbling: super::ScrobblingConfig {
+                listenbrainz: super::ListenBrainzConfig { enabled: true, api_url: api_url.to_string() },
+                lastfm: super::LastFmConfig::default(),
+            },
+            ..SubsonicConfig::default()
+        };
+        for url in ["", "   ", "not-a-url"] {
+            let err = with_url(url).prepare().expect_err("an enabled ListenBrainz block needs a usable api_url");
+            assert_eq!(err.message(), "subsonic.scrobbling.listenbrainz.api_url must be a valid URL when enabled");
+        }
+        assert!(with_url("https://api.listenbrainz.org").prepare().is_ok());
+        assert!(with_url("  http://127.0.0.1:9  ").prepare().is_ok());
     }
 }

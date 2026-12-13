@@ -81,19 +81,27 @@ fn authenticate_api_key(state: &AppState, client_ip: &str, key: &str) -> Result<
         warn!("Subsonic apiKey throttled from {client_ip}");
         return Err(SubsonicError::invalid_api_key());
     }
-    let found = state.app_config.api_proxy.load().as_ref().and_then(|proxy| {
-        proxy
-            .user
-            .iter()
-            .flat_map(|target_user| target_user.credentials.iter())
-            .find(|user| {
-                user.subsonic_password
-                    .as_deref()
-                    .is_some_and(|secret| constant_time_eq(secret.as_bytes(), key.as_bytes()))
-            })
-            .cloned()
-    });
-    let Some(user) = found else {
+    let found: Vec<Arc<ProxyUserCredentials>> =
+        state.app_config.api_proxy.load().as_ref().map_or_else(Vec::new, |proxy| {
+            proxy
+                .user
+                .iter()
+                .flat_map(|target_user| target_user.credentials.iter())
+                .filter(|user| {
+                    user.subsonic_password
+                        .as_deref()
+                        .filter(|secret| !secret.is_empty())
+                        .is_some_and(|secret| constant_time_eq(secret.as_bytes(), key.as_bytes()))
+                })
+                .cloned()
+                .collect()
+        });
+    if found.len() > 1 {
+        state.auth.login_throttle.record_failure(&throttle_user, &throttle_addr);
+        warn!("Subsonic apiKey matches multiple users from {client_ip}");
+        return Err(SubsonicError::invalid_api_key());
+    }
+    let Some(user) = found.into_iter().next() else {
         state.auth.login_throttle.record_failure(&throttle_user, &throttle_addr);
         warn!("Subsonic apiKey rejected from {client_ip}");
         return Err(SubsonicError::invalid_api_key());
@@ -123,12 +131,19 @@ fn authenticate_user(
         warn!("Subsonic sign-in throttled for '{}' from {client_ip}", sanitize_sensitive_info(username));
         return Err(SubsonicError::wrong_credentials());
     }
+    if has_password && (has_token || has_salt) {
+        warn!("Subsonic conflicting auth mechanisms for '{}' from {client_ip}", sanitize_sensitive_info(username));
+        return Err(SubsonicError::multiple_auth_mechanisms());
+    }
     if has_password && !config.legacy_plaintext_auth {
         warn!("Subsonic plaintext auth refused for '{}' from {client_ip}", sanitize_sensitive_info(username));
         return Err(SubsonicError::auth_mechanism_not_supported());
     }
     if has_token && !has_salt && !has_password {
         return Err(SubsonicError::missing_parameter("s"));
+    }
+    if !has_password && has_salt && !has_token {
+        return Err(SubsonicError::missing_parameter("t"));
     }
     let Some(user) = state.app_config.get_user_credentials(username) else {
         state.auth.login_throttle.record_failure(&throttle_user, &throttle_addr);

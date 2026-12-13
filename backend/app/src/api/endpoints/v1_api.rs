@@ -646,4 +646,111 @@ mod tests {
         assert_eq!(clean.active_user_streams, [] as [shared::model::StreamInfo; 0]);
         assert_eq!(clean.active_provider_connections.unwrap_or_default().values().sum::<usize>(), 0);
     }
+
+    #[tokio::test]
+    async fn lastfm_callback_and_scrobbling_permissions_through_v1_mount() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::TempDir::new()?;
+        let mut config = config_with_recording_and_web_auth(true);
+        config.storage_dir = dir.path().to_string_lossy().into_owned();
+        let web_auth = config.web_ui.as_ref().and_then(|ui| ui.auth.as_ref()).cloned().ok_or("web auth present")?;
+        let reader = create_jwt_web_user(
+            &web_auth,
+            "reader",
+            Permission::UserRead.into(),
+            0,
+            shared::model::UserId::from("web:reader"),
+        )?;
+        let writer = create_jwt_web_user(
+            &web_auth,
+            "writer",
+            Permission::UserWrite.into(),
+            0,
+            shared::model::UserId::from("web:writer"),
+        )?;
+        let app_state = create_test_app_state(config);
+        let api_proxy_dto = shared::model::ApiProxyConfigDto {
+            user: vec![shared::model::TargetUserDto {
+                target: "main".to_string(),
+                credentials: vec![shared::model::ProxyUserCredentialsDto {
+                    username: "alice".to_string(),
+                    password: "pass".to_string(),
+                    ui_enabled: true,
+                    ..Default::default()
+                }],
+            }],
+            ..Default::default()
+        };
+        app_state.app_config.set_api_proxy(crate::model::ApiProxyConfig::from(&api_proxy_dto))?;
+        app_state.subsonic_users.store_lastfm_pending(
+            "tok-v1".to_string(),
+            "alice".to_string(),
+            i64::MAX / 4,
+            0,
+            app_state.subsonic_users.epoch("alice"),
+        );
+        let router = v1_api_register(true, &app_state, "/admin").with_state(std::sync::Arc::clone(&app_state));
+
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("HEAD")
+                    .uri("/admin/api/v1/subsonic/lastfm/callback?token=tok-v1")
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED, "HEAD through the v1 mount");
+        assert!(
+            app_state.subsonic_users.take_lastfm_pending("tok-v1").is_some(),
+            "HEAD through the v1 mount keeps the pending token"
+        );
+
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/admin/api/v1/subsonic/users/alice/scrobbling")
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/admin/api/v1/subsonic/users/alice/scrobbling")
+                    .header("Authorization", format!("Bearer {reader}"))
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/admin/api/v1/subsonic/users/alice/scrobbling")
+                    .header("Authorization", format!("Bearer {writer}"))
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/admin/api/v1/subsonic/users/alice/scrobbling/listenbrainz")
+                    .header("Authorization", format!("Bearer {writer}"))
+                    .header("Content-Type", "application/json")
+                    .body(Body::from("{\"token\":null}"))?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        Ok(())
+    }
 }

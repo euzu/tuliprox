@@ -19,9 +19,10 @@ use super::{
 use crate::{
     api::{
         api_utils::{
-            activate_local_file_stream, admit_local_file_connection, apply_stream_throttle, create_session_fingerprint,
-            is_library_path_allowed, local_stream_response, mark_response_as_uncompressed,
-            resolve_playback_request_admission, AllowedLibraryRoot, EvictionReentryGuard, PlaybackRequestClass,
+            activate_local_file_stream, admit_local_file_connection, apply_stream_throttle,
+            create_session_fingerprint_u64, is_library_path_allowed, local_stream_response_guarded,
+            mark_response_as_uncompressed, resolve_playback_request_admission, AllowedLibraryRoot,
+            EvictionReentryGuard, PlaybackRequestClass,
         },
         model::{AppState, BoxedProviderStream, ConnectionKind, StreamError, TranscodePermit},
     },
@@ -31,7 +32,7 @@ use crate::{
 };
 use axum::{
     body::Body,
-    http::{header, HeaderMap, HeaderValue, StatusCode},
+    http::{header, HeaderMap, HeaderValue, Method, StatusCode},
     response::{IntoResponse, Response},
 };
 use bytes::Bytes;
@@ -47,7 +48,10 @@ use std::{
     time::{Duration, SystemTime},
 };
 use tokio::io::AsyncReadExt;
-use tuliprox_core::utils::ffmpeg::{FfmpegExecutor, TranscodeChild};
+use tuliprox_core::utils::{
+    ffmpeg::{FfmpegExecutor, TranscodeChild, MAX_COVER_ART_BYTES},
+    network::request::parse_range,
+};
 use tuliprox_library::library::music_index::{MusicCover, MusicIndex, MusicTrack};
 
 /// Stream request parameters that steer the serving decision.
@@ -105,7 +109,9 @@ fn transcode_target(format: &str) -> TranscodeTarget {
 
 fn bit_rate_fits(track: &MusicTrack, params: &StreamRequestParams) -> bool {
     let Some(max) = params.max_bit_rate.filter(|value| *value > 0) else { return true };
-    let Some(track_bit_rate) = track.bit_rate_kbps else { return true };
+    // An unknown bit rate does not fit a positive limit; the caller
+    // transcodes at the cap when transcoding is available.
+    let Some(track_bit_rate) = track.bit_rate_kbps else { return false };
     u32::try_from(max).unwrap_or(u32::MAX) >= track_bit_rate
 }
 
@@ -184,6 +190,9 @@ async fn stream_file(req: SubsonicRequest, download: bool) -> SubsonicResult<Res
     let track = req.index.track(id).ok_or_else(SubsonicError::not_found)?.clone();
     let checked_path = checked_track_path(&req.state, &track.path).await.ok_or_else(SubsonicError::not_found)?;
     let Some(user) = req.user.clone() else { return Err(SubsonicError::not_authorized()) };
+    if req.method == Method::HEAD {
+        return Ok(head_track_response(&req, &track, &checked_path, download).await);
+    }
     if download {
         return Ok(serve_track_file(&req, &track, &user, true).await);
     }
@@ -216,10 +225,107 @@ fn stream_params(req: &SubsonicRequest) -> StreamRequestParams {
     }
 }
 
+/// Answers HEAD with the headers the GET would send, without playback
+/// admission, a connection slot or a transcode spawn. The serving
+/// plan matches the GET path, cached ffmpeg availability included.
+async fn head_track_response(
+    req: &SubsonicRequest,
+    track: &MusicTrack,
+    checked_path: &Path,
+    download: bool,
+) -> Response {
+    if download {
+        return head_raw_response(req, track, checked_path, true).await;
+    }
+    let transcoding_enabled =
+        req.state.app_config.config.load().subsonic.as_ref().is_some_and(|config| config.transcoding);
+    let params = stream_params(req);
+    let plan = stream_plan(track, &params, transcoding_enabled);
+    if let StreamPlan::Transcode(_) = plan {
+        let available = req.state.app_config.is_ffmpeg_available().await;
+        if let StreamPlan::Transcode(transcode) =
+            stream_plan_with_availability(track, &params, transcoding_enabled, available)
+        {
+            let mut builder = Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, transcode.content_type)
+                .header(header::CACHE_CONTROL, COVER_CACHE_CONTROL)
+                .header(header::ACCEPT_RANGES, "none");
+            if transcode.estimate_content_length {
+                if let Some(length) =
+                    estimated_content_length(track.duration_secs, transcode.bit_rate_kbps, transcode.time_offset_secs)
+                {
+                    builder = builder.header(header::CONTENT_LENGTH, length.to_string());
+                }
+            }
+            return builder.body(Body::empty()).unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+        }
+    }
+    head_raw_response(req, track, checked_path, false).await
+}
+
+async fn head_raw_response(req: &SubsonicRequest, track: &MusicTrack, checked_path: &Path, download: bool) -> Response {
+    let file_size = match tokio::fs::metadata(checked_path).await {
+        Ok(meta) => meta.len(),
+        Err(_) => return StatusCode::NOT_FOUND.into_response(),
+    };
+    let content_type = if track.content_type.is_empty() {
+        HeaderValue::from_static("application/octet-stream")
+    } else {
+        HeaderValue::from_str(&track.content_type)
+            .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"))
+    };
+    let range = req
+        .headers
+        .get(header::RANGE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| parse_range(value, file_size));
+    let mut builder = Response::builder();
+    let mut status = StatusCode::OK;
+    let mut length = file_size;
+    if let Some((start, end_option)) = range {
+        let end = end_option.unwrap_or(file_size.saturating_sub(1)).min(file_size.saturating_sub(1));
+        if file_size == 0 || start >= file_size || end < start {
+            return Response::builder()
+                .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                .header(header::CONTENT_RANGE, format!("bytes */{file_size}"))
+                .body(Body::empty())
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+        }
+        status = StatusCode::PARTIAL_CONTENT;
+        length = end - start + 1;
+        builder = builder.header(header::CONTENT_RANGE, format!("bytes {start}-{end}/{file_size}"));
+    }
+    builder = builder
+        .status(status)
+        .header(header::CONTENT_TYPE, content_type)
+        .header(header::CACHE_CONTROL, COVER_CACHE_CONTROL)
+        .header(header::ACCEPT_RANGES, "bytes")
+        .header(header::CONTENT_LENGTH, length.to_string());
+    if download {
+        if let Ok(value) = HeaderValue::from_str(&content_disposition(&track.path)) {
+            builder = builder.header(header::CONTENT_DISPOSITION, value);
+        }
+    }
+    builder.body(Body::empty()).unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
 /// Playback session token of one track stream. The raw and the
 /// transcoded paths share it, so both take the same transition guard.
 fn track_session_token(fingerprint: &Fingerprint, username: &str, track: &MusicTrack) -> String {
-    create_session_fingerprint(fingerprint, username, track_virtual_id(track), false)
+    create_session_fingerprint_u64(fingerprint, username, track_hash64(track), false)
+}
+
+/// 64-bit FNV-1a hash of the track path for the session token. The
+/// 32-bit virtual id still drives connection accounting, but two
+/// tracks that collide at 32 bits keep separate session tokens.
+fn track_hash64(track: &MusicTrack) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in track.path.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
 }
 
 /// Takes the playback transition guard for one session. Admission and
@@ -231,6 +337,17 @@ async fn acquire_track_transition(
     token: &str,
 ) -> tokio::sync::OwnedMutexGuard<()> {
     state.active_users.acquire_playback_transition(username, token).await
+}
+
+/// Takes the transition guard only inside one shared deadline, so a
+/// transcode request waits once across the guard and the permit.
+async fn acquire_track_transition_at(
+    state: &Arc<AppState>,
+    username: &str,
+    token: &str,
+    deadline: tokio::time::Instant,
+) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+    tokio::time::timeout_at(deadline, acquire_track_transition(state, username, token)).await.ok()
 }
 
 /// Admission values and channel identity shared by the raw and the
@@ -300,12 +417,17 @@ async fn track_stream_setup(
 /// returned body owns the registration; dropping it releases the slot.
 async fn serve_track_file(req: &SubsonicRequest, track: &MusicTrack, user: &SubsonicUser, download: bool) -> Response {
     let credentials = &user.credentials;
+    // Take the transition guard before admission, like the transcode
+    // path, and hand it to the local stream path so admission and
+    // activation stay inside one guard hold.
+    let session_token = track_session_token(&req.fingerprint, &user.username, track);
+    let transition_guard = acquire_track_transition(&req.state, &user.username, &session_token).await;
     let setup = match track_stream_setup(req, track, user).await {
         Ok(setup) => setup,
         Err(response) => return *response,
     };
     let TrackStreamSetup { token, request_class, permission, kind, channel, input, .. } = setup;
-    let mut response = local_stream_response(
+    let mut response = local_stream_response_guarded(
         &req.fingerprint,
         &req.state,
         channel,
@@ -318,10 +440,12 @@ async fn serve_track_file(req: &SubsonicRequest, track: &MusicTrack, user: &Subs
         Some(&token),
         Some(request_class),
         true,
+        transition_guard,
     )
     .await
     .into_response();
     if matches!(response.status(), StatusCode::OK | StatusCode::PARTIAL_CONTENT) {
+        response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static(COVER_CACHE_CONTROL));
         if !track.content_type.is_empty() {
             if let Ok(value) = HeaderValue::from_str(&track.content_type) {
                 response.headers_mut().insert(header::CONTENT_TYPE, value);
@@ -446,12 +570,35 @@ async fn serve_transcoded(
 ) -> Response {
     let credentials = &user.credentials;
     let token = track_session_token(&req.fingerprint, &user.username, track);
-    let _transition_guard = acquire_track_transition(&req.state, &user.username, &token).await;
-    let max_transcodes = req.state.app_config.config.load().subsonic.as_ref().map_or(4, |config| config.max_transcodes);
+    // One deadline covers the transition guard and the permit wait,
+    // so the two waits cannot stack past TRANSCODE_WAIT.
+    let deadline = tokio::time::Instant::now() + TRANSCODE_WAIT;
+    let Some(_transition_guard) = acquire_track_transition_at(&req.state, &user.username, &token, deadline).await
+    else {
+        return transcode_busy_response();
+    };
+    let remaining = deadline.checked_duration_since(tokio::time::Instant::now()).unwrap_or_default();
+    if remaining.is_zero() {
+        return transcode_busy_response();
+    }
+    let gate_state = Arc::clone(&req.state);
     // Config validation demands at least 1; the clamp only guards a
-    // config that reached this path without validation.
-    let limit = usize::from(max_transcodes.max(1));
-    let Some(permit) = req.state.subsonic_transcodes.acquire(limit, TRANSCODE_WAIT).await else {
+    // config that reached this path without validation. The gate
+    // re-reads the cap before admitting, so a lowered cap from a
+    // reload stops this waiter too.
+    let permit = req
+        .state
+        .subsonic_transcodes
+        .acquire_dynamic(
+            move || {
+                let max_transcodes =
+                    gate_state.app_config.config.load().subsonic.as_ref().map_or(4, |config| config.max_transcodes);
+                usize::from(max_transcodes.max(1))
+            },
+            remaining,
+        )
+        .await;
+    let Some(permit) = permit else {
         return transcode_busy_response();
     };
     let setup = match track_stream_setup(req, track, user).await {
@@ -511,6 +658,7 @@ async fn serve_transcoded(
     *response.status_mut() = StatusCode::OK;
     let headers = response.headers_mut();
     headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(plan.content_type));
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static(COVER_CACHE_CONTROL));
     headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("none"));
     if plan.estimate_content_length {
         if let Some(length) = estimated_content_length(track.duration_secs, plan.bit_rate_kbps, plan.time_offset_secs) {
@@ -571,7 +719,11 @@ pub(super) async fn checked_track_path(state: &Arc<AppState>, track_path: &str) 
 
 /// RFC 6266 disposition: quoted ASCII fallback plus UTF-8 filename*.
 fn content_disposition(path: &str) -> String {
-    let name = path.rsplit('/').next().filter(|value| !value.is_empty()).unwrap_or("download");
+    let name = Path::new(path)
+        .file_name()
+        .and_then(|value| value.to_str())
+        .filter(|value| !value.is_empty())
+        .unwrap_or("download");
     let fallback: String = name
         .chars()
         .map(|ch| if ch.is_ascii() && !ch.is_control() && ch != '"' && ch != '\\' { ch } else { '_' })
@@ -594,7 +746,7 @@ fn is_attr_char(byte: u8) -> bool {
 }
 
 const COVER_CACHE_CAP_BYTES: u64 = 512 * 1024 * 1024;
-const COVER_CACHE_CONTROL: &str = "public, max-age=86400";
+const COVER_CACHE_CONTROL: &str = "private, no-cache";
 const COVER_SCALE_PERMITS: usize = 2;
 const COVER_SCALE_WAIT: Duration = Duration::from_secs(5);
 const COVER_EVICT_INTERVAL: Duration = Duration::from_secs(60);
@@ -643,27 +795,61 @@ pub async fn get_cover_art(req: SubsonicRequest) -> SubsonicResult<Response> {
             None => return Err(SubsonicError::not_found()),
         };
     }
-    let (mtime_secs, mtime_nanos) = source_mtime(&source_path).await;
+    let source_meta = tokio::fs::metadata(&source_path).await.map_err(|_| SubsonicError::not_found())?;
+    if source_meta.len() > MAX_COVER_ART_BYTES {
+        return Err(SubsonicError::not_found());
+    }
+    let (mtime_secs, mtime_nanos) = meta_mtime(&source_meta);
     let key = cover_key(&source_path, mtime_secs, mtime_nanos);
     let source_etag = format!("\"{key}-0\"");
-    if let Some(size) = cover_size(&req) {
-        let etag = format!("\"{key}-{size}\"");
-        if etag_matches(&req.headers, &etag) {
-            return Ok(not_modified(&etag));
-        }
-        if let Some(bytes) = scaled_cover(&storage, &source_path, &key, size).await {
-            return Ok(image_response(bytes, "image/jpeg", &etag));
-        }
+    if req.method == Method::HEAD {
+        return Ok(head_cover_response(&req, &storage, &source_path, source_meta.len(), &key, &source_etag).await);
     }
-    if etag_matches(&req.headers, &source_etag) {
-        return Ok(not_modified(&source_etag));
-    }
-    match tokio::fs::read(&source_path).await {
-        Ok(bytes) => {
-            let content_type = sniff_image(&bytes);
-            Ok(image_response(bytes, content_type, &source_etag))
+    let scaled = match cover_size(&req) {
+        Some(size) => {
+            scaled_cover(&storage, &source_path, &key, size).await.map(|bytes| (bytes, format!("\"{key}-{size}\"")))
         }
-        Err(_) => Err(SubsonicError::not_found()),
+        None => None,
+    };
+    match choose_cover(&req.headers, scaled, &source_etag) {
+        CoverChoice::NotModified(etag) => Ok(not_modified(&etag)),
+        CoverChoice::Scaled(bytes, etag) => Ok(image_response(bytes, "image/jpeg", &etag)),
+        CoverChoice::Original => match read_cover_capped(&source_path).await {
+            Some(bytes) => {
+                let content_type = sniff_image(&bytes);
+                Ok(image_response(bytes, content_type, &source_etag))
+            }
+            None => Err(SubsonicError::not_found()),
+        },
+    }
+}
+
+/// The representation one cover request serves. The scaled render is
+/// chosen first (gate timeout or render failure fall back to the
+/// original), then the chosen representation answers the `ETag` test.
+#[derive(Debug, PartialEq)]
+enum CoverChoice {
+    NotModified(String),
+    Scaled(Vec<u8>, String),
+    Original,
+}
+
+fn choose_cover(headers: &HeaderMap, scaled: Option<(Vec<u8>, String)>, source_etag: &str) -> CoverChoice {
+    match scaled {
+        Some((bytes, etag)) => {
+            if etag_matches(headers, &etag) {
+                CoverChoice::NotModified(etag)
+            } else {
+                CoverChoice::Scaled(bytes, etag)
+            }
+        }
+        None => {
+            if etag_matches(headers, source_etag) {
+                CoverChoice::NotModified(source_etag.to_string())
+            } else {
+                CoverChoice::Original
+            }
+        }
     }
 }
 
@@ -714,12 +900,78 @@ fn cover_size(req: &SubsonicRequest) -> Option<u32> {
     u32::try_from(raw.clamp(16, 2048)).ok()
 }
 
-async fn source_mtime(path: &Path) -> (i64, u32) {
+fn meta_mtime(meta: &std::fs::Metadata) -> (i64, u32) {
     let fallback = (0, 0);
-    let Ok(meta) = tokio::fs::metadata(path).await else { return fallback };
     let Ok(modified) = meta.modified() else { return fallback };
     let Ok(duration) = modified.duration_since(SystemTime::UNIX_EPOCH) else { return fallback };
     (i64::try_from(duration.as_secs()).unwrap_or(i64::MAX), duration.subsec_nanos())
+}
+
+/// Reads a cover file only when its metadata length fits the cap;
+/// the bounded read guards a file that grows after the check.
+async fn read_cover_capped(path: &Path) -> Option<Vec<u8>> {
+    let meta = tokio::fs::metadata(path).await.ok()?;
+    if meta.len() > MAX_COVER_ART_BYTES {
+        return None;
+    }
+    let file = tokio::fs::File::open(path).await.ok()?;
+    let mut bytes = Vec::new();
+    file.take(MAX_COVER_ART_BYTES.saturating_add(1)).read_to_end(&mut bytes).await.ok()?;
+    if (bytes.len() as u64) > MAX_COVER_ART_BYTES {
+        return None;
+    }
+    Some(bytes)
+}
+
+/// Sniffs the image type from the first bytes only, for HEAD answers
+/// that must not read the whole file.
+async fn sniff_image_file(path: &Path) -> &'static str {
+    let Ok(mut file) = tokio::fs::File::open(path).await else { return "application/octet-stream" };
+    let mut prefix = [0u8; 12];
+    let read = file.read(&mut prefix).await.unwrap_or(0);
+    sniff_image(&prefix[..read])
+}
+
+/// Answers HEAD for cover art from metadata alone: no render, no
+/// cache write, no full read. A scaled cache hit lends its headers;
+/// a miss answers with the source headers.
+async fn head_cover_response(
+    req: &SubsonicRequest,
+    storage: &MetadataStorage,
+    source_path: &Path,
+    source_len: u64,
+    key: &str,
+    source_etag: &str,
+) -> Response {
+    if let Some(size) = cover_size(req) {
+        let cache_path = storage.covers_dir().join(format!("{key}-{size}.jpg"));
+        if let Ok(meta) = tokio::fs::metadata(&cache_path).await {
+            if meta.len() <= MAX_COVER_ART_BYTES {
+                let etag = format!("\"{key}-{size}\"");
+                if etag_matches(&req.headers, &etag) {
+                    return not_modified(&etag);
+                }
+                let content_type = sniff_image_file(&cache_path).await;
+                return cover_head_response(meta.len(), content_type, &etag);
+            }
+        }
+    }
+    if etag_matches(&req.headers, source_etag) {
+        return not_modified(source_etag);
+    }
+    let content_type = sniff_image_file(source_path).await;
+    cover_head_response(source_len, content_type, source_etag)
+}
+
+fn cover_head_response(length: u64, content_type: &str, etag: &str) -> Response {
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, content_type)
+        .header(header::CACHE_CONTROL, COVER_CACHE_CONTROL)
+        .header(header::ETAG, etag)
+        .header(header::CONTENT_LENGTH, length.to_string())
+        .body(Body::empty())
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 fn cover_key(source: &Path, mtime_secs: i64, mtime_nanos: u32) -> String {
@@ -744,26 +996,51 @@ async fn scaled_cover(storage: &MetadataStorage, source: &Path, key: &str, size:
     let file_name = format!("{key}-{size}.jpg");
     let cache_path = dir.join(&file_name);
     if tokio::fs::try_exists(&cache_path).await.unwrap_or(false) {
-        touch_file(&cache_path);
-        return tokio::fs::read(&cache_path).await.ok();
+        touch_file_async(&cache_path).await;
+        return read_cover_capped(&cache_path).await;
     }
-    let permit = acquire_cover_scale_permit(cover_scale_semaphore()).await?;
-    let stamp = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-    let tmp_path = dir.join(format!("{key}-{size}.tmp-{}-{stamp}.jpg", std::process::id()));
-    let input = source.to_string_lossy().into_owned();
-    if FfmpegExecutor::new().scale_image_to_jpeg(&input, &tmp_path, size).await.is_err() {
-        let _ = tokio::fs::remove_file(&tmp_path).await;
-        return None;
-    }
-    if tokio::fs::rename(&tmp_path, &cache_path).await.is_err() {
-        let _ = tokio::fs::remove_file(&tmp_path).await;
-        return None;
-    }
-    drop(permit);
+    // Evict before rendering: on a full disk the render would fail
+    // before the post-render eviction ever runs.
     if cover_eviction_due(&COVER_EVICT_NEXT) {
         evict_cover_cache(&dir).await;
     }
-    tokio::fs::read(&cache_path).await.ok()
+    let permit = acquire_cover_scale_permit(cover_scale_semaphore()).await?;
+    let tmp_path = cover_tmp_path(&dir, key, size);
+    let tmp_guard = CoverTmpGuard::new(tmp_path.clone());
+    let input = source.to_string_lossy().into_owned();
+    if FfmpegExecutor::new().scale_image_to_jpeg(&input, &tmp_path, size).await.is_err() {
+        return None;
+    }
+    if tokio::fs::rename(&tmp_path, &cache_path).await.is_err() {
+        return None;
+    }
+    drop(tmp_guard);
+    drop(permit);
+    read_cover_capped(&cache_path).await
+}
+
+/// Process-wide counter for scaled-cover temp names, so two renders
+/// in the same clock tick never share a temp path.
+static COVER_TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn cover_tmp_path(dir: &Path, key: &str, size: u32) -> PathBuf {
+    let stamp = COVER_TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    dir.join(format!("{key}-{size}.tmp-{}-{stamp}.jpg", std::process::id()))
+}
+
+/// Removes the render temp file on drop, covering failed and
+/// cancelled renders. After a successful rename the path is gone,
+/// so the drop cleanup finds nothing to do.
+struct CoverTmpGuard {
+    path: PathBuf,
+}
+
+impl CoverTmpGuard {
+    fn new(path: PathBuf) -> Self { Self { path } }
+}
+
+impl Drop for CoverTmpGuard {
+    fn drop(&mut self) { let _ = std::fs::remove_file(&self.path); }
 }
 
 /// Caps the cache directory by deleting the oldest files first.
@@ -783,14 +1060,23 @@ async fn evict_cover_cache(dir: &Path) {
         return;
     }
     files.sort_by_key(|file| file.2);
+    let mut remaining = files.len();
     for (path, len, _) in &files {
-        if total <= COVER_CACHE_CAP_BYTES || files.len() <= 1 {
+        if total <= COVER_CACHE_CAP_BYTES || remaining == 0 {
             break;
         }
         if tokio::fs::remove_file(path).await.is_ok() {
             total -= len;
+            remaining -= 1;
         }
     }
+}
+
+/// Touches a cache file on the blocking pool, so cache hits keep
+/// the blocking open and set-times calls off the async workers.
+async fn touch_file_async(path: &Path) {
+    let path = path.to_path_buf();
+    let _ = tokio::task::spawn_blocking(move || touch_file(&path)).await;
 }
 
 fn touch_file(path: &Path) {
@@ -847,10 +1133,10 @@ fn not_modified(etag: &str) -> Response {
 #[cfg(test)]
 mod tests {
     use super::{
-        acquire_cover_scale_permit, acquire_track_transition, checked_track_path, content_disposition,
-        cover_eviction_due, estimated_content_length, etag_matches, sniff_image, stream_plan,
-        stream_plan_with_availability, track_session_token, track_virtual_id, StreamPlan, StreamRequestParams,
-        TranscodePlan,
+        acquire_cover_scale_permit, acquire_track_transition, acquire_track_transition_at, checked_track_path,
+        choose_cover, content_disposition, cover_eviction_due, estimated_content_length, etag_matches, sniff_image,
+        stream_plan, stream_plan_with_availability, track_session_token, track_virtual_id, CoverChoice, StreamPlan,
+        StreamRequestParams, TranscodePlan,
     };
     use axum::http::{header, HeaderMap, HeaderValue};
     use std::sync::Arc;
@@ -1119,7 +1405,12 @@ mod tests {
         let token = track_session_token(&fingerprint, "alice", &track);
         assert_eq!(
             token,
-            crate::api::api_utils::create_session_fingerprint(&fingerprint, "alice", track_virtual_id(&track), false)
+            crate::api::api_utils::create_session_fingerprint_u64(
+                &fingerprint,
+                "alice",
+                super::track_hash64(&track),
+                false
+            )
         );
         let wait = std::time::Duration::from_secs(5);
         let first = acquire_track_transition(&state, "alice", &token).await;
@@ -1225,5 +1516,222 @@ mod tests {
         assert!(etag_matches(&headers, "\"mine-1\""));
         assert!(!etag_matches(&headers, "\"other-2\""));
         assert!(!etag_matches(&HeaderMap::new(), "\"mine-1\""));
+    }
+
+    #[test]
+    fn cover_cache_control_is_private_no_cache() {
+        use axum::response::IntoResponse as _;
+        let ok = super::image_response(Vec::new(), "image/png", "\"e-1\"").into_response();
+        assert_eq!(
+            ok.headers().get(header::CACHE_CONTROL).expect("cache control").to_str().expect("ascii"),
+            "private, no-cache"
+        );
+        let not_modified = super::not_modified("\"e-1\"").into_response();
+        assert_eq!(
+            not_modified.headers().get(header::CACHE_CONTROL).expect("cache control").to_str().expect("ascii"),
+            "private, no-cache"
+        );
+    }
+
+    #[test]
+    fn disposition_uses_native_path_file_name() {
+        let mut path = std::path::PathBuf::new();
+        path.push("music");
+        path.push("Café ♫");
+        path.push("Halo (Live).mp3");
+        assert_eq!(
+            content_disposition(&path.to_string_lossy()),
+            "attachment; filename=\"Halo (Live).mp3\"; filename*=UTF-8''Halo%20%28Live%29.mp3"
+        );
+    }
+
+    #[tokio::test]
+    async fn scaled_cover_evicts_cache_before_rendering_on_a_miss() {
+        use crate::library::MetadataStorage;
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let storage = MetadataStorage::new(dir.path().to_path_buf());
+        let covers = storage.covers_dir();
+        std::fs::create_dir_all(&covers).expect("covers dir");
+        let make_sparse = |name: &str, age_secs: u64| {
+            let path = covers.join(name);
+            let file = std::fs::File::create(&path).expect("cover file writes");
+            file.set_len(300 * 1024 * 1024).expect("sparse cover sized");
+            let modified = std::time::SystemTime::now() - std::time::Duration::from_secs(age_secs);
+            file.set_times(std::fs::FileTimes::new().set_modified(modified)).expect("cover time set");
+            path
+        };
+        let oldest = make_sparse("old-cover.jpg", 7200);
+        let newest = make_sparse("new-cover.jpg", 0);
+        *super::COVER_EVICT_NEXT.lock().expect("evict lock") = None;
+
+        let rendered =
+            super::scaled_cover(&storage, std::path::Path::new("/nonexistent/source.png"), "missingkey", 64).await;
+        assert!(rendered.is_none());
+        assert!(!oldest.exists(), "eviction must run before the failed render");
+        assert!(newest.exists());
+    }
+
+    #[test]
+    fn cover_choice_tests_the_chosen_representation_etag() {
+        let with_inm = |etag: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::IF_NONE_MATCH, HeaderValue::from_str(etag).expect("etag header"));
+            headers
+        };
+        let scaled = || Some((vec![1, 2, 3], "\"k-32\"".to_string()));
+        assert_eq!(
+            choose_cover(&with_inm("\"k-32\""), scaled(), "\"k-0\""),
+            CoverChoice::NotModified("\"k-32\"".to_string())
+        );
+        assert_eq!(
+            choose_cover(&with_inm("\"k-0\""), scaled(), "\"k-0\""),
+            CoverChoice::Scaled(vec![1, 2, 3], "\"k-32\"".to_string())
+        );
+        // Gate timeout chooses the original, so a scaled ETag no
+        // longer answers 304; the original is served instead.
+        assert_eq!(choose_cover(&with_inm("\"k-32\""), None, "\"k-0\""), CoverChoice::Original);
+        assert_eq!(
+            choose_cover(&with_inm("\"k-0\""), None, "\"k-0\""),
+            CoverChoice::NotModified("\"k-0\"".to_string())
+        );
+        assert_eq!(choose_cover(&HeaderMap::new(), None, "\"k-0\""), CoverChoice::Original);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn transition_acquire_at_deadline_times_out() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let config = tuliprox_core::model::Config {
+            storage_dir: dir.path().to_string_lossy().into_owned(),
+            ..tuliprox_core::model::Config::default()
+        };
+        let state = crate::api::model::create_test_app_state(config);
+        let fingerprint = crate::auth::Fingerprint::from_headers_and_addr(
+            &HeaderMap::new(),
+            std::net::SocketAddr::from(([127, 0, 0, 1], 12345)),
+        );
+        let track = plan_track("flac", Some(900));
+        let token = track_session_token(&fingerprint, "alice", &track);
+        let first = acquire_track_transition(&state, "alice", &token).await;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        assert!(acquire_track_transition_at(&state, "alice", &token, deadline).await.is_none());
+        drop(first);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        assert!(acquire_track_transition_at(&state, "alice", &token, deadline).await.is_some());
+    }
+
+    #[test]
+    fn plan_unknown_bit_rate_with_limit_transcodes_at_the_cap() {
+        let track = plan_track("flac", None);
+        assert_eq!(stream_plan(&track, &plan_params(Some(128), None), true), mp3_plan(128));
+        assert_eq!(stream_plan(&track, &plan_params(Some(128), Some("mp3")), true), mp3_plan(128));
+        assert_eq!(stream_plan_with_availability(&track, &plan_params(Some(128), None), true, false), StreamPlan::Raw);
+        assert_eq!(stream_plan(&track, &plan_params(Some(128), None), false), StreamPlan::Raw);
+        assert_eq!(stream_plan(&track, &plan_params(None, None), true), StreamPlan::Raw);
+        assert_eq!(stream_plan(&track, &plan_params(Some(128), Some("raw")), true), StreamPlan::Raw);
+    }
+
+    #[test]
+    fn session_token_distinguishes_32bit_colliding_paths() {
+        let fingerprint = crate::auth::Fingerprint::from_headers_and_addr(
+            &HeaderMap::new(),
+            std::net::SocketAddr::from(([127, 0, 0, 1], 12345)),
+        );
+        let mut first = plan_track("flac", Some(900));
+        first.path = Arc::from("/music/track-522789.flac");
+        let mut second = plan_track("flac", Some(900));
+        second.path = Arc::from("/music/track-739192.flac");
+        assert_eq!(track_virtual_id(&first), track_virtual_id(&second));
+        assert_ne!(
+            track_session_token(&fingerprint, "alice", &first),
+            track_session_token(&fingerprint, "alice", &second)
+        );
+    }
+
+    #[tokio::test]
+    async fn cover_cache_sole_oversize_file_is_evicted() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let file_path = dir.path().join("only-cover.jpg");
+        let file = std::fs::File::create(&file_path).expect("cover file writes");
+        file.set_len(super::COVER_CACHE_CAP_BYTES + 1).expect("sparse cover sized");
+        drop(file);
+        super::evict_cover_cache(dir.path()).await;
+        assert!(!file_path.exists(), "a sole oversize cache file must be evicted");
+    }
+
+    #[tokio::test]
+    async fn scaled_cover_rejects_oversize_cache_file() {
+        use crate::library::MetadataStorage;
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let storage = MetadataStorage::new(dir.path().to_path_buf());
+        let covers = storage.covers_dir();
+        std::fs::create_dir_all(&covers).expect("covers dir");
+        let cache_path = covers.join("bigkey-32.jpg");
+        let file = std::fs::File::create(&cache_path).expect("cache file writes");
+        file.set_len(20 * 1024 * 1024 + 1).expect("sparse cache sized");
+        drop(file);
+        let rendered =
+            super::scaled_cover(&storage, std::path::Path::new("/nonexistent/source.png"), "bigkey", 32).await;
+        assert!(rendered.is_none(), "an oversize cache file must not be served");
+    }
+
+    #[tokio::test]
+    async fn head_raw_response_missing_file_is_not_found() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let config = tuliprox_core::model::Config {
+            storage_dir: dir.path().to_string_lossy().into_owned(),
+            ..tuliprox_core::model::Config::default()
+        };
+        let state = crate::api::model::create_test_app_state(config);
+        let fingerprint = crate::auth::Fingerprint::from_headers_and_addr(
+            &HeaderMap::new(),
+            std::net::SocketAddr::from(([127, 0, 0, 1], 12345)),
+        );
+        let req = super::super::SubsonicRequest {
+            state,
+            params: super::super::params::SubsonicParams::from_query_and_body(Some("id=tr-1"), None),
+            user: None,
+            index: Arc::new(tuliprox_library::library::music_index::MusicIndex::empty()),
+            headers: HeaderMap::new(),
+            fingerprint,
+            method: axum::http::Method::HEAD,
+            ignored_articles: String::new(),
+        };
+        let track = plan_track("mp3", Some(128));
+        let missing = dir.path().join("gone.mp3");
+        let response = super::head_raw_response(&req, &track, &missing, false).await;
+        assert_eq!(response.status(), axum::http::StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn cover_tmp_paths_are_unique_per_render() {
+        let dir = std::path::Path::new("/covers");
+        let first = super::cover_tmp_path(dir, "key", 32);
+        let second = super::cover_tmp_path(dir, "key", 32);
+        assert_ne!(first, second);
+        assert!(first.starts_with(dir));
+    }
+
+    #[tokio::test]
+    async fn cover_tmp_guard_removes_file_on_drop() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let path = super::cover_tmp_path(dir.path(), "key", 32);
+        std::fs::write(&path, b"partial").expect("temp cover writes");
+        drop(super::CoverTmpGuard::new(path.clone()));
+        assert!(!path.exists(), "a dropped render guard removes its temp file");
+    }
+
+    #[tokio::test]
+    async fn touch_file_async_updates_modified_time() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let path = dir.path().join("cached.jpg");
+        std::fs::write(&path, b"cover").expect("cache file writes");
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        let file = std::fs::File::create(&path).expect("cache file writes");
+        file.set_times(std::fs::FileTimes::new().set_modified(old)).expect("cache time set");
+        drop(file);
+        let before = std::time::SystemTime::now();
+        super::touch_file_async(&path).await;
+        let modified = std::fs::metadata(&path).expect("cache metadata").modified().expect("modified time");
+        assert!(modified >= before, "modified time moves to the touch instant");
     }
 }

@@ -4,6 +4,7 @@
 //! per-user annotation set with starred, ratings and play counts.
 
 use serde::Serialize;
+use std::path::Path;
 use tuliprox_library::library::music_index::{MusicAlbum, MusicArtist, MusicDir, MusicIndex, MusicTrack};
 
 fn is_empty_vec<T>(values: &[T]) -> bool { values.is_empty() }
@@ -485,13 +486,12 @@ pub(crate) fn iso_utc(epoch_secs: i64) -> Option<String> {
 fn relative_path(index: &MusicIndex, folder_id: Option<u32>, path: &str) -> String {
     if let Some(folder_id) = folder_id {
         if let Some(folder) = index.folders().iter().find(|folder| folder.id == folder_id) {
-            let root = folder.path.trim_end_matches('/');
-            if let Some(rest) = path.strip_prefix(root) {
-                return rest.trim_start_matches('/').to_string();
+            if let Ok(rest) = Path::new(path).strip_prefix(Path::new(folder.path.as_ref())) {
+                return rest.to_string_lossy().into_owned();
             }
         }
     }
-    path.rsplit('/').next().unwrap_or(path).to_string()
+    Path::new(path).file_name().map_or_else(String::new, |name| name.to_string_lossy().into_owned())
 }
 
 fn genre_names(index: &MusicIndex, genre_ids: &[usize]) -> Vec<ItemGenre> {
@@ -729,4 +729,53 @@ pub fn artist_entry(artist: &MusicArtist, ann: Option<&Annotations>) -> Artist {
         annotations.apply_artist_ref(&mut result);
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::relative_path;
+    use std::path::PathBuf;
+    use tuliprox_library::library::{
+        music_index::{MusicIndex, MusicScanDir},
+        MediaMetadata, MetadataCacheEntry, MusicMetadata,
+    };
+
+    fn index_with_lib_folder() -> MusicIndex {
+        let entry = MetadataCacheEntry::new(
+            "/lib/Artist/Album/01 - Song.mp3".to_string(),
+            1,
+            1,
+            MediaMetadata::Music(MusicMetadata {
+                title: "Song".to_string(),
+                artist: "Artist".to_string(),
+                album: "Album".to_string(),
+                album_artist: Some("Artist".to_string()),
+                ..MusicMetadata::default()
+            }),
+        );
+        MusicIndex::build(
+            &[entry],
+            &[MusicScanDir { path: "/lib".to_string(), content_type: shared::model::LibraryContentType::Music }],
+            "",
+        )
+    }
+
+    #[test]
+    fn relative_path_uses_native_paths_and_file_name_fallback() {
+        let index = index_with_lib_folder();
+        let inside = PathBuf::from("/lib").join("Artist").join("Album").join("01 - Song.mp3");
+        let expected = PathBuf::from("Artist").join("Album").join("01 - Song.mp3").to_string_lossy().into_owned();
+        assert_eq!(relative_path(&index, Some(1), &inside.to_string_lossy()), expected);
+        let prefix_only = PathBuf::from("/lib-other").join("01 - Song.mp3");
+        assert_eq!(relative_path(&index, Some(1), &prefix_only.to_string_lossy()), "01 - Song.mp3");
+        assert_eq!(relative_path(&index, None, &inside.to_string_lossy()), "01 - Song.mp3");
+        assert_eq!(relative_path(&index, Some(99), &inside.to_string_lossy()), "01 - Song.mp3");
+    }
+
+    #[test]
+    fn relative_path_fallback_never_returns_an_absolute_path() {
+        let index = index_with_lib_folder();
+        assert_eq!(relative_path(&index, None, "/"), "");
+        assert_eq!(relative_path(&index, None, ".."), "");
+    }
 }

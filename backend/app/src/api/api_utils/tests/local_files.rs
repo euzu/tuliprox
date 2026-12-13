@@ -1,6 +1,6 @@
 use super::{
     create_session_fingerprint, create_test_app_config, create_test_app_state, create_test_app_state_for_config,
-    create_test_fingerprint, create_test_local_channel, local_stream_response,
+    create_test_fingerprint, create_test_local_channel, local_stream_response, local_stream_response_guarded,
 };
 use crate::model::{Config, ConfigInput, ConfigTarget, ProxyUserCredentials};
 use arc_swap::{ArcSwap, ArcSwapOption};
@@ -450,6 +450,62 @@ async fn local_stream_response_preserves_soft_kind_across_reopens() {
         )
         .await;
     assert_eq!(session_admission.kind(), Some(crate::api::model::ConnectionKind::Soft));
+}
+
+#[tokio::test]
+async fn guarded_local_stream_completes_with_caller_held_guard() {
+    let app_state = create_test_app_state();
+    let temp_dir = tempfile::tempdir().expect("tempdir");
+    let file_path = temp_dir.path().join("guarded-test.mkv");
+    tokio::fs::write(&file_path, Bytes::from_static(b"guarded-stream")).await.expect("write local file");
+    let addr = "127.0.0.1:55124".parse().unwrap_or_else(|_| unreachable!());
+    let fingerprint = create_test_fingerprint(addr);
+    let channel = create_test_local_channel(&format!("file://{}", file_path.display()));
+    let input = ConfigInput { input_type: InputType::Library, ..ConfigInput::default() };
+    let user = ProxyUserCredentials::default();
+    let target = ConfigTarget {
+        managed_channels: Vec::new(),
+        curation: None,
+        id: 1,
+        enabled: true,
+        name: "test".to_string(),
+        options: None,
+        sort: None,
+        filter: Filter::default().into(),
+        output: Vec::new(),
+        rename: None,
+        mapping_ids: None,
+        mapping: Arc::new(ArcSwapOption::default()),
+        favourites: None,
+        processing_order: ProcessingOrder::default(),
+        execution_plan: tuliprox_core::model::TargetExecutionPlan::default(),
+        watch: None,
+        use_memory_cache: false,
+    };
+    let token = create_session_fingerprint(&fingerprint, &user.username, channel.virtual_id, false);
+    let guard = app_state.active_users.acquire_playback_transition(&user.username, &token).await;
+    let response = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        local_stream_response_guarded(
+            &fingerprint,
+            &app_state,
+            channel,
+            &HeaderMap::default(),
+            &input,
+            &target,
+            &user,
+            UserConnectionPermission::Allowed,
+            crate::api::model::ConnectionKind::Normal,
+            Some(&token),
+            None,
+            false,
+            guard,
+        ),
+    )
+    .await
+    .expect("guarded stream must not deadlock on a second guard take");
+    let response = response.into_response();
+    assert_eq!(response.status(), StatusCode::OK);
 }
 
 mod library_path_check {

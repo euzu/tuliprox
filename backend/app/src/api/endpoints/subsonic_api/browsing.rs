@@ -55,11 +55,13 @@ fn opt_year(req: &SubsonicRequest, name: &str) -> Option<u32> {
     (year != 0).then_some(year)
 }
 
-/// Selected music folder. A malformed value counts as absent; a valid
-/// id without a matching folder answers error 70.
+/// Selected music folder. A malformed value answers a generic
+/// error; a valid id without a matching folder answers error 70.
 pub(super) fn folder_filter(req: &SubsonicRequest) -> SubsonicResult<Option<u32>> {
     let Some(raw) = req.params.get("musicFolderId") else { return Ok(None) };
-    let Ok(folder_id) = raw.parse::<u32>() else { return Ok(None) };
+    let folder_id: u32 = raw.parse().map_err(|_| {
+        SubsonicError::generic(format!("invalid parameter 'musicFolderId': expected integer, got '{raw}'"))
+    })?;
     if req.index.folders().iter().any(|folder| folder.id == folder_id) {
         Ok(Some(folder_id))
     } else {
@@ -67,29 +69,20 @@ pub(super) fn folder_filter(req: &SubsonicRequest) -> SubsonicResult<Option<u32>
     }
 }
 
-fn ignored_articles(req: &SubsonicRequest) -> String {
-    req.state
-        .app_config
-        .config
-        .load()
-        .subsonic
-        .as_ref()
-        .map_or_else(String::new, |config| config.ignored_articles.clone())
-}
+fn ignored_articles(req: &SubsonicRequest) -> String { req.ignored_articles.clone() }
 
 fn seed() -> u64 { fastrand::u64(..) }
 
 /// The requesting user state, empty for a request without a user.
-/// A state file that cannot load answers as a generic error, so a
-/// browsing call never treats an unreadable file as an empty state.
+/// A state file that cannot load answers with a fixed generic
+/// message, so a browsing call never treats an unreadable file as
+/// an empty state and never leaks the server file path.
 async fn user_data(req: &SubsonicRequest) -> SubsonicResult<UserStateData> {
     match &req.user {
-        Some(user) => req
-            .state
-            .subsonic_users
-            .snapshot(&user.username)
-            .await
-            .map_err(|err| SubsonicError::generic(err.to_string())),
+        Some(user) => req.state.subsonic_users.snapshot(&user.username).await.map_err(|err| {
+            log::warn!("Subsonic user state load failed for '{}': {err}", user.username);
+            SubsonicError::generic("Internal server error")
+        }),
         None => Ok(UserStateData::default()),
     }
 }
@@ -123,10 +116,10 @@ struct IndexesPayload {
 
 pub async fn get_indexes(req: SubsonicRequest) -> SubsonicResult<Value> {
     let folder_id = folder_filter(&req)?;
-    let data = user_data(&req).await?;
-    let modified = req.state.music_index.built_at_ms();
+    let modified = req.index.built_at_ms();
     let since = opt_i64(&req, "ifModifiedSince", 0);
     let (index, child) = if modified > since {
+        let data = user_data(&req).await?;
         let index = req
             .index
             .top_level_artists(folder_id)
@@ -187,11 +180,7 @@ pub async fn get_artists(req: SubsonicRequest) -> SubsonicResult<Value> {
         })
         .collect();
     payload(ArtistsPayload {
-        artists: ArtistsId3 {
-            last_modified: req.state.music_index.built_at_ms(),
-            ignored_articles: ignored_articles(&req),
-            index,
-        },
+        artists: ArtistsId3 { last_modified: req.index.built_at_ms(), ignored_articles: ignored_articles(&req), index },
     })
 }
 
@@ -804,12 +793,8 @@ struct ScanStatusPayload {
 }
 
 pub async fn get_scan_status(req: SubsonicRequest) -> SubsonicResult<Value> {
-    payload(ScanStatusPayload {
-        status: ScanStatus {
-            scanning: req.state.music_index.is_scanning(),
-            count: u64::try_from(req.index.track_count()).unwrap_or(u64::MAX),
-        },
-    })
+    let (scanning, count) = req.state.music_index.scan_status();
+    payload(ScanStatusPayload { status: ScanStatus { scanning, count: u64::try_from(count).unwrap_or(u64::MAX) } })
 }
 
 pub async fn start_scan(_req: SubsonicRequest) -> SubsonicResult<Value> { Err(SubsonicError::not_authorized()) }

@@ -27,10 +27,17 @@ fn payload<T: Serialize>(value: T) -> SubsonicResult<Value> { serde_json::to_val
 
 fn empty_value() -> Value { Value::Object(serde_json::Map::new()) }
 
+/// Store errors answer with a fixed generic message; the detail
+/// stays in the server log. Limit messages hold no server path, so
+/// they keep reaching the client.
 fn store_error(err: UserStateError) -> SubsonicError {
     match err {
         UserStateError::NotFound => SubsonicError::not_found(),
-        other => SubsonicError::generic(other.to_string()),
+        UserStateError::Limit(message) => SubsonicError::generic(message),
+        other => {
+            log::warn!("Subsonic user state failed: {other}");
+            SubsonicError::generic("Internal server error")
+        }
     }
 }
 
@@ -140,6 +147,14 @@ pub(super) fn now_playing_live(entry: &NowPlayingEntry, duration_secs: Option<u3
     now_ms < entry.started_ms.saturating_add(after_ms)
 }
 
+/// The expiry of a now playing entry started at `started_ms`: one
+/// track duration (when known) plus the grace minute, the same span
+/// `now_playing_live` checks.
+fn now_playing_expiry(started_ms: i64, duration_secs: Option<u32>) -> i64 {
+    let after_ms = i64::from(duration_secs.unwrap_or(0)).saturating_add(60).saturating_mul(1000);
+    started_ms.saturating_add(after_ms)
+}
+
 async fn all_user_states(req: &SubsonicRequest) -> Vec<(String, UserStateData)> {
     let store = &req.state.subsonic_users;
     let mut result = Vec::new();
@@ -152,7 +167,7 @@ async fn all_user_states(req: &SubsonicRequest) -> Vec<(String, UserStateData)> 
             result.push((name, data));
         }
     }
-    for (name, data) in store.disk_snapshots().await {
+    for (name, data) in store.disk_snapshots_cached().await {
         if seen.insert(name.clone()) {
             result.push((name, data));
         }
@@ -161,7 +176,10 @@ async fn all_user_states(req: &SubsonicRequest) -> Vec<(String, UserStateData)> 
 }
 
 async fn playlist_owner(req: &SubsonicRequest, playlist_id: &str) -> Option<(String, PlaylistData)> {
-    for (owner, data) in all_user_states(req).await {
+    if let Some(found) = req.state.subsonic_users.find_playlist_owner(playlist_id) {
+        return Some(found);
+    }
+    for (owner, data) in req.state.subsonic_users.disk_snapshots_cached().await {
         if let Some(playlist) = data.playlists.iter().find(|playlist| playlist.id == playlist_id) {
             return Some((owner, playlist.clone()));
         }
@@ -292,7 +310,7 @@ pub async fn create_playlist(req: SubsonicRequest) -> SubsonicResult<Value> {
     let now = now_ms();
     if let Some(playlist_id) = req.params.get("playlistId").filter(|id| !id.is_empty()) {
         let playlist_id = playlist_id.to_string();
-        let rename = req.params.get("name").map(str::to_string);
+        let rename = req.params.get("name").filter(|value| !value.is_empty()).map(str::to_string);
         if let Some(rename) = &rename {
             ensure_name_len(rename).map_err(store_error)?;
         }
@@ -369,7 +387,7 @@ fn parse_bool(value: &str, name: &str) -> SubsonicResult<bool> {
 pub async fn update_playlist(req: SubsonicRequest) -> SubsonicResult<Value> {
     let name = username(&req)?;
     let playlist_id = required_param(&req, "playlistId")?.to_string();
-    let rename = req.params.get("name").map(str::to_string);
+    let rename = req.params.get("name").filter(|value| !value.is_empty()).map(str::to_string);
     if let Some(rename) = &rename {
         ensure_name_len(rename).map_err(store_error)?;
     }
@@ -425,7 +443,7 @@ pub async fn update_playlist(req: SubsonicRequest) -> SubsonicResult<Value> {
                 playlist.name.clone_from(rename);
             }
             if let Some(comment) = &comment {
-                playlist.comment = Some(comment.clone());
+                playlist.comment = if comment.is_empty() { None } else { Some(comment.clone()) };
             }
             if let Some(public) = public {
                 playlist.public = public;
@@ -485,10 +503,21 @@ fn entity_exists(req: &SubsonicRequest, id: &str) -> bool {
         || req.index.dir(id).is_some()
 }
 
+/// Starred lists only ever show tracks, albums and artists, so a
+/// directory id can never be starred. Ratings keep the directory
+/// case above, because directory answers carry them.
+fn star_entity_exists(req: &SubsonicRequest, id: &str) -> bool {
+    req.index.track(id).is_some() || req.index.album(id).is_some() || req.index.artist(id).is_some()
+}
+
 async fn set_star(req: &SubsonicRequest, name: &str, star: bool) -> SubsonicResult<Value> {
     let ids = star_ids(req);
     if ids.is_empty() {
         return Err(SubsonicError::missing_parameter("id"));
+    }
+    // One unknown id rejects the whole call before anything changes.
+    if star && ids.iter().any(|id| !star_entity_exists(req, id.as_str())) {
+        return Err(SubsonicError::not_found());
     }
     let known: Vec<String> = ids.into_iter().filter(|id| entity_exists(req, id.as_str())).collect();
     let now = now_ms();
@@ -644,14 +673,14 @@ pub async fn set_rating(req: SubsonicRequest) -> SubsonicResult<Value> {
     let name = username(&req)?;
     let id = required_param(&req, "id")?.to_string();
     let raw = required_param(&req, "rating")?;
-    let rating: i64 = raw.parse().map_err(|_| {
-        SubsonicError::new(super::response::SubsonicErrorCode::MissingParameter, "rating must be between 0 and 5")
-    })?;
+    // The parameter is present here (required_param above); a value
+    // that does not parse or is out of range is a generic error.
+    // Only a missing rating answers with error 10.
+    let rating: i64 = raw
+        .parse()
+        .map_err(|_| SubsonicError::generic("invalid parameter 'rating': expected integer between 0 and 5"))?;
     if !(0..=5).contains(&rating) {
-        return Err(SubsonicError::new(
-            super::response::SubsonicErrorCode::MissingParameter,
-            "rating must be between 0 and 5",
-        ));
+        return Err(SubsonicError::generic("invalid parameter 'rating': expected integer between 0 and 5"));
     }
     if !entity_exists(&req, &id) {
         let data = own_snapshot(&req, &name).await?;
@@ -704,6 +733,10 @@ pub async fn scrobble(req: SubsonicRequest) -> SubsonicResult<Value> {
             )))
         }
     };
+    // One unknown id rejects the whole call before anything counts.
+    if ids.iter().any(|id| req.index.track(id.as_str()).is_none()) {
+        return Err(SubsonicError::not_found());
+    }
     let client = req.params.get("c").unwrap_or_default().to_string();
     let now = now_ms();
     let played_at = |index: usize| if times.is_empty() { now } else { times[index] };
@@ -721,6 +754,7 @@ pub async fn scrobble(req: SubsonicRequest) -> SubsonicResult<Value> {
                 track_id: id.clone(),
                 played_at_ms: *at,
                 submission: true,
+                epoch: 0,
             })
             .collect();
         req.state
@@ -735,32 +769,29 @@ pub async fn scrobble(req: SubsonicRequest) -> SubsonicResult<Value> {
             })
             .await
             .map_err(store_error)?;
-        for (id, _) in &known {
-            req.state.subsonic_users.set_now_playing(NowPlayingEntry {
-                username: name.clone(),
-                track_id: id.clone(),
-                client: client.clone(),
-                player_id: 0,
-                started_ms: now,
-            });
-        }
+        // A submission counts the play and forwards the scrobble; it
+        // does not set now playing. Only the submission=false branch
+        // below updates the now playing list.
         for event in to_fire {
             req.state.subsonic_users.fire_scrobble(&event);
         }
     } else if let Some(first) = ids.first() {
-        if req.index.track(first.as_str()).is_some() {
+        if let Some(track) = req.index.track(first.as_str()) {
+            let expires_at_ms = now_playing_expiry(now, track.duration_secs);
             req.state.subsonic_users.set_now_playing(NowPlayingEntry {
                 username: name.clone(),
                 track_id: first.clone(),
                 client: client.clone(),
                 player_id: 0,
                 started_ms: now,
+                expires_at_ms,
             });
             req.state.subsonic_users.fire_scrobble(&ScrobbleEvent {
                 username: name.clone(),
                 track_id: first.clone(),
                 played_at_ms: played_at(0),
                 submission: false,
+                epoch: 0,
             });
         }
     }
@@ -915,19 +946,31 @@ fn queue_children(index: &MusicIndex, queue: &crate::api::model::QueueData, data
         .collect()
 }
 
-/// Index of the current entry inside the visible entries.
+/// Index of the current entry inside the visible entries. Only a
+/// saved current that resolves to a visible entry counts: with no
+/// saved current, or a current whose track left the index, the queue
+/// has no current index (and the caller omits the position too,
+/// instead of pairing it with another track).
 fn visible_current_index(index: &MusicIndex, queue: &crate::api::model::QueueData) -> Option<usize> {
-    let visible: Vec<usize> = queue
-        .entries
-        .iter()
-        .enumerate()
-        .filter(|(_, id)| index.track(id.as_str()).is_some())
-        .map(|(position, _)| position)
-        .collect();
-    if visible.is_empty() {
-        return None;
+    // A saved raw index that still points at the saved current song
+    // maps to its visible rank, so a song queued twice keeps the
+    // second slot instead of falling back to the first match.
+    if let Some(raw_index) = queue.current_index {
+        if let Some(raw_id) = queue.entries.get(raw_index) {
+            if queue.current.as_ref().is_none_or(|current| current == raw_id) {
+                index.track(raw_id.as_str())?;
+                return Some(queue.entries[..raw_index].iter().filter(|id| index.track(id.as_str()).is_some()).count());
+            }
+        }
     }
-    queue.current_index.and_then(|current| visible.iter().position(|position| *position == current)).or(Some(0))
+    let visible_ids: Vec<&String> = queue.entries.iter().filter(|id| index.track(id.as_str()).is_some()).collect();
+    if let Some(current) = &queue.current {
+        return visible_ids.iter().position(|id| *id == current);
+    }
+    let current = queue.current_index?;
+    let raw_id = queue.entries.get(current)?;
+    index.track(raw_id.as_str())?;
+    visible_ids.iter().position(|id| *id == raw_id)
 }
 
 #[derive(Serialize)]
@@ -954,7 +997,8 @@ struct PlayQueuePayload {
 struct PlayQueueByIndexWire {
     #[serde(skip_serializing_if = "Option::is_none")]
     current_index: Option<usize>,
-    position: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    position: Option<i64>,
     username: String,
     changed: Option<String>,
     changed_by: String,
@@ -1000,10 +1044,13 @@ pub async fn get_play_queue_by_index(req: SubsonicRequest) -> SubsonicResult<Val
     let name = username(&req)?;
     let data = own_snapshot(&req, &name).await?;
     let queue = &data.play_queue;
+    let current_index = visible_current_index(&req.index, queue);
     payload(PlayQueueByIndexPayload {
         play_queue: PlayQueueByIndexWire {
-            current_index: visible_current_index(&req.index, queue),
-            position: queue.position_ms,
+            current_index,
+            // The position belongs to the saved current; without a
+            // visible current there is nothing to pair it with.
+            position: current_index.map(|_| queue.position_ms),
             username: name,
             changed: iso_ms(queue.changed_ms),
             changed_by: queue.changed_by.clone(),

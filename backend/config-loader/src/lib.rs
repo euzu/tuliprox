@@ -85,12 +85,33 @@ pub async fn read_api_proxy_config(
     config: &AppConfig,
     resolve_env: bool,
 ) -> Result<Option<ApiProxyConfig>, TuliproxError> {
+    read_api_proxy_config_inner(config, resolve_env, false).await
+}
+
+/// Startup load: an existing duplicate music password is kept (and logged
+/// by the publish step) instead of failing the start. Reloads and saves
+/// stay strict through `read_api_proxy_config`.
+pub async fn read_api_proxy_config_at_startup(
+    config: &AppConfig,
+    resolve_env: bool,
+) -> Result<Option<ApiProxyConfig>, TuliproxError> {
+    read_api_proxy_config_inner(config, resolve_env, true).await
+}
+
+async fn read_api_proxy_config_inner(
+    config: &AppConfig,
+    resolve_env: bool,
+    allow_duplicate_subsonic_passwords: bool,
+) -> Result<Option<ApiProxyConfig>, TuliproxError> {
     let paths = config.paths.load();
     let api_proxy_file_path = paths.api_proxy_file_path.as_str();
     let templates = read_user_filter_templates(config).await?;
-    if let Some(api_proxy_dto) =
+    let api_proxy_dto = if allow_duplicate_subsonic_passwords {
+        read_api_proxy_file_inner(api_proxy_file_path, resolve_env, templates.as_deref(), true)?
+    } else {
         read_api_proxy_file_with_templates(api_proxy_file_path, resolve_env, templates.as_deref())?
-    {
+    };
+    if let Some(api_proxy_dto) = api_proxy_dto {
         let mut errors = vec![];
         let mut api_proxy = ApiProxyConfig::from_dto_with_templates(&api_proxy_dto, templates.map(Arc::from));
         apply_authoritative_plans(config, &mut api_proxy, resolve_env).await;
@@ -704,8 +725,8 @@ pub async fn read_initial_app_config(
     app_config.paths.store(Arc::new(merged_paths));
 
     if server_mode {
-        match read_api_proxy_config(&app_config, resolve_env).await {
-            Ok(Some(api_proxy)) => app_config.set_api_proxy(api_proxy)?,
+        match read_api_proxy_config_at_startup(&app_config, resolve_env).await {
+            Ok(Some(api_proxy)) => app_config.set_api_proxy_at_startup(api_proxy)?,
             Ok(None) => info!("Api-Proxy file: not used"),
             Err(err) => exit!("{err}"),
         }
@@ -756,6 +777,15 @@ pub fn read_api_proxy_file_with_templates(
     resolve_env: bool,
     templates: Option<&[PatternTemplate]>,
 ) -> Result<Option<ApiProxyConfigDto>, TuliproxError> {
+    read_api_proxy_file_inner(api_proxy_file, resolve_env, templates, false)
+}
+
+fn read_api_proxy_file_inner(
+    api_proxy_file: &str,
+    resolve_env: bool,
+    templates: Option<&[PatternTemplate]>,
+    allow_duplicate_subsonic_passwords: bool,
+) -> Result<Option<ApiProxyConfigDto>, TuliproxError> {
     open_file(&std::path::PathBuf::from(api_proxy_file)).map_or(Ok(None), |file| {
         let maybe_api_proxy: Result<ApiProxyConfigDto, _> =
             shared::utils::yaml_from_reader(config_file_reader(file, resolve_env));
@@ -763,7 +793,12 @@ pub fn read_api_proxy_file_with_templates(
             Ok(mut api_proxy_dto) => {
                 if resolve_env {
                     // A recoverable error keeps the last good config alive during hot reload
-                    if let Err(err) = api_proxy_dto.prepare_with_templates(templates) {
+                    let prepared = if allow_duplicate_subsonic_passwords {
+                        api_proxy_dto.prepare_with_templates_allowing_duplicate_subsonic_passwords(templates)
+                    } else {
+                        api_proxy_dto.prepare_with_templates(templates)
+                    };
+                    if let Err(err) = prepared {
                         return Err(TuliproxError::Config(format!("can't read api-proxy-config file: {err}")));
                     }
                 }

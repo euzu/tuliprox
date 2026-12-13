@@ -214,6 +214,28 @@ fn lookup_tag(format_tags: &TagPairs, stream_tags: &TagPairs, keys: &[&str]) -> 
     tag_text(format_tags, keys).or_else(|| tag_text(stream_tags, keys))
 }
 
+/// First candidate in precedence order that parses. A present but
+/// unparsable format tag does not hide a parsable stream tag.
+fn lookup_parsed<T>(
+    format_tags: &TagPairs,
+    stream_tags: &TagPairs,
+    keys: &[&str],
+    parse: fn(&str) -> Option<T>,
+) -> Option<T> {
+    for source in [format_tags, stream_tags] {
+        for key in keys {
+            for (name, text) in source {
+                if name == key {
+                    if let Some(value) = parse(text) {
+                        return Some(value);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 fn prefixed_tag(pairs: &TagPairs, prefix: &str) -> Option<String> {
     pairs.iter().find(|(name, text)| name.starts_with(prefix) && !text.is_empty()).map(|(_, text)| text.clone())
 }
@@ -351,9 +373,9 @@ pub fn parse_music_probe(json: &Value) -> ParsedMusicProbe {
     tags.artist = get(&["artist"]);
     tags.album_artist = get(&["album_artist", "albumartist"]).or_else(|| tags.artist.clone());
     tags.album = get(&["album"]);
-    tags.track = get(&["track"]).and_then(|raw| parse_track_number(&raw));
-    tags.disc = get(&["disc", "discnumber", "disk"]).and_then(|raw| parse_track_number(&raw));
-    tags.year = get(&["date", "year"]).and_then(|raw| parse_year(&raw));
+    tags.track = lookup_parsed(&format_tags, &stream_tags, &["track"], parse_track_number);
+    tags.disc = lookup_parsed(&format_tags, &stream_tags, &["disc", "discnumber", "disk"], parse_track_number);
+    tags.year = lookup_parsed(&format_tags, &stream_tags, &["date", "year"], parse_year);
     tags.artists = get(&["artists"]).map_or_else(Vec::new, |raw| split_multi(&raw));
     if tags.artists.is_empty() {
         tags.artists = tags.artist.clone().into_iter().collect();
@@ -381,25 +403,24 @@ pub fn parse_music_probe(json: &Value) -> ParsedMusicProbe {
         get(&["musicbrainz_albumartistid", "musicbrainz album artist id", "musicbrainzalbumartistid"]);
     tags.mb_release_group_id =
         get(&["musicbrainz_releasegroupid", "musicbrainz release group id", "musicbrainzreleasegroupid"]);
-    let track_gain = get(&["replaygain_track_gain"])
-        .and_then(|raw| parse_gain_db(&raw))
-        .or_else(|| get(&["r128_track_gain"]).and_then(|raw| parse_r128_gain(&raw)));
-    let album_gain = get(&["replaygain_album_gain"])
-        .and_then(|raw| parse_gain_db(&raw))
-        .or_else(|| get(&["r128_album_gain"]).and_then(|raw| parse_r128_gain(&raw)));
-    let track_peak = get(&["replaygain_track_peak"]).and_then(|raw| parse_gain_db(&raw));
-    let album_peak = get(&["replaygain_album_peak"]).and_then(|raw| parse_gain_db(&raw));
+    let track_gain = lookup_parsed(&format_tags, &stream_tags, &["replaygain_track_gain"], parse_gain_db)
+        .or_else(|| lookup_parsed(&format_tags, &stream_tags, &["r128_track_gain"], parse_r128_gain));
+    let album_gain = lookup_parsed(&format_tags, &stream_tags, &["replaygain_album_gain"], parse_gain_db)
+        .or_else(|| lookup_parsed(&format_tags, &stream_tags, &["r128_album_gain"], parse_r128_gain));
+    let track_peak = lookup_parsed(&format_tags, &stream_tags, &["replaygain_track_peak"], parse_gain_db);
+    let album_peak = lookup_parsed(&format_tags, &stream_tags, &["replaygain_album_peak"], parse_gain_db);
     if track_gain.is_some() || track_peak.is_some() || album_gain.is_some() || album_peak.is_some() {
         tags.replay_gain = Some(ReplayGain { track_gain, track_peak, album_gain, album_peak });
     }
     tags.disc_subtitle = get(&["discsubtitle", "tsst", "setsubtitle"]);
-    tags.bpm = get(&["bpm", "tbpm"]).and_then(|raw| parse_bpm(&raw));
+    tags.bpm = lookup_parsed(&format_tags, &stream_tags, &["bpm", "tbpm"], parse_bpm);
     tags.isrc = get(&["isrc", "tsrc"]).map_or_else(Vec::new, |raw| split_multi(&raw));
     tags.comment = get(&["comment"]);
-    tags.lyrics = get(&["lyrics", "unsyncedlyrics", "uslt"])
+    tags.lyrics = tag_text(&format_tags, &["lyrics", "unsyncedlyrics", "uslt"])
         .or_else(|| prefixed_tag(&format_tags, "lyrics-"))
-        .or_else(|| prefixed_tag(&stream_tags, "lyrics-"))
         .or_else(|| prefixed_tag(&format_tags, "unsyncedlyrics-"))
+        .or_else(|| tag_text(&stream_tags, &["lyrics", "unsyncedlyrics", "uslt"]))
+        .or_else(|| prefixed_tag(&stream_tags, "lyrics-"))
         .or_else(|| prefixed_tag(&stream_tags, "unsyncedlyrics-"))
         .map(|raw| cap_lyrics(&raw));
     let has_cover_art = streams.is_some_and(|list| {
@@ -462,10 +483,8 @@ pub fn derive_music_names_from_components(folders: &[String], file_name: &str) -
     if let Some(last) = folders.last() {
         if let Some(disc_number) = parse_disc_folder(last) {
             disc = Some(disc_number);
-            album_folder = folders.get(folders.len().saturating_sub(2)).cloned();
-            if folders.len() >= 3 {
-                artist_folder = folders.get(folders.len() - 3).cloned();
-            }
+            album_folder = folders.len().checked_sub(2).and_then(|index| folders.get(index)).cloned();
+            artist_folder = folders.len().checked_sub(3).and_then(|index| folders.get(index)).cloned();
         } else {
             album_folder = Some(last.clone());
             if folders.len() >= 2 {
@@ -508,14 +527,24 @@ pub fn album_directory(file_path: &Path) -> PathBuf {
 }
 
 /// Finds the sidecar `.lrc` file for a track file name: same stem in
-/// the same folder, extension matched without regard to case.
+/// the same folder. The stem match is exact; only the extension
+/// ignores case.
 pub fn find_lyrics_file_name(names: &[String], file_name: &str) -> Option<String> {
     let stem = Path::new(file_name).file_stem().and_then(|value| value.to_str())?;
     if stem.is_empty() {
         return None;
     }
-    let target = format!("{stem}.lrc");
-    names.iter().find(|name| name.eq_ignore_ascii_case(&target)).cloned()
+    names
+        .iter()
+        .find(|name| {
+            let candidate = Path::new(name.as_str());
+            candidate.file_stem().and_then(|value| value.to_str()) == Some(stem)
+                && candidate
+                    .extension()
+                    .and_then(|value| value.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("lrc"))
+        })
+        .cloned()
 }
 
 /// Finds a folder cover image by name. Matching ignores case and
@@ -997,5 +1026,56 @@ mod tests {
         assert_eq!(find_lyrics_file_name(&names, "02 - Other.flac").as_deref(), Some("02 - Other.lrc"));
         assert_eq!(find_lyrics_file_name(&names, "03 - Missing.mp3"), None);
         assert_eq!(find_lyrics_file_name(&names, "01 - Song.lrc.mp3"), None);
+    }
+
+    #[test]
+    fn format_prefixed_lyrics_beat_stream_exact_lyrics() {
+        let tags = tags_of(&json!({
+            "format": {"tags": {"lyrics-eng": "format prefixed"}},
+            "streams": [{"codec_type": "audio", "tags": {"lyrics": "stream exact"}}]
+        }));
+        assert_eq!(tags.lyrics.as_deref(), Some("format prefixed"));
+        let tags = tags_of(&json!({
+            "format": {"tags": {"unsyncedlyrics-deu": "format unsynced"}},
+            "streams": [{"codec_type": "audio", "tags": {"uslt": "stream uslt"}}]
+        }));
+        assert_eq!(tags.lyrics.as_deref(), Some("format unsynced"));
+        let stream_only = tags_of(&json!({
+            "format": {"tags": {"title": "Only Title"}},
+            "streams": [{"codec_type": "audio", "tags": {"lyrics": "stream exact"}}]
+        }));
+        assert_eq!(stream_only.lyrics.as_deref(), Some("stream exact"));
+    }
+
+    #[test]
+    fn bad_format_numeric_tags_fall_back_to_stream_tags() {
+        let tags = tags_of(&json!({
+            "format": {"tags": {"track": "bad", "disc": "bad", "date": "unknown", "bpm": "fast"}},
+            "streams": [{"codec_type": "audio", "tags": {"track": "7", "disc": "2", "date": "2001", "bpm": "128"}}]
+        }));
+        assert_eq!(tags.track, Some(7));
+        assert_eq!(tags.disc, Some(2));
+        assert_eq!(tags.year, Some(2001));
+        assert_eq!(tags.bpm, Some(128));
+    }
+
+    #[test]
+    fn root_disc_folder_falls_back_to_unknown_album() {
+        let derived = derive_music_names_from_components(&folders(&["CD1"]), "01 - Song.mp3");
+        assert_eq!(derived.album, "Unknown Album");
+        assert_eq!(derived.disc, Some(1));
+        let nested = derive_music_names_from_components(&folders(&["Artist", "Album", "CD1"]), "01 - Song.mp3");
+        assert_eq!(nested.artist, "Artist");
+        assert_eq!(nested.album, "Album");
+        assert_eq!(nested.disc, Some(1));
+    }
+
+    #[test]
+    fn lyrics_sidecar_stem_match_is_case_sensitive() {
+        let names = folders(&["song.lrc", "Song.LRC", "SONG.LrC"]);
+        assert_eq!(find_lyrics_file_name(&names, "Song.mp3").as_deref(), Some("Song.LRC"));
+        assert_eq!(find_lyrics_file_name(&names, "song.mp3").as_deref(), Some("song.lrc"));
+        assert_eq!(find_lyrics_file_name(&names, "SONG.flac").as_deref(), Some("SONG.LrC"));
+        assert_eq!(find_lyrics_file_name(&names, "SoNg.mp3"), None);
     }
 }

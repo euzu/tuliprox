@@ -79,6 +79,12 @@ pub(crate) mod named_player_features {
     }
 }
 
+/// Trims a music password; a blank value counts as unset, so a stored
+/// blank can never act as a secret below the DTO layer.
+fn normalize_subsonic_password(value: Option<&String>) -> Option<String> {
+    value.map(|raw| raw.as_str().trim()).filter(|trimmed| !trimmed.is_empty()).map(str::to_string)
+}
+
 impl StoredProxyUserCredentials {
     fn from(proxy: &ProxyUserCredentials, target_name: &str) -> Self {
         Self {
@@ -105,7 +111,7 @@ impl StoredProxyUserCredentials {
             plan: proxy.plan.clone(),
             filter: proxy.filter.clone(),
             player_features: proxy.raw_player_features.clone(),
-            subsonic_password: proxy.subsonic_password.clone(),
+            subsonic_password: normalize_subsonic_password(proxy.subsonic_password.as_ref()),
         }
     }
 
@@ -148,7 +154,7 @@ impl StoredProxyUserCredentials {
             t_has_invalid_filter: false,
             player_features: tuliprox_core::model::PlayerFeatures::default(),
             raw_player_features: stored.player_features.clone(),
-            subsonic_password: stored.subsonic_password.clone(),
+            subsonic_password: normalize_subsonic_password(stored.subsonic_password.as_ref()),
         }
     }
 }
@@ -726,6 +732,24 @@ mod tests {
 
         let restored = StoredProxyUserCredentials::to(&decoded);
         assert_eq!(restored.subsonic_password.as_deref(), Some("pass-123"));
+    }
+
+    #[test]
+    fn stored_conversions_trim_subsonic_password_and_map_blank_to_none() {
+        let mut credential = make_test_credential("keyuser", ProxyUserStatus::Active);
+        credential.subsonic_password = Some("  pass-123  ".to_string());
+        let stored = StoredProxyUserCredentials::from(&credential, "target_a");
+        assert_eq!(stored.subsonic_password.as_deref(), Some("pass-123"));
+        assert_eq!(StoredProxyUserCredentials::to(&stored).subsonic_password.as_deref(), Some("pass-123"));
+
+        let mut stored_blank = stored.clone();
+        stored_blank.subsonic_password = Some("   ".to_string());
+        assert_eq!(StoredProxyUserCredentials::to(&stored_blank).subsonic_password, None);
+
+        credential.subsonic_password = Some(String::new());
+        assert_eq!(StoredProxyUserCredentials::from(&credential, "target_a").subsonic_password, None);
+        credential.subsonic_password = Some("   ".to_string());
+        assert_eq!(StoredProxyUserCredentials::from(&credential, "target_a").subsonic_password, None);
     }
 
     #[test]

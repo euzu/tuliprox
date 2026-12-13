@@ -106,11 +106,11 @@ impl ConfigDto {
         }
         if let Some(library) = &mut self.library {
             library.playlist.prepare();
-            if library.supported_extensions.is_empty() {
+            let normalized = crate::defaults::normalize_supported_extensions(&library.supported_extensions);
+            if normalized.is_empty() {
                 library.supported_extensions = crate::defaults::default_supported_library_extensions();
             } else {
-                library.supported_extensions =
-                    crate::defaults::upgrade_legacy_supported_extensions(&library.supported_extensions);
+                library.supported_extensions = crate::defaults::upgrade_legacy_supported_extensions(&normalized);
             }
         }
         if let Some(failover_groups) = &mut self.failover_groups {

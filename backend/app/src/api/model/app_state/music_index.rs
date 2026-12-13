@@ -1,14 +1,14 @@
 use super::AppState;
 use crate::library::{resolve_metadata_storage_path, MetadataStorage, MusicIndex, MusicScanDir};
 use log::{debug, error, info};
-use shared::model::{EventKind, EventKindMask, EventMessage, PlaylistUpdateProgressDetail};
+use shared::model::{EventKind, EventKindMask, EventMessage, PlaylistUpdateProgressDetail, PlaylistUpdateRunId};
 use std::sync::Arc;
 use tokio::sync::broadcast::error::RecvError;
 use tokio_util::sync::CancellationToken;
 
 impl AppState {
     /// Starts a catalog reload and index rebuild in the background.
-    /// Overlapping rebuilds resolve through the holder generation.
+    /// The holder coalesces overlapping triggers into one follow-up run.
     pub(crate) fn spawn_music_index_rebuild(self: &Arc<Self>) {
         let app_state = Arc::clone(self);
         tokio::spawn(async move {
@@ -17,20 +17,40 @@ impl AppState {
     }
 
     async fn rebuild_music_index(&self) {
+        // Single-flight in the holder: a trigger during a running
+        // rebuild marks it dirty and this loop runs one follow-up
+        // rebuild after it, instead of loading the catalog in parallel.
+        let Some(mut generation) = self.music_index.try_begin_rebuild() else {
+            return;
+        };
+        loop {
+            self.rebuild_music_index_once(generation).await;
+            match self.music_index.finish_rebuild() {
+                Some(next) => generation = next,
+                None => break,
+            }
+        }
+    }
+
+    async fn rebuild_music_index_once(&self, generation: u64) {
         let config = self.app_config.config.load_full();
         let Some(subsonic) = config.subsonic.as_ref().filter(|subsonic| subsonic.enabled) else {
-            let generation = self.music_index.begin_rebuild();
             self.music_index.publish(generation, MusicIndex::empty());
             return;
         };
-        let scan_dirs: Vec<MusicScanDir> = config.library.as_ref().map_or_else(Vec::new, |library| {
-            library
-                .scan_directories
-                .iter()
-                .filter(|dir| dir.enabled)
-                .map(|dir| MusicScanDir { path: dir.path.clone(), content_type: dir.content_type })
-                .collect()
-        });
+        let scan_dirs: Vec<MusicScanDir> =
+            config.library.as_ref().filter(|library| library.enabled).map_or_else(Vec::new, |library| {
+                library
+                    .scan_directories
+                    .iter()
+                    .filter(|dir| dir.enabled)
+                    .map(|dir| MusicScanDir { path: dir.path.clone(), content_type: dir.content_type })
+                    .collect()
+            });
+        if scan_dirs.is_empty() {
+            self.music_index.publish(generation, MusicIndex::empty());
+            return;
+        }
         let ignored_articles = subsonic.ignored_articles.clone();
         let storage_path = resolve_metadata_storage_path(config.metadata_update.as_ref(), &config.storage_dir);
         let storage = MetadataStorage::new(storage_path);
@@ -38,16 +58,9 @@ impl AppState {
             error!("Music index rebuild failed to open the catalog storage: {err}");
             return;
         }
-        let entries = match storage.load_all_complete().await {
-            Ok(entries) => entries,
-            Err(err) => {
-                error!("Music index rebuild failed to load the library catalog: {err}");
-                return;
-            }
-        };
-        // Take the generation after the catalog load: a failed load
-        // takes none, so it cannot discard an older successful build.
-        let generation = self.music_index.begin_rebuild();
+        // Best-effort load: the index is a derived cache, so unreadable
+        // entries are skipped instead of freezing the snapshot.
+        let entries = storage.load_all_best_effort().await;
         let built =
             tokio::task::spawn_blocking(move || MusicIndex::build(&entries, &scan_dirs, &ignored_articles)).await;
         match built {
@@ -74,17 +87,24 @@ impl AppState {
         tokio::spawn(async move {
             loop {
                 let message = tokio::select! {
-                    () = cancel_token.cancelled() => break,
+                    () = cancel_token.cancelled() => {
+                        app_state.music_index.reset_listener_scans();
+                        break;
+                    }
                     message = receiver.recv() => message,
                 };
                 match message {
                     Ok(message) => match library_rescan_action(&message) {
-                        LibraryRescanAction::Started => app_state.music_index.listener_scan_started(),
-                        LibraryRescanAction::Succeeded => {
-                            app_state.music_index.listener_scan_finished();
+                        LibraryRescanAction::Started(key) => {
+                            app_state.music_index.listener_scan_started_key(&key);
+                        }
+                        LibraryRescanAction::Succeeded(key) => {
+                            app_state.music_index.listener_scan_finished_key(&key);
                             app_state.spawn_music_index_rebuild();
                         }
-                        LibraryRescanAction::Failed => app_state.music_index.listener_scan_finished(),
+                        LibraryRescanAction::Failed(key) => {
+                            app_state.music_index.listener_scan_finished_key(&key);
+                        }
                         LibraryRescanAction::Ignore => {}
                     },
                     // Missed events may hide a finished scan, so the
@@ -105,9 +125,9 @@ impl AppState {
 }
 
 enum LibraryRescanAction {
-    Started,
-    Succeeded,
-    Failed,
+    Started(String),
+    Succeeded(String),
+    Failed(String),
     Ignore,
 }
 
@@ -115,12 +135,19 @@ fn library_rescan_action(message: &EventMessage) -> LibraryRescanAction {
     let EventMessage::PlaylistUpdateProgress(event) = message else {
         return LibraryRescanAction::Ignore;
     };
+    // The key ties terminal events to their start event, so a second
+    // terminal event for one run cannot finish another run's count.
+    let key = format!(
+        "{}:{}",
+        event.run_id.as_ref().map_or("", PlaylistUpdateRunId::as_ref),
+        event.input_id.map_or_else(|| "?".to_string(), |input_id| input_id.to_string())
+    );
     match event.detail {
-        Some(PlaylistUpdateProgressDetail::LibraryRescanStarted) => LibraryRescanAction::Started,
-        Some(PlaylistUpdateProgressDetail::LibraryRescanFailed) => LibraryRescanAction::Failed,
+        Some(PlaylistUpdateProgressDetail::LibraryRescanStarted) => LibraryRescanAction::Started(key),
+        Some(PlaylistUpdateProgressDetail::LibraryRescanFailed) => LibraryRescanAction::Failed(key),
         // A finished scan updates the catalog even when single files failed,
         // so per-file errors never block the index rebuild.
-        Some(PlaylistUpdateProgressDetail::LibraryScanResult) => LibraryRescanAction::Succeeded,
+        Some(PlaylistUpdateProgressDetail::LibraryScanResult) => LibraryRescanAction::Succeeded(key),
         _ => LibraryRescanAction::Ignore,
     }
 }
@@ -161,11 +188,37 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn older_rebuild_publishes_when_newer_rebuild_fails_to_load() {
+    async fn rebuild_skips_unreadable_catalog_entries() {
         let dir = tempfile::TempDir::new().expect("temp dir");
+        let music_root = dir.path().join("music");
+        tokio::fs::create_dir_all(&music_root).await.expect("music root creates");
         let config = tuliprox_core::model::Config {
             storage_dir: dir.path().to_string_lossy().into_owned(),
             subsonic: Some(tuliprox_core::model::SubsonicConfig { enabled: true, ..Default::default() }),
+            library: Some(tuliprox_core::model::LibraryConfig {
+                enabled: true,
+                scan_directories: vec![tuliprox_core::model::LibraryScanDirectory {
+                    enabled: true,
+                    path: music_root.to_string_lossy().into_owned(),
+                    content_type: shared::model::LibraryContentType::Music,
+                    ..Default::default()
+                }],
+                supported_extensions: Vec::new(),
+                metadata: tuliprox_core::model::LibraryMetadataConfig {
+                    read_existing: tuliprox_core::model::LibraryMetadataReadConfig {
+                        kodi: false,
+                        jellyfin: false,
+                        plex: false,
+                    },
+                    fallback_to_filename: false,
+                    formats: Vec::new(),
+                },
+                playlist: tuliprox_core::model::LibraryPlaylistConfig {
+                    movie_category: std::sync::Arc::from(""),
+                    series_category: std::sync::Arc::from(""),
+                },
+                thumbnails: tuliprox_core::model::ThumbnailConfig { enabled: false, width: 320, height: 180 },
+            }),
             ..tuliprox_core::model::Config::default()
         };
         let state = crate::api::model::create_test_app_state(config);
@@ -173,13 +226,25 @@ mod tests {
             crate::library::resolve_metadata_storage_path(None, dir.path().to_str().expect("utf8 temp path"));
         let storage = crate::library::MetadataStorage::new(storage_path.clone());
         storage.initialize().await.expect("storage initializes");
+        let track_path = music_root.join("Artist").join("Album").join("01 - Song.mp3");
+        let entry = crate::library::MetadataCacheEntry::new(
+            track_path.to_string_lossy().into_owned(),
+            10,
+            1,
+            crate::library::MediaMetadata::Music(crate::library::MusicMetadata {
+                title: "Song".to_string(),
+                artist: "Artist".to_string(),
+                album: "Album".to_string(),
+                ..crate::library::MusicMetadata::default()
+            }),
+        );
+        storage.store(&entry).await.expect("valid entry stores");
         tokio::fs::write(storage_path.join("library").join("broken.json"), "not json")
             .await
             .expect("broken catalog writes");
 
-        let older = state.music_index.begin_rebuild();
         state.rebuild_music_index().await;
-        assert!(state.music_index.publish(older, crate::library::MusicIndex::empty()));
+        assert_eq!(state.music_index.track_count(), 1, "one broken file must not freeze the index");
     }
 
     #[tokio::test]
@@ -209,19 +274,19 @@ mod tests {
         use PlaylistUpdateProgressDetail as Detail;
         assert!(matches!(
             library_rescan_action(&progress(Detail::LibraryRescanStarted, None)),
-            LibraryRescanAction::Started
+            LibraryRescanAction::Started(key) if key == "run:1"
         ));
         assert!(matches!(
             library_rescan_action(&progress(Detail::LibraryScanResult, Some(scan_result(0)))),
-            LibraryRescanAction::Succeeded
+            LibraryRescanAction::Succeeded(key) if key == "run:1"
         ));
         assert!(matches!(
             library_rescan_action(&progress(Detail::LibraryScanResult, Some(scan_result(2)))),
-            LibraryRescanAction::Succeeded
+            LibraryRescanAction::Succeeded(key) if key == "run:1"
         ));
         assert!(matches!(
             library_rescan_action(&progress(Detail::LibraryRescanFailed, None)),
-            LibraryRescanAction::Failed
+            LibraryRescanAction::Failed(key) if key == "run:1"
         ));
         assert!(matches!(
             library_rescan_action(&progress(Detail::LibraryRescanCompleted, None)),

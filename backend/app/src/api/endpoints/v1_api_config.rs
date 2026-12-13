@@ -577,6 +577,12 @@ async fn save_config_main(
     }
     {
         let next_config = crate::model::Config::from(&cfg);
+        if let Some(subsonic) = next_config.subsonic.as_ref() {
+            if let Err(err) = subsonic.prepare() {
+                return (axum::http::StatusCode::BAD_REQUEST, axum::Json(json!({"error": err.to_string()})))
+                    .into_response();
+            }
+        }
         let sources = app_state.app_config.sources.load();
         if let Err(err) = crate::model::ProxyAssignments::from_config(&next_config, &sources, true) {
             return (axum::http::StatusCode::BAD_REQUEST, axum::Json(json!({"error": err.to_string()})))
@@ -884,7 +890,10 @@ async fn save_config_api_proxy_config(
     let mut stored_api_proxy =
         ApiProxyConfig::from_dto_with_templates(&updated_api_proxy_dto, updated_api_proxy.templates.clone());
     stored_api_proxy.set_plans(stored_plans);
-    app_state.app_config.api_proxy.store(Some(Arc::new(stored_api_proxy)));
+    if let Err(err) = app_state.app_config.set_api_proxy(stored_api_proxy) {
+        return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, axum::Json(json!({"error": err.to_string()})))
+            .into_response();
+    }
 
     let updated_revision = match read_file_revision(&api_proxy_file_path).await {
         Ok(revision) => revision,
@@ -1275,7 +1284,11 @@ async fn save_config_plans(
         let mut updated = api_proxy.clone();
         let plans = req_plans.plans.iter().map(|plan| Arc::new(UserPlan::from(plan))).collect();
         updated.set_plans(plans);
-        app_state.app_config.api_proxy.store(Some(Arc::new(updated)));
+        // Plans do not touch music passwords; keep the publish lenient so
+        // a duplicate carried from startup cannot fail a plans save.
+        if let Err(err) = app_state.app_config.set_api_proxy_at_startup(updated) {
+            return (StatusCode::INTERNAL_SERVER_ERROR, axum::Json(json!({"error": err.to_string()}))).into_response();
+        }
     }
     StatusCode::OK.into_response()
 }
@@ -1645,6 +1658,59 @@ mod tests {
             }
         }
         assert_origin_timeout_config_contract(&app, &file, &dto, &router).await;
+    }
+
+    #[tokio::test]
+    async fn save_config_main_rejects_an_invalid_subsonic_block_before_writing() {
+        use axum::{
+            body::{to_bytes, Body},
+            http::Request,
+        };
+        use tower::ServiceExt;
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("config.yml");
+        let config = crate::model::Config {
+            backup_dir: Some(temp.path().join("backup").to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let app = crate::api::model::create_test_app_state(config);
+        let mut paths = app.app_config.paths.load_full().as_ref().clone();
+        paths.home_path = temp.path().to_string_lossy().into_owned();
+        paths.config_path.clone_from(&paths.home_path);
+        paths.storage_path.clone_from(&paths.home_path);
+        paths.config_file_path = file.to_string_lossy().into_owned();
+        app.app_config.paths.store(Arc::new(paths));
+        let mut dto = ConfigDto::default();
+        dto.api.host = "127.0.0.1".to_string();
+        dto.api.port = 18942;
+        dto.storage_dir = Some(temp.path().to_string_lossy().into_owned());
+        dto.backup_dir = Some(temp.path().join("backup").to_string_lossy().into_owned());
+        tokio::fs::write(&file, serde_saphyr::to_string(&dto).unwrap()).await.unwrap();
+        let before = tokio::fs::read(&file).await.unwrap();
+        let router = axum::Router::new()
+            .route("/config/main", axum::routing::post(super::save_config_main))
+            .with_state(Arc::clone(&app));
+
+        let mut body = serde_json::to_value(&dto).unwrap();
+        body["subsonic"] = serde_json::json!({ "enabled": true, "max_transcodes": 0 });
+        let revision = super::read_file_revision(file.to_str().unwrap()).await.unwrap();
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/config/main")
+                    .header("content-type", "application/json")
+                    .header(HEADER_IF_MATCH, revision)
+                    .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "a zero transcode cap must answer 400");
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        assert!(String::from_utf8_lossy(&bytes).contains("max_transcodes"), "{}", String::from_utf8_lossy(&bytes));
+        assert_eq!(tokio::fs::read(&file).await.unwrap(), before, "the invalid config must not be written");
     }
 
     async fn assert_origin_timeout_config_contract(

@@ -5,7 +5,7 @@ use crate::{
 use log::error;
 use shared::{
     model::ProxyUserCredentialsDto,
-    utils::{concat_path, concat_path_leading_slash},
+    utils::{concat_path, concat_path_leading_slash, percent_encode_unreserved},
 };
 use std::rc::Rc;
 
@@ -51,6 +51,13 @@ pub struct LastFmConnectDto {
 }
 
 fn scrobbling_path(base_href: &str, username: &str) -> String {
+    // A username of only dots would be dropped as a dot segment by URL
+    // parsing, so encode the dots when the whole segment is "." or "..".
+    let username = if username == "." || username == ".." {
+        username.replace('.', "%2E")
+    } else {
+        percent_encode_unreserved(username)
+    };
     concat_path_leading_slash(base_href, &format!("api/v1/subsonic/users/{username}/scrobbling"))
 }
 
@@ -146,6 +153,14 @@ impl UserService {
 #[cfg(test)]
 mod tests {
     use super::scrobbling_path;
+
+    #[test]
+    fn scrobbling_path_percent_encodes_username_as_one_segment() {
+        assert_eq!(scrobbling_path("", "alice?music"), "/api/v1/subsonic/users/alice%3Fmusic/scrobbling");
+        assert_eq!(scrobbling_path("", "a/b c"), "/api/v1/subsonic/users/a%2Fb%20c/scrobbling");
+        assert_eq!(scrobbling_path("", "."), "/api/v1/subsonic/users/%2E/scrobbling");
+        assert_eq!(scrobbling_path("", ".."), "/api/v1/subsonic/users/%2E%2E/scrobbling");
+    }
 
     #[test]
     fn scrobbling_path_builds_expected_admin_route() {

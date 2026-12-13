@@ -15,6 +15,12 @@
   Downgrade note: stored user records gain a field for the music password, and older versions cannot read them
   after this update.
 
+- Music password and Subsonic config saves are validated before they are stored: a duplicate
+  `subsonic_password` is refused on user and api-proxy saves, and an enabled `subsonic:` block with a zero
+  transcode cap, incomplete Last.fm secrets, or an unusable ListenBrainz URL is refused on the main config
+  save. A server that already has a duplicate music password still starts; apiKey auth stays off for that
+  value until it is fixed.
+
 - **Manual account exclusions are kept.** An excluded account now stores why it is excluded:
   `account_disabled_reason: manual` on the root account, on an alias, or in the optional batch CSV
   column of the same name. Panel renewals and credential updates clear only automatic exclusions

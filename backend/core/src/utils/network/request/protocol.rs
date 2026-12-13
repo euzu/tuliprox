@@ -61,18 +61,28 @@ pub fn content_type_from_ext(ext: &str) -> &'static str {
     }
 }
 
-pub fn parse_range(range: &str) -> Option<(u64, Option<u64>)> {
-    // expect: "bytes=START-END"
-    if !range.starts_with("bytes=") {
-        return None;
+/// Parses one `bytes=` range against the file size. Returns the start
+/// and the inclusive end; a missing end means to the end of the file.
+/// A suffix range (`bytes=-N`) resolves to the last N bytes.
+pub fn parse_range(range: &str, total: u64) -> Option<(u64, Option<u64>)> {
+    let rest = range.strip_prefix("bytes=")?;
+    let (start_text, end_text) = rest.split_once('-')?;
+    let start_text = start_text.trim();
+    let end_text = end_text.trim();
+    if start_text.is_empty() {
+        let suffix: u64 = end_text.parse().ok()?;
+        if suffix == 0 {
+            return None;
+        }
+        if total == 0 {
+            // A positive suffix on an empty file is unsatisfiable;
+            // callers answer 416 for any range on an empty file.
+            return Some((0, None));
+        }
+        return Some((total - suffix.min(total), Some(total - 1)));
     }
-
-    let range = &range[6..];
-    let mut parts = range.split('-');
-
-    let start = parts.next()?.parse().ok()?;
-    let end = parts.next().and_then(|s| s.parse().ok());
-
+    let start: u64 = start_text.parse().ok()?;
+    let end = if end_text.is_empty() { None } else { Some(end_text.parse().ok()?) };
     Some((start, end))
 }
 
@@ -84,4 +94,32 @@ pub fn is_uri(url: &str) -> bool {
             || u.scheme().eq_ignore_ascii_case("http")
             || u.scheme().eq_ignore_ascii_case("https")
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_range;
+
+    #[test]
+    fn closed_and_open_ranges_parse() {
+        assert_eq!(parse_range("bytes=16-19", 10_000), Some((16, Some(19))));
+        assert_eq!(parse_range("bytes=16-", 10_000), Some((16, None)));
+    }
+
+    #[test]
+    fn suffix_range_is_supported() {
+        assert_eq!(parse_range("bytes=-500", 10_000), Some((9500, Some(9999))));
+        assert_eq!(parse_range("bytes=-20000", 10_000), Some((0, Some(9999))));
+        assert_eq!(parse_range("bytes=-0", 10_000), None);
+        assert_eq!(parse_range("bytes=-", 10_000), None);
+        assert_eq!(parse_range("bytes=-500", 0), Some((0, None)));
+    }
+
+    #[test]
+    fn malformed_ranges_are_rejected() {
+        assert_eq!(parse_range("items=0-9", 10_000), None);
+        assert_eq!(parse_range("bytes=abc-def", 10_000), None);
+        assert_eq!(parse_range("bytes=", 10_000), None);
+        assert_eq!(parse_range("bytes=16", 10_000), None);
+    }
 }

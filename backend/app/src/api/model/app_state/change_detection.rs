@@ -277,3 +277,65 @@ pub(super) fn qos_aggregation_changed(old_config: &Config, new_config: &Config) 
     stream_history_tuple(old_stream_history) != stream_history_tuple(new_stream_history)
         || qos_tuple(old_qos) != qos_tuple(new_qos)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{UpdateChangesFlags, UpdateChangesFlagsSet};
+    use crate::{
+        api::model::create_test_app_state,
+        model::{Config, LibraryConfig, MetadataUpdateConfig, SubsonicConfig},
+    };
+    use std::sync::Arc;
+
+    fn base_state() -> Arc<crate::api::model::AppState> {
+        create_test_app_state(Config { storage_dir: "/tmp/tuliprox-change-test".to_string(), ..Config::default() })
+    }
+
+    fn has(flags: UpdateChangesFlagsSet, flag: UpdateChangesFlags) -> bool { flags.contains(flag) }
+
+    #[tokio::test]
+    async fn music_index_flag_tracks_library_subsonic_storage_and_metadata_changes() {
+        let state = base_state();
+        let unchanged = state.detect_changes_for_config(&Config {
+            storage_dir: "/tmp/tuliprox-change-test".to_string(),
+            ..Config::default()
+        });
+        assert!(!unchanged.modified(), "identical config changes nothing");
+
+        let library_dto = shared::model::LibraryConfigDto { enabled: true, ..Default::default() };
+        let new_library = LibraryConfig::from(&library_dto);
+        let library_changed = state.detect_changes_for_config(&Config {
+            storage_dir: "/tmp/tuliprox-change-test".to_string(),
+            library: Some(new_library),
+            ..Config::default()
+        });
+        assert!(has(library_changed.flags, UpdateChangesFlags::MusicIndex), "library change rebuilds the index");
+        assert!(has(library_changed.flags, UpdateChangesFlags::Scheduler), "library toggle hits the scheduler");
+
+        let subsonic_changed = state.detect_changes_for_config(&Config {
+            storage_dir: "/tmp/tuliprox-change-test".to_string(),
+            subsonic: Some(SubsonicConfig { enabled: true, ..SubsonicConfig::default() }),
+            ..Config::default()
+        });
+        assert!(has(subsonic_changed.flags, UpdateChangesFlags::MusicIndex), "subsonic change rebuilds the index");
+        assert!(!has(subsonic_changed.flags, UpdateChangesFlags::Scheduler), "subsonic change skips the scheduler");
+
+        let storage_changed = state.detect_changes_for_config(&Config {
+            storage_dir: "/tmp/tuliprox-change-test-other".to_string(),
+            ..Config::default()
+        });
+        assert!(has(storage_changed.flags, UpdateChangesFlags::MusicIndex), "storage change rebuilds the index");
+        assert!(has(storage_changed.flags, UpdateChangesFlags::Metadata), "storage change hits metadata");
+
+        let metadata_changed = state.detect_changes_for_config(&Config {
+            storage_dir: "/tmp/tuliprox-change-test".to_string(),
+            metadata_update: Some(MetadataUpdateConfig {
+                cache_path: "/tmp/tuliprox-meta-other".to_string(),
+                ..MetadataUpdateConfig::default()
+            }),
+            ..Config::default()
+        });
+        assert!(has(metadata_changed.flags, UpdateChangesFlags::MusicIndex), "metadata path change rebuilds the index");
+        assert!(!has(metadata_changed.flags, UpdateChangesFlags::Metadata), "metadata path alone skips metadata flag");
+    }
+}

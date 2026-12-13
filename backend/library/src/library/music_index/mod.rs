@@ -12,9 +12,9 @@ mod tests;
 use arc_swap::ArcSwap;
 use shared::{model::LibraryContentType, utils::deunicode_string};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{
-        atomic::{AtomicI64, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
         Arc,
     },
 };
@@ -155,7 +155,10 @@ impl MusicAlbum {
     }
 }
 
-/// One music folder root. Ids run 1..n in scan directory order.
+/// One music folder root. The id is the 1-based position of the root
+/// among the enabled music roots in scan directory order. Empty roots
+/// keep their position, so ids stay stable when they gain tracks, but
+/// they are omitted from the folder list.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MusicFolder {
     pub id: u32,
@@ -259,6 +262,7 @@ pub struct MusicIndex {
     track_search: Vec<Arc<str>>,
     album_search: Vec<Arc<str>>,
     artist_search: Vec<Arc<str>>,
+    built_at_ms: i64,
 }
 
 impl MusicIndex {
@@ -277,6 +281,11 @@ impl MusicIndex {
 
     #[must_use]
     pub fn is_empty(&self) -> bool { self.tracks.is_empty() }
+
+    /// Publish time of this snapshot in milliseconds since the epoch,
+    /// or 0 when no index was published yet.
+    #[must_use]
+    pub fn built_at_ms(&self) -> i64 { self.built_at_ms }
 
     #[must_use]
     pub fn tracks(&self) -> &[MusicTrack] { &self.tracks }
@@ -331,10 +340,12 @@ impl MusicIndex {
         self.album(album_id).map_or(&[], |album| album.track_ids.as_slice())
     }
 
-    /// The root directory index of one music folder.
+    /// The root directory index of one music folder. Folder ids are
+    /// scan root positions, so the lookup goes through the folder
+    /// list instead of assuming dense ids.
     #[must_use]
     pub fn root_dir(&self, music_folder_id: u32) -> Option<&MusicDir> {
-        let position = usize::try_from(music_folder_id).ok()?.checked_sub(1)?;
+        let position = self.folders.iter().position(|folder| folder.id == music_folder_id)?;
         self.folder_root_dirs.get(position).map(|index| &self.dirs[*index])
     }
 }
@@ -526,6 +537,15 @@ impl MusicIndex {
     pub fn search3(&self, query: &SearchQuery<'_>) -> SearchResults {
         let words = query_words(query.query);
         let folder = query.music_folder_id;
+        // Track credits count for the folder filter too, so an artist
+        // with tracks in the folder matches even without albums there.
+        let folder_artists: HashSet<usize> = folder.map_or_else(HashSet::new, |folder_id| {
+            self.tracks
+                .iter()
+                .filter(|track| track.music_folder_id == Some(folder_id))
+                .flat_map(|track| track.artist_ids.iter().copied().chain(track.album_artist_ids.iter().copied()))
+                .collect()
+        });
         let mut artist_ids: Vec<usize> = self
             .artist_search
             .iter()
@@ -533,7 +553,11 @@ impl MusicIndex {
             .filter(|(_, haystack)| search_matches(haystack, &words))
             .filter(|(index, _)| {
                 folder.is_none_or(|folder_id| {
-                    self.artists[*index].album_ids.iter().any(|album| self.albums[*album].in_music_folder(folder_id))
+                    folder_artists.contains(index)
+                        || self.artists[*index]
+                            .album_ids
+                            .iter()
+                            .any(|album| self.albums[*album].in_music_folder(folder_id))
                 })
             })
             .map(|(index, _)| index)
@@ -666,19 +690,24 @@ fn search_matches(haystack: &str, words: &[String]) -> bool {
 
 /// The published music index plus rebuild bookkeeping.
 ///
-/// Invariant: a rebuild takes the next generation after it loads
-/// the catalog and publishes only while its generation is still
-/// current. The publish lock makes the generation check and the
-/// store one step, so a slower older rebuild that finishes late
-/// drops its result instead of overwriting a newer index. A failed
-/// load takes no generation, so it cannot discard an older build.
+/// Invariant: a rebuild takes its generation when the rebuild is
+/// requested, before the catalog load. Publish accepts a generation
+/// only when it is newer than the last published one, so a slower
+/// older rebuild never overwrites a newer index and a newer failed
+/// load does not block an older successful one. The publish lock
+/// makes the check, the timestamp and the store one step; the
+/// timestamp travels inside the published snapshot.
 pub struct MusicIndexHolder {
     index: ArcSwap<MusicIndex>,
     generation: AtomicU64,
+    published_generation: AtomicU64,
     built_at_ms: AtomicI64,
     publish_lock: std::sync::Mutex<()>,
     active_scans: AtomicU64,
     listener_active_scans: AtomicU64,
+    listener_scan_keys: std::sync::Mutex<HashSet<String>>,
+    rebuild_in_flight: AtomicBool,
+    rebuild_dirty: AtomicBool,
 }
 
 impl Default for MusicIndexHolder {
@@ -691,10 +720,14 @@ impl MusicIndexHolder {
         Self {
             index: ArcSwap::from_pointee(MusicIndex::empty()),
             generation: AtomicU64::new(0),
+            published_generation: AtomicU64::new(0),
             built_at_ms: AtomicI64::new(0),
             publish_lock: std::sync::Mutex::new(()),
             active_scans: AtomicU64::new(0),
             listener_active_scans: AtomicU64::new(0),
+            listener_scan_keys: std::sync::Mutex::new(HashSet::new()),
+            rebuild_in_flight: AtomicBool::new(false),
+            rebuild_dirty: AtomicBool::new(false),
         }
     }
 
@@ -705,17 +738,50 @@ impl MusicIndexHolder {
     /// Starts a rebuild and returns its generation.
     pub fn begin_rebuild(&self) -> u64 { self.generation.fetch_add(1, Ordering::SeqCst).wrapping_add(1) }
 
-    /// Publishes a built index unless a newer rebuild has started.
-    /// Returns true when the index went live.
-    pub fn publish(&self, generation: u64, index: MusicIndex) -> bool {
+    /// Claims the single rebuild flight slot. A trigger while a
+    /// rebuild runs marks the flight dirty instead of starting a
+    /// second load; [`Self::finish_rebuild`] then hands out one more
+    /// generation for the follow-up run.
+    pub fn try_begin_rebuild(&self) -> Option<u64> {
+        if self.rebuild_in_flight.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+            Some(self.begin_rebuild())
+        } else {
+            self.rebuild_dirty.store(true, Ordering::SeqCst);
+            None
+        }
+    }
+
+    /// Releases the flight slot after one rebuild run. Returns the
+    /// generation of one follow-up run when a trigger arrived while
+    /// the rebuild ran, and keeps the slot claimed for that run.
+    pub fn finish_rebuild(&self) -> Option<u64> {
+        if self.rebuild_dirty.swap(false, Ordering::SeqCst) {
+            return Some(self.begin_rebuild());
+        }
+        self.rebuild_in_flight.store(false, Ordering::SeqCst);
+        if self.rebuild_dirty.swap(false, Ordering::SeqCst)
+            && self.rebuild_in_flight.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_ok()
+        {
+            return Some(self.begin_rebuild());
+        }
+        None
+    }
+
+    /// Publishes a built index when its generation is newer than
+    /// the last published one. Returns true when the index went live.
+    pub fn publish(&self, generation: u64, mut index: MusicIndex) -> bool {
         let Ok(_guard) = self.publish_lock.lock() else {
             return false;
         };
-        if generation != self.generation.load(Ordering::SeqCst) {
+        if generation <= self.published_generation.load(Ordering::SeqCst) {
             return false;
         }
+        let previous = self.built_at_ms.load(Ordering::SeqCst);
+        let built_at_ms = now_ms().max(previous.saturating_add(1));
+        index.built_at_ms = built_at_ms;
         self.index.store(Arc::new(index));
-        self.built_at_ms.store(now_ms(), Ordering::SeqCst);
+        self.built_at_ms.store(built_at_ms, Ordering::SeqCst);
+        self.published_generation.store(generation, Ordering::SeqCst);
         true
     }
 
@@ -727,33 +793,83 @@ impl MusicIndexHolder {
     /// Counts one started scan. Overlapping scans each count once.
     pub fn scan_started(&self) { self.active_scans.fetch_add(1, Ordering::SeqCst); }
 
-    /// Counts one finished scan. The count never drops below zero.
-    pub fn scan_finished(&self) {
-        let _ = self.active_scans.try_update(Ordering::SeqCst, Ordering::SeqCst, |count| Some(count.saturating_sub(1)));
+    /// Counts one started scan and returns its guard. The guard
+    /// counts the scan finished on drop, also on panic or cancel.
+    pub fn scan_started_guard(&self) -> ScanGuard<'_> {
+        self.scan_started();
+        ScanGuard(self)
     }
+
+    /// Counts one finished scan. The count never drops below zero.
+    pub fn scan_finished(&self) { decrement_counter(&self.active_scans); }
 
     /// Counts one started scan from the event listener.
     pub fn listener_scan_started(&self) { self.listener_active_scans.fetch_add(1, Ordering::SeqCst); }
 
     /// Counts one finished listener scan. The count never drops below zero.
-    pub fn listener_scan_finished(&self) {
-        let _ = self
-            .listener_active_scans
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |count| Some(count.saturating_sub(1)));
+    pub fn listener_scan_finished(&self) { decrement_counter(&self.listener_active_scans); }
+
+    /// Counts one started listener scan under its run key. Returns
+    /// true when the key is new, so a repeated start counts once.
+    pub fn listener_scan_started_key(&self, key: &str) -> bool {
+        match self.listener_scan_keys.lock() {
+            Ok(mut keys) => keys.insert(key.to_string()),
+            Err(_) => false,
+        }
+    }
+
+    /// Counts one finished listener scan under its run key. Returns
+    /// true when the key was counted, so a second terminal event for
+    /// the same run cannot decrement another run's count.
+    pub fn listener_scan_finished_key(&self, key: &str) -> bool {
+        match self.listener_scan_keys.lock() {
+            Ok(mut keys) => keys.remove(key),
+            Err(_) => false,
+        }
     }
 
     /// Drops every listener scan count. A lagged event stream may have
     /// lost the finish events, so the listener share restarts from zero
     /// while system job scans keep their own count.
-    pub fn reset_listener_scans(&self) { self.listener_active_scans.store(0, Ordering::SeqCst); }
+    pub fn reset_listener_scans(&self) {
+        self.listener_active_scans.store(0, Ordering::SeqCst);
+        if let Ok(mut keys) = self.listener_scan_keys.lock() {
+            keys.clear();
+        }
+    }
 
     #[must_use]
     pub fn is_scanning(&self) -> bool {
-        self.active_scans.load(Ordering::SeqCst) > 0 || self.listener_active_scans.load(Ordering::SeqCst) > 0
+        self.active_scans.load(Ordering::SeqCst) > 0
+            || self.listener_active_scans.load(Ordering::SeqCst) > 0
+            || self.listener_scan_keys.lock().is_ok_and(|keys| !keys.is_empty())
     }
 
     #[must_use]
     pub fn track_count(&self) -> usize { self.load().track_count() }
+
+    /// The scanning flag and the track count of the snapshot loaded
+    /// for this call, so one answer pairs both values from the
+    /// holder instead of a request snapshot plus a live counter.
+    #[must_use]
+    pub fn scan_status(&self) -> (bool, usize) {
+        let index = self.load();
+        (self.is_scanning(), index.track_count())
+    }
+}
+
+/// Decrements one scan counter with saturation. The retry loop
+/// keeps the decrement correct under contention on toolchains where
+/// the update call makes a single attempt per call.
+fn decrement_counter(counter: &AtomicU64) {
+    while counter.try_update(Ordering::SeqCst, Ordering::SeqCst, |count| Some(count.saturating_sub(1))).is_err() {}
+}
+
+/// Drop guard of one counted scan. Dropping it counts the scan finished.
+pub struct ScanGuard<'a>(&'a MusicIndexHolder);
+
+impl Drop for ScanGuard<'_> {
+    fn drop(&mut self) { self.0.scan_finished(); }
 }
 
 fn now_ms() -> i64 {

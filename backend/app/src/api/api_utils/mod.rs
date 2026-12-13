@@ -334,7 +334,7 @@ pub use self::{
         stream_bin_array, stream_bin_array_stream, stream_json_array, stream_json_array_stream,
         stream_json_or_bin_response, stream_json_or_bin_response_stream, stream_json_or_bin_response_try_stream,
     },
-    session_identity::create_session_fingerprint,
+    session_identity::{create_session_fingerprint, create_session_fingerprint_u64},
     strategy::redirect_response,
     streaming::{
         force_provider_stream_response, is_hls_stream_share_enabled, is_seek_request, is_seekable_media_request,
@@ -350,7 +350,7 @@ pub(crate) use self::{
     },
     local_files::{
         activate_local_file_stream, admit_local_file_connection, apply_stream_throttle, is_library_path_allowed,
-        local_stream_response, AllowedLibraryRoot,
+        local_stream_response, local_stream_response_guarded, AllowedLibraryRoot,
     },
     maintenance::{blocks_new_playback, is_running_playback, maintenance_rejection_response},
     provider_acquire::{
