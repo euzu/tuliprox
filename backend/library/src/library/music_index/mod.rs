@@ -217,6 +217,9 @@ pub struct VisibleSets<'a> {
     /// Per-view track search texts parallel to the index tracks.
     /// `None` reads the global track search texts.
     pub track_search: Option<&'a [Arc<str>]>,
+    /// Per-view album names parallel to the index albums. `None`
+    /// reads the global album names.
+    pub album_names: Option<&'a [Arc<str>]>,
 }
 
 /// One page of search hits plus the total before paging.
@@ -687,7 +690,10 @@ impl MusicIndex {
             .collect();
         album_ids.sort_by_cached_key(|index| {
             let album = &self.albums[*index];
-            (album.name.to_lowercase(), album.id.clone())
+            let name = visible
+                .and_then(|visible| visible.album_names)
+                .map_or_else(|| Arc::clone(&album.name), |names| Arc::clone(&names[*index]));
+            (name.to_lowercase(), album.id.clone())
         });
         let mut song_ids: Vec<usize> = self
             .track_search

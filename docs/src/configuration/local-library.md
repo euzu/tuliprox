@@ -225,7 +225,10 @@ entries whose files lie under one of the named directories. The names must exist
 a directory restores them on the next update. The `content_type` of a directory gates the input kind on top of
 the selection: a `music_library` input reads only `music` and `auto` directories, a `library` input never reads
 a `music`-only directory. A series can hold episodes from several directories: the input keeps the episodes
-under its directories and drops the series only when none remain. Renaming or removing a named directory in the
+under its directories and drops the series only when none remain. When the directory selection cuts episodes
+off a series, that input carries its own copy of the series with only its episodes, so two inputs on different
+directories of one series publish two series entries instead of overwriting each other. Renaming or removing
+a named directory in the
 library config is rejected while an input still selects it, with an error naming the input and the directory.
 
 ```yaml
@@ -250,7 +253,8 @@ a directory removed from `library.scan_directories` removes catalog entries like
 `library` or `music_library` input enabled there is no scan. In the music API, a music folder carries the name
 of its scan directory. When discovery of a directory or subdirectory fails (for example it is unreadable or
 missing), the scan logs the failed path once and keeps the catalog entries below it; only files a successful
-listing shows as absent are removed. Moving an extension between the video and audio lists reclassifies
+listing shows as absent are removed. A series rebuild triggered by a change elsewhere likewise keeps its
+episodes below a failed path. Moving an extension between the video and audio lists reclassifies
 unchanged files on the next scan.
 
 ---

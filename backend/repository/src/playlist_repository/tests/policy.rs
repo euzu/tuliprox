@@ -1393,3 +1393,52 @@ async fn music_catalog_write_failure_fails_the_persist_and_serves_no_stale_set()
     assert!(errors.iter().any(|error| error.to_string().contains("music tracks")), "{errors:?}");
     assert!(crate::load_target_music_tracks(&target_path).await.is_err(), "no stale readable catalog remains");
 }
+
+/// Atomic write ops whose rename always fails, so the publish error
+/// path runs while the old catalog file stays in place and readable.
+struct FailingRenameOps;
+
+impl tuliprox_core::utils::AtomicWriteOps for FailingRenameOps {
+    async fn write_temp(
+        &self,
+        tmp: &std::path::Path,
+        content: &[u8],
+    ) -> Result<(), tuliprox_core::utils::AtomicWriteError> {
+        tokio::fs::write(tmp, content).await.map_err(|err| {
+            tuliprox_core::utils::AtomicWriteError::new(tuliprox_core::utils::AtomicWriteStage::WriteTemp, err)
+        })
+    }
+
+    fn rename(
+        &self,
+        _tmp: &std::path::Path,
+        _final_path: &std::path::Path,
+    ) -> impl std::future::Future<Output = Result<(), tuliprox_core::utils::AtomicWriteError>> {
+        std::future::ready(Err(tuliprox_core::utils::AtomicWriteError::new(
+            tuliprox_core::utils::AtomicWriteStage::Rename,
+            std::io::Error::other("rename injection"),
+        )))
+    }
+}
+
+#[tokio::test]
+async fn failed_music_publication_removes_the_readable_old_catalog() {
+    let directory = tempdir().unwrap();
+    let target_path = directory.path().join("selected");
+    tokio::fs::create_dir_all(&target_path).await.unwrap();
+    crate::save_target_music_tracks(&target_path, &["old".to_string()]).await.unwrap();
+    assert_eq!(crate::load_target_music_tracks(&target_path).await.unwrap(), Some(vec!["old".to_string()]));
+
+    // The rename fails while the old catalog stays readable: the
+    // publication must error and remove the stale set fail-closed.
+    let err =
+        crate::storage::publish_target_music_tracks_with_ops(&target_path, &["new".to_string()], &FailingRenameOps)
+            .await
+            .expect_err("a failed rename fails the publication");
+    assert!(err.to_string().contains("music tracks"), "{err}");
+    assert_eq!(
+        crate::load_target_music_tracks(&target_path).await.unwrap(),
+        None,
+        "the old set no longer loads after the failed publication"
+    );
+}

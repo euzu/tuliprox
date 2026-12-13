@@ -1569,6 +1569,99 @@ async fn stream_rejects_path_outside_scan_roots() {
     assert!(!text.contains("SECRET"), "foreign file bytes must not be served");
 }
 
+/// One linked track: the catalog path inside the library is a link
+/// to a file outside the root. The scan-root rule of the fixture
+/// decides whether the raw stream and download paths serve it.
+fn linked_state(temp_root: &std::path::Path, follow_symlinks: bool) -> (Arc<crate::api::model::AppState>, String) {
+    let lib = temp_root.join("lib");
+    let storage = temp_root.join("storage");
+    let external = temp_root.join("external");
+    std::fs::create_dir_all(&lib).expect("lib dir");
+    std::fs::create_dir_all(&external).expect("external dir");
+    let real = external.join("song.mp3");
+    std::fs::write(&real, b"linked-bytes").expect("external song writes");
+    let link = lib.join("link.mp3");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&real, &link).expect("link writes");
+    #[cfg(not(unix))]
+    let link = real.clone();
+    let path_text = |path: &std::path::Path| path.to_string_lossy().into_owned();
+    let linked = fixture_track("", "Linked Song", "Artist", "Artist", "Album");
+    let entries = vec![fixture_entry(&path_text(&link), linked)];
+    let dirs = vec![MusicScanDir {
+        path: path_text(&lib),
+        name: String::new(),
+        content_type: shared::model::LibraryContentType::Music,
+    }];
+    let index = MusicIndex::build(&entries, &dirs, "The");
+    let fixture = Fixture { index: Arc::new(index.clone()), _storage_dir: None };
+    let id = fixture.track_id("Linked Song");
+
+    let state = test_state(true, false);
+    {
+        let mut config = (*state.app_config.config.load_full()).clone();
+        config.library = Some(crate::model::LibraryConfig {
+            enabled: true,
+            scan_directories: vec![crate::model::LibraryScanDirectory {
+                enabled: true,
+                path: path_text(&lib),
+                follow_symlinks,
+                content_type: shared::model::LibraryContentType::Music,
+                ..Default::default()
+            }],
+            supported_vod_extensions: Vec::new(),
+            supported_audio_extensions: Vec::new(),
+            metadata: crate::model::LibraryMetadataConfig {
+                read_existing: crate::model::LibraryMetadataReadConfig { kodi: false, jellyfin: false, plex: false },
+                fallback_to_filename: false,
+                formats: Vec::new(),
+            },
+            playlist: crate::model::LibraryPlaylistConfig {
+                movie_category: Arc::from(""),
+                series_category: Arc::from(""),
+                music_category: Arc::from(""),
+            },
+            thumbnails: crate::model::ThumbnailConfig { enabled: false, width: 320, height: 180 },
+        });
+        config.storage_dir = path_text(&storage);
+        state.app_config.config.store(Arc::new(config));
+    }
+    write_visible_tracks(&state, &index);
+    let generation = state.music_index.begin_rebuild();
+    assert!(state.music_index.publish(generation, index));
+    (state, id)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn stream_and_download_follow_a_link_under_a_follow_root() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let (state, id) = linked_state(temp.path(), true);
+    let auth = auth_query("alice", "musicpass");
+
+    let (status, _, body) = call_parts(&state, Method::GET, &format!("/rest/stream?id={id}&{auth}"), &[]).await;
+    assert_eq!(status, StatusCode::OK, "stream follows the link under a follow root");
+    assert_eq!(body, b"linked-bytes");
+
+    let (status, _, body) = call_parts(&state, Method::GET, &format!("/rest/download?id={id}&{auth}"), &[]).await;
+    assert_eq!(status, StatusCode::OK, "download follows the link under a follow root");
+    assert_eq!(body, b"linked-bytes");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn stream_rejects_a_link_escaping_a_no_follow_root() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let (state, id) = linked_state(temp.path(), false);
+    let auth = auth_query("alice", "musicpass");
+
+    let (status, _, body) = call_parts(&state, Method::GET, &format!("/rest/stream?id={id}&f=json&{auth}"), &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    let text = std::str::from_utf8(&body).expect("utf8");
+    assert_eq!(error_code(text), 70, "a link out of a no-follow root counts as not found");
+    assert!(!text.contains("linked-bytes"), "the escaped file must not be served");
+}
+
 #[tokio::test]
 async fn cover_and_lyrics_outside_roots_are_not_read() {
     let temp = tempfile::tempdir().expect("tempdir");

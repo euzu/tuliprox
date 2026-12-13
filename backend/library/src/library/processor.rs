@@ -222,6 +222,7 @@ impl LibraryProcessor {
         self.scan_with_completeness(false, super::scanner::ScanCompleteness::Complete).await
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn scan_with_completeness(
         &self,
         force_rescan: bool,
@@ -290,7 +291,15 @@ impl LibraryProcessor {
         // Process each scanned file
         for group in &media_groups {
             match self
-                .process_group(group, &existing_map, force_rescan, ffprobe_enabled, ffmpeg_available, &mut music_state)
+                .process_group(
+                    group,
+                    &existing_map,
+                    force_rescan,
+                    ffprobe_enabled,
+                    ffmpeg_available,
+                    &mut music_state,
+                    &failed_paths,
+                )
                 .await
             {
                 Ok(action) => match action {
@@ -374,6 +383,7 @@ impl LibraryProcessor {
         contained
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn process_group(
         &self,
         group: &MediaGroup,
@@ -382,13 +392,22 @@ impl LibraryProcessor {
         can_probe: bool,
         can_extract_thumbnails: bool,
         music_state: &mut MusicScanState,
+        failed_paths: &[PathBuf],
     ) -> Result<ProcessAction, LibraryProcessError> {
         match group {
             MediaGroup::Movie { .. } => {
                 self.process_movie(group, existing_map, force_rescan, can_probe, can_extract_thumbnails).await
             }
             MediaGroup::Series { show_key: _, episodes: _ } => {
-                self.process_series_group(group, existing_map, force_rescan, can_probe, can_extract_thumbnails).await
+                self.process_series_group(
+                    group,
+                    existing_map,
+                    force_rescan,
+                    can_probe,
+                    can_extract_thumbnails,
+                    failed_paths,
+                )
+                .await
             }
             MediaGroup::Track { .. } => self.process_track(group, existing_map, force_rescan, music_state).await,
         }
@@ -839,6 +858,7 @@ impl LibraryProcessor {
         force_rescan: bool,
         can_probe: bool,
         can_extract_thumbnails: bool,
+        failed_paths: &[PathBuf],
     ) -> Result<ProcessAction, LibraryProcessError> {
         let MediaGroup::Series { show_key, episodes } = group else {
             return Err(LibraryProcessError::Resolve(format!("Expected series to resolve but got {group}")));
@@ -856,13 +876,46 @@ impl LibraryProcessor {
             )
             .unwrap_or_else(|| show_key.to_string());
 
+        // The series row is keyed by its first episode path, and a
+        // failed listing can change which episode the scan sees
+        // first. Find the row by its episodes too, so a rebuild
+        // keeps its identity, thumbnail state and rows.
+        let series_by_episodes = existing_map.values().find(|entry| {
+            matches!(&entry.metadata, MediaMetadata::Series(series)
+            if series.episodes.as_ref().is_some_and(|existing_episodes| {
+                existing_episodes.iter().any(|existing| {
+                    !existing.file_path.is_empty()
+                        && episodes.iter().any(|episode| episode.file.file_path == existing.file_path)
+                })
+            }))
+        });
+        let existing_entry = match existing_map.get(&series_file_path) {
+            Some(entry) if matches!(entry.metadata, MediaMetadata::Series(_)) => Some(entry),
+            Some(entry) if series_by_episodes.is_none() => Some(entry),
+            _ => series_by_episodes,
+        };
+        // Episodes below a failed discovery path are unknown, not
+        // absent: a rebuild triggered elsewhere retains them.
+        let retained_episodes: Vec<EpisodeMetadata> = existing_entry
+            .and_then(|entry| match &entry.metadata {
+                MediaMetadata::Series(series) => series.episodes.clone(),
+                _ => None,
+            })
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|episode| {
+                !episode.file_path.is_empty()
+                    && failed_paths.iter().any(|failed| Path::new(&episode.file_path).starts_with(failed))
+            })
+            .collect();
+
         // Build a map of existing per-episode thumbnail state so it can be
         // carried forward when the series metadata is rebuilt from scratch.
         let mut existing_ep_thumbs: HashMap<(u32, u32), (Option<String>, i64)> = HashMap::new();
         let mut existing_ep_technical: HashMap<String, (i64, Option<TechnicalMetadata>)> = HashMap::new();
 
         // Check if file already exists in cache
-        let (mut chache_entry, status) = if let Some(existing_entry) = existing_map.get(&series_file_path) {
+        let (mut chache_entry, status) = if let Some(existing_entry) = existing_entry {
             if !force_rescan {
                 // Only a cached series entry may take the unchanged
                 // shortcut; another kind at this path rebuilds below.
@@ -1012,6 +1065,14 @@ impl LibraryProcessor {
                     series_episodes.append(&mut double_episodes);
                     series_episodes.sort_by_key(|episode| (episode.season, episode.episode));
                 }
+                if !retained_episodes.is_empty() {
+                    for retained in retained_episodes {
+                        if !series_episodes.iter().any(|episode| episode.file_path == retained.file_path) {
+                            series_episodes.push(retained);
+                        }
+                    }
+                    series_episodes.sort_by_key(|episode| (episode.season, episode.episode));
+                }
             }
             self.enrich_series_episode_metadata_with_ffprobe(series_metadata, &existing_ep_technical, can_probe).await;
             let episode_count = series_metadata.episodes.as_ref().map_or(0, Vec::len);
@@ -1037,6 +1098,21 @@ impl LibraryProcessor {
 
         self.storage.store(&chache_entry).await?;
         self.write_metadata_files(&chache_entry).await?;
+
+        // The series row now carries every episode. Per-file rows
+        // the episodes had under an earlier kind (for example music
+        // rows before an extension moved to the video list) are
+        // superseded; remove them only after the series write, so a
+        // failed write keeps the previous state.
+        if let MediaGroup::Series { episodes, .. } = group {
+            for episode in episodes {
+                if let Some(superseded) = existing_map.get(&episode.file.file_path) {
+                    if superseded.uuid != chache_entry.uuid {
+                        self.storage.delete_by_uuid(&superseded.uuid).await?;
+                    }
+                }
+            }
+        }
         Ok(status)
     }
 
@@ -2493,6 +2569,107 @@ mod tests {
         let episodes = series.episodes.as_ref().expect("series episodes");
         assert_eq!(episodes.len(), 1);
         assert_eq!(episodes[0].file_path, episode_path.to_string_lossy().into_owned());
+    }
+
+    #[tokio::test]
+    async fn extension_reclassification_of_two_episodes_removes_both_music_rows() {
+        let storage = tempfile::tempdir().unwrap();
+        let media_root = tempfile::tempdir().unwrap();
+        let first_path = media_root.path().join("Show.S01E01.mkv");
+        let second_path = media_root.path().join("Show.S01E02.mkv");
+        tokio::fs::write(&first_path, b"fake episode one").await.unwrap();
+        tokio::fs::write(&second_path, b"fake episode two").await.unwrap();
+        let make = |vod: &[&str], audio: &[&str]| {
+            LibraryProcessor::new(
+                extension_config(media_root.path(), vod, audio),
+                None,
+                reqwest::Client::new(),
+                storage.path().to_str().unwrap(),
+            )
+        };
+
+        // Both episodes catalog as per-file music rows first.
+        let audio_first = make(&["mp4"], &["mkv"]);
+        audio_first.scan(false).await.expect("audio-first scan");
+        assert_eq!(catalog_kinds_of(&audio_first.get_all_entries().await), vec!["music", "music"]);
+
+        // The series rebuild writes the series row; the superseded
+        // per-file music rows of all episodes must go with it.
+        let video_now = make(&["mkv"], &["mp3"]);
+        let result = video_now.scan(false).await.expect("reclassified scan");
+        assert_eq!(result.files_updated, 1);
+        let entries = video_now.get_all_entries().await;
+        assert_eq!(catalog_kinds_of(&entries), vec!["series"]);
+        let MediaMetadata::Series(series) = &entries[0].metadata else { panic!("expected series entry") };
+        let episodes = series.episodes.as_ref().expect("series episodes");
+        assert_eq!(episodes.len(), 2);
+        let mut episode_paths: Vec<String> = episodes.iter().map(|episode| episode.file_path.clone()).collect();
+        episode_paths.sort();
+        let mut expected = vec![first_path.to_string_lossy().into_owned(), second_path.to_string_lossy().into_owned()];
+        expected.sort();
+        assert_eq!(episode_paths, expected);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn series_rebuild_keeps_episodes_below_a_failed_listing() {
+        use std::os::unix::fs::PermissionsExt;
+        let storage = tempfile::tempdir().unwrap();
+        let root_a = tempfile::tempdir().unwrap();
+        let root_b = tempfile::tempdir().unwrap();
+        let episode_a = root_a.path().join("Show.S01E01.mkv");
+        let episode_b = root_b.path().join("Show.S01E02.mkv");
+        tokio::fs::write(&episode_a, b"fake episode one").await.unwrap();
+        tokio::fs::write(&episode_b, b"fake episode two").await.unwrap();
+        let make = || {
+            let config = LibraryConfig::from(&LibraryConfigDto {
+                enabled: true,
+                supported_vod_extensions: vec!["mkv".to_string()],
+                supported_audio_extensions: vec!["mp3".to_string()],
+                scan_directories: [root_a.path(), root_b.path()]
+                    .iter()
+                    .map(|root| LibraryScanDirectoryDto {
+                        path: root.to_string_lossy().into_owned(),
+                        name: root.to_string_lossy().into_owned(),
+                        content_type: LibraryContentType::Auto,
+                        ..LibraryScanDirectoryDto::default()
+                    })
+                    .collect(),
+                metadata: shared::model::LibraryMetadataConfigDto { fallback_to_filename: true, ..Default::default() },
+                ..LibraryConfigDto::default()
+            });
+            LibraryProcessor::new(config, None, reqwest::Client::new(), storage.path().to_str().unwrap())
+        };
+
+        let first = make();
+        assert_eq!(first.scan(false).await.expect("initial scan").files_added, 1);
+        let initial = first.get_all_entries().await;
+        assert_eq!(catalog_kinds_of(&initial), vec!["series"]);
+        let MediaMetadata::Series(initial_series) = &initial[0].metadata else { panic!("expected series") };
+        assert_eq!(initial_series.episodes.as_ref().expect("initial episodes").len(), 2);
+
+        // A change in A rebuilds the series while B cannot be listed.
+        tokio::fs::write(&episode_a, b"fake episode one, changed and longer").await.unwrap();
+        tokio::fs::set_permissions(root_b.path(), std::fs::Permissions::from_mode(0o000)).await.unwrap();
+        if std::fs::read_dir(root_b.path()).is_ok() {
+            // Permitted to read anyway (for example as root): nothing to prove.
+            tokio::fs::set_permissions(root_b.path(), std::fs::Permissions::from_mode(0o755)).await.unwrap();
+            return;
+        }
+        let rebuilt = make();
+        rebuilt.scan(false).await.expect("scan with failed B listing");
+        tokio::fs::set_permissions(root_b.path(), std::fs::Permissions::from_mode(0o755)).await.unwrap();
+
+        let entries = rebuilt.get_all_entries().await;
+        assert_eq!(catalog_kinds_of(&entries), vec!["series"]);
+        let MediaMetadata::Series(series) = &entries[0].metadata else { panic!("expected series entry") };
+        let episodes = series.episodes.as_ref().expect("series episodes");
+        assert_eq!(episodes.len(), 2, "the episode below the failed listing stays in the series");
+        let mut episode_paths: Vec<&str> = episodes.iter().map(|episode| episode.file_path.as_str()).collect();
+        episode_paths.sort_unstable();
+        let mut expected = [episode_a.to_string_lossy().into_owned(), episode_b.to_string_lossy().into_owned()];
+        expected.sort();
+        assert_eq!(episode_paths, expected.iter().map(String::as_str).collect::<Vec<_>>());
     }
 
     #[tokio::test]

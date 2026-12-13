@@ -274,6 +274,44 @@ fn search_ignores_accents_and_empty_query_pages_everything() {
 }
 
 #[test]
+fn restricted_album_search_sorts_by_view_album_name() {
+    use super::VisibleSets;
+    use std::collections::HashSet;
+    let entries =
+        vec![track("/lib/a/01.mp3", "One", "Artist A", "Alpha"), track("/lib/b/01.mp3", "Two", "Artist B", "Beta")];
+    let index = build(&entries, &[scan_dir("/lib")]);
+    let alpha = index.albums().iter().position(|album| album.name.as_ref() == "Alpha").expect("alpha album");
+    let beta = index.albums().iter().position(|album| album.name.as_ref() == "Beta").expect("beta album");
+    // The view names invert the global order: Beta shows as Gamma,
+    // Alpha as Zeta, so the restricted page must list Beta first.
+    let mut view_names: Vec<Arc<str>> = index.albums().iter().map(|album| Arc::clone(&album.name)).collect();
+    view_names[alpha] = Arc::from("Zeta");
+    view_names[beta] = Arc::from("Gamma");
+    let visible = VisibleSets {
+        tracks: &HashSet::from([0, 1]),
+        albums: &HashSet::from([alpha, beta]),
+        artists: &HashSet::from([0, 1]),
+        album_search: None,
+        track_search: None,
+        album_names: Some(&view_names),
+    };
+    let query = SearchQuery {
+        query: "",
+        artist_offset: 0,
+        artist_count: 0,
+        album_offset: 0,
+        album_count: 20,
+        song_offset: 0,
+        song_count: 0,
+        music_folder_id: None,
+    };
+    let restricted = index.search3_filtered(&query, Some(&visible));
+    assert_eq!(restricted.albums.items, vec![beta, alpha], "restricted search sorts by the view album name");
+    let global = index.search3(&query);
+    assert_eq!(global.albums.items, vec![alpha, beta], "the global search keeps the global order");
+}
+
+#[test]
 fn by_year_reversed_range_sorts_descending() {
     let mut entries = Vec::new();
     for (year, album) in [(1999_u32, "Old"), (2005, "Mid"), (2010, "New")] {

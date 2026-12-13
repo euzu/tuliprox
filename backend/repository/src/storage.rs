@@ -151,9 +151,17 @@ pub(crate) fn serialize_target_music_tracks(track_ids: &[String]) -> Result<Vec<
 /// Stores the track ids sorted and deduplicated, owner-only, in one
 /// atomic write. An empty slice stores an empty set.
 pub async fn save_target_music_tracks(target_storage_path: &Path, track_ids: &[String]) -> Result<(), TuliproxError> {
+    save_target_music_tracks_with_ops(target_storage_path, track_ids, &utils::OwnerOnlyAtomicWriteOps).await
+}
+
+async fn save_target_music_tracks_with_ops<O: utils::AtomicWriteOps>(
+    target_storage_path: &Path,
+    track_ids: &[String],
+    ops: &O,
+) -> Result<(), TuliproxError> {
     let json_bytes = serialize_target_music_tracks(track_ids)?;
     let file_path = get_target_music_tracks_file_path(target_storage_path);
-    tuliprox_core::utils::write_file_atomic_owner_only(&file_path, &json_bytes).await.map_err(|e| {
+    utils::write_file_atomic_with_ops(&file_path, &json_bytes, ops).await.map_err(|e| {
         TuliproxError::RepositoryStorage(format!("Failed to write target music tracks atomically: {e}"))
     })?;
     Ok(())
@@ -167,7 +175,15 @@ pub async fn publish_target_music_tracks(
     target_storage_path: &Path,
     track_ids: &[String],
 ) -> Result<(), TuliproxError> {
-    match save_target_music_tracks(target_storage_path, track_ids).await {
+    publish_target_music_tracks_with_ops(target_storage_path, track_ids, &utils::OwnerOnlyAtomicWriteOps).await
+}
+
+pub(crate) async fn publish_target_music_tracks_with_ops<O: utils::AtomicWriteOps>(
+    target_storage_path: &Path,
+    track_ids: &[String],
+    ops: &O,
+) -> Result<(), TuliproxError> {
+    match save_target_music_tracks_with_ops(target_storage_path, track_ids, ops).await {
         Ok(()) => Ok(()),
         Err(err) => {
             let file_path = get_target_music_tracks_file_path(target_storage_path);

@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- **Library symlinks, series rebuilds and config saves are hardened.** Music API stream and download serve a
+  file linked into a `follow_symlinks: true` scan directory again (the authorized link path now goes to the
+  shared local-file handler, which checks the link path against the roots and uses the resolved path only as
+  file identity); a track file replaced by a fifo no longer blocks the open. The main config save and the
+  sources save now run under one shared lock and validate library directory names against each other's
+  persisted file, so concurrent saves cannot persist a pair the next load rejects. Restricted album search
+  sorts by the album name of the viewer's target. When an extension moves between the video and audio lists,
+  a rebuilt series now removes the superseded per-file rows of all its episodes, and a series rebuild keeps
+  episodes below a directory whose listing failed. Two library inputs selecting different directories of one
+  series now publish two series entries (one per input) instead of overwriting each other in Xtream outputs.
+
 - **Music API views stay exact under target filtering.** Album names, sort names and album search in `getAlbum`,
   `getSong` and `search3` now come from the visible tracks of the album, so a track outside the target no longer
   labels the album. `getPlayQueue` omits the playback position while the saved current track is hidden, like

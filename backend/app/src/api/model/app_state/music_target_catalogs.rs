@@ -272,6 +272,11 @@ mod tests {
         save_ids(dir.path(), &["tr-a"]).await;
         let file_path = tuliprox_repository::get_target_music_tracks_file_path(&target_dir(dir.path()));
         std::fs::set_permissions(&file_path, std::fs::Permissions::from_mode(0o000)).expect("block the read");
+        if std::fs::read(&file_path).is_ok() {
+            // Permitted to read anyway (for example as root): nothing to prove.
+            std::fs::set_permissions(&file_path, std::fs::Permissions::from_mode(0o644)).expect("restore the read");
+            return;
+        }
 
         let blocked = catalogs.get(&config, "music-target").await;
         assert_eq!(blocked.len(), 0, "an unreadable catalog serves empty for that request");

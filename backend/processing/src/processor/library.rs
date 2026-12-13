@@ -88,6 +88,7 @@ pub async fn download_music_library_playlist(
     download_catalog_playlist(client, app_config, input, CatalogKind::Music).await
 }
 
+#[allow(clippy::too_many_lines)]
 async fn download_catalog_playlist(
     _client: &reqwest::Client,
     app_config: &Arc<AppConfig>,
@@ -131,9 +132,9 @@ async fn download_catalog_playlist(
         };
         // An empty root list matches nothing: the input selects no enabled
         // directory, so it emits nothing instead of the whole catalog.
-        if !entry_emits(&mut entry, kind, &roots) {
+        let Some(partial_series) = entry_emits(&mut entry, kind, &roots) else {
             continue;
-        }
+        };
         match kind {
             CatalogKind::Video => match entry.metadata {
                 MediaMetadata::Movie(_) => {
@@ -143,6 +144,7 @@ async fn download_catalog_playlist(
                         &library_config.playlist.movie_category,
                         &api_base_path,
                         &mut group_movies.channels,
+                        false,
                     );
                 }
                 MediaMetadata::Series(_) => {
@@ -152,6 +154,7 @@ async fn download_catalog_playlist(
                         &library_config.playlist.series_category,
                         &api_base_path,
                         &mut group_series.channels,
+                        partial_series,
                     );
                 }
                 // Music tracks stay out of the video library input.
@@ -206,6 +209,7 @@ fn to_playlist_item(
     group_name: &str,
     api_base_path: &str,
     channels: &mut Vec<PlaylistItem>,
+    partial_series: bool,
 ) {
     match &entry.metadata {
         MediaMetadata::Movie(_) => {
@@ -213,7 +217,7 @@ fn to_playlist_item(
         }
         MediaMetadata::Series(_) => {
             if let Some((series_info, episodes)) =
-                build_series_playlist_items(entry, input_name, group_name, api_base_path)
+                build_series_playlist_items(entry, input_name, group_name, api_base_path, partial_series)
             {
                 channels.push(series_info);
                 channels.extend(episodes);
@@ -255,40 +259,43 @@ fn build_movie_playlist_item(
     }
 }
 
-/// Whether one catalog entry emits under the roots. A series row
-/// spans roots, so the video input filters its episodes by the roots
-/// and omits it only when none remain; movies and music keep the
+/// Whether one catalog entry emits under the roots, and whether a
+/// series lost episodes to the root filter. A series row spans
+/// roots, so the video input filters its episodes by the roots and
+/// omits it only when none remain; movies and music keep the
 /// row-level check on the file path.
-fn entry_emits(entry: &mut MetadataCacheEntry, kind: CatalogKind, roots: &[PathBuf]) -> bool {
+fn entry_emits(entry: &mut MetadataCacheEntry, kind: CatalogKind, roots: &[PathBuf]) -> Option<bool> {
     if kind == CatalogKind::Video && matches!(entry.metadata, MediaMetadata::Series(_)) {
         return filter_series_to_roots(entry, roots);
     }
-    roots.iter().any(|root| Path::new(&entry.file_path).starts_with(root))
+    roots.iter().any(|root| Path::new(&entry.file_path).starts_with(root)).then_some(false)
 }
 
 /// Keeps only the episodes under one of the roots and rebuilds the
-/// counts from them. Returns false when no episode remains: the
-/// series is omitted from the input.
-fn filter_series_to_roots(entry: &mut MetadataCacheEntry, roots: &[PathBuf]) -> bool {
+/// counts from them. Returns None when no episode remains: the
+/// series is omitted from the input. The flag is true when the
+/// filter dropped an episode file, so the input emits a partial
+/// series instead of the full one.
+fn filter_series_to_roots(entry: &mut MetadataCacheEntry, roots: &[PathBuf]) -> Option<bool> {
     let MediaMetadata::Series(series) = &mut entry.metadata else {
-        return true;
+        return Some(false);
     };
-    let Some(episodes) = series.episodes.as_mut() else {
-        return false;
-    };
+    let episodes = series.episodes.as_mut()?;
+    let episode_files = episodes.iter().filter(|episode| !episode.file_path.is_empty()).count();
     episodes.retain(|episode| {
         !episode.file_path.is_empty() && roots.iter().any(|root| Path::new(&episode.file_path).starts_with(root))
     });
     if episodes.is_empty() {
-        return false;
+        return None;
     }
+    let partial = episodes.len() < episode_files;
     series.number_of_episodes = u32::try_from(episodes.len()).unwrap_or(u32::MAX);
     let kept: std::collections::HashSet<u32> = episodes.iter().map(|episode| episode.season).collect();
     if let Some(seasons) = series.seasons.as_mut() {
         seasons.retain(|season| kept.contains(&season.season_number));
         series.number_of_seasons = u32::try_from(seasons.len()).unwrap_or(u32::MAX);
     }
-    true
+    Some(partial)
 }
 
 /// Roots an input reads: its `directories` selection, or every enabled
@@ -403,17 +410,55 @@ fn build_music_playlist_item(
     })
 }
 
+/// Identity of the series one input emits. A partial series (the
+/// directory filter dropped episode files) gets a stable identity
+/// derived from the series uuid and the input name, so two inputs
+/// on different roots of one series persist as two series instead
+/// of competing for one uuid. A full series keeps its uuid. The
+/// string form rides in the info item id and the episode parent
+/// code, which is how the Xtream lookup and the virtual id mapping
+/// link episodes to their info item.
+fn series_item_identity(
+    entry: &MetadataCacheEntry,
+    input_name: &Arc<str>,
+    partial_series: bool,
+) -> (UUIDType, Arc<str>) {
+    if partial_series {
+        let derived = generate_local_playlist_uuid(
+            &format!("{}:{input_name}", entry.uuid),
+            PlaylistItemType::LocalSeriesInfo,
+            &entry.uuid,
+        );
+        (derived, derived.to_string().into())
+    } else {
+        (UUIDType::from_valid_uuid(&entry.uuid), entry.uuid.clone().into())
+    }
+}
+
 fn build_series_playlist_items(
     entry: &MetadataCacheEntry,
     input_name: &Arc<str>,
     group_name: &str,
     api_base_path: &str,
+    partial_series: bool,
 ) -> Option<(PlaylistItem, Vec<PlaylistItem>)> {
     let additional_properties = metadata_cache_entry_to_xtream_series_info(entry, api_base_path)?;
-    let series_info =
-        build_series_info_playlist_item(entry, input_name, group_name, api_base_path, &additional_properties);
-    let episodes =
-        build_series_episode_playlist_items(entry, input_name, group_name, api_base_path, &additional_properties);
+    let series_info = build_series_info_playlist_item(
+        entry,
+        input_name,
+        group_name,
+        api_base_path,
+        &additional_properties,
+        partial_series,
+    );
+    let episodes = build_series_episode_playlist_items(
+        entry,
+        input_name,
+        group_name,
+        api_base_path,
+        &additional_properties,
+        partial_series,
+    );
     Some((series_info, episodes))
 }
 
@@ -423,13 +468,15 @@ fn build_series_info_playlist_item(
     group_name: &str,
     api_base_path: &str,
     additional_properties: &StreamProperties,
+    partial_series: bool,
 ) -> PlaylistItem {
     let metadata = &entry.metadata;
+    let (uuid, id) = series_item_identity(entry, input_name, partial_series);
 
     PlaylistItem {
         header: PlaylistItemHeader {
-            uuid: UUIDType::from_valid_uuid(&entry.uuid),
-            id: entry.uuid.clone().into(),
+            uuid,
+            id,
             name: shared::utils::unique_arc_str(metadata.title()),
             group: group_name.intern(),
             title: shared::utils::unique_arc_str(metadata.title()),
@@ -450,8 +497,10 @@ fn build_series_episode_playlist_items(
     group_name: &str,
     api_base_path: &str,
     additional_properties: &StreamProperties,
+    partial_series: bool,
 ) -> Vec<PlaylistItem> {
     let group_arc: Arc<str> = group_name.intern();
+    let (_, series_id) = series_item_identity(entry, input_name, partial_series);
 
     match additional_properties {
         StreamProperties::Series(series_properties) => series_properties
@@ -462,7 +511,14 @@ fn build_series_episode_playlist_items(
                 episodes
                     .iter()
                     .map(|episode| {
-                        build_series_episode_playlist_item(entry, input_name, &group_arc, api_base_path, episode)
+                        build_series_episode_playlist_item(
+                            entry,
+                            input_name,
+                            &group_arc,
+                            api_base_path,
+                            &series_id,
+                            episode,
+                        )
                     })
                     .collect()
             })
@@ -476,6 +532,7 @@ fn build_series_episode_playlist_item(
     input_name: &Arc<str>,
     group_name: &Arc<str>,
     api_base_path: &str,
+    series_id: &Arc<str>,
     episode: &SeriesStreamDetailEpisodeProperties,
 ) -> PlaylistItem {
     let logo: Arc<str> = if episode.movie_image.is_empty() {
@@ -492,7 +549,7 @@ fn build_series_episode_playlist_item(
     PlaylistItem {
         header: PlaylistItemHeader {
             id: episode.id.to_string().into(),
-            parent_code: entry.uuid.clone().into(),
+            parent_code: Arc::clone(series_id),
             uuid: generate_local_playlist_uuid(input_name, PlaylistItemType::LocalSeries, &episode.direct_source),
             logo: logo.clone(),
             name: episode.title.clone(),
@@ -753,8 +810,8 @@ mod tests {
     use shared::{
         foundation::{get_field_value, get_filter, ValueProvider},
         model::{
-            ConfigPaths, InputType, ItemField, LibraryConfigDto, LibraryPlaylistConfigDto, PlaylistGroup,
-            PlaylistItemType, StreamProperties, XtreamCluster,
+            ConfigPaths, InputType, ItemField, LibraryConfigDto, LibraryPlaylistConfigDto, PlaylistGroup, PlaylistItem,
+            PlaylistItemType, StreamProperties, UUIDType, XtreamCluster,
         },
     };
     use std::{path::Path, sync::Arc};
@@ -801,7 +858,7 @@ mod tests {
             }),
         );
         let mut channels = Vec::new();
-        to_playlist_item(&entry, &Arc::from("library"), "Local Movies", "/api/v1", &mut channels);
+        to_playlist_item(&entry, &Arc::from("library"), "Local Movies", "/api/v1", &mut channels, false);
         assert_eq!(channels.len(), 0);
         assert!(super::metadata_cache_entry_to_xtream_movie_info(&entry, "/api/v1").is_none());
         assert!(metadata_cache_entry_to_xtream_series_info(&entry, "/api/v1").is_none());
@@ -1464,6 +1521,122 @@ mod tests {
         let (groups, errors) = download_music_library_playlist(&client, &app_config, &unselected).await;
         assert!(errors.is_empty());
         assert!(groups.is_empty());
+    }
+
+    fn series_channels(groups: &[PlaylistGroup]) -> Vec<&PlaylistItem> {
+        groups.iter().flat_map(|group| &group.channels).collect()
+    }
+
+    #[tokio::test]
+    async fn partial_series_per_input_gets_a_distinct_stable_identity() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let storage_dir = temp.path().to_string_lossy().into_owned();
+        let catalog_dir = resolve_metadata_storage_path(None, &storage_dir).join("library");
+        std::fs::create_dir_all(&catalog_dir).expect("catalog dir");
+
+        let series_uuid = "11111111-1111-4111-8111-111111111111";
+        let episode = |season: u32, number: u32, path: &str| EpisodeMetadata {
+            title: format!("Episode {number}"),
+            season,
+            episode: number,
+            file_path: path.to_string(),
+            ..EpisodeMetadata::default()
+        };
+        let mut series_entry = MetadataCacheEntry::new(
+            "/movies-a/Show.S01E01.mkv".to_string(),
+            123,
+            456,
+            MediaMetadata::Series(SeriesMetadata {
+                title: "Show".to_string(),
+                episodes: Some(vec![
+                    episode(1, 1, "/movies-a/Show.S01E01.mkv"),
+                    episode(1, 2, "/movies-b/Show.S01E02.mkv"),
+                ]),
+                ..SeriesMetadata::default()
+            }),
+        );
+        series_entry.uuid = series_uuid.to_string();
+        std::fs::write(
+            catalog_dir.join("entry-0.json"),
+            serde_json::to_string(&series_entry).expect("entry serializes"),
+        )
+        .expect("entry writes");
+
+        let mut library = enabled_library_config();
+        library.scan_directories = [("/movies-a", "a"), ("/movies-b", "b")]
+            .iter()
+            .map(|(path, name)| tuliprox_core::model::LibraryScanDirectory {
+                enabled: true,
+                path: (*path).to_string(),
+                name: (*name).to_string(),
+                ..Default::default()
+            })
+            .collect();
+        let app_config = catalog_app_config(temp.path(), Some(library));
+        let client = reqwest::Client::new();
+        let input = |name: &str, directories: &[&str]| ConfigInput {
+            name: Arc::from(name),
+            input_type: InputType::Library,
+            directories: directories.iter().map(|dir| Arc::from(*dir)).collect(),
+            ..ConfigInput::default()
+        };
+        let (groups_a, errors) = download_library_playlist(&client, &app_config, &input("input-a", &["a"])).await;
+        assert!(errors.is_empty(), "{errors:?}");
+        let channels_a = series_channels(&groups_a);
+        let info_a = channels_a
+            .iter()
+            .find(|item| item.header.item_type == PlaylistItemType::LocalSeriesInfo)
+            .expect("partial A series info");
+        let episode_a = channels_a
+            .iter()
+            .find(|item| item.header.item_type == PlaylistItemType::LocalSeries)
+            .expect("partial A episode");
+        assert_ne!(info_a.header.id.as_ref(), series_uuid, "a partial series does not keep the full series id");
+        assert_ne!(info_a.header.uuid, UUIDType::from_valid_uuid(series_uuid));
+        assert_eq!(episode_a.header.parent_code, info_a.header.id, "the episode points at the partial series");
+        assert_eq!(episode_a.header.url.as_ref(), "/movies-a/Show.S01E01.mkv");
+
+        // The same partial input derives the same identity again, and
+        // the other root derives a different one.
+        let (groups_a2, _) = download_library_playlist(&client, &app_config, &input("input-a", &["a"])).await;
+        let info_a2 = series_channels(&groups_a2)
+            .into_iter()
+            .find(|item| item.header.item_type == PlaylistItemType::LocalSeriesInfo)
+            .expect("partial A series info again");
+        assert_eq!(info_a2.header.id, info_a.header.id);
+        assert_eq!(info_a2.header.uuid, info_a.header.uuid);
+
+        let (groups_b, errors) = download_library_playlist(&client, &app_config, &input("input-b", &["b"])).await;
+        assert!(errors.is_empty(), "{errors:?}");
+        let channels_b = series_channels(&groups_b);
+        let info_b = channels_b
+            .iter()
+            .find(|item| item.header.item_type == PlaylistItemType::LocalSeriesInfo)
+            .expect("partial B series info");
+        let episode_b = channels_b
+            .iter()
+            .find(|item| item.header.item_type == PlaylistItemType::LocalSeries)
+            .expect("partial B episode");
+        assert_ne!(info_b.header.id, info_a.header.id, "the two partial series stay distinct");
+        assert_ne!(info_b.header.uuid, info_a.header.uuid);
+        assert_eq!(episode_b.header.parent_code, info_b.header.id);
+        assert_eq!(episode_b.header.url.as_ref(), "/movies-b/Show.S01E02.mkv");
+        assert_ne!(episode_a.header.uuid, episode_b.header.uuid);
+
+        // Without a directory selection the full series keeps its uuid.
+        let (groups_all, errors) = download_library_playlist(&client, &app_config, &input("input-all", &[])).await;
+        assert!(errors.is_empty(), "{errors:?}");
+        let channels_all = series_channels(&groups_all);
+        let info_all = channels_all
+            .iter()
+            .find(|item| item.header.item_type == PlaylistItemType::LocalSeriesInfo)
+            .expect("full series info");
+        assert_eq!(info_all.header.id.as_ref(), series_uuid);
+        assert_eq!(info_all.header.uuid, UUIDType::from_valid_uuid(series_uuid));
+        let episodes_all: Vec<_> =
+            channels_all.iter().filter(|item| item.header.item_type == PlaylistItemType::LocalSeries).collect();
+        assert_eq!(episodes_all.len(), 2);
+        assert!(episodes_all.iter().all(|item| item.header.parent_code.as_ref() == series_uuid));
     }
 
     #[tokio::test]

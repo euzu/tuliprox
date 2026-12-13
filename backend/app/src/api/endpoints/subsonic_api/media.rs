@@ -194,15 +194,16 @@ async fn stream_file(req: SubsonicRequest, download: bool) -> SubsonicResult<Res
         let checked_file = checked_track_file(&req.state, &track.path).await.ok_or_else(SubsonicError::not_found)?;
         return Ok(head_track_response(&req, &track, &checked_file, download).await);
     }
-    let checked_path = checked_track_path(&req.state, &track.path).await.ok_or_else(SubsonicError::not_found)?;
+    let (serve_path, checked_path, _) =
+        checked_track_canonical(&req.state, &track.path).await.ok_or_else(SubsonicError::not_found)?;
     let Some(user) = req.user.clone() else { return Err(SubsonicError::not_authorized()) };
     if download {
-        return Ok(serve_track_file(&req, &track, &user, true, &checked_path).await);
+        return Ok(serve_track_file(&req, &track, &user, true, &serve_path).await);
     }
     let transcoding_enabled =
         req.state.app_config.config.load().subsonic.as_ref().is_some_and(|config| config.transcoding);
     match stream_plan(&track, &stream_params(&req), transcoding_enabled) {
-        StreamPlan::Raw => Ok(serve_track_file(&req, &track, &user, false, &checked_path).await),
+        StreamPlan::Raw => Ok(serve_track_file(&req, &track, &user, false, &serve_path).await),
         StreamPlan::Transcode(_) => {
             // The availability probe is cached by the media tool
             // capabilities, so only the first transcode request of the
@@ -210,7 +211,7 @@ async fn stream_file(req: SubsonicRequest, download: bool) -> SubsonicResult<Res
             let available = req.state.app_config.is_ffmpeg_available().await;
             match stream_plan_with_availability(&track, &stream_params(&req), transcoding_enabled, available) {
                 StreamPlan::Transcode(plan) => Ok(serve_transcoded(&req, &track, &user, &plan, &checked_path).await),
-                StreamPlan::Raw => Ok(serve_track_file(&req, &track, &user, false, &checked_path).await),
+                StreamPlan::Raw => Ok(serve_track_file(&req, &track, &user, false, &serve_path).await),
             }
         }
     }
@@ -398,9 +399,10 @@ async fn track_stream_setup(
         cluster: item_type.cluster(),
         group: Arc::from(""),
         title: Arc::from(track.title.as_ref()),
-        // The shared local-file path rechecks the canonical path
-        // and its roots after opening it, so it never serves the
-        // unchecked index path.
+        // The shared local-file path rechecks the authorized
+        // lexical path against its roots after opening it and uses
+        // the canonical path only as file identity, so it never
+        // serves the unchecked index path.
         url: Arc::from(format!("file://{}", checked_path.display())),
         ..StreamChannel::default()
     };
@@ -719,8 +721,9 @@ async fn allowed_roots(state: &Arc<AppState>) -> Vec<AllowedLibraryRoot> {
 /// read) instead of the unchecked input path. A by-name open can
 /// still race a swapped symlink, so in-process reads use
 /// [`checked_track_file`] instead.
+#[cfg(test)]
 pub(super) async fn checked_track_path(state: &Arc<AppState>, track_path: &str) -> Option<PathBuf> {
-    let (canonical, _nofollow) = checked_track_canonical(state, track_path).await?;
+    let (_lexical, canonical, _nofollow) = checked_track_canonical(state, track_path).await?;
     Some(canonical)
 }
 
@@ -732,33 +735,44 @@ pub(super) struct CheckedTrackFile {
     pub file: tokio::fs::File,
 }
 
-/// Canonicalizes one track path and reports its canonical path plus
-/// the open mode the deciding scan root requires.
-async fn checked_track_canonical(state: &Arc<AppState>, track_path: &str) -> Option<(PathBuf, bool)> {
+/// Canonicalizes one track path and reports the authorized lexical
+/// path, its canonical path plus the open mode the deciding scan
+/// root requires. The lexical path is the identity the shared
+/// local-file handler checks against the roots; the canonical path
+/// serves only as file identity and as the ffmpeg input.
+async fn checked_track_canonical(state: &Arc<AppState>, track_path: &str) -> Option<(PathBuf, PathBuf, bool)> {
     let requested = PathBuf::from(track_path);
     let canonical = tokio::fs::canonicalize(&requested).await.ok()?;
     let requested = std::path::absolute(&requested).unwrap_or(requested);
     let roots = allowed_roots(state).await;
     let nofollow = library_path_open_nofollow(&requested, &canonical, &roots)?;
-    Some((canonical, nofollow))
+    Some((requested, canonical, nofollow))
 }
 
 /// Opens one canonical track path. Under a no-follow root the open
 /// passes `O_NOFOLLOW` on Unix, so a symlink swapped in after the
 /// root check fails the open instead of redirecting the read. The
-/// returned metadata comes from the opened handle and must describe
-/// a regular file.
+/// open also passes `O_NONBLOCK`, so a fifo that replaced the track
+/// cannot block it; the kind check on the opened handle rejects
+/// it. The returned metadata comes from the opened handle and must
+/// describe a regular file.
 async fn open_checked_canonical(path: &Path, nofollow: bool) -> Option<(tokio::fs::File, std::fs::Metadata)> {
     #[cfg(not(unix))]
     let _ = nofollow;
     let mut options = tokio::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
-    if nofollow {
-        options.custom_flags(libc::O_NOFOLLOW);
+    {
+        let mut flags = libc::O_NONBLOCK;
+        if nofollow {
+            flags |= libc::O_NOFOLLOW;
+        }
+        options.custom_flags(flags);
     }
     let file = options.open(path).await.ok()?;
     let metadata = file.metadata().await.ok()?;
+    // O_NONBLOCK has no effect on reads of regular files, so the
+    // handle needs no flag reset.
     metadata.is_file().then_some((file, metadata))
 }
 
@@ -766,7 +780,7 @@ async fn open_checked_canonical(path: &Path, nofollow: bool) -> Option<(tokio::f
 /// the mode the deciding root requires. Size and kind come from
 /// the opened handle, never from a second metadata call.
 pub(super) async fn checked_track_file(state: &Arc<AppState>, track_path: &str) -> Option<CheckedTrackFile> {
-    let (canonical, nofollow) = checked_track_canonical(state, track_path).await?;
+    let (_lexical, canonical, nofollow) = checked_track_canonical(state, track_path).await?;
     let (file, metadata) = open_checked_canonical(&canonical, nofollow).await?;
     Some(CheckedTrackFile { path: canonical, metadata, file })
 }
@@ -1687,6 +1701,33 @@ mod tests {
         let checked = checked_track_file(&state, &link.to_string_lossy()).await.expect("follow root opens the link");
         assert!(checked.metadata.is_file());
         assert_eq!(read_handle(&checked.file).await, b"audio");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn checked_file_rejects_a_fifo_without_blocking() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let lib = dir.path().join("lib");
+        std::fs::create_dir_all(&lib).expect("lib dir");
+        let fifo = lib.join("fifo.mp3");
+        let fifo_text = std::ffi::CString::new(fifo.to_string_lossy().as_bytes()).expect("fifo path");
+        let created = unsafe { libc::mkfifo(fifo_text.as_ptr(), 0o644) };
+        assert_eq!(created, 0, "fifo creation succeeds");
+        let real = lib.join("song.mp3");
+        std::fs::write(&real, b"audio").expect("song writes");
+        let state = state_with_library_root(dir.path(), &lib, false);
+
+        let opened = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            checked_track_file(&state, &fifo.to_string_lossy()),
+        )
+        .await;
+        assert!(opened.is_ok(), "opening a fifo must not block");
+        assert!(opened.unwrap().is_none(), "a fifo is not a track file");
+
+        let checked = checked_track_file(&state, &real.to_string_lossy()).await.expect("regular file opens");
+        assert!(checked.metadata.is_file());
+        assert_eq!(read_handle(&checked.file).await, b"audio", "reads on the opened handle still work");
     }
 
     #[test]

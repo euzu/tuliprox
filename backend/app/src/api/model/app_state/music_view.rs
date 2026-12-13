@@ -44,6 +44,7 @@ pub struct MusicView {
     top_levels: HashMap<u32, FolderTopLevel>,
     album_search: Vec<Arc<str>>,
     track_search: Vec<Arc<str>>,
+    album_names: Vec<Arc<str>>,
     revision_ms: i64,
 }
 
@@ -106,6 +107,10 @@ impl MusicView {
             index.artists(),
             &visible_track_set,
         );
+        let album_names: Vec<Arc<str>> = albums
+            .iter()
+            .map(|album| album.as_ref().map_or_else(|| Arc::from(""), |album| Arc::clone(&album.name)))
+            .collect();
 
         Arc::new(Self {
             index,
@@ -129,6 +134,7 @@ impl MusicView {
             top_levels,
             album_search,
             track_search,
+            album_names,
             revision_ms,
         })
     }
@@ -194,6 +200,7 @@ impl MusicView {
             artists: &self.visible_artist_set,
             album_search: Some(&self.album_search),
             track_search: Some(&self.track_search),
+            album_names: Some(&self.album_names),
         }
     }
 
@@ -358,6 +365,7 @@ impl MusicView {
                 artists: &artists_visible,
                 album_search: Some(&self.album_search),
                 track_search: Some(&self.track_search),
+                album_names: Some(&self.album_names),
             }),
         )
     }
