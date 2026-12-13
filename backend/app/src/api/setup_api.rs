@@ -197,6 +197,7 @@ fn create_default_draft(home_path: &str) -> AppConfigDto {
         templates: None,
         api_proxy: Some(default_api_proxy_config()),
         subsonic_enabled: false,
+        library_directories: Vec::new(),
     }
 }
 

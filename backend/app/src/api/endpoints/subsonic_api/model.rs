@@ -579,6 +579,11 @@ pub fn track_child(index: &MusicIndex, track: &MusicTrack, ann: Option<&Annotati
 pub fn track_child_view(view: &MusicView, track: &MusicTrack, ann: Option<&Annotations>) -> Child {
     let mut child = track_child(view.index(), track, ann);
     child.cover_art = view.album_cover_id(track.album_id);
+    // The album label follows the view album, so a hidden track
+    // never names the album of a visible one.
+    if let Some(album) = view.album_by_index(track.album_id) {
+        child.album = Some(album.name.to_string());
+    }
     child
 }
 

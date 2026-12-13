@@ -1323,3 +1323,73 @@ async fn replace_target_contents_deadline_rejects_late_publication() {
     assert_eq!(cached_target_signature(&state, &target.name).await, before);
     assert_eq!(std::fs::read(&vod_path).unwrap(), categories);
 }
+
+#[tokio::test]
+async fn ordinary_persist_publishes_the_music_catalog_with_the_outputs() {
+    let directory = tempdir().unwrap();
+    let app = app_config_in(directory.path());
+    let target = m3u_test_target("selected", "catalog.m3u");
+    let group = target_group(XtreamCluster::Live, 1, "one");
+    let options = TargetPlaylistPersistOptions {
+        music_track_ids: Some(vec!["tr-b".to_string(), "tr-a".to_string()]),
+        ..Default::default()
+    };
+    persist_playlist(&app, &mut [group], None, &target, None, options).await.unwrap();
+
+    let target_path = directory.path().join("selected");
+    let loaded = crate::load_target_music_tracks(&target_path).await.unwrap().expect("music catalog published");
+    assert_eq!(loaded, ["tr-a", "tr-b"]);
+}
+
+#[tokio::test]
+async fn replacement_persist_publishes_the_music_catalog_with_the_outputs() {
+    let directory = tempdir().unwrap();
+    let app = app_config_in(directory.path());
+    let target = m3u_test_target("selected", "catalog.m3u");
+    let group = target_group(XtreamCluster::Live, 1, "one");
+    let options = TargetPlaylistPersistOptions {
+        replace_target_contents: true,
+        music_track_ids: Some(vec!["tr-a".to_string()]),
+        ..Default::default()
+    };
+    persist_playlist(&app, &mut [group], None, &target, None, options).await.unwrap();
+
+    let target_path = directory.path().join("selected");
+    let loaded = crate::load_target_music_tracks(&target_path).await.unwrap().expect("music catalog published");
+    assert_eq!(loaded, ["tr-a"]);
+}
+
+#[tokio::test]
+async fn music_catalog_write_failure_fails_the_persist_and_serves_no_stale_set() {
+    let directory = tempdir().unwrap();
+    let app = app_config_in(directory.path());
+    let target = m3u_test_target("selected", "catalog.m3u");
+    let target_path = directory.path().join("selected");
+    let with_ids = |ids: &[&str]| TargetPlaylistPersistOptions {
+        music_track_ids: Some(ids.iter().map(std::string::ToString::to_string).collect()),
+        ..Default::default()
+    };
+    persist_playlist(&app, &mut [target_group(XtreamCluster::Live, 1, "one")], None, &target, None, with_ids(&["old"]))
+        .await
+        .unwrap();
+    assert_eq!(crate::load_target_music_tracks(&target_path).await.unwrap(), Some(vec!["old".to_string()]));
+
+    // A directory at the catalog path makes the atomic write fail after
+    // the outputs are published. The run must report the failure and no
+    // stale readable catalog may remain.
+    let catalog_file = crate::get_target_music_tracks_file_path(&target_path);
+    fs::remove_file(&catalog_file).unwrap();
+    fs::create_dir(&catalog_file).unwrap();
+    let errors = persist_playlist(
+        &app,
+        &mut [target_group(XtreamCluster::Live, 1, "one")],
+        None,
+        &target,
+        None,
+        with_ids(&["new"]),
+    )
+    .await
+    .unwrap_err();
+    assert!(errors.iter().any(|error| error.to_string().contains("music tracks")), "{errors:?}");
+    assert!(crate::load_target_music_tracks(&target_path).await.is_err(), "no stale readable catalog remains");
+}

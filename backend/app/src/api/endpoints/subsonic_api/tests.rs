@@ -2370,6 +2370,136 @@ async fn scrobble_keeps_the_epoch_captured_at_authentication() {
 }
 
 #[tokio::test]
+async fn user_state_writes_keep_the_epoch_captured_at_authentication() {
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    let (state, fixture) = state_with_fixture_in(Some(dir.path()));
+    let auth = auth_query("alice", "musicpass");
+    let alpha = fixture.track_id("Alpha Song");
+    let config = state.app_config.config.load().subsonic.clone().expect("subsonic config");
+    let query = format!("u=alice&t={}&s={SALT}&v=1.16.1&c=tester", token("musicpass", SALT));
+    let params = super::params::SubsonicParams::from_query_and_body(Some(&query), None);
+    let auth_user =
+        super::auth::authenticate(&state, &params, "127.0.0.1", &config, super::auth::AuthKind::Authenticated)
+            .expect("alice authenticates");
+    state.subsonic_users.retire_user("alice").await.expect("retire alice");
+    state.subsonic_users.prepare_new_user("alice").await.expect("recreate alice");
+    let addr: std::net::SocketAddr = "127.0.0.1:12345".parse().expect("socket addr");
+    let make_request = |extra: &str| {
+        let index = state.music_index.load();
+        let view = crate::api::model::MusicView::build(
+            Arc::clone(&index),
+            Arc::new(crate::api::model::TargetMusicSet::new([alpha.clone()])),
+        );
+        let full = format!("{query}&{extra}");
+        super::SubsonicRequest {
+            index,
+            view,
+            state: Arc::clone(&state),
+            params: super::params::SubsonicParams::from_query_and_body(Some(&full), None),
+            user: Some(auth_user.clone()),
+            headers: HeaderMap::new(),
+            fingerprint: crate::auth::Fingerprint::from_headers_and_addr(&HeaderMap::new(), addr),
+            method: Method::GET,
+        }
+    };
+
+    // Writes authenticated before the recreation must not land on
+    // the recreated user.
+    assert!(super::user::star(make_request(&format!("id={alpha}"))).await.is_err(), "stale star must fail");
+    assert!(
+        super::user::set_rating(make_request(&format!("id={alpha}&rating=5"))).await.is_err(),
+        "stale rating must fail"
+    );
+    assert!(
+        super::user::create_playlist(make_request(&format!("name=Stale&songId={alpha}"))).await.is_err(),
+        "stale playlist create must fail"
+    );
+    assert!(
+        super::user::save_play_queue(make_request(&format!("id={alpha}&current={alpha}"))).await.is_err(),
+        "stale queue save must fail"
+    );
+    assert!(
+        super::user::create_bookmark(make_request(&format!("id={alpha}&position=10"))).await.is_err(),
+        "stale bookmark must fail"
+    );
+    let data = state.subsonic_users.snapshot("alice").await.expect("snapshot");
+    assert!(data.starred.is_empty(), "recreated user gained no star: {data:?}");
+    assert!(data.ratings.is_empty(), "recreated user gained no rating: {data:?}");
+    assert!(data.playlists.is_empty(), "recreated user gained no playlist: {data:?}");
+    assert!(data.play_queue.entries.is_empty(), "recreated user gained no queue: {data:?}");
+    assert!(data.bookmarks.is_empty(), "recreated user gained no bookmark: {data:?}");
+
+    // A fresh sign-in writes normally again.
+    let (_, body) = call(&state, Method::GET, &format!("/rest/star?f=json&id={alpha}&{auth}"), None).await;
+    assert_eq!(status_field(&body), "ok", "{body}");
+    let data = state.subsonic_users.snapshot("alice").await.expect("snapshot");
+    assert!(data.starred.contains_key(alpha.as_str()), "fresh star lands: {data:?}");
+}
+
+#[tokio::test]
+async fn shared_album_labels_and_search_come_from_visible_tracks() {
+    let (state, _fixture) = state_with_fixture();
+    let mut hidden =
+        fixture_track("/one/Artist A/Shared/01 - Hidden.mp3", "Hidden Song", "Artist A", "Artist A", "Hidden Album");
+    hidden.mb_album_id = Some("mb-named".to_string());
+    hidden.album_sort = Some("ZHidden Sort".to_string());
+    hidden.track = Some(1);
+    let mut visible =
+        fixture_track("/two/Artist B/Shared/01 - Visible.mp3", "Visible Song", "Artist B", "Artist B", "Visible Album");
+    visible.mb_album_id = Some("mb-named".to_string());
+    visible.album_sort = Some("AVisible Sort".to_string());
+    visible.track = Some(1);
+    let built = MusicIndex::build(
+        &[
+            fixture_entry("/one/Artist A/Shared/01 - Hidden.mp3", hidden),
+            fixture_entry("/two/Artist B/Shared/01 - Visible.mp3", visible),
+        ],
+        &[music_dir("/one".to_string()), music_dir("/two".to_string())],
+        "The",
+    );
+    let generation = state.music_index.begin_rebuild();
+    assert!(state.music_index.publish(generation, built.clone()));
+    let index = Arc::new(built);
+    let visible_track = index
+        .tracks()
+        .iter()
+        .find(|track| track.title.as_ref() == "Visible Song")
+        .expect("visible track")
+        .id
+        .to_string();
+    let album_id = index.albums()
+        [index.tracks().iter().find(|track| track.title.as_ref() == "Visible Song").expect("track").album_id]
+        .id
+        .to_string();
+    assert_eq!(index.albums().len(), 1);
+    assert_eq!(index.albums()[0].name.as_ref(), "Hidden Album", "the global label comes from the hidden track");
+    write_target_tracks(&state, "main", std::slice::from_ref(&visible_track));
+    let auth = auth_query("alice", "musicpass");
+
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getAlbum?f=json&id={album_id}&{auth}"), None).await;
+    assert_eq!(status_field(&body), "ok", "{body}");
+    let album = &payload_of(&body)["album"];
+    assert_eq!(album["name"], "Visible Album", "{body}");
+    assert_eq!(album["sortName"], "AVisible Sort", "{body}");
+    assert_eq!(album["song"][0]["album"], "Visible Album", "{body}");
+
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getSong?f=json&id={visible_track}&{auth}"), None).await;
+    assert_eq!(status_field(&body), "ok", "{body}");
+    assert_eq!(payload_of(&body)["song"]["album"], "Visible Album", "{body}");
+
+    let (_, body) = call(&state, Method::GET, &format!("/rest/search3?f=json&query=Hidden&{auth}"), None).await;
+    assert_eq!(status_field(&body), "ok", "{body}");
+    assert_eq!(payload_of(&body)["searchResult3"], json!({}), "hidden album words match nothing: {body}");
+    let (_, body) = call(&state, Method::GET, &format!("/rest/search3?f=json&query=Visible&{auth}"), None).await;
+    let result = &payload_of(&body)["searchResult3"];
+    assert_eq!(result["album"].as_array().expect("album array").len(), 1, "{body}");
+    assert_eq!(result["album"][0]["id"], album_id, "{body}");
+    assert_eq!(result["album"][0]["name"], "Visible Album", "{body}");
+    assert_eq!(result["song"].as_array().expect("song array").len(), 1, "{body}");
+    assert_eq!(result["song"][0]["album"], "Visible Album", "{body}");
+}
+
+#[tokio::test]
 async fn now_playing_annotations_stay_with_the_entry_incarnation() {
     let dir = tempfile::TempDir::new().expect("temp dir");
     let (state, fixture) = state_with_fixture_in(Some(dir.path()));
@@ -4075,9 +4205,11 @@ async fn hidden_entries_stay_stored_and_return() {
     assert_eq!(ids_at(&playlist["entry"]), vec![alpha.clone(), cafe.clone()]);
 
     let (_, body) = call(&state, Method::GET, &format!("/rest/getPlayQueue?f=json&{auth}"), None).await;
+    assert_eq!(status_field(&body), "ok", "{body}");
     let queue = &payload_of(&body)["playQueue"];
     assert_eq!(ids_at(&queue["entry"]), vec![alpha.clone()]);
     assert!(queue.get("current").is_none(), "hidden current is omitted: {body}");
+    assert!(queue.get("position").is_none(), "no position without a visible current: {body}");
 
     let (_, body) = call(&state, Method::GET, &format!("/rest/getPlayQueueByIndex?f=json&{auth}"), None).await;
     let by_index = &payload_of(&body)["playQueueByIndex"];
@@ -4089,7 +4221,8 @@ async fn hidden_entries_stay_stored_and_return() {
     assert_eq!(payload_of(&body)["bookmarks"], json!({}), "{body}");
 
     let (_, body) = call(&state, Method::GET, &format!("/rest/getNowPlaying?f=json&{auth}"), None).await;
-    assert!(payload_of(&body)["nowPlaying"].get("entry").is_none(), "hidden entry filtered: {body}");
+    assert_eq!(status_field(&body), "ok", "{body}");
+    assert_eq!(payload_of(&body)["nowPlaying"], json!({}), "hidden entry filtered: {body}");
 
     // The stored state still holds every hidden entry.
     let data = state.subsonic_users.snapshot("alice").await.expect("snapshot");
@@ -4125,9 +4258,11 @@ async fn hidden_entries_stay_stored_and_return() {
     assert_eq!(ids_at(&playlist["entry"]), vec![alpha.clone(), beta.clone(), cafe.clone()]);
 
     let (_, body) = call(&state, Method::GET, &format!("/rest/getPlayQueue?f=json&{auth}"), None).await;
+    assert_eq!(status_field(&body), "ok", "{body}");
     let queue = &payload_of(&body)["playQueue"];
     assert_eq!(ids_at(&queue["entry"]), vec![alpha.clone(), beta.clone()]);
     assert_eq!(queue["current"], beta.as_str(), "{body}");
+    assert_eq!(queue["position"], 700, "the stored offset returns with the visible current: {body}");
 
     let (_, body) = call(&state, Method::GET, &format!("/rest/getBookmarks?f=json&{auth}"), None).await;
     let bookmark = &payload_of(&body)["bookmarks"]["bookmark"][0];
@@ -4135,6 +4270,7 @@ async fn hidden_entries_stay_stored_and_return() {
     assert_eq!(bookmark["position"], 42000, "{body}");
 
     let (_, body) = call(&state, Method::GET, &format!("/rest/getNowPlaying?f=json&{auth}"), None).await;
+    assert_eq!(status_field(&body), "ok", "{body}");
     assert_eq!(ids_at(&payload_of(&body)["nowPlaying"]["entry"]), vec![beta.clone()], "{body}");
 
     let (_, body) = call(&state, Method::GET, &format!("/rest/getSong?f=json&id={beta}&{auth}"), None).await;

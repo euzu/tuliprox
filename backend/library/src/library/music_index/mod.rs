@@ -6,7 +6,7 @@
 
 mod build;
 
-pub use build::track_id;
+pub use build::{track_id, view_album_search_texts, view_track_search_texts};
 
 #[cfg(test)]
 mod tests;
@@ -59,6 +59,12 @@ pub struct MusicTrack {
     pub artist_ids: Vec<usize>,
     pub album_artist_ids: Vec<usize>,
     pub album_id: usize,
+    /// Album tag of this track file. The album label is derived
+    /// from the first track, so a per-target view reads the first
+    /// visible track's tag instead.
+    pub album_name: Arc<str>,
+    /// Album sort tag of this track file, when it carries one.
+    pub album_sort_name: Option<Arc<str>>,
     pub disc: Option<u32>,
     pub track_number: Option<u32>,
     pub year: Option<u32>,
@@ -205,6 +211,12 @@ pub struct VisibleSets<'a> {
     pub tracks: &'a HashSet<usize>,
     pub albums: &'a HashSet<usize>,
     pub artists: &'a HashSet<usize>,
+    /// Per-view album search texts parallel to the index albums.
+    /// `None` reads the global album search texts.
+    pub album_search: Option<&'a [Arc<str>]>,
+    /// Per-view track search texts parallel to the index tracks.
+    /// `None` reads the global track search texts.
+    pub track_search: Option<&'a [Arc<str>]>,
 }
 
 /// One page of search hits plus the total before paging.
@@ -663,7 +675,12 @@ impl MusicIndex {
             .album_search
             .iter()
             .enumerate()
-            .filter(|(_, haystack)| search_matches(haystack, &words))
+            .filter(|(index, haystack)| {
+                search_matches(
+                    visible.and_then(|visible| visible.album_search).map_or(haystack, |texts| &texts[*index]),
+                    &words,
+                )
+            })
             .filter(|(index, _)| visible.is_none_or(|visible| visible.albums.contains(index)))
             .filter(|(index, _)| Self::folder_matches_album(&self.albums[*index], folder))
             .map(|(index, _)| index)
@@ -676,7 +693,12 @@ impl MusicIndex {
             .track_search
             .iter()
             .enumerate()
-            .filter(|(_, haystack)| search_matches(haystack, &words))
+            .filter(|(index, haystack)| {
+                search_matches(
+                    visible.and_then(|visible| visible.track_search).map_or(haystack, |texts| &texts[*index]),
+                    &words,
+                )
+            })
             .filter(|(index, _)| visible.is_none_or(|visible| visible.tracks.contains(index)))
             .filter(|(index, _)| Self::folder_matches(self.tracks[*index].music_folder_id, folder))
             .map(|(index, _)| index)

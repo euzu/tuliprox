@@ -6,7 +6,7 @@
 //! from the embedded text. Sidecar reads cap at 1 MiB.
 
 use super::{
-    media::checked_track_path,
+    media::checked_track_file,
     response::{SubsonicError, SubsonicResult},
     SubsonicRequest,
 };
@@ -14,7 +14,7 @@ use crate::api::model::{AppState, MusicView};
 use serde::Serialize;
 use serde_json::Value;
 use shared::utils::deunicode_string;
-use std::{path::Path, sync::Arc};
+use std::sync::Arc;
 use tokio::io::AsyncReadExt;
 use tuliprox_library::library::music_index::{MusicIndex, MusicTrack};
 
@@ -159,21 +159,22 @@ fn artist_matches(index: &MusicIndex, track: &MusicTrack, wanted_normalized: &st
         .any(|artist| normalize(&artist.name) == wanted_normalized)
 }
 
-/// Reads at most the cap from one file as lossy UTF-8.
-async fn read_capped(path: &Path) -> Option<String> {
-    let file = tokio::fs::File::open(path).await.ok()?;
+/// Reads at most the cap from one opened file as lossy UTF-8.
+async fn read_capped(file: &tokio::fs::File) -> Option<String> {
+    let file = file.try_clone().await.ok()?;
     let mut bytes = Vec::new();
     file.take(LYRICS_READ_CAP).read_to_end(&mut bytes).await.ok()?;
     Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// Sidecar lyrics of one track. The path comes from the index, so
-/// it passes the same scan root check as a stream file before any
-/// read; a sidecar outside the roots reads as no lyrics.
+/// it passes the same scan root check as a stream file and reads
+/// through the checked handle; a sidecar outside the roots reads
+/// as no lyrics.
 async fn sidecar_lrc(state: &Arc<AppState>, track: &MusicTrack) -> Option<ParsedLrc> {
     let path = track.lyrics_path.as_ref()?;
-    let checked_path = checked_track_path(state, path.as_ref()).await?;
-    let text = read_capped(&checked_path).await?;
+    let checked = checked_track_file(state, path.as_ref()).await?;
+    let text = read_capped(&checked.file).await?;
     let parsed = parse_lrc(&text);
     (!parsed.lines.is_empty()).then_some(parsed)
 }

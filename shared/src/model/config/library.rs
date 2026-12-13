@@ -99,6 +99,17 @@ pub struct LibraryScanDirectoryDto {
     #[serde(default = "default_as_true", skip_serializing_if = "is_true")]
     pub follow_symlinks: bool,
 }
+/// The name and content type of one scan directory. This is the
+/// part of the library config a user with `SourceRead` needs to
+/// select directories on an input; paths stay behind `ConfigRead`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct LibraryDirectoryInfoDto {
+    pub name: String,
+    #[serde(default)]
+    pub content_type: LibraryContentType,
+}
+
 impl Default for LibraryScanDirectoryDto {
     fn default() -> Self {
         Self {

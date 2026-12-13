@@ -137,20 +137,48 @@ pub fn get_target_music_tracks_file_path(target_storage_path: &Path) -> PathBuf 
     target_storage_path.join(storage_const::TARGET_MUSIC_TRACKS_FILE)
 }
 
-/// Stores the track ids sorted and deduplicated, owner-only, in one
-/// atomic write. An empty slice stores an empty set.
-pub async fn save_target_music_tracks(target_storage_path: &Path, track_ids: &[String]) -> Result<(), TuliproxError> {
+/// The on-disk bytes of one music catalog: track ids sorted and
+/// deduplicated under the current version.
+pub(crate) fn serialize_target_music_tracks(track_ids: &[String]) -> Result<Vec<u8>, TuliproxError> {
     let mut sorted: Vec<String> = track_ids.to_vec();
     sorted.sort();
     sorted.dedup();
     let file = TargetMusicTracksFile { version: TARGET_MUSIC_TRACKS_VERSION, track_ids: sorted };
-    let json_bytes = serde_json::to_vec_pretty(&file)
-        .map_err(|e| TuliproxError::RepositoryStorage(format!("Failed to serialize target music tracks: {e}")))?;
+    serde_json::to_vec_pretty(&file)
+        .map_err(|e| TuliproxError::RepositoryStorage(format!("Failed to serialize target music tracks: {e}")))
+}
+
+/// Stores the track ids sorted and deduplicated, owner-only, in one
+/// atomic write. An empty slice stores an empty set.
+pub async fn save_target_music_tracks(target_storage_path: &Path, track_ids: &[String]) -> Result<(), TuliproxError> {
+    let json_bytes = serialize_target_music_tracks(track_ids)?;
     let file_path = get_target_music_tracks_file_path(target_storage_path);
     tuliprox_core::utils::write_file_atomic_owner_only(&file_path, &json_bytes).await.map_err(|e| {
         TuliproxError::RepositoryStorage(format!("Failed to write target music tracks atomically: {e}"))
     })?;
     Ok(())
+}
+
+/// Publishes one music catalog after its target outputs went out. The
+/// catalog is authorization state: a failed write removes the old
+/// file so the app serves an empty set instead of stale access, and
+/// the error reaches the caller for the run result.
+pub async fn publish_target_music_tracks(
+    target_storage_path: &Path,
+    track_ids: &[String],
+) -> Result<(), TuliproxError> {
+    match save_target_music_tracks(target_storage_path, track_ids).await {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            let file_path = get_target_music_tracks_file_path(target_storage_path);
+            if let Err(remove_err) = tokio::fs::remove_file(&file_path).await {
+                if remove_err.kind() != io::ErrorKind::NotFound {
+                    log::warn!("Failed to remove stale music catalog {}: {remove_err}", file_path.display());
+                }
+            }
+            Err(err)
+        }
+    }
 }
 
 /// Returns `None` when the file is missing. A file that does not parse
@@ -237,7 +265,10 @@ where
 }
 
 pub fn get_target_storage_path(cfg: &Config, target_name: &str) -> Option<PathBuf> {
-    utils::get_file_path(&cfg.storage_dir, Some(std::path::PathBuf::from(target_name.replace(' ', "_"))))
+    utils::get_file_path(
+        &cfg.storage_dir,
+        Some(std::path::PathBuf::from(utils::normalize_target_storage_name(target_name))),
+    )
 }
 
 pub fn sanitize_name(name: &str) -> String { name.chars().map(|c| if c.is_alphanumeric() { c } else { '_' }).collect() }

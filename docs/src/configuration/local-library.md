@@ -222,7 +222,11 @@ entries whose files lie under one of the named directories. The names must exist
 `library.scan_directories`; an unknown name fails the config with an error naming the input and the directory.
 `directories` on any other input type is a config error too. An input whose selected directories are all disabled
 (or, without a list, when no directory is enabled) emits nothing; catalog entries stay untouched, so re-enabling
-a directory restores them on the next update.
+a directory restores them on the next update. The `content_type` of a directory gates the input kind on top of
+the selection: a `music_library` input reads only `music` and `auto` directories, a `library` input never reads
+a `music`-only directory. A series can hold episodes from several directories: the input keeps the episodes
+under its directories and drops the series only when none remain. Renaming or removing a named directory in the
+library config is rejected while an input still selects it, with an error naming the input and the directory.
 
 ```yaml
 # In source.yml: only the jazz collection as music, only the movies directory as video
@@ -244,7 +248,10 @@ catalog entries of an unscanned directory or kind stay untouched, scanned and en
 the next scan with a consumer again is the normal incremental scan, not a full rescan. Only a force rescan or
 a directory removed from `library.scan_directories` removes catalog entries like a deleted directory. With no
 `library` or `music_library` input enabled there is no scan. In the music API, a music folder carries the name
-of its scan directory.
+of its scan directory. When discovery of a directory or subdirectory fails (for example it is unreadable or
+missing), the scan logs the failed path once and keeps the catalog entries below it; only files a successful
+listing shows as absent are removed. Moving an extension between the video and audio lists reclassifies
+unchanged files on the next scan.
 
 ---
 

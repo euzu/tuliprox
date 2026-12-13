@@ -1,4 +1,6 @@
-use crate::model::{ApiProxyConfigDto, ConfigDto, MappingsDto, SourcesConfigDto, TemplateDefinitionDto};
+use crate::model::{
+    ApiProxyConfigDto, ConfigDto, LibraryDirectoryInfoDto, MappingsDto, SourcesConfigDto, TemplateDefinitionDto,
+};
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, Default, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -13,6 +15,11 @@ pub struct AppConfigDto {
     /// is masked for lack of `ConfigRead`.
     #[serde(default)]
     pub subsonic_enabled: bool,
+    /// Scan directory names and content types for the source editor.
+    /// Filled for `SourceRead` holders even when the config itself
+    /// stays masked for lack of `ConfigRead`; paths never ride along.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub library_directories: Vec<LibraryDirectoryInfoDto>,
 }
 
 impl AppConfigDto {

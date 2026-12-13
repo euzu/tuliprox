@@ -2,6 +2,30 @@
 
 ## Unreleased
 
+- **Music API views stay exact under target filtering.** Album names, sort names and album search in `getAlbum`,
+  `getSong` and `search3` now come from the visible tracks of the album, so a track outside the target no longer
+  labels the album. `getPlayQueue` omits the playback position while the saved current track is hidden, like
+  `getPlayQueueByIndex`. `getIndexes` stamps identify the exact index and target catalog pair, so a change of
+  either side is reported. An unreadable target music catalog is no longer cached as empty, so the next request
+  retries the read. Library files under a `follow_symlinks: false` scan directory now open with `O_NOFOLLOW`
+  after the root check, so a symlink swapped in afterwards cannot redirect a read, a cover or a stream. The
+  music API docs note the `updatePlaylist` index limit: `songIndexToRemove` counts the entries visible at update
+  time.
+- **Library scans, directory selection and target storage are hardened.** A scan whose discovery of a directory
+  fails (unreadable, I/O error or missing) logs the failed path once and keeps the catalog entries below it
+  instead of deleting them; only files a successful listing shows as absent are removed. Moving an extension
+  between the video and audio lists reclassifies unchanged files on the next scan. A `library` input now filters
+  a series episode by episode against its directories (the series is rebuilt from the remaining episodes and
+  dropped only when none remain), and both library inputs honor the directory `content_type`: `music_library`
+  reads `music` and `auto` directories only, `library` never reads `music`-only directories. Saving the library
+  config now rejects renaming or removing a scan directory that an input still selects, instead of persisting a
+  config the next load rejects. Target names that map to the same storage directory (for example `a b` and
+  `a_b`) are rejected with an error naming both targets. A failed write of a target music catalog now removes
+  the old catalog (the music API serves an empty set instead of stale access) and fails the run, and the catalog
+  publishes inside the same protected publication as the outputs. Users with source editor access but without
+  config read access now get the scan directory names in the input form. Scheduled library scans build their
+  consumption plan after acquiring the library lock, so input changes while waiting are honored.
+
 - **Library VOD and audio extensions are configured in two lists.** `supported_vod_extensions` (default `mp4`,
   `mkv`, `avi`, `mov`, `ts`, `m4v`, `webm`) replaces the single list for video files, and
   `supported_audio_extensions` (default `mp3`, `flac`, `m4a`, `aac`, `ogg`, `oga`, `opus`, `wav`, `wma`, `aiff`,

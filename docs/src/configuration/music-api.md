@@ -71,6 +71,11 @@ visible tracks only), `getPlaylist`, the play queues (the current entry and its 
 entries whose track is visible to the viewer. Hidden entries stay stored and reappear unchanged when the target
 carries the tracks again, for example after a filter change and the next target run.
 
+One protocol limit applies to `updatePlaylist`: its `songIndexToRemove` values count the entries as currently
+visible to the caller. If track visibility changed, or another client changed the playlist, since the client
+read it, an index can remove a different entry than intended. Clients that remove songs by index should re-read
+the playlist right before the update.
+
 ### 2. The `subsonic:` block
 
 | Field                     | Type   | Default                                | Meaning                                                                                                                         |

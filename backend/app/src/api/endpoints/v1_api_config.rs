@@ -28,8 +28,9 @@ use shared::{
     error::TuliproxError,
     model::{
         permission::{Permission, PermissionSet},
-        ApiProxyConfigDto, ApiProxyServerInfoDto, ConfigDto, ConfigTargetDto, ConfigType, EventMessage,
-        InputFetchMethod, PlansConfigDto, PlaylistUpdateScopeDto, SourcesConfigDto, XtreamLoginRequest,
+        resolve_scan_directory_names_lenient, ApiProxyConfigDto, ApiProxyServerInfoDto, ConfigDto, ConfigTargetDto,
+        ConfigType, EventMessage, InputFetchMethod, LibraryDirectoryInfoDto, PlansConfigDto, PlaylistUpdateScopeDto,
+        SourcesConfigDto, XtreamLoginRequest,
     },
     utils::{
         parse_provider_scheme_url_parts, HEADER_CONFIG_API_PROXY_REVISION, HEADER_CONFIG_MAIN_REVISION,
@@ -287,6 +288,23 @@ fn filter_app_config_by_permissions(
         messaging.redact_secrets();
     }
     if let Some(permissions) = permissions {
+        // The source editor selects scan directories by name, so a
+        // `SourceRead` holder gets the names (and content types) even
+        // when the config itself stays masked. Paths never ride along.
+        if permissions.contains(Permission::SourceRead) {
+            app_config.library_directories = app_config.config.library.as_ref().map_or_else(Vec::new, |library| {
+                let names = resolve_scan_directory_names_lenient(&library.scan_directories);
+                library
+                    .scan_directories
+                    .iter()
+                    .zip(names)
+                    .map(|(dir, name)| LibraryDirectoryInfoDto { name, content_type: dir.content_type })
+                    .collect()
+            });
+        } else {
+            app_config.library_directories.clear();
+        }
+
         if !permissions.contains(Permission::ConfigRead) {
             app_config.config = ConfigDto::default();
         }
@@ -341,6 +359,19 @@ async fn intern_save_config_main(file_path: &str, backup_dir: &str, cfg: &Config
         }
     }
     None
+}
+
+/// The existing inputs must still find every directory they select
+/// in the proposed library config. Names come from the same DTO
+/// conversion the loader uses, derived names included.
+fn validate_library_input_directories(app_state: &Arc<AppState>, cfg: &ConfigDto) -> Result<(), TuliproxError> {
+    let proposed = cfg
+        .library
+        .as_ref()
+        .map(|dto| tuliprox_core::model::LibraryConfig::from(dto).scan_directories)
+        .unwrap_or_default();
+    let sources = app_state.app_config.sources.load();
+    tuliprox_core::model::validate_input_directories(&sources.inputs, &proposed)
 }
 
 /// Decide what an incoming config does to the recording block.
@@ -601,6 +632,10 @@ async fn save_config_main(
         return (axum::http::StatusCode::CONFLICT, axum::Json(json!({"error": refusal.to_string()}))).into_response();
     }
     if let Err(err) = validate_library_paths_from_dto(&cfg) {
+        (axum::http::StatusCode::BAD_REQUEST, axum::Json(json!({"error": err.to_string()}))).into_response()
+    } else if let Err(err) = validate_library_input_directories(&app_state, &cfg) {
+        // Renaming or removing a directory an input selects must not
+        // persist: the next config load would reject the sources.
         (axum::http::StatusCode::BAD_REQUEST, axum::Json(json!({"error": err.to_string()}))).into_response()
     } else {
         if let Err(err) = persist_messaging_templates(&app_state.app_config, &mut cfg).await {
@@ -1752,6 +1787,158 @@ mod tests {
         assert_eq!(tokio::fs::read(&file).await.unwrap(), before, "the invalid config must not be written");
     }
 
+    #[tokio::test]
+    async fn save_config_main_rejects_renaming_a_selected_library_directory() {
+        use axum::{
+            body::{to_bytes, Body},
+            http::Request,
+        };
+        use shared::model::{InputType, LibraryConfigDto, LibraryContentType, LibraryScanDirectoryDto};
+        use tower::ServiceExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let media = temp.path().join("media");
+        tokio::fs::create_dir_all(&media).await.unwrap();
+        let file = temp.path().join("config.yml");
+        let directory = |name: &str| LibraryScanDirectoryDto {
+            path: media.to_string_lossy().into_owned(),
+            name: name.to_string(),
+            content_type: LibraryContentType::Music,
+            ..LibraryScanDirectoryDto::default()
+        };
+        let live_library = crate::model::LibraryConfig::from(&LibraryConfigDto {
+            enabled: true,
+            scan_directories: vec![directory("music")],
+            ..LibraryConfigDto::default()
+        });
+        let config = crate::model::Config {
+            backup_dir: Some(temp.path().join("backup").to_string_lossy().into_owned()),
+            library: Some(live_library),
+            ..Default::default()
+        };
+        let app = crate::api::model::create_test_app_state(config);
+        let music_input = Arc::new(crate::model::ConfigInput {
+            name: Arc::from("musicin"),
+            input_type: InputType::MusicLibrary,
+            directories: vec![Arc::from("music")],
+            ..crate::model::ConfigInput::default()
+        });
+        app.app_config
+            .set_sources(crate::model::SourcesConfig { inputs: vec![music_input], ..Default::default() })
+            .expect("live input selects the live directory name");
+        let mut paths = app.app_config.paths.load_full().as_ref().clone();
+        paths.home_path = temp.path().to_string_lossy().into_owned();
+        paths.config_path.clone_from(&paths.home_path);
+        paths.storage_path.clone_from(&paths.home_path);
+        paths.config_file_path = file.to_string_lossy().into_owned();
+        app.app_config.paths.store(Arc::new(paths));
+
+        let dto = |name: &str| {
+            let mut dto = ConfigDto::default();
+            dto.api.host = "127.0.0.1".to_string();
+            dto.api.port = 18943;
+            dto.storage_dir = Some(temp.path().to_string_lossy().into_owned());
+            dto.backup_dir = Some(temp.path().join("backup").to_string_lossy().into_owned());
+            dto.library = Some(LibraryConfigDto {
+                enabled: true,
+                scan_directories: vec![directory(name)],
+                ..LibraryConfigDto::default()
+            });
+            dto
+        };
+        tokio::fs::write(&file, serde_saphyr::to_string(&dto("jazz")).unwrap()).await.unwrap();
+        let before = tokio::fs::read(&file).await.unwrap();
+        let router = axum::Router::new()
+            .route("/config/main", axum::routing::post(super::save_config_main))
+            .with_state(Arc::clone(&app));
+        let post = |body: serde_json::Value| {
+            let router = router.clone();
+            let file = file.clone();
+            async move {
+                let revision = super::read_file_revision(file.to_str().unwrap()).await.unwrap();
+                router
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri("/config/main")
+                            .header("content-type", "application/json")
+                            .header(HEADER_IF_MATCH, revision)
+                            .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap()
+            }
+        };
+
+        // Renaming the directory the input selects must be rejected
+        // before anything is written: the next config load would fail.
+        let response = post(serde_json::to_value(dto("jazz")).unwrap()).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(text.contains("Input 'musicin'"), "{text}");
+        assert!(text.contains("unknown library directory 'music'"), "{text}");
+        assert_eq!(tokio::fs::read(&file).await.unwrap(), before, "a rejected rename writes nothing");
+
+        // Keeping the selected name saves fine.
+        let response = post(serde_json::to_value(dto("music")).unwrap()).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let stored = tokio::fs::read_to_string(&file).await.unwrap();
+        assert!(stored.contains("music"), "{stored}");
+    }
+
+    #[test]
+    fn filter_app_config_exposes_library_directory_names_without_config_read() {
+        use shared::model::{LibraryConfigDto, LibraryContentType, LibraryDirectoryInfoDto, LibraryScanDirectoryDto};
+
+        let dto = |path: &str, name: &str, content_type: LibraryContentType| LibraryScanDirectoryDto {
+            path: path.to_string(),
+            name: name.to_string(),
+            content_type,
+            ..LibraryScanDirectoryDto::default()
+        };
+        let mut app_config = AppConfigDto {
+            config: ConfigDto {
+                storage_dir: Some(String::from("storage")),
+                library: Some(LibraryConfigDto {
+                    scan_directories: vec![
+                        dto("/secret/media", "", LibraryContentType::Music),
+                        dto("/films", "films", LibraryContentType::Movie),
+                    ],
+                    ..LibraryConfigDto::default()
+                }),
+                ..ConfigDto::default()
+            },
+            ..AppConfigDto::default()
+        };
+
+        filter_app_config_by_permissions(&mut app_config, Some(Permission::SourceRead.into()), false);
+
+        assert!(app_config.config.library.is_none(), "the config stays masked without ConfigRead");
+        assert!(app_config.config.storage_dir.is_none());
+        assert_eq!(
+            app_config.library_directories,
+            [
+                LibraryDirectoryInfoDto { name: "media".to_string(), content_type: LibraryContentType::Music },
+                LibraryDirectoryInfoDto { name: "films".to_string(), content_type: LibraryContentType::Movie },
+            ]
+        );
+
+        let mut unauthorized = AppConfigDto {
+            config: ConfigDto {
+                library: Some(LibraryConfigDto {
+                    scan_directories: vec![dto("/secret/media", "", LibraryContentType::Music)],
+                    ..LibraryConfigDto::default()
+                }),
+                ..ConfigDto::default()
+            },
+            ..AppConfigDto::default()
+        };
+        filter_app_config_by_permissions(&mut unauthorized, Some(Permission::UserRead.into()), false);
+        assert!(unauthorized.library_directories.is_empty(), "names need SourceRead");
+    }
+
     async fn assert_origin_timeout_config_contract(
         app: &Arc<crate::api::model::AppState>,
         file: &std::path::Path,
@@ -1868,6 +2055,7 @@ mod tests {
             templates: Some(TemplateDefinitionDto::default()),
             api_proxy: Some(make_test_api_proxy()),
             subsonic_enabled: false,
+            library_directories: Vec::new(),
         };
 
         filter_app_config_by_permissions(&mut app_config, Some(permissions), false);
@@ -1971,6 +2159,7 @@ mod tests {
             templates: Some(TemplateDefinitionDto::default()),
             api_proxy: Some(make_test_api_proxy()),
             subsonic_enabled: false,
+            library_directories: Vec::new(),
         };
 
         filter_app_config_by_permissions(&mut app_config, Some(permissions), false);

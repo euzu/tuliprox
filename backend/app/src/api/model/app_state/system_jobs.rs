@@ -140,13 +140,14 @@ impl JobExecutor for LibraryScanExecutor {
                 _ => return failed("The local library is not enabled", "disabled"),
             }
         };
-        // Scan only what the enabled inputs of the live sources consume.
+        // Held for the scan, so a playlist update's library rescan skips instead of overlapping.
+        let _permit = app_state.playlist_updates.update_guard.acquire_library_lock().await;
+        // Build the plan only after the lock: inputs changed while this
+        // job waited must be the ones the scan follows.
         let consumption = {
             let sources = app_state.app_config.sources.load();
             tuliprox_library::library::consumption_from_inputs(&sources.inputs, &lib_config.scan_directories)
         };
-        // Held for the scan, so a playlist update's library rescan skips instead of overlapping.
-        let _permit = app_state.playlist_updates.update_guard.acquire_library_lock().await;
         let client = app_state.http_clients.default.load().as_ref().clone();
         let options = crate::api::tasks::LibraryScanTaskOptions {
             force_rescan: job.force_rescan,

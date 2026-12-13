@@ -240,7 +240,9 @@ impl LibraryProcessor {
         let existing_map: HashMap<_, _> = existing_entries.iter().map(|e| (e.file_path.clone(), e.clone())).collect();
 
         // Scan for media files
-        let scanned_files = self.scanner.scan_all_with_completeness(completeness).await?;
+        let outcome = self.scanner.scan_all_with_completeness(completeness).await?;
+        let scanned_files = outcome.files;
+        let failed_paths = outcome.failed_paths;
         let scanned_files_count = scanned_files.len();
         info!("Scanned {scanned_files_count} media files");
         let media_groups = MediaGrouper::group(scanned_files);
@@ -303,7 +305,10 @@ impl LibraryProcessor {
             }
         }
 
-        // Cleanup orphaned entries (files that no longer exist)
+        // Cleanup orphaned entries (files that no longer exist).
+        // A failed discovery lists nothing below its path, so absence
+        // there is unknown: log each failed path once and keep its rows.
+        // Files a successful listing shows as absent still prune.
         let scanned_paths: std::collections::HashSet<_> = media_groups
             .iter()
             .flat_map(|group| match group {
@@ -311,9 +316,19 @@ impl LibraryProcessor {
                 MediaGroup::Series { episodes, .. } => episodes.iter().map(|ep| ep.file.file_path.as_str()).collect(),
             })
             .collect();
+        let mut seen_failed: std::collections::HashSet<&Path> = std::collections::HashSet::new();
+        for failed in &failed_paths {
+            if seen_failed.insert(failed.as_path()) {
+                warn!("Library discovery failed for {}; catalog entries below it are kept", failed.display());
+            }
+        }
 
         for entry in existing_entries {
-            if !scanned_paths.contains(entry.file_path.as_str()) && !self.keep_unscanned_entry(&entry, force_rescan) {
+            let under_failed = failed_paths.iter().any(|failed| Path::new(&entry.file_path).starts_with(failed));
+            if !scanned_paths.contains(entry.file_path.as_str())
+                && !under_failed
+                && !self.keep_unscanned_entry(&entry, force_rescan)
+            {
                 debug!("Removing orphaned entry for: {}", entry.file_path);
                 if let Err(e) = self.storage.delete_by_uuid(&entry.uuid).await {
                     error!("Failed to delete orphaned entry: {e}");
@@ -768,8 +783,11 @@ impl LibraryProcessor {
         };
         // Check if file already exists in cache
         let (mut cache_entry, status) = if let Some(existing_entry) = existing_map.get(&file.file_path) {
-            // Check if file has been modified
-            if !force_rescan && !existing_entry.is_file_modified(file, 0, 0) {
+            // The unchanged shortcut only serves the kind this path
+            // builds: an entry cached under another kind (the extension
+            // lists moved this file) must rebuild even when unchanged.
+            let kind_matches = matches!(existing_entry.metadata, MediaMetadata::Movie(_));
+            if !force_rescan && kind_matches && !existing_entry.is_file_modified(file, 0, 0) {
                 debug!("File unchanged, skipping: {}", file.file_path);
                 return Ok(ProcessAction::Unchanged);
             }
@@ -846,10 +864,13 @@ impl LibraryProcessor {
         // Check if file already exists in cache
         let (mut chache_entry, status) = if let Some(existing_entry) = existing_map.get(&series_file_path) {
             if !force_rescan {
-                // Check if file has been modified
-                if !episodes
-                    .iter()
-                    .any(|episode| existing_entry.is_file_modified(&episode.file, episode.season, episode.episode))
+                // Only a cached series entry may take the unchanged
+                // shortcut; another kind at this path rebuilds below.
+                let kind_matches = matches!(existing_entry.metadata, MediaMetadata::Series(_));
+                if kind_matches
+                    && !episodes
+                        .iter()
+                        .any(|episode| existing_entry.is_file_modified(&episode.file, episode.season, episode.episode))
                 {
                     debug!("File unchanged, skipping: {show_key}");
                     return Ok(ProcessAction::Unchanged);
@@ -2308,5 +2329,193 @@ mod tests {
         assert!(orphan_thumbnail_sweep_needed(true, false));
         assert!(orphan_thumbnail_sweep_needed(false, true));
         assert!(orphan_thumbnail_sweep_needed(true, true));
+    }
+
+    fn catalog_kinds_of(entries: &[MetadataCacheEntry]) -> Vec<&'static str> {
+        let mut kinds: Vec<&'static str> = entries
+            .iter()
+            .map(|entry| match entry.metadata {
+                MediaMetadata::Movie(_) => "movie",
+                MediaMetadata::Music(_) => "music",
+                MediaMetadata::Series(_) => "series",
+            })
+            .collect();
+        kinds.sort_unstable();
+        kinds
+    }
+
+    fn extension_config(root: &Path, vod: &[&str], audio: &[&str]) -> LibraryConfig {
+        LibraryConfig::from(&LibraryConfigDto {
+            enabled: true,
+            supported_vod_extensions: vod.iter().map(std::string::ToString::to_string).collect(),
+            supported_audio_extensions: audio.iter().map(std::string::ToString::to_string).collect(),
+            scan_directories: vec![LibraryScanDirectoryDto {
+                path: root.to_string_lossy().into_owned(),
+                name: "media".to_string(),
+                content_type: LibraryContentType::Auto,
+                ..LibraryScanDirectoryDto::default()
+            }],
+            metadata: shared::model::LibraryMetadataConfigDto { fallback_to_filename: true, ..Default::default() },
+            ..LibraryConfigDto::default()
+        })
+    }
+
+    #[tokio::test]
+    async fn failed_root_discovery_keeps_entries_and_successful_listing_still_prunes() {
+        let storage = tempfile::tempdir().unwrap();
+        let media_root = tempfile::tempdir().unwrap();
+        let subdir = media_root.path().join("sub");
+        tokio::fs::create_dir_all(&subdir).await.unwrap();
+        tokio::fs::write(subdir.join("Some Movie.mkv"), b"fake video").await.unwrap();
+        tokio::fs::write(subdir.join("Some Song.mp3"), b"fake audio").await.unwrap();
+        let processor = |root: &Path| {
+            LibraryProcessor::new(
+                extension_config(root, &["mkv"], &["mp3"]),
+                None,
+                reqwest::Client::new(),
+                storage.path().to_str().unwrap(),
+            )
+        };
+
+        let first = processor(media_root.path());
+        let result = first.scan(false).await.expect("initial scan");
+        assert_eq!((result.files_added, result.files_removed), (2, 0));
+        assert_eq!(catalog_kinds_of(&first.get_all_entries().await), vec!["movie", "music"]);
+
+        // The whole scan root is gone: discovery fails, so an ordinary
+        // scan must not read the absence as deleted files.
+        tokio::fs::remove_dir_all(media_root.path()).await.unwrap();
+        let missing = processor(media_root.path());
+        let result = missing.scan(false).await.expect("missing-root scan");
+        assert_eq!((result.files_scanned, result.files_removed), (0, 0));
+        assert_eq!(catalog_kinds_of(&missing.get_all_entries().await), vec!["movie", "music"]);
+
+        // A successful empty listing still prunes the absent files.
+        tokio::fs::create_dir_all(media_root.path()).await.unwrap();
+        let empty = processor(media_root.path());
+        let result = empty.scan(false).await.expect("empty-root scan");
+        assert_eq!((result.files_scanned, result.files_removed), (0, 2));
+        assert!(empty.get_all_entries().await.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failed_subdirectory_discovery_keeps_only_its_entries() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let storage = tempfile::tempdir().unwrap();
+        let media_root = tempfile::tempdir().unwrap();
+        let bad = media_root.path().join("bad");
+        tokio::fs::create_dir_all(&bad).await.unwrap();
+        tokio::fs::write(media_root.path().join("Some Movie.mkv"), b"fake video").await.unwrap();
+        tokio::fs::write(bad.join("Some Song.mp3"), b"fake audio").await.unwrap();
+        let make = || {
+            LibraryProcessor::new(
+                extension_config(media_root.path(), &["mkv"], &["mp3"]),
+                None,
+                reqwest::Client::new(),
+                storage.path().to_str().unwrap(),
+            )
+        };
+
+        let first = make();
+        assert_eq!(first.scan(false).await.expect("initial scan").files_added, 2);
+
+        tokio::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o000)).await.unwrap();
+        if std::fs::read_dir(&bad).is_ok() {
+            // Permitted to read anyway (for example as root): nothing to prove.
+            tokio::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o755)).await.unwrap();
+            return;
+        }
+        let result = make().scan(false).await.expect("unreadable-subdir scan");
+        tokio::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o755)).await.unwrap();
+        assert_eq!(result.files_removed, 0);
+        let entries = make().get_all_entries().await;
+        assert_eq!(catalog_kinds_of(&entries), vec!["movie", "music"]);
+        assert_eq!(entries.iter().filter(|entry| entry.file_path.contains("Some Song")).count(), 1);
+    }
+
+    #[tokio::test]
+    async fn extension_reclassification_rebuilds_an_unchanged_movie_entry() {
+        let storage = tempfile::tempdir().unwrap();
+        let media_root = tempfile::tempdir().unwrap();
+        tokio::fs::write(media_root.path().join("Clip.mp4"), b"fake clip").await.unwrap();
+        let make = |vod: &[&str], audio: &[&str]| {
+            LibraryProcessor::new(
+                extension_config(media_root.path(), vod, audio),
+                None,
+                reqwest::Client::new(),
+                storage.path().to_str().unwrap(),
+            )
+        };
+
+        // mp4 starts in the audio list: the file catalogs as music.
+        let audio_first = make(&["mkv"], &["mp4"]);
+        audio_first.scan(false).await.expect("audio-first scan");
+        assert_eq!(catalog_kinds_of(&audio_first.get_all_entries().await), vec!["music"]);
+
+        // mp4 moves to the VOD list. The file is unchanged, so only a
+        // kind-aware shortcut may rebuild it.
+        let video_now = make(&["mp4", "mkv"], &["mp3"]);
+        let result = video_now.scan(false).await.expect("reclassified scan");
+        assert_eq!(result.files_updated, 1);
+        let entries = video_now.get_all_entries().await;
+        assert_eq!(catalog_kinds_of(&entries), vec!["movie"]);
+        let MediaMetadata::Movie(movie) = &entries[0].metadata else { panic!("expected movie entry") };
+        assert_eq!(movie.title, "Clip");
+    }
+
+    #[tokio::test]
+    async fn extension_reclassification_rebuilds_an_unchanged_series_entry() {
+        let storage = tempfile::tempdir().unwrap();
+        let media_root = tempfile::tempdir().unwrap();
+        let episode_path = media_root.path().join("Show.S01E01.mkv");
+        tokio::fs::write(&episode_path, b"fake episode").await.unwrap();
+        let make = |vod: &[&str], audio: &[&str]| {
+            LibraryProcessor::new(
+                extension_config(media_root.path(), vod, audio),
+                None,
+                reqwest::Client::new(),
+                storage.path().to_str().unwrap(),
+            )
+        };
+
+        let audio_first = make(&["mp4"], &["mkv"]);
+        audio_first.scan(false).await.expect("audio-first scan");
+        assert_eq!(catalog_kinds_of(&audio_first.get_all_entries().await), vec!["music"]);
+
+        let video_now = make(&["mkv"], &["mp3"]);
+        let result = video_now.scan(false).await.expect("reclassified scan");
+        assert_eq!(result.files_updated, 1);
+        let entries = video_now.get_all_entries().await;
+        assert_eq!(catalog_kinds_of(&entries), vec!["series"]);
+        let MediaMetadata::Series(series) = &entries[0].metadata else { panic!("expected series entry") };
+        let episodes = series.episodes.as_ref().expect("series episodes");
+        assert_eq!(episodes.len(), 1);
+        assert_eq!(episodes[0].file_path, episode_path.to_string_lossy().into_owned());
+    }
+
+    #[tokio::test]
+    async fn extension_reclassification_rebuilds_an_unchanged_music_entry() {
+        let storage = tempfile::tempdir().unwrap();
+        let media_root = tempfile::tempdir().unwrap();
+        tokio::fs::write(media_root.path().join("Song.mkv"), b"fake song").await.unwrap();
+        let make = |vod: &[&str], audio: &[&str]| {
+            LibraryProcessor::new(
+                extension_config(media_root.path(), vod, audio),
+                None,
+                reqwest::Client::new(),
+                storage.path().to_str().unwrap(),
+            )
+        };
+
+        let video_first = make(&["mkv"], &["mp3"]);
+        video_first.scan(false).await.expect("video-first scan");
+        assert_eq!(catalog_kinds_of(&video_first.get_all_entries().await), vec!["movie"]);
+
+        let audio_now = make(&["mp4"], &["mkv"]);
+        let result = audio_now.scan(false).await.expect("reclassified scan");
+        assert_eq!(result.files_updated, 1);
+        assert_eq!(catalog_kinds_of(&audio_now.get_all_entries().await), vec!["music"]);
     }
 }

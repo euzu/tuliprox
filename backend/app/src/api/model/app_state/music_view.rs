@@ -42,6 +42,9 @@ pub struct MusicView {
     index_groups: Vec<LetterGroup>,
     index_groups_by_folder: HashMap<u32, Vec<LetterGroup>>,
     top_levels: HashMap<u32, FolderTopLevel>,
+    album_search: Vec<Arc<str>>,
+    track_search: Vec<Arc<str>>,
+    revision_ms: i64,
 }
 
 impl MusicView {
@@ -50,6 +53,15 @@ impl MusicView {
     /// the album, artist and directory lists they touch.
     #[must_use]
     pub fn build(index: Arc<MusicIndex>, visible: Arc<TargetMusicSet>) -> Arc<Self> {
+        let revision_ms = index.built_at_ms().max(visible.stamp_ms());
+        Self::build_with_revision(index, visible, revision_ms)
+    }
+
+    /// Builds the view with the revision the cache assigned to this
+    /// (index, catalog) pair. The revision identifies the exact
+    /// pair, so a change of either side moves it.
+    #[must_use]
+    pub fn build_with_revision(index: Arc<MusicIndex>, visible: Arc<TargetMusicSet>, revision_ms: i64) -> Arc<Self> {
         let visible_tracks: Vec<usize> = index
             .tracks()
             .iter()
@@ -87,6 +99,13 @@ impl MusicView {
             index_groups_by_folder.insert(folder.id, artist_groups(&index, &albums, &artists, Some(folder.id)));
         }
         let top_levels = build_top_levels(&index, &dirs, &dir_by_id);
+        let album_search = tuliprox_library::library::music_index::view_album_search_texts(&albums, index.artists());
+        let track_search = tuliprox_library::library::music_index::view_track_search_texts(
+            index.tracks(),
+            &albums,
+            index.artists(),
+            &visible_track_set,
+        );
 
         Arc::new(Self {
             index,
@@ -108,6 +127,9 @@ impl MusicView {
             index_groups,
             index_groups_by_folder,
             top_levels,
+            album_search,
+            track_search,
+            revision_ms,
         })
     }
 
@@ -170,6 +192,8 @@ impl MusicView {
             tracks: &self.visible_track_set,
             albums: &self.visible_album_set,
             artists: &self.visible_artist_set,
+            album_search: Some(&self.album_search),
+            track_search: Some(&self.track_search),
         }
     }
 
@@ -256,11 +280,11 @@ impl MusicView {
         self.index.album_list_view(query, &self.albums)
     }
 
-    /// Stamp for client change checks: the newest of the index
-    /// publish time and the target catalog load time, so a catalog
-    /// rewrite alone moves the stamp.
+    /// Stamp for client change checks. The cache assigns it when
+    /// the (index, catalog) pair changes, so a change of either
+    /// side moves it and the same pair keeps its stamp.
     #[must_use]
-    pub fn last_modified_ms(&self) -> i64 { self.index.built_at_ms().max(self.visible.stamp_ms()) }
+    pub fn last_modified_ms(&self) -> i64 { self.revision_ms }
 
     /// Random visible tracks. Size caps at 500 in the index.
     #[must_use]
@@ -328,7 +352,13 @@ impl MusicView {
         let narrowed = SearchQuery { music_folder_id: None, ..*query };
         self.index.search3_filtered(
             &narrowed,
-            Some(&VisibleSets { tracks: &tracks_in_folder, albums: &albums_in_folder, artists: &artists_visible }),
+            Some(&VisibleSets {
+                tracks: &tracks_in_folder,
+                albums: &albums_in_folder,
+                artists: &artists_visible,
+                album_search: Some(&self.album_search),
+                track_search: Some(&self.track_search),
+            }),
         )
     }
 }
@@ -394,6 +424,19 @@ fn build_albums(index: &MusicIndex, visible_track_set: &HashSet<usize>) -> (Vec<
             .find_map(|tid| index.tracks()[*tid].album_artist_ids.first().copied())
             .unwrap_or(album.album_artist_id);
         let mut adjusted = album.clone();
+        // A restricted album takes its label from the visible
+        // tracks: the first visible track names it and the first
+        // visible sort tag sorts it, so a hidden track never labels
+        // the album. A fully visible album keeps the global label.
+        if track_ids.len() != album.track_ids.len() {
+            let first_visible = &index.tracks()[track_ids[0]];
+            let album_name = Arc::clone(&first_visible.album_name);
+            adjusted.sort_name = track_ids
+                .iter()
+                .find_map(|tid| index.tracks()[*tid].album_sort_name.clone())
+                .unwrap_or_else(|| Arc::clone(&album_name));
+            adjusted.name = album_name;
+        }
         adjusted.album_artist_id = album_artist_id;
         adjusted.track_ids = track_ids;
         adjusted.song_count = adjusted.track_ids.len();
@@ -599,6 +642,7 @@ pub struct MusicViewCache {
     entries: Mutex<HashMap<String, CachedView>>,
     build_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     empty_set: Arc<TargetMusicSet>,
+    last_revision: std::sync::atomic::AtomicI64,
 }
 
 impl MusicViewCache {
@@ -624,13 +668,33 @@ impl MusicViewCache {
         }
     }
 
+    /// The next revision for a changed (index, catalog) pair:
+    /// strictly above every revision assigned so far and covering
+    /// both input stamps, so neither side can mask the other.
+    fn next_revision(&self, index: &MusicIndex, set: &TargetMusicSet) -> i64 {
+        use std::{sync::atomic::Ordering, time::SystemTime};
+        let now = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |duration| i64::try_from(duration.as_millis()).unwrap_or(i64::MAX));
+        let floor = now.max(index.built_at_ms()).max(set.stamp_ms());
+        let mut current = self.last_revision.load(Ordering::SeqCst);
+        loop {
+            let next = floor.max(current.saturating_add(1));
+            match self.last_revision.compare_exchange(current, next, Ordering::SeqCst, Ordering::SeqCst) {
+                Ok(_) => return next,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
     /// The view for one target, built once per input pair.
     #[must_use]
     pub fn get_or_build(&self, target: &str, index: Arc<MusicIndex>, set: Arc<TargetMusicSet>) -> Arc<MusicView> {
         if let Some(view) = self.cached(target, &index, &set) {
             return view;
         }
-        let view = MusicView::build(Arc::clone(&index), Arc::clone(&set));
+        let revision = self.next_revision(&index, &set);
+        let view = MusicView::build_with_revision(Arc::clone(&index), Arc::clone(&set), revision);
         self.entries
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -661,13 +725,15 @@ impl MusicViewCache {
         }
         let stored_index = Arc::clone(&index);
         let stored_set = Arc::clone(&set);
-        let view = match tokio::task::spawn_blocking(move || MusicView::build(index, set)).await {
+        let revision = self.next_revision(&index, &set);
+        let view = match tokio::task::spawn_blocking(move || MusicView::build_with_revision(index, set, revision)).await
+        {
             Ok(view) => view,
             Err(err) => {
                 log::warn!(
                     "Music view build for target '{target}' failed on a blocking thread, rebuilding inline: {err}"
                 );
-                MusicView::build(Arc::clone(&stored_index), Arc::clone(&stored_set))
+                MusicView::build_with_revision(Arc::clone(&stored_index), Arc::clone(&stored_set), revision)
             }
         };
         self.entries
@@ -1176,6 +1242,27 @@ mod tests {
         );
         let in_two = search(2);
         assert_eq!((in_two.artists.total, in_two.albums.total, in_two.songs.total), (0, 1, 1));
+    }
+
+    #[test]
+    fn cache_stamp_moves_when_only_the_index_snapshot_changes() {
+        let cache = MusicViewCache::new();
+        let first_index = fixture_index();
+        let second_index = fixture_index();
+        let set = Arc::new(TargetMusicSet::new_stamped([track_id(&second_index, "One")], 12_345));
+        let first = cache.get_or_build("t", Arc::clone(&first_index), Arc::clone(&set));
+        let first_stamp = first.last_modified_ms();
+        assert!(first_stamp >= 12_345, "the stamp covers the catalog stamp: {first_stamp}");
+
+        let second = cache.get_or_build("t", Arc::clone(&second_index), Arc::clone(&set));
+        assert!(
+            second.last_modified_ms() > first_stamp,
+            "an index-only change moves the stamp even though the catalog stamp stands: {} -> {}",
+            first_stamp,
+            second.last_modified_ms()
+        );
+        let again = cache.get_or_build("t", Arc::clone(&second_index), Arc::clone(&set));
+        assert_eq!(again.last_modified_ms(), second.last_modified_ms(), "the same pair keeps its stamp");
     }
 
     #[test]

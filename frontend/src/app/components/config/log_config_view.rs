@@ -459,6 +459,8 @@ mod browser_tests {
             mappings: None,
             templates: None,
             api_proxy: None,
+            subsonic_enabled: false,
+            library_directories: Vec::new(),
         }
     }
 

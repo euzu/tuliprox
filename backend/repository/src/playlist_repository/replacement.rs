@@ -508,6 +508,33 @@ impl TargetReplacement {
         .map_err(|err| error(&err))?
         .map_err(|err| error(&err))
     }
+    /// Stages the music catalog as one of the replaced files, so it
+    /// publishes in the same transaction as the outputs. A staging
+    /// failure leaves the published catalog untouched.
+    pub(super) fn stage_music_tracks(&mut self, target_path: &Path, track_ids: &[String]) -> Result<(), TuliproxError> {
+        use std::io::Write;
+
+        let published = crate::get_target_music_tracks_file_path(target_path);
+        let bytes = crate::storage::serialize_target_music_tracks(track_ids)?;
+        let staged = TargetFileReplacement::staged_file(&published, self.token);
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let write_result = options.open(staged.staging_path()).and_then(|mut file| file.write_all(&bytes));
+        write_result.map_err(|err| {
+            TuliproxError::RepositoryStorage(format!(
+                "Failed to stage target music tracks {}: {err}",
+                published.display()
+            ))
+        })?;
+        self.files.push(staged);
+        Ok(())
+    }
+
     async fn stage_epg(
         &mut self,
         target: &ConfigTarget,

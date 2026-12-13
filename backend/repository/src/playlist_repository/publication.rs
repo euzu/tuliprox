@@ -178,6 +178,11 @@ pub struct TargetPlaylistPersistOptions {
     pub replacement_deadline: Option<Arc<TargetReplacementDeadline>>,
     pub library_empty: LibraryEmptyPublication,
     pub publication_plan: PlaylistPublicationPlan,
+    /// The target music catalog to publish with the outputs. `None`
+    /// leaves the stored catalog untouched; `Some` replaces it in the
+    /// same protected publication, or removes it fail-closed when the
+    /// write fails after the outputs went out.
+    pub music_track_ids: Option<Vec<String>>,
 }
 
 impl Default for TargetPlaylistPersistOptions {
@@ -188,6 +193,7 @@ impl Default for TargetPlaylistPersistOptions {
             replacement_deadline: None,
             library_empty: LibraryEmptyPublication::None,
             publication_plan: PlaylistPublicationPlan::Ordinary,
+            music_track_ids: None,
         }
     }
 }

@@ -301,6 +301,16 @@ pub(super) enum ScanCompleteness {
     Complete,
 }
 
+/// Discovery result of one scan. `failed_paths` holds every path whose
+/// listing or entry read failed in best-effort mode: absence below
+/// such a path is unknown, not deleted files, so the processor keeps
+/// the catalog rows below them.
+#[derive(Default)]
+pub(super) struct ScanOutcome {
+    pub(super) files: Vec<ScannedMediaFile>,
+    pub(super) failed_paths: Vec<PathBuf>,
+}
+
 impl LibraryScanner {
     pub fn new(config: LibraryConfig) -> Self { Self { config, consumption: None } }
 
@@ -317,19 +327,20 @@ impl LibraryScanner {
     }
 
     pub async fn scan_all(&self) -> Result<Vec<ScannedMediaFile>, io::Error> {
-        self.scan_all_with_completeness(ScanCompleteness::BestEffort).await
+        Ok(self.scan_all_with_completeness(ScanCompleteness::BestEffort).await?.files)
     }
 
     pub(super) async fn scan_all_with_completeness(
         &self,
         completeness: ScanCompleteness,
-    ) -> Result<Vec<ScannedMediaFile>, io::Error> {
+    ) -> Result<ScanOutcome, io::Error> {
         if !self.config.enabled {
             info!("Library media scanning is disabled");
-            return Ok(Vec::new());
+            return Ok(ScanOutcome::default());
         }
 
         let mut all_files = Vec::new();
+        let mut failed_paths: Vec<PathBuf> = Vec::new();
 
         // A directory without a consuming input is not scanned; the
         // processor keeps its catalog entries untouched. The skipped
@@ -363,7 +374,7 @@ impl LibraryScanner {
         }
         if self.consumption.is_some() && !any_consumed {
             info!("Library scan skipped: no enabled library or music_library input uses any scan directory");
-            return Ok(Vec::new());
+            return Ok(ScanOutcome::default());
         }
 
         for (index, scan_dir) in self.config.scan_directories.iter().enumerate() {
@@ -378,21 +389,23 @@ impl LibraryScanner {
 
             info!("Scanning directory: {}", scan_dir.path);
             match self.scan_directory(scan_dir, completeness, consumption).await {
-                Ok(mut files) => {
-                    info!("Found {} media files in {}", files.len(), scan_dir.path);
-                    all_files.append(&mut files);
+                Ok(outcome) => {
+                    info!("Found {} media files in {}", outcome.files.len(), scan_dir.path);
+                    all_files.extend(outcome.files);
+                    failed_paths.extend(outcome.failed_paths);
                 }
                 Err(err) => {
                     error!("Failed to scan directory {}: {err}", scan_dir.path);
                     if completeness == ScanCompleteness::Complete {
                         return Err(err);
                     }
+                    failed_paths.push(PathBuf::from(&scan_dir.path));
                 }
             }
         }
 
         info!("Total media files found: {}", all_files.len());
-        Ok(all_files)
+        Ok(ScanOutcome { files: all_files, failed_paths })
     }
 
     // Recursively scans a single directory for media files
@@ -401,12 +414,14 @@ impl LibraryScanner {
         scan_directory: &LibraryScanDirectory,
         completeness: ScanCompleteness,
         consumption: DirectoryConsumption,
-    ) -> io::Result<Vec<ScannedMediaFile>> {
+    ) -> io::Result<ScanOutcome> {
         let path = Path::new(&scan_directory.path);
+        let mut failed_paths = Vec::new();
 
         if completeness == ScanCompleteness::BestEffort && !fs::try_exists(path).await.unwrap_or(false) {
             warn!("Directory does not exist or is not readable: {}", scan_directory.path);
-            return Ok(Vec::new());
+            failed_paths.push(path.to_path_buf());
+            return Ok(ScanOutcome { files: Vec::new(), failed_paths });
         }
 
         let dir_metadata = fs::metadata(path).await?;
@@ -415,25 +430,40 @@ impl LibraryScanner {
                 return Err(io::Error::other("Library scan root is not a directory"));
             }
             warn!("Path is not a directory: {}", scan_directory.path);
-            return Ok(Vec::new());
+            failed_paths.push(path.to_path_buf());
+            return Ok(ScanOutcome { files: Vec::new(), failed_paths });
         }
 
         // Directory cycles are only possible through symlinks.
         let mut visited_dirs = HashSet::new();
         if scan_directory.follow_symlinks {
-            match tolerate(fs::canonicalize(path).await, "canonicalize scan root", path, completeness)? {
-                Some(canonical_root) => visited_dirs.insert(canonical_root),
-                None => return Ok(Vec::new()),
-            };
+            if let Some(canonical_root) =
+                tolerate(fs::canonicalize(path).await, "canonicalize scan root", path, completeness)?
+            {
+                visited_dirs.insert(canonical_root);
+            } else {
+                failed_paths.push(path.to_path_buf());
+                return Ok(ScanOutcome { files: Vec::new(), failed_paths });
+            }
         }
 
         let mut files = Vec::new();
-        self.scan_directory_recursive(path, scan_directory, consumption, &mut files, &mut visited_dirs, completeness)
-            .await?;
-        Ok(files)
+        self.scan_directory_recursive(
+            path,
+            scan_directory,
+            consumption,
+            &mut files,
+            &mut visited_dirs,
+            &mut failed_paths,
+            completeness,
+        )
+        .await?;
+        Ok(ScanOutcome { files, failed_paths })
     }
 
     /// Scans `path` and, when `recursive`, its subdirectories; collects supported media files into `files`.
+    /// Every failed listing or entry read records its path in `failed_paths`.
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
     fn scan_directory_recursive<'a>(
         &'a self,
         path: &'a Path,
@@ -441,6 +471,7 @@ impl LibraryScanner {
         consumption: DirectoryConsumption,
         files: &'a mut Vec<ScannedMediaFile>,
         visited_dirs: &'a mut HashSet<PathBuf>,
+        failed_paths: &'a mut Vec<PathBuf>,
         completeness: ScanCompleteness,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = io::Result<()>> + Send + 'a>> {
         Box::pin(async move {
@@ -462,6 +493,7 @@ impl LibraryScanner {
                 let Some(file_type) =
                     tolerate(entry.file_type().await, "read file type for", &entry_path, completeness)?
                 else {
+                    failed_paths.push(entry_path.clone());
                     continue;
                 };
 
@@ -476,6 +508,7 @@ impl LibraryScanner {
                     entry.metadata().await
                 };
                 let Some(metadata) = tolerate(metadata, "read metadata for", &entry_path, completeness)? else {
+                    failed_paths.push(entry_path.clone());
                     continue;
                 };
 
@@ -489,6 +522,7 @@ impl LibraryScanner {
                                 completeness,
                             )?
                             else {
+                                failed_paths.push(entry_path.clone());
                                 continue;
                             };
                             if !visited_dirs.insert(canonical_dir) {
@@ -505,6 +539,7 @@ impl LibraryScanner {
                                 consumption,
                                 files,
                                 visited_dirs,
+                                failed_paths,
                                 completeness,
                             )
                             .await
@@ -513,6 +548,7 @@ impl LibraryScanner {
                             if completeness == ScanCompleteness::Complete {
                                 return Err(err);
                             }
+                            failed_paths.push(entry_path.clone());
                         }
                     }
                 } else if metadata.is_file() {
@@ -529,7 +565,7 @@ impl LibraryScanner {
                             && accepts_extension(scan_directory.content_type, is_audio)
                             && consumption.allows(is_audio)
                         {
-                            if let Some(media_file) = tolerate(
+                            match tolerate(
                                 ScannedMediaFile::from_path(
                                     &entry_path,
                                     scan_directory.content_type,
@@ -541,8 +577,11 @@ impl LibraryScanner {
                                 &entry_path,
                                 completeness,
                             )? {
-                                trace!("Found media file: {}", media_file.file_path);
-                                files.push(media_file);
+                                Some(media_file) => {
+                                    trace!("Found media file: {}", media_file.file_path);
+                                    files.push(media_file);
+                                }
+                                None => failed_paths.push(entry_path.clone()),
                             }
                         }
                     }
@@ -1048,10 +1087,11 @@ mod tests {
             let scanner = LibraryScanner::new(config);
 
             // BestEffort continues and finds the real file
-            let best_effort_files =
+            let best_effort =
                 scanner.scan_all_with_completeness(ScanCompleteness::BestEffort).await.expect("best effort");
-            assert_eq!(best_effort_files.len(), 1);
-            assert_eq!(best_effort_files[0].file_path, real_file.to_string_lossy().to_string());
+            assert_eq!(best_effort.files.len(), 1);
+            assert_eq!(best_effort.files[0].file_path, real_file.to_string_lossy().to_string());
+            assert_eq!(best_effort.failed_paths, vec![dangling]);
 
             // Complete fails on dangling symlink
             let complete_result = scanner.scan_all_with_completeness(ScanCompleteness::Complete).await;

@@ -652,13 +652,26 @@ impl AllowedLibraryRoot {
 /// The most specific root that lexically contains `requested` decides, so a no-follow root nested inside a
 /// follow root stays strict. Without a lexical match, only no-follow roots may accept the canonical path.
 pub(crate) fn is_library_path_allowed(requested: &Path, canonical: &Path, roots: &[AllowedLibraryRoot]) -> bool {
+    library_path_open_nofollow(requested, canonical, roots).is_some()
+}
+
+/// The allow decision of [`is_library_path_allowed`] plus the open
+/// mode the deciding root requires: `Some(true)` when the deciding
+/// root forbids following symlinks, so the caller opens the file
+/// with `O_NOFOLLOW`, `Some(false)` when following is allowed, and
+/// `None` when no root allows the path.
+pub(crate) fn library_path_open_nofollow(
+    requested: &Path,
+    canonical: &Path,
+    roots: &[AllowedLibraryRoot],
+) -> Option<bool> {
     match roots
         .iter()
         .filter(|root| requested.starts_with(&root.lexical))
         .max_by_key(|root| root.lexical.components().count())
     {
-        Some(root) => root.allows(requested, canonical),
-        None => roots.iter().any(|root| !root.follow_symlinks && root.allows(requested, canonical)),
+        Some(root) => root.allows(requested, canonical).then_some(!root.follow_symlinks),
+        None => roots.iter().any(|root| !root.follow_symlinks && root.allows(requested, canonical)).then_some(true),
     }
 }
 

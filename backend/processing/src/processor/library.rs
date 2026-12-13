@@ -2,8 +2,8 @@ use shared::{
     concat_string,
     error::TuliproxError,
     model::{
-        normalize_episode_title, EpisodeStreamProperties, PlaylistGroup, PlaylistItem, PlaylistItemHeader,
-        PlaylistItemType, SeriesStreamDetailEpisodeProperties, SeriesStreamDetailProperties,
+        normalize_episode_title, EpisodeStreamProperties, InputType, LibraryContentType, PlaylistGroup, PlaylistItem,
+        PlaylistItemHeader, PlaylistItemType, SeriesStreamDetailEpisodeProperties, SeriesStreamDetailProperties,
         SeriesStreamDetailSeasonProperties, SeriesStreamProperties, StreamProperties, UUIDType,
         VideoStreamDetailProperties, VideoStreamProperties, XtreamCluster,
     },
@@ -124,14 +124,14 @@ async fn download_catalog_playlist(
     let mut music_group_indexes: HashMap<Arc<str>, usize> = HashMap::new();
     let roots = directory_roots(library_config, input);
     loop {
-        let entry = match metadata_iter.try_next().await {
+        let mut entry = match metadata_iter.try_next().await {
             Ok(Some(entry)) => entry,
             Ok(None) => break,
             Err(err) => return failure(format!("Failed to read Library catalog: {err}")),
         };
         // An empty root list matches nothing: the input selects no enabled
         // directory, so it emits nothing instead of the whole catalog.
-        if !roots.iter().any(|root| Path::new(&entry.file_path).starts_with(root)) {
+        if !entry_emits(&mut entry, kind, &roots) {
             continue;
         }
         match kind {
@@ -255,16 +255,64 @@ fn build_movie_playlist_item(
     }
 }
 
+/// Whether one catalog entry emits under the roots. A series row
+/// spans roots, so the video input filters its episodes by the roots
+/// and omits it only when none remain; movies and music keep the
+/// row-level check on the file path.
+fn entry_emits(entry: &mut MetadataCacheEntry, kind: CatalogKind, roots: &[PathBuf]) -> bool {
+    if kind == CatalogKind::Video && matches!(entry.metadata, MediaMetadata::Series(_)) {
+        return filter_series_to_roots(entry, roots);
+    }
+    roots.iter().any(|root| Path::new(&entry.file_path).starts_with(root))
+}
+
+/// Keeps only the episodes under one of the roots and rebuilds the
+/// counts from them. Returns false when no episode remains: the
+/// series is omitted from the input.
+fn filter_series_to_roots(entry: &mut MetadataCacheEntry, roots: &[PathBuf]) -> bool {
+    let MediaMetadata::Series(series) = &mut entry.metadata else {
+        return true;
+    };
+    let Some(episodes) = series.episodes.as_mut() else {
+        return false;
+    };
+    episodes.retain(|episode| {
+        !episode.file_path.is_empty() && roots.iter().any(|root| Path::new(&episode.file_path).starts_with(root))
+    });
+    if episodes.is_empty() {
+        return false;
+    }
+    series.number_of_episodes = u32::try_from(episodes.len()).unwrap_or(u32::MAX);
+    let kept: std::collections::HashSet<u32> = episodes.iter().map(|episode| episode.season).collect();
+    if let Some(seasons) = series.seasons.as_mut() {
+        seasons.retain(|season| kept.contains(&season.season_number));
+        series.number_of_seasons = u32::try_from(seasons.len()).unwrap_or(u32::MAX);
+    }
+    true
+}
+
 /// Roots an input reads: its `directories` selection, or every enabled
 /// scan directory when the selection is empty. Matching uses
 /// `Path::starts_with`, so `/music` never matches `/music2`. No enabled
 /// matching directory means no roots, and the caller emits nothing.
+/// The root content type gates the input kind like the music index:
+/// `music_library` reads Music and Auto roots only, the video input
+/// never reads Music-only roots.
 fn directory_roots(library_config: &LibraryConfig, input: &ConfigInput) -> Vec<PathBuf> {
     let selected = &input.directories;
+    let music_input = input.input_type == InputType::MusicLibrary;
     library_config
         .scan_directories
         .iter()
-        .filter(|dir| dir.enabled && (selected.is_empty() || selected.iter().any(|name| name.as_ref() == dir.name)))
+        .filter(|dir| {
+            dir.enabled
+                && (selected.is_empty() || selected.iter().any(|name| name.as_ref() == dir.name))
+                && if music_input {
+                    matches!(dir.content_type, LibraryContentType::Music | LibraryContentType::Auto)
+                } else {
+                    dir.content_type != LibraryContentType::Music
+                }
+        })
         .map(|dir| PathBuf::from(&dir.path))
         .collect()
 }
@@ -1431,5 +1479,248 @@ mod tests {
         assert!(groups.is_empty());
         assert_eq!(errors.len(), 1);
         assert!(errors[0].to_string().contains("Library is disabled"), "{}", errors[0]);
+    }
+
+    fn episode(path: &str, season: u32, episode_num: u32, title: &str) -> EpisodeMetadata {
+        EpisodeMetadata {
+            title: title.to_string(),
+            season,
+            episode: episode_num,
+            file_path: path.to_string(),
+            ..EpisodeMetadata::default()
+        }
+    }
+
+    fn series_entry(
+        representative: &str,
+        uuid: &str,
+        title: &str,
+        seasons: &[u32],
+        episodes: Vec<EpisodeMetadata>,
+    ) -> MetadataCacheEntry {
+        let mut entry = MetadataCacheEntry::new(
+            representative.to_string(),
+            123,
+            456,
+            MediaMetadata::Series(SeriesMetadata {
+                title: title.to_string(),
+                seasons: Some(
+                    seasons
+                        .iter()
+                        .map(|number| tuliprox_library::library::SeasonMetadata {
+                            id: 0,
+                            air_date: None,
+                            episode_count: 0,
+                            name: String::new(),
+                            overview: None,
+                            poster_path: None,
+                            season_number: *number,
+                            vote_average: 0.0,
+                            episodes: None,
+                            networks: None,
+                            credits: None,
+                        })
+                        .collect(),
+                ),
+                episodes: Some(episodes),
+                ..SeriesMetadata::default()
+            }),
+        );
+        entry.uuid = uuid.to_string();
+        entry
+    }
+
+    fn two_root_library() -> LibraryConfig {
+        let mut library = enabled_library_config();
+        library.scan_directories = [("/alpha", "alpha"), ("/beta", "beta")]
+            .iter()
+            .map(|(path, name)| tuliprox_core::model::LibraryScanDirectory {
+                enabled: true,
+                path: (*path).to_string(),
+                name: (*name).to_string(),
+                ..Default::default()
+            })
+            .collect();
+        library
+    }
+
+    fn write_catalog(temp: &tempfile::TempDir, entries: &[MetadataCacheEntry]) {
+        let catalog_dir = resolve_metadata_storage_path(None, &temp.path().to_string_lossy()).join("library");
+        std::fs::create_dir_all(&catalog_dir).expect("catalog dir");
+        for (index, entry) in entries.iter().enumerate() {
+            let content = serde_json::to_string(entry).expect("entry serializes");
+            std::fs::write(catalog_dir.join(format!("entry-{index}.json")), content).expect("entry writes");
+        }
+    }
+
+    #[tokio::test]
+    async fn series_input_filters_episodes_by_root_not_by_representative_path() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        // The representative episode sits in /beta, the rest in /alpha.
+        let show = series_entry(
+            "/beta/Show/S01E01.mkv",
+            "series-uuid-1",
+            "Show",
+            &[1, 2],
+            vec![
+                episode("/beta/Show/S01E01.mkv", 1, 1, "Beta Episode"),
+                episode("/alpha/Show/S01E02.mkv", 1, 2, "Alpha Episode"),
+                episode("/alpha/Show/S02E01.mkv", 2, 1, "Alpha Return"),
+            ],
+        );
+        // Every episode outside the selected root: the series is omitted.
+        let other = series_entry(
+            "/beta/Other/S01E01.mkv",
+            "series-uuid-2",
+            "Other",
+            &[1],
+            vec![episode("/beta/Other/S01E01.mkv", 1, 1, "Other Episode")],
+        );
+        write_catalog(&temp, &[show, other]);
+        let app_config = catalog_app_config(temp.path(), Some(two_root_library()));
+        let client = reqwest::Client::new();
+        let input = ConfigInput {
+            name: Arc::from("video"),
+            input_type: InputType::Library,
+            directories: vec![Arc::from("alpha")],
+            ..ConfigInput::default()
+        };
+
+        let (groups, errors) = download_library_playlist(&client, &app_config, &input).await;
+        assert!(errors.is_empty());
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].title.as_ref(), "Local TV Shows");
+        let channels = &groups[0].channels;
+        assert_eq!(
+            channels.len(),
+            3,
+            "series info plus the two alpha episodes: {:?}",
+            channels.iter().map(|c| c.header.title.to_string()).collect::<Vec<_>>()
+        );
+        assert_eq!(channels[0].header.item_type, PlaylistItemType::LocalSeriesInfo);
+        assert_eq!(channels[0].header.title.as_ref(), "Show");
+        let urls: Vec<&str> = channels[1..].iter().map(|item| item.header.url.as_ref()).collect();
+        assert_eq!(urls, ["/alpha/Show/S01E02.mkv", "/alpha/Show/S02E01.mkv"]);
+        let Some(StreamProperties::Series(info)) = &channels[0].header.additional_properties else {
+            panic!("expected series properties");
+        };
+        let details = info.details.as_ref().expect("series details");
+        let kept = details.episodes.as_ref().expect("kept episodes");
+        assert_eq!(kept.len(), 2);
+        let seasons = details.seasons.as_ref().expect("kept seasons");
+        let counts: Vec<(u32, u32)> = seasons.iter().map(|s| (s.season_number, s.episode_count)).collect();
+        assert_eq!(counts, [(1, 1), (2, 1)]);
+    }
+
+    #[tokio::test]
+    async fn series_input_without_selection_keeps_every_episode() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let show = series_entry(
+            "/beta/Show/S01E01.mkv",
+            "series-uuid-1",
+            "Show",
+            &[1, 2],
+            vec![
+                episode("/beta/Show/S01E01.mkv", 1, 1, "Beta Episode"),
+                episode("/alpha/Show/S01E02.mkv", 1, 2, "Alpha Episode"),
+                episode("/alpha/Show/S02E01.mkv", 2, 1, "Alpha Return"),
+            ],
+        );
+        write_catalog(&temp, &[show]);
+        let app_config = catalog_app_config(temp.path(), Some(two_root_library()));
+        let client = reqwest::Client::new();
+        let input = ConfigInput { name: Arc::from("video"), input_type: InputType::Library, ..ConfigInput::default() };
+
+        let (groups, errors) = download_library_playlist(&client, &app_config, &input).await;
+        assert!(errors.is_empty());
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].channels.len(), 4, "series info plus all three episodes");
+        let beta_input = ConfigInput { directories: vec![Arc::from("beta")], ..input };
+        let (groups, errors) = download_library_playlist(&client, &app_config, &beta_input).await;
+        assert!(errors.is_empty());
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].channels.len(), 2, "series info plus the beta episode only");
+        assert_eq!(groups[0].channels[1].header.url.as_ref(), "/beta/Show/S01E01.mkv");
+    }
+
+    #[tokio::test]
+    async fn input_roots_honor_the_directory_content_type() {
+        use shared::model::LibraryContentType;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let typed_library = |content_type: LibraryContentType| tuliprox_core::model::LibraryScanDirectory {
+            enabled: true,
+            content_type,
+            ..Default::default()
+        };
+        let mut library = enabled_library_config();
+        library.scan_directories = vec![
+            tuliprox_core::model::LibraryScanDirectory {
+                path: "/movies".to_string(),
+                name: "movies".to_string(),
+                ..typed_library(LibraryContentType::Movie)
+            },
+            tuliprox_core::model::LibraryScanDirectory {
+                path: "/musicdir".to_string(),
+                name: "musicdir".to_string(),
+                ..typed_library(LibraryContentType::Music)
+            },
+            tuliprox_core::model::LibraryScanDirectory {
+                path: "/auto".to_string(),
+                name: "auto".to_string(),
+                ..typed_library(LibraryContentType::Auto)
+            },
+        ];
+        let track = |path: &str, uuid: &str, title: &str| {
+            music_entry(
+                path,
+                uuid,
+                MusicMetadata {
+                    title: title.to_string(),
+                    size_bytes: 123,
+                    suffix: "mp3".to_string(),
+                    ..Default::default()
+                },
+            )
+        };
+        let film = |path: &str, title: &str| {
+            MetadataCacheEntry::new(
+                path.to_string(),
+                123,
+                456,
+                MediaMetadata::Movie(MovieMetadata { title: title.to_string(), ..MovieMetadata::default() }),
+            )
+        };
+        write_catalog(
+            &temp,
+            &[
+                track("/movies/Song In Movies.mp3", "track-uuid-1", "Song In Movies"),
+                track("/musicdir/Song In Music.mp3", "track-uuid-2", "Song In Music"),
+                track("/auto/Song In Auto.mp3", "track-uuid-3", "Song In Auto"),
+                film("/musicdir/Film In Music.mkv", "Film In Music"),
+                film("/movies/Film In Movies.mkv", "Film In Movies"),
+                film("/auto/Film In Auto.mkv", "Film In Auto"),
+            ],
+        );
+        let app_config = catalog_app_config(temp.path(), Some(library));
+        let client = reqwest::Client::new();
+        let titles = |groups: &[PlaylistGroup]| -> Vec<String> {
+            let mut names: Vec<String> =
+                groups.iter().flat_map(|g| g.channels.iter().map(|i| i.header.title.to_string())).collect();
+            names.sort();
+            names
+        };
+
+        let music_input =
+            ConfigInput { name: Arc::from("music"), input_type: InputType::MusicLibrary, ..ConfigInput::default() };
+        let (groups, errors) = download_music_library_playlist(&client, &app_config, &music_input).await;
+        assert!(errors.is_empty());
+        assert_eq!(titles(&groups), ["Song In Auto", "Song In Music"]);
+
+        let video_input =
+            ConfigInput { name: Arc::from("video"), input_type: InputType::Library, ..ConfigInput::default() };
+        let (groups, errors) = download_library_playlist(&client, &app_config, &video_input).await;
+        assert!(errors.is_empty());
+        assert_eq!(titles(&groups), ["Film In Auto", "Film In Movies"]);
     }
 }

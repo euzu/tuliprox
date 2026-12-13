@@ -485,6 +485,8 @@ fn push_track(
         artist_ids,
         album_artist_ids,
         album_id: album_idx,
+        album_name: Arc::from(non_empty(&m.album).unwrap_or(UNKNOWN_ALBUM)),
+        album_sort_name: m.album_sort.as_deref().and_then(non_empty).map(Arc::from),
         disc: m.disc,
         track_number: m.track,
         year: m.year,
@@ -776,4 +778,52 @@ fn build_search(tracks: &[MusicTrack], albums: &[MusicAlbum], artists: &[MusicAr
         .collect();
     let artist_search = artists.iter().map(|artist| search_text(&[&artist.name, &artist.sort_name])).collect();
     SearchStrings { tracks: track_search, albums: album_search, artists: artist_search }
+}
+
+/// Album search texts of one per-target view, parallel to the index
+/// albums: the view album name plus the album artists of its
+/// visible tracks. Invisible albums carry an empty text.
+#[must_use]
+pub fn view_album_search_texts(albums: &[Option<MusicAlbum>], artists: &[MusicArtist]) -> Vec<Arc<str>> {
+    albums
+        .iter()
+        .map(|album| match album {
+            Some(album) => {
+                let mut parts: Vec<&str> = vec![&album.name];
+                parts.extend(album.album_artist_ids.iter().map(|index| artists[*index].name.as_ref()));
+                if !album.album_artist_ids.contains(&album.album_artist_id) {
+                    parts.push(&artists[album.album_artist_id].name);
+                }
+                search_text(&parts)
+            }
+            None => Arc::from(""),
+        })
+        .collect()
+}
+
+/// Track search texts of one per-target view, parallel to the index
+/// tracks: title and track artists plus the view album name of the
+/// track's album. Invisible tracks carry an empty text.
+#[must_use]
+pub fn view_track_search_texts<S: std::hash::BuildHasher>(
+    tracks: &[MusicTrack],
+    albums: &[Option<MusicAlbum>],
+    artists: &[MusicArtist],
+    visible_tracks: &std::collections::HashSet<usize, S>,
+) -> Vec<Arc<str>> {
+    tracks
+        .iter()
+        .enumerate()
+        .map(|(index, track)| {
+            if !visible_tracks.contains(&index) {
+                return Arc::from("");
+            }
+            let mut parts: Vec<&str> = vec![&track.title];
+            parts.extend(track.artist_ids.iter().map(|artist_id| artists[*artist_id].name.as_ref()));
+            if let Some(Some(album)) = albums.get(track.album_id) {
+                parts.push(&album.name);
+            }
+            search_text(&parts)
+        })
+        .collect()
 }

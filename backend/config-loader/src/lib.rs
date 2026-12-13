@@ -560,7 +560,15 @@ pub async fn read_app_config_dto(
     };
 
     let subsonic_enabled = config.subsonic.as_ref().is_some_and(|subsonic| subsonic.enabled);
-    Ok(AppConfigDto { config, sources, mappings, templates, api_proxy, subsonic_enabled })
+    Ok(AppConfigDto {
+        config,
+        sources,
+        mappings,
+        templates,
+        api_proxy,
+        subsonic_enabled,
+        library_directories: Vec::new(),
+    })
 }
 
 fn apply_prepared_mappings(

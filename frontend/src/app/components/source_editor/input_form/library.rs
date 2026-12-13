@@ -22,8 +22,19 @@ impl PartialEq for LibraryInputFormProps {
 }
 
 /// The configured scan directory names an input can select, with the
-/// same derived names the backend assigns on prepare.
+/// same derived names the backend assigns on prepare. Without
+/// `ConfigRead` the config is masked, so the names ride in the
+/// source-scoped `library_directories` field instead; the config
+/// scan directories stay the fallback for older responses.
 fn directory_option_names(config_ctx: &Option<ConfigContext>) -> Vec<String> {
+    let names_only = config_ctx
+        .as_ref()
+        .and_then(|ctx| ctx.config.as_ref())
+        .map(|config| config.library_directories.iter().map(|dir| dir.name.clone()).collect::<Vec<String>>())
+        .unwrap_or_default();
+    if !names_only.is_empty() {
+        return names_only;
+    }
     let scan_directories = config_ctx
         .as_ref()
         .and_then(|ctx| ctx.config.as_ref())

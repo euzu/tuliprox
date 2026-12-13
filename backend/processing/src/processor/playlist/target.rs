@@ -1343,25 +1343,6 @@ pub(crate) fn collect_music_track_ids(playlist: &[PlaylistGroup]) -> Vec<String>
     ids
 }
 
-/// Stores the target's music catalog next to its other processed data.
-/// Runs only after the target's outputs were published, so a failed or
-/// cancelled run keeps the previous catalog. A write failure warns and
-/// keeps the run outcome: the outputs are already published.
-async fn persist_target_music_tracks(
-    config: &tuliprox_core::model::Config,
-    target: &ConfigTarget,
-    playlist: &[PlaylistGroup],
-) {
-    let Some(target_path) = tuliprox_repository::get_target_storage_path(config, &target.name) else {
-        log::warn!("Cannot resolve storage path for target '{}' music catalog", target.name);
-        return;
-    };
-    let track_ids = collect_music_track_ids(playlist);
-    if let Err(err) = tuliprox_repository::save_target_music_tracks(&target_path, &track_ids).await {
-        log::warn!("Failed to persist music catalog for target '{}': {err}", target.name);
-    }
-}
-
 /// Nothing is published: keep the previous metrics and CSV, only record the run.
 async fn record_unchanged_target_analytics(
     config: &tuliprox_core::model::Config,
@@ -1586,6 +1567,10 @@ async fn finalize_target_views<E: EventSink + Clone + 'static, M: MetadataUpdate
         replacement_deadline: ctx.publication_deadline.clone().filter(|_| ctx.replace_target_contents),
         library_empty,
         publication_plan: views.publication_plan,
+        // The music catalog publishes inside the protected publication
+        // below, never after it: cancellation cannot publish the
+        // outputs without it, and a failed publication keeps the old one.
+        music_track_ids: Some(collect_music_track_ids(&finalized_base)),
     };
     let result = if let Some(deadline) = ctx.publication_deadline.as_ref().filter(|_| !ctx.replace_target_contents) {
         let (plugins, app_config, plugin_target) = (ctx.plugins.clone(), ctx.config.clone(), target.clone());
@@ -1635,9 +1620,6 @@ async fn finalize_target_views<E: EventSink + Clone + 'static, M: MetadataUpdate
     };
     let outcome = if result.is_ok() { TargetAnalyticsOutcome::Published } else { TargetAnalyticsOutcome::Failed };
     persist_target_analytics(&config, &target.name, analytics_dto, &unmapped_csv, outcome).await;
-    if result.is_ok() {
-        persist_target_music_tracks(&config, target, &finalized_base).await;
-    }
     let watch_playlist = target_watch_view(&finalized_base, finalized_xtream.as_deref());
     if result.is_ok() && process_watch(&ctx.config, &ctx.events, target, watch_playlist).await {
         step.tick("group watches");

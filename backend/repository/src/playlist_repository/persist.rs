@@ -479,6 +479,11 @@ async fn persist_locked_playlist_views(
             }
             _ => TargetEmptyReplacementMode::Persist,
         };
+        // The music catalog rides the same transaction: it publishes
+        // with the outputs or not at all.
+        if let Some(track_ids) = &options.music_track_ids {
+            replacement.stage_music_tracks(&target_path, track_ids).map_err(|err| vec![err])?;
+        }
         // Staging hasn't touched the published guide. Readers can use it until the replacement starts.
         let publication_locks = (file_lock, app_config.file_locks.write_lock(&guide_path).await);
         return replacement
@@ -695,6 +700,16 @@ async fn persist_locked_playlist_views(
                 "Target '{}' was persisted but its configured memory cache is unavailable",
                 target.name
             ))),
+        }
+    }
+    // The music catalog publishes last, inside this protected
+    // publication: a failed or skipped publication never reaches it,
+    // and a failed write removes the old catalog fail-closed.
+    if errors.is_empty() {
+        if let Some(track_ids) = &options.music_track_ids {
+            if let Err(err) = crate::publish_target_music_tracks(&target_path, track_ids).await {
+                errors.push(err);
+            }
         }
     }
     // The generation is the invalidation signal of every index derived from this playlist and of

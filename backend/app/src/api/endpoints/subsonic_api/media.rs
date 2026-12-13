@@ -20,7 +20,7 @@ use crate::{
     api::{
         api_utils::{
             activate_local_file_stream, admit_local_file_connection, apply_stream_throttle,
-            create_session_fingerprint_u64, is_library_path_allowed, local_stream_response_guarded,
+            create_session_fingerprint_u64, library_path_open_nofollow, local_stream_response_guarded,
             mark_response_as_uncompressed, resolve_playback_request_admission, AllowedLibraryRoot,
             EvictionReentryGuard, PlaybackRequestClass,
         },
@@ -188,18 +188,21 @@ pub async fn download(req: SubsonicRequest) -> SubsonicResult<Response> { stream
 async fn stream_file(req: SubsonicRequest, download: bool) -> SubsonicResult<Response> {
     let id = req.params.get("id").ok_or_else(|| SubsonicError::missing_parameter("id"))?;
     let track = req.require_visible_track(id)?.clone();
+    if req.method == Method::HEAD {
+        // The size comes from the opened handle, so no second
+        // metadata call can race a swapped file.
+        let checked_file = checked_track_file(&req.state, &track.path).await.ok_or_else(SubsonicError::not_found)?;
+        return Ok(head_track_response(&req, &track, &checked_file, download).await);
+    }
     let checked_path = checked_track_path(&req.state, &track.path).await.ok_or_else(SubsonicError::not_found)?;
     let Some(user) = req.user.clone() else { return Err(SubsonicError::not_authorized()) };
-    if req.method == Method::HEAD {
-        return Ok(head_track_response(&req, &track, &checked_path, download).await);
-    }
     if download {
-        return Ok(serve_track_file(&req, &track, &user, true).await);
+        return Ok(serve_track_file(&req, &track, &user, true, &checked_path).await);
     }
     let transcoding_enabled =
         req.state.app_config.config.load().subsonic.as_ref().is_some_and(|config| config.transcoding);
     match stream_plan(&track, &stream_params(&req), transcoding_enabled) {
-        StreamPlan::Raw => Ok(serve_track_file(&req, &track, &user, false).await),
+        StreamPlan::Raw => Ok(serve_track_file(&req, &track, &user, false, &checked_path).await),
         StreamPlan::Transcode(_) => {
             // The availability probe is cached by the media tool
             // capabilities, so only the first transcode request of the
@@ -207,7 +210,7 @@ async fn stream_file(req: SubsonicRequest, download: bool) -> SubsonicResult<Res
             let available = req.state.app_config.is_ffmpeg_available().await;
             match stream_plan_with_availability(&track, &stream_params(&req), transcoding_enabled, available) {
                 StreamPlan::Transcode(plan) => Ok(serve_transcoded(&req, &track, &user, &plan, &checked_path).await),
-                StreamPlan::Raw => Ok(serve_track_file(&req, &track, &user, false).await),
+                StreamPlan::Raw => Ok(serve_track_file(&req, &track, &user, false, &checked_path).await),
             }
         }
     }
@@ -231,11 +234,11 @@ fn stream_params(req: &SubsonicRequest) -> StreamRequestParams {
 async fn head_track_response(
     req: &SubsonicRequest,
     track: &MusicTrack,
-    checked_path: &Path,
+    checked_file: &CheckedTrackFile,
     download: bool,
 ) -> Response {
     if download {
-        return head_raw_response(req, track, checked_path, true).await;
+        return head_raw_response(req, track, checked_file.metadata.len(), true);
     }
     let transcoding_enabled =
         req.state.app_config.config.load().subsonic.as_ref().is_some_and(|config| config.transcoding);
@@ -261,14 +264,10 @@ async fn head_track_response(
             return builder.body(Body::empty()).unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
         }
     }
-    head_raw_response(req, track, checked_path, false).await
+    head_raw_response(req, track, checked_file.metadata.len(), false)
 }
 
-async fn head_raw_response(req: &SubsonicRequest, track: &MusicTrack, checked_path: &Path, download: bool) -> Response {
-    let file_size = match tokio::fs::metadata(checked_path).await {
-        Ok(meta) => meta.len(),
-        Err(_) => return StatusCode::NOT_FOUND.into_response(),
-    };
+fn head_raw_response(req: &SubsonicRequest, track: &MusicTrack, file_size: u64, download: bool) -> Response {
     let content_type = if track.content_type.is_empty() {
         HeaderValue::from_static("application/octet-stream")
     } else {
@@ -368,6 +367,7 @@ async fn track_stream_setup(
     req: &SubsonicRequest,
     track: &MusicTrack,
     user: &SubsonicUser,
+    checked_path: &Path,
 ) -> Result<TrackStreamSetup, Box<Response>> {
     let credentials = &user.credentials;
     let virtual_id = track_virtual_id(track);
@@ -398,7 +398,10 @@ async fn track_stream_setup(
         cluster: item_type.cluster(),
         group: Arc::from(""),
         title: Arc::from(track.title.as_ref()),
-        url: Arc::from(format!("file://{}", track.path)),
+        // The shared local-file path rechecks the canonical path
+        // and its roots after opening it, so it never serves the
+        // unchecked index path.
+        url: Arc::from(format!("file://{}", checked_path.display())),
         ..StreamChannel::default()
     };
     let input = ConfigInput { name: Arc::from("library"), input_type: InputType::Library, ..ConfigInput::default() };
@@ -415,14 +418,20 @@ async fn track_stream_setup(
 
 /// Serves one track file through the shared local-file path. The
 /// returned body owns the registration; dropping it releases the slot.
-async fn serve_track_file(req: &SubsonicRequest, track: &MusicTrack, user: &SubsonicUser, download: bool) -> Response {
+async fn serve_track_file(
+    req: &SubsonicRequest,
+    track: &MusicTrack,
+    user: &SubsonicUser,
+    download: bool,
+    checked_path: &Path,
+) -> Response {
     let credentials = &user.credentials;
     // Take the transition guard before admission, like the transcode
     // path, and hand it to the local stream path so admission and
     // activation stay inside one guard hold.
     let session_token = track_session_token(&req.fingerprint, &user.username, track);
     let transition_guard = acquire_track_transition(&req.state, &user.username, &session_token).await;
-    let setup = match track_stream_setup(req, track, user).await {
+    let setup = match track_stream_setup(req, track, user, checked_path).await {
         Ok(setup) => setup,
         Err(response) => return *response,
     };
@@ -601,7 +610,7 @@ async fn serve_transcoded(
     let Some(permit) = permit else {
         return transcode_busy_response();
     };
-    let setup = match track_stream_setup(req, track, user).await {
+    let setup = match track_stream_setup(req, track, user, source_path).await {
         Ok(setup) => setup,
         Err(response) => return *response,
     };
@@ -707,14 +716,59 @@ async fn allowed_roots(state: &Arc<AppState>) -> Vec<AllowedLibraryRoot> {
 /// Returns the canonical track path when it stays inside an enabled
 /// scan directory, with the same symlink rules the library check
 /// applies. Callers hand this path to the opener (ffmpeg, a file
-/// read) instead of the unchecked input path, so a symlink swapped
-/// after the check cannot redirect the open outside the roots.
+/// read) instead of the unchecked input path. A by-name open can
+/// still race a swapped symlink, so in-process reads use
+/// [`checked_track_file`] instead.
 pub(super) async fn checked_track_path(state: &Arc<AppState>, track_path: &str) -> Option<PathBuf> {
+    let (canonical, _nofollow) = checked_track_canonical(state, track_path).await?;
+    Some(canonical)
+}
+
+/// One library file opened under the root check, with the size and
+/// kind taken from the opened handle.
+pub(super) struct CheckedTrackFile {
+    pub path: PathBuf,
+    pub metadata: std::fs::Metadata,
+    pub file: tokio::fs::File,
+}
+
+/// Canonicalizes one track path and reports its canonical path plus
+/// the open mode the deciding scan root requires.
+async fn checked_track_canonical(state: &Arc<AppState>, track_path: &str) -> Option<(PathBuf, bool)> {
     let requested = PathBuf::from(track_path);
     let canonical = tokio::fs::canonicalize(&requested).await.ok()?;
     let requested = std::path::absolute(&requested).unwrap_or(requested);
     let roots = allowed_roots(state).await;
-    is_library_path_allowed(&requested, &canonical, &roots).then_some(canonical)
+    let nofollow = library_path_open_nofollow(&requested, &canonical, &roots)?;
+    Some((canonical, nofollow))
+}
+
+/// Opens one canonical track path. Under a no-follow root the open
+/// passes `O_NOFOLLOW` on Unix, so a symlink swapped in after the
+/// root check fails the open instead of redirecting the read. The
+/// returned metadata comes from the opened handle and must describe
+/// a regular file.
+async fn open_checked_canonical(path: &Path, nofollow: bool) -> Option<(tokio::fs::File, std::fs::Metadata)> {
+    #[cfg(not(unix))]
+    let _ = nofollow;
+    let mut options = tokio::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    if nofollow {
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = options.open(path).await.ok()?;
+    let metadata = file.metadata().await.ok()?;
+    metadata.is_file().then_some((file, metadata))
+}
+
+/// Checks one track path against the scan roots and opens it in
+/// the mode the deciding root requires. Size and kind come from
+/// the opened handle, never from a second metadata call.
+pub(super) async fn checked_track_file(state: &Arc<AppState>, track_path: &str) -> Option<CheckedTrackFile> {
+    let (canonical, nofollow) = checked_track_canonical(state, track_path).await?;
+    let (file, metadata) = open_checked_canonical(&canonical, nofollow).await?;
+    Some(CheckedTrackFile { path: canonical, metadata, file })
 }
 
 /// RFC 6266 disposition: quoted ASCII fallback plus UTF-8 filename*.
@@ -785,17 +839,23 @@ pub async fn get_cover_art(req: SubsonicRequest) -> SubsonicResult<Response> {
         MusicCover::Thumbnail(hash) => storage.get_thumbnail_path(hash),
     };
     // Folder images come from the index, so they pass the same scan
-    // root check as stream files and keep the canonical path the
-    // check approved. Thumbnails sit in the metadata storage by
+    // root check as stream files and open through the checked
+    // handle. Thumbnails sit in the metadata storage by
     // construction and need no check.
-    if matches!(cover, MusicCover::Path(_)) {
-        let requested = source_path.to_string_lossy().into_owned();
-        source_path = match checked_track_path(&req.state, &requested).await {
-            Some(canonical) => canonical,
-            None => return Err(SubsonicError::not_found()),
-        };
+    let checked_file = match &cover {
+        MusicCover::Path(_) => {
+            let requested = source_path.to_string_lossy().into_owned();
+            Some(checked_track_file(&req.state, &requested).await.ok_or_else(SubsonicError::not_found)?)
+        }
+        MusicCover::Thumbnail(_) => None,
+    };
+    if let Some(checked) = &checked_file {
+        source_path.clone_from(&checked.path);
     }
-    let source_meta = tokio::fs::metadata(&source_path).await.map_err(|_| SubsonicError::not_found())?;
+    let source_meta = match &checked_file {
+        Some(checked) => checked.metadata.clone(),
+        None => tokio::fs::metadata(&source_path).await.map_err(|_| SubsonicError::not_found())?,
+    };
     if source_meta.len() > MAX_COVER_ART_BYTES {
         return Err(SubsonicError::not_found());
     }
@@ -803,7 +863,17 @@ pub async fn get_cover_art(req: SubsonicRequest) -> SubsonicResult<Response> {
     let key = cover_key(&source_path, mtime_secs, mtime_nanos);
     let source_etag = format!("\"{key}-0\"");
     if req.method == Method::HEAD {
-        return Ok(head_cover_response(&req, &storage, &source_path, source_meta.len(), &key, &source_etag).await);
+        let source_file = checked_file.as_ref().map(|checked| &checked.file);
+        return Ok(head_cover_response(
+            &req,
+            &storage,
+            &source_path,
+            source_file,
+            source_meta.len(),
+            &key,
+            &source_etag,
+        )
+        .await);
     }
     let scaled = match cover_size(&req) {
         Some(size) => {
@@ -814,7 +884,7 @@ pub async fn get_cover_art(req: SubsonicRequest) -> SubsonicResult<Response> {
     match choose_cover(&req.headers, scaled, &source_etag) {
         CoverChoice::NotModified(etag) => Ok(not_modified(&etag)),
         CoverChoice::Scaled(bytes, etag) => Ok(image_response(bytes, "image/jpeg", &etag)),
-        CoverChoice::Original => match read_cover_capped(&source_path).await {
+        CoverChoice::Original => match read_original_cover(&source_path, checked_file.as_ref()).await {
             Some(bytes) => {
                 let content_type = sniff_image(&bytes);
                 Ok(image_response(bytes, content_type, &source_etag))
@@ -908,8 +978,28 @@ fn meta_mtime(meta: &std::fs::Metadata) -> (i64, u32) {
     (i64::try_from(duration.as_secs()).unwrap_or(i64::MAX), duration.subsec_nanos())
 }
 
+/// Reads the original cover: library files through the checked
+/// handle, storage files by name. The bounded read guards a file
+/// that grows after the check.
+async fn read_original_cover(path: &Path, checked: Option<&CheckedTrackFile>) -> Option<Vec<u8>> {
+    match checked {
+        Some(checked) => {
+            if checked.metadata.len() > MAX_COVER_ART_BYTES {
+                return None;
+            }
+            let file = checked.file.try_clone().await.ok()?;
+            let mut bytes = Vec::new();
+            file.take(MAX_COVER_ART_BYTES.saturating_add(1)).read_to_end(&mut bytes).await.ok()?;
+            ((bytes.len() as u64) <= MAX_COVER_ART_BYTES).then_some(bytes)
+        }
+        None => read_cover_capped(path).await,
+    }
+}
+
 /// Reads a cover file only when its metadata length fits the cap;
 /// the bounded read guards a file that grows after the check.
+/// Storage cache files only; library files go through
+/// [`read_original_cover`].
 async fn read_cover_capped(path: &Path) -> Option<Vec<u8>> {
     let meta = tokio::fs::metadata(path).await.ok()?;
     if meta.len() > MAX_COVER_ART_BYTES {
@@ -928,6 +1018,11 @@ async fn read_cover_capped(path: &Path) -> Option<Vec<u8>> {
 /// that must not read the whole file.
 async fn sniff_image_file(path: &Path) -> &'static str {
     let Ok(mut file) = tokio::fs::File::open(path).await else { return "application/octet-stream" };
+    sniff_image_handle(&mut file).await
+}
+
+/// Sniffs the image type from the first bytes of an opened handle.
+async fn sniff_image_handle(file: &mut tokio::fs::File) -> &'static str {
     let mut prefix = [0u8; 12];
     let read = file.read(&mut prefix).await.unwrap_or(0);
     sniff_image(&prefix[..read])
@@ -943,6 +1038,7 @@ async fn head_cover_response(
     req: &SubsonicRequest,
     storage: &MetadataStorage,
     source_path: &Path,
+    source_file: Option<&tokio::fs::File>,
     source_len: u64,
     key: &str,
     source_etag: &str,
@@ -964,7 +1060,13 @@ async fn head_cover_response(
     if etag_matches(&req.headers, source_etag) {
         return not_modified(source_etag);
     }
-    let content_type = sniff_image_file(source_path).await;
+    let content_type = match source_file {
+        Some(file) => match file.try_clone().await {
+            Ok(mut cloned) => sniff_image_handle(&mut cloned).await,
+            Err(_) => "application/octet-stream",
+        },
+        None => sniff_image_file(source_path).await,
+    };
     cover_head_response(source_len, content_type, source_etag)
 }
 
@@ -1149,11 +1251,12 @@ fn not_modified(etag: &str) -> Response {
 #[cfg(test)]
 mod tests {
     use super::{
-        acquire_cover_scale_permit, acquire_track_transition, acquire_track_transition_at, checked_track_path,
-        choose_cover, content_disposition, cover_eviction_due, estimated_content_length, etag_matches, sniff_image,
-        stream_plan, stream_plan_with_availability, track_session_token, track_virtual_id, CoverChoice, StreamPlan,
-        StreamRequestParams, TranscodePlan,
+        acquire_cover_scale_permit, acquire_track_transition, acquire_track_transition_at, checked_track_file,
+        checked_track_path, choose_cover, content_disposition, cover_eviction_due, estimated_content_length,
+        etag_matches, open_checked_canonical, sniff_image, stream_plan, stream_plan_with_availability,
+        track_session_token, track_virtual_id, CoverChoice, StreamPlan, StreamRequestParams, TranscodePlan,
     };
+    use crate::api::model::AppState;
     use axum::http::{header, HeaderMap, HeaderValue};
     use std::sync::Arc;
     use tuliprox_library::library::music_index::MusicTrack;
@@ -1166,6 +1269,8 @@ mod tests {
             artist_ids: Vec::new(),
             album_artist_ids: Vec::new(),
             album_id: 0,
+            album_name: Arc::from("Album"),
+            album_sort_name: None,
             disc: None,
             track_number: None,
             year: None,
@@ -1470,41 +1575,7 @@ mod tests {
         std::fs::write(&real, b"audio").expect("song writes");
         let foreign = dir.path().join("foreign.mp3");
         std::fs::write(&foreign, b"secret").expect("foreign writes");
-        let config = tuliprox_core::model::Config {
-            storage_dir: dir.path().to_string_lossy().into_owned(),
-            ..tuliprox_core::model::Config::default()
-        };
-        let state = crate::api::model::create_test_app_state(config);
-        {
-            let mut stored = (*state.app_config.config.load_full()).clone();
-            stored.library = Some(crate::model::LibraryConfig {
-                enabled: true,
-                scan_directories: vec![crate::model::LibraryScanDirectory {
-                    enabled: true,
-                    path: lib.to_string_lossy().into_owned(),
-                    content_type: shared::model::LibraryContentType::Music,
-                    ..Default::default()
-                }],
-                supported_vod_extensions: Vec::new(),
-                supported_audio_extensions: Vec::new(),
-                metadata: crate::model::LibraryMetadataConfig {
-                    read_existing: crate::model::LibraryMetadataReadConfig {
-                        kodi: false,
-                        jellyfin: false,
-                        plex: false,
-                    },
-                    fallback_to_filename: false,
-                    formats: Vec::new(),
-                },
-                playlist: crate::model::LibraryPlaylistConfig {
-                    movie_category: Arc::from(""),
-                    series_category: Arc::from(""),
-                    music_category: Arc::from(""),
-                },
-                thumbnails: crate::model::ThumbnailConfig { enabled: false, width: 320, height: 180 },
-            });
-            state.app_config.config.store(Arc::new(stored));
-        }
+        let state = state_with_library_root(dir.path(), &lib, true);
         let canonical_real = tokio::fs::canonicalize(&real).await.expect("canonical real");
         assert_eq!(checked_track_path(&state, &real.to_string_lossy()).await, Some(canonical_real.clone()));
         assert_eq!(checked_track_path(&state, &foreign.to_string_lossy()).await, None);
@@ -1525,6 +1596,97 @@ mod tests {
             assert!(args.iter().any(|arg| arg == &canonical_real.to_string_lossy().into_owned()));
             assert!(!args.iter().any(|arg| arg == &link.to_string_lossy().into_owned()));
         }
+    }
+
+    fn state_with_library_root(dir: &std::path::Path, lib: &std::path::Path, follow_symlinks: bool) -> Arc<AppState> {
+        let config = tuliprox_core::model::Config {
+            storage_dir: dir.to_string_lossy().into_owned(),
+            ..tuliprox_core::model::Config::default()
+        };
+        let state = crate::api::model::create_test_app_state(config);
+        let mut stored = (*state.app_config.config.load_full()).clone();
+        stored.library = Some(crate::model::LibraryConfig {
+            enabled: true,
+            scan_directories: vec![crate::model::LibraryScanDirectory {
+                enabled: true,
+                path: lib.to_string_lossy().into_owned(),
+                follow_symlinks,
+                content_type: shared::model::LibraryContentType::Music,
+                ..Default::default()
+            }],
+            supported_vod_extensions: Vec::new(),
+            supported_audio_extensions: Vec::new(),
+            metadata: crate::model::LibraryMetadataConfig {
+                read_existing: crate::model::LibraryMetadataReadConfig { kodi: false, jellyfin: false, plex: false },
+                fallback_to_filename: false,
+                formats: Vec::new(),
+            },
+            playlist: crate::model::LibraryPlaylistConfig {
+                movie_category: Arc::from(""),
+                series_category: Arc::from(""),
+                music_category: Arc::from(""),
+            },
+            thumbnails: crate::model::ThumbnailConfig { enabled: false, width: 320, height: 180 },
+        });
+        state.app_config.config.store(Arc::new(stored));
+        state
+    }
+
+    async fn read_handle(file: &tokio::fs::File) -> Vec<u8> {
+        use tokio::io::AsyncReadExt as _;
+        let mut cloned = file.try_clone().await.expect("handle clones");
+        let mut bytes = Vec::new();
+        cloned.read_to_end(&mut bytes).await.expect("handle reads");
+        bytes
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn checked_file_open_refuses_a_symlink_swapped_in_after_the_check() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let lib = dir.path().join("lib");
+        std::fs::create_dir_all(&lib).expect("lib dir");
+        let real = lib.join("song.mp3");
+        std::fs::write(&real, b"audio").expect("song writes");
+        let foreign = dir.path().join("foreign.mp3");
+        std::fs::write(&foreign, b"secret").expect("foreign writes");
+        let state = state_with_library_root(dir.path(), &lib, false);
+        let canonical = tokio::fs::canonicalize(&real).await.expect("canonical real");
+
+        let checked = checked_track_file(&state, &real.to_string_lossy()).await.expect("regular file opens");
+        assert!(checked.metadata.is_file());
+        assert_eq!(checked.metadata.len(), 5);
+        assert_eq!(read_handle(&checked.file).await, b"audio");
+
+        // Replace the canonical file with a symlink to outside the
+        // root: the no-follow open fails where a plain open reads
+        // the foreign file.
+        std::fs::remove_file(&real).expect("remove real song");
+        std::os::unix::fs::symlink(&foreign, &real).expect("swap in a symlink");
+        assert!(open_checked_canonical(&canonical, true).await.is_none(), "O_NOFOLLOW refuses the swapped link");
+        let (plain, _meta) = open_checked_canonical(&canonical, false).await.expect("plain open follows the link");
+        assert_eq!(read_handle(&plain).await, b"secret", "the unfollowed mode shows what the flag prevents");
+        assert!(
+            checked_track_file(&state, &real.to_string_lossy()).await.is_none(),
+            "the swapped canonical path now escapes the root check"
+        );
+        assert!(checked_track_file(&state, &lib.to_string_lossy()).await.is_none(), "a directory is not a track file");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn checked_file_follows_symlinks_under_a_follow_root() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let lib = dir.path().join("lib");
+        std::fs::create_dir_all(&lib).expect("lib dir");
+        let real = lib.join("song.mp3");
+        std::fs::write(&real, b"audio").expect("song writes");
+        let link = lib.join("link.mp3");
+        std::os::unix::fs::symlink(&real, &link).expect("symlink writes");
+        let state = state_with_library_root(dir.path(), &lib, true);
+        let checked = checked_track_file(&state, &link.to_string_lossy()).await.expect("follow root opens the link");
+        assert!(checked.metadata.is_file());
+        assert_eq!(read_handle(&checked.file).await, b"audio");
     }
 
     #[test]
@@ -1693,7 +1855,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn head_raw_response_missing_file_is_not_found() {
+    async fn head_raw_response_answers_with_the_handle_size() {
         let dir = tempfile::TempDir::new().expect("temp dir");
         let config = tuliprox_core::model::Config {
             storage_dir: dir.path().to_string_lossy().into_owned(),
@@ -1718,9 +1880,13 @@ mod tests {
             method: axum::http::Method::HEAD,
         };
         let track = plan_track("mp3", Some(128));
-        let missing = dir.path().join("gone.mp3");
-        let response = super::head_raw_response(&req, &track, &missing, false).await;
-        assert_eq!(response.status(), axum::http::StatusCode::NOT_FOUND);
+        let present = dir.path().join("song.mp3");
+        std::fs::write(&present, b"12345").expect("song writes");
+        let file = tokio::fs::File::open(&present).await.expect("song opens");
+        let size = file.metadata().await.expect("handle metadata").len();
+        let response = super::head_raw_response(&req, &track, size, false);
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        assert_eq!(response.headers().get(header::CONTENT_LENGTH).expect("length header"), "5");
     }
 
     #[test]

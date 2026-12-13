@@ -612,12 +612,37 @@ impl AppConfig {
         self.validate_sources(&sources)
     }
 
+    /// Two distinct target names must not normalize to the same
+    /// storage directory: they would share every stored file.
+    fn check_target_storage_collisions(sources: &SourcesConfig) -> Result<(), TuliproxError> {
+        let mut seen: HashMap<String, &str> = HashMap::new();
+        for source in &sources.sources {
+            for target in &source.targets {
+                let normalized = crate::utils::normalize_target_storage_name(&target.name);
+                match seen.get(&normalized) {
+                    Some(existing) if *existing != target.name.as_str() => {
+                        return Err(TuliproxError::Config(format!(
+                            "Target names '{existing}' and '{}' map to the same storage directory '{normalized}'",
+                            target.name
+                        )));
+                    }
+                    Some(_) => {}
+                    None => {
+                        seen.insert(normalized, target.name.as_str());
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Checks one candidate against the live config (schedules and library
     /// scan directories) without publishing it.
     fn validate_sources(&self, sources: &SourcesConfig) -> Result<(), TuliproxError> {
         let target_names = sources.get_unique_target_names();
         self.check_scheduled_targets(&target_names)?;
         Self::check_unique_input_names(&sources.inputs)?;
+        Self::check_target_storage_collisions(sources)?;
         let config = self.config.load();
         let scan_directories: &[crate::model::LibraryScanDirectory] =
             config.library.as_ref().map_or(&[], |library| library.scan_directories.as_slice());
@@ -927,6 +952,32 @@ mod tests {
         app_config.set_sources(valid).expect("known directory passes");
         assert!(!Arc::ptr_eq(&app_config.sources.load_full(), &previous));
         assert_eq!(app_config.sources.load().inputs[0].name.as_ref(), "music");
+    }
+
+    #[test]
+    fn set_sources_rejects_target_names_that_collide_in_storage() {
+        let named = |name: &str, id: u16| {
+            let mut target = (*target_with_mapping_id("map1")).clone();
+            target.name = name.to_string();
+            target.id = id;
+            Arc::new(target)
+        };
+        let app_config = test_app_config_with_target(named("first target", 1));
+        let previous = app_config.sources.load_full();
+        let candidate = SourcesConfig {
+            sources: vec![ConfigSource { inputs: Vec::new(), targets: vec![named("a b", 1), named("a_b", 2)] }],
+            ..SourcesConfig::default()
+        };
+        let err = app_config.set_sources(candidate).expect_err("colliding storage names must fail");
+        assert!(err.to_string().contains("'a b'"), "{err}");
+        assert!(err.to_string().contains("'a_b'"), "{err}");
+        assert!(Arc::ptr_eq(&app_config.sources.load_full(), &previous), "rejected candidate stays unpublished");
+
+        let distinct = SourcesConfig {
+            sources: vec![ConfigSource { inputs: Vec::new(), targets: vec![named("a b", 1), named("a c", 2)] }],
+            ..SourcesConfig::default()
+        };
+        app_config.set_sources(distinct).expect("distinct storage names pass");
     }
 
     fn target_with_mapping_id(mapping_id: &str) -> Arc<ConfigTarget> {

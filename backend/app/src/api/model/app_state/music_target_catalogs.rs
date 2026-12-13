@@ -180,8 +180,11 @@ impl MusicTargetCatalogs {
             Ok(Some(track_ids)) => Arc::new(TargetMusicSet::new_stamped(track_ids, self.next_stamp())),
             Ok(None) => Arc::new(TargetMusicSet::empty_stamped(self.next_stamp())),
             Err(err) => {
+                // A failed read serves empty for this request only.
+                // Caching it under the file stamp would hide a later
+                // successful read of the same file version.
                 warn!("Music catalog for target '{target_name}' is unreadable, serving an empty set: {err}");
-                Arc::new(TargetMusicSet::empty_stamped(self.next_stamp()))
+                return Arc::new(TargetMusicSet::empty_stamped(self.next_stamp()));
             }
         };
         self.store_if_current(target_name, generation, key, Arc::clone(&set));
@@ -259,6 +262,26 @@ mod tests {
             .expect("save music tracks");
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_read_is_not_cached_under_the_file_stamp() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let config = test_config(dir.path());
+        let catalogs = MusicTargetCatalogs::new();
+        save_ids(dir.path(), &["tr-a"]).await;
+        let file_path = tuliprox_repository::get_target_music_tracks_file_path(&target_dir(dir.path()));
+        std::fs::set_permissions(&file_path, std::fs::Permissions::from_mode(0o000)).expect("block the read");
+
+        let blocked = catalogs.get(&config, "music-target").await;
+        assert_eq!(blocked.len(), 0, "an unreadable catalog serves empty for that request");
+
+        std::fs::set_permissions(&file_path, std::fs::Permissions::from_mode(0o644)).expect("restore the read");
+        let set = catalogs.get(&config, "music-target").await;
+        assert!(set.contains("tr-a"), "the next read retries instead of serving the cached failure");
+        assert_eq!(catalogs.cached_targets(), 1);
+    }
+
     #[tokio::test]
     async fn missing_file_reads_as_empty_set() {
         let dir = tempfile::TempDir::new().expect("temp dir");
@@ -267,6 +290,23 @@ mod tests {
         let set = catalogs.get(&config, "music-target").await;
         assert_eq!(set.len(), 0);
         assert!(set.is_empty());
+        assert!(!set.contains("tr-a"));
+    }
+
+    #[tokio::test]
+    async fn removed_file_reloads_as_empty_set_without_invalidation() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let config = test_config(dir.path());
+        let catalogs = MusicTargetCatalogs::new();
+        save_ids(dir.path(), &["tr-a"]).await;
+        assert!(catalogs.get(&config, "music-target").await.contains("tr-a"));
+
+        // Fail-closed removal after a failed catalog write: the file
+        // stamp changes to missing, so the next read serves empty.
+        let file_path = tuliprox_repository::get_target_music_tracks_file_path(&target_dir(dir.path()));
+        std::fs::remove_file(&file_path).expect("remove catalog file");
+        let set = catalogs.get(&config, "music-target").await;
+        assert_eq!(set.len(), 0);
         assert!(!set.contains("tr-a"));
     }
 
