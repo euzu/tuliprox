@@ -25,7 +25,7 @@ fn scrobbling_action_visible_from_masked_config_flag() {
     assert!(scrobbling_action_visible(masked.is_subsonic_enabled(), true, true, false));
     assert!(!scrobbling_action_visible(masked.is_subsonic_enabled(), true, true, true));
 
-    let mut unmasked = shared::model::AppConfigDto::default();
-    unmasked.config.subsonic = Some(shared::model::SubsonicConfigDto { enabled: true, ..Default::default() });
-    assert!(scrobbling_action_visible(unmasked.is_subsonic_enabled(), true, true, false));
+    let mut saved_only = shared::model::AppConfigDto::default();
+    saved_only.config.subsonic = Some(shared::model::SubsonicConfigDto { enabled: true, ..Default::default() });
+    assert!(!scrobbling_action_visible(saved_only.is_subsonic_enabled(), true, true, false));
 }

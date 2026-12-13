@@ -39,6 +39,10 @@ pub struct SubsonicUser {
     pub username: String,
     pub credentials: Arc<ProxyUserCredentials>,
     pub target: Arc<ConfigTarget>,
+    /// Incarnation epoch sampled when the credentials validated.
+    /// Handlers commit against this epoch, so work authenticated
+    /// before a delete cannot land on a recreated user.
+    pub epoch: u64,
 }
 
 /// Authenticates one request. `client_ip` comes from the same fingerprint
@@ -196,7 +200,8 @@ fn authorize(
         warn!("Subsonic access denied, no target for '{}'", sanitize_sensitive_info(&user.username));
         return Err(SubsonicError::not_authorized());
     };
-    Ok(SubsonicUser { username: user.username.clone(), credentials: user, target })
+    let epoch = state.subsonic_users.epoch(&user.username);
+    Ok(SubsonicUser { username: user.username.clone(), credentials: user, target, epoch })
 }
 
 /// The hex token for one secret and salt: md5 of secret followed by salt.

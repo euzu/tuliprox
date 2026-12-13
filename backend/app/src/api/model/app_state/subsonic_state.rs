@@ -306,9 +306,6 @@ struct UserEntry {
     /// Set when the user was deleted. A delayed flush of a retired
     /// entry must never recreate its file.
     retired: AtomicBool,
-    /// File name suffix of the renamed-aside state files while a
-    /// retirement is pending, for example `.retired-3`.
-    retired_suffix: Mutex<Option<String>>,
     write_lock: tokio::sync::Mutex<()>,
 }
 
@@ -321,7 +318,6 @@ impl UserEntry {
             rollover_generation: AtomicU64::new(0),
             flush_generation: AtomicU64::new(0),
             retired: AtomicBool::new(false),
-            retired_suffix: Mutex::new(None),
             write_lock: tokio::sync::Mutex::new(()),
         }
     }
@@ -359,6 +355,13 @@ struct CachedDiskSnapshot {
     data: UserStateData,
 }
 
+/// One scheduled music state deletion. A deletion for a newly
+/// added user lifts the tombstone again once it succeeds; a
+/// deletion for a removed account keeps the tombstone.
+struct PendingDelete {
+    lift_tombstone: bool,
+}
+
 /// The per-user state store behind `AppState`. The store is bound to
 /// the storage directory it was created with: every load and write
 /// stays in that directory, even when a reload points the config at a
@@ -375,6 +378,7 @@ pub struct SubsonicUserState {
     disk_reads: AtomicU64,
     epochs: Mutex<HashMap<String, u64>>,
     tombstones: Mutex<HashSet<String>>,
+    pending_deletes: Mutex<HashMap<String, PendingDelete>>,
     lastfm_attempts: AtomicU64,
 }
 
@@ -394,6 +398,7 @@ impl SubsonicUserState {
             disk_reads: AtomicU64::new(0),
             epochs: Mutex::new(HashMap::new()),
             tombstones: Mutex::new(HashSet::new()),
+            pending_deletes: Mutex::new(HashMap::new()),
             lastfm_attempts: AtomicU64::new(u64::try_from(now_ms()).unwrap_or(0)),
         }
     }
@@ -413,6 +418,7 @@ impl SubsonicUserState {
             disk_reads: AtomicU64::new(0),
             epochs: Mutex::new(HashMap::new()),
             tombstones: Mutex::new(HashSet::new()),
+            pending_deletes: Mutex::new(HashMap::new()),
             lastfm_attempts: AtomicU64::new(u64::try_from(now_ms()).unwrap_or(0)),
         };
         Arc::new(store)
@@ -441,20 +447,97 @@ impl SubsonicUserState {
 
     fn is_tombstoned(&self, username: &str) -> bool { lock(&self.tombstones).contains(username) }
 
-    /// Clears the tombstone of one user. Only user creation calls
-    /// this; a retired entry kept after a failed delete is dropped.
-    pub fn clear_tombstone(&self, username: &str) {
-        lock(&self.tombstones).remove(username);
-        let retired_entry = {
-            let mut users = lock(&self.users);
-            match users.get(username) {
-                Some(entry) if entry.retired.load(Ordering::SeqCst) => users.remove(username),
-                _ => None,
-            }
+    fn is_pending_delete(&self, username: &str) -> bool { lock(&self.pending_deletes).contains_key(username) }
+
+    /// Whether the user is tombstoned or has a delete pending. Disk
+    /// listings check this at use time, because a listing can land in
+    /// the cache after the owner retired.
+    pub fn is_tombstoned_or_pending(&self, username: &str) -> bool {
+        self.is_tombstoned(username) || self.is_pending_delete(username)
+    }
+
+    /// Drops the mapped entry when it is still the entry a delete
+    /// ran on. A successor entry stays untouched.
+    fn drop_deleted_entry(&self, username: &str, entry: Option<&Arc<UserEntry>>) {
+        let Some(entry) = entry else { return };
+        let mut users = lock(&self.users);
+        if users.get(username).is_some_and(|current| Arc::ptr_eq(current, entry)) {
+            users.remove(username);
+        }
+    }
+
+    /// Finishes one successful delete: the entry and the pending
+    /// marker go, the caches clear, and a new user's tombstone
+    /// lifts. A removed account keeps its tombstone.
+    fn finish_pending_delete(&self, username: &str, lift_tombstone: bool, entry: Option<&Arc<UserEntry>>) {
+        self.drop_deleted_entry(username, entry);
+        lock(&self.pending_deletes).remove(username);
+        if lift_tombstone {
+            lock(&self.tombstones).remove(username);
+        }
+        lock(&self.disk_cache).remove(&self.user_path(username));
+        *lock(&self.disk_listing_cache) = None;
+    }
+
+    /// Deletes the state files of one user. No std lock is held
+    /// across the await; an existing entry serializes the delete
+    /// against its writes through the write lock.
+    async fn delete_state_files(&self, username: &str, entry: Option<&Arc<UserEntry>>) -> Result<(), UserStateError> {
+        let path = self.user_path(username);
+        let _guard = match entry {
+            Some(entry) => Some(entry.write_lock.lock().await),
+            None => None,
         };
-        if let Some(entry) = retired_entry {
+        delete_user_state_files(&path).await
+    }
+
+    /// Retries every pending delete once, in name order. A failure
+    /// logs a warning and keeps the pending marker for the next scan.
+    async fn retry_pending_deletes(&self) {
+        let pending: Vec<(String, bool)> = {
+            let pending = lock(&self.pending_deletes);
+            let mut pending: Vec<(String, bool)> =
+                pending.iter().map(|(name, delete)| (name.clone(), delete.lift_tombstone)).collect();
+            pending.sort();
+            pending
+        };
+        for (username, lift_tombstone) in pending {
+            let entry = lock(&self.users).get(&username).cloned();
+            match self.delete_state_files(&username, entry.as_ref()).await {
+                Ok(()) => {
+                    // A later prepare or retire owns the marker when
+                    // its intent differs; leave that delete to run.
+                    let still_pending = lock(&self.pending_deletes)
+                        .get(&username)
+                        .is_some_and(|delete| delete.lift_tombstone == lift_tombstone);
+                    if still_pending {
+                        self.finish_pending_delete(&username, lift_tombstone, entry.as_ref());
+                    }
+                }
+                Err(err) => log::warn!("could not delete music state of user {username}: {err}"),
+            }
+        }
+    }
+
+    /// Starts one user with empty music state. Any state files of an
+    /// earlier account with the same name go first; only then do the
+    /// pending delete and the tombstone clear. A failure keeps both
+    /// and records the delete for the next disk scan, which lifts
+    /// the tombstone once the files are gone.
+    pub async fn prepare_new_user(&self, username: &str) -> Result<(), UserStateError> {
+        lock(&self.tombstones).insert(username.to_string());
+        lock(&self.pending_deletes).insert(username.to_string(), PendingDelete { lift_tombstone: true });
+        let entry = lock(&self.users).get(username).cloned();
+        if let Some(entry) = &entry {
+            entry.retired.store(true, Ordering::SeqCst);
             entry.flush_generation.fetch_add(1, Ordering::SeqCst);
         }
+        let path = self.user_path(username);
+        lock(&self.disk_cache).remove(&path);
+        *lock(&self.disk_listing_cache) = None;
+        self.delete_state_files(username, entry.as_ref()).await?;
+        self.finish_pending_delete(username, true, entry.as_ref());
+        Ok(())
     }
 
     /// The next `Last.fm` authorization attempt number. One store-wide
@@ -518,108 +601,35 @@ impl SubsonicUserState {
         self.storage_dir.join("subsonic").join("users").join(format!("{stem}.json"))
     }
 
-    /// Retires one user without deleting anything. The tombstone and
-    /// the epoch increment land first, so late work fails closed from
-    /// here on and no pending write recreates the state file. Then
-    /// the state file and its corrupt sidecars move to
-    /// `.retired-<epoch>` names under the write lock, which waits for
-    /// in-flight writes. When the rename fails, everything already
-    /// moved goes back and the user is live again, so the caller can
-    /// retry the whole delete. The renamed files stay until
-    /// `permanent_delete_retired_user` or `rollback_retire_user`.
+    /// Deletes the music state of one removed user. The epoch
+    /// increment, the tombstone, the dropped pending authorizations
+    /// and now-playing entries, and the pending delete land before
+    /// the first await, so late work fails closed from here on and
+    /// no pending write recreates the state file. Then the state
+    /// file and its sidecars go away under the write lock, which
+    /// waits for in-flight writes. A failure keeps the tombstone,
+    /// the entry and the pending delete for the next disk scan.
     pub async fn retire_user(&self, username: &str) -> Result<(), UserStateError> {
-        let epoch = {
+        {
             let mut epochs = lock(&self.epochs);
             let epoch = epochs.entry(username.to_string()).or_insert(0);
             *epoch = epoch.checked_add(1).unwrap_or(1);
-            *epoch
-        };
+        }
         lock(&self.tombstones).insert(username.to_string());
         lock(&self.lastfm_pending).retain(|_, pending| pending.username != username);
         lock(&self.now_playing).retain(|entry| entry.username != username);
         let path = self.user_path(username);
         lock(&self.disk_cache).remove(&path);
         *lock(&self.disk_listing_cache) = None;
+        lock(&self.pending_deletes).insert(username.to_string(), PendingDelete { lift_tombstone: false });
         let entry = lock(&self.users).get(username).cloned();
-        let suffix = match &entry {
-            Some(entry) => {
-                entry.retired.store(true, Ordering::SeqCst);
-                entry.flush_generation.fetch_add(1, Ordering::SeqCst);
-                let mut recorded = lock(&entry.retired_suffix);
-                recorded.get_or_insert_with(|| format!(".retired-{epoch}")).clone()
-            }
-            None => format!(".retired-{epoch}"),
-        };
-        let result = async {
-            let _guard = match &entry {
-                Some(entry) => Some(entry.write_lock.lock().await),
-                None => None,
-            };
-            rename_user_state_files(&path, &suffix).await
-        }
-        .await;
-        match result {
-            Ok(()) => Ok(()),
-            Err(err) => {
-                // Nothing went live yet: put back what moved and lift
-                // the retirement, so the account is fully intact.
-                if let Err(rollback_err) = self.rollback_retire_user(username).await {
-                    log::warn!("rollback of failed retire for {username} failed: {rollback_err}");
-                }
-                Err(err)
-            }
-        }
-    }
-
-    /// Undoes a pending retirement: the renamed files move back to
-    /// their names, the retired flag and the tombstone clear. The
-    /// epoch stays incremented, so work captured before the retire
-    /// still cannot commit afterwards.
-    pub async fn rollback_retire_user(&self, username: &str) -> Result<(), UserStateError> {
-        let entry = lock(&self.users).get(username).cloned();
-        let suffix = entry.as_ref().and_then(|entry| lock(&entry.retired_suffix).clone());
-        let path = self.user_path(username);
-        async {
-            let _guard = match &entry {
-                Some(entry) => Some(entry.write_lock.lock().await),
-                None => None,
-            };
-            rename_retired_state_files_back(&path, suffix.as_deref()).await
-        }
-        .await?;
         if let Some(entry) = &entry {
-            entry.retired.store(false, Ordering::SeqCst);
-            *lock(&entry.retired_suffix) = None;
+            entry.retired.store(true, Ordering::SeqCst);
             entry.flush_generation.fetch_add(1, Ordering::SeqCst);
         }
-        lock(&self.tombstones).remove(username);
-        lock(&self.disk_cache).remove(&path);
-        *lock(&self.disk_listing_cache) = None;
+        self.delete_state_files(username, entry.as_ref()).await?;
+        self.finish_pending_delete(username, false, entry.as_ref());
         Ok(())
-    }
-
-    /// Deletes the renamed-aside files of a retired user and drops
-    /// the entry. Retryable: a failure keeps the entry and the
-    /// tombstone, and a later directory scan removes stale
-    /// `.retired-*` files that no entry protects any more.
-    pub async fn permanent_delete_retired_user(&self, username: &str) -> Result<(), UserStateError> {
-        let entry = lock(&self.users).get(username).cloned();
-        let path = self.user_path(username);
-        let result = async {
-            let _guard = match &entry {
-                Some(entry) => Some(entry.write_lock.lock().await),
-                None => None,
-            };
-            delete_retired_state_files(&path).await
-        }
-        .await;
-        match result {
-            Ok(()) => {
-                lock(&self.users).remove(username);
-                Ok(())
-            }
-            Err(err) => Err(err),
-        }
     }
 
     /// Loads the state file of one user once. A missing file loads as
@@ -798,18 +808,33 @@ impl SubsonicUserState {
 
     /// Writes the current state of one user to its file at once,
     /// skipping the write when the persisted version is not older.
+    /// A snapshot that goes stale from a rollover while waiting for
+    /// the write lock is recaptured and retried, up to three
+    /// attempts, unless a newer snapshot is already persisted.
     pub async fn flush_user(&self, username: &str) -> Result<(), UserStateError> {
         let entry = self.entry_for(username);
-        if self.is_tombstoned(username) {
-            return Err(UserStateError::Retired);
+        for _ in 0..3 {
+            if self.is_tombstoned(username) {
+                return Err(UserStateError::Retired);
+            }
+            self.ensure_loaded(&entry, username).await?;
+            if entry.retired.load(Ordering::SeqCst) {
+                return Err(UserStateError::Retired);
+            }
+            let snapshot = entry.capture();
+            match persist_snapshot(&self.storage_dir, &entry, username, &snapshot).await? {
+                PersistOutcome::Written | PersistOutcome::AlreadyPersisted => return Ok(()),
+                PersistOutcome::Retired => return Err(UserStateError::Retired),
+                PersistOutcome::Stale => {}
+            }
+            // The snapshot went stale. A newer snapshot may already
+            // be persisted; the next attempt then completes at once.
+            let current = entry.capture();
+            if entry.persisted_marker() == (current.generation, current.version) {
+                return Ok(());
+            }
         }
-        self.ensure_loaded(&entry, username).await?;
-        if entry.retired.load(Ordering::SeqCst) {
-            return Err(UserStateError::Retired);
-        }
-        let snapshot = entry.capture();
-        persist_snapshot(&self.storage_dir, &entry, username, &snapshot).await?;
-        Ok(())
+        Err(UserStateError::Io(format!("could not persist user state of {username}: snapshot stayed stale")))
     }
 
     /// Writes every user whose committed version is not persisted yet.
@@ -884,8 +909,12 @@ impl SubsonicUserState {
     /// Users that never touched this process still show up here, so
     /// public playlists survive a restart. Users already loaded in
     /// memory skip the disk pass, and other files reuse their cached
-    /// parse while mtime and length stay unchanged.
+    /// parse while mtime and length stay unchanged. The scan first
+    /// retries every pending delete, drops renamed-aside leftovers
+    /// of older builds, and never returns state of a tombstoned or
+    /// pending-delete user.
     pub async fn disk_snapshots(&self) -> Vec<(String, UserStateData)> {
+        self.retry_pending_deletes().await;
         let loaded_paths: std::collections::HashSet<PathBuf> = {
             let users = lock(&self.users);
             users
@@ -896,19 +925,6 @@ impl SubsonicUserState {
         };
         let dir = self.storage_dir.join("subsonic").join("users");
         let Ok(mut entries) = tokio::fs::read_dir(&dir).await else { return Vec::new() };
-        // Files of a retirement that is still pending belong to a
-        // possible rollback and stay. Every other `.retired-*` file
-        // is stale and goes away with this scan.
-        let protected_prefixes: Vec<String> = {
-            let users = lock(&self.users);
-            users
-                .iter()
-                .filter(|(_, entry)| entry.retired.load(Ordering::SeqCst) && lock(&entry.retired_suffix).is_some())
-                .filter_map(|(name, _)| {
-                    self.user_path(name).file_name().map(|name| name.to_string_lossy().into_owned())
-                })
-                .collect()
-        };
         let mut result = Vec::new();
         let mut seen_paths = std::collections::HashSet::new();
         loop {
@@ -923,11 +939,9 @@ impl SubsonicUserState {
             let path = entry.path();
             let entry_name = entry.file_name().to_string_lossy().into_owned();
             if entry_name.contains(".retired-") {
-                if !protected_prefixes.iter().any(|prefix| entry_name.starts_with(prefix)) {
-                    if let Err(err) = tokio::fs::remove_file(&path).await {
-                        if err.kind() != std::io::ErrorKind::NotFound {
-                            log::warn!("could not delete stale retired user state {}: {err}", path.display());
-                        }
+                if let Err(err) = tokio::fs::remove_file(&path).await {
+                    if err.kind() != std::io::ErrorKind::NotFound {
+                        log::warn!("could not delete stale retired user state {}: {err}", path.display());
                     }
                 }
                 continue;
@@ -938,17 +952,26 @@ impl SubsonicUserState {
             let Ok(metadata) = entry.metadata().await else { continue };
             let modified = metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH);
             let len = metadata.len();
-            if let Some(cached) = lock(&self.disk_cache).get(&path) {
-                if cached.modified == modified && cached.len == len {
+            let cached_hit = {
+                let cache = lock(&self.disk_cache);
+                cache
+                    .get(&path)
+                    .filter(|cached| cached.modified == modified && cached.len == len)
+                    .map(|cached| cached.data.clone())
+            };
+            if let Some(data) = cached_hit {
+                if !self.is_tombstoned(&data.username) && !self.is_pending_delete(&data.username) {
                     seen_paths.insert(path.clone());
-                    result.push((cached.data.username.clone(), cached.data.clone()));
-                    continue;
+                    result.push((data.username.clone(), data));
                 }
+                continue;
             }
             self.disk_reads.fetch_add(1, Ordering::SeqCst);
             let Ok(bytes) = tokio::fs::read(&path).await else { continue };
             match serde_json::from_slice::<UserStateData>(&bytes) {
-                Ok(data) if !data.username.is_empty() && self.is_tombstoned(&data.username) => {}
+                Ok(data)
+                    if !data.username.is_empty()
+                        && (self.is_tombstoned(&data.username) || self.is_pending_delete(&data.username)) => {}
                 Ok(data) if !data.username.is_empty() => {
                     seen_paths.insert(path.clone());
                     lock(&self.disk_cache).insert(path, CachedDiskSnapshot { modified, len, data: data.clone() });
@@ -988,7 +1011,9 @@ impl SubsonicUserState {
             users.iter().map(|(name, entry)| (name.clone(), Arc::clone(entry))).collect()
         };
         for (name, entry) in entries {
-            if !entry.loaded.load(Ordering::SeqCst) || entry.retired.load(Ordering::SeqCst) || self.is_tombstoned(&name)
+            if !entry.loaded.load(Ordering::SeqCst)
+                || entry.retired.load(Ordering::SeqCst)
+                || self.is_tombstoned_or_pending(&name)
             {
                 continue;
             }
@@ -1015,27 +1040,64 @@ fn commit_version(data: &mut UserStateData, entry: &UserEntry) {
     }
 }
 
-/// `path` with a suffix appended to the full file name.
-fn with_name_suffix(path: &std::path::Path, suffix: &str) -> PathBuf {
-    let mut name = path.to_path_buf().into_os_string();
-    name.push(suffix);
-    PathBuf::from(name)
-}
-
-async fn rename_file(from: &std::path::Path, to: &std::path::Path) -> Result<(), UserStateError> {
-    match tokio::fs::rename(from, to).await {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(err) => {
-            Err(UserStateError::Io(format!("could not move user state {} to {}: {err}", from.display(), to.display())))
+/// Deletes the state file of one user and every sidecar entry in
+/// the same directory: corrupt sidecars and renamed-aside leftovers
+/// of older builds. A missing file counts as deleted. A
+/// non-regular file at a matching name fails, so a blocked path
+/// stays pending instead of looking deleted. Every match is
+/// attempted; the first failure comes back as the error.
+async fn delete_user_state_files(path: &std::path::Path) -> Result<(), UserStateError> {
+    let mut first_error: Option<UserStateError> = None;
+    match tokio::fs::metadata(path).await {
+        Ok(metadata) if metadata.is_file() => {
+            if let Err(err) = tokio::fs::remove_file(path).await {
+                if err.kind() != std::io::ErrorKind::NotFound {
+                    first_error =
+                        Some(UserStateError::Io(format!("could not delete user state {}: {err}", path.display())));
+                }
+            }
         }
+        Ok(_) => {
+            first_error = Some(UserStateError::Io(format!("user state {} is not a file", path.display())));
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            first_error = Some(UserStateError::Io(format!("could not stat user state {}: {err}", path.display())));
+        }
+    }
+    match list_state_sidecars(path).await {
+        Ok(sidecars) => {
+            for sidecar in sidecars {
+                if let Err(err) = tokio::fs::remove_file(&sidecar).await {
+                    if err.kind() != std::io::ErrorKind::NotFound && first_error.is_none() {
+                        first_error = Some(UserStateError::Io(format!(
+                            "could not delete user state {}: {err}",
+                            sidecar.display()
+                        )));
+                    }
+                }
+            }
+        }
+        Err(err) => {
+            if first_error.is_none() {
+                first_error = Some(err);
+            }
+        }
+    }
+    match first_error {
+        Some(err) => Err(err),
+        None => Ok(()),
     }
 }
 
-/// Regular files in the user state dir whose name starts with `prefix`.
-/// A missing dir lists as empty.
-async fn list_user_state_files(path: &std::path::Path, prefix: &str) -> Result<Vec<PathBuf>, UserStateError> {
+/// Entries in the user state dir whose name starts with the state
+/// file name and carries a corrupt or retired marker. Regular and
+/// non-regular entries list alike, so a blocking directory counts
+/// as a sidecar. A missing dir lists as empty.
+async fn list_state_sidecars(path: &std::path::Path) -> Result<Vec<PathBuf>, UserStateError> {
     let Some(parent) = path.parent() else { return Ok(Vec::new()) };
+    let Some(file_name) = path.file_name() else { return Ok(Vec::new()) };
+    let prefix = file_name.to_string_lossy().into_owned();
     let mut entries = match tokio::fs::read_dir(parent).await {
         Ok(entries) => entries,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -1052,91 +1114,23 @@ async fn list_user_state_files(path: &std::path::Path, prefix: &str) -> Result<V
                 return Err(UserStateError::Io(format!("could not list user state dir {}: {err}", parent.display())));
             }
         };
-        if !entry.file_name().to_string_lossy().starts_with(prefix) {
-            continue;
-        }
-        if entry.file_type().await.is_ok_and(|kind| kind.is_file()) {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with(&prefix) && (name.contains(".corrupt-") || name.contains(".retired-")) {
             targets.push(entry.path());
         }
     }
     Ok(targets)
 }
 
-/// Moves the state file and its corrupt sidecars to `.retired-*`
-/// names. A missing file counts as moved. A non-file at the state
-/// path fails, so a blocked path stays retryable instead of being
-/// renamed like a file.
-async fn rename_user_state_files(path: &std::path::Path, suffix: &str) -> Result<(), UserStateError> {
-    match tokio::fs::metadata(path).await {
-        Ok(metadata) if metadata.is_file() => {
-            rename_file(path, &with_name_suffix(path, suffix)).await?;
-        }
-        Ok(_) => {
-            return Err(UserStateError::Io(format!("user state {} is not a file", path.display())));
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => {
-            return Err(UserStateError::Io(format!("could not stat user state {}: {err}", path.display())));
-        }
-    }
-    let Some(file_name) = path.file_name() else { return Ok(()) };
-    let prefix = format!("{}.corrupt-", file_name.to_string_lossy());
-    for sidecar in list_user_state_files(path, &prefix).await? {
-        rename_file(&sidecar, &with_name_suffix(&sidecar, suffix)).await?;
-    }
-    Ok(())
-}
-
-/// Moves renamed-aside files back to their names. With a recorded
-/// suffix only that suffix is stripped; without one, everything from
-/// the first `.retired-` marker on is stripped.
-async fn rename_retired_state_files_back(path: &std::path::Path, suffix: Option<&str>) -> Result<(), UserStateError> {
-    let Some(file_name) = path.file_name() else { return Ok(()) };
-    let prefix = file_name.to_string_lossy();
-    for retired in list_user_state_files(path, &prefix).await? {
-        let Some(name) = retired.file_name().map(|name| name.to_string_lossy().into_owned()) else { continue };
-        let Some(rest) = name.strip_prefix(prefix.as_ref()) else { continue };
-        let original_suffix = match suffix {
-            Some(recorded) if rest.ends_with(recorded) => &rest[..rest.len() - recorded.len()],
-            Some(_) => continue,
-            None => match rest.find(".retired-") {
-                Some(index) => &rest[..index],
-                None => continue,
-            },
-        };
-        if original_suffix.is_empty() && !rest.starts_with(".retired-") {
-            continue;
-        }
-        let original = retired.parent().map(|parent| parent.join(format!("{prefix}{original_suffix}")));
-        if let Some(original) = original {
-            rename_file(&retired, &original).await?;
-        }
-    }
-    Ok(())
-}
-
-/// Deletes every renamed-aside file of one user. A missing file
-/// counts as deleted.
-async fn delete_retired_state_files(path: &std::path::Path) -> Result<(), UserStateError> {
-    let Some(file_name) = path.file_name() else { return Ok(()) };
-    let prefix = file_name.to_string_lossy();
-    for retired in list_user_state_files(path, &prefix).await? {
-        let name = retired.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
-        if !name.contains(".retired-") {
-            continue;
-        }
-        match tokio::fs::remove_file(&retired).await {
-            Ok(()) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => {
-                return Err(UserStateError::Io(format!(
-                    "could not delete retired user state {}: {err}",
-                    retired.display()
-                )));
-            }
-        }
-    }
-    Ok(())
+/// The outcome of one snapshot write attempt. Only `Written` and
+/// `AlreadyPersisted` tell an explicit flush that its version is
+/// on disk; `Stale` asks it to recapture, and the debounced flush
+/// discards the snapshot instead.
+enum PersistOutcome {
+    Written,
+    AlreadyPersisted,
+    Stale,
+    Retired,
 }
 
 /// Writes one snapshot unless a newer or equal version is already on
@@ -1151,17 +1145,17 @@ async fn persist_snapshot(
     entry: &Arc<UserEntry>,
     username: &str,
     snapshot: &FlushSnapshot,
-) -> Result<(), UserStateError> {
+) -> Result<PersistOutcome, UserStateError> {
     let _guard = entry.write_lock.lock().await;
     if entry.retired.load(Ordering::SeqCst) {
-        return Ok(());
+        return Ok(PersistOutcome::Retired);
     }
     if snapshot.generation != entry.rollover_generation.load(Ordering::SeqCst) {
-        return Ok(());
+        return Ok(PersistOutcome::Stale);
     }
     let (persisted_generation, persisted_version) = entry.persisted_marker();
     if snapshot.generation == persisted_generation && snapshot.version <= persisted_version {
-        return Ok(());
+        return Ok(PersistOutcome::AlreadyPersisted);
     }
     let version = snapshot.version;
     let mut encoded = serde_json::to_value(&snapshot.data)
@@ -1183,7 +1177,7 @@ async fn persist_snapshot(
         .await
         .map_err(|err| UserStateError::Io(format!("could not write user state {}: {err}", path.display())))?;
     entry.mark_persisted(snapshot.generation, version);
-    Ok(())
+    Ok(PersistOutcome::Written)
 }
 
 #[cfg(test)]
@@ -1557,7 +1551,7 @@ mod tests {
         }
         assert!(!user_file(dir.path(), "alice").exists(), "delayed flush did not recreate the file");
         assert!(store.snapshot("alice").await.is_err(), "tombstoned user loads nothing");
-        store.clear_tombstone("alice");
+        store.prepare_new_user("alice").await.expect("prepare recreated user");
         let fresh = store.snapshot("alice").await.expect("recreated user loads");
         assert!(fresh.starred.is_empty(), "recreated user inherits no stars");
         assert_eq!(fresh.listenbrainz_token, None);
@@ -1863,7 +1857,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn failed_retire_keeps_entry_and_retries() {
+    async fn failed_retire_keeps_the_tombstone_and_retries() {
         let dir = TempDir::new().expect("temp dir");
         let store = test_store(dir.path());
         store
@@ -1879,18 +1873,18 @@ mod tests {
         std::fs::create_dir(&path).expect("blocking directory");
         let failed = store.retire_user("alice").await;
         assert!(matches!(failed, Err(UserStateError::Io(_))), "blocked retire fails: {failed:?}");
-        assert!(
-            store.usernames().iter().any(|name| name == "alice"),
-            "failed retire rolls back and the user stays live"
-        );
+        assert!(!store.usernames().iter().any(|name| name == "alice"), "failed retire keeps the user tombstoned");
+        assert!(store.snapshot("alice").await.is_err(), "failed retire keeps the user unreadable");
+        assert!(store.is_pending_delete("alice"), "failed retire records the pending delete");
         std::fs::remove_dir(&path).expect("remove blocking directory");
-        assert!(store.snapshot("alice").await.is_ok(), "failed retire keeps the account readable");
+        assert!(store.snapshot("alice").await.is_err(), "unblocking alone does not lift the tombstone");
         store.retire_user("alice").await.expect("retire retry succeeds");
+        assert!(!store.is_pending_delete("alice"), "successful retry clears the pending delete");
         assert!(store.snapshot("alice").await.is_err(), "successful retire tombstones the user");
     }
 
     #[tokio::test]
-    async fn retired_state_file_is_renamed_aside_not_deleted() {
+    async fn blocked_retire_stays_tombstoned_and_a_scan_completes_the_delete() {
         let dir = TempDir::new().expect("temp dir");
         let store = test_store(dir.path());
         store
@@ -1902,39 +1896,143 @@ mod tests {
             .expect("commit");
         store.flush_user("alice").await.expect("flush");
         let path = user_file(dir.path(), "alice");
-        assert!(path.exists(), "state file written");
+        std::fs::remove_file(&path).expect("remove state file");
+        std::fs::create_dir(&path).expect("blocking directory");
+        let failed = store.retire_user("alice").await;
+        assert!(matches!(failed, Err(UserStateError::Io(_))), "blocked retire fails: {failed:?}");
+        assert!(store.snapshot("alice").await.is_err(), "failed retire keeps the tombstone");
+        assert!(!store.usernames().iter().any(|name| name == "alice"), "tombstoned user stays unlisted");
+        assert!(store.is_tombstoned("alice"), "tombstone kept after failed retire");
+        assert!(store.is_pending_delete("alice"), "failed retire records the pending delete");
+        std::fs::remove_dir(&path).expect("remove blocking directory");
+        let snapshots = store.disk_snapshots().await;
+        assert!(
+            snapshots.iter().all(|(name, _)| name != "alice"),
+            "scan completes the pending delete and returns no alice state"
+        );
+        assert!(store.snapshot("alice").await.is_err(), "scan completion keeps the tombstone");
+        assert!(!store.is_pending_delete("alice"), "scan completion clears the pending delete");
+        assert!(!store.usernames().iter().any(|name| name == "alice"), "completed delete drops the entry");
+    }
 
+    #[tokio::test]
+    async fn prepare_new_user_removes_stale_state_of_an_earlier_account() {
+        let dir = TempDir::new().expect("temp dir");
+        let path = user_file(dir.path(), "alice");
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("users dir");
+        let stale = UserStateData {
+            username: "alice".to_string(),
+            version: 9,
+            starred: std::collections::HashMap::from([("song-old".to_string(), 100)]),
+            listenbrainz_token: Some("lb-old".to_string()),
+            lastfm: Some(super::LastFmSessionData {
+                session_key: "lf-old".to_string(),
+                username: "lfalice".to_string(),
+            }),
+            ..UserStateData::default()
+        };
+        std::fs::write(&path, serde_json::to_vec(&stale).expect("stale json")).expect("stale file");
+        let store = test_store(dir.path());
+        store.prepare_new_user("alice").await.expect("prepare new user");
+        assert!(!path.exists(), "stale state file deleted");
+        assert!(!store.is_tombstoned("alice"), "tombstone lifted");
+        assert!(!store.is_pending_delete("alice"), "no pending delete left");
+        let fresh = store.snapshot("alice").await.expect("new user loads");
+        assert!(fresh.starred.is_empty(), "new user inherits no stars");
+        assert_eq!(fresh.listenbrainz_token, None, "new user inherits no ListenBrainz token");
+        assert!(fresh.lastfm.is_none(), "new user inherits no Last.fm session");
+    }
+
+    #[tokio::test]
+    async fn prepare_failure_keeps_the_tombstone_until_a_scan_succeeds() {
+        let dir = TempDir::new().expect("temp dir");
+        let store = test_store(dir.path());
+        store
+            .update("alice", |data| {
+                data.starred.insert("song-1".to_string(), 100);
+                Ok(())
+            })
+            .await
+            .expect("commit");
+        store.flush_user("alice").await.expect("flush");
         store.retire_user("alice").await.expect("retire");
-        assert!(!path.exists(), "state file moved aside");
-        let retired: Vec<PathBuf> = std::fs::read_dir(path.parent().expect("parent"))
-            .expect("users dir")
-            .filter_map(Result::ok)
-            .map(|entry| entry.path())
-            .filter(|candidate| candidate.to_string_lossy().contains(".retired-"))
-            .collect();
-        assert_eq!(retired.len(), 1, "retire keeps exactly one renamed state file: {retired:?}");
-        let kept: UserStateData = serde_json::from_slice(&std::fs::read(&retired[0]).expect("renamed state file"))
-            .expect("renamed state json");
-        assert_eq!(kept.starred.get("song-1"), Some(&100), "renamed file keeps the music state");
+        let path = user_file(dir.path(), "alice");
+        std::fs::create_dir_all(&path).expect("blocking directory");
+        let failed = store.prepare_new_user("alice").await;
+        assert!(matches!(failed, Err(UserStateError::Io(_))), "blocked prepare fails: {failed:?}");
+        assert!(store.is_tombstoned("alice"), "failed prepare keeps the tombstone");
+        assert!(store.is_pending_delete("alice"), "failed prepare records the pending delete");
+        assert!(store.snapshot("alice").await.is_err(), "music API refuses the user while pending");
+        std::fs::remove_dir(&path).expect("remove blocking directory");
+        store.disk_snapshots().await;
+        assert!(!store.is_tombstoned("alice"), "scan success lifts the tombstone");
+        assert!(!store.is_pending_delete("alice"), "scan success clears the pending delete");
+        let fresh = store.snapshot("alice").await.expect("prepared user loads after scan");
+        assert!(fresh.starred.is_empty(), "prepared user starts empty");
+    }
 
-        // A failed delete rolls the retirement back.
-        store.rollback_retire_user("alice").await.expect("rollback");
-        assert!(path.exists(), "rollback restores the state file");
-        let restored = store.snapshot("alice").await.expect("rolled back user loads again");
-        assert_eq!(restored.starred.get("song-1"), Some(&100), "rollback keeps the music state");
+    #[tokio::test]
+    async fn scan_keeps_state_of_a_configured_user_who_is_not_loaded() {
+        let dir = TempDir::new().expect("temp dir");
+        let store = test_store(dir.path());
+        let bob_path = user_file(dir.path(), "bob");
+        std::fs::create_dir_all(bob_path.parent().expect("parent")).expect("users dir");
+        let mut bob = UserStateData { username: "bob".to_string(), version: 3, ..UserStateData::default() };
+        bob.starred.insert("song-b".to_string(), 300);
+        std::fs::write(&bob_path, serde_json::to_vec(&bob).expect("bob json")).expect("bob file");
+        store
+            .update("alice", |data| {
+                data.starred.insert("song-1".to_string(), 100);
+                Ok(())
+            })
+            .await
+            .expect("alice commit");
+        store.flush_user("alice").await.expect("alice flush");
+        let alice_path = user_file(dir.path(), "alice");
+        std::fs::remove_file(&alice_path).expect("remove alice file");
+        std::fs::create_dir(&alice_path).expect("blocking directory");
+        assert!(store.retire_user("alice").await.is_err(), "blocked retire fails");
+        std::fs::remove_dir(&alice_path).expect("remove blocking directory");
 
-        // A successful delete retires again and then deletes for good.
-        store.retire_user("alice").await.expect("retire again");
-        assert!(!path.exists(), "state file moved aside again");
-        store.permanent_delete_retired_user("alice").await.expect("permanent delete");
-        let leftover: Vec<PathBuf> = std::fs::read_dir(path.parent().expect("parent"))
-            .expect("users dir")
-            .filter_map(Result::ok)
-            .map(|entry| entry.path())
-            .filter(|candidate| candidate.to_string_lossy().contains(".retired-"))
-            .collect();
-        assert_eq!(leftover.len(), 0, "permanent delete removes the renamed files: {leftover:?}");
-        assert!(store.snapshot("alice").await.is_err(), "permanently deleted user stays tombstoned");
+        let snapshots = store.disk_snapshots().await;
+        assert!(bob_path.exists(), "configured user file survives the scan");
+        let bob_snapshot = snapshots.iter().find(|(name, _)| name == "bob").expect("bob returned by scan");
+        assert_eq!(bob_snapshot.1.version, 3);
+        assert_eq!(bob_snapshot.1.starred.get("song-b"), Some(&300));
+        assert!(snapshots.iter().all(|(name, _)| name != "alice"), "pending delete returns no alice state");
+        assert!(store.snapshot("alice").await.is_err(), "scan completion keeps alice tombstoned");
+    }
+
+    #[tokio::test]
+    async fn explicit_flush_across_a_rollover_persists_the_latest_version() {
+        let dir = TempDir::new().expect("temp dir");
+        let path = user_file(dir.path(), "alice");
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("users dir");
+        let stored = UserStateData { username: "alice".to_string(), version: u64::MAX, ..UserStateData::default() };
+        std::fs::write(&path, serde_json::to_vec(&stored).expect("stored json")).expect("state file");
+        let store = Arc::new(test_store(dir.path()));
+        assert_eq!(store.snapshot("alice").await.expect("snapshot").version, u64::MAX);
+        let entry = store.entry_for("alice");
+        let guard = entry.write_lock.lock().await;
+        let flush_store = Arc::clone(&store);
+        let flush = tokio::spawn(async move { flush_store.flush_user("alice").await });
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        store
+            .update("alice", |data| {
+                data.starred.insert("song-1".to_string(), 100);
+                Ok(())
+            })
+            .await
+            .expect("rollover commit");
+        drop(guard);
+        flush.await.expect("flush task").expect("explicit flush persists");
+        let memory = store.snapshot("alice").await.expect("snapshot after flush");
+        let on_disk: UserStateData =
+            serde_json::from_slice(&std::fs::read(&path).expect("state file")).expect("state json");
+        assert_eq!(on_disk.version, memory.version, "disk holds the in-memory version");
+        assert_eq!(on_disk.starred.get("song-1"), Some(&100));
     }
 
     #[test]
@@ -1988,6 +2086,7 @@ mod tests {
             disk_reads: std::sync::atomic::AtomicU64::new(0),
             epochs: std::sync::Mutex::new(std::collections::HashMap::new()),
             tombstones: std::sync::Mutex::new(std::collections::HashSet::new()),
+            pending_deletes: std::sync::Mutex::new(std::collections::HashMap::new()),
             lastfm_attempts: std::sync::atomic::AtomicU64::new(0),
         };
         store
@@ -2029,7 +2128,7 @@ mod tests {
             .await
             .expect("commit at current epoch");
         store.retire_user("alice").await.expect("retire");
-        store.clear_tombstone("alice");
+        store.prepare_new_user("alice").await.expect("prepare recreated user");
         let second_epoch = store.epoch("alice");
         assert_eq!(second_epoch, first_epoch + 1, "retire increments the epoch exactly once");
         let stale = store
@@ -2068,7 +2167,7 @@ mod tests {
         store.set_now_playing(entry(store.epoch("alice")));
         assert_eq!(store.now_playing_entries().len(), 1, "entry of the current epoch lands");
         store.retire_user("alice").await.expect("retire");
-        store.clear_tombstone("alice");
+        store.prepare_new_user("alice").await.expect("prepare recreated user");
         assert!(store.now_playing_entries().is_empty(), "retire drops the entries");
         store.set_now_playing(entry(0));
         assert!(store.now_playing_entries().is_empty(), "insert of the old incarnation is dropped");
@@ -2084,7 +2183,7 @@ mod tests {
         let (bob_attempt, _) = store.begin_lastfm_auth("bob").await.expect("bob begin");
         assert_eq!(bob_attempt, first_attempt + 1, "attempts come from one store-wide counter");
         store.retire_user("alice").await.expect("retire");
-        store.clear_tombstone("alice");
+        store.prepare_new_user("alice").await.expect("prepare recreated user");
         let (second_attempt, second_epoch) = store.begin_lastfm_auth("alice").await.expect("second begin");
         assert_eq!(second_attempt, bob_attempt + 1, "recreated user never reuses an attempt number");
         assert_eq!(second_epoch, first_epoch + 1);

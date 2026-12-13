@@ -404,13 +404,17 @@ impl LibraryProcessor {
         let MediaMetadata::Music(stored) = &existing_entry.metadata else {
             return Ok(ProcessAction::Unchanged);
         };
-        // A failed listing reads as unknown, not as empty: the stored
-        // paths stay until a completed lookup replaces them.
+        // A failed listing reads as unknown, not as empty: stored
+        // covers stay until a completed lookup replaces them. With
+        // no cover stored, embedded art still gets its attempt.
         let folder_cover = match find_folder_cover(&file.path, &mut music_state.folder_covers).await {
             Ok(found) => found,
             Err(err) => {
                 error!("Failed to read folder cover for {}: {err}", file.file_path);
-                return Ok(ProcessAction::Unchanged);
+                if stored.cover_path.is_some() || existing_entry.thumbnail_hash.is_some() {
+                    return Ok(ProcessAction::Unchanged);
+                }
+                None
             }
         };
         let lyrics_path = match find_track_lyrics_path(file, music_state).await {
@@ -428,7 +432,8 @@ impl LibraryProcessor {
                 let parent = Path::new(stored_path).parent();
                 parent == file.path.parent() || parent == Some(album_dir.as_path())
             });
-            if folder_stored {
+            let nothing_stored = stored.cover_path.is_none() && existing_entry.thumbnail_hash.is_none();
+            if folder_stored || nothing_stored {
                 self.embedded_cover_fallback(file, music_state).await
             } else {
                 (stored.cover_path.clone(), existing_entry.thumbnail_hash.clone())
@@ -615,8 +620,12 @@ impl LibraryProcessor {
             Ok(None) => {}
             Err(err) => {
                 warn!("Failed to read folder cover for {}: {err}", file.file_path);
+                // A stored cover survives the failed lookup. With none
+                // stored, embedded art still gets its attempt below.
                 if let Some(stored) = stored_cover {
-                    return stored;
+                    if stored.0.is_some() || stored.1.is_some() {
+                        return stored;
+                    }
                 }
             }
         }
@@ -1619,6 +1628,93 @@ mod tests {
             Some(&None),
             "exhausted attempts cache a negative result for the rest of the scan"
         );
+    }
+
+    #[tokio::test]
+    async fn folder_listing_failure_with_no_stored_cover_retries_embedded_art() {
+        let temp = tempfile::tempdir().unwrap();
+        let processor = music_scan_processor(temp.path(), temp.path());
+        let album_dir = temp.path().join("Artist").join("Album");
+        tokio::fs::create_dir_all(&album_dir).await.unwrap();
+        let file = ScannedMediaFile {
+            path: album_dir.join("01 - Song.mp3"),
+            file_path: album_dir.join("01 - Song.mp3").to_string_lossy().into_owned(),
+            file_name: "01 - Song.mp3".to_string(),
+            extension: "mp3".to_string(),
+            size_bytes: 10,
+            modified_timestamp: 1,
+            content_type: shared::model::LibraryContentType::Music,
+            relative_folders: Vec::new(),
+        };
+        let probe = ParsedMusicProbe { has_cover_art: true, ..ParsedMusicProbe::default() };
+        let hash = "coverhash123".to_string();
+        let mut state = MusicScanState {
+            can_probe: false,
+            cover_hashes: HashMap::from([(album_dir.clone(), Some(hash.clone()))]),
+            cover_attempts: HashMap::new(),
+            folder_covers: HashMap::from([(album_dir.clone(), None)]),
+            folder_listings: HashMap::new(),
+            ffmpeg_available: Some(false),
+            cover_extracted: false,
+        };
+
+        let retried = processor.resolve_music_cover(&file, Some(&probe), &mut state, Some((None, None))).await;
+        let expected_path = processor.storage.get_thumbnail_path(&hash).to_string_lossy().into_owned();
+        assert_eq!(retried, (Some(expected_path), Some(hash.clone())));
+
+        let kept = processor
+            .resolve_music_cover(&file, Some(&probe), &mut state, Some((Some("kept.jpg".to_string()), None)))
+            .await;
+        assert_eq!(kept, (Some("kept.jpg".to_string()), None));
+    }
+
+    #[tokio::test]
+    async fn sidecar_refresh_with_no_stored_cover_retries_embedded_art() {
+        let storage = tempfile::tempdir().unwrap();
+        let music_root = tempfile::tempdir().unwrap();
+        let album_dir = music_root.path().join("Artist").join("Album");
+        tokio::fs::create_dir_all(&album_dir).await.unwrap();
+        let processor = music_scan_processor(storage.path(), music_root.path());
+        let file = track_file(album_dir.join("01 - Song.mp3"), 10, 1);
+        let existing = MetadataCacheEntry::new(
+            file.file_path.clone(),
+            file.size_bytes,
+            file.modified_timestamp,
+            MediaMetadata::Music(crate::library::MusicMetadata::default()),
+        );
+        let hash = "coverhash123".to_string();
+
+        // The folder listing fails this scan and no cover is stored.
+        let mut failed_state = MusicScanState {
+            can_probe: false,
+            cover_hashes: HashMap::from([(album_dir.clone(), Some(hash.clone()))]),
+            cover_attempts: HashMap::new(),
+            folder_covers: HashMap::from([(album_dir.clone(), None)]),
+            folder_listings: HashMap::from([(album_dir.clone(), Some(vec!["01 - Song.mp3".to_string()]))]),
+            ffmpeg_available: Some(false),
+            cover_extracted: false,
+        };
+        let action = processor.refresh_track_sidecars(&file, &existing, &mut failed_state).await.expect("refresh");
+        assert_eq!(action, ProcessAction::Updated);
+        let entries = processor.get_all_entries().await;
+        assert_eq!(entries.len(), 1);
+        let MediaMetadata::Music(stored) = &entries[0].metadata else { panic!("music entry") };
+        let expected_path = processor.storage.get_thumbnail_path(&hash).to_string_lossy().into_owned();
+        assert_eq!(stored.cover_path.as_deref(), Some(expected_path.as_str()));
+        assert_eq!(entries[0].thumbnail_hash.as_deref(), Some(hash.as_str()));
+
+        // The folder listing succeeds without a cover and none is stored.
+        let mut empty_state = MusicScanState {
+            can_probe: false,
+            cover_hashes: HashMap::from([(album_dir.clone(), Some(hash.clone()))]),
+            cover_attempts: HashMap::new(),
+            folder_covers: HashMap::new(),
+            folder_listings: HashMap::new(),
+            ffmpeg_available: Some(false),
+            cover_extracted: false,
+        };
+        let action = processor.refresh_track_sidecars(&file, &existing, &mut empty_state).await.expect("refresh");
+        assert_eq!(action, ProcessAction::Updated);
     }
 
     #[tokio::test]

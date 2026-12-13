@@ -342,6 +342,9 @@ A state file with invalid JSON is moved aside to `<file>.corrupt-<unix-seconds>`
 user starts with empty state; the next flush then writes a fresh file instead of overwriting the corrupt one. Other
 read errors fail the request and leave the file untouched.
 
+When an account is deleted, its state file is deleted too, and a later account with the same username starts with
+empty state. A password change or a move to another target keeps the state.
+
 ## Scrobbling
 
 A scrobble submission also records the play count and, when forwarding is enabled, hands the play to a background

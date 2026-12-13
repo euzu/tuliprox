@@ -2163,6 +2163,94 @@ async fn scrobble_now_playing_counts_and_hook() {
 }
 
 #[tokio::test]
+async fn scrobble_keeps_the_epoch_captured_at_authentication() {
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    let (state, fixture) = state_with_fixture_in(Some(dir.path()));
+    let auth = auth_query("alice", "musicpass");
+    let alpha = fixture.track_id("Alpha Song");
+    let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+    state.subsonic_users.set_scrobble_hook(Some(Arc::new(RecordedScrobbles { events: Arc::clone(&events) })));
+    let config = state.app_config.config.load().subsonic.clone().expect("subsonic config");
+    let query = format!("u=alice&t={}&s={SALT}&v=1.16.1&c=tester&id={alpha}", token("musicpass", SALT));
+    let params = super::params::SubsonicParams::from_query_and_body(Some(&query), None);
+    let auth_user =
+        super::auth::authenticate(&state, &params, "127.0.0.1", &config, super::auth::AuthKind::Authenticated)
+            .expect("alice authenticates");
+    let epoch_at_auth = state.subsonic_users.epoch("alice");
+    state.subsonic_users.retire_user("alice").await.expect("retire alice");
+    state.subsonic_users.prepare_new_user("alice").await.expect("recreate alice");
+    let addr: std::net::SocketAddr = "127.0.0.1:12345".parse().expect("socket addr");
+    let make_request = |params: super::params::SubsonicParams| super::SubsonicRequest {
+        index: state.music_index.load(),
+        state: Arc::clone(&state),
+        params,
+        user: Some(auth_user.clone()),
+        headers: HeaderMap::new(),
+        fingerprint: crate::auth::Fingerprint::from_headers_and_addr(&HeaderMap::new(), addr),
+        method: Method::GET,
+    };
+
+    // A submission authenticated before the recreation must not count
+    // a play on the recreated user.
+    let submitted = super::user::scrobble(make_request(params)).await;
+    assert!(submitted.is_err(), "stale submission must fail: {submitted:?}");
+    assert_eq!(events.lock().expect("hook lock").len(), 0, "stale submission must not fire the hook");
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getSong?f=json&id={alpha}&{auth}"), None).await;
+    assert!(payload_of(&body)["song"].get("playCount").is_none(), "recreated user must not gain the play: {body}");
+
+    // A now playing update from before the recreation must not show
+    // for the recreated user, and its event keeps the old epoch.
+    let now_query = format!("{query}&submission=false&c=PhoneApp");
+    let now_params = super::params::SubsonicParams::from_query_and_body(Some(&now_query), None);
+    let now_playing = super::user::scrobble(make_request(now_params)).await;
+    assert!(now_playing.is_ok(), "now playing call answers ok: {now_playing:?}");
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getNowPlaying?f=json&{auth}"), None).await;
+    assert!(payload_of(&body)["nowPlaying"].get("entry").is_none(), "stale entry must not show: {body}");
+    let recorded = events.lock().expect("hook lock").clone();
+    assert_eq!(recorded.len(), 1);
+    assert!(!recorded[0].submission);
+    assert_eq!(recorded[0].epoch, epoch_at_auth);
+}
+
+#[tokio::test]
+async fn now_playing_annotations_stay_with_the_entry_incarnation() {
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    let (state, fixture) = state_with_fixture_in(Some(dir.path()));
+    let auth = auth_query("alice", "musicpass");
+    let bob = auth_query("bob", "bobpass");
+    let alpha = fixture.track_id("Alpha Song");
+    let beta = fixture.track_id("Beta Song");
+
+    let (_, body) =
+        call(&state, Method::GET, &format!("/rest/setRating?f=json&id={alpha}&rating=5&{auth}"), None).await;
+    assert_eq!(status_field(&body), "ok", "{body}");
+    let (_, body) = call(
+        &state,
+        Method::GET,
+        &format!("/rest/scrobble?f=json&id={alpha}&submission=false&c=PhoneApp&{auth}"),
+        None,
+    )
+    .await;
+    assert_eq!(status_field(&body), "ok", "{body}");
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getNowPlaying?f=json&{bob}"), None).await;
+    let entry = payload_of(&body)["nowPlaying"]["entry"][0].clone();
+    assert_eq!(entry["id"], alpha);
+    assert_eq!(entry["userRating"], 5);
+
+    state.subsonic_users.retire_user("alice").await.expect("retire alice");
+    state.subsonic_users.prepare_new_user("alice").await.expect("recreate alice");
+    let (_, body) =
+        call(&state, Method::GET, &format!("/rest/scrobble?f=json&id={beta}&submission=false&c=PhoneApp&{auth}"), None)
+            .await;
+    assert_eq!(status_field(&body), "ok", "{body}");
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getNowPlaying?f=json&{bob}"), None).await;
+    let entries = payload_of(&body)["nowPlaying"]["entry"].clone();
+    assert_eq!(entries.as_array().expect("entries array").len(), 1);
+    assert_eq!(entries[0]["id"], beta);
+    assert!(entries[0].get("userRating").is_none(), "recreated annotations must not leak: {entries}");
+}
+
+#[tokio::test]
 async fn submission_does_not_set_now_playing() {
     let dir = tempfile::TempDir::new().expect("temp dir");
     let (state, fixture) = state_with_fixture_in(Some(dir.path()));
@@ -2469,6 +2557,80 @@ async fn loaded_owner_state_beats_the_stale_disk_cache_for_playlists() {
     assert_eq!(status_field(&body), "ok", "{body}");
     let (_, body) = call(&state, Method::GET, &format!("/rest/getPlaylist?f=json&id={playlist_id}&{bob}"), None).await;
     assert_eq!(error_code(&body), 70, "deleted playlist must not come back from the stale disk cache: {body}");
+}
+
+#[tokio::test]
+async fn deleted_owner_playlist_stays_out_of_the_stale_disk_listing_cache() {
+    use std::future::Future as _;
+
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    let (state, _fixture) = state_with_fixture_in(Some(dir.path()));
+    let bob = auth_query("bob", "bobpass");
+    let users_dir = dir.path().join("subsonic").join("users");
+    std::fs::create_dir_all(&users_dir).expect("users dir");
+    let write_state = |username: &str, data: crate::api::model::UserStateData| {
+        let stem = hex::encode(blake3::hash(username.as_bytes()).as_bytes());
+        std::fs::write(users_dir.join(format!("{stem}.json")), serde_json::to_vec(&data).expect("state json"))
+            .expect("state file");
+    };
+    for index in 0..31 {
+        let name = format!("ghost{index}");
+        write_state(
+            &name,
+            crate::api::model::UserStateData {
+                username: name.clone(),
+                version: 1,
+                playlists: vec![crate::api::model::PlaylistData {
+                    id: format!("pl-{name}"),
+                    name: "Ghost Mix".to_string(),
+                    comment: None,
+                    public: true,
+                    created_ms: 1,
+                    changed_ms: 2,
+                    entries: Vec::new(),
+                }],
+                ..Default::default()
+            },
+        );
+    }
+    write_state(
+        "dummy",
+        crate::api::model::UserStateData { username: "dummy".to_string(), version: 1, ..Default::default() },
+    );
+    // Start the listing scan and pause it before the last reads, then
+    // retire the ghost owner. The scan resumes and stores its stale
+    // listing in the short listing cache.
+    let mut scan = std::pin::pin!(state.subsonic_users.disk_snapshots_cached());
+    let waker = std::task::Waker::noop();
+    let mut context = std::task::Context::from_waker(waker);
+    let mut finished = false;
+    for _ in 0..100_000 {
+        if matches!(scan.as_mut().poll(&mut context), std::task::Poll::Ready(_)) {
+            finished = true;
+            break;
+        }
+        if state.subsonic_users.disk_read_count() >= 31 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    for index in 0..31 {
+        state.subsonic_users.retire_user(&format!("ghost{index}")).await.expect("retire ghost");
+    }
+    if !finished {
+        for _ in 0..100_000 {
+            if matches!(scan.as_mut().poll(&mut context), std::task::Poll::Ready(_)) {
+                finished = true;
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    }
+    assert!(finished, "scan must finish after the ghosts retire");
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getPlaylists?f=json&{bob}"), None).await;
+    assert_eq!(payload_of(&body)["playlists"], json!({}), "retired owner playlist must not be served: {body}");
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getPlaylist?f=json&id=pl-ghost0&{bob}"), None).await;
+    assert_eq!(error_code(&body), 70, "retired owner playlist must answer not found: {body}");
 }
 
 #[tokio::test]

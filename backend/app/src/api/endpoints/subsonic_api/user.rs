@@ -168,6 +168,11 @@ async fn all_user_states(req: &SubsonicRequest) -> Vec<(String, UserStateData)> 
         }
     }
     for (name, data) in store.disk_snapshots_cached().await {
+        // The listing cache can hold an owner that retired after the
+        // scan. Drop it here, at use time.
+        if store.is_tombstoned_or_pending(&name) {
+            continue;
+        }
         if seen.insert(name.clone()) {
             result.push((name, data));
         }
@@ -183,7 +188,7 @@ async fn playlist_owner(req: &SubsonicRequest, playlist_id: &str) -> Option<(Str
     // A loaded owner without the playlist is authoritative: its disk
     // copy can lag the in-memory state.
     for (owner, data) in req.state.subsonic_users.disk_snapshots_cached().await {
-        if req.state.subsonic_users.is_loaded(&owner) {
+        if req.state.subsonic_users.is_tombstoned_or_pending(&owner) || req.state.subsonic_users.is_loaded(&owner) {
             continue;
         }
         if let Some(playlist) = data.playlists.iter().find(|playlist| playlist.id == playlist_id) {
@@ -716,6 +721,7 @@ fn parse_scrobble_time(raw: &str) -> SubsonicResult<i64> {
 
 pub async fn scrobble(req: SubsonicRequest) -> SubsonicResult<Value> {
     let name = username(&req)?;
+    let auth_epoch = req.user.as_ref().map(|user| user.epoch).ok_or_else(SubsonicError::not_authorized)?;
     let ids: Vec<String> = req.params.get_all("id").iter().copied().map(ToString::to_string).collect();
     if ids.is_empty() {
         return Err(SubsonicError::missing_parameter("id"));
@@ -753,18 +759,16 @@ pub async fn scrobble(req: SubsonicRequest) -> SubsonicResult<Value> {
                 known.push((id.clone(), played_at(index)));
             }
         }
-        // The epoch is captured inside the commit closure, in the
-        // same critical section that counts the play.
-        let epoch = req
-            .state
+        // The commit runs only for the incarnation that authenticated.
+        req.state
             .subsonic_users
-            .update(&name, |data| {
+            .update_if_epoch(&name, auth_epoch, |data| {
                 for (id, at) in &known {
                     let stat = data.plays.entry(id.clone()).or_default();
                     stat.count = stat.count.saturating_add(1);
                     stat.last_ms = stat.last_ms.max(*at);
                 }
-                Ok(req.state.subsonic_users.epoch(&name))
+                Ok(())
             })
             .await
             .map_err(store_error)?;
@@ -777,14 +781,13 @@ pub async fn scrobble(req: SubsonicRequest) -> SubsonicResult<Value> {
                 track_id: id.clone(),
                 played_at_ms: *at,
                 submission: true,
-                epoch,
+                epoch: auth_epoch,
             });
         }
     } else if let Some(first) = ids.first() {
         if let Some(track) = req.index.track(first.as_str()) {
             // The authenticated incarnation travels with the update;
             // insertion drops it when the user was retired meanwhile.
-            let epoch = req.state.subsonic_users.epoch(&name);
             let expires_at_ms = now_playing_expiry(now, track.duration_secs);
             req.state.subsonic_users.set_now_playing(NowPlayingEntry {
                 username: name.clone(),
@@ -793,14 +796,14 @@ pub async fn scrobble(req: SubsonicRequest) -> SubsonicResult<Value> {
                 player_id: 0,
                 started_ms: now,
                 expires_at_ms,
-                epoch,
+                epoch: auth_epoch,
             });
             req.state.subsonic_users.fire_scrobble(&ScrobbleEvent {
                 username: name.clone(),
                 track_id: first.clone(),
                 played_at_ms: played_at(0),
                 submission: false,
-                epoch,
+                epoch: auth_epoch,
             });
         }
     }
@@ -832,7 +835,8 @@ struct NowPlayingWire {
 
 pub async fn get_now_playing(req: SubsonicRequest) -> SubsonicResult<Value> {
     let now = now_ms();
-    let mut snapshots: std::collections::HashMap<String, UserStateData> = std::collections::HashMap::new();
+    let mut snapshots: std::collections::HashMap<(String, u64), Option<UserStateData>> =
+        std::collections::HashMap::new();
     let mut entries = Vec::new();
     for entry in req.state.subsonic_users.now_playing_entries() {
         if entry.epoch != req.state.subsonic_users.epoch(&entry.username) {
@@ -842,14 +846,15 @@ pub async fn get_now_playing(req: SubsonicRequest) -> SubsonicResult<Value> {
         if !now_playing_live(&entry, track.duration_secs, now) {
             continue;
         }
-        if !snapshots.contains_key(&entry.username) {
-            // An entry whose state cannot load stays out of the list.
-            let Ok(data) = req.state.subsonic_users.snapshot(&entry.username).await else {
-                continue;
-            };
-            snapshots.insert(entry.username.clone(), data);
+        let key = (entry.username.clone(), entry.epoch);
+        if !snapshots.contains_key(&key) {
+            // Annotations load only for the entry incarnation. A
+            // mismatch or an unloadable state drops the entry.
+            let loaded = req.state.subsonic_users.read_if_epoch(&entry.username, entry.epoch, Clone::clone).await;
+            let data = loaded.unwrap_or_default();
+            snapshots.insert(key.clone(), data);
         }
-        let Some(data) = snapshots.get(&entry.username) else { continue };
+        let Some(Some(data)) = snapshots.get(&key) else { continue };
         let minutes_ago = (now - entry.started_ms).div_euclid(60_000).max(0);
         entries.push(NowPlayingWire {
             child: track_child(&req.index, track, Some(&track_annotations(data, track))),

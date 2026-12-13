@@ -1058,7 +1058,7 @@ mod tests {
         let (_, old_epoch) = state.subsonic_users.begin_lastfm_auth("alice").await.expect("first begin");
         lastfm_connect_with_base(&state, "alice", &headers, mock.url()).await.expect("first connect");
         state.subsonic_users.retire_user("alice").await.expect("retire");
-        state.subsonic_users.clear_tombstone("alice");
+        state.subsonic_users.prepare_new_user("alice").await.expect("prepare recreated user");
         let (_, _) = state.subsonic_users.begin_lastfm_auth("alice").await.expect("second begin");
         lastfm_connect_with_base(&state, "alice", &headers, mock.url()).await.expect("second connect");
         let current_attempt = state.subsonic_users.snapshot("alice").await.expect("snapshot").lastfm_auth_attempt;

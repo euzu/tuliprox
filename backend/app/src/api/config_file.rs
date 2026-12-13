@@ -348,25 +348,23 @@ impl ConfigFile {
                 let incoming_usernames: std::collections::HashSet<String> =
                     published_usernames(&api_proxy).into_iter().collect();
                 app_state.app_config.set_api_proxy(api_proxy)?;
-                // Removed users retire like an API delete. Users in
-                // both snapshots keep their state, also across a
-                // password change. Tombstones clear only for users
-                // the reload actually adds.
+                // Removed users lose their music state like an API
+                // delete. Users in both snapshots keep their state,
+                // also across a password change. Added users start
+                // with empty state.
                 let mut removed: Vec<&String> = previous_usernames.difference(&incoming_usernames).collect();
                 removed.sort();
                 for username in removed {
                     if let Err(err) = app_state.subsonic_users.retire_user(username).await {
-                        error!("Failed to retire removed user {username} after api-proxy reload: {err}");
-                        continue;
-                    }
-                    if let Err(err) = app_state.subsonic_users.permanent_delete_retired_user(username).await {
-                        error!("Failed to delete retired state of removed user {username}: {err}");
+                        error!("Failed to delete music state of removed user {username} after api-proxy reload: {err}");
                     }
                 }
                 let mut added: Vec<&String> = incoming_usernames.difference(&previous_usernames).collect();
                 added.sort();
                 for username in added {
-                    app_state.subsonic_users.clear_tombstone(username);
+                    if let Err(err) = app_state.subsonic_users.prepare_new_user(username).await {
+                        error!("Failed to clear stale music state of added user {username}: {err}");
+                    }
                 }
                 let paths = app_state.app_config.paths.load();
                 info!("Loaded Api Proxy File: {:?}", paths.api_proxy_file_path);
@@ -1080,6 +1078,26 @@ mod tests {
         // and Carol is a tombstoned name that is not published yet.
         app_state.subsonic_users.retire_user("bob").await?;
         app_state.subsonic_users.retire_user("carol").await?;
+        // Stale state of an earlier account with Carol's name sits on disk.
+        let carol_file = storage
+            .join("subsonic")
+            .join("users")
+            .join(format!("{}.json", hex::encode(blake3::hash(b"carol").as_bytes())));
+        if let Some(parent) = carol_file.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let stale_carol = crate::api::model::UserStateData {
+            username: "carol".to_string(),
+            version: 9,
+            starred: std::collections::HashMap::from([("song-old".to_string(), 100)]),
+            listenbrainz_token: Some("lb-old".to_string()),
+            lastfm: Some(crate::api::model::LastFmSessionData {
+                session_key: "lf-old".to_string(),
+                username: "lfcarol".to_string(),
+            }),
+            ..crate::api::model::UserStateData::default()
+        };
+        std::fs::write(&carol_file, serde_json::to_vec(&stale_carol)?)?;
         let alice_file = storage
             .join("subsonic")
             .join("users")
@@ -1103,6 +1121,20 @@ mod tests {
         );
         let carol = app_state.subsonic_users.snapshot("carol").await?;
         assert!(carol.starred.is_empty(), "added user starts with empty state");
+        assert_eq!(carol.listenbrainz_token, None, "added user sees no stale ListenBrainz token");
+        assert!(carol.lastfm.is_none(), "added user sees no stale Last.fm session");
+
+        // Alice returns: the removed account's state must not come back.
+        std::fs::write(
+            &api_proxy_yml,
+            format!(
+                "{server_yaml}user:\n  - target: Main\n    credentials:\n      - username: alice\n        password: p1new\n      - username: bob\n        password: p2new\n      - username: carol\n        password: p3\n"
+            ),
+        )?;
+        ConfigFile::ApiProxy.reload(&api_proxy_yml, &app_state).await?;
+        let alice = app_state.subsonic_users.snapshot("alice").await?;
+        assert!(alice.starred.is_empty(), "re-added user starts with empty state");
+        assert_eq!(alice.listenbrainz_token, None, "re-added user sees no stale token");
         Ok(())
     }
 }

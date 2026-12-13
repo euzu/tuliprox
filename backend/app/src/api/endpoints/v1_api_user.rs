@@ -196,6 +196,17 @@ async fn save_config_api_proxy_user(
         return (axum::http::StatusCode::BAD_REQUEST, axum::Json(json!({"error": err.to_string()}))).into_response();
     }
 
+    // A new account starts with empty music state. Stale files of
+    // an earlier account with the same name go before the user is
+    // persisted; a failure creates nothing. An update or a move to
+    // another target keeps the state.
+    if !is_update {
+        if let Err(err) = app_state.subsonic_users.prepare_new_user(&new_user.username).await {
+            return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, axum::Json(json!({"error": err.to_string()})))
+                .into_response();
+        }
+    }
+
     if new_api_proxy.use_user_db {
         if let Err(err) = store_api_user(&app_state.app_config, &new_api_proxy.user).await {
             return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, axum::Json(json!({"error": err.to_string()})))
@@ -222,10 +233,6 @@ async fn save_config_api_proxy_user(
         return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, axum::Json(json!({"error": err.to_string()})))
             .into_response();
     }
-    if !is_update {
-        app_state.subsonic_users.clear_tombstone(&new_user.username);
-    }
-
     // Only after the write succeeded and the new config is live: an event
     // published before the store could describe a state no reader can see.
     app_state.event_manager.send_event(EventMessage::UserLifecycle(UserLifecycleEvent::new(
@@ -297,21 +304,11 @@ async fn delete_config_api_proxy_user(
         }
         if modified {
             let new_api_proxy = Arc::new(api_proxy);
-            // Validate before the retirement and before persistence:
-            // a delete that breaks a target reference answers 400 and
-            // leaves the account and its music state untouched.
+            // Validate before persistence: a delete that breaks a
+            // target reference answers 400 and leaves the account
+            // and its music state untouched.
             if let Err(err) = app_state.app_config.validate_api_proxy_candidate(&new_api_proxy) {
                 return (axum::http::StatusCode::BAD_REQUEST, axum::Json(json!({"error": err.to_string()})))
-                    .into_response();
-            }
-            // Per-user Subsonic state (stars, playlists, scrobbling
-            // credentials) is retired before the account leaves the
-            // live config. Retirement only renames the state aside;
-            // a later failure rolls it back, so the delete stays
-            // retryable with the music state intact. A password
-            // change does not reach this path and keeps the state.
-            if let Err(err) = app_state.subsonic_users.retire_user(&username).await {
-                return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, axum::Json(json!({"error": err.to_string()})))
                     .into_response();
             }
             let persist_result = if new_api_proxy.use_user_db {
@@ -335,9 +332,6 @@ async fn delete_config_api_proxy_user(
                 }
             };
             if let Err(err) = persist_result {
-                if let Err(rollback_err) = app_state.subsonic_users.rollback_retire_user(&username).await {
-                    log::error!("rollback of retired user {username} failed: {rollback_err}");
-                }
                 return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, axum::Json(json!({"error": err})))
                     .into_response();
             }
@@ -345,17 +339,17 @@ async fn delete_config_api_proxy_user(
             // cannot fail on the same checks. A delete only removes
             // users and cannot add a collision.
             if let Err(err) = app_state.app_config.set_api_proxy((*new_api_proxy).clone()) {
-                if let Err(rollback_err) = app_state.subsonic_users.rollback_retire_user(&username).await {
-                    log::error!("rollback of retired user {username} failed: {rollback_err}");
-                }
                 return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, axum::Json(json!({"error": err.to_string()})))
                     .into_response();
             }
-            // Published: the renamed-aside state goes away for good.
-            // A failure here keeps the tombstone and stays retryable
-            // through the stale-file scan, like the cleanups below.
-            if let Err(err) = app_state.subsonic_users.permanent_delete_retired_user(&username).await {
-                log::warn!("Retired music state of user {username} not removed yet: {err}");
+            // Published: the account removal is committed, so the
+            // per-user Subsonic state (stars, playlists, scrobbling
+            // credentials) goes away now. A failure keeps the delete
+            // pending for the next disk scan and only logs; the
+            // cleanups below continue. A password change does not
+            // reach this path and keeps the state.
+            if let Err(err) = app_state.subsonic_users.retire_user(&username).await {
+                log::warn!("Music state of deleted user {username} not removed yet: {err}");
             }
             if let Err(err) =
                 tuliprox_repository::user_settings_repository::remove_settings_unlocked(&settings_path, &settings_owner)
@@ -553,6 +547,16 @@ mod tests {
         Ok(())
     }
 
+    fn seed_lastfm_pending(app_state: &Arc<crate::api::model::AppState>, username: &str, token: &str) {
+        app_state.subsonic_users.store_lastfm_pending(
+            token.to_string(),
+            username.to_string(),
+            i64::MAX / 4,
+            1,
+            app_state.subsonic_users.epoch(username),
+        );
+    }
+
     async fn seed_bob_subsonic_state_and_change_password(
         app_state: &Arc<crate::api::model::AppState>,
         storage_root: &std::path::Path,
@@ -703,6 +707,8 @@ mod tests {
         assert_eq!(rule_repo.list().await?.len(), 1);
 
         let subsonic_path = seed_bob_subsonic_state_and_change_password(&app_state, dir.path(), &writer).await?;
+        seed_lastfm_pending(&app_state, "bob", "tok-bob");
+        seed_lastfm_pending(&app_state, "carol", "tok-carol");
 
         let router = v1_api_user_register_with_permissions(Router::new(), &app_state).with_state(app_state.clone());
         let response = router
@@ -725,7 +731,12 @@ mod tests {
             "cached subsonic entry should be retired on user deletion"
         );
         assert!(app_state.subsonic_users.snapshot("bob").await.is_err(), "deleted user state stays tombstoned");
-        app_state.subsonic_users.clear_tombstone("bob");
+        assert!(app_state.subsonic_users.take_lastfm_pending("tok-bob").is_none(), "bob pending auth dropped");
+        assert!(
+            app_state.subsonic_users.take_lastfm_pending("tok-carol").is_some(),
+            "other user pending auth unaffected"
+        );
+        app_state.subsonic_users.prepare_new_user("bob").await?;
         let fresh = app_state.subsonic_users.snapshot("bob").await?;
         assert!(fresh.starred.is_empty(), "recreated user inherits no stars");
         assert_eq!(fresh.listenbrainz_token, None, "recreated user inherits no ListenBrainz token");
@@ -739,7 +750,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn failed_retire_leaves_the_account_and_stays_retryable() -> Result<(), Box<dyn std::error::Error>> {
+    async fn blocked_music_delete_still_removes_the_account_and_a_scan_finishes_it(
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;
         let backup_dir = dir.path().join("backup");
         std::fs::create_dir_all(&backup_dir)?;
@@ -821,13 +833,100 @@ mod tests {
                     .body(Body::empty())?,
             )
             .await?;
-        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR, "blocked retire answers 500");
+        assert_eq!(response.status(), StatusCode::OK, "blocked music delete does not fail the account delete");
         let api_proxy = app_state.app_config.api_proxy.load();
         let creds = api_proxy.as_ref().unwrap().user[0].credentials.clone();
-        assert_eq!(creds.len(), 1, "account stays in the live config after a failed retire");
-        assert!(settings_path.exists(), "settings stay intact after a failed retire");
+        assert!(creds.is_empty(), "account removed although the music delete is pending");
+        assert!(!settings_path.exists(), "settings cleanup continues after the blocked music delete");
+        assert!(app_state.subsonic_users.snapshot("bob").await.is_err(), "bob stays tombstoned while pending");
 
         std::fs::remove_dir(&subsonic_path)?;
+        let snapshots = app_state.subsonic_users.disk_snapshots().await;
+        assert!(snapshots.iter().all(|(name, _)| name != "bob"), "scan finishes the pending delete");
+        assert!(app_state.subsonic_users.snapshot("bob").await.is_err(), "bob stays tombstoned after the scan");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn delete_persist_failure_leaves_the_account_and_music_state_untouched(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let backup_dir = dir.path().join("backup");
+        std::fs::create_dir_all(&backup_dir)?;
+        let web_ui = WebUiConfigDto {
+            auth: Some(WebAuthConfigDto {
+                enabled: true,
+                issuer: "persist-fail-test".to_owned(),
+                secret: "persist-fail-test-secret".to_owned(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let config = Config {
+            web_ui: Some((&web_ui).into()),
+            backup_dir: Some(backup_dir.to_string_lossy().into_owned()),
+            storage_dir: dir.path().to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let web_auth = config.web_ui.as_ref().unwrap().auth.as_ref().unwrap();
+        let writer =
+            create_jwt_web_user(web_auth, "admin", Permission::UserWrite.into(), 0, UserId::from("web:admin"))?;
+        let app_state = create_test_app_state(config);
+        // A directory at the api-proxy path makes the save fail.
+        let api_proxy_file = dir.path().join("api-proxy.yml");
+        std::fs::create_dir_all(&api_proxy_file)?;
+        {
+            let mut paths = (**app_state.app_config.paths.load()).clone();
+            paths.config_path = dir.path().to_string_lossy().into_owned();
+            paths.api_proxy_file_path = api_proxy_file.to_string_lossy().into_owned();
+            app_state.app_config.paths.store(Arc::new(paths));
+        }
+        let api_proxy_dto = shared::model::ApiProxyConfigDto {
+            user: vec![shared::model::TargetUserDto {
+                target: "main".to_string(),
+                credentials: vec![shared::model::ProxyUserCredentialsDto {
+                    username: "bob".to_string(),
+                    password: "pass".to_string(),
+                    ui_enabled: true,
+                    ..Default::default()
+                }],
+            }],
+            ..Default::default()
+        };
+        app_state.app_config.set_api_proxy(ApiProxyConfig::from(&api_proxy_dto))?;
+        {
+            let mut cfg = (**app_state.app_config.config.load()).clone();
+            cfg.storage_dir = dir.path().to_string_lossy().into_owned();
+            app_state.app_config.config.store(Arc::new(cfg));
+        }
+        app_state
+            .subsonic_users
+            .update("bob", |data| {
+                data.starred.insert("song-1".to_string(), 100);
+                data.listenbrainz_token = Some("lb-bob".to_string());
+                Ok(())
+            })
+            .await?;
+        app_state.subsonic_users.flush_user("bob").await?;
+        let stem = hex::encode(blake3::hash(b"bob").as_bytes());
+        let subsonic_path = dir.path().join("subsonic").join("users").join(format!("{stem}.json"));
+        assert!(subsonic_path.exists(), "subsonic state file written");
+        app_state.subsonic_users.store_lastfm_pending(
+            "tok-bob".to_string(),
+            "bob".to_string(),
+            i64::MAX / 4,
+            1,
+            app_state.subsonic_users.epoch("bob"),
+        );
+        app_state.subsonic_users.store_lastfm_pending(
+            "tok-carol".to_string(),
+            "carol".to_string(),
+            i64::MAX / 4,
+            1,
+            app_state.subsonic_users.epoch("carol"),
+        );
+
+        let router = v1_api_user_register_with_permissions(Router::new(), &app_state).with_state(app_state.clone());
         let response = router
             .oneshot(
                 Request::builder()
@@ -837,10 +936,19 @@ mod tests {
                     .body(Body::empty())?,
             )
             .await?;
-        assert_eq!(response.status(), StatusCode::OK, "retried delete succeeds");
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR, "persist failure answers 500");
         let api_proxy = app_state.app_config.api_proxy.load();
         let creds = api_proxy.as_ref().unwrap().user[0].credentials.clone();
-        assert!(creds.is_empty(), "user removed on the retried delete");
+        assert_eq!(creds.len(), 1, "account untouched after persist failure");
+        assert!(subsonic_path.exists(), "music state file untouched after persist failure");
+        let kept = app_state.subsonic_users.snapshot("bob").await?;
+        assert_eq!(kept.starred.get("song-1"), Some(&100), "music state untouched after persist failure");
+        assert_eq!(kept.listenbrainz_token.as_deref(), Some("lb-bob"));
+        assert!(app_state.subsonic_users.take_lastfm_pending("tok-bob").is_some(), "bob pending auth untouched");
+        assert!(
+            app_state.subsonic_users.take_lastfm_pending("tok-carol").is_some(),
+            "other user pending auth untouched"
+        );
         Ok(())
     }
 
@@ -980,6 +1088,102 @@ mod tests {
             assert!(text.contains("not allowed"), "clear message expected: {text}");
         }
         assert!(app_state.app_config.api_proxy.load_full().is_none(), "dot users must not go live");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn create_user_wipes_stale_music_state_and_a_blocked_prepare_creates_nothing(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let backup_dir = dir.path().join("backup");
+        std::fs::create_dir_all(&backup_dir)?;
+        let web_ui = WebUiConfigDto {
+            auth: Some(WebAuthConfigDto {
+                enabled: true,
+                issuer: "create-test".to_owned(),
+                secret: "create-test-secret".to_owned(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let config = Config {
+            web_ui: Some((&web_ui).into()),
+            backup_dir: Some(backup_dir.to_string_lossy().into_owned()),
+            storage_dir: dir.path().to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let web_auth = config.web_ui.as_ref().unwrap().auth.as_ref().unwrap();
+        let writer =
+            create_jwt_web_user(web_auth, "admin", Permission::UserWrite.into(), 0, UserId::from("web:admin"))?;
+        let app_state = create_test_app_state(config);
+        let api_proxy_file = dir.path().join("api-proxy.yml");
+        std::fs::write(&api_proxy_file, b"")?;
+        {
+            let mut paths = (**app_state.app_config.paths.load()).clone();
+            paths.config_path = dir.path().to_string_lossy().into_owned();
+            paths.api_proxy_file_path = api_proxy_file.to_string_lossy().into_owned();
+            app_state.app_config.paths.store(Arc::new(paths));
+        }
+        {
+            let mut cfg = (**app_state.app_config.config.load()).clone();
+            cfg.storage_dir = dir.path().to_string_lossy().into_owned();
+            app_state.app_config.config.store(Arc::new(cfg));
+        }
+        let state_file = |username: &str| {
+            let stem = hex::encode(blake3::hash(username.as_bytes()).as_bytes());
+            dir.path().join("subsonic").join("users").join(format!("{stem}.json"))
+        };
+        // Stale state of an earlier account with Alice's name.
+        let alice_path = state_file("alice");
+        if let Some(parent) = alice_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let stale = crate::api::model::UserStateData {
+            username: "alice".to_string(),
+            version: 9,
+            starred: std::collections::HashMap::from([("song-old".to_string(), 100)]),
+            listenbrainz_token: Some("lb-old".to_string()),
+            lastfm: Some(crate::api::model::LastFmSessionData {
+                session_key: "lf-old".to_string(),
+                username: "lfalice".to_string(),
+            }),
+            ..crate::api::model::UserStateData::default()
+        };
+        std::fs::write(&alice_path, serde_json::to_vec(&stale)?)?;
+
+        let router = v1_api_user_register_with_permissions(Router::new(), &app_state).with_state(app_state.clone());
+        let create = |username: &str| {
+            let credential = shared::model::ProxyUserCredentialsDto {
+                username: username.to_string(),
+                password: "somepass".to_string(),
+                ui_enabled: true,
+                ..Default::default()
+            };
+            Request::builder()
+                .method("POST")
+                .uri("/user/main")
+                .header("Authorization", format!("Bearer {writer}"))
+                .header("Content-Type", "application/json")
+                .body(Body::from(serde_json::to_string(&credential).expect("credential json")))
+                .expect("request")
+        };
+        let response = router.clone().oneshot(create("alice")).await?;
+        assert_eq!(response.status(), StatusCode::OK, "create succeeds after the wipe");
+        assert!(!alice_path.exists(), "stale state file deleted on create");
+        let fresh = app_state.subsonic_users.snapshot("alice").await?;
+        assert!(fresh.starred.is_empty(), "new user inherits no stars");
+        assert_eq!(fresh.listenbrainz_token, None, "new user inherits no ListenBrainz token");
+        assert!(fresh.lastfm.is_none(), "new user inherits no Last.fm session");
+
+        let dave_path = state_file("dave");
+        std::fs::create_dir_all(&dave_path)?;
+        let response = router.oneshot(create("dave")).await?;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR, "blocked prepare answers 500");
+        let live = app_state.app_config.api_proxy.load_full().expect("live api proxy config");
+        let usernames: Vec<&str> =
+            live.user.iter().flat_map(|target| target.credentials.iter().map(|user| user.username.as_str())).collect();
+        assert_eq!(usernames, vec!["alice"], "blocked create adds no user");
+        std::fs::remove_dir(&dave_path)?;
         Ok(())
     }
 }

@@ -1756,7 +1756,7 @@ mod tests {
         };
         state.subsonic_users.fire_scrobble(&event);
         state.subsonic_users.retire_user("alice").await.expect("retire");
-        state.subsonic_users.clear_tombstone("alice");
+        state.subsonic_users.prepare_new_user("alice").await.expect("prepare recreated user");
         set_credentials(&state, Some("new-token"), None).await;
         let cancel = CancellationToken::new();
         tokio::spawn(run_scrobble_worker(

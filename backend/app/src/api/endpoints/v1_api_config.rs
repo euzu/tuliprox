@@ -270,10 +270,14 @@ fn sanitize_target_identity_only(target: &ConfigTargetDto) -> ConfigTargetDto {
     ConfigTargetDto { id: target.id, name: target.name.clone(), ..Default::default() }
 }
 
-fn filter_app_config_by_permissions(app_config: &mut shared::model::AppConfigDto, permissions: Option<PermissionSet>) {
-    // Capture the non-secret switch before masking so user managers
-    // without `ConfigRead` can still tell whether scrobbling applies.
-    app_config.subsonic_enabled = app_config.config.subsonic.as_ref().is_some_and(|subsonic| subsonic.enabled);
+fn filter_app_config_by_permissions(
+    app_config: &mut shared::model::AppConfigDto,
+    permissions: Option<PermissionSet>,
+    live_subsonic_enabled: bool,
+) {
+    // The flag mirrors the running service, not the saved file. The
+    // saved block stays for the config editor.
+    app_config.subsonic_enabled = live_subsonic_enabled;
     // Unconditional: `config.yml` goes out in full to anyone with
     // `ConfigRead`, which included the Telegram bot token, the Pushover
     // credentials and any `Authorization` header on the REST channel.
@@ -1025,7 +1029,9 @@ async fn get_config_common(app_state: &Arc<AppState>, permissions: Option<Permis
             } else {
                 let loaded_scope = app_state.app_config.sources.load().playlist_update_scope();
                 let scope_matches = matches_playlist_scope(&app_config.sources, &loaded_scope);
-                filter_app_config_by_permissions(&mut app_config, permissions);
+                let live_subsonic_enabled =
+                    app_state.app_config.config.load().subsonic.as_ref().is_some_and(|subsonic| subsonic.enabled);
+                filter_app_config_by_permissions(&mut app_config, permissions, live_subsonic_enabled);
                 let has_visible_targets = app_config.sources.sources.iter().any(|source| !source.targets.is_empty());
                 let mut response = axum::response::Json(app_config).into_response();
                 if scope_matches && has_visible_targets {
@@ -1284,14 +1290,20 @@ async fn save_config_plans(
     if let Err(err) = req_plans.prepare() {
         return (StatusCode::BAD_REQUEST, axum::Json(json!({"error": err.to_string()}))).into_response();
     }
-    let (plans_path_str, backup_dir) = {
+    let (api_proxy_file_path, plans_path_str, backup_dir) = {
         let paths = app_state.app_config.paths.load();
         let config = app_state.app_config.config.load();
         (
+            paths.api_proxy_file_path.clone(),
             plans_file_path(paths.api_proxy_file_path.as_str()).to_string_lossy().to_string(),
             config.get_backup_dir().to_string(),
         )
     };
+    // Lock order is api-proxy first, then plans. Holding the api-proxy
+    // mutation lock from the candidate build through the publication
+    // keeps a concurrent user save or delete from publishing in
+    // between and getting overwritten by this save.
+    let _api_proxy_lock = app_state.app_config.file_locks.write_lock(Path::new(&api_proxy_file_path)).await;
     let _lock = app_state.app_config.file_locks.write_lock(Path::new(&plans_path_str)).await;
     // Re-resolve users against the new plans without a restart. Build
     // and validate the candidate before the plans file is written, so
@@ -1858,7 +1870,7 @@ mod tests {
             subsonic_enabled: false,
         };
 
-        filter_app_config_by_permissions(&mut app_config, Some(permissions));
+        filter_app_config_by_permissions(&mut app_config, Some(permissions), false);
 
         assert_eq!(app_config.config.storage_dir.as_deref(), Some("storage"));
         assert_eq!(app_config.sources, SourcesConfigDto::default());
@@ -1961,7 +1973,7 @@ mod tests {
             subsonic_enabled: false,
         };
 
-        filter_app_config_by_permissions(&mut app_config, Some(permissions));
+        filter_app_config_by_permissions(&mut app_config, Some(permissions), false);
 
         assert_eq!(app_config.config.storage_dir, None);
         assert_eq!(app_config.sources.inputs.len(), 0);
@@ -2009,12 +2021,34 @@ mod tests {
             ..AppConfigDto::default()
         };
 
-        filter_app_config_by_permissions(&mut app_config, Some(permissions));
+        filter_app_config_by_permissions(&mut app_config, Some(permissions), true);
 
         assert_eq!(app_config.config.storage_dir, None, "config stays masked without ConfigRead");
         assert!(app_config.config.subsonic.is_none(), "the subsonic block stays masked without ConfigRead");
         let body = serde_json::to_value(&app_config).expect("app config should serialize");
         assert_eq!(body["subsonic_enabled"], serde_json::json!(true));
+    }
+
+    #[test]
+    fn filter_app_config_subsonic_enabled_comes_from_the_live_config() {
+        let saved_on = |enabled: bool| AppConfigDto {
+            config: ConfigDto {
+                subsonic: Some(shared::model::SubsonicConfigDto {
+                    enabled,
+                    ..shared::model::SubsonicConfigDto::default()
+                }),
+                ..ConfigDto::default()
+            },
+            ..AppConfigDto::default()
+        };
+
+        let mut running_off = saved_on(true);
+        filter_app_config_by_permissions(&mut running_off, Some(Permission::UserRead.into()), false);
+        assert!(!running_off.subsonic_enabled, "the saved block must not set the live flag");
+
+        let mut running_on = saved_on(false);
+        filter_app_config_by_permissions(&mut running_on, Some(Permission::UserRead.into()), true);
+        assert!(running_on.subsonic_enabled, "the live flag must not wait for the saved block");
     }
 
     #[test]
@@ -2372,5 +2406,238 @@ mod tests {
         assert_eq!(returned.server.len(), 1);
         assert_eq!(returned.server[0].name, "default");
         assert_eq!(returned.user.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn api_proxy_reload_with_unreadable_user_db_keeps_published_users_and_music_state(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use crate::{
+            api::{config_file::ConfigFile, model::create_test_app_state},
+            model::Config,
+        };
+        use shared::model::{ProxyUserCredentialsDto, TargetUserDto};
+
+        let dir = tempfile::tempdir()?;
+        let api_proxy_file = dir.path().join("api-proxy.yml");
+        std::fs::write(
+            &api_proxy_file,
+            "server:\n  - name: main\n    protocol: http\n    host: localhost\n    port: 8901\n    timezone: UTC\n    message: ''\n    path: /\nuser:\n  - target: main\n    credentials:\n      - username: alice\n        password: alicepass\n",
+        )?;
+        std::fs::write(dir.path().join("source.yml"), "inputs: []\nsources: []\n")?;
+        std::fs::write(dir.path().join("api_user.db"), b"garbage bytes that are not a user database".repeat(64))?;
+
+        let app_state = create_test_app_state(Config {
+            storage_dir: dir.path().join("storage").to_string_lossy().into_owned(),
+            backup_dir: Some(dir.path().join("backup").to_string_lossy().into_owned()),
+            ..Default::default()
+        });
+        {
+            let mut paths = (**app_state.app_config.paths.load()).clone();
+            paths.config_path = dir.path().to_string_lossy().into_owned();
+            paths.api_proxy_file_path = api_proxy_file.to_string_lossy().into_owned();
+            paths.sources_file_path = dir.path().join("source.yml").to_string_lossy().into_owned();
+            app_state.app_config.paths.store(Arc::new(paths));
+        }
+        let published_dto = ApiProxyConfigDto {
+            user: vec![TargetUserDto {
+                target: "main".to_string(),
+                credentials: vec![
+                    ProxyUserCredentialsDto {
+                        username: "alice".to_string(),
+                        password: "alicepass".to_string(),
+                        ..Default::default()
+                    },
+                    ProxyUserCredentialsDto {
+                        username: "bob".to_string(),
+                        password: "bobpass".to_string(),
+                        ..Default::default()
+                    },
+                ],
+            }],
+            ..Default::default()
+        };
+        app_state.app_config.set_api_proxy(crate::model::ApiProxyConfig::from(&published_dto))?;
+        app_state
+            .subsonic_users
+            .update("bob", |data| {
+                data.starred.insert("song-1".to_string(), 100);
+                Ok(())
+            })
+            .await?;
+        app_state.subsonic_users.flush_user("bob").await?;
+
+        let result = ConfigFile::ApiProxy.reload(&api_proxy_file, &app_state).await;
+
+        assert!(result.is_err(), "reload must fail on an unreadable user db: {result:?}");
+        let published = app_state.app_config.api_proxy.load();
+        let mut usernames: Vec<String> = published
+            .as_ref()
+            .map(|config| {
+                config
+                    .user
+                    .iter()
+                    .flat_map(|target| target.credentials.iter().map(|cred| cred.username.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        usernames.sort();
+        assert_eq!(usernames, vec!["alice".to_string(), "bob".to_string()]);
+        let kept = app_state.subsonic_users.snapshot("bob").await?;
+        assert_eq!(kept.starred.get("song-1"), Some(&100), "bob music state stays after a rejected reload");
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn plans_save_racing_user_delete_never_republishes_deleted_user() -> Result<(), Box<dyn std::error::Error>> {
+        use crate::{api::model::create_test_app_state, auth::create_jwt_web_user, model::Config};
+        use axum::{
+            body::{to_bytes, Body},
+            http::Request,
+            Router,
+        };
+        use shared::model::{
+            Permission, PlansConfigDto, ProxyUserCredentialsDto, UserId, UserPlanDto, WebAuthConfigDto, WebUiConfigDto,
+        };
+        use std::time::Duration;
+        use tower::ServiceExt;
+
+        let dir = tempfile::tempdir()?;
+        let backup_dir = dir.path().join("backup");
+        std::fs::create_dir_all(&backup_dir)?;
+        let web_ui = WebUiConfigDto {
+            auth: Some(WebAuthConfigDto {
+                enabled: true,
+                issuer: "plans-race-test".to_owned(),
+                secret: "plans-race-test-secret".to_owned(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let config = Config {
+            web_ui: Some((&web_ui).into()),
+            backup_dir: Some(backup_dir.to_string_lossy().into_owned()),
+            storage_dir: dir.path().to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let web_auth = config.web_ui.as_ref().unwrap().auth.as_ref().unwrap();
+        let admin = create_jwt_web_user(
+            web_auth,
+            "admin",
+            Permission::UserWrite | Permission::ConfigWrite,
+            0,
+            UserId::from("web:admin"),
+        )?;
+
+        let app_state = create_test_app_state(config);
+        let api_proxy_file = dir.path().join("api-proxy.yml");
+        std::fs::write(&api_proxy_file, b"")?;
+        {
+            let mut paths = (**app_state.app_config.paths.load()).clone();
+            paths.config_path = dir.path().to_string_lossy().into_owned();
+            paths.api_proxy_file_path = api_proxy_file.to_string_lossy().into_owned();
+            app_state.app_config.paths.store(Arc::new(paths));
+        }
+        let published_dto = ApiProxyConfigDto {
+            user: vec![TargetUserDto {
+                target: "main".to_string(),
+                credentials: vec![
+                    ProxyUserCredentialsDto {
+                        username: "alice".to_string(),
+                        password: "alicepass".to_string(),
+                        ui_enabled: true,
+                        ..Default::default()
+                    },
+                    ProxyUserCredentialsDto {
+                        username: "bob".to_string(),
+                        password: "bobpass".to_string(),
+                        ui_enabled: true,
+                        ..Default::default()
+                    },
+                ],
+            }],
+            ..Default::default()
+        };
+        app_state.app_config.set_api_proxy(crate::model::ApiProxyConfig::from(&published_dto))?;
+
+        let user_router =
+            crate::api::endpoints::v1_api_user::v1_api_user_register_with_permissions(Router::new(), &app_state);
+        let config_router = super::v1_api_config_register_with_permissions(&app_state);
+        let router = user_router.merge(config_router).with_state(app_state.clone());
+
+        let plans_path = crate::config_loader::plans_file_path(&api_proxy_file.to_string_lossy());
+        let plans_guard = app_state.app_config.file_locks.write_lock(&plans_path).await;
+
+        let plans_body = serde_json::to_string(&PlansConfigDto {
+            plans: vec![UserPlanDto { name: "pro".to_string(), ..Default::default() }],
+        })?;
+        let plans_router = router.clone();
+        let plans_admin = admin.clone();
+        let plans_task = tokio::spawn(async move {
+            plans_router
+                .oneshot(
+                    Request::builder()
+                        .method("PUT")
+                        .uri("/config/plans")
+                        .header("Authorization", format!("Bearer {plans_admin}"))
+                        .header("Content-Type", "application/json")
+                        .body(Body::from(plans_body))
+                        .expect("plans request builds"),
+                )
+                .await
+        });
+        // The plans save must reach the plans lock through the api-proxy
+        // lock: while this task holds the plans lock, the api-proxy lock
+        // stays taken by the waiting save.
+        let locks = &app_state.app_config.file_locks;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while locks.try_write_lock(&api_proxy_file).await.is_ok() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("plans save must hold the api-proxy lock while it waits for the plans lock");
+
+        let delete_router = router.clone();
+        let delete_admin = admin.clone();
+        let delete_task = tokio::spawn(async move {
+            delete_router
+                .oneshot(
+                    Request::builder()
+                        .method("DELETE")
+                        .uri("/user/main/bob")
+                        .header("Authorization", format!("Bearer {delete_admin}"))
+                        .body(Body::empty())
+                        .expect("delete request builds"),
+                )
+                .await
+        });
+        drop(plans_guard);
+
+        let plans_response = tokio::time::timeout(Duration::from_secs(10), plans_task)
+            .await
+            .expect("plans save finished")
+            .expect("plans request runs")?;
+        assert_eq!(plans_response.status(), StatusCode::OK);
+        let _ = to_bytes(plans_response.into_body(), 1024).await?;
+        let delete_response = tokio::time::timeout(Duration::from_secs(10), delete_task)
+            .await
+            .expect("user delete finished")
+            .expect("delete request runs")?;
+        assert_eq!(delete_response.status(), StatusCode::OK);
+        let _ = to_bytes(delete_response.into_body(), 1024).await?;
+
+        let published = app_state.app_config.api_proxy.load();
+        let published = published.as_ref().expect("published api proxy stays");
+        let mut usernames: Vec<String> = published
+            .user
+            .iter()
+            .flat_map(|target| target.credentials.iter().map(|cred| cred.username.clone()))
+            .collect();
+        usernames.sort();
+        assert_eq!(usernames, vec!["alice".to_string()], "the deleted user never comes back");
+        let plan_names: Vec<String> = published.plans.iter().map(|plan| plan.name.clone()).collect();
+        assert_eq!(plan_names, vec!["pro".to_string()], "the plans save still applies");
+        Ok(())
     }
 }

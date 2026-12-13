@@ -25,7 +25,10 @@ use std::{
 };
 use tokio::fs;
 use tuliprox_core::{
-    model::{ApiProxyConfig, AppConfig, Config, FailoverOverrides, MediaToolCapabilities, SourcesConfig, UserPlan},
+    model::{
+        ApiProxyConfig, AppConfig, Config, FailoverOverrides, MediaToolCapabilities, SourcesConfig, TargetUser,
+        UserPlan,
+    },
     utils,
     utils::{
         config_file_reader, exit, file_exists_async, open_file, read_mappings_file_unprepared, read_templates_file,
@@ -88,38 +91,80 @@ pub async fn read_api_proxy_config(
     read_api_proxy_config_inner(config, resolve_env, false).await
 }
 
-/// First username of a duplicated music password in the merged
-/// YAML + user DB user set, in encounter order (YAML first). The
-/// merge mirrors `migrate_api_user`: the union of both stores, with
-/// the YAML entry winning per username.
-async fn merged_duplicate_music_password_username(api_proxy: &ApiProxyConfig, cfg: &AppConfig) -> Option<String> {
-    let mut merged: Vec<(String, String)> = Vec::new();
-    let mut usernames: HashSet<String> = HashSet::new();
-    let mut collect = |credentials: &[std::sync::Arc<tuliprox_core::model::ProxyUserCredentials>]| {
-        for user in credentials {
-            if !usernames.insert(user.username.clone()) {
-                continue;
-            }
-            if let Some(password) = user.subsonic_password.as_deref().map(str::trim).filter(|value| !value.is_empty()) {
-                merged.push((user.username.clone(), password.to_string()));
-            }
-        }
-    };
-    for target_user in &api_proxy.user {
-        collect(&target_user.credentials);
-    }
+/// User DB content of one read. `load_error` carries a failed load of
+/// an existing DB so strict reads can refuse it instead of publishing
+/// a user list that silently lost the DB users.
+struct StoredUsers {
+    users: Vec<TargetUser>,
+    db_exists: bool,
+    load_error: Option<String>,
+}
+
+/// Reads the user DB once for a config read. A missing DB reads as
+/// empty; a failed load is logged and reported in `load_error`.
+async fn read_stored_users(cfg: &AppConfig) -> StoredUsers {
     let db_path = get_api_user_db_path(cfg);
-    if file_exists_async(&db_path).await {
-        if let Ok(stored_users) = load_api_user(cfg).await {
-            for target_user in &stored_users {
-                collect(&target_user.credentials);
+    if !file_exists_async(&db_path).await {
+        return StoredUsers { users: Vec::new(), db_exists: false, load_error: None };
+    }
+    match load_api_user(cfg).await {
+        Ok(users) => StoredUsers { users, db_exists: true, load_error: None },
+        Err(err) => {
+            let message = format!("Failed to load user db {}: {err}", db_path.display());
+            error!("{message}");
+            StoredUsers { users: Vec::new(), db_exists: true, load_error: Some(message) }
+        }
+    }
+}
+
+/// Builds the merged YAML + user DB candidate with the migration
+/// rules. With the user DB active the stores merge by username and
+/// the YAML entry wins; with file users a DB credential joins only
+/// its own target and loses to the same username in that target.
+fn merged_user_candidate(users: &[TargetUser], stored_users: &[TargetUser], use_user_db: bool) -> Vec<TargetUser> {
+    let mut candidate = users.to_vec();
+    if use_user_db {
+        let known: HashSet<&str> =
+            users.iter().flat_map(|target| target.credentials.iter().map(|cred| cred.username.as_str())).collect();
+        for stored in stored_users {
+            for credential in &stored.credentials {
+                if known.contains(credential.username.as_str()) {
+                    continue;
+                }
+                if let Some(target_user) = candidate.iter_mut().find(|target| target.target == stored.target) {
+                    target_user.credentials.push(credential.clone());
+                } else {
+                    candidate.push(TargetUser { target: stored.target.clone(), credentials: vec![credential.clone()] });
+                }
+            }
+        }
+    } else {
+        for stored in stored_users {
+            if let Some(target_user) = candidate.iter_mut().find(|target| target.target == stored.target) {
+                for credential in &stored.credentials {
+                    if !target_user.credentials.iter().any(|existing| existing.username == credential.username) {
+                        target_user.credentials.push(credential.clone());
+                    }
+                }
+            } else {
+                candidate.push(stored.clone());
             }
         }
     }
+    candidate
+}
+
+/// First username of a duplicated music password in the candidate,
+/// in encounter order.
+fn duplicate_music_password_username(users: &[TargetUser]) -> Option<String> {
     let mut passwords: HashSet<&str> = HashSet::new();
-    for (username, password) in &merged {
-        if !passwords.insert(password.as_str()) {
-            return Some(username.clone());
+    for target_user in users {
+        for user in &target_user.credentials {
+            if let Some(password) = user.subsonic_password.as_deref().map(str::trim).filter(|value| !value.is_empty()) {
+                if !passwords.insert(password) {
+                    return Some(user.username.clone());
+                }
+            }
         }
     }
     None
@@ -151,19 +196,26 @@ async fn read_api_proxy_config_inner(
     if let Some(api_proxy_dto) = api_proxy_dto {
         let mut errors = vec![];
         let mut api_proxy = ApiProxyConfig::from_dto_with_templates(&api_proxy_dto, templates.map(Arc::from));
-        apply_authoritative_plans(config, &mut api_proxy, resolve_env).await;
-        // Strict reads validate the merged YAML + user DB candidate
-        // before the migration moves credentials between the stores.
-        // A duplicate that only appears after the merge must not
-        // rewrite either store on its way in.
+        // The DB read and the merged credential check run before any
+        // file write. A strict read refuses an unreadable DB and a
+        // duplicate in the candidate the migration would persist:
+        // both keep the current snapshot and both stores untouched.
+        let stored_users = read_stored_users(config).await;
         if !allow_duplicate_subsonic_passwords {
-            if let Some(username) = merged_duplicate_music_password_username(&api_proxy, config).await {
+            if let Some(message) = &stored_users.load_error {
+                return Err(TuliproxError::ConfigApiProxy(message.clone()));
+            }
+        }
+        let candidate = merged_user_candidate(&api_proxy.user, &stored_users.users, api_proxy.use_user_db);
+        if !allow_duplicate_subsonic_passwords {
+            if let Some(username) = duplicate_music_password_username(&candidate) {
                 return Err(TuliproxError::ConfigApiProxy(format!(
                     "Non unique subsonic_password found for user {username}"
                 )));
             }
         }
-        migrate_api_user(&mut api_proxy, config, &mut errors).await;
+        apply_authoritative_plans(config, &mut api_proxy, resolve_env).await;
+        migrate_api_user_loaded(&mut api_proxy, config, &mut errors, &stored_users, candidate).await;
         if !errors.is_empty() {
             for error in errors {
                 error!("{error}");
@@ -625,7 +677,10 @@ pub async fn prepare_users(app_config_dto: &mut AppConfigDto, app_config: &AppCo
                     }
                 }
                 Err(err) => {
-                    warn!("Failed to load users from DB at {}: {err}", user_db_path.display());
+                    return Err(TuliproxError::ConfigApiProxy(format!(
+                        "Failed to load users from DB at {}: {err}",
+                        user_db_path.display()
+                    )));
                 }
             }
         }
@@ -1448,6 +1503,30 @@ async fn backfill_output_clusters_to_file(api_proxy: &ApiProxyConfig, cfg: &AppC
 // When we switch from one to other we need to migrate the existing data.
 /// # Panics
 pub async fn migrate_api_user(api_proxy: &mut ApiProxyConfig, cfg: &AppConfig, errors: &mut Vec<String>) {
+    let stored_users = read_stored_users(cfg).await;
+    if let Some(message) = &stored_users.load_error {
+        errors.push(message.clone());
+        return;
+    }
+    let candidate = merged_user_candidate(&api_proxy.user, &stored_users.users, api_proxy.use_user_db);
+    migrate_api_user_loaded(api_proxy, cfg, errors, &stored_users, candidate).await;
+}
+
+/// Persists the merged candidate built from the one DB read of this
+/// call. Strict reads validated the candidate before any write, so
+/// this only moves credentials between the stores.
+async fn migrate_api_user_loaded(
+    api_proxy: &mut ApiProxyConfig,
+    cfg: &AppConfig,
+    errors: &mut Vec<String>,
+    stored_users: &StoredUsers,
+    candidate: Vec<TargetUser>,
+) {
+    // A failed DB load was already logged. The file users stay in
+    // memory and no store is rewritten on top of an unreadable DB.
+    if stored_users.load_error.is_some() {
+        return;
+    }
     let paths = ArcSwap::load(&cfg.paths);
     let api_proxy_file = paths.api_proxy_file_path.as_str();
     if api_proxy.use_user_db {
@@ -1456,49 +1535,32 @@ pub async fn migrate_api_user(api_proxy: &mut ApiProxyConfig, cfg: &AppConfig, e
         if !&api_proxy.user.is_empty() {
             if let Err(err) = merge_api_user(cfg, &api_proxy.user).await {
                 errors.push(err.to_string());
-            } else {
-                let config = ArcSwap::load(&cfg.config);
-                let backup_dir = config.get_backup_dir();
-                api_proxy.user = vec![];
-                if let Err(err) =
-                    save_api_proxy(api_proxy_file, backup_dir.as_ref(), &ApiProxyConfigDto::from(&*api_proxy)).await
-                {
-                    errors.push(format!("Error saving api proxy file: {err}"));
-                }
-            }
-        }
-        match load_api_user(cfg).await {
-            Ok(users) => {
-                let mut users = users;
+                let mut users = stored_users.users.clone();
                 api_proxy.resolve_target_users(&mut users);
                 api_proxy.user = users;
+                return;
             }
-            Err(err) => {
-                println!("{err}");
-                errors.push(err.to_string());
+            let config = ArcSwap::load(&cfg.config);
+            let backup_dir = config.get_backup_dir();
+            api_proxy.user = vec![];
+            if let Err(err) =
+                save_api_proxy(api_proxy_file, backup_dir.as_ref(), &ApiProxyConfigDto::from(&*api_proxy)).await
+            {
+                errors.push(format!("Error saving api proxy file: {err}"));
             }
         }
+        let mut candidate = candidate;
+        api_proxy.resolve_target_users(&mut candidate);
+        api_proxy.user = candidate;
     } else {
         backfill_output_clusters_to_file(api_proxy, cfg, errors).await;
         let user_db_path = get_api_user_db_path(cfg);
-        if file_exists_async(&user_db_path).await {
+        if stored_users.db_exists {
             // we can't have user defined in db file.
             // we need to load them and save them into the config file
-            if let Ok(stored_users) = load_api_user(cfg).await {
-                let mut stored_users = stored_users;
-                api_proxy.resolve_target_users(&mut stored_users);
-                for stored_user in stored_users {
-                    if let Some(target_user) = api_proxy.user.iter_mut().find(|t| t.target == stored_user.target) {
-                        for stored_credential in &stored_user.credentials {
-                            if !target_user.credentials.iter().any(|c| c.username == stored_credential.username) {
-                                target_user.credentials.push(stored_credential.clone());
-                            }
-                        }
-                    } else {
-                        api_proxy.user.push(stored_user);
-                    }
-                }
-            }
+            let mut candidate = candidate;
+            api_proxy.resolve_target_users(&mut candidate);
+            api_proxy.user = candidate;
 
             let config = ArcSwap::load(&cfg.config);
             let backup_dir = config.get_backup_dir();
@@ -2278,5 +2340,122 @@ plans:
         let after = tokio::fs::read(&proxy_path).await.expect("read api-proxy.yml");
         assert_eq!(after, yaml.as_bytes(), "api-proxy.yml stays untouched when validation fails");
         assert!(db_path.exists(), "user db stays in place when validation fails");
+    }
+
+    const ALICE_YAML: &str = "server:\n  - name: default\n    protocol: http\n    host: localhost\n    port: 8901\n    timezone: UTC\n    message: ''\n    path: /\nuser:\n  - target: default\n    credentials:\n      - username: alice\n        password: alicepass\n        subsonic_password: alice-music\n";
+
+    async fn seed_proxy_and_sources(dir: &Path, yaml: &str) -> (std::path::PathBuf, tuliprox_core::model::AppConfig) {
+        let proxy_path = dir.join("api-proxy.yml");
+        tokio::fs::write(&proxy_path, yaml).await.expect("write api-proxy.yml");
+        let sources_path = dir.join("source.yml");
+        tokio::fs::write(&sources_path, "inputs: []\nsources: []\n").await.expect("write source.yml");
+        let app_config = test_app_config_with_proxy(&proxy_path);
+        let mut paths = (**app_config.paths.load()).clone();
+        paths.sources_file_path = sources_path.to_string_lossy().into_owned();
+        app_config.paths.store(std::sync::Arc::new(paths));
+        (proxy_path, app_config)
+    }
+
+    fn db_credential(
+        username: &str,
+        password: &str,
+        subsonic_password: &str,
+    ) -> tuliprox_core::model::ProxyUserCredentials {
+        let dto = shared::model::ProxyUserCredentialsDto {
+            username: username.to_string(),
+            password: password.to_string(),
+            subsonic_password: Some(subsonic_password.to_string()),
+            ..Default::default()
+        };
+        tuliprox_core::model::ProxyUserCredentials::from(&dto)
+    }
+
+    #[tokio::test]
+    async fn strict_read_fails_when_user_db_is_unreadable() {
+        let dir = tempdir().expect("temp dir");
+        let (_proxy_path, app_config) = seed_proxy_and_sources(dir.path(), ALICE_YAML).await;
+        let db_path = tuliprox_repository::get_api_user_db_path(&app_config);
+        tokio::fs::write(&db_path, b"garbage bytes that are not a user database".repeat(64))
+            .await
+            .expect("write corrupt user db");
+
+        let result = super::read_api_proxy_config(&app_config, true).await;
+
+        assert!(result.is_err(), "strict read must fail on an unreadable user db: {result:?}");
+        assert!(db_path.exists(), "unreadable user db stays in place when the strict read fails");
+    }
+
+    #[tokio::test]
+    async fn startup_read_tolerates_unreadable_user_db() {
+        let dir = tempdir().expect("temp dir");
+        let (_proxy_path, app_config) = seed_proxy_and_sources(dir.path(), ALICE_YAML).await;
+        let db_path = tuliprox_repository::get_api_user_db_path(&app_config);
+        tokio::fs::write(&db_path, b"garbage bytes that are not a user database".repeat(64))
+            .await
+            .expect("write corrupt user db");
+
+        let result = super::read_api_proxy_config_at_startup(&app_config, true).await;
+
+        let api_proxy = result.expect("startup read stays tolerant").expect("api proxy found");
+        assert_eq!(api_proxy.user.len(), 1);
+        assert_eq!(api_proxy.user[0].credentials.len(), 1);
+        assert_eq!(api_proxy.user[0].credentials[0].username, "alice");
+    }
+
+    #[tokio::test]
+    async fn prepare_users_fails_when_user_db_is_unreadable() {
+        let dir = tempdir().expect("temp dir");
+        let (_proxy_path, app_config) = seed_proxy_and_sources(dir.path(), ALICE_YAML).await;
+        let db_path = tuliprox_repository::get_api_user_db_path(&app_config);
+        tokio::fs::write(&db_path, b"garbage bytes that are not a user database".repeat(64))
+            .await
+            .expect("write corrupt user db");
+        let mut dto = shared::model::AppConfigDto {
+            api_proxy: Some(shared::model::ApiProxyConfigDto { use_user_db: true, ..Default::default() }),
+            ..Default::default()
+        };
+
+        let result = super::prepare_users(&mut dto, &app_config).await;
+
+        assert!(result.is_err(), "prepare_users must fail on an unreadable user db: {result:?}");
+    }
+
+    #[tokio::test]
+    async fn strict_read_rejects_cross_target_db_duplicate_and_keeps_both_stores() {
+        let dir = tempdir().expect("temp dir");
+        let yaml = "server:\n  - name: main\n    protocol: http\n    host: localhost\n    port: 8901\n    timezone: UTC\n    message: ''\n    path: /\nuser:\n  - target: main\n    credentials:\n      - username: alice\n        password: alicepass\n        subsonic_password: alice-music\n      - username: bob\n        password: bobpass\n        subsonic_password: bob-music\n";
+        let (proxy_path, app_config) = seed_proxy_and_sources(dir.path(), yaml).await;
+        let db_users = vec![tuliprox_core::model::TargetUser {
+            target: "other".to_string(),
+            credentials: vec![std::sync::Arc::new(db_credential("alice", "otherpass", "bob-music"))],
+        }];
+        tuliprox_repository::store_api_user(&app_config, &db_users).await.expect("seed user db");
+        let db_path = tuliprox_repository::get_api_user_db_path(&app_config);
+        assert!(db_path.exists(), "seeded user db exists");
+
+        let result = super::read_api_proxy_config(&app_config, true).await;
+
+        assert!(result.is_err(), "cross-target merged duplicate must fail the strict read: {result:?}");
+        let after = tokio::fs::read(&proxy_path).await.expect("read api-proxy.yml");
+        assert_eq!(after, yaml.as_bytes(), "api-proxy.yml stays untouched when validation fails");
+        assert!(db_path.exists(), "user db stays in place when validation fails");
+    }
+
+    #[tokio::test]
+    async fn strict_read_with_merged_duplicate_writes_no_plans_file() {
+        let dir = tempdir().expect("temp dir");
+        let yaml = "server:\n  - name: default\n    protocol: http\n    host: localhost\n    port: 8901\n    timezone: UTC\n    message: ''\n    path: /\nuser:\n  - target: default\n    credentials:\n      - username: alice\n        password: alicepass\n        subsonic_password: musicpass\nplans:\n  - name: legacy_plan\n    player_features:\n      recording_quota: 20GB\n";
+        let (_proxy_path, app_config) = seed_proxy_and_sources(dir.path(), yaml).await;
+        let db_users = vec![tuliprox_core::model::TargetUser {
+            target: "default".to_string(),
+            credentials: vec![std::sync::Arc::new(db_credential("mallory", "mallorypass", "musicpass"))],
+        }];
+        tuliprox_repository::store_api_user(&app_config, &db_users).await.expect("seed user db");
+        let plans_path = super::plans_file_path(dir.path().join("api-proxy.yml").to_str().expect("utf-8 path"));
+
+        let result = super::read_api_proxy_config(&app_config, true).await;
+
+        assert!(result.is_err(), "merged duplicate must fail the strict read: {result:?}");
+        assert!(!plans_path.exists(), "a rejected strict read writes no plans file");
     }
 }
