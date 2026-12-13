@@ -523,6 +523,7 @@
     },
     "INPUT_FORM": {
       "ALIASES": "أسماء مستعارة اختيارية تُستخدم لإدارة خطوط متعددة من نفس المزود.",
+      "DIRECTORIES": "مجلدات الفحص التي تقرأها هذه المدخلات. اتركها فارغة لاستخدام جميع المجلدات الممكّنة.",
       "EPG_SOURCES": "مصادر EPG (دليل البرامج الإلكتروني) المرتبطة بهذا الإدخال.\n يمكنك استخدام `auto` لإنشاء عنوان URL لـ EPG بناءً على إعدادات الإدخال الخاصة بك،\nأو يمكنك كتابة عنوان URL الكامل لـ EPG.",
       "FETCH_METHOD": "طريقة HTTP المستخدمة لاسترداد الإدخال (مثل GET، POST).",
       "HEADERS": "رؤوس HTTP المخصصة المُرسلة عند استرداد قائمة تشغيل الإدخال هذه.",
@@ -591,7 +592,8 @@
     "LIBRARY_CONFIG": {
       "ENABLED": "يُفعّل أو يُعطّل ميزة مكتبة الوسائط المحلية على مستوى العالم.",
       "FORMATS": "قائمة تنسيقات البيانات الوصفية للكتابة (مثل 'nfo' للملفات الجانبية المتوافقة مع Kodi).",
-      "SUPPORTED_EXTENSIONS": "قائمة امتدادات ملفات الفيديو (مثل mp4، mkv) المدعومة بواسطة الماسح."
+      "SUPPORTED_VOD_EXTENSIONS": "قائمة امتدادات ملفات الفيديو (مثل mp4، mkv) المدعومة بواسطة الماسح.",
+      "SUPPORTED_AUDIO_EXTENSIONS": "قائمة امتدادات الملفات الصوتية (مثل mp3، flac) المدعومة بواسطة الماسح كمسارات موسيقية."
     },
     "LIBRARY_METADATA_CONFIG": {
       "FALLBACK_TO_FILENAME": "إذا فشل حل NFO أو TMDB، يحاول Tuliprox تخمين البيانات الوصفية من اسم الملف.",
@@ -604,6 +606,7 @@
     },
     "LIBRARY_PLAYLIST_CONFIG": {
       "MOVIE_CATEGORY": "اسم فئة الأفلام المحلية في قائمة التشغيل المُولّدة (الافتراضي 'أفلام محلية').",
+      "MUSIC_CATEGORY": "اسم الفئة لمقاطع الموسيقى المحلية في قائمة التشغيل الناتجة (الافتراضي 'Music').",
       "SERIES_CATEGORY": "اسم فئة المسلسلات المحلية في قائمة التشغيل المُولّدة (الافتراضي 'مسلسلات محلية')."
     },
     "LOG_CONFIG": {
@@ -1658,6 +1661,8 @@
     "KODI": "Kodi",
     "LANGUAGE": "اللغة",
     "LIBRARY": "المكتبة المحلية",
+    "MUSIC_LIBRARY": "المكتبة الموسيقية",
+    "DIRECTORIES": "المجلدات",
     "LIBRARY_CONFIG": "المكتبة",
     "LIBRARIES": "المكتبات",
     "LIST": "قائمة",
@@ -1758,6 +1763,7 @@
     "MODEL_NUMBER": "رقم الطراز",
     "MOVIE": "فيلم",
     "MOVIE_CATEGORY": "فئة الأفلام",
+    "MUSIC_CATEGORY": "فئة الموسيقى",
     "MUSIC": "موسيقى",
     "MSG_KIND_AUTH_PERMISSION_DENIED": "تم رفض الإذن",
     "MSG_KIND_AUTH_SIGN_IN_FAILED": "فشل تسجيل الدخول",
@@ -2194,7 +2200,8 @@
     "STRM": "strm",
     "STRM_PROPS": "خصائص",
     "SUBMIT": "إرسال",
-    "SUPPORTED_EXTENSIONS": "الامتدادات المدعومة",
+    "SUPPORTED_VOD_EXTENSIONS": "امتدادات الفيديو المدعومة",
+    "SUPPORTED_AUDIO_EXTENSIONS": "امتدادات الصوت المدعومة",
     "TARGET": "هدف",
     "TARGETS": "الأهداف",
     "TECH": "تقنية",
@@ -3448,6 +3455,7 @@
   "SOURCE_EDITOR": {
     "BRICK_InputMediaServer": "خادم الوسائط",
     "BRICK_InputLibrary": "مكتبة",
+    "BRICK_InputMusicLibrary": "المكتبة الموسيقية",
     "BRICK_InputM3u": "M3u",
     "BRICK_InputStaged": "مُرحّل",
     "BRICK_InputPlugin": "إضافة",

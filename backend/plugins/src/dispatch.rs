@@ -619,6 +619,22 @@ mod tests {
     }
 
     #[test]
+    fn modified_local_audio_item_stays_local_audio() {
+        use shared::model::PlaylistItemType;
+
+        let mut list = items(&["a", "b"]);
+        list[1].header.item_type = PlaylistItemType::LocalAudio;
+        let scoped = all(&list);
+        // The plugin saw the track as a local video (no audio variant in
+        // the contract) and returns it regrouped under that handle.
+        let change = regrouped(&list, 1, 1, "Jazz");
+        let stats = merge("p", &mut list, &scoped, 500, vec![vec![change]]);
+        assert_eq!(stats, MergeStats { dropped: 0, modified: 1, ignored: 0 });
+        assert_eq!(list[1].header.item_type, PlaylistItemType::LocalAudio);
+        assert_eq!(&*list[1].header.group, "Jazz");
+    }
+
+    #[test]
     fn a_modified_entry_that_changes_nothing_is_not_counted() {
         let mut list = items(&["a"]);
         let scoped = all(&list);

@@ -357,7 +357,7 @@ impl InputWorker {
             UpdateTask::ProbeLive { .. } => true,
             // Local library and media-server probing must not depend on IPTV provider capacity.
             UpdateTask::ProbeStream { .. } => {
-                !(matches!(input_type, InputType::Library) || input_type.is_media_server())
+                !(matches!(input_type, InputType::Library | InputType::MusicLibrary) || input_type.is_media_server())
             }
             // Resolve tasks handle their own probe connection acquisition internally.
             // This avoids holding a provider connection for the entire duration of
@@ -369,7 +369,9 @@ impl InputWorker {
     fn batchable_generic_probe_xtream_cluster(item_type: PlaylistItemType) -> Option<XtreamCluster> {
         if item_type.is_live() {
             Some(XtreamCluster::Live)
-        } else if item_type.is_video() {
+        } else if item_type.is_video() && !item_type.is_audio() {
+            // Music tracks are local files; the Xtream batch probe is
+            // provider work for movies only.
             Some(XtreamCluster::Video)
         } else {
             None

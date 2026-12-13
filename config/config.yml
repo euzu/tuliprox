@@ -159,7 +159,7 @@ library:
     # - path: "/mnt/videos"
     #   enabled: false
 
-  supported_extensions:
+  supported_vod_extensions:
     - "mp4"
     - "mkv"
     - "avi"

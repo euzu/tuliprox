@@ -371,6 +371,9 @@ fn create_instance(spec: &BlockSpec) -> BlockInstance {
         BlockType::InputXtream => BlockInstance::Input(Rc::new(ConfigInputDto::new_with_type(InputType::Xtream))),
         BlockType::InputM3u => BlockInstance::Input(Rc::new(ConfigInputDto::new_with_type(InputType::M3u))),
         BlockType::InputLibrary => BlockInstance::Input(Rc::new(ConfigInputDto::new_with_type(InputType::Library))),
+        BlockType::InputMusicLibrary => {
+            BlockInstance::Input(Rc::new(ConfigInputDto::new_with_type(InputType::MusicLibrary)))
+        }
         BlockType::InputMediaServer => {
             BlockInstance::Input(Rc::new(ConfigInputDto::new_with_type(InputType::Jellyfin)))
         }
@@ -435,6 +438,9 @@ fn normalize_input_type_by_url(input: &mut ConfigInputDto, block_type: BlockType
         }
         BlockType::InputLibrary => {
             input.input_type = InputType::Library;
+        }
+        BlockType::InputMusicLibrary => {
+            input.input_type = InputType::MusicLibrary;
         }
         BlockType::InputMediaServer => {
             if !input.input_type.is_media_server() {

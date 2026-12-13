@@ -11,6 +11,9 @@ use std::{path::PathBuf, sync::Arc};
 pub struct LibraryScanDirectory {
     pub enabled: bool,
     pub path: String,
+    /// Unique (case-sensitive) name inputs select this directory by.
+    /// Conversion from the DTO always fills it (derived where unset).
+    pub name: String,
     pub content_type: LibraryContentType,
     pub recursive: bool,
     pub follow_symlinks: bool,
@@ -34,6 +37,7 @@ pub struct LibraryMetadataReadConfig {
 pub struct LibraryPlaylistConfig {
     pub movie_category: Arc<str>,
     pub series_category: Arc<str>,
+    pub music_category: Arc<str>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,7 +51,8 @@ pub struct ThumbnailConfig {
 pub struct LibraryConfig {
     pub enabled: bool,
     pub scan_directories: Vec<LibraryScanDirectory>,
-    pub supported_extensions: Vec<String>,
+    pub supported_vod_extensions: Vec<String>,
+    pub supported_audio_extensions: Vec<String>,
     pub metadata: LibraryMetadataConfig,
     pub playlist: LibraryPlaylistConfig,
     pub thumbnails: ThumbnailConfig,
@@ -97,28 +102,32 @@ macros::from_impl!(LibraryConfig);
 /// The scanner matches the lowercased `Path::extension` of each file, so only surrounding
 /// whitespace, one leading dot and case are dropped. Other characters (`mpeg-2`) and long
 /// extensions are kept. Returns `None` for an entry that names no extension.
-/// Normalizes configured extensions and upgrades a stored legacy default
-/// list to the current default so audio files scan in music directories.
-fn normalize_supported_extensions(raw: &[String]) -> Vec<String> {
-    shared::defaults::upgrade_legacy_supported_extensions(raw)
-}
+/// Normalizes a configured VOD list and takes known audio extensions out
+/// of it, as the DTO prepare does with a warning.
+fn normalize_vod_extensions(raw: &[String]) -> Vec<String> { shared::defaults::take_known_audio_extensions(raw).0 }
 
 impl From<&LibraryConfigDto> for LibraryConfig {
     fn from(dto: &LibraryConfigDto) -> Self {
+        let names = shared::model::resolve_scan_directory_names_lenient(&dto.scan_directories);
         Self {
             enabled: dto.enabled,
             scan_directories: dto
                 .scan_directories
                 .iter()
-                .map(|d| LibraryScanDirectory {
+                .zip(names)
+                .map(|(d, name)| LibraryScanDirectory {
                     enabled: d.enabled,
                     path: d.path.clone(),
+                    name,
                     content_type: d.content_type,
                     recursive: d.recursive,
                     follow_symlinks: d.follow_symlinks,
                 })
                 .collect(),
-            supported_extensions: normalize_supported_extensions(&dto.supported_extensions),
+            supported_vod_extensions: normalize_vod_extensions(&dto.supported_vod_extensions),
+            supported_audio_extensions: shared::defaults::normalize_supported_extensions(
+                &dto.supported_audio_extensions,
+            ),
             metadata: LibraryMetadataConfig {
                 read_existing: LibraryMetadataReadConfig {
                     kodi: dto.metadata.read_existing.kodi,
@@ -131,6 +140,7 @@ impl From<&LibraryConfigDto> for LibraryConfig {
             playlist: LibraryPlaylistConfig {
                 movie_category: dto.playlist.movie_category.as_str().intern(),
                 series_category: dto.playlist.series_category.as_str().intern(),
+                music_category: dto.playlist.music_category.as_str().intern(),
             },
             thumbnails: ThumbnailConfig {
                 enabled: dto.thumbnails.enabled,
@@ -139,6 +149,35 @@ impl From<&LibraryConfigDto> for LibraryConfig {
             },
         }
     }
+}
+
+/// Every directory an input selects must exist, and only the `library`
+/// and `music_library` inputs may select directories. The error names
+/// the input and the directory.
+pub fn validate_input_directories(
+    inputs: &[std::sync::Arc<crate::model::ConfigInput>],
+    scan_directories: &[LibraryScanDirectory],
+) -> Result<(), TuliproxError> {
+    for input in inputs {
+        if input.directories.is_empty() {
+            continue;
+        }
+        if !input.input_type.is_library() {
+            return Err(TuliproxError::Config(format!(
+                "Input '{}' uses directories, but only library and music_library inputs do",
+                input.name
+            )));
+        }
+        for name in &input.directories {
+            if !scan_directories.iter().any(|dir| dir.name == name.as_ref()) {
+                return Err(TuliproxError::Config(format!(
+                    "Input '{}' references unknown library directory '{name}'",
+                    input.name
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 pub fn validate_library_paths_from_dto(cfg: &ConfigDto) -> Result<(), TuliproxError> {
@@ -161,9 +200,13 @@ pub fn validate_library_paths_from_dto(cfg: &ConfigDto) -> Result<(), TuliproxEr
 
 #[cfg(test)]
 mod tests {
-    use super::validate_library_paths_from_dto;
-    use shared::model::{ConfigDto, LibraryConfigDto, LibraryScanDirectoryDto};
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use super::{validate_input_directories, validate_library_paths_from_dto, LibraryScanDirectory};
+    use crate::model::ConfigInput;
+    use shared::model::{ConfigDto, InputType, LibraryConfigDto, LibraryScanDirectoryDto};
+    use std::{
+        sync::Arc,
+        time::{SystemTime, UNIX_EPOCH},
+    };
 
     fn unique_missing_path() -> String {
         let nonce =
@@ -172,45 +215,53 @@ mod tests {
     }
 
     /// Configured extensions lose dot, spaces and case but keep every scanner-matchable character.
+    /// Known audio extensions leave the VOD list here too.
     #[test]
     fn supported_extensions_are_normalized_to_bare_lowercase() {
         let dto = LibraryConfigDto {
-            supported_extensions: [".MP3", " flac ", "mkv", ".", "MPEG-2", "longextension"]
-                .map(str::to_string)
-                .to_vec(),
+            supported_vod_extensions: [".MP3", "mkv", ".", "MPEG-2", "longextension"].map(str::to_string).to_vec(),
+            supported_audio_extensions: [".MP3", " flac "].map(str::to_string).to_vec(),
             ..Default::default()
         };
         let config = super::LibraryConfig::from(&dto);
-        assert_eq!(config.supported_extensions, vec!["mp3", "flac", "mkv", "mpeg-2", "longextension"]);
+        assert_eq!(config.supported_vod_extensions, vec!["mkv", "mpeg-2", "longextension"]);
+        assert_eq!(config.supported_audio_extensions, vec!["mp3", "flac"]);
     }
 
     #[test]
-    fn legacy_default_extensions_upgrade_to_current_default() {
+    fn vod_default_list_stays_the_vod_default() {
         let dto = LibraryConfigDto {
-            supported_extensions: shared::defaults::LEGACY_DEFAULT_SUPPORTED_LIBRARY_EXTENSIONS
-                .iter()
-                .map(|s| (*s).to_string())
-                .collect(),
+            supported_vod_extensions: shared::defaults::default_supported_vod_extensions(),
             ..Default::default()
         };
         let config = super::LibraryConfig::from(&dto);
-        assert_eq!(config.supported_extensions, shared::defaults::default_supported_library_extensions());
+        assert_eq!(config.supported_vod_extensions, shared::defaults::default_supported_vod_extensions());
+        assert_eq!(config.supported_audio_extensions, shared::defaults::default_supported_audio_extensions());
     }
 
     #[test]
-    fn uppercase_legacy_default_extensions_upgrade_to_current_default() {
+    fn uppercase_vod_default_list_is_normalized() {
         let dto = LibraryConfigDto {
-            supported_extensions: ["MP4", "MKV", "AVI", "MOV", "TS", "M4V", "WEBM"].map(str::to_string).to_vec(),
+            supported_vod_extensions: ["MP4", "MKV", "AVI", "MOV", "TS", "M4V", "WEBM"].map(str::to_string).to_vec(),
             ..Default::default()
         };
         let config = super::LibraryConfig::from(&dto);
-        assert_eq!(config.supported_extensions, shared::defaults::default_supported_library_extensions());
+        assert_eq!(config.supported_vod_extensions, shared::defaults::default_supported_vod_extensions());
         let decorated = LibraryConfigDto {
-            supported_extensions: [".MP4", " mkv ", "AVI", "MOV", "TS", "M4V", "WEBM"].map(str::to_string).to_vec(),
+            supported_vod_extensions: [".MP4", " mkv ", "AVI", "MOV", "TS", "M4V", "WEBM"].map(str::to_string).to_vec(),
             ..Default::default()
         };
         let config = super::LibraryConfig::from(&decorated);
-        assert_eq!(config.supported_extensions, shared::defaults::default_supported_library_extensions());
+        assert_eq!(config.supported_vod_extensions, shared::defaults::default_supported_vod_extensions());
+    }
+
+    #[test]
+    fn merged_old_list_in_vod_loses_its_audio_extensions() {
+        let mut merged = shared::defaults::default_supported_vod_extensions();
+        merged.extend(shared::defaults::AUDIO_EXTENSIONS.iter().map(|ext| (*ext).to_string()));
+        let dto = LibraryConfigDto { supported_vod_extensions: merged, ..Default::default() };
+        let config = super::LibraryConfig::from(&dto);
+        assert_eq!(config.supported_vod_extensions, shared::defaults::default_supported_vod_extensions());
     }
 
     #[test]
@@ -268,5 +319,69 @@ mod tests {
         };
 
         validate_library_paths_from_dto(&cfg).expect("existing scan directory should pass validation");
+    }
+
+    fn scan_directories() -> Vec<LibraryScanDirectory> {
+        vec![
+            LibraryScanDirectory {
+                enabled: true,
+                path: "/media/movies".to_string(),
+                name: "movies".to_string(),
+                ..Default::default()
+            },
+            LibraryScanDirectory {
+                enabled: true,
+                path: "/media/music".to_string(),
+                name: "music".to_string(),
+                ..Default::default()
+            },
+        ]
+    }
+
+    fn input(name: &str, input_type: InputType, directories: &[&str]) -> Arc<ConfigInput> {
+        Arc::new(ConfigInput {
+            name: Arc::from(name),
+            input_type,
+            directories: directories.iter().map(|dir| Arc::from(*dir)).collect(),
+            ..ConfigInput::default()
+        })
+    }
+
+    #[test]
+    fn input_directories_accept_known_names_for_library_inputs() {
+        let inputs = vec![
+            input("video", InputType::Library, &["movies"]),
+            input("music", InputType::MusicLibrary, &["music", "movies"]),
+            input("all", InputType::Library, &[]),
+        ];
+        validate_input_directories(&inputs, &scan_directories()).expect("known names pass");
+    }
+
+    #[test]
+    fn input_directories_reject_unknown_names_naming_input_and_directory() {
+        let inputs = vec![input("music", InputType::MusicLibrary, &["jazz"])];
+        let err = validate_input_directories(&inputs, &scan_directories()).expect_err("unknown name must fail");
+        assert!(err.to_string().contains("'music'"), "{err}");
+        assert!(err.to_string().contains("'jazz'"), "{err}");
+    }
+
+    #[test]
+    fn input_directories_reject_non_library_inputs() {
+        let inputs = vec![input("list", InputType::M3u, &["movies"])];
+        let err = validate_input_directories(&inputs, &scan_directories()).expect_err("wrong type must fail");
+        assert!(err.to_string().contains("'list'"), "{err}");
+    }
+
+    #[test]
+    fn core_config_names_scan_directories_from_the_dto() {
+        let config = super::LibraryConfig::from(&LibraryConfigDto {
+            scan_directories: vec![
+                LibraryScanDirectoryDto { path: "/media/movies".to_string(), ..Default::default() },
+                LibraryScanDirectoryDto { path: "/other/movies".to_string(), ..Default::default() },
+            ],
+            ..LibraryConfigDto::default()
+        });
+        let names: Vec<&str> = config.scan_directories.iter().map(|dir| dir.name.as_str()).collect();
+        assert_eq!(names, vec!["movies", "movies-2"]);
     }
 }

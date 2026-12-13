@@ -18,7 +18,7 @@ pub use metadata_iterator::*;
 pub use metadata_resolver::*;
 pub use metadata_storage::*;
 pub use music::*;
-pub use music_index::{AlbumListQuery, AlbumListType, MusicIndex, MusicIndexHolder, MusicScanDir};
+pub use music_index::{track_id, AlbumListQuery, AlbumListType, MusicIndex, MusicIndexHolder, MusicScanDir};
 pub use nfo_reader::*;
 pub use processor::*;
 pub use scanner::*;

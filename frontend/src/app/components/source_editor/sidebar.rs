@@ -9,10 +9,11 @@ use crate::{
 };
 use yew::prelude::*;
 
-pub const BLOCK_TYPES_INPUT: [BlockType; 7] = [
+pub const BLOCK_TYPES_INPUT: [BlockType; 8] = [
     BlockType::InputXtream,
     BlockType::InputM3u,
     BlockType::InputLibrary,
+    BlockType::InputMusicLibrary,
     BlockType::InputStalker,
     BlockType::InputStaged,
     BlockType::InputMediaServer,
@@ -28,6 +29,7 @@ mod tests {
         assert!(BLOCK_TYPES_INPUT.contains(&BlockType::InputXtream));
         assert!(BLOCK_TYPES_INPUT.contains(&BlockType::InputM3u));
         assert!(BLOCK_TYPES_INPUT.contains(&BlockType::InputLibrary));
+        assert!(BLOCK_TYPES_INPUT.contains(&BlockType::InputMusicLibrary));
         assert!(BLOCK_TYPES_INPUT.contains(&BlockType::InputStaged));
         assert!(BLOCK_TYPES_INPUT.contains(&BlockType::InputMediaServer));
         assert!(BLOCK_TYPES_INPUT.contains(&BlockType::InputPlugin));

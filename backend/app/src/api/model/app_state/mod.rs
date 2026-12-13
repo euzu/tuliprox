@@ -22,6 +22,8 @@ mod change_detection;
 mod hls_state;
 mod http_clients;
 mod music_index;
+mod music_target_catalogs;
+mod music_view;
 mod network_access;
 mod override_state;
 mod player_rpc_windows;
@@ -55,9 +57,9 @@ pub use self::test_support::{
     sample_job_changed_event, sample_job_changed_event_job,
 };
 pub use self::{
-    auth_state::*, cancel_tokens::*, hls_state::*, http_clients::*, override_state::*, player_rpc_windows::*,
-    playlist_update_control::*, plugin_state::*, recording_state::*, reload::*, resource_cache::*, scrobble::*,
-    subsonic_state::*, system_jobs::*, transcode_gate::*, view::*,
+    auth_state::*, cancel_tokens::*, hls_state::*, http_clients::*, music_target_catalogs::*, music_view::*,
+    override_state::*, player_rpc_windows::*, playlist_update_control::*, plugin_state::*, recording_state::*,
+    reload::*, resource_cache::*, scrobble::*, subsonic_state::*, system_jobs::*, transcode_gate::*, view::*,
 };
 
 /// Root server state. It always lives behind one `Arc<AppState>` and is never
@@ -83,6 +85,10 @@ pub struct AppState {
     pub metadata_manager: Arc<MetadataUpdateManager>,
     /// The published music index for the Subsonic API, empty while disabled.
     pub music_index: Arc<tuliprox_library::library::MusicIndexHolder>,
+    /// Per-target music catalogs written by target runs, read lazily.
+    pub music_target_catalogs: Arc<MusicTargetCatalogs>,
+    /// Cached per-target music views derived from catalog and index.
+    pub music_views: Arc<MusicViewCache>,
     /// Running Subsonic transcodes, capped by the live config value.
     pub subsonic_transcodes: Arc<TranscodeGate>,
     /// Per-user Subsonic state: stars, ratings, plays, playlists, queue, bookmarks.

@@ -44,7 +44,11 @@ impl AppState {
                     .scan_directories
                     .iter()
                     .filter(|dir| dir.enabled)
-                    .map(|dir| MusicScanDir { path: dir.path.clone(), content_type: dir.content_type })
+                    .map(|dir| MusicScanDir {
+                        path: dir.path.clone(),
+                        name: dir.name.clone(),
+                        content_type: dir.content_type,
+                    })
                     .collect()
             });
         if scan_dirs.is_empty() {
@@ -203,7 +207,8 @@ mod tests {
                     content_type: shared::model::LibraryContentType::Music,
                     ..Default::default()
                 }],
-                supported_extensions: Vec::new(),
+                supported_vod_extensions: Vec::new(),
+                supported_audio_extensions: Vec::new(),
                 metadata: tuliprox_core::model::LibraryMetadataConfig {
                     read_existing: tuliprox_core::model::LibraryMetadataReadConfig {
                         kodi: false,
@@ -216,6 +221,7 @@ mod tests {
                 playlist: tuliprox_core::model::LibraryPlaylistConfig {
                     movie_category: std::sync::Arc::from(""),
                     series_category: std::sync::Arc::from(""),
+                    music_category: std::sync::Arc::from(""),
                 },
                 thumbnails: tuliprox_core::model::ThumbnailConfig { enabled: false, width: 320, height: 180 },
             }),

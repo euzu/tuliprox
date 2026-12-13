@@ -33,6 +33,7 @@ mod playlist_item_type_serde {
             "local_video" | "LocalVideo" => Ok(PlaylistItemType::LocalVideo),
             "local_series" | "LocalSeries" => Ok(PlaylistItemType::LocalSeries),
             "local_series_info" | "LocalSeriesInfo" => Ok(PlaylistItemType::LocalSeriesInfo),
+            "local_audio" | "LocalAudio" => Ok(PlaylistItemType::LocalAudio),
             _ => Err(D::Error::custom(format!("Invalid PlaylistItemType: {value}"))),
         }
     }

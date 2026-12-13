@@ -2,7 +2,7 @@ use crate::{
     library::{music::derive_music_names_from_components, scanner::ScannedMediaFile, SeriesKey},
     ptt::{ptt_parse_title, PttMetadata},
 };
-use shared::{defaults::is_audio_extension, model::LibraryContentType};
+use shared::model::LibraryContentType;
 use std::collections::HashMap;
 
 // Classification result for a library file
@@ -57,10 +57,10 @@ impl MediaClassifier {
         file: &ScannedMediaFile,
         episode_counters: &mut HashMap<(String, u32), u32>,
     ) -> MediaClassification {
-        // Audio files are music tracks. The scanner only catalogs them
-        // in music and auto directories, so this branch needs no
-        // content-type check of its own.
-        if is_audio_extension(&file.extension) {
+        // Files from the configured audio list are music tracks. The
+        // scanner only catalogs them in music and auto directories, so
+        // this branch needs no content-type check of its own.
+        if file.is_audio {
             let derived = derive_music_names_from_components(&file.relative_folders, &file.file_name);
             return MediaClassification::Music {
                 artist: derived.artist,
@@ -206,6 +206,7 @@ mod tests {
             file_path: parent_path.to_string(),
             file_name: file_name.to_string(),
             extension: "mkv".to_string(),
+            is_audio: false,
             size_bytes: 1024,
             modified_timestamp: 0,
             content_type,
@@ -219,7 +220,7 @@ mod tests {
         content_type: LibraryContentType,
     ) -> ScannedMediaFile {
         let extension = file_name.rsplit('.').next().unwrap_or_default().to_string();
-        ScannedMediaFile { extension, ..create_test_file(file_name, parent_path, content_type) }
+        ScannedMediaFile { extension, is_audio: true, ..create_test_file(file_name, parent_path, content_type) }
     }
 
     #[test]
@@ -454,6 +455,25 @@ mod tests {
         assert!(classification.is_music());
         assert!(!classification.is_movie());
         assert!(!classification.is_series());
+    }
+
+    #[test]
+    fn custom_audio_list_extension_classifies_as_music() {
+        let mut counters = HashMap::new();
+        let file = create_test_audio_file("Skip.xyz", "/music", LibraryContentType::Auto);
+        let classification = MediaClassifier::classify(&file, &mut counters);
+        assert!(classification.is_music());
+        assert!(!classification.is_movie());
+    }
+
+    #[test]
+    fn file_outside_the_audio_list_classifies_as_video() {
+        let mut counters = HashMap::new();
+        let mut file = create_test_audio_file("Song.mp3", "/music", LibraryContentType::Auto);
+        file.is_audio = false;
+        let classification = MediaClassifier::classify(&file, &mut counters);
+        assert!(classification.is_movie());
+        assert!(!classification.is_music());
     }
 
     #[test]

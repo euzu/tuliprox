@@ -574,6 +574,8 @@ pub(in crate::api::api_utils::tests) fn create_test_app_state_for_config(app_cfg
         geoip,
         metadata_manager,
         music_index: Arc::new(tuliprox_library::library::MusicIndexHolder::new()),
+        music_target_catalogs: Arc::new(crate::api::model::MusicTargetCatalogs::new()),
+        music_views: Arc::new(crate::api::model::MusicViewCache::new()),
         subsonic_transcodes: Arc::new(crate::api::model::TranscodeGate::new()),
         subsonic_users,
         auth: crate::api::model::AuthState::for_tests(),

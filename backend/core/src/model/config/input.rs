@@ -694,6 +694,9 @@ pub struct ConfigInput {
     /// `input-request`. Empty unless `InputType::Plugin`.
     pub plugin_options: Vec<(String, String)>,
     pub managed_channels: Vec<shared::model::PluginRef>,
+    /// Scan directory names this input reads (`library` and
+    /// `music_library` only). Empty means every scan directory.
+    pub directories: Vec<Arc<str>>,
     /// Where this input comes from; a request-built input is not part of the loaded sources.
     pub origin: InputOrigin,
 }
@@ -1031,6 +1034,7 @@ impl ConfigInput {
             | InputType::Stalker
             | InputType::StalkerBatch
             | InputType::Library
+            | InputType::MusicLibrary
             | InputType::Staged
             | InputType::Plugin => {}
         }
@@ -1308,6 +1312,7 @@ impl ConfigInput {
             plugin: self.plugin.clone(),
             plugin_options: self.plugin_options.clone(),
             managed_channels: Vec::new(),
+            directories: self.directories.clone(),
             origin: self.origin,
         }
     }
@@ -1478,6 +1483,7 @@ impl From<&ConfigInputDto> for ConfigInput {
             plugin: dto.plugin.clone(),
             plugin_options: shared::model::plugin_options(&dto.plugin_config),
             managed_channels: dto.managed_channels.clone(),
+            directories: dto.directories.iter().map(|name| name.as_str().intern()).collect(),
             origin: InputOrigin::Configured,
         }
     }

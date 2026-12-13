@@ -1,6 +1,6 @@
 use crate::app::components::config::config_page::ConfigForm;
 use shared::{
-    defaults::is_default_supported_library_extensions,
+    defaults::{is_default_supported_audio_extensions, is_default_supported_vod_extensions},
     error::TuliproxError,
     model::{
         default_listenbrainz_api_url, ConfigDto, HdHomeRunConfigDto, JobsConfigDto, LibraryConfigDto,
@@ -22,7 +22,10 @@ macro_rules! set_config_field {
 
 fn is_library_toggle_only_update(cfg: &LibraryConfigDto) -> bool {
     cfg.scan_directories.is_empty()
-        && (cfg.supported_extensions.is_empty() || is_default_supported_library_extensions(&cfg.supported_extensions))
+        && (cfg.supported_vod_extensions.is_empty()
+            || is_default_supported_vod_extensions(&cfg.supported_vod_extensions))
+        && (cfg.supported_audio_extensions.is_empty()
+            || is_default_supported_audio_extensions(&cfg.supported_audio_extensions))
         && cfg.metadata == LibraryMetadataConfigDto::default()
         && cfg.playlist == LibraryPlaylistConfigDto::default()
         && cfg.thumbnails == ThumbnailConfigDto::default()

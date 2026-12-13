@@ -1193,8 +1193,11 @@ mod tests {
                 ..MusicMetadata::default()
             }),
         );
-        let dirs =
-            vec![MusicScanDir { path: "/lib".to_string(), content_type: shared::model::LibraryContentType::Music }];
+        let dirs = vec![MusicScanDir {
+            path: "/lib".to_string(),
+            name: String::new(),
+            content_type: shared::model::LibraryContentType::Music,
+        }];
         let index = MusicIndex::build(&[entry], &dirs, "");
         let track_id = index.tracks()[0].id.to_string();
         (index, track_id)

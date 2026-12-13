@@ -78,7 +78,8 @@ pub(super) async fn process_manual_update<E: EventSink + Clone + 'static, M: Met
                 .clone();
             (library, config.metadata_update.clone(), config.storage_dir.clone())
         };
-        let processor = LibraryProcessor::new(library, metadata.as_ref(), ctx.client.clone(), &storage_dir);
+        let processor = LibraryProcessor::new(library, metadata.as_ref(), ctx.client.clone(), &storage_dir)
+            .with_scan_inputs(&ctx.config.sources.load().inputs);
         let rebuild = rebuild_after_scan(
             processor.scan_for_target_rebuild(),
             |result| {

@@ -13,7 +13,7 @@ form-urlencoded body. Responses use the Subsonic envelope (`status`, `version`, 
 ## Setup
 
 Three parts are needed: a library scan directory for the music files, the `subsonic:` block in `config.yml`, and a
-user who may use the API.
+user who may use the API and whose target carries a `music_library` input.
 
 ### 1. Library scan directory
 
@@ -22,21 +22,54 @@ Add a scan directory with `content_type: music` under `library:` in `config.yml`
 files: `auto` classifies by file extension. Each scan directory keeps its own `enabled`, `recursive` and
 `follow_symlinks` settings.
 
-The default `supported_extensions` list contains the video extensions and these audio extensions: `mp3`, `flac`,
-`m4a`, `aac`, `ogg`, `oga`, `opus`, `wav`, `wma`, `aiff`, `ape`, `wv`. Extension matching ignores case and a
-leading dot.
+The video and audio extensions are configured in two separate lists under `library:` in `config.yml`. The
+default `supported_vod_extensions` list is `mp4`, `mkv`, `avi`, `mov`, `ts`, `m4v`, `webm`. The default
+`supported_audio_extensions` list is `mp3`, `flac`, `m4a`, `aac`, `ogg`, `oga`, `opus`, `wav`, `wma`, `aiff`,
+`ape`, `wv`. Extension matching ignores case and a leading dot. The old key `supported_extensions` still loads
+as an alias of `supported_vod_extensions`, and new files are written with the new key.
 
-Music files are recognized by the built-in audio extension list: `mp3`, `flac`, `m4a`, `aac`, `ogg`, `oga`,
-`opus`, `wav`, `wma`, `aiff`, `ape`, `wv`. Only files with one of these extensions become music tracks. Adding
-other extensions to `supported_extensions` does not make them tracks: a music directory catalogs only the
-built-in audio extensions, and an `auto` directory classifies any other extension as video.
+A file becomes a music track when its extension is in `supported_audio_extensions`; a file with an extension
+in `supported_vod_extensions` is a video file. Adding an extension to the VOD list does not make it a track,
+and removing an audio extension from `supported_audio_extensions` removes those files from the catalog. An
+extension in both lists is a config error that names the extension.
 
-A custom `supported_extensions` list must include the audio extensions your library uses. A file becomes a
-track only when its extension is in both the configured list and the built-in audio list, so removing an
-audio extension from `supported_extensions` removes those files from the catalog.
+Older configs may carry known audio extensions (for example `mp3`) in the VOD list. On load they are removed
+from that list with one warning that names them and says they belong to `supported_audio_extensions`. They are
+not added to a custom audio list automatically; the default audio list already contains them.
 
 Run a library scan after adding the directory (schedule, CLI `--scan-library`, or the library scan API). The music
 catalog is built from the scan result and is rebuilt after every scan.
+
+The same catalog also feeds targets through an input of type `music_library` in `source.yml`. That input emits
+only the music tracks, as playlist items with the track title, `Artist - Title` as the name, the album artist as
+the group, the genres and the year; the album name stays in the item description. Target filters and mapping see
+these values, so a target can receive only part of the music library, for example one album folder with
+`Url ~ ".*/Kind of Blue/.*"`. The `library` input stays reserved for movies and series. Both inputs can limit
+themselves to named scan directories with `directories: [name, ...]` in `source.yml` (see
+[Local Library](./local-library.md)); without the list they cover every enabled directory. A music folder in this
+API carries the name of its scan directory.
+
+The catalog a user sees in this API is the music of the user's target: the tracks of the `music_library` input in
+that target after the target's filters ran. Browse, search and list answers hold only those tracks, and album
+song counts and durations, artist album counts and genre counts come from the visible tracks only. Split the
+music per target with filters, for example `Genre ~ "Jazz"` for one target and a directory-limited input
+(`directories: [kids]`) for another. A target without a `music_library` input gives its users an empty catalog:
+empty folder, album, artist and genre lists, and no errors. The target catalog is written by each target run, so a
+freshly added input serves its tracks after the next run of that target.
+
+Every endpoint that takes an id checks the caller's target: `getSong`, `getAlbum`, `getArtist`, `getMusicDirectory`
+(directory, album and artist ids), `stream`, `download`, `getCoverArt` (track, album, artist and directory ids),
+`getLyrics` and `getLyricsBySongId`, `star` and `unstar`, `setRating`, `scrobble` in both submission modes, the song
+lists of `createPlaylist` and `updatePlaylist`, `savePlayQueue` and `savePlayQueueByIndex`, `createBookmark` and
+`deleteBookmark`, and the id inputs of `getSimilarSongs`, `getSimilarSongs2` and `getTopSongs`. An id outside the
+user's target answers exactly like an unknown id: Subsonic error 70 on the XML and JSON endpoints, and the same HTTP
+status as an unknown id on the binary routes. Write endpoints store nothing for such an id; `unstar` and
+`deleteBookmark` answer ok, as they do for unknown ids, and keep the hidden entry. Readers of per-user state filter
+invisible entries on output without deleting them: the starred lists, `getPlaylists` (song counts and durations count
+visible tracks only), `getPlaylist`, the play queues (the current entry and its index follow the shown entries) and
+`getBookmarks`. A public playlist of another user is filtered by the viewer's target, and `getNowPlaying` shows only
+entries whose track is visible to the viewer. Hidden entries stay stored and reappear unchanged when the target
+carries the tracks again, for example after a filter change and the next target run.
 
 ### 2. The `subsonic:` block
 
@@ -60,6 +93,8 @@ A user may use the music API only when all of these hold:
   plan value; off only when neither the user nor the plan sets it.
 * The account passes the normal proxy-user checks (active, not expired, plan resolvable, filter valid) and has a
   target.
+* The user's target contains a `music_library` input and has run at least once. Without one, the user gets an
+  empty catalog in every list answer.
 * The user's `network_access` rules allow the client address (see Authentication).
 
 Optionally set a per-user `subsonic_password` on the user (`user[].credentials[].subsonic_password` in
@@ -107,6 +142,17 @@ user:
           music: true
 ```
 
+In `source.yml`, attach the music input to the same target. The user then sees exactly the tracks that survive
+the target pipeline; split them there with filters:
+
+```yaml
+# In source.yml
+inputs:
+  - name: my_music_library
+    type: music_library
+    enabled: true
+```
+
 ### Setup in the Web UI
 
 Every setting above is also available in the Web UI. Config pages open read-only; switch them to edit mode with the
@@ -122,6 +168,8 @@ lock button at the top right and save when you are done.
      browser, "Clear" removes it. Save the user to apply it.
    * Under "Player features", set "Music" to "Enabled", or leave it on "Inherit from plan".
    * Settings > Plans has the same "Music" switch for all members of a plan.
+   * In the source editor, attach a `music_library` input to the user's target and run the target once. The user
+     sees the music that survives that target's filters; without the input the catalog is empty.
 4. **Scrobbling per user:** Settings > User, row menu > "Music scrobbling". Here you store the user's ListenBrainz
    token and connect or disconnect Last.fm (see Scrobbling). The entry is shown only while the music API is enabled
    and only to admins with write access to users.
@@ -256,7 +304,7 @@ Playlists, user data and playback state:
 | `getPlayQueueByIndex`, `savePlayQueueByIndex`      | Play queue by index (extension).                          |
 | `getBookmarks`, `createBookmark`, `deleteBookmark` | Bookmarks on tracks.                                      |
 | `getUser`                                          | The signed-in user and its folder list. Own account only. |
-| `getScanStatus`                                    | Whether a scan runs, and the track count.                 |
+| `getScanStatus`                                    | Whether a scan runs, and the visible track count.         |
 | `startScan`                                        | Always answers error 50; scans do not start over `/rest`. |
 
 Media:
@@ -392,9 +440,13 @@ honors a server `Retry-After`. Now-playing notes are sent once, without retry. L
 
 ## Limitations
 
-* Music folders are the library scan directories. Remote media-server catalogs (Jellyfin, Emby, Plex) are not
+* Music folders are the library scan directories, named by their directory `name`. Remote media-server
+  catalogs (Jellyfin, Emby, Plex) are not
   exposed over `/rest`.
-* Music is not part of the M3U, Xtream or STRM outputs. Those outputs carry the movie and series library only.
+* Music tracks reach M3U, Xtream or STRM outputs only through a `music_library` input attached to a target. The
+  `library` input carries the movie and series library only.
+* Per-user state for tracks outside the user's target (stars, ratings, playlists, play queue, bookmarks, play counts)
+  stays stored but hidden. It is not deleted and reappears when the target carries the tracks again.
 * There is no metadata enrichment: no MusicBrainz, Cover Art Archive or Last.fm lookups for artist and album info,
   similar songs or top songs (see the empty-data endpoints above), and no internet lookups during requests.
 * No jukebox, podcasts, internet radio, shares, user administration, chat or video endpoints (HTTP 501 and 410

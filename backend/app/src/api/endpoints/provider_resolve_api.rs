@@ -36,7 +36,7 @@ struct ProviderResolveItem<'a> {
 fn stream_type_for_item(item: ProviderResolveItem<'_>) -> &'static str {
     match item.item_type {
         PlaylistItemType::Live | PlaylistItemType::LiveHls | PlaylistItemType::LiveDash => "live",
-        PlaylistItemType::Video | PlaylistItemType::LocalVideo => "movie",
+        PlaylistItemType::Video | PlaylistItemType::LocalVideo | PlaylistItemType::LocalAudio => "movie",
         PlaylistItemType::Series
         | PlaylistItemType::SeriesInfo
         | PlaylistItemType::LocalSeries

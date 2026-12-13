@@ -505,6 +505,8 @@ async fn create_shared_data(
         geoip,
         metadata_manager,
         music_index: Arc::new(tuliprox_library::library::MusicIndexHolder::new()),
+        music_target_catalogs: Arc::new(crate::api::model::MusicTargetCatalogs::new()),
+        music_views: Arc::new(crate::api::model::MusicViewCache::new()),
         subsonic_transcodes: Arc::new(crate::api::model::TranscodeGate::new()),
         subsonic_users: crate::api::model::SubsonicUserState::for_app_config(
             app_config,
@@ -769,6 +771,7 @@ pub async fn start_server(app_config: Arc<AppConfig>, targets: Arc<ProcessTarget
     app_state.spawn_music_index_rebuild();
     // The subsonic token lives across config reloads and ends at shutdown.
     app_state.spawn_music_index_rescan_listener(&app_state.cancel_tokens.load().subsonic);
+    app_state.spawn_music_target_catalog_listener(&app_state.cancel_tokens.load().subsonic);
     exec_provider_dns(&app_state.app_config, &cancel_token_provider_dns);
     exec_qos_aggregation_with_listener(
         &app_state.app_config,
@@ -1445,6 +1448,8 @@ mod tests {
                 geoip,
                 metadata_manager,
                 music_index: Arc::new(tuliprox_library::library::MusicIndexHolder::new()),
+                music_target_catalogs: Arc::new(crate::api::model::MusicTargetCatalogs::new()),
+                music_views: Arc::new(crate::api::model::MusicViewCache::new()),
                 subsonic_transcodes: Arc::new(crate::api::model::TranscodeGate::new()),
                 subsonic_users,
                 auth: crate::api::model::AuthState::for_tests(),

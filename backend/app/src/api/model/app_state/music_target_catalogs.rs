@@ -1,0 +1,429 @@
+//! Per-target music catalogs for the Subsonic API.
+//!
+//! The target run writes the track ids that survived its pipeline to
+//! `music_tracks.json` in the target storage directory. This holder
+//! reads that file lazily per target and caches the set keyed by the
+//! file path, modification time and length, so a rewritten file is
+//! picked up on the next read. A missing or unreadable file reads as
+//! an empty set. The playlist update event drops the cached entries
+//! of the published targets, so a new run is visible at once even
+//! when the rewritten file keeps its size and modification time.
+//! Each target carries a generation that invalidation bumps: a load
+//! captures the generation before it reads and stores its result
+//! only while the generation stands, so a load that started before
+//! a rewrite never installs the old set after the invalidation.
+//! Every load also stamps its set with a strictly increasing time,
+//! which the music view exposes as part of its change stamp.
+
+use super::AppState;
+use log::warn;
+use shared::model::{EventKind, EventKindMask, EventMessage};
+use std::{
+    collections::{BTreeSet, HashMap},
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::SystemTime,
+};
+use tokio_util::sync::CancellationToken;
+use tuliprox_core::model::Config;
+
+/// The music track ids of one target, as a sorted set.
+#[derive(Debug, Default)]
+pub struct TargetMusicSet {
+    track_ids: BTreeSet<Arc<str>>,
+    stamp_ms: i64,
+}
+
+impl TargetMusicSet {
+    pub fn new(track_ids: impl IntoIterator<Item = String>) -> Self {
+        Self { track_ids: track_ids.into_iter().map(Arc::from).collect(), stamp_ms: 0 }
+    }
+
+    /// A set loaded by the catalog holder, stamped with its load
+    /// time so a catalog change alone moves the view change stamp.
+    pub fn new_stamped(track_ids: impl IntoIterator<Item = String>, stamp_ms: i64) -> Self {
+        Self { track_ids: track_ids.into_iter().map(Arc::from).collect(), stamp_ms }
+    }
+
+    /// An empty set stamped like [`Self::new_stamped`].
+    pub fn empty_stamped(stamp_ms: i64) -> Self { Self { track_ids: BTreeSet::new(), stamp_ms } }
+
+    /// Load time of this set in milliseconds since the epoch, or 0
+    /// for a set built without the catalog holder.
+    pub fn stamp_ms(&self) -> i64 { self.stamp_ms }
+
+    pub fn contains(&self, track_id: &str) -> bool { self.track_ids.contains(track_id) }
+
+    pub fn is_empty(&self) -> bool { self.track_ids.is_empty() }
+
+    pub fn len(&self) -> usize { self.track_ids.len() }
+
+    pub fn track_ids(&self) -> impl Iterator<Item = &Arc<str>> { self.track_ids.iter() }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct CatalogKey {
+    path: PathBuf,
+    modified: Option<SystemTime>,
+    len: u64,
+}
+
+struct CachedCatalog {
+    key: Option<CatalogKey>,
+    set: Arc<TargetMusicSet>,
+}
+
+#[derive(Default)]
+struct CatalogState {
+    entries: HashMap<String, CachedCatalog>,
+    generations: HashMap<String, u64>,
+}
+
+/// Lazy per-target music catalogs with a file-stamp cache. The lock is
+/// never held across an await: concurrent first loads may both read
+/// the file, and a load stores its result only while the target
+/// generation it captured still stands.
+#[derive(Default)]
+pub struct MusicTargetCatalogs {
+    state: Mutex<CatalogState>,
+    last_stamp: std::sync::atomic::AtomicI64,
+    empty: Arc<TargetMusicSet>,
+}
+
+impl MusicTargetCatalogs {
+    pub fn new() -> Self { Self::default() }
+
+    /// Number of targets with a cached entry.
+    pub fn cached_targets(&self) -> usize {
+        self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).entries.len()
+    }
+
+    /// Drops one target's cached entry and bumps its generation, so
+    /// a load that started earlier cannot install its old result.
+    /// Unknown targets are ignored apart from the generation bump.
+    pub fn remove(&self, target_name: &str) { self.invalidate(Some(target_name)); }
+
+    /// Drops cached entries and bumps the generation of every
+    /// dropped target. `None` drops every target.
+    pub fn invalidate(&self, target_name: Option<&str>) {
+        let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(name) = target_name {
+            state.entries.remove(name);
+            bump_generation(&mut state.generations, name);
+        } else {
+            state.entries.clear();
+            for generation in state.generations.values_mut() {
+                *generation = generation.wrapping_add(1);
+            }
+        }
+    }
+
+    /// The generation of one target and its cached set when the
+    /// file stamp still matches. Capturing registers the target,
+    /// so a later invalidation bumps even a load in flight.
+    fn capture_generation(&self, target_name: &str, key: Option<&CatalogKey>) -> (u64, Option<Arc<TargetMusicSet>>) {
+        let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let generation = *state.generations.entry(target_name.to_string()).or_insert(0);
+        let hit = state
+            .entries
+            .get(target_name)
+            .filter(|cached| cached.key.as_ref() == key)
+            .map(|cached| Arc::clone(&cached.set));
+        (generation, hit)
+    }
+
+    /// Stores one loaded set while the captured generation still
+    /// stands. Returns false for a stale load after an
+    /// invalidation; the next read then loads the current file.
+    fn store_if_current(
+        &self,
+        target_name: &str,
+        generation: u64,
+        key: Option<CatalogKey>,
+        set: Arc<TargetMusicSet>,
+    ) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.generations.get(target_name).copied().unwrap_or(0) != generation {
+            return false;
+        }
+        state.entries.insert(target_name.to_string(), CachedCatalog { key, set });
+        true
+    }
+
+    /// The next strictly increasing load stamp.
+    fn next_stamp(&self) -> i64 {
+        use std::sync::atomic::Ordering;
+        let now = now_ms();
+        let mut current = self.last_stamp.load(Ordering::SeqCst);
+        loop {
+            let next = now.max(current.saturating_add(1));
+            match self.last_stamp.compare_exchange(current, next, Ordering::SeqCst, Ordering::SeqCst) {
+                Ok(_) => return next,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    /// The catalog of one target. A missing file, a corrupt file and
+    /// an unresolvable storage path all read as an empty set.
+    pub async fn get(&self, config: &Config, target_name: &str) -> Arc<TargetMusicSet> {
+        let Some(target_path) = tuliprox_repository::get_target_storage_path(config, target_name) else {
+            return Arc::clone(&self.empty);
+        };
+        let file_path = tuliprox_repository::get_target_music_tracks_file_path(&target_path);
+        let key = catalog_key(&file_path);
+        let (generation, hit) = self.capture_generation(target_name, key.as_ref());
+        if let Some(set) = hit {
+            return set;
+        }
+        let set = match tuliprox_repository::load_target_music_tracks(&target_path).await {
+            Ok(Some(track_ids)) => Arc::new(TargetMusicSet::new_stamped(track_ids, self.next_stamp())),
+            Ok(None) => Arc::new(TargetMusicSet::empty_stamped(self.next_stamp())),
+            Err(err) => {
+                warn!("Music catalog for target '{target_name}' is unreadable, serving an empty set: {err}");
+                Arc::new(TargetMusicSet::empty_stamped(self.next_stamp()))
+            }
+        };
+        self.store_if_current(target_name, generation, key, Arc::clone(&set));
+        set
+    }
+}
+
+fn bump_generation(generations: &mut HashMap<String, u64>, target_name: &str) {
+    let generation = generations.entry(target_name.to_string()).or_insert(0);
+    *generation = generation.wrapping_add(1);
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| i64::try_from(duration.as_millis()).unwrap_or(i64::MAX))
+}
+
+fn catalog_key(file_path: &std::path::Path) -> Option<CatalogKey> {
+    let metadata = std::fs::metadata(file_path).ok()?;
+    Some(CatalogKey { path: file_path.to_path_buf(), modified: metadata.modified().ok(), len: metadata.len() })
+}
+
+impl AppState {
+    /// The music catalog of one target, loaded lazily and cached.
+    pub async fn target_music_set(&self, target_name: &str) -> Arc<TargetMusicSet> {
+        let config = self.app_config.config.load();
+        self.music_target_catalogs.get(&config, target_name).await
+    }
+
+    /// Drops cached music catalogs when a playlist update publishes
+    /// targets, so the next read sees the files the run just wrote.
+    pub(crate) fn spawn_music_target_catalog_listener(self: &Arc<Self>, cancel_token: &CancellationToken) {
+        let mask = EventKindMask::new().with(EventKind::PlaylistUpdate);
+        let mut receiver = self.event_manager.subscribe_filtered(mask);
+        let catalogs = Arc::clone(&self.music_target_catalogs);
+        let cancel_token = cancel_token.clone();
+        tokio::spawn(async move {
+            loop {
+                let message = tokio::select! {
+                    () = cancel_token.cancelled() => break,
+                    message = receiver.recv() => message,
+                };
+                match message {
+                    Ok(EventMessage::PlaylistUpdate(summary)) => {
+                        for name in summary.processed_targets() {
+                            catalogs.invalidate(Some(name));
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => catalogs.invalidate(None),
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{catalog_key, MusicTargetCatalogs, TargetMusicSet};
+    use std::{path::PathBuf, sync::Arc};
+    use tuliprox_core::model::Config;
+
+    fn test_config(storage_dir: &std::path::Path) -> Config {
+        Config { storage_dir: storage_dir.to_string_lossy().into_owned(), ..Default::default() }
+    }
+
+    fn target_dir(storage_dir: &std::path::Path) -> PathBuf { storage_dir.join("music-target") }
+
+    async fn save_ids(storage_dir: &std::path::Path, ids: &[&str]) {
+        let owned: Vec<String> = ids.iter().map(std::string::ToString::to_string).collect();
+        tuliprox_repository::save_target_music_tracks(&target_dir(storage_dir), &owned)
+            .await
+            .expect("save music tracks");
+    }
+
+    #[tokio::test]
+    async fn missing_file_reads_as_empty_set() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let config = test_config(dir.path());
+        let catalogs = MusicTargetCatalogs::new();
+        let set = catalogs.get(&config, "music-target").await;
+        assert_eq!(set.len(), 0);
+        assert!(set.is_empty());
+        assert!(!set.contains("tr-a"));
+    }
+
+    #[tokio::test]
+    async fn reads_the_written_file_and_reloads_after_it_changes() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let config = test_config(dir.path());
+        let catalogs = MusicTargetCatalogs::new();
+        save_ids(dir.path(), &["tr-b", "tr-a"]).await;
+
+        let set = catalogs.get(&config, "music-target").await;
+        assert_eq!(set.len(), 2);
+        assert!(set.contains("tr-a"));
+        assert!(set.contains("tr-b"));
+        assert!(!set.contains("tr-c"));
+        let ids: Vec<String> = set.track_ids().map(std::string::ToString::to_string).collect();
+        assert_eq!(ids, vec!["tr-a".to_string(), "tr-b".to_string()]);
+        assert_eq!(catalogs.cached_targets(), 1);
+
+        save_ids(dir.path(), &["tr-a", "tr-b", "tr-c"]).await;
+        let set = catalogs.get(&config, "music-target").await;
+        assert_eq!(set.len(), 3);
+        assert!(set.contains("tr-c"));
+    }
+
+    #[tokio::test]
+    async fn invalidate_forces_a_reload() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let config = test_config(dir.path());
+        let catalogs = MusicTargetCatalogs::new();
+        save_ids(dir.path(), &["tr-a"]).await;
+        assert!(catalogs.get(&config, "music-target").await.contains("tr-a"));
+
+        save_ids(dir.path(), &["tr-b"]).await;
+        catalogs.invalidate(Some("music-target"));
+        let set = catalogs.get(&config, "music-target").await;
+        assert_eq!(set.len(), 1);
+        assert!(set.contains("tr-b"));
+        assert!(!set.contains("tr-a"));
+    }
+
+    #[tokio::test]
+    async fn corrupt_file_reads_as_empty_and_a_fixed_file_recovers() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let config = test_config(dir.path());
+        let catalogs = MusicTargetCatalogs::new();
+        std::fs::create_dir_all(target_dir(dir.path())).expect("target dir");
+        let file_path = tuliprox_repository::get_target_music_tracks_file_path(&target_dir(dir.path()));
+        std::fs::write(&file_path, b"not json").expect("write corrupt file");
+
+        let set = catalogs.get(&config, "music-target").await;
+        assert_eq!(set.len(), 0);
+        assert!(set.is_empty());
+
+        save_ids(dir.path(), &["tr-a", "tr-b"]).await;
+        let set = catalogs.get(&config, "music-target").await;
+        assert_eq!(set.len(), 2);
+        assert!(set.contains("tr-a"));
+    }
+
+    #[tokio::test]
+    async fn remove_drops_the_cached_entry() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let config = test_config(dir.path());
+        let catalogs = MusicTargetCatalogs::new();
+        save_ids(dir.path(), &["tr-a"]).await;
+        assert!(catalogs.get(&config, "music-target").await.contains("tr-a"));
+        assert_eq!(catalogs.cached_targets(), 1);
+
+        catalogs.remove("music-target");
+        assert_eq!(catalogs.cached_targets(), 0);
+
+        let file_path = tuliprox_repository::get_target_music_tracks_file_path(&target_dir(dir.path()));
+        std::fs::write(&file_path, b"broken").expect("write corrupt file");
+        let set = catalogs.get(&config, "music-target").await;
+        assert_eq!(set.len(), 0, "after removal the corrupt file is read again and serves an empty set");
+    }
+
+    fn tracks_key(storage_dir: &std::path::Path) -> Option<super::CatalogKey> {
+        let file_path = tuliprox_repository::get_target_music_tracks_file_path(&target_dir(storage_dir));
+        catalog_key(&file_path)
+    }
+
+    #[tokio::test]
+    async fn load_started_before_an_invalidate_never_installs_the_old_set() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let config = test_config(dir.path());
+        let catalogs = MusicTargetCatalogs::new();
+        save_ids(dir.path(), &["tr-old"]).await;
+        // A load captures the generation, then the file is
+        // rewritten and the invalidation lands before it stores.
+        let (generation, hit) = catalogs.capture_generation("music-target", tracks_key(dir.path()).as_ref());
+        assert!(hit.is_none());
+        save_ids(dir.path(), &["tr-new"]).await;
+        catalogs.invalidate(Some("music-target"));
+
+        let old_set = Arc::new(TargetMusicSet::new(["tr-old".to_string()]));
+        assert!(
+            !catalogs.store_if_current("music-target", generation, tracks_key(dir.path()), old_set),
+            "the stale load must not install the old set"
+        );
+        assert_eq!(catalogs.cached_targets(), 0);
+
+        let set = catalogs.get(&config, "music-target").await;
+        assert_eq!(set.len(), 1);
+        assert!(set.contains("tr-new"));
+        assert!(!set.contains("tr-old"));
+    }
+
+    #[tokio::test]
+    async fn load_started_before_a_remove_never_installs_the_old_set() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let config = test_config(dir.path());
+        let catalogs = MusicTargetCatalogs::new();
+        save_ids(dir.path(), &["tr-old"]).await;
+        let (generation, _) = catalogs.capture_generation("music-target", tracks_key(dir.path()).as_ref());
+        catalogs.remove("music-target");
+
+        let old_set = Arc::new(TargetMusicSet::new(["tr-old".to_string()]));
+        assert!(!catalogs.store_if_current("music-target", generation, tracks_key(dir.path()), old_set));
+        assert_eq!(catalogs.cached_targets(), 0);
+
+        save_ids(dir.path(), &["tr-new"]).await;
+        let set = catalogs.get(&config, "music-target").await;
+        assert_eq!(set.len(), 1);
+        assert!(set.contains("tr-new"));
+    }
+
+    #[tokio::test]
+    async fn load_started_before_a_full_invalidate_never_installs_the_old_set() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let catalogs = MusicTargetCatalogs::new();
+        save_ids(dir.path(), &["tr-old"]).await;
+        let (generation, _) = catalogs.capture_generation("music-target", tracks_key(dir.path()).as_ref());
+        catalogs.invalidate(None);
+
+        let old_set = Arc::new(TargetMusicSet::new(["tr-old".to_string()]));
+        assert!(!catalogs.store_if_current("music-target", generation, tracks_key(dir.path()), old_set));
+        assert_eq!(catalogs.cached_targets(), 0);
+    }
+
+    #[tokio::test]
+    async fn every_load_stamps_the_set_with_a_strictly_increasing_time() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let config = test_config(dir.path());
+        let catalogs = MusicTargetCatalogs::new();
+        save_ids(dir.path(), &["tr-a"]).await;
+
+        let first = catalogs.get(&config, "music-target").await;
+        assert!(first.stamp_ms() > 0, "a loaded set carries its load stamp");
+        let cached = catalogs.get(&config, "music-target").await;
+        assert_eq!(cached.stamp_ms(), first.stamp_ms(), "a cache hit keeps the load stamp");
+
+        save_ids(dir.path(), &["tr-a", "tr-b"]).await;
+        catalogs.invalidate(Some("music-target"));
+        let second = catalogs.get(&config, "music-target").await;
+        assert!(second.contains("tr-b"));
+        assert!(second.stamp_ms() > first.stamp_ms(), "a reload stamps strictly later than the previous load");
+    }
+}

@@ -32,24 +32,57 @@ use axum::{
     routing, Router,
 };
 use params::SubsonicParams;
-use response::SubsonicResult;
+use response::{SubsonicError, SubsonicResult};
 use serde_json::Value;
 use std::{future::Future, net::SocketAddr, pin::Pin, sync::Arc};
-use tuliprox_library::library::MusicIndex;
+use tuliprox_library::library::{
+    music_index::{MusicAlbum, MusicArtist, MusicDir, MusicTrack},
+    MusicIndex,
+};
 
 #[cfg(test)]
 mod tests;
 
 /// Everything a handler needs for one call. Handlers read the
-/// index snapshot only, so one answer never mixes two snapshots.
+/// index snapshot and the view over it only, so one answer never
+/// mixes two snapshots. Every entity lookup goes through the view,
+/// so an id outside the user's target answers like an unknown id.
 pub struct SubsonicRequest {
     pub state: Arc<AppState>,
     pub params: SubsonicParams,
     pub user: Option<SubsonicUser>,
     pub index: Arc<MusicIndex>,
+    pub view: Arc<crate::api::model::MusicView>,
     pub headers: HeaderMap,
     pub fingerprint: Fingerprint,
     pub method: Method,
+}
+
+impl SubsonicRequest {
+    /// The visible track of one id, or error 70 like an unknown id.
+    pub fn require_visible_track(&self, id: &str) -> SubsonicResult<&MusicTrack> {
+        self.view.track_by_id(id).ok_or_else(SubsonicError::not_found)
+    }
+
+    /// The visible album of one id, or error 70 like an unknown id.
+    pub fn require_visible_album(&self, id: &str) -> SubsonicResult<&MusicAlbum> {
+        self.view.album_by_id(id).ok_or_else(SubsonicError::not_found)
+    }
+
+    /// The visible artist of one id, or error 70 like an unknown id.
+    pub fn require_visible_artist(&self, id: &str) -> SubsonicResult<&MusicArtist> {
+        self.view.artist_by_id(id).ok_or_else(SubsonicError::not_found)
+    }
+
+    /// The visible directory of one id, or error 70 like an unknown id.
+    pub fn require_visible_dir(&self, id: &str) -> SubsonicResult<&MusicDir> {
+        self.view.dir_by_id(id).ok_or_else(SubsonicError::not_found)
+    }
+
+    /// Whether one id names a visible track, album or artist.
+    pub fn entity_visible(&self, id: &str) -> bool {
+        self.view.track_visible(id) || self.view.album_visible(id) || self.view.artist_visible(id)
+    }
 }
 
 /// What one handler produced: envelope payload fields, or a raw
@@ -304,11 +337,18 @@ async fn dispatch(def: Arc<EndpointDef>, state: Arc<AppState>, req: Request<Body
     }
     match &def.kind {
         EndpointKind::Handler(handler) => {
+            // The view resolves after authentication from the user's
+            // target; a request without a user sees an empty catalog.
+            let view = match &user {
+                Some(user) => state.music_view(&user.target.name, Arc::clone(&index)).await,
+                None => state.empty_music_view(index.clone()).await,
+            };
             let request = SubsonicRequest {
                 state,
                 params: params.clone(),
                 user,
                 index,
+                view,
                 headers,
                 fingerprint,
                 method: method.clone(),

@@ -47,6 +47,7 @@ crate::app::components::define_table_columns! {
             content: false,
         },
         Path => ("path", "LABEL.PATH"),
+        Name => ("name", "LABEL.NAME"),
         ContentType => ("content_type", "LABEL.CONTENT_TYPE"),
         Enabled => ("enabled", "LABEL.ENABLED"),
         Recursive => ("recursive", "LABEL.RECURSIVE"),
@@ -57,11 +58,13 @@ crate::app::components::define_table_columns! {
 const LABEL_ENABLED: &str = "LABEL.ENABLED";
 const LABEL_SCAN_DIRECTORIES: &str = "LABEL.SCAN_DIRECTORIES";
 const LABEL_ADD_DIRECTORY: &str = "LABEL.ADD_DIRECTORY";
-const LABEL_SUPPORTED_EXTENSIONS: &str = "LABEL.SUPPORTED_EXTENSIONS";
+const LABEL_SUPPORTED_VOD_EXTENSIONS: &str = "LABEL.SUPPORTED_VOD_EXTENSIONS";
+const LABEL_SUPPORTED_AUDIO_EXTENSIONS: &str = "LABEL.SUPPORTED_AUDIO_EXTENSIONS";
 const LABEL_METADATA: &str = "LABEL.METADATA";
 const LABEL_PLAYLIST: &str = "LABEL.PLAYLIST";
 const LABEL_MOVIE_CATEGORY: &str = "LABEL.MOVIE_CATEGORY";
 const LABEL_SERIES_CATEGORY: &str = "LABEL.SERIES_CATEGORY";
+const LABEL_MUSIC_CATEGORY: &str = "LABEL.MUSIC_CATEGORY";
 const LABEL_READ_EXISTING: &str = "LABEL.READ_EXISTING";
 const LABEL_KODI: &str = "LABEL.KODI";
 const LABEL_JELLYFIN: &str = "LABEL.JELLYFIN";
@@ -100,7 +103,8 @@ generate_form_reducer!(
     action_name: LibraryConfigFormAction,
     fields {
         Enabled => enabled: bool,
-        SupportedExtensions => supported_extensions: Vec<String>,
+        SupportedVodExtensions => supported_vod_extensions: Vec<String>,
+        SupportedAudioExtensions => supported_audio_extensions: Vec<String>,
         ScanDirectories => scan_directories: Vec<LibraryScanDirectoryDto>,
     }
 );
@@ -111,6 +115,7 @@ generate_form_reducer!(
     fields {
         MovieCategory => movie_category: String,
         SeriesCategory => series_category: String,
+        MusicCategory => music_category: String,
     }
 );
 
@@ -278,6 +283,18 @@ pub fn LibraryConfigView() -> Html {
         })
     };
 
+    let handle_name_change = {
+        let form = form_state.clone();
+        Callback::from(move |(idx, value): (usize, String)| {
+            let mut scan_directories = form.form.scan_directories.clone();
+            if idx >= scan_directories.len() {
+                return;
+            }
+            scan_directories[idx].name = value;
+            form.dispatch(LibraryConfigFormAction::ScanDirectories(scan_directories));
+        })
+    };
+
     let handle_enabled_change = scan_directory_toggle(&form_state, |dir, value| dir.enabled = value);
 
     let handle_recursive_change = scan_directory_toggle(&form_state, |dir, value| dir.recursive = value);
@@ -337,10 +354,10 @@ pub fn LibraryConfigView() -> Html {
         })
     };
 
-    let render_extensions = |extensions: &Vec<String>| {
+    let render_extensions = |extensions: &Vec<String>, label: &str, help: &str| {
         html! {
             <Card class="tp__config-view__card">
-            { config_field_child!(translate.t(LABEL_SUPPORTED_EXTENSIONS), "LIBRARY_CONFIG.SUPPORTED_EXTENSIONS", {
+            { config_field_child!(translate.t(label), help, {
                html! {
                  <div class="tp__config-view__tags">
                  for t in extensions.iter() { <Chip label={t.clone()} /> }
@@ -366,6 +383,7 @@ pub fn LibraryConfigView() -> Html {
                             <td key={column.id()} data-column-id={column.id()}>
                                 {match column {
                                     DirectoryColumn::Path => html! {&directory.path},
+                                DirectoryColumn::Name => html! {&directory.name},
                                     DirectoryColumn::ContentType => html! {translator.t(match directory.content_type {
                                         LibraryContentType::Auto => LABEL_AUTO,
                                         LibraryContentType::Movie => LABEL_MOVIE,
@@ -395,6 +413,7 @@ pub fn LibraryConfigView() -> Html {
         let translator = translate.clone();
         let on_remove = handle_remove_directory.clone();
         let path_change = handle_path_change.clone();
+        let name_change = handle_name_change.clone();
         let enabled_change = handle_enabled_change.clone();
         let recursive_change = handle_recursive_change.clone();
         let follow_symlinks_change = handle_follow_symlinks_change.clone();
@@ -420,6 +439,11 @@ pub fn LibraryConfigView() -> Html {
                                     let path_change = path_change.clone();
                                     html! {<Input name="path" value={dir.path.clone()}
                                         on_change={Some(Callback::from(move |value| path_change.emit((idx, value))))}/>}
+                                }
+                                DirectoryColumn::Name => {
+                                    let name_change = name_change.clone();
+                                    html! {<Input name="name" value={dir.name.clone()}
+                                        on_change={Some(Callback::from(move |value| name_change.emit((idx, value))))}/>}
                                 }
                                 DirectoryColumn::ContentType => {
                                     let type_change = type_change.clone();
@@ -475,7 +499,8 @@ pub fn LibraryConfigView() -> Html {
                 { render_scan_directories_view() }
             </div>
             <div class="tp__library-config-view__body tp__config-view-page__body">
-                { render_extensions(&form_state.form.supported_extensions) }
+                { render_extensions(&form_state.form.supported_vod_extensions, LABEL_SUPPORTED_VOD_EXTENSIONS, "LIBRARY_CONFIG.SUPPORTED_VOD_EXTENSIONS") }
+                { render_extensions(&form_state.form.supported_audio_extensions, LABEL_SUPPORTED_AUDIO_EXTENSIONS, "LIBRARY_CONFIG.SUPPORTED_AUDIO_EXTENSIONS") }
                 <Card class="tp__config-view__card">
                     <h1>{translate.t(LABEL_METADATA)}</h1>
                     { config_field_bool!(metadata, translate.t(LABEL_FALLBACK_TO_FILENAME), fallback_to_filename) }
@@ -499,6 +524,7 @@ pub fn LibraryConfigView() -> Html {
                     <h1>{translate.t(LABEL_PLAYLIST)}</h1>
                      { config_field!(playlist, translate.t(LABEL_MOVIE_CATEGORY), movie_category) }
                      { config_field!(playlist, translate.t(LABEL_SERIES_CATEGORY), series_category) }
+                     { config_field!(playlist, translate.t(LABEL_MUSIC_CATEGORY), music_category) }
                 </Card>
 
                 <Card class="tp__config-view__card">
@@ -521,7 +547,8 @@ pub fn LibraryConfigView() -> Html {
              </div>
              <div class="tp__library-config-view__body tp__config-view-page__body">
                  <Card class="tp__config-view__card">
-                    { edit_field_list!(form_state, translate.t(LABEL_SUPPORTED_EXTENSIONS), supported_extensions, LibraryConfigFormAction::SupportedExtensions, translate.t(LABEL_ADD_EXTENSION)) }
+                    { edit_field_list!(form_state, translate.t(LABEL_SUPPORTED_VOD_EXTENSIONS), supported_vod_extensions, LibraryConfigFormAction::SupportedVodExtensions, translate.t(LABEL_ADD_EXTENSION), "LIBRARY_CONFIG.SUPPORTED_VOD_EXTENSIONS") }
+                    { edit_field_list!(form_state, translate.t(LABEL_SUPPORTED_AUDIO_EXTENSIONS), supported_audio_extensions, LibraryConfigFormAction::SupportedAudioExtensions, translate.t(LABEL_ADD_EXTENSION), "LIBRARY_CONFIG.SUPPORTED_AUDIO_EXTENSIONS") }
                 </Card>
 
                  <Card class="tp__config-view__card">
@@ -570,6 +597,7 @@ pub fn LibraryConfigView() -> Html {
                     <h1>{translate.t(LABEL_PLAYLIST)}</h1>
                      { edit_field_text!(playlist_state, translate.t(LABEL_MOVIE_CATEGORY), movie_category, LibraryPlaylistConfigFormAction::MovieCategory) }
                      { edit_field_text!(playlist_state, translate.t(LABEL_SERIES_CATEGORY), series_category, LibraryPlaylistConfigFormAction::SeriesCategory) }
+                     { edit_field_text!(playlist_state, translate.t(LABEL_MUSIC_CATEGORY), music_category, LibraryPlaylistConfigFormAction::MusicCategory) }
                  </Card>
 
                  <Card class="tp__config-view__card">

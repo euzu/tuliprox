@@ -158,11 +158,12 @@ pub(crate) async fn process_input_job_inner<E: EventSink + Clone + 'static, M: M
         error!("Failed to persist input playlist {}", input.name);
         download.errors.push(err);
     }
-    let epg = if input_type == InputType::Library || download.partial || storage_failed {
-        None
-    } else {
-        download_input_epg(ctx, input, &mut download.errors).await
-    };
+    let epg =
+        if matches!(input_type, InputType::Library | InputType::MusicLibrary) || download.partial || storage_failed {
+            None
+        } else {
+            download_input_epg(ctx, input, &mut download.errors).await
+        };
     let group_count = download.source.get_group_count();
     let channel_count = download.source.get_channel_count();
     if state == InputJobState::Failed && download.source.is_empty() && download.accepted_empty_clusters.is_empty() {

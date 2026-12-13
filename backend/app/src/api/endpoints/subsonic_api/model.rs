@@ -3,17 +3,12 @@
 //! One conversion per index type. Every conversion takes an optional
 //! per-user annotation set with starred, ratings and play counts.
 
+use crate::api::model::MusicView;
 use serde::Serialize;
 use std::path::Path;
 use tuliprox_library::library::music_index::{MusicAlbum, MusicArtist, MusicDir, MusicIndex, MusicTrack};
 
 fn is_empty_vec<T>(values: &[T]) -> bool { values.is_empty() }
-
-/// Provides the annotation set of one track.
-pub(crate) type SongAnnotationProvider<'a> = dyn Fn(&MusicTrack) -> Option<Annotations> + 'a;
-
-/// Provides the annotation set of one album.
-pub(crate) type AlbumAnnotationProvider<'a> = dyn Fn(&MusicAlbum) -> Option<Annotations> + 'a;
 
 /// Per-user annotations for one entry. Dates are ISO-8601 UTC strings.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -578,6 +573,15 @@ pub fn track_child(index: &MusicIndex, track: &MusicTrack, ann: Option<&Annotati
     child
 }
 
+/// Song entry for one visible track. The cover art id follows the
+/// view album, so a track never claims a cover that only invisible
+/// album tracks carry.
+pub fn track_child_view(view: &MusicView, track: &MusicTrack, ann: Option<&Annotations>) -> Child {
+    let mut child = track_child(view.index(), track, ann);
+    child.cover_art = view.album_cover_id(track.album_id);
+    child
+}
+
 /// Directory entry for one album, with the album artist as parent.
 pub fn album_child(index: &MusicIndex, album: &MusicAlbum, ann: Option<&Annotations>) -> Child {
     let mut child = Child::base(album.id.to_string(), true, album.name.to_string());
@@ -652,28 +656,6 @@ pub fn album_id3(index: &MusicIndex, album: &MusicAlbum, ann: Option<&Annotation
     result
 }
 
-/// ID3 album entry with its songs. The annotation set describes the
-/// album; `song_ann` provides the annotation set of each song.
-pub fn album_with_songs(
-    index: &MusicIndex,
-    album: &MusicAlbum,
-    ann: Option<&Annotations>,
-    song_ann: Option<&SongAnnotationProvider<'_>>,
-) -> AlbumId3WithSongs {
-    AlbumId3WithSongs {
-        album: album_id3(index, album, ann),
-        song: album
-            .track_ids
-            .iter()
-            .filter_map(|id| index.tracks().get(*id))
-            .map(|track| {
-                let ann = song_ann.and_then(|provide| provide(track));
-                track_child(index, track, ann.as_ref())
-            })
-            .collect(),
-    }
-}
-
 /// ID3 artist entry. `coverArt` is the artist id when one of its albums
 /// has a cover.
 pub fn artist_id3(artist: &MusicArtist, ann: Option<&Annotations>) -> ArtistId3 {
@@ -691,28 +673,6 @@ pub fn artist_id3(artist: &MusicArtist, ann: Option<&Annotations>) -> ArtistId3 
         annotations.apply_artist(&mut result);
     }
     result
-}
-
-/// ID3 artist entry with its albums. `album_ann` provides the
-/// annotation set of each album.
-pub fn artist_with_albums(
-    index: &MusicIndex,
-    artist: &MusicArtist,
-    ann: Option<&Annotations>,
-    album_ann: Option<&AlbumAnnotationProvider<'_>>,
-) -> ArtistWithAlbumsId3 {
-    ArtistWithAlbumsId3 {
-        artist: artist_id3(artist, ann),
-        album: artist
-            .album_ids
-            .iter()
-            .filter_map(|id| index.albums().get(*id))
-            .map(|album| {
-                let ann = album_ann.and_then(|provide| provide(album));
-                album_id3(index, album, ann.as_ref())
-            })
-            .collect(),
-    }
 }
 
 /// Folder-style artist entry for indexes and search2 results.
@@ -755,7 +715,11 @@ mod tests {
         );
         MusicIndex::build(
             &[entry],
-            &[MusicScanDir { path: "/lib".to_string(), content_type: shared::model::LibraryContentType::Music }],
+            &[MusicScanDir {
+                path: "/lib".to_string(),
+                name: String::new(),
+                content_type: shared::model::LibraryContentType::Music,
+            }],
             "",
         )
     }

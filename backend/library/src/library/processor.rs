@@ -9,7 +9,7 @@ use crate::library::{
         album_directory, find_cover_image_name, find_lyrics_file_name, parse_music_probe, DerivedMusicNames,
         ParsedMusicProbe,
     },
-    scanner::{LibraryScanner, ScannedMediaFile},
+    scanner::{consumption_from_inputs, DirectoryConsumption, LibraryScanner, ScannedMediaFile},
     thumbnail::{self, ThumbnailExtractor},
     MediaGroup, MediaGrouper,
 };
@@ -149,6 +149,22 @@ impl LibraryProcessor {
     #[must_use]
     pub fn with_tool_probes(mut self, probes: MediaToolProbes) -> Self {
         self.tool_probes = Some(probes);
+        self
+    }
+
+    /// Scans only what the given enabled inputs consume. Without this
+    /// call every directory scans for both kinds, as before.
+    #[must_use]
+    pub fn with_scan_inputs(self, inputs: &[Arc<tuliprox_core::model::ConfigInput>]) -> Self {
+        let consumption = consumption_from_inputs(inputs, &self.config.scan_directories);
+        self.with_directory_consumption(consumption)
+    }
+
+    /// Scans only the given per-directory consumption, in scan
+    /// directory order.
+    #[must_use]
+    pub fn with_directory_consumption(mut self, consumption: Vec<DirectoryConsumption>) -> Self {
+        self.scanner = LibraryScanner::new(self.config.clone()).with_consumption(consumption);
         self
     }
 
@@ -297,7 +313,7 @@ impl LibraryProcessor {
             .collect();
 
         for entry in existing_entries {
-            if !scanned_paths.contains(entry.file_path.as_str()) {
+            if !scanned_paths.contains(entry.file_path.as_str()) && !self.keep_unscanned_entry(&entry, force_rescan) {
                 debug!("Removing orphaned entry for: {}", entry.file_path);
                 if let Err(e) = self.storage.delete_by_uuid(&entry.uuid).await {
                     error!("Failed to delete orphaned entry: {e}");
@@ -316,6 +332,31 @@ impl LibraryProcessor {
 
         info!("Library scan completed: {result:?}");
         Ok(result)
+    }
+
+    /// Whether an entry the scan did not reach keeps its catalog row.
+    /// Gating only skips work: without a force rescan, an entry under
+    /// a configured directory whose kind no enabled input consumes (or
+    /// a disabled directory) stays untouched, so a later consumer gets
+    /// the normal incremental scan. Entries outside every configured
+    /// directory prune as before, as does everything on a force rescan.
+    fn keep_unscanned_entry(&self, entry: &MetadataCacheEntry, force_rescan: bool) -> bool {
+        if force_rescan {
+            return false;
+        }
+        let entry_path = Path::new(&entry.file_path);
+        let music = matches!(&entry.metadata, MediaMetadata::Music(_));
+        let mut contained = false;
+        for (index, dir) in self.config.scan_directories.iter().enumerate() {
+            if !entry_path.starts_with(Path::new(&dir.path)) {
+                continue;
+            }
+            contained = true;
+            if dir.enabled && self.scanner.consumption_for(index).allows(music) {
+                return false;
+            }
+        }
+        contained
     }
 
     async fn process_group(
@@ -1471,6 +1512,161 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn scan_gating_keeps_unconsumed_entries_until_force_rescan_or_removed_directory() {
+        use super::super::scanner::DirectoryConsumption;
+        use shared::model::InputType;
+        use std::sync::Arc;
+        use tuliprox_core::model::ConfigInput;
+
+        let storage = tempfile::tempdir().unwrap();
+        let media_root = tempfile::tempdir().unwrap();
+        tokio::fs::write(media_root.path().join("Some Movie.mkv"), b"fake video").await.unwrap();
+        tokio::fs::write(media_root.path().join("Some Song.mp3"), b"fake audio").await.unwrap();
+
+        let config = LibraryConfig::from(&LibraryConfigDto {
+            enabled: true,
+            scan_directories: vec![LibraryScanDirectoryDto {
+                path: media_root.path().to_string_lossy().into_owned(),
+                name: "media".to_string(),
+                content_type: LibraryContentType::Auto,
+                ..LibraryScanDirectoryDto::default()
+            }],
+            // Filename fallback lets the fake movie resolve offline.
+            metadata: shared::model::LibraryMetadataConfigDto { fallback_to_filename: true, ..Default::default() },
+            ..LibraryConfigDto::default()
+        });
+        let catalog_kinds = |entries: &[MetadataCacheEntry]| -> Vec<&'static str> {
+            let mut kinds: Vec<&'static str> = entries
+                .iter()
+                .map(|entry| match entry.metadata {
+                    MediaMetadata::Movie(_) => "movie",
+                    MediaMetadata::Music(_) => "music",
+                    MediaMetadata::Series(_) => "series",
+                })
+                .collect();
+            kinds.sort_unstable();
+            kinds
+        };
+        let processor = |inputs: Vec<Arc<ConfigInput>>| {
+            LibraryProcessor::new(config.clone(), None, reqwest::Client::new(), storage.path().to_str().unwrap())
+                .with_scan_inputs(&inputs)
+        };
+        let library_input = |enabled: bool| {
+            Arc::new(ConfigInput {
+                name: Arc::from("video"),
+                input_type: InputType::Library,
+                enabled,
+                ..ConfigInput::default()
+            })
+        };
+        let music_input = Arc::new(ConfigInput {
+            name: Arc::from("music"),
+            input_type: InputType::MusicLibrary,
+            enabled: true,
+            ..ConfigInput::default()
+        });
+
+        // Video only: the mp3 never enters the catalog (and is never probed).
+        let video_only = processor(vec![library_input(true)]);
+        let result = video_only.scan(false).await.expect("video-only scan");
+        assert_eq!((result.files_scanned, result.files_added), (1, 1));
+        assert_eq!(catalog_kinds(&video_only.get_all_entries().await), vec!["movie"]);
+
+        // Both kinds: the mp3 joins the catalog.
+        let both = processor(vec![library_input(true), music_input.clone()]);
+        let result = both.scan(false).await.expect("both-kinds scan");
+        assert_eq!((result.files_scanned, result.files_added), (2, 1));
+        assert_eq!(catalog_kinds(&both.get_all_entries().await), vec!["movie", "music"]);
+        let snapshot = |entries: &[MetadataCacheEntry]| {
+            let mut pairs: Vec<(String, String)> =
+                entries.iter().map(|entry| (entry.file_path.clone(), entry.uuid.clone())).collect();
+            pairs.sort();
+            pairs
+        };
+        let catalogued = snapshot(&both.get_all_entries().await);
+        assert_eq!(catalogued.len(), 2);
+
+        // No consuming input: nothing scans and nothing is probed, and
+        // the catalogued entries stay untouched.
+        let none = processor(vec![]);
+        let result = none.scan(false).await.expect("no-consumer scan");
+        assert_eq!(
+            (result.files_scanned, result.files_added, result.files_updated, result.files_removed),
+            (0, 0, 0, 0)
+        );
+        assert_eq!(snapshot(&none.get_all_entries().await), catalogued);
+
+        // A disabled input consumes nothing either, so the entries stay.
+        let disabled = processor(vec![library_input(false), {
+            let mut music = (*music_input).clone();
+            music.enabled = false;
+            Arc::new(music)
+        }]);
+        let result = disabled.scan(false).await.expect("disabled-inputs scan");
+        assert_eq!((result.files_scanned, result.files_removed), (0, 0));
+        assert_eq!(snapshot(&disabled.get_all_entries().await), catalogued);
+
+        // A consumer again: the normal incremental scan finds both
+        // files unchanged. The fake mp3 fails its probe while ffprobe
+        // is present, so its entry stays incomplete and rebuilds once;
+        // without ffprobe the sidecar shortcut leaves it untouched.
+        // Either way nothing is added and no entry is recreated.
+        let can_probe = FfmpegExecutor::new().check_ffprobe_availability().await;
+        let both_again = processor(vec![library_input(true), music_input.clone()]);
+        let result = both_again.scan(false).await.expect("consumer-again scan");
+        assert_eq!(
+            (result.files_scanned, result.files_added, result.files_updated, result.files_removed),
+            (2, 0, usize::from(can_probe), 0)
+        );
+        assert_eq!(snapshot(&both_again.get_all_entries().await), catalogued);
+
+        // One kind unconsumed: only that kind scans, the other kind
+        // stays in the catalog.
+        let video_only = processor(vec![library_input(true)]);
+        let result = video_only.scan(false).await.expect("video-only rescan");
+        assert_eq!(
+            (result.files_scanned, result.files_added, result.files_updated, result.files_removed),
+            (1, 0, 0, 0)
+        );
+        assert_eq!(catalog_kinds(&video_only.get_all_entries().await), vec!["movie", "music"]);
+
+        // Direct consumption: music only over the same directory.
+        let music_only =
+            LibraryProcessor::new(config.clone(), None, reqwest::Client::new(), storage.path().to_str().unwrap())
+                .with_directory_consumption(vec![DirectoryConsumption { video: false, music: true }]);
+        let result = music_only.scan(false).await.expect("music-only scan");
+        assert_eq!(
+            (result.files_scanned, result.files_added, result.files_updated, result.files_removed),
+            (1, 0, usize::from(can_probe), 0)
+        );
+        assert_eq!(catalog_kinds(&music_only.get_all_entries().await), vec!["movie", "music"]);
+
+        // A force rescan keeps the pruning behavior: with no consumer
+        // it removes the unscanned entries.
+        let forced = processor(vec![]);
+        let result = forced.scan(true).await.expect("forced no-consumer scan");
+        assert_eq!((result.files_scanned, result.files_removed), (0, 2));
+        assert!(forced.get_all_entries().await.is_empty());
+
+        // A directory removed from the config prunes its entries too.
+        let both = processor(vec![library_input(true), music_input.clone()]);
+        let result = both.scan(false).await.expect("recatalog scan");
+        assert_eq!(result.files_added, 2);
+        let removed_config = LibraryConfig::from(&LibraryConfigDto {
+            enabled: true,
+            scan_directories: vec![],
+            metadata: shared::model::LibraryMetadataConfigDto { fallback_to_filename: true, ..Default::default() },
+            ..LibraryConfigDto::default()
+        });
+        let removed =
+            LibraryProcessor::new(removed_config, None, reqwest::Client::new(), storage.path().to_str().unwrap());
+        let result = removed.scan(false).await.expect("removed-directory scan");
+        assert_eq!((result.files_scanned, result.files_removed), (0, 2));
+        assert!(removed.get_all_entries().await.is_empty());
+    }
+
+    #[tokio::test]
     async fn find_folder_cover_caches_directory_lookups() {
         let temp = tempfile::tempdir().unwrap();
         tokio::fs::write(temp.path().join("cover.jpg"), b"cover").await.unwrap();
@@ -1603,6 +1799,7 @@ mod tests {
             file_path: album_dir.join("01 - Song.mp3").to_string_lossy().into_owned(),
             file_name: "01 - Song.mp3".to_string(),
             extension: "mp3".to_string(),
+            is_audio: true,
             size_bytes: 10,
             modified_timestamp: 1,
             content_type: shared::model::LibraryContentType::Music,
@@ -1641,6 +1838,7 @@ mod tests {
             file_path: album_dir.join("01 - Song.mp3").to_string_lossy().into_owned(),
             file_name: "01 - Song.mp3".to_string(),
             extension: "mp3".to_string(),
+            is_audio: true,
             size_bytes: 10,
             modified_timestamp: 1,
             content_type: shared::model::LibraryContentType::Music,
@@ -1760,6 +1958,7 @@ mod tests {
             file_path: path.to_string_lossy().into_owned(),
             path,
             extension: "mp3".to_string(),
+            is_audio: true,
             size_bytes,
             modified_timestamp,
             content_type: LibraryContentType::Music,

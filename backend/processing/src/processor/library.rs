@@ -9,8 +9,12 @@ use shared::{
     },
     utils::{concat_path_leading_slash, generate_local_playlist_uuid, parse_imdb_id, Internable},
 };
-use std::{collections::HashMap, path::Path, sync::Arc};
-use tuliprox_core::model::{AppConfig, ConfigInput};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+use tuliprox_core::model::{AppConfig, ConfigInput, LibraryConfig};
 use tuliprox_library::library::{
     resolve_metadata_storage_path, Actor, EpisodeMetadata, MediaMetadata, MetadataAsyncIter, MetadataCacheEntry,
     TechnicalMetadata, VideoClipMetadata,
@@ -60,10 +64,35 @@ fn youtube_trailer_key(videos: Option<&[VideoClipMetadata]>) -> Option<&str> {
     videos?.iter().find(|video| video.site.eq_ignore_ascii_case("youtube")).map(|video| video.key.as_str())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CatalogKind {
+    Video,
+    Music,
+}
+
+/// The `library` input: movie and series entries only, never music tracks.
 pub async fn download_library_playlist(
+    client: &reqwest::Client,
+    app_config: &Arc<AppConfig>,
+    input: &ConfigInput,
+) -> (Vec<PlaylistGroup>, Vec<TuliproxError>) {
+    download_catalog_playlist(client, app_config, input, CatalogKind::Video).await
+}
+
+/// The `music_library` input: music entries only, grouped by album artist.
+pub async fn download_music_library_playlist(
+    client: &reqwest::Client,
+    app_config: &Arc<AppConfig>,
+    input: &ConfigInput,
+) -> (Vec<PlaylistGroup>, Vec<TuliproxError>) {
+    download_catalog_playlist(client, app_config, input, CatalogKind::Music).await
+}
+
+async fn download_catalog_playlist(
     _client: &reqwest::Client,
     app_config: &Arc<AppConfig>,
     input: &ConfigInput,
+    kind: CatalogKind,
 ) -> (Vec<PlaylistGroup>, Vec<TuliproxError>) {
     let config = &*app_config.config.load();
     let failure = |error: String| (vec![], vec![TuliproxError::RepositoryLibrary(error)]);
@@ -91,37 +120,75 @@ pub async fn download_library_playlist(
         channels: vec![],
         xtream_cluster: XtreamCluster::Series,
     };
+    let mut music_groups: Vec<PlaylistGroup> = vec![];
+    let mut music_group_indexes: HashMap<Arc<str>, usize> = HashMap::new();
+    let roots = directory_roots(library_config, input);
     loop {
         let entry = match metadata_iter.try_next().await {
             Ok(Some(entry)) => entry,
             Ok(None) => break,
             Err(err) => return failure(format!("Failed to read Library catalog: {err}")),
         };
-        match entry.metadata {
-            MediaMetadata::Movie(_) => {
-                to_playlist_item(
+        // An empty root list matches nothing: the input selects no enabled
+        // directory, so it emits nothing instead of the whole catalog.
+        if !roots.iter().any(|root| Path::new(&entry.file_path).starts_with(root)) {
+            continue;
+        }
+        match kind {
+            CatalogKind::Video => match entry.metadata {
+                MediaMetadata::Movie(_) => {
+                    to_playlist_item(
+                        &entry,
+                        &input.name,
+                        &library_config.playlist.movie_category,
+                        &api_base_path,
+                        &mut group_movies.channels,
+                    );
+                }
+                MediaMetadata::Series(_) => {
+                    to_playlist_item(
+                        &entry,
+                        &input.name,
+                        &library_config.playlist.series_category,
+                        &api_base_path,
+                        &mut group_series.channels,
+                    );
+                }
+                // Music tracks stay out of the video library input.
+                MediaMetadata::Music(_) => {}
+            },
+            CatalogKind::Music => {
+                if let Some(item) = build_music_playlist_item(
                     &entry,
                     &input.name,
-                    &library_config.playlist.movie_category,
+                    &library_config.playlist.music_category,
                     &api_base_path,
-                    &mut group_movies.channels,
-                );
+                ) {
+                    let group_title = Arc::clone(&item.header.group);
+                    let group_index = if let Some(index) = music_group_indexes.get(&group_title) {
+                        *index
+                    } else {
+                        music_groups.push(PlaylistGroup {
+                            id: 0,
+                            title: Arc::clone(&group_title),
+                            channels: vec![],
+                            xtream_cluster: XtreamCluster::Video,
+                        });
+                        let index = music_groups.len() - 1;
+                        music_group_indexes.insert(group_title, index);
+                        index
+                    };
+                    if let Some(group) = music_groups.get_mut(group_index) {
+                        group.channels.push(item);
+                    }
+                }
             }
-            MediaMetadata::Series(_) => {
-                to_playlist_item(
-                    &entry,
-                    &input.name,
-                    &library_config.playlist.series_category,
-                    &api_base_path,
-                    &mut group_series.channels,
-                );
-            }
-            // Music tracks stay out of playlists. The music API reads
-            // the catalog directly.
-            MediaMetadata::Music(_) => {}
         }
     }
 
+    if kind == CatalogKind::Music {
+        return (music_groups, vec![]);
+    }
     let mut groups = vec![];
     if !group_movies.channels.is_empty() {
         groups.push(group_movies);
@@ -186,6 +253,106 @@ fn build_movie_playlist_item(
             ..PlaylistItemHeader::default()
         },
     }
+}
+
+/// Roots an input reads: its `directories` selection, or every enabled
+/// scan directory when the selection is empty. Matching uses
+/// `Path::starts_with`, so `/music` never matches `/music2`. No enabled
+/// matching directory means no roots, and the caller emits nothing.
+fn directory_roots(library_config: &LibraryConfig, input: &ConfigInput) -> Vec<PathBuf> {
+    let selected = &input.directories;
+    library_config
+        .scan_directories
+        .iter()
+        .filter(|dir| dir.enabled && (selected.is_empty() || selected.iter().any(|name| name.as_ref() == dir.name)))
+        .map(|dir| PathBuf::from(&dir.path))
+        .collect()
+}
+
+/// Maps one music catalog entry to a local audio playlist item.
+/// The album rides in the details description for display; the caption
+/// keeps its global meaning (title, else name) like every item type.
+fn build_music_playlist_item(
+    entry: &MetadataCacheEntry,
+    input_name: &Arc<str>,
+    music_category: &str,
+    api_base_path: &str,
+) -> Option<PlaylistItem> {
+    let music = match &entry.metadata {
+        MediaMetadata::Music(music) => music,
+        MediaMetadata::Movie(_) | MediaMetadata::Series(_) => return None,
+    };
+    let title: Arc<str> = shared::utils::unique_arc_str(music.title.as_str());
+    let artist = music.artist.trim();
+    let name: Arc<str> = if artist.is_empty() {
+        Arc::clone(&title)
+    } else {
+        shared::utils::unique_arc_str(format!("{artist} - {}", music.title))
+    };
+    let group: Arc<str> = music
+        .album_artist
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map_or_else(|| music_category.intern(), Internable::intern);
+    let genre_text =
+        if music.genres.is_empty() { music.genre.clone().unwrap_or_default() } else { music.genres.join(", ") };
+    let album = music.album.trim();
+    let logo: Arc<str> = thumbnail_url(entry, api_base_path).map_or_else(|| "".intern(), Arc::from);
+    let year = music.year.and_then(shared::utils::validate_year);
+    let duration_secs = music.duration_secs.filter(|value| *value > 0);
+    let bitrate = music.bit_rate_kbps.filter(|value| *value > 0).unwrap_or_default().saturating_mul(1000);
+    let container_extension =
+        Path::new(&entry.file_path).extension().and_then(|s| s.to_str()).map(ToString::to_string).unwrap_or_default();
+    let non_empty_arc = |value: &str| -> Option<Arc<str>> { (!value.is_empty()).then(|| value.intern()) };
+    let url: Arc<str> = concat_string!("file://", &entry.file_path).into();
+
+    let additional_properties = Some(StreamProperties::Video(Box::new(VideoStreamProperties {
+        name: Arc::clone(&name),
+        stream_icon: Arc::clone(&logo),
+        added: entry.file_modified.intern(),
+        container_extension: container_extension.intern(),
+        year,
+        stream_type: Some("movie".intern()),
+        details: Some(VideoStreamDetailProperties {
+            genre: non_empty_arc(&genre_text),
+            description: non_empty_arc(album),
+            plot: non_empty_arc(album),
+            director: non_empty_arc(artist),
+            actors: non_empty_arc(artist),
+            cast: non_empty_arc(artist),
+            release_date: year.map(|value| format!("{value}-01-01").intern()),
+            cover_big: non_empty_arc(&logo),
+            movie_image: non_empty_arc(&logo),
+            duration_secs: duration_secs.map(|value| value.to_string().intern()),
+            duration: duration_secs.map(duration_secs_to_xtream_duration),
+            runtime: duration_secs.map(|value| value.to_string().intern()),
+            bitrate,
+            audio: non_empty_arc(music.content_type.trim()),
+            ..VideoStreamDetailProperties::default()
+        }),
+        ..VideoStreamProperties::default()
+    })));
+
+    Some(PlaylistItem {
+        header: PlaylistItemHeader {
+            uuid: UUIDType::from_valid_uuid(&entry.uuid),
+            name,
+            title,
+            group,
+            logo,
+            // The input url stays fixed through target mapping and plugin
+            // stages, which may rewrite `url`; the target music catalog
+            // derives track ids from it. No mapping field writes it.
+            input_url: Arc::clone(&url),
+            url,
+            xtream_cluster: XtreamCluster::Video,
+            additional_properties,
+            item_type: PlaylistItemType::LocalAudio,
+            input_name: Arc::clone(input_name),
+            ..PlaylistItemHeader::default()
+        },
+    })
 }
 
 fn build_series_playlist_items(
@@ -530,12 +697,29 @@ pub fn metadata_cache_entry_to_xtream_series_info(
 
 #[cfg(test)]
 mod tests {
-    use super::{metadata_cache_entry_to_xtream_series_info, thumbnail_url, to_playlist_item};
-    use shared::model::StreamProperties;
-    use std::sync::Arc;
+    use super::{
+        build_music_playlist_item, download_library_playlist, download_music_library_playlist,
+        metadata_cache_entry_to_xtream_series_info, thumbnail_url, to_playlist_item,
+    };
+    use arc_swap::{ArcSwap, ArcSwapOption};
+    use shared::{
+        foundation::{get_field_value, get_filter, ValueProvider},
+        model::{
+            ConfigPaths, InputType, ItemField, LibraryConfigDto, LibraryPlaylistConfigDto, PlaylistGroup,
+            PlaylistItemType, StreamProperties, XtreamCluster,
+        },
+    };
+    use std::{path::Path, sync::Arc};
+    use tuliprox_core::{
+        model::{
+            ApiProxyConfig, AppConfig, Config, ConfigInput, CustomStreamResponse, HdHomeRunConfig, LibraryConfig,
+            MediaToolCapabilities, SourcesConfig,
+        },
+        utils::FileLockManager,
+    };
     use tuliprox_library::library::{
-        EpisodeMetadata, MediaMetadata, MetadataCacheEntry, MovieMetadata, MusicMetadata, SeriesMetadata,
-        TechnicalMetadata,
+        resolve_metadata_storage_path, EpisodeMetadata, MediaMetadata, MetadataCacheEntry, MovieMetadata,
+        MusicMetadata, SeriesMetadata, TechnicalMetadata,
     };
 
     #[test]
@@ -820,5 +1004,432 @@ mod tests {
         };
         assert_eq!(video.year, Some(1999));
         assert_eq!(video.effective_year(), Some(1999));
+    }
+
+    fn music_entry(path: &str, uuid: &str, music: MusicMetadata) -> MetadataCacheEntry {
+        let mut entry = MetadataCacheEntry::new(path.to_string(), 123, 456, MediaMetadata::Music(music));
+        entry.uuid = uuid.to_string();
+        entry.thumbnail_hash = Some("thumb-hash".to_string());
+        entry
+    }
+
+    fn jazz_entry() -> MetadataCacheEntry {
+        music_entry(
+            "/music/kids/jazz/01 - So What.mp3",
+            "22222222-2222-4222-a222-222222222222",
+            MusicMetadata {
+                title: "So What".to_string(),
+                artist: "Miles Davis".to_string(),
+                album_artist: Some("Miles Davis".to_string()),
+                album: "Kind of Blue".to_string(),
+                year: Some(1959),
+                genre: Some("Jazz".to_string()),
+                genres: vec!["Jazz".to_string()],
+                duration_secs: Some(545),
+                bit_rate_kbps: Some(320),
+                size_bytes: 123,
+                suffix: "mp3".to_string(),
+                content_type: "audio/mpeg".to_string(),
+                ..MusicMetadata::default()
+            },
+        )
+    }
+
+    #[test]
+    fn music_item_maps_every_field_from_the_catalog_entry() {
+        let entry = jazz_entry();
+        let item = build_music_playlist_item(&entry, &Arc::from("music"), "Music", "/api/v1").expect("music item");
+
+        assert_eq!(item.header.title.as_ref(), "So What");
+        assert_eq!(item.header.name.as_ref(), "Miles Davis - So What");
+        assert_eq!(item.header.group.as_ref(), "Miles Davis");
+        assert_eq!(item.header.url.as_ref(), "file:///music/kids/jazz/01 - So What.mp3");
+        // The frozen input url carries the same file path for the target
+        // music catalog, even when mapping later rewrites `url`.
+        assert_eq!(item.header.input_url.as_ref(), "file:///music/kids/jazz/01 - So What.mp3");
+        assert_eq!(item.header.logo.as_ref(), "/api/v1/library/thumbnail/22222222-2222-4222-a222-222222222222");
+        assert_eq!(item.header.input_name.as_ref(), "music");
+        assert_eq!(item.header.item_type, PlaylistItemType::LocalAudio);
+        assert!(item.header.item_type.is_local());
+        assert!(item.header.item_type.is_video());
+        assert_eq!(item.header.item_type.cluster(), XtreamCluster::Video);
+        assert_eq!(item.header.xtream_cluster, XtreamCluster::Video);
+        assert_eq!(item.header.uuid.to_valid_uuid(), "22222222-2222-4222-A222-222222222222");
+
+        let Some(StreamProperties::Video(video)) = &item.header.additional_properties else {
+            panic!("expected video stream properties");
+        };
+        assert_eq!(video.year, Some(1959));
+        assert_eq!(video.effective_year(), Some(1959));
+        assert_eq!(video.container_extension.as_ref(), "mp3");
+        assert_eq!(video.stream_icon.as_ref(), "/api/v1/library/thumbnail/22222222-2222-4222-a222-222222222222");
+        let details = video.details.as_ref().expect("details missing");
+        assert_eq!(details.genre.as_deref(), Some("Jazz"));
+        assert_eq!(details.description.as_deref(), Some("Kind of Blue"));
+        assert_eq!(details.director.as_deref(), Some("Miles Davis"));
+        assert_eq!(details.release_date.as_deref(), Some("1959-01-01"));
+        assert_eq!(details.duration.as_deref(), Some("00:09:05"));
+        assert_eq!(details.duration_secs.as_deref(), Some("545"));
+        assert_eq!(details.bitrate, 320_000);
+    }
+
+    #[test]
+    fn music_item_without_artist_falls_back_to_title_and_music_category() {
+        let mut entry = music_entry(
+            "/music/loose/Song.flac",
+            "33333333-3333-3333-3333-333333333333",
+            MusicMetadata {
+                title: "Song".to_string(),
+                genres: vec!["Jazz".to_string(), "Blues".to_string()],
+                size_bytes: 123,
+                suffix: "flac".to_string(),
+                ..MusicMetadata::default()
+            },
+        );
+        entry.thumbnail_hash = None;
+        let item = build_music_playlist_item(&entry, &Arc::from("music"), "Music", "/api/v1").expect("music item");
+
+        assert_eq!(item.header.title.as_ref(), "Song");
+        assert_eq!(item.header.name.as_ref(), "Song");
+        assert_eq!(item.header.group.as_ref(), "Music");
+        assert_eq!(item.header.logo.as_ref(), "");
+        assert_eq!(get_field_value(&item, ItemField::Caption).as_ref(), "Song");
+        let Some(StreamProperties::Video(video)) = &item.header.additional_properties else {
+            panic!("expected video stream properties");
+        };
+        let details = video.details.as_ref().expect("details missing");
+        assert_eq!(details.genre.as_deref(), Some("Jazz, Blues"));
+        assert!(details.description.is_none());
+    }
+
+    #[test]
+    fn music_item_filter_fields_see_the_mapped_values() {
+        let entry = jazz_entry();
+        let item = build_music_playlist_item(&entry, &Arc::from("music"), "Music", "/api/v1").expect("music item");
+
+        assert_eq!(get_field_value(&item, ItemField::Title).as_ref(), "So What");
+        assert_eq!(get_field_value(&item, ItemField::Name).as_ref(), "Miles Davis - So What");
+        assert_eq!(get_field_value(&item, ItemField::Group).as_ref(), "Miles Davis");
+        assert_eq!(get_field_value(&item, ItemField::Genre).as_ref(), "Jazz");
+        assert_eq!(get_field_value(&item, ItemField::Year).as_ref(), "1959");
+        assert_eq!(get_field_value(&item, ItemField::Url).as_ref(), "file:///music/kids/jazz/01 - So What.mp3");
+        assert_eq!(get_field_value(&item, ItemField::Input).as_ref(), "music");
+        // Caption keeps its global meaning for LocalAudio too: the title.
+        // The album stays in the details description and in the file path.
+        assert_eq!(get_field_value(&item, ItemField::Caption).as_ref(), "So What");
+
+        let provider = ValueProvider { pli: &item, match_as_ascii: false };
+        let matches = |text: &str| get_filter(text, None).expect("filter parses").filter(&provider);
+        assert!(matches(r#"Genre ~ "Jazz""#));
+        assert!(!matches(r#"Genre ~ "Rock""#));
+        assert!(matches(r#"Url ~ "/music/kids/.*""#));
+        assert!(matches(r#"Title ~ "So What""#));
+        assert!(matches(r#"Name ~ "Miles Davis""#));
+        assert!(matches(r#"Group ~ "Miles Davis""#));
+        assert!(matches("Year = 1959"));
+        assert!(matches(r#"Input ~ "music""#));
+        assert!(!matches(r#"Caption ~ "Kind of Blue""#));
+        assert!(!matches(r#"Caption = "Kind of Blue""#));
+        assert!(matches(r#"Caption ~ "So What""#));
+        assert!(matches(r#"Caption = "So What""#));
+        assert!(matches(r#"Url ~ ".*/jazz/.*""#));
+        assert!(matches("type = vod"));
+    }
+
+    #[test]
+    fn music_builder_ignores_video_entries() {
+        let entry = MetadataCacheEntry::new(
+            "/tmp/movie.mkv".to_string(),
+            123,
+            456,
+            MediaMetadata::Movie(MovieMetadata { title: "Movie".to_string(), ..MovieMetadata::default() }),
+        );
+        assert!(build_music_playlist_item(&entry, &Arc::from("music"), "Music", "/api/v1").is_none());
+    }
+
+    fn catalog_app_config(storage_dir: &Path, library: Option<LibraryConfig>) -> Arc<AppConfig> {
+        Arc::new(AppConfig {
+            config: Arc::new(ArcSwap::from_pointee(Config {
+                storage_dir: storage_dir.to_string_lossy().into_owned(),
+                library,
+                ..Config::default()
+            })),
+            sources: Arc::new(ArcSwap::from_pointee(SourcesConfig::default())),
+            hdhomerun: Arc::new(ArcSwapOption::<HdHomeRunConfig>::default()),
+            plugins: Arc::default(),
+            api_proxy: Arc::new(ArcSwapOption::<ApiProxyConfig>::default()),
+            file_locks: Arc::new(FileLockManager::default()),
+            paths: Arc::new(ArcSwap::from_pointee(ConfigPaths {
+                home_path: String::new(),
+                config_path: String::new(),
+                storage_path: String::new(),
+                config_file_path: String::new(),
+                sources_file_path: String::new(),
+                mapping_file_path: None,
+                mapping_files_used: None,
+                template_file_path: None,
+                template_files_used: None,
+                failover_file_path: None,
+                api_proxy_file_path: String::new(),
+                custom_stream_response_path: None,
+            })),
+            custom_stream_response: Arc::new(ArcSwapOption::<CustomStreamResponse>::default()),
+            access_token_secret: [0; 32],
+            encrypt_secret: [0; 16],
+            media_tools: Arc::new(MediaToolCapabilities::new()),
+            failover: Arc::default(),
+        })
+    }
+
+    fn enabled_library_config() -> LibraryConfig {
+        let mut config = LibraryConfig::from(&LibraryConfigDto {
+            enabled: true,
+            playlist: LibraryPlaylistConfigDto {
+                movie_category: "Local Movies".to_string(),
+                series_category: "Local TV Shows".to_string(),
+                music_category: "Music".to_string(),
+            },
+            ..LibraryConfigDto::default()
+        });
+        config.scan_directories = vec![
+            tuliprox_core::model::LibraryScanDirectory {
+                enabled: true,
+                path: "/movies".to_string(),
+                name: "movies".to_string(),
+                ..Default::default()
+            },
+            tuliprox_core::model::LibraryScanDirectory {
+                enabled: true,
+                path: "/music".to_string(),
+                name: "music".to_string(),
+                ..Default::default()
+            },
+        ];
+        config
+    }
+
+    #[tokio::test]
+    async fn music_library_download_reads_only_music_entries_grouped_by_album_artist() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let storage_dir = temp.path().to_string_lossy().into_owned();
+        let catalog_dir = resolve_metadata_storage_path(None, &storage_dir).join("library");
+        std::fs::create_dir_all(&catalog_dir).expect("catalog dir");
+
+        let movie = MetadataCacheEntry::new(
+            "/movies/Film.mkv".to_string(),
+            123,
+            456,
+            MediaMetadata::Movie(MovieMetadata { title: "Film".to_string(), ..MovieMetadata::default() }),
+        );
+        let mut second_track = jazz_entry();
+        second_track.file_path = "/music/kids/jazz/02 - Freddie Freeloader.mp3".to_string();
+        if let MediaMetadata::Music(music) = &mut second_track.metadata {
+            music.title = "Freddie Freeloader".to_string();
+        }
+        let loose_track = music_entry(
+            "/music/loose/Loose.flac",
+            "44444444-4444-4444-4444-444444444444",
+            MusicMetadata {
+                title: "Loose".to_string(),
+                album: "Singles".to_string(),
+                size_bytes: 123,
+                suffix: "flac".to_string(),
+                ..MusicMetadata::default()
+            },
+        );
+        for (index, entry) in [movie, jazz_entry(), second_track, loose_track].iter().enumerate() {
+            let content = serde_json::to_string(entry).expect("entry serializes");
+            std::fs::write(catalog_dir.join(format!("entry-{index}.json")), content).expect("entry writes");
+        }
+
+        let app_config = catalog_app_config(temp.path(), Some(enabled_library_config()));
+        let client = reqwest::Client::new();
+        let music_input =
+            ConfigInput { name: Arc::from("music"), input_type: InputType::MusicLibrary, ..ConfigInput::default() };
+        let (groups, errors) = download_music_library_playlist(&client, &app_config, &music_input).await;
+        assert!(errors.is_empty());
+        let mut grouped: Vec<(&str, Vec<&str>)> = groups
+            .iter()
+            .map(|group| {
+                let mut names: Vec<&str> = group.channels.iter().map(|item| item.header.name.as_ref()).collect();
+                names.sort_unstable();
+                (group.title.as_ref(), names)
+            })
+            .collect();
+        grouped.sort_by_key(|(title, _)| *title);
+        assert_eq!(
+            grouped,
+            [
+                ("Miles Davis", vec!["Miles Davis - Freddie Freeloader", "Miles Davis - So What"]),
+                ("Music", vec!["Loose"])
+            ]
+        );
+        assert!(groups
+            .iter()
+            .flat_map(|group| &group.channels)
+            .all(|item| item.header.item_type == PlaylistItemType::LocalAudio));
+        assert!(groups.iter().all(|group| group.channels.iter().all(|item| item.header.group == group.title)));
+
+        let video_input =
+            ConfigInput { name: Arc::from("video"), input_type: InputType::Library, ..ConfigInput::default() };
+        let (groups, errors) = download_library_playlist(&client, &app_config, &video_input).await;
+        assert!(errors.is_empty());
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].title.as_ref(), "Local Movies");
+        assert_eq!(groups[0].channels.len(), 1);
+        assert_eq!(groups[0].channels[0].header.item_type, PlaylistItemType::LocalVideo);
+    }
+
+    #[tokio::test]
+    async fn input_directories_limit_emitted_entries_component_wise() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let storage_dir = temp.path().to_string_lossy().into_owned();
+        let catalog_dir = resolve_metadata_storage_path(None, &storage_dir).join("library");
+        std::fs::create_dir_all(&catalog_dir).expect("catalog dir");
+
+        let movie = MetadataCacheEntry::new(
+            "/movies/Film.mkv".to_string(),
+            123,
+            456,
+            MediaMetadata::Movie(MovieMetadata { title: "Film".to_string(), ..MovieMetadata::default() }),
+        );
+        let in_music = music_entry(
+            "/music/track-one.mp3",
+            "55555555-5555-4555-a555-555555555555",
+            MusicMetadata {
+                title: "One".to_string(),
+                size_bytes: 123,
+                suffix: "mp3".to_string(),
+                ..Default::default()
+            },
+        );
+        let in_music2 = music_entry(
+            "/music2/track-two.mp3",
+            "66666666-6666-4666-a666-666666666666",
+            MusicMetadata {
+                title: "Two".to_string(),
+                size_bytes: 123,
+                suffix: "mp3".to_string(),
+                ..Default::default()
+            },
+        );
+        for (index, entry) in [movie, in_music, in_music2].iter().enumerate() {
+            let content = serde_json::to_string(entry).expect("entry serializes");
+            std::fs::write(catalog_dir.join(format!("entry-{index}.json")), content).expect("entry writes");
+        }
+
+        let mut library = enabled_library_config();
+        library.scan_directories = [("/music", "music"), ("/music2", "music2"), ("/movies", "movies")]
+            .iter()
+            .map(|(path, name)| tuliprox_core::model::LibraryScanDirectory {
+                enabled: true,
+                path: (*path).to_string(),
+                name: (*name).to_string(),
+                ..Default::default()
+            })
+            .collect();
+        let app_config = catalog_app_config(temp.path(), Some(library));
+        let client = reqwest::Client::new();
+        let names = |groups: &[PlaylistGroup]| -> Vec<String> {
+            let mut titles: Vec<String> =
+                groups.iter().flat_map(|g| g.channels.iter().map(|i| i.header.title.to_string())).collect();
+            titles.sort();
+            titles
+        };
+
+        // `/music` must not match `/music2/track-two.mp3`.
+        let music_input = ConfigInput {
+            name: Arc::from("music"),
+            input_type: InputType::MusicLibrary,
+            directories: vec![Arc::from("music")],
+            ..ConfigInput::default()
+        };
+        let (groups, errors) = download_music_library_playlist(&client, &app_config, &music_input).await;
+        assert!(errors.is_empty());
+        assert_eq!(names(&groups), vec!["One"]);
+
+        // No selection emits every directory (music kind only).
+        let music_all = ConfigInput { directories: vec![], ..music_input.clone() };
+        let (groups, errors) = download_music_library_playlist(&client, &app_config, &music_all).await;
+        assert!(errors.is_empty());
+        assert_eq!(names(&groups), vec!["One", "Two"]);
+
+        let video_input = ConfigInput {
+            name: Arc::from("video"),
+            input_type: InputType::Library,
+            directories: vec![Arc::from("movies")],
+            ..ConfigInput::default()
+        };
+        let (groups, errors) = download_library_playlist(&client, &app_config, &video_input).await;
+        assert!(errors.is_empty());
+        assert_eq!(names(&groups), vec!["Film"]);
+
+        let video_nowhere = ConfigInput { directories: vec![Arc::from("music")], ..video_input };
+        let (groups, errors) = download_library_playlist(&client, &app_config, &video_nowhere).await;
+        assert!(errors.is_empty());
+        assert!(groups.is_empty());
+    }
+
+    #[tokio::test]
+    async fn input_without_an_enabled_matching_directory_emits_nothing() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let storage_dir = temp.path().to_string_lossy().into_owned();
+        let catalog_dir = resolve_metadata_storage_path(None, &storage_dir).join("library");
+        std::fs::create_dir_all(&catalog_dir).expect("catalog dir");
+        let entry = music_entry(
+            "/music/track-one.mp3",
+            "77777777-7777-4777-a777-777777777777",
+            MusicMetadata {
+                title: "One".to_string(),
+                size_bytes: 123,
+                suffix: "mp3".to_string(),
+                ..Default::default()
+            },
+        );
+        std::fs::write(catalog_dir.join("entry-0.json"), serde_json::to_string(&entry).expect("entry serializes"))
+            .expect("entry writes");
+
+        let mut library = enabled_library_config();
+        library.scan_directories = vec![tuliprox_core::model::LibraryScanDirectory {
+            enabled: false,
+            path: "/music".to_string(),
+            name: "music".to_string(),
+            ..Default::default()
+        }];
+        let app_config = catalog_app_config(temp.path(), Some(library));
+        let client = reqwest::Client::new();
+
+        // The selection points at a disabled directory: no matching root,
+        // so the input emits nothing instead of the whole catalog.
+        let selected = ConfigInput {
+            name: Arc::from("music"),
+            input_type: InputType::MusicLibrary,
+            directories: vec![Arc::from("music")],
+            ..ConfigInput::default()
+        };
+        let (groups, errors) = download_music_library_playlist(&client, &app_config, &selected).await;
+        assert!(errors.is_empty());
+        assert!(groups.is_empty());
+
+        // No selection and every directory disabled: still nothing.
+        let unselected = ConfigInput { directories: vec![], ..selected };
+        let (groups, errors) = download_music_library_playlist(&client, &app_config, &unselected).await;
+        assert!(errors.is_empty());
+        assert!(groups.is_empty());
+    }
+
+    #[tokio::test]
+    async fn music_library_download_fails_when_library_is_disabled() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let app_config = catalog_app_config(temp.path(), None);
+        let client = reqwest::Client::new();
+        let input =
+            ConfigInput { name: Arc::from("music"), input_type: InputType::MusicLibrary, ..ConfigInput::default() };
+
+        let (groups, errors) = download_music_library_playlist(&client, &app_config, &input).await;
+
+        assert!(groups.is_empty());
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].to_string().contains("Library is disabled"), "{}", errors[0]);
     }
 }

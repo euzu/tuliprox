@@ -3,14 +3,14 @@ use crate::{
     ptt::PttMetadata,
 };
 use log::{debug, error, info, trace, warn};
-use shared::{defaults::is_audio_extension, model::LibraryContentType};
+use shared::model::{InputType, LibraryContentType};
 use std::{
     collections::{HashMap, HashSet},
     fmt::{Display, Formatter},
     path::{Component, Path, PathBuf},
 };
 use tokio::{fs, io};
-use tuliprox_core::model::{LibraryConfig, LibraryScanDirectory};
+use tuliprox_core::model::{ConfigInput, LibraryConfig, LibraryScanDirectory};
 
 #[derive(Hash, Eq, PartialEq, Clone, Debug)]
 pub struct SeriesKey {
@@ -167,6 +167,9 @@ pub struct ScannedMediaFile {
     pub file_path: String,
     pub file_name: String,
     pub extension: String,
+    /// Whether the extension sits in the configured audio list. The
+    /// scanner sets it; the classifier routes music tracks by it.
+    pub is_audio: bool,
     pub size_bytes: u64,
     pub modified_timestamp: i64,
     pub content_type: LibraryContentType,
@@ -178,7 +181,12 @@ pub struct ScannedMediaFile {
 
 impl ScannedMediaFile {
     /// Creates a new `ScannedMediaFile` from a path and metadata
-    pub async fn from_path(path: &Path, content_type: LibraryContentType, scan_root: &Path) -> io::Result<Self> {
+    pub async fn from_path(
+        path: &Path,
+        content_type: LibraryContentType,
+        scan_root: &Path,
+        is_audio: bool,
+    ) -> io::Result<Self> {
         let metadata = fs::metadata(path).await?;
         let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_string();
         let extension = path.extension().and_then(|e| e.to_str()).unwrap_or_default().to_lowercase();
@@ -195,6 +203,7 @@ impl ScannedMediaFile {
             path: path.to_path_buf(),
             file_name,
             extension,
+            is_audio,
             size_bytes: metadata.len(),
             modified_timestamp,
             content_type,
@@ -226,9 +235,63 @@ fn relative_folders(path: &Path, scan_root: &Path) -> Vec<String> {
     folder_components(relative)
 }
 
+/// Which kinds a scan directory feeds: video files for `library`
+/// inputs, audio files for `music_library` inputs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DirectoryConsumption {
+    pub video: bool,
+    pub music: bool,
+}
+
+impl DirectoryConsumption {
+    pub const fn both() -> Self { Self { video: true, music: true } }
+
+    pub const fn is_none(&self) -> bool { !self.video && !self.music }
+
+    pub(super) fn allows(self, audio: bool) -> bool {
+        if audio {
+            self.music
+        } else {
+            self.video
+        }
+    }
+}
+
+/// The consumed set of every scan directory, in scan directory order,
+/// derived from the enabled inputs: a `library` input consumes the
+/// video kind, a `music_library` input the music kind, of every
+/// directory it selects (all of them without a `directories` selection).
+pub fn consumption_from_inputs(
+    inputs: &[std::sync::Arc<ConfigInput>],
+    scan_directories: &[LibraryScanDirectory],
+) -> Vec<DirectoryConsumption> {
+    let mut consumption = vec![DirectoryConsumption::default(); scan_directories.len()];
+    for input in inputs {
+        if !input.enabled || input.account_disabled || !input.input_type.is_library() {
+            continue;
+        }
+        let video = input.input_type == InputType::Library;
+        for (index, dir) in scan_directories.iter().enumerate() {
+            let selected =
+                input.directories.is_empty() || input.directories.iter().any(|name| name.as_ref() == dir.name);
+            if selected {
+                if video {
+                    consumption[index].video = true;
+                } else {
+                    consumption[index].music = true;
+                }
+            }
+        }
+    }
+    consumption
+}
+
 /// Library file scanner for local VOD directories
 pub struct LibraryScanner {
     config: LibraryConfig,
+    /// Per-directory consumption in scan directory order. `None` scans
+    /// every directory for both kinds (the behavior without inputs).
+    consumption: Option<Vec<DirectoryConsumption>>,
 }
 
 /// Completeness required by a caller that will publish targets from this discovery.
@@ -239,7 +302,19 @@ pub(super) enum ScanCompleteness {
 }
 
 impl LibraryScanner {
-    pub fn new(config: LibraryConfig) -> Self { Self { config } }
+    pub fn new(config: LibraryConfig) -> Self { Self { config, consumption: None } }
+
+    /// Scans only what the given per-directory consumption uses.
+    /// Missing entries count as consumed for both kinds.
+    #[must_use]
+    pub fn with_consumption(mut self, consumption: Vec<DirectoryConsumption>) -> Self {
+        self.consumption = Some(consumption);
+        self
+    }
+
+    pub(super) fn consumption_for(&self, index: usize) -> DirectoryConsumption {
+        self.consumption.as_ref().and_then(|plan| plan.get(index).copied()).unwrap_or_else(DirectoryConsumption::both)
+    }
 
     pub async fn scan_all(&self) -> Result<Vec<ScannedMediaFile>, io::Error> {
         self.scan_all_with_completeness(ScanCompleteness::BestEffort).await
@@ -256,18 +331,53 @@ impl LibraryScanner {
 
         let mut all_files = Vec::new();
 
-        if completeness == ScanCompleteness::Complete && !self.config.scan_directories.iter().any(|dir| dir.enabled) {
+        // A directory without a consuming input is not scanned; the
+        // processor keeps its catalog entries untouched. The skipped
+        // names are logged once per scan here.
+        if let Some(plan) = &self.consumption {
+            let skipped: Vec<&str> = self
+                .config
+                .scan_directories
+                .iter()
+                .enumerate()
+                .filter(|(index, dir)| {
+                    dir.enabled && plan.get(*index).copied().unwrap_or_else(DirectoryConsumption::both).is_none()
+                })
+                .map(|(_, dir)| dir.name.as_str())
+                .collect();
+            if !skipped.is_empty() {
+                let names: Vec<&str> =
+                    skipped.iter().map(|name| if name.is_empty() { "<unnamed>" } else { name }).collect();
+                info!("Skipping scan directories without a consuming input: {}", names.join(", "));
+            }
+        }
+        let any_consumed = self
+            .config
+            .scan_directories
+            .iter()
+            .enumerate()
+            .any(|(index, dir)| dir.enabled && !self.consumption_for(index).is_none());
+
+        if completeness == ScanCompleteness::Complete && !any_consumed {
             return Err(io::Error::other("Library rescan requires an enabled scan directory"));
         }
+        if self.consumption.is_some() && !any_consumed {
+            info!("Library scan skipped: no enabled library or music_library input uses any scan directory");
+            return Ok(Vec::new());
+        }
 
-        for scan_dir in &self.config.scan_directories {
+        for (index, scan_dir) in self.config.scan_directories.iter().enumerate() {
             if !scan_dir.enabled {
                 debug!("Skipping disabled scan directory: {}", scan_dir.path);
                 continue;
             }
+            let consumption = self.consumption_for(index);
+            if consumption.is_none() {
+                continue;
+            }
 
             info!("Scanning directory: {}", scan_dir.path);
-            match self.scan_directory(scan_dir, completeness).await {
+            match self.scan_directory(scan_dir, completeness, consumption).await {
                 Ok(mut files) => {
                     info!("Found {} media files in {}", files.len(), scan_dir.path);
                     all_files.append(&mut files);
@@ -290,6 +400,7 @@ impl LibraryScanner {
         &self,
         scan_directory: &LibraryScanDirectory,
         completeness: ScanCompleteness,
+        consumption: DirectoryConsumption,
     ) -> io::Result<Vec<ScannedMediaFile>> {
         let path = Path::new(&scan_directory.path);
 
@@ -317,7 +428,8 @@ impl LibraryScanner {
         }
 
         let mut files = Vec::new();
-        self.scan_directory_recursive(path, scan_directory, &mut files, &mut visited_dirs, completeness).await?;
+        self.scan_directory_recursive(path, scan_directory, consumption, &mut files, &mut visited_dirs, completeness)
+            .await?;
         Ok(files)
     }
 
@@ -326,6 +438,7 @@ impl LibraryScanner {
         &'a self,
         path: &'a Path,
         scan_directory: &'a LibraryScanDirectory,
+        consumption: DirectoryConsumption,
         files: &'a mut Vec<ScannedMediaFile>,
         visited_dirs: &'a mut HashSet<PathBuf>,
         completeness: ScanCompleteness,
@@ -386,7 +499,14 @@ impl LibraryScanner {
 
                         // Recursively scan subdirectories
                         if let Err(err) = self
-                            .scan_directory_recursive(&entry_path, scan_directory, files, visited_dirs, completeness)
+                            .scan_directory_recursive(
+                                &entry_path,
+                                scan_directory,
+                                consumption,
+                                files,
+                                visited_dirs,
+                                completeness,
+                            )
                             .await
                         {
                             error!("Failed to scan subdirectory {}: {err}", entry_path.display());
@@ -396,19 +516,25 @@ impl LibraryScanner {
                         }
                     }
                 } else if metadata.is_file() {
-                    // Catalog only supported extensions that fit the
-                    // directory content type: audio in music and auto
-                    // directories, other media outside music.
+                    // Catalog only extensions of the two configured
+                    // lists that fit the directory content type and that
+                    // a consuming input uses: audio files count as music,
+                    // VOD files as video, and unconsumed kinds never reach
+                    // grouping (so they are never probed either).
                     if let Some(ext) = entry_path.extension().and_then(|e| e.to_str()) {
                         let ext_lower = ext.to_lowercase();
-                        if self.config.supported_extensions.contains(&ext_lower)
-                            && accepts_extension(scan_directory.content_type, &ext_lower)
+                        let is_audio = self.config.supported_audio_extensions.contains(&ext_lower);
+                        let is_vod = self.config.supported_vod_extensions.contains(&ext_lower);
+                        if (is_audio || is_vod)
+                            && accepts_extension(scan_directory.content_type, is_audio)
+                            && consumption.allows(is_audio)
                         {
                             if let Some(media_file) = tolerate(
                                 ScannedMediaFile::from_path(
                                     &entry_path,
                                     scan_directory.content_type,
                                     Path::new(&scan_directory.path),
+                                    is_audio,
                                 )
                                 .await,
                                 "read metadata for",
@@ -443,15 +569,14 @@ impl LibraryScanner {
     }
 }
 
-/// Whether a directory content type catalogs files with this extension.
-/// Music directories take audio only, movie, series, and recording
-/// directories take non-audio only, and auto takes both.
-fn accepts_extension(content_type: LibraryContentType, extension: &str) -> bool {
-    let audio = is_audio_extension(extension);
+/// Whether a directory content type catalogs a file of this kind.
+/// Music directories take audio files only, movie, series, and
+/// recording directories take video files only, and auto takes both.
+fn accepts_extension(content_type: LibraryContentType, is_audio: bool) -> bool {
     match content_type {
-        LibraryContentType::Music => audio,
+        LibraryContentType::Music => is_audio,
         LibraryContentType::Auto => true,
-        LibraryContentType::Movie | LibraryContentType::Series | LibraryContentType::Recording => !audio,
+        LibraryContentType::Movie | LibraryContentType::Series | LibraryContentType::Recording => !is_audio,
     }
 }
 
@@ -485,7 +610,8 @@ mod tests {
         LibraryConfig {
             enabled: true,
             scan_directories: vec![],
-            supported_extensions: vec!["mp4".to_string(), "mkv".to_string(), "avi".to_string()],
+            supported_vod_extensions: vec!["mp4".to_string(), "mkv".to_string(), "avi".to_string()],
+            supported_audio_extensions: vec!["mp3".to_string()],
             metadata: LibraryMetadataConfig {
                 read_existing: LibraryMetadataReadConfig { kodi: false, jellyfin: false, plex: false },
                 fallback_to_filename: true,
@@ -494,6 +620,7 @@ mod tests {
             playlist: LibraryPlaylistConfig {
                 movie_category: "Local Movies".intern(),
                 series_category: "Local Series".intern(),
+                music_category: "Music".intern(),
             },
             thumbnails: tuliprox_core::model::ThumbnailConfig { enabled: false, width: 320, height: 180 },
         }
@@ -511,6 +638,7 @@ mod tests {
             path,
             file_name: file_name.to_string(),
             extension: "mkv".to_string(),
+            is_audio: false,
             size_bytes: 1024,
             modified_timestamp,
             content_type,
@@ -564,10 +692,12 @@ mod tests {
         tokio::fs::write(temp.path().join("Movie.mkv"), b"content").await.expect("write mkv");
 
         let mut config = create_test_config();
-        config.supported_extensions = vec!["mp3".to_string(), "mkv".to_string()];
+        config.supported_vod_extensions = vec!["mkv".to_string()];
+        config.supported_audio_extensions = vec!["mp3".to_string()];
         config.scan_directories = vec![LibraryScanDirectory {
             enabled: true,
             path: temp.path().to_string_lossy().into_owned(),
+            name: String::new(),
             content_type: LibraryContentType::Music,
             recursive: false,
             follow_symlinks: false,
@@ -589,10 +719,12 @@ mod tests {
             tokio::fs::write(temp.path().join("Movie.mkv"), b"content").await.expect("write mkv");
 
             let mut config = create_test_config();
-            config.supported_extensions = vec!["mp3".to_string(), "mkv".to_string()];
+            config.supported_vod_extensions = vec!["mkv".to_string()];
+            config.supported_audio_extensions = vec!["mp3".to_string()];
             config.scan_directories = vec![LibraryScanDirectory {
                 enabled: true,
                 path: temp.path().to_string_lossy().into_owned(),
+                name: String::new(),
                 content_type,
                 recursive: false,
                 follow_symlinks: false,
@@ -612,10 +744,12 @@ mod tests {
         tokio::fs::write(temp.path().join("Movie.mkv"), b"content").await.expect("write mkv");
 
         let mut config = create_test_config();
-        config.supported_extensions = vec!["mp3".to_string(), "mkv".to_string()];
+        config.supported_vod_extensions = vec!["mkv".to_string()];
+        config.supported_audio_extensions = vec!["mp3".to_string()];
         config.scan_directories = vec![LibraryScanDirectory {
             enabled: true,
             path: temp.path().to_string_lossy().into_owned(),
+            name: String::new(),
             content_type: LibraryContentType::Auto,
             recursive: false,
             follow_symlinks: false,
@@ -625,11 +759,117 @@ mod tests {
         assert_eq!(files.len(), 2);
     }
 
+    fn named_dir(name: &str) -> LibraryScanDirectory {
+        LibraryScanDirectory {
+            enabled: true,
+            path: format!("/{name}"),
+            name: name.to_string(),
+            content_type: LibraryContentType::Auto,
+            recursive: true,
+            follow_symlinks: true,
+        }
+    }
+
+    fn input(input_type: InputType, enabled: bool, directories: &[&str]) -> std::sync::Arc<ConfigInput> {
+        std::sync::Arc::new(ConfigInput {
+            input_type,
+            enabled,
+            directories: directories.iter().map(|name| std::sync::Arc::from(*name)).collect(),
+            ..ConfigInput::default()
+        })
+    }
+
+    #[test]
+    fn consumption_follows_enabled_inputs_and_their_directory_selection() {
+        let dirs = vec![named_dir("movies"), named_dir("music")];
+        let video = input(InputType::Library, true, &[]);
+        let music = input(InputType::MusicLibrary, true, &["music"]);
+        let disabled_music = input(InputType::MusicLibrary, false, &["movies"]);
+        let other = input(InputType::M3u, true, &[]);
+        assert_eq!(
+            consumption_from_inputs(&[video.clone(), music.clone()], &dirs),
+            vec![DirectoryConsumption { video: true, music: false }, DirectoryConsumption { video: true, music: true },]
+        );
+        assert_eq!(
+            consumption_from_inputs(&[video, disabled_music, other], &dirs),
+            vec![
+                DirectoryConsumption { video: true, music: false },
+                DirectoryConsumption { video: true, music: false }
+            ]
+        );
+        assert_eq!(
+            consumption_from_inputs(&[music], &dirs),
+            vec![
+                DirectoryConsumption { video: false, music: false },
+                DirectoryConsumption { video: false, music: true },
+            ]
+        );
+        assert_eq!(consumption_from_inputs(&[], &dirs), vec![DirectoryConsumption::default(); 2]);
+    }
+
+    /// With consumption gating an auto directory catalogs only the
+    /// consumed kind, taken from the configured lists (here a custom
+    /// audio extension); files of the other kind never reach grouping,
+    /// so no ffprobe-dependent work runs for them.
+    #[tokio::test]
+    async fn scan_gating_limits_scanned_files_to_the_consumed_kinds() {
+        async fn scan_with(consumption: DirectoryConsumption) -> Vec<String> {
+            let temp = tempfile::tempdir().expect("tempdir");
+            tokio::fs::write(temp.path().join("Some Song.xyz"), b"content").await.expect("write xyz");
+            tokio::fs::write(temp.path().join("Movie.mkv"), b"content").await.expect("write mkv");
+            tokio::fs::write(temp.path().join("Other.mp3"), b"content").await.expect("write mp3");
+            let mut config = create_test_config();
+            config.supported_vod_extensions = vec!["mkv".to_string()];
+            config.supported_audio_extensions = vec!["xyz".to_string()];
+            config.scan_directories = vec![LibraryScanDirectory {
+                enabled: true,
+                path: temp.path().to_string_lossy().into_owned(),
+                name: "media".to_string(),
+                content_type: LibraryContentType::Auto,
+                recursive: false,
+                follow_symlinks: false,
+            }];
+            let files =
+                LibraryScanner::new(config).with_consumption(vec![consumption]).scan_all().await.expect("scan_all");
+            let mut names: Vec<String> = files.iter().map(|file| file.file_name.clone()).collect();
+            names.sort();
+            names
+        }
+
+        assert_eq!(scan_with(DirectoryConsumption { video: true, music: false }).await, vec!["Movie.mkv"]);
+        assert_eq!(scan_with(DirectoryConsumption { video: false, music: true }).await, vec!["Some Song.xyz"]);
+        assert_eq!(
+            scan_with(DirectoryConsumption { video: true, music: true }).await,
+            vec!["Movie.mkv", "Some Song.xyz"]
+        );
+        assert_eq!(scan_with(DirectoryConsumption::default()).await, Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn scan_gating_without_any_consumer_scans_nothing_and_complete_rescan_fails() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        tokio::fs::write(temp.path().join("Movie.mkv"), b"content").await.expect("write mkv");
+        let mut config = create_test_config();
+        config.supported_vod_extensions = vec!["mkv".to_string()];
+        config.scan_directories = vec![LibraryScanDirectory {
+            enabled: true,
+            path: temp.path().to_string_lossy().into_owned(),
+            name: "media".to_string(),
+            content_type: LibraryContentType::Auto,
+            recursive: false,
+            follow_symlinks: false,
+        }];
+        let scanner = LibraryScanner::new(config).with_consumption(vec![DirectoryConsumption::default()]);
+        assert!(scanner.scan_all().await.expect("best effort scan").is_empty());
+        assert!(scanner.scan_all_with_completeness(ScanCompleteness::Complete).await.is_err());
+    }
+
     /// Grouping turns a music file into a track group with derived names.
     #[test]
     fn test_group_creates_track_for_audio_file() {
         let mut file = create_group_test_file("03 - Song.mp3", "/music/Artist/Album", 100, LibraryContentType::Music);
         file.extension = "mp3".to_string();
+        file.is_audio = true;
         let groups = MediaGrouper::group(vec![file]);
         assert_eq!(groups.len(), 1);
         let MediaGroup::Track { artist, album, title, track, disc, year, .. } = &groups[0] else {
@@ -654,6 +894,7 @@ mod tests {
             LibraryScanDirectory {
                 enabled: true,
                 path: path.to_string_lossy().into_owned(),
+                name: String::new(),
                 content_type: LibraryContentType::Movie,
                 recursive,
                 follow_symlinks,

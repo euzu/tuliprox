@@ -46,7 +46,7 @@ impl InputUpdateCapabilities {
             InputType::Plex | InputType::Jellyfin | InputType::Emby | InputType::Silo => {
                 Self::Manual { policies: &[InputRefreshPolicy::NORMAL, InputRefreshPolicy::REFRESH] }
             }
-            InputType::Library => Self::Rescan,
+            InputType::Library | InputType::MusicLibrary => Self::Rescan,
             InputType::Staged => Self::BulkOnly,
         }
     }
@@ -86,6 +86,7 @@ mod tests {
             (InputType::M3u, 3),
             (InputType::Plex, 2),
             (InputType::Library, 0),
+            (InputType::MusicLibrary, 0),
             (InputType::Jellyfin, 2),
             (InputType::Emby, 2),
             (InputType::Silo, 2),
@@ -99,7 +100,10 @@ mod tests {
             let capabilities = InputUpdateCapabilities::for_input_type(input_type, true);
             assert_eq!(capabilities.policies().len(), count, "{input_type}");
             assert_eq!(capabilities.supports(InputRefreshPolicy::FORCE), count == 3);
-            assert_eq!(capabilities.supports_action(InputUpdateAction::Rescan), input_type == InputType::Library);
+            assert_eq!(
+                capabilities.supports_action(InputUpdateAction::Rescan),
+                matches!(input_type, InputType::Library | InputType::MusicLibrary)
+            );
             assert_eq!(InputUpdateCapabilities::for_input_type(input_type, false), InputUpdateCapabilities::Disabled);
         }
     }

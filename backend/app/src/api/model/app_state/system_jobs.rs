@@ -140,6 +140,11 @@ impl JobExecutor for LibraryScanExecutor {
                 _ => return failed("The local library is not enabled", "disabled"),
             }
         };
+        // Scan only what the enabled inputs of the live sources consume.
+        let consumption = {
+            let sources = app_state.app_config.sources.load();
+            tuliprox_library::library::consumption_from_inputs(&sources.inputs, &lib_config.scan_directories)
+        };
         // Held for the scan, so a playlist update's library rescan skips instead of overlapping.
         let _permit = app_state.playlist_updates.update_guard.acquire_library_lock().await;
         let client = app_state.http_clients.default.load().as_ref().clone();
@@ -147,6 +152,7 @@ impl JobExecutor for LibraryScanExecutor {
             force_rescan: job.force_rescan,
             message_prefix: job.message_prefix,
             storage_dir,
+            consumption: Some(consumption),
         };
         let _scan_guard = app_state.music_index.scan_started_guard();
         let scan_result =

@@ -250,13 +250,18 @@ mod tests {
         LibraryConfig {
             enabled: true,
             scan_directories: vec![],
-            supported_extensions: vec![],
+            supported_vod_extensions: vec![],
+            supported_audio_extensions: vec![],
             metadata: LibraryMetadataConfig {
                 read_existing: LibraryMetadataReadConfig { kodi: true, jellyfin: true, plex: true },
                 fallback_to_filename: fallback_filename,
                 formats: vec![],
             },
-            playlist: LibraryPlaylistConfig { movie_category: "Movies".intern(), series_category: "Series".intern() },
+            playlist: LibraryPlaylistConfig {
+                movie_category: "Movies".intern(),
+                series_category: "Series".intern(),
+                music_category: "Music".intern(),
+            },
             thumbnails: tuliprox_core::model::ThumbnailConfig { enabled: false, width: 320, height: 180 },
         }
     }
@@ -281,6 +286,7 @@ mod tests {
             file_path: format!("/test/{name}"),
             file_name: name.to_string(),
             extension: "mkv".to_string(),
+            is_audio: false,
             size_bytes: 1024,
             modified_timestamp: 0,
             content_type: shared::model::LibraryContentType::Auto,

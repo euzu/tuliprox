@@ -1,14 +1,15 @@
-//! Browsing, list, search and info endpoints over the music index.
+//! Browsing, list, search and info endpoints over the music view.
 //!
-//! Handlers read the request index snapshot only. Missing required
-//! parameters answer error 10, malformed required numbers error 0,
-//! unknown ids error 70, like the reference server.
+//! Handlers read the per-target view of the request index snapshot
+//! only, so every list holds the tracks of the user's target.
+//! Missing required parameters answer error 10, malformed required
+//! numbers error 0, unknown or invisible ids error 70, like the
+//! reference server.
 
 use super::{
     model::{
-        album_child, album_id3, album_with_songs, artist_entry, artist_id3, artist_with_albums, dir_child, track_child,
-        AlbumInfo, ArtistInfo, ArtistInfo2, ArtistsId3, Child, Directory, Genre, Index, IndexId3, Indexes, MusicFolder,
-        ScanStatus, User,
+        album_child, album_id3, artist_entry, artist_id3, dir_child, track_child_view, AlbumInfo, ArtistInfo,
+        ArtistInfo2, ArtistsId3, Child, Directory, Genre, Index, IndexId3, Indexes, MusicFolder, ScanStatus, User,
     },
     response::{SubsonicError, SubsonicResult},
     user::{album_annotations, artist_annotations, id_annotations, track_annotations},
@@ -17,7 +18,7 @@ use super::{
 use crate::api::model::UserStateData;
 use serde::Serialize;
 use serde_json::Value;
-use tuliprox_library::library::music_index::{AlbumListQuery, AlbumListType, MusicAlbum, SearchQuery};
+use tuliprox_library::library::music_index::{AlbumListQuery, AlbumListType, SearchQuery};
 
 const PAGE_CAP: usize = 500;
 
@@ -62,7 +63,7 @@ pub(super) fn folder_filter(req: &SubsonicRequest) -> SubsonicResult<Option<u32>
     let folder_id: u32 = raw.parse().map_err(|_| {
         SubsonicError::generic(format!("invalid parameter 'musicFolderId': expected integer, got '{raw}'"))
     })?;
-    if req.index.folders().iter().any(|folder| folder.id == folder_id) {
+    if req.view.folder_visible(folder_id) {
         Ok(Some(folder_id))
     } else {
         Err(not_found())
@@ -99,9 +100,9 @@ struct MusicFolders {
 
 pub async fn get_music_folders(req: SubsonicRequest) -> SubsonicResult<Value> {
     let folders = req
-        .index
+        .view
         .folders()
-        .iter()
+        .into_iter()
         .map(|folder| MusicFolder { id: folder.id, name: Some(folder.name.to_string()) })
         .collect();
     payload(MusicFoldersPayload { folders: MusicFolders { folders } })
@@ -114,12 +115,14 @@ struct IndexesPayload {
 
 pub async fn get_indexes(req: SubsonicRequest) -> SubsonicResult<Value> {
     let folder_id = folder_filter(&req)?;
-    let modified = req.index.built_at_ms();
+    // The stamp covers the index publish and the target catalog
+    // load, so a catalog-only change also reports as modified.
+    let modified = req.view.last_modified_ms();
     let since = opt_i64(&req, "ifModifiedSince", 0);
     let (index, child) = if modified > since {
         let data = user_data(&req).await?;
         let index = req
-            .index
+            .view
             .top_level_artists(folder_id)
             .into_iter()
             .map(|group| Index {
@@ -127,7 +130,7 @@ pub async fn get_indexes(req: SubsonicRequest) -> SubsonicResult<Value> {
                 artist: group
                     .artist_ids
                     .iter()
-                    .filter_map(|id| req.index.artists().get(*id))
+                    .filter_map(|id| req.view.artist_by_index(*id))
                     .map(|a| artist_entry(a, Some(&artist_annotations(&data, a))))
                     .collect(),
             })
@@ -136,13 +139,13 @@ pub async fn get_indexes(req: SubsonicRequest) -> SubsonicResult<Value> {
         // group; list them as top-level children.
         let folders: Vec<u32> = match folder_id {
             Some(id) => vec![id],
-            None => req.index.folders().iter().map(|folder| folder.id).collect(),
+            None => req.view.folders().into_iter().map(|folder| folder.id).collect(),
         };
         let mut child: Vec<Child> = Vec::new();
         for id in folders {
-            for track_id in req.index.top_level_index(id).track_ids {
+            for track_id in req.view.top_level_index(id).track_ids {
                 if let Some(track) = req.index.tracks().get(track_id) {
-                    child.push(track_child(&req.index, track, Some(&track_annotations(&data, track))));
+                    child.push(track_child_view(&req.view, track, Some(&track_annotations(&data, track))));
                 }
             }
         }
@@ -169,7 +172,7 @@ pub async fn get_artists(req: SubsonicRequest) -> SubsonicResult<Value> {
     let folder_id = folder_filter(&req)?;
     let data = user_data(&req).await?;
     let index = req
-        .index
+        .view
         .top_level_artists(folder_id)
         .into_iter()
         .map(|group| IndexId3 {
@@ -177,14 +180,14 @@ pub async fn get_artists(req: SubsonicRequest) -> SubsonicResult<Value> {
             artist: group
                 .artist_ids
                 .iter()
-                .filter_map(|id| req.index.artists().get(*id))
+                .filter_map(|id| req.view.artist_by_index(*id))
                 .map(|a| artist_id3(a, Some(&artist_annotations(&data, a))))
                 .collect(),
         })
         .collect();
     payload(ArtistsPayload {
         artists: ArtistsId3 {
-            last_modified: req.index.built_at_ms(),
+            last_modified: req.view.last_modified_ms(),
             ignored_articles: req.index.ignored_articles().to_string(),
             index,
         },
@@ -204,14 +207,14 @@ fn dir_directory(
     let mut child: Vec<Child> = dir
         .child_dir_ids
         .iter()
-        .filter_map(|id| req.index.dirs().get(*id))
+        .filter_map(|id| req.view.dir_by_index(*id))
         .map(|d| dir_child(&req.index, d, Some(&id_annotations(data, d.id.as_ref()))))
         .collect();
     child.extend(
         dir.track_ids
             .iter()
             .filter_map(|id| req.index.tracks().get(*id))
-            .map(|t| track_child(&req.index, t, Some(&track_annotations(data, t)))),
+            .map(|t| track_child_view(&req.view, t, Some(&track_annotations(data, t)))),
     );
     let ann = id_annotations(data, dir.id.as_ref());
     let mut directory = Directory {
@@ -231,14 +234,14 @@ fn dir_directory(
 pub async fn get_music_directory(req: SubsonicRequest) -> SubsonicResult<Value> {
     let id = required_param(&req, "id")?;
     let data = user_data(&req).await?;
-    let directory = if let Some(dir) = req.index.dir(id) {
+    let directory = if let Ok(dir) = req.require_visible_dir(id) {
         dir_directory(&req, dir, &data)
     } else if let Ok(folder_id) = id.parse::<u32>() {
-        match req.index.root_dir(folder_id) {
+        match req.index.root_dir(folder_id).and_then(|root| req.view.dir_by_id(root.id.as_ref())) {
             Some(root) => dir_directory(&req, root, &data),
             None => return Err(not_found()),
         }
-    } else if let Some(artist) = req.index.artist(id) {
+    } else if let Some(artist) = req.view.artist_by_id(id) {
         let ann = artist_annotations(&data, artist);
         let mut directory = Directory {
             id: artist.id.to_string(),
@@ -251,13 +254,13 @@ pub async fn get_music_directory(req: SubsonicRequest) -> SubsonicResult<Value> 
             child: artist
                 .album_ids
                 .iter()
-                .filter_map(|album_id| req.index.albums().get(*album_id))
+                .filter_map(|album_id| req.view.album_by_index(*album_id))
                 .map(|album| album_child(&req.index, album, Some(&album_annotations(&data, &req.index, album))))
                 .collect(),
         };
         ann.apply_directory(&mut directory);
         directory
-    } else if let Some(album) = req.index.album(id) {
+    } else if let Some(album) = req.view.album_by_id(id) {
         let artist_id = req.index.artists().get(album.album_artist_id).map(|artist| artist.id.to_string());
         let ann = album_annotations(&data, &req.index, album);
         let mut directory = Directory {
@@ -272,7 +275,7 @@ pub async fn get_music_directory(req: SubsonicRequest) -> SubsonicResult<Value> 
                 .track_ids
                 .iter()
                 .filter_map(|track_id| req.index.tracks().get(*track_id))
-                .map(|track| track_child(&req.index, track, Some(&track_annotations(&data, track))))
+                .map(|track| track_child_view(&req.view, track, Some(&track_annotations(&data, track))))
                 .collect(),
         };
         ann.apply_directory(&mut directory);
@@ -290,11 +293,18 @@ struct ArtistPayload {
 
 pub async fn get_artist(req: SubsonicRequest) -> SubsonicResult<Value> {
     let id = required_param(&req, "id")?;
-    let artist = req.index.artist(id).ok_or_else(not_found)?;
+    let artist = req.require_visible_artist(id)?;
     let data = user_data(&req).await?;
     let ann = artist_annotations(&data, artist);
-    let album_ann = |album: &MusicAlbum| Some(album_annotations(&data, &req.index, album));
-    payload(ArtistPayload { artist: artist_with_albums(&req.index, artist, Some(&ann), Some(&album_ann)) })
+    let albums = artist
+        .album_ids
+        .iter()
+        .filter_map(|album_id| req.view.album_by_index(*album_id))
+        .map(|album| album_id3(&req.index, album, Some(&album_annotations(&data, &req.index, album))))
+        .collect();
+    payload(ArtistPayload {
+        artist: super::model::ArtistWithAlbumsId3 { artist: artist_id3(artist, Some(&ann)), album: albums },
+    })
 }
 
 #[derive(Serialize)]
@@ -304,11 +314,18 @@ struct AlbumPayload {
 
 pub async fn get_album(req: SubsonicRequest) -> SubsonicResult<Value> {
     let id = required_param(&req, "id")?;
-    let album = req.index.album(id).ok_or_else(not_found)?;
+    let album = req.require_visible_album(id)?;
     let data = user_data(&req).await?;
     let ann = album_annotations(&data, &req.index, album);
-    let song_ann = |track: &tuliprox_library::library::music_index::MusicTrack| Some(track_annotations(&data, track));
-    payload(AlbumPayload { album: album_with_songs(&req.index, album, Some(&ann), Some(&song_ann)) })
+    let songs = album
+        .track_ids
+        .iter()
+        .filter_map(|track_id| req.index.tracks().get(*track_id))
+        .map(|track| track_child_view(&req.view, track, Some(&track_annotations(&data, track))))
+        .collect();
+    payload(AlbumPayload {
+        album: super::model::AlbumId3WithSongs { album: album_id3(&req.index, album, Some(&ann)), song: songs },
+    })
 }
 
 #[derive(Serialize)]
@@ -318,9 +335,9 @@ struct SongPayload {
 
 pub async fn get_song(req: SubsonicRequest) -> SubsonicResult<Value> {
     let id = required_param(&req, "id")?;
-    let track = req.index.track(id).ok_or_else(not_found)?;
+    let track = req.require_visible_track(id)?;
     let data = user_data(&req).await?;
-    payload(SongPayload { song: track_child(&req.index, track, Some(&track_annotations(&data, track))) })
+    payload(SongPayload { song: track_child_view(&req.view, track, Some(&track_annotations(&data, track))) })
 }
 
 #[derive(Serialize)]
@@ -336,7 +353,7 @@ struct GenresBody {
 
 pub async fn get_genres(req: SubsonicRequest) -> SubsonicResult<Value> {
     let genres = req
-        .index
+        .view
         .genres()
         .iter()
         .map(|genre| Genre {
@@ -446,7 +463,8 @@ fn user_album_list(
     size: usize,
 ) -> Vec<usize> {
     let mut scored: Vec<(usize, i64)> = Vec::new();
-    for (album_index, album) in req.index.albums().iter().enumerate() {
+    for album_index in req.view.visible_album_indices().iter().copied() {
+        let Some(album) = req.view.album_by_index(album_index) else { continue };
         if folder_id.is_some_and(|wanted| !album.in_music_folder(wanted)) {
             continue;
         }
@@ -484,7 +502,7 @@ fn user_album_list(
 
 fn album_list_indices(req: &SubsonicRequest, data: &UserStateData) -> SubsonicResult<Vec<usize>> {
     Ok(match album_list_request(req)? {
-        AlbumListRequest::Index(query) => req.index.album_list(query),
+        AlbumListRequest::Index(query) => req.view.album_list(query),
         AlbumListRequest::User(kind, folder_id, offset, size) => {
             user_album_list(req, data, kind, folder_id, offset, size)
         }
@@ -495,7 +513,7 @@ pub async fn get_album_list(req: SubsonicRequest) -> SubsonicResult<Value> {
     let data = user_data(&req).await?;
     let albums = album_list_indices(&req, &data)?
         .iter()
-        .filter_map(|id| req.index.albums().get(*id))
+        .filter_map(|id| req.view.album_by_index(*id))
         .map(|album| album_child(&req.index, album, Some(&album_annotations(&data, &req.index, album))))
         .collect();
     payload(AlbumListPayload { album_list: AlbumListBody { albums } })
@@ -505,7 +523,7 @@ pub async fn get_album_list2(req: SubsonicRequest) -> SubsonicResult<Value> {
     let data = user_data(&req).await?;
     let albums = album_list_indices(&req, &data)?
         .iter()
-        .filter_map(|id| req.index.albums().get(*id))
+        .filter_map(|id| req.view.album_by_index(*id))
         .map(|album| album_id3(&req.index, album, Some(&album_annotations(&data, &req.index, album))))
         .collect();
     payload(AlbumList2Payload { album_list: AlbumList2Body { albums } })
@@ -528,7 +546,7 @@ pub async fn get_random_songs(req: SubsonicRequest) -> SubsonicResult<Value> {
     let data = user_data(&req).await?;
     let size = opt_count(&req, "size", 10).min(PAGE_CAP);
     let songs = req
-        .index
+        .view
         .random_songs(
             size,
             req.params.get("genre"),
@@ -539,7 +557,7 @@ pub async fn get_random_songs(req: SubsonicRequest) -> SubsonicResult<Value> {
         )
         .iter()
         .filter_map(|id| req.index.tracks().get(*id))
-        .map(|track| track_child(&req.index, track, Some(&track_annotations(&data, track))))
+        .map(|track| track_child_view(&req.view, track, Some(&track_annotations(&data, track))))
         .collect();
     payload(RandomSongsPayload { random_songs: SongsPayload { songs } })
 }
@@ -555,11 +573,11 @@ pub async fn get_songs_by_genre(req: SubsonicRequest) -> SubsonicResult<Value> {
     let folder_id = folder_filter(&req)?;
     let data = user_data(&req).await?;
     let songs = req
-        .index
+        .view
         .songs_by_genre(genre, opt_count(&req, "count", 10), opt_count(&req, "offset", 0), folder_id)
         .iter()
         .filter_map(|id| req.index.tracks().get(*id))
-        .map(|track| track_child(&req.index, track, Some(&track_annotations(&data, track))))
+        .map(|track| track_child_view(&req.view, track, Some(&track_annotations(&data, track))))
         .collect();
     payload(SongsByGenrePayload { songs_by_genre: SongsPayload { songs } })
 }
@@ -573,7 +591,7 @@ struct SearchHits {
 fn search_hits(req: &SubsonicRequest) -> SubsonicResult<SearchHits> {
     let folder_id = folder_filter(req)?;
     let query = req.params.get("query").unwrap_or("\"\"");
-    let results = req.index.search3(&SearchQuery {
+    let results = req.view.search3(&SearchQuery {
         query,
         artist_offset: opt_count(req, "artistOffset", 0),
         artist_count: opt_count(req, "artistCount", 20),
@@ -610,20 +628,20 @@ pub async fn search2(req: SubsonicRequest) -> SubsonicResult<Value> {
             artist: hits
                 .artists
                 .iter()
-                .filter_map(|id| req.index.artists().get(*id))
+                .filter_map(|id| req.view.artist_by_index(*id))
                 .map(|a| artist_entry(a, Some(&artist_annotations(&data, a))))
                 .collect(),
             album: hits
                 .albums
                 .iter()
-                .filter_map(|id| req.index.albums().get(*id))
+                .filter_map(|id| req.view.album_by_index(*id))
                 .map(|a| album_child(&req.index, a, Some(&album_annotations(&data, &req.index, a))))
                 .collect(),
             song: hits
                 .songs
                 .iter()
                 .filter_map(|id| req.index.tracks().get(*id))
-                .map(|t| track_child(&req.index, t, Some(&track_annotations(&data, t))))
+                .map(|t| track_child_view(&req.view, t, Some(&track_annotations(&data, t))))
                 .collect(),
         },
     })
@@ -653,27 +671,23 @@ pub async fn search3(req: SubsonicRequest) -> SubsonicResult<Value> {
             artist: hits
                 .artists
                 .iter()
-                .filter_map(|id| req.index.artists().get(*id))
+                .filter_map(|id| req.view.artist_by_index(*id))
                 .map(|a| artist_id3(a, Some(&artist_annotations(&data, a))))
                 .collect(),
             album: hits
                 .albums
                 .iter()
-                .filter_map(|id| req.index.albums().get(*id))
+                .filter_map(|id| req.view.album_by_index(*id))
                 .map(|a| album_id3(&req.index, a, Some(&album_annotations(&data, &req.index, a))))
                 .collect(),
             song: hits
                 .songs
                 .iter()
                 .filter_map(|id| req.index.tracks().get(*id))
-                .map(|t| track_child(&req.index, t, Some(&track_annotations(&data, t))))
+                .map(|t| track_child_view(&req.view, t, Some(&track_annotations(&data, t))))
                 .collect(),
         },
     })
-}
-
-fn entity_exists(req: &SubsonicRequest, id: &str) -> bool {
-    req.index.artist(id).is_some() || req.index.album(id).is_some() || req.index.track(id).is_some()
 }
 
 #[derive(Serialize)]
@@ -684,7 +698,7 @@ struct ArtistInfoPayload {
 
 pub async fn get_artist_info(req: SubsonicRequest) -> SubsonicResult<Value> {
     let id = required_param(&req, "id")?;
-    if !entity_exists(&req, id) {
+    if !req.entity_visible(id) {
         return Err(not_found());
     }
     payload(ArtistInfoPayload { info: ArtistInfo::default() })
@@ -698,7 +712,7 @@ struct ArtistInfo2Payload {
 
 pub async fn get_artist_info2(req: SubsonicRequest) -> SubsonicResult<Value> {
     let id = required_param(&req, "id")?;
-    if !entity_exists(&req, id) {
+    if !req.entity_visible(id) {
         return Err(not_found());
     }
     payload(ArtistInfo2Payload { info: ArtistInfo2::default() })
@@ -712,7 +726,7 @@ struct AlbumInfoPayload {
 
 pub async fn get_album_info(req: SubsonicRequest) -> SubsonicResult<Value> {
     let id = required_param(&req, "id")?;
-    if req.index.album(id).is_none() && req.index.track(id).is_none() {
+    if !req.view.album_visible(id) && !req.view.track_visible(id) {
         return Err(not_found());
     }
     payload(AlbumInfoPayload { info: AlbumInfo::default() })
@@ -728,7 +742,7 @@ struct SimilarSongsPayload {
 
 pub async fn get_similar_songs(req: SubsonicRequest) -> SubsonicResult<Value> {
     let id = required_param(&req, "id")?;
-    if !entity_exists(&req, id) {
+    if !req.entity_visible(id) {
         return Err(not_found());
     }
     payload(SimilarSongsPayload { songs: SongsPayload { songs: Vec::new() } })
@@ -742,7 +756,7 @@ struct SimilarSongs2Payload {
 
 pub async fn get_similar_songs2(req: SubsonicRequest) -> SubsonicResult<Value> {
     let id = required_param(&req, "id")?;
-    if !entity_exists(&req, id) {
+    if !req.entity_visible(id) {
         return Err(not_found());
     }
     payload(SimilarSongs2Payload { songs: SongsPayload { songs: Vec::new() } })
@@ -757,6 +771,11 @@ struct TopSongsPayload {
 pub async fn get_top_songs(req: SubsonicRequest) -> SubsonicResult<Value> {
     if req.params.get("id").is_none() && req.params.get("artist").is_none() {
         return Err(SubsonicError::missing_parameter("artist"));
+    }
+    if let Some(id) = req.params.get("id") {
+        if !req.entity_visible(id) {
+            return Err(not_found());
+        }
     }
     payload(TopSongsPayload { songs: SongsPayload { songs: Vec::new() } })
 }
@@ -788,7 +807,7 @@ pub async fn get_user(req: SubsonicRequest) -> SubsonicResult<Value> {
             jukebox_role: false,
             share_role: false,
             video_conversion_role: false,
-            folder: req.index.folders().iter().map(|folder| folder.id).collect(),
+            folder: req.view.folders().into_iter().map(|folder| folder.id).collect(),
         },
     })
 }
@@ -800,7 +819,8 @@ struct ScanStatusPayload {
 }
 
 pub async fn get_scan_status(req: SubsonicRequest) -> SubsonicResult<Value> {
-    let (scanning, count) = req.state.music_index.scan_status();
+    let (scanning, _count) = req.state.music_index.scan_status();
+    let count = req.view.visible_track_count();
     payload(ScanStatusPayload { status: ScanStatus { scanning, count: u64::try_from(count).unwrap_or(u64::MAX) } })
 }
 

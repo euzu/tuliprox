@@ -56,6 +56,7 @@ mod tests {
             InputType::M3u,
             InputType::Plex,
             InputType::Library,
+            InputType::MusicLibrary,
             InputType::Jellyfin,
             InputType::Silo,
             InputType::Emby,

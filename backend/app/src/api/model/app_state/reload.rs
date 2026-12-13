@@ -37,6 +37,8 @@ async fn update_target_caches(app_state: &Arc<AppState>, target_changes: Option<
         for target in target_changes.values() {
             match target.status {
                 TargetStatus::Old => {
+                    app_state.music_target_catalogs.remove(&target.name);
+                    app_state.music_views.remove(&target.name);
                     to_remove.push(target.name.clone());
                 }
                 TargetStatus::New // Normally, a new target shouldn't require any updates, but attempting to load it does no harm.

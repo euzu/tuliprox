@@ -649,9 +649,11 @@ pub(crate) async fn prepare_playlist_for_target<
         let insertion = managed.remove(&provider_fpl.input.name).unwrap_or_default();
         let input_is_empty = provider_fpl.source.is_empty() && insertion.is_empty();
         all_inputs_empty &= input_is_empty;
-        only_library_inputs &= provider_fpl.input.input_type == InputType::Library;
-        non_library_inputs_populated &= provider_fpl.input.input_type == InputType::Library || !input_is_empty;
-        has_empty_library |= provider_fpl.input.input_type == InputType::Library && input_is_empty;
+        only_library_inputs &= matches!(provider_fpl.input.input_type, InputType::Library | InputType::MusicLibrary);
+        non_library_inputs_populated &=
+            matches!(provider_fpl.input.input_type, InputType::Library | InputType::MusicLibrary) || !input_is_empty;
+        has_empty_library |=
+            matches!(provider_fpl.input.input_type, InputType::Library | InputType::MusicLibrary) && input_is_empty;
         // `on-playlist-loaded` ran once for the input; every target that consumes it reports it once.
         if let Some(loaded) = input_plugins.get(&provider_fpl.input.name) {
             aggregate_outcome.plugins.merge(loaded.clone());
@@ -1313,6 +1315,53 @@ pub(super) fn process_target_failover_groups(
     batch
 }
 
+/// The sorted track ids of the local audio items in a final playlist.
+/// The path rides in the item url as `file://<path>`; the id is the one
+/// the music index assigns to that path. Mapping and output plugins may
+/// rewrite `url`, so the path comes from `input_url`, which is frozen
+/// before those stages and has no mapping field. Items without a frozen
+/// input url fall back to `url`.
+pub(crate) fn collect_music_track_ids(playlist: &[PlaylistGroup]) -> Vec<String> {
+    let mut ids: Vec<String> = Vec::new();
+    for group in playlist {
+        for item in &group.channels {
+            if item.header.item_type != PlaylistItemType::LocalAudio {
+                continue;
+            }
+            let source_url = if item.header.input_url.is_empty() { &item.header.url } else { &item.header.input_url };
+            let Some(path) = source_url.strip_prefix("file://") else {
+                continue;
+            };
+            if path.is_empty() {
+                continue;
+            }
+            ids.push(tuliprox_library::library::track_id(path).to_string());
+        }
+    }
+    ids.sort();
+    ids.dedup();
+    ids
+}
+
+/// Stores the target's music catalog next to its other processed data.
+/// Runs only after the target's outputs were published, so a failed or
+/// cancelled run keeps the previous catalog. A write failure warns and
+/// keeps the run outcome: the outputs are already published.
+async fn persist_target_music_tracks(
+    config: &tuliprox_core::model::Config,
+    target: &ConfigTarget,
+    playlist: &[PlaylistGroup],
+) {
+    let Some(target_path) = tuliprox_repository::get_target_storage_path(config, &target.name) else {
+        log::warn!("Cannot resolve storage path for target '{}' music catalog", target.name);
+        return;
+    };
+    let track_ids = collect_music_track_ids(playlist);
+    if let Err(err) = tuliprox_repository::save_target_music_tracks(&target_path, &track_ids).await {
+        log::warn!("Failed to persist music catalog for target '{}': {err}", target.name);
+    }
+}
+
 /// Nothing is published: keep the previous metrics and CSV, only record the run.
 async fn record_unchanged_target_analytics(
     config: &tuliprox_core::model::Config,
@@ -1586,6 +1635,9 @@ async fn finalize_target_views<E: EventSink + Clone + 'static, M: MetadataUpdate
     };
     let outcome = if result.is_ok() { TargetAnalyticsOutcome::Published } else { TargetAnalyticsOutcome::Failed };
     persist_target_analytics(&config, &target.name, analytics_dto, &unmapped_csv, outcome).await;
+    if result.is_ok() {
+        persist_target_music_tracks(&config, target, &finalized_base).await;
+    }
     let watch_playlist = target_watch_view(&finalized_base, finalized_xtream.as_deref());
     if result.is_ok() && process_watch(&ctx.config, &ctx.events, target, watch_playlist).await {
         step.tick("group watches");
@@ -1620,6 +1672,7 @@ pub(crate) fn is_probe_supported_item_type(item_type: PlaylistItemType) -> bool 
         PlaylistItemType::Live // we skip other live streams because hls and dash have multiple resolutions
                 | PlaylistItemType::Video
                 | PlaylistItemType::LocalVideo
+                | PlaylistItemType::LocalAudio
                 | PlaylistItemType::Series
                 | PlaylistItemType::LocalSeries
     )
@@ -1627,6 +1680,11 @@ pub(crate) fn is_probe_supported_item_type(item_type: PlaylistItemType) -> bool 
 
 pub(crate) fn has_probe_details(item: &PlaylistItem) -> bool {
     match item.header.additional_properties.as_ref() {
+        // A music track has no video stream to probe for; its audio
+        // details from the catalog tags are the finished probe result.
+        Some(StreamProperties::Video(v)) if item.header.item_type.is_audio() => {
+            v.details.as_ref().is_some_and(|d| d.audio.is_some())
+        }
         Some(StreamProperties::Video(v)) => v.details.as_ref().is_some_and(|d| d.video.is_some() && d.audio.is_some()),
         Some(StreamProperties::Live(l)) => l.video.is_some() && l.audio.is_some() && l.bitrate > 0,
         Some(StreamProperties::Episode(e)) => e.video.is_some() && e.audio.is_some(),
@@ -1733,7 +1791,7 @@ pub(crate) async fn playlist_probe<E: EventSink + Clone + 'static, M: MetadataUp
                     continue;
                 }
             }
-            PlaylistItemType::Video | PlaylistItemType::LocalVideo => {
+            PlaylistItemType::Video | PlaylistItemType::LocalVideo | PlaylistItemType::LocalAudio => {
                 if !probe_vod_enabled {
                     continue;
                 }
@@ -1798,7 +1856,7 @@ pub(crate) async fn playlist_probe<E: EventSink + Clone + 'static, M: MetadataUp
                 // If live probes are enabled but no live-specific settings are available, fall through to the
                 // generic probe path to keep behaviour consistent with non-xtream outputs.
             }
-            PlaylistItemType::Video | PlaylistItemType::LocalVideo => {
+            PlaylistItemType::Video | PlaylistItemType::LocalVideo | PlaylistItemType::LocalAudio => {
                 // Xtream outputs handle VOD probe as part of the resolve pipeline (after resolve).
                 if xtream_probe_handled {
                     continue;
@@ -1817,8 +1875,8 @@ pub(crate) async fn playlist_probe<E: EventSink + Clone + 'static, M: MetadataUp
             continue;
         }
 
-        // For M3U, ID is a provider id; for Library, ID is UUID.
-        let unique_id = if effective_input_type == InputType::Library {
+        // For M3U, ID is a provider id; for the library inputs, ID is UUID.
+        let unique_id = if matches!(effective_input_type, InputType::Library | InputType::MusicLibrary) {
             item.header.uuid.to_valid_uuid()
         } else {
             item.header.id.to_string()
@@ -2091,6 +2149,9 @@ pub(crate) fn select_target_catalog(
                 | PlaylistItemType::LocalVideo
                 | PlaylistItemType::SeriesInfo
                 | PlaylistItemType::LocalSeriesInfo => selected_subjects.contains(&item_subject_uuid(item)),
+                // Curation selects movies and series; music tracks are
+                // outside that selection and pass through untouched.
+                PlaylistItemType::LocalAudio => true,
                 PlaylistItemType::Series | PlaylistItemType::LocalSeries => {
                     selected_parent_keys.contains(&item.header.parent_code)
                 }

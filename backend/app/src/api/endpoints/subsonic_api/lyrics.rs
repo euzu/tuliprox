@@ -10,7 +10,7 @@ use super::{
     response::{SubsonicError, SubsonicResult},
     SubsonicRequest,
 };
-use crate::api::model::AppState;
+use crate::api::model::{AppState, MusicView};
 use serde::Serialize;
 use serde_json::Value;
 use shared::utils::deunicode_string;
@@ -218,7 +218,7 @@ pub async fn get_lyrics(req: SubsonicRequest) -> SubsonicResult<Value> {
     let title = req.params.get("title").unwrap_or_default();
     let mut body = LyricsBody::default();
     if !artist.trim().is_empty() || !title.trim().is_empty() {
-        if let Some(track) = find_track(&req.index, artist, title) {
+        if let Some(track) = find_track(&req.view, artist, title) {
             if let Some(value) = plain_lyrics(&req.state, track).await {
                 body = LyricsBody {
                     artist: primary_artist(&req.index, track),
@@ -231,10 +231,11 @@ pub async fn get_lyrics(req: SubsonicRequest) -> SubsonicResult<Value> {
     serde_json::to_value(LyricsPayload { lyrics: body }).map_err(SubsonicError::from)
 }
 
-fn find_track<'a>(index: &'a MusicIndex, artist: &str, title: &str) -> Option<&'a MusicTrack> {
+fn find_track<'a>(view: &'a MusicView, artist: &str, title: &str) -> Option<&'a MusicTrack> {
+    let index = view.index();
     let wanted_title = (!title.trim().is_empty()).then(|| normalize(title));
     let wanted_artist = (!artist.trim().is_empty()).then(|| normalize(artist));
-    index.tracks().iter().find(|track| {
+    view.visible_track_indices().iter().filter_map(|position| index.tracks().get(*position)).find(|track| {
         let title_ok = wanted_title.as_ref().is_none_or(|wanted| normalize(&track.title) == *wanted);
         title_ok && wanted_artist.as_ref().is_none_or(|wanted| artist_matches(index, track, wanted))
     })
@@ -272,7 +273,7 @@ struct LyricsLine {
 
 pub async fn get_lyrics_by_song_id(req: SubsonicRequest) -> SubsonicResult<Value> {
     let id = req.params.get("id").ok_or_else(|| SubsonicError::missing_parameter("id"))?;
-    let track = req.index.track(id).ok_or_else(SubsonicError::not_found)?.clone();
+    let track = req.require_visible_track(id)?.clone();
     let mut entries: Vec<StructuredLyrics> = Vec::new();
     if let Some(parsed) = sidecar_lrc(&req.state, &track).await {
         entries.push(StructuredLyrics {
@@ -374,14 +375,23 @@ mod tests {
         let entries = vec![entry("/lib/a/01.mp3", "First Artist"), entry("/lib/b/01.mp3", "Second Artist")];
         let index = MusicIndex::build(
             &entries,
-            &[MusicScanDir { path: "/lib".to_string(), content_type: shared::model::LibraryContentType::Music }],
+            &[MusicScanDir {
+                path: "/lib".to_string(),
+                name: String::new(),
+                content_type: shared::model::LibraryContentType::Music,
+            }],
             "The",
         );
-        let found = super::find_track(&index, "Second Artist", "Same Song").expect("track found");
+        let all_ids: Vec<String> = index.tracks().iter().map(|track| track.id.to_string()).collect();
+        let view = crate::api::model::MusicView::build(
+            std::sync::Arc::new(index),
+            std::sync::Arc::new(crate::api::model::TargetMusicSet::new(all_ids)),
+        );
+        let found = super::find_track(&view, "Second Artist", "Same Song").expect("track found");
         assert_eq!(found.path.as_ref(), "/lib/b/01.mp3");
-        assert!(super::find_track(&index, "Missing Artist", "Same Song").is_none());
-        assert!(super::find_track(&index, "Second Artist", "Other Song").is_none());
-        assert!(super::find_track(&index, "", "Same Song").is_some());
+        assert!(super::find_track(&view, "Missing Artist", "Same Song").is_none());
+        assert!(super::find_track(&view, "Second Artist", "Other Song").is_none());
+        assert!(super::find_track(&view, "", "Same Song").is_some());
     }
 
     #[test]

@@ -25,6 +25,7 @@ pub fn ConfigOutputView(props: &ConfigOutputViewProps) -> Html {
             BlockType::InputXtream
             | BlockType::InputM3u
             | BlockType::InputLibrary
+            | BlockType::InputMusicLibrary
             | BlockType::InputMediaServer
             | BlockType::InputStalker
             | BlockType::InputStaged

@@ -58,6 +58,7 @@ use yew::{
 };
 
 const LABEL_NAME: &str = "LABEL.NAME";
+const LABEL_DIRECTORIES: &str = "LABEL.DIRECTORIES";
 const LABEL_FETCH_METHOD: &str = "LABEL.METHOD";
 const LABEL_HEADERS: &str = "LABEL.HEADERS";
 const LABEL_URL: &str = "LABEL.URL";
@@ -172,6 +173,7 @@ fn options_kind_for(input_type: InputType, staged_type: StagedInputType) -> Opti
         InputType::M3u | InputType::M3uBatch => OptionsKind::M3u,
         InputType::Staged if staged_type == StagedInputType::M3u => OptionsKind::M3u,
         InputType::Library
+        | InputType::MusicLibrary
         | InputType::Emby
         | InputType::Jellyfin
         | InputType::Silo
@@ -426,6 +428,7 @@ generate_form_reducer!(
         InputType => input_type: shared::model::InputType,
         Name => name: String,
         ManagedChannels => managed_channels: Vec<shared::model::PluginRef>,
+        Directories => directories: Vec<String>,
         Url => url: String,
         Username => username: Option<String>,
         Password => password: Option<String>,
@@ -961,7 +964,7 @@ pub fn ConfigInputView(props: &ConfigInputViewProps) -> Html {
         | shared::model::InputType::Plex => html! {
             <MediaServerInputForm state={input_form_state.clone()} allow_write={props.allow_write} />
         },
-        shared::model::InputType::Library => html! {
+        shared::model::InputType::Library | shared::model::InputType::MusicLibrary => html! {
             <LibraryInputForm state={input_form_state.clone()} allow_write={props.allow_write} />
         },
     };

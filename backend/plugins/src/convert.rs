@@ -37,7 +37,8 @@ pub(crate) const fn item_type_to_wit(item_type: PlaylistItemType) -> WitItemType
         PlaylistItemType::LiveUnknown => WitItemType::LiveUnknown,
         PlaylistItemType::LiveHls => WitItemType::LiveHls,
         PlaylistItemType::LiveDash => WitItemType::LiveDash,
-        PlaylistItemType::LocalVideo => WitItemType::LocalVideo,
+        // The plugin contract has no local audio variant; plugins see the track as a local video.
+        PlaylistItemType::LocalVideo | PlaylistItemType::LocalAudio => WitItemType::LocalVideo,
         PlaylistItemType::LocalSeries => WitItemType::LocalSeries,
         PlaylistItemType::LocalSeriesInfo => WitItemType::LocalSeriesInfo,
     }
@@ -214,7 +215,7 @@ mod tests {
     use super::*;
     use shared::model::PlaylistItemHeader;
 
-    const ALL_ITEM_TYPES: [PlaylistItemType; 11] = [
+    const ALL_ITEM_TYPES: [PlaylistItemType; 12] = [
         PlaylistItemType::Live,
         PlaylistItemType::Video,
         PlaylistItemType::Series,
@@ -226,6 +227,7 @@ mod tests {
         PlaylistItemType::LocalVideo,
         PlaylistItemType::LocalSeries,
         PlaylistItemType::LocalSeriesInfo,
+        PlaylistItemType::LocalAudio,
     ];
     const ALL_CLUSTERS: [XtreamCluster; 3] = [XtreamCluster::Live, XtreamCluster::Video, XtreamCluster::Series];
     const ALL_WIT_ITEM_TYPES: [WitItemType; 11] = [
@@ -258,6 +260,7 @@ mod tests {
             PlaylistItemType::LocalVideo => 8,
             PlaylistItemType::LocalSeries => 9,
             PlaylistItemType::LocalSeriesInfo => 10,
+            PlaylistItemType::LocalAudio => 11,
         }
     }
     const fn wit_item_type_slot(item_type: WitItemType) -> usize {
@@ -311,6 +314,11 @@ mod tests {
     fn item_types_map_one_to_one_both_ways() {
         for item_type in ALL_ITEM_TYPES {
             let wit = item_type_to_wit(item_type);
+            if item_type == PlaylistItemType::LocalAudio {
+                // No local audio variant in the plugin contract: the track rides as a local video.
+                assert_eq!(wit, WitItemType::LocalVideo);
+                continue;
+            }
             assert_eq!(item_type_from_wit(wit), item_type, "{item_type:?}");
             // Same slot on both sides: the mapping is a bijection, not just a round trip.
             assert_eq!(wit_item_type_slot(wit), item_type_slot(item_type), "{item_type:?}");
@@ -408,6 +416,21 @@ mod tests {
                 assert_eq!(header_dump(&copy), before, "{label} / {item_type:?}: header changed");
             }
         }
+    }
+
+    #[test]
+    fn local_audio_survives_the_plugin_round_trip() {
+        // The plugin contract has no local audio variant: the track goes
+        // out as a local video and comes back as one. The host item must
+        // still be `LocalAudio` after the plugin stage applies its edits.
+        let mut item = base_item();
+        item.header.item_type = PlaylistItemType::LocalAudio;
+        let mut channel = item_to_channel(0, &item);
+        assert_eq!(channel.item_type, WitItemType::LocalVideo);
+        channel.group = "Jazz".to_string();
+        assert!(apply_channel(&mut item, channel));
+        assert_eq!(item.header.item_type, PlaylistItemType::LocalAudio);
+        assert_eq!(&*item.header.group, "Jazz");
     }
 
     #[test]

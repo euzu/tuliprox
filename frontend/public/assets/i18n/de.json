@@ -531,6 +531,7 @@
     },
     "INPUT_FORM": {
       "ALIASES": "Optional aliases used to manage multiple lines from the same provider.",
+      "DIRECTORIES": "Scan-Verzeichnisse, die diese Eingabe liest. Leer lassen, um alle aktivierten Verzeichnisse zu verwenden.",
       "EPG_SOURCES": "Associated EPG (Electronic Program Guide) sources for this input.\n You can use `auto` to create the epg url based on your input settings,\nor you can write the full epg url.",
       "FETCH_METHOD": "HTTP method used to retrieve the input (e.g., GET, POST).",
       "HEADERS": "Custom HTTP headers sent when retrieving the input playlist.",
@@ -599,7 +600,8 @@
     "LIBRARY_CONFIG": {
       "ENABLED": "Globally enables or disables the local media library feature.",
       "FORMATS": "List of metadata formats to write (e.g. 'nfo' for Kodi-compatible sidecars).",
-      "SUPPORTED_EXTENSIONS": "List of video file extensions (e.g. mp4, mkv) supported by the scanner."
+      "SUPPORTED_VOD_EXTENSIONS": "List of video file extensions (e.g. mp4, mkv) supported by the scanner.",
+      "SUPPORTED_AUDIO_EXTENSIONS": "List of audio file extensions (e.g. mp3, flac) supported by the scanner as music tracks."
     },
     "LIBRARY_METADATA_CONFIG": {
       "FALLBACK_TO_FILENAME": "If NFO or TMDB resolution fails, Tuliprox attempts to guess metadata from the filename.",
@@ -612,6 +614,7 @@
     },
     "LIBRARY_PLAYLIST_CONFIG": {
       "MOVIE_CATEGORY": "Category name for local movies in the generated playlist (default 'Local Movies').",
+      "MUSIC_CATEGORY": "Kategoriename fuer lokale Musiktitel in der erzeugten Playlist (Standard 'Music').",
       "SERIES_CATEGORY": "Category name for local series in the generated playlist (default 'Local Series')."
     },
     "LOG_CONFIG": {
@@ -1665,6 +1668,8 @@
     "KODI": "Kodi",
     "LANGUAGE": "Language",
     "LIBRARY": "Local Library",
+    "MUSIC_LIBRARY": "Musikbibliothek",
+    "DIRECTORIES": "Verzeichnisse",
     "LIBRARY_CONFIG": "Library",
     "LIBRARIES": "Libraries",
     "LIST": "List",
@@ -1765,6 +1770,7 @@
     "MODEL_NUMBER": "Model Number",
     "MOVIE": "Movie",
     "MOVIE_CATEGORY": "Movie Category",
+    "MUSIC_CATEGORY": "Musikkategorie",
     "MUSIC": "Musik",
     "MSG_KIND_AUTH_PERMISSION_DENIED": "Permission Denied",
     "MSG_KIND_AUTH_SIGN_IN_FAILED": "Authentication Failed",
@@ -2284,7 +2290,8 @@
     "STRM": "strm",
     "STRM_PROPS": "Properties",
     "SUBMIT": "Submit",
-    "SUPPORTED_EXTENSIONS": "Supported Extensions",
+    "SUPPORTED_VOD_EXTENSIONS": "Supported VOD extensions",
+    "SUPPORTED_AUDIO_EXTENSIONS": "Supported audio extensions",
     "TARGET": "Target",
     "TARGETS": "Targets",
     "TECH": "Tech",
@@ -3456,6 +3463,7 @@
   "SOURCE_EDITOR": {
     "BRICK_InputMediaServer": "Medienserver",
     "BRICK_InputLibrary": "Library",
+    "BRICK_InputMusicLibrary": "Musikbibliothek",
     "BRICK_InputM3u": "M3u",
     "BRICK_InputStaged": "Staged",
     "BRICK_InputPlugin": "Plugin",

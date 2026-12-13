@@ -2,6 +2,64 @@
 
 ## Unreleased
 
+- **Library VOD and audio extensions are configured in two lists.** `supported_vod_extensions` (default `mp4`,
+  `mkv`, `avi`, `mov`, `ts`, `m4v`, `webm`) replaces the single list for video files, and
+  `supported_audio_extensions` (default `mp3`, `flac`, `m4a`, `aac`, `ogg`, `oga`, `opus`, `wav`, `wma`, `aiff`,
+  `ape`, `wv`) carries the music extensions. The old key `supported_extensions` still loads as an alias of the
+  VOD list, and new files are written with the new key. Known audio extensions found in an older config's VOD
+  list are removed with a warning that names them; they are not added to a custom audio list automatically. An
+  extension in both lists is a config error. The Web UI library config shows both lists, and the runtime config
+  report lists both.
+
+- **Music API aggregates, lists and stamps read the visible tracks only.** Artist album lists and the credited
+  album artists of an album now come from the tracks of the user's target, so an album whose first track sits
+  outside the target no longer credits that track's album artist. Album lists (`byYear`, `byGenre`, folder and
+  the other kinds) and the search folder filter read the year, genres, folders and dates of the visible
+  tracks only. `getIndexes` also reports a change when only the target catalog changed, and `getScanStatus`
+  counts the visible tracks of the target.
+
+- **New input type `music_library` puts music tracks into targets.** A `music_library` input reads the same
+  local catalog as the `library` input and emits only the music tracks, while `library` keeps emitting only
+  movies and series. Each track becomes a playlist item (title, `Artist - Title` name, album artist group with
+  the new `library.playlist.music_category` fallback defaulting to `Music`, genres, year) that streams the local
+  file like a movie item, so target filters, mapping and sorting see the usual fields, for example
+  `Genre ~ "Jazz"` or `Url ~ "/music/kids/.*"`. The album name stays in the item description; filter albums by
+  folder path, for example `Url ~ ".*/Kind of Blue/.*"`. Attach the input to a target to place its tracks in
+  that target's M3U, Xtream or STRM outputs; leave it out and the target gets no music. The Web UI source
+  editor offers the new type with the same form and rescan action as `library`.
+
+- **Library scan directories carry names, and inputs select their directories.** Each
+  `library.scan_directories` entry has an optional unique `name` (default: the last path component,
+  de-duplicated with a numeric suffix). A `library` or `music_library` input can list `directories: [name, ...]`
+  to emit only the files under those directories; without the list it emits every enabled directory as before.
+  Scans now catalog only what enabled inputs consume: a directory used only by video inputs catalogs only video
+  files, one used only by music inputs only audio files, and a directory no enabled input uses is not scanned.
+  Skipping only skips work: its catalog entries (and those of an unconsumed kind) stay untouched, and a
+  directory that gains a consumer again gets the normal incremental scan. Only a force rescan or a directory
+  removed from `library.scan_directories` removes entries like a deleted directory. Music folders in the music
+  API carry the directory name. The Web UI library config has a name field per
+  directory, and the input editor shows a directory multi-select for `library` and `music_library` inputs.
+
+- **Library inputs with no enabled directory emit nothing, and rejected source saves change nothing.** A
+  `library` or `music_library` input whose selected directories are all disabled (or, without a selection,
+  when no scan directory is enabled) now emits no items instead of the whole catalog; the catalog entries
+  stay untouched, so re-enabling a directory restores them. Source saves and reloads are validated before
+  they go live, so an invalid candidate (for example an unknown directory name) returns an error and the
+  previous sources stay active. The update card of a `music_library` input no longer shows the empty video
+  catalog counts, and the directory selector in the input editor has an explanation text.
+
+- **The music API serves each user the music of the user's target.** Browse, search and list answers (folders,
+  indexes, artists, albums, genres, random and genre songs, search and the starred lists) hold only the tracks
+  of the target that carries a `music_library` input for the user, split by that target's filters (for example
+  `Genre ~ "Jazz"` or a directory-limited input). Album song counts and durations, artist album counts and genre
+  counts come from the visible tracks only, so an album with 2 of 3 tracks in the target shows `songCount` 2. A
+  target without music gives empty lists. Every endpoint that takes an id (song, album, artist and directory ids in
+  browsing, streaming, download, cover art, lyrics, stars, ratings, scrobbles, playlist and play-queue saves,
+  bookmarks, similar and top songs) answers an invisible id exactly like an unknown one (error 70, the same HTTP
+  status as an unknown id on binary routes) and stores nothing for it. Starred lists, playlist counts and durations,
+  play queues, bookmarks and now-playing hide tracks outside the target without deleting them, public playlists are
+  filtered by the viewer's target, and hidden entries reappear unchanged when the target carries them again.
+
 - **Your local music library now has a Subsonic/OpenSubsonic API.** Scan a directory with `content_type: music`
   (or `auto`), enable the new `subsonic:` block in `config.yml`, and give a user the `music` player feature, and
   music clients such as Symfonium, Feishin, Tempo and Amperfy can browse and stream the library from the Tuliprox
@@ -10,8 +68,8 @@
   Playlists, stars, ratings, play counts, play queues and bookmarks are kept per user, and scrobbles can be
   forwarded to ListenBrainz or Last.fm. Sign-in uses the usual Subsonic token auth; an optional per-user music
   password (`subsonic_password`) can be set so the music API accepts only it and it never grants IPTV access, and
-  plain-text `p=` auth stays off unless `legacy_plaintext_auth` is enabled. Music stays out of the M3U and Xtream
-  outputs for now. See [Music API](docs/src/configuration/music-api.md).
+  plain-text `p=` auth stays off unless `legacy_plaintext_auth` is enabled. Music reaches M3U and Xtream outputs
+  only through a `music_library` input attached to a target. See [Music API](docs/src/configuration/music-api.md).
   Downgrade note: stored user records gain a field for the music password, and older versions cannot read them
   after this update.
 

@@ -123,6 +123,64 @@ pub async fn load_target_analytics(
     Ok(Some(dto))
 }
 
+/// On-disk form of one target's music catalog: the sorted track ids of
+/// the local audio items that survived the target's last published run.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TargetMusicTracksFile {
+    pub version: u32,
+    pub track_ids: Vec<String>,
+}
+
+pub const TARGET_MUSIC_TRACKS_VERSION: u32 = 1;
+
+pub fn get_target_music_tracks_file_path(target_storage_path: &Path) -> PathBuf {
+    target_storage_path.join(storage_const::TARGET_MUSIC_TRACKS_FILE)
+}
+
+/// Stores the track ids sorted and deduplicated, owner-only, in one
+/// atomic write. An empty slice stores an empty set.
+pub async fn save_target_music_tracks(target_storage_path: &Path, track_ids: &[String]) -> Result<(), TuliproxError> {
+    let mut sorted: Vec<String> = track_ids.to_vec();
+    sorted.sort();
+    sorted.dedup();
+    let file = TargetMusicTracksFile { version: TARGET_MUSIC_TRACKS_VERSION, track_ids: sorted };
+    let json_bytes = serde_json::to_vec_pretty(&file)
+        .map_err(|e| TuliproxError::RepositoryStorage(format!("Failed to serialize target music tracks: {e}")))?;
+    let file_path = get_target_music_tracks_file_path(target_storage_path);
+    tuliprox_core::utils::write_file_atomic_owner_only(&file_path, &json_bytes).await.map_err(|e| {
+        TuliproxError::RepositoryStorage(format!("Failed to write target music tracks atomically: {e}"))
+    })?;
+    Ok(())
+}
+
+/// Returns `None` when the file is missing. A file that does not parse
+/// or carries an unsupported version is an error; callers that serve
+/// reads map it to an empty set.
+pub async fn load_target_music_tracks(target_storage_path: &Path) -> Result<Option<Vec<String>>, TuliproxError> {
+    let file_path = get_target_music_tracks_file_path(target_storage_path);
+    let content = match tokio::fs::read(&file_path).await {
+        Ok(content) => content,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(TuliproxError::RepositoryStorage(format!(
+                "Failed to read target music tracks {}: {err}",
+                file_path.display()
+            )));
+        }
+    };
+    let file: TargetMusicTracksFile = serde_json::from_slice(&content).map_err(|e| {
+        TuliproxError::RepositoryStorage(format!("Failed to parse target music tracks {}: {e}", file_path.display()))
+    })?;
+    if file.version != TARGET_MUSIC_TRACKS_VERSION {
+        return Err(TuliproxError::RepositoryStorage(format!(
+            "Unsupported target music tracks version {} in {}",
+            file.version,
+            file_path.display()
+        )));
+    }
+    Ok(Some(file.track_ids))
+}
+
 pub async fn save_target_analytics_unmapped_csv(
     target_storage_path: &Path,
     csv_content: &str,
@@ -470,8 +528,9 @@ pub use super::bplustree::get_file_path_for_db_index;
 #[cfg(test)]
 mod tests {
     use super::{
-        cleanup_orphaned_staging_artifacts, cleanup_orphaned_staging_artifacts_with_hook, is_orphan_staging_name,
-        refresh_generation_guard_path, XtreamRefreshGenerationGuard,
+        cleanup_orphaned_staging_artifacts, cleanup_orphaned_staging_artifacts_with_hook,
+        get_target_music_tracks_file_path, is_orphan_staging_name, load_target_music_tracks,
+        refresh_generation_guard_path, save_target_music_tracks, XtreamRefreshGenerationGuard,
     };
     use std::{
         env, fs, io,
@@ -520,6 +579,42 @@ mod tests {
         assert!(!is_orphan_staging_name("live.refresh-0d8f0d8f0d8f0d8f0d8f0d8f0d8f0d8fX"));
         // 32 hex chars plus dot but no extension after the dot — must not match.
         assert!(!is_orphan_staging_name("live.refresh-0d8f0d8f0d8f0d8f0d8f0d8f0d8f0d8f."));
+    }
+
+    #[tokio::test]
+    async fn music_tracks_round_trip_sorted_deduped_with_version() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target_path = dir.path().join("target");
+        assert!(load_target_music_tracks(&target_path).await.expect("missing file loads").is_none());
+
+        save_target_music_tracks(&target_path, &["tr-b".to_string(), "tr-a".to_string(), "tr-b".to_string()])
+            .await
+            .expect("save music tracks");
+        let loaded = load_target_music_tracks(&target_path).await.expect("load music tracks").expect("file present");
+        assert_eq!(loaded, vec!["tr-a".to_string(), "tr-b".to_string()]);
+
+        let raw = fs::read(get_target_music_tracks_file_path(&target_path)).expect("read raw file");
+        let value: serde_json::Value = serde_json::from_slice(&raw).expect("raw file is json");
+        assert_eq!(value["version"], 1);
+        assert_eq!(value["track_ids"], serde_json::json!(["tr-a", "tr-b"]));
+
+        save_target_music_tracks(&target_path, &[]).await.expect("save empty music tracks");
+        let loaded = load_target_music_tracks(&target_path).await.expect("load empty").expect("file present");
+        assert_eq!(loaded, Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn music_tracks_load_rejects_corrupt_and_wrong_version() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target_path = dir.path().join("target");
+        fs::create_dir_all(&target_path).expect("target dir");
+        let file_path = get_target_music_tracks_file_path(&target_path);
+
+        fs::write(&file_path, b"not json").expect("write corrupt file");
+        assert!(load_target_music_tracks(&target_path).await.is_err());
+
+        fs::write(&file_path, br#"{"version":2,"track_ids":[]}"#).expect("write future version");
+        assert!(load_target_music_tracks(&target_path).await.is_err());
     }
 
     #[test]

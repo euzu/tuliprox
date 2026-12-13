@@ -6,7 +6,7 @@ macro_rules! check_input_credentials {
         let input_name_suffix =
             if input_name.is_empty() { String::new() } else { format!(" (input: {input_name})") };
 
-        if !matches!($input_type, InputType::Library) {
+        if !matches!($input_type, InputType::Library | InputType::MusicLibrary) {
             $this.url = $this.url.trim().to_string();
             // This generic check only applies to classic URL-backed playlist inputs. Media-server
             // inputs have provider-specific URL/discovery validation in their prepare path.
@@ -95,7 +95,12 @@ macro_rules! check_input_credentials {
                     }
                 }
             }
-            InputType::Library | InputType::Emby | InputType::Jellyfin | InputType::Plex | InputType::Silo => {
+            InputType::Library
+            | InputType::MusicLibrary
+            | InputType::Emby
+            | InputType::Jellyfin
+            | InputType::Plex
+            | InputType::Silo => {
                 // Media-server credentials live in the dedicated media_server block; detailed
                 // validation happens in ConfigInputDto/ConfigInput prepare methods.
             }
@@ -163,7 +168,12 @@ macro_rules! check_input_connections {
                     }
                 }
             }
-            InputType::Library | InputType::Emby | InputType::Jellyfin | InputType::Plex | InputType::Silo => {}
+            InputType::Library
+            | InputType::MusicLibrary
+            | InputType::Emby
+            | InputType::Jellyfin
+            | InputType::Plex
+            | InputType::Silo => {}
             InputType::Staged | InputType::Plugin => {}
         }
     };

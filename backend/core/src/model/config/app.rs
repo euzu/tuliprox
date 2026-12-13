@@ -81,8 +81,10 @@ impl AppConfig {
     }
 
     pub fn set_sources(&self, sources: SourcesConfig) -> Result<(), TuliproxError> {
+        // Validate the candidate before publishing it: a rejected save or
+        // reload leaves the previous sources live and untouched.
+        self.validate_sources(&sources)?;
         self.sources.store(Arc::new(sources));
-        self.prepare_sources()?;
         Ok(())
     }
 
@@ -535,10 +537,9 @@ impl AppConfig {
         sources.get_target_by_id(target_id)
     }
 
-    fn check_unique_input_names(&self) -> Result<(), TuliproxError> {
+    fn check_unique_input_names(inputs: &[Arc<ConfigInput>]) -> Result<(), TuliproxError> {
         let mut seen_names: HashSet<String> = HashSet::new();
-        let sources = self.sources.load();
-        for input in &sources.inputs {
+        for input in inputs {
             let input_name = input.name.trim();
             if input_name.is_empty() {
                 return Err(TuliproxError::Config("input name required".to_string()));
@@ -608,9 +609,19 @@ impl AppConfig {
 
     fn prepare_sources(&self) -> Result<(), TuliproxError> {
         let sources = self.sources.load();
+        self.validate_sources(&sources)
+    }
+
+    /// Checks one candidate against the live config (schedules and library
+    /// scan directories) without publishing it.
+    fn validate_sources(&self, sources: &SourcesConfig) -> Result<(), TuliproxError> {
         let target_names = sources.get_unique_target_names();
         self.check_scheduled_targets(&target_names)?;
-        self.check_unique_input_names()?;
+        Self::check_unique_input_names(&sources.inputs)?;
+        let config = self.config.load();
+        let scan_directories: &[crate::model::LibraryScanDirectory] =
+            config.library.as_ref().map_or(&[], |library| library.scan_directories.as_slice());
+        crate::model::validate_input_directories(&sources.inputs, scan_directories)?;
         Ok(())
     }
 
@@ -878,6 +889,44 @@ mod tests {
             Some("portal".to_string())
         );
         assert!(app_config.get_input_by_member_name(&"unknown".intern()).is_none());
+    }
+
+    #[test]
+    fn set_sources_rejects_an_invalid_candidate_and_keeps_the_previous_sources_live() {
+        use shared::model::{InputType, LibraryConfigDto};
+
+        let mut library =
+            crate::model::LibraryConfig::from(&LibraryConfigDto { enabled: true, ..LibraryConfigDto::default() });
+        library.scan_directories = vec![crate::model::LibraryScanDirectory {
+            enabled: true,
+            path: "/music".to_string(),
+            name: "music".to_string(),
+            ..Default::default()
+        }];
+        let app_config = test_app_config_with_target(target_with_mapping_id("map1"));
+        app_config.config.store(Arc::new(Config { library: Some(library), ..Config::default() }));
+
+        let music_input = |directory: &str| {
+            Arc::new(ConfigInput {
+                id: 1,
+                name: "music".intern(),
+                input_type: InputType::MusicLibrary,
+                directories: vec![directory.intern()],
+                ..ConfigInput::default()
+            })
+        };
+        let previous = Arc::new(SourcesConfig { inputs: vec![music_input("music")], ..SourcesConfig::default() });
+        app_config.sources.store(Arc::clone(&previous));
+
+        let candidate = SourcesConfig { inputs: vec![music_input("nope")], ..SourcesConfig::default() };
+        let err = app_config.set_sources(candidate).expect_err("unknown directory must fail");
+        assert!(err.to_string().contains("unknown library directory 'nope'"), "{err}");
+        assert!(Arc::ptr_eq(&app_config.sources.load_full(), &previous));
+
+        let valid = SourcesConfig { inputs: vec![music_input("music")], ..SourcesConfig::default() };
+        app_config.set_sources(valid).expect("known directory passes");
+        assert!(!Arc::ptr_eq(&app_config.sources.load_full(), &previous));
+        assert_eq!(app_config.sources.load().inputs[0].name.as_ref(), "music");
     }
 
     fn target_with_mapping_id(mapping_id: &str) -> Arc<ConfigTarget> {

@@ -30,7 +30,10 @@ impl Interner {
 
 fn hash16(input: &str) -> String { blake3::hash(input.as_bytes()).to_hex().chars().take(16).collect() }
 
-fn track_id(path: &str) -> Arc<str> { Arc::from(format!("tr-{}", hash16(path))) }
+/// The stable track id for a file path. The music index and the per-target
+/// music catalog both use this one function, so a path maps to the same id
+/// on both sides.
+pub fn track_id(path: &str) -> Arc<str> { Arc::from(format!("tr-{}", hash16(path))) }
 
 fn album_key(mb_album_id: Option<&str>, album_artist: &str, album: &str) -> String {
     match mb_album_id {
@@ -114,6 +117,7 @@ fn track_cover(m: &MusicMetadata, thumbnail_hash: Option<&str>) -> Option<MusicC
 /// One folder root candidate in scan directory order.
 struct Root {
     path: PathBuf,
+    name: String,
 }
 
 fn normalize_root(path: &str) -> PathBuf {
@@ -142,6 +146,17 @@ fn assign_root(roots: &[Root], path: &str) -> Option<usize> {
         }
     }
     best
+}
+
+/// Folder name of a root: its directory name, or the last path
+/// component when the directory carries no name.
+fn root_folder_name(root: &Root) -> String {
+    let name = root.name.trim();
+    if name.is_empty() {
+        folder_name(&root.path)
+    } else {
+        name.to_string()
+    }
 }
 
 fn folder_name(root: &Path) -> String {
@@ -247,7 +262,7 @@ pub(super) fn build_index(
     let roots: Vec<Root> = scan_dirs
         .iter()
         .filter(|dir| matches!(dir.content_type, LibraryContentType::Music | LibraryContentType::Auto))
-        .map(|dir| Root { path: normalize_root(&dir.path) })
+        .map(|dir| Root { path: normalize_root(&dir.path), name: dir.name.clone() })
         .collect();
     let root_of: Vec<Option<usize>> = sorted.iter().map(|(_, entry)| assign_root(&roots, &entry.file_path)).collect();
     let (folders, folder_id_of_root) = build_folders(&roots, &root_of);
@@ -325,7 +340,7 @@ fn build_folders(roots: &[Root], root_of: &[Option<usize>]) -> (Vec<MusicFolder>
         }
         folders.push(MusicFolder {
             id: folder_id,
-            name: Arc::from(folder_name(&root.path)),
+            name: Arc::from(root_folder_name(root)),
             path: Arc::from(root.path.to_string_lossy().as_ref()),
         });
     }
@@ -705,6 +720,7 @@ fn build_dirs(tracks: &[MusicTrack], folders: &[MusicFolder]) -> (Vec<MusicDir>,
     for folder in folders {
         let root_path = Path::new(folder.path.as_ref());
         let root_index = ensure_dir(&mut dirs, &mut by_path, root_path, None, folder.id);
+        dirs[root_index].name = Arc::clone(&folder.name);
         folder_root_dirs.push(root_index);
         for (track_index, track) in tracks.iter().enumerate() {
             if track.music_folder_id != Some(folder.id) {

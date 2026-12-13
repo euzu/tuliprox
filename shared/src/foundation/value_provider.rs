@@ -15,7 +15,9 @@ macro_rules! set_genre {
             // because it needs the header, not just the properties.
             let empty_str = "".intern();
             match $header.item_type {
-                $crate::model::PlaylistItemType::LocalVideo | $crate::model::PlaylistItemType::Video => {
+                $crate::model::PlaylistItemType::LocalVideo
+                | $crate::model::PlaylistItemType::LocalAudio
+                | $crate::model::PlaylistItemType::Video => {
                     $header.additional_properties =
                         Some($crate::model::StreamProperties::Video(Box::from($crate::model::VideoStreamProperties {
                             name: $header.title.clone(),

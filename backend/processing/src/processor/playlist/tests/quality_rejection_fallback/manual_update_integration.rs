@@ -18,6 +18,7 @@ async fn library_context(root: &Path, order: ProcessingOrder) -> PlaylistProcess
     library.scan_directories = vec![LibraryScanDirectory {
         enabled: true,
         path: media.to_string_lossy().into_owned(),
+        name: "media".to_string(),
         content_type: LibraryContentType::Movie,
         recursive: true,
         follow_symlinks: true,

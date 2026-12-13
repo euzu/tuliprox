@@ -35,6 +35,7 @@ library:
   scan_directories:
     - enabled: true
       path: "/media/movies"
+      name: movies  # Optional; inputs select directories by this name (default: last path component)
       content_type: movie  # Forces everything in this folder to be treated as a movie
       recursive: true
     - enabled: true
@@ -42,7 +43,7 @@ library:
       content_type: auto   # Uses PTT to guess S01E01 structures
       recursive: true
       follow_symlinks: true # Default; follows links to other drives or cloud mounts
-  supported_extensions:
+  supported_vod_extensions:
     - "mp4"
     - "mkv"
     - "avi"
@@ -50,6 +51,19 @@ library:
     - "ts"
     - "m4v"
     - "webm"
+  supported_audio_extensions:
+    - "mp3"
+    - "flac"
+    - "m4a"
+    - "aac"
+    - "ogg"
+    - "oga"
+    - "opus"
+    - "wav"
+    - "wma"
+    - "aiff"
+    - "ape"
+    - "wv"
   metadata:
     fallback_to_filename: true # Uses parsed filename details if TMDB/NFO fails
     read_existing:
@@ -61,6 +75,7 @@ library:
   playlist:
     movie_category: "Local Movies"
     series_category: "Local Shows"
+    music_category: "Music"
   thumbnails:
     enabled: true
     width: 320
@@ -119,27 +134,37 @@ That remains a future feature.
 
 ### Library Configuration Parameters
 
-| Block / Parameter          | Type   | Default          | Description                                                                   |
-|:---------------------------|:-------|:-----------------|:------------------------------------------------------------------------------|
-| `enabled`                  | Bool   | `false`          | Master switch to turn on the local media library feature.                     |
-| **`scan_directories`**     | List   |                  | Folders to monitor for media files.                                           |
-| ↳ `enabled`                | Bool   | `true`           | Allows temporarily disabling specific folders from being scanned.             |
-| ↳ `path`                   | String |                  | The absolute or relative path to your media directory.                        |
-| ↳ `content_type`           | Enum   | `auto`           | Classification mode. Options: `auto`, `movie`, `series`, `music`.             |
-| ↳ `recursive`              | Bool   | `true`           | If true, Tuliprox crawls all subdirectories within the specified path.        |
-| ↳ `follow_symlinks`        | Bool   | `true`           | Follows symlinked files and directories. See "Symlinks and cloud mounts".     |
-| `supported_extensions`     | List   | `[...]`          | File extensions to scan (e.g., `mp4`, `mkv`, `mp3`). Case and dot are ignored.|
-| **`metadata`**             | Object |                  | Configuration for metadata resolution and fallback logic.                     |
-| ↳ `fallback_to_filename`   | Bool   | `true`           | Uses the parsed filename if NFO or TMDB metadata is unavailable.              |
-| ↳ `read_existing.kodi`     | Bool   | `true`           | Reads Kodi-compatible `.nfo` files located alongside the media.               |
-| ↳ `read_existing.plex`     | Bool   | `false`          | Attempts to read Plex-specific metadata formats.                              |
-| ↳ `read_existing.jellyfin` | Bool   | `false`          | Attempts to read Jellyfin-specific metadata formats.                          |
-| ↳ `formats`                | List   | `[]`             | List of metadata output formats (e.g., `nfo` to write Kodi-compatible files). |
-| **`playlist`**             | Object |                  | Controls how library items appear in the resulting IPTV playlist.             |
-| ↳ `movie_category`         | String | `Local Movies`   | The category name assigned to movies in M3U/Xtream outputs.                   |
-| ↳ `series_category`        | String | `Local TV Shows` | The category name assigned to TV shows in M3U/Xtream outputs.                 |
+| Block / Parameter            | Type   | Default          | Description                                                                                                                              |
+|:---------------------------  |--------|------------------|------------------------------------------------------------------------------------------------------------------------------------------|
+| `enabled`                    | Bool   | `false`          | Master switch to turn on the local media library feature.                                                                                |
+| **`scan_directories`**       | List   |                  | Folders to monitor for media files.                                                                                                      |
+| ↳ `enabled`                  | Bool   | `true`           | Allows temporarily disabling specific folders from being scanned.                                                                        |
+| ↳ `path`                     | String |                  | The absolute or relative path to your media directory.                                                                                   |
+| ↳ `name`                     | String | last component   | Unique name inputs select this directory by. Default: last component.                                                                    |
+| ↳ `content_type`             | Enum   | `auto`           | Classification mode. Options: `auto`, `movie`, `series`, `music`.                                                                        |
+| ↳ `recursive`                | Bool   | `true`           | If true, Tuliprox crawls all subdirectories within the specified path.                                                                   |
+| ↳ `follow_symlinks`          | Bool   | `true`           | Follows symlinked files and directories. See "Symlinks and cloud mounts".                                                                |
+| `supported_vod_extensions`   | List   | `[...]`          | Video extensions to scan (e.g. `mp4`, `mkv`). Case and dot are ignored. The old key `supported_extensions` still loads as an alias.      |
+| `supported_audio_extensions` | List   | `[...]`          | Audio extensions cataloged as music tracks (e.g. `mp3`, `flac`). Case and dot are ignored. An extension in both lists is a config error. |
+| **`metadata`**               | Object |                  | Configuration for metadata resolution and fallback logic.                                                                                |
+| ↳ `fallback_to_filename`     | Bool   | `true`           | Uses the parsed filename if NFO or TMDB metadata is unavailable.                                                                         |
+| ↳ `read_existing.kodi`       | Bool   | `true`           | Reads Kodi-compatible `.nfo` files located alongside the media.                                                                          |
+| ↳ `read_existing.plex`       | Bool   | `false`          | Attempts to read Plex-specific metadata formats.                                                                                         |
+| ↳ `read_existing.jellyfin`   | Bool   | `false`          | Attempts to read Jellyfin-specific metadata formats.                                                                                     |
+| ↳ `formats`                  | List   | `[]`             | List of metadata output formats (e.g., `nfo` to write Kodi-compatible files).                                                            |
+| **`playlist`**               | Object |                  | Controls how library items appear in the resulting IPTV playlist.                                                                        |
+| ↳ `movie_category`           | String | `Local Movies`   | The category name assigned to movies in M3U/Xtream outputs.                                                                              |
+| ↳ `series_category`          | String | `Local TV Shows` | The category name assigned to TV shows in M3U/Xtream outputs.                                                                            |
+| ↳ `music_category`           | String | `Music`          | Fallback group for music tracks without an album artist in generated outputs.                                                            |
 
 *Note: For TMDB enrichments to work, `metadata_update.tmdb.enabled: true` must be set!*
+
+Older configs may carry known audio extensions (for example `mp3`) in the VOD list, under the old
+`supported_extensions` key or the new one. On load, prepare removes them from the VOD list with one warning that
+names them and says they belong to `supported_audio_extensions`. They are not added to a custom audio list
+automatically; with the default audio list they are already present there. A file is a music track when its
+extension is in `supported_audio_extensions` and a video file when it is in `supported_vod_extensions`; the
+directory `content_type` still applies on top of that.
 
 ---
 
@@ -173,6 +198,54 @@ into a single, clean Xtream API output for the client. The local files bypass th
 directly off
 your disk when requested by the IPTV player!
 
+The `library` input emits only movies and series. For music tracks there is a second input type,
+`type: music_library`, which reads the same catalog and emits only the music tracks from it. Both inputs use the
+same library scan, the same no-URL configuration and the same rescan action in the Web UI. A music track becomes a
+playlist item with the track title as its title, `Artist - Title` as its name (the title alone without an artist),
+the album artist as its group (`music_category` when the track has none), the joined genres and the year. The
+album name stays in the item description for display. The item streams the local file like a movie item. Filters
+and mapping see these values, so a target can take only part of the music, for example with `Genre ~ "Jazz"`,
+`Url ~ "/music/kids/.*"` or `Url ~ ".*/Kind of Blue/.*"` for one album folder. Attach `music_library` to a target
+to put its tracks in that target's outputs, and leave it out to keep music out.
+
+```yaml
+# In source.yml
+inputs:
+  - name: my_music_library
+    type: music_library
+    enabled: true
+```
+
+Both input types can limit themselves to named scan directories with `directories`. Without the list (or with an
+empty one) the input emits the files of every enabled directory, as before. With a list it emits only the catalog
+entries whose files lie under one of the named directories. The names must exist under
+`library.scan_directories`; an unknown name fails the config with an error naming the input and the directory.
+`directories` on any other input type is a config error too. An input whose selected directories are all disabled
+(or, without a list, when no directory is enabled) emits nothing; catalog entries stay untouched, so re-enabling
+a directory restores them on the next update.
+
+```yaml
+# In source.yml: only the jazz collection as music, only the movies directory as video
+inputs:
+  - name: my_music_library
+    type: music_library
+    enabled: true
+    directories: [music]
+  - name: my_local_library
+    type: library
+    enabled: true
+    directories: [movies]
+```
+
+Scans catalog only what enabled inputs consume. A directory used only by `library` inputs catalogs only video
+files, one used only by `music_library` inputs only audio files (the `content_type` of the directory still
+applies on top), and a directory no enabled input uses is not scanned at all. Skipping only skips work: the
+catalog entries of an unscanned directory or kind stay untouched, scanned and enriched metadata included, and
+the next scan with a consumer again is the normal incremental scan, not a full rescan. Only a force rescan or
+a directory removed from `library.scan_directories` removes catalog entries like a deleted directory. With no
+`library` or `music_library` input enabled there is no scan. In the music API, a music folder carries the name
+of its scan directory.
+
 ---
 
 &nbsp;
@@ -185,10 +258,11 @@ The MediaClassifier logic respects the `content_type` defined for configured dir
 
 * **auto** (default): Uses auto-detection to determine if a file is a movie or a series based on filename patterns (e.g.
   `S01E01`). Audio files are cataloged as music tracks.
-* **music**: Catalogs only audio files (the default audio extensions are `mp3`, `flac`, `m4a`, `aac`, `ogg`, `oga`,
-  `opus`, `wav`, `wma`, `aiff`, `ape`, `wv`) as music tracks with artist, album and title from tags or folder and file
-  names. Music tracks are served over the Subsonic/OpenSubsonic API, not over the M3U/Xtream outputs; see
-  [Music API](./music-api.md).
+* **music**: Catalogs only audio files (extensions in `supported_audio_extensions`; the default list is `mp3`,
+  `flac`, `m4a`, `aac`, `ogg`, `oga`, `opus`, `wav`, `wma`, `aiff`, `ape`, `wv`) as music tracks with artist,
+  album and title from tags or folder and file names. Music tracks are served over the Subsonic/OpenSubsonic
+  API and, through a `music_library` input, can
+  also feed a target's outputs; see [Music API](./music-api.md).
 * **movie**: Forces all files to be classified as movies, overriding any auto-detection results.
 * **series**: Forces classification as a series. If episode/season patterns are detected in the filename (e.g.
   `S02E05`), those values are used.  

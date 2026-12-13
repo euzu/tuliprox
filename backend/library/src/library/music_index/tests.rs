@@ -1,5 +1,6 @@
 use super::{
-    index_letter, AlbumListQuery, AlbumListType, MusicArtist, MusicIndex, MusicIndexHolder, MusicScanDir, SearchQuery,
+    index_letter, track_id, AlbumListQuery, AlbumListType, MusicArtist, MusicIndex, MusicIndexHolder, MusicScanDir,
+    SearchQuery,
 };
 use crate::library::{MediaMetadata, MetadataCacheEntry, MusicMetadata};
 use shared::model::LibraryContentType;
@@ -25,7 +26,7 @@ fn track(path: &str, title: &str, artist: &str, album: &str) -> MetadataCacheEnt
 }
 
 fn scan_dir(path: &str) -> MusicScanDir {
-    MusicScanDir { path: path.to_string(), content_type: LibraryContentType::Music }
+    MusicScanDir { path: path.to_string(), name: String::new(), content_type: LibraryContentType::Music }
 }
 
 fn build(entries: &[MetadataCacheEntry], dirs: &[MusicScanDir]) -> MusicIndex {
@@ -81,6 +82,16 @@ fn ids_have_kind_prefix_and_stay_stable_when_shuffled() {
         sorted_ids(&first.dirs().iter().map(|dir| Arc::clone(&dir.id)).collect::<Vec<Arc<str>>>()),
         sorted_ids(&second.dirs().iter().map(|dir| Arc::clone(&dir.id)).collect::<Vec<Arc<str>>>())
     );
+}
+
+#[test]
+fn public_track_id_matches_the_index_track_id_for_the_same_path() {
+    let path = "/lib/Beatles/Abbey/01.mp3";
+    let index = build(&[track(path, "One", "The Beatles", "Abbey")], &[scan_dir("/lib")]);
+    let expected = track_id(path);
+    assert_eq!(index.tracks().len(), 1);
+    assert_eq!(index.tracks()[0].id, expected);
+    assert_eq!(index.track(expected.as_ref()).map(|track| track.path.as_ref()), Some(path));
 }
 
 #[test]
@@ -827,6 +838,31 @@ fn empty_first_root_keeps_second_root_folder_id_stable() {
     assert_eq!(index.tracks()[0].music_folder_id, Some(2));
     assert!(index.root_dir(2).is_some());
     assert!(index.root_dir(1).is_none());
+}
+
+#[test]
+fn folder_names_come_from_the_directory_names_and_ids_stay_position_based() {
+    let entries =
+        vec![track("/one/a/01.mp3", "One", "Artist", "Album"), track("/two/b/01.mp3", "Two", "Artist", "Album")];
+    let named = |path: &str, name: &str| MusicScanDir {
+        path: path.to_string(),
+        name: name.to_string(),
+        content_type: LibraryContentType::Music,
+    };
+    // Without names the folders carry the last path component.
+    let unnamed = build(&entries, &[scan_dir("/one"), scan_dir("/two")]);
+    assert_eq!(
+        unnamed.folders().iter().map(|folder| (folder.id, folder.name.as_ref())).collect::<Vec<_>>(),
+        vec![(1, "one"), (2, "two")]
+    );
+    // With names the folders carry them, at the same position-based ids.
+    let with_names = build(&entries, &[named("/one", "First"), named("/two", "Second")]);
+    assert_eq!(
+        with_names.folders().iter().map(|folder| (folder.id, folder.name.as_ref())).collect::<Vec<_>>(),
+        vec![(1, "First"), (2, "Second")]
+    );
+    assert_eq!(with_names.root_dir(1).expect("root dir").name.as_ref(), "First");
+    assert_eq!(with_names.root_dir(2).expect("root dir").name.as_ref(), "Second");
 }
 
 #[test]

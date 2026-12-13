@@ -195,6 +195,7 @@ pub(super) fn allows_provider_pool_failover(item_type: PlaylistItemType) -> bool
         item_type,
         PlaylistItemType::Video
             | PlaylistItemType::LocalVideo
+            | PlaylistItemType::LocalAudio
             | PlaylistItemType::Series
             | PlaylistItemType::SeriesInfo
             | PlaylistItemType::LocalSeries
@@ -1356,6 +1357,7 @@ pub(crate) async fn stream_response_with_provider_handle(
                 PlaylistItemType::Catchup
                     | PlaylistItemType::Video
                     | PlaylistItemType::LocalVideo
+                    | PlaylistItemType::LocalAudio
                     | PlaylistItemType::Series
                     | PlaylistItemType::LocalSeries
                     | PlaylistItemType::SeriesInfo

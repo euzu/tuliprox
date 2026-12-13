@@ -6,11 +6,15 @@ use crate::{
 use log::{error, info};
 use shared::model::{LibraryScanProgressEvent, LibraryScanResult, LibraryScanSummary, LibraryScanSummaryStatus};
 use std::sync::Arc;
+use tuliprox_library::library::DirectoryConsumption;
 
 pub(crate) struct LibraryScanTaskOptions {
     pub force_rescan: bool,
     pub message_prefix: String,
     pub storage_dir: String,
+    /// Per-directory consumption from the live inputs. `None` scans
+    /// every directory for both kinds.
+    pub consumption: Option<Vec<DirectoryConsumption>>,
 }
 
 /// Scans the local library and reports the outcome as a `LibraryScanProgress` event.
@@ -23,8 +27,12 @@ pub(crate) async fn run_library_scan(
     client: reqwest::Client,
     options: LibraryScanTaskOptions,
 ) -> Result<LibraryScanResult, String> {
-    let LibraryScanTaskOptions { force_rescan, message_prefix: prefix, storage_dir } = options;
+    let LibraryScanTaskOptions { force_rescan, message_prefix: prefix, storage_dir, consumption } = options;
     let processor = LibraryProcessor::new(lib_config, metadata_update_config.as_ref(), client, &storage_dir);
+    let processor = match consumption {
+        Some(consumption) => processor.with_directory_consumption(consumption),
+        None => processor,
+    };
     let (summary, outcome) = match processor.scan(force_rescan).await {
         Ok(result) => {
             info!("{prefix}Library scan completed successfully");

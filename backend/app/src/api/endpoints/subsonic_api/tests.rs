@@ -82,9 +82,12 @@ fn test_state_with_storage(
         watch: None,
         use_memory_cache: false,
     });
+    let mut other = (*target).clone();
+    other.id = 2;
+    other.name = "other".into();
     let sources = SourcesConfig {
         inputs: Vec::new(),
-        sources: vec![ConfigSource { inputs: Vec::new(), targets: vec![target] }],
+        sources: vec![ConfigSource { inputs: Vec::new(), targets: vec![target, Arc::new(other)] }],
         ..Default::default()
     };
     state.app_config.sources.store(Arc::new(sources));
@@ -100,18 +103,24 @@ fn test_state_with_storage(
     grace.network_access =
         Some(NetworkAccessDto { allowed_networks: Some(vec!["127.0.0.0/8".to_string()]), allowed_countries: None });
     let dto = ApiProxyConfigDto {
-        user: vec![TargetUserDto {
-            target: "main".to_string(),
-            credentials: vec![
-                user("alice", "alicepass", Some("musicpass"), true),
-                user("bob", "bobpass", None, true),
-                user("carol", "carolpass", None, false),
-                dave,
-                erin,
-                frank,
-                grace,
-            ],
-        }],
+        user: vec![
+            TargetUserDto {
+                target: "main".to_string(),
+                credentials: vec![
+                    user("alice", "alicepass", Some("musicpass"), true),
+                    user("bob", "bobpass", None, true),
+                    user("carol", "carolpass", None, false),
+                    dave,
+                    erin,
+                    frank,
+                    grace,
+                ],
+            },
+            TargetUserDto {
+                target: "other".to_string(),
+                credentials: vec![user("mallory", "mallorypass", Some("mallorymusic"), true)],
+            },
+        ],
         ..Default::default()
     };
     let mut api_proxy = ApiProxyConfig::from(&dto);
@@ -482,6 +491,10 @@ fn fixture_track(_path: &str, title: &str, artist: &str, album_artist: &str, alb
     }
 }
 
+fn music_dir(path: String) -> MusicScanDir {
+    MusicScanDir { path, name: String::new(), content_type: shared::model::LibraryContentType::Music }
+}
+
 fn build_fixture_index() -> MusicIndex {
     let mut alpha =
         fixture_track("/lib/Various Artists/Hits/01 - Alpha.mp3", "Alpha Song", "Artist A", "Various Artists", "Hits");
@@ -588,7 +601,7 @@ fn build_fixture_index() -> MusicIndex {
         fixture_entry("/lib/The Echoes/Zoo/01 - Zoo.mp3", zoo),
         fixture_entry("/lib/Loose.mp3", loose),
     ];
-    let dirs = vec![MusicScanDir { path: "/lib".to_string(), content_type: shared::model::LibraryContentType::Music }];
+    let dirs = vec![music_dir("/lib".to_string())];
     MusicIndex::build(&entries, &dirs, "The")
 }
 
@@ -616,6 +629,26 @@ impl Fixture {
     }
 }
 
+/// Writes the target catalog file of the `main` target with every
+/// track of the index, so the dispatch view serves the full fixture
+/// catalog like the raw index did before the view existed.
+fn write_visible_tracks(state: &Arc<crate::api::model::AppState>, index: &MusicIndex) {
+    let ids: Vec<String> = index.tracks().iter().map(|track| track.id.to_string()).collect();
+    write_target_tracks(state, "main", &ids);
+}
+
+fn write_target_tracks(state: &Arc<crate::api::model::AppState>, target: &str, ids: &[String]) {
+    let config = state.app_config.config.load();
+    let Some(target_path) = tuliprox_repository::get_target_storage_path(&config, target) else {
+        return;
+    };
+    std::fs::create_dir_all(&target_path).expect("target storage dir");
+    let file = json!({ "version": 1, "track_ids": ids });
+    let file_path = tuliprox_repository::get_target_music_tracks_file_path(&target_path);
+    std::fs::write(&file_path, serde_json::to_string_pretty(&file).expect("tracks json"))
+        .expect("target music tracks write");
+}
+
 fn state_with_fixture() -> (Arc<crate::api::model::AppState>, Fixture) { state_with_fixture_in(None) }
 
 fn state_with_fixture_in(storage_dir: Option<&std::path::Path>) -> (Arc<crate::api::model::AppState>, Fixture) {
@@ -632,7 +665,84 @@ fn state_with_fixture_in(storage_dir: Option<&std::path::Path>) -> (Arc<crate::a
     let index = build_fixture_index();
     let generation = state.music_index.begin_rebuild();
     assert!(state.music_index.publish(generation, index.clone()));
+    write_visible_tracks(&state, &index);
     (state, Fixture { index: Arc::new(index), _storage_dir: owned_dir })
+}
+
+/// Two tracks of one `MusicBrainz` album with different album
+/// artists, years, genres and folders, plus one track in the
+/// hidden track folder so both folders stay visible.
+fn shared_album_http_index() -> MusicIndex {
+    let mut hidden =
+        fixture_track("/one/Artist A/Shared/01 - Hidden.mp3", "Hidden Song", "Artist A", "Artist A", "Shared");
+    hidden.mb_album_id = Some("mb-shared".to_string());
+    hidden.artist_sort = Some("Alphax".to_string());
+    hidden.year = Some(2024);
+    hidden.genre = Some("Jazz".to_string());
+    hidden.duration_secs = Some(100);
+    hidden.track = Some(1);
+    let mut visible =
+        fixture_track("/two/Artist B/Shared/01 - Visible.mp3", "Visible Song", "Artist B", "Artist B", "Shared");
+    visible.mb_album_id = Some("mb-shared".to_string());
+    visible.artist_sort = Some("Betax".to_string());
+    visible.year = Some(2020);
+    visible.genre = Some("Rock".to_string());
+    visible.duration_secs = Some(110);
+    visible.track = Some(1);
+    let mut other = fixture_track("/one/Artist C/Other/01 - Other.mp3", "Other Song", "Artist C", "Artist C", "Other");
+    other.year = Some(2021);
+    other.genre = Some("Pop".to_string());
+    other.duration_secs = Some(120);
+    other.track = Some(1);
+    let entries = vec![
+        fixture_entry("/one/Artist A/Shared/01 - Hidden.mp3", hidden),
+        fixture_entry("/two/Artist B/Shared/01 - Visible.mp3", visible),
+        fixture_entry("/one/Artist C/Other/01 - Other.mp3", other),
+    ];
+    MusicIndex::build(&entries, &[music_dir("/one".to_string()), music_dir("/two".to_string())], "The")
+}
+
+struct SharedAlbumFixture {
+    visible_track: String,
+    other_track: String,
+    shared_album: String,
+    other_album: String,
+    artist_a: String,
+    artist_b: String,
+}
+
+/// Publishes the shared album index over a fixture state and makes
+/// only the Artist B track and the folder one other track visible.
+fn state_with_shared_album() -> (Arc<crate::api::model::AppState>, Fixture, SharedAlbumFixture) {
+    let (state, fixture) = state_with_fixture();
+    let index = shared_album_http_index();
+    let generation = state.music_index.begin_rebuild();
+    assert!(state.music_index.publish(generation, index.clone()));
+    let track = |title: &str| {
+        index.tracks().iter().find(|track| track.title.as_ref() == title).expect("shared fixture track").id.to_string()
+    };
+    let album = |name: &str| {
+        index.albums().iter().find(|album| album.name.as_ref() == name).expect("shared fixture album").id.to_string()
+    };
+    let artist = |name: &str| {
+        index
+            .artists()
+            .iter()
+            .find(|artist| artist.name.as_ref() == name)
+            .expect("shared fixture artist")
+            .id
+            .to_string()
+    };
+    let shared = SharedAlbumFixture {
+        visible_track: track("Visible Song"),
+        other_track: track("Other Song"),
+        shared_album: album("Shared"),
+        other_album: album("Other"),
+        artist_a: artist("Artist A"),
+        artist_b: artist("Artist B"),
+    };
+    write_target_tracks(&state, "main", &[shared.visible_track.clone(), shared.other_track.clone()]);
+    (state, fixture, shared)
 }
 
 fn payload_of(body: &str) -> Value {
@@ -737,7 +847,7 @@ fn expected_hits_album(fixture: &Fixture) -> Value {
 async fn folders_genres_artists_and_indexes_are_exact() {
     let (state, fixture) = state_with_fixture();
     let auth = auth_query("alice", "musicpass");
-    let modified = state.music_index.built_at_ms();
+    let modified = state.music_view("main", state.music_index.load()).await.last_modified_ms();
     assert!(modified > 0);
 
     let (_, body) = call(&state, Method::GET, &format!("/rest/getMusicFolders?f=json&{auth}"), None).await;
@@ -1190,6 +1300,7 @@ const SIDE_LRC: &str =
     "[ar:Side Artist]\n[ti:Side Title]\n[offset:+100]\n[00:01.00]first line\n[00:02.00][00:03.00]second line\n";
 const SONG_BYTES: &[u8] = b"0123456789ABCDEFGHIJ";
 
+#[allow(clippy::too_many_lines)]
 fn media_state(temp_root: &std::path::Path) -> (Arc<crate::api::model::AppState>, MediaFixture) {
     let lib = temp_root.join("lib");
     let storage = temp_root.join("storage");
@@ -1254,8 +1365,16 @@ fn media_state(temp_root: &std::path::Path) -> (Arc<crate::api::model::AppState>
     // The foreign track sits under its own build root, so the index
     // carries it; the serving config below only allows the lib root.
     let dirs = vec![
-        MusicScanDir { path: path_text(&lib), content_type: shared::model::LibraryContentType::Music },
-        MusicScanDir { path: path_text(&foreign), content_type: shared::model::LibraryContentType::Music },
+        MusicScanDir {
+            path: path_text(&lib),
+            name: String::new(),
+            content_type: shared::model::LibraryContentType::Music,
+        },
+        MusicScanDir {
+            path: path_text(&foreign),
+            name: String::new(),
+            content_type: shared::model::LibraryContentType::Music,
+        },
     ];
     let index = MusicIndex::build(&entries, &dirs, "The");
 
@@ -1270,7 +1389,8 @@ fn media_state(temp_root: &std::path::Path) -> (Arc<crate::api::model::AppState>
                 content_type: shared::model::LibraryContentType::Music,
                 ..Default::default()
             }],
-            supported_extensions: Vec::new(),
+            supported_vod_extensions: Vec::new(),
+            supported_audio_extensions: Vec::new(),
             metadata: crate::model::LibraryMetadataConfig {
                 read_existing: crate::model::LibraryMetadataReadConfig { kodi: false, jellyfin: false, plex: false },
                 fallback_to_filename: false,
@@ -1279,6 +1399,7 @@ fn media_state(temp_root: &std::path::Path) -> (Arc<crate::api::model::AppState>
             playlist: crate::model::LibraryPlaylistConfig {
                 movie_category: Arc::from(""),
                 series_category: Arc::from(""),
+                music_category: Arc::from(""),
             },
             thumbnails: crate::model::ThumbnailConfig { enabled: false, width: 320, height: 180 },
         });
@@ -1287,6 +1408,7 @@ fn media_state(temp_root: &std::path::Path) -> (Arc<crate::api::model::AppState>
     }
     let generation = state.music_index.begin_rebuild();
     assert!(state.music_index.publish(generation, index.clone()));
+    write_visible_tracks(&state, &index);
     let media = MediaFixture {
         fixture: Fixture { index: Arc::new(index), _storage_dir: None },
         storage,
@@ -1502,7 +1624,11 @@ fn transcode_state(temp_root: &std::path::Path) -> Option<(Arc<crate::api::model
     sine.duration_secs = Some(200);
     sine.bit_rate_kbps = Some(900);
     let entries = vec![fixture_entry(&path_text(&flac_path), sine)];
-    let dirs = vec![MusicScanDir { path: path_text(&lib), content_type: shared::model::LibraryContentType::Music }];
+    let dirs = vec![MusicScanDir {
+        path: path_text(&lib),
+        name: String::new(),
+        content_type: shared::model::LibraryContentType::Music,
+    }];
     let index = MusicIndex::build(&entries, &dirs, "The");
     let fixture = Fixture { index: Arc::new(index.clone()), _storage_dir: None };
     let id = fixture.track_id("Sine Song");
@@ -1518,7 +1644,8 @@ fn transcode_state(temp_root: &std::path::Path) -> Option<(Arc<crate::api::model
                 content_type: shared::model::LibraryContentType::Music,
                 ..Default::default()
             }],
-            supported_extensions: Vec::new(),
+            supported_vod_extensions: Vec::new(),
+            supported_audio_extensions: Vec::new(),
             metadata: crate::model::LibraryMetadataConfig {
                 read_existing: crate::model::LibraryMetadataReadConfig { kodi: false, jellyfin: false, plex: false },
                 fallback_to_filename: false,
@@ -1527,12 +1654,14 @@ fn transcode_state(temp_root: &std::path::Path) -> Option<(Arc<crate::api::model
             playlist: crate::model::LibraryPlaylistConfig {
                 movie_category: Arc::from(""),
                 series_category: Arc::from(""),
+                music_category: Arc::from(""),
             },
             thumbnails: crate::model::ThumbnailConfig { enabled: false, width: 320, height: 180 },
         });
         config.storage_dir = path_text(&storage);
         state.app_config.config.store(Arc::new(config));
     }
+    write_visible_tracks(&state, &index);
     let generation = state.music_index.begin_rebuild();
     assert!(state.music_index.publish(generation, index));
     Some((state, id))
@@ -1802,7 +1931,11 @@ async fn lyrics_plain_and_structured_are_exact() {
 async fn indexes_and_artists_report_the_index_snapshot_articles() {
     let entries =
         vec![fixture_entry("/lib/El Echo/Alba/01 - Uno.mp3", fixture_track("", "Uno", "El Echo", "El Echo", "Alba"))];
-    let dirs = vec![MusicScanDir { path: "/lib".to_string(), content_type: shared::model::LibraryContentType::Music }];
+    let dirs = vec![MusicScanDir {
+        path: "/lib".to_string(),
+        name: String::new(),
+        content_type: shared::model::LibraryContentType::Music,
+    }];
     let (state, _fixture) = state_with_index(MusicIndex::build(&entries, &dirs, "El"));
     let auth = auth_query("alice", "musicpass");
     let (_, body) = call(&state, Method::GET, &format!("/rest/getIndexes?f=json&{auth}"), None).await;
@@ -1812,10 +1945,12 @@ async fn indexes_and_artists_report_the_index_snapshot_articles() {
 }
 
 fn state_with_index(index: MusicIndex) -> (Arc<crate::api::model::AppState>, Fixture) {
-    let state = test_state(true, false);
+    let dir = tempfile::TempDir::new().expect("fixture temp dir");
+    let state = test_state_with_storage(true, false, Some(dir.path()));
     let generation = state.music_index.begin_rebuild();
     assert!(state.music_index.publish(generation, index.clone()));
-    (state, Fixture { index: Arc::new(index), _storage_dir: None })
+    write_visible_tracks(&state, &index);
+    (state, Fixture { index: Arc::new(index), _storage_dir: Some(dir) })
 }
 
 #[tokio::test]
@@ -1828,8 +1963,16 @@ async fn search_folder_filter_pages_without_shrinking() {
         fixture_entry("/one/a/03.mp3", fixture_track("", "Alpha Five", "Band Five", "Band Five", "Fifth")),
     ];
     let dirs = vec![
-        MusicScanDir { path: "/one".to_string(), content_type: shared::model::LibraryContentType::Music },
-        MusicScanDir { path: "/two".to_string(), content_type: shared::model::LibraryContentType::Music },
+        MusicScanDir {
+            path: "/one".to_string(),
+            name: String::new(),
+            content_type: shared::model::LibraryContentType::Music,
+        },
+        MusicScanDir {
+            path: "/two".to_string(),
+            name: String::new(),
+            content_type: shared::model::LibraryContentType::Music,
+        },
     ];
     let (state, fixture) = state_with_index(MusicIndex::build(&entries, &dirs, "The"));
     let auth = auth_query("alice", "musicpass");
@@ -1861,7 +2004,11 @@ async fn disc_titles_carry_their_disc_numbers() {
     two.disc = Some(3);
     two.disc_subtitle = Some("Part Two".to_string());
     let entries = vec![fixture_entry("/lib/a/01.mp3", one), fixture_entry("/lib/a/02.mp3", two)];
-    let dirs = vec![MusicScanDir { path: "/lib".to_string(), content_type: shared::model::LibraryContentType::Music }];
+    let dirs = vec![MusicScanDir {
+        path: "/lib".to_string(),
+        name: String::new(),
+        content_type: shared::model::LibraryContentType::Music,
+    }];
     let (state, fixture) = state_with_index(MusicIndex::build(&entries, &dirs, "The"));
     let auth = auth_query("alice", "musicpass");
     let album = fixture.album_id("Discs");
@@ -2006,10 +2153,12 @@ async fn playlist_entries_with_missing_tracks_are_skipped_on_read() {
         })
         .await
         .expect("direct entry insert");
-    assert_eq!(
-        super::user::visible_entry_ids(&fixture.index, &["bogus-track".to_string(), alpha.clone()]),
-        vec![alpha.clone()]
+    let all_ids: Vec<String> = fixture.index.tracks().iter().map(|track| track.id.to_string()).collect();
+    let view = crate::api::model::MusicView::build(
+        Arc::clone(&fixture.index),
+        Arc::new(crate::api::model::TargetMusicSet::new(all_ids)),
     );
+    assert_eq!(super::user::visible_entry_ids(&view, &["bogus-track".to_string(), alpha.clone()]), vec![alpha.clone()]);
     let (_, body) = call(&state, Method::GET, &format!("/rest/getPlaylist?f=json&id={playlist_id}&{auth}"), None).await;
     let playlist = payload_of(&body)["playlist"].clone();
     assert_eq!(playlist["songCount"], 1);
@@ -2180,14 +2329,22 @@ async fn scrobble_keeps_the_epoch_captured_at_authentication() {
     state.subsonic_users.retire_user("alice").await.expect("retire alice");
     state.subsonic_users.prepare_new_user("alice").await.expect("recreate alice");
     let addr: std::net::SocketAddr = "127.0.0.1:12345".parse().expect("socket addr");
-    let make_request = |params: super::params::SubsonicParams| super::SubsonicRequest {
-        index: state.music_index.load(),
-        state: Arc::clone(&state),
-        params,
-        user: Some(auth_user.clone()),
-        headers: HeaderMap::new(),
-        fingerprint: crate::auth::Fingerprint::from_headers_and_addr(&HeaderMap::new(), addr),
-        method: Method::GET,
+    let make_request = |params: super::params::SubsonicParams| {
+        let index = state.music_index.load();
+        let view = crate::api::model::MusicView::build(
+            Arc::clone(&index),
+            Arc::new(crate::api::model::TargetMusicSet::new([alpha.clone()])),
+        );
+        super::SubsonicRequest {
+            index,
+            view,
+            state: Arc::clone(&state),
+            params,
+            user: Some(auth_user.clone()),
+            headers: HeaderMap::new(),
+            fingerprint: crate::auth::Fingerprint::from_headers_and_addr(&HeaderMap::new(), addr),
+            method: Method::GET,
+        }
     };
 
     // A submission authenticated before the recreation must not count
@@ -2296,7 +2453,9 @@ async fn play_queue_by_index_without_a_visible_current_omits_index_and_position(
     let (state, fixture) = state_with_fixture_in(Some(dir.path()));
     let auth = auth_query("alice", "musicpass");
     let alpha = fixture.track_id("Alpha Song");
+    let beta = fixture.track_id("Beta Song");
 
+    // An unknown queue id rejects the save like an invisible one.
     let (_, body) = call(
         &state,
         Method::GET,
@@ -2304,12 +2463,33 @@ async fn play_queue_by_index_without_a_visible_current_omits_index_and_position(
         None,
     )
     .await;
-    assert_eq!(status_field(&body), "ok");
+    assert_eq!(error_code(&body), 70, "{body}");
+
+    let (_, body) = call(
+        &state,
+        Method::GET,
+        &format!("/rest/savePlayQueue?f=json&id={alpha}&id={beta}&current={beta}&position=1500&{auth}"),
+        None,
+    )
+    .await;
+    assert_eq!(status_field(&body), "ok", "{body}");
+    // Hiding the current track drops the index and the position from
+    // the answer without deleting the stored queue.
+    write_target_tracks(&state, "main", std::slice::from_ref(&alpha));
     let (_, body) = call(&state, Method::GET, &format!("/rest/getPlayQueueByIndex?f=json&{auth}"), None).await;
     let by_index = payload_of(&body)["playQueueByIndex"].clone();
-    assert!(by_index.get("currentIndex").is_none(), "vanished current has no index: {by_index}");
-    assert!(by_index.get("position").is_none(), "vanished current has no position: {by_index}");
+    assert!(by_index.get("currentIndex").is_none(), "hidden current has no index: {by_index}");
+    assert!(by_index.get("position").is_none(), "hidden current has no position: {by_index}");
     assert_eq!(ids_at(&by_index["entry"]), vec![alpha.clone()]);
+    let data = state.subsonic_users.snapshot("alice").await.expect("snapshot");
+    assert_eq!(data.play_queue.entries, vec![alpha.clone(), beta.clone()]);
+    assert_eq!(data.play_queue.current.as_deref(), Some(beta.as_str()));
+    write_visible_tracks(&state, &fixture.index);
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getPlayQueueByIndex?f=json&{auth}"), None).await;
+    let by_index = payload_of(&body)["playQueueByIndex"].clone();
+    assert_eq!(by_index["currentIndex"], 1, "{by_index}");
+    assert_eq!(by_index["position"], 1500, "{by_index}");
+    assert_eq!(ids_at(&by_index["entry"]), vec![alpha.clone(), beta.clone()]);
 
     let (_, body) =
         call(&state, Method::GET, &format!("/rest/savePlayQueue?f=json&id={alpha}&position=1500&{auth}"), None).await;
@@ -3000,6 +3180,7 @@ async fn play_queue_by_index_duplicate_current_keeps_its_rank() {
     let (_, body) = call(&state, Method::GET, &format!("/rest/getPlayQueueByIndex?f=json&{auth}"), None).await;
     assert_eq!(payload_of(&body)["playQueueByIndex"]["currentIndex"], 2, "{body}");
 
+    // An unknown queue id rejects the save and keeps the old queue.
     let (_, body) = call(
         &state,
         Method::GET,
@@ -3007,9 +3188,25 @@ async fn play_queue_by_index_duplicate_current_keeps_its_rank() {
         None,
     )
     .await;
-    assert_eq!(status_field(&body), "ok", "{body}");
+    assert_eq!(error_code(&body), 70, "{body}");
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getPlayQueueByIndex?f=json&{auth}"), None).await;
+    assert_eq!(payload_of(&body)["playQueueByIndex"]["currentIndex"], 2, "{body}");
+
+    // Hiding the middle track moves the second alpha slot to rank 1
+    // in the shown queue; showing it again restores rank 2.
+    let without_beta: Vec<String> = fixture
+        .index
+        .tracks()
+        .iter()
+        .filter(|track| track.id.as_ref() != beta.as_str())
+        .map(|track| track.id.to_string())
+        .collect();
+    write_target_tracks(&state, "main", &without_beta);
     let (_, body) = call(&state, Method::GET, &format!("/rest/getPlayQueueByIndex?f=json&{auth}"), None).await;
     assert_eq!(payload_of(&body)["playQueueByIndex"]["currentIndex"], 1, "{body}");
+    write_visible_tracks(&state, &fixture.index);
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getPlayQueueByIndex?f=json&{auth}"), None).await;
+    assert_eq!(payload_of(&body)["playQueueByIndex"]["currentIndex"], 2, "{body}");
 }
 
 #[tokio::test]
@@ -3133,4 +3330,958 @@ async fn indexes_and_scan_status_carry_one_config_generation() {
         "{body}"
     );
     state.music_index.scan_finished();
+}
+
+#[tokio::test]
+async fn artist_aggregates_follow_visible_tracks() {
+    let (state, _fixture, shared) = state_with_shared_album();
+    let auth = auth_query("alice", "musicpass");
+
+    let (_, body) =
+        call(&state, Method::GET, &format!("/rest/getArtist?f=json&id={}&{auth}", shared.artist_a), None).await;
+    assert_eq!(error_code(&body), 70, "the hidden album artist answers not found: {body}");
+
+    let (_, body) =
+        call(&state, Method::GET, &format!("/rest/getArtist?f=json&id={}&{auth}", shared.artist_b), None).await;
+    assert_eq!(status_field(&body), "ok", "{body}");
+    let artist = &payload_of(&body)["artist"];
+    assert_eq!(artist["id"], shared.artist_b);
+    assert_eq!(artist["album"].as_array().expect("album array").len(), 1);
+    assert_eq!(artist["album"][0]["id"], shared.shared_album);
+    assert_eq!(artist["album"][0]["name"], "Shared");
+    assert_eq!(artist["album"][0]["artist"], "Artist B");
+
+    let (_, body) = call(&state, Method::GET, &format!("/rest/search3?f=json&query=Alphax&{auth}"), None).await;
+    assert_eq!(payload_of(&body)["searchResult3"], json!({}), "search agrees: Artist A is invisible: {body}");
+
+    let (_, body) = call(&state, Method::GET, &format!("/rest/search3?f=json&query=Shared&{auth}"), None).await;
+    let result = &payload_of(&body)["searchResult3"];
+    assert_eq!(result["album"].as_array().expect("album array").len(), 1);
+    assert_eq!(result["album"][0]["id"], shared.shared_album);
+    assert_eq!(result["album"][0]["artist"], "Artist B");
+    assert_eq!(result["album"][0]["artistId"], shared.artist_b);
+    assert_eq!(result["album"][0]["artists"], json!([{"id": shared.artist_b, "name": "Artist B"}]));
+
+    let (_, body) = call(&state, Method::GET, &format!("/rest/search3?f=json&query=Betax&{auth}"), None).await;
+    let artists = &payload_of(&body)["searchResult3"]["artist"];
+    assert_eq!(artists.as_array().expect("artist array").len(), 1);
+    assert_eq!(artists[0]["id"], shared.artist_b);
+}
+
+async fn album_list_body(state: &Arc<crate::api::model::AppState>, auth: &str, query: &str) -> String {
+    call(state, Method::GET, &format!("/rest/getAlbumList?f=json&{query}&{auth}"), None).await.1
+}
+
+#[tokio::test]
+async fn album_lists_filter_over_view_values() {
+    let (state, _fixture, shared) = state_with_shared_album();
+    let auth = auth_query("alice", "musicpass");
+    let album_ids = |body: &str| -> Vec<String> {
+        payload_of(body)["albumList"]["album"]
+            .as_array()
+            .map(|albums| albums.iter().filter_map(|album| album["id"].as_str().map(ToString::to_string)).collect())
+            .unwrap_or_default()
+    };
+    let body = album_list_body(&state, &auth, "type=byYear&fromYear=2020&toYear=2020").await;
+    assert_eq!(album_ids(&body), vec![shared.shared_album.clone()], "{body}");
+    let body = album_list_body(&state, &auth, "type=byYear&fromYear=2024&toYear=2024").await;
+    assert_eq!(payload_of(&body)["albumList"], json!({}), "the hidden 2024 track lists nothing: {body}");
+    let body = album_list_body(&state, &auth, "type=byGenre&genre=Jazz").await;
+    assert_eq!(payload_of(&body)["albumList"], json!({}), "the hidden Jazz track lists nothing: {body}");
+    let body = album_list_body(&state, &auth, "type=byGenre&genre=Rock").await;
+    assert_eq!(album_ids(&body), vec![shared.shared_album.clone()], "{body}");
+    let body = album_list_body(&state, &auth, "type=alphabeticalByName&musicFolderId=2").await;
+    assert_eq!(album_ids(&body), vec![shared.shared_album.clone()], "{body}");
+    let body = album_list_body(&state, &auth, "type=alphabeticalByName&musicFolderId=1").await;
+    assert_eq!(album_ids(&body), vec![shared.other_album.clone()], "{body}");
+
+    let (_, body) =
+        call(&state, Method::GET, &format!("/rest/search3?f=json&query=Shared&musicFolderId=1&{auth}"), None).await;
+    assert_eq!(payload_of(&body)["searchResult3"], json!({}), "folder 1 holds the hidden track only: {body}");
+    let (_, body) =
+        call(&state, Method::GET, &format!("/rest/search3?f=json&query=Shared&musicFolderId=2&{auth}"), None).await;
+    let result = &payload_of(&body)["searchResult3"];
+    assert_eq!(result["album"].as_array().expect("album array").len(), 1);
+    assert_eq!(result["album"][0]["id"], shared.shared_album);
+    assert_eq!(result["song"].as_array().expect("song array").len(), 1);
+    assert_eq!(result["song"][0]["id"], shared.visible_track);
+}
+
+#[tokio::test]
+async fn catalog_change_moves_the_index_stamp_and_scan_count() {
+    let (state, fixture) = state_with_fixture();
+    let auth = auth_query("alice", "musicpass");
+
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getIndexes?f=json&{auth}"), None).await;
+    let first = payload_of(&body)["indexes"]["lastModified"].as_i64().expect("index stamp");
+    assert!(first > 0);
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getScanStatus?f=json&{auth}"), None).await;
+    assert_eq!(payload_of(&body)["scanStatus"], json!({"scanning": false, "count": 7}));
+
+    write_target_tracks(&state, "main", &[fixture.track_id("Café Song")]);
+
+    let (_, body) =
+        call(&state, Method::GET, &format!("/rest/getIndexes?f=json&ifModifiedSince={first}&{auth}"), None).await;
+    let indexes = &payload_of(&body)["indexes"];
+    let second = indexes["lastModified"].as_i64().expect("index stamp after the catalog change");
+    assert!(second > first, "a catalog-only change moves the stamp: first {first} second {second}");
+    let artist_ids: Vec<String> = indexes["index"]
+        .as_array()
+        .expect("index groups")
+        .iter()
+        .flat_map(|group| group["artist"].as_array().expect("group artists").iter())
+        .filter_map(|artist| artist["id"].as_str().map(ToString::to_string))
+        .collect();
+    assert_eq!(artist_ids, vec![fixture.artist_id("Béatrice")], "only the visible artist stays: {body}");
+
+    let (_, body) =
+        call(&state, Method::GET, &format!("/rest/getIndexes?f=json&ifModifiedSince={second}&{auth}"), None).await;
+    assert_eq!(
+        payload_of(&body)["indexes"],
+        json!({"lastModified": second, "ignoredArticles": "The"}),
+        "the new stamp settles the unchanged check: {body}"
+    );
+
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getScanStatus?f=json&{auth}"), None).await;
+    assert_eq!(payload_of(&body)["scanStatus"], json!({"scanning": false, "count": 1}));
+}
+
+fn view_target(name: &str, id: u16) -> Arc<ConfigTarget> {
+    Arc::new(ConfigTarget {
+        managed_channels: Vec::new(),
+        curation: None,
+        id,
+        enabled: true,
+        name: name.to_string(),
+        options: None,
+        sort: None,
+        filter: tuliprox_core::model::StagedFilter::default(),
+        output: Vec::new(),
+        rename: None,
+        mapping_ids: None,
+        mapping: Arc::default(),
+        favourites: None,
+        processing_order: shared::model::ProcessingOrder::default(),
+        execution_plan: tuliprox_core::model::TargetExecutionPlan::default(),
+        watch: None,
+        use_memory_cache: false,
+    })
+}
+
+fn view_track(
+    path: &str,
+    title: &str,
+    artist: &str,
+    album: &str,
+    genre: &str,
+    duration: u32,
+    track: u32,
+) -> MetadataCacheEntry {
+    let mut metadata = fixture_track(path, title, artist, artist, album);
+    metadata.genre = Some(genre.to_string());
+    metadata.duration_secs = Some(duration);
+    metadata.track = Some(track);
+    metadata.year = Some(2001);
+    fixture_entry(path, metadata)
+}
+
+/// Three targets over one index: genre-target holds the Rock tracks
+/// (a Genre filter), url-target holds the second folder (a Url
+/// directory filter) and empty-target holds nothing. The two music
+/// sets overlap on Five only where the filters say so.
+fn view_test_state(storage: &std::path::Path) -> (Arc<crate::api::model::AppState>, Fixture) {
+    let config = Config {
+        subsonic: Some(SubsonicConfig { enabled: true, ignored_articles: "The".to_string(), ..Default::default() }),
+        user_access_control: true,
+        storage_dir: storage.to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    let state = create_test_app_state(config);
+    let sources = SourcesConfig {
+        inputs: Vec::new(),
+        sources: vec![ConfigSource {
+            inputs: Vec::new(),
+            targets: vec![view_target("genre-target", 1), view_target("url-target", 2), view_target("empty-target", 3)],
+        }],
+        ..Default::default()
+    };
+    state.app_config.sources.store(Arc::new(sources));
+    let dto = ApiProxyConfigDto {
+        user: vec![
+            TargetUserDto {
+                target: "genre-target".to_string(),
+                credentials: vec![user("genreuser", "genpass", None, true)],
+            },
+            TargetUserDto {
+                target: "url-target".to_string(),
+                credentials: vec![user("urluser", "urlpass", None, true)],
+            },
+            TargetUserDto {
+                target: "empty-target".to_string(),
+                credentials: vec![user("emptyuser", "emptypass", None, true)],
+            },
+        ],
+        ..Default::default()
+    };
+    let mut api_proxy = ApiProxyConfig::from(&dto);
+    for target_user in &mut api_proxy.user {
+        for credentials in &mut target_user.credentials {
+            Arc::make_mut(credentials).resolve_plan(&std::collections::HashMap::new());
+        }
+    }
+    state.app_config.set_api_proxy(api_proxy).expect("api proxy stays valid");
+
+    let entries = vec![
+        view_track("/one/Artist A/Alpha/01 - One.mp3", "One", "Artist A", "Alpha", "Rock", 100, 1),
+        view_track("/one/Artist A/Alpha/02 - Two.mp3", "Two", "Artist A", "Alpha", "Rock", 200, 2),
+        view_track("/one/Artist A/Alpha/03 - Three.mp3", "Three", "Artist A", "Alpha", "Jazz", 300, 3),
+        view_track("/one/Artist B/Beta/01 - Four.mp3", "Four", "Artist B", "Beta", "Jazz", 50, 1),
+        view_track("/two/Artist C/Gamma/01 - Five.mp3", "Five", "Artist C", "Gamma", "Rock", 70, 1),
+        view_track("/two/Artist C/Gamma/02 - Six.mp3", "Six", "Artist C", "Gamma", "Pop", 80, 2),
+    ];
+    let dirs = vec![
+        MusicScanDir {
+            path: "/one".to_string(),
+            name: "one".to_string(),
+            content_type: shared::model::LibraryContentType::Music,
+        },
+        MusicScanDir {
+            path: "/two".to_string(),
+            name: "two".to_string(),
+            content_type: shared::model::LibraryContentType::Music,
+        },
+    ];
+    let index = MusicIndex::build(&entries, &dirs, "The");
+    let fixture = Fixture { index: Arc::new(index.clone()), _storage_dir: None };
+    let generation = state.music_index.begin_rebuild();
+    assert!(state.music_index.publish(generation, index));
+    write_target_tracks(
+        &state,
+        "genre-target",
+        &[fixture.track_id("One"), fixture.track_id("Two"), fixture.track_id("Five")],
+    );
+    write_target_tracks(&state, "url-target", &[fixture.track_id("Five"), fixture.track_id("Six")]);
+    (state, fixture)
+}
+
+fn names_of(values: &Value) -> Vec<String> {
+    values.as_array().map_or_else(Vec::new, |items| {
+        items.iter().filter_map(|item| item["name"].as_str().map(str::to_string)).collect()
+    })
+}
+
+fn titles_of(values: &Value) -> Vec<String> {
+    values.as_array().map_or_else(Vec::new, |items| {
+        items.iter().filter_map(|item| item["title"].as_str().map(str::to_string)).collect()
+    })
+}
+
+fn sorted_ids(values: &Value) -> Vec<String> {
+    let mut ids: Vec<String> = values.as_array().map_or_else(Vec::new, |items| {
+        items.iter().filter_map(|item| item["id"].as_str().map(str::to_string)).collect()
+    });
+    ids.sort();
+    ids
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn subsonic_view_serves_each_target_its_own_catalog() {
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    let (state, fixture) = view_test_state(dir.path());
+    let genre = auth_query("genreuser", "genpass");
+    let url = auth_query("urluser", "urlpass");
+    let alpha = fixture.album_id("Alpha");
+    let beta = fixture.album_id("Beta");
+    let artist_a = fixture.artist_id("Artist A");
+    let artist_b = fixture.artist_id("Artist B");
+
+    // Genre target: folders with a Rock track, Rock counts only.
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getMusicFolders?f=json&{genre}"), None).await;
+    assert_eq!(
+        payload_of(&body)["musicFolders"],
+        json!({"musicFolder": [{"id": 1, "name": "one"}, {"id": 2, "name": "two"}]}),
+        "{body}"
+    );
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getGenres?f=json&{genre}"), None).await;
+    assert_eq!(
+        payload_of(&body)["genres"],
+        json!({"genre": [{"value": "Rock", "songCount": 3, "albumCount": 2}]}),
+        "{body}"
+    );
+
+    // Url target: only the second folder, its genres and artist.
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getMusicFolders?f=json&{url}"), None).await;
+    assert_eq!(payload_of(&body)["musicFolders"], json!({"musicFolder": [{"id": 2, "name": "two"}]}), "{body}");
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getGenres?f=json&{url}"), None).await;
+    assert_eq!(
+        payload_of(&body)["genres"],
+        json!({"genre": [
+            {"value": "Pop", "songCount": 1, "albumCount": 1},
+            {"value": "Rock", "songCount": 1, "albumCount": 1}
+        ]}),
+        "{body}"
+    );
+
+    // Artists and indexes: genre sees A and C, url sees C only.
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getArtists?f=json&{genre}"), None).await;
+    let mut names: Vec<String> = payload_of(&body)["artists"]["index"]
+        .as_array()
+        .expect("index groups")
+        .iter()
+        .flat_map(|group| group["artist"].as_array().expect("artists").iter())
+        .map(|artist| artist["name"].as_str().expect("artist name").to_string())
+        .collect();
+    names.sort();
+    assert_eq!(names, vec!["Artist A".to_string(), "Artist C".to_string()], "{body}");
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getArtists?f=json&{url}"), None).await;
+    assert_eq!(payload_of(&body)["artists"]["index"][0]["artist"][0]["name"], "Artist C", "{body}");
+    assert_eq!(payload_of(&body)["artists"]["index"][0]["artist"][0]["albumCount"], 1, "{body}");
+
+    // Album lists carry visible counts and durations only.
+    let (_, body) =
+        call(&state, Method::GET, &format!("/rest/getAlbumList2?f=json&type=alphabeticalByName&{genre}"), None).await;
+    let albums = &payload_of(&body)["albumList2"]["album"];
+    assert_eq!(names_of(albums), vec!["Alpha".to_string(), "Gamma".to_string()], "{body}");
+    assert_eq!(albums[0]["songCount"], 2, "Alpha holds 2 of 3 tracks for the genre target: {body}");
+    assert_eq!(albums[0]["duration"], 300, "{body}");
+    assert_eq!(albums[1]["songCount"], 1, "{body}");
+    assert_eq!(albums[1]["duration"], 70, "{body}");
+    let (_, body) =
+        call(&state, Method::GET, &format!("/rest/getAlbumList2?f=json&type=alphabeticalByName&{url}"), None).await;
+    let albums = &payload_of(&body)["albumList2"]["album"];
+    assert_eq!(names_of(albums), vec!["Gamma".to_string()], "{body}");
+    assert_eq!(albums[0]["songCount"], 2, "{body}");
+    assert_eq!(albums[0]["duration"], 150, "{body}");
+
+    // Album and artist pages filter songs and albums to the view.
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getAlbum?f=json&id={alpha}&{genre}"), None).await;
+    assert_eq!(payload_of(&body)["album"]["songCount"], 2, "{body}");
+    assert_eq!(payload_of(&body)["album"]["duration"], 300, "{body}");
+    assert_eq!(titles_of(&payload_of(&body)["album"]["song"]), vec!["One".to_string(), "Two".to_string()], "{body}");
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getAlbum?f=json&id={beta}&{genre}"), None).await;
+    assert_eq!(error_code(&body), 70, "invisible album answers not found: {body}");
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getAlbum?f=json&id={alpha}&{url}"), None).await;
+    assert_eq!(error_code(&body), 70, "{body}");
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getArtist?f=json&id={artist_a}&{genre}"), None).await;
+    assert_eq!(payload_of(&body)["artist"]["albumCount"], 1, "{body}");
+    assert_eq!(payload_of(&body)["artist"]["album"][0]["songCount"], 2, "{body}");
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getArtist?f=json&id={artist_b}&{genre}"), None).await;
+    assert_eq!(error_code(&body), 70, "{body}");
+
+    // Directory browsing: folder one lists only the Artist A branch
+    // for the genre target, and the invisible album answers 70.
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getMusicDirectory?f=json&id=1&{genre}"), None).await;
+    assert_eq!(titles_of(&payload_of(&body)["directory"]["child"]), vec!["Artist A".to_string()], "{body}");
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getMusicDirectory?f=json&id={beta}&{genre}"), None).await;
+    assert_eq!(error_code(&body), 70, "{body}");
+    let (_, body) =
+        call(&state, Method::GET, &format!("/rest/getMusicDirectory?f=json&id={alpha}&{genre}"), None).await;
+    assert_eq!(
+        titles_of(&payload_of(&body)["directory"]["child"]),
+        vec!["One".to_string(), "Two".to_string()],
+        "{body}"
+    );
+
+    // Random, genre songs and search stay inside each view.
+    let (_, body) =
+        call(&state, Method::GET, &format!("/rest/getRandomSongs?f=json&size=10&genre=Rock&{genre}"), None).await;
+    assert_eq!(
+        sorted_ids(&payload_of(&body)["randomSongs"]["song"]),
+        {
+            let mut ids = vec![fixture.track_id("One"), fixture.track_id("Two"), fixture.track_id("Five")];
+            ids.sort();
+            ids
+        },
+        "{body}"
+    );
+    let (_, body) =
+        call(&state, Method::GET, &format!("/rest/getSongsByGenre?f=json&genre=Rock&count=10&{genre}"), None).await;
+    assert_eq!(
+        titles_of(&payload_of(&body)["songsByGenre"]["song"]),
+        vec!["Five".to_string(), "One".to_string(), "Two".to_string()],
+        "{body}"
+    );
+    let (_, body) =
+        call(&state, Method::GET, &format!("/rest/getSongsByGenre?f=json&genre=Jazz&count=10&{genre}"), None).await;
+    assert!(payload_of(&body)["songsByGenre"].get("song").is_none(), "Jazz is invisible to the genre target: {body}");
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getRandomSongs?f=json&size=10&{url}"), None).await;
+    assert_eq!(
+        sorted_ids(&payload_of(&body)["randomSongs"]["song"]),
+        {
+            let mut ids = vec![fixture.track_id("Five"), fixture.track_id("Six")];
+            ids.sort();
+            ids
+        },
+        "{body}"
+    );
+
+    let search_all = "artistCount=20&albumCount=20&songCount=20&query=";
+    let (_, body) = call(&state, Method::GET, &format!("/rest/search3?f=json&{search_all}&{genre}"), None).await;
+    assert_eq!(payload_of(&body)["searchResult3"]["artist"].as_array().expect("artists").len(), 2, "{body}");
+    assert_eq!(payload_of(&body)["searchResult3"]["album"].as_array().expect("albums").len(), 2, "{body}");
+    assert_eq!(payload_of(&body)["searchResult3"]["song"].as_array().expect("songs").len(), 3, "{body}");
+    assert_eq!(payload_of(&body)["searchResult3"]["album"][0]["songCount"], 2, "{body}");
+    let (_, body) = call(&state, Method::GET, &format!("/rest/search3?f=json&{search_all}&{url}"), None).await;
+    assert_eq!(payload_of(&body)["searchResult3"]["artist"].as_array().expect("artists").len(), 1, "{body}");
+    assert_eq!(payload_of(&body)["searchResult3"]["album"].as_array().expect("albums").len(), 1, "{body}");
+    assert_eq!(payload_of(&body)["searchResult3"]["song"].as_array().expect("songs").len(), 2, "{body}");
+    let (_, body) = call(&state, Method::GET, &format!("/rest/search2?f=json&query=Beta&{genre}"), None).await;
+    assert!(payload_of(&body)["searchResult2"].get("artist").is_none(), "{body}");
+    assert!(payload_of(&body)["searchResult2"].get("album").is_none(), "{body}");
+    assert!(payload_of(&body)["searchResult2"].get("song").is_none(), "{body}");
+
+    // The folder filter stays on top of the view: it narrows inside
+    // the view and answers 70 for a folder outside the view.
+    let (_, body) = call(
+        &state,
+        Method::GET,
+        &format!("/rest/getSongsByGenre?f=json&genre=Rock&count=10&musicFolderId=2&{genre}"),
+        None,
+    )
+    .await;
+    assert_eq!(titles_of(&payload_of(&body)["songsByGenre"]["song"]), vec!["Five".to_string()], "{body}");
+    let (_, body) =
+        call(&state, Method::GET, &format!("/rest/getRandomSongs?f=json&size=10&musicFolderId=1&{url}"), None).await;
+    assert_eq!(error_code(&body), 70, "folder one is outside the url target view: {body}");
+}
+
+#[tokio::test]
+async fn subsonic_view_empty_target_and_starred_filter() {
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    let (state, fixture) = view_test_state(dir.path());
+    let genre = auth_query("genreuser", "genpass");
+    let empty = auth_query("emptyuser", "emptypass");
+    let alpha = fixture.album_id("Alpha");
+    let beta = fixture.album_id("Beta");
+
+    // The empty target answers empty lists without errors.
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getMusicFolders?f=json&{empty}"), None).await;
+    assert_eq!(payload_of(&body)["musicFolders"], json!({}), "{body}");
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getGenres?f=json&{empty}"), None).await;
+    assert_eq!(payload_of(&body)["genres"], json!({}), "{body}");
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getArtists?f=json&{empty}"), None).await;
+    assert!(payload_of(&body)["artists"].get("index").is_none(), "{body}");
+    let (_, body) =
+        call(&state, Method::GET, &format!("/rest/getAlbumList2?f=json&type=alphabeticalByName&{empty}"), None).await;
+    assert!(payload_of(&body)["albumList2"].get("album").is_none(), "{body}");
+    let (_, body) = call(&state, Method::GET, &format!("/rest/search3?f=json&query=&{empty}"), None).await;
+    assert_eq!(payload_of(&body)["searchResult3"], json!({}), "{body}");
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getAlbum?f=json&id={alpha}&{empty}"), None).await;
+    assert_eq!(error_code(&body), 70, "{body}");
+
+    // Stars of invisible items stay hidden but are not deleted. The
+    // hidden stars are set while the genre target still holds them;
+    // a star call on an invisible id now answers 70 instead.
+    let five = fixture.track_id("Five");
+    let three = fixture.track_id("Three");
+    let (_, body) =
+        call(&state, Method::GET, &format!("/rest/star?f=json&id={five}&albumId={alpha}&{genre}"), None).await;
+    assert_eq!(status_field(&body), "ok", "{body}");
+    let all_ids: Vec<String> = fixture.index.tracks().iter().map(|track| track.id.to_string()).collect();
+    write_target_tracks(&state, "genre-target", &all_ids);
+    let (_, body) =
+        call(&state, Method::GET, &format!("/rest/star?f=json&id={three}&albumId={beta}&{genre}"), None).await;
+    assert_eq!(status_field(&body), "ok", "{body}");
+    write_target_tracks(&state, "genre-target", &[fixture.track_id("One"), fixture.track_id("Two"), five.clone()]);
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getStarred2?f=json&{genre}"), None).await;
+    assert_eq!(titles_of(&payload_of(&body)["starred2"]["song"]), vec!["Five".to_string()], "{body}");
+    assert_eq!(names_of(&payload_of(&body)["starred2"]["album"]), vec!["Alpha".to_string()], "{body}");
+    assert_eq!(payload_of(&body)["starred2"]["album"][0]["songCount"], 2, "{body}");
+    assert!(payload_of(&body)["starred2"].get("artist").is_none(), "{body}");
+}
+
+/// Track ids of the fixture titles the main target keeps.
+fn kept_ids(fixture: &Fixture, titles: &[&str]) -> Vec<String> {
+    titles.iter().map(|title| fixture.track_id(title)).collect()
+}
+
+/// Hides every fixture track outside `titles` from the main target.
+fn hide_except(state: &Arc<crate::api::model::AppState>, fixture: &Fixture, titles: &[&str]) {
+    write_target_tracks(state, "main", &kept_ids(fixture, titles));
+}
+
+/// Asserts one invisible id answers exactly like an unknown id.
+async fn assert_same_as_unknown(
+    state: &Arc<crate::api::model::AppState>,
+    invisible_uri: &str,
+    unknown_uri: &str,
+    label: &str,
+) {
+    let (status, body) = call(state, Method::GET, invisible_uri, None).await;
+    let (unknown_status, unknown_body) = call(state, Method::GET, unknown_uri, None).await;
+    assert_eq!(status, unknown_status, "{label}: {body}");
+    assert_eq!(body, unknown_body, "{label}");
+    assert_eq!(error_code(&body), 70, "{label}: {body}");
+}
+
+#[tokio::test]
+async fn guessed_ids_answer_like_unknown_on_read_endpoints() {
+    let (state, fixture) = state_with_fixture();
+    let auth = auth_query("alice", "musicpass");
+    // Hits keeps Alpha and The Echoes keeps Abbey One; Beta Song,
+    // the Zoo album and directory, Artist B and Root Artist are out.
+    hide_except(&state, &fixture, &["Alpha Song", "Café Song", "Abbey One"]);
+    let beta = fixture.track_id("Beta Song");
+    let zoo_album = fixture.album_id("Zoo");
+    let artist_b = fixture.artist_id("Artist B");
+    let zoo_dir = fixture.dir_id("/lib/The Echoes/Zoo");
+
+    let pairs: Vec<(&str, &str, String, String)> = vec![
+        ("getSong", "getSong", format!("id={beta}"), "id=tr-nope".into()),
+        ("getAlbum", "getAlbum", format!("id={zoo_album}"), "id=al-nope".into()),
+        ("getArtist", "getArtist", format!("id={artist_b}"), "id=ar-nope".into()),
+        ("getMusicDirectory", "dir", format!("id={zoo_dir}"), "id=di-nope".into()),
+        ("getMusicDirectory", "album", format!("id={zoo_album}"), "id=al-nope".into()),
+        ("getMusicDirectory", "artist", format!("id={artist_b}"), "id=ar-nope".into()),
+        ("getLyricsBySongId", "getLyricsBySongId", format!("id={beta}"), "id=tr-nope".into()),
+        ("getArtistInfo", "getArtistInfo", format!("id={artist_b}"), "id=ar-nope".into()),
+        ("getArtistInfo2", "getArtistInfo2", format!("id={artist_b}"), "id=ar-nope".into()),
+        ("getAlbumInfo", "getAlbumInfo", format!("id={zoo_album}"), "id=al-nope".into()),
+        ("getAlbumInfo2", "getAlbumInfo2", format!("id={zoo_album}"), "id=al-nope".into()),
+        ("getSimilarSongs", "getSimilarSongs", format!("id={beta}"), "id=tr-nope".into()),
+        ("getSimilarSongs2", "getSimilarSongs2", format!("id={beta}"), "id=tr-nope".into()),
+        ("getTopSongs", "getTopSongs", format!("id={artist_b}"), "id=ar-nope".into()),
+        ("stream", "stream", format!("id={beta}"), "id=tr-nope".into()),
+        ("download", "download", format!("id={beta}"), "id=tr-nope".into()),
+        ("getCoverArt", "track", format!("id={beta}"), "id=tr-nope".into()),
+        ("getCoverArt", "album", format!("id={zoo_album}"), "id=al-nope".into()),
+        ("getCoverArt", "artist", format!("id={artist_b}"), "id=ar-nope".into()),
+        ("getCoverArt", "dir", format!("id={zoo_dir}"), "id=di-nope".into()),
+    ];
+    for (endpoint, kind, invisible, unknown) in pairs {
+        assert_same_as_unknown(
+            &state,
+            &format!("/rest/{endpoint}?f=json&{invisible}&{auth}"),
+            &format!("/rest/{endpoint}?f=json&{unknown}&{auth}"),
+            &format!("{endpoint} {kind}"),
+        )
+        .await;
+    }
+
+    // XML answers match too, byte for byte.
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getSong?id={beta}&{auth}"), None).await;
+    let (_, unknown_body) = call(&state, Method::GET, &format!("/rest/getSong?id=tr-nope&{auth}"), None).await;
+    assert_eq!(body, unknown_body);
+    assert!(body.contains("code=\"70\""), "{body}");
+
+    // getLyrics by artist and title finds no invisible track, like
+    // an unknown artist.
+    let (_, body) =
+        call(&state, Method::GET, &format!("/rest/getLyrics?f=json&artist=Artist+B&title=Beta+Song&{auth}"), None)
+            .await;
+    assert_eq!(status_field(&body), "ok", "{body}");
+    assert!(payload_of(&body)["lyrics"].get("value").is_none(), "{body}");
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn guessed_ids_write_nothing_on_user_endpoints() {
+    let (state, fixture) = state_with_fixture();
+    let auth = auth_query("alice", "musicpass");
+    let alpha = fixture.track_id("Alpha Song");
+    let beta = fixture.track_id("Beta Song");
+    let zoo_album = fixture.album_id("Zoo");
+    let artist_b = fixture.artist_id("Artist B");
+    let zoo_dir = fixture.dir_id("/lib/The Echoes/Zoo");
+    let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+    state.subsonic_users.set_scrobble_hook(Some(Arc::new(RecordedScrobbles { events: Arc::clone(&events) })));
+
+    // Visible starting state: one playlist and one queue entry.
+    let (_, body) =
+        call(&state, Method::GET, &format!("/rest/createPlaylist?f=json&name=Mix&songId={alpha}&{auth}"), None).await;
+    assert_eq!(status_field(&body), "ok", "{body}");
+    let playlist_id = payload_of(&body)["playlist"]["id"].as_str().expect("playlist id").to_string();
+    let (_, body) =
+        call(&state, Method::GET, &format!("/rest/savePlayQueue?f=json&id={alpha}&current={alpha}&{auth}"), None).await;
+    assert_eq!(status_field(&body), "ok", "{body}");
+
+    hide_except(&state, &fixture, &["Alpha Song", "Café Song", "Abbey One"]);
+
+    // Star rejects all three id kinds and a mixed call atomically.
+    for uri in [
+        format!("/rest/star?f=json&id={beta}&{auth}"),
+        format!("/rest/star?f=json&albumId={zoo_album}&{auth}"),
+        format!("/rest/star?f=json&artistId={artist_b}&{auth}"),
+        format!("/rest/star?f=json&id={alpha}&id={beta}&{auth}"),
+    ] {
+        let (_, body) = call(&state, Method::GET, &uri, None).await;
+        assert_eq!(error_code(&body), 70, "{body}");
+    }
+    assert_same_as_unknown(
+        &state,
+        &format!("/rest/star?f=json&id={beta}&{auth}"),
+        &format!("/rest/star?f=json&id=tr-nope&{auth}"),
+        "star",
+    )
+    .await;
+    // Unstar answers like an unknown id and writes nothing.
+    let (status, body) = call(&state, Method::GET, &format!("/rest/unstar?f=json&id={beta}&{auth}"), None).await;
+    let (unknown_status, unknown_body) =
+        call(&state, Method::GET, &format!("/rest/unstar?f=json&id=tr-nope&{auth}"), None).await;
+    assert_eq!(status, unknown_status);
+    assert_eq!(body, unknown_body);
+    assert_eq!(status_field(&body), "ok", "{body}");
+
+    // Rating rejects track, album, artist and directory ids.
+    for id in [&beta, &zoo_album, &artist_b, &zoo_dir] {
+        let (_, body) =
+            call(&state, Method::GET, &format!("/rest/setRating?f=json&id={id}&rating=5&{auth}"), None).await;
+        assert_eq!(error_code(&body), 70, "{body}");
+    }
+
+    // Scrobble rejects both submission modes and fires no event.
+    for extra in ["", "&submission=true", "&submission=false&c=PhoneApp"] {
+        let (_, body) =
+            call(&state, Method::GET, &format!("/rest/scrobble?f=json&id={beta}{extra}&{auth}"), None).await;
+        assert_eq!(error_code(&body), 70, "{body}");
+    }
+    assert_eq!(events.lock().expect("hook lock").len(), 0);
+
+    // Playlist writes reject invisible song ids in every list.
+    let (_, body) =
+        call(&state, Method::GET, &format!("/rest/createPlaylist?f=json&name=Nope&songId={beta}&{auth}"), None).await;
+    assert_eq!(error_code(&body), 70, "{body}");
+    let (_, body) = call(
+        &state,
+        Method::GET,
+        &format!("/rest/createPlaylist?f=json&playlistId={playlist_id}&songId={beta}&{auth}"),
+        None,
+    )
+    .await;
+    assert_eq!(error_code(&body), 70, "{body}");
+    let (_, body) = call(
+        &state,
+        Method::GET,
+        &format!("/rest/updatePlaylist?f=json&playlistId={playlist_id}&songIdToAdd={beta}&{auth}"),
+        None,
+    )
+    .await;
+    assert_eq!(error_code(&body), 70, "{body}");
+
+    // Queue saves and bookmarks reject invisible ids.
+    let (_, body) = call(&state, Method::GET, &format!("/rest/savePlayQueue?f=json&id={beta}&{auth}"), None).await;
+    assert_eq!(error_code(&body), 70, "{body}");
+    let (_, body) =
+        call(&state, Method::GET, &format!("/rest/savePlayQueueByIndex?f=json&id={beta}&currentIndex=0&{auth}"), None)
+            .await;
+    assert_eq!(error_code(&body), 70, "{body}");
+    assert_same_as_unknown(
+        &state,
+        &format!("/rest/savePlayQueue?f=json&id={beta}&{auth}"),
+        &format!("/rest/savePlayQueue?f=json&id=tr-nope&{auth}"),
+        "savePlayQueue",
+    )
+    .await;
+    let (_, body) =
+        call(&state, Method::GET, &format!("/rest/createBookmark?f=json&id={beta}&position=10&{auth}"), None).await;
+    assert_eq!(error_code(&body), 70, "{body}");
+
+    // Nothing was written: the stored state still holds only the
+    // visible starting state built above.
+    let data = state.subsonic_users.snapshot("alice").await.expect("snapshot");
+    assert!(data.starred.is_empty(), "starred: {:?}", data.starred);
+    assert!(data.ratings.is_empty(), "ratings: {:?}", data.ratings);
+    assert!(data.plays.is_empty(), "plays: {:?}", data.plays);
+    assert!(data.bookmarks.is_empty(), "bookmarks: {:?}", data.bookmarks);
+    assert_eq!(data.playlists.len(), 1);
+    assert_eq!(data.playlists[0].entries, vec![alpha.clone()]);
+    assert_eq!(data.play_queue.entries, vec![alpha.clone()]);
+    assert_eq!(data.play_queue.current.as_deref(), Some(alpha.as_str()));
+
+    // After the target carries Beta again, no rejected write shows.
+    write_visible_tracks(&state, &fixture.index);
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getSong?f=json&id={beta}&{auth}"), None).await;
+    assert_eq!(status_field(&body), "ok", "{body}");
+    let song = &payload_of(&body)["song"];
+    assert!(song.get("userRating").is_none(), "no rating written: {body}");
+    assert!(song.get("playCount").is_none(), "no play counted: {body}");
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getStarred2?f=json&{auth}"), None).await;
+    assert!(payload_of(&body)["starred2"].get("song").is_none(), "nothing starred: {body}");
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn hidden_entries_stay_stored_and_return() {
+    let (state, fixture) = state_with_fixture();
+    let auth = auth_query("alice", "musicpass");
+    let alpha = fixture.track_id("Alpha Song");
+    let beta = fixture.track_id("Beta Song");
+    let cafe = fixture.track_id("Café Song");
+    let zoo_album = fixture.album_id("Zoo");
+    let root_artist = fixture.artist_id("Root Artist");
+
+    // Build per-user state while every track is visible.
+    let (_, body) = call(
+        &state,
+        Method::GET,
+        &format!("/rest/star?f=json&id={beta}&albumId={zoo_album}&artistId={root_artist}&{auth}"),
+        None,
+    )
+    .await;
+    assert_eq!(status_field(&body), "ok", "{body}");
+    let (_, body) = call(&state, Method::GET, &format!("/rest/setRating?f=json&id={beta}&rating=4&{auth}"), None).await;
+    assert_eq!(status_field(&body), "ok", "{body}");
+    let (_, body) = call(&state, Method::GET, &format!("/rest/scrobble?f=json&id={beta}&c=tester&{auth}"), None).await;
+    assert_eq!(status_field(&body), "ok", "{body}");
+    let (_, body) =
+        call(&state, Method::GET, &format!("/rest/scrobble?f=json&id={beta}&submission=false&c=PhoneApp&{auth}"), None)
+            .await;
+    assert_eq!(status_field(&body), "ok", "{body}");
+    let (_, body) = call(
+        &state,
+        Method::GET,
+        &format!("/rest/createPlaylist?f=json&name=Mix&songId={alpha}&songId={beta}&songId={cafe}&{auth}"),
+        None,
+    )
+    .await;
+    assert_eq!(status_field(&body), "ok", "{body}");
+    let playlist_id = payload_of(&body)["playlist"]["id"].as_str().expect("playlist id").to_string();
+    let (_, body) = call(
+        &state,
+        Method::GET,
+        &format!("/rest/savePlayQueue?f=json&id={alpha}&id={beta}&current={beta}&position=700&{auth}"),
+        None,
+    )
+    .await;
+    assert_eq!(status_field(&body), "ok", "{body}");
+    let (_, body) = call(
+        &state,
+        Method::GET,
+        &format!("/rest/createBookmark?f=json&id={beta}&position=42000&comment=later&{auth}"),
+        None,
+    )
+    .await;
+    assert_eq!(status_field(&body), "ok", "{body}");
+
+    hide_except(&state, &fixture, &["Alpha Song", "Café Song", "Abbey One", "Abbey Two"]);
+
+    // Readers filter the hidden entries and recompute counts.
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getStarred2?f=json&{auth}"), None).await;
+    let starred = &payload_of(&body)["starred2"];
+    assert!(starred.get("song").is_none(), "hidden song filtered: {body}");
+    assert!(starred.get("album").is_none(), "hidden album filtered: {body}");
+    assert!(starred.get("artist").is_none(), "hidden artist filtered: {body}");
+
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getPlaylists?f=json&{auth}"), None).await;
+    let listed = &payload_of(&body)["playlists"]["playlist"][0];
+    assert_eq!(listed["songCount"], 2, "{body}");
+    assert_eq!(listed["duration"], 390, "{body}");
+
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getPlaylist?f=json&id={playlist_id}&{auth}"), None).await;
+    let playlist = &payload_of(&body)["playlist"];
+    assert_eq!(playlist["songCount"], 2, "{body}");
+    assert_eq!(playlist["duration"], 390, "{body}");
+    assert_eq!(ids_at(&playlist["entry"]), vec![alpha.clone(), cafe.clone()]);
+
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getPlayQueue?f=json&{auth}"), None).await;
+    let queue = &payload_of(&body)["playQueue"];
+    assert_eq!(ids_at(&queue["entry"]), vec![alpha.clone()]);
+    assert!(queue.get("current").is_none(), "hidden current is omitted: {body}");
+
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getPlayQueueByIndex?f=json&{auth}"), None).await;
+    let by_index = &payload_of(&body)["playQueueByIndex"];
+    assert_eq!(ids_at(&by_index["entry"]), vec![alpha.clone()]);
+    assert!(by_index.get("currentIndex").is_none(), "{body}");
+    assert!(by_index.get("position").is_none(), "{body}");
+
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getBookmarks?f=json&{auth}"), None).await;
+    assert_eq!(payload_of(&body)["bookmarks"], json!({}), "{body}");
+
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getNowPlaying?f=json&{auth}"), None).await;
+    assert!(payload_of(&body)["nowPlaying"].get("entry").is_none(), "hidden entry filtered: {body}");
+
+    // The stored state still holds every hidden entry.
+    let data = state.subsonic_users.snapshot("alice").await.expect("snapshot");
+    assert_eq!(data.starred.len(), 3);
+    assert!(data.starred.contains_key(beta.as_str()));
+    assert!(data.starred.contains_key(zoo_album.as_str()));
+    assert!(data.starred.contains_key(root_artist.as_str()));
+    assert_eq!(data.ratings.get(beta.as_str()), Some(&4));
+    assert_eq!(data.plays.get(beta.as_str()).map(|stat| stat.count), Some(1));
+    assert!(data.bookmarks.contains_key(beta.as_str()));
+    assert_eq!(data.play_queue.entries, vec![alpha.clone(), beta.clone()]);
+    assert_eq!(data.play_queue.current.as_deref(), Some(beta.as_str()));
+    assert_eq!(data.playlists[0].entries, vec![alpha.clone(), beta.clone(), cafe.clone()]);
+
+    // Deleting a hidden bookmark answers ok and keeps it stored.
+    let (_, body) = call(&state, Method::GET, &format!("/rest/deleteBookmark?f=json&id={beta}&{auth}"), None).await;
+    assert_eq!(status_field(&body), "ok", "{body}");
+    let data = state.subsonic_users.snapshot("alice").await.expect("snapshot");
+    assert!(data.bookmarks.contains_key(beta.as_str()), "hidden bookmark kept");
+
+    // When the target carries the tracks again, everything returns.
+    write_visible_tracks(&state, &fixture.index);
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getStarred2?f=json&{auth}"), None).await;
+    let starred = &payload_of(&body)["starred2"];
+    assert_eq!(ids_at(&starred["song"]), vec![beta.clone()]);
+    assert_eq!(ids_at(&starred["album"]), vec![zoo_album.clone()]);
+    assert_eq!(ids_at(&starred["artist"]), vec![root_artist.clone()]);
+
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getPlaylist?f=json&id={playlist_id}&{auth}"), None).await;
+    let playlist = &payload_of(&body)["playlist"];
+    assert_eq!(playlist["songCount"], 3, "{body}");
+    assert_eq!(playlist["duration"], 590, "{body}");
+    assert_eq!(ids_at(&playlist["entry"]), vec![alpha.clone(), beta.clone(), cafe.clone()]);
+
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getPlayQueue?f=json&{auth}"), None).await;
+    let queue = &payload_of(&body)["playQueue"];
+    assert_eq!(ids_at(&queue["entry"]), vec![alpha.clone(), beta.clone()]);
+    assert_eq!(queue["current"], beta.as_str(), "{body}");
+
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getBookmarks?f=json&{auth}"), None).await;
+    let bookmark = &payload_of(&body)["bookmarks"]["bookmark"][0];
+    assert_eq!(bookmark["entry"]["id"], beta.as_str(), "{body}");
+    assert_eq!(bookmark["position"], 42000, "{body}");
+
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getNowPlaying?f=json&{auth}"), None).await;
+    assert_eq!(ids_at(&payload_of(&body)["nowPlaying"]["entry"]), vec![beta.clone()], "{body}");
+
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getSong?f=json&id={beta}&{auth}"), None).await;
+    let song = &payload_of(&body)["song"];
+    assert_eq!(song["userRating"], 4, "{body}");
+    assert_eq!(song["playCount"], 1, "{body}");
+}
+
+#[tokio::test]
+async fn update_playlist_index_addresses_shown_entries() {
+    let (state, fixture) = state_with_fixture();
+    let auth = auth_query("alice", "musicpass");
+    let alpha = fixture.track_id("Alpha Song");
+    let beta = fixture.track_id("Beta Song");
+    let cafe = fixture.track_id("Café Song");
+    let (_, body) = call(
+        &state,
+        Method::GET,
+        &format!("/rest/createPlaylist?f=json&name=Mix&songId={alpha}&songId={beta}&songId={cafe}&{auth}"),
+        None,
+    )
+    .await;
+    let playlist_id = payload_of(&body)["playlist"]["id"].as_str().expect("playlist id").to_string();
+
+    hide_except(&state, &fixture, &["Alpha Song", "Café Song", "Abbey One", "Abbey Two", "Zoo Song", "Loose Song"]);
+    // Shown entries are Alpha and Café; index 1 removes Café and
+    // leaves the hidden Beta slot stored.
+    let (_, body) = call(
+        &state,
+        Method::GET,
+        &format!("/rest/updatePlaylist?f=json&playlistId={playlist_id}&songIndexToRemove=1&{auth}"),
+        None,
+    )
+    .await;
+    assert_eq!(status_field(&body), "ok", "{body}");
+    let data = state.subsonic_users.snapshot("alice").await.expect("snapshot");
+    assert_eq!(data.playlists[0].entries, vec![alpha.clone(), beta.clone()]);
+
+    write_visible_tracks(&state, &fixture.index);
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getPlaylist?f=json&id={playlist_id}&{auth}"), None).await;
+    assert_eq!(ids_at(&payload_of(&body)["playlist"]["entry"]), vec![alpha, beta]);
+}
+
+#[tokio::test]
+async fn public_playlist_of_other_target_filtered_by_viewer() {
+    let (state, fixture) = state_with_fixture();
+    let alice = auth_query("alice", "musicpass");
+    let mallory = auth_query("mallory", "mallorymusic");
+    let alpha = fixture.track_id("Alpha Song");
+    let beta = fixture.track_id("Beta Song");
+
+    // Mallory in the other target backfills a public playlist while
+    // her target still holds both tracks.
+    write_target_tracks(&state, "other", &[alpha.clone(), beta.clone()]);
+    let (_, body) = call(
+        &state,
+        Method::GET,
+        &format!("/rest/createPlaylist?f=json&name=Shared&songId={alpha}&songId={beta}&{mallory}"),
+        None,
+    )
+    .await;
+    assert_eq!(status_field(&body), "ok", "{body}");
+    let playlist_id = payload_of(&body)["playlist"]["id"].as_str().expect("playlist id").to_string();
+    let (_, body) = call(
+        &state,
+        Method::GET,
+        &format!("/rest/updatePlaylist?f=json&playlistId={playlist_id}&public=true&{mallory}"),
+        None,
+    )
+    .await;
+    assert_eq!(status_field(&body), "ok", "{body}");
+
+    // Now the other target holds only Beta and main holds only Alpha.
+    write_target_tracks(&state, "other", std::slice::from_ref(&beta));
+    hide_except(&state, &fixture, &["Alpha Song", "Café Song", "Abbey One"]);
+
+    // The viewer view decides: Alice sees Alpha, Mallory sees Beta.
+    let (_, body) =
+        call(&state, Method::GET, &format!("/rest/getPlaylist?f=json&id={playlist_id}&{alice}"), None).await;
+    let playlist = &payload_of(&body)["playlist"];
+    assert_eq!(playlist["owner"], "mallory", "{body}");
+    assert_eq!(playlist["songCount"], 1, "{body}");
+    assert_eq!(playlist["duration"], 180, "{body}");
+    assert_eq!(ids_at(&playlist["entry"]), vec![alpha.clone()]);
+
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getPlaylists?f=json&{alice}"), None).await;
+    let listed = payload_of(&body)["playlists"]["playlist"]
+        .as_array()
+        .expect("playlists")
+        .iter()
+        .find(|item| item["id"] == playlist_id.as_str())
+        .expect("public playlist listed")
+        .clone();
+    assert_eq!(listed["songCount"], 1, "{body}");
+    assert_eq!(listed["duration"], 180, "{body}");
+
+    let (_, body) =
+        call(&state, Method::GET, &format!("/rest/getPlaylist?f=json&id={playlist_id}&{mallory}"), None).await;
+    let own = &payload_of(&body)["playlist"];
+    assert_eq!(own["songCount"], 1, "{body}");
+    assert_eq!(own["duration"], 200, "{body}");
+    assert_eq!(ids_at(&own["entry"]), vec![beta.clone()]);
+
+    // Showing both tracks again restores the full playlist for both.
+    write_visible_tracks(&state, &fixture.index);
+    write_target_tracks(&state, "other", &[alpha.clone(), beta.clone()]);
+    let (_, body) =
+        call(&state, Method::GET, &format!("/rest/getPlaylist?f=json&id={playlist_id}&{alice}"), None).await;
+    assert_eq!(ids_at(&payload_of(&body)["playlist"]["entry"]), vec![alpha, beta], "{body}");
+}
+
+#[tokio::test]
+async fn guessed_ids_answer_like_unknown_on_media_endpoints() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let (state, media) = media_state(temp.path());
+    let auth = auth_query("alice", "musicpass");
+    let song = media.fixture.track_id("Song One");
+    let kept: Vec<String> = media
+        .fixture
+        .index
+        .tracks()
+        .iter()
+        .filter(|track| track.id.as_ref() != song.as_str())
+        .map(|track| track.id.to_string())
+        .collect();
+    write_target_tracks(&state, "main", &kept);
+
+    for endpoint in ["stream", "download", "getCoverArt"] {
+        let (status, _, body) =
+            call_parts(&state, Method::GET, &format!("/rest/{endpoint}?id={song}&f=json&{auth}"), &[]).await;
+        let (unknown_status, _, unknown_body) =
+            call_parts(&state, Method::GET, &format!("/rest/{endpoint}?id=tr-nope&f=json&{auth}"), &[]).await;
+        assert_eq!(status, unknown_status, "{endpoint}");
+        assert_eq!(body, unknown_body, "{endpoint}");
+        assert_eq!(error_code(std::str::from_utf8(&body).expect("utf8")), 70, "{endpoint}");
+    }
+
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getLyricsBySongId?f=json&id={song}&{auth}"), None).await;
+    assert_eq!(error_code(&body), 70, "{body}");
+    let (_, body) =
+        call(&state, Method::GET, &format!("/rest/getLyrics?f=json&artist=Artist&title=Song+One&{auth}"), None).await;
+    assert!(payload_of(&body)["lyrics"].get("value").is_none(), "hidden lyrics filtered: {body}");
+
+    // With the track visible again the embedded lyrics return.
+    write_visible_tracks(&state, &media.fixture.index);
+    let (_, body) =
+        call(&state, Method::GET, &format!("/rest/getLyrics?f=json&artist=Artist&title=Song+One&{auth}"), None).await;
+    let value = payload_of(&body)["lyrics"]["value"].as_str().expect("lyrics value").to_string();
+    assert!(value.contains("embedded line one"), "{body}");
 }

@@ -14,6 +14,7 @@ pub enum BlockType {
     InputXtream,
     InputM3u,
     InputLibrary,
+    InputMusicLibrary,
     InputMediaServer,
     InputStalker,
     InputStaged,
@@ -35,6 +36,7 @@ impl BlockType {
     pub const INPUT_XTREAM: &'static str = "InputXtream";
     pub const INPUT_M3U: &'static str = "InputM3u";
     pub const INPUT_LIBRARY: &'static str = "InputLibrary";
+    pub const INPUT_MUSIC_LIBRARY: &'static str = "InputMusicLibrary";
     pub const INPUT_MEDIA_SERVER: &'static str = "InputMediaServer";
     pub const INPUT_EMBY: &'static str = "InputEmby";
     pub const INPUT_JELLYFIN: &'static str = "InputJellyfin";
@@ -56,6 +58,7 @@ impl BlockType {
             Self::InputXtream
                 | Self::InputM3u
                 | Self::InputLibrary
+                | Self::InputMusicLibrary
                 | Self::InputMediaServer
                 | Self::InputStalker
                 | Self::InputStaged
@@ -91,6 +94,7 @@ impl From<&str> for BlockType {
             BlockType::INPUT_XTREAM => BlockType::InputXtream,
             BlockType::INPUT_M3U => BlockType::InputM3u,
             BlockType::INPUT_LIBRARY => BlockType::InputLibrary,
+            BlockType::INPUT_MUSIC_LIBRARY => BlockType::InputMusicLibrary,
             BlockType::INPUT_MEDIA_SERVER
             | BlockType::INPUT_EMBY
             | BlockType::INPUT_JELLYFIN
@@ -120,6 +124,7 @@ impl From<InputType> for BlockType {
             InputType::M3uBatch | InputType::M3u => BlockType::InputM3u,
             InputType::XtreamBatch | InputType::Xtream => BlockType::InputXtream,
             InputType::Library => BlockType::InputLibrary,
+            InputType::MusicLibrary => BlockType::InputMusicLibrary,
             InputType::Emby | InputType::Jellyfin | InputType::Silo | InputType::Plex => BlockType::InputMediaServer,
             InputType::Stalker | InputType::StalkerBatch => BlockType::InputStalker,
             InputType::Staged => BlockType::InputStaged,
@@ -135,6 +140,7 @@ impl fmt::Display for BlockType {
             BlockType::InputXtream => Self::INPUT_XTREAM,
             BlockType::InputM3u => Self::INPUT_M3U,
             BlockType::InputLibrary => Self::INPUT_LIBRARY,
+            BlockType::InputMusicLibrary => Self::INPUT_MUSIC_LIBRARY,
             BlockType::InputMediaServer => Self::INPUT_MEDIA_SERVER,
             BlockType::InputStalker => Self::INPUT_STALKER,
             BlockType::InputStaged => Self::INPUT_STAGED,

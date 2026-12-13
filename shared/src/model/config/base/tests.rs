@@ -8,48 +8,64 @@ use crate::{
 use serde_json::json;
 
 #[test]
-fn prepare_upgrades_uppercase_legacy_default_extensions() {
+fn prepare_normalizes_uppercase_vod_default_extensions() {
     let mut cfg = ConfigDto {
         library: Some(crate::model::LibraryConfigDto {
-            supported_extensions: ["MP4", "MKV", "AVI", "MOV", "TS", "M4V", "WEBM"].map(str::to_string).to_vec(),
+            supported_vod_extensions: ["MP4", "MKV", "AVI", "MOV", "TS", "M4V", "WEBM"].map(str::to_string).to_vec(),
             ..crate::model::LibraryConfigDto::default()
         }),
         ..ConfigDto::default()
     };
     cfg.prepare(false).expect("prepare should succeed");
-    assert_eq!(
-        cfg.library.expect("library present").supported_extensions,
-        crate::defaults::default_supported_library_extensions()
-    );
+    let library = cfg.library.expect("library present");
+    assert_eq!(library.supported_vod_extensions, crate::defaults::default_supported_vod_extensions());
+    assert_eq!(library.supported_audio_extensions, crate::defaults::default_supported_audio_extensions());
 }
 
 #[test]
 fn prepare_dot_only_extensions_become_defaults() {
     let mut cfg = ConfigDto {
         library: Some(crate::model::LibraryConfigDto {
-            supported_extensions: vec![".".to_string()],
+            supported_vod_extensions: vec![".".to_string()],
+            supported_audio_extensions: vec![".".to_string()],
             ..crate::model::LibraryConfigDto::default()
         }),
         ..ConfigDto::default()
     };
     cfg.prepare(false).expect("prepare should succeed");
-    assert_eq!(
-        cfg.library.expect("library present").supported_extensions,
-        crate::defaults::default_supported_library_extensions()
-    );
+    let library = cfg.library.expect("library present");
+    assert_eq!(library.supported_vod_extensions, crate::defaults::default_supported_vod_extensions());
+    assert_eq!(library.supported_audio_extensions, crate::defaults::default_supported_audio_extensions());
 }
 
 #[test]
-fn prepare_keeps_valid_custom_extensions_normalized() {
+fn prepare_removes_audio_extensions_from_the_vod_list() {
     let mut cfg = ConfigDto {
         library: Some(crate::model::LibraryConfigDto {
-            supported_extensions: vec![" .MP3 ".to_string(), "MKV".to_string()],
+            supported_vod_extensions: vec![" .MP3 ".to_string(), "MKV".to_string()],
+            supported_audio_extensions: vec![" FLAC ".to_string()],
             ..crate::model::LibraryConfigDto::default()
         }),
         ..ConfigDto::default()
     };
     cfg.prepare(false).expect("prepare should succeed");
-    assert_eq!(cfg.library.expect("library present").supported_extensions, vec!["mp3".to_string(), "mkv".to_string()]);
+    let library = cfg.library.expect("library present");
+    assert_eq!(library.supported_vod_extensions, vec!["mkv".to_string()]);
+    assert_eq!(library.supported_audio_extensions, vec!["flac".to_string()]);
+}
+
+#[test]
+fn prepare_rejects_an_extension_in_both_library_lists() {
+    let mut cfg = ConfigDto {
+        library: Some(crate::model::LibraryConfigDto {
+            supported_vod_extensions: vec!["xyz".to_string()],
+            supported_audio_extensions: vec!["xyz".to_string()],
+            ..crate::model::LibraryConfigDto::default()
+        }),
+        ..ConfigDto::default()
+    };
+    let err = cfg.prepare(false).expect_err("overlap must fail");
+    assert!(err.to_string().contains("'xyz'"), "{err}");
 }
 
 #[test]

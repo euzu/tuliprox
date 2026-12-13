@@ -6,6 +6,8 @@
 
 mod build;
 
+pub use build::track_id;
+
 #[cfg(test)]
 mod tests;
 
@@ -24,6 +26,9 @@ use std::{
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MusicScanDir {
     pub path: String,
+    /// The directory name; the folder of this root carries it. Empty
+    /// falls back to the last path component.
+    pub name: String,
     pub content_type: LibraryContentType,
 }
 
@@ -190,6 +195,16 @@ pub struct AlbumListQuery<'a> {
     pub to_year: Option<u32>,
     pub genre: Option<&'a str>,
     pub seed: u64,
+}
+
+/// Index positions one viewer may see, one set per kind. List and
+/// search methods filter through it before sorting and paging, so a
+/// page never shrinks below the requested size for hidden entries.
+#[derive(Debug, Clone, Copy)]
+pub struct VisibleSets<'a> {
+    pub tracks: &'a HashSet<usize>,
+    pub albums: &'a HashSet<usize>,
+    pub artists: &'a HashSet<usize>,
 }
 
 /// One page of search hits plus the total before paging.
@@ -425,27 +440,52 @@ impl MusicIndex {
     /// One page of an album list. Random order depends only on the
     /// seed, so equal seeds return equal pages.
     #[must_use]
-    pub fn album_list(&self, query: AlbumListQuery<'_>) -> Vec<usize> {
-        let mut items: Vec<usize> = (0..self.albums.len())
-            .filter(|index| Self::folder_matches_album(&self.albums[*index], query.music_folder_id))
+    pub fn album_list(&self, query: AlbumListQuery<'_>) -> Vec<usize> { self.album_list_filtered(query, None) }
+
+    /// One page of an album list over the visible albums only.
+    #[must_use]
+    pub fn album_list_filtered(
+        &self,
+        query: AlbumListQuery<'_>,
+        visible_albums: Option<&HashSet<usize>>,
+    ) -> Vec<usize> {
+        let items: Vec<(usize, &MusicAlbum)> = (0..self.albums.len())
+            .filter(|index| visible_albums.is_none_or(|visible| visible.contains(index)))
+            .map(|index| (index, &self.albums[index]))
             .collect();
+        self.album_list_items(query, items)
+    }
+
+    /// One page of an album list over view albums rebuilt from a
+    /// restricted track set. Filtering and sorting read the view
+    /// values (year, genres, folders, created, album artist), so a
+    /// hidden track never shapes the answer.
+    #[must_use]
+    pub fn album_list_view(&self, query: AlbumListQuery<'_>, view_albums: &[Option<MusicAlbum>]) -> Vec<usize> {
+        let items: Vec<(usize, &MusicAlbum)> = view_albums
+            .iter()
+            .enumerate()
+            .filter_map(|(index, album)| album.as_ref().map(|album| (index, album)))
+            .collect();
+        self.album_list_items(query, items)
+    }
+
+    fn album_list_items(&self, query: AlbumListQuery<'_>, mut items: Vec<(usize, &MusicAlbum)>) -> Vec<usize> {
+        items.retain(|(_, album)| Self::folder_matches_album(album, query.music_folder_id));
         match query.list_type {
             AlbumListType::Random => shuffle_seeded(&mut items, query.seed),
             AlbumListType::Newest => {
-                items.sort_by_cached_key(|index| {
-                    let album = &self.albums[*index];
+                items.sort_by_cached_key(|(_, album)| {
                     (std::cmp::Reverse(album.created), album.name.to_lowercase(), album.id.clone())
                 });
             }
             AlbumListType::AlphabeticalByName => {
-                items.sort_by_cached_key(|index| {
-                    let album = &self.albums[*index];
+                items.sort_by_cached_key(|(_, album)| {
                     (album.sort_name.to_lowercase(), album.name.to_lowercase(), album.id.clone())
                 });
             }
             AlbumListType::AlphabeticalByArtist => {
-                items.sort_by_cached_key(|index| {
-                    let album = &self.albums[*index];
+                items.sort_by_cached_key(|(_, album)| {
                     (
                         self.artists[album.album_artist_id].sort_name.to_lowercase(),
                         album.sort_name.to_lowercase(),
@@ -457,27 +497,24 @@ impl MusicIndex {
                 let from = query.from_year;
                 let to = query.to_year;
                 let descending = from.is_some_and(|f| to.is_some_and(|t| f > t));
-                items.retain(|index| year_matches(self.albums[*index].year, from, to));
+                items.retain(|(_, album)| year_matches(album.year, from, to));
                 if descending {
-                    items.sort_by_cached_key(|index| {
-                        let album = &self.albums[*index];
+                    items.sort_by_cached_key(|(_, album)| {
                         (std::cmp::Reverse(album.year.unwrap_or(0)), album.name.to_lowercase(), album.id.clone())
                     });
                 } else {
-                    items.sort_by_cached_key(|index| {
-                        let album = &self.albums[*index];
+                    items.sort_by_cached_key(|(_, album)| {
                         (album.year.unwrap_or(0), album.name.to_lowercase(), album.id.clone())
                     });
                 }
             }
             AlbumListType::ByGenre => {
                 if let Some(genre_id) = query.genre.and_then(|name| self.genre_index(name)) {
-                    items.retain(|index| self.albums[*index].genre_ids.contains(&genre_id));
+                    items.retain(|(_, album)| album.genre_ids.contains(&genre_id));
                 } else {
                     items.clear();
                 }
-                items.sort_by_cached_key(|index| {
-                    let album = &self.albums[*index];
+                items.sort_by_cached_key(|(_, album)| {
                     (
                         album.name.to_lowercase(),
                         self.artists[album.album_artist_id].name.to_lowercase(),
@@ -486,7 +523,8 @@ impl MusicIndex {
                 });
             }
         }
-        page(&items, query.offset, query.size)
+        let indices: Vec<usize> = items.into_iter().map(|(index, _)| index).collect();
+        page(&indices, query.offset, query.size)
     }
 
     /// Random tracks. Size caps at 500.
@@ -500,6 +538,22 @@ impl MusicIndex {
         music_folder_id: Option<u32>,
         seed: u64,
     ) -> Vec<usize> {
+        self.random_songs_filtered(size, genre, from_year, to_year, music_folder_id, seed, None)
+    }
+
+    /// Random tracks over the visible tracks only.
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn random_songs_filtered(
+        &self,
+        size: usize,
+        genre: Option<&str>,
+        from_year: Option<u32>,
+        to_year: Option<u32>,
+        music_folder_id: Option<u32>,
+        seed: u64,
+        visible_tracks: Option<&HashSet<usize>>,
+    ) -> Vec<usize> {
         let genre_id = genre.and_then(|name| self.genre_index(name));
         if genre.is_some() && genre_id.is_none() {
             return Vec::new();
@@ -507,10 +561,12 @@ impl MusicIndex {
 
         let mut items: Vec<usize> = (0..self.tracks.len())
             .filter(|index| {
-                let track = &self.tracks[*index];
-                Self::folder_matches(track.music_folder_id, music_folder_id)
-                    && year_matches(track.year, from_year, to_year)
-                    && genre_id.is_none_or(|genre| track.genre_ids.contains(&genre))
+                visible_tracks.is_none_or(|visible| visible.contains(index)) && {
+                    let track = &self.tracks[*index];
+                    Self::folder_matches(track.music_folder_id, music_folder_id)
+                        && year_matches(track.year, from_year, to_year)
+                        && genre_id.is_none_or(|genre| track.genre_ids.contains(&genre))
+                }
             })
             .collect();
         shuffle_seeded(&mut items, seed);
@@ -521,13 +577,28 @@ impl MusicIndex {
     /// Tracks of one genre sorted by title, one page. Count caps at 500.
     #[must_use]
     pub fn songs_by_genre(&self, genre: &str, count: usize, offset: usize, music_folder_id: Option<u32>) -> Vec<usize> {
+        self.songs_by_genre_filtered(genre, count, offset, music_folder_id, None)
+    }
+
+    /// Tracks of one genre over the visible tracks only.
+    #[must_use]
+    pub fn songs_by_genre_filtered(
+        &self,
+        genre: &str,
+        count: usize,
+        offset: usize,
+        music_folder_id: Option<u32>,
+        visible_tracks: Option<&HashSet<usize>>,
+    ) -> Vec<usize> {
         let Some(genre_id) = self.genre_index(genre) else {
             return Vec::new();
         };
         let mut items: Vec<usize> = (0..self.tracks.len())
             .filter(|index| {
-                let track = &self.tracks[*index];
-                Self::folder_matches(track.music_folder_id, music_folder_id) && track.genre_ids.contains(&genre_id)
+                visible_tracks.is_none_or(|visible| visible.contains(index)) && {
+                    let track = &self.tracks[*index];
+                    Self::folder_matches(track.music_folder_id, music_folder_id) && track.genre_ids.contains(&genre_id)
+                }
             })
             .collect();
         items.sort_by_cached_key(|index| {
@@ -540,23 +611,39 @@ impl MusicIndex {
     /// Matches artists, albums and songs against one query. Matching
     /// ignores case and accents; an empty word list matches everything.
     #[must_use]
-    pub fn search3(&self, query: &SearchQuery<'_>) -> SearchResults {
+    pub fn search3(&self, query: &SearchQuery<'_>) -> SearchResults { self.search3_filtered(query, None) }
+
+    /// Search over the visible entries only.
+    #[must_use]
+    pub fn search3_filtered(&self, query: &SearchQuery<'_>, visible: Option<&VisibleSets<'_>>) -> SearchResults {
         let words = query_words(query.query);
         let folder = query.music_folder_id;
         // Track credits count for the folder filter too, so an artist
         // with tracks in the folder matches even without albums there.
         let folder_artists: HashSet<usize> = folder.map_or_else(HashSet::new, |folder_id| {
-            self.tracks
-                .iter()
-                .filter(|track| track.music_folder_id == Some(folder_id))
-                .flat_map(|track| track.artist_ids.iter().copied().chain(track.album_artist_ids.iter().copied()))
-                .collect()
+            let in_folder = |track: &MusicTrack| track.music_folder_id == Some(folder_id);
+            match visible {
+                Some(visible) => visible
+                    .tracks
+                    .iter()
+                    .filter_map(|index| self.tracks.get(*index))
+                    .filter(|track| in_folder(track))
+                    .flat_map(|track| track.artist_ids.iter().copied().chain(track.album_artist_ids.iter().copied()))
+                    .collect(),
+                None => self
+                    .tracks
+                    .iter()
+                    .filter(|track| in_folder(track))
+                    .flat_map(|track| track.artist_ids.iter().copied().chain(track.album_artist_ids.iter().copied()))
+                    .collect(),
+            }
         });
         let mut artist_ids: Vec<usize> = self
             .artist_search
             .iter()
             .enumerate()
             .filter(|(_, haystack)| search_matches(haystack, &words))
+            .filter(|(index, _)| visible.is_none_or(|visible| visible.artists.contains(index)))
             .filter(|(index, _)| {
                 folder.is_none_or(|folder_id| {
                     folder_artists.contains(index)
@@ -577,6 +664,7 @@ impl MusicIndex {
             .iter()
             .enumerate()
             .filter(|(_, haystack)| search_matches(haystack, &words))
+            .filter(|(index, _)| visible.is_none_or(|visible| visible.albums.contains(index)))
             .filter(|(index, _)| Self::folder_matches_album(&self.albums[*index], folder))
             .map(|(index, _)| index)
             .collect();
@@ -589,6 +677,7 @@ impl MusicIndex {
             .iter()
             .enumerate()
             .filter(|(_, haystack)| search_matches(haystack, &words))
+            .filter(|(index, _)| visible.is_none_or(|visible| visible.tracks.contains(index)))
             .filter(|(index, _)| Self::folder_matches(self.tracks[*index].music_folder_id, folder))
             .map(|(index, _)| index)
             .collect();
@@ -663,7 +752,7 @@ fn page(items: &[usize], offset: usize, size: usize) -> Vec<usize> {
 
 /// Fisher-Yates shuffle driven by splitmix64, so a seed always
 /// yields the same order.
-fn shuffle_seeded(items: &mut [usize], seed: u64) {
+fn shuffle_seeded<T>(items: &mut [T], seed: u64) {
     let mut state = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
     for i in (1..items.len()).rev() {
         state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);

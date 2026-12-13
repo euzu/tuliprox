@@ -105,13 +105,12 @@ impl ConfigDto {
             messaging.prepare(include_computed)?;
         }
         if let Some(library) = &mut self.library {
-            library.playlist.prepare();
-            let normalized = crate::defaults::normalize_supported_extensions(&library.supported_extensions);
-            if normalized.is_empty() {
-                library.supported_extensions = crate::defaults::default_supported_library_extensions();
-            } else {
-                library.supported_extensions = crate::defaults::upgrade_legacy_supported_extensions(&normalized);
+            let names = crate::model::resolve_scan_directory_names(&library.scan_directories)?;
+            for (dir, name) in library.scan_directories.iter_mut().zip(names) {
+                dir.name = name;
             }
+            library.playlist.prepare();
+            library.prepare_extensions()?;
         }
         if let Some(failover_groups) = &mut self.failover_groups {
             failover_groups.prepare()?;

@@ -52,7 +52,7 @@ use tuliprox_core::utils::{
     ffmpeg::{FfmpegExecutor, TranscodeChild, MAX_COVER_ART_BYTES},
     network::request::parse_range,
 };
-use tuliprox_library::library::music_index::{MusicCover, MusicIndex, MusicTrack};
+use tuliprox_library::library::music_index::{MusicCover, MusicTrack};
 
 /// Stream request parameters that steer the serving decision.
 pub struct StreamRequestParams {
@@ -187,7 +187,7 @@ pub async fn download(req: SubsonicRequest) -> SubsonicResult<Response> { stream
 
 async fn stream_file(req: SubsonicRequest, download: bool) -> SubsonicResult<Response> {
     let id = req.params.get("id").ok_or_else(|| SubsonicError::missing_parameter("id"))?;
-    let track = req.index.track(id).ok_or_else(SubsonicError::not_found)?.clone();
+    let track = req.require_visible_track(id)?.clone();
     let checked_path = checked_track_path(&req.state, &track.path).await.ok_or_else(SubsonicError::not_found)?;
     let Some(user) = req.user.clone() else { return Err(SubsonicError::not_authorized()) };
     if req.method == Method::HEAD {
@@ -778,7 +778,7 @@ fn cover_eviction_due(next: &std::sync::Mutex<Option<tokio::time::Instant>>) -> 
 
 pub async fn get_cover_art(req: SubsonicRequest) -> SubsonicResult<Response> {
     let id = req.params.get("id").ok_or_else(|| SubsonicError::missing_parameter("id"))?;
-    let Some(cover) = resolve_cover(&req.index, id) else { return Err(SubsonicError::not_found()) };
+    let Some(cover) = resolve_cover(&req.view, id) else { return Err(SubsonicError::not_found()) };
     let storage = storage_for(&req.state);
     let mut source_path = match &cover {
         MusicCover::Path(path) => PathBuf::from(path.as_ref()),
@@ -859,34 +859,35 @@ fn storage_for(state: &Arc<AppState>) -> MetadataStorage {
     MetadataStorage::new(path)
 }
 
-/// Cover source for one id: an album cover, the first album cover of
-/// an artist, the album cover of a track, or the cover of a track in
-/// a directory.
-fn resolve_cover(index: &MusicIndex, id: &str) -> Option<MusicCover> {
-    if let Some(album) = index.album(id) {
+/// Cover source for one id, resolved through the view: an album
+/// cover, the first visible album cover of an artist, the album
+/// cover of a visible track, or the cover of a visible track in a
+/// directory. Invisible and unknown ids both answer `None`.
+fn resolve_cover(view: &crate::api::model::MusicView, id: &str) -> Option<MusicCover> {
+    if let Some(album) = view.album_by_id(id) {
         return album.cover.clone();
     }
-    if let Some(artist) = index.artist(id) {
+    if let Some(artist) = view.artist_by_id(id) {
         if artist.cover.is_some() {
             return artist.cover.clone();
         }
         return artist
             .album_ids
             .iter()
-            .find_map(|album_id| index.albums().get(*album_id).and_then(|album| album.cover.clone()));
+            .find_map(|album_id| view.album_by_index(*album_id).and_then(|album| album.cover.clone()));
     }
-    if let Some(track) = index.track(id) {
-        if let Some(album) = index.albums().get(track.album_id) {
+    if let Some(track) = view.track_by_id(id) {
+        if let Some(album) = view.album_by_index(track.album_id) {
             if album.cover.is_some() {
                 return album.cover.clone();
             }
         }
         return track.cover.clone();
     }
-    let dir = index.dir(id)?;
+    let dir = view.dir_by_id(id)?;
     dir.track_ids.iter().find_map(|track_id| -> Option<MusicCover> {
-        let track = index.tracks().get(*track_id)?;
-        if let Some(album) = index.albums().get(track.album_id) {
+        let track = view.index().tracks().get(*track_id)?;
+        if let Some(album) = view.album_by_index(track.album_id) {
             if album.cover.is_some() {
                 return album.cover.clone();
             }
@@ -1484,7 +1485,8 @@ mod tests {
                     content_type: shared::model::LibraryContentType::Music,
                     ..Default::default()
                 }],
-                supported_extensions: Vec::new(),
+                supported_vod_extensions: Vec::new(),
+                supported_audio_extensions: Vec::new(),
                 metadata: crate::model::LibraryMetadataConfig {
                     read_existing: crate::model::LibraryMetadataReadConfig {
                         kodi: false,
@@ -1497,6 +1499,7 @@ mod tests {
                 playlist: crate::model::LibraryPlaylistConfig {
                     movie_category: Arc::from(""),
                     series_category: Arc::from(""),
+                    music_category: Arc::from(""),
                 },
                 thumbnails: crate::model::ThumbnailConfig { enabled: false, width: 320, height: 180 },
             });
@@ -1706,6 +1709,10 @@ mod tests {
             params: super::super::params::SubsonicParams::from_query_and_body(Some("id=tr-1"), None),
             user: None,
             index: Arc::new(tuliprox_library::library::music_index::MusicIndex::empty()),
+            view: crate::api::model::MusicView::build(
+                Arc::new(tuliprox_library::library::music_index::MusicIndex::empty()),
+                Arc::new(crate::api::model::TargetMusicSet::default()),
+            ),
             headers: HeaderMap::new(),
             fingerprint,
             method: axum::http::Method::HEAD,

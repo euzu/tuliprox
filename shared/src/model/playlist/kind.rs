@@ -90,6 +90,8 @@ pub enum PlaylistItemType {
     LocalSeries = 10,
     #[serde(alias = "local_series_info")]
     LocalSeriesInfo = 11,
+    #[serde(alias = "local_audio")]
+    LocalAudio = 12,
 }
 
 impl From<XtreamCluster> for PlaylistItemType {
@@ -114,6 +116,7 @@ impl FromStr for PlaylistItemType {
             "SeriesInfo" => Ok(PlaylistItemType::SeriesInfo),
             "LocalSeries" => Ok(PlaylistItemType::LocalSeries),
             "LocalSeriesInfo" => Ok(PlaylistItemType::LocalSeriesInfo),
+            "LocalAudio" => Ok(PlaylistItemType::LocalAudio),
             "Catchup" => Ok(PlaylistItemType::Catchup),
             "LiveUnknown" => Ok(PlaylistItemType::LiveUnknown),
             "LiveHls" => Ok(PlaylistItemType::LiveHls),
@@ -131,7 +134,13 @@ impl PlaylistItemType {
     pub(super) const CATCHUP: &'static str = "catchup";
 
     pub fn is_local(&self) -> bool {
-        matches!(self, PlaylistItemType::LocalVideo | PlaylistItemType::LocalSeries | PlaylistItemType::LocalSeriesInfo)
+        matches!(
+            self,
+            PlaylistItemType::LocalVideo
+                | PlaylistItemType::LocalSeries
+                | PlaylistItemType::LocalSeriesInfo
+                | PlaylistItemType::LocalAudio
+        )
     }
 
     pub fn is_live(&self) -> bool {
@@ -146,8 +155,13 @@ impl PlaylistItemType {
 
     pub fn is_live_adaptive(&self) -> bool { matches!(self, PlaylistItemType::LiveHls | PlaylistItemType::LiveDash) }
 
-    /// True for VOD item types (`Video` or `LocalVideo`).
-    pub fn is_video(&self) -> bool { matches!(self, PlaylistItemType::Video | PlaylistItemType::LocalVideo) }
+    /// True for VOD item types (`Video`, `LocalVideo` and `LocalAudio`).
+    pub fn is_video(&self) -> bool {
+        matches!(self, PlaylistItemType::Video | PlaylistItemType::LocalVideo | PlaylistItemType::LocalAudio)
+    }
+
+    /// True for local audio tracks (`LocalAudio`).
+    pub fn is_audio(&self) -> bool { matches!(self, PlaylistItemType::LocalAudio) }
 
     /// True for concrete series item types (`Series` or `LocalSeries`); excludes the `SeriesInfo` containers.
     pub fn is_series(&self) -> bool { matches!(self, PlaylistItemType::Series | PlaylistItemType::LocalSeries) }
@@ -178,6 +192,7 @@ impl PlaylistItemType {
                 | PlaylistItemType::SeriesInfo
                 | PlaylistItemType::LocalSeries
                 | PlaylistItemType::LocalSeriesInfo
+                | PlaylistItemType::LocalAudio
                 | PlaylistItemType::Catchup
         )
     }
@@ -187,7 +202,7 @@ impl PlaylistItemType {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Live | Self::LiveHls | Self::LiveDash | Self::LiveUnknown => Self::LIVE,
-            Self::Video | Self::LocalVideo => Self::VIDEO,
+            Self::Video | Self::LocalVideo | Self::LocalAudio => Self::VIDEO,
             Self::Series | Self::LocalSeries => Self::SERIES,
             Self::SeriesInfo | Self::LocalSeriesInfo => Self::SERIES_INFO,
             Self::Catchup => Self::CATCHUP,
@@ -204,7 +219,7 @@ impl PlaylistItemType {
         static CACHE: [std::sync::OnceLock<Arc<str>>; 5] = [const { std::sync::OnceLock::new() }; 5];
         let idx = match self {
             Self::Live | Self::LiveHls | Self::LiveDash | Self::LiveUnknown => 0,
-            Self::Video | Self::LocalVideo => 1,
+            Self::Video | Self::LocalVideo | Self::LocalAudio => 1,
             Self::Series | Self::LocalSeries => 2,
             Self::SeriesInfo | Self::LocalSeriesInfo => 3,
             Self::Catchup => 4,
@@ -221,7 +236,7 @@ impl PlaylistItemType {
     pub const fn cluster(self) -> XtreamCluster {
         match self {
             Self::Live | Self::LiveHls | Self::LiveDash | Self::LiveUnknown => XtreamCluster::Live,
-            Self::Catchup | Self::Video | Self::LocalVideo => XtreamCluster::Video,
+            Self::Catchup | Self::Video | Self::LocalVideo | Self::LocalAudio => XtreamCluster::Video,
             Self::Series | Self::LocalSeries | Self::SeriesInfo | Self::LocalSeriesInfo => XtreamCluster::Series,
         }
     }

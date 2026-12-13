@@ -26,6 +26,7 @@ pub(super) fn is_throttled_stream(item_type: PlaylistItemType, throttle_kbps: us
                 | PlaylistItemType::SeriesInfo
                 | PlaylistItemType::Catchup
                 | PlaylistItemType::LocalVideo
+                | PlaylistItemType::LocalAudio
                 | PlaylistItemType::LocalSeries
                 | PlaylistItemType::LocalSeriesInfo
         )

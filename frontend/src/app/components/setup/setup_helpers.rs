@@ -6,7 +6,7 @@ use crate::app::{
     ConfigContext,
 };
 use shared::{
-    defaults::{default_secret, is_default_supported_library_extensions},
+    defaults::{default_secret, is_default_supported_audio_extensions, is_default_supported_vod_extensions},
     model::{
         ApiProxyConfigDto, AppConfigDto, HdHomeRunConfigDto, LibraryConfigDto, LibraryMetadataConfigDto,
         LibraryPlaylistConfigDto, LogConfigDto, ReverseProxyConfigDto, ReverseProxyDisabledHeaderConfigDto,
@@ -213,7 +213,10 @@ fn apply_setup_config_forms(config: &mut shared::model::ConfigDto, forms: Vec<Co
 
 fn is_setup_library_toggle_only_update(cfg: &LibraryConfigDto) -> bool {
     cfg.scan_directories.is_empty()
-        && (cfg.supported_extensions.is_empty() || is_default_supported_library_extensions(&cfg.supported_extensions))
+        && (cfg.supported_vod_extensions.is_empty()
+            || is_default_supported_vod_extensions(&cfg.supported_vod_extensions))
+        && (cfg.supported_audio_extensions.is_empty()
+            || is_default_supported_audio_extensions(&cfg.supported_audio_extensions))
         && cfg.metadata == LibraryMetadataConfigDto::default()
         && cfg.playlist == LibraryPlaylistConfigDto::default()
         && cfg.thumbnails == ThumbnailConfigDto::default()

@@ -186,7 +186,7 @@ pub fn build_technical_chips(
 pub fn render_cluster(channel: &StreamChannel) -> &'static str {
     match channel.item_type {
         PlaylistItemType::LiveUnknown | PlaylistItemType::Live => LIVE,
-        PlaylistItemType::Video | PlaylistItemType::LocalVideo => MOVIE,
+        PlaylistItemType::Video | PlaylistItemType::LocalVideo | PlaylistItemType::LocalAudio => MOVIE,
         PlaylistItemType::Series
         | PlaylistItemType::SeriesInfo
         | PlaylistItemType::LocalSeries
