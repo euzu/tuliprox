@@ -19,7 +19,7 @@ use super::{
 use crate::{
     api::{
         api_utils::{
-            activate_local_file_stream, admit_local_file_connection, apply_stream_throttle,
+            activate_local_file_stream, admit_local_file_connection, allowed_library_roots, apply_stream_throttle,
             create_session_fingerprint_u64, library_path_open_nofollow, local_stream_response_guarded,
             mark_response_as_uncompressed, resolve_playback_request_admission, AllowedLibraryRoot,
             EvictionReentryGuard, PlaybackRequestClass,
@@ -693,27 +693,10 @@ fn track_virtual_id(track: &MusicTrack) -> u32 {
 }
 
 /// Scan roots the local-file check accepts. Only enabled directories
-/// count, so a track under a disabled directory never opens.
-async fn allowed_roots(state: &Arc<AppState>) -> Vec<AllowedLibraryRoot> {
-    let dirs: Vec<(String, bool)> = {
-        let config = state.app_config.config.load();
-        config.library.as_ref().map_or_else(Vec::new, |library| {
-            library
-                .scan_directories
-                .iter()
-                .filter(|dir| dir.enabled)
-                .map(|dir| (dir.path.clone(), dir.follow_symlinks))
-                .collect()
-        })
-    };
-    let mut roots = Vec::with_capacity(dirs.len());
-    for (path, follow_symlinks) in dirs {
-        let canonical = if follow_symlinks { None } else { tokio::fs::canonicalize(&path).await.ok() };
-        let Ok(lexical) = std::path::absolute(&path) else { continue };
-        roots.push(AllowedLibraryRoot { lexical, canonical, follow_symlinks });
-    }
-    roots
-}
+/// count, so a track under a disabled directory never opens. The
+/// shared helper keeps this check and the guarded local-file
+/// handler on one root set.
+async fn allowed_roots(state: &Arc<AppState>) -> Vec<AllowedLibraryRoot> { allowed_library_roots(state).await }
 
 /// Returns the canonical track path when it stays inside an enabled
 /// scan directory, with the same symlink rules the library check

@@ -1,10 +1,11 @@
 use crate::storage_const;
 use shared::{concat_string, error::TuliproxError};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs::{File, OpenOptions, TryLockError},
     io,
     path::{Path, PathBuf},
+    sync::{LazyLock, Mutex},
     time::{Duration, SystemTime},
 };
 use tuliprox_core::{
@@ -148,6 +149,37 @@ pub(crate) fn serialize_target_music_tracks(track_ids: &[String]) -> Result<Vec<
         .map_err(|e| TuliproxError::RepositoryStorage(format!("Failed to serialize target music tracks: {e}")))
 }
 
+/// Targets whose last ordinary music catalog publication failed
+/// while the stale file stayed on disk. The app reader serves an
+/// empty set for a poisoned target until the next successful
+/// catalog write clears the mark. Keyed by canonical target path.
+static FAILED_MUSIC_CATALOG_PUBLICATIONS: LazyLock<Mutex<HashSet<PathBuf>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+
+fn music_catalog_failure_key(target_storage_path: &Path) -> PathBuf {
+    std::fs::canonicalize(target_storage_path).unwrap_or_else(|_| target_storage_path.to_path_buf())
+}
+
+fn mark_music_catalog_publication_failed(target_storage_path: &Path) {
+    let key = music_catalog_failure_key(target_storage_path);
+    FAILED_MUSIC_CATALOG_PUBLICATIONS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(key);
+}
+
+/// Clears the failed-publication mark of one target. A successful
+/// catalog write calls this, on every publication path.
+pub fn clear_target_music_catalog_failure(target_storage_path: &Path) {
+    let key = music_catalog_failure_key(target_storage_path);
+    FAILED_MUSIC_CATALOG_PUBLICATIONS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&key);
+}
+
+/// Whether the last ordinary publication of this target failed both
+/// the catalog write and the stale removal, so the file on disk
+/// must not be served.
+pub fn target_music_catalog_publication_failed(target_storage_path: &Path) -> bool {
+    let key = music_catalog_failure_key(target_storage_path);
+    FAILED_MUSIC_CATALOG_PUBLICATIONS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains(&key)
+}
+
 /// Stores the track ids sorted and deduplicated, owner-only, in one
 /// atomic write. An empty slice stores an empty set.
 pub async fn save_target_music_tracks(target_storage_path: &Path, track_ids: &[String]) -> Result<(), TuliproxError> {
@@ -164,6 +196,7 @@ async fn save_target_music_tracks_with_ops<O: utils::AtomicWriteOps>(
     utils::write_file_atomic_with_ops(&file_path, &json_bytes, ops).await.map_err(|e| {
         TuliproxError::RepositoryStorage(format!("Failed to write target music tracks atomically: {e}"))
     })?;
+    clear_target_music_catalog_failure(target_storage_path);
     Ok(())
 }
 
@@ -187,9 +220,22 @@ pub(crate) async fn publish_target_music_tracks_with_ops<O: utils::AtomicWriteOp
         Ok(()) => Ok(()),
         Err(err) => {
             let file_path = get_target_music_tracks_file_path(target_storage_path);
-            if let Err(remove_err) = tokio::fs::remove_file(&file_path).await {
-                if remove_err.kind() != io::ErrorKind::NotFound {
-                    log::warn!("Failed to remove stale music catalog {}: {remove_err}", file_path.display());
+            match tokio::fs::remove_file(&file_path).await {
+                Ok(()) => clear_target_music_catalog_failure(target_storage_path),
+                Err(remove_err) if remove_err.kind() == io::ErrorKind::NotFound => {
+                    clear_target_music_catalog_failure(target_storage_path);
+                }
+                Err(remove_err) => {
+                    // Both writes failed: the old catalog stays on
+                    // disk, so poison the target. The app reader
+                    // serves empty until a successful write clears
+                    // the mark, instead of the stale set.
+                    log::error!(
+                        "Music catalog publication for {} failed and the stale catalog could not be removed ({}): {remove_err}; serving an empty set until the next successful write",
+                        target_storage_path.display(),
+                        err
+                    );
+                    mark_music_catalog_publication_failed(target_storage_path);
                 }
             }
             Err(err)
@@ -201,6 +247,12 @@ pub(crate) async fn publish_target_music_tracks_with_ops<O: utils::AtomicWriteOp
 /// or carries an unsupported version is an error; callers that serve
 /// reads map it to an empty set.
 pub async fn load_target_music_tracks(target_storage_path: &Path) -> Result<Option<Vec<String>>, TuliproxError> {
+    // A poisoned target had a failed publication with the stale
+    // file left behind; it reads as missing until the next
+    // successful write.
+    if target_music_catalog_publication_failed(target_storage_path) {
+        return Ok(None);
+    }
     let file_path = get_target_music_tracks_file_path(target_storage_path);
     let content = match tokio::fs::read(&file_path).await {
         Ok(content) => content,

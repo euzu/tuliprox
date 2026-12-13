@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+- **Series scans reconcile each series in one step.** When the first episode of a series is deleted or moves
+  to the audio list, the series keeps its id with the remaining episodes and the moved file gets its own id,
+  instead of the two sharing one catalog entry. Episodes below a failed directory listing stay in the series
+  from every earlier row a merge brings together, and drop out once a successful listing shows them absent,
+  with the catalog counts following. A superseded series or per-file row is removed only after the merged
+  series is written, and a failed removal is retried on the next scan.
+
+- **Media roots, config saves and the music catalog stay consistent.** Stream, download and HEAD in the music
+  API and the shared local-file handler now use one root set of enabled scan directories only, so a disabled
+  nested directory no longer makes the raw stream fail while HEAD answers. The main config save and the sources
+  save resolve `${env:...}` placeholders in the saved counterpart file before checking directory names, and
+  reject the save when that file exists but cannot be read instead of trusting the running config. A music
+  catalog read that an invalidation overtakes retries once under the new generation and never serves the stale
+  ids. When a catalog write and the removal of the old catalog both fail, the target serves an empty music set
+  until the next successful write instead of the stale one. A series id now follows the input config: an input
+  with a directory selection always uses an id derived from the series and the input name, and an input without
+  a selection keeps the series id.
+
 - **Library symlinks, series rebuilds and config saves are hardened.** Music API stream and download serve a
   file linked into a `follow_symlinks: true` scan directory again (the authorized link path now goes to the
   shared local-file handler, which checks the link path against the roots and uses the resolved path only as

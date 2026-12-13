@@ -1632,6 +1632,91 @@ fn linked_state(temp_root: &std::path::Path, follow_symlinks: bool) -> (Arc<crat
     (state, id)
 }
 
+/// Track under an enabled follow root, through a disabled nested
+/// no-follow root. Both properties ride on the state config only;
+/// the index sees the outer root.
+#[cfg(unix)]
+fn nested_disabled_state(temp_root: &std::path::Path) -> (Arc<crate::api::model::AppState>, String) {
+    let lib = temp_root.join("lib");
+    let nested = lib.join("nested");
+    let storage = temp_root.join("storage");
+    let external = temp_root.join("external");
+    std::fs::create_dir_all(&nested).expect("lib dir");
+    std::fs::create_dir_all(&external).expect("external dir");
+    let real = external.join("song.mp3");
+    std::fs::write(&real, b"linked-bytes").expect("external song writes");
+    let link = nested.join("link.mp3");
+    std::os::unix::fs::symlink(&real, &link).expect("link writes");
+    let path_text = |path: &std::path::Path| path.to_string_lossy().into_owned();
+    let linked = fixture_track("", "Linked Song", "Artist", "Artist", "Album");
+    let entries = vec![fixture_entry(&path_text(&link), linked)];
+    let dirs = vec![MusicScanDir {
+        path: path_text(&lib),
+        name: String::new(),
+        content_type: shared::model::LibraryContentType::Music,
+    }];
+    let index = MusicIndex::build(&entries, &dirs, "The");
+    let fixture = Fixture { index: Arc::new(index.clone()), _storage_dir: None };
+    let id = fixture.track_id("Linked Song");
+
+    let state = test_state(true, false);
+    {
+        let mut config = (*state.app_config.config.load_full()).clone();
+        let scan_dir =
+            |enabled: bool, path: &std::path::Path, follow_symlinks: bool| crate::model::LibraryScanDirectory {
+                enabled,
+                path: path_text(path),
+                follow_symlinks,
+                content_type: shared::model::LibraryContentType::Music,
+                ..Default::default()
+            };
+        config.library = Some(crate::model::LibraryConfig {
+            enabled: true,
+            scan_directories: vec![scan_dir(true, &lib, true), scan_dir(false, &nested, false)],
+            supported_vod_extensions: Vec::new(),
+            supported_audio_extensions: Vec::new(),
+            metadata: crate::model::LibraryMetadataConfig {
+                read_existing: crate::model::LibraryMetadataReadConfig { kodi: false, jellyfin: false, plex: false },
+                fallback_to_filename: false,
+                formats: Vec::new(),
+            },
+            playlist: crate::model::LibraryPlaylistConfig {
+                movie_category: Arc::from(""),
+                series_category: Arc::from(""),
+                music_category: Arc::from(""),
+            },
+            thumbnails: crate::model::ThumbnailConfig { enabled: false, width: 320, height: 180 },
+        });
+        config.storage_dir = path_text(&storage);
+        state.app_config.config.store(Arc::new(config));
+    }
+    write_visible_tracks(&state, &index);
+    let generation = state.music_index.begin_rebuild();
+    assert!(state.music_index.publish(generation, index));
+    (state, id)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn stream_head_and_raw_agree_on_a_disabled_nested_root() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let (state, id) = nested_disabled_state(temp.path());
+    let auth = auth_query("alice", "musicpass");
+
+    let (status, headers, body) = call_parts(&state, Method::HEAD, &format!("/rest/stream?id={id}&{auth}"), &[]).await;
+    assert_eq!(status, StatusCode::OK, "HEAD accepts the track under the enabled follow root");
+    assert_eq!(header_text(&headers, "content-length").as_deref(), Some("12"));
+    assert!(body.is_empty(), "HEAD body must be empty");
+
+    let (status, _, body) = call_parts(&state, Method::GET, &format!("/rest/stream?id={id}&{auth}"), &[]).await;
+    assert_eq!(status, StatusCode::OK, "raw stream agrees with HEAD on the root set");
+    assert_eq!(body, b"linked-bytes");
+
+    let (status, _, body) = call_parts(&state, Method::GET, &format!("/rest/download?id={id}&{auth}"), &[]).await;
+    assert_eq!(status, StatusCode::OK, "download agrees with HEAD on the root set");
+    assert_eq!(body, b"linked-bytes");
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn stream_and_download_follow_a_link_under_a_follow_root() {
@@ -1654,6 +1739,11 @@ async fn stream_rejects_a_link_escaping_a_no_follow_root() {
     let temp = tempfile::tempdir().expect("tempdir");
     let (state, id) = linked_state(temp.path(), false);
     let auth = auth_query("alice", "musicpass");
+
+    let (status, body) = call(&state, Method::GET, &format!("/rest/getSong?f=json&id={id}&{auth}"), None).await;
+    assert_eq!(status, StatusCode::OK, "the linked track is visible before the stream rejection");
+    assert_eq!(status_field(&body), "ok");
+    assert_eq!(payload_of(&body)["song"]["id"], json!(id), "getSong returns the linked track id");
 
     let (status, _, body) = call_parts(&state, Method::GET, &format!("/rest/stream?id={id}&f=json&{auth}"), &[]).await;
     assert_eq!(status, StatusCode::OK);

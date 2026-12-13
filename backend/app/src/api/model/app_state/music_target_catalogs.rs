@@ -132,6 +132,20 @@ impl MusicTargetCatalogs {
         (generation, hit)
     }
 
+    /// Installs one loaded set under its captured generation.
+    /// Returns the set when the generation stood, `None` for a stale
+    /// load after an invalidation, so the caller can retry under the
+    /// current generation instead of serving the stale ids.
+    fn accept_load(
+        &self,
+        target_name: &str,
+        generation: u64,
+        key: Option<CatalogKey>,
+        set: Arc<TargetMusicSet>,
+    ) -> Option<Arc<TargetMusicSet>> {
+        self.store_if_current(target_name, generation, key, Arc::clone(&set)).then_some(set)
+    }
+
     /// Stores one loaded set while the captured generation still
     /// stands. Returns false for a stale load after an
     /// invalidation; the next read then loads the current file.
@@ -165,30 +179,50 @@ impl MusicTargetCatalogs {
     }
 
     /// The catalog of one target. A missing file, a corrupt file and
-    /// an unresolvable storage path all read as an empty set.
+    /// an unresolvable storage path all read as an empty set. A load
+    /// that an invalidation overtakes retries once under the current
+    /// generation; a second stale load serves empty. Ids from a
+    /// stale read never reach the current request.
     pub async fn get(&self, config: &Config, target_name: &str) -> Arc<TargetMusicSet> {
         let Some(target_path) = tuliprox_repository::get_target_storage_path(config, target_name) else {
             return Arc::clone(&self.empty);
         };
-        let file_path = tuliprox_repository::get_target_music_tracks_file_path(&target_path);
-        let key = catalog_key(&file_path);
-        let (generation, hit) = self.capture_generation(target_name, key.as_ref());
-        if let Some(set) = hit {
-            return set;
+        // A failed publication left the stale file in place; serve
+        // empty until the next successful catalog write clears it.
+        // Drop the cached entry too, so the first read after the
+        // clearing write reloads even when the rewritten file keeps
+        // the old size and modification time.
+        if tuliprox_repository::target_music_catalog_publication_failed(&target_path) {
+            self.remove(target_name);
+            return Arc::new(TargetMusicSet::empty_stamped(self.next_stamp()));
         }
-        let set = match tuliprox_repository::load_target_music_tracks(&target_path).await {
-            Ok(Some(track_ids)) => Arc::new(TargetMusicSet::new_stamped(track_ids, self.next_stamp())),
-            Ok(None) => Arc::new(TargetMusicSet::empty_stamped(self.next_stamp())),
-            Err(err) => {
-                // A failed read serves empty for this request only.
-                // Caching it under the file stamp would hide a later
-                // successful read of the same file version.
-                warn!("Music catalog for target '{target_name}' is unreadable, serving an empty set: {err}");
-                return Arc::new(TargetMusicSet::empty_stamped(self.next_stamp()));
+        let file_path = tuliprox_repository::get_target_music_tracks_file_path(&target_path);
+        for attempt in 0..2 {
+            let key = catalog_key(&file_path);
+            let (generation, hit) = self.capture_generation(target_name, key.as_ref());
+            if let Some(set) = hit {
+                return set;
             }
-        };
-        self.store_if_current(target_name, generation, key, Arc::clone(&set));
-        set
+            let set = match tuliprox_repository::load_target_music_tracks(&target_path).await {
+                Ok(Some(track_ids)) => Arc::new(TargetMusicSet::new_stamped(track_ids, self.next_stamp())),
+                Ok(None) => Arc::new(TargetMusicSet::empty_stamped(self.next_stamp())),
+                Err(err) => {
+                    // A failed read serves empty for this request only.
+                    // Caching it under the file stamp would hide a later
+                    // successful read of the same file version.
+                    warn!("Music catalog for target '{target_name}' is unreadable, serving an empty set: {err}");
+                    return Arc::new(TargetMusicSet::empty_stamped(self.next_stamp()));
+                }
+            };
+            match self.accept_load(target_name, generation, key, set) {
+                Some(set) => return set,
+                // Stale on the first attempt: loop retries once
+                // under the current generation.
+                None if attempt == 0 => {}
+                None => return Arc::new(TargetMusicSet::empty_stamped(self.next_stamp())),
+            }
+        }
+        Arc::new(TargetMusicSet::empty_stamped(self.next_stamp()))
     }
 }
 
@@ -470,5 +504,64 @@ mod tests {
         let second = catalogs.get(&config, "music-target").await;
         assert!(second.contains("tr-b"));
         assert!(second.stamp_ms() > first.stamp_ms(), "a reload stamps strictly later than the previous load");
+    }
+
+    #[tokio::test]
+    async fn a_stale_load_never_reaches_the_current_request() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let config = test_config(dir.path());
+        let catalogs = MusicTargetCatalogs::new();
+        save_ids(dir.path(), &["tr-old"]).await;
+        // A read in flight captured the generation, then a
+        // publication rewrote the file and invalidated the target
+        // before the read finished.
+        let (generation, _) = catalogs.capture_generation("music-target", tracks_key(dir.path()).as_ref());
+        save_ids(dir.path(), &["tr-new"]).await;
+        catalogs.invalidate(Some("music-target"));
+
+        let stale = Arc::new(TargetMusicSet::new(["tr-old".to_string()]));
+        let accepted = catalogs.accept_load("music-target", generation, tracks_key(dir.path()), stale);
+        assert!(accepted.is_none(), "the rejected read must not serve its ids to the current request");
+        assert_eq!(catalogs.cached_targets(), 0);
+
+        let set = catalogs.get(&config, "music-target").await;
+        assert_eq!(set.len(), 1);
+        assert!(set.contains("tr-new"));
+        assert!(!set.contains("tr-old"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_publication_serves_empty_until_the_next_successful_write() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let config = test_config(dir.path());
+        let catalogs = MusicTargetCatalogs::new();
+        save_ids(dir.path(), &["tr-old"]).await;
+        assert!(catalogs.get(&config, "music-target").await.contains("tr-old"));
+
+        let target_path = target_dir(dir.path());
+        std::fs::set_permissions(&target_path, std::fs::Permissions::from_mode(0o500)).expect("block writes");
+        if std::fs::write(target_path.join("probe"), b"x").is_ok() {
+            // Writes still succeed (for example as root): nothing to prove.
+            let _ = std::fs::remove_file(target_path.join("probe"));
+            std::fs::set_permissions(&target_path, std::fs::Permissions::from_mode(0o700)).expect("restore writes");
+            return;
+        }
+        let failed = tuliprox_repository::publish_target_music_tracks(&target_path, &["tr-new".to_string()]).await;
+        assert!(failed.is_err(), "both the catalog write and the stale removal fail in a read-only directory");
+
+        let set = catalogs.get(&config, "music-target").await;
+        assert_eq!(set.len(), 0, "a poisoned target serves empty, not the stale cached set");
+        assert!(!set.contains("tr-old"));
+
+        std::fs::set_permissions(&target_path, std::fs::Permissions::from_mode(0o700)).expect("restore writes");
+        tuliprox_repository::publish_target_music_tracks(&target_path, &["tr-new".to_string()])
+            .await
+            .expect("the next write succeeds");
+        let set = catalogs.get(&config, "music-target").await;
+        assert_eq!(set.len(), 1, "a successful write clears the failure marker");
+        assert!(set.contains("tr-new"));
+        assert!(!set.contains("tr-old"));
     }
 }

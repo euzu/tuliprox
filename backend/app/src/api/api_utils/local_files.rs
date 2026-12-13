@@ -517,19 +517,10 @@ async fn local_stream_response_inner(
             return StatusCode::FORBIDDEN.into_response();
         }
 
-        let Some(scan_directories) = app_state.app_config.config.load().library.as_ref().map(|lib| {
-            lib.scan_directories.iter().map(|dir| (dir.path.clone(), dir.follow_symlinks)).collect::<Vec<_>>()
-        }) else {
+        if app_state.app_config.config.load().library.is_none() {
             return StatusCode::NOT_FOUND.into_response();
-        };
-
-        let mut roots = Vec::with_capacity(scan_directories.len());
-        for (dir_path, follow_symlinks) in scan_directories {
-            // Only no-follow roots compare canonical paths; skip the syscall otherwise.
-            let canonical = if follow_symlinks { None } else { tokio::fs::canonicalize(&dir_path).await.ok() };
-            let Ok(lexical) = std::path::absolute(&dir_path) else { continue };
-            roots.push(AllowedLibraryRoot { lexical, canonical, follow_symlinks });
         }
+        let roots = allowed_library_roots(app_state).await;
 
         // Verify path is within allowed media directories
         let requested = std::path::absolute(&path).unwrap_or_else(|_| path.clone());
@@ -625,6 +616,33 @@ async fn local_stream_response_inner(
 
     mark_response_as_uncompressed(&mut response);
     response
+}
+
+/// The scan roots the local-file path check accepts. Only enabled
+/// directories count, so one policy decides for the guarded local
+/// stream, the Subsonic raw path and its HEAD answer alike. The
+/// check keeps the lexical requested path, so an enabled follow
+/// root still serves a link whose target lies outside it.
+pub(crate) async fn allowed_library_roots(app_state: &Arc<AppState>) -> Vec<AllowedLibraryRoot> {
+    let dirs: Vec<(String, bool)> = {
+        let config = app_state.app_config.config.load();
+        config.library.as_ref().map_or_else(Vec::new, |library| {
+            library
+                .scan_directories
+                .iter()
+                .filter(|dir| dir.enabled)
+                .map(|dir| (dir.path.clone(), dir.follow_symlinks))
+                .collect()
+        })
+    };
+    let mut roots = Vec::with_capacity(dirs.len());
+    for (path, follow_symlinks) in dirs {
+        // Only no-follow roots compare canonical paths; skip the syscall otherwise.
+        let canonical = if follow_symlinks { None } else { tokio::fs::canonicalize(&path).await.ok() };
+        let Ok(lexical) = std::path::absolute(&path) else { continue };
+        roots.push(AllowedLibraryRoot { lexical, canonical, follow_symlinks });
+    }
+    roots
 }
 
 /// A library scan directory as seen by the local stream path check.

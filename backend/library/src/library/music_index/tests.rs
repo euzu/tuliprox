@@ -309,6 +309,14 @@ fn restricted_album_search_sorts_by_view_album_name() {
     assert_eq!(restricted.albums.items, vec![beta, alpha], "restricted search sorts by the view album name");
     let global = index.search3(&query);
     assert_eq!(global.albums.items, vec![alpha, beta], "the global search keeps the global order");
+
+    let one_page = SearchQuery { album_offset: 0, album_count: 1, ..query };
+    let restricted_page = index.search3_filtered(&one_page, Some(&visible));
+    assert_eq!(restricted_page.albums.items, vec![beta], "the one-item restricted page returns Beta first");
+    assert_eq!(restricted_page.albums.total, 2);
+    let global_page = index.search3(&one_page);
+    assert_eq!(global_page.albums.items, vec![alpha], "the one-item global page returns Alpha first");
+    assert_eq!(global_page.albums.total, 2);
 }
 
 #[test]

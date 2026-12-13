@@ -1391,7 +1391,47 @@ async fn music_catalog_write_failure_fails_the_persist_and_serves_no_stale_set()
     .await
     .unwrap_err();
     assert!(errors.iter().any(|error| error.to_string().contains("music tracks")), "{errors:?}");
-    assert!(crate::load_target_music_tracks(&target_path).await.is_err(), "no stale readable catalog remains");
+    assert_eq!(
+        crate::load_target_music_tracks(&target_path).await.unwrap(),
+        None,
+        "no stale readable catalog remains after the failed publication"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn failed_music_publication_in_a_read_only_directory_serves_no_stale_set() {
+    use std::os::unix::fs::PermissionsExt;
+    let directory = tempdir().unwrap();
+    let target_path = directory.path().join("selected");
+    tokio::fs::create_dir_all(&target_path).await.unwrap();
+    crate::save_target_music_tracks(&target_path, &["old".to_string()]).await.unwrap();
+    assert_eq!(crate::load_target_music_tracks(&target_path).await.unwrap(), Some(vec!["old".to_string()]));
+
+    // Both the catalog write and the stale removal fail here, so the
+    // old file stays on disk unreadable as a write target but still
+    // readable. The reader must not serve it.
+    fs::set_permissions(&target_path, fs::Permissions::from_mode(0o500)).unwrap();
+    if fs::write(target_path.join("probe"), b"x").is_ok() {
+        let _ = fs::remove_file(target_path.join("probe"));
+        fs::set_permissions(&target_path, fs::Permissions::from_mode(0o700)).unwrap();
+        return;
+    }
+    let err = crate::publish_target_music_tracks(&target_path, &["new".to_string()]).await;
+    assert!(err.is_err(), "a read-only directory fails the publication");
+    assert_eq!(
+        crate::load_target_music_tracks(&target_path).await.unwrap(),
+        None,
+        "the stale set is not served after the failed publication"
+    );
+
+    fs::set_permissions(&target_path, fs::Permissions::from_mode(0o700)).unwrap();
+    crate::publish_target_music_tracks(&target_path, &["new".to_string()]).await.unwrap();
+    assert_eq!(
+        crate::load_target_music_tracks(&target_path).await.unwrap(),
+        Some(vec!["new".to_string()]),
+        "a successful write clears the failure marker"
+    );
 }
 
 /// Atomic write ops whose rename always fails, so the publish error

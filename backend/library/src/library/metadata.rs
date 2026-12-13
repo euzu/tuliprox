@@ -430,7 +430,7 @@ impl MetadataCacheEntry {
     }
 
     // Generates a simple UUID-like identifier
-    fn generate_uuid() -> String { Uuid::new_v4().to_string() }
+    pub(crate) fn generate_uuid() -> String { Uuid::new_v4().to_string() }
 
     // Checks if the file has been modified since this entry was created
     pub fn is_file_modified(&self, file: &ScannedMediaFile, season_num: u32, episode_num: u32) -> bool {

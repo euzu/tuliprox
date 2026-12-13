@@ -106,6 +106,8 @@ With `follow_symlinks: true` (default):
 With `follow_symlinks: false`, the scanner skips symlinks. Streaming serves only files whose resolved path lies inside
 the resolved scan directory. The scan directory itself may be a symlink in both modes.
 When scan directories are nested, the innermost directory that contains a file decides which rule applies.
+Only enabled scan directories take part in that choice and in serving: a file under a disabled directory is not
+served, and a disabled nested directory does not change the rule of the enabled directory around it.
 
 > **Security:** with `follow_symlinks: true`, anyone who can create files in a scan directory can make Tuliprox serve
 > any file it can read that has a supported extension. Keep scan directories writable only by trusted users, or set
@@ -225,11 +227,17 @@ entries whose files lie under one of the named directories. The names must exist
 a directory restores them on the next update. The `content_type` of a directory gates the input kind on top of
 the selection: a `music_library` input reads only `music` and `auto` directories, a `library` input never reads
 a `music`-only directory. A series can hold episodes from several directories: the input keeps the episodes
-under its directories and drops the series only when none remain. When the directory selection cuts episodes
-off a series, that input carries its own copy of the series with only its episodes, so two inputs on different
-directories of one series publish two series entries instead of overwriting each other. Renaming or removing
+under its directories and drops the series only when none remain. An input with a directory selection always
+carries its own copy of a series, with only its episodes, under an id derived from the series and the input name,
+so two inputs on different directories of one series publish two series entries instead of overwriting each other,
+and the id stays the same when an episode file joins or leaves a directory the input does not select. An input
+without a selection keeps the series id. Renaming or removing
 a named directory in the
 library config is rejected while an input still selects it, with an error naming the input and the directory.
+The main config save and the sources save read the saved counterpart file with `${env:...}` placeholders resolved,
+so an env-named directory matches a literal selection and the other way round. When the counterpart file exists
+but cannot be read or parsed, the save is rejected and nothing is written; only a missing counterpart file falls
+back to the running config.
 
 ```yaml
 # In source.yml: only the jazz collection as music, only the movies directory as video
@@ -253,9 +261,12 @@ a directory removed from `library.scan_directories` removes catalog entries like
 `library` or `music_library` input enabled there is no scan. In the music API, a music folder carries the name
 of its scan directory. When discovery of a directory or subdirectory fails (for example it is unreadable or
 missing), the scan logs the failed path once and keeps the catalog entries below it; only files a successful
-listing shows as absent are removed. A series rebuild triggered by a change elsewhere likewise keeps its
-episodes below a failed path. Moving an extension between the video and audio lists reclassifies
-unchanged files on the next scan.
+listing shows as absent are removed. A series keeps its episodes below a failed path through a rebuild,
+and from every earlier series row when a classification change merges rows; once a successful listing
+shows such an episode absent, the series drops it even when the remaining episodes are unchanged.
+Deleting the first episode of a series keeps the series with its remaining episodes under the same id.
+Moving an extension between the video and audio lists reclassifies unchanged files on the next scan; a
+file that leaves a series gets its own id and does not share the series id.
 
 ---
 
