@@ -933,8 +933,11 @@ async fn sniff_image_file(path: &Path) -> &'static str {
 }
 
 /// Answers HEAD for cover art from metadata alone: no render, no
-/// cache write, no full read. A scaled cache hit lends its headers;
-/// a miss answers with the source headers.
+/// cache write, no full read. A scaled cache hit lends its headers
+/// and answers the scaled `ETag` test. A sized miss cannot know
+/// the scaled headers, so it answers 200 with cache control only
+/// and never tests the source `ETag`. Without a size the source
+/// headers and the source `ETag` test apply.
 async fn head_cover_response(
     req: &SubsonicRequest,
     storage: &MetadataStorage,
@@ -955,12 +958,24 @@ async fn head_cover_response(
                 return cover_head_response(meta.len(), content_type, &etag);
             }
         }
+        return cover_head_unknown_response();
     }
     if etag_matches(&req.headers, source_etag) {
         return not_modified(source_etag);
     }
     let content_type = sniff_image_file(source_path).await;
     cover_head_response(source_len, content_type, source_etag)
+}
+
+fn cover_head_unknown_response() -> Response {
+    // A stream body has no known length, so no layer imbues a
+    // content length the handler cannot determine.
+    let body = Body::from_stream(futures::stream::empty::<Result<Bytes, std::io::Error>>());
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CACHE_CONTROL, COVER_CACHE_CONTROL)
+        .body(body)
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 fn cover_head_response(length: u64, content_type: &str, etag: &str) -> Response {
@@ -1694,7 +1709,6 @@ mod tests {
             headers: HeaderMap::new(),
             fingerprint,
             method: axum::http::Method::HEAD,
-            ignored_articles: String::new(),
         };
         let track = plan_track("mp3", Some(128));
         let missing = dir.path().join("gone.mp3");

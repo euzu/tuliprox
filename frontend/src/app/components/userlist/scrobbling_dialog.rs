@@ -21,6 +21,24 @@ fn next_request_token(current: &mut u64) -> u64 {
 
 fn is_latest_request(current: u64, token: u64) -> bool { current == token }
 
+/// Bumps the sequence so every in-flight request turns stale. The
+/// unmount cleanup uses it, so a late response cannot touch the dialog
+/// or navigate a popup after the dialog is gone.
+fn invalidate_pending_requests(current: &mut u64) -> u64 { next_request_token(current) }
+
+/// Takes and closes the popup that still waits for its hand-off to
+/// Last.fm. A popup already handed off is no longer pending, so the
+/// unmount cleanup leaves it open.
+fn close_pending_popup(pending: &mut Option<web_sys::Window>) -> bool {
+    match pending.take() {
+        Some(window) => {
+            let _ = window.close();
+            true
+        }
+        None => false,
+    }
+}
+
 fn show_load_retry(has_status: bool, loading: bool) -> bool { !has_status && !loading }
 
 /// The input clears after a successful save only when it still holds the
@@ -36,6 +54,7 @@ pub fn ScrobblingDialog(props: &ScrobblingDialogProps) -> Html {
     let token_input = use_state(String::new);
     let busy = use_state(|| false);
     let request_seq = use_mut_ref(|| 0u64);
+    let pending_popup = use_mut_ref(|| None::<web_sys::Window>);
 
     let load_status = {
         let services = services.clone();
@@ -72,9 +91,16 @@ pub fn ScrobblingDialog(props: &ScrobblingDialogProps) -> Html {
 
     {
         let load_status = load_status.clone();
+        let request_seq = request_seq.clone();
+        let pending_popup = pending_popup.clone();
         use_effect_with(props.username.clone(), move |_| {
             load_status.emit(());
-            || ()
+            let request_seq = request_seq.clone();
+            let pending_popup = pending_popup.clone();
+            move || {
+                invalidate_pending_requests(&mut request_seq.borrow_mut());
+                close_pending_popup(&mut pending_popup.borrow_mut());
+            }
         });
     }
 
@@ -181,6 +207,7 @@ pub fn ScrobblingDialog(props: &ScrobblingDialogProps) -> Html {
         let services = services.clone();
         let busy = busy.clone();
         let request_seq = request_seq.clone();
+        let pending_popup = pending_popup.clone();
         let translate = translate.clone();
         let username = props.username.clone();
         Callback::from(move |_: String| {
@@ -188,9 +215,11 @@ pub fn ScrobblingDialog(props: &ScrobblingDialogProps) -> Html {
             // block a popup that opens after an awaited request ends.
             let popup =
                 web_sys::window().and_then(|window| window.open_with_url_and_target("", "_blank").ok().flatten());
+            *pending_popup.borrow_mut() = popup.clone();
             let services = services.clone();
             let busy = busy.clone();
             let request_seq = request_seq.clone();
+            let pending_popup = pending_popup.clone();
             let translate = translate.clone();
             let username = username.clone();
             let request_token = next_request_token(&mut request_seq.borrow_mut());
@@ -198,17 +227,19 @@ pub fn ScrobblingDialog(props: &ScrobblingDialogProps) -> Html {
             spawn_local(async move {
                 let outcome = services.user.connect_lastfm(&username).await;
                 if !is_latest_request(*request_seq.borrow(), request_token) {
-                    if let Some(window) = &popup {
-                        let _ = window.close();
-                    }
+                    close_pending_popup(&mut pending_popup.borrow_mut());
                     return;
                 }
                 match outcome {
                     Ok(Some(value)) => match &popup {
                         Some(window) if !window.closed().unwrap_or(true) => {
+                            // Hand-off done: the unmount cleanup must
+                            // leave this popup open.
+                            *pending_popup.borrow_mut() = None;
                             let _ = window.location().set_href(&value.auth_url);
                         }
                         _ => {
+                            let _ = pending_popup.borrow_mut().take();
                             services.toastr.error(format!(
                                 "{}: {}",
                                 translate.t("MESSAGES.SCROBBLING_CONNECT_FAILED"),
@@ -217,14 +248,10 @@ pub fn ScrobblingDialog(props: &ScrobblingDialogProps) -> Html {
                         }
                     },
                     Ok(None) => {
-                        if let Some(window) = &popup {
-                            let _ = window.close();
-                        }
+                        close_pending_popup(&mut pending_popup.borrow_mut());
                     }
                     Err(err) => {
-                        if let Some(window) = &popup {
-                            let _ = window.close();
-                        }
+                        close_pending_popup(&mut pending_popup.borrow_mut());
                         error!("Starting the Last.fm connection failed: {err}");
                         services.toastr.error(translate.t("MESSAGES.SCROBBLING_CONNECT_FAILED"));
                     }
@@ -479,7 +506,10 @@ pub fn ScrobblingDialog(props: &ScrobblingDialogProps) -> Html {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_latest_request, next_request_token, should_clear_token_input, show_load_retry};
+    use super::{
+        close_pending_popup, invalidate_pending_requests, is_latest_request, next_request_token,
+        should_clear_token_input, show_load_retry,
+    };
 
     #[test]
     fn stale_refresh_response_is_not_latest_after_save() {
@@ -497,6 +527,23 @@ mod tests {
         assert!(should_clear_token_input("  token-a  ", "token-a"));
         assert!(!should_clear_token_input("token-b", "token-a"));
         assert!(!should_clear_token_input("", "token-a"));
+    }
+
+    #[test]
+    fn unmount_invalidation_makes_pending_request_stale() {
+        let mut current = 0u64;
+        let pending_token = next_request_token(&mut current);
+        assert!(is_latest_request(current, pending_token));
+        let after_unmount = invalidate_pending_requests(&mut current);
+        assert_eq!(after_unmount, 2);
+        assert!(!is_latest_request(current, pending_token));
+    }
+
+    #[test]
+    fn unmount_closes_no_popup_when_none_is_pending() {
+        let mut pending: Option<web_sys::Window> = None;
+        assert!(!close_pending_popup(&mut pending));
+        assert!(pending.is_none());
     }
 
     #[test]

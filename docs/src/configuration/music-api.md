@@ -31,6 +31,10 @@ Music files are recognized by the built-in audio extension list: `mp3`, `flac`, 
 other extensions to `supported_extensions` does not make them tracks: a music directory catalogs only the
 built-in audio extensions, and an `auto` directory classifies any other extension as video.
 
+A custom `supported_extensions` list must include the audio extensions your library uses. A file becomes a
+track only when its extension is in both the configured list and the built-in audio list, so removing an
+audio extension from `supported_extensions` removes those files from the catalog.
+
 Run a library scan after adding the directory (schedule, CLI `--scan-library`, or the library scan API). The music
 catalog is built from the scan result and is rebuilt after every scan.
 

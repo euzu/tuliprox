@@ -14,7 +14,7 @@ use shared::{model::LibraryContentType, utils::deunicode_string};
 use std::{
     collections::{HashMap, HashSet},
     sync::{
-        atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
+        atomic::{AtomicI64, AtomicU64, Ordering},
         Arc,
     },
 };
@@ -263,6 +263,7 @@ pub struct MusicIndex {
     album_search: Vec<Arc<str>>,
     artist_search: Vec<Arc<str>>,
     built_at_ms: i64,
+    ignored_articles: String,
 }
 
 impl MusicIndex {
@@ -286,6 +287,11 @@ impl MusicIndex {
     /// or 0 when no index was published yet.
     #[must_use]
     pub fn built_at_ms(&self) -> i64 { self.built_at_ms }
+
+    /// The ignored articles list this snapshot was built with, so
+    /// answers and letter grouping always read one snapshot.
+    #[must_use]
+    pub fn ignored_articles(&self) -> &str { &self.ignored_articles }
 
     #[must_use]
     pub fn tracks(&self) -> &[MusicTrack] { &self.tracks }
@@ -706,8 +712,7 @@ pub struct MusicIndexHolder {
     active_scans: AtomicU64,
     listener_active_scans: AtomicU64,
     listener_scan_keys: std::sync::Mutex<HashSet<String>>,
-    rebuild_in_flight: AtomicBool,
-    rebuild_dirty: AtomicBool,
+    rebuild_state: std::sync::Mutex<(bool, bool)>,
 }
 
 impl Default for MusicIndexHolder {
@@ -726,8 +731,7 @@ impl MusicIndexHolder {
             active_scans: AtomicU64::new(0),
             listener_active_scans: AtomicU64::new(0),
             listener_scan_keys: std::sync::Mutex::new(HashSet::new()),
-            rebuild_in_flight: AtomicBool::new(false),
-            rebuild_dirty: AtomicBool::new(false),
+            rebuild_state: std::sync::Mutex::new((false, false)),
         }
     }
 
@@ -741,30 +745,42 @@ impl MusicIndexHolder {
     /// Claims the single rebuild flight slot. A trigger while a
     /// rebuild runs marks the flight dirty instead of starting a
     /// second load; [`Self::finish_rebuild`] then hands out one more
-    /// generation for the follow-up run.
+    /// generation for the follow-up run. Claim and dirty marking
+    /// happen under one lock, so a trigger never leaves dirty work
+    /// without a worker.
     pub fn try_begin_rebuild(&self) -> Option<u64> {
-        if self.rebuild_in_flight.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
-            Some(self.begin_rebuild())
-        } else {
-            self.rebuild_dirty.store(true, Ordering::SeqCst);
-            None
+        {
+            let mut state = self.rebuild_state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.0 {
+                state.1 = true;
+                return None;
+            }
+            state.0 = true;
+            state.1 = false;
         }
+        Some(self.begin_rebuild())
     }
 
     /// Releases the flight slot after one rebuild run. Returns the
     /// generation of one follow-up run when a trigger arrived while
     /// the rebuild ran, and keeps the slot claimed for that run.
     pub fn finish_rebuild(&self) -> Option<u64> {
-        if self.rebuild_dirty.swap(false, Ordering::SeqCst) {
-            return Some(self.begin_rebuild());
+        let follow_up = {
+            let mut state = self.rebuild_state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.1 {
+                state.1 = false;
+                state.0 = true;
+                true
+            } else {
+                state.0 = false;
+                false
+            }
+        };
+        if follow_up {
+            Some(self.begin_rebuild())
+        } else {
+            None
         }
-        self.rebuild_in_flight.store(false, Ordering::SeqCst);
-        if self.rebuild_dirty.swap(false, Ordering::SeqCst)
-            && self.rebuild_in_flight.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_ok()
-        {
-            return Some(self.begin_rebuild());
-        }
-        None
     }
 
     /// Publishes a built index when its generation is newer than

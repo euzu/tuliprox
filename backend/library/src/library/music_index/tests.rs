@@ -968,6 +968,64 @@ fn rebuild_flight_coalesces_triggers_into_one_follow_up() {
 }
 
 #[test]
+fn rebuild_flight_trigger_after_finish_claims_the_slot() {
+    // Losing order: the worker finishes first, then the trigger
+    // arrives. The trigger must claim the free slot itself instead
+    // of stranding dirty work without a worker.
+    let holder = MusicIndexHolder::new();
+    let first = holder.try_begin_rebuild().expect("first flight claims the slot");
+    assert_eq!(holder.finish_rebuild(), None, "clean flight releases the slot");
+    let second = holder.try_begin_rebuild().expect("trigger after finish claims the slot");
+    assert!(second > first);
+    assert_eq!(holder.try_begin_rebuild(), None, "trigger during the run marks dirty only");
+    let follow_up = holder.finish_rebuild().expect("dirty flight hands out one follow-up");
+    assert!(follow_up > second);
+    assert_eq!(holder.finish_rebuild(), None, "clean flight releases the slot");
+}
+
+#[test]
+fn rebuild_flight_never_strands_dirty_without_a_worker() {
+    for _round in 0..3000 {
+        let holder = Arc::new(MusicIndexHolder::new());
+        let start = Arc::new(std::sync::Barrier::new(4));
+        let mut handles = Vec::new();
+        for _ in 0..3 {
+            let holder = Arc::clone(&holder);
+            let start = Arc::clone(&start);
+            handles.push(std::thread::spawn(move || {
+                start.wait();
+                let _ = holder.try_begin_rebuild();
+            }));
+        }
+        let worker_holder = Arc::clone(&holder);
+        let worker_start = Arc::clone(&start);
+        let worker = std::thread::spawn(move || {
+            worker_start.wait();
+            let generation = worker_holder.try_begin_rebuild();
+            let follow_up = worker_holder.finish_rebuild();
+            (generation, follow_up)
+        });
+        for handle in handles {
+            handle.join().expect("trigger thread");
+        }
+        let _ = worker.join().expect("worker thread");
+        // A handed-out follow-up must hold the slot: no second
+        // trigger may claim it while the follow-up generation is
+        // outstanding. Stranded dirty work breaks this check
+        // because finish hands out a generation without claiming.
+        // The probe trigger itself marks the flight dirty, so one
+        // more follow-up run drains it before the slot frees.
+        if holder.finish_rebuild().is_some() {
+            assert_eq!(holder.try_begin_rebuild(), None, "follow-up generation must keep the slot claimed");
+            assert!(holder.finish_rebuild().is_some(), "probe trigger hands out one more follow-up");
+            assert_eq!(holder.finish_rebuild(), None, "clean follow-up flight releases the slot");
+        }
+        assert!(holder.try_begin_rebuild().is_some(), "slot is free once every flight drains");
+        assert_eq!(holder.finish_rebuild(), None, "drained flight stays clean");
+    }
+}
+
+#[test]
 fn keyed_listener_scans_finish_exactly_once_per_run() {
     let holder = MusicIndexHolder::new();
     assert!(holder.listener_scan_started_key("run-a:1"));

@@ -86,17 +86,30 @@ impl AppConfig {
         Ok(())
     }
 
+    /// Check a candidate without publishing it or changing any runtime
+    /// state. Writers call this before they persist anything, so a
+    /// rejected candidate leaves files, the user DB and the live config
+    /// untouched. The checks are the duplicate music passwords (with
+    /// the repair rule below) and the target user references of the
+    /// `STRM` and `HDHomeRun` outputs.
+    pub fn validate_api_proxy_candidate(&self, candidate: &ApiProxyConfig) -> Result<(), TuliproxError> {
+        self.check_no_new_duplicate_subsonic_passwords(candidate)?;
+        self.check_target_user_references(candidate)
+    }
+
     pub fn set_api_proxy(&self, api_proxy: ApiProxyConfig) -> Result<(), TuliproxError> {
-        Self::check_unique_subsonic_passwords(&api_proxy)?;
+        self.validate_api_proxy_candidate(&api_proxy)?;
         self.api_proxy.store(Some(Arc::new(api_proxy)));
-        self.check_target_user()
+        self.apply_target_user_effects();
+        Ok(())
     }
 
     /// Startup publish only: an existing duplicate music password is
     /// logged and stored instead of failing the start. The apiKey lookup
     /// rejects a value that matches more than one user, so apiKey auth
     /// stays off for the duplicated value while token auth keeps working.
-    /// Saves use the strict `set_api_proxy` above.
+    /// Saves use the strict `set_api_proxy` above. Target user
+    /// references are still checked before anything goes live.
     pub fn set_api_proxy_at_startup(&self, api_proxy: ApiProxyConfig) -> Result<(), TuliproxError> {
         for username in Self::duplicate_subsonic_password_usernames(&api_proxy) {
             error!(
@@ -104,8 +117,10 @@ impl AppConfig {
                  apiKey auth is disabled for the duplicated value until it is fixed"
             );
         }
+        self.check_target_user_references(&api_proxy)?;
         self.api_proxy.store(Some(Arc::new(api_proxy)));
-        self.check_target_user()
+        self.apply_target_user_effects();
+        Ok(())
     }
 
     fn duplicate_subsonic_password_usernames(api_proxy: &ApiProxyConfig) -> Vec<String> {
@@ -125,10 +140,50 @@ impl AppConfig {
         duplicates
     }
 
-    fn check_unique_subsonic_passwords(api_proxy: &ApiProxyConfig) -> Result<(), TuliproxError> {
-        if let Some(username) = Self::duplicate_subsonic_password_usernames(api_proxy).into_iter().next() {
+    /// Password -> usernames for every duplicated music password.
+    fn duplicate_subsonic_password_groups(api_proxy: &ApiProxyConfig) -> HashMap<String, Vec<String>> {
+        let mut groups: HashMap<String, Vec<String>> = HashMap::new();
+        for target_user in &api_proxy.user {
+            for user in &target_user.credentials {
+                let Some(password) = user.subsonic_password.as_deref().map(str::trim).filter(|value| !value.is_empty())
+                else {
+                    continue;
+                };
+                groups.entry(password.to_string()).or_default().push(user.username.clone());
+            }
+        }
+        groups.retain(|_, usernames| usernames.len() > 1);
+        groups
+    }
+
+    /// A duplicate pair that the live config already carries stays
+    /// editable, so an admin can fix the accounts around it or remove
+    /// it. Only a collision the live config does not already have
+    /// fails. The apiKey lookup stays fail-closed for a value that
+    /// remains duplicated.
+    fn check_no_new_duplicate_subsonic_passwords(&self, candidate: &ApiProxyConfig) -> Result<(), TuliproxError> {
+        let candidate_groups = Self::duplicate_subsonic_password_groups(candidate);
+        if candidate_groups.is_empty() {
+            return Ok(());
+        }
+        let live_groups = self
+            .api_proxy
+            .load()
+            .as_ref()
+            .map_or_else(HashMap::new, |live| Self::duplicate_subsonic_password_groups(live));
+        for (password, usernames) in &candidate_groups {
+            if let Some(live_usernames) = live_groups.get(password) {
+                let mut candidate_sorted = usernames.clone();
+                candidate_sorted.sort();
+                let mut live_sorted = live_usernames.clone();
+                live_sorted.sort();
+                if candidate_sorted == live_sorted {
+                    continue;
+                }
+            }
             return Err(TuliproxError::Config(format!(
-                "subsonic_password values should be unique: duplicate value for user '{username}'"
+                "subsonic_password values should be unique: duplicate value for user '{}'",
+                usernames[1]
             )));
         }
         Ok(())
@@ -197,26 +252,27 @@ impl AppConfig {
         }
     }
 
-    fn check_username(&self, output_username: Option<&str>, target_name: &str) -> Result<(), TuliproxError> {
-        if let Some(username) = output_username {
-            if let Some((_, config_target)) = self.get_target_for_username(username) {
-                if config_target.name != target_name {
-                    return Err(TuliproxError::Config(format!(
-                        "User:{username} does not belong to target: {target_name}"
-                    )));
-                }
-            } else {
-                return Err(TuliproxError::Config(format!("User: {username} does not exist")));
-            }
-            Ok(())
-        } else {
-            Ok(())
+    fn check_candidate_username(
+        candidate: &ApiProxyConfig,
+        output_username: Option<&str>,
+        target_name: &str,
+    ) -> Result<(), TuliproxError> {
+        let Some(username) = output_username else { return Ok(()) };
+        let Some(credentials) = candidate.get_user_credentials(username) else {
+            return Err(TuliproxError::Config(format!("User: {username} does not exist")));
+        };
+        match candidate.get_target_name(&credentials.username, &credentials.password) {
+            Some((_, candidate_target)) if candidate_target == target_name => Ok(()),
+            Some(_) => Err(TuliproxError::Config(format!("User:{username} does not belong to target: {target_name}"))),
+            None => Err(TuliproxError::Config(format!("User: {username} does not exist"))),
         }
     }
-    fn check_target_user(&self) -> Result<(), TuliproxError> {
+
+    /// Pure reference check against the candidate. Nothing is stored,
+    /// so a failure leaves every runtime snapshot untouched.
+    fn check_target_user_references(&self, candidate: &ApiProxyConfig) -> Result<(), TuliproxError> {
         let check_homerun = {
             let config = self.config.load();
-            self.hdhomerun.store(config.hdhomerun.as_ref().map(|h| Arc::new(h.clone())));
             config.hdhomerun.as_ref().is_some_and(|h| h.flags.contains(HdHomeRunFlags::Enabled))
         };
         let sources = self.sources.load();
@@ -226,22 +282,49 @@ impl AppConfig {
                     match output {
                         TargetOutput::Xtream(_) | TargetOutput::M3u(_) | TargetOutput::Plugin(_) => {}
                         TargetOutput::Strm(strm_output) => {
-                            self.check_username(strm_output.username.as_deref(), &target.name)?;
+                            Self::check_candidate_username(candidate, strm_output.username.as_deref(), &target.name)?;
                         }
                         TargetOutput::HdHomeRun(hdhomerun_output) => {
                             if check_homerun {
-                                let hdhr_name = &hdhomerun_output.device;
-                                self.check_username(Some(&hdhomerun_output.username), &target.name)?;
-                                if let Some(old_hdhomerun) = self.hdhomerun.load().clone() {
-                                    let mut hdhomerun = (*old_hdhomerun).clone();
-                                    for device in &mut hdhomerun.devices {
-                                        if &device.name == hdhr_name {
-                                            device.t_username.clone_from(&hdhomerun_output.username);
-                                            device.t_enabled = true;
-                                        }
+                                Self::check_candidate_username(
+                                    candidate,
+                                    Some(&hdhomerun_output.username),
+                                    &target.name,
+                                )?;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Mirror the `HDHomeRun` devices after a publish. Runs only once
+    /// the candidate is live and cannot fail on the user references,
+    /// which the validation phase already checked.
+    fn apply_target_user_effects(&self) {
+        let check_homerun = {
+            let config = self.config.load();
+            self.hdhomerun.store(config.hdhomerun.as_ref().map(|h| Arc::new(h.clone())));
+            config.hdhomerun.as_ref().is_some_and(|h| h.flags.contains(HdHomeRunFlags::Enabled))
+        };
+        if check_homerun {
+            let sources = self.sources.load();
+            for source in &sources.sources {
+                for target in &source.targets {
+                    for output in &target.output {
+                        if let TargetOutput::HdHomeRun(hdhomerun_output) = output {
+                            let hdhr_name = &hdhomerun_output.device;
+                            if let Some(old_hdhomerun) = self.hdhomerun.load().clone() {
+                                let mut hdhomerun = (*old_hdhomerun).clone();
+                                for device in &mut hdhomerun.devices {
+                                    if &device.name == hdhr_name {
+                                        device.t_username.clone_from(&hdhomerun_output.username);
+                                        device.t_enabled = true;
                                     }
-                                    self.hdhomerun.store(Some(Arc::new(hdhomerun)));
                                 }
+                                self.hdhomerun.store(Some(Arc::new(hdhomerun)));
                             }
                         }
                     }
@@ -257,7 +340,6 @@ impl AppConfig {
                 }
             }
         }
-        Ok(())
     }
 
     pub fn is_reverse_proxy_resource_rewrite_enabled(&self) -> bool {
@@ -951,5 +1033,94 @@ mod tests {
             .expect("startup must tolerate an existing duplicate instead of exiting");
         let published = app_config.api_proxy.load_full().expect("startup publish stores the config");
         assert_eq!(published.user[0].credentials.len(), 2);
+    }
+
+    fn strm_target_for_alice() -> Arc<ConfigTarget> {
+        let mut target = (*target_with_mapping_id("map1")).clone();
+        target.output = vec![TargetOutput::Strm(crate::model::StrmTargetOutput {
+            directory: "out".to_string(),
+            username: Some("alice".to_string()),
+            style: shared::model::StrmExportStyle::default(),
+            flags: crate::model::StrmTargetFlagsSet::default(),
+            strm_props: None,
+            filter: None,
+            probe_probe_size_bytes: None,
+            probe_analyze_duration: None,
+        })];
+        Arc::new(target)
+    }
+
+    fn api_proxy_with_users(users: &[(&str, Option<&str>)]) -> ApiProxyConfig {
+        let dto = shared::model::ApiProxyConfigDto {
+            user: vec![shared::model::TargetUserDto {
+                target: "target".to_string(),
+                credentials: users
+                    .iter()
+                    .map(|(username, music_password)| shared::model::ProxyUserCredentialsDto {
+                        username: (*username).to_string(),
+                        password: format!("{username}-pass"),
+                        subsonic_password: music_password.map(ToString::to_string),
+                        ..Default::default()
+                    })
+                    .collect(),
+            }],
+            ..Default::default()
+        };
+        ApiProxyConfig::from(&dto)
+    }
+
+    fn live_usernames(app_config: &AppConfig) -> Vec<String> {
+        app_config
+            .api_proxy
+            .load()
+            .as_ref()
+            .map(|proxy| {
+                proxy
+                    .user
+                    .iter()
+                    .flat_map(|target| target.credentials.iter().map(|user| user.username.clone()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn rejected_candidate_publish_keeps_the_live_config_unchanged() {
+        let app_config = test_app_config_with_target(strm_target_for_alice());
+        app_config.set_api_proxy(api_proxy_with_users(&[("alice", None)])).expect("valid candidate publishes");
+
+        let without_alice = api_proxy_with_users(&[("bob", None)]);
+        let validation_err = app_config
+            .validate_api_proxy_candidate(&without_alice)
+            .expect_err("pure validation must reject the candidate without the STRM user");
+        assert!(validation_err.to_string().contains("alice"), "{validation_err}");
+        assert_eq!(live_usernames(&app_config), vec!["alice"], "pure validation must not publish");
+        let err = app_config.set_api_proxy(without_alice).expect_err("candidate without the STRM user must fail");
+        assert!(err.to_string().contains("alice"), "{err}");
+        assert_eq!(live_usernames(&app_config), vec!["alice"], "rejected candidate must not go live");
+    }
+
+    #[test]
+    fn save_publish_allows_a_preexisting_duplicate_but_rejects_a_new_collision() {
+        let app_config = test_app_config_with_target(target_with_mapping_id("map1"));
+        let duplicate = api_proxy_with_users(&[("alice", Some("musicpass")), ("mallory", Some("musicpass"))]);
+        app_config.set_api_proxy_at_startup(duplicate.clone()).expect("startup tolerates the duplicate");
+
+        app_config
+            .set_api_proxy(duplicate)
+            .expect("an edit that adds no new collision keeps the pre-existing duplicate editable");
+
+        let new_collision = api_proxy_with_users(&[
+            ("alice", Some("musicpass")),
+            ("mallory", Some("musicpass")),
+            ("bob", Some("musicpass")),
+        ]);
+        let err = app_config.set_api_proxy(new_collision).expect_err("a new collision must fail");
+        assert!(err.to_string().contains("subsonic_password"), "{err}");
+        assert_eq!(live_usernames(&app_config).len(), 2, "rejected candidate must not go live");
+
+        let repaired = api_proxy_with_users(&[("alice", Some("musicpass")), ("mallory", Some("otherpass"))]);
+        app_config.set_api_proxy(repaired).expect("removing the duplicate publishes");
+        assert_eq!(live_usernames(&app_config), vec!["alice", "mallory"]);
     }
 }

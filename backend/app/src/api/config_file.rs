@@ -20,7 +20,10 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
-use tuliprox_core::{model::FailoverOverrides, utils::FailoverSource};
+use tuliprox_core::{
+    model::{ApiProxyConfig, FailoverOverrides},
+    utils::FailoverSource,
+};
 use tuliprox_repository::{load_failover_snapshot, reload_failover_snapshot};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -79,6 +82,11 @@ impl PublishedFailover {
     }
 
     fn restore(&self, app_state: &Arc<AppState>) { app_state.app_config.failover.store(Arc::clone(&self.previous)); }
+}
+
+/// All usernames of one published api-proxy config, in config order.
+fn published_usernames(api_proxy: &ApiProxyConfig) -> Vec<String> {
+    api_proxy.user.iter().flat_map(|target| target.credentials.iter().map(|user| user.username.clone())).collect()
 }
 
 /// Targets whose failover section was added, removed or edited (different etag) between two snapshots, sorted.
@@ -317,24 +325,48 @@ impl ConfigFile {
     // -----------------------------------------------------------------
 
     async fn load_api_proxy(app_state: &Arc<AppState>) -> Result<(), TuliproxError> {
+        // The read, the publication and the tombstone reconciliation
+        // run under the same api-proxy mutation lock the user
+        // endpoints use, so a reload cannot interleave with a user
+        // save or delete between reading the file and publishing it.
+        let api_proxy_file_path = {
+            let paths = app_state.app_config.paths.load();
+            paths.api_proxy_file_path.clone()
+        };
+        let _lock = app_state.app_config.file_locks.write_lock(Path::new(&api_proxy_file_path)).await;
+        let previous_usernames: std::collections::HashSet<String> = app_state
+            .app_config
+            .api_proxy
+            .load()
+            .as_ref()
+            .map(|loaded| published_usernames(loaded))
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
         match crate::config_loader::read_api_proxy_config(&app_state.app_config, true).await {
             Ok(Some(api_proxy)) => {
+                let incoming_usernames: std::collections::HashSet<String> =
+                    published_usernames(&api_proxy).into_iter().collect();
                 app_state.app_config.set_api_proxy(api_proxy)?;
-                let published_usernames: Vec<String> = app_state
-                    .app_config
-                    .api_proxy
-                    .load()
-                    .as_ref()
-                    .map(|loaded| {
-                        loaded
-                            .user
-                            .iter()
-                            .flat_map(|target| target.credentials.iter().map(|user| user.username.clone()))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                for username in published_usernames {
-                    app_state.subsonic_users.clear_tombstone(&username);
+                // Removed users retire like an API delete. Users in
+                // both snapshots keep their state, also across a
+                // password change. Tombstones clear only for users
+                // the reload actually adds.
+                let mut removed: Vec<&String> = previous_usernames.difference(&incoming_usernames).collect();
+                removed.sort();
+                for username in removed {
+                    if let Err(err) = app_state.subsonic_users.retire_user(username).await {
+                        error!("Failed to retire removed user {username} after api-proxy reload: {err}");
+                        continue;
+                    }
+                    if let Err(err) = app_state.subsonic_users.permanent_delete_retired_user(username).await {
+                        error!("Failed to delete retired state of removed user {username}: {err}");
+                    }
+                }
+                let mut added: Vec<&String> = incoming_usernames.difference(&previous_usernames).collect();
+                added.sort();
+                for username in added {
+                    app_state.subsonic_users.clear_tombstone(username);
                 }
                 let paths = app_state.app_config.paths.load();
                 info!("Loaded Api Proxy File: {:?}", paths.api_proxy_file_path);
@@ -998,6 +1030,79 @@ mod tests {
         assert!(
             clients_for(&app_state.http_clients, &crate::model::ProxySelection::Named(Arc::from("proxy_old"))).is_ok()
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn api_proxy_reload_retires_removed_users_and_keeps_tombstones_for_present_users(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let storage = dir.path().join("storage");
+        std::fs::create_dir_all(&storage)?;
+        let api_proxy_yml = dir.path().join("api-proxy.yml");
+        let sources_yml = dir.path().join("source.yml");
+        std::fs::write(&sources_yml, "inputs: []\nsources: []\n")?;
+        let server_yaml =
+            "server:\n  - name: default\n    protocol: http\n    host: localhost\n    port: 8901\n    timezone: UTC\n    message: ''\n    path: /\n";
+        std::fs::write(
+            &api_proxy_yml,
+            format!(
+                "{server_yaml}user:\n  - target: Main\n    credentials:\n      - username: alice\n        password: p1\n      - username: bob\n        password: p2\n"
+            ),
+        )?;
+
+        let app_state = create_test_app_state(Config {
+            storage_dir: storage.to_string_lossy().into_owned(),
+            backup_dir: Some(dir.path().join("backup").to_string_lossy().into_owned()),
+            ..Default::default()
+        });
+        {
+            let mut paths = (*app_state.app_config.paths.load_full()).clone();
+            paths.config_path = dir.path().to_string_lossy().into_owned();
+            paths.config_file_path = dir.path().join("config.yml").to_string_lossy().into_owned();
+            paths.sources_file_path = sources_yml.to_string_lossy().into_owned();
+            paths.api_proxy_file_path = api_proxy_yml.to_string_lossy().into_owned();
+            app_state.app_config.paths.store(Arc::new(paths));
+        }
+        ConfigFile::ApiProxy.reload(&api_proxy_yml, &app_state).await?;
+
+        for username in ["alice", "bob"] {
+            app_state
+                .subsonic_users
+                .update(username, |data| {
+                    data.starred.insert("song-1".to_string(), 100);
+                    Ok(())
+                })
+                .await?;
+            app_state.subsonic_users.flush_user(username).await?;
+        }
+        // Bob was deleted through the API while the published config still lists him,
+        // and Carol is a tombstoned name that is not published yet.
+        app_state.subsonic_users.retire_user("bob").await?;
+        app_state.subsonic_users.retire_user("carol").await?;
+        let alice_file = storage
+            .join("subsonic")
+            .join("users")
+            .join(format!("{}.json", hex::encode(blake3::hash(b"alice").as_bytes())));
+        assert!(alice_file.exists(), "alice state file written");
+
+        // Alice leaves the file, Bob stays with a new password, Carol arrives.
+        std::fs::write(
+            &api_proxy_yml,
+            format!(
+                "{server_yaml}user:\n  - target: Main\n    credentials:\n      - username: bob\n        password: p2new\n      - username: carol\n        password: p3\n"
+            ),
+        )?;
+        ConfigFile::ApiProxy.reload(&api_proxy_yml, &app_state).await?;
+
+        assert!(app_state.subsonic_users.snapshot("alice").await.is_err(), "removed user is retired by the reload");
+        assert!(!alice_file.exists(), "removed user state file is gone");
+        assert!(
+            app_state.subsonic_users.snapshot("bob").await.is_err(),
+            "present user keeps the tombstone; a password change alone must not clear it"
+        );
+        let carol = app_state.subsonic_users.snapshot("carol").await?;
+        assert!(carol.starred.is_empty(), "added user starts with empty state");
         Ok(())
     }
 }

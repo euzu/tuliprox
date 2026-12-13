@@ -8,7 +8,7 @@ use crate::{
     auth::AuthBearer,
     config_loader::{
         persist_messaging_templates, plans_file_path, prepare_sources_batch, prepare_users,
-        read_api_proxy_file_with_templates, read_plans_file, save_plans,
+        read_api_proxy_file_with_templates_allowing_duplicate_subsonic_passwords, read_plans_file, save_plans,
     },
     iptv::xtream::{get_xtream_stream_url_base, xtream_login},
     model::{
@@ -271,6 +271,9 @@ fn sanitize_target_identity_only(target: &ConfigTargetDto) -> ConfigTargetDto {
 }
 
 fn filter_app_config_by_permissions(app_config: &mut shared::model::AppConfigDto, permissions: Option<PermissionSet>) {
+    // Capture the non-secret switch before masking so user managers
+    // without `ConfigRead` can still tell whether scrobbling applies.
+    app_config.subsonic_enabled = app_config.config.subsonic.as_ref().is_some_and(|subsonic| subsonic.enabled);
     // Unconditional: `config.yml` goes out in full to anyone with
     // `ConfigRead`, which included the Telegram bot token, the Pushover
     // credentials and any `Authorization` header on the REST channel.
@@ -801,7 +804,10 @@ async fn get_config_api_proxy_config_common(
             return internal_server_error!();
         }
     };
-    match read_api_proxy_file_with_templates(
+    // Duplicate-tolerant on purpose: the UI must load the users that
+    // carry a pre-existing duplicate so an admin can repair them.
+    // Saves stay strict through the candidate validation.
+    match read_api_proxy_file_with_templates_allowing_duplicate_subsonic_passwords(
         api_proxy_file_path.as_str(),
         true,
         app_state.app_config.api_proxy.load().as_ref().and_then(|config| config.templates.as_deref()),
@@ -874,10 +880,25 @@ async fn save_config_api_proxy_config(
     };
 
     // Full-config validation: catches duplicate server names, duplicate usernames/tokens
-    // and users referencing missing servers, which per-row validate() cannot see
+    // and users referencing missing servers, which per-row validate() cannot see.
+    // The DTO pass tolerates a duplicate the live config already carries;
+    // the candidate validation below decides with the repair rule.
     let stored_plans = updated_api_proxy.plans.clone();
     let mut updated_api_proxy_dto = ApiProxyConfigDto::from(&updated_api_proxy);
-    if let Err(err) = updated_api_proxy_dto.prepare_with_templates(updated_api_proxy.templates.as_deref()) {
+    if let Err(err) = updated_api_proxy_dto
+        .prepare_with_templates_allowing_duplicate_subsonic_passwords(updated_api_proxy.templates.as_deref())
+    {
+        return (axum::http::StatusCode::BAD_REQUEST, axum::Json(json!({"error": err.to_string()}))).into_response();
+    }
+
+    // Plans live in plans.yml, so re-inject them (the DTO round-trip drops them).
+    let mut stored_api_proxy =
+        ApiProxyConfig::from_dto_with_templates(&updated_api_proxy_dto, updated_api_proxy.templates.clone());
+    stored_api_proxy.set_plans(stored_plans);
+
+    // Validate before persistence: a rejected candidate leaves the
+    // file and the live config untouched.
+    if let Err(err) = app_state.app_config.validate_api_proxy_candidate(&stored_api_proxy) {
         return (axum::http::StatusCode::BAD_REQUEST, axum::Json(json!({"error": err.to_string()}))).into_response();
     }
 
@@ -886,10 +907,6 @@ async fn save_config_api_proxy_config(
             .into_response();
     }
     // Persist succeeded — now update in‑memory state with the prepared config.
-    // Plans live in plans.yml, so re-inject them (the DTO round-trip drops them).
-    let mut stored_api_proxy =
-        ApiProxyConfig::from_dto_with_templates(&updated_api_proxy_dto, updated_api_proxy.templates.clone());
-    stored_api_proxy.set_plans(stored_plans);
     if let Err(err) = app_state.app_config.set_api_proxy(stored_api_proxy) {
         return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, axum::Json(json!({"error": err.to_string()})))
             .into_response();
@@ -1276,17 +1293,27 @@ async fn save_config_plans(
         )
     };
     let _lock = app_state.app_config.file_locks.write_lock(Path::new(&plans_path_str)).await;
-    if let Err(err) = save_plans(&plans_path_str, &backup_dir, &req_plans).await {
-        return (StatusCode::INTERNAL_SERVER_ERROR, axum::Json(json!({"error": err.to_string()}))).into_response();
-    }
-    // Re-resolve users against the new plans without a restart.
-    if let Some(api_proxy) = app_state.app_config.api_proxy.load().as_deref() {
+    // Re-resolve users against the new plans without a restart. Build
+    // and validate the candidate before the plans file is written, so
+    // a rejection leaves persistence and the live config untouched.
+    // Plans do not touch music passwords, so a duplicate carried from
+    // startup passes the repair rule and cannot fail the save.
+    let updated = app_state.app_config.api_proxy.load().as_deref().map(|api_proxy| {
         let mut updated = api_proxy.clone();
         let plans = req_plans.plans.iter().map(|plan| Arc::new(UserPlan::from(plan))).collect();
         updated.set_plans(plans);
-        // Plans do not touch music passwords; keep the publish lenient so
-        // a duplicate carried from startup cannot fail a plans save.
-        if let Err(err) = app_state.app_config.set_api_proxy_at_startup(updated) {
+        updated
+    });
+    if let Some(updated) = &updated {
+        if let Err(err) = app_state.app_config.validate_api_proxy_candidate(updated) {
+            return (StatusCode::BAD_REQUEST, axum::Json(json!({"error": err.to_string()}))).into_response();
+        }
+    }
+    if let Err(err) = save_plans(&plans_path_str, &backup_dir, &req_plans).await {
+        return (StatusCode::INTERNAL_SERVER_ERROR, axum::Json(json!({"error": err.to_string()}))).into_response();
+    }
+    if let Some(updated) = updated {
+        if let Err(err) = app_state.app_config.set_api_proxy(updated) {
             return (StatusCode::INTERNAL_SERVER_ERROR, axum::Json(json!({"error": err.to_string()}))).into_response();
         }
     }
@@ -1828,6 +1855,7 @@ mod tests {
             mappings: None,
             templates: Some(TemplateDefinitionDto::default()),
             api_proxy: Some(make_test_api_proxy()),
+            subsonic_enabled: false,
         };
 
         filter_app_config_by_permissions(&mut app_config, Some(permissions));
@@ -1930,6 +1958,7 @@ mod tests {
             mappings: None,
             templates: Some(TemplateDefinitionDto::default()),
             api_proxy: Some(make_test_api_proxy()),
+            subsonic_enabled: false,
         };
 
         filter_app_config_by_permissions(&mut app_config, Some(permissions));
@@ -1963,6 +1992,29 @@ mod tests {
         assert_eq!(api_proxy.server[0].name, "main");
         assert_eq!(api_proxy.server[0].host.len(), 0);
         assert_eq!(api_proxy.user.len(), 1);
+    }
+
+    #[test]
+    fn filter_app_config_exposes_subsonic_enabled_without_config_read() {
+        let permissions: PermissionSet = Permission::UserRead.into();
+        let mut app_config = AppConfigDto {
+            config: ConfigDto {
+                storage_dir: Some(String::from("storage")),
+                subsonic: Some(shared::model::SubsonicConfigDto {
+                    enabled: true,
+                    ..shared::model::SubsonicConfigDto::default()
+                }),
+                ..ConfigDto::default()
+            },
+            ..AppConfigDto::default()
+        };
+
+        filter_app_config_by_permissions(&mut app_config, Some(permissions));
+
+        assert_eq!(app_config.config.storage_dir, None, "config stays masked without ConfigRead");
+        assert!(app_config.config.subsonic.is_none(), "the subsonic block stays masked without ConfigRead");
+        let body = serde_json::to_value(&app_config).expect("app config should serialize");
+        assert_eq!(body["subsonic_enabled"], serde_json::json!(true));
     }
 
     #[test]

@@ -69,8 +69,6 @@ pub(super) fn folder_filter(req: &SubsonicRequest) -> SubsonicResult<Option<u32>
     }
 }
 
-fn ignored_articles(req: &SubsonicRequest) -> String { req.ignored_articles.clone() }
-
 fn seed() -> u64 { fastrand::u64(..) }
 
 /// The requesting user state, empty for a request without a user.
@@ -153,7 +151,12 @@ pub async fn get_indexes(req: SubsonicRequest) -> SubsonicResult<Value> {
         (Vec::new(), Vec::new())
     };
     payload(IndexesPayload {
-        indexes: Indexes { last_modified: modified, ignored_articles: ignored_articles(&req), index, child },
+        indexes: Indexes {
+            last_modified: modified,
+            ignored_articles: req.index.ignored_articles().to_string(),
+            index,
+            child,
+        },
     })
 }
 
@@ -180,7 +183,11 @@ pub async fn get_artists(req: SubsonicRequest) -> SubsonicResult<Value> {
         })
         .collect();
     payload(ArtistsPayload {
-        artists: ArtistsId3 { last_modified: req.index.built_at_ms(), ignored_articles: ignored_articles(&req), index },
+        artists: ArtistsId3 {
+            last_modified: req.index.built_at_ms(),
+            ignored_articles: req.index.ignored_articles().to_string(),
+            index,
+        },
     })
 }
 

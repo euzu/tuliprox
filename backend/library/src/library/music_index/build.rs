@@ -289,6 +289,7 @@ pub(super) fn build_index(
         album_search: search_strings.albums,
         artist_search: search_strings.artists,
         built_at_ms: 0,
+        ignored_articles: ignored_articles.to_string(),
     }
 }
 

@@ -119,11 +119,7 @@ pub fn UserTable(props: &UserTableProps) -> Html {
     let userlist_context = use_context::<UserlistContext>().expect("Userlist context not found");
     let can_read_users = service_ctx.auth.has_permission(Permission::UserRead);
     let can_write_users = service_ctx.auth.has_permission(Permission::UserWrite);
-    let subsonic_enabled = config_ctx
-        .config
-        .as_ref()
-        .and_then(|config| config.config.subsonic.as_ref())
-        .is_some_and(|subsonic| subsonic.enabled);
+    let subsonic_enabled = config_ctx.config.as_ref().is_some_and(|config| config.is_subsonic_enabled());
     let show_scrobbling =
         scrobbling_action_visible(subsonic_enabled, can_read_users, can_write_users, userlist_context.local_mode);
     let popup_anchor_ref = use_state(|| None::<web_sys::Element>);

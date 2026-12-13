@@ -61,6 +61,19 @@ async fn save_config_api_proxy_user(
 
     let is_update = method == axum::http::Method::PUT;
 
+    // "." and ".." collapse in URL paths, so the scrobbling routes could
+    // never address a new user with one of those names. Existing
+    // accounts from a config file stay editable through PUT.
+    if !is_update && matches!(credential.username.as_str(), "." | "..") {
+        return (
+            axum::http::StatusCode::BAD_REQUEST,
+            axum::Json(json!({
+                "error": format!("Username '{}' is not allowed", credential.username)
+            })),
+        )
+            .into_response();
+    }
+
     let mut api_proxy = if let Some(old) = app_state.app_config.api_proxy.load().clone() {
         (*old).clone()
     } else {
@@ -112,23 +125,6 @@ async fn save_config_api_proxy_user(
                     return (
                         axum::http::StatusCode::BAD_REQUEST,
                         axum::Json(json!({"error": format!("Duplicate token {}", mask_credentials(c))})),
-                    )
-                        .into_response();
-                }
-            }
-            if user.username != credential.username {
-                let submitted =
-                    credential.subsonic_password.as_deref().map(str::trim).filter(|value| !value.is_empty());
-                let existing = user.subsonic_password.as_deref().map(str::trim).filter(|value| !value.is_empty());
-                if submitted.is_some() && submitted == existing {
-                    return (
-                        axum::http::StatusCode::BAD_REQUEST,
-                        axum::Json(json!({
-                            "error": format!(
-                                "Duplicate subsonic_password: already used by user '{}'",
-                                user.username
-                            )
-                        })),
                     )
                         .into_response();
                 }
@@ -193,6 +189,12 @@ async fn save_config_api_proxy_user(
     }
 
     let new_api_proxy = Arc::new(api_proxy);
+
+    // Validate before anything is persisted: a rejected candidate
+    // leaves the file, the user DB and the live config untouched.
+    if let Err(err) = app_state.app_config.validate_api_proxy_candidate(&new_api_proxy) {
+        return (axum::http::StatusCode::BAD_REQUEST, axum::Json(json!({"error": err.to_string()}))).into_response();
+    }
 
     if new_api_proxy.use_user_db {
         if let Err(err) = store_api_user(&app_state.app_config, &new_api_proxy.user).await {
@@ -294,48 +296,66 @@ async fn delete_config_api_proxy_user(
             }
         }
         if modified {
+            let new_api_proxy = Arc::new(api_proxy);
+            // Validate before the retirement and before persistence:
+            // a delete that breaks a target reference answers 400 and
+            // leaves the account and its music state untouched.
+            if let Err(err) = app_state.app_config.validate_api_proxy_candidate(&new_api_proxy) {
+                return (axum::http::StatusCode::BAD_REQUEST, axum::Json(json!({"error": err.to_string()})))
+                    .into_response();
+            }
             // Per-user Subsonic state (stars, playlists, scrobbling
             // credentials) is retired before the account leaves the
-            // live config. A failure here leaves the account intact,
-            // so the delete stays retryable. A password change does
-            // not reach this path and keeps the state.
+            // live config. Retirement only renames the state aside;
+            // a later failure rolls it back, so the delete stays
+            // retryable with the music state intact. A password
+            // change does not reach this path and keeps the state.
             if let Err(err) = app_state.subsonic_users.retire_user(&username).await {
                 return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, axum::Json(json!({"error": err.to_string()})))
                     .into_response();
             }
-            let new_api_proxy = Arc::new(api_proxy);
-            if new_api_proxy.use_user_db {
-                if let Err(err) = store_api_user(&app_state.app_config, &new_api_proxy.user).await {
-                    return (
-                        axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                        axum::Json(json!({"error": err.to_string()})),
-                    )
-                        .into_response();
-                }
+            let persist_result = if new_api_proxy.use_user_db {
+                store_api_user(&app_state.app_config, &new_api_proxy.user)
+                    .await
+                    .map(|_| ())
+                    .map_err(|err| err.to_string())
             } else {
                 let config = app_state.app_config.config.load();
                 let backup_dir = config.get_backup_dir();
                 let paths = app_state.app_config.paths.load();
-                if let Some(err) = crate::api::endpoints::v1_api_config::intern_save_config_api_proxy(
+                match crate::api::endpoints::v1_api_config::intern_save_config_api_proxy(
                     backup_dir.as_ref(),
                     &ApiProxyConfigDto::from(&*new_api_proxy),
                     paths.api_proxy_file_path.as_str(),
                 )
                 .await
                 {
-                    return (
-                        axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                        axum::Json(json!({"error": err.to_string()})),
-                    )
-                        .into_response();
+                    Some(err) => Err(err.to_string()),
+                    None => Ok(()),
                 }
+            };
+            if let Err(err) = persist_result {
+                if let Err(rollback_err) = app_state.subsonic_users.rollback_retire_user(&username).await {
+                    log::error!("rollback of retired user {username} failed: {rollback_err}");
+                }
+                return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, axum::Json(json!({"error": err})))
+                    .into_response();
             }
-            // A delete only removes users, so it must stay possible while
-            // a duplicate pair exists elsewhere; the lenient publish
-            // keeps apiKey auth off for the duplicated value.
-            if let Err(err) = app_state.app_config.set_api_proxy_at_startup((*new_api_proxy).clone()) {
+            // The candidate passed validation above, so the publish
+            // cannot fail on the same checks. A delete only removes
+            // users and cannot add a collision.
+            if let Err(err) = app_state.app_config.set_api_proxy((*new_api_proxy).clone()) {
+                if let Err(rollback_err) = app_state.subsonic_users.rollback_retire_user(&username).await {
+                    log::error!("rollback of retired user {username} failed: {rollback_err}");
+                }
                 return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, axum::Json(json!({"error": err.to_string()})))
                     .into_response();
+            }
+            // Published: the renamed-aside state goes away for good.
+            // A failure here keeps the tombstone and stays retryable
+            // through the stale-file scan, like the cleanups below.
+            if let Err(err) = app_state.subsonic_users.permanent_delete_retired_user(&username).await {
+                log::warn!("Retired music state of user {username} not removed yet: {err}");
             }
             if let Err(err) =
                 tuliprox_repository::user_settings_repository::remove_settings_unlocked(&settings_path, &settings_owner)
@@ -900,6 +920,66 @@ mod tests {
         let usernames: Vec<&str> =
             live.user.iter().flat_map(|target| target.credentials.iter().map(|user| user.username.as_str())).collect();
         assert_eq!(usernames, vec!["alice"], "the rejected user must not go live");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn new_user_with_dot_username_is_rejected() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let backup_dir = dir.path().join("backup");
+        std::fs::create_dir_all(&backup_dir)?;
+        let web_ui = WebUiConfigDto {
+            auth: Some(WebAuthConfigDto {
+                enabled: true,
+                issuer: "dot-test".to_owned(),
+                secret: "dot-test-secret".to_owned(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let config = Config {
+            web_ui: Some((&web_ui).into()),
+            backup_dir: Some(backup_dir.to_string_lossy().into_owned()),
+            storage_dir: dir.path().to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let web_auth = config.web_ui.as_ref().unwrap().auth.as_ref().unwrap();
+        let writer =
+            create_jwt_web_user(web_auth, "admin", Permission::UserWrite.into(), 0, UserId::from("web:admin"))?;
+        let app_state = create_test_app_state(config);
+        let api_proxy_file = dir.path().join("api-proxy.yml");
+        std::fs::write(&api_proxy_file, b"")?;
+        {
+            let mut paths = (**app_state.app_config.paths.load()).clone();
+            paths.config_path = dir.path().to_string_lossy().into_owned();
+            paths.api_proxy_file_path = api_proxy_file.to_string_lossy().into_owned();
+            app_state.app_config.paths.store(Arc::new(paths));
+        }
+        let router = v1_api_user_register_with_permissions(Router::new(), &app_state).with_state(app_state.clone());
+        for username in [".", ".."] {
+            let credential = shared::model::ProxyUserCredentialsDto {
+                username: username.to_string(),
+                password: "somepass".to_string(),
+                ui_enabled: true,
+                ..Default::default()
+            };
+            let response = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/user/main")
+                        .header("Authorization", format!("Bearer {writer}"))
+                        .header("Content-Type", "application/json")
+                        .body(Body::from(serde_json::to_string(&credential)?))?,
+                )
+                .await?;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "username {username} must answer 400");
+            let body = to_bytes(response.into_body(), 4096).await?;
+            let text = String::from_utf8_lossy(&body);
+            assert!(text.contains("not allowed"), "clear message expected: {text}");
+        }
+        assert!(app_state.app_config.api_proxy.load_full().is_none(), "dot users must not go live");
         Ok(())
     }
 }

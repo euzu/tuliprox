@@ -1396,13 +1396,9 @@ async fn cover_art_head_answers_from_metadata_without_rendering() {
         call_parts(&state, Method::HEAD, &format!("/rest/getCoverArt?id={album}&size=32&{auth}"), &[]).await;
     assert_eq!(status, StatusCode::OK);
     assert!(body.is_empty(), "HEAD body must be empty");
-    assert_eq!(header_text(&headers, "content-type").as_deref(), Some("image/png"), "HEAD sniffed type");
-    assert_eq!(
-        header_text(&headers, "content-length").as_deref(),
-        Some(media.cover_bytes.len().to_string().as_str()),
-        "HEAD length from metadata"
-    );
-    assert!(header_text(&headers, "etag").is_some(), "HEAD carries an etag");
+    assert_eq!(header_text(&headers, "content-type"), None, "sized HEAD miss omits the content type");
+    assert_eq!(header_text(&headers, "content-length"), None, "sized HEAD miss omits the content length");
+    assert_eq!(header_text(&headers, "etag"), None, "sized HEAD miss omits the etag");
     assert_eq!(header_text(&headers, "cache-control").as_deref(), Some("private, no-cache"));
     assert_eq!(cover_cache_names(&media.storage).len(), 0, "HEAD must not render or write the cache");
 }
@@ -1800,6 +1796,19 @@ async fn lyrics_plain_and_structured_are_exact() {
     assert_eq!(error_code(&body), 70);
     let (_, body) = call(&state, Method::GET, &format!("/rest/getLyricsBySongId?f=json&{auth}"), None).await;
     assert_eq!(error_code(&body), 10);
+}
+
+#[tokio::test]
+async fn indexes_and_artists_report_the_index_snapshot_articles() {
+    let entries =
+        vec![fixture_entry("/lib/El Echo/Alba/01 - Uno.mp3", fixture_track("", "Uno", "El Echo", "El Echo", "Alba"))];
+    let dirs = vec![MusicScanDir { path: "/lib".to_string(), content_type: shared::model::LibraryContentType::Music }];
+    let (state, _fixture) = state_with_index(MusicIndex::build(&entries, &dirs, "El"));
+    let auth = auth_query("alice", "musicpass");
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getIndexes?f=json&{auth}"), None).await;
+    assert_eq!(payload_of(&body)["indexes"]["ignoredArticles"], "El", "{body}");
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getArtists?f=json&{auth}"), None).await;
+    assert_eq!(payload_of(&body)["artists"]["ignoredArticles"], "El", "{body}");
 }
 
 fn state_with_index(index: MusicIndex) -> (Arc<crate::api::model::AppState>, Fixture) {
@@ -2233,6 +2242,7 @@ fn now_playing_expiry_boundaries() {
         player_id: 0,
         started_ms: 1_000_000,
         expires_at_ms: 1_240_000,
+        epoch: 0,
     };
     // 180 seconds of track plus 60 seconds grace.
     assert!(super::user::now_playing_live(&entry, Some(180), 1_000_000 + 239_999));
@@ -2417,9 +2427,48 @@ async fn jsonp_without_callback_on_scrobble_counts_no_play() {
     let (_, body) = call(&state, Method::GET, &format!("/rest/scrobble?f=jsonp&id={alpha}&{auth}"), None).await;
     assert_eq!(error_code(&body), 10);
 
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getSong?f=json&id={alpha}&{auth}"), None).await;
+    assert_eq!(payload_of(&body)["status"], "ok");
+    assert!(payload_of(&body)["song"].get("playCount").is_none(), "rejected scrobble must not count: {body}");
+
     let (_, body) = call(&state, Method::GET, &format!("/rest/getNowPlaying?f=json&{auth}"), None).await;
     assert_eq!(payload_of(&body)["status"], "ok");
     assert!(payload_of(&body)["nowPlaying"].get("entry").is_none());
+}
+
+#[tokio::test]
+async fn loaded_owner_state_beats_the_stale_disk_cache_for_playlists() {
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    let (state, fixture) = state_with_fixture_in(Some(dir.path()));
+    let auth = auth_query("alice", "musicpass");
+    let bob = auth_query("bob", "bobpass");
+    let alpha = fixture.track_id("Alpha Song");
+
+    let (_, body) =
+        call(&state, Method::GET, &format!("/rest/createPlaylist?f=json&name=Mix&songId={alpha}&{auth}"), None).await;
+    let playlist_id = payload_of(&body)["playlist"]["id"].as_str().expect("playlist id").to_string();
+    let (_, body) = call(
+        &state,
+        Method::GET,
+        &format!("/rest/updatePlaylist?f=json&playlistId={playlist_id}&public=true&{auth}"),
+        None,
+    )
+    .await;
+    assert_eq!(status_field(&body), "ok");
+    state.subsonic_users.flush_user("alice").await.expect("flush alice state");
+
+    // A fresh store over the same directory: alice is not loaded yet.
+    let (state, _fixture) = state_with_fixture_in(Some(dir.path()));
+    // Prime the disk listing cache with a lookup that misses.
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getPlaylist?f=json&id=pl-nope&{bob}"), None).await;
+    assert_eq!(error_code(&body), 70, "{body}");
+    // Alice deletes the playlist. Her loaded state now has no such
+    // playlist, while the disk file and the cache still hold it.
+    let (_, body) =
+        call(&state, Method::GET, &format!("/rest/deletePlaylist?f=json&id={playlist_id}&{auth}"), None).await;
+    assert_eq!(status_field(&body), "ok", "{body}");
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getPlaylist?f=json&id={playlist_id}&{bob}"), None).await;
+    assert_eq!(error_code(&body), 70, "deleted playlist must not come back from the stale disk cache: {body}");
 }
 
 #[tokio::test]

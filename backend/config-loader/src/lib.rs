@@ -88,6 +88,43 @@ pub async fn read_api_proxy_config(
     read_api_proxy_config_inner(config, resolve_env, false).await
 }
 
+/// First username of a duplicated music password in the merged
+/// YAML + user DB user set, in encounter order (YAML first). The
+/// merge mirrors `migrate_api_user`: the union of both stores, with
+/// the YAML entry winning per username.
+async fn merged_duplicate_music_password_username(api_proxy: &ApiProxyConfig, cfg: &AppConfig) -> Option<String> {
+    let mut merged: Vec<(String, String)> = Vec::new();
+    let mut usernames: HashSet<String> = HashSet::new();
+    let mut collect = |credentials: &[std::sync::Arc<tuliprox_core::model::ProxyUserCredentials>]| {
+        for user in credentials {
+            if !usernames.insert(user.username.clone()) {
+                continue;
+            }
+            if let Some(password) = user.subsonic_password.as_deref().map(str::trim).filter(|value| !value.is_empty()) {
+                merged.push((user.username.clone(), password.to_string()));
+            }
+        }
+    };
+    for target_user in &api_proxy.user {
+        collect(&target_user.credentials);
+    }
+    let db_path = get_api_user_db_path(cfg);
+    if file_exists_async(&db_path).await {
+        if let Ok(stored_users) = load_api_user(cfg).await {
+            for target_user in &stored_users {
+                collect(&target_user.credentials);
+            }
+        }
+    }
+    let mut passwords: HashSet<&str> = HashSet::new();
+    for (username, password) in &merged {
+        if !passwords.insert(password.as_str()) {
+            return Some(username.clone());
+        }
+    }
+    None
+}
+
 /// Startup load: an existing duplicate music password is kept (and logged
 /// by the publish step) instead of failing the start. Reloads and saves
 /// stay strict through `read_api_proxy_config`.
@@ -115,6 +152,17 @@ async fn read_api_proxy_config_inner(
         let mut errors = vec![];
         let mut api_proxy = ApiProxyConfig::from_dto_with_templates(&api_proxy_dto, templates.map(Arc::from));
         apply_authoritative_plans(config, &mut api_proxy, resolve_env).await;
+        // Strict reads validate the merged YAML + user DB candidate
+        // before the migration moves credentials between the stores.
+        // A duplicate that only appears after the merge must not
+        // rewrite either store on its way in.
+        if !allow_duplicate_subsonic_passwords {
+            if let Some(username) = merged_duplicate_music_password_username(&api_proxy, config).await {
+                return Err(TuliproxError::ConfigApiProxy(format!(
+                    "Non unique subsonic_password found for user {username}"
+                )));
+            }
+        }
         migrate_api_user(&mut api_proxy, config, &mut errors).await;
         if !errors.is_empty() {
             for error in errors {
@@ -444,8 +492,13 @@ pub async fn read_app_config_dto(
         mapping.mappings.templates = None;
     }
 
-    let api_proxy = match read_api_proxy_file_with_templates(api_proxy_file, resolve_env, prepared_templates.as_deref())
-    {
+    // Administrative read of the whole config: keep a pre-existing
+    // duplicate music password loadable so it can be repaired.
+    let api_proxy = match read_api_proxy_file_with_templates_allowing_duplicate_subsonic_passwords(
+        api_proxy_file,
+        resolve_env,
+        prepared_templates.as_deref(),
+    ) {
         Ok(api_proxy) => api_proxy,
         Err(err) => {
             // Surface the fault instead of silently returning a config without api_proxy
@@ -454,7 +507,8 @@ pub async fn read_app_config_dto(
         }
     };
 
-    Ok(AppConfigDto { config, sources, mappings, templates, api_proxy })
+    let subsonic_enabled = config.subsonic.as_ref().is_some_and(|subsonic| subsonic.enabled);
+    Ok(AppConfigDto { config, sources, mappings, templates, api_proxy, subsonic_enabled })
 }
 
 fn apply_prepared_mappings(
@@ -778,6 +832,17 @@ pub fn read_api_proxy_file_with_templates(
     templates: Option<&[PatternTemplate]>,
 ) -> Result<Option<ApiProxyConfigDto>, TuliproxError> {
     read_api_proxy_file_inner(api_proxy_file, resolve_env, templates, false)
+}
+
+/// Administrative read: a pre-existing duplicate music password must
+/// not keep the users from loading, so an admin can repair it in the
+/// UI. Saves stay strict.
+pub fn read_api_proxy_file_with_templates_allowing_duplicate_subsonic_passwords(
+    api_proxy_file: &str,
+    resolve_env: bool,
+    templates: Option<&[PatternTemplate]>,
+) -> Result<Option<ApiProxyConfigDto>, TuliproxError> {
+    read_api_proxy_file_inner(api_proxy_file, resolve_env, templates, true)
 }
 
 fn read_api_proxy_file_inner(
@@ -2176,5 +2241,42 @@ plans:
         let plans_dto = reread.expect("read plans").expect("plans found");
         assert_eq!(plans_dto.plans.len(), 1);
         assert_eq!(plans_dto.plans[0].player_features, None);
+    }
+
+    #[tokio::test]
+    async fn strict_read_rejects_merged_duplicate_before_migrating_credentials() {
+        let dir = tempdir().expect("temp dir");
+        let proxy_path = dir.path().join("api-proxy.yml");
+        let yaml = "server:\n  - name: default\n    protocol: http\n    host: localhost\n    port: 8901\n    timezone: UTC\n    message: ''\n    path: /\nuser:\n  - target: default\n    credentials:\n      - username: alice\n        password: alicepass\n        subsonic_password: musicpass\n";
+        tokio::fs::write(&proxy_path, yaml).await.expect("write api-proxy.yml");
+        let sources_path = dir.path().join("source.yml");
+        tokio::fs::write(&sources_path, "inputs: []\nsources: []\n").await.expect("write source.yml");
+
+        let app_config = test_app_config_with_proxy(&proxy_path);
+        {
+            let mut paths = (**app_config.paths.load()).clone();
+            paths.sources_file_path = sources_path.to_string_lossy().into_owned();
+            app_config.paths.store(std::sync::Arc::new(paths));
+        }
+        let db_user_dto = shared::model::ProxyUserCredentialsDto {
+            username: "mallory".to_string(),
+            password: "mallorypass".to_string(),
+            subsonic_password: Some("musicpass".to_string()),
+            ..Default::default()
+        };
+        let db_users = vec![tuliprox_core::model::TargetUser {
+            target: "default".to_string(),
+            credentials: vec![std::sync::Arc::new(tuliprox_core::model::ProxyUserCredentials::from(&db_user_dto))],
+        }];
+        tuliprox_repository::store_api_user(&app_config, &db_users).await.expect("seed user db");
+        let db_path = tuliprox_repository::get_api_user_db_path(&app_config);
+        assert!(db_path.exists(), "seeded user db exists");
+
+        let result = super::read_api_proxy_config(&app_config, true).await;
+
+        assert!(result.is_err(), "merged duplicate music password must fail the strict read: {result:?}");
+        let after = tokio::fs::read(&proxy_path).await.expect("read api-proxy.yml");
+        assert_eq!(after, yaml.as_bytes(), "api-proxy.yml stays untouched when validation fails");
+        assert!(db_path.exists(), "user db stays in place when validation fails");
     }
 }

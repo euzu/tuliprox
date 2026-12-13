@@ -1716,6 +1716,12 @@ mod matrix {
         let users = reopened.load()?;
         assert_eq!(users.len(), 1);
         assert_eq!(users[0].1.subsonic_password.as_deref(), Some("not-a-real-music-password"));
+
+        let _ = super::ApiUserRepository::rebuild_from_history(&db_path, dir.path())?;
+        let (mut rebuilt, _) = super::ApiUserRepository::open(&db_path, dir.path())?;
+        let users = rebuilt.load()?;
+        assert_eq!(users.len(), 1);
+        assert_eq!(users[0].1.subsonic_password.as_deref(), Some("not-a-real-music-password"));
         Ok(())
     }
 

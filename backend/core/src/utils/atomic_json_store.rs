@@ -95,6 +95,7 @@ impl AtomicWriteOps for OwnerOnlyAtomicWriteOps {
             let mut file =
                 options.open(tmp).await.map_err(|e| AtomicWriteError::new(AtomicWriteStage::WriteTemp, e))?;
             file.write_all(content).await.map_err(|e| AtomicWriteError::new(AtomicWriteStage::WriteTemp, e))?;
+            file.flush().await.map_err(|e| AtomicWriteError::new(AtomicWriteStage::WriteTemp, e))?;
             return Ok(());
         }
         #[allow(unreachable_code)]
@@ -153,14 +154,22 @@ pub fn tmp_path_for(final_path: &Path) -> PathBuf {
 
 /// Removes the temp file on drop. A write future dropped mid-write
 /// (shutdown timeout, abort) still drops this guard, so no secret
-/// temp copy stays behind. After a successful rename the remove
-/// finds nothing and stays silent.
+/// temp copy stays behind. The owner disarms the guard after a
+/// successful rename, so the drop never removes the destination.
 struct TempFileGuard {
-    path: PathBuf,
+    path: Option<PathBuf>,
+}
+
+impl TempFileGuard {
+    fn disarm(&mut self) { self.path = None; }
 }
 
 impl Drop for TempFileGuard {
-    fn drop(&mut self) { let _ = std::fs::remove_file(&self.path); }
+    fn drop(&mut self) {
+        if let Some(path) = &self.path {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 
 /// Atomic write with caller-supplied filesystem ops and unique temp path.
@@ -184,17 +193,20 @@ async fn write_file_atomic_with_parent_mode<O: AtomicWriteOps>(
         }
     }
     let tmp = create_unique_temp_path(final_path);
-    let _temp_guard = TempFileGuard { path: tmp.clone() };
-    let result = async {
-        ops.write_temp(&tmp, content).await?;
-        ops.sync_file(&tmp).await?;
-        ops.rename(&tmp, final_path).await?;
-        if let Some(parent) = final_path.parent() {
-            ops.sync_parent(parent).await?;
-        }
-        Ok(())
+    let mut temp_guard = TempFileGuard { path: Some(tmp.clone()) };
+    let mut result = ops.write_temp(&tmp, content).await;
+    if result.is_ok() {
+        result = ops.sync_file(&tmp).await;
     }
-    .await;
+    if result.is_ok() {
+        result = ops.rename(&tmp, final_path).await;
+    }
+    if result.is_ok() {
+        temp_guard.disarm();
+        if let Some(parent) = final_path.parent() {
+            result = ops.sync_parent(parent).await;
+        }
+    }
 
     if result.is_err() {
         let _ = fs::remove_file(&tmp).await;
@@ -247,10 +259,17 @@ pub async fn write_json_atomic_with_ops_to_tmp<O: AtomicWriteOps>(
     content: &[u8],
     ops: &O,
 ) -> Result<(), AtomicWriteError> {
-    let _temp_guard = TempFileGuard { path: tmp.to_path_buf() };
+    if tmp == final_path {
+        return Err(AtomicWriteError::new(
+            AtomicWriteStage::WriteTemp,
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "temp path must differ from destination"),
+        ));
+    }
+    let mut temp_guard = TempFileGuard { path: Some(tmp.to_path_buf()) };
     ops.write_temp(tmp, content).await?;
     ops.sync_file(tmp).await?;
     ops.rename(tmp, final_path).await?;
+    temp_guard.disarm();
     if let Some(parent) = final_path.parent() {
         ops.sync_parent(parent).await?;
     }
@@ -502,6 +521,19 @@ mod tests {
             .filter(|path| path.file_name().is_some_and(|name| name.to_string_lossy().contains(".tmp-")))
             .collect();
         assert_eq!(leftovers.len(), 0, "dropped future leaves no temp file: {leftovers:?}");
+    }
+
+    #[tokio::test]
+    async fn tmp_path_equal_to_destination_is_rejected_before_writing() {
+        let dir = TempDir::new().expect("tempdir");
+        let final_path = dir.path().join("store_state.json");
+        std::fs::write(&final_path, b"original").expect("seed destination");
+        let ops = make_ops(None);
+        let result = write_json_atomic_with_ops_to_tmp(&final_path, &final_path, b"replacement", ops.as_ref()).await;
+        let err = result.expect_err("tmp equal to destination must fail");
+        assert_eq!(err.stage, AtomicWriteStage::WriteTemp);
+        assert_eq!(ops.write_temp_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(std::fs::read(&final_path).expect("destination stays"), b"original");
     }
 
     #[tokio::test]

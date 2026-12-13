@@ -40,9 +40,8 @@ use tuliprox_library::library::MusicIndex;
 #[cfg(test)]
 mod tests;
 
-/// Everything a handler needs for one call. The ignored articles
-/// come from the config snapshot taken in dispatch, so a handler
-/// never mixes two config generations in one answer.
+/// Everything a handler needs for one call. Handlers read the
+/// index snapshot only, so one answer never mixes two snapshots.
 pub struct SubsonicRequest {
     pub state: Arc<AppState>,
     pub params: SubsonicParams,
@@ -51,7 +50,6 @@ pub struct SubsonicRequest {
     pub headers: HeaderMap,
     pub fingerprint: Fingerprint,
     pub method: Method,
-    pub ignored_articles: String,
 }
 
 /// What one handler produced: envelope payload fields, or a raw
@@ -314,7 +312,6 @@ async fn dispatch(def: Arc<EndpointDef>, state: Arc<AppState>, req: Request<Body
                 headers,
                 fingerprint,
                 method: method.clone(),
-                ignored_articles: config.ignored_articles.clone(),
             };
             let result = handler(request).await;
             let response = match result {
@@ -350,10 +347,12 @@ async fn read_params(parts: &axum::http::request::Parts, body: Body) -> Result<S
 
 /// Answers HEAD with the headers a GET would send and no body.
 /// Dropping the replaced body also releases a stream registration.
+/// The replacement body carries no known length, so a handler
+/// that omits the content length stays without one.
 fn strip_body_for_head(method: &Method, response: Response) -> Response {
     if *method == Method::HEAD {
         let (parts, _body) = response.into_parts();
-        Response::from_parts(parts, Body::empty())
+        Response::from_parts(parts, Body::from_stream(futures::stream::empty::<Result<bytes::Bytes, std::io::Error>>()))
     } else {
         response
     }

@@ -17,3 +17,15 @@ fn scrobbling_action_needs_read_and_write_and_no_local_mode() {
     assert!(!scrobbling_action_visible(true, true, true, true));
     assert!(!scrobbling_action_visible(false, true, true, false));
 }
+
+#[test]
+fn scrobbling_action_visible_from_masked_config_flag() {
+    let masked = shared::model::AppConfigDto { subsonic_enabled: true, ..Default::default() };
+    assert!(masked.config.subsonic.is_none());
+    assert!(scrobbling_action_visible(masked.is_subsonic_enabled(), true, true, false));
+    assert!(!scrobbling_action_visible(masked.is_subsonic_enabled(), true, true, true));
+
+    let mut unmasked = shared::model::AppConfigDto::default();
+    unmasked.config.subsonic = Some(shared::model::SubsonicConfigDto { enabled: true, ..Default::default() });
+    assert!(scrobbling_action_visible(unmasked.is_subsonic_enabled(), true, true, false));
+}

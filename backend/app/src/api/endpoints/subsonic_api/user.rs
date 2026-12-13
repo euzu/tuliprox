@@ -179,7 +179,13 @@ async fn playlist_owner(req: &SubsonicRequest, playlist_id: &str) -> Option<(Str
     if let Some(found) = req.state.subsonic_users.find_playlist_owner(playlist_id) {
         return Some(found);
     }
+    // The disk fallback only serves owners whose state is not loaded.
+    // A loaded owner without the playlist is authoritative: its disk
+    // copy can lag the in-memory state.
     for (owner, data) in req.state.subsonic_users.disk_snapshots_cached().await {
+        if req.state.subsonic_users.is_loaded(&owner) {
+            continue;
+        }
         if let Some(playlist) = data.playlists.iter().find(|playlist| playlist.id == playlist_id) {
             return Some((owner, playlist.clone()));
         }
@@ -747,17 +753,10 @@ pub async fn scrobble(req: SubsonicRequest) -> SubsonicResult<Value> {
                 known.push((id.clone(), played_at(index)));
             }
         }
-        let to_fire: Vec<ScrobbleEvent> = known
-            .iter()
-            .map(|(id, at)| ScrobbleEvent {
-                username: name.clone(),
-                track_id: id.clone(),
-                played_at_ms: *at,
-                submission: true,
-                epoch: 0,
-            })
-            .collect();
-        req.state
+        // The epoch is captured inside the commit closure, in the
+        // same critical section that counts the play.
+        let epoch = req
+            .state
             .subsonic_users
             .update(&name, |data| {
                 for (id, at) in &known {
@@ -765,18 +764,27 @@ pub async fn scrobble(req: SubsonicRequest) -> SubsonicResult<Value> {
                     stat.count = stat.count.saturating_add(1);
                     stat.last_ms = stat.last_ms.max(*at);
                 }
-                Ok(())
+                Ok(req.state.subsonic_users.epoch(&name))
             })
             .await
             .map_err(store_error)?;
         // A submission counts the play and forwards the scrobble; it
         // does not set now playing. Only the submission=false branch
         // below updates the now playing list.
-        for event in to_fire {
-            req.state.subsonic_users.fire_scrobble(&event);
+        for (id, at) in &known {
+            req.state.subsonic_users.fire_scrobble(&ScrobbleEvent {
+                username: name.clone(),
+                track_id: id.clone(),
+                played_at_ms: *at,
+                submission: true,
+                epoch,
+            });
         }
     } else if let Some(first) = ids.first() {
         if let Some(track) = req.index.track(first.as_str()) {
+            // The authenticated incarnation travels with the update;
+            // insertion drops it when the user was retired meanwhile.
+            let epoch = req.state.subsonic_users.epoch(&name);
             let expires_at_ms = now_playing_expiry(now, track.duration_secs);
             req.state.subsonic_users.set_now_playing(NowPlayingEntry {
                 username: name.clone(),
@@ -785,13 +793,14 @@ pub async fn scrobble(req: SubsonicRequest) -> SubsonicResult<Value> {
                 player_id: 0,
                 started_ms: now,
                 expires_at_ms,
+                epoch,
             });
             req.state.subsonic_users.fire_scrobble(&ScrobbleEvent {
                 username: name.clone(),
                 track_id: first.clone(),
                 played_at_ms: played_at(0),
                 submission: false,
-                epoch: 0,
+                epoch,
             });
         }
     }
@@ -826,6 +835,9 @@ pub async fn get_now_playing(req: SubsonicRequest) -> SubsonicResult<Value> {
     let mut snapshots: std::collections::HashMap<String, UserStateData> = std::collections::HashMap::new();
     let mut entries = Vec::new();
     for entry in req.state.subsonic_users.now_playing_entries() {
+        if entry.epoch != req.state.subsonic_users.epoch(&entry.username) {
+            continue;
+        }
         let Some(track) = req.index.track(&entry.track_id) else { continue };
         if !now_playing_live(&entry, track.duration_secs, now) {
             continue;

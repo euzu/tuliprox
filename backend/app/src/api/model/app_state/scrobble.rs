@@ -433,7 +433,9 @@ async fn send_listenbrainz(client: &reqwest::Client, api_url: &str, token: &str,
             // A failed body read is a transport failure, not an empty
             // success body: it follows the retry policy like a send
             // error (the caller never retries now playing).
-            let Ok(body) = read_body_capped(response).await else { return SendOutcome::Retryable(None) };
+            let Ok(body) = read_body_capped(response).await else {
+                return SendOutcome::Retryable(retry_after(&headers));
+            };
             classify_listenbrainz(status, &headers, &body)
         }
         Err(_) => SendOutcome::Retryable(None),
@@ -539,7 +541,9 @@ async fn send_lastfm(
         Ok(response) => {
             let status = response.status().as_u16();
             let headers = response.headers().clone();
-            let Ok(body) = read_body_capped(response).await else { return SendOutcome::Retryable(None) };
+            let Ok(body) = read_body_capped(response).await else {
+                return SendOutcome::Retryable(retry_after(&headers));
+            };
             classify_lastfm(status, &headers, &body)
         }
         Err(_) => SendOutcome::Retryable(None),
@@ -642,9 +646,6 @@ async fn process_attempt(
     users: &SubsonicUserState,
     config: &ScrobbleWorkerConfig,
 ) -> Option<Duration> {
-    if users.epoch(&job.username) != job.epoch {
-        return None;
-    }
     let scrobbling = {
         let loaded = app_config.config.load();
         loaded
@@ -657,13 +658,15 @@ async fn process_attempt(
             if !scrobbling.listenbrainz.enabled {
                 return None;
             }
-            let stored = match users.read(&job.username, |data| data.listenbrainz_token.clone()).await {
-                Ok(stored) => stored,
-                Err(err) => {
-                    log::warn!("Scrobble forwarding for {} skipped: {err}", job.username);
-                    return None;
-                }
-            };
+            let stored =
+                match users.read_if_epoch(&job.username, job.epoch, |data| data.listenbrainz_token.clone()).await {
+                    Ok(Some(stored)) => stored,
+                    Ok(None) => return None,
+                    Err(err) => {
+                        log::warn!("Scrobble forwarding for {} skipped: {err}", job.username);
+                        return None;
+                    }
+                };
             let token = stored.as_deref()?;
             let client = http_clients.default.load_full();
             match send_listenbrainz(&client, &scrobbling.listenbrainz.api_url, token, job).await {
@@ -675,8 +678,9 @@ async fn process_attempt(
             if !scrobbling.lastfm.enabled {
                 return None;
             }
-            let stored = match users.read(&job.username, |data| data.lastfm.clone()).await {
-                Ok(stored) => stored,
+            let stored = match users.read_if_epoch(&job.username, job.epoch, |data| data.lastfm.clone()).await {
+                Ok(Some(stored)) => stored,
+                Ok(None) => return None,
                 Err(err) => {
                     log::warn!("Scrobble forwarding for {} skipped: {err}", job.username);
                     return None;
@@ -1642,6 +1646,37 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn worker_honors_retry_after_after_a_failed_body_read() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let mock = MockServer::start(vec![
+            MockResponse::new(200, "{\"code\":200,\"status\":\"ok\"}").truncated().with_header("Retry-After", "2"),
+            MockResponse::new(200, "{\"code\":200,\"status\":\"ok\"}"),
+        ])
+        .await;
+        let (holder, track_id) = fixture_holder(Some(200));
+        let state = worker_state(dir.path(), Some(mock.url().to_string()), false);
+        set_credentials(&state, Some("lb-token"), None).await;
+        let fixture = spawn_worker(state, holder, track_id, String::new());
+        fire(&fixture, true);
+        for _ in 0..100 {
+            if mock.request_count() >= 1 {
+                break;
+            }
+            tokio::time::advance(Duration::from_millis(10)).await;
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(mock.request_count(), 1, "first send happened");
+        for _ in 0..10 {
+            tokio::time::advance(Duration::from_millis(100)).await;
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(mock.request_count(), 1, "Retry-After of 2 seconds still waits after a body read failure");
+        assert!(wait_for_requests(&mock, 2).await, "retry lands after Retry-After");
+        assert_eq!(mock.request_count(), 2);
+        fixture.cancel.cancel();
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn oversized_response_body_follows_the_retry_path() {
         let dir = tempfile::TempDir::new().expect("temp dir");
         let huge = "x".repeat(1_048_577);
@@ -1735,7 +1770,8 @@ mod tests {
         ));
         advance_steps(40).await;
         assert_eq!(mock.request_count(), 0, "predecessor job must not land on the successor account");
-        state.subsonic_users.fire_scrobble(&event);
+        let fresh = ScrobbleEvent { epoch: state.subsonic_users.epoch("alice"), ..event.clone() };
+        state.subsonic_users.fire_scrobble(&fresh);
         assert!(wait_for_requests(&mock, 1).await, "fresh job sends");
         let requests = mock.requests();
         assert_eq!(requests[0].header("authorization"), Some("Token new-token"));
