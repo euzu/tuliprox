@@ -98,6 +98,9 @@ With `follow_symlinks: true` (default):
 * The scanner follows symlinked files and directories. With `recursive: false`, symlinked directories are not entered.
 * The catalog stores the link path, not the target path. The file extension of the link name decides whether a file
   is scanned.
+* A symlinked file and its target are separate catalog entries when scan directories reach them under different
+  paths. When overlapping directories reach the same path, the file is cataloged once, from the innermost
+  directory.
 * Directory loops (`Shows/loop -> ..`) are detected; every directory is scanned once.
 * A dangling link, for example while a cloud mount is offline, is logged and skipped. A scan before a target rebuild
   stops with an error instead, so an offline mount never removes entries from the catalog.
@@ -260,7 +263,8 @@ inputs:
 Scans catalog only what enabled inputs consume. A directory used only by `library` inputs catalogs only video
 files, one used only by `music_library` inputs only audio files (the `content_type` of the directory still
 applies on top), and a directory no enabled input uses is not scanned at all. Skipping only skips work: the
-catalog entries of an unscanned directory or kind stay untouched, scanned and enriched metadata included, and
+catalog entries of an unscanned directory, or of a kind the directory `content_type` allows but no enabled
+input consumes, stay untouched, scanned and enriched metadata included, and
 the next scan with a consumer again is the normal incremental scan, not a full rescan. Only a force rescan or
 a directory removed from `library.scan_directories` removes catalog entries like a deleted directory. With no
 `library` or `music_library` input enabled there is no scan. In the music API, a music folder carries the name
@@ -273,9 +277,11 @@ of its scan directory. Two rules keep scans simple when something changes or fai
   video list becomes a movie or a series episode in place of its track row. A stale row of the old kind is
   removed only after its replacement row was written, and a row whose re-derivation fails (for example without
   metadata resolution) stays as it was. The new fingerprint is stored only when the scan covered the directory
-  completely for every media kind its entries and its `content_type` involve; a frozen directory, an unconsumed
+  completely for every media kind its `content_type` allows; a frozen directory, an allowed but unconsumed
   kind, or a processing or storage error keeps the old fingerprint, so the next scan retries. Entries of a kind
-  no enabled input consumes in that scan always stay, also under a fingerprint change. Moving an extension
+  the `content_type` allows but no enabled input consumes in that scan always stay, also under a fingerprint
+  change. Entries of a kind the `content_type` excludes never stay: they are replaced or removed like entries
+  of a consumed kind, and the fingerprint can complete. Moving an extension
   between the video and audio lists, or changing a `content_type`, therefore reclassifies unchanged files on
   the next scan, and a file that leaves a series gets its own id. The first scan on an existing catalog only
   stores the fingerprints, without a reclassification.

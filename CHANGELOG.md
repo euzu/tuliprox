@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+- **Library scans retire rows of a kind the directory excludes.** A directory `content_type` of `music`, `movie`,
+  `series`, or `recording` now retires stored rows of the excluded kind in the next scan: a replacement row
+  continues under the same id, a stale row without a replacement is removed, and the directory fingerprint can
+  complete. Only a kind the `content_type` allows but no enabled input consumes stays protected beside its
+  replacement, as before.
+
+- **Library scans keep unconsumed rows and count every failed removal.** A failed removal of a superseded
+  catalog row counts as a scan error in every scan mode, so the standalone library scan task reports it and
+  the next scan retries it. Scan consumption follows the directory `content_type` everywhere: a `music`
+  directory never counts as covering video and a `movie`, `series`, or `recording` directory never counts as
+  covering music, so a scan that builds one kind keeps the stored rows of the other kind beside their
+  replacements instead of deleting them. Overlapping scan directories now catalog a file once per path as
+  reached, so a symlink and its target under different directories keep both entries; the same path reached
+  through several directories still resolves to the innermost directory, with the first configured directory
+  winning at equal depth. Cleaning up orphaned catalog rows reports an unreadable row inside an existing
+  catalog instead of reading it as an empty catalog.
+
 - **Library scan coverage and thumbnail cleanup follow the scanned files exactly.** A thumbnail stays when any
   remaining catalog row cannot be read after a row delete. When a file changes kind between the video and audio
   lists while the old kind stays unconsumed, the replacement row writes under a new id and the old row stays

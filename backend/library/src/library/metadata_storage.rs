@@ -254,13 +254,16 @@ impl MetadataStorage {
     pub async fn cleanup_orphaned(&self) -> std::io::Result<usize> {
         let _guard = self.mutation_guard.lock().await;
         // A row that cannot be read keeps its thumbnails: the
-        // complete load reports it instead of skipping it. A
-        // missing catalog directory still reads as no entries.
-        let entries = match self.load_all_complete().await {
-            Ok(entries) => entries,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        // complete load reports it instead of skipping it. Only a
+        // missing catalog directory reads as no entries; a failed
+        // read of a row inside a directory that opened propagates.
+        let library_dir = self.storage_dir.join(LIBRARY_PATH);
+        match fs::try_exists(&library_dir).await {
+            Ok(true) => {}
+            Ok(false) => return Ok(0),
             Err(err) => return Err(err),
-        };
+        }
+        let entries = self.load_all_complete().await?;
 
         // Partition into orphaned (source file missing) and surviving entries in a
         // single pass so we read the library exactly once for the whole cleanup.
@@ -955,5 +958,35 @@ mod tests {
         tokio::fs::write(&library_dir, b"occupied").await.unwrap();
         assert!(storage.load_all_best_effort().await.is_err(), "best effort load reports the failed listing");
         assert!(storage.load_all().await.is_err(), "load reports the failed listing");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cleanup_orphaned_propagates_unreadable_row_and_treats_missing_catalog_as_empty() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let storage = MetadataStorage::new(temp_dir.path().to_path_buf());
+
+        // No catalog directory yet: there is nothing to clean.
+        assert_eq!(storage.cleanup_orphaned().await.unwrap(), 0);
+
+        storage.initialize().await.unwrap();
+        let entry = MetadataCacheEntry::new(
+            "/test/movie.mp4".to_string(),
+            1024,
+            1,
+            MediaMetadata::Movie(MovieMetadata::default()),
+        );
+        storage.store(&entry).await.unwrap();
+
+        // A dangling .json link inside a catalog directory that
+        // opened is a failed row read, not a missing catalog: the
+        // cleanup reports it instead of silently cleaning nothing.
+        std::os::unix::fs::symlink(
+            temp_dir.path().join(LIBRARY_PATH).join("gone.json"),
+            temp_dir.path().join(LIBRARY_PATH).join("broken.json"),
+        )
+        .unwrap();
+        let err = storage.cleanup_orphaned().await.expect_err("an unreadable row propagates");
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
     }
 }

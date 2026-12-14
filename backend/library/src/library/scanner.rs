@@ -235,22 +235,23 @@ fn relative_folders(path: &Path, scan_root: &Path) -> Vec<String> {
     folder_components(relative)
 }
 
-/// Overlapping roots can find the same file twice. Discoveries of
-/// one canonical file path that come from several roots collapse
-/// to the discoveries of the deepest root, so its content type
-/// and folder names decide, matching the longest-root assignment
-/// of the music index. Discoveries of one root stay separate: a
-/// symlinked file and its target are two catalog entries under
-/// their link and target paths. A file that no longer resolves
-/// falls back to its lexical path as the key.
-async fn deduplicate_discoveries(
+/// Overlapping roots can find the same file twice under one
+/// lexical path. Discoveries group by lexical path, never by
+/// canonical path: a symlink and its target are two catalog
+/// entries under their link and target paths, each reachable by
+/// its own input. One discovery per lexical path survives: the
+/// one from the deepest root, so its content type and folder
+/// names decide, matching the longest-root assignment of the
+/// music index. Equal depth goes to the lowest configured
+/// index, so the winner is deterministic.
+fn deduplicate_discoveries(
     files: Vec<(usize, ScannedMediaFile)>,
     directories: &[LibraryScanDirectory],
 ) -> Vec<ScannedMediaFile> {
     let mut order: Vec<PathBuf> = Vec::new();
     let mut groups: HashMap<PathBuf, Vec<(usize, usize, ScannedMediaFile)>> = HashMap::new();
     for (index, file) in files {
-        let key = fs::canonicalize(&file.path).await.unwrap_or_else(|_| file.path.clone());
+        let key = file.path.clone();
         let depth = directories.get(index).map_or(0, |directory| Path::new(&directory.path).components().count());
         if !groups.contains_key(&key) {
             order.push(key.clone());
@@ -259,13 +260,11 @@ async fn deduplicate_discoveries(
     }
     let mut result = Vec::new();
     for key in order {
-        let Some(group) = groups.remove(&key) else { continue };
-        let deepest = group.iter().map(|(depth, _, _)| *depth).max().unwrap_or(0);
-        let roots: HashSet<usize> = group.iter().map(|(_, index, _)| *index).collect();
-        for (depth, _, file) in group {
-            if roots.len() == 1 || depth == deepest {
-                result.push(file);
-            }
+        let Some(mut group) = groups.remove(&key) else { continue };
+        // Deepest root first; equal depth goes to the lowest index.
+        group.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| left.1.cmp(&right.1)));
+        if let Some((_, _, file)) = group.into_iter().next() {
+            result.push(file);
         }
     }
     result
@@ -358,8 +357,25 @@ impl LibraryScanner {
         self
     }
 
+    /// The effective consumption of one directory: the configured
+    /// plan, gated by the directory content type. A music root
+    /// never consumes video and a movie, series, or recording root
+    /// never consumes music, whatever the inputs select; an auto
+    /// root consumes both kinds the plan names. The scanner walk,
+    /// the skipped-directory log, and every processor coverage
+    /// check read this one value, so they agree on what a scan of
+    /// the directory can reach.
     pub(super) fn consumption_for(&self, index: usize) -> DirectoryConsumption {
-        self.consumption.as_ref().and_then(|plan| plan.get(index).copied()).unwrap_or_else(DirectoryConsumption::both)
+        let raw = self
+            .consumption
+            .as_ref()
+            .and_then(|plan| plan.get(index).copied())
+            .unwrap_or_else(DirectoryConsumption::both);
+        let Some(directory) = self.config.scan_directories.get(index) else { return raw };
+        DirectoryConsumption {
+            video: raw.video && accepts_extension(directory.content_type, false),
+            music: raw.music && accepts_extension(directory.content_type, true),
+        }
     }
 
     pub async fn scan_all(&self) -> Result<Vec<ScannedMediaFile>, io::Error> {
@@ -381,15 +397,13 @@ impl LibraryScanner {
         // A directory without a consuming input is not scanned; the
         // processor keeps its catalog entries untouched. The skipped
         // names are logged once per scan here.
-        if let Some(plan) = &self.consumption {
+        if self.consumption.is_some() {
             let skipped: Vec<&str> = self
                 .config
                 .scan_directories
                 .iter()
                 .enumerate()
-                .filter(|(index, dir)| {
-                    dir.enabled && plan.get(*index).copied().unwrap_or_else(DirectoryConsumption::both).is_none()
-                })
+                .filter(|(index, dir)| dir.enabled && self.consumption_for(*index).is_none())
                 .map(|(_, dir)| dir.name.as_str())
                 .collect();
             if !skipped.is_empty() {
@@ -440,7 +454,7 @@ impl LibraryScanner {
             }
         }
 
-        let all_files = deduplicate_discoveries(tagged_files, &self.config.scan_directories).await;
+        let all_files = deduplicate_discoveries(tagged_files, &self.config.scan_directories);
         info!("Total media files found: {}", all_files.len());
         Ok(ScanOutcome { files: all_files, failed_paths })
     }
@@ -648,7 +662,7 @@ impl LibraryScanner {
 /// Whether a directory content type catalogs a file of this kind.
 /// Music directories take audio files only, movie, series, and
 /// recording directories take video files only, and auto takes both.
-fn accepts_extension(content_type: LibraryContentType, is_audio: bool) -> bool {
+pub(super) fn accepts_extension(content_type: LibraryContentType, is_audio: bool) -> bool {
     match content_type {
         LibraryContentType::Music => is_audio,
         LibraryContentType::Auto => true,
@@ -940,6 +954,49 @@ mod tests {
         assert!(scanner.scan_all_with_completeness(ScanCompleteness::Complete).await.is_err());
     }
 
+    /// Two roots over the same path yield one discovery: the deepest
+    /// root wins, and equal depth goes to the lowest configured index.
+    #[tokio::test]
+    async fn test_same_path_from_two_roots_keeps_single_winning_discovery() {
+        fn root(path: &Path, content_type: LibraryContentType) -> LibraryScanDirectory {
+            LibraryScanDirectory {
+                enabled: true,
+                path: path.to_string_lossy().into_owned(),
+                name: String::new(),
+                content_type,
+                recursive: false,
+                follow_symlinks: false,
+            }
+        }
+
+        // Equal depth: the lowest configured index wins.
+        let temp = tempfile::tempdir().expect("tempdir");
+        let movie = temp.path().join("Movie.mp4");
+        tokio::fs::write(&movie, b"content").await.expect("write movie");
+        let mut config = create_test_config();
+        config.scan_directories =
+            vec![root(temp.path(), LibraryContentType::Movie), root(temp.path(), LibraryContentType::Series)];
+        let files = LibraryScanner::new(config).scan_all().await.expect("scan_all");
+        assert_eq!(files.len(), 1, "one discovery per lexical path");
+        assert_eq!(files[0].path, movie);
+        assert_eq!(files[0].content_type, LibraryContentType::Movie, "the lowest configured index wins");
+
+        // The deeper root wins over the lower index of its parent.
+        let child = temp.path().join("child");
+        tokio::fs::create_dir_all(&child).await.expect("create child");
+        let nested = child.join("Nested.mp4");
+        tokio::fs::write(&nested, b"content").await.expect("write nested");
+        let mut config = create_test_config();
+        config.scan_directories = vec![
+            LibraryScanDirectory { recursive: true, ..root(temp.path(), LibraryContentType::Series) },
+            root(&child, LibraryContentType::Movie),
+        ];
+        let files = LibraryScanner::new(config).scan_all().await.expect("scan_all");
+        let nested_files: Vec<&ScannedMediaFile> = files.iter().filter(|file| file.path == nested).collect();
+        assert_eq!(nested_files.len(), 1, "one discovery per lexical path");
+        assert_eq!(nested_files[0].content_type, LibraryContentType::Movie, "the deepest root wins");
+    }
+
     /// Grouping turns a music file into a track group with derived names.
     #[test]
     fn test_group_creates_track_for_audio_file() {
@@ -1003,6 +1060,29 @@ mod tests {
             assert_eq!(file_paths.len(), 2);
             assert!(file_paths.contains(&link_file.to_str().unwrap()));
             assert!(file_paths.contains(&target_file.to_str().unwrap()));
+        }
+
+        /// A link under one root and its target under a deeper root
+        /// are two catalog entries: each input reaches its own path.
+        #[tokio::test]
+        async fn test_symlink_and_target_under_different_roots_keep_both_entries() {
+            let temp = tempdir().expect("tempdir");
+            let link_root = temp.path().join("links");
+            let target_root = temp.path().join("nested").join("target");
+            tokio::fs::create_dir_all(&link_root).await.expect("create link root");
+            tokio::fs::create_dir_all(&target_root).await.expect("create target root");
+
+            let target_file = target_root.join("movie.mp4");
+            tokio::fs::write(&target_file, b"content").await.expect("write target");
+            let link_file = link_root.join("link.mp4");
+            symlink(&target_file, &link_file).expect("symlink");
+
+            let config =
+                test_library_config(vec![scan_dir(&link_root, false, true), scan_dir(&target_root, false, true)]);
+            let files = LibraryScanner::new(config).scan_all().await.expect("scan_all");
+
+            let paths: Vec<PathBuf> = files.iter().map(|file| file.path.clone()).collect();
+            assert_eq!(paths, vec![link_file, target_file]);
         }
 
         /// A symlinked directory outside the root is scanned through the link.
