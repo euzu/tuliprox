@@ -238,6 +238,18 @@ fn relative_folders(path: &Path, scan_root: &Path) -> Vec<String> {
     folder_components(relative)
 }
 
+/// Whether a scan root reaches `path`: a recursive root covers every
+/// descendant, a non-recursive root only the files directly inside it.
+/// This is the one reach rule for scan roots; targets and the music
+/// index ask it instead of keeping their own copies.
+pub fn root_covers_path(root: &Path, recursive: bool, path: &Path) -> bool {
+    if recursive {
+        path.starts_with(root)
+    } else {
+        path.parent() == Some(root)
+    }
+}
+
 /// Overlapping ordinary roots (`auto`, `movie`, `series`, `music`)
 /// can find the same file twice under one lexical path. Discoveries
 /// group by lexical path, never by canonical path: a symlink and its
@@ -1142,6 +1154,17 @@ mod tests {
         assert_eq!(*track, Some(3));
         assert_eq!(*disc, None);
         assert_eq!(*year, None);
+    }
+
+    #[test]
+    fn root_covers_path_follows_the_scanner_reach_rule() {
+        let root = Path::new("/media");
+        assert!(root_covers_path(root, true, Path::new("/media/a/b.mkv")));
+        assert!(root_covers_path(root, true, Path::new("/media/a.mkv")));
+        assert!(!root_covers_path(root, true, Path::new("/media2/a.mkv")));
+        assert!(!root_covers_path(root, false, Path::new("/media/a/b.mkv")));
+        assert!(root_covers_path(root, false, Path::new("/media/a.mkv")));
+        assert!(!root_covers_path(root, false, Path::new("/media2/a.mkv")));
     }
 
     #[cfg(unix)]

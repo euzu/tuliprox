@@ -134,16 +134,10 @@ fn normalize_root(path: &str) -> PathBuf {
     normalized
 }
 
-/// Whether a root reaches a track path, with the scanner rule: a
-/// recursive root covers every descendant, a non-recursive root
-/// only the files directly inside it.
+/// Whether a root reaches a track path, with the scanner reach
+/// rule from [`crate::library::scanner::root_covers_path`].
 fn root_matches(root: &Root, path: &str) -> bool {
-    let path = Path::new(path);
-    if root.recursive {
-        path.starts_with(&root.path)
-    } else {
-        path.parent() == Some(root.path.as_path())
-    }
+    crate::library::scanner::root_covers_path(&root.path, root.recursive, Path::new(path))
 }
 
 /// The longest matching root wins; ties keep scan order.

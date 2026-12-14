@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **Library scans keep disc-named roots, shared paths, and sidecar rules exact.** A scan directory named like
+  a disc folder (for example `disk1`) no longer resolves album folders and folder covers above the directory,
+  so two such directories no longer share one embedded-cover entry. A movie rebuilt from a stored music or
+  series row no longer carries that row's thumbnail, scan directories that share one path now track
+  classification changes of every directory on the path, a failed listing in a non-recursive directory no
+  longer freezes a healthy nested directory below it, and folder-cover and lyrics sidecars count only regular
+  files under the deciding directory's symlink rule. Music search and album lists with a visible-track set and
+  a folder filter now match albums and artists by their visible tracks in that folder only.
+
 - **Library inputs and the music index respect the `recursive` flag of a scan directory.** A non-recursive
   directory now emits and indexes only the files directly inside it, instead of every file below it, so a
   nested directory selected by another input or disabled in the config no longer leaks into this input, a

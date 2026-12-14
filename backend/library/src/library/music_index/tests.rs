@@ -325,6 +325,69 @@ fn restricted_album_search_sorts_by_view_album_name() {
 }
 
 #[test]
+fn search3_filtered_folder_filter_uses_visible_tracks_only() {
+    use super::VisibleSets;
+    use std::collections::HashSet;
+    let entries =
+        vec![track("/one/A/01.mp3", "One", "Artist", "Hits"), track("/two/A/01.mp3", "Two", "Artist", "Hits")];
+    let index = build(&entries, &[scan_dir("/one"), scan_dir("/two")]);
+    assert_eq!(index.albums().len(), 1);
+    assert_eq!(index.folders().len(), 2);
+    let folder_one_track =
+        index.tracks().iter().position(|track| track.path.as_ref() == "/one/A/01.mp3").expect("folder one track");
+    let visible = VisibleSets {
+        tracks: &HashSet::from([folder_one_track]),
+        albums: &HashSet::from([0]),
+        artists: &HashSet::from([0]),
+        album_search: None,
+        track_search: None,
+        album_names: None,
+    };
+    let hidden_folder = SearchQuery {
+        query: "",
+        artist_offset: 0,
+        artist_count: 20,
+        album_offset: 0,
+        album_count: 20,
+        song_offset: 0,
+        song_count: 20,
+        music_folder_id: Some(2),
+    };
+    let restricted = index.search3_filtered(&hidden_folder, Some(&visible));
+    assert_eq!((restricted.artists.total, restricted.albums.total, restricted.songs.total), (0, 0, 0));
+
+    let visible_folder = SearchQuery { music_folder_id: Some(1), ..hidden_folder };
+    let restricted = index.search3_filtered(&visible_folder, Some(&visible));
+    assert_eq!((restricted.artists.total, restricted.albums.total, restricted.songs.total), (1, 1, 1));
+}
+
+#[test]
+fn album_list_filtered_folder_filter_uses_visible_tracks_only() {
+    use std::collections::HashSet;
+    let entries =
+        vec![track("/one/A/01.mp3", "One", "Artist", "Hits"), track("/two/A/01.mp3", "Two", "Artist", "Hits")];
+    let index = build(&entries, &[scan_dir("/one"), scan_dir("/two")]);
+    assert_eq!(index.albums().len(), 1);
+    let folder_one_track =
+        index.tracks().iter().position(|track| track.path.as_ref() == "/one/A/01.mp3").expect("folder one track");
+    let query = AlbumListQuery {
+        list_type: AlbumListType::Newest,
+        offset: 0,
+        size: 10,
+        music_folder_id: Some(2),
+        from_year: None,
+        to_year: None,
+        genre: None,
+        seed: 0,
+    };
+    let albums = index.album_list_filtered(query, Some(&HashSet::from([folder_one_track])));
+    assert_eq!(albums.len(), 0);
+    let query = AlbumListQuery { music_folder_id: Some(1), ..query };
+    let albums = index.album_list_filtered(query, Some(&HashSet::from([folder_one_track])));
+    assert_eq!(albums.len(), 1);
+}
+
+#[test]
 fn by_year_reversed_range_sorts_descending() {
     let mut entries = Vec::new();
     for (year, album) in [(1999_u32, "Old"), (2005, "Mid"), (2010, "New")] {

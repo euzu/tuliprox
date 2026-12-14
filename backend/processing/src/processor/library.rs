@@ -16,8 +16,8 @@ use std::{
 };
 use tuliprox_core::model::{AppConfig, ConfigInput, LibraryConfig};
 use tuliprox_library::library::{
-    resolve_metadata_storage_path, Actor, EpisodeMetadata, MediaMetadata, MetadataAsyncIter, MetadataCacheEntry,
-    TechnicalMetadata, VideoClipMetadata,
+    resolve_metadata_storage_path, root_covers_path, Actor, EpisodeMetadata, MediaMetadata, MetadataAsyncIter,
+    MetadataCacheEntry, TechnicalMetadata, VideoClipMetadata,
 };
 
 fn thumbnail_url(entry: &MetadataCacheEntry, api_base_path: &str) -> Option<String> {
@@ -307,13 +307,7 @@ struct DirectoryRoot {
     recursive: bool,
 }
 
-fn root_reaches_path(root: &DirectoryRoot, path: &Path) -> bool {
-    if root.recursive {
-        path.starts_with(&root.path)
-    } else {
-        path.parent() == Some(root.path.as_path())
-    }
-}
+fn root_reaches_path(root: &DirectoryRoot, path: &Path) -> bool { root_covers_path(&root.path, root.recursive, path) }
 
 /// Roots an input reads: its `directories` selection, or every enabled
 /// scan directory when the selection is empty. Matching follows the

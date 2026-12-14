@@ -108,7 +108,9 @@ With `follow_symlinks: true` (default):
 * Streaming serves a file when its link path lies inside the scan directory, wherever the target lies.
 
 With `follow_symlinks: false`, the scanner skips symlinks. Streaming serves only files whose resolved path lies inside
-the resolved scan directory. The scan directory itself may be a symlink in both modes.
+the resolved scan directory. The scan directory itself may be a symlink in both modes. Folder-cover and lyrics
+sidecar files follow the same rule: only regular files count, and a symlinked sidecar counts only when the deciding
+scan directory follows symlinks.
 When scan directories are nested, the innermost enabled directory that contains a file decides which rule
 applies. Only enabled scan directories take part in that choice and in serving: a file under a disabled
 directory is not served unless an enabled parent directory also contains it. Disabling a nested scan directory
@@ -280,7 +282,9 @@ of its scan directory. Two rules keep scans simple when something changes or fai
   stores a fingerprint of everything that decides a file's kind there: the two extension lists and the directory
   `content_type`. When the next scan finds a different fingerprint, every file of that directory skips the
   unchanged shortcut and is re-derived under the current lists, so a file that moved from the audio list to the
-  video list becomes a movie or a series episode in place of its track row. A stale row of the old kind is
+  video list becomes a movie or a series episode in place of its track row. Scan directories that share one path
+  store one combined fingerprint, so a change to any of them reclassifies the path, and the new fingerprint is
+  stored only when every ordinary directory on that path was covered completely. A stale row of the old kind is
   removed only after its replacement row was written, and a row whose re-derivation fails (for example without
   metadata resolution) stays as it was. The new fingerprint is stored only when the scan covered the directory
   completely for every media kind its `content_type` allows; a frozen directory, an allowed but unconsumed
@@ -300,7 +304,9 @@ of its scan directory. Two rules keep scans simple when something changes or fai
 * **A failed listing freezes the directory for removals.** When discovery of a directory or subdirectory below
   a scan directory fails (for example it is unreadable or missing), the scan logs each failed path once,
   reports an error, and keeps every entry of that directory as stored: nothing is removed, merged or renamed,
-  series rows stay unchanged, and a stored row of another kind is never reused or replaced in place. New files
+  series rows stay unchanged, and a stored row of another kind is never reused or replaced in place. The freeze
+  follows the directory reach: a directory with `recursive: false` freezes only the files directly inside it, so
+  a healthy nested directory below it keeps scanning and updating. New files
   are still added, a readable file whose kind changed writes under a new id beside the stored row (the next
   clean scan retires the old row when the old kind is no longer protected; allowed but unconsumed kinds stay
   protected), and movie and track files of the same kind that the scan read successfully

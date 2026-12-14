@@ -251,22 +251,66 @@ fn classification_fingerprint(config: &LibraryConfig, directory: &LibraryScanDir
     blake3::hash(input.as_bytes()).to_hex().to_string()
 }
 
-/// Whether `path` lies at or below any of `roots`.
-fn path_under_any_root(path: &str, roots: &[PathBuf]) -> bool {
-    let path = Path::new(path);
-    roots.iter().any(|root| path.starts_with(root))
+/// The fingerprint stored for one path: the single directory's
+/// fingerprint, or a hash of every ordinary directory fingerprint on
+/// a shared path, so a change to any one of them counts.
+fn combined_fingerprint(fingerprints: &[String]) -> String {
+    if fingerprints.len() == 1 {
+        return fingerprints[0].clone();
+    }
+    let mut input = String::new();
+    input.push_str("roots:");
+    input.push_str(&fingerprints.len().to_string());
+    input.push(';');
+    for fingerprint in fingerprints {
+        input.push_str(&fingerprint.len().to_string());
+        input.push(':');
+        input.push_str(fingerprint);
+        input.push(';');
+    }
+    blake3::hash(input.as_bytes()).to_hex().to_string()
 }
 
-/// Whether a scan of `root` reaches `path`: a recursive root covers
-/// every descendant, a non-recursive root only the files directly
-/// inside it, matching the scanner walk.
-fn root_reaches_path(root: &LibraryScanDirectory, path: &Path) -> bool {
-    let root_path = Path::new(&root.path);
-    if root.recursive {
-        path.starts_with(root_path)
-    } else {
-        path.parent() == Some(root_path)
+/// Current classification fingerprints keyed by scan path. Ordinary
+/// directories sharing a path contribute together (see
+/// [`combined_fingerprint`]); Recording roots stay out.
+fn fingerprints_by_path(config: &LibraryConfig) -> HashMap<String, String> {
+    let mut grouped: HashMap<String, Vec<String>> = HashMap::new();
+    for directory in &config.scan_directories {
+        if directory.content_type != LibraryContentType::Recording {
+            grouped.entry(directory.path.clone()).or_default().push(classification_fingerprint(config, directory));
+        }
     }
+    grouped.iter().map(|(path, fingerprints)| (path.clone(), combined_fingerprint(fingerprints))).collect()
+}
+
+/// One scan root a scan froze or marked for reclassification, with
+/// the reach the scanner uses: a non-recursive root covers only the
+/// files directly inside it, never a healthy nested root below it.
+#[derive(Debug, Clone)]
+struct RootReach {
+    path: PathBuf,
+    recursive: bool,
+}
+
+impl RootReach {
+    fn from_directory(directory: &LibraryScanDirectory) -> Self {
+        Self { path: PathBuf::from(&directory.path), recursive: directory.recursive }
+    }
+
+    fn covers(&self, path: &Path) -> bool { super::scanner::root_covers_path(&self.path, self.recursive, path) }
+}
+
+/// Whether any of `roots` reaches `path`.
+fn reaches_any_root(path: &Path, roots: &[RootReach]) -> bool { roots.iter().any(|root| root.covers(path)) }
+
+/// Whether any of `roots` reaches the file at `path`.
+fn path_reaches_any_root(path: &str, roots: &[RootReach]) -> bool { reaches_any_root(Path::new(path), roots) }
+
+/// Whether a scan of `root` reaches `path`, with the scanner reach
+/// rule from [`super::scanner::root_covers_path`].
+fn root_reaches_path(root: &LibraryScanDirectory, path: &Path) -> bool {
+    super::scanner::root_covers_path(Path::new(&root.path), root.recursive, path)
 }
 
 /// The file paths of one scanned group: the movie or track file, or
@@ -368,16 +412,16 @@ fn deferred_group_has_new_or_changed_episode(
 }
 
 /// Whether a stored entry belongs to a frozen root: its own path, or
-/// for a series row any stored episode path, lies below the root.
-fn entry_under_any_root(entry: &MetadataCacheEntry, roots: &[PathBuf]) -> bool {
-    if path_under_any_root(&entry.file_path, roots) {
+/// for a series row any stored episode path, is reached by the root.
+fn entry_under_any_root(entry: &MetadataCacheEntry, roots: &[RootReach]) -> bool {
+    if path_reaches_any_root(&entry.file_path, roots) {
         return true;
     }
     match &entry.metadata {
         MediaMetadata::Series(series) => series
             .episodes
             .as_ref()
-            .is_some_and(|episodes| episodes.iter().any(|episode| path_under_any_root(&episode.file_path, roots))),
+            .is_some_and(|episodes| episodes.iter().any(|episode| path_reaches_any_root(&episode.file_path, roots))),
         MediaMetadata::Movie(_) | MediaMetadata::Music(_) => false,
     }
 }
@@ -390,9 +434,10 @@ enum ProcessAction {
     Unchanged,
 }
 
-/// Folder cover cache: `Some(Some(path))` found, `Some(None)` no
-/// cover in a readable folder, `None` the listing failed this scan.
-type FolderCoverCache = HashMap<PathBuf, Option<Option<PathBuf>>>;
+/// Folder cover cache, keyed by directory and the deciding root's
+/// symlink rule: `Some(Some(path))` found, `Some(None)` no cover in
+/// a readable folder, `None` the listing failed this scan.
+type FolderCoverCache = HashMap<(PathBuf, bool), Option<Option<PathBuf>>>;
 
 /// Largest accepted extracted cover. Larger output counts as a
 /// failed extraction attempt for the folder.
@@ -405,7 +450,7 @@ struct MusicScanState {
     cover_hashes: HashMap<PathBuf, Option<String>>,
     cover_attempts: HashMap<PathBuf, u32>,
     folder_covers: FolderCoverCache,
-    folder_listings: HashMap<PathBuf, Option<Vec<String>>>,
+    folder_listings: HashMap<(PathBuf, bool), Option<Vec<String>>>,
     ffmpeg_available: Option<bool>,
     cover_extracted: bool,
 }
@@ -608,7 +653,7 @@ impl LibraryProcessor {
         // freezes ordinary rows: a failed Recording root reports an
         // error but leaves an ordinary root on a shared path unfrozen.
         let failed_root_indexes: HashSet<usize> = failed_paths.iter().map(|(index, _)| *index).collect();
-        let frozen_roots: Vec<PathBuf> = self
+        let frozen_roots: Vec<RootReach> = self
             .config
             .scan_directories
             .iter()
@@ -616,7 +661,7 @@ impl LibraryProcessor {
             .filter(|(index, directory)| {
                 directory.content_type != LibraryContentType::Recording && failed_root_indexes.contains(index)
             })
-            .map(|(_, directory)| PathBuf::from(&directory.path))
+            .map(|(_, directory)| RootReach::from_directory(directory))
             .collect();
         let mut seen_failed: std::collections::HashSet<&Path> = std::collections::HashSet::new();
         for (_, failed) in &failed_paths {
@@ -626,7 +671,8 @@ impl LibraryProcessor {
         }
         result.errors += failed_root_indexes.len();
 
-        // Classification fingerprints per root. A changed fingerprint
+        // Classification fingerprints per path (ordinary directories
+        // sharing a path contribute one combined fingerprint). A changed fingerprint
         // marks the root for reclassification in this scan: every
         // file below it skips the unchanged shortcut and goes
         // through normal classification and processing, so its row
@@ -643,14 +689,8 @@ impl LibraryProcessor {
         // the DVR projection, not the ordinary catalog, so their
         // consumption never completes or blocks an ordinary root that
         // shares their path.
-        let current_fingerprints: HashMap<String, String> = self
-            .config
-            .scan_directories
-            .iter()
-            .filter(|directory| directory.content_type != LibraryContentType::Recording)
-            .map(|directory| (directory.path.clone(), classification_fingerprint(&self.config, directory)))
-            .collect();
-        let root_is_frozen = |path: &str| frozen_roots.iter().any(|root| root.as_os_str() == path);
+        let current_fingerprints: HashMap<String, String> = fingerprints_by_path(&self.config);
+        let root_is_frozen = |path: &str| frozen_roots.iter().any(|root| root.path.as_path() == Path::new(path));
         let reclassify_roots: HashSet<String> = current_fingerprints
             .iter()
             .filter(|(path, fingerprint)| {
@@ -661,7 +701,15 @@ impl LibraryProcessor {
         for root in &reclassify_roots {
             info!("Classification changed below {root}; reclassifying its entries in this scan");
         }
-        let reclassify_paths: Vec<PathBuf> = reclassify_roots.iter().map(PathBuf::from).collect();
+        let reclassify_paths: Vec<RootReach> = self
+            .config
+            .scan_directories
+            .iter()
+            .filter(|directory| {
+                directory.content_type != LibraryContentType::Recording && reclassify_roots.contains(&directory.path)
+            })
+            .map(RootReach::from_directory)
+            .collect();
         let mut incomplete_roots: HashSet<String> = HashSet::new();
         let mut existing_map: HashMap<String, Vec<MetadataCacheEntry>> = HashMap::new();
         for entry in &existing_entries {
@@ -888,30 +936,30 @@ impl LibraryProcessor {
             self.storage.cleanup_orphaned_thumbnails().await;
         }
 
-        // Persist the fingerprints of this scan. A root stores its
-        // new fingerprint only when the scan covered it completely:
-        // every media kind its rows and its content_type involve was
-        // consumed, the root was not frozen, and no processing or
-        // storage error touched it. Every other root keeps its
-        // stored fingerprint (or none), so the next scan retries its
-        // reclassification. Roots no longer configured drop out of
-        // the map. Recording roots store no fingerprint: only
-        // ordinary roots count here, as in row retention.
+        // Persist the fingerprints of this scan. A path stores its
+        // combined fingerprint only when the scan covered every
+        // ordinary directory on it completely: every media kind its
+        // rows and content types involve was consumed, no directory
+        // on it was frozen, and no processing or storage error
+        // touched it. Every other path keeps its stored fingerprint
+        // (or none), so the next scan retries its reclassification.
+        // Paths no longer configured drop out of the map. Recording
+        // roots store no fingerprint: only ordinary roots count
+        // here, as in row retention.
         if self.config.enabled {
             let mut fingerprints_to_store: HashMap<String, String> = HashMap::new();
-            for (index, directory) in self.config.scan_directories.iter().enumerate() {
-                if directory.content_type == LibraryContentType::Recording {
-                    continue;
-                }
-                let complete = !root_is_frozen(&directory.path)
-                    && !incomplete_roots.contains(&directory.path)
-                    && self.fingerprint_root_complete(index, &existing_entries);
+            for (path, fingerprint) in &current_fingerprints {
+                let complete = !incomplete_roots.contains(path)
+                    && self.config.scan_directories.iter().enumerate().all(|(index, directory)| {
+                        directory.content_type == LibraryContentType::Recording
+                            || &directory.path != path
+                            || (!failed_root_indexes.contains(&index)
+                                && self.fingerprint_root_complete(index, &existing_entries))
+                    });
                 if complete {
-                    if let Some(fingerprint) = current_fingerprints.get(&directory.path) {
-                        fingerprints_to_store.insert(directory.path.clone(), fingerprint.clone());
-                    }
-                } else if let Some(stored) = stored_fingerprints.get(&directory.path) {
-                    fingerprints_to_store.insert(directory.path.clone(), stored.clone());
+                    fingerprints_to_store.insert(path.clone(), fingerprint.clone());
+                } else if let Some(stored) = stored_fingerprints.get(path) {
+                    fingerprints_to_store.insert(path.clone(), stored.clone());
                 }
             }
             if fingerprints_to_store != stored_fingerprints {
@@ -949,7 +997,7 @@ impl LibraryProcessor {
         &self,
         owner_rows: &[&MetadataCacheEntry],
         series_discovery_paths: &HashSet<String>,
-        frozen_roots: &[PathBuf],
+        frozen_roots: &[RootReach],
         force_rescan: bool,
     ) -> bool {
         owner_rows
@@ -962,7 +1010,7 @@ impl LibraryProcessor {
             .filter(|episode| !episode.file_path.is_empty())
             .any(|episode| {
                 !series_discovery_paths.contains(&episode.file_path)
-                    && !path_under_any_root(&episode.file_path, frozen_roots)
+                    && !path_reaches_any_root(&episode.file_path, frozen_roots)
                     && (force_rescan || !self.path_unconsumed(Path::new(&episode.file_path), false))
             })
     }
@@ -1030,9 +1078,9 @@ impl LibraryProcessor {
         path: &Path,
         old_music: bool,
         force_rescan: bool,
-        frozen_roots: &[PathBuf],
+        frozen_roots: &[RootReach],
     ) -> bool {
-        !frozen_roots.iter().any(|root| path.starts_with(root))
+        !reaches_any_root(path, frozen_roots)
             && (force_rescan || (!self.path_unconsumed(path, old_music) && !self.path_unconsumed(path, !old_music)))
     }
 
@@ -1089,7 +1137,7 @@ impl LibraryProcessor {
         &self,
         media_groups: &[MediaGroup],
         path_owners: &PathOwnerIndex<'_>,
-        frozen_roots: &[PathBuf],
+        frozen_roots: &[RootReach],
         force_rescan: bool,
     ) -> HashSet<String> {
         let mut group_owners: Vec<Vec<String>> = Vec::new();
@@ -1109,7 +1157,7 @@ impl LibraryProcessor {
                 owner_entry.entry(owner.uuid.clone()).or_insert(owner);
             }
             group_frozen
-                .push(episodes.iter().any(|episode| path_under_any_root(&episode.file.file_path, frozen_roots)));
+                .push(episodes.iter().any(|episode| path_reaches_any_root(&episode.file.file_path, frozen_roots)));
             group_owners.push(uuids);
         }
 
@@ -1163,11 +1211,11 @@ impl LibraryProcessor {
         can_probe: bool,
         can_extract_thumbnails: bool,
         music_state: &mut MusicScanState,
-        frozen_roots: &[PathBuf],
+        frozen_roots: &[RootReach],
         claims: &mut ScanUuidClaims,
         path_owners: &PathOwnerIndex<'_>,
         shared_series_owners: &HashSet<String>,
-        reclassify_roots: &[PathBuf],
+        reclassify_roots: &[RootReach],
         series_discovery_paths: &HashSet<String>,
     ) -> Result<ProcessAction, LibraryProcessError> {
         match group {
@@ -1188,7 +1236,7 @@ impl LibraryProcessor {
                 // A series below a frozen root stays as stored: no
                 // rebuild, merge or rekey in this scan. Single movie
                 // and track files below the root still add or update.
-                if episodes.iter().any(|episode| path_under_any_root(&episode.file.file_path, frozen_roots)) {
+                if episodes.iter().any(|episode| path_reaches_any_root(&episode.file.file_path, frozen_roots)) {
                     return Ok(ProcessAction::Unchanged);
                 }
                 self.process_series_group(
@@ -1229,9 +1277,9 @@ impl LibraryProcessor {
         existing_map: &HashMap<String, Vec<MetadataCacheEntry>>,
         force_rescan: bool,
         music_state: &mut MusicScanState,
-        frozen_roots: &[PathBuf],
+        frozen_roots: &[RootReach],
         claims: &mut ScanUuidClaims,
-        reclassify_roots: &[PathBuf],
+        reclassify_roots: &[RootReach],
     ) -> Result<ProcessAction, LibraryProcessError> {
         let MediaGroup::Track { file, .. } = group else {
             return Err(LibraryProcessError::Resolve(format!("Expected track to resolve but got {group}")));
@@ -1260,7 +1308,7 @@ impl LibraryProcessor {
             // processing and its row is re-derived in place.
             let sidecar_shortcut = reused
                 && matches!(&existing_entry.metadata, MediaMetadata::Music(music) if !music.probe_incomplete || !music_state.can_probe);
-            let reclassify = path_under_any_root(&file.file_path, reclassify_roots);
+            let reclassify = path_reaches_any_root(&file.file_path, reclassify_roots);
             if !force_rescan && !reclassify && sidecar_shortcut && !existing_entry.is_file_modified(file, 0, 0) {
                 let action = self.refresh_track_sidecars(file, existing_entry, music_state).await?;
                 claims.confirmed.insert(uuid);
@@ -1318,17 +1366,18 @@ impl LibraryProcessor {
         // A failed listing reads as unknown, not as empty: stored
         // covers stay until a completed lookup replaces them. With
         // no cover stored, embedded art still gets its attempt.
-        let folder_cover = match find_folder_cover(&file.path, &mut music_state.folder_covers).await {
-            Ok(found) => found,
-            Err(err) => {
-                error!("Failed to read folder cover for {}: {err}", file.file_path);
-                if stored.cover_path.is_some() || existing_entry.thumbnail_hash.is_some() {
-                    return Ok(ProcessAction::Unchanged);
+        let folder_cover =
+            match find_folder_cover(file, &self.config.scan_directories, &mut music_state.folder_covers).await {
+                Ok(found) => found,
+                Err(err) => {
+                    error!("Failed to read folder cover for {}: {err}", file.file_path);
+                    if stored.cover_path.is_some() || existing_entry.thumbnail_hash.is_some() {
+                        return Ok(ProcessAction::Unchanged);
+                    }
+                    None
                 }
-                None
-            }
-        };
-        let lyrics_path = match find_track_lyrics_path(file, music_state).await {
+            };
+        let lyrics_path = match find_track_lyrics_path(file, &self.config.scan_directories, music_state).await {
             Ok(path) => path,
             Err(err) => {
                 error!("Failed to read lyrics sidecars for {}: {err}", file.file_path);
@@ -1338,7 +1387,7 @@ impl LibraryProcessor {
         let (cover_path, thumbnail_hash) = if let Some(found) = &folder_cover {
             (Some(found.to_string_lossy().into_owned()), None)
         } else {
-            let album_dir = album_directory(&file.path);
+            let album_dir = album_directory(&file.path, &file.relative_folders);
             let folder_stored = stored.cover_path.as_deref().is_some_and(|stored_path| {
                 let parent = Path::new(stored_path).parent();
                 parent == file.path.parent() || parent == Some(album_dir.as_path())
@@ -1379,7 +1428,7 @@ impl LibraryProcessor {
         file: &ScannedMediaFile,
         music_state: &mut MusicScanState,
     ) -> (Option<String>, Option<String>) {
-        let album_dir = album_directory(&file.path);
+        let album_dir = album_directory(&file.path, &file.relative_folders);
         if let Some(cached) = music_state.cover_hashes.get(&album_dir).cloned() {
             return match cached {
                 Some(hash) => {
@@ -1443,7 +1492,7 @@ impl LibraryProcessor {
 
         let stored_cover = stored_sidecars.as_ref().map(|stored| (stored.0.clone(), stored.1.clone()));
         let cover = self.resolve_music_cover(file, probe.as_ref(), music_state, stored_cover).await;
-        let lyrics_path = match find_track_lyrics_path(file, music_state).await {
+        let lyrics_path = match find_track_lyrics_path(file, &self.config.scan_directories, music_state).await {
             Ok(path) => path,
             Err(err) => {
                 warn!("Failed to read lyrics sidecars for {}: {err}", file.file_path);
@@ -1526,7 +1575,7 @@ impl LibraryProcessor {
         music_state: &mut MusicScanState,
         stored_cover: Option<(Option<String>, Option<String>)>,
     ) -> (Option<String>, Option<String>) {
-        match find_folder_cover(&file.path, &mut music_state.folder_covers).await {
+        match find_folder_cover(file, &self.config.scan_directories, &mut music_state.folder_covers).await {
             Ok(Some(folder_cover)) => return (Some(folder_cover.to_string_lossy().into_owned()), None),
             Ok(None) => {}
             Err(err) => {
@@ -1540,7 +1589,7 @@ impl LibraryProcessor {
                 }
             }
         }
-        let album_dir = album_directory(&file.path);
+        let album_dir = album_directory(&file.path, &file.relative_folders);
         if !probe.is_some_and(|parsed| parsed.has_cover_art) {
             // No embedded art on this track is a per-track result.
             // Only exhausted extraction attempts cache a negative
@@ -1633,9 +1682,9 @@ impl LibraryProcessor {
         force_rescan: bool,
         can_probe: bool,
         can_extract_thumbnails: bool,
-        frozen_roots: &[PathBuf],
+        frozen_roots: &[RootReach],
         claims: &mut ScanUuidClaims,
-        reclassify_roots: &[PathBuf],
+        reclassify_roots: &[RootReach],
     ) -> Result<ProcessAction, LibraryProcessError> {
         let MediaGroup::Movie { file, .. } = group else {
             return Err(LibraryProcessError::Resolve(format!("Expected movie to resolve but got {group}")));
@@ -1662,7 +1711,7 @@ impl LibraryProcessor {
             } else {
                 claim_scan_uuid(claims, &existing_entry.uuid, &file.file_path)
             };
-            let reclassify = path_under_any_root(&file.file_path, reclassify_roots);
+            let reclassify = path_reaches_any_root(&file.file_path, reclassify_roots);
             if !force_rescan && !reclassify && kind_matches && reused && !existing_entry.is_file_modified(file, 0, 0) {
                 debug!("File unchanged, skipping: {}", file.file_path);
                 claims.confirmed.insert(uuid);
@@ -1673,14 +1722,21 @@ impl LibraryProcessor {
             let mut metadata = self.resolve_metadata(group).await?;
             self.enrich_movie_metadata_with_ffprobe(&mut metadata, &file.file_path, can_probe).await;
 
+            // A row of another kind (music cover, series poster)
+            // never carries its thumbnail into the movie row.
+            let (thumbnail_hash, thumbnail_mtime) = if kind_matches {
+                (existing_entry.thumbnail_hash.clone(), existing_entry.thumbnail_mtime)
+            } else {
+                (None, None)
+            };
             let entry = MetadataCacheEntry {
                 uuid,
                 file_path: file.file_path.clone(),
                 file_size: file.size_bytes,
                 file_modified: file.modified_timestamp,
                 metadata,
-                thumbnail_hash: existing_entry.thumbnail_hash.clone(),
-                thumbnail_mtime: existing_entry.thumbnail_mtime,
+                thumbnail_hash,
+                thumbnail_mtime,
             };
 
             (entry, ProcessAction::Updated)
@@ -1718,9 +1774,9 @@ impl LibraryProcessor {
         force_rescan: bool,
         can_probe: bool,
         can_extract_thumbnails: bool,
-        frozen_roots: &[PathBuf],
+        frozen_roots: &[RootReach],
         claims: &mut ScanUuidClaims,
-        reclassify_roots: &[PathBuf],
+        reclassify_roots: &[RootReach],
         series_discovery_paths: &HashSet<String>,
     ) -> Result<ProcessAction, LibraryProcessError> {
         let MediaGroup::Series { show_key, episodes } = group else {
@@ -1851,7 +1907,8 @@ impl LibraryProcessor {
         // root below any scanned episode skips it, so the series
         // re-derives under the current classification; the stored
         // rows stay until the rewritten series row stands.
-        let reclassify = episodes.iter().any(|episode| path_under_any_root(&episode.file.file_path, reclassify_roots));
+        let reclassify =
+            episodes.iter().any(|episode| path_reaches_any_root(&episode.file.file_path, reclassify_roots));
         if !force_rescan && !reclassify {
             if let Some(canonical) = canonical_row {
                 if owner_rows.len() == 1
@@ -2315,30 +2372,68 @@ impl LibraryProcessor {
     }
 }
 
+/// Whether a directory entry counts as a regular file for sidecar
+/// lookups: symlinks only when the deciding root follows them and
+/// the target is a file. Directories and other kinds never count.
+async fn entry_is_regular_file(entry: &tokio::fs::DirEntry, follow_symlinks: bool) -> bool {
+    let Ok(file_type) = entry.file_type().await else { return false };
+    if file_type.is_symlink() {
+        return follow_symlinks && tokio::fs::metadata(entry.path()).await.is_ok_and(|meta| meta.is_file());
+    }
+    file_type.is_file()
+}
+
+/// The symlink rule of the enabled scan directory that decides for
+/// `dir`: the deepest directory whose path prefixes `dir` (lowest
+/// index on a tie). No deciding directory reads as no follow, so
+/// sidecar lookups fail closed.
+fn follow_symlinks_for_directory(directories: &[LibraryScanDirectory], dir: &Path) -> bool {
+    let mut best: Option<(usize, usize, bool)> = None;
+    for (index, directory) in directories.iter().enumerate() {
+        if !directory.enabled {
+            continue;
+        }
+        let root = Path::new(&directory.path);
+        if !dir.starts_with(root) {
+            continue;
+        }
+        let depth = root.components().count();
+        let better = best.is_none_or(|(known_depth, known_index, _)| {
+            depth > known_depth || (depth == known_depth && index < known_index)
+        });
+        if better {
+            best = Some((depth, index, directory.follow_symlinks));
+        }
+    }
+    best.is_some_and(|(_, _, follow)| follow)
+}
+
 /// Finds the sidecar `.lrc` lyrics file for a track, by matching the
 /// file stem in the track folder. Folder listings cache per directory,
 /// so each directory reads once per scan.
 async fn find_track_lyrics_path(
     file: &ScannedMediaFile,
+    directories: &[LibraryScanDirectory],
     music_state: &mut MusicScanState,
 ) -> Result<Option<String>, io::Error> {
     let Some(dir) = file.path.parent() else {
         return Ok(None);
     };
-    if !music_state.folder_listings.contains_key(dir) {
-        match read_dir_names(dir).await {
+    let key = (dir.to_path_buf(), follow_symlinks_for_directory(directories, dir));
+    if !music_state.folder_listings.contains_key(&key) {
+        match read_dir_names(dir, key.1).await {
             Ok(names) => {
-                music_state.folder_listings.insert(dir.to_path_buf(), Some(names));
+                music_state.folder_listings.insert(key.clone(), Some(names));
             }
             Err(err) => {
                 // A failed listing reads as unknown for the rest of
                 // the scan, so later tracks skip the retry.
-                music_state.folder_listings.insert(dir.to_path_buf(), None);
+                music_state.folder_listings.insert(key.clone(), None);
                 return Err(err);
             }
         }
     }
-    let Some(Some(names)) = music_state.folder_listings.get(dir) else {
+    let Some(Some(names)) = music_state.folder_listings.get(&key) else {
         return Err(io::Error::other("cached folder listing failure"));
     };
     let Some(file_name) = file.path.file_name().and_then(|name| name.to_str()) else {
@@ -2350,12 +2445,14 @@ async fn find_track_lyrics_path(
     Ok(Some(dir.join(found).to_string_lossy().into_owned()))
 }
 
-async fn read_dir_names(dir: &Path) -> Result<Vec<String>, io::Error> {
+async fn read_dir_names(dir: &Path, follow_symlinks: bool) -> Result<Vec<String>, io::Error> {
     let mut read_dir = tokio::fs::read_dir(dir).await?;
     let mut names = Vec::new();
     while let Some(entry) = read_dir.next_entry().await? {
-        if let Some(name) = entry.file_name().to_str() {
-            names.push(name.to_string());
+        if entry_is_regular_file(&entry, follow_symlinks).await {
+            if let Some(name) = entry.file_name().to_str() {
+                names.push(name.to_string());
+            }
         }
     }
     Ok(names)
@@ -2364,47 +2461,60 @@ async fn read_dir_names(dir: &Path) -> Result<Vec<String>, io::Error> {
 /// Finds a folder cover image for a track: the track folder first, then
 /// the album folder above a disc folder. Lookup results cache per
 /// directory, so each directory reads once per scan.
-async fn find_folder_cover(file_path: &Path, cache: &mut FolderCoverCache) -> Result<Option<PathBuf>, io::Error> {
-    let Some(track_dir) = file_path.parent() else {
+async fn find_folder_cover(
+    file: &ScannedMediaFile,
+    directories: &[LibraryScanDirectory],
+    cache: &mut FolderCoverCache,
+) -> Result<Option<PathBuf>, io::Error> {
+    let Some(track_dir) = file.path.parent() else {
         return Ok(None);
     };
-    if let Some(found) = find_cover_in_dir_cached(track_dir, cache).await? {
+    let track_follow = follow_symlinks_for_directory(directories, track_dir);
+    if let Some(found) = find_cover_in_dir_cached(track_dir, track_follow, cache).await? {
         return Ok(Some(found));
     }
-    let album_dir = album_directory(file_path);
+    let album_dir = album_directory(&file.path, &file.relative_folders);
     if album_dir == track_dir {
         return Ok(None);
     }
-    find_cover_in_dir_cached(&album_dir, cache).await
+    let album_follow = follow_symlinks_for_directory(directories, &album_dir);
+    find_cover_in_dir_cached(&album_dir, album_follow, cache).await
 }
 
-async fn find_cover_in_dir_cached(dir: &Path, cache: &mut FolderCoverCache) -> Result<Option<PathBuf>, io::Error> {
-    if let Some(cached) = cache.get(dir) {
+async fn find_cover_in_dir_cached(
+    dir: &Path,
+    follow_symlinks: bool,
+    cache: &mut FolderCoverCache,
+) -> Result<Option<PathBuf>, io::Error> {
+    let key = (dir.to_path_buf(), follow_symlinks);
+    if let Some(cached) = cache.get(&key) {
         return match cached {
             Some(found) => Ok(found.clone()),
             None => Err(io::Error::other("cached folder listing failure")),
         };
     }
-    match find_cover_in_dir(dir).await {
+    match find_cover_in_dir(dir, follow_symlinks).await {
         Ok(found) => {
-            cache.insert(dir.to_path_buf(), Some(found.clone()));
+            cache.insert(key, Some(found.clone()));
             Ok(found)
         }
         Err(err) => {
             // A failed listing reads as unknown for the rest of the
             // scan, so later tracks skip the retry.
-            cache.insert(dir.to_path_buf(), None);
+            cache.insert(key, None);
             Err(err)
         }
     }
 }
 
-async fn find_cover_in_dir(dir: &Path) -> Result<Option<PathBuf>, io::Error> {
+async fn find_cover_in_dir(dir: &Path, follow_symlinks: bool) -> Result<Option<PathBuf>, io::Error> {
     let mut read_dir = tokio::fs::read_dir(dir).await?;
     let mut names = Vec::new();
     while let Some(entry) = read_dir.next_entry().await? {
-        if let Some(name) = entry.file_name().to_str() {
-            names.push(name.to_string());
+        if entry_is_regular_file(&entry, follow_symlinks).await {
+            if let Some(name) = entry.file_name().to_str() {
+                names.push(name.to_string());
+            }
         }
     }
     Ok(find_cover_image_name(&names).map(|name| dir.join(name)))
@@ -2762,13 +2872,94 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         tokio::fs::write(temp.path().join("cover.jpg"), b"cover").await.unwrap();
         let mut cache = HashMap::new();
-        let first = find_folder_cover(&temp.path().join("01 - One.mp3"), &mut cache).await.unwrap();
-        let second = find_folder_cover(&temp.path().join("02 - Two.mp3"), &mut cache).await.unwrap();
+        let first =
+            find_folder_cover(&track_file(temp.path().join("01 - One.mp3"), 1, 1), &[], &mut cache).await.unwrap();
+        let second =
+            find_folder_cover(&track_file(temp.path().join("02 - Two.mp3"), 1, 1), &[], &mut cache).await.unwrap();
         assert_eq!(first, second);
         let cover_name =
             first.as_ref().and_then(|path| path.file_name()).map(|name| name.to_string_lossy().into_owned());
         assert_eq!(cover_name.as_deref(), Some("cover.jpg"));
         assert_eq!(cache.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn disc_named_scan_root_does_not_pick_up_cover_above_the_root() {
+        let storage = tempfile::tempdir().unwrap();
+        let media = tempfile::tempdir().unwrap();
+        let root = media.path().join("disk1");
+        tokio::fs::create_dir_all(&root).await.unwrap();
+        tokio::fs::write(media.path().join("cover.jpg"), b"cover outside the root").await.unwrap();
+        tokio::fs::write(root.join("01 - Song.mp3"), b"fake audio").await.unwrap();
+        let processor = music_scan_processor(storage.path(), &root);
+        let result = processor.scan(false).await.unwrap();
+        assert_eq!(result.errors, 0);
+        let music = scanned_music(storage.path(), &root).await;
+        assert_eq!(music.len(), 1);
+        assert_eq!(music[0].cover_path, None);
+    }
+
+    #[tokio::test]
+    async fn folder_cover_skips_directory_with_cover_name() {
+        let temp = tempfile::tempdir().unwrap();
+        let album = temp.path().join("Album");
+        tokio::fs::create_dir_all(album.join("cover.jpg")).await.unwrap();
+        tokio::fs::write(album.join("folder.jpg"), b"real cover").await.unwrap();
+        assert_eq!(find_cover_in_dir(&album, false).await.unwrap(), Some(album.join("folder.jpg")));
+        assert_eq!(find_cover_in_dir(&album, true).await.unwrap(), Some(album.join("folder.jpg")));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn folder_cover_symlink_counts_only_when_following() {
+        let temp = tempfile::tempdir().unwrap();
+        let album = temp.path().join("Album");
+        tokio::fs::create_dir_all(&album).await.unwrap();
+        tokio::fs::write(album.join("folder.jpg"), b"real cover").await.unwrap();
+        std::os::unix::fs::symlink("folder.jpg", album.join("cover.jpg")).unwrap();
+        assert_eq!(find_cover_in_dir(&album, false).await.unwrap(), Some(album.join("folder.jpg")));
+        assert_eq!(find_cover_in_dir(&album, true).await.unwrap(), Some(album.join("cover.jpg")));
+    }
+
+    #[tokio::test]
+    async fn lyrics_lookup_skips_directory_named_like_sidecar() {
+        let temp = tempfile::tempdir().unwrap();
+        let album = temp.path().join("Album");
+        tokio::fs::create_dir_all(album.join("01 - Song.lrc")).await.unwrap();
+        let file = track_file(album.join("01 - Song.mp3"), 10, 42);
+        let mut state = music_state(false);
+        assert_eq!(find_track_lyrics_path(&file, &[], &mut state).await.unwrap(), None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn symlink_folder_cover_is_skipped_when_root_does_not_follow_symlinks() {
+        let storage = tempfile::tempdir().unwrap();
+        let media = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("real.jpg");
+        tokio::fs::write(&target, b"outside cover").await.unwrap();
+        let album_dir = media.path().join("Artist").join("Album");
+        tokio::fs::create_dir_all(&album_dir).await.unwrap();
+        tokio::fs::write(album_dir.join("01 - Song.mp3"), b"fake audio").await.unwrap();
+        std::os::unix::fs::symlink(&target, album_dir.join("cover.jpg")).unwrap();
+        let config = LibraryConfig::from(&LibraryConfigDto {
+            enabled: true,
+            scan_directories: vec![LibraryScanDirectoryDto {
+                path: media.path().to_string_lossy().into_owned(),
+                content_type: LibraryContentType::Music,
+                follow_symlinks: false,
+                ..LibraryScanDirectoryDto::default()
+            }],
+            ..LibraryConfigDto::default()
+        });
+        let processor = LibraryProcessor::new(config, None, reqwest::Client::new(), storage.path().to_str().unwrap());
+        let result = processor.scan(false).await.unwrap();
+        assert_eq!(result.errors, 0);
+        let entries = processor.get_all_entries().await.unwrap();
+        assert_eq!(entries.len(), 1);
+        let MediaMetadata::Music(music) = &entries[0].metadata else { panic!("expected music entry") };
+        assert_eq!(music.cover_path, None);
     }
 
     #[tokio::test]
@@ -2941,7 +3132,7 @@ mod tests {
             can_probe: false,
             cover_hashes: HashMap::from([(album_dir.clone(), Some(hash.clone()))]),
             cover_attempts: HashMap::new(),
-            folder_covers: HashMap::from([(album_dir.clone(), None)]),
+            folder_covers: HashMap::from([((album_dir.clone(), true), None)]),
             folder_listings: HashMap::new(),
             ffmpeg_available: Some(false),
             cover_extracted: false,
@@ -2978,8 +3169,8 @@ mod tests {
             can_probe: false,
             cover_hashes: HashMap::from([(album_dir.clone(), Some(hash.clone()))]),
             cover_attempts: HashMap::new(),
-            folder_covers: HashMap::from([(album_dir.clone(), None)]),
-            folder_listings: HashMap::from([(album_dir.clone(), Some(vec!["01 - Song.mp3".to_string()]))]),
+            folder_covers: HashMap::from([((album_dir.clone(), true), None)]),
+            folder_listings: HashMap::from([((album_dir.clone(), true), Some(vec!["01 - Song.mp3".to_string()]))]),
             ffmpeg_available: Some(false),
             cover_extracted: false,
         };
@@ -3151,7 +3342,9 @@ mod tests {
         let existing = MetadataCacheEntry::new(file.file_path.clone(), 10, 42, MediaMetadata::Music(stored));
         processor.storage.store(&existing).await.unwrap();
         let mut state = music_state(false);
-        state.cover_hashes.insert(album_directory(&file.path), Some("embeddedhash".to_string()));
+        state
+            .cover_hashes
+            .insert(album_directory(&file.path, &file.relative_folders), Some("embeddedhash".to_string()));
         let action = processor.refresh_track_sidecars(&file, &existing, &mut state).await.unwrap();
         assert_eq!(action, ProcessAction::Updated);
         let entries = processor.get_all_entries().await.unwrap();
@@ -3435,10 +3628,10 @@ mod tests {
         let missing_dir = temp.path().join("missing").join("Album");
         let file = track_file(missing_dir.join("01 - Song.mp3"), 10, 42);
         let mut state = music_state(false);
-        let first = find_track_lyrics_path(&file, &mut state).await;
+        let first = find_track_lyrics_path(&file, &[], &mut state).await;
         assert!(first.is_err());
-        assert!(state.folder_listings.contains_key(&missing_dir), "failed listing caches as unknown");
-        let second = find_track_lyrics_path(&file, &mut state).await;
+        assert!(state.folder_listings.contains_key(&(missing_dir.clone(), false)), "failed listing caches as unknown");
+        let second = find_track_lyrics_path(&file, &[], &mut state).await;
         assert!(second.is_err());
     }
 
@@ -3447,10 +3640,10 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let missing_dir = temp.path().join("missing").join("Album");
         let mut cache = HashMap::new();
-        let first = find_folder_cover(&missing_dir.join("01 - Song.mp3"), &mut cache).await;
+        let first = find_folder_cover(&track_file(missing_dir.join("01 - Song.mp3"), 10, 42), &[], &mut cache).await;
         assert!(first.is_err());
         assert!(!cache.is_empty(), "failed cover listing caches as unknown");
-        let second = find_folder_cover(&missing_dir.join("02 - Two.mp3"), &mut cache).await;
+        let second = find_folder_cover(&track_file(missing_dir.join("02 - Two.mp3"), 10, 42), &[], &mut cache).await;
         assert!(second.is_err());
     }
 
@@ -4140,6 +4333,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn music_thumbnail_does_not_carry_to_movie_on_reclassification() {
+        let storage = tempfile::tempdir().unwrap();
+        let media_root = tempfile::tempdir().unwrap();
+        tokio::fs::write(media_root.path().join("Clip.mp4"), b"fake clip").await.unwrap();
+        let make = |vod: &[&str], audio: &[&str], content_type: LibraryContentType| {
+            LibraryProcessor::new(
+                typed_config(media_root.path(), vod, audio, content_type),
+                None,
+                reqwest::Client::new(),
+                storage.path().to_str().unwrap(),
+            )
+        };
+
+        let music_first = make(&["mkv"], &["mp4"], LibraryContentType::Music);
+        music_first.scan(false).await.expect("music-first scan");
+        let initial = music_first.get_all_entries().await.unwrap();
+        assert_eq!(catalog_kinds_of(&initial), vec!["music"]);
+        let mut stamped = initial[0].clone();
+        stamped.thumbnail_hash = Some("album-cover-hash".to_string());
+        stamped.thumbnail_mtime = Some(7);
+        music_first.storage.store(&stamped).await.unwrap();
+
+        let movie_now = make(&["mp4", "mkv"], &["mp3"], LibraryContentType::Movie);
+        let result = movie_now.scan(false).await.expect("movie-root scan");
+        assert_eq!(result.errors, 0);
+        let entries = movie_now.get_all_entries().await.unwrap();
+        assert_eq!(catalog_kinds_of(&entries), vec!["movie"]);
+        assert_eq!(entries[0].thumbnail_hash, None);
+        assert_eq!(entries[0].thumbnail_mtime, None);
+    }
+
+    #[tokio::test]
     async fn music_rows_become_series_when_root_switches_to_series() {
         let storage = tempfile::tempdir().unwrap();
         let media_root = tempfile::tempdir().unwrap();
@@ -4224,6 +4449,112 @@ mod tests {
         );
         let status = music_now.catalog_status().await.unwrap();
         assert_eq!((status.series, status.episodes, status.total_items), (0, 0, 2));
+    }
+
+    #[tokio::test]
+    async fn same_path_directories_keep_separate_classification_fingerprints() {
+        let storage = tempfile::tempdir().unwrap();
+        let media_root = tempfile::tempdir().unwrap();
+        tokio::fs::write(media_root.path().join("Show.S01E01.mkv"), b"fake episode one").await.unwrap();
+        tokio::fs::write(media_root.path().join("Show.S01E02.mkv"), b"fake episode two").await.unwrap();
+        let root_key = media_root.path().to_string_lossy().into_owned();
+        let make = |first_type: LibraryContentType| {
+            let config = LibraryConfig::from(&LibraryConfigDto {
+                enabled: true,
+                supported_vod_extensions: vec!["mkv".to_string()],
+                supported_audio_extensions: vec!["mp3".to_string()],
+                scan_directories: vec![
+                    LibraryScanDirectoryDto {
+                        path: root_key.clone(),
+                        name: "movies".to_string(),
+                        content_type: first_type,
+                        ..LibraryScanDirectoryDto::default()
+                    },
+                    LibraryScanDirectoryDto {
+                        path: root_key.clone(),
+                        name: "music".to_string(),
+                        content_type: LibraryContentType::Music,
+                        ..LibraryScanDirectoryDto::default()
+                    },
+                ],
+                metadata: shared::model::LibraryMetadataConfigDto { fallback_to_filename: true, ..Default::default() },
+                ..LibraryConfigDto::default()
+            });
+            LibraryProcessor::new(config, None, reqwest::Client::new(), storage.path().to_str().unwrap())
+        };
+
+        let movie_first = make(LibraryContentType::Movie);
+        movie_first.scan(false).await.expect("movie-first scan");
+        let initial = movie_first.get_all_entries().await.unwrap();
+        assert_eq!(catalog_kinds_of(&initial), vec!["movie", "movie"]);
+        let first_fingerprint =
+            movie_first.storage.load_scan_fingerprints().await.get(&root_key).cloned().expect("stored fingerprint");
+
+        let series_now = make(LibraryContentType::Series);
+        let result = series_now.scan(false).await.expect("series-root scan");
+        assert_eq!(result.errors, 0);
+        let entries = series_now.get_all_entries().await.unwrap();
+        assert_eq!(catalog_kinds_of(&entries), vec!["series"]);
+        let second_fingerprint = series_now.storage.load_scan_fingerprints().await.get(&root_key).cloned();
+        assert_ne!(second_fingerprint, Some(first_fingerprint));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn frozen_non_recursive_root_does_not_freeze_nested_series_root() {
+        let storage = tempfile::tempdir().unwrap();
+        let media_root = tempfile::tempdir().unwrap();
+        let series_root = media_root.path().join("series");
+        tokio::fs::create_dir_all(&series_root).await.unwrap();
+        let episode_one = series_root.join("Show.S01E01.mkv");
+        tokio::fs::write(&episode_one, b"one").await.unwrap();
+        tokio::fs::write(series_root.join("Show.S01E02.mkv"), b"two").await.unwrap();
+        let make = || {
+            let config = LibraryConfig::from(&LibraryConfigDto {
+                enabled: true,
+                supported_vod_extensions: vec!["mkv".to_string()],
+                supported_audio_extensions: vec!["mp3".to_string()],
+                scan_directories: vec![
+                    LibraryScanDirectoryDto {
+                        path: media_root.path().to_string_lossy().into_owned(),
+                        name: "media".to_string(),
+                        content_type: LibraryContentType::Auto,
+                        recursive: false,
+                        follow_symlinks: true,
+                        ..LibraryScanDirectoryDto::default()
+                    },
+                    LibraryScanDirectoryDto {
+                        path: series_root.to_string_lossy().into_owned(),
+                        name: "series".to_string(),
+                        content_type: LibraryContentType::Series,
+                        ..LibraryScanDirectoryDto::default()
+                    },
+                ],
+                metadata: shared::model::LibraryMetadataConfigDto { fallback_to_filename: true, ..Default::default() },
+                ..LibraryConfigDto::default()
+            });
+            LibraryProcessor::new(config, None, reqwest::Client::new(), storage.path().to_str().unwrap())
+        };
+
+        let first = make();
+        first.scan(false).await.expect("first scan");
+        let initial = first.get_all_entries().await.unwrap();
+        assert_eq!(catalog_kinds_of(&initial), vec!["series"]);
+
+        let longer = b"one-longer-content";
+        tokio::fs::write(&episode_one, longer).await.unwrap();
+        std::os::unix::fs::symlink(media_root.path().join("missing-target"), media_root.path().join("broken")).unwrap();
+
+        let frozen = make();
+        let result = frozen.scan(false).await.expect("scan with a frozen non-recursive root");
+        assert!(result.errors >= 1, "a failed listing is a scan error: {result:?}");
+        let entries = frozen.get_all_entries().await.unwrap();
+        assert_eq!(catalog_kinds_of(&entries), vec!["series"]);
+        let MediaMetadata::Series(series) = &entries[0].metadata else { panic!("expected series entry") };
+        let episodes = series.episodes.as_ref().expect("series episodes");
+        let first_episode =
+            episodes.iter().find(|episode| episode.file_path.ends_with("Show.S01E01.mkv")).expect("first episode");
+        assert_eq!(first_episode.file_size, u64::try_from(longer.len()).unwrap());
     }
 
     #[tokio::test]

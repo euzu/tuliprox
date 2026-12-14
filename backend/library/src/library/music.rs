@@ -514,12 +514,14 @@ pub fn derive_music_names_from_components(folders: &[String], file_name: &str) -
     }
 }
 
-/// Returns the album folder for a track. A disc folder resolves to its
-/// parent folder.
-pub fn album_directory(file_path: &Path) -> PathBuf {
+/// Returns the album folder for a track. A disc folder below the scan
+/// root resolves to its parent folder. `relative_folders` holds the
+/// folder names below the scan root (empty directly in it), so a
+/// disc-named scan root itself never resolves upward.
+pub fn album_directory(file_path: &Path, relative_folders: &[String]) -> PathBuf {
     let parent = file_path.parent().unwrap_or(file_path);
-    let is_disc =
-        parent.file_name().and_then(|name| name.to_str()).is_some_and(|name| parse_disc_folder(name).is_some());
+    let is_disc = !relative_folders.is_empty()
+        && parent.file_name().and_then(|name| name.to_str()).is_some_and(|name| parse_disc_folder(name).is_some());
     if is_disc {
         return parent.parent().map_or_else(|| parent.to_path_buf(), Path::to_path_buf);
     }
@@ -767,8 +769,23 @@ mod tests {
 
     #[test]
     fn album_directory_skips_disc_folders() {
-        assert_eq!(album_directory(Path::new("/music/A/B/CD1/01 - Song.mp3")), PathBuf::from("/music/A/B"));
-        assert_eq!(album_directory(Path::new("/music/A/B/01 - Song.mp3")), PathBuf::from("/music/A/B"));
+        assert_eq!(
+            album_directory(Path::new("/music/A/B/CD1/01 - Song.mp3"), &folders(&["A", "B", "CD1"])),
+            PathBuf::from("/music/A/B")
+        );
+        assert_eq!(
+            album_directory(Path::new("/music/A/B/01 - Song.mp3"), &folders(&["A", "B"])),
+            PathBuf::from("/music/A/B")
+        );
+    }
+
+    #[test]
+    fn album_directory_stays_at_disc_named_scan_root() {
+        assert_eq!(album_directory(Path::new("/mnt/disk1/01.flac"), &[]), PathBuf::from("/mnt/disk1"));
+        assert_eq!(
+            album_directory(Path::new("/mnt/disk2/CD1/01.flac"), &folders(&["CD1"])),
+            PathBuf::from("/mnt/disk2")
+        );
     }
 
     fn tags_of(json: &serde_json::Value) -> super::MusicTags { parse_music_probe(json).tags }

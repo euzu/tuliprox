@@ -224,7 +224,9 @@ Tracks are grouped by album artist and album. Files without usable tags take the
 names, because tags win over derived names:
 
 * Layout: `Artist/Album/01 - Title.flac` or a single album folder under the scan directory. Disc folders (`CD1`,
-  `CD 2`, `Disc 3`) belong to the album in the parent folder and give the disc number.
+  `CD 2`, `Disc 3`) below the scan directory belong to the album in the parent folder and give the disc number.
+  A scan directory that itself carries a disc name (for example `disk1`) stays the album folder for tracks
+  directly inside it and never resolves to the folder above it.
 * Album folders may carry a year: `2001 - Album`, `Album (2001)` or `Album [2001]`.
 * File names: `01 - Title`, `01 - Artist - Title` or `Artist - Title`. A leading number of 1 to 3 digits followed by
   `-` is the track number.

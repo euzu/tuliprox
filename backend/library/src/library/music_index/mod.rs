@@ -453,23 +453,75 @@ impl MusicIndex {
         filter.is_none_or(|folder_id| album.in_music_folder(folder_id))
     }
 
+    /// Track credits in the folder: artists of visible tracks in
+    /// the folder, or of every track there without a visible set.
+    fn folder_artists(&self, visible: Option<&VisibleSets<'_>>, folder: Option<u32>) -> HashSet<usize> {
+        folder.map_or_else(HashSet::new, |folder_id| {
+            let in_folder = |track: &MusicTrack| track.music_folder_id == Some(folder_id);
+            match visible {
+                Some(visible) => visible
+                    .tracks
+                    .iter()
+                    .filter_map(|index| self.tracks.get(*index))
+                    .filter(|track| in_folder(track))
+                    .flat_map(|track| track.artist_ids.iter().copied().chain(track.album_artist_ids.iter().copied()))
+                    .collect(),
+                None => self
+                    .tracks
+                    .iter()
+                    .filter(|track| in_folder(track))
+                    .flat_map(|track| track.artist_ids.iter().copied().chain(track.album_artist_ids.iter().copied()))
+                    .collect(),
+            }
+        })
+    }
+
+    /// Albums holding a visible track in the folder. Empty without
+    /// both a visible set and a folder filter, where callers read
+    /// the global album folders instead.
+    fn folder_albums_visible(&self, visible: Option<&VisibleSets<'_>>, folder: Option<u32>) -> HashSet<usize> {
+        match (visible, folder) {
+            (Some(visible), Some(folder_id)) => visible
+                .tracks
+                .iter()
+                .filter_map(|index| self.tracks.get(*index))
+                .filter(|track| track.music_folder_id == Some(folder_id))
+                .map(|track| track.album_id)
+                .collect(),
+            _ => HashSet::new(),
+        }
+    }
+
     /// One page of an album list. Random order depends only on the
     /// seed, so equal seeds return equal pages.
     #[must_use]
     pub fn album_list(&self, query: AlbumListQuery<'_>) -> Vec<usize> { self.album_list_filtered(query, None) }
 
-    /// One page of an album list over the visible albums only.
+    /// One page of an album list over the albums holding at least
+    /// one visible track. The folder filter reads the visible
+    /// tracks, never the folders hidden tracks add globally.
     #[must_use]
     pub fn album_list_filtered(
         &self,
         query: AlbumListQuery<'_>,
-        visible_albums: Option<&HashSet<usize>>,
+        visible_tracks: Option<&HashSet<usize>>,
     ) -> Vec<usize> {
-        let items: Vec<(usize, &MusicAlbum)> = (0..self.albums.len())
-            .filter(|index| visible_albums.is_none_or(|visible| visible.contains(index)))
-            .map(|index| (index, &self.albums[index]))
+        let Some(visible_tracks) = visible_tracks else {
+            let items: Vec<(usize, &MusicAlbum)> =
+                (0..self.albums.len()).map(|index| (index, &self.albums[index])).collect();
+            return self.album_list_items(query, items);
+        };
+        let folder_albums: HashSet<usize> = visible_tracks
+            .iter()
+            .filter_map(|index| self.tracks.get(*index))
+            .filter(|track| query.music_folder_id.is_none_or(|folder_id| track.music_folder_id == Some(folder_id)))
+            .map(|track| track.album_id)
             .collect();
-        self.album_list_items(query, items)
+        let mut album_indexes: Vec<usize> = folder_albums.into_iter().collect();
+        album_indexes.sort_unstable();
+        let items: Vec<(usize, &MusicAlbum)> =
+            album_indexes.into_iter().map(|index| (index, &self.albums[index])).collect();
+        self.album_list_items(AlbumListQuery { music_folder_id: None, ..query }, items)
     }
 
     /// One page of an album list over view albums rebuilt from a
@@ -636,24 +688,10 @@ impl MusicIndex {
         let folder = query.music_folder_id;
         // Track credits count for the folder filter too, so an artist
         // with tracks in the folder matches even without albums there.
-        let folder_artists: HashSet<usize> = folder.map_or_else(HashSet::new, |folder_id| {
-            let in_folder = |track: &MusicTrack| track.music_folder_id == Some(folder_id);
-            match visible {
-                Some(visible) => visible
-                    .tracks
-                    .iter()
-                    .filter_map(|index| self.tracks.get(*index))
-                    .filter(|track| in_folder(track))
-                    .flat_map(|track| track.artist_ids.iter().copied().chain(track.album_artist_ids.iter().copied()))
-                    .collect(),
-                None => self
-                    .tracks
-                    .iter()
-                    .filter(|track| in_folder(track))
-                    .flat_map(|track| track.artist_ids.iter().copied().chain(track.album_artist_ids.iter().copied()))
-                    .collect(),
-            }
-        });
+        let folder_artists = self.folder_artists(visible, folder);
+        // With a visible set, folder membership reads the visible
+        // tracks only, never the folders hidden tracks add globally.
+        let folder_albums = self.folder_albums_visible(visible, folder);
         let mut artist_ids: Vec<usize> = self
             .artist_search
             .iter()
@@ -663,10 +701,11 @@ impl MusicIndex {
             .filter(|(index, _)| {
                 folder.is_none_or(|folder_id| {
                     folder_artists.contains(index)
-                        || self.artists[*index]
-                            .album_ids
-                            .iter()
-                            .any(|album| self.albums[*album].in_music_folder(folder_id))
+                        || (visible.is_none()
+                            && self.artists[*index]
+                                .album_ids
+                                .iter()
+                                .any(|album| self.albums[*album].in_music_folder(folder_id)))
                 })
             })
             .map(|(index, _)| index)
@@ -686,7 +725,13 @@ impl MusicIndex {
                 )
             })
             .filter(|(index, _)| visible.is_none_or(|visible| visible.albums.contains(index)))
-            .filter(|(index, _)| Self::folder_matches_album(&self.albums[*index], folder))
+            .filter(|(index, _)| {
+                if visible.is_some() && folder.is_some() {
+                    folder_albums.contains(index)
+                } else {
+                    Self::folder_matches_album(&self.albums[*index], folder)
+                }
+            })
             .map(|(index, _)| index)
             .collect();
         album_ids.sort_by_cached_key(|index| {
