@@ -339,10 +339,14 @@ async fn dispatch(def: Arc<EndpointDef>, state: Arc<AppState>, req: Request<Body
         EndpointKind::Handler(handler) => {
             // The view resolves after authentication from the user's
             // target; a request without a user sees an empty catalog.
+            // A concurrent build may substitute a newer paired view,
+            // so the request index follows the view snapshot: one
+            // answer never mixes two index snapshots.
             let view = match &user {
                 Some(user) => state.music_view(&user.target.name, Arc::clone(&index)).await,
                 None => state.empty_music_view(index.clone()).await,
             };
+            let index = view.index_arc();
             let request = SubsonicRequest {
                 state,
                 params: params.clone(),

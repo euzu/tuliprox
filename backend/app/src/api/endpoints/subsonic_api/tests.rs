@@ -2703,6 +2703,13 @@ async fn now_playing_annotations_stay_with_the_entry_incarnation() {
     let (_, body) =
         call(&state, Method::GET, &format!("/rest/setRating?f=json&id={alpha}&rating=5&{auth}"), None).await;
     assert_eq!(status_field(&body), "ok", "{body}");
+    // A submitted play gives alice a play count on Alpha before
+    // the now-playing entry exists, so the play-count assertions
+    // below cannot pass on a count that never happened.
+    let (_, body) =
+        call(&state, Method::GET, &format!("/rest/scrobble?f=json&id={alpha}&submission=true&c=PhoneApp&{auth}"), None)
+            .await;
+    assert_eq!(status_field(&body), "ok", "{body}");
     let (_, body) = call(
         &state,
         Method::GET,
@@ -2711,6 +2718,11 @@ async fn now_playing_annotations_stay_with_the_entry_incarnation() {
     )
     .await;
     assert_eq!(status_field(&body), "ok", "{body}");
+    let (_, body) = call(&state, Method::GET, &format!("/rest/getNowPlaying?f=json&{auth}"), None).await;
+    let own_entry = payload_of(&body)["nowPlaying"]["entry"][0].clone();
+    assert_eq!(own_entry["id"], alpha);
+    assert_eq!(own_entry["playCount"], 1, "alice sees her submitted play count: {own_entry}");
+    assert_eq!(own_entry["userRating"], 5, "alice sees her own rating: {own_entry}");
     let (_, body) = call(&state, Method::GET, &format!("/rest/getNowPlaying?f=json&{bob}"), None).await;
     let entry = payload_of(&body)["nowPlaying"]["entry"][0].clone();
     assert_eq!(entry["id"], alpha);
@@ -2721,9 +2733,11 @@ async fn now_playing_annotations_stay_with_the_entry_incarnation() {
     let (_, body) = call(&state, Method::GET, &format!("/rest/getNowPlaying?f=json&{bob}"), None).await;
     let entry = payload_of(&body)["nowPlaying"]["entry"][0].clone();
     assert_eq!(entry["userRating"], 3, "bob sees his own rating on the entry: {entry}");
+    assert!(entry.get("playCount").is_none(), "bob must not see alice play count on his entry: {entry}");
     let (_, body) = call(&state, Method::GET, &format!("/rest/getNowPlaying?f=json&{auth}"), None).await;
     let entry = payload_of(&body)["nowPlaying"]["entry"][0].clone();
     assert_eq!(entry["userRating"], 5, "alice sees her own rating on her entry: {entry}");
+    assert_eq!(entry["playCount"], 1, "alice sees her play count on her entry: {entry}");
 
     state.subsonic_users.retire_user("alice").await.expect("retire alice");
     state.subsonic_users.prepare_new_user("alice").await.expect("recreate alice");
@@ -2808,6 +2822,80 @@ async fn stale_epoch_reads_do_not_leak_recreated_user_state() {
 }
 
 #[tokio::test]
+async fn get_playlists_fails_when_the_account_is_deleted_mid_call() {
+    use std::{
+        future::Future,
+        task::{Context, Poll},
+    };
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    let (state, fixture) = state_with_fixture_in(Some(dir.path()));
+    let alpha = fixture.track_id("Alpha Song");
+    let auth = auth_query("alice", "musicpass");
+    let (_, body) =
+        call(&state, Method::GET, &format!("/rest/createPlaylist?f=json&name=Mine&songId={alpha}&{auth}"), None).await;
+    assert_eq!(status_field(&body), "ok", "{body}");
+    let config = state.app_config.config.load().subsonic.clone().expect("subsonic config");
+    let query = format!("u=alice&t={}&s={SALT}&v=1.16.1&c=tester", token("musicpass", SALT));
+    let params = super::params::SubsonicParams::from_query_and_body(Some(&query), None);
+    let auth_user =
+        super::auth::authenticate(&state, &params, "127.0.0.1", &config, super::auth::AuthKind::Authenticated)
+            .expect("alice authenticates");
+    // A test hold parks every `aaa` load at the gate. One poll of
+    // the load parks on every scheduler, as in the disk-pass test.
+    let hold = state.subsonic_users.arm_test_hold("aaa", crate::api::model::TestGatePoint::Load);
+    let waker = std::task::Waker::noop();
+    let mut cx = Context::from_waker(waker);
+    {
+        let mut pending = std::pin::pin!(state.subsonic_users.snapshot("aaa"));
+        let polled = pending.as_mut().poll(&mut cx);
+        assert!(matches!(polled, Poll::Pending), "aaa load parks at the gate, got {polled:?}");
+        assert_eq!(hold.entered_count(), 1, "the pre-create poll reached the gate");
+    }
+    let index = state.music_index.load();
+    let view = crate::api::model::MusicView::build(
+        Arc::clone(&index),
+        Arc::new(crate::api::model::TargetMusicSet::new([alpha.clone()])),
+    );
+    let addr: std::net::SocketAddr = "127.0.0.1:12345".parse().expect("socket addr");
+    let request = super::SubsonicRequest {
+        index,
+        view,
+        state: Arc::clone(&state),
+        params: super::params::SubsonicParams::from_query_and_body(Some(&query), None),
+        user: Some(auth_user),
+        headers: HeaderMap::new(),
+        fingerprint: crate::auth::Fingerprint::from_headers_and_addr(&HeaderMap::new(), addr),
+        method: Method::GET,
+    };
+    let mut pending = std::pin::pin!(super::user::get_playlists(request));
+    // Drive the handler until its `aaa` load parks at the gate: by
+    // then it copied the own playlists already. Parked polls can
+    // also complete fast paths, so only the gate count proves the
+    // park point.
+    for _ in 0..1000 {
+        if hold.entered_count() >= 2 {
+            break;
+        }
+        let _ = pending.as_mut().poll(&mut cx);
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    }
+    assert_eq!(hold.entered_count(), 2, "the handler reached the gate after the own-state read");
+    state.subsonic_users.retire_user("alice").await.expect("retire alice");
+    state.subsonic_users.prepare_new_user("alice").await.expect("recreate alice");
+    hold.release();
+    let mut completed = None;
+    for _ in 0..1000 {
+        if let Poll::Ready(result) = pending.as_mut().poll(&mut cx) {
+            completed = Some(result);
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    }
+    let err = completed.expect("handler completes").expect_err("a mid-call deletion must not answer ok");
+    assert_eq!(err.code, 50, "a mid-call deletion answers not authorized");
+}
+
+#[tokio::test]
 async fn get_playlists_propagates_own_state_io_error() {
     let dir = tempfile::TempDir::new().expect("temp dir");
     let (state, _fixture) = state_with_fixture_in(Some(dir.path()));
@@ -2823,53 +2911,55 @@ async fn get_playlists_propagates_own_state_io_error() {
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn get_playlists_disk_pass_skips_owner_loaded_mid_call() {
-    use std::{
-        future::Future,
-        task::{Context, Poll},
-    };
+    use std::future::Future as _;
     let dir = tempfile::TempDir::new().expect("temp dir");
     let (state, fixture) = state_with_fixture_in(Some(dir.path()));
     let alpha = fixture.track_id("Alpha Song");
-    // Seed bob with one public playlist through a separate store, so
-    // the fixture store has no bob entry yet.
+    // Seed bob and carol with one public playlist each through a
+    // separate store, so the fixture store has no entry for them.
     let seed_dir = dir.path().to_path_buf();
     let seed_store = crate::api::model::SubsonicUserState::new(move || seed_dir.clone());
-    seed_store
-        .update("bob", |data| {
-            data.username = "bob".to_string();
-            data.playlists.push(crate::api::model::PlaylistData {
-                id: "pl-bob".to_string(),
-                name: "BobPublic".to_string(),
-                comment: None,
-                public: true,
-                created_ms: 1,
-                changed_ms: 1,
-                entries: vec![alpha.clone()],
-            });
-            Ok(())
-        })
-        .await
-        .expect("seed bob");
-    seed_store.flush_user("bob").await.expect("flush bob");
+    for (owner, id, name) in [("bob", "pl-bob", "BobPublic"), ("carol", "pl-carol", "CarolPublic")] {
+        seed_store
+            .update(owner, |data| {
+                data.username = owner.to_string();
+                data.playlists.push(crate::api::model::PlaylistData {
+                    id: id.to_string(),
+                    name: name.to_string(),
+                    comment: None,
+                    public: true,
+                    created_ms: 1,
+                    changed_ms: 1,
+                    entries: vec![alpha.clone()],
+                });
+                Ok(())
+            })
+            .await
+            .expect("seed owner");
+        seed_store.flush_user(owner).await.expect("flush owner");
+    }
     drop(seed_store);
     let primed = state.subsonic_users.disk_snapshots_cached().await;
-    assert!(
-        primed.iter().any(|(name, data)| name == "bob" && data.playlists.iter().any(|playlist| playlist.public)),
-        "primed listing holds bob public copy: {primed:?}"
-    );
-    assert!(!state.subsonic_users.is_loaded("bob"), "bob is not loaded in the fixture store");
+    for owner in ["bob", "carol"] {
+        assert!(
+            primed.iter().any(|(name, data)| name == owner && data.playlists.iter().any(|playlist| playlist.public)),
+            "primed listing holds {owner} public copy: {primed:?}"
+        );
+        assert!(!state.subsonic_users.is_loaded(owner), "{owner} is not loaded in the fixture store");
+    }
     // A test hold parks every `aaa` load at the gate inside the
     // first load, before any file read starts. One poll of the load
     // therefore always parks, on every scheduler and platform.
     let hold = state.subsonic_users.arm_test_hold("aaa", crate::api::model::TestGatePoint::Load);
     // Pre-create an unloaded entry so the handler parks on its load
-    // after it captured the username list.
+    // after it captured the username list. Bob and carol have no
+    // entry yet, so the captured list cannot cover them later.
     let waker = std::task::Waker::noop();
-    let mut cx = Context::from_waker(waker);
+    let mut cx = std::task::Context::from_waker(waker);
     {
         let mut pending = std::pin::pin!(state.subsonic_users.snapshot("aaa"));
         let polled = pending.as_mut().poll(&mut cx);
-        assert!(matches!(polled, Poll::Pending), "aaa load parks at the gate, got {polled:?}");
+        assert!(matches!(polled, std::task::Poll::Pending), "aaa load parks at the gate, got {polled:?}");
         assert_eq!(hold.entered_count(), 1, "the pre-create poll reached the gate");
     }
     let config = state.app_config.config.load().subsonic.clone().expect("subsonic config");
@@ -2895,8 +2985,6 @@ async fn get_playlists_disk_pass_skips_owner_loaded_mid_call() {
         method: Method::GET,
     };
     let mut pending = std::pin::pin!(super::user::get_playlists(request));
-    let polled = pending.as_mut().poll(&mut cx);
-    assert!(matches!(polled, Poll::Pending), "handler parks on the first load, got {polled:?}");
     // Drive the handler until its `aaa` load parks at the gate. The
     // gate sits behind the username capture, so reaching it proves
     // the capture already happened, on every scheduler.
@@ -2908,9 +2996,10 @@ async fn get_playlists_disk_pass_skips_owner_loaded_mid_call() {
         tokio::time::sleep(std::time::Duration::from_millis(2)).await;
     }
     assert_eq!(hold.entered_count(), 2, "the handler reached the gate after capturing the usernames");
-    // Bob loads and marks the playlist private in memory. The disk
-    // listing cache still holds the public copy and the flush is
-    // debounced, so the disk copy stays public meanwhile.
+    // Bob loads and marks the playlist private while the handler
+    // is parked. His entry misses the captured username list, so
+    // only the use-time filter can drop his stale disk copy. The
+    // disk copy stays public while the flush is debounced.
     state
         .subsonic_users
         .update("bob", |data| {
@@ -2925,8 +3014,17 @@ async fn get_playlists_disk_pass_skips_owner_loaded_mid_call() {
         .await
         .expect("bob marks playlist private");
     assert!(state.subsonic_users.is_loaded("bob"), "bob is loaded now");
-    // Release the parked `aaa` loads: the missing state file loads
-    // the entry empty.
+    assert!(!state.subsonic_users.is_loaded("carol"), "carol stays unloaded");
+    // Inject the primed listing as the current disk cache, so the
+    // handler reads the stale public copy at the disk-pass
+    // boundary regardless of the listing TTL clock.
+    state.subsonic_users.inject_disk_listing_for_test(primed);
+    let at_boundary = state.subsonic_users.disk_snapshots_cached().await;
+    assert!(
+        at_boundary.iter().any(|(name, data)| name == "bob"
+            && data.playlists.iter().any(|playlist| playlist.id == "pl-bob" && playlist.public)),
+        "the listing at the handler boundary still holds bob public copy: {at_boundary:?}"
+    );
     hold.release();
     // The released loads finish on blocking threads outside these
     // polls, so wait on the clock instead of spinning: under full
@@ -2934,7 +3032,7 @@ async fn get_playlists_disk_pass_skips_owner_loaded_mid_call() {
     // blocking thread gets scheduled.
     let mut completed = None;
     for _ in 0..1000 {
-        if let Poll::Ready(result) = pending.as_mut().poll(&mut cx) {
+        if let std::task::Poll::Ready(result) = pending.as_mut().poll(&mut cx) {
             completed = Some(result);
             break;
         }
@@ -2942,10 +3040,10 @@ async fn get_playlists_disk_pass_skips_owner_loaded_mid_call() {
     }
     let body = completed.expect("handler completes").expect("getPlaylists answers");
     let listed = body["playlists"]["playlist"].as_array().cloned().unwrap_or_default();
-    assert!(
-        !listed.iter().any(|playlist| playlist["id"] == "pl-bob"),
-        "stale disk copy must not list the now private playlist: {body}"
-    );
+    let ids: Vec<&str> = listed.iter().filter_map(|playlist| playlist["id"].as_str()).collect();
+    assert!(ids.contains(&"pl-carol"), "the injected listing reaches the handler through carol: {body}");
+    assert!(!ids.contains(&"pl-bob"), "the use-time filter drops the loaded owner stale copy: {body}");
+    assert_eq!(ids, vec!["pl-carol"], "only the unloaded owner public playlist lists: {body}");
 }
 
 #[tokio::test]

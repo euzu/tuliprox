@@ -258,9 +258,34 @@ impl FfmpegExecutor {
         time_offset_secs: f64,
     ) -> Result<TranscodeChild, String> {
         let args = Self::transcode_args(input_path, codec, container, bit_rate_kbps, time_offset_secs);
+        Self::spawn_transcode_args(&args, Stdio::null())
+    }
+
+    /// Starts one audio transcode that reads the input from the
+    /// given open file on stdin. On Linux the input name is
+    /// `/dev/stdin`, which opens the inherited descriptor: the
+    /// child reads the checked file itself, so no pathname swap
+    /// between the check and the spawn can redirect it, and a
+    /// regular file keeps seeking for a positive time offset.
+    pub fn spawn_transcode_stdin(
+        &self,
+        input: std::fs::File,
+        codec: &str,
+        container: &str,
+        bit_rate_kbps: u32,
+        time_offset_secs: f64,
+    ) -> Result<TranscodeChild, String> {
+        use std::io::Seek as _;
+        let mut input = input;
+        let _ = input.seek(std::io::SeekFrom::Start(0));
+        let args = Self::transcode_args("/dev/stdin", codec, container, bit_rate_kbps, time_offset_secs);
+        Self::spawn_transcode_args(&args, Stdio::from(input))
+    }
+
+    fn spawn_transcode_args(args: &[String], stdin: Stdio) -> Result<TranscodeChild, String> {
         let mut child = Command::new("ffmpeg")
-            .args(&args)
-            .stdin(Stdio::null())
+            .args(args)
+            .stdin(stdin)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true)
@@ -1748,6 +1773,64 @@ mod tests {
         let args = FfmpegExecutor::transcode_args("/music/song.flac", "aac", "adts", 256, 30.0);
         assert_eq!(args[3], "-ss");
         assert_eq!(args[4], "30");
+    }
+
+    fn wav_fixture_bytes() -> Vec<u8> {
+        // One second of a 440 Hz sine, 16-bit mono PCM at 8000 Hz.
+        let sample_rate = 8000u32;
+        let mut data = Vec::with_capacity(sample_rate as usize * 2);
+        for index in 0..sample_rate {
+            let seconds = f64::from(index) / f64::from(sample_rate);
+            let value = (seconds * 440.0 * 2.0 * std::f64::consts::PI).sin();
+            #[allow(clippy::cast_possible_truncation)]
+            let sample = (value * 16_000.0) as i16;
+            data.extend_from_slice(&sample.to_le_bytes());
+        }
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&u32::try_from(36 + data.len()).expect("fixture wav fits u32").to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&sample_rate.to_le_bytes());
+        wav.extend_from_slice(&(sample_rate * 2).to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        #[allow(clippy::cast_possible_truncation)]
+        let data_len = data.len() as u32;
+        wav.extend_from_slice(&data_len.to_le_bytes());
+        wav.extend_from_slice(&data);
+        wav
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn stdin_transcode_reads_the_open_handle_after_the_path_is_replaced() {
+        if !FfmpegExecutor::new().check_ffmpeg_availability().await {
+            return;
+        }
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let path = dir.path().join("song.wav");
+        std::fs::write(&path, wav_fixture_bytes()).expect("wav writes");
+        let handle = std::fs::File::open(&path).expect("handle opens");
+        // Replace the pathname with a fifo: an open by pathname
+        // would block or fail, the checked handle still reads the
+        // song it was opened from.
+        std::fs::remove_file(&path).expect("remove song");
+        let fifo_text = std::ffi::CString::new(path.to_string_lossy().as_bytes()).expect("fifo path");
+        assert_eq!(unsafe { libc::mkfifo(fifo_text.as_ptr(), 0o644) }, 0, "fifo creation succeeds");
+        let mut process = FfmpegExecutor::new()
+            .spawn_transcode_stdin(handle, "libmp3lame", "mp3", 64, 0.25)
+            .expect("stdin transcode spawns");
+        let mut output = Vec::new();
+        let outcome =
+            tokio::time::timeout(std::time::Duration::from_secs(10), process.stdout.read_to_end(&mut output)).await;
+        assert!(outcome.is_ok(), "transcode output finishes without opening the fifo");
+        outcome.expect("read completes").expect("transcode output reads");
+        assert!(output.len() > 100, "transcoded output is present: {} bytes", output.len());
+        assert!(output.starts_with(b"ID3") || output[0] == 0xFF, "mp3 header is present");
     }
 
     #[test]

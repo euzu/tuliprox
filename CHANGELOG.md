@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **Music streams, catalog views and playlist reads keep the served snapshot exact.** A transcoded stream now
+  hands the checked track file itself to ffmpeg on stdin, so a file swapped in during the admission waits can
+  no longer redirect the transcode to a fifo or another file, and seeking for a time offset keeps working.
+  A music view build that mixes an older index with a newer target catalog now serves the loaded catalog
+  instead of a cached view that is newer only on the index side, and every request reads its index and view
+  from one snapshot. `getPlaylists` answers not authorized when the account is deleted while the call runs,
+  instead of returning the deleted account's playlists.
+
 - **A failed stale-state cleanup now blocks the added music account, and persisted scan roots stay prepared.**
   When clearing the earlier account's music state of a newly added user fails, the api-proxy reload fails before
   publishing the new config (the previous config stays live), and a durable pending-cleanup marker keeps the

@@ -1213,6 +1213,14 @@ impl SubsonicUserState {
         }
     }
 
+    /// Test helper: installs a listing as the current disk cache,
+    /// so a handler reads a snapshot taken before an owner loaded,
+    /// without depending on the listing TTL clock.
+    #[cfg(test)]
+    pub(crate) fn inject_disk_listing_for_test(&self, listing: Vec<(String, UserStateData)>) {
+        *lock(&self.disk_listing_cache) = Some((tokio::time::Instant::now(), listing));
+    }
+
     /// The owner and playlist of one id, searched in the loaded
     /// states only. Only the matching playlist is cloned.
     pub fn find_playlist_owner(&self, playlist_id: &str) -> Option<(String, PlaylistData)> {

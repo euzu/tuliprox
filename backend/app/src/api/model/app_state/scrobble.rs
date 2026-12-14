@@ -1819,65 +1819,56 @@ mod tests {
         cancel.cancel();
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn worker_retry_heap_drops_jobs_beyond_the_capacity() {
-        let dir = tempfile::TempDir::new().expect("temp dir");
-        let sent = super::SCROBBLE_CHANNEL_CAPACITY + 100;
-        let responses: Vec<MockResponse> =
-            (0..sent * super::MAX_ATTEMPTS as usize).map(|_| MockResponse::new(503, "{}")).collect();
-        let mock = MockServer::start(responses).await;
-        let (_holder, _track_id) = fixture_holder(Some(200));
-        let state = worker_state(dir.path(), Some(mock.url().to_string()), false);
-        set_credentials(&state, Some("lb-token"), None).await;
-        let (tx, rx) = tokio::sync::mpsc::channel::<ScrobbleJob>(sent + 16);
-        let cancel = CancellationToken::new();
-        tokio::spawn(super::run_provider_worker(
-            rx,
-            super::ScrobbleProvider::ListenBrainz,
-            Arc::clone(&state.app_config),
-            Arc::clone(&state.http_clients),
-            Arc::clone(&state.subsonic_users),
-            ScrobbleWorkerConfig { lastfm_base_url: String::new(), backoff_base: Duration::from_secs(60) },
-            cancel.clone(),
-        ));
-        for _ in 0..sent {
-            tx.send(full_job(true)).await.expect("job fits the channel");
+    #[tokio::test]
+    async fn retry_heap_rejects_beyond_the_capacity_and_accepts_after_a_pop() {
+        // The cap is a plain heap-length check, so it is tested
+        // directly: waiting on a mock request count cannot tell
+        // whether the worker scheduled the next retry yet.
+        let mut heap = std::collections::BinaryHeap::new();
+        let mut last_drop_warn = None;
+        let due = tokio::time::Instant::now() + Duration::from_secs(60);
+        let capacity = super::SCROBBLE_CHANNEL_CAPACITY as u64;
+        for seq in 0..capacity {
+            assert!(
+                super::push_delayed(
+                    &mut heap,
+                    super::ScrobbleProvider::ListenBrainz,
+                    full_job(true),
+                    due,
+                    seq,
+                    1,
+                    &mut last_drop_warn,
+                ),
+                "retry {seq} fits the heap"
+            );
         }
-        // Phase one drains every first attempt without moving the
-        // paused clock, so no retry comes due and frees a heap slot
-        // while the channel still feeds first attempts. The spin
-        // keeps this task runnable, so the paused clock cannot jump
-        // on an idle runtime either.
-        for _ in 0..200_000 {
-            if mock.request_count() >= sent {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-        assert_eq!(mock.request_count(), sent, "every first attempt happened before any retry");
-        // Phase two exhausts the retries wave by wave. Each wave
-        // waits until the request count settles before the clock
-        // moves to the next due time.
-        for _ in 0..(super::MAX_ATTEMPTS - 1) {
-            tokio::time::advance(Duration::from_secs(61)).await;
-            let mut stable = 0_usize;
-            let mut last = mock.request_count();
-            for _ in 0..200_000 {
-                tokio::task::yield_now().await;
-                let count = mock.request_count();
-                if count == last {
-                    stable += 1;
-                    if stable >= 1000 {
-                        break;
-                    }
-                } else {
-                    stable = 0;
-                    last = count;
-                }
-            }
-        }
-        let expected = sent + super::SCROBBLE_CHANNEL_CAPACITY * (super::MAX_ATTEMPTS as usize - 1);
-        assert_eq!(mock.request_count(), expected, "retries beyond the heap capacity are dropped");
-        cancel.cancel();
+        assert_eq!(heap.len() as u64, capacity, "the heap holds a channel-full of retries");
+        assert!(
+            !super::push_delayed(
+                &mut heap,
+                super::ScrobbleProvider::ListenBrainz,
+                full_job(true),
+                due,
+                capacity,
+                1,
+                &mut last_drop_warn,
+            ),
+            "one retry beyond the capacity drops"
+        );
+        assert_eq!(heap.len() as u64, capacity, "the dropped retry did not grow the heap");
+        let popped = heap.pop().expect("the heap is not empty");
+        assert!(
+            super::push_delayed(
+                &mut heap,
+                super::ScrobbleProvider::ListenBrainz,
+                popped.0.job,
+                due,
+                capacity + 1,
+                popped.0.attempt + 1,
+                &mut last_drop_warn,
+            ),
+            "a popped slot accepts the rescheduled retry"
+        );
+        assert_eq!(heap.len() as u64, capacity);
     }
 }

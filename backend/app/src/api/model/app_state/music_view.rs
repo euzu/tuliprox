@@ -143,6 +143,15 @@ impl MusicView {
     #[must_use]
     pub fn index(&self) -> &MusicIndex { &self.index }
 
+    /// The index snapshot of this view as a shared handle, so a
+    /// caller can keep request index and view on one snapshot.
+    #[must_use]
+    pub fn index_arc(&self) -> Arc<MusicIndex> { Arc::clone(&self.index) }
+
+    /// Load stamp of the target catalog this view was built from.
+    #[must_use]
+    pub fn set_stamp_ms(&self) -> i64 { self.visible.stamp_ms() }
+
     /// Whether the view holds no visible track.
     #[must_use]
     pub fn is_empty(&self) -> bool { self.visible_tracks.is_empty() }
@@ -676,11 +685,14 @@ impl MusicViewCache {
         }
     }
 
-    /// Caches one built view unless a strictly newer pair already
-    /// sits in the cache. A late build for an older index or
-    /// catalog must not replace the newer view, and must not stamp
-    /// stale data with the newest revision either. Returns the
-    /// view the caller serves.
+    /// Caches one built view unless the cached pair is newer in
+    /// both dimensions. The two stamps advance independently, so a
+    /// cached pair that leads on the index but trails on the
+    /// catalog must not answer for a request that loaded the newer
+    /// catalog: the built view installs instead and the caller
+    /// serves the catalog it loaded. A late build whose pair is
+    /// older in both dimensions keeps the newer cached view and
+    /// its revision. Returns the view the caller serves.
     fn insert_view(
         &self,
         target: &str,
@@ -690,7 +702,11 @@ impl MusicViewCache {
     ) -> Arc<MusicView> {
         let mut entries = self.entries.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(existing) = entries.get(target) {
-            if existing.index.built_at_ms() > index.built_at_ms() || existing.set.stamp_ms() > set.stamp_ms() {
+            let index_newer_or_equal = existing.index.built_at_ms() >= index.built_at_ms();
+            let set_newer_or_equal = existing.set.stamp_ms() >= set.stamp_ms();
+            let pair_newer =
+                existing.index.built_at_ms() > index.built_at_ms() || existing.set.stamp_ms() > set.stamp_ms();
+            if index_newer_or_equal && set_newer_or_equal && pair_newer {
                 return Arc::clone(&existing.view);
             }
         }
@@ -782,8 +798,25 @@ impl MusicViewCache {
 impl AppState {
     /// The music view of one target over the given index snapshot:
     /// the target catalog loaded lazily, then the cached derived
-    /// view built off the async workers.
+    /// view built off the async workers. The returned view always
+    /// reflects a catalog at least as new as the loaded one: when
+    /// a concurrent build serves an older catalog stamp, the load
+    /// retries with the current index and a fresh catalog instead
+    /// of answering from the older restriction. A substituted
+    /// newer view stays valid; its index travels with the view.
     pub async fn music_view(&self, target_name: &str, index: Arc<MusicIndex>) -> Arc<MusicView> {
+        let mut index = index;
+        for _ in 0..3 {
+            let set = self.target_music_set(target_name).await;
+            let loaded_stamp = set.stamp_ms();
+            let view = self.music_views.get_or_build_async(target_name, Arc::clone(&index), set).await;
+            if view.set_stamp_ms() >= loaded_stamp {
+                return view;
+            }
+            index = self.music_index.load();
+        }
+        // Continuous publication outran three loads; serve the
+        // last pair instead of looping on the request path.
         let set = self.target_music_set(target_name).await;
         self.music_views.get_or_build_async(target_name, index, set).await
     }
@@ -799,7 +832,7 @@ mod tests {
     use super::{MusicView, MusicViewCache, TargetMusicSet};
     use std::sync::Arc;
     use tuliprox_library::library::{
-        music_index::{AlbumListQuery, AlbumListType, MusicIndex, MusicScanDir, SearchQuery},
+        music_index::{AlbumListQuery, AlbumListType, MusicIndex, MusicIndexHolder, MusicScanDir, SearchQuery},
         MediaMetadata, MetadataCacheEntry, MusicMetadata,
     };
 
@@ -1316,6 +1349,56 @@ mod tests {
             Arc::new(TargetMusicSet::new_stamped([track_id(&index_new, "One")], 1000)),
         );
         assert!(Arc::ptr_eq(&sync_late, &sync_new), "the synchronous cache keeps the newer view too");
+    }
+
+    fn stamped_pair() -> (Arc<MusicIndex>, Arc<MusicIndex>) {
+        let holder = MusicIndexHolder::new();
+        let generation = holder.begin_rebuild();
+        assert!(holder.publish(generation, (*fixture_index()).clone()), "first publish goes live");
+        let older = holder.load();
+        let generation = holder.begin_rebuild();
+        assert!(holder.publish(generation, (*fixture_index()).clone()), "second publish goes live");
+        let newer = holder.load();
+        assert!(newer.built_at_ms() > older.built_at_ms(), "publish stamps increase strictly");
+        (older, newer)
+    }
+
+    #[test]
+    fn cache_never_serves_a_catalog_older_than_the_loaded_one() {
+        let (index_old, index_new) = stamped_pair();
+        let four = track_id(&index_new, "Four");
+        let one = track_id(&index_new, "One");
+        let wide = Arc::new(TargetMusicSet::new_stamped([one.clone(), four.clone()], 1000));
+        let narrow = Arc::new(TargetMusicSet::new_stamped([one.clone()], 2000));
+        let cache = MusicViewCache::new();
+        let cached = cache.get_or_build("t", Arc::clone(&index_new), Arc::clone(&wide));
+        assert!(cached.track_visible(&four), "the wide catalog shows Four");
+        // The loaded pair mixes the older index with the newer
+        // catalog. The cached pair is newer only on the index side,
+        // so it must not answer for the loaded catalog.
+        let served = cache.get_or_build("t", Arc::clone(&index_old), Arc::clone(&narrow));
+        assert!(served.track_visible(&one), "One stays visible");
+        assert!(!served.track_visible(&four), "the newer catalog removed Four and must win");
+    }
+
+    #[test]
+    fn late_fully_older_pair_returns_the_newer_coherent_view() {
+        let (index_old, index_new) = stamped_pair();
+        let one = track_id(&index_new, "One");
+        let four = track_id(&index_new, "Four");
+        let set_old = Arc::new(TargetMusicSet::new_stamped([one.clone()], 1000));
+        let set_new = Arc::new(TargetMusicSet::new_stamped([one, four], 2000));
+        let cache = MusicViewCache::new();
+        let view_new = cache.get_or_build("t", Arc::clone(&index_new), Arc::clone(&set_new));
+        let late = cache.get_or_build("t", Arc::clone(&index_old), Arc::clone(&set_old));
+        assert!(Arc::ptr_eq(&late, &view_new), "a fully older pair keeps the newer cached view");
+        let late_index = late.index_arc();
+        assert!(
+            Arc::ptr_eq(&late_index, &index_new),
+            "the returned view carries the index it was built from, not the late snapshot"
+        );
+        assert!(!Arc::ptr_eq(&late_index, &index_old));
+        assert_eq!(late.visible_track_count(), 2, "the late caller sees the newer catalog");
     }
 
     #[test]

@@ -194,7 +194,7 @@ async fn stream_file(req: SubsonicRequest, download: bool) -> SubsonicResult<Res
         let checked_file = checked_track_file(&req.state, &track.path).await.ok_or_else(SubsonicError::not_found)?;
         return Ok(head_track_response(&req, &track, &checked_file, download).await);
     }
-    let (serve_path, checked_path, _) =
+    let (serve_path, _checked_path, _) =
         checked_track_canonical(&req.state, &track.path).await.ok_or_else(SubsonicError::not_found)?;
     let Some(user) = req.user.clone() else { return Err(SubsonicError::not_authorized()) };
     if download {
@@ -211,10 +211,13 @@ async fn stream_file(req: SubsonicRequest, download: bool) -> SubsonicResult<Res
             let available = req.state.app_config.is_ffmpeg_available().await;
             match stream_plan_with_availability(&track, &stream_params(&req), transcoding_enabled, available) {
                 StreamPlan::Transcode(plan) => {
-                    // ffmpeg must never open a fifo or a directory
-                    // that replaced the track file.
-                    checked_track_file(&req.state, &track.path).await.ok_or_else(SubsonicError::not_found)?;
-                    Ok(serve_transcoded(&req, &track, &user, &plan, &checked_path).await)
+                    // The checked handle stays with the request
+                    // across the guard and permit waits, so ffmpeg
+                    // reads the verified file and never a fifo or
+                    // directory that replaced the pathname meanwhile.
+                    let checked_file =
+                        checked_track_file(&req.state, &track.path).await.ok_or_else(SubsonicError::not_found)?;
+                    Ok(serve_transcoded(&req, &track, &user, &plan, checked_file).await)
                 }
                 StreamPlan::Raw => Ok(serve_track_file(&req, &track, &user, false, &serve_path).await),
             }
@@ -572,6 +575,42 @@ fn transcode_busy_response() -> Response {
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
+/// Starts the transcode child for one checked track file. On
+/// Linux the checked handle itself becomes the child stdin, so
+/// the file identity verified before the waits is the file
+/// ffmpeg reads and seeking for a time offset keeps working on
+/// the regular file. Other platforms keep the canonical pathname
+/// from the root check, never the unchecked index path.
+async fn spawn_track_transcode(
+    checked_file: CheckedTrackFile,
+    input_path: &str,
+    plan: &TranscodePlan,
+) -> Result<TranscodeChild, String> {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = input_path;
+        let input = checked_file.file.into_std().await;
+        FfmpegExecutor::new().spawn_transcode_stdin(
+            input,
+            plan.codec,
+            plan.container,
+            plan.bit_rate_kbps,
+            plan.time_offset_secs,
+        )
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = checked_file;
+        FfmpegExecutor::new().spawn_transcode(
+            input_path,
+            plan.codec,
+            plan.container,
+            plan.bit_rate_kbps,
+            plan.time_offset_secs,
+        )
+    }
+}
+
 /// Serves one track through ffmpeg. The transition guard is held
 /// across admission and activation, like the local-file path, so two
 /// requests of one session cannot interleave. Order matters for
@@ -579,15 +618,16 @@ fn transcode_busy_response() -> Response {
 /// early return drops the locals taken so far, and the activated
 /// stream owns the permit and the child from then on. A Range header
 /// never applies; the whole transcoded body streams from the start.
-/// ffmpeg reads the canonical path from the root check, never the
-/// unchecked index path.
+/// The checked file travels through every wait and becomes the
+/// transcode input at spawn time.
 async fn serve_transcoded(
     req: &SubsonicRequest,
     track: &MusicTrack,
     user: &SubsonicUser,
     plan: &TranscodePlan,
-    source_path: &Path,
+    checked_file: CheckedTrackFile,
 ) -> Response {
+    let source_path = checked_file.path.clone();
     let credentials = &user.credentials;
     let token = track_session_token(&req.fingerprint, &user.username, track);
     // One deadline covers the transition guard and the permit wait,
@@ -621,7 +661,7 @@ async fn serve_transcoded(
     let Some(permit) = permit else {
         return transcode_busy_response();
     };
-    let setup = match track_stream_setup(req, track, user, source_path).await {
+    let setup = match track_stream_setup(req, track, user, &source_path).await {
         Ok(setup) => setup,
         Err(response) => return *response,
     };
@@ -641,13 +681,7 @@ async fn serve_transcoded(
         Err(response) => return *response,
     };
     let input_path = source_path.to_string_lossy().into_owned();
-    let process = match FfmpegExecutor::new().spawn_transcode(
-        &input_path,
-        plan.codec,
-        plan.container,
-        plan.bit_rate_kbps,
-        plan.time_offset_secs,
-    ) {
+    let process = match spawn_track_transcode(checked_file, &input_path, plan).await {
         Ok(process) => process,
         Err(err) => {
             warn!("subsonic ffmpeg transcode spawn failed: {err}");
@@ -1259,8 +1293,9 @@ mod tests {
     use super::{
         acquire_cover_scale_permit, acquire_track_transition, acquire_track_transition_at, checked_track_file,
         checked_track_path, choose_cover, content_disposition, cover_eviction_due, estimated_content_length,
-        etag_matches, open_checked_canonical, sniff_image, stream_plan, stream_plan_with_availability,
-        track_session_token, track_virtual_id, CoverChoice, StreamPlan, StreamRequestParams, TranscodePlan,
+        etag_matches, open_checked_canonical, sniff_image, spawn_track_transcode, stream_plan,
+        stream_plan_with_availability, track_session_token, track_virtual_id, CoverChoice, StreamPlan,
+        StreamRequestParams, TranscodePlan,
     };
     use crate::api::model::AppState;
     use axum::http::{header, HeaderMap, HeaderValue};
@@ -1720,6 +1755,77 @@ mod tests {
         let checked = checked_track_file(&state, &real.to_string_lossy()).await.expect("regular file opens");
         assert!(checked.metadata.is_file());
         assert_eq!(read_handle(&checked.file).await, b"audio", "reads on the opened handle still work");
+    }
+
+    fn wav_fixture_bytes() -> Vec<u8> {
+        // One second of a 440 Hz sine, 16-bit mono PCM at 8000 Hz.
+        let sample_rate = 8000u32;
+        let mut data = Vec::with_capacity(sample_rate as usize * 2);
+        for index in 0..sample_rate {
+            let seconds = f64::from(index) / f64::from(sample_rate);
+            let value = (seconds * 440.0 * 2.0 * std::f64::consts::PI).sin();
+            #[allow(clippy::cast_possible_truncation)]
+            let sample = (value * 16_000.0) as i16;
+            data.extend_from_slice(&sample.to_le_bytes());
+        }
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&u32::try_from(36 + data.len()).expect("fixture wav fits u32").to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&sample_rate.to_le_bytes());
+        wav.extend_from_slice(&(sample_rate * 2).to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        #[allow(clippy::cast_possible_truncation)]
+        let data_len = data.len() as u32;
+        wav.extend_from_slice(&data_len.to_le_bytes());
+        wav.extend_from_slice(&data);
+        wav
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn transcode_keeps_the_checked_handle_after_the_path_is_swapped_for_a_fifo() {
+        use tokio::io::AsyncReadExt as _;
+        if !tuliprox_core::utils::ffmpeg::FfmpegExecutor::new().check_ffmpeg_availability().await {
+            return;
+        }
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let lib = dir.path().join("lib");
+        std::fs::create_dir_all(&lib).expect("lib dir");
+        let real = lib.join("song.wav");
+        std::fs::write(&real, wav_fixture_bytes()).expect("song writes");
+        let state = state_with_library_root(dir.path(), &lib, false);
+        let checked = checked_track_file(&state, &real.to_string_lossy()).await.expect("regular file opens");
+        // Swap the pathname after the check, as a raced replacement
+        // during the guard and permit waits would: reopening the
+        // pathname would now open the fifo, the kept handle still
+        // reads the checked song.
+        std::fs::remove_file(&real).expect("remove real song");
+        let fifo_text = std::ffi::CString::new(real.to_string_lossy().as_bytes()).expect("fifo path");
+        assert_eq!(unsafe { libc::mkfifo(fifo_text.as_ptr(), 0o644) }, 0, "fifo creation succeeds");
+        let plan = TranscodePlan {
+            codec: "libmp3lame",
+            container: "mp3",
+            content_type: "audio/mpeg",
+            bit_rate_kbps: 64,
+            time_offset_secs: 0.25,
+            estimate_content_length: false,
+        };
+        let mut process = spawn_track_transcode(checked, &real.to_string_lossy(), &plan)
+            .await
+            .expect("transcode spawns from the checked handle");
+        let mut output = Vec::new();
+        let outcome =
+            tokio::time::timeout(std::time::Duration::from_secs(10), process.stdout.read_to_end(&mut output)).await;
+        assert!(outcome.is_ok(), "transcode finishes without opening the fifo");
+        outcome.expect("read completes").expect("transcode output reads");
+        assert!(output.len() > 100, "transcoded output is present: {} bytes", output.len());
+        assert!(output.starts_with(b"ID3") || output[0] == 0xFF, "mp3 header is present");
     }
 
     #[test]

@@ -324,6 +324,11 @@ pub async fn get_playlists(req: SubsonicRequest) -> SubsonicResult<Value> {
             }
         }
     }
+    // The listing await can outlive the account: when the
+    // incarnation changed meanwhile, the copied own playlists
+    // belong to a deleted account and the call answers not
+    // authorized instead of serving them.
+    own_snapshot(&req).await?;
     payload(PlaylistsPayload { playlists: PlaylistsBody { playlists } })
 }
 
