@@ -288,9 +288,11 @@ of its scan directory. Two rules keep scans simple when something changes or fai
   store one applied fingerprint per directory name, so a change to one of them reclassifies only the media kinds
   that directory routes and only kinds an enabled input consumes below that directory, and a disabled or
   unconsumed sibling keeps its pending fingerprint without blocking the others. Incomplete tracking follows
-  each directory's reach: a processing failure below a recursive directory keeps that directory's old
-  fingerprint, but a non-recursive sibling on the same path that never reaches the failed file can still
-  complete, while every directory that does reach the failed file stays pending. A stale row of the old kind is
+  each directory's reach and the media kinds its `content_type` routes: a processing failure below a recursive
+  directory keeps that directory's old fingerprint, but a non-recursive sibling on the same path that never
+  reaches the failed file, and a sibling that routes only the other media kind, can still complete, while every
+  directory that reaches the failed file for its kind stays pending; a failed replacement or deletion also
+  keeps the old row's kind pending. A stale row of the old kind is
   removed only after its replacement row was written, and a row whose re-derivation fails (for example without
   metadata resolution) stays as it was. Each directory stores its new fingerprint only when the scan covered it
   completely for every media kind its `content_type` allows; a frozen directory, an allowed but unconsumed

@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **Failed sources saves and mixed-kind scans keep live and catalog state exact.** A config hot reload now takes
+  the same save lock as a sources save, so a reload cannot publish a newer library between a save's scan-root
+  sync and its rollback. A rollback restores the previous live scan roots before the file restore and rebuilds
+  the music index over them, also when the file restore fails. A processing failure keeps only the fingerprint
+  of directories whose `content_type` covers the failed kind pending, and an unreadable folder cover or lyrics
+  candidate no longer blocks the other sidecar's update.
+
 - **Shared-path scans, music folder ids and the accepted users migration stay per directory and per user.** A
   music directory node inside overlapping folders keeps its id when another folder gains its first track, so a
   saved folder id keeps working. A scan directory that no enabled input selects keeps its pending classification

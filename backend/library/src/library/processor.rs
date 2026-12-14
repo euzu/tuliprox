@@ -358,15 +358,28 @@ fn entry_file_paths(entry: &MetadataCacheEntry) -> Vec<&str> {
 }
 
 /// Marks every configured scan directory that reaches one of
-/// `paths` as scanned incompletely in this run, by directory
-/// index. Such a directory keeps its stored fingerprint, so the
-/// next scan retries its reclassification. Tracking the index,
-/// not the path, keeps a failure below a recursive directory
-/// from blocking a non-recursive sibling on the same path that
-/// never reaches the failed file.
-fn mark_incomplete_roots(incomplete_roots: &mut HashSet<usize>, directories: &[LibraryScanDirectory], paths: &[&str]) {
+/// `paths` for the media kind `music` as scanned incompletely in
+/// this run, by directory index. Such a directory keeps its stored
+/// fingerprint, so the next scan retries its reclassification.
+/// Tracking the index, not the path, keeps a failure below a
+/// recursive directory from blocking a non-recursive sibling on
+/// the same path that never reaches the failed file. The kind
+/// keeps a movie-only failure from blocking a music directory on
+/// the same path (and the other way round): only a directory whose
+/// content type catalogs the failed kind can have had work depend
+/// on it. Callers pass the failed group's kind, or the old row's
+/// kind when a failed replacement or deletion leaves that row
+/// unresolved.
+fn mark_incomplete_roots(
+    incomplete_roots: &mut HashSet<usize>,
+    directories: &[LibraryScanDirectory],
+    paths: &[&str],
+    music: bool,
+) {
     for (index, directory) in directories.iter().enumerate() {
-        if paths.iter().any(|path| root_reaches_path(directory, Path::new(path))) {
+        if accepts_extension(directory.content_type, music)
+            && paths.iter().any(|path| root_reaches_path(directory, Path::new(path)))
+        {
             incomplete_roots.insert(index);
         }
     }
@@ -866,20 +879,26 @@ impl LibraryProcessor {
                     if action != ProcessAction::Unchanged || uuid_claims.confirmed.len() > confirmed_before {
                         processed_paths.extend(paths.iter().map(|path| (*path).to_string()));
                     } else {
-                        mark_incomplete_roots(&mut incomplete_roots, &self.config.scan_directories, &paths);
+                        let music = matches!(group, MediaGroup::Track { .. });
+                        mark_incomplete_roots(&mut incomplete_roots, &self.config.scan_directories, &paths, music);
                     }
                 }
                 Err(e) => {
                     error!("Error processing {group}: {e}");
                     result.errors += 1;
-                    mark_incomplete_roots(&mut incomplete_roots, &self.config.scan_directories, &paths);
+                    let music = matches!(group, MediaGroup::Track { .. });
+                    mark_incomplete_roots(&mut incomplete_roots, &self.config.scan_directories, &paths, music);
                 }
             }
             for failed_uuid in uuid_claims.superseded_delete_failures.drain(..) {
                 result.errors += 1;
                 if let Some(entry) = existing_entries.iter().find(|entry| entry.uuid == failed_uuid) {
+                    // The old row stays unresolved, so its kind keeps
+                    // its root incomplete; the replacement row itself
+                    // was already written or confirmed.
                     let entry_paths = entry_file_paths(entry);
-                    mark_incomplete_roots(&mut incomplete_roots, &self.config.scan_directories, &entry_paths);
+                    let music = matches!(entry.metadata, MediaMetadata::Music(_));
+                    mark_incomplete_roots(&mut incomplete_roots, &self.config.scan_directories, &entry_paths, music);
                 }
             }
             result.errors += std::mem::take(&mut uuid_claims.deferred_incomplete_groups);
@@ -985,7 +1004,8 @@ impl LibraryProcessor {
                 if let Err(e) = self.storage.delete_by_uuid(&entry.uuid).await {
                     error!("Failed to delete orphaned entry: {e}");
                     let entry_paths = entry_file_paths(entry);
-                    mark_incomplete_roots(&mut incomplete_roots, &self.config.scan_directories, &entry_paths);
+                    let music = matches!(entry.metadata, MediaMetadata::Music(_));
+                    mark_incomplete_roots(&mut incomplete_roots, &self.config.scan_directories, &entry_paths, music);
                     // Counted in every mode: the standalone scan
                     // task runs best-effort and must see the failure.
                     result.errors += 1;
@@ -1445,15 +1465,17 @@ impl LibraryProcessor {
         };
         // A failed listing reads as unknown, not as empty: stored
         // covers stay until a completed lookup replaces them. With
-        // no cover stored, embedded art still gets its attempt.
+        // no cover stored, embedded art still gets its attempt. The
+        // cover and lyrics lookups fail independently: each one
+        // keeps its stored value on error and never blocks the
+        // other one's successful result.
+        let mut cover_lookup_failed = false;
         let folder_cover =
             match find_folder_cover(file, &self.config.scan_directories, &mut music_state.folder_covers).await {
                 Ok(found) => found,
                 Err(err) => {
                     error!("Failed to read folder cover for {}: {err}", file.file_path);
-                    if stored.cover_path.is_some() || existing_entry.thumbnail_hash.is_some() {
-                        return Ok(ProcessAction::Unchanged);
-                    }
+                    cover_lookup_failed = true;
                     None
                 }
             };
@@ -1461,10 +1483,14 @@ impl LibraryProcessor {
             Ok(path) => path,
             Err(err) => {
                 error!("Failed to read lyrics sidecars for {}: {err}", file.file_path);
-                return Ok(ProcessAction::Unchanged);
+                stored.lyrics_path.clone()
             }
         };
-        let (cover_path, thumbnail_hash) = if let Some(found) = &folder_cover {
+        let cover_keeps_stored =
+            cover_lookup_failed && (stored.cover_path.is_some() || existing_entry.thumbnail_hash.is_some());
+        let (cover_path, thumbnail_hash) = if cover_keeps_stored {
+            (stored.cover_path.clone(), existing_entry.thumbnail_hash.clone())
+        } else if let Some(found) = &folder_cover {
             (Some(found.to_string_lossy().into_owned()), None)
         } else {
             // Stored folder covers carry no thumbnail hash; embedded
@@ -3615,9 +3641,20 @@ mod tests {
 
         let mut state = music_state(false);
         // Track B reads the folder first: the unreadable A candidate
-        // is not B's candidate, so B sees a clean listing.
+        // is not B's candidate, so B sees a clean listing and stores
+        // its own readable lyrics sidecar.
+        let lyrics_b = album_dir.join("02 - B.lrc");
+        tokio::fs::write(&lyrics_b, b"lyrics b").await.unwrap();
         let action_b = processor.refresh_track_sidecars(&file_b, &existing_b, &mut state).await.unwrap();
-        assert_eq!(action_b, ProcessAction::Unchanged);
+        assert_eq!(
+            action_b,
+            ProcessAction::Updated,
+            "B stores its readable sidecar despite the unreadable A candidate"
+        );
+        let entries_b = processor.get_all_entries().await.unwrap();
+        let entry_b = entries_b.iter().find(|entry| entry.file_path == file_b.file_path).expect("entry B");
+        let MediaMetadata::Music(music_b) = &entry_b.metadata else { panic!("expected music entry B") };
+        assert_eq!(music_b.lyrics_path.as_deref(), Some(lyrics_b.to_string_lossy().as_ref()));
         // Track A must not read that cached omission as absence: its
         // stored lyrics path stays.
         let action_a = processor.refresh_track_sidecars(&file_a, &existing_a, &mut state).await.unwrap();
@@ -3639,6 +3676,89 @@ mod tests {
             .await;
         let MediaMetadata::Music(built) = metadata else { panic!("expected built music metadata") };
         assert_eq!(built.lyrics_path.as_deref(), Some(stored_lyrics.as_str()));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn refresh_applies_folder_cover_when_lyrics_candidate_is_unreadable() {
+        let storage = tempfile::tempdir().unwrap();
+        let music_root = tempfile::tempdir().unwrap();
+        let album_dir = music_root.path().join("Artist").join("Album");
+        tokio::fs::create_dir_all(&album_dir).await.unwrap();
+        let track_path = album_dir.join("01 - Song.mp3");
+        tokio::fs::write(&track_path, b"fake audio").await.unwrap();
+        tokio::fs::write(album_dir.join("cover.jpg"), b"cover bytes").await.unwrap();
+        let lyrics_candidate = album_dir.join("01 - Song.lrc");
+        std::os::unix::fs::symlink(&lyrics_candidate, &lyrics_candidate).unwrap();
+        assert!(tokio::fs::metadata(&lyrics_candidate).await.is_err(), "the loop symlink must fail its stat");
+        let processor = music_scan_processor(storage.path(), music_root.path());
+        processor.storage.initialize().await.unwrap();
+        let file = track_file(track_path, 10, 42);
+        let stored_lyrics = lyrics_candidate.to_string_lossy().into_owned();
+        let existing = MetadataCacheEntry::new(
+            file.file_path.clone(),
+            10,
+            42,
+            MediaMetadata::Music(MusicMetadata {
+                lyrics_path: Some(stored_lyrics.clone()),
+                ..MusicMetadata::default()
+            }),
+        );
+        processor.storage.store(&existing).await.unwrap();
+        let mut state = music_state(false);
+        let action = processor.refresh_track_sidecars(&file, &existing, &mut state).await.unwrap();
+        assert_eq!(
+            action,
+            ProcessAction::Updated,
+            "a valid folder cover applies despite the unreadable lyrics candidate"
+        );
+        let entries = processor.get_all_entries().await.unwrap();
+        let MediaMetadata::Music(music) = &entries[0].metadata else { panic!("expected music entry") };
+        assert_eq!(music.cover_path.as_deref(), Some(album_dir.join("cover.jpg").to_string_lossy().as_ref()));
+        assert_eq!(music.lyrics_path.as_deref(), Some(stored_lyrics.as_str()), "the stored lyrics path survives");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn refresh_applies_lyrics_when_cover_candidate_is_unreadable() {
+        let storage = tempfile::tempdir().unwrap();
+        let music_root = tempfile::tempdir().unwrap();
+        let album_dir = music_root.path().join("Artist").join("Album");
+        tokio::fs::create_dir_all(&album_dir).await.unwrap();
+        let track_path = album_dir.join("01 - Song.mp3");
+        tokio::fs::write(&track_path, b"fake audio").await.unwrap();
+        tokio::fs::write(album_dir.join("01 - Song.lrc"), b"lyrics").await.unwrap();
+        let cover_candidate = album_dir.join("cover.jpg");
+        std::os::unix::fs::symlink(&cover_candidate, &cover_candidate).unwrap();
+        assert!(tokio::fs::metadata(&cover_candidate).await.is_err(), "the loop symlink must fail its stat");
+        let processor = music_scan_processor(storage.path(), music_root.path());
+        processor.storage.initialize().await.unwrap();
+        let file = track_file(track_path, 10, 42);
+        let stored_cover = album_dir.join("old-cover.jpg").to_string_lossy().into_owned();
+        let mut existing = MetadataCacheEntry::new(
+            file.file_path.clone(),
+            10,
+            42,
+            MediaMetadata::Music(MusicMetadata {
+                cover_path: Some(stored_cover.clone()),
+                lyrics_path: Some(album_dir.join("old.lrc").to_string_lossy().into_owned()),
+                ..MusicMetadata::default()
+            }),
+        );
+        existing.thumbnail_hash = Some("storedhash".to_string());
+        processor.storage.store(&existing).await.unwrap();
+        let mut state = music_state(false);
+        let action = processor.refresh_track_sidecars(&file, &existing, &mut state).await.unwrap();
+        assert_eq!(
+            action,
+            ProcessAction::Updated,
+            "a valid lyrics lookup applies despite the unreadable cover candidate"
+        );
+        let entries = processor.get_all_entries().await.unwrap();
+        let MediaMetadata::Music(music) = &entries[0].metadata else { panic!("expected music entry") };
+        assert_eq!(music.cover_path.as_deref(), Some(stored_cover.as_str()), "the stored cover survives");
+        assert_eq!(entries[0].thumbnail_hash.as_deref(), Some("storedhash"), "the stored thumbnail hash survives");
+        assert_eq!(music.lyrics_path.as_deref(), Some(album_dir.join("01 - Song.lrc").to_string_lossy().as_ref()));
     }
 
     #[test]
@@ -4426,6 +4546,70 @@ mod tests {
         let result = again.scan(false).await.expect("unchanged-config scan");
         assert_eq!((result.files_added, result.files_updated, result.files_removed), (0, usize::from(can_probe), 0));
         assert_eq!(catalog_kinds_of(&again.get_all_entries().await.unwrap()), vec!["music"]);
+    }
+
+    #[tokio::test]
+    async fn movie_failure_keeps_only_the_movie_root_fingerprint() {
+        let storage = tempfile::tempdir().unwrap();
+        let media_root = tempfile::tempdir().unwrap();
+        tokio::fs::write(media_root.path().join("Song.mp3"), b"fake audio").await.unwrap();
+        tokio::fs::write(media_root.path().join("Clip.mkv"), b"fake clip").await.unwrap();
+        let root_path = media_root.path().to_string_lossy().into_owned();
+        let make = |audio: &[&str], fallback: bool| {
+            let config = LibraryConfig::from(&LibraryConfigDto {
+                enabled: true,
+                supported_vod_extensions: vec!["mkv".to_string()],
+                supported_audio_extensions: audio.iter().map(std::string::ToString::to_string).collect(),
+                scan_directories: vec![
+                    LibraryScanDirectoryDto {
+                        path: root_path.clone(),
+                        name: "music".to_string(),
+                        content_type: LibraryContentType::Music,
+                        ..LibraryScanDirectoryDto::default()
+                    },
+                    LibraryScanDirectoryDto {
+                        path: root_path.clone(),
+                        name: "movie".to_string(),
+                        content_type: LibraryContentType::Movie,
+                        ..LibraryScanDirectoryDto::default()
+                    },
+                ],
+                metadata: shared::model::LibraryMetadataConfigDto {
+                    fallback_to_filename: fallback,
+                    ..Default::default()
+                },
+                ..LibraryConfigDto::default()
+            });
+            LibraryProcessor::new(config, None, reqwest::Client::new(), storage.path().to_str().unwrap())
+        };
+
+        let first = make(&["mp3"], true);
+        let initial_result = first.scan(false).await.expect("first scan");
+        assert_eq!(initial_result.errors, 0);
+        assert_eq!(catalog_kinds_of(&first.get_all_entries().await.unwrap()), vec!["movie", "music"]);
+        let before = first.storage.load_scan_fingerprints().await;
+        let music_key = fingerprint_key(&root_path, "music");
+        let movie_key = fingerprint_key(&root_path, "movie");
+        assert!(before.contains_key(&music_key), "music fingerprint stored: {before:?}");
+        assert!(before.contains_key(&movie_key), "movie fingerprint stored: {before:?}");
+
+        // The audio list changes, and a new video cannot resolve its
+        // metadata without the filename fallback. The scanner never
+        // offers the video to the music directory, so only the movie
+        // root stays incomplete.
+        tokio::fs::write(media_root.path().join("New Clip.mkv"), b"fake new clip").await.unwrap();
+        let second = make(&["mp3", "flac"], false);
+        let result = second.scan(false).await.expect("second scan");
+        assert!(result.errors >= 1, "the new video fails metadata resolution: {result:?}");
+        assert_eq!(catalog_kinds_of(&second.get_all_entries().await.unwrap()), vec!["movie", "music"]);
+        let after = second.storage.load_scan_fingerprints().await;
+        assert_eq!(
+            after.get(&music_key),
+            Some(&classification_fingerprint(&second.config, &second.config.scan_directories[0])),
+            "the music root fingerprint advances despite the movie failure"
+        );
+        assert_ne!(after.get(&music_key), before.get(&music_key));
+        assert_eq!(after.get(&movie_key), before.get(&movie_key), "the movie root fingerprint stays");
     }
 
     #[tokio::test]

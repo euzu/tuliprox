@@ -1775,17 +1775,20 @@ mod tests {
         assert_eq!(args[4], "30");
     }
 
-    fn wav_fixture_bytes() -> Vec<u8> {
-        // One second of a 440 Hz sine, 16-bit mono PCM at 8000 Hz.
-        let sample_rate = 8000u32;
-        let mut data = Vec::with_capacity(sample_rate as usize * 2);
-        for index in 0..sample_rate {
-            let seconds = f64::from(index) / f64::from(sample_rate);
-            let value = (seconds * 440.0 * 2.0 * std::f64::consts::PI).sin();
-            #[allow(clippy::cast_possible_truncation)]
-            let sample = (value * 16_000.0) as i16;
+    fn wav_fixture_pcm() -> Vec<u8> {
+        // 8000 mono samples at 16 bit. Each sample value equals its
+        // index, so every position reads unlike every other one.
+        let mut data = Vec::with_capacity(16_000);
+        for index in 0..8000u32 {
+            let sample = i16::try_from(index).expect("fixture sample fits i16");
             data.extend_from_slice(&sample.to_le_bytes());
         }
+        data
+    }
+
+    fn wav_fixture_bytes() -> Vec<u8> {
+        let sample_rate = 8000u32;
+        let data = wav_fixture_pcm();
         let mut wav = Vec::new();
         wav.extend_from_slice(b"RIFF");
         wav.extend_from_slice(&u32::try_from(36 + data.len()).expect("fixture wav fits u32").to_le_bytes());
@@ -1822,9 +1825,11 @@ mod tests {
         let fifo_text = std::ffi::CString::new(path.to_string_lossy().as_bytes()).expect("fifo path");
         assert_eq!(unsafe { libc::mkfifo(fifo_text.as_ptr(), 0o644) }, 0, "fifo creation succeeds");
         // Raw PCM needs no optional encoder. The fixture holds
-        // 8000 mono samples at 16 bit, so offset 0 yields 8000
-        // samples and offset 0.25 yields the remaining 6000.
-        for (offset, expected_samples) in [(0.0, 8000_usize), (0.25, 6000_usize)] {
+        // 8000 mono samples at 16 bit with a distinct value per
+        // position, so offset 0 must reproduce the full fixture and
+        // offset 0.25 (sample 2000) the bytes from there on.
+        let pcm = wav_fixture_pcm();
+        for (offset, expected) in [(0.0, &pcm[..]), (0.25, &pcm[4000..])] {
             let cloned = handle.try_clone().expect("handle clones");
             let mut process = FfmpegExecutor::new()
                 .spawn_transcode_stdin(cloned, "pcm_s16le", "s16le", 64, offset)
@@ -1837,8 +1842,8 @@ mod tests {
             let status = tokio::time::timeout(std::time::Duration::from_secs(10), process.child.wait()).await;
             assert!(status.is_ok(), "transcode process finishes");
             assert!(status.expect("wait completes").expect("wait status").success(), "transcode succeeds");
-            assert_eq!(output.len() / 2, expected_samples, "sample count at offset {offset}");
             assert_eq!(output.len() % 2, 0, "pcm output holds whole 16-bit samples at offset {offset}");
+            assert_eq!(output.as_slice(), expected, "output samples start at the offset {offset} position");
         }
     }
 

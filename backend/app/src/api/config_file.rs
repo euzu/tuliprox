@@ -26,6 +26,12 @@ use tuliprox_core::{
 };
 use tuliprox_repository::{load_failover_snapshot, reload_failover_snapshot};
 
+/// One lock for the main config save, the sources save and the
+/// watcher reloads that publish a config or sources snapshot: each
+/// validates against the other's persisted candidate, so they must
+/// not interleave.
+pub(crate) const CONFIG_SOURCES_SAVE_LOCK: &str = "config:sources:save";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ConfigFile {
     Config,
@@ -614,6 +620,18 @@ impl ConfigFile {
         // restart.
         tuliprox_messaging::channels::invalidate();
         tuliprox_messaging::render::invalidate_cache();
+        // A reload that publishes a config or sources snapshot takes
+        // the same lock as the config and sources saves, so a save
+        // (and its rollback) never interleaves with a newer watcher
+        // publication. The save handlers call the load functions
+        // directly while holding the lock, so they do not pass here.
+        let _save_lock =
+            if matches!(self, ConfigFile::Config | ConfigFile::Template | ConfigFile::Sources | ConfigFile::SourceFile)
+            {
+                Some(app_state.app_config.file_locks.write_lock_str(CONFIG_SOURCES_SAVE_LOCK).await)
+            } else {
+                None
+            };
         match self {
             ConfigFile::ApiProxy => {
                 ConfigFile::load_api_proxy(app_state).await?;
